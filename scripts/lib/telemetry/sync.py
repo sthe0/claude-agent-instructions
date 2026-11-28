@@ -7,7 +7,10 @@ offset and event id, so replaying a live session early is safe). It then materia
 replayed session, the rows the events imply (session, task, contour, artifacts) and writes its own
 work as events under the reserved source key `telemetry:sync`, through `store.insert_rows`, never
 into a visited spool: `trigger.start` when it begins, `sync.commit` per spool it replayed,
-`sync.deferred` past the retry budget. A row `insert_rows` could not place goes to the reserved
+`sync.deferred` past the retry budget, and `sync.end` as its last act (the trigger it answers and
+the longest write transaction it held). A spool still deferred is then retried by a detached
+process of its own (`run_retry`) until it commits, another sync replays it, or RETRY_CEILING_S
+after the trigger, so it is not left to the next unrelated trigger. A row `insert_rows` could not place goes to the reserved
 spool `telemetry:sync.jsonl`, which the next sync replays first; none is lost.
 
 A spool is eligible (its session counts as ended) when it has an end marker, or has none and its
@@ -19,10 +22,12 @@ Hot-path rule: git, the harness version and transcripts are read here, never in 
 """
 from __future__ import annotations
 
+import fcntl
 import hashlib
 import json
 import os
 import subprocess
+import sys
 import time
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
@@ -44,8 +49,13 @@ SOURCE_KEY = "telemetry:sync"
 TRIGGER_START = "trigger.start"
 SYNC_COMMIT = "sync.commit"
 SYNC_DEFERRED = "sync.deferred"
+SYNC_END = "sync.end"
+RETRY_CEILING_S = 3600.0
+RETRY_LOCK_SUFFIX = ".retry-lock"
 WAITING_PER_SYNC = 50
 CURSOR_KEY = "materialize_cursor"
+# meta key prefix of a waiting session's last-tried mark (see materialize)
+WAITING_MARK_PREFIX = "waiting_mark:"
 HARNESS_VERSION_ENV = "AGENTCTL_HARNESS_VERSION"
 CORE_ROOT = Path(__file__).resolve().parents[3]
 GIT_TIMEOUT_S = 5.0
@@ -269,23 +279,34 @@ def _task_opens(conn, session: str) -> "list[tuple[datetime, str]]":
         "AND json_extract(fields, '$.action') = 'open'", (session,))]
 
 
-def _task_key_for(conn, session: str, moment: str, explicit_epoch: "str | None", opens=None):
+def _task_row(conn, epoch: str, task_keys=None):
+    """(origin, task_id, epoch, weight_class) of the task row opened by `epoch`, or None: from
+    `task_keys` (read before the write transaction, see _read_task_keys) when it holds the epoch,
+    else by an indexed lookup on `conn`, which catches a row filed after that read."""
+    if task_keys and epoch in task_keys:
+        return task_keys[epoch]
+    row = conn.execute("SELECT origin, task_id, epoch, weight_class FROM tasks WHERE epoch = ?", (epoch,)).fetchone()
+    return tuple(row) if row else None
+
+
+def _task_key_for(conn, session: str, moment: str, explicit_epoch: "str | None", opens=None, task_keys=None):
     """(origin, task_id, epoch) the event of `session` at `moment` belongs to: the epoch it
     names, else the session's task row whose opening event is the latest at or before the event,
     else the session row's own task key, else None. A caller attributing many events of one
-    session passes `opens` (from _task_opens) read once, instead of a re-read per event."""
+    session passes `opens` (from _task_opens) read once, instead of a re-read per event, and
+    `task_keys` (from _read_task_keys) so the task rows need no lookup inside its transaction."""
     if explicit_epoch:
-        row = conn.execute("SELECT origin, task_id, epoch FROM tasks WHERE epoch = ?", (explicit_epoch,)).fetchone()
+        row = _task_row(conn, explicit_epoch, task_keys)
         if row:
-            return tuple(row)
+            return row[:3]
     if opens is None:
         opens = _task_opens(conn, session)
     stamp = parse_time(moment)
     before = [(t, i) for t, i in opens if t is not None and stamp is not None and t <= stamp]
     if before:
-        row = conn.execute("SELECT origin, task_id, epoch FROM tasks WHERE epoch = ?", (max(before)[1],)).fetchone()
+        row = _task_row(conn, max(before)[1], task_keys)
         if row:
-            return tuple(row)
+            return row[:3]
     row = conn.execute("SELECT task_origin, task_id, task_epoch FROM sessions WHERE session_id = ?", (session,)).fetchone()
     if row and row[1] is not None:
         return tuple(row)
@@ -422,12 +443,12 @@ _CONTOUR_UPSERT = (
     "task_id = CASE WHEN contours.task_id IS NULL THEN excluded.task_id ELSE contours.task_id END")
 
 
-def put_contour(conn, contour_id: str, parent: "str | None", role: str, key) -> None:
+def put_contour(conn, contour_id: str, parent: "str | None", role: str, key, task_keys=None) -> None:
     key = key or (None, None, None)
     weight = None
     if key[2]:
-        row = conn.execute("SELECT weight_class FROM tasks WHERE epoch = ?", (key[2],)).fetchone()
-        weight = row[0] if row else None
+        row = _task_row(conn, key[2], task_keys)
+        weight = row[3] if row else None
     conn.execute(_CONTOUR_UPSERT, (contour_id, parent, role, tables.validate("roles", role), weight, *key))
 
 
@@ -445,10 +466,110 @@ def _session_events(conn, session: str) -> list:
         "SELECT event_id, kind, time, fields FROM events WHERE session_id = ? ORDER BY time, event_id", (session,))]
 
 
-def _file_task_rows(conn, origin: str, session: str) -> None:
-    """The task rows a session's events open, abandon, weigh and resolve. Run for every session of a
-    sync before any session's contours, so a child filed in the same sync finds its parent's row."""
+def _first_open(conn, session: str):
+    row = conn.execute(
+        "SELECT t.origin, t.task_id, t.epoch FROM events e JOIN tasks t ON t.epoch = e.event_id "
+        "WHERE e.session_id = ? AND e.kind = 'task' ORDER BY e.time LIMIT 1", (session,)).fetchone()
+    return tuple(row) if row else None
+
+
+_TASK_KEYS_CHUNK = 500
+
+
+def _read_task_keys(conn, epochs) -> dict:
+    """{epoch: (origin, task_id, epoch, weight_class)} of the task rows opened by `epochs`, read in
+    chunks that stay under SQLite's bound-parameter limit."""
+    wanted = sorted({e for e in epochs if e})
+    found = {}
+    for start in range(0, len(wanted), _TASK_KEYS_CHUNK):
+        chunk = wanted[start:start + _TASK_KEYS_CHUNK]
+        marks = ", ".join("?" * len(chunk))
+        for row in conn.execute(
+                f"SELECT origin, task_id, epoch, weight_class FROM tasks WHERE epoch IN ({marks})", chunk):
+            found[row[2]] = tuple(row)
+    return found
+
+
+def _spawn_row(conn, session: str):
+    """(parent session, time, fields) of the earliest spawn event naming `session` as its child."""
+    return conn.execute(
+        "SELECT session_id, time, fields FROM events WHERE kind = 'spawn' AND child_session_id = ? "
+        "ORDER BY time LIMIT 1", (session,)).fetchone()
+
+
+def _session_event(events: list) -> "dict | None":
+    return next((f for _, kind, _, f in events if kind == "session"), None)
+
+
+def _parent_of(sess_event: "dict | None", spawn_row) -> "str | None":
+    return (sess_event or {}).get("parent_session") or (spawn_row[0] if spawn_row else None)
+
+
+def _session_epoch(conn, session: str) -> "str | None":
+    row = conn.execute("SELECT task_epoch FROM sessions WHERE session_id = ?", (session,)).fetchone()
+    return row[0] if row else None
+
+
+def _read_session(conn, session: str, outside: bool = False) -> dict:
+    """What _materialize_session reads by scanning a session's events: the events themselves, its
+    task opens and the first task row its events open.
+
+    When read outside the write transaction (`outside`), the dict also holds `task_keys`: the task
+    rows of every epoch the transaction may need. These are the epochs of the session's task opens
+    and first open, the ones its spawn and judge events name, and those its session row already
+    holds. A child session with no task open of its own takes its key from its parent, so for it
+    the map also holds the epoch the spawn names and the parent's opens and session-row epoch, and
+    the dict keeps the parent's opens (`parent`, `parent_opens`). The transaction then runs no
+    tasks lookup unless an epoch it needs had no task row at the time of this read. Read inside the transaction, there is
+    nothing to save by reading ahead, so the map is empty and each lookup runs where it is needed."""
     events = _session_events(conn, session)
+    opens = _task_opens(conn, session)
+    first_open = _first_open(conn, session)
+    read = {"events": events, "opens": opens, "first_open": first_open, "task_keys": {}}
+    if not outside or not events:
+        return read
+    epochs = [i for _, i in opens]
+    epochs += [f.get("task_epoch") for _, kind, _, f in events if kind in ("spawn", "judge")]
+    epochs.append(_session_epoch(conn, session))
+    if first_open:
+        # Usually one of `opens`; kept for a row the importer filed under another task event.
+        epochs.append(first_open[2])
+    else:
+        spawn_row = _spawn_row(conn, session)
+        parent = _parent_of(_session_event(events), spawn_row)
+        if parent:
+            parent_opens = _task_opens(conn, parent)
+            epochs += [i for _, i in parent_opens]
+            epochs.append(_session_epoch(conn, parent))
+            if spawn_row:
+                epochs.append(_fields(spawn_row[2]).get("task_epoch"))
+            read.update(parent=parent, parent_opens=parent_opens)
+    read["task_keys"] = _read_task_keys(conn, epochs)
+    return read
+
+
+def _read_outside(task_rows: bool, session: str):
+    """A session's reads for one filing step, on a read-only connection of their own, so that no
+    write transaction is open while they run: its events for _file_task_rows, _read_session's
+    dict for _materialize_session. None when the record cannot be read; the step then reads
+    inside its transaction."""
+    conn = store.open_readonly()
+    if conn is None:
+        return None
+    try:
+        return _session_events(conn, session) if task_rows else _read_session(conn, session, outside=True)
+    except Exception:
+        return None
+    finally:
+        conn.close()
+
+
+def _file_task_rows(conn, origin: str, session: str, events=None) -> None:
+    """The task rows a session's events open, abandon, weigh and resolve. Run for every session of a
+    sync before any session's contours, so a child filed in the same sync finds its parent's row.
+    `events`: the session's events read before the transaction (read here when None)."""
+    if events is None:
+        events = _session_events(conn, session)
     for event_id, kind, moment, fields in events:
         if kind == "task" and fields.get("action") == "open" and fields.get("task_id"):
             conn.execute(
@@ -469,29 +590,31 @@ def _file_task_rows(conn, origin: str, session: str) -> None:
                          (moment, epoch))
 
 
-def _materialize_session(conn, origin: str, session: str, subagents: "list[str]", artifacts) -> None:
-    events = _session_events(conn, session)
+def _materialize_session(conn, origin: str, session: str, subagents: "list[str]", artifacts,
+                         read: "dict | None" = None) -> None:
+    """The session, contour, cause and artifact rows of one session. `read`: _read_session's
+    result taken before the transaction, so only key lookups run inside it (read here when None)."""
+    if read is None:
+        read = _read_session(conn, session)
+    events = read["events"]
     if not events:
         return
-    sess_event = next((f for _, kind, _, f in events if kind == "session"), None)
-    spawn_row = conn.execute(
-        "SELECT session_id, time, fields FROM events WHERE kind = 'spawn' AND child_session_id = ? "
-        "ORDER BY time LIMIT 1", (session,)).fetchone()
+    sess_event = _session_event(events)
+    spawn_row = _spawn_row(conn, session)
     spawn = _fields(spawn_row[2]) if spawn_row else None
-    parent = (sess_event or {}).get("parent_session") or (spawn_row[0] if spawn_row else None)
+    parent = _parent_of(sess_event, spawn_row)
     role = _session_role(sess_event, spawn)
     depth = (sess_event or {}).get("depth")
     if depth is None:
         depth = 1 if parent else 0
     conn.execute(SESSION_UPSERT, (session, origin, parent, role, tables.validate("roles", role), depth, events[0][2]))
 
-    first_open = conn.execute(
-        "SELECT t.origin, t.task_id, t.epoch FROM events e JOIN tasks t ON t.epoch = e.event_id "
-        "WHERE e.session_id = ? AND e.kind = 'task' ORDER BY e.time LIMIT 1", (session,)).fetchone()
-    key = tuple(first_open) if first_open else None
+    task_keys = read.get("task_keys") or {}
+    key = read["first_open"]
     if key is None and parent:
         stamp = spawn_row[1] if spawn_row else events[0][2]
-        key = _task_key_for(conn, parent, stamp, (spawn or {}).get("task_epoch"))
+        parent_opens = read.get("parent_opens") if read.get("parent") == parent else None
+        key = _task_key_for(conn, parent, stamp, (spawn or {}).get("task_epoch"), parent_opens, task_keys)
     if key is not None:
         conn.execute(
             "UPDATE sessions SET task_origin = ?, task_id = ?, task_epoch = ? WHERE session_id = ? AND task_id IS NULL",
@@ -501,22 +624,22 @@ def _materialize_session(conn, origin: str, session: str, subagents: "list[str]"
     session_key = tuple(session_key) if session_key and session_key[1] is not None else None
 
     if parent is None:
-        put_contour(conn, session, None, "root", session_key)
+        put_contour(conn, session, None, "root", session_key, task_keys)
     elif spawn_row is None:
-        put_contour(conn, session, parent, role, session_key)
-    opens = _task_opens(conn, session)
+        put_contour(conn, session, parent, role, session_key, task_keys)
+    opens = read["opens"]
     for event_id, kind, moment, fields in events:
         if kind not in ("spawn", "judge"):
             continue
-        key = _task_key_for(conn, session, moment, fields.get("task_epoch"), opens)
+        key = _task_key_for(conn, session, moment, fields.get("task_epoch"), opens, task_keys)
         if kind == "spawn":
             child_role = fields.get("role") if fields.get("role") in ("linked-child", "spawned-child") else "spawned-child"
-            put_contour(conn, event_id, session, child_role, key)
+            put_contour(conn, event_id, session, child_role, key, task_keys)
         else:
-            put_contour(conn, event_id, session, "judge", key)
+            put_contour(conn, event_id, session, "judge", key, task_keys)
     _file_causes(conn, origin, session, events)
     for contour_id in subagents:
-        put_contour(conn, contour_id, session, "agent-tool", session_key)
+        put_contour(conn, contour_id, session, "agent-tool", session_key, task_keys)
     for kind, text in artifacts:
         _put_artifact(conn, kind, text, session_key, events[-1][2])
 
@@ -585,6 +708,47 @@ def _rotation(pool: "list[str]", cursor: "str | None", cap: int) -> "list[str]":
     return (after + before)[:cap]
 
 
+def _record_marks(conn) -> "tuple[int, int]":
+    """The parts of a waiting mark shared by every session: the record's highest tasks rowid and
+    the count of sessions rows whose task key is set."""
+    tasks = conn.execute("SELECT COALESCE(MAX(rowid), 0) FROM tasks").fetchone()[0]
+    keyed = conn.execute("SELECT COUNT(*) FROM sessions WHERE task_id IS NOT NULL").fetchone()[0]
+    return tasks, keyed
+
+
+def _waiting_mark(conn, session: str, shared: "tuple[int, int]") -> "list[int]":
+    """[the session's highest event rowid, the highest rowid of an event naming it as the child
+    (a spawn in its parent's session), *shared]: what resolving its task reads, as counters."""
+    events = conn.execute("SELECT COALESCE(MAX(rowid), 0) FROM events WHERE session_id = ?", (session,)).fetchone()[0]
+    spawns = conn.execute("SELECT COALESCE(MAX(rowid), 0) FROM events WHERE child_session_id = ?",
+                          (session,)).fetchone()[0]
+    return [events, spawns, *shared]
+
+
+def _stored_marks(conn) -> "dict[str, list]":
+    marks = {}
+    for key, value in conn.execute("SELECT key, value FROM meta WHERE substr(key, 1, ?) = ?",
+                                   (len(WAITING_MARK_PREFIX), WAITING_MARK_PREFIX)):
+        try:
+            marks[key[len(WAITING_MARK_PREFIX):]] = json.loads(value)
+        except ValueError:
+            continue
+    return marks
+
+
+def _unchanged(mark: "list[int]", stored) -> bool:
+    """None of the four parts of a waiting session's mark has grown since its last try."""
+    if not isinstance(stored, list) or len(stored) != 4:
+        return False
+    events, spawns, tasks, keyed = mark
+    return events <= stored[0] and spawns <= stored[1] and tasks <= stored[2] and keyed <= stored[3]
+
+
+def _put_mark(conn, session: str, mark: "list[int]") -> None:
+    conn.execute("INSERT INTO meta (key, value) VALUES (?, ?) ON CONFLICT (key) DO UPDATE SET value = excluded.value",
+                 (WAITING_MARK_PREFIX + session, json.dumps(mark)))
+
+
 def materialize(sessions: "list[str]") -> dict:
     """Idempotently file the rows the replayed events of `sessions` imply, plus a bounded share of
     the sessions still waiting. Returns {committed, unattached} and, when a write did not commit,
@@ -599,7 +763,18 @@ def materialize(sessions: "list[str]") -> dict:
     advanced before filing, so a session that fails is passed over, not retried at every sync.
     Every waiting session is thus visited within ceil(waiting / WAITING_PER_SYNC) syncs. The
     session's HEAD, dirty flag and harness version are captured only for a row that has none, so
-    a later sync never rewrites them."""
+    a later sync never rewrites them.
+
+    No write transaction is open while a session's events are read: each filing step reads them
+    on a read-only connection first (_read_outside), and BEGIN IMMEDIATE wraps only that
+    session's upserts and their key lookups. A waiting session is passed over, without counting
+    against the cap, while nothing its resolution reads has grown since its last try: its mark
+    (its highest event rowid, the highest rowid of a spawn event naming it, the record's highest
+    tasks rowid, the count of sessions rows with a task key; taken before the read) is kept in
+    meta under WAITING_MARK_PREFIX + its id and written in the transaction that files it. The last
+    two parts are record-wide, so any new task or newly keyed session re-arms every waiting
+    session: the skip saves work only while the record is quiet and does not bound a call's work
+    (the cap does)."""
     conn = store.open_record()
     if conn is None:
         return {"committed": False, "unattached": None}
@@ -611,7 +786,14 @@ def materialize(sessions: "list[str]") -> dict:
         unfiled = [s for s in _unfiled(conn) if s not in forced][:WAITING_PER_SYNC]
         row = conn.execute("SELECT value FROM meta WHERE key = ?", (CURSOR_KEY,)).fetchone()
         pool = [s for s in _waiting(conn) if s not in forced and s not in unfiled]
-        rotated = _rotation(pool, row[0] if row else None, WAITING_PER_SYNC - len(unfiled))
+        shared, stored, marks, rotated = _record_marks(conn), _stored_marks(conn), {}, []
+        for session in _rotation(pool, row[0] if row else None, len(pool)):
+            if len(rotated) >= WAITING_PER_SYNC - len(unfiled):
+                break
+            mark = _waiting_mark(conn, session, shared)
+            if not _unchanged(mark, stored.get(session)):
+                rotated.append(session)
+                marks[session] = mark
         targets = sorted(forced) + unfiled + rotated
         needing_head = {s for s in targets if not conn.execute(
             "SELECT core_head FROM sessions WHERE session_id = ? AND core_head IS NOT NULL", (s,)).fetchone()}
@@ -633,12 +815,16 @@ def materialize(sessions: "list[str]") -> dict:
         return {"committed": False, "unattached": None}
     origin = started["value"]
 
+    reads = {}
+
     def file_rows(conn, session):
-        _file_task_rows(conn, origin, session)
+        _file_task_rows(conn, origin, session, reads.pop(session, None))
 
     def file_session(conn, session):
         subagents, artifacts = extras[session]
-        _materialize_session(conn, origin, session, subagents, artifacts)
+        _materialize_session(conn, origin, session, subagents, artifacts, reads.pop(session, None))
+        if session in marks:
+            _put_mark(conn, session, marks[session])
         if hosts.get(session):
             conn.execute("UPDATE sessions SET host = COALESCE(host, ?) WHERE session_id = ?",
                          (hosts[session], session))
@@ -649,6 +835,7 @@ def materialize(sessions: "list[str]") -> dict:
 
     for step in (file_rows, file_session):
         for session in targets:
+            reads[session] = _read_outside(step is file_rows, session)
             outcome = store.transact(lambda conn, s=session: step(conn, s))
             if not outcome["committed"]:
                 return {"committed": False, "unattached": None, "failed_session": session}
@@ -694,6 +881,7 @@ def run(session: "str | None" = None, budget_s: "float | None" = None) -> dict:
     otherwise it is a sweep. Returns {kind, visited, committed, deferred, unattached}."""
     deadline = _monotonic() + (BUDGET_S if budget_s is None else budget_s)
     kind = "session_end" if session else "sweep"
+    store.reset_lock_hold()
     store.replay(SYNC_SESSION)
     begun = _now()
     _write_own(TRIGGER_START, {"kind": kind, **({"session": session} if session else {})}, begun)
@@ -718,39 +906,156 @@ def run(session: "str | None" = None, budget_s: "float | None" = None) -> dict:
         stems.append(session)
     stems = sorted(stems, key=lambda s: s != session)
 
-    committed, deferred = [], []
+    committed, deferred, retried = [], [], []
 
     def commit_replayed(stem, result):
-        if result["inserted"] > 0 or stem == session:
-            write = True
-        else:
-            conn = store.open_record()
-            try:
-                end, _, commit = latency_marks(conn, stem, skipped) if conn is not None else (None, None, None)
-            finally:
-                if conn is not None:
-                    conn.close()
-            write = end is not None and end <= begun and commit is None and is_eligible(stem, begun)
-        if write:
+        if _commit_due(stem, result["inserted"], begun, session, skipped):
             _write_own(SYNC_COMMIT, {"session": stem, "rows_inserted": result["inserted"]})
             committed.append(stem)
 
-    results = _replay_all(stems, deadline, commit_replayed)
-    unreplayed = [stem for stem in stems if not results[stem]["ok"]]
-    if unreplayed:
-        conn = store.open_record()
-        try:
-            for stem in unreplayed:
-                left = unreplayed_bytes(conn, stem) if conn is not None else 0
-                _write_own(SYNC_DEFERRED, {"session": stem, "unreplayed_bytes": left})
-                deferred.append(stem)
-        finally:
-            if conn is not None:
-                conn.close()
-    filed = materialize([s for s in stems if s not in deferred])
+    try:
+        results = _replay_all(stems, deadline, commit_replayed)
+        unreplayed = [stem for stem in stems if not results[stem]["ok"]]
+        if unreplayed:
+            conn = store.open_record()
+            try:
+                for stem in unreplayed:
+                    left = unreplayed_bytes(conn, stem) if conn is not None else 0
+                    _write_own(SYNC_DEFERRED, {"session": stem, "unreplayed_bytes": left})
+                    deferred.append(stem)
+            finally:
+                if conn is not None:
+                    conn.close()
+        filed = _materialize_recording_failure([s for s in stems if s not in deferred])
+        from lib.telemetry import tokens
+        collected = tokens.collect([s for s in stems if s != SYNC_SESSION])
+        for stem in deferred:
+            _spawn_retry(stem, begun, session)
+            retried.append(stem)
+    finally:
+        _write_sync_end(begun, kind, committed=len(committed), deferred=len(deferred), retries=len(retried))
+    return {"kind": kind, "visited": stems, "committed": committed, "deferred": deferred, "retried": retried,
+            "unattached": filed["unattached"], "tokens": collected, NO_TIME_ROWS: skipped[NO_TIME_ROWS]}
+
+
+def _materialize_recording_failure(sessions: "list[str]") -> dict:
+    """materialize(sessions); a write that did not commit leaves a sync.deferred row naming the
+    session it stopped at, phase materialize, so the gap is visible before a later rotation."""
+    filed = materialize(sessions)
     if filed.get("failed_session"):
         _write_own(SYNC_DEFERRED, {"session": filed["failed_session"], "phase": "materialize"})
-    from lib.telemetry import tokens
-    collected = tokens.collect([s for s in stems if s != SYNC_SESSION])
-    return {"kind": kind, "visited": stems, "committed": committed, "deferred": deferred,
-            "unattached": filed["unattached"], "tokens": collected, NO_TIME_ROWS: skipped[NO_TIME_ROWS]}
+    return filed
+
+
+def _commit_due(stem: str, inserted: int, begun: datetime, session: "str | None", skipped: dict) -> bool:
+    """Whether a replayed spool gets its sync.commit row (the A mark): it inserted rows, or it is
+    the session that started the sync, or it ended at or before `begun`, is eligible and has no
+    commit yet (a drained spool of an ended session that nobody committed)."""
+    if inserted > 0 or stem == session:
+        return True
+    conn = store.open_record()
+    try:
+        end, _, commit = latency_marks(conn, stem, skipped) if conn is not None else (None, None, None)
+    finally:
+        if conn is not None:
+            conn.close()
+    return end is not None and end <= begun and commit is None and is_eligible(stem, begun)
+
+
+def _write_sync_end(begun: datetime, kind: str, **counts) -> None:
+    """The sync's last act: one sync.end row carrying the trigger start it answers and the longest
+    write transaction this sync held (store.reset_lock_hold() at its start), measured before this
+    row's own write."""
+    fields = {"kind": kind, "trigger_start": _iso(begun), "max_lock_hold_ms": store.max_lock_hold_ms(), **counts}
+    _write_own(SYNC_END, fields)
+
+
+# --- the retry of a spool still deferred after the budget -------------------------------
+
+def _popen_detached(args: "list[str]") -> None:
+    """Start `args` in its own session with every descriptor closed, so the child inherits no lock
+    (a sweep's SWEEP_LOCK in particular, which would block every later sweep for the retry's life)."""
+    subprocess.Popen(args, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                     start_new_session=True, close_fds=True, cwd=str(CORE_ROOT / "scripts"))
+
+
+def _spawn_retry(stem: str, begun: datetime, session: "str | None") -> None:
+    args = [sys.executable, str(CORE_ROOT / "scripts" / "telemetry.py"), "sync", "--retry-deferred", stem,
+            "--parent-begun", _iso(begun)]
+    if session:
+        args += ["--parent-session", session]
+    try:
+        _popen_detached(args)
+    except OSError:
+        pass
+
+
+def _retry_lock_path(stem: str) -> Path:
+    return live.spool_dir() / (stem + RETRY_LOCK_SUFFIX)
+
+
+def _replayed_elsewhere(stem: str) -> bool:
+    conn = store.open_record()
+    if conn is None:
+        return False
+    try:
+        return unreplayed_bytes(conn, stem) == 0
+    finally:
+        conn.close()
+
+
+def run_retry(stem: str, parent_begun: str, parent_session: "str | None" = None) -> dict:
+    """Retry one spool a sync left deferred, in a process of its own. It answers the parent's
+    trigger: T (`parent_begun`) is its begun time and S its session, so it writes no trigger.start
+    (that row would become T1 of sessions it never replays). One retrier per stem: without the
+    stem's retry lock it exits at once and writes nothing. Holding it, it retries with backoff
+    capped at BACKOFF_MAX_S until the spool replays (sync.commit under the parent's rule, then the
+    stem's materialize), until another sync replayed it (no bytes left), or until RETRY_CEILING_S
+    after T; it then writes its own sync.end carrying T."""
+    begun = parse_time(parent_begun)
+    if begun is None:
+        return {"kind": "retry", "stem": stem, "outcome": "bad_parent_begun"}
+    try:
+        emit.ensure_private_dir(live.spool_dir())
+        fd = os.open(_retry_lock_path(stem), os.O_RDWR | os.O_CREAT, emit.PRIVATE_FILE_MODE)
+    except OSError:
+        return {"kind": "retry", "stem": stem, "outcome": "no_lock_file"}
+    try:
+        try:
+            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except OSError:
+            return {"kind": "retry", "stem": stem, "outcome": "held_elsewhere"}
+        return _retry_holding_lock(stem, begun, parent_session)
+    finally:
+        os.close(fd)
+
+
+def _retry_holding_lock(stem: str, begun: datetime, session: "str | None") -> dict:
+    store.reset_lock_hold()
+    skipped = {NO_TIME_ROWS: 0}
+    ceiling = begun + timedelta(seconds=RETRY_CEILING_S)
+    outcome, inserted, attempts, committed = "ceiling", 0, 0, False
+    wait = BACKOFF_FIRST_S
+    try:
+        while True:
+            attempts += 1
+            replayed = store.replay(stem)
+            inserted += replayed["inserted"]
+            if not replayed["deferred"] and replayed["drained"] and not replayed["failed"]:
+                if _commit_due(stem, inserted, begun, session, skipped):
+                    _write_own(SYNC_COMMIT, {"session": stem, "rows_inserted": inserted, "retry": True})
+                    committed = True
+                _materialize_recording_failure([stem])
+                outcome = "replayed"
+                break
+            if _replayed_elsewhere(stem):
+                outcome = "replayed_elsewhere"
+                break
+            if _now() + timedelta(seconds=wait) > ceiling:
+                break
+            _sleep(wait)
+            wait = min(wait * 2, BACKOFF_MAX_S)
+    finally:
+        _write_sync_end(begun, "retry", committed=int(committed), attempts=attempts)
+    return {"kind": "retry", "stem": stem, "outcome": outcome, "attempts": attempts, "committed": committed,
+            "inserted": inserted}
