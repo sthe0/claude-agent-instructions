@@ -360,8 +360,8 @@ def order_part_section(
     order parts (`brief_order`). Raises ValueError naming the missing parts and the way on; returns
     the brief section a spawn executing a new-form stage carries (the order as the stage states
     it), else nothing. A spawn that executes no stage and declares no size is small: today's
-    prompt, with no read of the thresholds or of any session. An unreadable config.md fails open
-    (a note on stderr); an unreadable session state only loses the inherited condition texts."""
+    prompt, with no read of the thresholds or of any session. Refuse if required size thresholds
+    cannot be read or an above-threshold handoff lacks the text of a known inherited condition."""
     declared = getattr(args, "declared_size", None)
     flags = getattr(args, "size_flags", None) or ()
     doc = None
@@ -375,16 +375,16 @@ def order_part_section(
         stage = next((s for s in doc.stages if s.index == args.stage_index), None)
         if stage is not None and stage.spawn_kind() != getattr(args, "kind", None):
             stage = None
+    if stage is not None and stage.place is None:
+        return []
     if stage is None and not brief_order.explicit_declared(declared, flags):
         return []
     try:
-        thresholds = Thresholds()
-    except (OSError, UnicodeDecodeError, KeyError, ValueError) as exc:
-        print(f"spawn-specialist: the size thresholds do not read ({type(exc).__name__}); the "
-              "brief is not judged against the size line", file=sys.stderr)
-        return []
-    verdict = brief_order.resolve_size(
-        stage=stage, declared_size=declared, size_flags=flags, thr=thresholds)
+        verdict = brief_order.resolve_size(
+            stage=stage, declared_size=declared, size_flags=flags, thr=Thresholds())
+    except (OSError, KeyError, ValueError) as exc:
+        raise ValueError(f"cannot classify this spawn: restore the size thresholds in config.md "
+                         f"before dispatch ({exc})") from exc
     if not verdict.above:
         return []
 

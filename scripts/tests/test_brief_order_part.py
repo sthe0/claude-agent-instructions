@@ -198,10 +198,12 @@ def test_new_form_stage_declaring_no_size_refused_without_order_part(tmp_path):
 
 def test_old_form_plan_stage_keeps_todays_prompt(tmp_path, monkeypatch):
     plan = _plan(tmp_path, _stage(place=None, size="", conditions=None))
-    argv = _argv(plan, stage=1)
-    assert _prompt(argv) == _todays_prompt(argv, monkeypatch)
-    assert "## The order this stage carries" not in _prompt(argv)
-    assert _run(argv)[0] == 0
+    baseline = _todays_prompt(_argv(plan, stage=1), monkeypatch)
+    for extra in ([], ["--size-flags", "architectural"]):
+        argv = _argv(plan, stage=1, extra=extra)
+        rc, _out, err = _run(argv)
+        assert rc == 0, err
+        assert _prompt(argv) == baseline
 
 
 def test_review_spawn_on_other_executor_stage_gets_todays_prompt(tmp_path, monkeypatch):
@@ -230,15 +232,36 @@ def test_binding_conditions_none_accepted_absent_refused(tmp_path):
     assert rc == 2 and "binding conditions" in err
 
 
-def test_binding_conditions_read_from_description_and_how_kept(tmp_path):
-    rows = ('binding_conditions = [{id = "B1", text = "no push to trunk", set_by = "user"}]')
+@pytest.mark.parametrize("inherited", [
+    pytest.param((), id="missing-row"),
+    pytest.param(({"id": "B2", "text": "  "},), id="blank-text"),
+])
+def test_binding_conditions_read_from_description_and_how_kept(tmp_path, monkeypatch, inherited):
+    from agentctl import cli_common
+
+    rows = 'binding_conditions = [{id = "B1", text = "no push to trunk", set_by = "user"}]'
     sub_plan = ('[meta.sub_plan]\nstage = 1\n'
                 'how_kept = [{condition = "B2", how = "no push verb is called"}]\n')
     plan = _plan(tmp_path, _stage(conditions=rows), meta_extra=sub_plan)
-    argv = _argv(plan, stage=1, constraints="What is missing: x.")
-    prompt = _prompt(argv)
-    assert "- B1: no push to trunk" in prompt
-    assert "B2 (inherited; its text is not readable here): kept by: no push verb is called" in prompt
+    argv = _argv(plan, stage=1, constraints="What is missing: x.\nBinding conditions: none")
+    monkeypatch.setattr(MOD, "_spawn_session_state", lambda args: object())
+    monkeypatch.setattr(cli_common, "inherited_binding_conditions", lambda state: inherited)
+    rc, out, err = _run(argv)
+    assert rc == 2, (out, err)
+    assert "B2" in err and "Traceback" not in err
+    assert "## The order this stage carries" not in out
+    prompt_err = io.StringIO()
+    with redirect_stderr(prompt_err), pytest.raises(ValueError, match="before assembling a prompt"):
+        _prompt(argv)
+    assert "inherited binding condition 'B2'" in prompt_err.getvalue()
+
+    monkeypatch.setattr(cli_common, "inherited_binding_conditions",
+                        lambda state: ({"id": "B2", "text": "no remote writes"},))
+    rc, _out, err = _run(argv)
+    assert rc == 0, err
+    order = _prompt(argv).split("## The order this stage carries", 1)[1]
+    assert "- B1: no push to trunk" in order
+    assert "- B2 (inherited): no remote writes" in order
 
 
 def test_binding_conditions_inherited_text_is_read_from_the_session(tmp_path, monkeypatch):
@@ -252,6 +275,19 @@ def test_binding_conditions_inherited_text_is_read_from_the_session(tmp_path, mo
     prompt = _prompt(_argv(plan, stage=1, constraints="What is missing: x.",
                            extra=["--session", "s-1"]))
     assert "- B2 (inherited): no trunk push" in prompt
+
+    monkeypatch.setattr(cli_common, "condition_decisions_in_store", lambda *_: [
+        {"condition": "B2", "value": "changed", "version": 3, "new_text": "no remote writes"},
+        {"condition": "B2", "value": "changed", "version": 2, "new_text": "no release push"},
+    ])
+    argv = _argv(plan, stage=1, constraints="What is missing: x.", extra=["--session", "s-1"])
+    for inherited in (({"id": "B2", "text": "no trunk push"},), ()):
+        monkeypatch.setattr(cli_common, "inherited_binding_conditions", lambda state: inherited)
+        rc, _out, err = _run(argv)
+        assert rc == 0, err
+        order = _prompt(argv).split("## The order this stage carries", 1)[1]
+        assert "- B2 (inherited): no remote writes" in order
+        assert "no trunk push" not in order and "no release push" not in order
 
 
 # --- explicit inputs ---------------------------------------------------------------------
@@ -399,31 +435,39 @@ def test_dry_run_and_prompt_only_meet_the_refusal(tmp_path):
         _prompt(argv)
 
 
-def test_unreadable_config_fails_open_with_a_note(tmp_path, monkeypatch):
+@pytest.mark.parametrize("source", ["stage", "architectural", "line-count"])
+def test_required_classification_refuses_unreadable_thresholds(tmp_path, monkeypatch, source):
     def unreadable():
         raise OSError("no config.md")
 
-    monkeypatch.setattr(MOD, "Thresholds", unreadable)
-    plan = _plan(tmp_path, _stage(conditions=None))
-    rc, _out, err = _run(_argv(plan, stage=1))
-    assert rc == 0
-    assert "the size thresholds do not read (OSError)" in err
+    if source == "stage":
+        argv = _argv(_plan(tmp_path, _stage()), stage=1, constraints=FULL_BRIEF)
+    else:
+        extra = ["--size-flags", "architectural"] if source == "architectural" else ["--declared-size", "400"]
+        argv = _argv(_plain_brief(tmp_path), constraints=FULL_BRIEF, extra=extra)
+    with monkeypatch.context() as mp:
+        # A missing constant fails on access, after the config object has been constructed.
+        mp.setattr(MOD, "Thresholds", (lambda: Thresholds({})) if source == "line-count" else unreadable)
+        rc, out, err = _run(argv)
+        assert rc == 2, (out, err)
+        assert "config.md" in err and "threshold" in err.lower() and "restore" in err.lower(), err
+        assert "Traceback" not in err and "=== assembled prompt" not in out
+    rc, _out, err = _run(argv)
+    assert rc == 0, err
 
 
-def test_unreadable_session_state_still_launches(tmp_path):
+@pytest.mark.parametrize("session_state", ["absent", "unreadable"])
+def test_known_inherited_condition_requires_text_from_own_session(tmp_path, monkeypatch, session_state):
     sub_plan = ('[meta.sub_plan]\nstage = 1\n'
                 'how_kept = [{condition = "B2", how = "no push verb is called"}]\n')
     plan = _plan(tmp_path, _stage(conditions="binding_conditions = []"), meta_extra=sub_plan)
-    (tmp_path / "state" / "broken.json").write_text("{not json", encoding="utf-8")
-    argv = _argv(plan, stage=1, constraints="What is missing: x.", extra=["--session", "broken"])
-    args = MOD.build_parser().parse_args(argv)
-    assert MOD._spawn_session_state(args) is None
-    lines = MOD.order_part_section(args, None, ["What is missing: x."])
-    assert any("B2 (inherited; its text is not readable here)" in line for line in lines)
-    absent = _argv(plan, stage=1, constraints="What is missing: x.", extra=["--session", "absent"])
-    rc, out, err = _run(absent)
-    assert rc == 0, err
-    assert "B2 (inherited; its text is not readable here)" in out
+    monkeypatch.setenv(MOD.OWN_SESSION_ENV, "own")
+    if session_state == "unreadable":
+        (tmp_path / "state" / "own.json").write_text("{not json", encoding="utf-8")
+    rc, out, err = _run(_argv(plan, stage=1, constraints=FULL_BRIEF))
+    assert rc == 2, (out, err)
+    assert "inherited binding condition 'B2' has no current text" in err
+    assert "Traceback" not in err and "=== assembled prompt" not in out
 
 
 def test_launches_with_a_fake_home(tmp_path, monkeypatch):

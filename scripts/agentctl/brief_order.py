@@ -87,25 +87,24 @@ def headed_sections(text: str) -> "dict[str, str]":
 
 
 def binding_condition_lines(stage, how_kept, decisions, inherited) -> list[str]:
-    """The binding conditions a stage-scoped spawn is handed: the stage description's own, then
-    each inherited condition a how-kept entry names, every text read through
-    `gates.current_condition_text` (a condition its setter changed shows its new text). A how-kept
-    condition whose text cannot be read here (`inherited` is None: no readable session) is named
-    with the way it is kept, so the brief still says it exists."""
-    rows = gates.with_current_text(stage.binding_conditions, decisions)
-    lines = [f"- {r['id']}: {r['text']}" for r in rows if str(r.get("text", "")).strip()]
-    seen = {r.get("id") for r in rows}
-    by_id = {r["id"]: r for r in gates.with_current_text(inherited or (), decisions)}
+    """Carry the current text of every named condition, or refuse the incomplete handoff."""
+    rows = [row for row in gates.with_current_text(stage.binding_conditions, decisions)
+            if row["text"].strip()]
+    lines = [f"- {row['id']}: {row['text']}" for row in rows]
+    seen = {row["id"] for row in rows}
+    inherited_by_id = {row["id"]: row for row in inherited or ()}
     for held in how_kept:
-        if held.condition in seen:
+        condition_id = held.condition
+        if condition_id in seen:
             continue
-        seen.add(held.condition)
-        row = by_id.get(held.condition)
-        if row is not None:
-            lines.append(f"- {row['id']} (inherited): {row['text']}")
-        else:
-            lines.append(f"- {held.condition} (inherited; its text is not readable here): "
-                         f"kept by: {held.how}")
+        row = inherited_by_id.get(condition_id, {})
+        text, _version = gates.current_condition_text(
+            {"id": condition_id, "text": row.get("text") or ""}, decisions)
+        if not text.strip():
+            raise ValueError(f"inherited binding condition {condition_id!r} has no current text; "
+                             "restore its text in the session carrying the condition before dispatch")
+        lines.append(f"- {condition_id} (inherited): {text}")
+        seen.add(condition_id)
     return lines
 
 
