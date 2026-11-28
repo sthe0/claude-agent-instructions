@@ -293,6 +293,28 @@ The lineage is the root and every descendant: a session whose `parent_link` name
 
 Residuals, named rather than hidden: the retention is judged from state-file mtimes, because the `resolve` history event carries no timestamp, so anything that rewrites a state file (a reopen, a repair) restarts the retention for its lineage; a process in another PID or mount namespace is invisible to the sweep, as for `temp-residue`; a mount that appears between the re-judgment and the deletion would be entered, since `liveness.remove_tree` does not check `st_dev`.
 
+## The `opencode-probe-roots` reaper
+
+Source: `scripts/reaper/builtin/opencode_probe_roots.py`, tests in `scripts/tests/test_reaper_opencode_probe_roots.py`. The OpenCode probe suite (`scripts/opencode_probe/`) gives every case a fresh isolated run root under `<state>/runs/` and, by design, removes a case's roots only when the case passed — every other case's roots stay as debugging evidence. Nothing ever reclaimed that evidence: on a machine that ran the suite daily it accumulated to ~27 GiB of `root.*` directories (2026-11-26, the0.klg), which no other reaper covers.
+
+**Where it looks.** `root.*` directories directly under the probe suite's own `<state>/runs/` — `AGENT_OPENCODE_PROBE_STATE` overrides the default `~/.local/state/opencode-probe`, resolved once so a symlinked state dir is followed before any walk. That path is also the reaper's `pressure_paths`, so a [pressure pass](#disk-pressure) makes it due ahead of its 24-hour throttle. Record directories and `negative/` under `runs/` are not `root.*` names and get no verdict.
+
+**Clauses.** A root is removed only when ALL hold; the first that fails decides the keep reason.
+
+| Slug | Keeps the root when |
+|---|---|
+| `no-probe-marker` | it does not carry the suite's own `probe-run` marker file, so it is not a probe root |
+| `retention-unset` / `retention-below-floor` | the retention is not an integer of at least 3 days |
+| the `judge_residue` slugs | `not-a-directory`, `foreign-owner`, `mount-inside`, `session-owned`, `held`, `holder-sweep-incomplete`, `nested-git` as for [`temp-residue`](#the-temp-residue-reaper); `idle-floor` is the retention itself, never a shorter floor — evidence recent enough to debug a case must survive |
+
+**Retention.** `[params.opencode-probe-roots] retention_days` in `<agent home>/reaper/opt-in.toml`, or `--param opencode-probe-roots.retention_days=N` on an explicit invocation; an integer of days, at least 3.
+
+**Opt-in.** `opencode-probe-roots = true` in `<agent home>/reaper/opt-in.toml`. With it off, a live pass keeps what it would remove (`opt-in-off-would-remove`), `remove()` refuses, and a dry run still shows those as `REMOVE`.
+
+**Removal.** `remove()` judges every clause again with a fresh `/proc` sweep and deletes through the parent's directory fd (`liveness.remove_tree`); a root that turned live between scan and removal is kept.
+
+**Report.** `summary()` prints one `opencode-probe-roots root=<path>` line per runs dir, one `removable=<n> removable_bytes=<b>` line when something is removable, and one `reason=<slug> count=<n> bytes=<b>` line per keep reason present.
+
 ## Disk-usage report
 
 Source: `scripts/disk-usage-report.py`, logic in `scripts/lib/disk_report.py`, neutral naming rows in `scripts/lib/disk_report_names.default.toml`, tests in `scripts/tests/test_disk_usage_report.py`. A reaper removes what it can prove dead; this tool answers the question before it: where the used space of the volume sits, and how much of it nothing accounts for. It is read-only: it deletes, moves and changes nothing, needs no sudo, and changes no reaper opt-in, limit or timer. Its only writes are the two report files in `--out-dir`.
