@@ -1345,6 +1345,34 @@ def test_the_shim_runs_the_bridge_isolated_with_the_interpreter_it_resolved_once
     assert {(entry["isolated"], entry["executable"]) for entry in seen} == {(1, os.path.realpath(sys.executable))}
 
 
+def test_missing_interpreter_never_attempts_either_bridge_spawn(tmp_path):
+    if NODE is None:
+        pytest.skip("node is not installed")
+    shim = _script(tmp_path, "subject.mjs", (SHIM_DIR / "agent-gates.ts").read_text(encoding="utf-8")
+                   + "\nexport { bridgeValue, runBridge };\n")
+    driver = _script(tmp_path, "no-spawn.mjs", """
+import assert from 'node:assert/strict';
+import cp from 'node:child_process';
+import { syncBuiltinESMExports } from 'node:module';
+import { pathToFileURL } from 'node:url';
+const calls = [];
+for (const name of ['spawn', 'spawnSync']) {
+  cp[name] = () => { calls.push(name); throw new Error('unexpected process creation'); };
+}
+syncBuiltinESMExports();
+const subject = await import(pathToFileURL(process.argv[2]).href);
+assert.throws(() => subject.bridgeValue('credential-paths'), /interpreter unavailable/);
+const result = await subject.runBridge(['event', 'tool.execute.before'], {});
+assert.notEqual(result.code, 0);
+assert.match(result.err, /interpreter unavailable/);
+assert.deepEqual(calls, []);
+""")
+    proc = subprocess.run([NODE, str(driver), str(shim)], cwd=tmp_path, capture_output=True, text=True,
+                          env=_env(tmp_path, AGENT_GATE_PYTHON=str(tmp_path / "missing-python")),
+                          timeout=30)
+    assert proc.returncode == 0, proc.stderr
+
+
 @pytest.mark.parametrize("which", ["bridge", "python"])
 def test_unreachable_bridge_refuses_tool_calls_and_fails_the_setup_marker(tmp_path, which):
     missing = {"bridge": {"AGENT_GATE_BRIDGE": str(tmp_path / "missing-bridge.py")},
@@ -2192,8 +2220,7 @@ def test_a6_global_plugin_dirs_states_and_the_conditions_for_absent():
 
 
 def test_a6_global_runs_empty_the_config_dir_variable_and_record_the_run_that_sets_it():
-    """A set ``OPENCODE_CONFIG_DIR`` makes the binary skip the XDG directory (live: loaded without it, not with it),
-    so the control and the run with the variable must run without it; a third run with it is recorded."""
+    """Only the third run keeps the harness's config directory; record its observation separately."""
     from opencode_probe.adapter import facts_global
 
     class Recording(_FakeHarness):
@@ -2209,6 +2236,38 @@ def test_a6_global_runs_empty_the_config_dir_variable_and_record_the_run_that_se
     assert harness.envs["globals-off"]["OPENCODE_CONFIG_DIR"] == ""
     assert "OPENCODE_CONFIG_DIR" not in harness.envs["globals-off-config-dir"]
     assert record["with_config_dir_exit"] == 0 and record["loaded_with_config_dir"] == []
+    assert record["with_config_dir_own_plugin_loaded"] is True
+
+
+@pytest.mark.parametrize("exit_code,own_loaded", [(0, False), (1, True)])
+def test_a6_unreliable_third_run_cannot_pass_or_erase_the_first_pair(exit_code, own_loaded):
+    from opencode_probe import record
+    from opencode_probe.adapter import c_a6, facts_global, facts_routes
+
+    class ThirdRun(_FakeHarness):
+        def run(self, scenario, *, label, **kwargs):
+            if label == "globals-off-config-dir":
+                return _FakeRun(set(), facts_routes.tool_name, exit_code, own_loaded)
+            return super().run(scenario, label=label, **kwargs)
+
+    loaded = {"xdg-config/plugin/flat-js", "xdg-config/plugin/flat-ts", "xdg-config/plugin/dir"}
+    def probe(harness):
+        return facts_global.global_plugin_dirs(harness, oe.PROJECT_CONFIG_OFF, names=GLOBAL_NAMES,
+                                               plugin_directories=["plugin"])
+
+    healthy = probe(_FakeHarness(loaded, loaded))
+    partial = probe(ThirdRun(loaded, loaded))
+    assert healthy["runs_ok"] is True and partial["runs_ok"] is False
+    assert partial["with_config_dir_exit"] == exit_code
+    assert partial["with_config_dir_own_plugin_loaded"] is own_loaded
+    assert partial["loaded_with_config_dir"] is None
+    assert partial["locations"] == healthy["locations"]
+    assert partial["locations"]["xdg-config"]["state"] == "on"
+    routes = {"any_on": False, "project_config_off": True}
+    config = {"marked_executed": False, "config_dir_write_refused": True}
+    assert c_a6.status(routes, config, healthy, True) == record.PASS
+    assert c_a6.status(routes, config, partial, True) == record.UNOBSERVED
+    assert c_a6.status(routes, {**config, "marked_executed": True}, partial, True) == record.FAIL
 
 
 def test_a6_global_runs_need_the_own_plugin_loaded_as_the_project_routes_do():

@@ -1,3 +1,29 @@
+[sites."scripts/lib/shell_write_scope.py::<module>::re.compile"]
+class = "structural"
+ground = "Compiles shell patterns for variable assignments, name-binding commands, and tilde-plus or tilde-minus path components."
+hits = 3
+hit_classes = ["structural", "structural", "structural"]
+reviewed_by = "developer"
+
+[sites."scripts/lib/shell_write_scope.py::assigned_names::pattern.findall"]
+class = "structural"
+ground = "Collects assignment names and argument spans following shell binding commands so potentially rebound variables are not expanded from the process environment."
+hits = 2
+hit_classes = ["structural", "structural"]
+reviewed_by = "developer"
+
+[sites."scripts/lib/shell_write_scope.py::assigned_names::re.findall"]
+class = "structural"
+ground = "Extracts identifier-shaped words from a binding command's arguments; it does not decide whether the command actually binds each name."
+hits = 1
+reviewed_by = "developer"
+
+[sites."scripts/lib/shell_write_scope.py::has_unexpanded_syntax::pattern.search"]
+class = "structural"
+ground = "Detects a literal tilde-plus or tilde-minus at the start of a path component."
+hits = 1
+reviewed_by = "developer"
+
 [sites."cursor/scripts/lint-cursor-mirror-cochange.py::main::pattern.search"]
 class = "meaning-decision"
 ground = "CURSOR_RELEVANT.search over the staged CLAUDE.md diff: a keyword list (Cursor, AskUserQuestion, Hard gate, ...) alone decides whether the diff is cursor-relevant and so whether a mirror co-change is required, with no judge."

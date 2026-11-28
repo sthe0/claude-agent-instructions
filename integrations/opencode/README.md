@@ -83,16 +83,17 @@ that mechanism was seen to refuse.
 - **Global plugin locations.** Probe A6 `global_plugin_dirs` places a probe plugin (`plugin/` and `plugins/`,
   three forms) in each location OpenCode may load plugin code from, inside an isolated `HOME` and
   `XDG_CONFIG_HOME`, runs a session the way the adapter starts one (`OPENCODE_DISABLE_PROJECT_CONFIG=1`), and
-  records each as `on`, `off`, `absent` or `unobserved`. On OpenCode 2.3.2 (session started without
-  `OPENCODE_CONFIG_DIR`; the third run sets it): `$XDG_CONFIG_HOME/opencode` **on** (loads with the project config
-  switched off; not loaded when `OPENCODE_CONFIG_DIR` is set), the `.agents` and `.claude` directories of
+  records each as `on`, `off`, `absent` or `unobserved`. Without `OPENCODE_CONFIG_DIR`, OpenCode 2.3.2 loaded
+  plugins from `$XDG_CONFIG_HOME/opencode` even with project config switched off. In those runs, A6 recorded
+  the `.agents` and `.claude` directories of
   the home, `$HOME/.config/opencode` beside another `XDG_CONFIG_HOME` and the directory above the binary **absent**,
   `/etc/opencode` **unobserved** (the probe cannot place a file there). The gate protects every location that is
   not `absent`, instead of requiring it to be off: `$XDG_CONFIG_HOME/opencode`, `$HOME/.config/opencode`,
   `/etc/opencode` (`global_config_locations` in `scripts/lib/opencode_events.py`). The case fails when a
   location recorded `on` or `unobserved` is not among the bridge's `global_config_locations` for the probe's
-  isolated environment, and each of these runs also loads a plugin its own config names, without which a run
-  observed nothing (as for the project routes). A plugin named by a package (not by a path) is not protected.
+  isolated environment. The third run sets `OPENCODE_CONFIG_DIR`. The earlier record showed no loads there,
+  but did not establish that its control plugin ran. A6 now requires exit 0 and a control-plugin observation
+  in all three runs before it can pass. A plugin named by a package (not by a path) is not protected.
 - **Open limits** (named, not fixed). The shell check reads the redirects and the write commands
   `bash_write_targets` parses (`cp`, `mv`, `tee`, `install`, `sed -i`, ...). It is a check on a class, not a
   list of forbidden words: **any program that writes by its own logic is outside it**. Examples, not a complete
@@ -136,8 +137,9 @@ that mechanism was seen to refuse.
   details); it refuses every `patch` call before any row runs (`REFUSED_TOOLS`, A1 `root:patch`). Documented
   limit: a gpt-family model is offered `patch` and nothing else for editing, so it cannot edit files through
   the editor under the adapter; other families keep `edit` and `write`, which are mapped. Neither outcome is
-  a gap the gates leave open. No gate path opens a file a tool names, so the shadow
-  transcript (itself a credential path) holds only what the model wrote in the call.
+  a gap the gates leave open. For `edit`, the bridge reads the target file to check that `oldString` matches.
+  It does not copy the file contents it read into the shadow transcript; the edit arguments supplied by the
+  model are still part of the call.
 - **Grep.** The credential check compares real paths (symlinks resolved on both sides, a tail that does
   not exist yet kept), against the session directory above.
   A result is filtered per file block; when the search root holds a credential path and the text is not

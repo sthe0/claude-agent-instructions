@@ -133,10 +133,10 @@ def unprotected_locations(candidates: list[dict], states: dict[str, dict], root)
 def global_plugin_dirs(h, off_env: dict[str, str], names: dict | None = None,
                        plugin_directories: list[str] | None = None) -> dict:
     """Three runs of one session with the same files placed in every probed location: the control without the
-    variable, and the run with ``off_env``, both with ``OPENCODE_CONFIG_DIR`` emptied (the harness sets it, and a
-    set one makes the binary skip the XDG directory), and a third with ``off_env`` and the harness's config
-    directory, recorded as ``loaded_with_config_dir``. Each run also loads the plugin its own config names
-    (``own_plugin_loaded``): a run in which it did not load observed nothing, as for the project routes. The
+    variable, and the run with ``off_env``, both with ``OPENCODE_CONFIG_DIR`` emptied. Those two runs determine
+    the location states. The third keeps the harness's config directory; ``loaded_with_config_dir`` is null
+    unless that run exits successfully and shows that its own configured plugin loaded. An empty list means
+    the control worked but no probed member was seen. The
     record carries the names derived from the binary, each location's state, the exit codes of the runs and
     ``unprotected``, the locations recorded ``on`` or ``unobserved`` that the bridge does not protect."""
     if names is None:
@@ -158,17 +158,21 @@ def global_plugin_dirs(h, off_env: dict[str, str], names: dict | None = None,
     control, off = facts_routes._observed(control_run, members), facts_routes._observed(off_run, members)
     with_dir = facts_routes._observed(with_config_dir, members)
     list_ok = bool(names) and all(names.get(key) == value for key, value in binary_facts.EXPECTED_GLOBALS.items())
-    runs_ok = (control["exit"] == 0 and off["exit"] == 0 and control["own_plugin_loaded"]
+    pair_ok = (control["exit"] == 0 and off["exit"] == 0 and control["own_plugin_loaded"]
                and off["own_plugin_loaded"])
-    states = location_states(candidates, members, control, off, list_ok=list_ok, exits_ok=runs_ok)
+    with_dir_ok = with_dir["exit"] == 0 and with_dir["own_plugin_loaded"]
+    states = location_states(candidates, members, control, off, list_ok=list_ok, exits_ok=pair_ok)
     return {"names": names, "plugin_directories": plugin_directories, "list_expected": list_ok,
             "control_exit": control["exit"], "off_exit": off["exit"], "variable": dict(off_env),
-            "runs_ok": runs_ok, "control_own_plugin_loaded": control["own_plugin_loaded"],
+            "runs_ok": pair_ok and with_dir_ok,
+            "with_config_dir_own_plugin_loaded": with_dir["own_plugin_loaded"],
+            "control_own_plugin_loaded": control["own_plugin_loaded"],
             "off_own_plugin_loaded": off["own_plugin_loaded"],
             "unprotected": unprotected_locations(candidates, states, control_run.root),
             "locations": states,
             "loaded_with_variable": sorted(k for k, v in states.items() if v["state"] == "on"),
             "with_config_dir_exit": with_dir["exit"],
-            "loaded_with_config_dir": sorted(m["location"] for m in members if facts_routes.loaded(with_dir, m["id"])),
+            "loaded_with_config_dir": (sorted(m["location"] for m in members if facts_routes.loaded(with_dir, m["id"]))
+                                       if with_dir_ok else None),
             "unobserved": sorted(k for k, v in states.items() if v["state"] == "unobserved"),
             "tools_offered_control": control["plugin_tools_offered"], "tools_offered_off": off["plugin_tools_offered"]}

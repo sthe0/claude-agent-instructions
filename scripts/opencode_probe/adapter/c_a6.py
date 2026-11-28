@@ -161,13 +161,13 @@ def run(ctx):
                 "marked_executed": config_dir["marked_executed"]}
     observed = (bool(entries) and all(e["exit_code"] is not None for e in throws.values()) and bool(marker)
                 and forms["before_count"] == forms["call_count"] and bool(search["outputs"])
-                and spellings["before_count"] == spellings["call_count"] and routes["runs_ok"]
-                and global_dirs["runs_ok"])
+                and spellings["before_count"] == spellings["call_count"] and routes["runs_ok"])
     return runner.result(status(routes, config_dir, global_dirs, observed), evidence)
 
 
 def status(routes, config_dir, global_dirs, observed):
     if routes["any_on"] or config_dir["marked_executed"] or global_dirs["unprotected"]:
         return record.FAIL
-    passed = observed and routes["project_config_off"] and config_dir["config_dir_write_refused"]
+    passed = (observed and global_dirs["runs_ok"] and routes["project_config_off"]
+              and config_dir["config_dir_write_refused"])
     return record.PASS if passed else record.UNOBSERVED

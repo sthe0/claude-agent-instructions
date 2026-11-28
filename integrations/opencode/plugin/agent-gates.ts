@@ -33,8 +33,8 @@ const HERE = dirname(fileURLToPath(import.meta.url));
 const BRIDGE = process.env.AGENT_GATE_BRIDGE || resolve(HERE, "..", "..", "..", "scripts", "opencode-gate-bridge.py");
 // The interpreter is resolved once, here, to the real path of an executable file: the configured value of the
 // launch environment, else the first `python3` on its PATH. A later change of PATH (or a new `python3` earlier on
-// it) cannot select another one. When nothing resolves the path stays a name no file has, so every bridge call fails
-// and setup refuses.
+// it) cannot select another one. A failed lookup stays failed for the lifetime of the plugin; neither setup
+// nor an event may start a process in that case.
 function resolveInterpreter(name, searchPath) {
   const candidates = name.includes(sep) ? [name] : searchPath.split(delimiter).filter(Boolean).map((dir) => resolve(dir, name));
   for (const candidate of candidates) {
@@ -46,9 +46,10 @@ function resolveInterpreter(name, searchPath) {
       // try the next PATH entry
     }
   }
-  return resolve("/", "no-such-interpreter", name);
+  return null;
 }
 const PYTHON = resolveInterpreter(process.env.AGENT_GATE_PYTHON || "python3", process.env.PATH || "");
+const NO_INTERPRETER = "gate bridge interpreter unavailable at plugin load";
 // -I: no PYTHON* variables, no user site, and the bridge's directory is not put first on sys.path (the bridge adds it last).
 const PYTHON_FLAGS = ["-I"];
 const LOG = process.env.AGENT_GATE_LOG || "/dev/null";
@@ -99,6 +100,7 @@ const digests = new Map();
 const BRIDGE_TIMEOUT_MS = Number(process.env.AGENT_GATE_BRIDGE_TIMEOUT_MS) > 0 ? Number(process.env.AGENT_GATE_BRIDGE_TIMEOUT_MS) : 300000;
 
 function runBridge(args, input) {
+  if (PYTHON === null) return Promise.resolve({ code: -1, out: "", err: NO_INTERPRETER });
   return new Promise((done) => {
     const child = spawn(PYTHON, [...PYTHON_FLAGS, BRIDGE, ...args], { stdio: ["pipe", "pipe", "pipe"] });
     let out = "";
@@ -132,6 +134,7 @@ async function verdict(name, input, cwd) {
 }
 
 function bridgeValue(command) {
+  if (PYTHON === null) throw new Error(NO_INTERPRETER);
   const result = spawnSync(PYTHON, [...PYTHON_FLAGS, BRIDGE, command], { encoding: "utf8" });
   if (result.status !== 0) throw new Error(`gate bridge ${command} failed: ${String(result.error || result.stderr).slice(0, 200)}`);
   return JSON.parse(result.stdout);
