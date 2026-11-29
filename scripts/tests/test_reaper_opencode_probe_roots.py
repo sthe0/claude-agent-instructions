@@ -20,7 +20,7 @@ import pytest
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
-from reaper import registry, runner  # noqa: E402
+from reaper import liveness, registry, runner  # noqa: E402
 from reaper.builtin import opencode_probe_roots as opr  # noqa: E402
 from reaper.contract import KEEP, REMOVE, ReapContext  # noqa: E402
 from session_scope.registry import ScopeRecord  # noqa: E402
@@ -39,7 +39,22 @@ def state(tmp_path, monkeypatch) -> Path:
     monkeypatch.setenv("AGENT_OPENCODE_PROBE_STATE", str(probe_state))
     monkeypatch.setenv("HOME", str(base / "home"))
     monkeypatch.setenv("CLAUDE_CONFIG_DIR", str(base / "agent-home"))
+    # an empty holder sweep: the real /proc sweep sees this machine's other
+    # sessions and reports itself incomplete, which would keep every candidate
+    monkeypatch.setattr(liveness, "sweep_holders", lambda *a, **k: liveness.HolderSweep())
     return probe_state / "runs"
+
+
+def hold(monkeypatch, path) -> None:
+    """One cwd holder at ``path`` through the real /proc sweep (fixture stub undone)."""
+    monkeypatch.undo()
+    monkeypatch.setenv("AGENT_OPENCODE_PROBE_STATE", str(path.parent.parent))
+    monkeypatch.setenv("HOME", str(path.parent.parent.parent / "home"))
+    monkeypatch.setenv("CLAUDE_CONFIG_DIR", str(path.parent.parent.parent / "agent-home"))
+    monkeypatch.setattr(
+        liveness, "sweep_holders",
+        lambda *a, **k: liveness.HolderSweep(held={"cwd": [str(path)], "exe": [], "fd": [], "maps": []}),
+    )
 
 
 def opt_in(state: Path, enabled: bool = True, retention: "int | None" = 3) -> None:
@@ -151,6 +166,7 @@ def test_a_process_holding_the_root_keeps_it(state, monkeypatch):
     path = make_root(state, "root.held")
     holder = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(120)"], cwd=path)
     try:
+        hold(monkeypatch, path)
         (action, reason), = judged(state).values()
         assert action == KEEP
         assert "holds it" in reason
@@ -211,11 +227,31 @@ def test_remove_rejudges_and_refuses_a_live_root(state, monkeypatch):
     path = make_root(state, "root.held")
     holder = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(120)"], cwd=path)
     try:
+        hold(monkeypatch, path)
         assert opr.remove(str(path), make_ctx(state)) is False
         assert path.is_dir()
     finally:
         holder.terminate()
         holder.wait()
+
+
+def test_remove_removes_the_root_once_the_holder_is_gone(state, monkeypatch):
+    opt_in(state)
+    path = make_root(state, "root.hone")
+    holder = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(120)"], cwd=path)
+    try:
+        hold(monkeypatch, path)
+        assert opr.remove(str(path), make_ctx(state)) is False
+        assert path.is_dir()
+    finally:
+        holder.terminate()
+        holder.wait()
+    monkeypatch.undo()
+    state2 = state.parent.parent / "agent-home"
+    monkeypatch.setenv("AGENT_OPENCODE_PROBE_STATE", str(path.parent.parent))
+    monkeypatch.setenv("HOME", str(state2.parent / "home"))
+    monkeypatch.setenv("CLAUDE_CONFIG_DIR", str(state2))
+    monkeypatch.setattr(liveness, "sweep_holders", lambda *a, **k: liveness.HolderSweep())
     assert opr.remove(str(path), make_ctx(state)) is True
     assert not path.exists()
 
