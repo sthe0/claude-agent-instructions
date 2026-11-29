@@ -5,6 +5,7 @@ SUBJECT_FILES = [
     "integrations/opencode/parity.toml",
     "scripts/opencode-gate-bridge.py",
     "scripts/lib/opencode_events.py",
+    "scripts/lib/hook_wiring.py",
     "scripts/lib/shell_write_scope.py",
     "scripts/lib/bash_write_targets.py",
     "scripts/lib/git_cwd.py",

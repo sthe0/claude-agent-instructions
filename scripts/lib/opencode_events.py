@@ -33,6 +33,7 @@ from typing import NamedTuple
 from urllib.parse import unquote
 
 from lib import config_root
+from lib.hook_wiring import project_settings_paths
 
 # Any deny among the rows of one event refuses it, with the reason of the first deny in row order.
 DENY_WINS = True
@@ -441,11 +442,8 @@ def protected_paths(environ=None, directory: str = "", plugin_paths=(), extra=()
         if not os.path.isdir(path):
             found.append(os.path.dirname(path))
     if directory:
-        found += [os.path.join(directory, ".claude", name) for name in LAYER_SETTINGS_NAMES]
+        found.extend(os.fspath(path) for path in project_settings_paths(Path(directory)))
     return tuple(dict.fromkeys(os.path.realpath(p) for p in found if p))
-
-
-LAYER_SETTINGS_NAMES = ("settings.json", "settings.local.json")
 
 
 def _inside(path: str, directory: str) -> bool:

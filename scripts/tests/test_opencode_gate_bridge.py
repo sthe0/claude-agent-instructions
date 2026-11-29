@@ -1945,6 +1945,16 @@ def test_protected_set_covers_every_file_that_loads_code_or_holds_gate_state(tmp
     assert wrongly == []
 
 
+def test_project_settings_protection_uses_the_event_directory_not_claude_project_dir(tmp_path, monkeypatch):
+    world = _ProtectedWorld(tmp_path, monkeypatch)
+    other_project = tmp_path / "other-project"
+    monkeypatch.setenv("CLAUDE_PROJECT_DIR", str(other_project))
+    paths = set(oe.protected_paths(world.environ, directory=str(world.work)))
+    for name in ("settings.json", "settings.local.json"):
+        assert str(world.work / ".claude" / name) in paths
+        assert str(other_project / ".claude" / name) not in paths
+
+
 def test_protected_set_covers_the_bridge_script_and_the_library_it_imports(tmp_path, monkeypatch):
     world = _ProtectedWorld(tmp_path, monkeypatch)
     bridge = REPO / "scripts" / "opencode-gate-bridge.py"

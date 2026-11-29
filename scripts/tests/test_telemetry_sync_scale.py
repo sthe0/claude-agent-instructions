@@ -488,9 +488,25 @@ def test_deferred_spool_retried_after_budget_until_commit(live_env, monkeypatch)
 def test_retry_after_budget_stops_when_another_sync_replayed(live_env, monkeypatch):
     _emit("s-done")
     _emit("s-stuck")
-    sync.run()
+    parent = sync.run()
+    assert {"s-done", "s-stuck"} <= set(parent["committed"]), parent
     _emit("s-stuck")
-    monkeypatch.setattr(store, "DEADLINE_S", 0.01)
+    conn = store.open_record()
+    assert conn is not None
+    try:
+        assert sync.unreplayed_bytes(conn, "s-done") == 0
+        assert sync.unreplayed_bytes(conn, "s-stuck") > 0
+    finally:
+        conn.close()
+
+    replay = store.replay
+
+    def replay_with_short_lock_wait(stem, deadline_s=None):
+        if stem in ("s-done", "s-stuck") and deadline_s is None:
+            deadline_s = 0.01
+        return replay(stem, deadline_s=deadline_s)
+
+    monkeypatch.setattr(store, "replay", replay_with_short_lock_wait)
     begun = sync._now()
     now, slept = [begun], []
     monkeypatch.setattr(sync, "_now", lambda: now[0])

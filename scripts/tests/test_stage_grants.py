@@ -1171,7 +1171,6 @@ SETTINGS_REFERENCE_CLASSIFICATION: dict[str, str] = {
     "lib/host_llm.py": "reader",
     "lib/instruction-sandbox-canon-snapshot.sh": "reader",
     "lib/instruction-sandbox-project-check.sh": "reader",
-    "lib/opencode_events.py": "mention",
     "lib/spawn_ceiling.py": "mention",
     "lib/widening_targets.py": "reader",
     "lint-settings-base.py": "mention",
