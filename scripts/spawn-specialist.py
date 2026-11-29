@@ -280,14 +280,14 @@ def load_review_doc(path: str) -> tuple:
         return doc, hashlib.sha256(Path(path).read_bytes()).hexdigest()
 
 
-def site_condition_decisions(args: argparse.Namespace) -> list:
+def site_condition_decisions(args: argparse.Namespace, *, inherited_ids: Sequence[str] = ()) -> list:
     """The decisions on binding conditions the spawn's session reads, so the plan content a
     reviewer sees shows each condition as it now stands (`render.build_site_prompt`). Nothing for
     a spawn with no engine session (the plan file as written). A session named by
     `--condition-session` must read (the reviewer is promised the current text); the spawn's own
-    session may hold a state this engine cannot read, and a spawn must still launch for it: the
-    plan is then shown as written, with a note on stderr. Raises ValueError, naming the session,
-    for a named session whose state does not read."""
+    session may be unreadable. In that case, show the plan as written unless the handoff needs
+    current text for inherited_ids: an unreadable history cannot establish that the original
+    text still applies."""
     from agentctl.cli_common import condition_decisions_in_store
 
     named = getattr(args, "condition_session", None)
@@ -304,7 +304,12 @@ def site_condition_decisions(args: argparse.Namespace) -> list:
     try:
         return condition_decisions_in_store(
             getattr(args, "session", None) or os.environ.get(OWN_SESSION_ENV), state_root)
-    except Exception as exc:  # noqa: BLE001 - an unreadable own state must not stop the spawn
+    except Exception as exc:  # noqa: BLE001 - report unreadable session state without a traceback
+        if inherited_ids:
+            conditions = ", ".join(repr(cid) for cid in inherited_ids)
+            raise ValueError(f"inherited binding condition {conditions} has no current text that can "
+                             f"be verified: restore access to the setter decision history before dispatch "
+                             f"({type(exc).__name__})") from exc
         print(f"spawn-specialist: the session's state does not read ({type(exc).__name__}); "
               "binding conditions are shown as the plan file writes them", file=sys.stderr)
         return []
@@ -409,8 +414,8 @@ def order_part_section(
 
             state = _spawn_session_state(args)
             inherited = inherited_binding_conditions(state) if state is not None else None
-        condition_lines = brief_order.binding_condition_lines(
-            stage, how_kept, site_condition_decisions(args), inherited)
+        decisions = site_condition_decisions(args, inherited_ids=tuple(held.condition for held in how_kept))
+        condition_lines = brief_order.binding_condition_lines(stage, how_kept, decisions, inherited)
     parts = brief_order.order_parts(headed, stage=stage, condition_lines=condition_lines)
     violations = brief_order.order_part_violations(parts)
     if violations:

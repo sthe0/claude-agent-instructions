@@ -290,6 +290,44 @@ def test_binding_conditions_inherited_text_is_read_from_the_session(tmp_path, mo
         assert "no trunk push" not in order and "no release push" not in order
 
 
+def test_inherited_condition_handoff_distinguishes_unreadable_and_empty_history(tmp_path, monkeypatch):
+    from agentctl import cli_common
+
+    sub_plan = ('[meta.sub_plan]\nstage = 1\n'
+                'how_kept = [{condition = "B2", how = "check before dispatch"}]\n')
+    plan = _plan(tmp_path, _stage(), meta_extra=sub_plan)
+    argv = _argv(plan, stage=1, constraints="What is missing: x.", extra=["--session", "s-1"])
+    original = "no trunk push"
+    v2, v3 = "no release push", "no remote writes"
+    monkeypatch.setattr(MOD, "_spawn_session_state", lambda args: object())
+    monkeypatch.setattr(cli_common, "inherited_binding_conditions",
+                        lambda state: ({"id": "B2", "text": original, "set_by": "user"},))
+
+    def read_history(session, state_root):
+        if isinstance(history, OSError):
+            raise history
+        return history
+
+    monkeypatch.setattr(cli_common, "condition_decisions_in_store", read_history)
+    history = OSError("setter history unavailable")
+    rc, out, err = _run(argv)
+    assert rc == 2, (out, err)
+    assert "B2" in err and "Traceback" not in err
+    assert "=== assembled prompt" not in out and original not in out
+
+    history = []
+    rc, out, err = _run(argv)
+    assert rc == 0, err
+    assert f"- B2 (inherited): {original}" in out
+
+    history = [{"condition": "B2", "value": "changed", "version": 3, "new_text": v3},
+               {"condition": "B2", "value": "changed", "version": 2, "new_text": v2}]
+    rc, out, err = _run(argv)
+    assert rc == 0, err
+    assert f"- B2 (inherited): {v3}" in out
+    assert original not in out and v2 not in out
+
+
 # --- explicit inputs ---------------------------------------------------------------------
 
 def test_undeclared_spawn_keeps_todays_prompt(tmp_path, monkeypatch):
