@@ -235,7 +235,13 @@ def test_cap_thread_errors_unavailable_naming_cap():
 def test_own_tasks_mode_exports_its_own_cap_marker():
     """--own-tasks mode exports CAP_RUN_OWN_TASKS so a consumer keying on "my soft limit
     equals CAP_RUN_NPROC" (the count-mode contract) still knows it runs capped once the
-    supervisor has moved the soft limit past that snapshot."""
+    supervisor has moved the soft limit past that snapshot.
+
+    The count-mode legs are hermetic against ambient inheritance: the suite gate runs
+    this file under the own-tasks wrapper, which exports CAP_RUN_OWN_TASKS to the whole
+    pytest tree, so an inherited value must not masquerade as a count-mode export - and
+    count mode must not scrub an inherited marker either, because nested consumers (the
+    reaper's capped-detection) key on it."""
     probe = ("import os, resource; print(os.environ.get('CAP_RUN_OWN_TASKS', ''), "
              "os.environ.get('CAP_RUN_NPROC', ''), "
              "resource.getrlimit(resource.RLIMIT_NPROC)[0])")
@@ -251,11 +257,27 @@ def test_own_tasks_mode_exports_its_own_cap_marker():
     assert abs(int(nproc_var) - int(soft)) <= 64, (
         f"CAP_RUN_NPROC {nproc_var} is not around the soft limit {soft} the child sees")
 
+    # Count mode must not export its own marker. Observe that hermetically: strip any
+    # ambient CAP_RUN_OWN_TASKS (the own-tasks wrapper exports it to the whole pytest
+    # tree) from the probe's environment, so inheritance cannot masquerade as a
+    # count-mode export.
+    count_probe = "import os; print(os.environ.get('CAP_RUN_OWN_TASKS', ''))"
+    hermetic_env = {k: v for k, v in os.environ.items() if k != "CAP_RUN_OWN_TASKS"}
     plain = subprocess.run(
-        [str(CAP_RUN), "--extra-tasks", "512", "--",
-         sys.executable, "-c", "import os; print(os.environ.get('CAP_RUN_OWN_TASKS', ''))"],
-        capture_output=True, text=True, timeout=60, check=True)
+        [str(CAP_RUN), "--extra-tasks", "512", "--", sys.executable, "-c", count_probe],
+        capture_output=True, text=True, timeout=60, check=True, env=hermetic_env)
     assert plain.stdout.strip() == "", "count mode must not export CAP_RUN_OWN_TASKS"
+
+    # Count mode must not scrub an inherited marker either: a count-mode run nested in
+    # an own-tasks-capped tree passes the ambient marker through untouched, so a
+    # consumer keying on it still detects the capped run. The ambient value is pinned
+    # here rather than relying on this pytest run itself being wrapped.
+    passthrough_env = dict(os.environ, CAP_RUN_OWN_TASKS="512")
+    pinned = subprocess.run(
+        [str(CAP_RUN), "--extra-tasks", "512", "--", sys.executable, "-c", count_probe],
+        capture_output=True, text=True, timeout=60, check=True, env=passthrough_env)
+    assert pinned.stdout.strip() == "512", (
+        "count mode must pass an ambient CAP_RUN_OWN_TASKS through to the child")
 
 
 def test_nested_own_tasks_bound_is_not_raised_from_above(tmp_path):
