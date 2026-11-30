@@ -129,6 +129,13 @@ def test_only_the_entries_directly_under_a_source_are_candidates(world):
     assert set(verdicts) == {str(pad / "sub")}
 
 
+def test_a_scratchpad_shape_under_a_prefix_less_dir_is_not_scanned(world):
+    stray = world.tmp / "other" / "h2" / "sess-2" / sr.SCRATCHPAD_NAME
+    stray.mkdir(parents=True)
+    world.stale_dir(stray)
+    assert set(sr.scan(world.ctx())) == set()
+
+
 def test_a_symlinked_scratchpad_component_is_not_entered(world):
     real = world.tmp / "real-session"
     real.mkdir()
