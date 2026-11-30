@@ -192,6 +192,7 @@
 "scripts/project_entry/tests/verify-cursor-personal-live.sh" = { disposition = "not-canon", category = "not-canon", reason = "adds and removes a linked worktree only; canonical working tree untouched" }
 "scripts/project_entry/trackers/github.sh" = { disposition = "not-canon", category = "not-canon", reason = "tracker adapter; writes temp payload files, publishes through the tracker API" }
 "scripts/reaper/builtin/agentctl_state.py" = { disposition = "not-canon", category = "not-canon", reason = "removes stale agentctl state files" }
+"scripts/reaper/builtin/broken_memory_links.py" = { disposition = "not-canon", category = "not-canon", reason = "unlinks dangling memory symlinks through their parent's directory fd; canonical working tree untouched" }
 "scripts/reaper/builtin/pytest_basetemp.py" = { disposition = "not-canon", category = "not-canon", reason = "removes dead pytest numbered directories under the user's pytest temp root; canonical working tree untouched" }
 "scripts/reaper/builtin/temp_residue.py" = { disposition = "not-canon", category = "not-canon", reason = "removes dead test and session temp directories under the shared temp roots and the agent home's jobs; canonical working tree untouched" }
 "scripts/reaper/builtin/opencode_probe_roots.py" = { disposition = "not-canon", category = "not-canon", reason = "removes stale probe-run evidence roots under the opencode-probe state dir past a retention floor; canonical working tree untouched" }
