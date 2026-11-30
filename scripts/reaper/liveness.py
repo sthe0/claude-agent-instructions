@@ -42,6 +42,13 @@ uses ``lstat`` only, never follows a symlink, and so never reads a time from out
 A paused session owns its directory while holding no process at all, so process checks cannot
 prove death; the idle floor carries that case.
 
+``judge_file`` is the same proof for one regular file: ``remove`` only when it is a regular file
+(a symlink or a directory is refused with ``not-a-regular-file`` — the symlink judgment belongs to
+``broken-memory-links``, the tree judgment to ``judge_residue``) owned by this uid, which no live
+session-scope record owns and no process holds through an open fd or mapped region, whose newest of
+mtime and ctime is older than the floor. The clauses are tested in ``judge_residue``'s order and
+under its slugs, so a keep is never an error.
+
 ``path_holders`` answers the same question for a caller that decides alone: per path ``free``, ``held``
 (a live scope record, an unresolved agentctl engine task, or a process) or ``unknown`` (a source could
 not be read in full). It compares normalized path strings only and never touches the filesystem under
@@ -72,6 +79,7 @@ BLOCK_BYTES = 512
 DELETED_SUFFIX = " (deleted)"
 
 NOT_A_DIRECTORY = "not-a-directory"
+NOT_A_REGULAR_FILE = "not-a-regular-file"
 FOREIGN_OWNER = "foreign-owner"
 MOUNT_INSIDE = "mount-inside"
 SESSION_OWNED = "session-owned"
@@ -501,6 +509,44 @@ def judge_residue(
 
 def _keep(slug: str, detail: str, size: int = 0) -> Judgment:
     return Judgment(KEEP, slug, detail, size)
+
+
+def judge_file(
+    path: str,
+    *,
+    now: float,
+    floor_s: float,
+    sweep: HolderSweep,
+    owned: "Callable[[str], bool]",
+    uid: "int | None" = None,
+    lstat_fn: "Callable[[str], os.stat_result]" = os.lstat,
+) -> Judgment:
+    """The proof of death for one candidate file (a resolved absolute path). See the module docstring.
+
+    The clauses are ``judge_residue``'s in its order — a regular file of this uid, not owned by a
+    live session, not held by a process, a complete sweep, idle past the floor — with no tree to
+    walk: a file directly under a declared root is on one filesystem and shelters no ``.git``."""
+    uid = os.getuid() if uid is None else uid
+    try:
+        top = lstat_fn(path)
+        size = top.st_blocks * BLOCK_BYTES
+        if not stat.S_ISREG(top.st_mode):
+            return _keep(NOT_A_REGULAR_FILE, "not a regular file (a symlink or a directory)", size)
+        if top.st_uid != uid:
+            return _keep(FOREIGN_OWNER, f"owned by uid {top.st_uid}, not {uid}", size)
+        if owned(path):
+            return _keep(SESSION_OWNED, "a live session-scope record owns it", size)
+        holder = sweep.holder_of(path)
+        if holder:
+            return _keep(HELD, f"a process holds it ({holder})", size)
+        if sweep.incomplete:
+            return _keep(HOLDER_SWEEP_INCOMPLETE, sweep.incomplete, size)
+        idle = now - max(top.st_mtime, top.st_ctime)
+        if idle < floor_s:
+            return _keep(IDLE_FLOOR, f"idle {idle / 3600.0:.1f}h, under the {floor_s / 3600.0:.0f}h floor", size)
+        return Judgment(REMOVE, "removable", f"no holder, idle {idle / 3600.0:.0f}h", size)
+    except Exception as exc:
+        return Judgment(KEEP, OS_ERROR, f"{type(exc).__name__}: {exc}")
 
 
 @dataclasses.dataclass(frozen=True)
