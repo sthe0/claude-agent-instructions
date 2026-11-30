@@ -56,6 +56,8 @@ T_RESIDUE = "tests/test_reaper_temp_residue.py"
 T_HOLDERS = "tests/test_reaper_holders.py"
 CORE_STATE = "reaper/builtin/core_session_state.py"
 T_CORE_STATE = "tests/test_reaper_core_session_state.py"
+OPENCODE_PROBE_ROOTS = "reaper/builtin/opencode_probe_roots.py"
+T_OPR = "tests/test_reaper_opencode_probe_roots.py"
 CLI_SESSION = "agentctl/cli_session.py"
 T_REOPEN = "tests/test_agentctl_reopen_evidence.py"
 
@@ -1096,6 +1098,67 @@ CATALOGUE: "dict[str, Mutant]" = {
             "test_the_pressure_paths_are_the_existing_store_roots",
             "test_a_pressure_pass_removes_the_removable_entries_and_nothing_else",
         ),
+    ),
+    "opr-name-filter": Mutant(
+        OPENCODE_PROBE_ROOTS, 'if not name.startswith("root."):\n            continue\n',
+        'if not (name.startswith("root.") and False):\n            continue\n',
+        _ids(
+            T_OPR,
+            "test_a_stale_marked_root_is_removed",
+            "test_non_root_names_get_no_verdict",
+            "test_a_full_live_pass_through_the_runner_removes_only_the_stale_root",
+        ),
+    ),
+    "opr-marker-blind": Mutant(
+        OPENCODE_PROBE_ROOTS, 'if not (path / MARKER).is_file():\n',
+        "if False:\n",
+        _ids(T_OPR, "test_a_root_without_the_marker_is_kept"),
+    ),
+    "opr-state-override-ignored": Mutant(
+        OPENCODE_PROBE_ROOTS, '    override = os.environ.get("AGENT_OPENCODE_PROBE_STATE")\n',
+        "    override = None\n",
+        _ids(T_OPR, "test_the_state_dir_override_decides_where_to_scan"),
+    ),
+    "opr-symlink-followed": Mutant(
+        OPENCODE_PROBE_ROOTS, "        real = os.path.realpath(path)\n        if real != str(path):\n",
+        "        real = str(path)\n        if False:\n",
+        _ids(T_OPR, "test_a_symlinked_root_is_kept"),
+    ),
+    "opr-retention-floor": Mutant(
+        OPENCODE_PROBE_ROOTS, "    if value < RETENTION_FLOOR_DAYS:\n        return None, RETENTION_BELOW_FLOOR\n",
+        "    if value < RETENTION_FLOOR_DAYS:\n        return float(max(value, 0)), None\n",
+        _ids(T_OPR, "test_a_retention_below_the_floor_keeps"),
+    ),
+    "opr-retention-unset-removes": Mutant(
+        OPENCODE_PROBE_ROOTS,
+        "    if isinstance(value, bool) or not isinstance(value, int):\n        return None, RETENTION_UNSET\n",
+        "    if isinstance(value, bool) or not isinstance(value, int):\n        return RETENTION_FLOOR_DAYS, None\n",
+        _ids(T_OPR, "test_without_a_retention_nothing_is_removable"),
+    ),
+    "opr-opt-in-ignored": Mutant(
+        OPENCODE_PROBE_ROOTS, "        if not ctx.dry_run and not opt_in.enabled(NAME):\n",
+        "        if not ctx.dry_run and not True:\n",
+        _ids(T_OPR, "test_without_the_opt_in_a_live_pass_keeps_and_a_dry_run_shows"),
+    ),
+    "opr-remove-no-rejudge": Mutant(
+        OPENCODE_PROBE_ROOTS,
+        "    verdict = _judge(target, ctx) if (target / MARKER).is_file() else _keep(target, NO_MARKER, \"no probe-run marker\")\n"
+        "    if verdict.action != REMOVE:\n        return False\n",
+        "    if True:\n        pass\n",
+        _ids(
+            T_OPR,
+            "test_remove_rejudges_and_refuses_a_live_root",
+            "test_remove_refuses_a_root_without_the_marker",
+        ),
+    ),
+    "opr-remove-outside-runs": Mutant(
+        OPENCODE_PROBE_ROOTS, "    if os.path.dirname(real) != str(runs_dir()) or os.path.basename(real) != target.name:\n        return False\n",
+        "    if False:\n        return False\n",
+        _ids(T_OPR, "test_remove_refuses_a_path_outside_the_runs_dir"),
+    ),
+    "opr-pressure-paths": Mutant(
+        OPENCODE_PROBE_ROOTS, "    return [str(runs_dir())]\n", "    return []\n",
+        _ids(T_OPR, "test_the_pressure_paths_are_the_runs_dir"),
     ),
     "reopen-absence-silent": Mutant(
         CLI_SESSION, "    absent = _absent_evidence_dir(args.session) if reopening else None\n", "    absent = None\n",
