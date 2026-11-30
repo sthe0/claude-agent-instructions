@@ -159,7 +159,7 @@ def test_a_stale_directory_and_file_of_each_root_are_removed_in_a_dry_run(world)
 def test_a_fresh_entry_of_each_type_is_kept_at_the_idle_floor(world):
     pad_entry = world.stale_dir(world.pad())
     cc_file = world.file(world.scratch, "f.bin")
-    verdicts = by_path(sr.scan(world.ctx(now=world.t0)))
+    verdicts = by_path(sr.scan(world.ctx(now=world.t0 + 10 * DAY)))
     assert {reason_of(v) for v in verdicts.values()} == {liveness.IDLE_FLOOR}
     assert set(verdicts) == {str(pad_entry), str(cc_file)}
 
