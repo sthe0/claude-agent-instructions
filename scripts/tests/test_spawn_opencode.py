@@ -14,6 +14,7 @@ from __future__ import annotations
 
 import fnmatch
 import json
+import os
 import re
 import subprocess
 import sys
@@ -334,11 +335,17 @@ def test_preflight_refuses_no_model(tmp_path):
 
 def test_refused_spawn_row_written(tmp_path):
     scratch = World(tmp_path, shim=False)
-    scratch.spawn("developer")
+    scratch.spawn("developer", "--session", "spawner-1")
     rows = [r for r in scratch.ledger() if r.get("event") == "refused"]
     assert len(rows) == 1
-    assert rows[0]["reason"] == "opencode-not-installed" and rows[0]["kind"] == "developer"
-    assert "agent-gates.ts" in rows[0]["detail"]
+    (row,) = rows
+    assert row["reason"] == "opencode-not-installed" and row["code"] == "not-installed" and row["kind"] == "developer"
+    assert "agent-gates.ts" in row["detail"]
+    assert row["outcome"] == "refused" and row["denying"] is True
+    assert row["cost_usd"] is None and row["models"] is None
+    assert row["spawner_session"] == "spawner-1"
+    assert row["host"] == "opencode"
+    assert {"harness_version", "root_session_id"} <= set(row), sorted(row)
 
 
 def test_child_subject_files_stale_child_record(tmp_path):
@@ -468,6 +475,78 @@ def test_working_directory_paths_take_opencode_resource_forms():
                                                                              "/w/cred.txt")} <= denied
     assert not [e for e in agent if e["action"] == "external_directory" and e["effect"] == "deny"]
     assert agent[-len(plan.base) + 1:] == plan.base[1:] and plan.base[0]["effect"] == "deny"
+
+
+def decide(entries: list[dict], action: str, path: str, workdir: str = "/w") -> str:
+    """OpenCode's verdict on `action` at an absolute `path`, as 2.3.2 evaluates it: last matching entry wins, `*`
+    matches any string (`/` included), a path inside the working directory is matched relative to it, and a
+    path outside it must first be allowed as `external_directory` of its directory."""
+    def verdict(act: str, resource: str) -> str:
+        found = "deny"
+        for entry in entries:
+            if entry["action"] in (act, "*") and fnmatch.fnmatchcase(resource, entry["resource"]):
+                found = entry["effect"]
+        return found
+
+    if path == workdir or path.startswith(workdir + "/"):
+        return verdict(action, path[len(workdir) + 1:] or ".")
+    if verdict("external_directory", path.rsplit("/", 1)[0] + "/*") != "allow":
+        return "deny"
+    return verdict(action, path)
+
+
+def test_single_outside_file_grant_does_not_open_its_siblings():
+    """A grant of one file outside the working directory is not a grant of the directory it lies in."""
+    from lib import opencode_spawn
+
+    plan = opencode_spawn.permission_config(
+        "acceptEdits", "/w", [], ["Read(//a/b/f.txt)", "Edit(//a/b/f.txt)"], [], [])
+    agent = plan.agent
+    assert decide(agent, "read", "/a/b/f.txt") == "allow" and decide(agent, "edit", "/a/b/f.txt") == "allow"
+    for sibling in ("/a/b/g.txt", "/a/b/sub/h.txt"):
+        assert decide(agent, "read", sibling) == "deny", sibling
+        assert decide(agent, "glob", sibling) == "deny", sibling
+        assert decide(agent, "edit", sibling) == "deny", sibling
+    assert decide(agent, "read", "/a/other/x") == "deny"
+    assert decide(agent, "read", "/w/src/x.py") == "allow" and decide(agent, "edit", "/w/src/x.py") == "allow"
+
+
+def test_directory_grant_opens_the_directory_and_below():
+    from lib import opencode_spawn
+
+    plan = opencode_spawn.permission_config("default", "/w", ["/o"], ["Read(//p/q/**)"], [], [])
+    for path in ("/o/f", "/o/d/e/f", "/p/q/f", "/p/q/d/f"):
+        assert decide(plan.agent, "read", path) == "allow", path
+        assert decide(plan.agent, "edit", path) == "deny", path
+    assert decide(plan.agent, "read", "/p/r/f") == "deny" and decide(plan.agent, "read", "/etc/passwd") == "deny"
+
+
+def test_credential_deny_beats_a_directory_grant():
+    from lib import opencode_spawn
+
+    plan = opencode_spawn.permission_config("acceptEdits", "/w", ["/o"], [], [], ["/o/key.txt"])
+    assert decide(plan.agent, "read", "/o/other.txt") == "allow"
+    for action in ("read", "edit", "glob"):
+        assert decide(plan.agent, action, "/o/key.txt") == "deny", action
+
+
+def test_emitted_dry_run_config_refuses_an_ungranted_outside_path(world):
+    agent = agent_entries(dry_config(world.spawn("developer", dry_run=True)))
+    workdir = str(world.workdir)
+    assert decide(agent, "read", f"{workdir}/x.py", workdir) == "allow"
+    assert decide(agent, "edit", f"{workdir}/x.py", workdir) == "allow"
+    assert decide(agent, "read", "/etc/passwd", workdir) == "deny"
+    assert decide(agent, "edit", "/etc/passwd", workdir) == "deny"
+    assert decide(agent, "edit", f"{world.agent_home.resolve()}/plans/p.md", workdir) == "deny"
+
+
+def test_two_text_events_keep_the_last():
+    from lib import opencode_spawn
+
+    events = [{"type": "text", "sessionID": "s", "part": {"text": "COMPLETED: early"}},
+              {"type": "text", "sessionID": "s", "part": {"text": "INCOMPLETE: final"}}]
+    stream = "\n".join(json.dumps(event) for event in events)
+    assert opencode_spawn.payload_from_events(stream)["result"] == "INCOMPLETE: final"
 
 
 # --- credentials ----------------------------------------------------------------------
@@ -730,3 +809,87 @@ def test_opencode_linked_child_passes_state_gate(linked):
     assert allowed.returncode == 0 and "deny" not in allowed.stdout, allowed.stdout
     elsewhere = linked.edit(str(linked.venue / "production.py"))
     assert "deny" in elsewhere.stdout, "a linked child's production edit passed at PLANNING"
+
+
+# --- the host a spawn and its child resolve -----------------------------------------------
+
+
+def load_spawner():
+    import importlib.util
+
+    spec = importlib.util.spec_from_file_location("spawn_specialist_host_tests", SPAWNER)
+    spawner = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(spawner)
+    return spawner
+
+
+def test_child_env_drops_parent_session_ids_by_host():
+    spawner = load_spawner()
+    parent = {"TMUX_PANE": "%1", "AGENTCTL_HARNESS_SESSION_ID": "ses_p", "CLAUDE_CODE_SESSION_ID": "cc_p",
+              "AGENTCTL_RUNTIME_HOST": "opencode", "KEEP": "1"}
+    opencode = spawner.build_child_env(parent, 2, None, "opencode")
+    assert not {"TMUX_PANE", "AGENTCTL_HARNESS_SESSION_ID", "CLAUDE_CODE_SESSION_ID"} & set(opencode)
+    assert opencode["AGENTCTL_RUNTIME_HOST"] == "opencode" and opencode["KEEP"] == "1"
+    claude = spawner.build_child_env(parent, 2, None, "claude")
+    assert "AGENTCTL_HARNESS_SESSION_ID" not in claude and claude["CLAUDE_CODE_SESSION_ID"] == "cc_p"
+    assert "AGENTCTL_RUNTIME_HOST" not in claude, "a Claude-host child inherits the OpenCode marker"
+    cursor = spawner.build_child_env({**parent, "AGENTCTL_RUNTIME_HOST": "cursor"}, 2, None, "claude")
+    assert cursor["AGENTCTL_RUNTIME_HOST"] == "cursor"
+
+
+def test_prompt_only_assembly_leaves_no_host_marker(world, monkeypatch):
+    spawner = load_spawner()
+    for key, value in world.env.items():
+        monkeypatch.setenv(key, value)
+    monkeypatch.delenv("AGENTCTL_RUNTIME_HOST", raising=False)
+    monkeypatch.delenv("CLAUDE_CONFIG_DIR", raising=False)
+    prompt = spawner.assembled_prompt(["--kind", "developer", "--plan", str(world.plan), "--done-criterion", "d",
+                                       "--criterion-type", "measurable", "--effort", "medium", "--model", "stub/m1",
+                                       "--workdir", str(world.workdir), "--runtime-host", "opencode",
+                                       "--allow-child-outside-project", "scratch world"])
+    assert "d" in prompt
+    assert "AGENTCTL_RUNTIME_HOST" not in os.environ
+
+
+def write_session_state(agent_home: Path, session: str, host: str) -> None:
+    directory = agent_home / "agentctl" / "state"
+    directory.mkdir(parents=True, exist_ok=True)
+    (directory / f"{session}.json").write_text(json.dumps(
+        {"session_id": session, "task_id": "t1", "runtime_host": host, "host_binds": []}), encoding="utf-8")
+
+
+def test_bound_host_reads_the_stored_host_before_the_marker(world, monkeypatch):
+    from lib import host_llm
+
+    monkeypatch.delenv("CLAUDE_CONFIG_DIR", raising=False)
+    monkeypatch.setenv("CLAUDE_AGENT_HOME", str(world.agent_home))
+    monkeypatch.delenv("AGENTCTL_HARNESS_SESSION_ID", raising=False)
+    monkeypatch.delenv("CLAUDE_CODE_SESSION_ID", raising=False)
+    monkeypatch.setenv(OWN_ENV, "S-claude")
+    write_session_state(world.agent_home, "S-claude", "claude")
+    monkeypatch.setenv("AGENTCTL_RUNTIME_HOST", "opencode")
+    assert host_llm.bound_host() == "claude", "an inherited marker turned a Claude-stored session into OpenCode"
+    monkeypatch.setenv(OWN_ENV, "S-opencode")
+    write_session_state(world.agent_home, "S-opencode", "opencode")
+    monkeypatch.delenv("AGENTCTL_RUNTIME_HOST")
+    assert host_llm.bound_host() == "opencode", "an OpenCode-stored session lost its host without the marker"
+
+
+def test_dry_run_redacts_a_provider_block_from_the_users_config(tmp_path):
+    scratch = World(tmp_path, provider=False)
+    user_config = scratch.home / ".config" / "opencode"
+    user_config.mkdir(parents=True)
+    (user_config / "opencode.json").write_text(json.dumps({"provider": {"p": {
+        "options": {"apiKey": "sk-live-not-for-print", "baseURL": "http://127.0.0.1:1/v1"}, "models": {"m1": {}}}}}),
+        encoding="utf-8")
+    done = scratch.spawn("developer", dry_run=True)
+    assert done.returncode == 0, done.stderr[-400:]
+    assert "sk-live-not-for-print" not in done.stdout + done.stderr
+    assert dry_config(done)["provider"] == {"p": "<redacted>"}
+
+
+def test_spawn_directory_removed_after_the_child(world):
+    world.spawn("developer")
+    assert world.opencode_record() is not None
+    spawns = world.integration / "spawns"
+    assert not spawns.exists() or not list(spawns.iterdir()), "a spawn left its config directory behind"
