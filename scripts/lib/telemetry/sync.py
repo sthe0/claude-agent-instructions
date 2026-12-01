@@ -882,8 +882,6 @@ def run(session: "str | None" = None, budget_s: "float | None" = None) -> dict:
     deadline = _monotonic() + (BUDGET_S if budget_s is None else budget_s)
     kind = "session_end" if session else "sweep"
     store.reset_lock_hold()
-    runner = store.CheckpointRunner()
-    runner.start_if_active()
     store.replay(SYNC_SESSION)
     begun = _now()
     _write_own(TRIGGER_START, {"kind": kind, **({"session": session} if session else {})}, begun)
@@ -909,6 +907,8 @@ def run(session: "str | None" = None, budget_s: "float | None" = None) -> dict:
     stems = sorted(stems, key=lambda s: s != session)
 
     committed, deferred, retried = [], [], []
+    runner = store.CheckpointRunner()
+    runner.start_if_active()
 
     def commit_replayed(stem, result):
         if _commit_due(stem, result["inserted"], begun, session, skipped):
