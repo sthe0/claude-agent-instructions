@@ -700,7 +700,7 @@ def _reconstruction_unrecorded(mp):
     """A linked child's method is accepted with no reconstruction of the handed order recorded
     and none confirmed by the session that ordered the stage."""
     mp.setattr("agentctl.cli_plan._method_before_reconstruction_blockers",
-               lambda state, doc, store: [], raising=True)
+               lambda state, doc, store, **_kw: [], raising=True)
 
 
 MUTANTS = {

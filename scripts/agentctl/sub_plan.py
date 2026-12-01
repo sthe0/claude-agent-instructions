@@ -991,14 +991,15 @@ def read(state, stage_index: int, store_=None, children=None) -> SubPlanRecord |
         return SubPlanRecord.from_dict(raw)
     if children is None:
         children = linked_children(state, store_)
-    found = [((child.parent_link.get("created_at") or "", child.session_id),
-              child.sub_plan_records[record_key(stage_index)])
+    found = [((child.parent_link.get("created_at") or "", child.session_id), child)
              for child in children
              if (child.parent_link or {}).get("stage_index") == stage_index
              and child.sub_plan_records.get(record_key(stage_index))]
     if not found:
         return None
-    record = SubPlanRecord.from_dict(max(found, key=lambda item: item[0])[1])
+    holder = max(found, key=lambda item: item[0])[1]
+    record = SubPlanRecord.from_dict(holder.sub_plan_records[record_key(stage_index)])
+    record.reconstruction = stored_reconstruction(holder, stage_index)
     record.parent_confirmation = confirmation_in(approval_entry(state, stage_index))
     return record
 

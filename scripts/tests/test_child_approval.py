@@ -170,7 +170,10 @@ class Child:
                  wall_clock_min=60)
         self.run("plan", session=sid, reconstruction=reconstruction)
         if between is not None:
-            between()
+            confirmed = between()
+            owed_nothing = "reconstruction_sha256" not in (confirmed.get("data") or {})
+            assert confirmed.get("ok") is True or owed_nothing, \
+                f"the parent's confirmation before the submission failed: {confirmed}"
         return self.run("submit_plan", session=sid, plan=plan)
 
     def state(self, sid: str = "child-1"):

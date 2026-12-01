@@ -1286,11 +1286,14 @@ def cmd_approve_subplan(args, *, store: StateStore, runner: Runner | None = None
                      f"stage {stage.index}'s sub-plan approved by {by}")
 
 
-def _confirm_reconstruction(state: SessionState, store: StateStore, stage: Stage) -> Directive:
+def _confirm_reconstruction(state: SessionState, store: StateStore, stage: Stage,
+                            given_sha256: str = "") -> Directive:
     """`approve-stage-resources --confirm-reconstruction`: the session that ordered `stage` confirms
     the reconstruction of that order the linked child handed it wrote (`plan --reconstruction`),
-    and the confirmation records who confirmed. It binds the text as it stands; a later text
-    needs a new confirmation."""
+    and the confirmation records who confirmed. Without `--reconstruction-sha256` the call only
+    reads: it returns the text and its digest and confirms nothing. With one, the confirmation
+    binds the text that digest names and is refused when the child's text has changed since (the
+    parent confirms what it read, never a later text)."""
     held = [child for child in sub_plan.linked_children(state, store)
             if (child.parent_link or {}).get("stage_index") == stage.index
             and sub_plan.stored_reconstruction(child, stage.index)]
@@ -1301,13 +1304,32 @@ def _confirm_reconstruction(state: SessionState, store: StateStore, stage: Stage
                          f"<text>` first")
     child = max(held, key=lambda c: ((c.parent_link or {}).get("created_at") or "", c.session_id))
     text = sub_plan.stored_reconstruction(child, stage.index)
+    digest = sub_plan.reconstruction_digest(text)
+    shown = {"child": child.session_id, "stage": stage.index, "reconstruction": text,
+             "reconstruction_sha256": digest}
+    confirm = (f"`{sub_plan.CONFIRMATION_WRITER} --stage {stage.index} "
+               f"--reconstruction-sha256 {digest}`")
+    if not given_sha256:
+        return Directive(False, state.node, "noop",
+                         f"nothing is confirmed: session {child.session_id} states its reconstruction "
+                         f"of stage {stage.index}'s order as\n\n{text}\n\nsha256 {digest}. If it is "
+                         f"what the order asks, confirm exactly this text with {confirm}",
+                         data=shown)
+    if given_sha256.strip().lower() != digest:
+        return Directive(False, state.node, "noop",
+                         f"the reconstruction of stage {stage.index}'s order no longer has the "
+                         f"digest you gave (the child restated it): nothing is confirmed. Its "
+                         f"current text is\n\n{text}\n\nsha256 {digest}. Read it, and if it is "
+                         f"what the order asks, confirm it with {confirm}",
+                         data=shown)
     sub_plan.write_reconstruction_confirmation(state, stage.index, state.session_id, text)
     state.log("reconstruction_confirmed", stage=stage.index, child=child.session_id,
               confirmer=state.session_id)
     store.save(state)
     return Directive(True, state.node, "next_stage",
                      f"the reconstruction of stage {stage.index}'s order, as session {child.session_id} "
-                     f"states it, is confirmed by {state.session_id}; the child may submit its method")
+                     f"states it (sha256 {digest}), is confirmed by {state.session_id}; the child "
+                     f"may submit its method", data=shown)
 
 
 def cmd_approve_stage_resources(args, *, store: StateStore, runner: Runner | None = None) -> Directive:
@@ -1329,7 +1351,8 @@ def cmd_approve_stage_resources(args, *, store: StateStore, runner: Runner | Non
         return Directive(False, state.node, "noop",
                          f"stage {stage.index} is below the size line: it needs no separate approval")
     if getattr(args, "confirm_reconstruction", False):
-        return _confirm_reconstruction(state, store, stage)
+        return _confirm_reconstruction(state, store, stage,
+                                       getattr(args, "reconstruction_sha256", None) or "")
     record = _stage_record(state, store, stage)
     if record is None:
         return Directive(False, state.node, "noop", f"stage {stage.index} has no sub-plan on record")
@@ -1564,8 +1587,12 @@ def register(sub, add):
     sp = add("approve-stage-resources"); sp.add_argument("--session", required=True)
     sp.add_argument("--stage", type=int, required=True)
     sp.add_argument("--confirm-reconstruction", dest="confirm_reconstruction", action="store_true",
-                    help="confirm the reconstruction of the stage's order the linked child recorded, "
-                         "instead of approving the stage's resources")
+                    help="read the reconstruction of the stage's order the linked child recorded "
+                         "(text and sha256; nothing is confirmed), or with --reconstruction-sha256 "
+                         "confirm it, instead of approving the stage's resources")
+    sp.add_argument("--reconstruction-sha256", dest="reconstruction_sha256", default=None,
+                    help="with --confirm-reconstruction: the sha256 of the text you read; the "
+                         "confirmation is refused when the child's text no longer has it")
     sp = add("approve"); sp.add_argument("--session", required=True); sp.add_argument("--by", required=True)
     sp.add_argument("--skip-optional", dest="skip_optional", type=int, action="append",
                     default=[], metavar="INDEX",

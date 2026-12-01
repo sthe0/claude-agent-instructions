@@ -2308,6 +2308,19 @@ def _setter_case_a_parent_replanning_its_own_plan_objects_to_its_own_condition(r
     (tmp_path / "past.toml").write_text((tmp_path / "plan.toml").read_text(encoding="utf-8"), encoding="utf-8")
     _edit(tmp_path / "past.toml", (_HOW_KEPT_B1, ""), (_SETTER_KEPT_B1, ""),
           ("[meta.sub_plan]\nstage = 1", "[meta.sub_plan]\nstage = 4"))
+    # `p` is itself a child of `g` at stage 4, above the line: a method it moves is owed the
+    # confirmation of its reconstruction of that order before the replan is taken
+    unconfirmed = cli.cmd_replan(ns(session="p", plan=str(tmp_path / "past.toml"), breaks_condition=["B1"]),
+                                 store=store)
+    assert unconfirmed.ok is False and "plan --reconstruction" in _text_of(unconfirmed), _text_of(unconfirmed)
+    from agentctl import sub_plan
+    reconstruction = "the order asks for the stage-4 change"
+    middle = store.load("p")
+    sub_plan.write_reconstruction(middle, 4, reconstruction)
+    store.save(middle)
+    grandparent = store.load("g")
+    sub_plan.write_reconstruction_confirmation(grandparent, 4, "g", reconstruction)
+    store.save(grandparent)
     past = cli.cmd_replan(ns(session="p", plan=str(tmp_path / "past.toml"), breaks_condition=["B1"]),
                           store=store)
     assert past.ok, (past.detail, past.data)

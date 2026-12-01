@@ -741,15 +741,29 @@ class Contour:
 
     RECONSTRUCTION = "the order asks for the module split, kept behind the same imports"
 
-    def confirm_reconstruction(self) -> dict:
-        """The parent's confirmation of the child's reconstruction, run by the parent's own
-        process (the handoff the child runs under is lifted for the call)."""
+    def parent_runs(self, **flags) -> dict:
+        """One `approve-stage-resources` call by the parent's own process (the handoff the
+        child runs under is lifted for the call)."""
         self.mp.delenv(norm_handoff.NORM_HANDOFF_ENV, raising=False)
         try:
-            return self.child.run("approve_stage_resources", session=PARENT, stage=1,
-                                  confirm_reconstruction=True)
+            return self.child.run("approve_stage_resources", session=PARENT, stage=1, **flags)
         finally:
             self.mp.setenv(norm_handoff.NORM_HANDOFF_ENV, self.handoff)
+
+    def read_reconstruction(self) -> dict:
+        """The parent's read of the child's current reconstruction (text and digest; nothing is
+        confirmed)."""
+        return self.parent_runs(confirm_reconstruction=True)
+
+    def confirm_reconstruction(self, digest: str | None = None) -> dict:
+        """The parent's confirmation of the child's reconstruction: it reads the text first and
+        confirms the digest it was shown, unless `digest` names another one."""
+        if digest is None:
+            read = self.read_reconstruction()
+            if "reconstruction_sha256" not in (read.get("data") or {}):
+                return read
+            digest = read["data"]["reconstruction_sha256"]
+        return self.parent_runs(confirm_reconstruction=True, reconstruction_sha256=digest)
 
     def submit(self, text: str | None = None, *, reviewed: bool = True,
                reconstructed: bool = True) -> dict:

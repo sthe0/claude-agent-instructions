@@ -29,7 +29,7 @@ import pytest
 
 import test_subplan_presentation_dispatch as base
 from agentctl import (brief_order, classify, cli_approval, cli_common, cli_order, cli_plan, cli_replan,
-                      gates, submission, sub_plan)
+                      gates, own_contour, submission, sub_plan)
 from agentctl import plan as plan_mod
 from agentctl.config import Thresholds
 from agentctl.state import OrderAgreement, SessionState
@@ -1326,10 +1326,89 @@ def test_reconstruction_written_by_one_verb_only(contour):
     assert body.get("ok") is not True
     assert contour.entry() == before, "the child's call wrote nothing on the parent side"
 
+    # the same call made directly, naming the parent's session with the child's own session in the
+    # environment (the route `agentctl-own.py` closes by fixing `--session`): refused by the caller
+    # check of the verb, for the read and for the confirmation, and nothing is written
+    digest = _confirmed_digest(sub_plan.stored_reconstruction(contour.child_state(), 1))
+    contour.mp.setenv(own_contour.OWN_SESSION_ENV, CHILD)
+    try:
+        for flags in ({}, {"reconstruction_sha256": digest}):
+            direct = contour.parent_runs(confirm_reconstruction=True, **flags)
+            assert direct["ok"] is False and "never the session that handed it a stage" in \
+                direct["detail"], direct
+            assert direct.get("data", {}).get("reconstruction") is None
+    finally:
+        contour.mp.delenv(own_contour.OWN_SESSION_ENV)
+    assert contour.entry() == before, "the direct call wrote nothing on the parent side"
 
-def test_replan_after_restatement_refreshes_engine_fields_not_refused(contour):
+
+def test_parent_confirms_the_text_it_read_and_no_other(contour):
+    assert contour.submit(reviewed=False, reconstructed=False)["ok"] is False
+    first = "the order asks for the module split"
+    assert _child_states(contour, first)["ok"] is True
+
+    # the read form: text and digest are returned, nothing is confirmed
+    read = contour.read_reconstruction()
+    assert read["ok"] is False
+    assert read["data"] == {"child": CHILD, "stage": 1, "reconstruction": first,
+                            "reconstruction_sha256": _confirmed_digest(first)}
+    assert first in read["detail"] and _confirmed_digest(first) in read["detail"]
+    assert CONFIRMATION_VERB in read["detail"]
+    assert "reconstruction_confirmation" not in contour.entry()
+
+    # the child restates after the parent read; confirming the digest it read is refused
+    second = first + ", behind the same imports"
+    assert _child_states(contour, second)["ok"] is True
+    stale = contour.confirm_reconstruction(_confirmed_digest(first))
+    assert stale["ok"] is False and second in stale["detail"] and _confirmed_digest(second) in \
+        stale["detail"] and "--reconstruction-sha256" in stale["detail"], stale
+    assert stale["data"]["reconstruction"] == second
+    assert "reconstruction_confirmation" not in contour.entry()
+    assert _child_submits(contour)["ok"] is False
+
+    # the way on named by the refusal: read the current text, confirm its digest
+    current = contour.read_reconstruction()["data"]["reconstruction_sha256"]
+    assert current == _confirmed_digest(second)
+    admitted = contour.confirm_reconstruction(current.upper())
+    assert admitted["ok"] is True and current in admitted["detail"], admitted
+    assert contour.entry()["reconstruction_confirmation"] == {
+        "confirmer": PARENT, "reconstruction_sha256": current}
+    assert _child_submits(contour)["ok"] is True
+
+
+def test_the_two_readers_of_a_confirmation_agree_after_a_restatement(contour):
+    """`sub_plan.read` + `reconstruction_confirmed` (the dispatch side) and the live check of the
+    method refusal (the child's submission side) answer alike at each point of the sequence."""
+    assert contour.submit(reviewed=False)["ok"] is True
+
+    def readers() -> tuple[bool, bool]:
+        record = sub_plan.read(contour.store.load(PARENT), 1, contour.store)
+        return sub_plan.reconstruction_confirmed(record), not _refusals(contour)
+
+    assert readers() == (True, True)
+    assert _child_states(contour, RECONSTRUCTION + " and the suite stays green")["ok"] is True
+    assert readers() == (False, False), "a restatement unconfirms it for both readers"
+    assert contour.confirm_reconstruction()["ok"] is True
+    assert readers() == (True, True)
+
+
+def _own_replan(contour, method: str):
+    """`replan --plan` of a plan stating `method`, through the channel a linked child has: (exit
+    code, JSON body, stderr)."""
+    return contour.own("replan", "--plan", contour.write(contour.text(method)))
+
+
+def _stored_method(contour) -> str:
+    return sub_plan.read(contour.store.load(PARENT), 1, contour.store).method
+
+
+def test_replan_after_restatement_refreshes_engine_fields_not_refused(contour, monkeypatch):
     """A replan carries the stored engine fields into the new record; the live ones may have moved
-    on since (a restatement after the confirmation), and that is not a plan file stating them."""
+    on since (a restatement after the confirmation), and that is not a plan file stating them.
+    What a replan that moves the method meets after a restatement is the confirmation of the
+    restated text: refused before it, stored after it. (The user's authorization of a plan edit
+    is a gate of its own, switched off here as in the other replan tests.)"""
+    monkeypatch.setenv("AGENTCTL_REPLAN_AUTHORIZATION", "0")
     assert contour.submit(reviewed=False)["ok"] is True
     restated = RECONSTRUCTION + " and the suite stays green"
     assert _child_states(contour, restated)["ok"] is True
@@ -1342,10 +1421,40 @@ def test_replan_after_restatement_refreshes_engine_fields_not_refused(contour):
 
     with pytest.raises(sub_plan.SubPlanError, match="engine did not write"):
         sub_plan.record_carried_by(child, replan_doc(), contour.store)
-    sub_plan.record_carried_by(child, replan_doc(), contour.store, engine_fields_carried=True)
-    refreshed = sub_plan.SubPlanRecord.from_dict(next(iter(child.sub_plan_records.values())))
-    assert refreshed.reconstruction == restated
-    assert not sub_plan.reconstruction_confirmed(refreshed), "the restatement is still unconfirmed"
+
+    original = _stored_method(contour)
+    moved = "split it differently"
+    code, body, err = _own_replan(contour, moved)
+    said = json.dumps(body) + err
+    assert "not the executor's to apply" in said and "replan after" in said, (code, body, err)
+    assert CONFIRMATION_VERB in said and "--reconstruction-sha256" in said
+    assert _stored_method(contour) == original, "the method nobody confirmed was not stored"
+    assert sub_plan.stored_reconstruction(contour.child_state(), 1) == restated
+
+    # the way on, walked: the parent reads the restated text, confirms its digest, the replan is taken
+    read = contour.read_reconstruction()
+    assert read["ok"] is False and read["data"]["reconstruction"] == restated
+    assert contour.confirm_reconstruction()["ok"] is True
+    code, body, err = _own_replan(contour, moved)
+    assert code == 0 and body.get("ok") is True, (code, body, err)
+    assert _stored_method(contour) == moved
+    refreshed = sub_plan.read(contour.store.load(PARENT), 1, contour.store)
+    assert refreshed.reconstruction == restated and sub_plan.reconstruction_confirmed(refreshed)
+
+
+def test_replan_with_a_confirmed_reconstruction_still_works(contour, monkeypatch):
+    """Nothing was restated: the replan that moves the method meets no new refusal; and a replan
+    leaving the method as it is is no concern of the reconstruction even after a restatement."""
+    monkeypatch.setenv("AGENTCTL_REPLAN_AUTHORIZATION", "0")
+    assert contour.submit(reviewed=False)["ok"] is True
+    moved = "split it differently"
+    code, body, err = _own_replan(contour, moved)
+    assert code == 0 and body.get("ok") is True, (code, body, err)
+    assert _stored_method(contour) == moved
+
+    assert _child_states(contour, RECONSTRUCTION + " and the suite stays green")["ok"] is True
+    code, body, err = _own_replan(contour, moved)
+    assert code == 0 and body.get("ok") is True, (code, body, err)
 
 
 def test_frame_carrier_exempt_from_method_refusal(home_store, venued_fixtures_dir, tmp_path):
@@ -1412,7 +1521,7 @@ def test_replan_lowering_declared_size_is_description_change(tmp_path):
 
 _GATES = ("brief refusal", "presentation blocker", "resource-approval start refusal",
           "estimate start refusal", "stage-resources approval", "resource approval",
-          "approval writer", "lazy-below-line check", "method refusal")
+          "approval writer", "lazy-below-line check", "method refusal", "estimate-correct")
 
 
 def _gates_engaged(store, tmp_path, fixtures_dir, minutes) -> dict:
@@ -1433,7 +1542,15 @@ def _gates_engaged(store, tmp_path, fixtures_dir, minutes) -> dict:
     writes.stage(1).lazy = False
     cli_approval._write_stage_approvals(writes, store, by_agent=False)
     below = "below the size line"
+    corrected = store.load(PARENT)
+    corrected.session_id = "estimate-probe"
+    sub_plan.agree_copy(corrected, 1, **sub_plan.figure_of(10, None), basis="agreed first figure",
+                        author=PARENT, agreer=PARENT, authority="agent", user_approved=None)
+    store.save(corrected)
     return {
+        "estimate-correct": "has no sub-plan record with an estimate" in cli_approval.cmd_estimate_correct(
+            Namespace(session="estimate-probe", stage=1, minutes=12.0, usd=None, basis="the figure moved",
+                      by="agent"), store=store).detail,
         "brief refusal": brief_order.resolve_size(
             stage=stage, declared_size=None, size_flags=(), thr=Thresholds()).above,
         "presentation blocker": bool(gates.unplanned_stage_blockers(bare, plan_path, store=store)),

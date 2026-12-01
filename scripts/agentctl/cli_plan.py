@@ -135,12 +135,14 @@ from .cli_common import (
 from .cli_order import _order_draft_violations, _planning_estimate_refusal
 
 
-def _method_before_reconstruction_blockers(state: SessionState, doc, store: StateStore) -> list[str]:
+def _method_before_reconstruction_blockers(state: SessionState, doc, store: StateStore,
+                                           *, act: str = "submit the method") -> list[str]:
     """The refusal of a linked child's method (the means, method or procedure its sub-plan record
     states) for a stage above the size line while the reconstruction of the order handed to it
     is unrecorded or not confirmed by the session that ordered the stage. A pushed frame, a plan
     without a record, a stage at or below the line, and a parent that cannot be read are not
-    refused here."""
+    refused here. `act` names what the caller does once the confirmation is there (`submit-plan`
+    submits the method; a replan applies a moved one)."""
     record = doc.meta.sub_plan
     link = state.parent_link or {}
     if (record is None or record.stage <= 0 or state.plan_stack or not link.get("parent_session")
@@ -161,11 +163,12 @@ def _method_before_reconstruction_blockers(state: SessionState, doc, store: Stat
         return [f"stage {record.stage} is above the size line and its method is submitted before "
                 f"the reconstruction of the order handed to it is recorded: state it first with "
                 f"`{sub_plan.RECONSTRUCTION_WRITER} <text>` (what the order asks, in your own words), "
-                f"have the session that ordered the stage confirm it, then submit the method"]
+                f"have the session that ordered the stage confirm it, then {act}"]
     return [f"stage {record.stage} is above the size line and the reconstruction of its order is "
             f"not confirmed by the session that ordered it (or was changed after it confirmed): "
-            f"that session runs `{sub_plan.CONFIRMATION_WRITER} --stage {record.stage}`; "
-            f"submit the method after"]
+            f"that session reads it with `{sub_plan.CONFIRMATION_WRITER} --stage {record.stage}` "
+            f"and confirms the text it read with `--reconstruction-sha256 <digest>`; "
+            f"{act} after"]
 
 
 def _loop_self_check(state: SessionState, thresholds: Thresholds) -> dict | None:
@@ -768,8 +771,9 @@ def cmd_plan(args, *, store: StateStore, runner: Runner | None = None) -> Direct
             store.save(state)
             return Directive(
                 True, state.node, "await_plan",
-                f"the reconstruction of stage {stage_index} is recorded; the parent confirms it with "
-                f"`{sub_plan.CONFIRMATION_WRITER}`, then submit-plan carries the method")
+                f"the reconstruction of stage {stage_index} is recorded; the parent reads it and "
+                f"confirms the text it read with `{sub_plan.CONFIRMATION_WRITER} --reconstruction-sha256 "
+                f"<digest>`, then submit-plan carries the method")
     state.node = transition(state.node, "plan")
     state.log("plan")
     store.save(state)

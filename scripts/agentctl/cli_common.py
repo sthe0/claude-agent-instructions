@@ -4367,6 +4367,8 @@ _DO_NOT_WRAP_ROWS: tuple[tuple[str, tuple[str, ...], str], ...] = (
      "the escape is --note, which is RESOLVE"),
     ("reviewer", ("plan-review", "stage-review", "code-review"), "reviewer name"),
     ("plan_digest", ("plan-review",), "sha256 the review binds to"),
+    ("reconstruction_sha256", ("approve-stage-resources",),
+     "sha256 of the reconstruction text the parent read — a digest, not narrative"),
     ("transcript", ("plan-review",), "path to the reviewer's transcript — a file path, not narrative"),
     ("scope", ("plan-review", "risk-accept"), "'' or 'stage:<n>' or 'topo:<pair-or-unit>' — the review's binding, not narrative"),
     ("concern_ids", ("plan-review",),

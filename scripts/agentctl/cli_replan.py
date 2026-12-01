@@ -1376,6 +1376,10 @@ def _replan_submission_gates(ctx: _ReplanContext) -> Directive | None:
     routing = gates.replan_routing_blockers(
         state, routed_old, new, tier, product_only=baseline is None, classes=classes)
     routing += sub_plan.replan_record_blockers(state, new, store)
+    if sub_plan.method_moved(state, new):
+        from . import cli_plan
+        routing += cli_plan._method_before_reconstruction_blockers(
+            state, new, store, act="replan")
     _log_gate(state, "replan_routing", routing, passed=not routing)
     if routing:
         return Directive(False, state.node, "replan",
