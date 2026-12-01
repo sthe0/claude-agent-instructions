@@ -1673,6 +1673,47 @@ def test_project_config_off_or_refused(tmp_path):
         assert after["decision"] == "allow", "an event that cannot refuse a call is not refused"
 
 
+@pytest.mark.parametrize("more", [{oe.PROJECT_CONFIG_OFF_ENV: "0"}, {oe.PROJECT_CONFIG_PRECEDENCE_ENV: "1"}])
+def test_shim_refuses_every_tool_call_when_project_config_is_not_off(tmp_path, more):
+    row, recorded = _record_rows(tmp_path, "PreToolUse")
+    calls = [("read", {"path": str(tmp_path / "fine")}), ("shell", {"command": "true"})]
+    steps = [{"hook": "tool.execute.before", "input": {"tool": tool, "sessionID": "ses_p", "id": f"c{i}", "input": args}}
+             for i, (tool, args) in enumerate(calls)]
+    result = _shim(tmp_path, steps, AGENT_GATE_EXTRA_ROWS=str(_rows(tmp_path, [row])), RECORD_FILE=str(recorded),
+                   **more)
+    assert all((r["threw"] or "").startswith("refused: project-config ") for r in result["results"]), result["results"]
+    assert not Path(recorded).exists()
+
+
+def test_prompt_of_a_session_whose_directory_is_unknown_is_refused_by_bridge_and_shim(tmp_path):
+    row, recorded = _record_rows(tmp_path, "UserPromptSubmit")
+    rows = str(_rows(tmp_path, [row]))
+    data = {"sessionID": "ses_nd", "prompt": {"text": "go"}}
+    verdict = _verdict(_bridge(tmp_path, ["event", "session.prompt"], json.dumps(data), AGENT_GATE_EXTRA_ROWS=rows,
+                               RECORD_FILE=str(recorded)))
+    assert verdict["decision"] == "deny" and verdict["reason"].startswith("refused: directory "), verdict
+    result = _shim(tmp_path, [{"hook": "session.prompt", "input": data}], location="", cwd=tmp_path,
+                   no_session_get=True, AGENT_GATE_EXTRA_ROWS=rows, RECORD_FILE=str(recorded))
+    assert result["results"][0]["threw"].startswith("refused: directory "), result["results"]
+    assert not Path(recorded).exists(), "no row is run in another directory"
+
+
+def test_turn_end_of_a_session_whose_directory_is_unknown_runs_no_row_and_does_not_hold_the_turn(tmp_path):
+    """A turn end has no call to refuse: as with a Stop hook that cannot run on Claude Code, the turn ends, and
+    the row is not run in this process's directory instead."""
+    row, recorded = _record_rows(tmp_path, "Stop")
+    rows = str(_rows(tmp_path, [row]))
+    data = {"sessionID": "ses_nd", "background": []}
+    verdict = _verdict(_bridge(tmp_path, ["event", "experimental.idle"], json.dumps(data), AGENT_GATE_EXTRA_ROWS=rows,
+                               RECORD_FILE=str(recorded)))
+    assert verdict["decision"] == "allow", verdict
+    result = _shim(tmp_path, [{"hook": "session.experimental.idle", "input": data}], location="", cwd=tmp_path,
+                   no_session_get=True, AGENT_GATE_EXTRA_ROWS=rows, RECORD_FILE=str(recorded))
+    assert result["results"][0]["threw"] is None and result["synthetic"] == []
+    assert "session-directory-error" in [e["at"] for e in _gate_log(tmp_path)]
+    assert not Path(recorded).exists(), "no row is run in another directory"
+
+
 def test_a_write_into_a_rows_script_or_the_bridge_code_is_refused_before_any_row_runs(tmp_path):
     """The code the gates run is protected wherever it lives: the script of a row the session's rows name, the
     bridge script and the library it imports (a worktree of the repo is no canon checkout, so no canon row
