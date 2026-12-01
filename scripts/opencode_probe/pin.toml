@@ -6,6 +6,12 @@ suite_sha256 = "9290dc3b34a391d523d7f994d9be03c5c1623717edbcd93d0589192b4e299552
 run = "20261201T084501Z"
 record_sha256 = "fb81273056996780ed24cab1301ad7d2a1c98dd8a6d3563f9c13d13c0f01c16d"
 
+[last_pass.child]
+version = "2.3.2"
+suite_sha256 = "4a321fdf57897da76812a48a1c9a2cb292d9f477fcc108a3641c5cb42407fc2b"
+run = "20261201T202118Z"
+record_sha256 = "ac2d4edabd2f3bfdc1cff80bdaa2f30ec2631e0ca769f9f2327c359d7346dc5a"
+
 [last_pass.mechanisms]
 version = "2.3.2"
 suite_sha256 = "9669578da15de85110471dbd442d73d5094a5bd0aeba8113e477df322bb76dbe"
