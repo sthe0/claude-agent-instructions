@@ -1,0 +1,692 @@
+"""A specialist spawn under the OpenCode host.
+
+Under the OpenCode host `spawn-specialist.py` starts the child as an `opencode run` process and never
+as a `claude -p` one; it gives it exactly the stage's grants per axis, the credential deny set and the
+spawn's own hook rows, and when a precondition is missing it refuses with a named reason and starts
+nothing. A test here that reaches the spawner reaches it as a subprocess, the way a coordinator launches
+it, with recording stand-ins for `claude` and `opencode` first on PATH, a scratch home, a scratch
+integration directory and a scratch probe-state directory; what a spawn did is read from what the
+stand-ins recorded, the spawner's exit and stderr and the cost ledger it wrote. The Claude-host command
+line is compared with the golden ones in `fixtures/spawn_golden/`; the rows of
+`fixtures/spawn_equivalence.toml` tie each item a Claude child receives to its OpenCode counterpart.
+"""
+from __future__ import annotations
+
+import fnmatch
+import json
+import re
+import subprocess
+import sys
+import tomllib
+from pathlib import Path
+
+import pytest
+
+SCRIPTS = Path(__file__).resolve().parent.parent
+REPO = SCRIPTS.parent
+SPAWNER = SCRIPTS / "spawn-specialist.py"
+FIXTURES = Path(__file__).resolve().parent / "fixtures"
+GOLDEN = FIXTURES / "spawn_golden"
+EQUIVALENCE = FIXTURES / "spawn_equivalence.toml"
+PIN = SCRIPTS / "opencode_probe" / "pin.toml"
+SPECIALIZATIONS = REPO / "skills" / "specializations"
+HARNESS_MARKER = "probe-run"
+CLAUDE_MARK = "claude-launched"
+OPENCODE_RECORD = "opencode-record.json"
+CONFIG_MARKER = "=== opencode config (not written) ==="
+CREDENTIAL_ACTIONS = ("read", "edit", "glob", "grep", "webfetch")
+EXTRA_ROWS_ENV = "AGENT_GATE_EXTRA_ROWS"
+OWN_ENV = "AGENTCTL_OWN_SESSION"
+HANDOFF_ENV = "AGENTCTL_NORM_HANDOFF"
+PARENT = "parent-s"
+
+FAKE_OPENCODE = """#!{python}
+import json, os, sys
+from pathlib import Path
+
+args = sys.argv[1:]
+if "--version" in args:
+    print("opencode v" + {version!r})
+    sys.exit(0)
+config = Path(os.environ["OPENCODE_CONFIG"])
+rows = Path(os.environ[{rows_env!r}]) if os.environ.get({rows_env!r}) else None
+agent = args[args.index("--agent") + 1] if "--agent" in args else ""
+name = {record!r} if agent.startswith("specialist-") else "single-call-" + {record!r}
+(Path(os.environ["FAKE_RECORD"]) / name).write_text(json.dumps({{
+    "argv": args,
+    "stdin": sys.stdin.read(),
+    "env": dict(os.environ),
+    "config": json.loads(os.environ["OPENCODE_CONFIG_CONTENT"]) if os.environ.get("OPENCODE_CONFIG_CONTENT") else None,
+    "config_file": json.loads(config.read_text()) if config.is_file() else None,
+    "extra_rows": rows.read_text() if rows is not None and rows.is_file() else None,
+}}))
+print(json.dumps({{"type": "text", "sessionID": "ses_fake", "part": {{"text": "COMPLETED: fake child"}}}}))
+"""
+FAKE_CLAUDE = "#!/bin/sh\necho \"$@\" >> \"$FAKE_RECORD/" + CLAUDE_MARK + "\"\nexit 97\n"
+
+
+def pinned_version() -> str:
+    return str(tomllib.loads(PIN.read_text(encoding="utf-8"))["version"])
+
+
+def write_child_record(state: Path, *, suite_sha256: str | None = None, status: str = "pass",
+                       version: str | None = None) -> Path:
+    """A child-phase probe record under `state`: every case of the phase with `status`, for the
+    phase hash of this tree unless `suite_sha256` names another."""
+    from opencode_probe import core, record
+
+    phase = core.get_phase("child")
+    body = {"schema": record.SCHEMA, "phase": "child", "version": version or pinned_version(),
+            "suite_sha256": suite_sha256 or core.phase_hash(phase),
+            "cases": {info.case_id: {"status": status} for info in core.phase_cases(phase)}}
+    directory = state / "runs" / "20261201T000000Z"
+    directory.mkdir(parents=True, exist_ok=True)
+    (directory / "record.json").write_text(json.dumps(body), encoding="utf-8")
+    return directory / "record.json"
+
+
+class World:
+    """A scratch machine: a home with an agent home, an integration directory with the gate shim
+    installed, a probe-state directory, a work directory and the two stand-in binaries. With
+    `harness` the agent home lies in a probe harness run root; without it the spawn needs a current
+    child-phase probe record, which `record` writes."""
+
+    def __init__(self, root: Path, *, harness: bool = True, record: bool = False, shim: bool = True,
+                 provider: bool = True, version: str | None = None, credential_file: Path | None = None,
+                 binary: bool = True):
+        self.root = root
+        self.home = root / "home"
+        self.home.mkdir(parents=True)
+        self.state = root / "state"
+        self.state.mkdir()
+        parent = self.state / "runs" / "root.scratch" if harness else root
+        parent.mkdir(parents=True, exist_ok=True)
+        if harness:
+            (parent / HARNESS_MARKER).write_text("probe run root\n", encoding="utf-8")
+        if record:
+            write_child_record(self.state)
+        self.agent_home = parent / "agent-home"
+        self.agent_home.mkdir()
+        skills = self.agent_home / "skills"
+        skills.mkdir()
+        for source in (REPO / "skills", SPECIALIZATIONS):
+            for entry in source.iterdir():
+                if entry.is_dir() and not (skills / entry.name).exists():
+                    (skills / entry.name).symlink_to(entry)
+        self.integration = root / "integration"
+        if shim:
+            (self.integration / "agent-gates").mkdir(parents=True)
+            (self.integration / "agent-gates" / "agent-gates.ts").write_text("// gate shim\n", encoding="utf-8")
+        else:
+            self.integration.mkdir()
+        lines = []
+        if provider:
+            lines.append('opencode-provider = { id = "stub", base_url = "http://127.0.0.1:1/v1" }')
+        lines += [f'opencode-model-{tier} = "stub/m1"' for tier in ("low", "medium", "high")]
+        if credential_file is not None:
+            lines.append(f'opencode-credential-file = "{credential_file}"')
+        (self.agent_home / "opencode.local.toml").write_text("\n".join(lines) + "\n", encoding="utf-8")
+        self.bin = root / "bin"
+        self.bin.mkdir()
+        self.records = root / "records"
+        self.records.mkdir()
+        if binary:
+            self._stand_in("opencode", FAKE_OPENCODE.format(
+                python=sys.executable, version=version or pinned_version(), record=OPENCODE_RECORD,
+                rows_env=EXTRA_ROWS_ENV))
+        self._stand_in("claude", FAKE_CLAUDE)
+        self.workdir = root / "work"
+        self.workdir.mkdir()
+        self.plan = root / "plan.md"
+        self.plan.write_text("# Plan\n\n1. **<<this step>>** do the step.\n", encoding="utf-8")
+
+    def _stand_in(self, name: str, text: str) -> None:
+        path = self.bin / name
+        path.write_text(text, encoding="utf-8")
+        path.chmod(0o755)
+
+    @property
+    def env(self) -> dict:
+        return {
+            "HOME": str(self.home),
+            "PATH": f"{self.bin}:/usr/bin:/bin",
+            "CLAUDE_AGENT_HOME": str(self.agent_home),
+            "AGENT_OPENCODE_HOME": str(self.integration),
+            "AGENT_OPENCODE_PROBE_STATE": str(self.state),
+            "FAKE_RECORD": str(self.records),
+            "AGENTCTL_CHILD_LINKING": "0",
+        }
+
+    def spawn(self, kind: str = "developer", *extra: str, host: str | None = "opencode",
+              dry_run: bool = False) -> subprocess.CompletedProcess:
+        argv = [sys.executable, str(SPAWNER), "--kind", kind, "--plan", str(self.plan),
+                "--done-criterion", "the child returns a marker", "--criterion-type", "measurable",
+                "--effort", "medium", "--workdir", str(self.workdir),
+                "--allow-child-outside-project", "scratch world"]
+        if host is not None:
+            argv += ["--runtime-host", host]
+        if "--model" not in extra:
+            argv += ["--model", "stub/m1"]
+        if dry_run:
+            argv.append("--dry-run")
+        argv += list(extra)
+        return subprocess.run(argv, env=self.env, cwd=self.root, capture_output=True, text=True, timeout=240)
+
+    def opencode_record(self) -> dict | None:
+        path = self.records / OPENCODE_RECORD
+        return json.loads(path.read_text(encoding="utf-8")) if path.is_file() else None
+
+    def claude_launched(self) -> bool:
+        return (self.records / CLAUDE_MARK).exists()
+
+    def ledger(self) -> list[dict]:
+        path = self.home / ".local" / "log" / "claude-spawn-costs.jsonl"
+        if not path.is_file():
+            return []
+        return [json.loads(line) for line in path.read_text(encoding="utf-8").splitlines() if line.strip()]
+
+
+@pytest.fixture
+def world(tmp_path):
+    return World(tmp_path)
+
+
+def dry_config(done: subprocess.CompletedProcess) -> dict:
+    """The inline OpenCode config a dry-run spawn prints."""
+    assert done.returncode == 0, f"dry run failed: rc={done.returncode} stderr={done.stderr[-600:]!r}"
+    assert CONFIG_MARKER in done.stdout, f"no OpenCode config in the dry run: {done.stdout[-400:]!r}"
+    return json.loads(done.stdout.split(CONFIG_MARKER, 1)[1].lstrip("\n").splitlines()[0])
+
+
+def agent_entries(config: dict, kind: str = "developer") -> list[dict]:
+    return config["agents"][f"specialist-{kind}"]["permissions"]
+
+
+def allows(entries: list[dict], action: str) -> list[dict]:
+    return [e for e in entries if e["action"] == action and e["effect"] == "allow"]
+
+
+def assert_refused(world: World, code: str, *extra: str) -> None:
+    done = world.spawn("developer", *extra)
+    assert done.returncode == 4, f"BEHAVIOUR: rc={done.returncode} stderr={done.stderr[-500:]!r}"
+    assert f"({code})" in done.stderr, f"BEHAVIOUR: the refusal does not name `{code}`: {done.stderr[-500:]!r}"
+    assert "no Claude child is started" in done.stderr
+    assert not world.claude_launched(), "a refused OpenCode spawn fell back to claude"
+    assert world.opencode_record() is None, "a refused spawn launched opencode"
+    rows = [r for r in world.ledger() if r.get("event") == "refused"]
+    assert rows and rows[-1].get("reason") == f"opencode-{code}" and rows[-1].get("host") == "opencode", rows
+
+
+# --- the launch ------------------------------------------------------------------------
+
+
+def test_spawn_under_opencode_launches_opencode_no_claude(world):
+    done = world.spawn("developer")
+    assert done.returncode == 0, f"BEHAVIOUR: rc={done.returncode} stderr={done.stderr[-600:]!r}"
+    assert not world.claude_launched(), "BEHAVIOUR: a claude process was started under the OpenCode host"
+    seen = world.opencode_record()
+    assert seen is not None, "BEHAVIOUR: opencode was not launched"
+    assert seen["argv"][:5] == ["run", "--standalone", "--auto", "--format", "json"]
+    assert seen["argv"][5:] == ["--model", "stub/m1", "--agent", "specialist-developer"]
+    assert "COMPLETED: fake child" in done.stdout
+    assert "the child returns a marker" in seen["stdin"]
+    assert "CLAUDE_CODE_SESSION_ID" not in seen["env"]
+    assert seen["env"]["AGENTCTL_RUNTIME_HOST"] == "opencode"
+    assert seen["config"] == seen["config_file"]
+
+
+def test_spawn_argv_matches_p7_shape(world):
+    world.spawn("thinker")
+    argv = world.opencode_record()["argv"]
+    assert argv == ["run", "--standalone", "--auto", "--format", "json", "--model", "stub/m1",
+                    "--agent", "specialist-thinker"]
+
+
+def test_child_single_calls_launch_opencode_not_claude(world, monkeypatch):
+    world.spawn("developer")
+    child_env = world.opencode_record()["env"]
+    assert child_env["AGENTCTL_RUNTIME_HOST"] == "opencode"
+    from lib import host_llm
+
+    for name in ("CLAUDE_CODE_SESSION_ID", "AGENTCTL_RUNTIME_HOST"):
+        monkeypatch.delenv(name, raising=False)
+    monkeypatch.setenv("AGENTCTL_RUNTIME_HOST", child_env["AGENTCTL_RUNTIME_HOST"])
+    assert host_llm.bound_host() == "opencode"
+    assert Path(host_llm.binary_for(host_llm.bound_host())).name == "opencode"
+
+
+def test_stub_spawn_under_scratch_home_passes(tmp_path):
+    scratch = World(tmp_path, harness=False, record=True)
+    done = scratch.spawn("developer")
+    assert done.returncode == 0, done.stderr[-600:]
+    assert scratch.opencode_record() is not None and not scratch.claude_launched()
+
+
+def test_no_provider_under_scratch_home_refused(tmp_path):
+    assert_refused(World(tmp_path, harness=False, record=True, provider=False), "no-provider")
+
+
+# --- preflight ------------------------------------------------------------------------
+
+
+def test_preflight_refuses_no_binary(tmp_path):
+    assert_refused(World(tmp_path, binary=False), "no-binary")
+
+
+def test_preflight_refuses_version_not_pin(tmp_path):
+    assert_refused(World(tmp_path, version="0.0.1"), "version-not-pin")
+
+
+def test_preflight_refuses_not_installed(tmp_path):
+    assert_refused(World(tmp_path, shim=False), "not-installed")
+
+
+def test_preflight_refuses_no_probe_record(tmp_path):
+    assert_refused(World(tmp_path, harness=False), "no-probe-record")
+
+
+def test_preflight_refuses_no_provider(tmp_path):
+    assert_refused(World(tmp_path, provider=False), "no-provider")
+
+
+def test_preflight_refuses_no_credentials(tmp_path):
+    assert_refused(World(tmp_path, credential_file=tmp_path / "missing-key.txt"), "no-credentials")
+
+
+def test_preflight_refuses_no_model(tmp_path):
+    assert_refused(World(tmp_path), "no-model", "--model", "sonnet")
+
+
+def test_refused_spawn_row_written(tmp_path):
+    scratch = World(tmp_path, shim=False)
+    scratch.spawn("developer")
+    rows = [r for r in scratch.ledger() if r.get("event") == "refused"]
+    assert len(rows) == 1
+    assert rows[0]["reason"] == "opencode-not-installed" and rows[0]["kind"] == "developer"
+    assert "agent-gates.ts" in rows[0]["detail"]
+
+
+def test_refuses_without_current_probe_no_claude(tmp_path):
+    scratch = World(tmp_path, harness=False)
+    done = scratch.spawn("developer")
+    assert done.returncode == 4 and "no-probe-record" in done.stderr
+    assert not scratch.claude_launched() and scratch.opencode_record() is None
+
+
+def test_child_subject_files_stale_child_record(tmp_path):
+    """A record of another phase hash (a subject file of the phase changed since) or with a case that is not
+    accepted is no record for this tree."""
+    from lib import opencode_spawn
+    from opencode_probe import core
+
+    state = tmp_path / "state"
+    assert "no `child` probe record" in opencode_spawn.probe_record_problem(state, pinned_version())
+    write_child_record(state, suite_sha256="0" * 64)
+    assert "no `child` probe record" in opencode_spawn.probe_record_problem(state, pinned_version())
+    assert opencode_spawn.probe_record_problem(state, "9.9.9") is not None
+    current = write_child_record(state)
+    assert opencode_spawn.probe_record_problem(state, pinned_version()) is None
+    subject = core.get_phase("child").subject_files
+    assert "scripts/lib/opencode_spawn.py" in subject and "scripts/spawn-specialist.py" in subject
+    current.unlink()
+    write_child_record(state, status="fail")
+    assert "not accepted" in opencode_spawn.probe_record_problem(state, pinned_version())
+
+
+def test_probe_record_waiver_confined_to_harness(tmp_path):
+    """Only an agent home inside a run root the probe harness made (`<state>/runs/root.*` carrying the harness
+    marker) skips the record check; a marker elsewhere, or a root without it, does not."""
+    from lib import opencode_spawn
+
+    state = tmp_path / "state"
+    root = state / "runs" / "root.a"
+    (root / "home").mkdir(parents=True)
+    assert opencode_spawn.harness_root_of(root / "home", state) is None
+    (root / HARNESS_MARKER).write_text("x\n", encoding="utf-8")
+    assert opencode_spawn.harness_root_of(root / "home", state) == root.resolve()
+    elsewhere = tmp_path / "elsewhere"
+    (elsewhere / "home").mkdir(parents=True)
+    (elsewhere / HARNESS_MARKER).write_text("x\n", encoding="utf-8")
+    assert opencode_spawn.harness_root_of(elsewhere / "home", state) is None
+    nested = state / "other" / "root.b"
+    (nested / "home").mkdir(parents=True)
+    (nested / HARNESS_MARKER).write_text("x\n", encoding="utf-8")
+    assert opencode_spawn.harness_root_of(nested / "home", state) is None
+
+
+# --- grants to permissions ------------------------------------------------------------
+
+
+def test_grants_to_permissions_per_axis_both_directions(world):
+    config = dry_config(world.spawn("developer", dry_run=True))
+    top, agent = config["permissions"], agent_entries(config)
+    assert top[0] == {"action": "*", "resource": "*", "effect": "deny"}
+    assert not [e for e in top if e["effect"] == "allow"], "the top level allows something"
+    shell = {e["resource"] for e in allows(agent, "shell")}
+    assert {"ls", "ls *", "git status", "git status *"} <= shell, "the allowed shell commands are not mapped"
+    assert not shell & {"*", "rm", "rm *", "curl *"}
+    assert {"*", "."} <= {e["resource"] for e in allows(agent, "edit")}, "acceptEdits does not open edits of the workdir"
+    assert {"*", "."} <= {e["resource"] for e in allows(agent, "read")}
+    plans_denied = [e["resource"] for e in agent if e["action"] == "edit" and e["effect"] == "deny"
+                    and e["resource"].endswith("/plans")]
+    plans_read = [e["resource"] for e in allows(agent, "read") if e["resource"].endswith("/plans")]
+    assert plans_denied and plans_read, "the plans directory is not read-only for the child"
+    assert plans_denied[0] in {e["resource"] for e in allows(agent, "external_directory")} | set(plans_read)
+    outside = {e["action"] for e in agent if e["effect"] == "allow"} - {"read", "glob", "grep", "edit", "shell",
+                                                                        "external_directory"}
+    assert not outside, f"allowed beyond the granted axes: {outside}"
+
+
+def test_read_only_set_denies_edit_limits_shell(world):
+    config = dry_config(world.spawn("thinker", dry_run=True))
+    agent = agent_entries(config, "thinker")
+    assert not allows(agent, "edit"), "a read-only kind may edit"
+    assert allows(agent, "read")
+    wide = [e for e in allows(agent, "shell") if e["resource"] in ("*", "**")]
+    assert not wide and allows(agent, "shell"), "the shell is not limited to the granted commands"
+    assert config["permissions"][0] == {"action": "*", "resource": "*", "effect": "deny"}
+
+
+def test_no_blanket_allow_or_bypass_emitted(world):
+    from lib import opencode_spawn
+
+    for kind in ("developer", "thinker"):
+        done = world.spawn(kind, dry_run=True)
+        assert opencode_spawn.find_blanket_allow(dry_config(done)) == []
+        command = done.stdout.split("=== command (not executed) ===", 1)[1].splitlines()[1]
+        assert "dangerously" not in command and "bypass" not in command
+    assert opencode_spawn.find_blanket_allow(
+        {"permissions": [{"action": "*", "resource": "*", "effect": "allow"}]})
+    assert opencode_spawn.find_blanket_allow(
+        {"agents": {"a": {"permissions": [{"action": "shell", "resource": "*", "effect": "allow"}]}}})
+    assert not opencode_spawn.find_blanket_allow(
+        {"agents": {"a": {"permissions": [{"action": "read", "resource": "*", "effect": "allow"},
+                                          {"action": "shell", "resource": "*", "effect": "deny"}]}}})
+
+
+def test_tools_without_probe_evidence_switched_off():
+    from lib import opencode_spawn
+
+    plan = opencode_spawn.permission_config(
+        "default", "/w", [], ["WebFetch(domain:example.org)", "mcp__srv__tool", "Bash(*)", "Read", "Bash(ls:*)"],
+        ["Task(x)"], [])
+    assert plan.unmapped == ["allow: WebFetch(domain:example.org)", "allow: mcp__srv__tool", "allow: Bash(*)",
+                             "allow: Read", "deny: Task(x)"]
+    assert {e["action"] for e in plan.agent if e["effect"] == "allow"} <= {"read", "glob", "grep", "shell"}
+
+
+def test_working_directory_paths_take_opencode_resource_forms():
+    from lib import opencode_spawn
+
+    plan = opencode_spawn.permission_config("acceptEdits", "/w", ["/o"], ["Read(//p/q/**)"], [], ["/w/cred.txt"])
+    agent = plan.agent
+    inside = {(e["action"], e["resource"]) for e in agent if e["effect"] == "allow"}
+    assert {("read", "*"), ("read", "."), ("edit", "*"), ("edit", ".")} <= inside
+    assert ("external_directory", "/o/*") in inside and ("read", "/o") in inside
+    assert ("external_directory", "/p/q/*") in inside
+    denied = {(e["action"], e["resource"]) for e in agent if e["effect"] == "deny"}
+    assert {(a, r) for a in opencode_spawn.CREDENTIAL_PATH_ACTIONS for r in ("cred.txt", "cred.txt/*",
+                                                                             "/w/cred.txt")} <= denied
+    assert not [e for e in agent if e["action"] == "external_directory" and e["effect"] == "deny"]
+    assert agent[-len(plan.base) + 1:] == plan.base[1:] and plan.base[0]["effect"] == "deny"
+
+
+# --- credentials ----------------------------------------------------------------------
+
+
+@pytest.fixture
+def credential_world(tmp_path):
+    secret = tmp_path / "secret-key.txt"
+    secret.write_text("k\n", encoding="utf-8")
+    return World(tmp_path, credential_file=secret), secret.resolve()
+
+
+def test_emitted_deny_contains_configured_credential_file(credential_world):
+    scratch, secret = credential_world
+    config = dry_config(scratch.spawn("developer", dry_run=True))
+    named = {e["resource"] for e in config["permissions"] if e["effect"] == "deny"}
+    assert str(secret) in named and f"{secret}/*" in named
+    assert str(scratch.agent_home.resolve() / "opencode.local.toml") in named
+    assert str(scratch.integration.resolve() / "data" / "opencode" / "auth.json") in named
+
+
+def test_credential_deny_every_tool(credential_world):
+    scratch, secret = credential_world
+    config = dry_config(scratch.spawn("developer", dry_run=True))
+    for block in (config["permissions"], agent_entries(config)):
+        denied = {(e["action"], e["resource"]) for e in block if e["effect"] == "deny"}
+        for action in CREDENTIAL_ACTIONS:
+            assert (action, str(secret)) in denied and (action, f"{secret}/*") in denied, action
+        assert ("shell", f"*{secret}*") in denied
+    agent = agent_entries(config)
+    last_allow = max(i for i, e in enumerate(agent) if e["effect"] == "allow")
+    first_credential_deny = min(i for i, e in enumerate(agent) if e["resource"] == str(secret))
+    assert first_credential_deny > last_allow, "an allow comes after the credential deny, which would win"
+
+
+def test_credential_shell_forms_denied(credential_world):
+    scratch, secret = credential_world
+    config = dry_config(scratch.spawn("developer", dry_run=True))
+    patterns = [e["resource"] for e in agent_entries(config) if e["action"] == "shell" and e["effect"] == "deny"]
+    for command in (f"cat {secret}", f"cat < {secret}", f"grep -r x {secret}", f"base64 {secret} | head",
+                    f"python3 -c \"print(open('{secret}').read())\"", f"cp {secret} /tmp/x", f"head -n1 {secret}/.."):
+        assert any(fnmatch.fnmatchcase(command, p) for p in patterns), command
+
+
+# --- the equivalence table ------------------------------------------------------------
+
+
+def claude_items() -> set[str]:
+    """What a Claude child receives, read off the golden command lines: its flags and the keys of its settings."""
+    items = {"brief-on-stdin"}
+    for golden in sorted(GOLDEN.glob("*.cmd")):
+        text = golden.read_text(encoding="utf-8")
+        items |= {token for token in re.findall(r"(?<![\w'\"-])(--?[A-Za-z][\w-]*)", text.split("--settings", 1)[0])}
+        items |= {token for token in re.findall(r"(?<![\w'\"-])(--?[A-Za-z][\w-]*)", text.split("}}'", 1)[1])}
+        raw = re.search(r"--settings '(.*?)' --disallowedTools", text).group(1)
+        settings = json.loads(re.sub(r'(?<!")<WINDOW>(?!")', "0", raw))
+        items.add("--settings")
+        items |= {f"--settings.{key}" for key in settings if key != "permissions"}
+        items |= {f"--settings.permissions.{key}" for key in settings["permissions"]}
+    items.discard("--settings")
+    return items
+
+
+LINKED_ITEMS = {"--session-id", "AGENTCTL_NORM_HANDOFF", "settings.hooks.PreToolUse.resource-grant", "--resume"}
+
+
+def equivalence_rows() -> list[dict]:
+    return tomllib.loads(EQUIVALENCE.read_text(encoding="utf-8"))["item"]
+
+
+def observed(observe: dict, seen: dict) -> bool:
+    (kind, want), = observe.items()
+    if kind == "argv_has":
+        return want in seen["argv"]
+    if kind == "argv_pair":
+        return any(seen["argv"][i:i + 2] == want for i in range(len(seen["argv"])))
+    if kind == "env_key":
+        return want in seen["env"]
+    if kind == "stdin_contains":
+        return want in seen["stdin"]
+    if kind == "extra_rows_contains":
+        return want in (seen["extra_rows"] or "")
+    if kind == "config_has":
+        block = seen["config"]["permissions"] if want["where"] == "top" else agent_entries(seen["config"], want["kind"]) \
+            if "kind" in want else next(iter(seen["config"]["agents"].values()))["permissions"]
+        return any(all(e.get(k) == v for k, v in want.items() if k not in ("where", "kind")) for e in block)
+    if kind == "resume_flag":
+        from lib import opencode_spawn
+
+        return want in opencode_spawn.resume_argv("developer", "stub/m1", "ses_x")
+    raise AssertionError(f"unknown observable {kind}")
+
+
+def test_equivalence_table_complete(world):
+    rows = equivalence_rows()
+    named = {row["claude"] for row in rows}
+    missing = (claude_items() | LINKED_ITEMS) - named
+    assert not missing, f"items of a Claude child with no row in the equivalence table: {sorted(missing)}"
+    assert not named - (claude_items() | LINKED_ITEMS), "a row names an item no Claude child receives"
+    for row in rows:
+        assert row["status"] in ("mapped", "dropped"), row
+        if row["status"] == "dropped":
+            assert len(row.get("reason", "")) > 20 and "observe" not in row, row
+        else:
+            assert row.get("opencode") and row.get("observe"), row
+    world.spawn("developer")
+    seen = world.opencode_record()
+    assert seen is not None
+    for row in rows:
+        if row["status"] == "mapped" and row.get("when") != "linked":
+            assert observed(row["observe"], seen), f"no observable for {row['claude']}: {row['observe']}"
+
+
+# --- the Claude host -------------------------------------------------------------------
+
+
+def claude_dry_run_command(world: World, monkeypatch, capsys, kind: str, model: str, effort: str) -> str:
+    """The `claude -p` command line a Claude-host spawn would run, its machine-dependent parts replaced by
+    placeholders. The spawner is run in this process because a Claude-host spawn refuses a home that is not
+    the login home's own config root, which a scratch world is not."""
+    import importlib.util
+
+    spec = importlib.util.spec_from_file_location("spawn_specialist_claude_host", SPAWNER)
+    spawner = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(spawner)
+    for key, value in world.env.items():
+        monkeypatch.setenv(key, value)
+    monkeypatch.delenv("AGENTCTL_RUNTIME_HOST", raising=False)
+    monkeypatch.setattr(spawner, "config_root_refusal", lambda: None)
+    monkeypatch.setattr(spawner, "COST_LOG", world.home / "costs.jsonl")
+    rc = spawner.main(["--kind", kind, "--plan", str(world.plan), "--done-criterion", "d",
+                       "--criterion-type", "measurable", "--effort", effort, "--model", model,
+                       "--workdir", str(world.workdir), "--dry-run",
+                       "--allow-child-outside-project", "scratch world"])
+    out = capsys.readouterr()
+    assert rc == 0, out.err
+    marker = "=== command (not executed) ==="
+    command = out.out[out.out.index(marker):].splitlines()[1]
+    for real, placeholder in ((str(spawner.plans_dir().parent), "<AGENT_HOME>"),
+                              (str(world.workdir.resolve()), "<WORKDIR>"), (str(world.workdir), "<WORKDIR>"),
+                              (str(REPO), "<REPO>")):
+        command = command.replace(real, placeholder)
+    command = re.sub(r"--append-system-prompt-file \S+", "--append-system-prompt-file <SYSTEM_PROMPT_FILE>", command)
+    command = re.sub(r"--max-budget-usd \S+", "--max-budget-usd <CAP>", command)
+    return re.sub(r"\b207500\b", "<WINDOW>", command)
+
+
+def test_claude_host_spawn_argv_equals_golden(world, monkeypatch, capsys):
+    for kind, model, effort in (("developer", "sonnet", "low"), ("thinker", "opus", "high")):
+        command = claude_dry_run_command(world, monkeypatch, capsys, kind, model, effort)
+        assert command == (GOLDEN / f"{kind}.cmd").read_text(encoding="utf-8").strip(), kind
+
+
+# --- a spawn linked to its parent's stage ------------------------------------------------
+
+
+class OpenCodeLaunch:
+    """The launch a stubbed supervisor captured; `option("--session-id")` answers with the child's own
+    engine session, the only place a spawn under OpenCode carries it."""
+
+    def __init__(self, rc, cmd, env):
+        self.rc, self.cmd, self.env = rc, cmd, env
+
+    def option(self, name: str):
+        return (self.env or {}).get(OWN_ENV) if name == "--session-id" else None
+
+
+@pytest.fixture
+def linked(tmp_path, monkeypatch):
+    from test_child_contour_e2e import Scene
+    from test_child_contour_gate import _Launched, _load_spawn
+
+    class OpenCodeScene(Scene):
+        def _spawn(self):
+            world = World(self.tmp / "oc", record=True, harness=False)
+            for key, value in world.env.items():
+                if key not in ("HOME", "CLAUDE_AGENT_HOME", "AGENTCTL_CHILD_LINKING"):
+                    self.monkeypatch.setenv(key, value)
+            (self.agent_home / "opencode.local.toml").write_text(
+                (world.agent_home / "opencode.local.toml").read_text(encoding="utf-8"), encoding="utf-8")
+            work = self.tmp / "work"
+            work.mkdir()
+            spawn = _load_spawn()
+            briefs: list[str] = []
+            assemble = spawn.assemble_prompt
+
+            def recording_assemble(*args, **kwargs):
+                briefs.append(assemble(*args, **kwargs))
+                return briefs[-1]
+
+            def launch(cmd, env=None, **kw):
+                raise _Launched(list(cmd), dict(env or {}))
+
+            self.monkeypatch.setattr(spawn, "assemble_prompt", recording_assemble)
+            self.monkeypatch.setattr(spawn.proc_tree, "launch_supervised", launch)
+            argv = ["--kind", "developer", "--plan", self.parent_plan, "--stage-index", "1",
+                    "--done-criterion", "the stage's check passes", "--criterion-type", "measurable",
+                    "--complexity", "medium", "--effort", "medium", "--runtime-host", "opencode",
+                    "--session", PARENT, "--state-root", str(self.root), "--workdir", str(work)]
+            try:
+                launched = OpenCodeLaunch(spawn.main(argv), None, None)
+            except _Launched as stub:
+                launched = OpenCodeLaunch(None, stub.cmd, stub.env)
+            self.oc_world = world
+            return launched, (briefs[-1] if briefs else "")
+
+    return OpenCodeScene(tmp_path, monkeypatch)
+
+
+def linked_observation(scene) -> dict:
+    launch = scene.launch
+    env = launch.env
+    return {"argv": launch.cmd[1:], "env": env, "stdin": scene.prompt,
+            "config": json.loads(env["OPENCODE_CONFIG_CONTENT"]),
+            "extra_rows": Path(env[EXTRA_ROWS_ENV]).read_text(encoding="utf-8")}
+
+
+def test_child_links_own_contour(linked):
+    launch = linked.launch
+    assert Path(launch.cmd[0]).name == "opencode" and "--session-id" not in launch.cmd
+    assert launch.env[OWN_ENV] == linked.own_session and launch.env[HANDOFF_ENV]
+    assert "claude" not in {Path(token).name for token in launch.cmd}
+    seen = linked_observation(linked)
+    for row in equivalence_rows():
+        if row["status"] == "mapped" and row.get("when") == "linked":
+            assert observed(row["observe"], seen), f"linked: no observable for {row['claude']}"
+    own_script = str(SCRIPTS / "agentctl-own.py")
+    assert any(e["action"] == "shell" and e["effect"] == "allow" and own_script in e["resource"]
+               for e in agent_entries(seen["config"])), "the child may not run its own channel"
+
+
+def test_extra_rows_file_carries_resource_grant_hook(linked):
+    rows = tomllib.loads(linked_observation(linked)["extra_rows"])
+    (row,) = rows["row"]
+    assert row["event"] == "PreToolUse" and row["timeout_s"] > 0
+    assert Path(row["script"]).name == "hook-resource-grant-check.py" and Path(row["script"]).is_file()
+    for tool in ("Bash", "Edit", "Write", "Read"):
+        assert re.fullmatch(row["matcher"], tool), f"the grant check does not see {tool}"
+
+
+def test_opaque_credential_read_judged(linked):
+    """An opaque-code call reaches the bridge as the tool `execute`, which the gates know as `Bash`, the tool
+    the resource-grant row matches."""
+    from lib import opencode_events as oe
+
+    (row,) = tomllib.loads(linked_observation(linked)["extra_rows"])["row"]
+    for opencode_tool in ("shell", "execute", "edit", "write", "read"):
+        assert re.fullmatch(row["matcher"], oe.BUILTIN_TOOLS[opencode_tool]), opencode_tool
+
+
+def test_opencode_linked_child_passes_state_gate(linked):
+    found = re.search(r"Your plan file is `([^`]+)`", linked.prompt)
+    assert found, "the linked child's brief names no plan file of its own"
+    plan = found.group(1)
+    agent = agent_entries(linked_observation(linked)["config"])
+    assert {"action": "edit", "resource": plan, "effect": "allow"} in agent
+    linked.to_planning()
+    allowed = linked.edit(plan)
+    assert allowed.returncode == 0 and "deny" not in allowed.stdout, allowed.stdout
+    elsewhere = linked.edit(str(linked.venue / "production.py"))
+    assert "deny" in elsewhere.stdout, "a linked child's production edit passed at PLANNING"
