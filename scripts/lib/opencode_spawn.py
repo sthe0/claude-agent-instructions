@@ -286,6 +286,9 @@ def _outside_openings(patterns: Sequence[str], workdir: str) -> tuple[list[str],
     return whole, parents
 
 
+SINGLE_FILE_REASON = "no OpenCode form narrower than its directory: the grep and glob resource is the search pattern"
+
+
 def _under(directory_pattern: str, other_pattern: str) -> bool:
     return other_pattern.startswith(directory_pattern[:-1])
 
@@ -320,14 +323,16 @@ def permission_config(
 ) -> PermissionPlan:
     """The permission entries of a child, last match wins: everything denied; reads of the working
     and added directories allowed; for `acceptEdits` edits of them; the mapped allow rules; the mapped
-    deny rules; the credential deny set last. A rule that cannot be mapped is dropped and reported.
+    deny rules; the credential deny set last. A rule that cannot be mapped is dropped and reported in
+    `PermissionPlan.unmapped`, and the spawner refuses a spawn that has one.
 
     A path outside the working directory is first judged as the action `external_directory` of its
     directory, so every directory a grant reaches outside it is opened, and `PermissionPlan.opened` names
-    each opening. Because `*` matches any string, an opening of `<dir>/*` covers all of `<dir>`: a grant of
-    one outside path opens its parent only behind a deny of that parent's file actions that the grant's own
-    allow follows, so a sibling stays refused. The resource of `grep` is the search pattern, not a path, so
-    `external_directory` alone bounds where a search may look."""
+    each opening. Because `*` matches any string, an opening of `<dir>/*` covers all of `<dir>`, and the
+    resource of `grep` and `glob` is the search pattern, not a path, so no entry can bound them to one
+    file of an opened directory. An allow of a single outside file that no other grant or added directory
+    already opens the directory of is therefore unmapped (`SINGLE_FILE_REASON`): its parent stays unopened
+    and a read of the file is refused."""
     base = [{"action": "*", "resource": "*", "effect": "deny"}]
     roots = list(dict.fromkeys([workdir, *add_dirs]))
     agent: list[dict] = []
@@ -351,7 +356,6 @@ def permission_config(
     for grant in grants.values():
         for whole in _outside_openings(grant[1], workdir)[0] if grant else ():
             open_directory(whole)
-    fenced: set[str] = set()
     for effect, rules in (("allow", allow), ("deny", deny)):
         for rule in rules:
             mapped = map_rule(rule, workdir, effect)
@@ -359,12 +363,10 @@ def permission_config(
                 unmapped.append(f"{effect}: {rule}")
                 continue
             grant = grants.get(rule) if effect == "allow" else None
-            for parent in _outside_openings(grant[1], workdir)[1] if grant else ():
-                if any(_under(whole, parent) for whole in opened) or parent in fenced:
-                    continue
-                fenced.add(parent)
-                open_directory(parent)
-                agent += _entries(("read", "glob", "edit"), [parent], "deny")
+            if grant and any(not any(_under(whole, parent) for whole in opened)
+                             for parent in _outside_openings(grant[1], workdir)[1]):
+                unmapped.append(f"{effect}: {rule} ({SINGLE_FILE_REASON})")
+                continue
             agent += mapped
     denies = credential_denies(credentials, workdir)
     return PermissionPlan(base + denies, agent + denies, unmapped, opened)
@@ -462,8 +464,12 @@ def write_layout(layout: SpawnLayout, config: Mapping, rows: Sequence[Mapping]) 
 
 def remove_layout(layout: SpawnLayout) -> None:
     """Delete the spawn's own directory (config, extra rows, gate log, state and cache): the config may
-    hold a provider block taken from the user's own OpenCode config. The shared `data/` stays."""
-    shutil.rmtree(layout.directory, ignore_errors=True)
+    hold a provider block taken from the user's own OpenCode config. The shared `data/` stays.
+
+    Inside a probe harness run root the directory stays: it is scratch by construction, holds a stub
+    provider only, and the live cases read its `gates.log` and `config.json` after the spawner exits."""
+    if not in_harness_root():
+        shutil.rmtree(layout.directory, ignore_errors=True)
 
 
 def child_env(base: Mapping[str, str], layout: SpawnLayout, bridge: str) -> dict:

@@ -736,6 +736,18 @@ def log_refused(reason: str, extra: dict) -> None:
     log_cost_entry(entry)
 
 
+def opencode_permission_plan(settings: dict, permission_mode, workdir: str, add_dir_paths: "list[str]"):
+    """The OpenCode permission plan of a child's `--settings` payload; `unmapped` names every rule with no
+    OpenCode form, which the spawn refuses (a rule dropped silently would leave the child under a grant
+    set other than the stage's)."""
+    permissions = settings.get("permissions") or {}
+    return opencode_spawn.permission_config(
+        permission_mode, workdir, add_dir_paths,
+        permissions.get("allow") or [], permissions.get("deny") or [],
+        opencode_spawn.credential_deny_paths(),
+    )
+
+
 def log_opencode_refusal(args: argparse.Namespace, refusal, environ: "Mapping[str, str]") -> None:
     """The spawn-cost row of a spawn refused under OpenCode: the stamp and spawner session of a spawn row,
     no models and no cost (no child ran), outcome `refused`, the structured reason."""
@@ -3443,7 +3455,9 @@ def main(argv: list[str] | None = None) -> int:
 
 def assembled_prompt(argv: list[str]) -> str:
     """The prompt `main(argv)` would send, in full whatever its length: nothing is
-    spawned, no handoff record is written and the size ceiling is not applied. Raises
+    spawned, no handoff record is written and the size ceiling is not applied. Under OpenCode
+    it is the brief without the SKILL text that heads the child's user turn, which is
+    prepended after this return. Raises
     ValueError when `main(argv)` would refuse before it had a prompt."""
     result = _main(argv, prompt_only=True)
     if not isinstance(result, str):
@@ -3563,7 +3577,10 @@ def _main(argv: list[str] | None, prompt_only: bool) -> "int | str":
         redirected = opencode_config_root_refusal() if under_opencode else config_root_refusal()
         if redirected is not None:
             print(f"error: refusing to spawn: {redirected}", file=sys.stderr)
-            log_refused("config-root-redirected", {"kind": args.kind, "reason": redirected})
+            if under_opencode:
+                log_opencode_refusal(args, opencode_spawn.Refusal("config-root", redirected), stamp_environ)
+            else:
+                log_refused("config-root-redirected", {"kind": args.kind, "reason": redirected})
             return 2
     if not prompt_only and not args.dry_run and under_opencode:
         opencode_refusal = opencode_spawn.preflight(opencode_model)
@@ -3896,6 +3913,15 @@ def _main(argv: list[str] | None, prompt_only: bool) -> "int | str":
     child_settings = settings_for(child_linked)
     if child_settings is None:
         return 2
+    opencode_plan = None
+    if under_opencode:
+        opencode_plan = opencode_permission_plan(child_settings, permission_mode, workdir, add_dir_paths)
+        if opencode_plan.unmapped:
+            refusal = opencode_spawn.Refusal("unmapped-grant", "; ".join(opencode_plan.unmapped))
+            print(f"error: refusing to spawn under OpenCode ({refusal.code}): no OpenCode form for {refusal.detail}; "
+                  "no Claude child is started in its place", file=sys.stderr)
+            log_opencode_refusal(args, refusal, stamp_environ)
+            return 4
     if handoff_record is not None:
         attach_child_permission_surface(handoff_record, child_settings, add_dir_paths)
     handoff_env_value: "str | None" = None
@@ -3925,6 +3951,8 @@ def _main(argv: list[str] | None, prompt_only: bool) -> "int | str":
             child_settings = settings_for(False)
             if child_settings is None:
                 return 2
+            if under_opencode:
+                opencode_plan = opencode_permission_plan(child_settings, permission_mode, workdir, add_dir_paths)
     if child_linked and not args.dry_run:
         try:
             norm_handoff.write_child_session(
@@ -4023,14 +4051,6 @@ def _main(argv: list[str] | None, prompt_only: bool) -> "int | str":
     opencode_config: "dict | None" = None
     opencode_rows: "list[dict]" = []
     if under_opencode:
-        permissions = child_settings.get("permissions") or {}
-        opencode_plan = opencode_spawn.permission_config(
-            permission_mode, workdir, add_dir_paths,
-            permissions.get("allow") or [], permissions.get("deny") or [],
-            opencode_spawn.credential_deny_paths(),
-        )
-        for unmapped in opencode_plan.unmapped:
-            print(f"warning: no OpenCode equivalent with probe evidence, switched off: {unmapped}", file=sys.stderr)
         opencode_config = opencode_spawn.child_config(args.kind, opencode_plan, opencode_spawn.shim_file().parent)
         if resource_grant_hook:
             opencode_rows.append(opencode_spawn.resource_grant_row(

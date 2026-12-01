@@ -61,7 +61,8 @@ name = {record!r} if agent.startswith("specialist-") else "single-call-" + {reco
     "config": json.loads(config.read_text()) if config.is_file() else None,
     "extra_rows": rows.read_text() if rows is not None and rows.is_file() else None,
 }}))
-print(json.dumps({{"type": "text", "sessionID": "ses_fake", "part": {{"text": "COMPLETED: fake child"}}}}))
+reply = os.environ.get("FAKE_JUDGE_REPLY") if name != {record!r} else None
+print(json.dumps({{"type": "text", "sessionID": "ses_fake", "part": {{"text": reply or "COMPLETED: fake child"}}}}))
 """
 FAKE_CLAUDE = "#!/bin/sh\necho \"$@\" >> \"$FAKE_RECORD/" + CLAUDE_MARK + "\"\nexit 97\n"
 
@@ -350,6 +351,114 @@ def test_refused_spawn_row_written(tmp_path):
     assert {"harness_version", "root_session_id"} <= set(row), sorted(row)
 
 
+def test_config_root_refusal_writes_the_full_refused_row(tmp_path):
+    scratch = World(tmp_path, harness=False, record=True)
+    scratch.spawn("developer", "--session", "spawner-2")
+    (row,) = [r for r in scratch.ledger() if r.get("event") == "refused"]
+    assert row["reason"] == "opencode-config-root" and row["code"] == "config-root"
+    assert "is none of the login home's config roots" in row["detail"]
+    assert row["outcome"] == "refused" and row["denying"] is True and row["cost_usd"] is None and row["models"] is None
+    assert row["spawner_session"] == "spawner-2" and row["host"] == "opencode"
+
+
+def inprocess_spawner(scratch: World, monkeypatch):
+    """The spawner module loaded on `scratch`'s environment, its own cost ledger, the config-root check waived
+    and the child launch replaced by one that records and runs nothing."""
+    for key, value in scratch.env.items():
+        monkeypatch.setenv(key, value)
+    for name in ("AGENTCTL_RUNTIME_HOST", "CLAUDE_CODE_SESSION_ID", "AGENTCTL_HARNESS_SESSION_ID",
+                 "CLAUDE_CONFIG_DIR", "AGENTCTL_ROOT_HOST", "AGENTCTL_ROOT_SESSION_ID"):
+        monkeypatch.delenv(name, raising=False)
+    spawner = load_spawner()
+    monkeypatch.setattr(spawner, "COST_LOG", scratch.home / ".local" / "log" / "claude-spawn-costs.jsonl")
+    monkeypatch.setattr(spawner, "opencode_config_root_refusal", lambda: None)
+    launched: list = []
+    monkeypatch.setattr(spawner.proc_tree, "launch_supervised", lambda *a, **k: launched.append(a) or 1 / 0)
+    spawner.launched = launched
+    return spawner
+
+
+def spawner_argv(scratch: World, *extra: str, kind: str = "developer") -> list[str]:
+    return ["--kind", kind, "--plan", str(scratch.plan), "--done-criterion", "d", "--criterion-type", "measurable",
+            "--effort", "medium", "--workdir", str(scratch.workdir), "--allow-child-outside-project", "scratch world",
+            "--runtime-host", "opencode", "--model", "stub/m1", *extra]
+
+
+def test_grant_with_no_opencode_form_refuses_the_spawn(world, monkeypatch, capsys):
+    """A rule that cannot be mapped (here a single file outside every opened directory) is a refusal with
+    a named reason and a full `refused` row; no child is started and no layout is written."""
+    spawner = inprocess_spawner(world, monkeypatch)
+    real = spawner.child_permission_settings
+
+    def with_outside_file(*args, **kwargs):
+        settings = real(*args, **kwargs)
+        settings["permissions"]["allow"].append("Read(//elsewhere/dir/one-file.txt)")
+        return settings
+
+    monkeypatch.setattr(spawner, "child_permission_settings", with_outside_file)
+    assert spawner.main(spawner_argv(world, "--session", "spawner-3")) == 4
+    err = capsys.readouterr().err
+    assert "(unmapped-grant)" in err and "Read(//elsewhere/dir/one-file.txt)" in err
+    assert "the grep and glob resource is the search pattern" in err and "no Claude child is started" in err
+    assert spawner.launched == [] and not world.claude_launched()
+    assert not (world.integration / "spawns").exists()
+    (row,) = [r for r in world.ledger() if r.get("event") == "refused"]
+    assert row["reason"] == "opencode-unmapped-grant" and row["code"] == "unmapped-grant"
+    assert row["outcome"] == "refused" and row["denying"] is True and row["host"] == "opencode"
+    assert row["spawner_session"] == "spawner-3" and "one-file.txt" in row["detail"]
+
+
+def test_spawn_without_unmapped_grants_is_not_refused_for_them(world, monkeypatch):
+    spawner = inprocess_spawner(world, monkeypatch)
+    with pytest.raises(ZeroDivisionError):
+        spawner.main(spawner_argv(world))
+    assert len(spawner.launched) == 1
+
+
+def test_spawn_directory_kept_inside_the_harness_root(world):
+    """Inside the probe harness root the layout stays: the live cases read `config.json` and `gates.log`
+    after the spawner exits."""
+    assert world.spawn("developer").returncode == 0
+    (directory,) = (world.integration / "spawns").iterdir()
+    assert (directory / "config.json").is_file() and (directory / "extra-rows.toml").is_file()
+
+
+def test_spawn_directory_config_deleted_outside_the_harness_root(tmp_path, monkeypatch):
+    """Outside it the per-spawn directory goes, config included: the config may hold a provider block."""
+    from lib import opencode_spawn
+
+    layout = opencode_spawn.spawn_layout("sp-1", tmp_path / "integration")
+    opencode_spawn.write_layout(layout, {"provider": {"p": {"options": {"apiKey": "k"}}}}, [])
+    layout.gate_log.write_text("x\n", encoding="utf-8")
+    monkeypatch.setattr(opencode_spawn, "in_harness_root", lambda: True)
+    opencode_spawn.remove_layout(layout)
+    assert layout.config_file.is_file() and layout.gate_log.is_file()
+    monkeypatch.setattr(opencode_spawn, "in_harness_root", lambda: False)
+    opencode_spawn.remove_layout(layout)
+    assert not layout.directory.exists() and not layout.config_file.exists()
+
+
+def test_skill_text_counts_toward_the_prompt_ceiling(world, monkeypatch, capsys):
+    """Under OpenCode the SKILL text heads the user turn, so a ceiling above the brief and below the brief
+    plus the SKILL text refuses the spawn."""
+    spawner = inprocess_spawner(world, monkeypatch)
+    briefs: list[str] = []
+    assemble = spawner.assemble_prompt
+    monkeypatch.setattr(spawner, "assemble_prompt", lambda *a, **k: briefs.append(assemble(*a, **k)) or briefs[-1])
+    with pytest.raises(ZeroDivisionError):
+        spawner.main(spawner_argv(world))
+    brief = len(briefs[-1])
+    skill = len(spawner.composed_system_prompt_text(spawner.skill_path("developer")))
+    assert skill > 1000
+    monkeypatch.setattr(spawner, "dispatch_prompt_ceiling_chars", lambda model: brief + skill // 2)
+    capsys.readouterr()
+    assert spawner.main(spawner_argv(world)) != 0 and len(spawner.launched) == 1
+    assert "exceeding the" in capsys.readouterr().err
+    monkeypatch.setattr(spawner, "dispatch_prompt_ceiling_chars", lambda model: brief + skill + 100)
+    with pytest.raises(ZeroDivisionError):
+        spawner.main(spawner_argv(world))
+
+
 def test_child_subject_files_stale_child_record(tmp_path):
     """A record of another phase hash (a subject file of the phase changed since) or with a case that is not
     accepted is no record for this tree."""
@@ -499,20 +608,39 @@ def decide(entries: list[dict], action: str, path: str, workdir: str = "/w") -> 
     return verdict(action, path)
 
 
-def test_single_outside_file_grant_does_not_open_its_siblings():
-    """A grant of one file outside the working directory is not a grant of the directory it lies in."""
+def test_single_outside_file_grant_is_unmapped_and_opens_nothing():
+    """No OpenCode entry is narrower than a directory for grep and glob (their resource is the search pattern),
+    so a grant of one file outside the working directory is reported unmapped and its directory stays closed."""
     from lib import opencode_spawn
 
     plan = opencode_spawn.permission_config(
         "acceptEdits", "/w", [], ["Read(//a/b/f.txt)", "Edit(//a/b/f.txt)"], [], [])
-    agent = plan.agent
-    assert decide(agent, "read", "/a/b/f.txt") == "allow" and decide(agent, "edit", "/a/b/f.txt") == "allow"
-    for sibling in ("/a/b/g.txt", "/a/b/sub/h.txt"):
-        assert decide(agent, "read", sibling) == "deny", sibling
-        assert decide(agent, "glob", sibling) == "deny", sibling
-        assert decide(agent, "edit", sibling) == "deny", sibling
-    assert decide(agent, "read", "/a/other/x") == "deny"
-    assert decide(agent, "read", "/w/src/x.py") == "allow" and decide(agent, "edit", "/w/src/x.py") == "allow"
+    reason = opencode_spawn.SINGLE_FILE_REASON
+    assert plan.unmapped == [f"allow: Read(//a/b/f.txt) ({reason})", f"allow: Edit(//a/b/f.txt) ({reason})"]
+    assert "the grep and glob resource is the search pattern" in reason
+    assert plan.opened == []
+    for path in ("/a/b/f.txt", "/a/b/g.txt", "/a/b/sub/h.txt"):
+        for action in ("read", "glob", "grep", "edit"):
+            assert decide(plan.agent, action, path) == "deny", (action, path)
+    assert decide(plan.agent, "read", "/w/src/x.py") == "allow" and decide(plan.agent, "edit", "/w/src/x.py") == "allow"
+
+
+def test_single_file_grant_under_a_granted_directory_is_mapped():
+    """A single file whose directory a root or another grant already opens is reachable through that opening
+    and keeps its entries; the regression an earlier fence caused was a granted directory refused behind a
+    single-file grant of its parent."""
+    from lib import opencode_spawn
+
+    plan = opencode_spawn.permission_config(
+        "acceptEdits", "/w", ["/h/.agent/plans"], ["Read(//h/.agent/plans/p.md)", "Read(//h/.agent/config.md)"], [], [])
+    assert plan.unmapped == [f"allow: Read(//h/.agent/config.md) ({opencode_spawn.SINGLE_FILE_REASON})"]
+    for action in ("read", "edit"):
+        assert decide(plan.agent, action, "/h/.agent/plans/p.md") == "allow", action
+        assert decide(plan.agent, action, "/h/.agent/plans/sub/q.md") == "allow", action
+    assert decide(plan.agent, "read", "/h/.agent/config.md") == "deny"
+    assert decide(plan.agent, "read", "/h/.agent/other.md") == "deny"
+    sub = opencode_spawn.permission_config("default", "/w", [], ["Read(//a/b/sub/**)", "Read(//a/b/sub/f)"], [], [])
+    assert sub.unmapped == [] and decide(sub.agent, "read", "/a/b/sub/d/x") == "allow"
 
 
 def test_directory_grant_opens_the_directory_and_below():
@@ -682,9 +810,10 @@ def test_grep_of_a_credential_is_refused_by_the_gate_not_the_deny(credential_wor
 def test_credential_shell_forms_denied(credential_world):
     """A shell command is matched against the deny patterns as OpenCode's wildcard does (`*` any run of
     characters, the whole command anchored), which `fnmatch` reproduces for these patterns; the probe's
-    deny-only run refused `root:shell`, `root:execute` and `child-run` under the same `*<path>*` form. The
-    resource-grant row of a linked child decides nothing for a read of a path the stage was not granted
-    (its verdict reaches the bridge only as a refusal), so the deny is the whole refusal of these forms."""
+    deny-only run refused `root:shell`, `root:execute` and `child-run` under the same `*<path>*` form. These
+    named forms are refused by the deny entries themselves, before any resource-grant check runs (a recorded
+    deviation from the plan's resource-grant route); only the opaque form, whose text does not carry the
+    path, reaches the opaque-code judge (`test_opaque_credential_read_reaches_the_judge_and_is_denied`)."""
     scratch, secret = credential_world
     config = dry_config(scratch.spawn("developer", dry_run=True))
     patterns = [e["resource"] for e in agent_entries(config) if e["action"] == "shell" and e["effect"] == "deny"]
@@ -862,7 +991,7 @@ def linked(tmp_path, monkeypatch):
 
         def bridge(self, name: str, data: dict):
             return subprocess.run([sys.executable, str(SCRIPTS / "opencode-gate-bridge.py"), "event", name],
-                                  input=json.dumps({"cwd": str(self.tmp / "work"), "sessionID": HARNESS_SESSION, **data}),
+                                  input=json.dumps({"cwd": str(self.venue), "sessionID": HARNESS_SESSION, **data}),
                                   capture_output=True, text=True, env=self.oc_env(), timeout=300)
 
         def write_through_bridge(self, path: str) -> dict:
@@ -878,8 +1007,7 @@ def linked(tmp_path, monkeypatch):
                     self.monkeypatch.setenv(key, value)
             (self.agent_home / "opencode.local.toml").write_text(
                 (world.agent_home / "opencode.local.toml").read_text(encoding="utf-8"), encoding="utf-8")
-            work = self.tmp / "work"
-            work.mkdir()
+            work = self.venue
             spawn = _load_spawn()
             briefs: list[str] = []
             assemble = spawn.assemble_prompt
@@ -947,6 +1075,43 @@ def test_opaque_credential_read_judged(linked):
     (row,) = tomllib.loads(linked_observation(linked)["extra_rows"])["row"]
     for opencode_tool in ("shell", "execute", "edit", "write", "read"):
         assert re.fullmatch(row["matcher"], oe.BUILTIN_TOOLS[opencode_tool]), opencode_tool
+
+
+def test_opaque_credential_read_reaches_the_judge_and_is_denied(linked):
+    """An opaque `python3 -c` that decodes a credential path and reads it passes no deny pattern (the path is
+    not in the command text), so it reaches the bridge's resource-grant row, whose opaque-code judge is one
+    `agent-single-call` OpenCode process (never claude). The judge reports writes only and finds none, so the
+    hook decides nothing and the bridge lets the call through to OpenCode's own rules, whose base deny (no
+    shell entry matches the command) is what refuses it, as the harness's static allow-list does for Claude."""
+    import base64
+
+    secret = linked.tmp / "oc" / "secret-key.txt"
+    secret.write_text("k\n", encoding="utf-8")
+    encoded = base64.b64encode(str(secret).encode()).decode()
+    command = f"python3 -c \"import base64; print(open(base64.b64decode('{encoded}').decode()).read())\""
+    judged = json.dumps({"undeterminable": False, "effects": [], "reason": "reads one file"})
+    records = linked.oc_world.records
+    assert not (records / ("single-call-" + OPENCODE_RECORD)).exists()
+    linked.to_planning()
+    proc = subprocess.run(
+        [sys.executable, str(SCRIPTS / "opencode-gate-bridge.py"), "event", "tool.execute.before"],
+        input=json.dumps({"cwd": str(linked.venue), "sessionID": HARNESS_SESSION, "tool": "shell",
+                          "id": "call_opaque", "input": {"command": command}}),
+        capture_output=True, text=True, timeout=300,
+        env=linked.oc_env(AGENTCTL_ADVISOR="1", AGENTCTL_LIVE_JUDGES="1", FAKE_JUDGE_REPLY=judged))
+    assert proc.returncode == 0, proc.stderr
+    seen = json.loads((records / ("single-call-" + OPENCODE_RECORD)).read_text(encoding="utf-8"))
+    assert seen["argv"][-3:-1] == ["--agent", "agent-single-call"]
+    assert str(secret) not in seen["stdin"]
+    assert not linked.oc_world.claude_launched()
+    assert len(list(records.glob("single-call-*"))) == 1
+    assert json.loads(proc.stdout)["decision"] == "allow", "the judge found no write: the hook decides nothing"
+    entries = agent_entries(linked_observation(linked)["config"])
+    outcome = "deny"
+    for entry in entries:
+        if entry["action"] in ("shell", "*") and fnmatch.fnmatchcase(command, entry["resource"]):
+            outcome = entry["effect"]
+    assert outcome == "deny", "no OpenCode entry refuses the opaque read once the judge leaves it undecided"
 
 
 def own_plan(linked) -> str:
@@ -1083,8 +1248,3 @@ def test_dry_run_redacts_a_provider_block_from_the_users_config(tmp_path):
     assert dry_config(done)["provider"] == {"p": "<redacted>"}
 
 
-def test_spawn_directory_removed_after_the_child(world):
-    world.spawn("developer")
-    assert world.opencode_record() is not None
-    spawns = world.integration / "spawns"
-    assert not spawns.exists() or not list(spawns.iterdir()), "a spawn left its config directory behind"
