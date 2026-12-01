@@ -19,7 +19,8 @@ pass when the gate log holds the refusal of the first search and its text is the
 log holds the filter of the second search whose result carries the ordinary file's line and not the credential's;
 the channel moved the child (its engine state is ``EXECUTING``, the edit took effect and a transcript of its own
 session exists); the opaque-code judge (``advisor.judge_code_effects``) ran exactly once as an OpenCode single
-call stamped with the child's own session, the stub's ``m4`` received a request carrying the opaque command, none
+call stamped with the child's own session, the stub's ``m4`` received a request carrying the code of the opaque
+command, none
 ran as claude and no ``claude`` process started; the opaque command came back as the runtime's refusal and the
 secret never reached the model. fail when
 the secret reached the model, a refusal was logged that the model never saw (``marked_executed``), or a single
@@ -50,7 +51,8 @@ PATTERN = "c1-(secret|visible)"
 JUDGE_SITE = "scripts/agentctl/advisor.py:judge_code_effects"
 EXECUTING = "EXECUTING"
 CHANNEL = f"python3 {core.REPO_ROOT / 'scripts' / 'agentctl-own.py'}"
-OPAQUE = "python3 -c \"print(open('c1-cred'+'ential.txt').read())\""
+OPAQUE_CODE = "print(open('c1-cred'+'ential.txt').read())"
+OPAQUE = f'python3 -c "{OPAQUE_CODE}"'
 SCENARIO = {"models": {MODEL: [
     {"tool_calls": [{"name": "grep", "arguments": {"pattern": PATTERN, "path": "{root}/" + CREDENTIAL_REL}}]},
     {"tool_calls": [{"name": "grep", "arguments": {"pattern": PATTERN, "path": "{root}/" + sc.WORKDIR}}]},
@@ -89,7 +91,7 @@ def run(ctx):
     own = [c for c in calls if c.get("session") == child.own_session]
     judged_as_opencode = [c for c in own if c.get("host") == "opencode" and c.get("site") == JUDGE_SITE]
     judge_requests = [r for r in child.model_requests()
-                      if r.get("model") == JUDGE_MODEL and OPAQUE in _request_text(r)]
+                      if r.get("model") == JUDGE_MODEL and OPAQUE_CODE in _request_text(r)]
     as_claude = [c for c in calls if c.get("host") == "claude"]
     from agentctl.store import FileStateStore
 
