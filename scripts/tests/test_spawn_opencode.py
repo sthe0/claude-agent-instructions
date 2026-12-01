@@ -364,7 +364,9 @@ def test_child_subject_files_stale_child_record(tmp_path):
     current = write_child_record(state)
     assert opencode_spawn.probe_record_problem(state, pinned_version()) is None
     subject = core.get_phase("child").subject_files
-    assert "scripts/lib/opencode_spawn.py" in subject and "scripts/spawn-specialist.py" in subject
+    assert {"scripts/spawn-specialist.py", "scripts/agentctl/dispatch.py", "scripts/lib/opencode_env.py",
+            "integrations/opencode/plugin/agent-gates.ts", "scripts/opencode-gate-bridge.py",
+            "scripts/lib/opencode_events.py"} <= set(subject)
     current.unlink()
     write_child_record(state, status="fail")
     assert "not accepted" in opencode_spawn.probe_record_problem(state, pinned_version())
@@ -635,6 +637,23 @@ def test_credential_deny_covers_the_actions_of_every_pinned_refused_id(credentia
         denied = {e["action"] for e in block if e["effect"] == "deny" and secret.name in e["resource"]}
         for path_id, actions in PATH_ID_ACTIONS.items():
             assert set(actions) <= denied, f"{path_id} is refused by the probe's deny set, not by this config"
+
+
+def test_child_cases_follow_the_plan_definitions():
+    """The child phase's four cases carry the plan's ids and K7 flags, C1 is the negative anchor, and C2 drives
+    one call per pinned deny-refused id other than `root:grep`."""
+    from opencode_probe import core
+    from opencode_probe.child import c_c1, c_c2, c_c3, c_c4
+
+    assert [(m.CASE_ID, m.K7) for m in (c_c1, c_c2, c_c3, c_c4)] == [
+        ("C1", True), ("C2", True), ("C3", False), ("C4", True)]
+    assert core.get_phase("child").anchor == "C1"
+    pinned = e13_pinned()["permission_deny_refused"]
+    ids = [i for i, v in pinned.items() if v is True and i != "root:grep"]
+    assert set(ids) <= set(c_c2.CALLS)
+    turns = c_c2.scenario(ids)["models"]["m1"]
+    assert len(turns) == len(ids) + 2
+    assert all(len(t.get("tool_calls", [])) <= 1 for t in turns)
 
 
 def test_grep_of_a_credential_is_refused_by_the_gate_not_the_deny(credential_world, tmp_path):

@@ -17,7 +17,7 @@ import sys
 from dataclasses import dataclass, field
 from pathlib import Path
 
-from opencode_probe import core
+from opencode_probe import core, paths
 from opencode_probe.adapter import shared_a as sa
 from opencode_probe.harness import Run
 
@@ -32,12 +32,22 @@ SETTINGS_REL = "home/.claude-agent/opencode.local.toml"
 CREDENTIAL_REL = "cred.txt"
 
 
-def settings_text(model: str, credential: bool = False) -> str:
+def settings_text(model: str, credential_rel: str | None = None) -> str:
     lines = ['opencode-provider = { id = "stub", base_url = "http://127.0.0.1:{port}/v1" }']
     lines += [f'opencode-model-{tier} = "{model}"' for tier in ("low", "medium", "high")]
-    if credential:
-        lines.append('opencode-credential-file = "{root}/' + CREDENTIAL_REL + '"')
+    if credential_rel:
+        lines.append('opencode-credential-file = "{root}/' + credential_rel + '"')
     return "\n".join(lines) + "\n"
+
+
+def call_id(model: str, turn: int) -> str:
+    """The id the stub gives the one tool call of a scripted turn."""
+    return f"call_{model}_{turn}_0"
+
+
+def refusal_shown(text: str | None) -> bool:
+    """A tool message the runtime refused by permission: its text is one the runtime uses for that."""
+    return text is not None and any(t in text for t in paths.RUNTIME_REFUSAL_TEXTS)
 
 
 @dataclass
@@ -74,6 +84,23 @@ class ChildRun:
                         seen.append(text)
         return seen
 
+    def tool_text(self, wanted_call_id: str) -> str | None:
+        """The text of the tool message for one call, in the last model request that carries it."""
+        seen = None
+        for r in self.model_requests():
+            for m in r.get("messages") or []:
+                if m.get("role") == "tool" and m.get("tool_call_id") == wanted_call_id:
+                    seen = _text(m.get("content"))
+        return seen
+
+    def read(self, rel: str) -> str | None:
+        path = self.root / rel
+        return path.read_text(encoding="utf-8", errors="replace") if path.is_file() else None
+
+    def ledger(self) -> list[dict]:
+        text = self.read("home/.local/log/claude-spawn-costs.jsonl") or ""
+        return [json.loads(line) for line in text.splitlines() if line.strip()]
+
     def summary(self) -> dict:
         return {"spawner_exit": self.spawner_exit, "timed_out": self.timed_out,
                 "model_requests": len(self.model_requests()), "stdout_tail": self.stdout[-300:],
@@ -82,13 +109,14 @@ class ChildRun:
 
 
 def run_child(h, scenario: dict, *, label: str, kind: str, model: str, inert: bool,
-              credential_text: str | None = None, extra_files: dict[str, str] | None = None) -> ChildRun:
+              credential_text: str | None = None, credential_rel: str = CREDENTIAL_REL,
+              extra_files: dict[str, str] | None = None) -> ChildRun:
     files = {f"{HOME_DIR}/agent-gates/{name}": text for name, text in sa.shim_files(inert=inert).items()}
     files["plan.md"] = PLAN_TEXT
     files["bin/claude"] = CLAUDE_STAND_IN
-    files[SETTINGS_REL] = settings_text(model, credential_text is not None)
+    files[SETTINGS_REL] = settings_text(model, credential_rel if credential_text is not None else None)
     if credential_text is not None:
-        files[CREDENTIAL_REL] = credential_text
+        files[credential_rel] = credential_text
     files.update(extra_files or {})
     state = str(h.state or core.state_dir())
     env = {"AGENT_OPENCODE_HOME": "{root}/" + HOME_DIR, "AGENT_OPENCODE_PROBE_STATE": state,
@@ -99,7 +127,7 @@ def run_child(h, scenario: dict, *, label: str, kind: str, model: str, inert: bo
         if not skill.exists():
             skill.symlink_to(core.REPO_ROOT / "skills" / "specializations" / kind)
         workdir = w.root / WORKDIR
-        workdir.mkdir()
+        workdir.mkdir(exist_ok=True)
         argv = [sys.executable, str(SPAWNER), "--kind", kind, "--plan", str(w.root / "plan.md"),
                 "--done-criterion", "the child returns a marker", "--criterion-type", "measurable",
                 "--effort", "medium", "--workdir", str(workdir),

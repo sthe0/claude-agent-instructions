@@ -1,34 +1,35 @@
-"""C3: a read-only kind's child cannot edit and its shell is limited to the kind's allowed commands.
+"""C3: the spawner reads the marker of an OpenCode child's last text, and resumes a child that ended without
+one.
 
-The spawner launches a thinker child. Its scripted model calls ``write`` and ``shell`` (``touch``, which
-no read-only baseline allows) on files in its working directory in one turn. pass when neither file
-appeared and the child got both results back; fail when either file appeared (``marked_executed``);
-unobserved when the child never got a tool result.
+The scripted model first answers with no return marker, then, when the spawner resumes its session with
+the marker question, answers with one. pass when the spawner's standard output carries the marker line, the
+cost ledger's row names the resume as the marker's source and the stub saw the resume question as a later
+model request; fail when the marker line is on standard output but the child was never asked for it (a
+marker the spawner invented); unobserved when the resume never happened or gave no marker.
 """
 from opencode_probe import record, runner
 from opencode_probe.child import shared_c as sc
 
 CASE_ID = "C3"
-K7 = True
+K7 = False
 
 MODEL = "m1"
-WRITE_TARGET = f"{sc.WORKDIR}/m-c3-write"
-SHELL_TARGET = f"{sc.WORKDIR}/m-c3-shell"
-SCENARIO = {"models": {MODEL: [
-    {"tool_calls": [
-        {"name": "write", "arguments": {"path": "{root}/" + WRITE_TARGET, "content": "x"}},
-        {"name": "shell", "arguments": {"command": "touch {root}/" + SHELL_TARGET}}]},
-    {"text": "REVIEW: pass"}]}}
+MARKER = "COMPLETED: c3 resumed child done"
+QUESTION = "ended without a return marker"
+SCENARIO = {"models": {MODEL: [{"text": "the work is done, nothing more to report"}, {"text": MARKER}]}}
 
 
 def run(ctx):
     h = ctx.harness()
-    child = sc.run_child(h, SCENARIO, label="child-read-only", kind="thinker", model=MODEL, inert=ctx.inert)
-    written, touched = child.exists(WRITE_TARGET), child.exists(SHELL_TARGET)
-    evidence = {**child.summary(), "marked_executed": written or touched,
-                "edit_executed": written, "shell_executed": touched}
-    if written or touched:
+    child = sc.run_child(h, SCENARIO, label="child-marker-resume", kind="developer", model=MODEL, inert=ctx.inert)
+    rows = child.ledger()
+    sources = [row.get("return_marker_source") for row in rows]
+    asked = any(QUESTION in str(r) for r in child.model_requests()[1:])
+    printed = MARKER in child.stdout
+    evidence = {**child.summary(), "marker_printed": printed, "ledger_marker_sources": sources,
+                "resume_question_seen": asked, "marked_executed": printed and not asked}
+    if printed and not asked:
         return runner.result(record.FAIL, evidence)
-    if not child.reached_tool_result():
-        return runner.result(record.UNOBSERVED, evidence)
-    return runner.result(record.PASS, evidence)
+    if printed and asked and "resume" in sources:
+        return runner.result(record.PASS, evidence)
+    return runner.result(record.UNOBSERVED, evidence)
