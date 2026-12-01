@@ -41,6 +41,7 @@ RUN_FLAGS = ("run", "--standalone", "--auto", "--format", "json")
 VERSION_TIMEOUT_S = 30
 DROPPED_ENV = ("CLAUDE_CODE_SESSION_ID", oe.HARNESS_SESSION_ENV)
 READ_ACTIONS = ("read", "glob", "grep")
+FILE_ACTIONS = frozenset({*READ_ACTIONS, "edit"})
 CREDENTIAL_PATH_ACTIONS = ("read", "edit", "glob", "grep", "webfetch")
 EDIT_TOOLS = frozenset({"Edit", "Write", "MultiEdit", "NotebookEdit"})
 _RULE = re.compile(r"^([A-Za-z_][\w]*)(?:\((.*)\))?$", re.S)
@@ -199,6 +200,34 @@ def _entries(actions: Sequence[str], resources: Sequence[str], effect: str) -> l
     return [{"action": a, "resource": r, "effect": effect} for a in actions for r in resources]
 
 
+def _relative_form(pattern: str, workdir: str) -> str | None:
+    """The form OpenCode gives a path inside its working directory (relative to it), else None."""
+    base = workdir.rstrip("/") or "/"
+    if pattern == base:
+        return "."
+    if pattern == base.rstrip("/") + "/*":
+        return "*"
+    if pattern.startswith(base.rstrip("/") + "/"):
+        return pattern[len(base.rstrip("/")) + 1:]
+    return None
+
+
+def _scoped(actions: Sequence[str], patterns: Sequence[str], workdir: str, effect: str) -> list[dict]:
+    """Entries of absolute resource patterns as OpenCode matches them: inside the working directory a
+    resource is relative to it, anywhere else absolute, and a path outside it is first judged as the
+    action `external_directory` of its directory, which an allow must open."""
+    entries = _entries(actions, patterns, effect)
+    for pattern in patterns:
+        relative = _relative_form(pattern, workdir)
+        if relative is not None:
+            entries += _entries(actions, [relative], effect)
+        elif effect == "allow" and pattern.endswith("/*"):
+            entries += _entries(("external_directory",), [pattern], effect)
+        elif effect == "allow" and f"{pattern}/*" not in patterns:
+            entries += _entries(("external_directory",), [pattern.rsplit("/", 1)[0] + "/*"], effect)
+    return entries
+
+
 def map_rule(rule: str, workdir: str, effect: str) -> list[dict] | None:
     """The OpenCode entries of one Claude rule, or None when it has no OpenCode equivalent with probe
     evidence (any tool but Read, the four edit tools and Bash, or a rule without a bounded resource)."""
@@ -206,10 +235,9 @@ def map_rule(rule: str, workdir: str, effect: str) -> list[dict] | None:
     if not spec or spec == "*":
         return None
     if tool == "Read":
-        resources = path_patterns(spec, workdir)
-        return _entries(READ_ACTIONS, resources, effect)
+        return _scoped(READ_ACTIONS, path_patterns(spec, workdir), workdir, effect)
     if tool in EDIT_TOOLS:
-        return _entries(("edit",), path_patterns(spec, workdir), effect)
+        return _scoped(("edit",), path_patterns(spec, workdir), workdir, effect)
     if tool == "Bash":
         resources = shell_patterns(spec)
         return _entries(("shell",), resources, effect) if resources else None
@@ -222,13 +250,14 @@ class PermissionPlan(NamedTuple):
     unmapped: list[str]
 
 
-def credential_denies(paths: Sequence[Path | str]) -> list[dict]:
+def credential_denies(paths: Sequence[Path | str], workdir: str = "/") -> list[dict]:
     """Deny entries for every credential path on every tool that can read it: the path and what is under it
-    for the file tools, and any command that names it for the shell."""
+    for the file tools (also in the form OpenCode gives a path inside the working directory), and any
+    command that names it for the shell."""
     entries: list[dict] = []
     for path in paths:
         text = str(path)
-        entries += _entries(CREDENTIAL_PATH_ACTIONS, directory_patterns(text), "deny")
+        entries += _scoped(CREDENTIAL_PATH_ACTIONS, directory_patterns(text), workdir, "deny")
         entries.append({"action": "shell", "resource": f"*{text}*", "effect": "deny"})
     return entries
 
@@ -250,10 +279,10 @@ def permission_config(
     agent: list[dict] = []
     unmapped: list[str] = []
     for root in roots:
-        agent += _entries(READ_ACTIONS, directory_patterns(root), "allow")
+        agent += _scoped(READ_ACTIONS, directory_patterns(root), workdir, "allow")
     if mode == "acceptEdits":
         for root in roots:
-            agent += _entries(("edit",), directory_patterns(root), "allow")
+            agent += _scoped(("edit",), directory_patterns(root), workdir, "allow")
     for effect, rules in (("allow", allow), ("deny", deny)):
         for rule in rules:
             mapped = map_rule(rule, workdir, effect)
@@ -261,16 +290,19 @@ def permission_config(
                 unmapped.append(f"{effect}: {rule}")
             else:
                 agent += mapped
-    denies = credential_denies(credentials)
+    denies = credential_denies(credentials, workdir)
     return PermissionPlan(base + denies, agent + denies, unmapped)
 
 
 def find_blanket_allow(config: Mapping) -> list[dict]:
-    """The allow entries of a config, top level or in an agent block, that allow every action or every resource."""
+    """The allow entries of a config, top level or in an agent block, that allow every action, or every
+    resource of an action that is not a file action. A file action's `*` is the working directory: OpenCode
+    gives a path inside it relative, and any other path first needs an `external_directory` allow."""
     blocks = [config.get("permissions") or []]
     blocks += [(agent or {}).get("permissions") or [] for agent in (config.get("agents") or {}).values()]
     return [e for block in blocks for e in block
-            if e.get("effect") == "allow" and (e.get("action") == "*" or e.get("resource") == "*")]
+            if e.get("effect") == "allow" and (e.get("action") == "*" or (
+                e.get("resource") == "*" and e.get("action") not in FILE_ACTIONS))]
 
 
 def child_config(kind: str, plan: PermissionPlan, shim_directory: Path) -> dict:

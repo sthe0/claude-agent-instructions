@@ -216,6 +216,18 @@ ground = "Compiles _COMMENTS, which matches a JSON string literal or a // or /* 
 hits = 1
 reviewed_by = "developer"
 
+[sites."scripts/lib/opencode_spawn.py::<module>::re.compile"]
+class = "structural"
+ground = "Compiles _RULE, which splits a permission rule written as Tool(spec) into its tool name and spec; the rule grammar's own syntax, never the meaning of free text."
+hits = 1
+reviewed_by = "developer"
+
+[sites."scripts/lib/opencode_spawn.py::_parse_rule::pattern.match"]
+class = "structural"
+ground = "_RULE.match splits a Tool(spec) permission rule into tool name and spec; a rule that does not fit is reported as unmapped, so no verdict depends on a guess about meaning."
+hits = 1
+reviewed_by = "developer"
+
 [sites."scripts/lib/opencode_env.py::user_config_provider::pattern.sub"]
 class = "structural"
 ground = "_COMMENTS.sub removes the JSONC comments of the user's OpenCode config before json.loads reads its provider block; syntax stripping, no verdict depends on the match."

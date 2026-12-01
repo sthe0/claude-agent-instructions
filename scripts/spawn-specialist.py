@@ -3509,6 +3509,7 @@ def _main(argv: list[str] | None, prompt_only: bool) -> "int | str":
     under_opencode = args.runtime_host == HOST_OPENCODE or (args.runtime_host is None and bound_host == HOST_OPENCODE)
     opencode_model: "str | None" = None
     if under_opencode:
+        os.environ["AGENTCTL_RUNTIME_HOST"] = HOST_OPENCODE
         opencode_model = opencode_spawn.resolve_model(
             args.model,
             _clamp_complexity(args.complexity, args.max_complexity) if args.complexity else None,

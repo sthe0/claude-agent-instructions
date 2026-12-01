@@ -897,8 +897,13 @@ def site_denying(key) -> bool:
 
 
 def bound_host() -> "str | None":
-    """`runtime_host` of the engine session this process belongs to, None when it has none."""
+    """`runtime_host` of the engine session this process belongs to, None when it has none. A process
+    that carries the OpenCode marker (`AGENTCTL_RUNTIME_HOST=opencode`, as every OpenCode hook and child
+    does) is under OpenCode whether or not a session state file names it."""
     from . import config_root, host_stamp
+
+    if os.environ.get("AGENTCTL_RUNTIME_HOST") == HOST_OPENCODE:
+        return HOST_OPENCODE
 
     session = host_stamp.task_key()
     path = config_root.resolve_agentctl_state_file(session) if session else None
