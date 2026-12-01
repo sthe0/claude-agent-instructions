@@ -148,6 +148,14 @@ def above_threshold(
     return classify(sig, thr).weight_class == WeightClass.SUBSTANTIVE.value
 
 
+def recorded_above(weight_class: "str | None") -> bool:
+    """Whether the class a session recorded at its `classify` is above the line: substantive.
+    The signals behind a recorded class are not kept, so this reads the class and nothing else;
+    it is the one reader of a recorded class as a size, the sibling of `above_threshold` for
+    declared signals."""
+    return weight_class == WeightClass.SUBSTANTIVE.value
+
+
 def classify(sig: Signals, thr: Thresholds) -> Classification:
     reasons: list[str] = []
 

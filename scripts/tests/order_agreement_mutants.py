@@ -696,6 +696,13 @@ def _dispatch_size_unpassed(mp):
     mp.setattr("agentctl.brief_order.resolve_size", explicit_only, raising=True)
 
 
+def _reconstruction_unrecorded(mp):
+    """A linked child's method is accepted with no reconstruction of the handed order recorded
+    and none confirmed by the session that ordered the stage."""
+    mp.setattr("agentctl.cli_plan._method_before_reconstruction_blockers",
+               lambda state, doc, store: [], raising=True)
+
+
 MUTANTS = {
     "any_setter_decision_unblocks": _any_setter_decision_unblocks,
     "product_replan_unrouted": _product_replan_unrouted,
@@ -771,6 +778,7 @@ MUTANTS = {
     "order_stale_draft_presented": _order_stale_draft_presented,
     "brief_order_part_unchecked": _brief_order_part_unchecked,
     "dispatch_size_unpassed": _dispatch_size_unpassed,
+    "reconstruction_unrecorded": _reconstruction_unrecorded,
 }
 
 

@@ -1183,6 +1183,12 @@ def _walk_to_submit_in_contour(store, tmp_path, record_toml, *, parent_saved=Tru
     child = store.load("c")
     child.parent_link = {"parent_session": "p", "stage_index": 1, "norm": _NORM}
     child.order_searches = [{"id": "S1"}]
+    if parent_saved:
+        text = "the order asks for the scaffold, in the words of the child"
+        sub_plan.write_reconstruction(child, 1, text)
+        parent = store.load("p")
+        sub_plan.write_reconstruction_confirmation(parent, 1, "p", text)
+        store.save(parent)
     store.save(child)
     plan_file = _write_plan(tmp_path, tier="small")
     plan_file.write_text(plan_file.read_text(encoding="utf-8") + record_toml, encoding="utf-8")
@@ -1590,7 +1596,8 @@ def test_a_good_record_goes_through_the_child_contour(store, tmp_path):
     accepted = _walk_to_submit_in_contour(store, tmp_path, _RECORD_HEAD + _HOW_KEPT)
     assert accepted.ok, accepted.data.get("problems")
     state = store.load("c")
-    assert list(state.sub_plan_records) == ["1"], "a contour record is keyed by its stage alone"
+    assert [k for k in state.sub_plan_records if k != sub_plan.reconstruction_key(1)] == ["1"], \
+        "a contour record is keyed by its stage alone"
     record = sub_plan.read(store.load("p"), 1, store)
     assert record.method and [h.condition for h in record.how_kept] == ["B1"]
     assert record.estimate.author == record.estimate.confirmer == "c"

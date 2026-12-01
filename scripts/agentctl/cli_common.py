@@ -4245,6 +4245,7 @@ _RESOLVE_ROWS: tuple[tuple[str, tuple[str, ...]], ...] = (
     ("correction", ("order-agree",)),
     ("query", ("order-search",)),
     ("why", ("order-executor-revise",)),
+    ("reconstruction", ("plan",)),
     ("reagree_changes", ("order-submit",)),
     ("reagree_why", ("order-submit",)),
     ("reagree_earlier_plan", ("order-submit",)),

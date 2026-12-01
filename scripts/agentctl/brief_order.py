@@ -29,7 +29,6 @@ import re
 from dataclasses import dataclass
 
 from . import classify, gates, plan, submission
-from .state import WeightClass
 
 PART_HEADINGS = (
     ("place", "Place:", "place"),
@@ -69,13 +68,6 @@ def session_case_declared(declared_size: "int | None", size_flags) -> bool:
     """Whether the declaration is one the session source reads: a line count above 0 or any
     flag. An explicit 0 with no flag declares small work, whatever the session."""
     return bool(size_flags) or (declared_size or 0) > 0
-
-
-def session_class_above(state) -> bool:
-    """The class of the task a session serves, as `classify` recorded it at the session's
-    `classify`: substantive. The signals behind it are not kept, so this reads the recorded
-    class and nothing else."""
-    return getattr(state, "weight_class", None) == WeightClass.SUBSTANTIVE.value
 
 
 def resolve_size(*, stage, declared_size: "int | None", size_flags, thr,

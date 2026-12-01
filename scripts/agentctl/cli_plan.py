@@ -56,6 +56,7 @@ from .plan import (
     verify_command_scope_warnings,
     whole_suite_warnings,
     dropped_grants_report,
+    stage_above_threshold,
 )
 from .render import (
     plan_render_stage_arg_type, plan_summary_text, render_plan_grants, render_subplans,
@@ -132,6 +133,39 @@ from .cli_common import (
     _order_agreement_refusal,
 )
 from .cli_order import _order_draft_violations, _planning_estimate_refusal
+
+
+def _method_before_reconstruction_blockers(state: SessionState, doc, store: StateStore) -> list[str]:
+    """The refusal of a linked child's method (the means, method or procedure its sub-plan record
+    states) for a stage above the size line while the reconstruction of the order handed to it
+    is unrecorded or not confirmed by the session that ordered the stage. A pushed frame, a plan
+    without a record, a stage at or below the line, and a parent that cannot be read are not
+    refused here."""
+    record = doc.meta.sub_plan
+    link = state.parent_link or {}
+    if (record is None or record.stage <= 0 or state.plan_stack or not link.get("parent_session")
+            or not (record.means or record.method or record.procedure)):
+        return []
+    parent = sub_plan.linked_parent(state, store)
+    stage = next((s for s in (parent.stages if parent is not None else ()) if s.index == record.stage),
+                 None)
+    if stage is None or not stage_above_threshold(stage, Thresholds()):
+        return []
+    stored = sub_plan.SubPlanRecord.from_dict(
+        {"stage": record.stage,
+         "reconstruction": sub_plan.stored_reconstruction(state, record.stage),
+         "parent_confirmation": sub_plan.parent_confirmation_of(state, record.stage, None, store)})
+    if sub_plan.reconstruction_confirmed(stored):
+        return []
+    if not stored.reconstruction:
+        return [f"stage {record.stage} is above the size line and its method is submitted before "
+                f"the reconstruction of the order handed to it is recorded: state it first with "
+                f"`{sub_plan.RECONSTRUCTION_WRITER} <text>` (what the order asks, in your own words), "
+                f"have the session that ordered the stage confirm it, then submit the method"]
+    return [f"stage {record.stage} is above the size line and the reconstruction of its order is "
+            f"not confirmed by the session that ordered it (or was changed after it confirmed): "
+            f"that session runs `{sub_plan.CONFIRMATION_WRITER} --stage {record.stage}`; "
+            f"submit the method after"]
 
 
 def _loop_self_check(state: SessionState, thresholds: Thresholds) -> dict | None:
@@ -718,6 +752,24 @@ def cmd_classify(args, *, store: StateStore, runner: Runner | None = None) -> Di
 
 def cmd_plan(args, *, store: StateStore, runner: Runner | None = None) -> Directive:
     state = _require(store, args.session)
+    reconstruction = (getattr(args, "reconstruction", None) or "").strip()
+    if reconstruction:
+        stage_index = (state.parent_link or {}).get("stage_index")
+        if not stage_index or state.plan_stack:
+            return Directive(
+                False, state.node, "noop",
+                "--reconstruction states how this session understood the order it was handed for "
+                "a parent stage: this session was linked to none (a frame's in-thread executor "
+                "is handed nothing to reconstruct)")
+        sub_plan.write_reconstruction(state, stage_index, reconstruction)
+        state.log("reconstruction", stage=stage_index,
+                  reconstruction_sha256=sub_plan.reconstruction_digest(reconstruction))
+        if state.node != Node.ROUTED.value:
+            store.save(state)
+            return Directive(
+                True, state.node, "await_plan",
+                f"the reconstruction of stage {stage_index} is recorded; the parent confirms it with "
+                f"`{sub_plan.CONFIRMATION_WRITER}`, then submit-plan carries the method")
     state.node = transition(state.node, "plan")
     state.log("plan")
     store.save(state)
@@ -808,6 +860,7 @@ def cmd_submit_plan(args, *, store: StateStore, runner: Runner | None = None) ->
                       if v and os.path.isabs(v)), None),
             )
         )
+    problems.extend(_method_before_reconstruction_blockers(state, doc, store))
     _note_securing_outcome(state, problems, securing_required)
     if problems:
         state.plan_verified = False
@@ -1472,6 +1525,10 @@ def register(sub, add):
                          "tmux pane of a top-level session (required there unless --chat)")
 
     sp = add("plan");sp.add_argument("--session", required=True)
+    sp.add_argument("--reconstruction", default=None,
+                    help="a linked child's statement of the order it was handed for the parent's "
+                         "stage, in its own words; the parent confirms it before the child's "
+                         "method is accepted")
     sp = add("plan-render"); sp.add_argument("--plan", required=True,
         help="TOML plan to render to a markdown prose view on demand (a projection, "
              "never written to disk — the TOML is the single source of truth)")

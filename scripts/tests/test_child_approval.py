@@ -106,6 +106,9 @@ def _covering_grants(plan_path: str, *, without: str | None = None) -> list[dict
                       if item["origin"] == "output_artifact"]
 
 
+_UNSET = object()
+
+
 class Child:
     """One child session, driven through the CLI, with a handoff the parent 'wrote'."""
 
@@ -117,6 +120,8 @@ class Child:
         self.norm = _parent_norm(tmp_path)
         self.digest = self.norm.norm_digest()
         self.start_parent = True
+        self.reconstruction = None
+        self.between = None
 
     def link(self, *, norm: StageNorm | None = None, grants=(), depth: int = 1,
              sid: str = "child-1") -> None:
@@ -152,12 +157,20 @@ class Child:
         path.write_text(declare_venue(text, self.tmp), encoding="utf-8")
         return str(path)
 
-    def submit(self, plan: str, sid: str = "child-1") -> dict:
-        """Start, classify and plan a substantive session and submit `plan`."""
+    def submit(self, plan: str, sid: str = "child-1", *, reconstruction=_UNSET,
+               between=_UNSET) -> dict:
+        """Start, classify and plan a substantive session and submit `plan`. `reconstruction`
+        is stated with `plan`, and `between` runs after it and before the submission (the
+        parent's confirmation of the reconstruction); left out, each is the child's own
+        `reconstruction` / `between` attribute (None: none)."""
+        reconstruction = self.reconstruction if reconstruction is _UNSET else reconstruction
+        between = self.between if between is _UNSET else between
         self.run("start", session=sid, task=f"task-{sid}", goal="g", done_criterion="dc")
         self.run("classify", session=sid, architectural=True, changed_lines=200,
                  wall_clock_min=60)
-        self.run("plan", session=sid)
+        self.run("plan", session=sid, reconstruction=reconstruction)
+        if between is not None:
+            between()
         return self.run("submit_plan", session=sid, plan=plan)
 
     def state(self, sid: str = "child-1"):

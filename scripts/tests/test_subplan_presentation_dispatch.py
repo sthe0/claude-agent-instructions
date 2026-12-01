@@ -708,6 +708,7 @@ class Contour:
         work.mkdir()
         self.child = tca.Child(work, monkeypatch)
         self.child.root, self.child.store, self.child.start_parent = store.root, store, False
+        self.child.reconstruction, self.child.between = self.RECONSTRUCTION, self.confirm_reconstruction
 
     def text(self, method="split the module", **approvals) -> str:
         text = self.tca._spliced(parent_norm=self.child.digest,
@@ -738,15 +739,32 @@ class Contour:
         self.store.save(child)
         return written
 
-    def submit(self, text: str | None = None, *, reviewed: bool = True) -> dict:
+    RECONSTRUCTION = "the order asks for the module split, kept behind the same imports"
+
+    def confirm_reconstruction(self) -> dict:
+        """The parent's confirmation of the child's reconstruction, run by the parent's own
+        process (the handoff the child runs under is lifted for the call)."""
+        self.mp.delenv(norm_handoff.NORM_HANDOFF_ENV, raising=False)
+        try:
+            return self.child.run("approve_stage_resources", session=PARENT, stage=1,
+                                  confirm_reconstruction=True)
+        finally:
+            self.mp.setenv(norm_handoff.NORM_HANDOFF_ENV, self.handoff)
+
+    def submit(self, text: str | None = None, *, reviewed: bool = True,
+               reconstructed: bool = True) -> dict:
         """Link the child and run its start, classify, plan and `submit-plan`; the record it
-        carries is then reviewed (`reviewed`) the way a passing plan-review writes it."""
+        carries is then reviewed (`reviewed`) the way a passing plan-review writes it. The child
+        first states its reconstruction of the order and the parent confirms it
+        (`reconstructed`), the way a method above the size line is accepted."""
         plan = self.plan = self.write(text or self.text())
         self.child.link(grants=self.tca._covering_grants(plan) + [{"rule": "Edit"}])
         self.handoff = os.environ[norm_handoff.NORM_HANDOFF_ENV]
         self.mp.delenv(norm_handoff.NORM_HANDOFF_ENV)
         with self.as_child():
-            result = self.child.submit(plan)
+            result = self.child.submit(
+                plan, reconstruction=self.RECONSTRUCTION if reconstructed else None,
+                between=(lambda: self.confirm_reconstruction()) if reconstructed else None)
         if reviewed and result.get("ok"):
             assert self.review_method(plan)
         return result
@@ -2059,7 +2077,7 @@ def _contour_under(contour, parent: str, *standing: dict):
     state.runtime_grants["1"] = list(standing)
     contour.store.save(state)
     assert contour.submit()["ok"] is True
-    assert contour.entry() == {}
+    assert {k: v for k, v in contour.entry().items() if k != "reconstruction_confirmation"} == {}
     return contour
 
 
@@ -2103,7 +2121,7 @@ def test_a_child_of_a_stage_with_no_approved_set_is_bounded_by_the_permissions_i
         if not starts:
             assert REPORT_TO_PARENT in refusal
             assert not any(verb in refusal for verb in THE_USERS_VERBS), refusal
-    assert contour.entry() == {}
+    assert {k: v for k, v in contour.entry().items() if k != "reconstruction_confirmation"} == {}
 
 
 @PARENT_STAGES

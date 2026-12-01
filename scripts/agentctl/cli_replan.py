@@ -1588,7 +1588,7 @@ def _store_replanned_record(ctx: _ReplanContext) -> None:
         return
     moved = sub_plan.method_moved(state, new)
     sub_plan.carry_engine_fields(state, new)
-    sub_plan.record_carried_by(state, new, store)
+    sub_plan.record_carried_by(state, new, store, engine_fields_carried=True)
     if moved and ctx.classes is not None and ctx.classes.restamps:
         if state.parent_link and not state.plan_stack:
             _restamp_on_parent(state, store, record)

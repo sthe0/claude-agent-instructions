@@ -43,6 +43,7 @@ from typing import Mapping, NamedTuple, Sequence
 import proc_tree  # sibling module in scripts/; supervised launch + recursive teardown
 from agentctl import grants  # the sole validator every materialized rule/add_dir passes through
 from agentctl import brief_order  # the size line a brief is judged against and its five order parts
+from agentctl import classify  # the recorded class of a session read as a size
 from agentctl.config import (  # the one definition of the child-contour kill switch
     CHILD_CONTOUR_LINKING_ENV,
     CHILD_CONTOUR_LINKING_KEY,
@@ -450,7 +451,8 @@ def order_part_section(
     try:
         verdict = brief_order.resolve_size(
             stage=stage, declared_size=declared, size_flags=flags, thr=Thresholds(),
-            session_above=None if session_state is None else brief_order.session_class_above(session_state))
+            session_above=None if session_state is None
+            else classify.recorded_above(getattr(session_state, "weight_class", None)))
     except (OSError, KeyError, ValueError) as exc:
         raise ValueError(f"cannot classify this spawn: restore the size thresholds in config.md "
                          f"before dispatch ({exc})") from exc

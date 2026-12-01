@@ -1286,6 +1286,30 @@ def cmd_approve_subplan(args, *, store: StateStore, runner: Runner | None = None
                      f"stage {stage.index}'s sub-plan approved by {by}")
 
 
+def _confirm_reconstruction(state: SessionState, store: StateStore, stage: Stage) -> Directive:
+    """`approve-stage-resources --confirm-reconstruction`: the session that ordered `stage` confirms
+    the reconstruction of that order the linked child handed it wrote (`plan --reconstruction`),
+    and the confirmation records who confirmed. It binds the text as it stands; a later text
+    needs a new confirmation."""
+    held = [child for child in sub_plan.linked_children(state, store)
+            if (child.parent_link or {}).get("stage_index") == stage.index
+            and sub_plan.stored_reconstruction(child, stage.index)]
+    if not held:
+        return Directive(False, state.node, "noop",
+                         f"no session linked at stage {stage.index} has recorded a reconstruction "
+                         f"of its order: the child states it with `{sub_plan.RECONSTRUCTION_WRITER} "
+                         f"<text>` first")
+    child = max(held, key=lambda c: ((c.parent_link or {}).get("created_at") or "", c.session_id))
+    text = sub_plan.stored_reconstruction(child, stage.index)
+    sub_plan.write_reconstruction_confirmation(state, stage.index, state.session_id, text)
+    state.log("reconstruction_confirmed", stage=stage.index, child=child.session_id,
+              confirmer=state.session_id)
+    store.save(state)
+    return Directive(True, state.node, "next_stage",
+                     f"the reconstruction of stage {stage.index}'s order, as session {child.session_id} "
+                     f"states it, is confirmed by {state.session_id}; the child may submit its method")
+
+
 def cmd_approve_stage_resources(args, *, store: StateStore, runner: Runner | None = None) -> Directive:
     """The agent's approval of one stage's resources and permissions, inside the set the user (or
     the parent) approved. It asks no method question: only whether the request lies in the set."""
@@ -1304,6 +1328,8 @@ def cmd_approve_stage_resources(args, *, store: StateStore, runner: Runner | Non
     if stage.place is None or not stage_above_threshold(stage, Thresholds()):
         return Directive(False, state.node, "noop",
                          f"stage {stage.index} is below the size line: it needs no separate approval")
+    if getattr(args, "confirm_reconstruction", False):
+        return _confirm_reconstruction(state, store, stage)
     record = _stage_record(state, store, stage)
     if record is None:
         return Directive(False, state.node, "noop", f"stage {stage.index} has no sub-plan on record")
@@ -1537,6 +1563,9 @@ def register(sub, add):
     sp.add_argument("--stage", type=int, required=True); sp.add_argument("--by", required=True)
     sp = add("approve-stage-resources"); sp.add_argument("--session", required=True)
     sp.add_argument("--stage", type=int, required=True)
+    sp.add_argument("--confirm-reconstruction", dest="confirm_reconstruction", action="store_true",
+                    help="confirm the reconstruction of the stage's order the linked child recorded, "
+                         "instead of approving the stage's resources")
     sp = add("approve"); sp.add_argument("--session", required=True); sp.add_argument("--by", required=True)
     sp.add_argument("--skip-optional", dest="skip_optional", type=int, action="append",
                     default=[], metavar="INDEX",

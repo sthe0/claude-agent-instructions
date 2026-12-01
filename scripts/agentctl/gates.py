@@ -4707,8 +4707,9 @@ def current_condition_text(condition: dict, decisions) -> tuple[str, int]:
 
 def kept_agreed_conditions(agreement) -> tuple[dict, ...]:
     """The binding conditions of `agreement` (an OrderAgreement, or None) the user kept at
-    agreement: a dropped one binds nothing. The one reader of the agreement's own decisions on
-    them, for the replan check and for the planning a spawn hands on."""
+    agreement: a dropped one binds nothing. The one place that applies a `drop`, for the replan
+    check and for the planning a spawn hands on (which reads the `keep` decisions again, only to
+    show them beside the rows)."""
     if agreement is None:
         return ()
     dropped = {d["id"] for d in agreement.binding_decisions if d.get("decision") == "drop"}

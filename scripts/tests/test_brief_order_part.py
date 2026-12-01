@@ -18,19 +18,29 @@ and the environment are the test's own).
 from __future__ import annotations
 
 import io
+import json
+import re
+from argparse import Namespace
 from contextlib import redirect_stderr, redirect_stdout
 from pathlib import Path
 from types import SimpleNamespace
 
 import pytest
 
-from agentctl import brief_order, classify, cli_common, cli_order, cli_replan, gates
+import test_subplan_presentation_dispatch as base
+from agentctl import (brief_order, classify, cli_approval, cli_common, cli_order, cli_plan, cli_replan,
+                      gates, submission, sub_plan)
 from agentctl import plan as plan_mod
 from agentctl.config import Thresholds
 from agentctl.state import OrderAgreement, SessionState
 from agentctl.store import FileStateStore
 from order_agreement_mutants import MUTANTS, mutant, script_module  # noqa: F401  (autouse fixture)
+from test_order_agreement import SESSION, home, ostore  # noqa: F401  (fixtures)
 from test_order_phase import _LINES, SIDES, _draft
+from test_order_two_sides import _agree_two_sided, _revise
+from test_subplan_presentation_dispatch import (  # noqa: F401  (fixtures)
+    CHILD, PARENT, _env, contour, home_store,
+)
 
 MOD = script_module("spawn-specialist.py")
 PLAN_REVIEW = script_module("plan-review-topological.py")
@@ -939,6 +949,31 @@ def test_handed_planning_unrecorded_executor_side_edit_refused(tmp_path):
     assert _run(argv)[0] == 2
 
 
+def test_handed_planning_executor_revise_way_on_driven_through_the_verbs(ostore, tmp_path, monkeypatch):
+    """The refusal's way on, walked with the real verbs: `order-agree` (a user's marked answer)
+    agrees the order, an executor-side edit of the agreed draft is refused at the spawn, and
+    `order-executor-revise` records it, after which the spawn launches and hands the edited text."""
+    monkeypatch.setenv("CLAUDE_CODE_SESSION_ID", "agentctl-test-session")
+    draft = _agree_two_sided(ostore, tmp_path)
+    agreed_text = draft.read_text(encoding="utf-8")
+    argv = _spawn_naming(tmp_path, declared="5", session=SESSION, extra=["--state-root", str(ostore.root)])
+    assert _run(argv)[0] == 0 and "tagged by a command" in _material(_prompt(argv))
+
+    draft.write_text(agreed_text.replace("tagged by a command", "tagged by a robot"), encoding="utf-8")
+    rc, _out, err = _run(argv)
+    assert rc == 2 and "executor side that no order-executor-revise recorded" in err, err
+
+    recorded = _revise(ostore, draft)
+    assert recorded.ok, recorded.detail
+    assert len(ostore.load(SESSION).executor_side_revisions) == 1
+    assert _run(argv)[0] == 0 and "tagged by a robot" in _material(_prompt(argv))
+
+    draft.write_text(agreed_text.replace("tagged by a command", "tagged by a drone"), encoding="utf-8")
+    assert _run(argv)[0] == 2, "an edit after the record is drift again"
+    assert _revise(ostore, draft).ok
+    assert _run(argv)[0] == 0 and "tagged by a drone" in _material(_prompt(argv))
+
+
 def test_handed_planning_beside_records_come_from_the_agreed_draft(tmp_path):
     state = _agreed_session(tmp_path)
     later = _draft(tmp_path, name="later.toml", sides=(SIDES + BESIDE).replace(
@@ -1123,3 +1158,359 @@ def test_new_form_plan_with_size_fields_submits():
 def test_base_rev_fixture_is_one_revision_line():
     lines = (FIXTURES / "base_rev").read_text(encoding="utf-8").splitlines()
     assert len(lines) == 1 and lines[0].startswith("^") and len(lines[0]) == 41
+
+
+# --- part 3: the reconstruction of a handed order, and who confirmed it -------------------------
+
+RECONSTRUCTION = base.Contour.RECONSTRUCTION
+RECONSTRUCTION_VERB = sub_plan.RECONSTRUCTION_WRITER
+CONFIRMATION_VERB = sub_plan.CONFIRMATION_WRITER
+
+
+def _confirmed_digest(text: str = RECONSTRUCTION) -> str:
+    return sub_plan.reconstruction_digest(text)
+
+
+def _child_submits(contour, **flags) -> dict:
+    """`submit-plan` of the plan the contour last wrote, run as the child, on the state it has."""
+    with contour.as_child():
+        return contour.child.run("submit_plan", session=CHILD, plan=contour.plan, **flags)
+
+
+def _child_states(contour, text: str) -> dict:
+    with contour.as_child():
+        return contour.child.run("plan", session=CHILD, reconstruction=text)
+
+
+def _refusals(contour) -> list[str]:
+    """What the method refusal says of the plan the contour last wrote, as the child's state holds it."""
+    doc = plan_mod.load_plan(contour.plan)
+    return cli_plan._method_before_reconstruction_blockers(contour.child_state(), doc, contour.store)
+
+
+def test_mutant_reconstruction_unrecorded_registered(monkeypatch):
+    assert "reconstruction_unrecorded" in MUTANTS
+    MUTANTS["reconstruction_unrecorded"](monkeypatch)
+    assert cli_plan._method_before_reconstruction_blockers(None, None, None) == [], \
+        "the planted mutant accepts a method with no reconstruction recorded"
+
+
+def test_confirmer_recorded_with_parent_confirmation(contour):
+    assert contour.submit(reviewed=False)["ok"] is True
+    confirmation = {"confirmer": PARENT, "reconstruction_sha256": _confirmed_digest()}
+    assert contour.entry()["reconstruction_confirmation"] == confirmation
+    record = sub_plan.read(contour.store.load(PARENT), 1, contour.store)
+    assert record.reconstruction == RECONSTRUCTION and record.parent_confirmation == confirmation
+    assert sub_plan.reconstruction_confirmed(record)
+
+    # a missing confirmer: the confirmation is not one, and the writer records none
+    anonymous = sub_plan.SubPlanRecord.from_dict(
+        {**record.to_dict(), "parent_confirmation": {**confirmation, "confirmer": ""}})
+    assert not sub_plan.reconstruction_confirmed(anonymous)
+    parent = contour.store.load(PARENT)
+    with pytest.raises(sub_plan.SubPlanError, match="who confirmed"):
+        sub_plan.write_reconstruction_confirmation(parent, 1, "  ", RECONSTRUCTION)
+
+
+def test_a_confirmation_without_its_confirmer_does_not_admit_the_method(contour):
+    """The confirmation the parent side holds lost its confirmer (hand-edited state): the method
+    is refused as unconfirmed, and the same submission is accepted once the parent confirms."""
+    assert contour.submit(reviewed=False, reconstructed=False)["ok"] is False
+    assert _child_states(contour, RECONSTRUCTION)["ok"] is True
+    assert contour.confirm_reconstruction()["ok"] is True
+    parent = contour.store.load(PARENT)
+    parent.stage_approvals[sub_plan.approval_key(parent, 1)]["reconstruction_confirmation"][
+        "confirmer"] = ""
+    contour.store.save(parent)
+    refused = _child_submits(contour)
+    assert refused["ok"] is False and CONFIRMATION_VERB in base._text_of(refused)
+    assert contour.confirm_reconstruction()["ok"] is True
+    assert _child_submits(contour)["ok"] is True
+
+
+def test_subplan_record_loads_without_new_fields():
+    old = {"stage": 1, "means": "Edit", "method": "split the module", "procedure": "1. read 2. edit",
+           "conditions": "- c"}
+    record = sub_plan.SubPlanRecord.from_dict(old)
+    assert record.reconstruction == "" and record.parent_confirmation == {} and not record.malformed
+    assert not sub_plan.reconstruction_confirmed(record)
+
+    carrying = sub_plan.SubPlanRecord.from_dict({
+        **old, "reconstruction": RECONSTRUCTION,
+        "parent_confirmation": {"confirmer": "p", "reconstruction_sha256": _confirmed_digest()}})
+    assert sub_plan.reconstruction_confirmed(carrying)
+    assert sub_plan.approval_digest(carrying) == sub_plan.approval_digest(record), \
+        "the two fields are the engine's and bind no approval of the method"
+    assert {"reconstruction", "parent_confirmation"} <= set(sub_plan.DIGEST_EXCLUDED)
+
+    assert "parent_confirmation" in sub_plan.SubPlanRecord.from_dict(
+        {**old, "parent_confirmation": "yes"}).malformed
+
+    state = SessionState(session_id="s", task_id="t")
+    state.sub_plan_records[sub_plan.record_key(1, 0)] = dict(old)
+    read = sub_plan.read(state, 1)
+    assert read is not None and read.method == "split the module" and read.reconstruction == ""
+
+
+def test_method_refused_before_reconstruction_and_confirmation(contour):
+    refused = contour.submit(reviewed=False, reconstructed=False)
+    text = base._text_of(refused)
+    assert refused["ok"] is False and "above the size line" in text
+    assert RECONSTRUCTION_VERB in text, "the refusal names the way on"
+    assert not contour.child_state().plan_verified
+
+    # the way on, walked: the child states it, the parent confirms it, the method is accepted
+    assert _child_states(contour, RECONSTRUCTION)["ok"] is True
+    unconfirmed = _child_submits(contour)
+    assert unconfirmed["ok"] is False
+    assert CONFIRMATION_VERB in base._text_of(unconfirmed), "now it names the parent's verb"
+    assert RECONSTRUCTION_VERB not in base._text_of(unconfirmed)
+
+    assert contour.confirm_reconstruction()["ok"] is True
+    assert _child_submits(contour)["ok"] is True
+    assert _refusals(contour) == []
+
+    # restating it after the confirmation unconfirms it: the confirmation is bound to the text
+    assert _child_states(contour, RECONSTRUCTION + " and the suite stays green")["ok"] is True
+    [again] = _refusals(contour)
+    assert "changed after it confirmed" in again and CONFIRMATION_VERB in again
+
+
+def test_reconstruction_written_by_one_verb_only(contour):
+    assert sub_plan.ENGINE_FIELD_WRITERS["reconstruction"] == RECONSTRUCTION_VERB
+    assert sub_plan.ENGINE_FIELD_WRITERS["parent_confirmation"] == CONFIRMATION_VERB
+    assert {"reconstruction", "parent_confirmation"} <= set(sub_plan.REPLAN_ENGINE_FIELDS)
+
+    # a plan file stating either is refused, naming the verb that writes it
+    stated = contour.submit(contour.text(reconstruction="the order asks for something else"),
+                            reviewed=False)
+    assert stated["ok"] is False and RECONSTRUCTION_VERB in base._text_of(stated)
+    text = contour.text()
+    forged = text.replace(
+        "[meta.sub_plan]",
+        '[meta.sub_plan]\nparent_confirmation = {confirmer = "me", reconstruction_sha256 = "x"}', 1)
+    assert forged != text
+    before = contour.entry()
+    carried = contour.submit(forged, reviewed=False)
+    assert carried["ok"] is False and CONFIRMATION_VERB in base._text_of(carried)
+    assert contour.entry() == before, "the parent side's confirmation is what the verb wrote"
+
+    # a replan file adding or changing either is refused the same way, and never stored
+    state = SessionState(session_id="s", task_id="t")
+    stored = base._rec()
+    state.sub_plan_records["1"] = {**stored.to_dict(), "reconstruction": RECONSTRUCTION}
+    for field, value, verb in (
+            ("reconstruction", "another understanding", RECONSTRUCTION_VERB),
+            ("parent_confirmation", {"confirmer": "me", "reconstruction_sha256": "x"},
+             CONFIRMATION_VERB)):
+        changed = sub_plan.SubPlanRecord.from_dict({**stored.to_dict(), field: value})
+        problems = sub_plan.replan_record_blockers(
+            state, SimpleNamespace(meta=SimpleNamespace(sub_plan=changed)))
+        assert any(verb in p and field in p for p in problems), (field, problems)
+    kept = sub_plan.SubPlanRecord.from_dict(
+        {**stored.to_dict(), "reconstruction": "another understanding"})
+    sub_plan.carry_engine_fields(state, SimpleNamespace(meta=SimpleNamespace(sub_plan=kept)))
+    assert kept.reconstruction == RECONSTRUCTION
+
+    # the writers: each field is written from one verb's module
+    source = Path(sub_plan.__file__).parent
+
+    def callers(name):
+        return sorted(p.name for p in source.glob("*.py") if p.name != "sub_plan.py"
+                      and re.search(rf"\b{name}\(", p.read_text(encoding="utf-8")))
+    assert callers("write_reconstruction") == ["cli_plan.py"]
+    assert callers("write_reconstruction_confirmation") == ["cli_approval.py"]
+
+    # the child cannot confirm its own reconstruction: the verb is the session that ordered the stage's
+    _code, body, _err = contour.own("approve-stage-resources", "--confirm-reconstruction", "--stage", "1")
+    assert body.get("ok") is not True
+    assert contour.entry() == before, "the child's call wrote nothing on the parent side"
+
+
+def test_replan_after_restatement_refreshes_engine_fields_not_refused(contour):
+    """A replan carries the stored engine fields into the new record; the live ones may have moved
+    on since (a restatement after the confirmation), and that is not a plan file stating them."""
+    assert contour.submit(reviewed=False)["ok"] is True
+    restated = RECONSTRUCTION + " and the suite stays green"
+    assert _child_states(contour, restated)["ok"] is True
+    child = contour.child_state()
+
+    def replan_doc():
+        doc = plan_mod.load_plan(contour.plan)
+        sub_plan.carry_engine_fields(child, doc)
+        return doc
+
+    with pytest.raises(sub_plan.SubPlanError, match="engine did not write"):
+        sub_plan.record_carried_by(child, replan_doc(), contour.store)
+    sub_plan.record_carried_by(child, replan_doc(), contour.store, engine_fields_carried=True)
+    refreshed = sub_plan.SubPlanRecord.from_dict(next(iter(child.sub_plan_records.values())))
+    assert refreshed.reconstruction == restated
+    assert not sub_plan.reconstruction_confirmed(refreshed), "the restatement is still unconfirmed"
+
+
+def test_frame_carrier_exempt_from_method_refusal(home_store, venued_fixtures_dir, tmp_path):
+    assert base._frame_submission(home_store, venued_fixtures_dir, tmp_path).ok
+    state = home_store.load(PARENT)
+    assert state.plan_stack and "0:1" in state.sub_plan_records
+    assert sub_plan.reconstruction_key(1) not in state.sub_plan_records
+    doc = plan_mod.load_plan(state.plan_path)
+    assert doc.meta.sub_plan is not None and doc.meta.sub_plan.method
+    assert cli_plan._method_before_reconstruction_blockers(state, doc, home_store) == []
+
+    # it is the pushed frame that exempts it: the same plan from a linked session is refused
+    linked = SessionState(session_id="kid", task_id="t",
+                          parent_link={"parent_session": PARENT, "stage_index": 1})
+    refused = cli_plan._method_before_reconstruction_blockers(linked, doc, home_store)
+    assert refused and RECONSTRUCTION_VERB in refused[0]
+    framed = SessionState(session_id="kid", task_id="t", plan_stack=list(state.plan_stack),
+                          parent_link={"parent_session": PARENT, "stage_index": 1})
+    assert cli_plan._method_before_reconstruction_blockers(framed, doc, home_store) == []
+
+
+def test_other_flows_exempt_from_method_refusal(contour, venued_fixtures_dir):
+    doc = plan_mod.load_plan(str(venued_fixtures_dir / "plan_two_stage.toml"))
+    assert doc.meta.sub_plan is None
+    linked = SessionState(session_id="kid", task_id="t",
+                          parent_link={"parent_session": PARENT, "stage_index": 1})
+    assert cli_plan._method_before_reconstruction_blockers(linked, doc, contour.store) == []
+    base._described(contour.store, PARENT, lazy=False, minutes=3, in_thread=False)
+    assert contour.submit(reviewed=False, reconstructed=False)["ok"] is True, \
+        "a stage below the line is asked for no reconstruction"
+    assert sub_plan.reconstruction_key(1) not in contour.child_state().sub_plan_records
+
+
+def _sized_plan(tmp_path: Path, name: str, size: str) -> "plan_mod.PlanDoc":
+    from test_order_agreement import _plan
+    path = Path(_plan(tmp_path, name=name))
+    text = path.read_text(encoding="utf-8")
+    anchor = 'place = "the seam the agreement gate holds"\n'
+    assert anchor in text
+    path.write_text(text.replace(anchor, anchor + size + "\n", 1), encoding="utf-8")
+    return plan_mod.load_plan(str(path))
+
+
+def test_replan_lowering_declared_size_is_description_change(tmp_path):
+    assert {"declared_size", "size_flags", "expected_minutes"} <= set(gates.STAGE_DESCRIPTION_LEAVES)
+    assert not {"declared_size", "size_flags", "expected_minutes"} & set(gates.STAGE_METHOD_LEAVES)
+
+    large = _sized_plan(tmp_path, "large.toml", "declared_size = 400")
+    small = _sized_plan(tmp_path, "small.toml", "declared_size = 10")
+    assert plan_mod.is_two_sided(large.meta.order)
+
+    lowered = gates.classify_replan(large, small)
+    assert lowered.description == ("stage 1 declared_size",)
+    assert lowered.product == () and lowered.method == ()
+    assert lowered.restamps is False, "a size change is the user's: nothing is carried over it"
+    assert gates.classify_replan(small, large).description == ("stage 1 declared_size",)
+
+    flagged = _sized_plan(tmp_path, "flagged.toml", "declared_size = 400\nsize_flags = [\"external\"]")
+    timed = _sized_plan(tmp_path, "timed.toml", "declared_size = 400\nexpected_minutes = 3")
+    assert gates.classify_replan(large, flagged).description == ("stage 1 size_flags",)
+    assert gates.classify_replan(large, timed).description == ("stage 1 expected_minutes",)
+    assert gates.classify_replan(large, large) == gates.ReplanClasses()
+
+
+_GATES = ("brief refusal", "presentation blocker", "resource-approval start refusal",
+          "estimate start refusal", "stage-resources approval", "resource approval",
+          "approval writer", "lazy-below-line check", "method refusal")
+
+
+def _gates_engaged(store, tmp_path, fixtures_dir, minutes) -> dict:
+    """For stage 1 of the parent session declared `minutes` long (None: undeclared), whether each
+    gate that draws the size line treats it as above the line. Each is driven through its own
+    entry point."""
+    base._described(store, PARENT, lazy=True, minutes=minutes, in_thread=False)
+    state = store.load(PARENT)
+    stage = state.stage(1)
+    plan_path = base._new_form_plan(fixtures_dir, tmp_path, minutes=minutes)
+    lazy_doc = plan_mod.load_plan(base._new_form_plan(fixtures_dir, tmp_path, lazy=(1,), minutes=minutes))
+    bare = store.load(PARENT)
+    bare.stages = []
+    linked = SessionState(session_id="kid", task_id="t",
+                          parent_link={"parent_session": PARENT, "stage_index": 1})
+    asked = SimpleNamespace(meta=SimpleNamespace(sub_plan=base._rec()))
+    writes = store.load(PARENT)
+    writes.stage(1).lazy = False
+    cli_approval._write_stage_approvals(writes, store, by_agent=False)
+    below = "below the size line"
+    return {
+        "brief refusal": brief_order.resolve_size(
+            stage=stage, declared_size=None, size_flags=(), thr=Thresholds()).above,
+        "presentation blocker": bool(gates.unplanned_stage_blockers(bare, plan_path, store=store)),
+        "resource-approval start refusal": bool(gates.parent_resource_dispatch_blockers(state, stage, None)),
+        "estimate start refusal": bool(gates.estimate_dispatch_blockers(state, stage, None)),
+        "stage-resources approval": below not in cli_approval.cmd_approve_stage_resources(
+            Namespace(session=PARENT, stage=1, confirm_reconstruction=False), store=store).detail,
+        "resource approval": below not in cli_approval.cmd_approve_resources(
+            Namespace(session=PARENT, stage=1, by="fedor"), store=store).detail,
+        "approval writer": "parent_resource_approval" in sub_plan.approval_entry(writes, 1),
+        "lazy-below-line check": not submission._lazy_below_threshold_violations(lazy_doc),
+        "method refusal": bool(cli_plan._method_before_reconstruction_blockers(linked, asked, store)),
+    }
+
+
+def _sizing_stub(monkeypatch, above: bool):
+    def stub(stage, thr):
+        return above
+    for module in (plan_mod, cli_approval, cli_plan, gates):
+        monkeypatch.setattr(module, "stage_above_threshold", stub)
+
+
+def test_size_gates_share_one_predicate(home_store, venued_fixtures_dir, tmp_path, monkeypatch):
+    base._executing(home_store, venued_fixtures_dir, PARENT)
+    drive = lambda minutes: _gates_engaged(home_store, tmp_path, venued_fixtures_dir, minutes)  # noqa: E731
+
+    # the predicate itself decides: undeclared is above, a short declared stage is below, and
+    # every gate agrees with it
+    assert drive(None) == dict.fromkeys(_GATES, True)
+    assert drive(3) == dict.fromkeys(_GATES, False)
+
+    # and it is the one predicate they read: forcing it moves every gate, in both directions
+    _sizing_stub(monkeypatch, above=False)
+    assert drive(None) == dict.fromkeys(_GATES, False)
+    _sizing_stub(monkeypatch, above=True)
+    assert drive(3) == dict.fromkeys(_GATES, True)
+
+    # the readers that are not driven above are bound by name, so a second predicate cannot hide:
+    # no module computes the line from the thresholds itself
+    agentctl_dir = Path(sub_plan.__file__).parent
+    spawn_source = (agentctl_dir.parent / "spawn-specialist.py").read_text(encoding="utf-8")
+    assert "classify.recorded_above(" in spawn_source and "above_threshold(" not in spawn_source
+    weight = classify.WeightClass
+    assert classify.recorded_above(weight.SUBSTANTIVE.value)
+    assert not classify.recorded_above(weight.SMALL_CHANGE.value)
+    assert not classify.recorded_above(weight.CHAT.value) and not classify.recorded_above(None)
+    for path in sorted(agentctl_dir.glob("*.py")):
+        source = path.read_text(encoding="utf-8")
+        if path.name not in ("classify.py", "config.py", "cli_common.py"):
+            assert not re.search(r"small_change_max_lines|substantive_wall_clock_min", source), path.name
+        calls = re.findall(r"(?<![\w.])(?:classify\.)?above_threshold\(", source)
+        assert not calls or path.name in ("classify.py", "plan.py", "brief_order.py"), path.name
+
+
+def _small_task_sequence(store) -> list:
+    """The directives a small change walks, start to the resolution gate: command, ok, node,
+    action, marker, and for `drive` the commands it ran."""
+    from agentctl import cli
+    from test_drive_close import _close_ns, _drive_ns, _start
+
+    sid, steps = "small-task", []
+
+    def note(command, directive):
+        trace = [c["command"] for c in (directive.data or {}).get("trace", [])]
+        steps.append([command, directive.ok, directive.node, directive.action, directive.marker, trace])
+
+    note("start", _start(store, sid))
+    note("drive", cli.cmd_drive(_drive_ns(sid, changed_lines=3, files=1), store=store))
+    note("close", cli.cmd_close(_close_ns(sid, status="passed"), store=store))
+    note("close-gate", cli.cmd_close(_close_ns(sid), store=store))
+    return steps
+
+
+def test_small_task_directive_sequence_unchanged(store):
+    """A small change meets none of the order, reconstruction or size gates: the directives it is
+    given are those the engine gave it at the revision the order-plan separation began from
+    (`fixtures/brief_order_part/base_rev`); `small_task_sequence.json` is what that revision's
+    engine returned for `_small_task_sequence`, captured from a `git archive` of it."""
+    golden = json.loads((FIXTURES / "small_task_sequence.json").read_text(encoding="utf-8"))
+    assert _small_task_sequence(store) == golden

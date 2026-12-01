@@ -29,7 +29,7 @@ SETTER_VALUES = ("kept", "changed", "withdrawn")
 
 # Entries a digest of the record leaves out: a review or an objection is a record ABOUT the
 # sub-plan, and counting one as a change to it would reopen the plan each time it was reviewed.
-DIGEST_EXCLUDED = ("reviews", "objections")
+DIGEST_EXCLUDED = ("reviews", "objections", "reconstruction", "parent_confirmation")
 
 
 class SubPlanError(Exception):
@@ -156,6 +156,8 @@ class SubPlanRecord:
     resource_request: list[dict] = field(default_factory=list)
     parent_resource_approval: str = ""
     user_subplan_approval: str = ""
+    reconstruction: str = ""
+    parent_confirmation: dict = field(default_factory=dict)
     malformed: tuple[str, ...] = ()
 
     def to_dict(self) -> dict:
@@ -188,6 +190,12 @@ class SubPlanRecord:
                 popped=popped if isinstance(popped, int) else None)
         elif raw_place is not None:
             malformed.append("building_place")
+        raw_confirmation = d.get("parent_confirmation")
+        confirmation = ({"confirmer": _text(raw_confirmation.get("confirmer")),
+                         "reconstruction_sha256": _text(raw_confirmation.get("reconstruction_sha256"))}
+                        if isinstance(raw_confirmation, dict) and raw_confirmation else {})
+        if raw_confirmation not in (None, {}) and not confirmation:
+            malformed.append("parent_confirmation")
         return cls(
             stage=stage,
             means=_text(d.get("means")), method=_text(d.get("method")),
@@ -204,6 +212,8 @@ class SubPlanRecord:
             resource_request=list(_rows(d.get("resource_request"), malformed, "resource_request")),
             parent_resource_approval=_text(d.get("parent_resource_approval")),
             user_subplan_approval=_text(d.get("user_subplan_approval")),
+            reconstruction=_text(d.get("reconstruction")),
+            parent_confirmation=confirmation,
             malformed=tuple(malformed),
         )
 
@@ -308,6 +318,63 @@ def write_parent_approval(state, stage_index: int, rows, *, widens_set: bool = T
     if widens_set:
         entry["approved"] = request_parts(rows)
     return entry
+
+
+RECONSTRUCTION_WRITER = "plan --reconstruction"
+CONFIRMATION_WRITER = "approve-stage-resources --confirm-reconstruction"
+
+
+def reconstruction_digest(text: str) -> str:
+    """What a confirmation is bound to: the reconstruction as stated, whitespace-trimmed."""
+    return hashlib.sha256((text or "").strip().encode("utf-8")).hexdigest()
+
+
+def reconstruction_key(stage_index: int) -> str:
+    """Where the reconstruction of a stage's order sits before the stage's sub-plan is submitted:
+    beside the stage's record, never in it, so a stage with only a reconstruction is still a
+    stage with no sub-plan on record for every reader of `read`."""
+    return f"reconstruction:{stage_index}"
+
+
+def stored_reconstruction(state, stage_index: int, level: "int | None" = None) -> str:
+    """The reconstruction recorded for `stage_index`: the one `plan --reconstruction` wrote last
+    (it is the only writer, so a restatement after a submission replaces the submitted record's
+    text at the next submission), else the submitted record's."""
+    raw = state.sub_plan_records.get(record_key(stage_index, level)) or {}
+    pre = state.sub_plan_records.get(reconstruction_key(stage_index)) or {}
+    return _text(pre.get("reconstruction")) or _text(raw.get("reconstruction"))
+
+
+def write_reconstruction(state, stage_index: int, text: str) -> None:
+    """Record the executor's reconstruction of the order handed for `stage_index`: the one writer
+    of the field (`plan --reconstruction`). A new text unbinds any confirmation (it is bound to
+    the text's digest); a record already submitted takes the new text at its next submission."""
+    state.sub_plan_records[reconstruction_key(stage_index)] = {
+        "stage": stage_index, "reconstruction": (text or "").strip()}
+
+
+def write_reconstruction_confirmation(state, stage_index: int, confirmer: str, text: str) -> dict:
+    """Record the parent's confirmation of the reconstruction `text` of stage `stage_index`,
+    and who confirmed: the one writer of the field (`approve-stage-resources
+    --confirm-reconstruction`, run by the session that ordered the stage). A confirmation that
+    names no confirmer is refused."""
+    if not (confirmer or "").strip():
+        raise SubPlanError(
+            f"the confirmation of stage {stage_index}'s reconstruction records who confirmed it: "
+            f"`{CONFIRMATION_WRITER}` is run by the session that ordered the stage")
+    entry = state.stage_approvals.setdefault(approval_key(state, stage_index), {})
+    entry["reconstruction_confirmation"] = {
+        "confirmer": confirmer, "reconstruction_sha256": reconstruction_digest(text)}
+    return entry
+
+
+def reconstruction_confirmed(record: "SubPlanRecord | None") -> bool:
+    """Whether the record states a reconstruction and the parent confirmed exactly that text."""
+    if record is None or not record.reconstruction:
+        return False
+    given = record.parent_confirmation or {}
+    return bool(given.get("confirmer")) and given.get("reconstruction_sha256") == \
+        reconstruction_digest(record.reconstruction)
 
 
 def write_user_approval(state, stage_index: int, record: SubPlanRecord) -> dict:
@@ -634,21 +701,78 @@ def _parent_copy(state, stage_index: int, level: int | None, store_) -> dict:
     for a frame (it ordered the stage), the linked parent's for a child contour."""
     if level is not None:
         return estimate_copy(state, stage_index, level)
+    parent = linked_parent(state, store_)
+    if parent is None:
+        return {}
+    return estimate_copy(parent, (state.parent_link or {}).get("stage_index", stage_index),
+                         (state.parent_link or {}).get("parent_level"))
+
+
+def linked_parent(state, store_):
+    """The state of the session that handed this one its stage, None when none is linked, no
+    store is given, or the parent cannot be read."""
     link = state.parent_link or {}
     if store_ is None or not link.get("parent_session"):
-        return {}
+        return None
     try:
-        parent = store_.load(link["parent_session"])
+        return store_.load(link["parent_session"])
     except Exception:
-        return {}
-    return estimate_copy(parent, link.get("stage_index", stage_index), link.get("parent_level"))
+        return None
 
 
-def record_carried_by(state, doc, store_=None) -> None:
+def parent_confirmation_of(state, stage_index: int, level: int | None, store_) -> dict:
+    """The confirmation of the reconstruction the stage's parent side holds, as a record carries
+    it: this session's own entry for a frame, the linked parent's for a child contour; empty when
+    none is written or the parent cannot be read."""
+    if level is not None:
+        entry = state.stage_approvals.get(f"{level}:{stage_index}") or {}
+    else:
+        parent = linked_parent(state, store_)
+        if parent is None:
+            return {}
+        link = state.parent_link or {}
+        key = (f"{link['parent_level']}:{link.get('stage_index', stage_index)}"
+               if link.get("parent_level") is not None
+               else approval_key(parent, link.get("stage_index", stage_index)))
+        entry = parent.stage_approvals.get(key) or {}
+    return confirmation_in(entry)
+
+
+def confirmation_in(entry: dict) -> dict:
+    """The reconstruction confirmation an approvals entry of a stage holds, normalized."""
+    given = entry.get("reconstruction_confirmation") or {}
+    return {"confirmer": _text(given.get("confirmer")),
+            "reconstruction_sha256": _text(given.get("reconstruction_sha256"))} if given else {}
+
+
+def _carry_reconstruction(state, record: SubPlanRecord, level: int | None, store_,
+                          *, file_stated: bool = True) -> None:
+    """The two reconstruction fields are the engine's: the record takes the stored reconstruction
+    and the parent side's confirmation, and a plan file stating either differently is refused
+    naming the verb that writes it. A replan has already replaced the file's values with the
+    stored record's (`carry_engine_fields`, which `replan_record_blockers` guards), so there the
+    values are the engine's own, possibly older than the live ones: they are only refreshed
+    (`file_stated=False`)."""
+    stored = stored_reconstruction(state, record.stage, level)
+    if file_stated and record.reconstruction and record.reconstruction != stored:
+        raise SubPlanError(
+            f"stage {record.stage}'s record states a `reconstruction` the engine did not write: "
+            f"leave it out of the plan file; it is written by `{RECONSTRUCTION_WRITER}`")
+    confirmation = parent_confirmation_of(state, record.stage, level, store_)
+    if file_stated and record.parent_confirmation and record.parent_confirmation != confirmation:
+        raise SubPlanError(
+            f"stage {record.stage}'s record states a `parent_confirmation` the engine did not "
+            f"write: leave it out of the plan file; it is written by `{CONFIRMATION_WRITER}`")
+    record.reconstruction = stored
+    record.parent_confirmation = confirmation
+
+
+def record_carried_by(state, doc, store_=None, *, engine_fields_carried: bool = False) -> None:
     """Store the record a submitted plan carries, with the place it was built: this session,
     and, when the plan runs in a pushed frame, the interval that opens at the push. A plan
     carrying no record stores nothing. The estimate it carries passes `confirm_estimate`; a
-    refusal is raised as `SubPlanError` before anything is stored."""
+    refusal is raised as `SubPlanError` before anything is stored. `engine_fields_carried` is
+    the replan's: its record already holds the engine fields as stored (`carry_engine_fields`)."""
     record = doc.meta.sub_plan
     if record is None or record.stage <= 0:
         return
@@ -658,6 +782,7 @@ def record_carried_by(state, doc, store_=None) -> None:
             f"stage {record.stage}'s record carries a `{METHOD_REVIEW_KIND}` review: that review is "
             f"written by the engine, never by the record it judges; {METHOD_REVIEW_WAY}")
     confirm_estimate(record, state.session_id, _parent_copy(state, record.stage, level, store_))
+    _carry_reconstruction(state, record, level, store_, file_stated=not engine_fields_carried)
     previous_reviews = (state.sub_plan_records.get(record_key(record.stage, level)) or {}).get(
         "reviews") or []
     engine = [r for r in _unless_stale_method_review(previous_reviews, record)
@@ -691,7 +816,8 @@ REPLAN_ANSWER_FIELDS = ("compared_plans", "how_kept")
 REPLAN_REQUEST_FIELD = "resource_request"
 REPLAN_ESTIMATE_FIELD = "estimate"
 REPLAN_ENGINE_FIELDS = ("reviews", "objections", "building_place", "setter_decisions",
-                        "parent_resource_approval", "user_subplan_approval", "malformed")
+                        "parent_resource_approval", "user_subplan_approval", "malformed",
+                        "reconstruction", "parent_confirmation")
 
 
 #: The verb that writes each engine field a replan file may not carry a value for.
@@ -699,7 +825,17 @@ ENGINE_FIELD_WRITERS = {
     "setter_decisions": "condition-decide",
     "objections": "replan --breaks-condition",
     "reviews": "plan-review --plan-digest",
+    "reconstruction": RECONSTRUCTION_WRITER,
+    "parent_confirmation": CONFIRMATION_WRITER,
 }
+
+
+def _engine_rows(value) -> list:
+    """The entries of an engine field as comparable rows: a list as it is, a mapping or a text
+    as the one row it is (none when empty)."""
+    if isinstance(value, list):
+        return value
+    return [value] if value else []
 
 
 def carry_engine_fields(state, doc) -> None:
@@ -719,6 +855,8 @@ def carry_engine_fields(state, doc) -> None:
     record.user_subplan_approval = stored.user_subplan_approval if stored else ""
     record.setter_decisions = list(stored.setter_decisions) if stored else []
     record.objections = list(stored.objections) if stored else []
+    record.reconstruction = stored.reconstruction if stored else ""
+    record.parent_confirmation = dict(stored.parent_confirmation) if stored else {}
 
 
 def record_level(state) -> int | None:
@@ -754,8 +892,8 @@ def replan_record_blockers(state, doc, store_=None) -> list[str]:
                    f"review is written by the engine, never by the record it judges")
     kept_from = stored.to_dict() if stored is not None else {}
     for name, verb in ENGINE_FIELD_WRITERS.items():
-        stored_rows = kept_from.get(name) or []
-        carried = [row for row in record.to_dict()[name] if row not in stored_rows]
+        stored_rows = _engine_rows(kept_from.get(name))
+        carried = [row for row in _engine_rows(record.to_dict()[name]) if row not in stored_rows]
         if carried:
             out.append(f"the replan carries `{name}` in stage {record.stage}'s sub-plan record, a "
                        f"field the engine writes: leave it out of the plan file; it is written by "
@@ -858,7 +996,11 @@ def read(state, stage_index: int, store_=None, children=None) -> SubPlanRecord |
              for child in children
              if (child.parent_link or {}).get("stage_index") == stage_index
              and child.sub_plan_records.get(record_key(stage_index))]
-    return SubPlanRecord.from_dict(max(found, key=lambda item: item[0])[1]) if found else None
+    if not found:
+        return None
+    record = SubPlanRecord.from_dict(max(found, key=lambda item: item[0])[1])
+    record.parent_confirmation = confirmation_in(approval_entry(state, stage_index))
+    return record
 
 
 def mirror_into_record(state, stage_index: int, store_, *, minutes, usd, basis: str, who: str,
