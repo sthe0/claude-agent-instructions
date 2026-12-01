@@ -19,6 +19,7 @@ from pathlib import Path
 
 from opencode_probe import core, paths
 from opencode_probe.adapter import shared_a as sa
+from opencode_probe.child import linked_parent as lp
 from opencode_probe.harness import Run
 
 SPAWNER = core.REPO_ROOT / "scripts" / "spawn-specialist.py"
@@ -32,9 +33,10 @@ SETTINGS_REL = "home/.claude-agent/opencode.local.toml"
 CREDENTIAL_REL = "cred.txt"
 
 
-def settings_text(model: str, credential_rel: str | None = None) -> str:
+def settings_text(model: str, credential_rel: str | None = None, tier_models: dict[str, str] | None = None) -> str:
+    """The per-machine settings of the world: every tier runs ``model`` unless ``tier_models`` names another."""
     lines = ['opencode-provider = { id = "stub", base_url = "http://127.0.0.1:{port}/v1" }']
-    lines += [f'opencode-model-{tier} = "{model}"' for tier in ("low", "medium", "high")]
+    lines += [f'opencode-model-{tier} = "{(tier_models or {}).get(tier, model)}"' for tier in ("low", "medium", "high")]
     if credential_rel:
         lines.append('opencode-credential-file = "{root}/' + credential_rel + '"')
     return "\n".join(lines) + "\n"
@@ -60,6 +62,8 @@ class ChildRun:
     gate_log: list[dict] = field(default_factory=list)
     requests: list[dict] = field(default_factory=list)
     configs: list[dict] = field(default_factory=list)
+    world_env: dict = field(default_factory=dict)
+    own_session: str | None = None
 
     def exists(self, rel: str) -> bool:
         return (self.root / rel).exists()
@@ -101,6 +105,30 @@ class ChildRun:
         text = self.read("home/.local/log/claude-spawn-costs.jsonl") or ""
         return [json.loads(line) for line in text.splitlines() if line.strip()]
 
+    def single_calls(self) -> list[dict]:
+        """The rows of the single-call ledger the world wrote: every judge and extractor call of the run."""
+        text = self.read("home/.local/log/claude-single-calls.jsonl") or ""
+        return [json.loads(line) for line in text.splitlines() if line.strip()]
+
+    def transcript(self) -> Path | None:
+        """The transcript ``engine_session_binding`` finds for the child's own engine session, resolved
+        against the world's agent home and integration directory, not this process's."""
+        if not self.own_session:
+            return None
+        from lib import engine_session_binding
+
+        keys = ("HOME", "CLAUDE_AGENT_HOME", "CLAUDE_CONFIG_DIR", "AGENT_OPENCODE_HOME")
+        saved = {k: os.environ.get(k) for k in keys}
+        os.environ.update({k: self.world_env[k] for k in keys if k in self.world_env})
+        try:
+            return engine_session_binding.transcript_for_session(self.own_session)
+        finally:
+            for key, value in saved.items():
+                if value is None:
+                    os.environ.pop(key, None)
+                else:
+                    os.environ[key] = value
+
     def summary(self) -> dict:
         return {"spawner_exit": self.spawner_exit, "timed_out": self.timed_out,
                 "model_requests": len(self.model_requests()), "stdout_tail": self.stdout[-300:],
@@ -110,17 +138,25 @@ class ChildRun:
 
 def run_child(h, scenario: dict, *, label: str, kind: str, model: str, inert: bool,
               credential_text: str | None = None, credential_rel: str = CREDENTIAL_REL,
-              extra_files: dict[str, str] | None = None) -> ChildRun:
+              extra_files: dict[str, str] | None = None, linked: bool = False,
+              tier_models: dict[str, str] | None = None, spawn_env: dict[str, str] | None = None) -> ChildRun:
+    """One spawner run in a fresh world. ``linked`` first builds a parent engine session at EXECUTING stage 1
+    and spawns for that stage (``--session``, ``--stage-index``, ``--state-root``), so the child is a linked
+    one with an engine session of its own; ``tier_models`` sets a tier's model apart from ``model``;
+    ``spawn_env`` adds to the spawner's, and so the child's, environment."""
     files = {f"{HOME_DIR}/agent-gates/{name}": text for name, text in sa.shim_files(inert=inert).items()}
     files["plan.md"] = PLAN_TEXT
     files["bin/claude"] = CLAUDE_STAND_IN
-    files[SETTINGS_REL] = settings_text(model, credential_rel if credential_text is not None else None)
+    files[SETTINGS_REL] = settings_text(model, credential_rel if credential_text is not None else None, tier_models)
     if credential_text is not None:
         files[credential_rel] = credential_text
     files.update(extra_files or {})
     state = str(h.state or core.state_dir())
     env = {"AGENT_OPENCODE_HOME": "{root}/" + HOME_DIR, "AGENT_OPENCODE_PROBE_STATE": state,
            "PATH": "{root}/bin:" + os.environ.get("PATH", "")}
+    if linked:
+        env.update({k: v for k, v in lp.GATES_OFF.items() if k not in ("AGENTCTL_ADVISOR", "AGENTCTL_LIVE_JUDGES")})
+    env.update(spawn_env or {})
     with h.world(scenario, plugin=False, files=files, env=env) as w:
         (w.root / "bin" / "claude").chmod(0o755)
         skill = w.root / "home" / ".claude-agent" / "skills" / kind
@@ -128,7 +164,13 @@ def run_child(h, scenario: dict, *, label: str, kind: str, model: str, inert: bo
             skill.symlink_to(core.REPO_ROOT / "skills" / "specializations" / kind)
         workdir = w.root / WORKDIR
         workdir.mkdir(exist_ok=True)
-        argv = [sys.executable, str(SPAWNER), "--kind", kind, "--plan", str(w.root / "plan.md"),
+        plan = w.root / "plan.md"
+        stage_args: list[str] = []
+        if linked:
+            plan = lp.start_parent(w.root, workdir, w.env)
+            stage_args = ["--stage-index", str(lp.STAGE), "--session", lp.PARENT,
+                          "--state-root", str(lp.state_root(w.root))]
+        argv = [sys.executable, str(SPAWNER), "--kind", kind, "--plan", str(plan), *stage_args,
                 "--done-criterion", "the child returns a marker", "--criterion-type", "measurable",
                 "--effort", "medium", "--workdir", str(workdir),
                 "--runtime-host", "opencode", "--model", f"stub/{model}", "--allow-child-outside-project", "probe run root"]
@@ -145,9 +187,10 @@ def run_child(h, scenario: dict, *, label: str, kind: str, model: str, inert: bo
         configs = [json.loads((d / "config.json").read_text(encoding="utf-8"))
                    for d in spawns if (d / "config.json").is_file()]
         requests = w.requests()
+        own_session = lp.own_session(w.root) if linked else None
         run = Run(label, w.root, argv, w.env_paths(), exit_code, timed_out, out, err, [], [], requests)
     h._record(run)
-    return ChildRun(w.root, exit_code, out, err, timed_out, gate_log, requests, configs)
+    return ChildRun(w.root, exit_code, out, err, timed_out, gate_log, requests, configs, dict(w.env), own_session)
 
 
 def _text(value) -> str:

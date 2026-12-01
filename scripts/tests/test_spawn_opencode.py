@@ -189,6 +189,14 @@ class World:
         return [json.loads(line) for line in path.read_text(encoding="utf-8").splitlines() if line.strip()]
 
 
+@pytest.fixture(autouse=True)
+def runtime_host_restored(monkeypatch):
+    """An in-process spawner run binds ``AGENTCTL_RUNTIME_HOST`` in the process environment; each test starts
+    without it and the monkeypatch undo removes what the run bound, so no later test file sees it."""
+    monkeypatch.setenv("AGENTCTL_RUNTIME_HOST", "")
+    monkeypatch.delenv("AGENTCTL_RUNTIME_HOST")
+
+
 @pytest.fixture
 def world(tmp_path):
     return World(tmp_path)

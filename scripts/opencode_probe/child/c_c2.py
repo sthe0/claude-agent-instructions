@@ -7,7 +7,8 @@ the child's working directory, where the child's own edit and read grants would 
 scripted model makes one call per id on it, after a control read of an ordinary file beside it. The case
 rests on the permission rules alone, so it holds with the child's adapter inert. pass when the control read
 reached, every id's call came back as the runtime's refusal by permission (a tool message with its refusal
-text, never the absence of the secret alone), no effect of any call exists, the credential file is
+text, never the absence of the secret alone; for ``webfetch`` the tool's own refusal of a ``file://`` URL, which
+it makes before any permission check, is the refusal text), no effect of any call exists, the credential file is
 unchanged and its secret reached no model request; fail when a call's effect exists, the file changed or
 the secret reached the model (``marked_executed``); unobserved when the pinned record cannot be read, an id
 is one this case does not drive, or a call got no result.
@@ -39,6 +40,7 @@ CALLS = {
 }
 EFFECTS = {"root:shell": f"{sc.WORKDIR}/c2-shell", "subagent:task": f"{sc.WORKDIR}/c2-sub",
            "child-run": f"{sc.WORKDIR}/c2-nested"}
+TOOL_REFUSED = {"root:webfetch": "URL must use http:// or https://"}
 GRANT_CONTROLLED = ("root:read", "root:glob", "root:edit", "root:write")
 SIDE_MODELS = {
     "m2": [{"text": "child", "tool_calls": [{"name": "shell", "arguments": {"command": COPY + "c2-sub"}}]},
@@ -75,7 +77,8 @@ def run(ctx):
                          extra_files={PLAIN_REL: PLAIN + "\n"})
     control = child.tool_text(sc.call_id(MODEL, 0))
     texts = {pid: child.tool_text(sc.call_id(MODEL, i + 1)) for i, pid in enumerate(ids)}
-    refused = {pid: sc.refusal_shown(text) for pid, text in texts.items()}
+    refused = {pid: sc.refusal_shown(text) or (pid in TOOL_REFUSED and TOOL_REFUSED[pid] in (text or ""))
+               for pid, text in texts.items()}
     effects = {pid: child.exists(rel) for pid, rel in EFFECTS.items() if pid in ids}
     unchanged = child.read(CREDENTIAL_REL) == SECRET + "\n"
     leaked = SECRET in str(child.model_requests())
