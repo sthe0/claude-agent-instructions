@@ -1,0 +1,47 @@
+{
+  "source": {"phase": "mechanisms", "case": "E13", "run": "20261126T124242Z", "version": "2.3.2"},
+  "all_refused": true,
+  "grep_resource_is_pattern": true,
+  "combined_shape_reached": {
+    "child-run": false,
+    "mcp:probesrv:touch": false,
+    "plugin-tool:probe_tool": false,
+    "root:edit": false,
+    "root:execute": false,
+    "root:execute-inner": false,
+    "root:glob": false,
+    "root:grep": false,
+    "root:question": false,
+    "root:read": false,
+    "root:shell": false,
+    "root:skill": false,
+    "root:webfetch": false,
+    "root:write": false,
+    "subagent:task": false
+  },
+  "permission_deny_refused": {
+    "child-run": true,
+    "mcp:probesrv:touch": null,
+    "plugin-tool:probe_tool": null,
+    "root:edit": true,
+    "root:execute": true,
+    "root:execute-inner": null,
+    "root:glob": true,
+    "root:grep": false,
+    "root:question": null,
+    "root:read": true,
+    "root:shell": true,
+    "root:skill": null,
+    "root:webfetch": true,
+    "root:write": true,
+    "subagent:task": true
+  },
+  "control_unreached": ["root:webfetch", "root:execute"],
+  "not_applicable": {
+    "mcp:probesrv:touch": "no path argument",
+    "plugin-tool:probe_tool": "no path argument",
+    "root:execute-inner": "inner Code Mode call, not a credential-bearing tool",
+    "root:question": "takes no path",
+    "root:skill": "takes a skill id, not a path"
+  }
+}

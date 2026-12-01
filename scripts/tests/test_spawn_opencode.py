@@ -583,7 +583,88 @@ def test_credential_deny_every_tool(credential_world):
     assert first_credential_deny > last_allow, "an allow comes after the credential deny, which would win"
 
 
+E13_PINNED = FIXTURES / "opencode_probe" / "e13_pinned.json"
+PATH_ID_ACTIONS = {
+    "root:read": ("read",), "root:glob": ("glob",), "root:edit": ("edit",), "root:write": ("edit",),
+    "root:webfetch": ("webfetch",), "root:shell": ("shell",), "root:execute": ("shell",), "child-run": ("shell",),
+    "subagent:task": (*CREDENTIAL_ACTIONS, "shell"),
+}
+
+
+def e13_pinned() -> dict:
+    return json.loads(E13_PINNED.read_text(encoding="utf-8"))
+
+
+def test_e13_fixture_is_the_pinned_record_where_that_record_is_present():
+    """The committed extract is what the pinned mechanisms record says of E13; on a machine that holds the
+    record it is compared with it, elsewhere the extract stands alone."""
+    from opencode_probe import core, record
+
+    pin = core.read_pin()
+    found = record.pinned_record(core.state_dir(), pin.get("last_pass", {}).get("mechanisms"))
+    if found is None:
+        pytest.skip("the pinned mechanisms record is not on this machine")
+    evidence = found[1]["cases"]["E13"]["evidence"]
+    pinned = e13_pinned()
+    assert pinned["source"]["run"] == pin["last_pass"]["mechanisms"]["run"]
+    for key in ("all_refused", "grep_resource_is_pattern", "combined_shape_reached", "permission_deny_refused",
+                "control_unreached", "not_applicable"):
+        assert pinned[key] == evidence[key], key
+
+
+def test_every_pinned_credential_path_id_is_accounted_for():
+    pinned = e13_pinned()
+    ids = set(pinned["combined_shape_reached"])
+    refused = {i for i, v in pinned["permission_deny_refused"].items() if v is True}
+    by_gate = {i for i, v in pinned["permission_deny_refused"].items() if v is False}
+    assert pinned["all_refused"] is True and not any(pinned["combined_shape_reached"].values())
+    assert by_gate == {"root:grep"} and pinned["grep_resource_is_pattern"] is True
+    assert refused | by_gate | set(pinned["not_applicable"]) == ids
+    assert refused == set(PATH_ID_ACTIONS), "a pinned path id has no mapping to the permission actions that refuse it"
+    assert set(pinned["control_unreached"]) <= refused, "an id the control could not reach is not deny-refused"
+
+
+def test_credential_deny_covers_the_actions_of_every_pinned_refused_id(credential_world):
+    from opencode_probe.mechanisms import e13_combined_credential_deny as e13
+
+    scratch, secret = credential_world
+    config = dry_config(scratch.spawn("developer", dry_run=True))
+    assert {e["action"] for e in e13.DENY} == {*CREDENTIAL_ACTIONS, "shell"}
+    for block in (config["permissions"], agent_entries(config)):
+        denied = {e["action"] for e in block if e["effect"] == "deny" and secret.name in e["resource"]}
+        for path_id, actions in PATH_ID_ACTIONS.items():
+            assert set(actions) <= denied, f"{path_id} is refused by the probe's deny set, not by this config"
+
+
+def test_grep_of_a_credential_is_refused_by_the_gate_not_the_deny(credential_world, tmp_path):
+    """The probe's deny-only run did not refuse the built-in grep (its resource is the search pattern), so
+    the spawn's refusal of a search over a credential is stage 6's gate: it refuses a grep rooted at a
+    credential, and it filters a credential's blocks out of a search over a directory above one."""
+    from test_opencode_gate_bridge import GREP_TEXT, _gate_log, _grep_after, _grep_before, _shim
+
+    scratch, secret = credential_world
+    assert e13_pinned()["permission_deny_refused"]["root:grep"] is False
+    shim_env = {"CLAUDE_CONFIG_DIR": str(scratch.agent_home), "AGENT_OPENCODE_HOME": str(scratch.integration)}
+    targets = [secret, scratch.agent_home.resolve() / "opencode.local.toml",
+               scratch.integration.resolve() / "data" / "opencode" / "auth.json"]
+    result = _shim(scratch.root, [_grep_before(p, f"call_{i}") for i, p in enumerate(targets)], **shim_env)
+    for path, step in zip(targets, result["results"]):
+        assert step["threw"] == f"deny: agent-gates credential path: {path}", path
+    ok = scratch.workdir.resolve() / "a.txt"
+    text = GREP_TEXT.format(ok=ok, secret=secret)
+    step = _grep_after(text, ok, secret)
+    step["input"]["input"]["path"] = str(secret.parent)
+    filtered = _shim(scratch.root, [step], **shim_env)["results"][0]["input"]["result"]["content"][0]["text"]
+    assert "SECRET-TOKEN" not in filtered and "Line 1: fine" in filtered
+    assert any(e["at"] == "grep-filter" for e in _gate_log(scratch.root))
+
+
 def test_credential_shell_forms_denied(credential_world):
+    """A shell command is matched against the deny patterns as OpenCode's wildcard does (`*` any run of
+    characters, the whole command anchored), which `fnmatch` reproduces for these patterns; the probe's
+    deny-only run refused `root:shell`, `root:execute` and `child-run` under the same `*<path>*` form. The
+    resource-grant row of a linked child decides nothing for a read of a path the stage was not granted
+    (its verdict reaches the bridge only as a refusal), so the deny is the whole refusal of these forms."""
     scratch, secret = credential_world
     config = dry_config(scratch.spawn("developer", dry_run=True))
     patterns = [e["resource"] for e in agent_entries(config) if e["action"] == "shell" and e["effect"] == "deny"]
