@@ -529,6 +529,8 @@ STRUCTURAL_ONLY = {
     "scripts/agentctl/mandate.py:<module>": "a table of script names",
     "scripts/gen_crutch_registry.py:<module>": "a table key",
     "scripts/measure-marker-extractor-latency.py:_one_call": "a fixed synthetic message",
+    "scripts/opencode_probe/child/__init__.py:<module>": "a list of script names",
+    "scripts/opencode_probe/child/shared_c.py:run_child": "a fixed probe plan",
     "scripts/probe-hook-decision-semantics.py:_allow_cmd": "a fixed probe prompt",
     "scripts/probe-hook-decision-semantics.py:run_add_dir_read_cell": "a fixed probe prompt",
     "scripts/probe-hook-decision-semantics.py:run_add_dir_write_cell": "a fixed probe prompt",

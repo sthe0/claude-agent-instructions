@@ -1032,8 +1032,9 @@ class OpenCodeLaunch:
         return (self.env or {}).get(OWN_ENV) if name == "--session-id" else None
 
 
-@pytest.fixture
-def linked(tmp_path, monkeypatch):
+def linked_scene(tmp_path, monkeypatch):
+    """The linked-child scene, its spawn already made: a test that needs an environment variable set
+    before the spawn builds the scene itself after setting it."""
     from test_child_contour_e2e import Scene
     from test_child_contour_gate import _Launched, _load_spawn
 
@@ -1048,6 +1049,8 @@ def linked(tmp_path, monkeypatch):
             env.update(CLAUDE_CONFIG_DIR=str(self.agent_home), AGENT_OPENCODE_HOME=str(self.tmp / "oc-integration"),
                        AGENTCTL_HARNESS_SESSION_ID=HARNESS_SESSION, AGENTCTL_PLAN_REVIEW="1")
             env.pop("CLAUDE_CODE_SESSION_ID", None)
+            for name in ("PYTHONPATH", "PYTHONHOME", "PYTHONSAFEPATH"):
+                env.pop(name, None)
             env.update(extra)
             return env
 
@@ -1102,6 +1105,11 @@ def linked(tmp_path, monkeypatch):
     return OpenCodeScene(tmp_path, monkeypatch)
 
 
+@pytest.fixture
+def linked(tmp_path, monkeypatch):
+    return linked_scene(tmp_path, monkeypatch)
+
+
 def linked_observation(scene) -> dict:
     launch = scene.launch
     env = launch.env
@@ -1142,6 +1150,20 @@ def test_extra_rows_file_carries_resource_grant_hook(linked):
     assert Path(row["script"]).name == "hook-resource-grant-check.py" and Path(row["script"]).is_file()
     for tool in ("Bash", "Edit", "Write", "Read"):
         assert re.fullmatch(row["matcher"], tool), f"the grant check does not see {tool}"
+
+
+def test_kill_switch_leaves_the_linked_opencode_child_without_the_hook_row(tmp_path, monkeypatch):
+    monkeypatch.setenv("AGENTCTL_RESOURCE_HOOK", "0")
+    scene = linked_scene(tmp_path, monkeypatch)
+    assert scene.launch.cmd is not None
+    assert "hook-resource-grant-check" not in linked_observation(scene)["extra_rows"]
+
+
+def test_unlinked_opencode_spawn_carries_no_hook_row(world):
+    world.spawn("developer")
+    seen = world.opencode_record()
+    assert seen is not None
+    assert "hook-resource-grant-check" not in (seen["extra_rows"] or "")
 
 
 def test_opaque_credential_read_judged(linked):
@@ -1191,10 +1213,47 @@ def test_opaque_credential_read_reaches_the_judge_and_is_denied(linked):
     assert outcome == "deny", "no OpenCode entry refuses the opaque read once the judge leaves it undecided"
 
 
+def test_opaque_code_with_an_import_path_variable_set_is_never_judged_and_stays_denied(linked):
+    """With PYTHONPATH in the hook's environment the checker cannot tell what interpreter the shell will
+    start, so the code is undeterminable and the judge is never launched (the suite gate's sandbox sets
+    PYTHONPATH for its pytest plugin). The hook then decides nothing; the call is still refused, by OpenCode's
+    own base deny, never allowed by the bridge on the strength of a judge that did not run."""
+    command = "python3 -c \"print(open('/etc/hostname').read())\""
+    records = linked.oc_world.records
+    linked.to_planning()
+    proc = subprocess.run(
+        [sys.executable, str(SCRIPTS / "opencode-gate-bridge.py"), "event", "tool.execute.before"],
+        input=json.dumps({"cwd": str(linked.venue), "sessionID": HARNESS_SESSION, "tool": "shell",
+                          "id": "call_opaque", "input": {"command": command}}),
+        capture_output=True, text=True, timeout=300,
+        env=linked.oc_env(AGENTCTL_ADVISOR="1", AGENTCTL_LIVE_JUDGES="1", PYTHONPATH=str(linked.tmp)))
+    assert proc.returncode == 0, proc.stderr
+    assert not list(records.glob("single-call-*")), "the judge ran although the import path is unknown"
+    assert json.loads(proc.stdout)["decision"] == "allow"
+    outcome = "deny"
+    for entry in agent_entries(linked_observation(linked)["config"]):
+        if entry["action"] in ("shell", "*") and fnmatch.fnmatchcase(command, entry["resource"]):
+            outcome = entry["effect"]
+    assert outcome == "deny", "an undecided opaque call has no OpenCode entry that refuses it"
+
+
 def own_plan(linked) -> str:
     found = re.search(r"Your plan file is `([^`]+)`", linked.prompt)
     assert found, "the linked child's brief names no plan file of its own"
     return found.group(1)
+
+
+GATED_PRODUCTION_PATH = "/srv/linked-child-fixture/production.py"
+SCRATCH_PRODUCTION_PATH = "/tmp/linked-child-fixture/production.py"
+
+
+def test_scratch_rooted_production_write_is_exempt_from_the_state_gate(linked):
+    """The gate exempts any path holding `/tmp/` (agentctl/exempt_paths.py). A test whose production file lies
+    under pytest's `tmp_path` therefore sees no denial wherever that directory sits under `/tmp/`, as in the
+    suite gate's sandbox, so `test_opencode_linked_child_passes_state_gate` writes to a path outside it."""
+    linked.to_planning()
+    assert linked.write_through_bridge(SCRATCH_PRODUCTION_PATH)["decision"] == "allow"
+    assert linked.write_through_bridge(GATED_PRODUCTION_PATH)["decision"] == "deny"
 
 
 def test_opencode_linked_child_passes_state_gate(linked):
@@ -1205,7 +1264,7 @@ def test_opencode_linked_child_passes_state_gate(linked):
 
     plan = own_plan(linked)
     assert {"action": "edit", "resource": plan, "effect": "allow"} in agent_entries(linked_observation(linked)["config"])
-    production = str(linked.venue / "production.py")
+    production = GATED_PRODUCTION_PATH
     linked.to_planning()
     assert linked.write_through_bridge(plan)["decision"] == "allow"
     refused = linked.write_through_bridge(production)

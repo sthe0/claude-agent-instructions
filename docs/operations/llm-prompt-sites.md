@@ -68,6 +68,8 @@ asserts that no token of a node the row does not show reaches the captured argv 
 | `scripts/agentctl/mandate.py`:`<module>` | none | no plan content | a list of script names, no call |
 | `scripts/gen_crutch_registry.py`:`<module>` | none | no plan content | a table key, no call |
 | `scripts/measure-marker-extractor-latency.py`:`_one_call` | none | no plan content | a fixed synthetic message |
+| `scripts/opencode_probe/child/__init__.py`:`<module>` | none | no plan content | a list of script names, no call |
+| `scripts/opencode_probe/child/shared_c.py`:`run_child` | none; the spawner is handed a fixed one-stage probe plan by path, and the stub provider answers a scripted reply | no plan content | a fixed probe plan |
 | `scripts/probe-hook-decision-semantics.py`:`_allow_cmd` | none | no plan content | a fixed probe prompt |
 | `scripts/probe-hook-decision-semantics.py`:`run_add_dir_read_cell` | none | no plan content | a fixed probe prompt |
 | `scripts/probe-hook-decision-semantics.py`:`run_add_dir_write_cell` | none | no plan content | a fixed probe prompt |
