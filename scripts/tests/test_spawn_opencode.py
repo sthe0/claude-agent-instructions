@@ -23,6 +23,8 @@ from pathlib import Path
 
 import pytest
 
+from model_cli_path import path_with_arc_stub
+
 SCRIPTS = Path(__file__).resolve().parent.parent
 REPO = SCRIPTS.parent
 SPAWNER = SCRIPTS / "spawn-specialist.py"
@@ -151,7 +153,7 @@ class World:
     def env(self) -> dict:
         return {
             "HOME": str(self.home),
-            "PATH": f"{self.bin}:/usr/bin:/bin",
+            "PATH": path_with_arc_stub(str(self.bin)),
             "CLAUDE_AGENT_HOME": str(self.agent_home),
             "AGENT_OPENCODE_HOME": str(self.integration),
             "AGENT_OPENCODE_PROBE_STATE": str(self.state),
