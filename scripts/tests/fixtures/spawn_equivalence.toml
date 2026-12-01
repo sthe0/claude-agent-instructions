@@ -14,8 +14,8 @@ observe = { argv_has = "run" }
 [[item]]
 claude = "--append-system-prompt-file"
 status = "mapped"
-opencode = "the composed skill text, ahead of the brief, on standard input"
-observe = { stdin_contains = "Developer specialization" }
+opencode = "the composed skill text heads the user turn on standard input, ahead of the brief: 2.3.2 shows no agent-definition prompt key, so it is a user-turn text, not a system prompt, and counts against the size ceiling"
+observe = { stdin_order = ["Developer specialization", "the child returns a marker"] }
 
 [[item]]
 claude = "--max-budget-usd"
@@ -32,7 +32,7 @@ observe = { argv_pair = ["--format", "json"] }
 claude = "--setting-sources"
 status = "mapped"
 opencode = "the user's own OpenCode config and the project's are kept out: per-spawn XDG roots and project config off"
-observe = { env_key = "OPENCODE_DISABLE_PROJECT_CONFIG" }
+observe = { project_config_off = true }
 
 [[item]]
 claude = "--settings.env"
@@ -118,3 +118,44 @@ when = "unit"
 status = "mapped"
 opencode = "`-s <session>` on the same command line"
 observe = { resume_flag = "-s" }
+
+[[item]]
+claude = "credential-deny-set"
+status = "mapped"
+opencode = "deny entries on the credential files, in the top-level and the kind's block, last in the list"
+observe = { config_deny_suffix = { action = "read", suffix = "opencode/auth.json" } }
+
+[[item]]
+claude = "return-marker"
+status = "mapped"
+opencode = "the last text event of the stream is the result; its marker line is printed on the spawner's standard output"
+observe = { stdout_contains = "COMPLETED:" }
+
+[[item]]
+claude = "cost-row"
+status = "mapped"
+opencode = "a row of the spawn-cost ledger stamped with the host, the marker routed, the cost left unknown"
+observe = { ledger_row = { host = "opencode", return_marker = "COMPLETED" } }
+
+[[item]]
+claude = "final-result-reap"
+status = "dropped"
+reason = "the OpenCode stream has no final `result` event to reap after: the spawner waits for the process to exit"
+
+[[item]]
+claude = "env:AGENTCTL_HARNESS_SESSION_ID"
+status = "mapped"
+opencode = "the parent's harness session id is not passed on to the child"
+observe = { env_absent = "AGENTCTL_HARNESS_SESSION_ID" }
+
+[[item]]
+claude = "env:CLAUDE_CODE_SESSION_ID"
+status = "mapped"
+opencode = "the parent's Claude Code session id is not passed on to an OpenCode child"
+observe = { env_absent = "CLAUDE_CODE_SESSION_ID" }
+
+[[item]]
+claude = "env:project-config-off"
+status = "mapped"
+opencode = "the project's OpenCode config is switched off by the constants of the OpenCode events module"
+observe = { project_config_off = true }

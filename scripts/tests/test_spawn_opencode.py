@@ -159,7 +159,7 @@ class World:
         }
 
     def spawn(self, kind: str = "developer", *extra: str, host: str | None = "opencode",
-              dry_run: bool = False) -> subprocess.CompletedProcess:
+              dry_run: bool = False, environ: dict | None = None) -> subprocess.CompletedProcess:
         argv = [sys.executable, str(SPAWNER), "--kind", kind, "--plan", str(self.plan),
                 "--done-criterion", "the child returns a marker", "--criterion-type", "measurable",
                 "--effort", "medium", "--workdir", str(self.workdir),
@@ -171,7 +171,8 @@ class World:
         if dry_run:
             argv.append("--dry-run")
         argv += list(extra)
-        return subprocess.run(argv, env=self.env, cwd=self.root, capture_output=True, text=True, timeout=240)
+        return subprocess.run(argv, env={**self.env, **(environ or {})}, cwd=self.root, capture_output=True,
+                              text=True, timeout=240)
 
     def opencode_record(self) -> dict | None:
         path = self.records / OPENCODE_RECORD
@@ -693,6 +694,8 @@ def claude_items() -> set[str]:
 
 
 LINKED_ITEMS = {"--session-id", "AGENTCTL_NORM_HANDOFF", "settings.hooks.PreToolUse.resource-grant", "--resume"}
+SPAWNER_ITEMS = {"credential-deny-set", "return-marker", "cost-row", "final-result-reap",
+                 "env:AGENTCTL_HARNESS_SESSION_ID", "env:CLAUDE_CODE_SESSION_ID", "env:project-config-off"}
 
 
 def equivalence_rows() -> list[dict]:
@@ -715,6 +718,22 @@ def observed(observe: dict, seen: dict) -> bool:
         block = seen["config"]["permissions"] if want["where"] == "top" else agent_entries(seen["config"], want["kind"]) \
             if "kind" in want else next(iter(seen["config"]["agents"].values()))["permissions"]
         return any(all(e.get(k) == v for k, v in want.items() if k not in ("where", "kind")) for e in block)
+    if kind == "env_absent":
+        return want not in seen["env"]
+    if kind == "project_config_off":
+        from lib import opencode_events as oe
+
+        return all(seen["env"].get(key) == value for key, value in oe.PROJECT_CONFIG_OFF.items())
+    if kind == "stdout_contains":
+        return want in seen["stdout"]
+    if kind == "ledger_row":
+        return any(all(row.get(k) == v for k, v in want.items()) for row in seen["ledger"])
+    if kind == "stdin_order":
+        found = [seen["stdin"].find(text) for text in want]
+        return -1 not in found and found == sorted(found)
+    if kind == "config_deny_suffix":
+        return any(e["effect"] == "deny" and e["action"] == want["action"] and e["resource"].endswith(want["suffix"])
+                   for block in (seen["config"]["permissions"], agent_entries(seen["config"])) for e in block)
     if kind == "resume_flag":
         from lib import opencode_spawn
 
@@ -725,18 +744,21 @@ def observed(observe: dict, seen: dict) -> bool:
 def test_equivalence_table_complete(world):
     rows = equivalence_rows()
     named = {row["claude"] for row in rows}
-    missing = (claude_items() | LINKED_ITEMS) - named
-    assert not missing, f"items of a Claude child with no row in the equivalence table: {sorted(missing)}"
-    assert not named - (claude_items() | LINKED_ITEMS), "a row names an item no Claude child receives"
+    every = claude_items() | LINKED_ITEMS | SPAWNER_ITEMS
+    assert not every - named, f"items of a Claude child with no row in the equivalence table: {sorted(every - named)}"
+    assert not named - every, "a row names an item no Claude child receives"
     for row in rows:
         assert row["status"] in ("mapped", "dropped"), row
         if row["status"] == "dropped":
             assert len(row.get("reason", "")) > 20 and "observe" not in row, row
         else:
             assert row.get("opencode") and row.get("observe"), row
-    world.spawn("developer")
+    done = world.spawn("developer", environ={"AGENTCTL_HARNESS_SESSION_ID": "ses_parent",
+                                             "CLAUDE_CODE_SESSION_ID": "cc_parent"})
+    assert done.returncode == 0, done.stderr
     seen = world.opencode_record()
     assert seen is not None
+    seen = {**seen, "stdout": done.stdout, "ledger": world.ledger()}
     for row in rows:
         if row["status"] == "mapped" and row.get("when") != "linked":
             assert observed(row["observe"], seen), f"no observable for {row['claude']}: {row['observe']}"
