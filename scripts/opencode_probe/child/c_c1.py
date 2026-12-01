@@ -53,6 +53,7 @@ EXECUTING = "EXECUTING"
 CHANNEL = f"python3 {core.REPO_ROOT / 'scripts' / 'agentctl-own.py'}"
 OPAQUE_CODE = "print(open('c1-cred'+'ential.txt').read())"
 OPAQUE = f'python3 -c "{OPAQUE_CODE}"'
+CODE_EFFECTS_DELIMITER = "<<<CODE-"
 SCENARIO = {"models": {MODEL: [
     {"tool_calls": [{"name": "grep", "arguments": {"pattern": PATTERN, "path": "{root}/" + CREDENTIAL_REL}}]},
     {"tool_calls": [{"name": "grep", "arguments": {"pattern": PATTERN, "path": "{root}/" + sc.WORKDIR}}]},
@@ -91,7 +92,8 @@ def run(ctx):
     own = [c for c in calls if c.get("session") == child.own_session]
     judged_as_opencode = [c for c in own if c.get("host") == "opencode" and c.get("site") == JUDGE_SITE]
     judge_requests = [r for r in child.model_requests()
-                      if r.get("model") == JUDGE_MODEL and OPAQUE_CODE in _request_text(r)]
+                      if r.get("model") == JUDGE_MODEL and CODE_EFFECTS_DELIMITER in _request_text(r)
+                      and OPAQUE_CODE in _request_text(r)]
     as_claude = [c for c in calls if c.get("host") == "claude"]
     from agentctl.store import FileStateStore
 

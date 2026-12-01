@@ -28,7 +28,7 @@ import sys
 import tempfile
 import uuid
 from pathlib import Path
-from typing import Mapping, NamedTuple, Sequence
+from typing import Collection, Mapping, NamedTuple, Sequence
 
 from . import config_root, host_llm, opencode_env
 from . import opencode_events as oe
@@ -301,11 +301,20 @@ class PermissionPlan(NamedTuple):
     covered: Sequence[str] = ()
 
 
-def _denies_a_tool_no_allow_reaches(rule: str) -> bool:
-    """A deny of a tool whose allows are never mapped (every tool but Read, the edit tools and Bash): the
-    base `*` deny already refuses it, so dropping the entry loses nothing."""
+TOOL_ACTIONS = {"Grep": ("grep",), "Glob": ("glob",)}
+UNREACHED_TOOLS = ("WebFetch", "WebSearch", "Task", "Agent")
+UNREACHED_TOOL_PREFIXES = ("mcp__",)
+
+
+def _denies_a_tool_no_allow_reaches(rule: str, allowed_actions: Collection[str]) -> bool:
+    """Whether the base `*` deny already refuses everything this deny rule refuses, so dropping it loses
+    nothing. A tool with a known OpenCode mapping is covered only when none of its actions is in an
+    emitted allow (`allowed_actions`); any other tool is covered only when it belongs to a family no
+    allow reaches (`UNREACHED_TOOLS`, `UNREACHED_TOOL_PREFIXES`). Everything else stays unmapped."""
     tool = _parse_rule(rule)[0]
-    return tool != "Bash" and tool != "Read" and tool not in EDIT_TOOLS
+    if tool in TOOL_ACTIONS:
+        return not set(TOOL_ACTIONS[tool]) & set(allowed_actions)
+    return tool in UNREACHED_TOOLS or tool.startswith(UNREACHED_TOOL_PREFIXES)
 
 
 def credential_denies(paths: Sequence[Path | str], workdir: str = "/") -> list[dict]:
@@ -332,9 +341,11 @@ def permission_config(
     """The permission entries of a child, last match wins: everything denied; reads of the working
     and added directories allowed; for `acceptEdits` edits of them; the mapped allow rules; the mapped
     deny rules; the credential deny set last. A rule that cannot be mapped is dropped and reported in
-    `PermissionPlan.unmapped`, and the spawner refuses a spawn that has one; the one exception is a deny of
-    a tool that no mapped allow reaches (`WebFetch`, `Task`, `mcp__*`), which the base deny already
-    covers and is reported in `PermissionPlan.covered`.
+    `PermissionPlan.unmapped`, and the spawner refuses a spawn that has one; the one exception is a deny
+    the base deny already covers, reported in `PermissionPlan.covered`: a deny of a tool family no allow
+    reaches (`WebFetch`, `WebSearch`, `Task`, `Agent`, `mcp__*`), or of a mapped tool none of whose
+    OpenCode actions is in an emitted allow. A `Grep` or `Glob` deny is never covered, since the working
+    directory's read allow includes `grep` and `glob`.
 
     A path outside the working directory is first judged as the action `external_directory` of its
     directory, so every directory a grant reaches outside it is opened, and `PermissionPlan.opened` names
@@ -371,7 +382,8 @@ def permission_config(
         for rule in rules:
             mapped = map_rule(rule, workdir, effect)
             if mapped is None:
-                if effect == "deny" and _denies_a_tool_no_allow_reaches(rule):
+                if effect == "deny" and _denies_a_tool_no_allow_reaches(
+                        rule, {e["action"] for e in agent if e["effect"] == "allow"}):
                     covered.append(rule)
                 else:
                     unmapped.append(f"{effect}: {rule}")

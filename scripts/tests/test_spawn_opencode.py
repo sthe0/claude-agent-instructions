@@ -625,6 +625,18 @@ def test_deny_of_a_tool_without_allow_is_covered_but_deny_of_a_mapped_tool_still
     assert plan.unmapped == ["deny: Bash", "deny: Read", "deny: Edit"]
 
 
+def test_deny_covered_only_when_no_emitted_allow_reaches_it():
+    from lib import opencode_spawn
+
+    denies = ["Grep", "Grep(x)", "Glob", "Glob(//w/x/**)", "WebFetch", "WebSearch", "Task(x)", "Agent",
+              "mcp__srv__tool", "LS"]
+    plan = opencode_spawn.permission_config("default", "/w", [], [], denies, [])
+    assert plan.unmapped == ["deny: Grep", "deny: Grep(x)", "deny: Glob", "deny: Glob(//w/x/**)", "deny: LS"]
+    assert plan.covered == ["WebFetch", "WebSearch", "Task(x)", "Agent", "mcp__srv__tool"]
+    assert opencode_spawn._denies_a_tool_no_allow_reaches("Grep", {"read", "shell"})
+    assert not opencode_spawn._denies_a_tool_no_allow_reaches("Grep", {"grep"})
+
+
 def test_working_directory_paths_take_opencode_resource_forms():
     from lib import opencode_spawn
 
