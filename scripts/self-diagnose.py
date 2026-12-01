@@ -95,7 +95,7 @@ import re
 import sys
 import time
 from dataclasses import asdict, dataclass
-from datetime import datetime
+from datetime import datetime, timedelta
 from pathlib import Path
 
 SCRIPT_DIR = Path(__file__).resolve().parent
@@ -790,6 +790,18 @@ def scan_writer_gate_advisories(
 
 
 RESOURCE_ESTIMATE_DRIFT_DEFAULT_REPEAT = 2
+RESOURCE_ESTIMATE_DRIFT_WINDOW_DEFAULT_DAYS = 30
+
+
+def _drift_row_in_window(row: dict, cutoff: "datetime | None") -> bool:
+    """True when the row was recorded at or after `cutoff`; a row whose ts will
+    not parse stays — fail toward firing, like resource_estimation._logged_since."""
+    if cutoff is None:
+        return True
+    try:
+        return datetime.strptime(str(row.get("ts")), "%Y-%m-%dT%H:%M:%S%z") >= cutoff
+    except ValueError:
+        return True
 
 
 def scan_resource_estimate_drift(
@@ -801,12 +813,24 @@ def scan_resource_estimate_drift(
     and over distinct task ids, never plan versions or stages, so one task's replans cannot
     fire it; the threshold is `resource-estimate-drift-repeat`. The proposed edit is the
     kind's own skill, which owns the request; the edit itself stays the self-improvement
-    cycle's. Fail-open: an unreadable ledger reports nothing."""
+    cycle's. The ledger is append-only, so counting every row kept the finding firing
+    forever — the tasks that predate the skill fix never leave the file; rows older than
+    `resource-estimate-drift-window-days` (default RESOURCE_ESTIMATE_DRIFT_WINDOW_DEFAULT_DAYS)
+    stop counting, so the finding decays once the norm holds and refires only on fresh drift;
+    a window of 0 or less disables the cutoff. Fail-open: an unreadable ledger reports
+    nothing."""
     repeat = read_config_int(
         "resource-estimate-drift-repeat", RESOURCE_ESTIMATE_DRIFT_DEFAULT_REPEAT, config_path)
+    window_days = read_config_int(
+        "resource-estimate-drift-window-days", RESOURCE_ESTIMATE_DRIFT_WINDOW_DEFAULT_DAYS,
+        config_path)
+    cutoff = (
+        datetime.now().astimezone() - timedelta(days=window_days) if window_days > 0 else None)
     tasks: "dict[str, set]" = {}
     missing: "dict[str, dict[str, set]]" = {}
     for row in resource_estimation_ledger.read_rows(ledger_file):
+        if not _drift_row_in_window(row, cutoff):
+            continue
         kind, under = row.get("kind"), row.get("under")
         items = [i for i in under if isinstance(i, dict)] if isinstance(under, list) else []
         if not isinstance(kind, str) or not items:
