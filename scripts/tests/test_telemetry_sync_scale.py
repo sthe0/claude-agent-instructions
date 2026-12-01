@@ -30,6 +30,17 @@ clock after BEGIN returns), and every writable connection bounds the checkpoint 
 runs inside the transaction (store.WAL_AUTOCHECKPOINT_PAGES, not SQLite's default 1000 pages —
 on the live record that pass was the dominant in-transaction cost of a sync). The wait is
 simulated on the fake clock, so still none asserts a wall-clock duration.
+
+Since PR 12 the checkpoint pass is out of the transaction entirely: WAL_AUTOCHECKPOINT_PAGES
+is 0 (no COMMIT runs the pass; the pr11 bound remains as the pragma every writable connection
+carries), and the store's checkpoint runner does wal_checkpoint(PASSIVE) on its own connection
+outside every transaction instead. The load-shape tests build the live record's failure shape
+— a WAL accumulated to thousands of pages under a reader whose read transaction blocks every
+checkpoint — and pin both properties of the fix: a sync's hold stays inside the 5000 ms
+acceptance bound where the control configuration (wal_autocheckpoint=200, the in-COMMIT pass)
+breaks it, and checkpointing still runs (the runner's pass count on sync.end, and the pages
+really copied into the record). The pass cost is simulated on the fake clock inside the COMMIT
+statement, where SQLite runs it, so still none asserts a wall-clock duration.
 """
 from __future__ import annotations
 
@@ -496,12 +507,15 @@ def test_sync_end_max_lock_hold_excludes_the_wait_on_the_writer_lock(live_env, m
 
 
 def test_writable_connections_bound_the_checkpoint_pass():
-    """Every writable connection (the command path, the merge, a scratch record) opens
-    through store._connect_writable, which bounds a COMMIT's checkpoint pass to
-    WAL_AUTOCHECKPOINT_PAGES instead of SQLite's default 1000 pages. On the live record
-    that pass was the dominant in-transaction cost of a sync (stage 27's diagnosis), and
-    this bound is what keeps it inside the 5000 ms acceptance bound on max_lock_hold_ms."""
-    assert store.WAL_AUTOCHECKPOINT_PAGES < 1000, "the bound must stay below SQLite's default"
+    """Every writable connection (the command path, the merge, a scratch record) opens through
+    store._connect_writable, which carries WAL_AUTOCHECKPOINT_PAGES in PRAGMA wal_autocheckpoint
+    instead of leaving SQLite's default 1000 pages on the connection. Since PR 12 the constant
+    is 0 — no COMMIT runs the checkpoint pass, and the checkpoint runner bounds the WAL outside
+    every transaction (the PR 12 tests below pin both) — so what the pragma now guarantees is
+    that the pass being off is the connection's own configuration, never an accident of
+    SQLite's default: dropping it (the pr11 mutant) returns every connection to 1000 pages and
+    the in-COMMIT pass with it."""
+    assert 0 <= store.WAL_AUTOCHECKPOINT_PAGES < 1000, "the constant must stay below SQLite's default"
     conn = store.open_record()
     assert conn is not None
     try:
@@ -891,3 +905,127 @@ def test_file_session_at_scale_runs_no_tasks_query_inside_write_transaction(monk
     assert len(keys) == SCALE_SPAWNS
     expected = {named[n % SCALE_EPOCHS] for n in range(SCALE_SPAWNS)}
     assert {k[2] for k in keys} == expected and all(k[1] is not None and k[3] is not None for k in keys)
+
+
+# --- PR 12: the checkpoint pass out of the transaction, the runner bounding the WAL -----------
+#
+# The live failure shape, from stage 31's measurement on a live-shape copy: with the WAL
+# accumulated to thousands of pages under a reader whose read transaction blocked every
+# checkpoint reset, a COMMIT that ran the checkpoint pass inside the transaction held the
+# write lock 6840.311 ms (the control), where the same shape with the pass outside every
+# transaction held it max 155.902 ms. The tests below rebuild that shape on the tmp record
+# and pin both properties of the fix. The pass cost rides the fake clock inside the COMMIT
+# statement, where SQLite runs it, gated on the connection's own PRAGMA wal_autocheckpoint:
+# the production configuration (0) pays nothing, the control configuration (200, the pr11
+# bound PR 12 replaced) pays the measured seconds — so no test asserts a wall-clock.
+
+_ACCUMULATE_ROWS = 300
+_ACCUMULATE_PAD = 6 * 1024
+_CONTROL_WAL_PAGES = 200
+_CONTROL_PASS_COST_S = 6.840311  # stage 31 measured the control's in-COMMIT pass at 6840.311 ms
+
+
+def _anchor_and_reader():
+    """An open connection that keeps any connection close from folding the WAL back into the
+    record, and a read transaction taken before the accumulation: the reader's snapshot blocks
+    every checkpoint reset, so the accumulated frames stay in the WAL (the live shape)."""
+    anchor = store.open_record()
+    assert anchor is not None
+    reader = sqlite3.connect(str(store.record_path()))
+    reader.execute("BEGIN")
+    reader.execute("SELECT COUNT(*) FROM events").fetchone()
+    return anchor, reader
+
+
+def _accumulate_wal() -> None:
+    """Grow the WAL to hundreds of pages through the real store code: WAL_AUTOCHECKPOINT_PAGES
+    is 0, so no COMMIT runs a pass, no sync is running, so no runner exists, and the anchor
+    connection held by the caller keeps the last close from folding the WAL back."""
+    pad = '{"pad":"%s"}' % ("x" * _ACCUMULATE_PAD)
+    rows = [_event(f"walfill-{n:04d}", "walfill", "note", n, pad) for n in range(_ACCUMULATE_ROWS)]
+    assert store.insert_rows("events", rows)["inserted"] == _ACCUMULATE_ROWS
+
+
+class _InCommitPassCost:
+    """The wrapper the fake clock pays the pass through: a connection whose own
+    PRAGMA wal_autocheckpoint is not 0 runs the checkpoint pass inside its COMMIT, and on the
+    accumulated WAL that pass held the write lock for seconds (stage 31's 6840.311 ms). The
+    cost lands on the fake clock inside the COMMIT statement, where SQLite runs it; the
+    production constant 0 keeps every COMMIT free of it."""
+
+    def __init__(self, conn, clock):
+        object.__setattr__(self, "_conn", conn)
+        object.__setattr__(self, "_clock", clock)
+
+    def __getattr__(self, name):
+        return getattr(object.__getattribute__(self, "_conn"), name)
+
+    def __setattr__(self, name, value):
+        setattr(object.__getattribute__(self, "_conn"), name, value)
+
+    def execute(self, sql, *args):
+        conn = object.__getattribute__(self, "_conn")
+        if sql.strip().upper() == "COMMIT" and conn.execute(
+                "PRAGMA wal_autocheckpoint").fetchone()[0] != 0:
+            object.__getattribute__(self, "_clock")[0] += _CONTROL_PASS_COST_S
+        return conn.execute(sql, *args)
+
+
+def test_sync_hold_on_accumulated_wal_stays_inside_the_bound_where_control_breaks_it(live_env, monkeypatch):
+    """Property one of PR 12: on the live shape — a WAL accumulated to hundreds of pages under
+    a reader that blocks every reset — a sync's write transactions stay inside the 5000 ms
+    acceptance bound, where the control configuration (wal_autocheckpoint=200, the in-COMMIT
+    pass, its cost the 6840.311 ms stage 31 measured on the same shape) breaks it. The control
+    sync also shows the runner's active gate: a control runner does nothing, zero passes."""
+    clock = [0.0]
+    monkeypatch.setattr(store, "_hold_clock", lambda: clock[0])
+    real_connect = sqlite3.connect
+    monkeypatch.setattr(sqlite3, "connect",
+                        lambda *a, **k: _InCommitPassCost(real_connect(*a, **k), clock))
+    anchor, reader = _anchor_and_reader()
+    try:
+        _accumulate_wal()
+        assert os.path.getsize(str(store.record_path()) + "-wal") >= 1024 * 1024
+
+        with monkeypatch.context() as control:
+            control.setattr(store, "WAL_AUTOCHECKPOINT_PAGES", _CONTROL_WAL_PAGES)
+            _emit("s-control")
+            sync.run("s-control")
+
+        reader.rollback()
+        reader.close()
+        _emit("s-outside")
+        sync.run("s-outside")
+    finally:
+        anchor.close()
+
+    control_end, outside_end = (e["fields"] for e in _own(sync.SYNC_END))
+    assert control_end["max_lock_hold_ms"] > 5000.0
+    assert control_end["checkpoint_passes"] == 0
+    assert outside_end["max_lock_hold_ms"] <= 5000.0
+
+
+def test_checkpoint_runner_copies_the_accumulated_wal_into_the_record(live_env, monkeypatch):
+    """Property two of PR 12: with the in-COMMIT pass off, the runner is the only mechanism
+    that bounds the WAL. After a sync against an accumulated WAL (nothing else could copy it:
+    the anchor connection stays open, so no close folds it), the sync.end carries the runner's
+    pass count — at least one, stop() always runs a final pass, so the count is observable
+    without waiting a wall-clock period — and the accumulated pages are in the record, not
+    left in the WAL: the main file grew by the backlog."""
+    anchor = store.open_record()
+    assert anchor is not None
+    try:
+        _accumulate_wal()
+        assert os.path.getsize(str(store.record_path()) + "-wal") >= 1024 * 1024
+        before = os.path.getsize(str(store.record_path()))
+
+        _emit("s-copy")
+        sync.run("s-copy")
+
+        after = os.path.getsize(str(store.record_path()))
+    finally:
+        anchor.close()
+
+    [end] = (e["fields"] for e in _own(sync.SYNC_END))
+    assert end["checkpoint_passes"] >= 1
+    assert after - before >= 1024 * 1024

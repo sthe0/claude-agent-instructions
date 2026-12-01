@@ -89,8 +89,10 @@ MUTANTS = [
      "replacement": "                materialize([stem])\n                outcome = \"replayed\"",
      "tests": [_S + "test_materialize_failure_in_retry_recorded_as_deferred"]},
     {"name": "sync_end_hold_carries_earlier_sync", "file": _SYNC,
-     "anchor": "    store.reset_lock_hold()\n    store.replay(SYNC_SESSION)",
-     "replacement": "    store.replay(SYNC_SESSION)",
+     "anchor": "    kind = \"session_end\" if session else \"sweep\"\n    store.reset_lock_hold()\n"
+               "    runner = store.CheckpointRunner()\n    runner.start_if_active()",
+     "replacement": "    kind = \"session_end\" if session else \"sweep\"\n"
+                    "    runner = store.CheckpointRunner()\n    runner.start_if_active()",
      "tests": [_S + "test_sync_end_hold_is_this_syncs_not_an_earlier_syncs_in_the_same_process"]},
     {"name": "sync_end_hold_misses_materialize", "file": _STORE,
      "anchor": _HOLD_END,
