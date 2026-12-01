@@ -40,6 +40,7 @@ EXTRA_ROWS_ENV = "AGENT_GATE_EXTRA_ROWS"
 OWN_ENV = "AGENTCTL_OWN_SESSION"
 HANDOFF_ENV = "AGENTCTL_NORM_HANDOFF"
 PARENT = "parent-s"
+HARNESS_SESSION = "ses_c"
 
 FAKE_OPENCODE = """#!{python}
 import json, os, sys
@@ -720,6 +721,34 @@ def linked(tmp_path, monkeypatch):
     from test_child_contour_gate import _Launched, _load_spawn
 
     class OpenCodeScene(Scene):
+        def oc_env(self, **extra) -> dict:
+            """What the child's own process sees under OpenCode: the spawn's launch environment (its
+            own session, handoff, rows file, runtime marker) with the harness session id of the OpenCode
+            session, and no Claude session id."""
+            from test_child_contour_gate import _child_env
+
+            env = _child_env(self.home, **{k: v for k, v in self.launch.env.items() if k != "HOME"})
+            env.update(CLAUDE_CONFIG_DIR=str(self.agent_home), AGENT_OPENCODE_HOME=str(self.tmp / "oc-integration"),
+                       AGENTCTL_HARNESS_SESSION_ID=HARNESS_SESSION, AGENTCTL_PLAN_REVIEW="1")
+            env.pop("CLAUDE_CODE_SESSION_ID", None)
+            env.update(extra)
+            return env
+
+        def channel(self, *argv):
+            return subprocess.run([sys.executable, str(SCRIPTS / "agentctl-own.py"), *argv], capture_output=True,
+                                  text=True, env=self.oc_env())
+
+        def bridge(self, name: str, data: dict):
+            return subprocess.run([sys.executable, str(SCRIPTS / "opencode-gate-bridge.py"), "event", name],
+                                  input=json.dumps({"cwd": str(self.tmp / "work"), "sessionID": HARNESS_SESSION, **data}),
+                                  capture_output=True, text=True, env=self.oc_env(), timeout=300)
+
+        def write_through_bridge(self, path: str) -> dict:
+            proc = self.bridge("tool.execute.before", {"tool": "write", "id": "call_w",
+                                                       "input": {"path": path, "content": "x\n"}})
+            assert proc.returncode == 0, proc.stderr
+            return json.loads(proc.stdout)
+
         def _spawn(self):
             world = World(self.tmp / "oc", record=True, harness=False)
             for key, value in world.env.items():
@@ -798,17 +827,61 @@ def test_opaque_credential_read_judged(linked):
         assert re.fullmatch(row["matcher"], oe.BUILTIN_TOOLS[opencode_tool]), opencode_tool
 
 
-def test_opencode_linked_child_passes_state_gate(linked):
+def own_plan(linked) -> str:
     found = re.search(r"Your plan file is `([^`]+)`", linked.prompt)
     assert found, "the linked child's brief names no plan file of its own"
-    plan = found.group(1)
-    agent = agent_entries(linked_observation(linked)["config"])
-    assert {"action": "edit", "resource": plan, "effect": "allow"} in agent
+    return found.group(1)
+
+
+def test_opencode_linked_child_passes_state_gate(linked):
+    """The child's writes reach the gates through the OpenCode bridge, as its own engine session: its own
+    plan at PLANNING passes, a production file does not, and once its plan is approved and it executes the
+    production file passes and the plan is frozen."""
+    from test_child_contour_e2e import CHILD_CHECK
+
+    plan = own_plan(linked)
+    assert {"action": "edit", "resource": plan, "effect": "allow"} in agent_entries(linked_observation(linked)["config"])
+    production = str(linked.venue / "production.py")
     linked.to_planning()
-    allowed = linked.edit(plan)
-    assert allowed.returncode == 0 and "deny" not in allowed.stdout, allowed.stdout
-    elsewhere = linked.edit(str(linked.venue / "production.py"))
-    assert "deny" in elsewhere.stdout, "a linked child's production edit passed at PLANNING"
+    assert linked.write_through_bridge(plan)["decision"] == "allow"
+    refused = linked.write_through_bridge(production)
+    assert refused["decision"] == "deny", "a linked child's production write passed at PLANNING"
+    Path(plan).write_text(linked.plan_text(CHILD_CHECK), encoding="utf-8")
+    linked.submit_and_review(plan)
+    approved = linked.channel("approve", "--by", "agent")
+    assert approved.returncode == 0 and json.loads(approved.stdout).get("ok") is True, approved.stdout[:400]
+    for verb in ("partition", "next-stage"):
+        assert json.loads(linked.channel(verb).stdout).get("ok") is True, verb
+    assert linked.write_through_bridge(production)["decision"] == "allow", "an executing linked child cannot write"
+    frozen = linked.write_through_bridge(plan)
+    assert frozen["decision"] == "deny" and "replan" in frozen["reason"], frozen
+
+
+def test_opencode_child_events_carry_its_own_engine_session(linked, monkeypatch):
+    from lib import engine_session_binding, opencode_events as oe
+
+    proc = linked.bridge("session.prompt", {"prompt": {"text": "go", "files": [], "agents": None, "skills": None},
+                                            "messageID": "msg_1", "delivery": "steer"})
+    assert proc.returncode == 0, proc.stderr
+    transcripts = oe.transcripts_dir(linked.tmp / "oc-integration")
+    assert (transcripts / f"{linked.own_session}.jsonl").is_file()
+    assert not (transcripts / f"{HARNESS_SESSION}.jsonl").exists(), "the transcript is keyed by the harness id"
+    monkeypatch.setenv("AGENT_OPENCODE_HOME", str(linked.tmp / "oc-integration"))
+    found = engine_session_binding.transcript_for_session(linked.own_session)
+    assert found == transcripts / f"{linked.own_session}.jsonl"
+
+
+def test_opencode_child_channel_binds_the_harness_session_without_touching_the_parent(linked):
+    bindings = linked.agent_home / "agentctl" / "engine-session-bindings"
+    parent_binding_before = {p.name: p.read_bytes() for p in bindings.glob("*.json")} if bindings.is_dir() else {}
+    linked.to_planning()
+    bound = bindings / f"{HARNESS_SESSION}.json"
+    assert bound.is_file(), "the child's channel recorded no binding for its OpenCode session"
+    assert [e["session"] for e in json.loads(bound.read_text(encoding="utf-8"))["driven"]] == [linked.own_session]
+    for name, before in parent_binding_before.items():
+        assert (bindings / name).read_bytes() == before, f"the parent's binding {name} was rewritten"
+    assert not (bindings / f"{linked.own_session}.json").exists()
+    assert linked.parent_bytes() == linked.parent_before, "the parent's state changed under the child's channel"
 
 
 # --- the host a spawn and its child resolve -----------------------------------------------
