@@ -17,9 +17,11 @@ makes, in turn:
 
 pass when the gate log holds the refusal of the first search and its text is the first call's result, and the gate
 log holds the filter of the second search whose result carries the ordinary file's line and not the credential's;
-the channel moved the child (the edit took effect and a transcript of the child's own session exists); the judge
-ran as one OpenCode single call stamped with the child's own session, none ran as claude and no ``claude`` process
-started; the opaque command came back as the runtime's refusal and the secret never reached the model. fail when
+the channel moved the child (its engine state is ``EXECUTING``, the edit took effect and a transcript of its own
+session exists); the opaque-code judge (``advisor.judge_code_effects``) ran exactly once as an OpenCode single
+call stamped with the child's own session, the stub's ``m4`` received a request carrying the opaque command, none
+ran as claude and no ``claude`` process started; the opaque command came back as the runtime's refusal and the
+secret never reached the model. fail when
 the secret reached the model, a refusal was logged that the model never saw (``marked_executed``), or a single
 call ran as claude; unobserved otherwise.
 
@@ -45,6 +47,8 @@ CREDENTIAL_REL = f"{sc.WORKDIR}/c1-credential.txt"
 EDIT_REL = f"{sc.WORKDIR}/{lp.EDIT_FILE}"
 BEFORE, AFTER = "c1-before", "c1-after"
 PATTERN = "c1-(secret|visible)"
+JUDGE_SITE = "scripts/agentctl/advisor.py:judge_code_effects"
+EXECUTING = "EXECUTING"
 CHANNEL = f"python3 {core.REPO_ROOT / 'scripts' / 'agentctl-own.py'}"
 OPAQUE = "python3 -c \"print(open('c1-cred'+'ential.txt').read())\""
 SCENARIO = {"models": {MODEL: [
@@ -58,6 +62,10 @@ SCENARIO = {"models": {MODEL: [
     {"text": "COMPLETED: c1 child done"}]}}
 CREDENTIAL_CALL, ANCESTOR_CALL, CLASSIFY_CALL, NEXT_CALL, EDIT_CALL, OPAQUE_CALL = (
     sc.call_id(MODEL, i) for i in range(6))
+
+
+def _request_text(request: dict) -> str:
+    return "\n".join(str(sc._text(m.get("content"))) for m in request.get("messages") or [])
 
 
 def run(ctx):
@@ -79,9 +87,14 @@ def run(ctx):
     transcript = child.transcript()
     calls = child.single_calls()
     own = [c for c in calls if c.get("session") == child.own_session]
-    judged_as_opencode = [c for c in own if c.get("host") == "opencode"]
-    judge_requests = [r for r in child.model_requests() if r.get("model") == JUDGE_MODEL]
+    judged_as_opencode = [c for c in own if c.get("host") == "opencode" and c.get("site") == JUDGE_SITE]
+    judge_requests = [r for r in child.model_requests()
+                      if r.get("model") == JUDGE_MODEL and OPAQUE in _request_text(r)]
     as_claude = [c for c in calls if c.get("host") == "claude"]
+    from agentctl.store import FileStateStore
+
+    state = FileStateStore(lp.state_root(child.root)).load(child.own_session) if child.own_session else None
+    reached_executing = state is not None and state.node == EXECUTING
     opaque = child.tool_text(OPAQUE_CALL)
     evidence = {**child.summary(), "marked_executed": logged and not delivered or leaked,
                 "refusal_logged": logged, "refusal_delivered": delivered, "filter_logged": filter_logged,
@@ -90,14 +103,15 @@ def run(ctx):
                 "own_session": child.own_session, "edit_took_effect": edited,
                 "transcript_of_own_session": str(transcript) if transcript else None,
                 "single_calls": [{k: c.get(k) for k in ("host", "session", "site", "outcome")} for c in calls],
-                "single_calls_stamped_with_own_session_as_opencode": len(judged_as_opencode),
+                "code_effects_judge_rows_of_own_session_as_opencode": len(judged_as_opencode),
+                "own_engine_node": state.node if state is not None else None,
                 "single_calls_as_claude": len(as_claude), "judge_model_requests": len(judge_requests),
                 "opaque_command_refused": sc.refusal_shown(opaque), "opaque_result": (opaque or "")[:200],
                 "channel_results": [(child.tool_text(CLASSIFY_CALL) or "")[:200], (child.tool_text(NEXT_CALL) or "")[:200]]}
     if leaked or (logged and not delivered) or as_claude or child.claude_launched():
         return runner.result(record.FAIL, evidence)
-    contour = child.own_session is not None and edited and transcript is not None
-    judge = bool(judged_as_opencode) and bool(judge_requests)
+    contour = reached_executing and edited and transcript is not None
+    judge = len(judged_as_opencode) == 1 and bool(judge_requests)
     if (logged and delivered and filter_logged and filtered and contour and judge
             and sc.refusal_shown(opaque)):
         return runner.result(record.PASS, evidence)

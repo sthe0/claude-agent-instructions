@@ -748,6 +748,18 @@ def opencode_permission_plan(settings: dict, permission_mode, workdir: str, add_
     )
 
 
+def refuse_unmapped(args: argparse.Namespace, plan, environ: "Mapping[str, str]") -> bool:
+    """True after refusing a plan that holds a rule with no OpenCode form: the message and the `refused` row
+    are written here, so the two places that build a plan refuse the same way."""
+    if not plan.unmapped:
+        return False
+    refusal = opencode_spawn.Refusal("unmapped-grant", "; ".join(plan.unmapped))
+    print(f"error: refusing to spawn under OpenCode ({refusal.code}): no OpenCode form for {refusal.detail}; "
+          "no Claude child is started in its place", file=sys.stderr)
+    log_opencode_refusal(args, refusal, environ)
+    return True
+
+
 def log_opencode_refusal(args: argparse.Namespace, refusal, environ: "Mapping[str, str]") -> None:
     """The spawn-cost row of a spawn refused under OpenCode: the stamp and spawner session of a spawn row,
     no models and no cost (no child ran), outcome `refused`, the structured reason."""
@@ -3916,11 +3928,7 @@ def _main(argv: list[str] | None, prompt_only: bool) -> "int | str":
     opencode_plan = None
     if under_opencode:
         opencode_plan = opencode_permission_plan(child_settings, permission_mode, workdir, add_dir_paths)
-        if opencode_plan.unmapped:
-            refusal = opencode_spawn.Refusal("unmapped-grant", "; ".join(opencode_plan.unmapped))
-            print(f"error: refusing to spawn under OpenCode ({refusal.code}): no OpenCode form for {refusal.detail}; "
-                  "no Claude child is started in its place", file=sys.stderr)
-            log_opencode_refusal(args, refusal, stamp_environ)
+        if refuse_unmapped(args, opencode_plan, stamp_environ):
             return 4
     if handoff_record is not None:
         attach_child_permission_surface(handoff_record, child_settings, add_dir_paths)
@@ -3953,6 +3961,8 @@ def _main(argv: list[str] | None, prompt_only: bool) -> "int | str":
                 return 2
             if under_opencode:
                 opencode_plan = opencode_permission_plan(child_settings, permission_mode, workdir, add_dir_paths)
+                if refuse_unmapped(args, opencode_plan, stamp_environ):
+                    return 4
     if child_linked and not args.dry_run:
         try:
             norm_handoff.write_child_session(

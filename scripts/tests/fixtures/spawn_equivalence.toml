@@ -122,7 +122,7 @@ observe = { resume_flag = "-s" }
 [[item]]
 claude = "credential-deny-set"
 status = "mapped"
-opencode = "deny entries on the credential files, in the top-level and the kind's block, last in the list"
+opencode = "deny entries on the credential files, in the top-level and the kind's block, last in the list. Deviations: a shell command that names a credential path is refused by a deny entry, not by the resource-grant gate; an opaque command that names none is refused by the base deny, the judge being reached but deciding nothing for a command that writes nothing; `grep` has no path rule and is refused and filtered by the gate adapter; the child-phase case C2 leaves `root:webfetch` out of its refusal claim because the tool rejects a `file://` URL before any permission check"
 observe = { config_deny_suffix = { action = "read", suffix = "opencode/auth.json" } }
 
 [[item]]

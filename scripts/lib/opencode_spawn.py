@@ -298,6 +298,14 @@ class PermissionPlan(NamedTuple):
     agent: list[dict]
     unmapped: list[str]
     opened: list[str]
+    covered: Sequence[str] = ()
+
+
+def _denies_a_tool_no_allow_reaches(rule: str) -> bool:
+    """A deny of a tool whose allows are never mapped (every tool but Read, the edit tools and Bash): the
+    base `*` deny already refuses it, so dropping the entry loses nothing."""
+    tool = _parse_rule(rule)[0]
+    return tool != "Bash" and tool != "Read" and tool not in EDIT_TOOLS
 
 
 def credential_denies(paths: Sequence[Path | str], workdir: str = "/") -> list[dict]:
@@ -324,7 +332,9 @@ def permission_config(
     """The permission entries of a child, last match wins: everything denied; reads of the working
     and added directories allowed; for `acceptEdits` edits of them; the mapped allow rules; the mapped
     deny rules; the credential deny set last. A rule that cannot be mapped is dropped and reported in
-    `PermissionPlan.unmapped`, and the spawner refuses a spawn that has one.
+    `PermissionPlan.unmapped`, and the spawner refuses a spawn that has one; the one exception is a deny of
+    a tool that no mapped allow reaches (`WebFetch`, `Task`, `mcp__*`), which the base deny already
+    covers and is reported in `PermissionPlan.covered`.
 
     A path outside the working directory is first judged as the action `external_directory` of its
     directory, so every directory a grant reaches outside it is opened, and `PermissionPlan.opened` names
@@ -338,6 +348,7 @@ def permission_config(
     agent: list[dict] = []
     opened: list[str] = []
     unmapped: list[str] = []
+    covered: list[str] = []
 
     def open_directory(pattern: str) -> None:
         if pattern not in opened:
@@ -360,7 +371,10 @@ def permission_config(
         for rule in rules:
             mapped = map_rule(rule, workdir, effect)
             if mapped is None:
-                unmapped.append(f"{effect}: {rule}")
+                if effect == "deny" and _denies_a_tool_no_allow_reaches(rule):
+                    covered.append(rule)
+                else:
+                    unmapped.append(f"{effect}: {rule}")
                 continue
             grant = grants.get(rule) if effect == "allow" else None
             if grant and any(not any(_under(whole, parent) for whole in opened)
@@ -369,7 +383,7 @@ def permission_config(
                 continue
             agent += mapped
     denies = credential_denies(credentials, workdir)
-    return PermissionPlan(base + denies, agent + denies, unmapped, opened)
+    return PermissionPlan(base + denies, agent + denies, unmapped, opened, covered)
 
 
 def find_blanket_allow(config: Mapping, opened: Sequence[str] = ()) -> list[dict]:

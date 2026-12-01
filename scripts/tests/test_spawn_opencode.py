@@ -416,11 +416,43 @@ def test_grant_with_no_opencode_form_refuses_the_spawn(world, monkeypatch, capsy
     assert row["spawner_session"] == "spawner-3" and "one-file.txt" in row["detail"]
 
 
-def test_spawn_without_unmapped_grants_is_not_refused_for_them(world, monkeypatch):
+@pytest.mark.parametrize("kind", ["developer", "thinker", "code-reviewer", "planner", "tech-writer"])
+def test_spawn_without_unmapped_grants_is_not_refused_for_them(world, monkeypatch, kind):
+    """Every kind, with the plans directory its grants name and a plan view directory its prompt names, maps
+    each rule to an OpenCode form: the plan has nothing unmapped and the child is launched."""
+    from agentctl.render import SitePrompt
+
+    plans = world.agent_home / "plans"
+    plans.mkdir()
+    view = world.root / "plan-view"
+    view.mkdir()
     spawner = inprocess_spawner(world, monkeypatch)
+    real_site = spawner.plan_site
+    monkeypatch.setattr(spawner, "plan_site", lambda *a, **k: SitePrompt(real_site(*a, **k).text, (str(view),), frozenset()))
+    plans_seen: list = []
+    real_plan = spawner.opencode_permission_plan
+    monkeypatch.setattr(spawner, "opencode_permission_plan",
+                        lambda *a, **k: plans_seen.append(real_plan(*a, **k)) or plans_seen[-1])
     with pytest.raises(ZeroDivisionError):
-        spawner.main(spawner_argv(world))
+        spawner.main(spawner_argv(world, kind=kind))
     assert len(spawner.launched) == 1
+    (plan,) = plans_seen
+    assert plan.unmapped == [], plan.unmapped
+    assert str(view) in {entry["resource"] for entry in plan.agent if entry["action"] == "read"}, kind
+    assert not [r for r in world.ledger() if r.get("event") == "refused"]
+
+
+def test_refuse_unmapped_gives_one_refusal_for_both_call_sites(world, monkeypatch, capsys):
+    from lib import opencode_spawn
+
+    spawner = inprocess_spawner(world, monkeypatch)
+    args = spawner.build_parser().parse_args(spawner_argv(world, "--session", "spawner-4"))
+    unmapped = opencode_spawn.PermissionPlan([], [], ["allow: WebFetch(domain:example.org)"], [], [])
+    assert spawner.refuse_unmapped(args, unmapped, {}) is True
+    assert "(unmapped-grant)" in capsys.readouterr().err
+    assert spawner.refuse_unmapped(args, opencode_spawn.PermissionPlan([], [], [], [], []), {}) is False
+    (row,) = [r for r in world.ledger() if r.get("event") == "refused"]
+    assert row["code"] == "unmapped-grant" and "WebFetch" in row["detail"]
 
 
 def test_spawn_directory_kept_inside_the_harness_root(world):
@@ -578,8 +610,17 @@ def test_tools_without_probe_evidence_switched_off():
         "default", "/w", [], ["WebFetch(domain:example.org)", "mcp__srv__tool", "Bash(*)", "Read", "Bash(ls:*)"],
         ["Task(x)"], [])
     assert plan.unmapped == ["allow: WebFetch(domain:example.org)", "allow: mcp__srv__tool", "allow: Bash(*)",
-                             "allow: Read", "deny: Task(x)"]
+                             "allow: Read"]
+    assert plan.covered == ["Task(x)"]
     assert {e["action"] for e in plan.agent if e["effect"] == "allow"} <= {"read", "glob", "grep", "shell"}
+
+
+def test_deny_of_a_tool_without_allow_is_covered_but_deny_of_a_mapped_tool_still_refuses():
+    from lib import opencode_spawn
+
+    plan = opencode_spawn.permission_config("default", "/w", [], [], ["Task(x)", "Bash", "Read", "Edit"], [])
+    assert plan.covered == ["Task(x)"]
+    assert plan.unmapped == ["deny: Bash", "deny: Read", "deny: Edit"]
 
 
 def test_working_directory_paths_take_opencode_resource_forms():
@@ -777,7 +818,8 @@ def test_credential_deny_covers_the_actions_of_every_pinned_refused_id(credentia
 
 def test_child_cases_follow_the_plan_definitions():
     """The child phase's four cases carry the plan's ids and K7 flags, C1 is the negative anchor, and C2 drives
-    one call per pinned deny-refused id other than `root:grep`."""
+    one call per pinned deny-refused id other than those it names as no permission refusal (`root:grep`,
+    `root:webfetch`)."""
     from opencode_probe import core
     from opencode_probe.child import c_c1, c_c2, c_c3, c_c4
 
@@ -785,8 +827,10 @@ def test_child_cases_follow_the_plan_definitions():
         ("C1", True), ("C2", True), ("C3", False), ("C4", True)]
     assert core.get_phase("child").anchor == "C1"
     pinned = e13_pinned()["permission_deny_refused"]
-    ids = [i for i, v in pinned.items() if v is True and i != "root:grep"]
-    assert set(ids) <= set(c_c2.CALLS)
+    assert set(c_c2.NOT_A_PERMISSION_REFUSAL) == {"root:grep", "root:webfetch"}
+    assert pinned["root:webfetch"] is True and "root:webfetch" not in c_c2.CALLS
+    ids = [i for i, v in pinned.items() if v is True and i not in c_c2.NOT_A_PERMISSION_REFUSAL]
+    assert set(ids) == set(c_c2.CALLS)
     turns = c_c2.scenario(ids)["models"]["m1"]
     assert len(turns) == len(ids) + 2
     assert all(len(t.get("tool_calls", [])) <= 1 for t in turns)
@@ -1064,6 +1108,17 @@ def test_child_links_own_contour(linked):
     own_script = str(SCRIPTS / "agentctl-own.py")
     assert any(e["action"] == "shell" and e["effect"] == "allow" and own_script in e["resource"]
                for e in agent_entries(seen["config"])), "the child may not run its own channel"
+
+
+def test_linked_developer_with_write_add_dir_is_not_refused(linked):
+    """A linked developer's own plan directory is a write add-dir; every rule maps, the child launches and
+    its config holds an edit allow inside that directory."""
+    launch = linked.launch
+    assert launch.rc is None and launch.cmd is not None
+    assert not [r for r in linked.oc_world.ledger() if r.get("event") == "refused"]
+    plan_dir = str(Path(own_plan(linked)).parent)
+    assert any(e["action"] == "edit" and e["effect"] == "allow" and plan_dir in e["resource"]
+               for e in agent_entries(linked_observation(linked)["config"])), plan_dir
 
 
 def test_extra_rows_file_carries_resource_grant_hook(linked):
