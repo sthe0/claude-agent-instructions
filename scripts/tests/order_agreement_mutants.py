@@ -420,12 +420,12 @@ def _beside_record_dropped(mp):
     """order-submit stores no method idea and no condition on the means."""
     from agentctl import cli_order
 
-    original = cli_order._beside_records
+    original = cli_order.beside_records
 
     def without_ideas_and_means(doc):
         return {**original(doc), "method_ideas": [], "means_conditions": []}
 
-    mp.setattr(cli_order, "_beside_records", without_ideas_and_means, raising=True)
+    mp.setattr(cli_order, "beside_records", without_ideas_and_means, raising=True)
 
 
 def _beside_in_digest(mp):

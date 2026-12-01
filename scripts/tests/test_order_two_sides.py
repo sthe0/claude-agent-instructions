@@ -358,7 +358,7 @@ def test_an_accepted_revision_leaves_the_session_describing_the_draft_in_force(o
     assert d.ok, d.detail
     state = ostore.load(SESSION)
     assert state.order_draft_path == str(revised)
-    assert state.order_beside == cli_order._beside_records(_doc(revised))
+    assert state.order_beside == cli_order.beside_records(_doc(revised))
     assert state.order_beside["method_ideas"][0]["text"] == "tag from a webhook"
 
 

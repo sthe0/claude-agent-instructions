@@ -24,7 +24,7 @@ from types import SimpleNamespace
 
 import pytest
 
-from agentctl import brief_order, classify, cli_common, cli_order
+from agentctl import brief_order, classify, cli_common, cli_order, cli_replan, gates
 from agentctl import plan as plan_mod
 from agentctl.config import Thresholds
 from agentctl.state import OrderAgreement, SessionState
@@ -555,6 +555,11 @@ BESIDE = (
     'critique = "tags a commit nobody asked for"\n'
     '\n[[meta.order.means_conditions]]\nid = "E1"\ntext = "the command runs on the build host"\n'
 )
+SECOND_CONDITION = (
+    '\n[[meta.order.binding_conditions]]\nid = "B2"\ntext = "tag only from the build host"\n'
+    'set_by = "user"\n'
+    'objection = { text = "the build host is often down", raised_by = "agent" }\n'
+)
 CHECKS_BLOCK = ('\n[[meta.order.customer_side.checks]]\n'
                 'id = "A1"\nkind = "direct"\ntext = "the command tags a release"\n')
 PLANNING_HEAD = "## The order this planning carries"
@@ -566,18 +571,24 @@ R15_CHECKS = "the customer's agreement or approval as the direct check, the revi
 
 def _agreed_session(tmp_path: Path, *, session: str = "parent", sides: str = SIDES + BESIDE,
                     weight: "str | None" = "SUBSTANTIVE", two_sided: bool = True,
-                    revised_requirement: "str | None" = None, name: str = "draft.toml") -> SessionState:
+                    revised_requirement: "str | None" = None, name: str = "draft.toml",
+                    decisions: "dict[str, str] | None" = None) -> SessionState:
     """A session whose state holds an agreed order, hand-built beside `order-agree` (which needs
-    a user's answer): the draft in `tmp_path`, the agreement record and the records beside the
-    order as `order-agree` and `order-executor-revise` write them."""
+    a user's answer): the draft in `tmp_path`, the agreement record (with the user's keep/drop
+    decision on each binding condition, `decisions` over a default of keep) and the records beside
+    the order as `order-agree` and `order-executor-revise` write them."""
     draft = _draft(tmp_path, name=name, sides=sides, omit=() if two_sided else ("customer_side",))
     doc = plan_mod.load_order_draft(draft)[0]
-    beside = cli_order._beside_records(doc)
+    beside = cli_order.beside_records(doc)
     state = SessionState(session_id=session, task_id="t", weight_class=weight)
     digest = plan_mod.understanding_digest(doc)
     state.order_agreement = OrderAgreement(
         understanding_sha256=digest, parts={}, draft_path=str(draft), at=0.0,
-        customer_side_agreed=two_sided, binding_conditions=beside["binding_conditions"])
+        customer_side_agreed=two_sided, binding_conditions=beside["binding_conditions"],
+        executor_side_sha256=plan_mod.executor_side_digest(doc),
+        binding_decisions=[{"id": b["id"], "decision": (decisions or {}).get(b["id"], "keep"),
+                            "decided_by": "user"} for b in beside["binding_conditions"]],
+        planning_budget=beside["planning_budget"])
     state.order_draft_path = str(draft)
     state.order_beside = beside
     if revised_requirement is not None:
@@ -588,7 +599,7 @@ def _agreed_session(tmp_path: Path, *, session: str = "parent", sides: str = SID
             "plan": str(revised), "agreed_understanding_sha256": digest,
             "executor_side_sha256": plan_mod.executor_side_digest(revised_doc)})
         state.order_draft_path = str(revised)
-        state.order_beside = cli_order._beside_records(revised_doc)
+        state.order_beside = cli_order.beside_records(revised_doc)
     FileStateStore(tmp_path / "state").save(state)
     return state
 
@@ -758,7 +769,7 @@ def test_handed_planning_refused_without_order_part(tmp_path, monkeypatch):
     _agreed_session(tmp_path, session="nobind", sides=SIDES)
     none_argv = _spawn_naming(tmp_path, declared="5", session="nobind")
     none_part = _planning_part(_prompt(none_argv))
-    assert none_part.split("Binding conditions:", 1)[1].strip() == "none"
+    assert none_part.split("Binding conditions:", 1)[1].split("### Estimate", 1)[0].strip() == "none"
 
     # an agreed order that lacks a part: hand-built (order-submit would have refused the draft)
     broken = SIDES.replace(CHECKS_BLOCK, "")
@@ -836,6 +847,109 @@ def test_handed_planning_binding_conditions_carry_current_text(tmp_path, monkeyp
     prompt = _prompt(_spawn_naming(tmp_path, declared="5"))
     assert "- B1 (set by user): no change to any branch" in _planning_part(prompt)
     assert "no change to the release branch" not in prompt
+
+
+def test_handed_planning_dropped_binding_condition_not_handed(tmp_path):
+    _agreed_session(tmp_path, sides=SIDES + BESIDE + SECOND_CONDITION, decisions={"B1": "drop"})
+    prompt = _prompt(_spawn_naming(tmp_path, declared="5"))
+    material = _material(prompt)
+    assert "B1" not in prompt.split("### Beside the order", 1)[0], "the dropped condition is in no section"
+    assert "no change to the release branch" not in prompt
+    planning_bindings = _planning_part(prompt).split("Binding conditions:", 1)[1]
+    assert "- B2 (set by user): tag only from the build host" in planning_bindings, "the kept one stays"
+    assert "- B2 (set by user): tag only from the build host" in material
+    assert "the user kept the condition" in planning_bindings, "its objection is shown with the decision"
+    assert "the build host is often down" in planning_bindings
+
+
+def test_handed_planning_every_condition_dropped_reads_none(tmp_path):
+    _agreed_session(tmp_path, decisions={"B1": "drop"})
+    part = _planning_part(_prompt(_spawn_naming(tmp_path, declared="5")))
+    assert part.split("Binding conditions:", 1)[1].split("### Estimate", 1)[0].strip() == "none"
+
+
+def test_binding_row_without_recorded_decision_says_so():
+    row = {"id": "B2", "text": "t", "set_by": "user", "objection": {"text": "o", "raised_by": "agent"}}
+    assert "no user decision on it is recorded" in brief_order._binding_rows([row])[0]
+    assert "the user kept the condition" in brief_order._binding_rows([row], {"B2"})[0]
+
+
+def test_agreed_and_replan_readers_share_one_kept_set(tmp_path):
+    state = _agreed_session(tmp_path, sides=SIDES + BESIDE + SECOND_CONDITION, decisions={"B1": "drop"})
+    kept = gates.kept_agreed_conditions(state.order_agreement)
+    assert [c["id"] for c in kept] == ["B2"]
+    assert cli_replan._root_order_conditions(state) == kept
+    assert gates.kept_agreed_conditions(None) == ()
+
+
+def test_handed_planning_shows_the_agreed_planning_budget(tmp_path):
+    _agreed_session(tmp_path)
+    part = _planning_part(_prompt(_spawn_naming(tmp_path, declared="5")))
+    assert ("Planning budget (agreed with the order): 12 active minutes; 4.5 USD. "
+            "Derivation: one reviewed plan of a few stages") in part.split("### Estimate of this planning", 1)[1]
+    state = _agreed_session(tmp_path, session="nobudget")
+    state.order_agreement.planning_budget = None
+    FileStateStore(tmp_path / "state").save(state)
+    none_part = _planning_part(_prompt(_spawn_naming(tmp_path, declared="5", session="nobudget")))
+    assert "Planning budget: none recorded with the agreed order." in none_part
+
+
+def test_handed_planning_customer_side_drift_refused_with_ways_on(tmp_path):
+    state = _agreed_session(tmp_path)
+    draft = Path(state.order_agreement.draft_path)
+    agreed_text = draft.read_text(encoding="utf-8")
+    draft.write_text(agreed_text.replace("cutting a release", "cutting a release by hand"), encoding="utf-8")
+    argv = _spawn_naming(tmp_path, declared="5")
+    rc, out, err = _run(argv)
+    assert rc == 2 and "no longer carries the customer side the user agreed" in err, err
+    assert "order-submit" in err and "restored to the agreed text" in err
+    assert "Traceback" not in err and "=== assembled prompt" not in out
+    with pytest.raises(ValueError, match="refused these arguments"):
+        _prompt(argv)
+
+    # way on: restore the agreed text
+    draft.write_text(agreed_text, encoding="utf-8")
+    assert _run(argv)[0] == 0 and PLANNING_HEAD in _prompt(argv)
+    # way on: agree the edited text (order-submit and order-agree record it as the agreement)
+    _agreed_session(tmp_path, sides=SIDES.replace("cutting a release", "cutting a release by hand") + BESIDE)
+    assert _run(argv)[0] == 0 and "cutting a release by hand" in _material(_prompt(argv))
+
+
+def test_handed_planning_unrecorded_executor_side_edit_refused(tmp_path):
+    state = _agreed_session(tmp_path)
+    draft = Path(state.order_agreement.draft_path)
+    agreed_text = draft.read_text(encoding="utf-8")
+    draft.write_text(agreed_text.replace("tagged by a command", "tagged by a robot"), encoding="utf-8")
+    argv = _spawn_naming(tmp_path, declared="5")
+    rc, out, err = _run(argv)
+    assert rc == 2 and "executor side that no order-executor-revise recorded" in err, err
+    assert "Traceback" not in err and "=== assembled prompt" not in out
+    assert "order-executor-revise" in err
+
+    # way on: the revision is recorded (what order-executor-revise writes), then the spawn launches
+    edited = plan_mod.load_order_draft(str(draft))[0]
+    state.executor_side_revisions.append({
+        "plan": str(draft), "agreed_understanding_sha256": state.order_agreement.understanding_sha256,
+        "executor_side_sha256": plan_mod.executor_side_digest(edited)})
+    FileStateStore(tmp_path / "state").save(state)
+    assert _run(argv)[0] == 0 and "tagged by a robot" in _material(_prompt(argv))
+
+    # a revised draft edited again after its record is drift too
+    draft.write_text(agreed_text.replace("tagged by a command", "tagged by a drone"), encoding="utf-8")
+    assert _run(argv)[0] == 2
+
+
+def test_handed_planning_beside_records_come_from_the_agreed_draft(tmp_path):
+    state = _agreed_session(tmp_path)
+    later = _draft(tmp_path, name="later.toml", sides=(SIDES + BESIDE).replace(
+        "tag from a cron job", "tag from a webhook").replace(
+        "the command runs on the build host", "the command runs anywhere"))
+    state.order_beside = cli_order.beside_records(plan_mod.load_order_draft(later)[0])
+    state.order_draft_path = str(later)
+    FileStateStore(tmp_path / "state").save(state)
+    beside = _material(_prompt(_spawn_naming(tmp_path, declared="5"))).split(BESIDE_HEAD, 1)[1]
+    assert "tag from a cron job" in beside and "the command runs on the build host" in beside
+    assert "tag from a webhook" not in beside and "the command runs anywhere" not in beside
 
 
 def test_handed_planning_old_form_order_keeps_todays_prompt(tmp_path, monkeypatch):

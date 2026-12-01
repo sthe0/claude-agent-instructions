@@ -224,7 +224,8 @@ def planning_refusal_text(problems: list[str], session_id: str) -> str:
         f"{'; '.join(problems)}. The orderer acts next: repair the order in that session (an "
         f"executor-side part through `order-executor-revise` with a corrected draft, a "
         f"customer-side part through `order-submit` and `order-agree`, which the user agrees "
-        f"again) and spawn again; or hand the work without the session case, naming no --session "
+        f"again; a draft file edited since the agreement is restored to the agreed text, or its "
+        f"text is agreed the same way) and spawn again; or hand the work without the session case, naming no --session "
         f"(or one with no agreed order) and carrying the five headed sections "
         f"({', '.join(repr(h) for _k, h, _n in PART_HEADINGS)}) in the brief; or, if the work is "
         f"small, declare it so with --declared-size 0 and no --size-flags."
@@ -235,15 +236,35 @@ def _quoted(text: str) -> str:
     return " ".join((text or "").split())
 
 
-def _binding_rows(rows) -> list[str]:
+def _binding_rows(rows, kept_ids=frozenset()) -> list[str]:
+    """One line per binding condition; an objection raised against it at draft time is shown with
+    the user's decision beside it (`kept_ids`: the conditions the user decided to keep)."""
     out = []
     for row in rows or ():
         line = f"- {row['id']} (set by {row.get('set_by') or 'unknown'}): {_quoted(row.get('text'))}"
         objection = row.get("objection")
         if objection and objection.get("text"):
-            line += f" [objection by {objection.get('raised_by') or 'unknown'}: {_quoted(objection['text'])}]"
+            decision = ("the user kept the condition" if row["id"] in kept_ids
+                        else "no user decision on it is recorded")
+            line += (f" [objection by {objection.get('raised_by') or 'unknown'}: "
+                     f"{_quoted(objection['text'])}; {decision}]")
         out.append(line)
     return out
+
+
+def _planning_budget_lines(budget: "dict | None") -> list[str]:
+    """The planning budget recorded with the agreement: the estimate of the planning this brief
+    hands, as agreed. Nothing is computed here; a missing figure reads as not recorded."""
+    if not budget:
+        return ["Planning budget: none recorded with the agreed order."]
+
+    def figure(value, unit):
+        if value is None:
+            return f"no {unit} figure recorded"
+        return f"{value:g} {unit}" if isinstance(value, (int, float)) else f"{value} {unit}"
+
+    return [f"Planning budget (agreed with the order): {figure(budget.get('active_minutes'), 'active minutes')}; "
+            f"{figure(budget.get('usd'), 'USD')}. Derivation: {_quoted(budget.get('derivation')) or 'none recorded'}"]
 
 
 def _customer_side_lines(order) -> list[str]:
@@ -292,20 +313,23 @@ def _beside_lines(beside: "dict | None") -> list[str]:
     return lines
 
 
-def planning_order_lines(customer_order, executor_order, binding_conditions, decisions,
-                         beside) -> list[str]:
+def planning_order_lines(customer_order, executor_order, agreement, decisions, beside) -> list[str]:
     """The brief section of a handed-planning spawn: planning's own order (the five parts, fixed
-    text quoting R15; the binding conditions are the agreed order's own records, an agreed
-    two-sided order with none reading `none`) and the whole agreed order as its material. The
-    customer side comes from the order as agreed, the executor side from `executor_order` (the
-    order as last revised), the binding conditions at their current text under `decisions`, and
-    the records beside the order (method ideas, conditions on means) in a section of their own,
-    marked as such."""
-    bindings = _binding_rows(gates.with_current_text(binding_conditions, decisions)) or [NONE_TEXT]
+    text quoting R15; the binding conditions are the agreed order's own records the user kept, an
+    agreed two-sided order with none reading `none`; then the planning budget recorded with the
+    agreement) and the whole agreed order as its material. The customer side comes from the order
+    as agreed, the executor side from `executor_order` (the order as last revised), the binding
+    conditions at their current text under `decisions`, and the records beside the order (method
+    ideas, conditions on means), read from the same draft as the executor side, in a section of
+    their own, marked as such."""
+    kept_ids = {d["id"] for d in agreement.binding_decisions if d.get("decision") == "keep"}
+    bindings = _binding_rows(
+        gates.with_current_text(gates.kept_agreed_conditions(agreement), decisions), kept_ids) or [NONE_TEXT]
     lines = ["## The order this planning carries", ""]
     for (_key, heading, _name), text in zip(PART_HEADINGS, (
             PLANNING_PLACE, PLANNING_MISSING, PLANNING_PRODUCT, PLANNING_CHECKS, "\n".join(bindings))):
         lines += [heading, text, ""]
+    lines += ["### Estimate of this planning", "", *_planning_budget_lines(agreement.planning_budget), ""]
     lines += ["## The agreed order, handed as the material of this planning", "",
               "### Customer side (agreed by the user)", "", *_customer_side_lines(customer_order), "",
               "### Executor side (shown at agreement, as last revised; not agreed)", "",

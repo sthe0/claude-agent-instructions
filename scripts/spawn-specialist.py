@@ -63,7 +63,9 @@ from agentctl.plan import (  # parse the TOML plan for a single-stage brief proj
     load_plan_with_digest,
     parse_pair,
     parse_unit,
+    executor_side_digest,
     stage_closure_digest,
+    understanding_digest,
 )
 from agentctl import plan_store  # an older plan version's referenced files, by hash
 from agentctl.stage_norm import StageNorm
@@ -370,8 +372,12 @@ def _named_session_state(args: argparse.Namespace):
 
 def handed_planning_lines(args: argparse.Namespace, state) -> list[str]:
     """The brief section of a spawn handing planning for the agreed order of `state`: planning's
-    own order with the whole agreed order as material. Raises ValueError, naming who acts next,
-    when the agreed order does not read or is not complete."""
+    own order with the whole agreed order as material, read from the draft files the agreement
+    and the last executor-side revision name and checked against the digests recorded there.
+    Raises ValueError, naming who acts next, when the agreed order does not read, is not complete
+    or has drifted from what was agreed."""
+    from agentctl.cli_order import beside_records
+
     agreement = state.order_agreement
     revised = next((r for r in reversed(state.executor_side_revisions)
                     if r.get("agreed_understanding_sha256") == agreement.understanding_sha256), None)
@@ -385,12 +391,22 @@ def handed_planning_lines(args: argparse.Namespace, state) -> list[str]:
             docs[label], _staged = load_order_draft(path)
         except (OSError, PlanError) as exc:
             problems.append(f"the {label} draft {path!r} does not read ({type(exc).__name__}: {exc})")
+    for label, doc in docs.items():
+        if understanding_digest(doc) != agreement.understanding_sha256:
+            problems.append(f"the {label} draft {drafts[label]!r} no longer carries the customer side "
+                            f"the user agreed (its understanding digest differs from the agreement's)")
+    shown = "revised" if revised and revised.get("plan") else "agreed"
+    recorded = revised["executor_side_sha256"] if shown == "revised" else agreement.executor_side_sha256
+    if shown in docs and executor_side_digest(docs[shown]) != recorded:
+        problems.append(f"the {shown} draft {drafts[shown]!r} has an executor side that no "
+                        f"order-executor-revise recorded (its digest differs from the recorded one)")
     problems += brief_order.handed_order_problems(docs.values())
     if problems:
         raise ValueError(brief_order.planning_refusal_text(problems, args.session))
+    executor_doc = docs[shown]
     return brief_order.planning_order_lines(
-        docs["agreed"].meta.order, docs.get("revised", docs["agreed"]).meta.order,
-        agreement.binding_conditions, site_condition_decisions(args), state.order_beside)
+        docs["agreed"].meta.order, executor_doc.meta.order, agreement,
+        site_condition_decisions(args), beside_records(executor_doc))
 
 
 def order_part_section(

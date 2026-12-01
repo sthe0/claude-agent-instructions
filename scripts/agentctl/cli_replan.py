@@ -1293,11 +1293,7 @@ def _condition_objection_gate(ctx: _ReplanContext) -> Directive | None:
 
 def _root_order_conditions(state: SessionState) -> tuple[dict, ...]:
     """The binding conditions of the agreed order the user kept (a dropped one binds nothing)."""
-    agreement = state.order_agreement
-    if agreement is None:
-        return ()
-    dropped = {d["id"] for d in agreement.binding_decisions if d.get("decision") == "drop"}
-    return tuple(c for c in agreement.binding_conditions if c["id"] not in dropped)
+    return gates.kept_agreed_conditions(state.order_agreement)
 
 
 def _consume_objections(ctx: _ReplanContext) -> None:

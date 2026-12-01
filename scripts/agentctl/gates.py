@@ -4705,6 +4705,16 @@ def current_condition_text(condition: dict, decisions) -> tuple[str, int]:
     return latest.new_text, latest.version
 
 
+def kept_agreed_conditions(agreement) -> tuple[dict, ...]:
+    """The binding conditions of `agreement` (an OrderAgreement, or None) the user kept at
+    agreement: a dropped one binds nothing. The one reader of the agreement's own decisions on
+    them, for the replan check and for the planning a spawn hands on."""
+    if agreement is None:
+        return ()
+    dropped = {d["id"] for d in agreement.binding_decisions if d.get("decision") == "drop"}
+    return tuple(c for c in agreement.binding_conditions if c["id"] not in dropped)
+
+
 def with_current_text(conditions, decisions) -> tuple[dict, ...]:
     """`conditions` with each text replaced by `current_condition_text`, and the version added to
     a condition that has been changed (a text still at version 1 carries none)."""

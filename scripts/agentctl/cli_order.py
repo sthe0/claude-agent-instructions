@@ -138,9 +138,11 @@ def _executor_side_violations(meta, state: SessionState) -> list[str]:
     return []
 
 
-def _beside_records(doc) -> dict:
+def beside_records(doc) -> dict:
     """The records beside the order, taken from the draft: binding conditions, method ideas with
-    their verdicts, conditions on means and the planning budget. In neither digest."""
+    their verdicts, conditions on means and the planning budget. In neither digest. Public: a
+    spawn handing the agreed order on reads them from the agreed draft, not from the state's
+    copy, which the latest submitted draft replaces."""
     order = doc.meta.order
     budget = order.planning_budget if order is not None else None
     return {
@@ -300,7 +302,7 @@ def cmd_order_submit(args, *, store: StateStore, runner: Runner | None = None) -
             data={"blockers": in_cycle})
     state.order_draft_path = args.plan
     state.order_draft_sha256 = understanding_digest(doc)
-    state.order_beside = _beside_records(doc)
+    state.order_beside = beside_records(doc)
     state.order_draft_reagreement = grounds or {}
     _price_understanding(state, doc.meta.order)
     state.log("order_submit", plan=args.plan, understanding_sha256=state.order_draft_sha256)
@@ -448,7 +450,7 @@ def cmd_order_agree(args, *, store: StateStore, runner: Runner | None = None) ->
     if grounds is not None:
         agreement.reagreement = {**grounds, "product_sha256": product_digest(doc)}
     if is_two_sided(order):
-        beside = _beside_records(doc)
+        beside = beside_records(doc)
         agreement.customer_side_agreed = True
         agreement.executor_side_sha256 = executor_side_digest(doc)
         agreement.executor_side_parts = executor_side_parts(doc)
@@ -690,7 +692,7 @@ def cmd_order_executor_revise(args, *, store: StateStore, runner: Runner | None 
     if not is_two_sided(doc.meta.order):
         return refuse("the revised draft has no customer side")
     moved = _agreed_parts_moved(doc, agreement)
-    beside = _beside_records(doc)
+    beside = beside_records(doc)
     changed = _agreed_change(moved, beside, agreement)
     if changed:
         return refuse(
