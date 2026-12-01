@@ -22,6 +22,7 @@ Use --dry-run to print the assembled prompt and command without spawning.
 from __future__ import annotations
 
 import argparse
+import atexit
 import datetime as dt
 import fnmatch
 import glob
@@ -81,7 +82,7 @@ from lib import fix_firings  # firing log of flagged fixes (child-noanswer-recov
 from agentctl import tool_contracts  # the one parser of an interpreter call's script operand
 from lib import shell_tokens
 from lib import project_root
-from lib import opencode_spawn  # the OpenCode host's preflight, permission mapping, argv and event stream
+from lib import host_llm, opencode_spawn  # the host a session is bound to; the OpenCode host's preflight, permission mapping, argv and event stream
 from lib.runtime_models import HOST_OPENCODE
 from agentctl import exempt_paths
 try:
@@ -255,13 +256,20 @@ def build_child_lineage(inherited: "str | None", own_id: "str | None") -> str:
     return registry.format_lineage(ids)
 
 
-def build_child_env(environ: "Mapping[str, str]", depth_next: int, session_id: "str | None") -> dict:
+def build_child_env(
+    environ: "Mapping[str, str]", depth_next: int, session_id: "str | None", host: str = "claude",
+) -> dict:
     """The environment a spawned child starts with: the parent's, plus the spawn markers,
     minus TMUX_PANE. A child runs headless and owns no pane, yet a hook that finds the
     variable acts for that pane: ccgram's SessionStart binds the window to the child
     whenever the spawner was detached from the parent `claude`, which hides the nesting
-    from ccgram's own process-ancestry check."""
-    inherited = {name: value for name, value in environ.items() if name != "TMUX_PANE"}
+    from ccgram's own process-ancestry check. Also minus the harness session ids a parent's
+    shell carries (`opencode_spawn.dropped_env(host)`), which name the parent, never the child,
+    and, for a Claude-host child, an OpenCode marker inherited from an OpenCode parent."""
+    dropped = {"TMUX_PANE", *opencode_spawn.dropped_env(host)}
+    inherited = {name: value for name, value in environ.items() if name not in dropped}
+    if host != HOST_OPENCODE and inherited.get("AGENTCTL_RUNTIME_HOST") == HOST_OPENCODE:
+        del inherited["AGENTCTL_RUNTIME_HOST"]
     return {
         **inherited,
         **_root_context(environ),
@@ -728,6 +736,25 @@ def log_refused(reason: str, extra: dict) -> None:
     log_cost_entry(entry)
 
 
+def log_opencode_refusal(args: argparse.Namespace, refusal, environ: "Mapping[str, str]") -> None:
+    """The spawn-cost row of a spawn refused under OpenCode: the stamp and spawner session of a spawn row,
+    no models and no cost (no child ran), outcome `refused`, the structured reason."""
+    log_cost_entry({
+        "ts": dt.datetime.now(dt.timezone.utc).isoformat(timespec="seconds"),
+        "event": "refused",
+        "reason": refusal.reason(),
+        "kind": args.kind,
+        "code": refusal.code,
+        "detail": refusal.detail,
+        "outcome": "refused",
+        "denying": True,
+        "cost_usd": None,
+        **_spawner_session_field(args.session),
+        **_spawn_host_stamp(None, environ),
+        "models": None,
+    })
+
+
 CHILD_OUTSIDE_PROJECT = "child-outside-project"
 GIT_PROBE_TIMEOUT_S = 10
 PROJECT_SETTINGS_DIR = ".claude"  # a project's own settings directory, not the harness config root
@@ -881,6 +908,15 @@ def _parent_transcripts(session: str) -> "list[Path]":
     return found
 
 
+def _store_and_home_refusal(login_roots: "set[str]") -> "str | None":
+    home = os.path.realpath(agent_home())
+    if home not in login_roots:
+        return f"the agent home {home} is none of the login home's config roots ({', '.join(sorted(login_roots))})"
+    if os.path.realpath(os.environ.get("HOME", "")) != os.path.realpath(_login_home()):
+        return f"$HOME {os.environ.get('HOME', '')!r} is not the login home {_login_home()}"
+    return None
+
+
 def config_root_refusal() -> "str | None":
     """Why the spawn must not run, or None. When the parent session's transcript is
     found under a config root of the login home, the env this spawner runs with must
@@ -899,12 +935,16 @@ def config_root_refusal() -> "str | None":
         return f"the child's config root {harness} is none of the login home's config roots ({', '.join(sorted(login_roots))})"
     if holders and harness not in holders:
         return f"the child's config root {harness} is not {', '.join(sorted(holders))}, which holds the parent session's transcript"
-    home = os.path.realpath(agent_home())
-    if home not in login_roots:
-        return f"the agent home {home} is none of the login home's config roots ({', '.join(sorted(login_roots))})"
-    if os.path.realpath(os.environ.get("HOME", "")) != os.path.realpath(_login_home()):
-        return f"$HOME {os.environ.get('HOME', '')!r} is not the login home {_login_home()}"
-    return None
+    return _store_and_home_refusal(login_roots)
+
+
+def opencode_config_root_refusal() -> "str | None":
+    """`config_root_refusal` for a spawn under OpenCode: the child reads no Claude harness root, so only the
+    engine-store and `$HOME` checks apply. The probe harness's own isolated run root is exempt: its agent
+    home is a scratch directory by construction."""
+    if opencode_spawn.in_harness_root():
+        return None
+    return _store_and_home_refusal({os.path.realpath(os.path.join(_login_home(), name)) for name in CONFIG_ROOT_NAMES})
 
 
 def starts_in_parent_project(workdir: str, session: "str | None") -> bool:
@@ -3506,16 +3546,21 @@ def _main(argv: list[str] | None, prompt_only: bool) -> "int | str":
         log_refused("workdir-not-found", {"kind": args.kind, "workdir": str(args.workdir)})
         return 2
     workdir = str(args.workdir) if args.workdir is not None else os.getcwd()
-    under_opencode = args.runtime_host == HOST_OPENCODE or (args.runtime_host is None and bound_host == HOST_OPENCODE)
+    under_opencode = args.runtime_host == HOST_OPENCODE or (
+        args.runtime_host is None and host_llm.bound_host() == HOST_OPENCODE
+    )
     opencode_model: "str | None" = None
+    stamp_environ: "Mapping[str, str]" = os.environ
     if under_opencode:
-        os.environ["AGENTCTL_RUNTIME_HOST"] = HOST_OPENCODE
+        stamp_environ = {**os.environ, "AGENTCTL_RUNTIME_HOST": HOST_OPENCODE}
+        if not prompt_only:
+            os.environ["AGENTCTL_RUNTIME_HOST"] = HOST_OPENCODE
         opencode_model = opencode_spawn.resolve_model(
             args.model,
             _clamp_complexity(args.complexity, args.max_complexity) if args.complexity else None,
         )
-    if not prompt_only and not under_opencode:
-        redirected = config_root_refusal()
+    if not prompt_only:
+        redirected = opencode_config_root_refusal() if under_opencode else config_root_refusal()
         if redirected is not None:
             print(f"error: refusing to spawn: {redirected}", file=sys.stderr)
             log_refused("config-root-redirected", {"kind": args.kind, "reason": redirected})
@@ -3525,10 +3570,7 @@ def _main(argv: list[str] | None, prompt_only: bool) -> "int | str":
         if opencode_refusal is not None:
             print(f"error: refusing to spawn under OpenCode ({opencode_refusal.code}): {opencode_refusal.detail}; "
                   "no Claude child is started in its place", file=sys.stderr)
-            log_refused(opencode_refusal.reason(), {
-                "kind": args.kind, "code": opencode_refusal.code, "detail": opencode_refusal.detail,
-                "host": HOST_OPENCODE,
-            })
+            log_opencode_refusal(args, opencode_refusal, stamp_environ)
             return 4
     venue_settings, not_venue = dispatched_venue(workdir, args.session, args.state_root)
     refusal = (
@@ -3893,6 +3935,10 @@ def _main(argv: list[str] | None, prompt_only: bool) -> "int | str":
             print(f"warning: child-session record not written, a re-dispatch will start a "
                   f"fresh session: {exc}", file=sys.stderr)
     model = (opencode_model or "<provider>/<model>") if under_opencode else resolve_model(args)
+    if under_opencode and skill is not None:
+        # An OpenCode agent definition's prompt key has no probe evidence on the pin, so the composed
+        # SKILL.md and marker protocol head the user turn, and the size ceiling counts them.
+        prompt = f"{composed_system_prompt_text(skill)}\n\n---\n\n{prompt}"
 
     ceiling_chars = dispatch_prompt_ceiling_chars(model)
     if prompt_exceeds_ceiling(prompt, model):
@@ -3992,8 +4038,6 @@ def _main(argv: list[str] | None, prompt_only: bool) -> "int | str":
                 resource_grant_hook_timeout_s(constants),
             ))
         cmd = opencode_spawn.launch_argv(args.kind, model)
-        if skill is not None:
-            prompt = f"{composed_system_prompt_text(skill)}\n\n---\n\n{prompt}"
         resumed_transcript = None
 
     if args.dry_run:
@@ -4010,7 +4054,7 @@ def _main(argv: list[str] | None, prompt_only: bool) -> "int | str":
         print(f"# stdin: <prompt {len(prompt)} chars>")
         if opencode_config is not None:
             print("\n=== opencode config (not written) ===")
-            print(json.dumps(opencode_config, sort_keys=True))
+            print(json.dumps(opencode_spawn.redacted_config(opencode_config), sort_keys=True))
             print("\n=== opencode extra hook rows (not written) ===")
             print(opencode_spawn.extra_rows_text(opencode_rows))
         if handoff_record is not None:
@@ -4030,7 +4074,10 @@ def _main(argv: list[str] | None, prompt_only: bool) -> "int | str":
         except OSError as exc:
             print(f"warning: own plan directory not created: {exc}", file=sys.stderr)
 
-    env = build_child_env(os.environ, depth_next, os.environ.get("CLAUDE_CODE_SESSION_ID"))
+    env = build_child_env(
+        stamp_environ, depth_next, os.environ.get("CLAUDE_CODE_SESSION_ID"),
+        HOST_OPENCODE if under_opencode else "claude",
+    )
     # Always overwritten: a value inherited from an ancestor names that ancestor's
     # difficulty, not the one this spawn's own session has open.
     env.pop(PARENT_DIFFICULTY_ENV, None)
@@ -4048,7 +4095,8 @@ def _main(argv: list[str] | None, prompt_only: bool) -> "int | str":
     if under_opencode:
         layout = opencode_spawn.spawn_layout(opencode_spawn.new_spawn_id())
         opencode_spawn.write_layout(layout, opencode_config, opencode_rows)
-        env = opencode_spawn.child_env(env, layout, opencode_config, str(Path(SCRIPTS_DIR) / "opencode-gate-bridge.py"))
+        atexit.register(opencode_spawn.remove_layout, layout)
+        env = opencode_spawn.child_env(env, layout, str(Path(SCRIPTS_DIR) / "opencode-gate-bridge.py"))
 
     # Snapshot existing transcripts BEFORE spawning so we can identify the
     # child's new jsonl (the parent manager's own live transcript would
@@ -4187,6 +4235,8 @@ def _main(argv: list[str] | None, prompt_only: bool) -> "int | str":
             # The resumed run reports the session's running total, the first run included.
             resume_spent_usd = max(0.0, resume.cost_usd - (cost_usd or 0.0))
             cost_usd = max(cost_usd or 0.0, resume.cost_usd)
+    if under_opencode:
+        opencode_spawn.remove_layout(layout)
     # What the child reported is its session's running total; the ledger's cost_usd is
     # what this dispatch spent, the resume included.
     session_total_usd = cost_usd
@@ -4262,7 +4312,7 @@ def _main(argv: list[str] | None, prompt_only: bool) -> "int | str":
         }} if resume is not None else {}),
         **spawner_stamp,
         **_spawn_tags(),
-        **_spawn_host_stamp(payload, os.environ),
+        **_spawn_host_stamp(payload, stamp_environ),
         **({"child_outside_project_override": child_project_override} if child_project_override else {}),
     })
     try:

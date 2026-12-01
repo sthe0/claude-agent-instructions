@@ -977,14 +977,15 @@ def test_credential_paths_command_reads_per_machine_setting(tmp_path):
     plain = _bridge(tmp_path, ["credential-paths"])
     integration = (tmp_path / "oc").resolve()
     base = [str(integration / "data" / "opencode" / "auth.json"), str(integration / "state" / "transcripts"),
-            str(integration / "state" / "rows-snapshots"), str(home / "opencode.local.toml")]
+            str(integration / "state" / "rows-snapshots"), str(integration / "spawns"),
+            str(home / "opencode.local.toml")]
     assert json.loads(plain.stdout) == base
     secrets = _credentials(tmp_path, as_directory=False)
     configured = _bridge(tmp_path, ["credential-paths"])
     assert json.loads(configured.stdout) == [*base, str(secrets / "cred.json")]
     assert oe.credential_paths(Path("/i"), Path("/h"), None) == (
         Path("/i/data/opencode/auth.json"), Path("/i/state/transcripts"), Path("/i/state/rows-snapshots"),
-        Path("/h/opencode.local.toml"))
+        Path("/i/spawns"), Path("/h/opencode.local.toml"))
     assert oe.credential_paths(Path("/i"), Path("/h"), "/c/key")[-1] == Path("/c/key")
 
 

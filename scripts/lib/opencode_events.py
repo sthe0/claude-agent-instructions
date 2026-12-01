@@ -1066,10 +1066,11 @@ def credential_paths(integration: Path, agent_home: Path, credential_file: str |
     """The paths that hold credentials or what the gates saw, resolved absolute: OpenCode's auth store in the
     integration directory, the shadow transcripts directory (every tool call and result the gates were
     shown, which a model that read it would see unfiltered), the rows snapshots (which name every script the
-    gates run), the per-machine settings file under the agent home, and the credential file the settings name.
-    Reads no setting itself."""
+    gates run), the spawned children's own directories (each holds the config a child runs on, whose provider
+    block may be the user's own), the per-machine settings file under the agent home, and the credential file the
+    settings name. Reads no setting itself."""
     found = [Path(integration) / "data" / "opencode" / "auth.json", transcripts_dir(integration),
-             snapshots_dir(integration), Path(agent_home) / SETTINGS_FILE]
+             snapshots_dir(integration), Path(integration) / "spawns", Path(agent_home) / SETTINGS_FILE]
     if credential_file:
         found.append(Path(credential_file).expanduser())
     return tuple(dict.fromkeys(p.resolve() for p in found))

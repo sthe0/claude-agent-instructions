@@ -56,8 +56,7 @@ name = {record!r} if agent.startswith("specialist-") else "single-call-" + {reco
     "argv": args,
     "stdin": sys.stdin.read(),
     "env": dict(os.environ),
-    "config": json.loads(os.environ["OPENCODE_CONFIG_CONTENT"]) if os.environ.get("OPENCODE_CONFIG_CONTENT") else None,
-    "config_file": json.loads(config.read_text()) if config.is_file() else None,
+    "config": json.loads(config.read_text()) if config.is_file() else None,
     "extra_rows": rows.read_text() if rows is not None and rows.is_file() else None,
 }}))
 print(json.dumps({{"type": "text", "sessionID": "ses_fake", "part": {{"text": "COMPLETED: fake child"}}}}))
@@ -232,7 +231,8 @@ def test_spawn_under_opencode_launches_opencode_no_claude(world):
     assert "the child returns a marker" in seen["stdin"]
     assert "CLAUDE_CODE_SESSION_ID" not in seen["env"]
     assert seen["env"]["AGENTCTL_RUNTIME_HOST"] == "opencode"
-    assert seen["config"] == seen["config_file"]
+    assert "OPENCODE_CONFIG_CONTENT" not in seen["env"]
+    assert seen["config"]["agents"]["specialist-developer"]["permissions"]
 
 
 def test_spawn_argv_matches_p7_shape(world):
@@ -243,27 +243,62 @@ def test_spawn_argv_matches_p7_shape(world):
 
 
 def test_child_single_calls_launch_opencode_not_claude(world, monkeypatch):
+    """The child's `agentctl start` stores the host the spawner handed down; the child's single-call
+    seam then resolves it from that stored state with the marker and the Claude session id gone."""
     world.spawn("developer")
-    child_env = world.opencode_record()["env"]
+    child_env = dict(world.opencode_record()["env"])
     assert child_env["AGENTCTL_RUNTIME_HOST"] == "opencode"
-    from lib import host_llm
+    child_env["AGENTCTL_HARNESS_SESSION_ID"] = "ses_c"
+    started = subprocess.run(
+        [sys.executable, str(SCRIPTS / "agentctl-cli.py"), "start", "--session", "U-child", "--task", "t",
+         "--if-absent"], env=child_env, cwd=world.root, capture_output=True, text=True, timeout=120)
+    assert started.returncode == 0, started.stderr[-600:]
+    state = json.loads((world.agent_home / "agentctl" / "state" / "U-child.json").read_text(encoding="utf-8"))
+    assert state["runtime_host"] == "opencode"
+    assert [b["root_session_id"] for b in state["host_binds"]] == ["ses_c"]
 
-    for name in ("CLAUDE_CODE_SESSION_ID", "AGENTCTL_RUNTIME_HOST"):
+    from agentctl import advisor
+
+    for name in ("CLAUDE_CODE_SESSION_ID", "AGENTCTL_RUNTIME_HOST", "AGENTCTL_HARNESS_SESSION_ID"):
         monkeypatch.delenv(name, raising=False)
-    monkeypatch.setenv("AGENTCTL_RUNTIME_HOST", child_env["AGENTCTL_RUNTIME_HOST"])
-    assert host_llm.bound_host() == "opencode"
-    assert Path(host_llm.binary_for(host_llm.bound_host())).name == "opencode"
+    for name in ("HOME", "PATH", "CLAUDE_AGENT_HOME", "AGENT_OPENCODE_HOME", "FAKE_RECORD"):
+        monkeypatch.setenv(name, child_env[name])
+    monkeypatch.setenv(OWN_ENV, "U-child")
+    monkeypatch.setenv("AGENTCTL_ADVISOR", "1")
+    advisor.judge_code_effects("echo hello", str(world.root), timeout=60)
+    seen = json.loads((world.records / ("single-call-" + OPENCODE_RECORD)).read_text(encoding="utf-8"))
+    assert seen["argv"][:5] == ["run", "--standalone", "--auto", "--format", "json"]
+    assert seen["argv"][-3:-1] == ["--agent", "agent-single-call"]
+    assert not [a for a in seen["argv"] if a.endswith("claude")]
+    assert not world.claude_launched()
 
 
-def test_stub_spawn_under_scratch_home_passes(tmp_path):
+def test_scratch_agent_home_outside_harness_refused_by_config_root(tmp_path):
     scratch = World(tmp_path, harness=False, record=True)
     done = scratch.spawn("developer")
-    assert done.returncode == 0, done.stderr[-600:]
-    assert scratch.opencode_record() is not None and not scratch.claude_launched()
+    assert done.returncode == 2 and "is none of the login home's config roots" in done.stderr, done.stderr[-600:]
+    assert scratch.opencode_record() is None and not scratch.claude_launched()
 
 
-def test_no_provider_under_scratch_home_refused(tmp_path):
-    assert_refused(World(tmp_path, harness=False, record=True, provider=False), "no-provider")
+def preflight_code(world: World, monkeypatch) -> "str | None":
+    """The code of the first precondition `opencode_spawn.preflight` finds missing in `world`, run in this
+    process on the world's environment (outside the harness the spawner's config-root check refuses a
+    scratch agent home first, so the record-dependent preflight steps are driven directly)."""
+    from lib import opencode_spawn
+
+    monkeypatch.delenv("CLAUDE_CONFIG_DIR", raising=False)
+    for name, value in world.env.items():
+        monkeypatch.setenv(name, value)
+    refusal = opencode_spawn.preflight("stub/m1")
+    return None if refusal is None else refusal.code
+
+
+def test_no_provider_under_scratch_home_refused(tmp_path, monkeypatch):
+    assert preflight_code(World(tmp_path, harness=False, record=True, provider=False), monkeypatch) == "no-provider"
+
+
+def test_scratch_home_with_current_record_passes_preflight(tmp_path, monkeypatch):
+    assert preflight_code(World(tmp_path, harness=False, record=True), monkeypatch) is None
 
 
 # --- preflight ------------------------------------------------------------------------
@@ -281,8 +316,8 @@ def test_preflight_refuses_not_installed(tmp_path):
     assert_refused(World(tmp_path, shim=False), "not-installed")
 
 
-def test_preflight_refuses_no_probe_record(tmp_path):
-    assert_refused(World(tmp_path, harness=False), "no-probe-record")
+def test_preflight_refuses_no_probe_record(tmp_path, monkeypatch):
+    assert preflight_code(World(tmp_path, harness=False), monkeypatch) == "no-probe-record"
 
 
 def test_preflight_refuses_no_provider(tmp_path):
@@ -304,13 +339,6 @@ def test_refused_spawn_row_written(tmp_path):
     assert len(rows) == 1
     assert rows[0]["reason"] == "opencode-not-installed" and rows[0]["kind"] == "developer"
     assert "agent-gates.ts" in rows[0]["detail"]
-
-
-def test_refuses_without_current_probe_no_claude(tmp_path):
-    scratch = World(tmp_path, harness=False)
-    done = scratch.spawn("developer")
-    assert done.returncode == 4 and "no-probe-record" in done.stderr
-    assert not scratch.claude_launched() and scratch.opencode_record() is None
 
 
 def test_child_subject_files_stale_child_record(tmp_path):
@@ -390,15 +418,26 @@ def test_read_only_set_denies_edit_limits_shell(world):
 def test_no_blanket_allow_or_bypass_emitted(world):
     from lib import opencode_spawn
 
+    plans = f"{world.agent_home.resolve()}/plans/*"
     for kind in ("developer", "thinker"):
         done = world.spawn(kind, dry_run=True)
-        assert opencode_spawn.find_blanket_allow(dry_config(done)) == []
+        config = dry_config(done)
+        flagged = opencode_spawn.find_blanket_allow(config)
+        assert all(e["action"] == "external_directory" for e in flagged), flagged
+        assert plans in {e["resource"] for e in flagged}, "the plans directory is not opened by a grant"
+        assert opencode_spawn.find_blanket_allow(config, opened=[e["resource"] for e in flagged]) == []
         command = done.stdout.split("=== command (not executed) ===", 1)[1].splitlines()[1]
         assert "dangerously" not in command and "bypass" not in command
     assert opencode_spawn.find_blanket_allow(
         {"permissions": [{"action": "*", "resource": "*", "effect": "allow"}]})
     assert opencode_spawn.find_blanket_allow(
         {"agents": {"a": {"permissions": [{"action": "shell", "resource": "*", "effect": "allow"}]}}})
+    assert opencode_spawn.find_blanket_allow(
+        {"agents": {"a": {"permissions": [{"action": "external_directory", "resource": "/*", "effect": "allow"}]}}},
+        opened=["/w/*"])
+    assert not opencode_spawn.find_blanket_allow(
+        {"agents": {"a": {"permissions": [{"action": "external_directory", "resource": "/w/*", "effect": "allow"}]}}},
+        opened=["/w/*"])
     assert not opencode_spawn.find_blanket_allow(
         {"agents": {"a": {"permissions": [{"action": "read", "resource": "*", "effect": "allow"},
                                           {"action": "shell", "resource": "*", "effect": "deny"}]}}})
@@ -623,6 +662,7 @@ def linked(tmp_path, monkeypatch):
                 raise _Launched(list(cmd), dict(env or {}))
 
             self.monkeypatch.setattr(spawn, "assemble_prompt", recording_assemble)
+            self.monkeypatch.setattr(spawn, "opencode_config_root_refusal", lambda: None)
             self.monkeypatch.setattr(spawn.proc_tree, "launch_supervised", launch)
             argv = ["--kind", "developer", "--plan", self.parent_plan, "--stage-index", "1",
                     "--done-criterion", "the stage's check passes", "--criterion-type", "measurable",
@@ -642,7 +682,7 @@ def linked_observation(scene) -> dict:
     launch = scene.launch
     env = launch.env
     return {"argv": launch.cmd[1:], "env": env, "stdin": scene.prompt,
-            "config": json.loads(env["OPENCODE_CONFIG_CONTENT"]),
+            "config": json.loads(Path(env["OPENCODE_CONFIG"]).read_text(encoding="utf-8")),
             "extra_rows": Path(env[EXTRA_ROWS_ENV]).read_text(encoding="utf-8")}
 
 

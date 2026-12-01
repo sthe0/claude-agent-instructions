@@ -25,6 +25,7 @@ import re
 import shutil
 import subprocess
 import sys
+import tempfile
 import uuid
 from pathlib import Path
 from typing import Mapping, NamedTuple, Sequence
@@ -39,7 +40,7 @@ SHIM_DIR_NAME = "agent-gates"
 SHIM_FILE = "agent-gates.ts"
 RUN_FLAGS = ("run", "--standalone", "--auto", "--format", "json")
 VERSION_TIMEOUT_S = 30
-DROPPED_ENV = ("CLAUDE_CODE_SESSION_ID", oe.HARNESS_SESSION_ENV)
+XDG_ENV = ("XDG_CONFIG_HOME", "XDG_DATA_HOME", "XDG_STATE_HOME", "XDG_CACHE_HOME")
 READ_ACTIONS = ("read", "glob", "grep")
 FILE_ACTIONS = frozenset({*READ_ACTIONS, "edit"})
 CREDENTIAL_PATH_ACTIONS = ("read", "edit", "glob", "grep", "webfetch")
@@ -64,13 +65,25 @@ def shim_file(directory: Path | None = None) -> Path:
 
 
 def binary_version(binary: str) -> str:
-    """The last word of `<binary> --version` without a leading `v`; empty when it cannot be read."""
-    try:
-        result = subprocess.run([binary, "--version"], capture_output=True, text=True, timeout=VERSION_TIMEOUT_S)
-    except (OSError, subprocess.SubprocessError):
-        return ""
+    """The last word of `<binary> --version` without a leading `v`; empty when it cannot be read. The
+    binary runs on scratch config, data, state and cache roots with its updater off, so the call touches
+    nothing of the user's."""
+    with tempfile.TemporaryDirectory(prefix="opencode-version-") as scratch:
+        env = {**os.environ, opencode_env.DISABLE_AUTOUPDATE: "1",
+               **{name: os.path.join(scratch, name.lower()) for name in XDG_ENV}}
+        try:
+            result = subprocess.run([binary, "--version"], capture_output=True, text=True,
+                                    timeout=VERSION_TIMEOUT_S, env=env)
+        except (OSError, subprocess.SubprocessError):
+            return ""
     words = result.stdout.split()
     return words[-1].removeprefix("v") if words else ""
+
+
+def dropped_env(host: str) -> tuple[str, ...]:
+    """The harness session ids a child's environment must not inherit: the OpenCode harness's id names the
+    parent on every host, and the Claude session id names the parent when the child is an OpenCode one."""
+    return (oe.HARNESS_SESSION_ENV, *(("CLAUDE_CODE_SESSION_ID",) if host == HOST_OPENCODE else ()))
 
 
 def harness_root_of(agent_home: Path, state: Path) -> Path | None:
@@ -84,6 +97,14 @@ def harness_root_of(agent_home: Path, state: Path) -> Path | None:
         if parent.parent == runs and parent.name.startswith("root.") and (parent / isolated.MARKER).is_file():
             return parent
     return None
+
+
+def in_harness_root() -> bool:
+    """Whether the agent home is inside the probe harness's isolated run root: the one place the
+    probe-record and config-root checks are waived."""
+    from opencode_probe import core
+
+    return harness_root_of(config_root.agent_home(), core.state_dir()) is not None
 
 
 def probe_record_problem(state: Path, version: str) -> str | None:
@@ -135,7 +156,7 @@ def preflight(model: str | None, environ: Mapping[str, str] | None = None) -> Re
     if not shim_file(directory).is_file():
         return Refusal("not-installed", f"the gate shim is not installed: {shim_file(directory)} is missing")
     state = core.state_dir()
-    if harness_root_of(config_root.agent_home(), state) is None:
+    if not in_harness_root():
         problem = probe_record_problem(state, pinned)
         if problem:
             return Refusal("no-probe-record", problem)
@@ -214,40 +235,66 @@ def _relative_form(pattern: str, workdir: str) -> str | None:
 
 def _scoped(actions: Sequence[str], patterns: Sequence[str], workdir: str, effect: str) -> list[dict]:
     """Entries of absolute resource patterns as OpenCode matches them: inside the working directory a
-    resource is relative to it, anywhere else absolute, and a path outside it is first judged as the
-    action `external_directory` of its directory, which an allow must open."""
+    resource is relative to it, anywhere else absolute. `*` in a resource matches any string, `/`
+    included, so `*` and `<dir>/*` reach everything below."""
     entries = _entries(actions, patterns, effect)
     for pattern in patterns:
         relative = _relative_form(pattern, workdir)
         if relative is not None:
             entries += _entries(actions, [relative], effect)
-        elif effect == "allow" and pattern.endswith("/*"):
-            entries += _entries(("external_directory",), [pattern], effect)
-        elif effect == "allow" and f"{pattern}/*" not in patterns:
-            entries += _entries(("external_directory",), [pattern.rsplit("/", 1)[0] + "/*"], effect)
     return entries
 
 
-def map_rule(rule: str, workdir: str, effect: str) -> list[dict] | None:
-    """The OpenCode entries of one Claude rule, or None when it has no OpenCode equivalent with probe
-    evidence (any tool but Read, the four edit tools and Bash, or a rule without a bounded resource)."""
+def _file_grant(rule: str, workdir: str) -> tuple[tuple[str, ...], list[str]] | None:
+    """The actions and absolute path patterns of a Read or edit-tool rule, else None."""
     tool, spec = _parse_rule(rule)
     if not spec or spec == "*":
         return None
     if tool == "Read":
-        return _scoped(READ_ACTIONS, path_patterns(spec, workdir), workdir, effect)
+        return READ_ACTIONS, path_patterns(spec, workdir)
     if tool in EDIT_TOOLS:
-        return _scoped(("edit",), path_patterns(spec, workdir), workdir, effect)
-    if tool == "Bash":
+        return ("edit",), path_patterns(spec, workdir)
+    return None
+
+
+def map_rule(rule: str, workdir: str, effect: str) -> list[dict] | None:
+    """The OpenCode entries of one Claude rule, or None when it has no OpenCode equivalent with probe
+    evidence (any tool but Read, the four edit tools and Bash, or a rule without a bounded resource).
+    The `external_directory` openings a file allow needs are `permission_config`'s, not the rule's."""
+    grant = _file_grant(rule, workdir)
+    if grant is not None:
+        return _scoped(grant[0], grant[1], workdir, effect)
+    tool, spec = _parse_rule(rule)
+    if tool == "Bash" and spec and spec != "*":
         resources = shell_patterns(spec)
         return _entries(("shell",), resources, effect) if resources else None
     return None
+
+
+def _outside_openings(patterns: Sequence[str], workdir: str) -> tuple[list[str], list[str]]:
+    """What a grant of these absolute patterns asks OpenCode to open outside the working directory:
+    the directories it grants whole (`<dir>/*`) and the parents of the single paths it names."""
+    whole: list[str] = []
+    parents: list[str] = []
+    for pattern in patterns:
+        if _relative_form(pattern, workdir) is not None:
+            continue
+        if pattern.endswith("/*"):
+            whole.append(pattern)
+        elif f"{pattern}/*" not in patterns:
+            parents.append((pattern.rsplit("/", 1)[0] or "") + "/*")
+    return whole, parents
+
+
+def _under(directory_pattern: str, other_pattern: str) -> bool:
+    return other_pattern.startswith(directory_pattern[:-1])
 
 
 class PermissionPlan(NamedTuple):
     base: list[dict]
     agent: list[dict]
     unmapped: list[str]
+    opened: list[str]
 
 
 def credential_denies(paths: Sequence[Path | str], workdir: str = "/") -> list[dict]:
@@ -273,36 +320,89 @@ def permission_config(
 ) -> PermissionPlan:
     """The permission entries of a child, last match wins: everything denied; reads of the working
     and added directories allowed; for `acceptEdits` edits of them; the mapped allow rules; the mapped
-    deny rules; the credential deny set last. A rule that cannot be mapped is dropped and reported."""
+    deny rules; the credential deny set last. A rule that cannot be mapped is dropped and reported.
+
+    A path outside the working directory is first judged as the action `external_directory` of its
+    directory, so every directory a grant reaches outside it is opened, and `PermissionPlan.opened` names
+    each opening. Because `*` matches any string, an opening of `<dir>/*` covers all of `<dir>`: a grant of
+    one outside path opens its parent only behind a deny of that parent's file actions that the grant's own
+    allow follows, so a sibling stays refused. The resource of `grep` is the search pattern, not a path, so
+    `external_directory` alone bounds where a search may look."""
     base = [{"action": "*", "resource": "*", "effect": "deny"}]
     roots = list(dict.fromkeys([workdir, *add_dirs]))
     agent: list[dict] = []
+    opened: list[str] = []
     unmapped: list[str] = []
+
+    def open_directory(pattern: str) -> None:
+        if pattern not in opened:
+            opened.append(pattern)
+            agent.extend(_entries(("external_directory",), [pattern], "allow"))
+
     for root in roots:
-        agent += _scoped(READ_ACTIONS, directory_patterns(root), workdir, "allow")
+        patterns = directory_patterns(root)
+        for whole in _outside_openings(patterns, workdir)[0]:
+            open_directory(whole)
+        agent += _scoped(READ_ACTIONS, patterns, workdir, "allow")
     if mode == "acceptEdits":
         for root in roots:
             agent += _scoped(("edit",), directory_patterns(root), workdir, "allow")
+    grants = {rule: _file_grant(rule, workdir) for rule in allow}
+    for grant in grants.values():
+        for whole in _outside_openings(grant[1], workdir)[0] if grant else ():
+            open_directory(whole)
+    fenced: set[str] = set()
     for effect, rules in (("allow", allow), ("deny", deny)):
         for rule in rules:
             mapped = map_rule(rule, workdir, effect)
             if mapped is None:
                 unmapped.append(f"{effect}: {rule}")
-            else:
-                agent += mapped
+                continue
+            grant = grants.get(rule) if effect == "allow" else None
+            for parent in _outside_openings(grant[1], workdir)[1] if grant else ():
+                if any(_under(whole, parent) for whole in opened) or parent in fenced:
+                    continue
+                fenced.add(parent)
+                open_directory(parent)
+                agent += _entries(("read", "glob", "edit"), [parent], "deny")
+            agent += mapped
     denies = credential_denies(credentials, workdir)
-    return PermissionPlan(base + denies, agent + denies, unmapped)
+    return PermissionPlan(base + denies, agent + denies, unmapped, opened)
 
 
-def find_blanket_allow(config: Mapping) -> list[dict]:
-    """The allow entries of a config, top level or in an agent block, that allow every action, or every
-    resource of an action that is not a file action. A file action's `*` is the working directory: OpenCode
-    gives a path inside it relative, and any other path first needs an `external_directory` allow."""
+def find_blanket_allow(config: Mapping, opened: Sequence[str] = ()) -> list[dict]:
+    """The allow entries of a config, top level or in an agent block, that are wider than a stage's grants:
+    any allow of every action; any allow of every resource of an action that is neither a file action nor
+    `external_directory`; and any `external_directory` allow whose directory is not in `opened`, the
+    directories the stage's grants account for.
+
+    A file action's resource `*` is not limited to the working directory by itself: OpenCode gives a path
+    inside the working directory relative, and anything else first needs an `external_directory` allow, so
+    `external_directory` is the only outer bound, and for `glob` and `grep` (whose resource is the search
+    pattern) the only bound there is."""
     blocks = [config.get("permissions") or []]
     blocks += [(agent or {}).get("permissions") or [] for agent in (config.get("agents") or {}).values()]
-    return [e for block in blocks for e in block
-            if e.get("effect") == "allow" and (e.get("action") == "*" or (
-                e.get("resource") == "*" and e.get("action") not in FILE_ACTIONS))]
+    unbounded = FILE_ACTIONS | {"external_directory"}
+    found = []
+    for block in blocks:
+        for entry in block:
+            if entry.get("effect") != "allow":
+                continue
+            action, resource = entry.get("action"), entry.get("resource")
+            if action == "*" or (resource == "*" and action not in unbounded) or (
+                    action == "external_directory" and resource not in opened):
+                found.append(entry)
+    return found
+
+
+def redacted_config(config: Mapping) -> dict:
+    """A copy of a child's config with each provider's block replaced by a marker, for a print or a log:
+    a block taken from the user's own OpenCode config may carry a literal key."""
+    body = dict(config)
+    for key in ("provider", "providers"):
+        if isinstance(body.get(key), Mapping):
+            body[key] = {name: "<redacted>" for name in body[key]}
+    return body
 
 
 def child_config(kind: str, plan: PermissionPlan, shim_directory: Path) -> dict:
@@ -360,15 +460,21 @@ def write_layout(layout: SpawnLayout, config: Mapping, rows: Sequence[Mapping]) 
     layout.extra_rows_file.write_text(extra_rows_text(rows), encoding="utf-8")
 
 
-def child_env(base: Mapping[str, str], layout: SpawnLayout, config: Mapping, bridge: str) -> dict:
-    """The child's environment: the spawner's with the harness's own ids dropped, the per-spawn roots,
-    the inline config and the variables that point the shim at the bridge, its log and the extra rows."""
-    env = {k: v for k, v in base.items() if k not in DROPPED_ENV}
+def remove_layout(layout: SpawnLayout) -> None:
+    """Delete the spawn's own directory (config, extra rows, gate log, state and cache): the config may
+    hold a provider block taken from the user's own OpenCode config. The shared `data/` stays."""
+    shutil.rmtree(layout.directory, ignore_errors=True)
+
+
+def child_env(base: Mapping[str, str], layout: SpawnLayout, bridge: str) -> dict:
+    """The child's environment: `base`, which the spawner has already cleared of the parent's harness ids
+    (`dropped_env`), the per-spawn roots, the config file and the variables that point the shim at the
+    bridge, its log and the extra rows."""
+    env = dict(base)
     env.update(layout.xdg)
     env.update(oe.PROJECT_CONFIG_OFF)
     env.update({
         "OPENCODE_CONFIG": str(layout.config_file),
-        "OPENCODE_CONFIG_CONTENT": json.dumps(config),
         opencode_env.DISABLE_AUTOUPDATE: "1",
         oe.RUNTIME_HOST_ENV: HOST_OPENCODE,
         oe.INTEGRATION_ENV: str(layout.integration),
@@ -396,8 +502,8 @@ def new_spawn_id() -> str:
 
 def payload_from_events(stdout: str, model: str | None = None) -> dict | None:
     """A Claude-shaped result payload (`result`, `session_id`, `is_error`, `cost_usd`) of an `opencode run`
-    JSON event stream: the joined `text` parts, the session id of the events, an error when an event
-    is of type `error`. None when the stream carries no event."""
+    JSON event stream: the last `text` part (Claude's `result` holds only the final message), the session
+    id of the events, an error when an event is of type `error`. None when the stream carries no event."""
     texts, session, error, seen = [], None, False, False
     for line in (stdout or "").splitlines():
         try:
@@ -415,7 +521,7 @@ def payload_from_events(stdout: str, model: str | None = None) -> dict | None:
             error = True
     if not seen:
         return None
-    payload = {"type": "result", "result": "".join(texts), "session_id": session, "is_error": error,
+    payload = {"type": "result", "result": texts[-1] if texts else "", "session_id": session, "is_error": error,
                "cost_usd": None}
     if model:
         payload["modelUsage"] = {model: {}}
