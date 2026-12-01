@@ -81,6 +81,8 @@ from lib import fix_firings  # firing log of flagged fixes (child-noanswer-recov
 from agentctl import tool_contracts  # the one parser of an interpreter call's script operand
 from lib import shell_tokens
 from lib import project_root
+from lib import opencode_spawn  # the OpenCode host's preflight, permission mapping, argv and event stream
+from lib.runtime_models import HOST_OPENCODE
 from agentctl import exempt_paths
 try:
     from lib.telemetry import live  # the spawn event; fail-open, a no-op under AGENTCTL_TELEMETRY=off
@@ -652,17 +654,19 @@ def composed_system_prompt_file(skill: Path) -> Path:
     shared = _prompt_files.shared_protocol_path(skill)
     if shared is None:
         return skill
-    combined = (
-        skill.read_text(encoding="utf-8")
-        + "\n\n---\n\n"
-        + shared.read_text(encoding="utf-8")
-    )
     tmp = tempfile.NamedTemporaryFile(
         mode="w", suffix=".md", prefix="skill-composed-", delete=False, encoding="utf-8"
     )
     with tmp:
-        tmp.write(combined)
+        tmp.write(composed_system_prompt_text(skill))
     return Path(tmp.name)
+
+
+def composed_system_prompt_text(skill: Path) -> str:
+    """The text `composed_system_prompt_file` puts in its file: SKILL.md and, when one exists, the shared protocol."""
+    shared = _prompt_files.shared_protocol_path(skill)
+    text = skill.read_text(encoding="utf-8")
+    return text if shared is None else text + "\n\n---\n\n" + shared.read_text(encoding="utf-8")
 
 
 def log_cost_entry(entry: dict) -> None:
@@ -1258,6 +1262,14 @@ def build_parser() -> argparse.ArgumentParser:
         help="the digest of the order understanding the user agreed: a --review-topo bundle of "
         "unit:base or of a base-<s> pair carries the user-agreed label when this equals the "
         "plan's own understanding digest, and none otherwise. Only valid with --review-topo.",
+    )
+    p.add_argument(
+        "--runtime-host",
+        choices=("claude", HOST_OPENCODE),
+        default=None,
+        help="the host that runs the child. Default: the session's bound host (AGENTCTL_RUNTIME_HOST), "
+        "else claude. `opencode` spawns an `opencode run` child and is refused with a named reason, "
+        "never replaced by a Claude child, when a precondition is missing.",
     )
     p.add_argument("--dry-run", action="store_true", help="print the prompt and the command that would run, then exit")
     return p
@@ -3322,6 +3334,7 @@ def _resume_for_marker(
     child_session_id: str, env: Mapping[str, str], cwd: "Path | str", model: str,
     carried_args: Sequence[str] = (),
     timeout_s: float = RESUME_TIMEOUT_S, budget_usd: str = RESUME_BUDGET_USD,
+    opencode_cmd: "Sequence[str] | None" = None,
 ) -> ResumeOutcome:
     """Resume a marker-less child once and ask it only for its return marker.
 
@@ -3329,7 +3342,7 @@ def _resume_for_marker(
     added directories and effort, so the resumed turn runs under the same surface.
     Launched supervised like the child itself; a run past ``timeout_s`` is torn down and
     returns empty text, which leaves the caller on today's MALFORMED path."""
-    cmd = [
+    cmd = list(opencode_cmd) if opencode_cmd is not None else [
         "claude", "-p", "--resume", child_session_id,
         "--output-format", "json",
         "--max-budget-usd", budget_usd,
@@ -3350,7 +3363,7 @@ def _resume_for_marker(
     finally:
         proc_tree.kill_tree(proc)
     duration_ms = int((time.monotonic() - started) * 1000)
-    payload = _load_json_payload(stdout)
+    payload = opencode_spawn.payload_from_events(stdout) if opencode_cmd is not None else _load_json_payload(stdout)
     text, cost = "", None
     if isinstance(payload, dict):
         text = payload.get("result") or ""
@@ -3493,12 +3506,29 @@ def _main(argv: list[str] | None, prompt_only: bool) -> "int | str":
         log_refused("workdir-not-found", {"kind": args.kind, "workdir": str(args.workdir)})
         return 2
     workdir = str(args.workdir) if args.workdir is not None else os.getcwd()
-    if not prompt_only:
+    under_opencode = args.runtime_host == HOST_OPENCODE or (args.runtime_host is None and bound_host == HOST_OPENCODE)
+    opencode_model: "str | None" = None
+    if under_opencode:
+        opencode_model = opencode_spawn.resolve_model(
+            args.model,
+            _clamp_complexity(args.complexity, args.max_complexity) if args.complexity else None,
+        )
+    if not prompt_only and not under_opencode:
         redirected = config_root_refusal()
         if redirected is not None:
             print(f"error: refusing to spawn: {redirected}", file=sys.stderr)
             log_refused("config-root-redirected", {"kind": args.kind, "reason": redirected})
             return 2
+    if not prompt_only and not args.dry_run and under_opencode:
+        opencode_refusal = opencode_spawn.preflight(opencode_model)
+        if opencode_refusal is not None:
+            print(f"error: refusing to spawn under OpenCode ({opencode_refusal.code}): {opencode_refusal.detail}; "
+                  "no Claude child is started in its place", file=sys.stderr)
+            log_refused(opencode_refusal.reason(), {
+                "kind": args.kind, "code": opencode_refusal.code, "detail": opencode_refusal.detail,
+                "host": HOST_OPENCODE,
+            })
+            return 4
     venue_settings, not_venue = dispatched_venue(workdir, args.session, args.state_root)
     refusal = (
         project_settings_refusal(args.project_settings, venue_settings, not_venue)
@@ -3861,7 +3891,7 @@ def _main(argv: list[str] | None, prompt_only: bool) -> "int | str":
         except Exception as exc:
             print(f"warning: child-session record not written, a re-dispatch will start a "
                   f"fresh session: {exc}", file=sys.stderr)
-    model = resolve_model(args)
+    model = (opencode_model or "<provider>/<model>") if under_opencode else resolve_model(args)
 
     ceiling_chars = dispatch_prompt_ceiling_chars(model)
     if prompt_exceeds_ceiling(prompt, model):
@@ -3896,12 +3926,13 @@ def _main(argv: list[str] | None, prompt_only: bool) -> "int | str":
         )
         return 5
 
-    if child_linked and resource_grant_hook_enabled(constants=constants):
+    resource_grant_hook = child_linked and resource_grant_hook_enabled(constants=constants)
+    if resource_grant_hook and not under_opencode:
         register_resource_grant_hook(child_settings, resource_grant_hook_timeout_s(constants))
 
     system_prompt_args = (
         ["--append-system-prompt-file", str(composed_system_prompt_file(skill))]
-        if skill is not None
+        if skill is not None and not under_opencode
         else []
     )
     # Pass the child's autocompact window pin via --settings (highest in the
@@ -3942,6 +3973,28 @@ def _main(argv: list[str] | None, prompt_only: bool) -> "int | str":
     # rejects with E2BIG before the child starts. It travels via stdin instead (see
     # the launch below); `claude -p` reads its prompt from stdin.
 
+    opencode_config: "dict | None" = None
+    opencode_rows: "list[dict]" = []
+    if under_opencode:
+        permissions = child_settings.get("permissions") or {}
+        opencode_plan = opencode_spawn.permission_config(
+            permission_mode, workdir, add_dir_paths,
+            permissions.get("allow") or [], permissions.get("deny") or [],
+            opencode_spawn.credential_deny_paths(),
+        )
+        for unmapped in opencode_plan.unmapped:
+            print(f"warning: no OpenCode equivalent with probe evidence, switched off: {unmapped}", file=sys.stderr)
+        opencode_config = opencode_spawn.child_config(args.kind, opencode_plan, opencode_spawn.shim_file().parent)
+        if resource_grant_hook:
+            opencode_rows.append(opencode_spawn.resource_grant_row(
+                RESOURCE_GRANT_HOOK_MATCHER, str(Path(SCRIPTS_DIR) / "hook-resource-grant-check.py"),
+                resource_grant_hook_timeout_s(constants),
+            ))
+        cmd = opencode_spawn.launch_argv(args.kind, model)
+        if skill is not None:
+            prompt = f"{composed_system_prompt_text(skill)}\n\n---\n\n{prompt}"
+        resumed_transcript = None
+
     if args.dry_run:
         if topo_pair is not None and site.view_dir is not None:
             print(f"TOPO-VIEW: {site.view_dir} files={','.join(site.view_files)}")
@@ -3954,12 +4007,17 @@ def _main(argv: list[str] | None, prompt_only: bool) -> "int | str":
         # verbatim and note the stdin payload size separately.
         print(" ".join(repr(c) if " " in c else c for c in cmd))
         print(f"# stdin: <prompt {len(prompt)} chars>")
+        if opencode_config is not None:
+            print("\n=== opencode config (not written) ===")
+            print(json.dumps(opencode_config, sort_keys=True))
+            print("\n=== opencode extra hook rows (not written) ===")
+            print(opencode_spawn.extra_rows_text(opencode_rows))
         if handoff_record is not None:
             print("\n=== norm handoff record (not written) ===")
             print(json.dumps(handoff_record, sort_keys=True))
         return 0
 
-    if shutil.which("claude") is None:
+    if not under_opencode and shutil.which("claude") is None:
         print("error: `claude` not on PATH; cannot spawn. Re-run with --dry-run to inspect the prompt.", file=sys.stderr)
         return 4
 
@@ -3986,6 +4044,10 @@ def _main(argv: list[str] | None, prompt_only: bool) -> "int | str":
     if handoff_env_value is not None:
         env[norm_handoff.NORM_HANDOFF_ENV] = handoff_env_value
         env[OWN_SESSION_ENV] = own_session
+    if under_opencode:
+        layout = opencode_spawn.spawn_layout(opencode_spawn.new_spawn_id())
+        opencode_spawn.write_layout(layout, opencode_config, opencode_rows)
+        env = opencode_spawn.child_env(env, layout, opencode_config, str(Path(SCRIPTS_DIR) / "opencode-gate-bridge.py"))
 
     # Snapshot existing transcripts BEFORE spawning so we can identify the
     # child's new jsonl (the parent manager's own live transcript would
@@ -4032,11 +4094,13 @@ def _main(argv: list[str] | None, prompt_only: bool) -> "int | str":
     reaped_after_result = False
     final_result: "dict | None" = None
     try:
-        announcer.start()
+        if not under_opencode:
+            announcer.start()
         stdout_str, stderr_str, reaped_after_result, final_result = communicate_until_final_result(
             proc, prompt, final_result_grace
         )
-        announcer.join(timeout=11.0)
+        if not under_opencode:
+            announcer.join(timeout=11.0)
     finally:
         # Normal completion already reaped the child (no-op here); any abnormal
         # exit (exception, KeyboardInterrupt, timeout) still tears down the whole
@@ -4048,14 +4112,21 @@ def _main(argv: list[str] | None, prompt_only: bool) -> "int | str":
         # recomputed later) so the spawn-costs ledger row below can carry it
         # without a second resolve_child_session_id call.
         proc_tree.kill_tree(proc)
-        child_session_id = resolve_child_session_id(stdout_str, transcript_path)
-        if transcript_path is None and child_session_id:
-            for candidate in _iter_workdir_transcripts(workdir):
-                if candidate.stem == child_session_id:
-                    transcript_path = candidate
-                    break
+        if under_opencode:
+            opencode_payload = opencode_spawn.payload_from_events(stdout_str, model)
+            child_session_id = (opencode_payload or {}).get("session_id")
+        else:
+            child_session_id = resolve_child_session_id(stdout_str, transcript_path)
+            if transcript_path is None and child_session_id:
+                for candidate in _iter_workdir_transcripts(workdir):
+                    if candidate.stem == child_session_id:
+                        transcript_path = candidate
+                        break
         deregister_child_scope(child_session_id)
-    payload = final_result if final_result is not None else _load_json_payload(stdout_str)
+    if under_opencode:
+        payload = opencode_payload
+    else:
+        payload = final_result if final_result is not None else _load_json_payload(stdout_str)
     returncode = proc.returncode
     if reaped_after_result:
         # The child was reaped after delivering its result, so its signal status says
@@ -4099,7 +4170,10 @@ def _main(argv: list[str] | None, prompt_only: bool) -> "int | str":
     resumed_marker: "str | None" = None
     resume_session = resumable_session(payload)
     if recovery and parsed_marker is None and child_outcome == CHILD_ANSWERED and resume_session:
-        resume = _resume_for_marker(resume_session, env, workdir, model, resume_carried_args)
+        resume = _resume_for_marker(
+            resume_session, env, workdir, model, resume_carried_args,
+            opencode_cmd=opencode_spawn.resume_argv(args.kind, model, resume_session) if under_opencode else None,
+        )
         if resume.result_text.strip():
             resume_extraction = _build_extraction(resume.result_text, args.kind)
             r_forwarded, r_ok, resumed_marker = check_planner_return(
