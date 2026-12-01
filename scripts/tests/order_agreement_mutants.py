@@ -683,6 +683,19 @@ def _brief_order_part_unchecked(mp):
     mp.setattr("agentctl.brief_order.order_part_violations", lambda parts: [], raising=True)
 
 
+def _dispatch_size_unpassed(mp):
+    """The executed stage's declared size and signs, and the class of the session a spawn
+    serves, are ignored: only the spawn's explicit inputs decide its size."""
+    from agentctl import brief_order, classify
+
+    def explicit_only(*, stage, declared_size, size_flags, thr, session_above=None):
+        explicit = brief_order.explicit_declared(declared_size, size_flags)
+        raised = explicit and classify.above_threshold(declared_size, tuple(size_flags or ()), None, thr)
+        return brief_order.SizeVerdict(raised, "explicit" if explicit else "undeclared")
+
+    mp.setattr("agentctl.brief_order.resolve_size", explicit_only, raising=True)
+
+
 MUTANTS = {
     "any_setter_decision_unblocks": _any_setter_decision_unblocks,
     "product_replan_unrouted": _product_replan_unrouted,
@@ -757,6 +770,7 @@ MUTANTS = {
     "order_receipt_unbound": _order_receipt_unbound,
     "order_stale_draft_presented": _order_stale_draft_presented,
     "brief_order_part_unchecked": _brief_order_part_unchecked,
+    "dispatch_size_unpassed": _dispatch_size_unpassed,
 }
 
 

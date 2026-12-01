@@ -343,19 +343,54 @@ def plan_site(
         return SitePrompt(non_plan_brief_text(args.plan), (), frozenset())
 
 
-def _spawn_session_state(args: argparse.Namespace):
-    """The state of the session the spawn belongs to (`--session`, else its own contour's), or
-    None when there is none or it does not read: the spawn launches either way."""
+def _load_session_state(args: argparse.Namespace, session_id: "str | None"):
     from agentctl.store import FileStateStore
 
-    session_id = getattr(args, "session", None) or os.environ.get(OWN_SESSION_ENV)
     if not session_id:
         return None
     root = getattr(args, "state_root", None)
     try:
         return (FileStateStore(root) if root is not None else FileStateStore()).load(session_id)
-    except Exception:  # noqa: BLE001 - an unreadable state only costs the inherited texts
+    except Exception:  # noqa: BLE001 - an unreadable state is no state: the spawn launches either way
         return None
+
+
+def _spawn_session_state(args: argparse.Namespace):
+    """The state of the session the spawn belongs to (`--session`, else its own contour's), or
+    None when there is none or it does not read: the spawn launches either way."""
+    return _load_session_state(args, getattr(args, "session", None) or os.environ.get(OWN_SESSION_ENV))
+
+
+def _named_session_state(args: argparse.Namespace):
+    """The state of the session `--session` names, or None when none is named or it does not
+    read. Unlike `_spawn_session_state` it never falls back to the spawn's own contour: only a
+    session the orderer names makes a spawn handed planning."""
+    return _load_session_state(args, getattr(args, "session", None))
+
+
+def handed_planning_lines(args: argparse.Namespace, state) -> list[str]:
+    """The brief section of a spawn handing planning for the agreed order of `state`: planning's
+    own order with the whole agreed order as material. Raises ValueError, naming who acts next,
+    when the agreed order does not read or is not complete."""
+    agreement = state.order_agreement
+    revised = next((r for r in reversed(state.executor_side_revisions)
+                    if r.get("agreed_understanding_sha256") == agreement.understanding_sha256), None)
+    drafts = {"agreed": agreement.draft_path}
+    if revised and revised.get("plan"):
+        drafts["revised"] = revised["plan"]
+    docs: dict = {}
+    problems: list[str] = []
+    for label, path in drafts.items():
+        try:
+            docs[label], _staged = load_order_draft(path)
+        except (OSError, PlanError) as exc:
+            problems.append(f"the {label} draft {path!r} does not read ({type(exc).__name__}: {exc})")
+    problems += brief_order.handed_order_problems(docs.values())
+    if problems:
+        raise ValueError(brief_order.planning_refusal_text(problems, args.session))
+    return brief_order.planning_order_lines(
+        docs["agreed"].meta.order, docs.get("revised", docs["agreed"]).meta.order,
+        agreement.binding_conditions, site_condition_decisions(args), state.order_beside)
 
 
 def order_part_section(
@@ -365,8 +400,12 @@ def order_part_section(
     order parts (`brief_order`). Raises ValueError naming the missing parts and the way on; returns
     the brief section a spawn executing a new-form stage carries (the order as the stage states
     it), else nothing. A spawn that executes no stage and declares no size is small: today's
-    prompt, with no read of the thresholds or of any session. Refuse if required size thresholds
-    cannot be read or an above-threshold handoff lacks the text of a known inherited condition."""
+    prompt, with no read of the thresholds or of any session. A spawn naming `--session` with a
+    size declaration, no `--stage-index` and a session with an agreed new-form order hands
+    planning: planning's own order with the agreed order as material (an old-form agreed order
+    keeps today's prompt, and a session that does not read leaves the spawn to its explicit
+    inputs). Refuse if required size thresholds cannot be read, an above-threshold handoff lacks
+    the text of a known inherited condition, or the agreed order handed as material is incomplete."""
     declared = getattr(args, "declared_size", None)
     flags = getattr(args, "size_flags", None) or ()
     doc = None
@@ -384,14 +423,25 @@ def order_part_section(
         return []
     if stage is None and not brief_order.explicit_declared(declared, flags):
         return []
+    session_state = None
+    if (stage is None and getattr(args, "stage_index", None) is None
+            and brief_order.session_case_declared(declared, flags)):
+        session_state = _named_session_state(args)
+        if session_state is not None and session_state.order_agreement is None:
+            session_state = None
+    if session_state is not None and not session_state.order_agreement.customer_side_agreed:
+        return []
     try:
         verdict = brief_order.resolve_size(
-            stage=stage, declared_size=declared, size_flags=flags, thr=Thresholds())
+            stage=stage, declared_size=declared, size_flags=flags, thr=Thresholds(),
+            session_above=None if session_state is None else brief_order.session_class_above(session_state))
     except (OSError, KeyError, ValueError) as exc:
         raise ValueError(f"cannot classify this spawn: restore the size thresholds in config.md "
                          f"before dispatch ({exc})") from exc
     if not verdict.above:
         return []
+    if session_state is not None:
+        return handed_planning_lines(args, session_state)
 
     texts = list(brief_texts)
     if stage is None and site is not None and getattr(args, "plan", None):

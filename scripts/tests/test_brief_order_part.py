@@ -1,12 +1,14 @@
 """The order part of a spawn's brief and the size line that requires it (delegation by size,
-part one).
+parts one and two).
 
 `spawn-specialist.py` draws the size line through `classify.above_threshold` /
 `plan.stage_above_threshold` (`agentctl.brief_order.resolve_size`) and refuses a brief above it
 unless the brief carries the five order parts: place, what is missing, product, acceptance
-checks, binding conditions. Part one builds two size sources: the executed stage's own
-declaration (`--stage-index` of a stage whose executor is `spawn:<kind>`) and the explicit
-`--declared-size` / `--size-flags`; the session source is a later part.
+checks, binding conditions. Three size sources: the executed stage's own declaration
+(`--stage-index` of a stage whose executor is `spawn:<kind>`), the class of the session a spawn
+names with `--session` and a size declaration when that session has an agreed order (handed
+planning: planning's own order with the whole agreed order as material), and the explicit
+`--declared-size` / `--size-flags`.
 
 Every test drives `spawn-specialist.py` through `main` / `assembled_prompt`; plans are
 hand-written TOML in `tmp_path`, so nothing depends on the directory the tests run from and no
@@ -22,9 +24,13 @@ from types import SimpleNamespace
 
 import pytest
 
-from agentctl import brief_order
+from agentctl import brief_order, classify, cli_common, cli_order
+from agentctl import plan as plan_mod
 from agentctl.config import Thresholds
+from agentctl.state import OrderAgreement, SessionState
+from agentctl.store import FileStateStore
 from order_agreement_mutants import MUTANTS, mutant, script_module  # noqa: F401  (autouse fixture)
+from test_order_phase import _LINES, SIDES, _draft
 
 MOD = script_module("spawn-specialist.py")
 PLAN_REVIEW = script_module("plan-review-topological.py")
@@ -538,6 +544,415 @@ def test_own_session_unreadable_state_keeps_launching(tmp_path, monkeypatch):
     rc, _out, err = _run(_argv(plan, stage=1))
     assert rc == 0
     assert "the session's state does not read" in err
+
+
+# --- the session's class: handed planning --------------------------------------------------
+
+BESIDE = (
+    '\n[[meta.order.binding_conditions]]\nid = "B1"\ntext = "no change to the release branch"\n'
+    'set_by = "user"\n'
+    '\n[[meta.order.method_ideas]]\nid = "M1"\ntext = "tag from a cron job"\nverdict = "reject"\n'
+    'critique = "tags a commit nobody asked for"\n'
+    '\n[[meta.order.means_conditions]]\nid = "E1"\ntext = "the command runs on the build host"\n'
+)
+CHECKS_BLOCK = ('\n[[meta.order.customer_side.checks]]\n'
+                'id = "A1"\nkind = "direct"\ntext = "the command tags a release"\n')
+PLANNING_HEAD = "## The order this planning carries"
+MATERIAL_HEAD = "## The agreed order, handed as the material of this planning"
+BESIDE_HEAD = "### Beside the order"
+R15_PRODUCT = 'the plan with its sub-plans, estimates and resources'
+R15_CHECKS = "the customer's agreement or approval as the direct check, the review as a mediated one"
+
+
+def _agreed_session(tmp_path: Path, *, session: str = "parent", sides: str = SIDES + BESIDE,
+                    weight: "str | None" = "SUBSTANTIVE", two_sided: bool = True,
+                    revised_requirement: "str | None" = None, name: str = "draft.toml") -> SessionState:
+    """A session whose state holds an agreed order, hand-built beside `order-agree` (which needs
+    a user's answer): the draft in `tmp_path`, the agreement record and the records beside the
+    order as `order-agree` and `order-executor-revise` write them."""
+    draft = _draft(tmp_path, name=name, sides=sides, omit=() if two_sided else ("customer_side",))
+    doc = plan_mod.load_order_draft(draft)[0]
+    beside = cli_order._beside_records(doc)
+    state = SessionState(session_id=session, task_id="t", weight_class=weight)
+    digest = plan_mod.understanding_digest(doc)
+    state.order_agreement = OrderAgreement(
+        understanding_sha256=digest, parts={}, draft_path=str(draft), at=0.0,
+        customer_side_agreed=two_sided, binding_conditions=beside["binding_conditions"])
+    state.order_draft_path = str(draft)
+    state.order_beside = beside
+    if revised_requirement is not None:
+        revised = _draft(tmp_path, name="revised.toml", sides=sides, replace={
+            "requirements": _LINES["requirements"].replace("tagged by a command", revised_requirement)})
+        revised_doc = plan_mod.load_order_draft(revised)[0]
+        state.executor_side_revisions.append({
+            "plan": str(revised), "agreed_understanding_sha256": digest,
+            "executor_side_sha256": plan_mod.executor_side_digest(revised_doc)})
+        state.order_draft_path = str(revised)
+        state.order_beside = cli_order._beside_records(revised_doc)
+    FileStateStore(tmp_path / "state").save(state)
+    return state
+
+
+def _spawn_naming(tmp_path: Path, *, kind: str = "developer", declared: "str | None" = "5",
+                  session: "str | None" = "parent", flags: "str | None" = None,
+                  stage: "int | None" = None, plan: "Path | None" = None, constraints: str = "",
+                  extra: "list[str] | None" = None) -> list[str]:
+    more = list(extra or [])
+    if session is not None:
+        more += ["--session", session]
+    if declared is not None:
+        more += ["--declared-size", declared]
+    if flags is not None:
+        more += ["--size-flags", flags]
+    return _argv(plan or _plain_brief(tmp_path), kind=kind, stage=stage, constraints=constraints,
+                 extra=more)
+
+
+def _planning_part(prompt: str) -> str:
+    return prompt.split(PLANNING_HEAD, 1)[1].split(MATERIAL_HEAD, 1)[0]
+
+
+def _material(prompt: str) -> str:
+    return prompt.split(MATERIAL_HEAD, 1)[1].split("\n## ", 1)[0]
+
+
+def _named_state_reads(monkeypatch) -> list:
+    """The sessions the spawn tried to read as the one it serves."""
+    calls: list = []
+    real = MOD._named_session_state
+    monkeypatch.setattr(MOD, "_named_session_state",
+                        lambda args: (calls.append(args.session) if args.session else None) or real(args))
+    return calls
+
+
+def test_mutant_dispatch_size_unpassed_registered(tmp_path, monkeypatch):
+    assert "dispatch_size_unpassed" in MUTANTS
+    stage = plan_mod.load_plan(_plan(tmp_path, _stage(size="declared_size = 400")), strict=False).stages[0]
+    kwargs = dict(stage=stage, declared_size=None, size_flags=(), thr=TIGHT)
+    assert brief_order.resolve_size(**kwargs).above, "the stage's own declaration puts it above the line"
+    assert brief_order.resolve_size(**{**kwargs, "stage": None}, session_above=True).above
+    MUTANTS["dispatch_size_unpassed"](monkeypatch)
+    assert not brief_order.resolve_size(**kwargs).above, "the planted mutant ignores the stage's declaration"
+    assert not brief_order.resolve_size(**{**kwargs, "stage": None}, session_above=True).above, \
+        "the planted mutant ignores the session's class"
+    assert brief_order.resolve_size(**{**kwargs, "stage": None, "declared_size": 400}).above, \
+        "the planted mutant still reads the explicit inputs"
+
+
+def test_session_case_precedence(tmp_path, monkeypatch):
+    _agreed_session(tmp_path)
+    plan = _plan(tmp_path, _stage(executor="spawn:developer", size="declared_size = 400"))
+
+    # (1) a stage the spawn does not execute, an explicit zero: today's prompt, no session read
+    reads = _named_state_reads(monkeypatch)
+    argv = _spawn_naming(tmp_path, kind="thinker", declared="0", stage=1, plan=plan)
+    assert _prompt(argv) == _todays_prompt(argv, monkeypatch)
+    assert _run(argv)[0] == 0
+
+    # (2) the same spawn declared above the line: case (3), refused without the five sections
+    declared = _spawn_naming(tmp_path, kind="thinker", declared="400", stage=1, plan=plan)
+    rc, out, err = _run(declared)
+    assert rc == 2 and "does not carry the order parts" in err and "explicit" in err, (out, err)
+    assert "Traceback" not in err
+    with_sections = _spawn_naming(tmp_path, kind="thinker", declared="400", stage=1, plan=plan,
+                                  constraints=FULL_BRIEF)
+    rc, _out, err = _run(with_sections)
+    assert rc == 0, err
+    assert PLANNING_HEAD not in _prompt(with_sections), "a --stage-index spawn is never case (2)"
+
+    # (3) a session, no stage, an explicit zero and no flag: today's prompt
+    zero = _spawn_naming(tmp_path, declared="0")
+    assert _prompt(zero) == _todays_prompt(zero, monkeypatch)
+
+    # (4) neither stage nor session, declared above the line: refused without the sections
+    unnamed = _spawn_naming(tmp_path, declared="400", session=None)
+    rc, _out, err = _run(unnamed)
+    assert rc == 2 and "does not carry the order parts" in err
+    assert _run(_spawn_naming(tmp_path, declared="400", session=None, constraints=FULL_BRIEF))[0] == 0
+    assert reads == [], "none of these four spawns takes the session case, so none reads a session"
+
+
+def test_session_with_declared_size_zero_and_no_flag_is_small(tmp_path, monkeypatch):
+    _agreed_session(tmp_path)
+    reads = _named_state_reads(monkeypatch)
+    for kind in KINDS:
+        argv = _spawn_naming(tmp_path, kind=kind, declared="0")
+        assert _prompt(argv) == _todays_prompt(argv, monkeypatch), kind
+        assert _run(argv)[0] == 0
+    assert reads == [], "an explicit zero never meets the session case"
+    flagged = _spawn_naming(tmp_path, declared="0", flags="architectural")
+    assert PLANNING_HEAD in _prompt(flagged), "a flag beside the zero is a declaration the case reads"
+    assert reads == ["parent"]
+
+
+def test_stage_index_spawn_never_decided_by_session_case(tmp_path, monkeypatch):
+    _agreed_session(tmp_path)
+    plan = _plan(tmp_path, _stage(size="declared_size = 10\nexpected_minutes = 3"))
+    reads = _named_state_reads(monkeypatch)
+    for kind in ("developer", "thinker"):
+        argv = _spawn_naming(tmp_path, kind=kind, declared="5", stage=1, plan=plan)
+        prompt = _prompt(argv)
+        assert PLANNING_HEAD not in prompt, kind
+        assert prompt == _todays_prompt(argv, monkeypatch), kind
+    flagged = _spawn_naming(tmp_path, declared="5", flags="architectural", stage=1, plan=plan,
+                            constraints=FULL_BRIEF)
+    assert PLANNING_HEAD not in _prompt(flagged), "the stage's judgment, raised by a flag, still is no session case"
+    assert reads == []
+
+
+@pytest.mark.parametrize("source", ["claude-code", "own-contour"])
+def test_env_session_keeps_todays_prompt(tmp_path, monkeypatch, source):
+    _agreed_session(tmp_path, session="envsess")
+    monkeypatch.setenv("CLAUDE_CODE_SESSION_ID" if source == "claude-code" else MOD.OWN_SESSION_ENV,
+                       "envsess")
+    reads = _named_state_reads(monkeypatch)
+    small = _spawn_naming(tmp_path, declared="5", session=None)
+    assert _prompt(small) == _todays_prompt(small, monkeypatch)
+    big = _spawn_naming(tmp_path, declared="400", session=None)
+    rc, _out, err = _run(big)
+    assert rc == 2 and "does not carry the order parts" in err, "case (3): refused without the sections"
+    with_sections = _spawn_naming(tmp_path, declared="400", session=None, constraints=FULL_BRIEF)
+    assert _run(with_sections)[0] == 0
+    assert PLANNING_HEAD not in _prompt(with_sections)
+    assert reads == []
+
+
+@pytest.mark.parametrize("kind", ["developer", "tech-writer", "thinker", "planner"])
+def test_consult_naming_session_keeps_todays_prompt(tmp_path, monkeypatch, kind):
+    _agreed_session(tmp_path)
+    reads = _named_state_reads(monkeypatch)
+    for declared in (None, "0"):
+        argv = _spawn_naming(tmp_path, kind=kind, declared=declared)
+        assert _prompt(argv) == _todays_prompt(argv, monkeypatch), (kind, declared)
+        rc, _out, err = _run(argv)
+        assert rc == 0, err
+    assert reads == [], "a consult declaring nothing, or zero, reads no session"
+
+
+def test_role_never_decides(tmp_path):
+    _agreed_session(tmp_path)
+    sections = {}
+    for kind in KINDS:
+        prompt = _prompt(_spawn_naming(tmp_path, kind=kind, declared="5"))
+        sections[kind] = (_planning_part(prompt), _material(prompt))
+    assert len(set(sections.values())) == 1, "the same session and declaration give every role the same order"
+    for kind in KINDS:
+        assert PLANNING_HEAD not in _prompt(_spawn_naming(tmp_path, kind=kind, declared="0")), kind
+
+
+def test_handed_planning_refused_without_order_part(tmp_path, monkeypatch):
+    # a complete agreed order with one binding_condition record: dispatched with planning's own order
+    _agreed_session(tmp_path)
+    argv = _spawn_naming(tmp_path, declared="5")
+    rc, _out, err = _run(argv)
+    assert rc == 0, err
+    part = _planning_part(_prompt(argv))
+    product = part.split("Product:", 1)[1].split("Acceptance checks:", 1)[0]
+    checks = part.split("Acceptance checks:", 1)[1].split("Binding conditions:", 1)[0]
+    assert R15_PRODUCT in product and "R15" in product
+    assert R15_CHECKS in checks and "R15" in checks
+    assert "agreed order" in part.split("What is missing:", 1)[0], "the place names the agreed order"
+    assert "- B1 (set by user): no change to the release branch" in part.split("Binding conditions:", 1)[1]
+
+    # an agreed new-form order with no binding_condition record: an explicit none
+    _agreed_session(tmp_path, session="nobind", sides=SIDES)
+    none_argv = _spawn_naming(tmp_path, declared="5", session="nobind")
+    none_part = _planning_part(_prompt(none_argv))
+    assert none_part.split("Binding conditions:", 1)[1].strip() == "none"
+
+    # an agreed order that lacks a part: hand-built (order-submit would have refused the draft)
+    broken = SIDES.replace(CHECKS_BLOCK, "")
+    assert broken != SIDES
+    _agreed_session(tmp_path, session="broken", sides=broken + BESIDE)
+    refused = _spawn_naming(tmp_path, declared="5", session="broken")
+    rc, out, err = _run(refused)
+    assert rc == 2, (out, err)
+    assert "acceptance check" in err and "session broken" in err, err
+    assert "Traceback" not in err and "=== assembled prompt" not in out
+    with pytest.raises(ValueError, match="refused these arguments"):
+        _prompt(refused)
+
+    # the ways on named by the refusal, walked: repair the order, then spawn again
+    assert "order-executor-revise" in err and "order-submit" in err and "--declared-size 0" in err
+    _agreed_session(tmp_path, session="broken", sides=SIDES + BESIDE)
+    repaired = _spawn_naming(tmp_path, declared="5", session="broken")
+    assert _run(repaired)[0] == 0 and PLANNING_HEAD in _prompt(repaired)
+    # ... or say the work is small
+    _agreed_session(tmp_path, session="broken", sides=broken + BESIDE)
+    small = _spawn_naming(tmp_path, declared="0", session="broken")
+    assert _prompt(small) == _todays_prompt(small, monkeypatch) and _run(small)[0] == 0
+    # ... or hand the work without the session case, carrying the five sections
+    unnamed = _spawn_naming(tmp_path, declared="400", session=None, constraints=FULL_BRIEF)
+    assert _run(unnamed)[0] == 0 and PLANNING_HEAD not in _prompt(unnamed)
+
+
+@pytest.mark.parametrize("lacking", ["step", "missing", "product", "checks"])
+def test_handed_planning_each_missing_customer_part_refused(tmp_path, lacking):
+    lines = {"step": 'step = "cutting a release"\n', "missing": 'missing = "a command that tags the release"\n',
+             "product": 'product = "the release command"\n', "checks": CHECKS_BLOCK}
+    sides = SIDES.replace(lines[lacking], "")
+    assert sides != SIDES
+    _agreed_session(tmp_path, sides=sides)
+    rc, out, err = _run(_spawn_naming(tmp_path, declared="5"))
+    assert rc == 2 and "=== assembled prompt" not in out and "Traceback" not in err
+    assert "customer_side" in err and ("acceptance check" if lacking == "checks" else repr(lacking)) in err
+
+
+def test_handed_planning_unreadable_draft_refused_readably(tmp_path):
+    state = _agreed_session(tmp_path)
+    Path(state.order_agreement.draft_path).write_text("[meta\n", encoding="utf-8")
+    rc, out, err = _run(_spawn_naming(tmp_path, declared="5"))
+    assert rc == 2 and "does not read" in err and "order-submit" in err
+    assert "Traceback" not in err and "=== assembled prompt" not in out
+    Path(state.order_agreement.draft_path).unlink()
+    rc, _out, err = _run(_spawn_naming(tmp_path, declared="5"))
+    assert rc == 2 and "does not read" in err and "Traceback" not in err
+
+
+def test_handed_planning_material_is_whole_order(tmp_path):
+    _agreed_session(tmp_path, revised_requirement="tagged by one command")
+    prompt = _prompt(_spawn_naming(tmp_path, declared="5"))
+    material = _material(prompt)
+    outside_beside, beside = material.split(BESIDE_HEAD, 1)
+
+    assert "cutting a release" in outside_beside, "the customer side's step"
+    assert "the command tags a release" in outside_beside and "A1" in outside_beside, "its acceptance check"
+    assert "releases are tagged by one command" in outside_beside, "the revised requirement"
+    assert "releases are tagged by a command" not in material, "not the requirement before its revision"
+    assert "tag releases automatically" in outside_beside and "[adopt]" in outside_beside, "the proposal and verdict"
+    assert "no new dependency" in outside_beside, "the condition on the product"
+    assert "B1" in outside_beside and "no change to the release branch" in outside_beside, "the binding condition"
+    assert "tag from a cron job" in beside and "[reject]" in beside, "the method idea with its verdict"
+    assert "the command runs on the build host" in beside, "the condition on the means"
+    for text in ("tag from a cron job", "the command runs on the build host"):
+        assert text not in outside_beside and text not in _planning_part(prompt), \
+            "the records beside the order stay in their own section"
+
+
+def test_handed_planning_binding_conditions_carry_current_text(tmp_path, monkeypatch):
+    _agreed_session(tmp_path)
+    monkeypatch.setattr(cli_common, "condition_decisions_in_store", lambda *_: [
+        {"condition": "B1", "value": "changed", "version": 2, "new_text": "no change to any branch"}])
+    prompt = _prompt(_spawn_naming(tmp_path, declared="5"))
+    assert "- B1 (set by user): no change to any branch" in _planning_part(prompt)
+    assert "no change to the release branch" not in prompt
+
+
+def test_handed_planning_old_form_order_keeps_todays_prompt(tmp_path, monkeypatch):
+    _agreed_session(tmp_path, two_sided=False)
+    for extra in ({"declared": "5"}, {"declared": "400"}, {"declared": None, "flags": "architectural"}):
+        argv = _spawn_naming(tmp_path, **extra)
+        assert _prompt(argv) == _todays_prompt(argv, monkeypatch), extra
+        rc, _out, err = _run(argv)
+        assert rc == 0, err
+        assert "does not carry the order parts" not in err
+
+
+def test_handed_understanding_refused_without_sections(tmp_path):
+    state = SessionState(session_id="early", task_id="t", weight_class="SUBSTANTIVE")
+    FileStateStore(tmp_path / "state").save(state)
+    for extra in ({"declared": "400"}, {"declared": None, "flags": "architectural"}):
+        for part in PART_NAMES:
+            argv = _spawn_naming(tmp_path, session="early", constraints=_without(FULL_BRIEF_LINES, part), **extra)
+            rc, out, err = _run(argv)
+            assert rc == 2, (extra, part, err)
+            assert part in err and "does not carry the order parts" in err
+            assert "Traceback" not in err and "=== assembled prompt" not in out
+        no_sections = _spawn_naming(tmp_path, session="early", **extra)
+        assert _run(no_sections)[0] == 2
+
+
+def test_handed_understanding_with_sections_dispatched(tmp_path):
+    state = SessionState(session_id="early", task_id="t", weight_class="SUBSTANTIVE")
+    FileStateStore(tmp_path / "state").save(state)
+    for extra in ({"declared": "400"}, {"declared": None, "flags": "architectural"}):
+        argv = _spawn_naming(tmp_path, session="early", constraints=FULL_BRIEF, **extra)
+        rc, _out, err = _run(argv)
+        assert rc == 0, err
+        prompt = _prompt(argv)
+        assert "Product: the five-part check." in prompt
+        assert PLANNING_HEAD not in prompt, "no agreed order yet: no planning order is handed"
+
+
+@pytest.mark.parametrize("state_file", ["absent", "unreadable"])
+def test_unreadable_session_state_spawn_launches(tmp_path, monkeypatch, state_file):
+    if state_file == "unreadable":
+        (tmp_path / "state" / "ghost.json").write_text("{not json", encoding="utf-8")
+    small = _spawn_naming(tmp_path, declared="5", session="ghost")
+    assert _prompt(small) == _todays_prompt(small, monkeypatch)
+    assert _run(small)[0] == 0
+    big = _spawn_naming(tmp_path, declared="400", session="ghost", constraints=FULL_BRIEF)
+    rc, _out, err = _run(big)
+    assert rc == 0, err
+    assert PLANNING_HEAD not in _prompt(big), "an unreadable session leaves the spawn to its explicit inputs"
+    rc, out, err = _run(_spawn_naming(tmp_path, declared="400", session="ghost"))
+    assert rc == 2 and "does not carry the order parts" in err and "Traceback" not in err
+    assert "=== assembled prompt" not in out
+    monkeypatch.setenv("HOME", str(tmp_path / "no-home"))
+    assert _run(small)[0] == 0
+
+
+def test_session_case_decided_by_shared_predicate(tmp_path, monkeypatch):
+    _agreed_session(tmp_path, weight="SMALL_CHANGE")
+    calls: list = []
+    answers = {"value": True}
+    real = classify.above_threshold
+
+    def spy(declared_size, flags, expected_minutes, thr):
+        calls.append((declared_size, tuple(flags), expected_minutes))
+        return answers["value"]
+
+    monkeypatch.setattr(classify, "above_threshold", spy)
+    argv = _spawn_naming(tmp_path, declared="5")
+    assert PLANNING_HEAD in _prompt(argv)
+    assert calls == [(5, (), None)], "the declaration is judged by classify.above_threshold"
+    answers["value"] = False
+    assert _prompt(argv) == _todays_prompt(argv, monkeypatch)
+
+    monkeypatch.setattr(classify, "above_threshold", real)
+    assert PLANNING_HEAD in _prompt(_spawn_naming(tmp_path, declared="400")), "above the configured line"
+    assert PLANNING_HEAD not in _prompt(_spawn_naming(tmp_path, declared="5")), "below it, on a small session"
+    with monkeypatch.context() as mp:
+        mp.setattr(MOD, "Thresholds", lambda: LOOSE)
+        assert PLANNING_HEAD not in _prompt(_spawn_naming(tmp_path, declared="400")), "a threshold change moves it"
+    _agreed_session(tmp_path, session="big", weight="SUBSTANTIVE")
+    assert PLANNING_HEAD in _prompt(_spawn_naming(tmp_path, declared="5", session="big")), \
+        "the class of the task served is never lowered by the declaration"
+
+
+def test_handed_planning_refuses_unreadable_thresholds(tmp_path, monkeypatch):
+    _agreed_session(tmp_path)
+
+    def unreadable():
+        raise OSError("no config.md")
+
+    argv = _spawn_naming(tmp_path, declared="5")
+    with monkeypatch.context() as mp:
+        mp.setattr(MOD, "Thresholds", unreadable)
+        rc, out, err = _run(argv)
+    assert rc == 2 and "config.md" in err and "restore" in err.lower()
+    assert "Traceback" not in err and "=== assembled prompt" not in out
+    assert _run(argv)[0] == 0
+
+
+def test_handed_planning_meets_prompt_only_and_dry_run(tmp_path):
+    _agreed_session(tmp_path)
+    argv = _spawn_naming(tmp_path, declared="5")
+    rc, out, err = _run(argv)
+    assert rc == 0, err
+    assert PLANNING_HEAD in out and MATERIAL_HEAD in out
+    assert PLANNING_HEAD in _prompt(argv)
+    _agreed_session(tmp_path, session="broken", sides=SIDES.replace(CHECKS_BLOCK, ""))
+    refused = _spawn_naming(tmp_path, declared="5", session="broken")
+    assert _run(refused)[0] == 2
+    with pytest.raises(ValueError):
+        _prompt(refused)
+
+
+def test_handed_planning_is_one_session_case_for_every_flag(tmp_path):
+    _agreed_session(tmp_path, weight="SMALL_CHANGE")
+    for flag in sorted(brief_order.size_flag_names()):
+        assert PLANNING_HEAD in _prompt(_spawn_naming(tmp_path, declared=None, flags=flag)), flag
 
 
 # --- the review spawn ---------------------------------------------------------------------
