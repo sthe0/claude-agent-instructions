@@ -757,3 +757,106 @@ def test_remove_tree_does_not_follow_a_symlink_swapped_in_for_the_name(root, tmp
 
 def test_remove_tree_of_a_missing_name_is_a_no_op(root):
     liveness.remove_tree(str(root), "tmp.gone")
+
+
+# ── the single-file judgment (judge_file), clause by clause ────────────────
+
+
+def make_file(root: Path, name: str = "tmp.file", age_days: float = 10.0) -> Path:
+    path = root / name
+    path.write_text("x" * 5000, encoding="utf-8")
+    old = time.time() - age_days * DAY
+    os.utime(path, (old, old))
+    return path
+
+
+def judge_one(candidate: Path, **kw):
+    params = dict(
+        now=time.time() + 10 * DAY,
+        floor_s=FLOOR,
+        sweep=liveness.HolderSweep(),
+        owned=lambda path: False,
+    )
+    params.update(kw)
+    return liveness.judge_file(str(candidate), **params)
+
+
+def test_a_dead_idle_file_is_removable_and_measured(root):
+    result = judge_one(make_file(root))
+    assert (result.action, result.slug) == (REMOVE, "removable")
+    assert result.size >= 5000
+
+
+def test_a_file_younger_than_the_idle_floor_is_kept(root):
+    result = judge_one(make_file(root), now=time.time())
+    assert (result.action, result.slug) == (KEEP, liveness.IDLE_FLOOR)
+
+
+def test_the_file_floor_is_exact_at_the_newest_of_mtime_and_ctime(root):
+    candidate = make_file(root)
+    st = os.lstat(candidate)
+    newest = max(st.st_mtime, st.st_ctime)
+    assert judge_one(candidate, floor_s=FLOOR, now=newest + FLOOR - 5).slug == liveness.IDLE_FLOOR
+    assert judge_one(candidate, floor_s=FLOOR, now=newest + FLOOR + 5).action == REMOVE
+
+
+def test_a_file_of_another_uid_is_kept(root):
+    result = judge_one(make_file(root), uid=os.getuid() + 1)
+    assert (result.action, result.slug) == (KEEP, liveness.FOREIGN_OWNER)
+
+
+def test_a_symlink_candidate_is_refused_and_never_read_through(root, tmp_path):
+    outside = tmp_path.resolve() / "outside"
+    (outside / ".git").mkdir(parents=True)
+    link = root / "tmp.link"
+    link.symlink_to(outside)
+    result = judge_one(link, now=time.time() + 10 * DAY)
+    assert (result.action, result.slug) == (KEEP, liveness.NOT_A_REGULAR_FILE)
+    assert (outside / ".git").exists()
+
+
+def test_a_directory_candidate_is_refused(root):
+    candidate = root / "tmp.dir"
+    candidate.mkdir()
+    assert judge_one(candidate, now=time.time() + 10 * DAY).slug == liveness.NOT_A_REGULAR_FILE
+
+
+def test_a_file_owned_by_a_live_session_is_kept(root):
+    candidate = make_file(root)
+    seen = []
+    result = judge_one(candidate, owned=lambda path: seen.append(path) or True)
+    assert (result.action, result.slug) == (KEEP, liveness.SESSION_OWNED)
+    assert seen == [str(candidate)]
+
+
+def test_a_file_with_a_process_holding_an_open_fd_is_kept(root, tmp_path):
+    proc = tmp_path.resolve() / "proc"
+    candidate = make_file(root)
+    fake_proc(proc, 71, fds=[candidate])
+    sweep = liveness.sweep_holders(str(proc))
+    result = judge_one(candidate, sweep=sweep)
+    assert (result.action, result.slug) == (KEEP, liveness.HELD)
+
+
+def test_an_incomplete_sweep_keeps_the_file(root):
+    sweep = liveness.HolderSweep(incomplete="/proc/9/fd: PermissionError")
+    assert judge_one(make_file(root), sweep=sweep).slug == liveness.HOLDER_SWEEP_INCOMPLETE
+
+
+def test_an_os_error_while_judging_the_file_keeps_it(root):
+    candidate = make_file(root)
+    target = str(candidate)
+
+    def lstat_fn(path):
+        if path == target:
+            raise PermissionError(13, "Permission denied", path)
+        return os.lstat(path)
+
+    result = judge_one(candidate, lstat_fn=lstat_fn)
+    assert (result.action, result.slug) == (KEEP, liveness.OS_ERROR)
+    assert "PermissionError" in result.detail
+
+
+def test_a_vanished_file_resolves_to_keep(root):
+    result = judge_one(root / "tmp.gone")
+    assert (result.action, result.slug) == (KEEP, liveness.OS_ERROR)
