@@ -831,6 +831,19 @@ def scan_resource_estimate_drift(
 
 
 def default_memory_roots() -> "list[Path]":
+    """Memory roots a default scan should read, one spelling per store.
+
+    The cwd root is appended after ``project_memory_dirs()`` — which dedups
+    the project dirs among themselves — but nothing dedups it against them.
+    A ticket mount composes ``<mount>/.claude/agent-memory`` as a symlink to
+    the very ``projects/<hash>/memory`` directory already on the list, so one
+    store is scanned twice and every finding lands in the store under two
+    spellings (147 findings became 294 store rows, 2026-11-30 10:52). The
+    alias spelling also outlives the mount: rows keyed by it can never be
+    re-observed, so they only ever leave the store by resolve-out. Dedup the
+    assembled list by resolved identity, keeping the first spelling — the
+    auto-memory path, which survives the mount.
+    """
     roots: "list[Path]" = []
     global_mem = config_root.agent_home() / "memory-global"
     if global_mem.is_dir():
@@ -839,7 +852,18 @@ def default_memory_roots() -> "list[Path]":
     cwd_mem = Path.cwd() / ".claude" / "agent-memory"
     if cwd_mem.is_dir():
         roots.append(cwd_mem)
-    return roots
+    seen: set[Path] = set()
+    out: "list[Path]" = []
+    for root in roots:
+        try:
+            key = root.resolve()
+        except OSError:  # pragma: no cover - unresolvable path, keep raw
+            key = root
+        if key in seen:
+            continue
+        seen.add(key)
+        out.append(root)
+    return out
 
 
 def _qualify(root: Path, sub: str) -> str:
