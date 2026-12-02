@@ -259,13 +259,15 @@ def test_priced_row_overrides_unknown(machine):
     binds = machine.root_state().host_binds
     machine.prices("model-b", "model-a")
 
-    build_store(machine.data, costs=None)
-    usage = opencode_cost.root_usage(SESSION, binds)
-    assert usage.cost == pytest.approx(150.0)
-    assert write_quality_row(machine)["total_cost_usd"] == pytest.approx(150.0)
+    root_priced = PARENT_ROW["tokens_input"] * 1.0 + PARENT_ROW["tokens_output"] * 2.0
 
-    build_store(machine.data)
-    assert opencode_cost.root_usage(SESSION, binds).cost == pytest.approx(sum(STORED_COSTS)), \
+    build_store(machine.data, costs=None, child=False)
+    usage = opencode_cost.root_usage(SESSION, binds)
+    assert usage.cost == pytest.approx(root_priced)
+    assert write_quality_row(machine)["total_cost_usd"] == pytest.approx(root_priced)
+
+    build_store(machine.data, child=False)
+    assert opencode_cost.root_usage(SESSION, binds).cost == pytest.approx(STORED_COSTS[0]), \
         "a cost the store reports is kept, not re-priced"
 
 
