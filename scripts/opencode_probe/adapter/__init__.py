@@ -12,6 +12,7 @@ SUBJECT_FILES = [
     "scripts/lib/shell_tokens.py",
     "scripts/lib/engine_session_binding.py",
     "scripts/agentctl/runtime_host.py",
+    "scripts/agentctl/cli_common.py",
     "scripts/opencode-launchers.sh",
     "scripts/install-opencode-host.sh",
     "scripts/opencode-view.py",
