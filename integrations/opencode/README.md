@@ -288,6 +288,37 @@ Tests: `scripts/tests/test_opencode_install.py`, `test_opencode_view.py`, `test_
 A3d of the adapter probe phase. `test_preflight_against_per_machine_provider` (marker `opencode_credential`) runs
 only with `AGENT_OPENCODE_CREDENTIAL_TESTS=1`: it reads this machine's real provider settings (and prints no value).
 
+## Cost, tokens and models of an OpenCode run, and what is open on the host
+
+An OpenCode run that reports no cost (a proxied model reports zero) must not read as a task that cost
+nothing. `scripts/lib/opencode_cost.py` is the one reader of the OpenCode store (`opencode/opencode.db` under the
+process's `XDG_DATA_HOME`, table `session_v2`, with assistant messages in `session_message`) and gives tokens,
+cost and the ordered models of a session. Four writers take their usage from it: the single-call ledger
+(`host_llm`), the spawn-cost log (`spawn-specialist.py`), the quality row `resolve` writes, and the root's row in
+the telemetry record (`sessions.cost_usd`, `tokens`, `models`; migration `013_session_cost.sql`).
+
+- A value the store does not give is `UNKNOWN_COST` (None), never 0. A zero or absent cost of a proxied model stays
+  unknown unless the machine prices the model: `opencode-prices.toml` beside the agent home's other per-machine
+  files, `[models."<id>"]` rows with `input_per_mtok`, `output_per_mtok`, `cache_read_per_mtok`,
+  `cache_write_per_mtok` (USD per million tokens).
+- A root's session row leaves out its child sessions, so a root's figures are the sum over the root and every
+  session linked to it by `parent_id`. A root's OpenCode session ids come from the engine session binding
+  files, ordered as the state's `host_binds` list them. A spawned specialist is a separate process with its own
+  session and spawn row; it is not summed into the root. A spawn row is filled only when exactly one OpenCode
+  session drove the child's engine session and not its spawner's.
+- What the store holds is what the pinned mechanisms record's case P6 lists as confirmed. Each item of its
+  `missing` list (`store`, `schema`, `tokens`, `per-message-model`, `child-session`) nulls the fields that rest on it.
+
+A difficulty record carries `host`, the coordination host of the session when the record was opened (None on an
+older record). `agent-report.py opencode-defects [--json] [--layer-root DIR]...` lists in full the open
+difficulty records with host opencode, every parity exemption of Core's table and of each given layer's
+`hook-parity.toml` (layer, reason, the gap it covers), and every `refused` row of the single-call ledger and the
+spawn-cost log (site, reason, time).
+
+Tests: `scripts/tests/test_opencode_cost.py` (the store is built from `fixtures/opencode_defects/p6_evidence.json`,
+an extract of the P6 evidence the pin names) and `test_opencode_defects.py` (refusal rows in the same directory are
+rows the real writers produced).
+
 ## Refreshing the table
 
 1. Run the probe against the installed binary and pin the passing mechanisms record

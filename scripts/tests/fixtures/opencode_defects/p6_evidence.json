@@ -1,0 +1,88 @@
+{
+  "source": {
+    "run": "20261126T124242Z",
+    "phase": "mechanisms",
+    "case": "P6",
+    "status": "pass",
+    "note": "An extract of the P6 evidence of the mechanisms record the pin names. Rows keep only the columns the cost reader reads; paths, project ids and the version column are left out."
+  },
+  "missing": [],
+  "store": {
+    "path_relative_to_xdg_data": "opencode/opencode.db",
+    "columns": {
+      "agent": "TEXT",
+      "cost": "REAL",
+      "directory": "TEXT",
+      "fork_boundary": "TEXT",
+      "fork_session_id": "TEXT",
+      "id": "TEXT",
+      "idle_outcome": "TEXT",
+      "metadata": "TEXT",
+      "model": "TEXT",
+      "parent_id": "TEXT",
+      "path": "TEXT",
+      "permission": "TEXT",
+      "project_id": "TEXT",
+      "resume_attempts": "INTEGER",
+      "revert": "TEXT",
+      "share_url": "TEXT",
+      "slug": "TEXT",
+      "summary_additions": "INTEGER",
+      "summary_deletions": "INTEGER",
+      "summary_diffs": "TEXT",
+      "summary_files": "INTEGER",
+      "time_archived": "INTEGER",
+      "time_busy": "INTEGER",
+      "time_compacting": "INTEGER",
+      "time_created": "INTEGER",
+      "time_idle": "INTEGER",
+      "time_suspended": "INTEGER",
+      "time_updated": "INTEGER",
+      "time_viewed": "INTEGER",
+      "title": "TEXT",
+      "tokens_cache_read": "INTEGER",
+      "tokens_cache_write": "INTEGER",
+      "tokens_input": "INTEGER",
+      "tokens_output": "INTEGER",
+      "tokens_reasoning": "INTEGER",
+      "version": "TEXT",
+      "workspace_id": "TEXT"
+    }
+  },
+  "child_session": {
+    "parent_row": {
+      "id": "ses_de80eb240ffeZRRu9F0vm3FijY",
+      "parent_id": null,
+      "agent": null,
+      "model": "{\"id\":\"m1\",\"providerID\":\"stub\"}",
+      "cost": 0.0,
+      "tokens_input": 44,
+      "tokens_output": 28,
+      "tokens_reasoning": 0,
+      "tokens_cache_read": 0,
+      "tokens_cache_write": 0,
+      "time_created": 1795698022744
+    },
+    "child_rows": [
+      {
+        "id": "ses_de80e9550ffezHeduba2C5Hrrx",
+        "parent_id": "ses_de80eb240ffeZRRu9F0vm3FijY",
+        "agent": "general",
+        "model": "{\"id\":\"m2\",\"providerID\":\"stub\"}",
+        "cost": 0.0,
+        "tokens_input": 22,
+        "tokens_output": 14,
+        "tokens_reasoning": 0,
+        "tokens_cache_read": 0,
+        "tokens_cache_write": 0,
+        "time_created": 1795698027187
+      }
+    ]
+  },
+  "model_switch": {
+    "assistant_messages": [
+      {"id": "msg_217f127ca001y3ug0212A7N5pQ", "model": "m1", "time_created": 1795698010131},
+      {"id": "msg_217f131a400193pNPzHsfWTK1x", "model": "m2", "time_created": 1795698012664}
+    ]
+  }
+}

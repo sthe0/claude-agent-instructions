@@ -959,7 +959,7 @@ def _ledger_path() -> Path:
 
 
 def _write_ledger(site, host, argv, outcome, *, reason=None, cost_usd=None) -> None:
-    from . import host_stamp
+    from . import host_stamp, opencode_cost
 
     row = host_stamp.stamp(
         host, os.environ.get(host_stamp.HARNESS_VERSION_ENV) or None, _model_of(argv),
@@ -967,7 +967,8 @@ def _write_ledger(site, host, argv, outcome, *, reason=None, cost_usd=None) -> N
     )
     row.update({
         "ts": time.time(), "site": site or UNATTRIBUTED_SITE, "session": host_stamp.task_key(),
-        "outcome": outcome, "denying": site_denying(site), "cost_usd": cost_usd,
+        "outcome": outcome, "denying": site_denying(site),
+        "cost_usd": opencode_cost.UNKNOWN_COST if cost_usd is None else cost_usd,
     })
     if reason is not None:
         row["reason"] = reason
@@ -1046,7 +1047,12 @@ def launch_single_call(argv, *, stdin=None, timeout) -> subprocess.CompletedProc
     except subprocess.TimeoutExpired:
         _write_ledger(site, host, argv, OUTCOME_TIMEOUT)
         raise
-    _write_ledger(site, host, argv, OUTCOME_OK if proc.returncode == 0 else OUTCOME_ERROR,
-                  cost_usd=_cost_usd(argv, proc.stdout))
+    if host == HOST_OPENCODE:
+        from . import opencode_cost
+
+        cost_usd = opencode_cost.call_usage(proc.stdout, home=opencode_cost.data_home(run_kwargs["env"])).cost
+    else:
+        cost_usd = _cost_usd(argv, proc.stdout)
+    _write_ledger(site, host, argv, OUTCOME_OK if proc.returncode == 0 else OUTCOME_ERROR, cost_usd=cost_usd)
     proc.run_kwargs = run_kwargs
     return proc

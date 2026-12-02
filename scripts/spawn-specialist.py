@@ -82,6 +82,7 @@ from lib import fix_firings  # firing log of flagged fixes (child-noanswer-recov
 from agentctl import tool_contracts  # the one parser of an interpreter call's script operand
 from lib import shell_tokens
 from lib import project_root
+from lib import opencode_cost  # tokens, cost and models of an OpenCode session, unknown when its store does not give them
 from lib import host_llm, opencode_spawn  # the host a session is bound to; the OpenCode host's preflight, permission mapping, argv and event stream
 from lib.runtime_models import HOST_OPENCODE
 from agentctl import exempt_paths
@@ -772,7 +773,7 @@ def log_opencode_refusal(args: argparse.Namespace, refusal, environ: "Mapping[st
         "detail": refusal.detail,
         "outcome": "refused",
         "denying": True,
-        "cost_usd": None,
+        "cost_usd": opencode_cost.UNKNOWN_COST,
         **_spawner_session_field(args.session),
         **_spawn_host_stamp(None, environ),
         "models": None,
@@ -4220,6 +4221,13 @@ def _main(argv: list[str] | None, prompt_only: bool) -> "int | str":
         # Tolerant field lookup — schema may differ across versions.
         result_text = payload.get("result") or payload.get("output") or completed.stdout
         cost_usd = payload.get("cost_usd") or payload.get("total_cost_usd")
+    opencode_usage = None
+    if under_opencode:
+        opencode_usage = opencode_cost.spawn_usage(
+            own_session, _spawner_session_field(args.session).get("spawner_session"),
+            home=layout.xdg["XDG_DATA_HOME"],
+        )
+        cost_usd = opencode_usage.cost
 
     extraction = _build_extraction(result_text, args.kind)
     forwarded, ok, parsed_marker = check_planner_return(
@@ -4343,6 +4351,7 @@ def _main(argv: list[str] | None, prompt_only: bool) -> "int | str":
         **spawner_stamp,
         **_spawn_tags(),
         **_spawn_host_stamp(payload, stamp_environ),
+        **({"models": opencode_usage.models} if opencode_usage is not None else {}),
         **({"child_outside_project_override": child_project_override} if child_project_override else {}),
     })
     try:

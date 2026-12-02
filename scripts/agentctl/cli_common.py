@@ -1626,7 +1626,8 @@ def _open_difficulty(state: SessionState, origin: str | None = None, *,
     if push:
         state.difficulty_stack.append(cur)
     state.difficulty = Difficulty(
-        declaration=declaration, level=level, parent_uid=parent_uid, origin=origin)
+        declaration=declaration, level=level, parent_uid=parent_uid, origin=origin,
+        host=state.runtime_host)
     return state.difficulty
 
 

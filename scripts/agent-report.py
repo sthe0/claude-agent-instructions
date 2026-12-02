@@ -14,6 +14,9 @@ Views:
                   [--format text|json] [--half-life D] [--by-sha] [--check]
   host-comparison resolved-task and spawn figures per coordination host and weight
                   class [--json] [--since D]
+  opencode-defects what is open on the OpenCode host: its open difficulty records,
+                  every parity exemption (Core and each layer) and every refused
+                  single call or spawn [--json] [--layer-root DIR]...
   core-version    per Core HEAD x weight class from the telemetry record: convergence,
                   reliability, resources, causes, mechanisms, losses
                   [--format text|json] [--task T] [--check] [--check-self-cost]

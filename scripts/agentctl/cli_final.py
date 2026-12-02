@@ -44,7 +44,8 @@ import shlex
 import subprocess
 from dataclasses import dataclass
 from pathlib import Path
-from lib import ask_evidence, host_stamp, transcript_turns
+from lib import ask_evidence, host_stamp, opencode_cost, transcript_turns
+from lib.runtime_models import HOST_OPENCODE
 from .cli_common import (
     REPO_ROOT,
     _VALID_QUALITY_RATINGS,
@@ -184,9 +185,24 @@ def _host_stamp_fields(state) -> dict:
     return fields
 
 
+def opencode_usage_fields(state, cost_surface: dict) -> dict:
+    """The cost, tokens and ordered models of an OpenCode root task, read from the OpenCode store by
+    `lib/opencode_cost`: cost is the root's own usage plus its spawns' priced total, unknown when
+    the root's is. Empty for any other host: those rows keep what their own reader gave them."""
+    if state.runtime_host != HOST_OPENCODE:
+        return {}
+    usage = opencode_cost.root_usage(state.session_id, state.host_binds)
+    spawned = cost_surface.get("total_cost_usd")
+    cost = opencode_cost.UNKNOWN_COST if usage.cost is None else usage.cost + (spawned or 0.0)
+    return {"total_cost_usd": cost, "tokens": usage.tokens, "models": usage.models}
+
+
 def _write_quality_row(row: dict) -> None:
     """Append one task-quality row to TASK_QUALITY_LOG. Fail-open like _log_gate:
-    an I/O error never blocks the resolve transition that already happened."""
+    an I/O error never blocks the resolve transition that already happened.
+    A row with no cost carries `opencode_cost.UNKNOWN_COST`, never a zero."""
+    if row.get("total_cost_usd") is None:
+        row["total_cost_usd"] = opencode_cost.UNKNOWN_COST
     try:
         TASK_QUALITY_LOG.parent.mkdir(parents=True, exist_ok=True)
         with TASK_QUALITY_LOG.open("a", encoding="utf-8") as f:
@@ -1034,6 +1050,7 @@ def cmd_resolve(args, *, store: StateStore, runner: Runner | None = None) -> Dir
         "resolution_ask_unverifiable": resolution_ask["unverifiable"],
         "n_review_rounds": max(state.plan_review_rounds, state.review_rounds),
         **_host_stamp_fields(state),
+        **opencode_usage_fields(state, cost_surface),
     }
     _write_quality_row(quality_row)
     # Whether to stamp is fully decidable from observed state (resolved + a known

@@ -718,6 +718,11 @@ class Difficulty:
     # empty on a record whose critique has prose fields only. No SCHEMA_VERSION bump: an absent
     # key loads as the empty dict and an older engine ignores the key.
     cause: dict = field(default_factory=dict)
+    # The coordination host of the session that opened the record (`runtime_host` at the time),
+    # stamped once by the record factory so a record can be split by host. None on a record
+    # written before the field and on a session never bound to a host; no SCHEMA_VERSION bump,
+    # for the reason of `cause`.
+    host: str | None = None
 
     def complete(self) -> bool:
         return (
@@ -749,6 +754,7 @@ class Difficulty:
             escalated_to=dict(d.get("escalated_to") or {}),
             escalated_from=dict(d.get("escalated_from") or {}),
             cause=dict(d.get("cause") or {}),
+            host=d.get("host") if isinstance(d.get("host"), str) else None,
             # A record written before schema 48 carries no identity: it becomes a level-0
             # stage-origin root. Its uid is derived from its content, not drawn at random,
             # so every load of the same unsaved legacy file names the record the same way
