@@ -532,7 +532,7 @@ def test_run_smoke_runs_and_records_the_default_model_when_none_is_chosen(world,
     assert gate.load_record(world.work / ".git", tip)["model"] == gate.DEFAULT_MODEL
 
 
-def test_the_gate_default_model_is_the_live_scripts_default_and_haiku():
+def test_the_gate_and_the_probe_share_the_local_fixture_label():
     import importlib.util
     import sys
     spec = importlib.util.spec_from_file_location(
@@ -540,7 +540,7 @@ def test_the_gate_default_model_is_the_live_scripts_default_and_haiku():
     live = importlib.util.module_from_spec(spec)
     sys.modules["isb_live"] = live
     spec.loader.exec_module(live)
-    assert gate.DEFAULT_MODEL == live.DEFAULT_MODEL == "haiku"
+    assert gate.DEFAULT_MODEL == live.DEFAULT_MODEL
 
 
 def test_run_smoke_passes_the_chosen_model_to_the_runner_and_records_it(world, tmp_path):

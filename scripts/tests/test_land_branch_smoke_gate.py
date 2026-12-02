@@ -367,7 +367,7 @@ def _kinds(venue, command):
 def test_the_smoke_cli_resolves_each_subcommand_to_its_effects(tmp_path):
     venue = _venue_with_registry(tmp_path)
     base = "python3 scripts/instruction-smoke-gate.py"
-    assert _kinds(venue, f"{base} run --waiver offline") == ["file", "service"]
+    assert _kinds(venue, f"{base} run --waiver offline") == ["file"]
     assert _kinds(venue, f"{base} waive --sha HEAD --reason offline") == ["file"]
     assert _kinds(venue, f"{base} check --sha HEAD") == ["file"]
     assert _kinds(venue, f"{base} check --sha HEAD --remote-sha {'a' * 40}") == []
@@ -385,11 +385,11 @@ def test_the_smoke_cli_leaves_an_unreviewed_shape_unresolved(tmp_path):
         assert resolved.status == "unresolved", tail
 
 
-def test_land_branch_names_the_fetch_record_and_live_launch_even_remote_only(tmp_path):
+def test_land_branch_names_the_push_and_record_write_even_remote_only(tmp_path):
     venue = _venue_with_registry(tmp_path)
     for flags in ("", " --remote-only"):
         kinds = _kinds(venue, f"python3 scripts/land-branch.py --branch b --keep-branch{flags}")
-        assert kinds == ["file", "service", "vcs_ref"]
+        assert kinds == ["file", "vcs_ref"]
     assert _kinds(venue, "python3 scripts/land-branch.py --check") == []
 
 

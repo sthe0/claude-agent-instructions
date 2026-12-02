@@ -14,12 +14,12 @@
 
 [[script]]
 path = "scripts/land-branch.py"
-sha256 = "f589f4ea9c42d47d148d38c35738ec9f7a19776c2282330a5aa699f8240ed3c7"
+sha256 = "9590b40d2dac4d4b15b41fa7a65d8e6d440bb275f61e881d691f8ae022a3b973"
 resolver = "land_branch"
 
 [[script]]
 path = "scripts/instruction-smoke-gate.py"
-sha256 = "e8905bebf9e3f1af494ca4ea2f175bdad0f92286e3e3f87ba6f4aa99cdc1faf7"
+sha256 = "9cc4e6df8d9361d438003e348f1ebc7c14c86b2653665de3b55731231c8cd586"
 resolver = "instruction_smoke_gate"
 
 [[script]]

@@ -7,8 +7,7 @@
       <git common dir>/instruction-smoke/<sha>.json. Exit 0 admitted (PASS, or UNAVAILABLE under
       a waiver), 1 refused (FAIL, or UNAVAILABLE without a waiver), 2 usage or environment.
       The candidate must contain the remote tip: the record is bound to it. The last stdout
-      line is `RECORD: <path>` whenever a record was written. --model picks the model of the
-      live launches (default haiku); the record names it.
+      line is `RECORD: <path>` whenever a record was written. --model sets the local protocol label; the record names it.
 
   instruction-smoke-gate.py check [--sha HEAD] [--remote-sha SHA] [--record PATH] [-C DIR]
       Report whether landing --sha onto a remote tip of --remote-sha would be admitted, reading
@@ -115,7 +114,7 @@ def build_parser() -> argparse.ArgumentParser:
     run.add_argument("--ref", default="HEAD", help="candidate commit (default: HEAD)")
     run.add_argument("--timeout", type=int, default=gate.DEFAULT_TIMEOUT_S, help="seconds per live launch")
     run.add_argument("--model", metavar="ALIAS", default=None,
-                     help=f"model for the live launches (default: {gate.DEFAULT_MODEL})")
+                     help=f"local fixture protocol label (default: {gate.DEFAULT_MODEL})")
     run.add_argument("--waiver", metavar="REASON", default=None,
                      help="admit an UNAVAILABLE live launch, recording REASON")
     run.set_defaults(func=cmd_run)
