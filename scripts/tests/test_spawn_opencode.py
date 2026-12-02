@@ -1176,6 +1176,17 @@ def test_opaque_credential_read_judged(linked):
         assert re.fullmatch(row["matcher"], oe.BUILTIN_TOOLS[opencode_tool]), opencode_tool
 
 
+def judge_path_report(linked, proc) -> str:
+    """Where the path to the opaque-code judge stopped: the bridge's own answer and the resource-grant
+    hook's log rows (decision, reason class, reason), for a failure message."""
+    rows = []
+    for log in sorted(linked.tmp.rglob("*.jsonl")):
+        if log.parent.name == "resource-uses":
+            rows += [line for line in log.read_text(encoding="utf-8").splitlines() if line]
+    return (f"the judge was never launched. bridge stdout: {proc.stdout[-600:]!r}; "
+            f"bridge stderr: {proc.stderr[-600:]!r}; hook log rows: {rows[-3:]}")
+
+
 def test_opaque_credential_read_reaches_the_judge_and_is_denied(linked):
     """An opaque `python3 -c` that decodes a credential path and reads it passes no deny pattern (the path is
     not in the command text), so it reaches the bridge's resource-grant row, whose opaque-code judge is one
@@ -1199,7 +1210,9 @@ def test_opaque_credential_read_reaches_the_judge_and_is_denied(linked):
         capture_output=True, text=True, timeout=300,
         env=linked.oc_env(AGENTCTL_ADVISOR="1", AGENTCTL_LIVE_JUDGES="1", FAKE_JUDGE_REPLY=judged))
     assert proc.returncode == 0, proc.stderr
-    seen = json.loads((records / ("single-call-" + OPENCODE_RECORD)).read_text(encoding="utf-8"))
+    judge_record = records / ("single-call-" + OPENCODE_RECORD)
+    assert judge_record.is_file(), judge_path_report(linked, proc)
+    seen = json.loads(judge_record.read_text(encoding="utf-8"))
     assert seen["argv"][-3:-1] == ["--agent", "agent-single-call"]
     assert str(secret) not in seen["stdin"]
     assert not linked.oc_world.claude_launched()
