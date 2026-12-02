@@ -1137,11 +1137,17 @@ def test_suite_env_gives_git_a_fixed_identity():
     assert env["GIT_AUTHOR_NAME"] == "suite-gate" and env["GIT_COMMITTER_EMAIL"] == "suite-gate@localhost"
 
 
-def test_pytest_argv_runs_the_whole_tree_or_exactly_the_selected_ids():
-    root = Path("/sb")
+def test_pytest_argv_runs_the_whole_tree_or_exactly_the_selected_ids(tmp_path):
+    root = tmp_path / "linked-tmp"
+    sandbox = tmp_path / "sandbox"
+    (sandbox / "core").mkdir(parents=True)
+    root.symlink_to(sandbox, target_is_directory=True)
     whole = gate.pytest_argv(root, (), 100)
     assert "scripts/tests" in whole and "--continue-on-collection-errors" in whole
-    assert whole[whole.index("--rootdir") + 1] == "/sb/core" and gate.PLUGIN_MODULE in whole
+    # pytest collects from the physical cwd. A symlink in --rootdir strips the
+    # file path from selected node IDs and merges fixture scopes across modules.
+    assert whole[whole.index("--rootdir") + 1] == str(sandbox.resolve() / "core")
+    assert gate.PLUGIN_MODULE in whole
     assert whole[whole.index("--timeout") + 1] == str(100 + gate.KILL_GRACE_S + gate.CAP_RUN_SLACK_S)
     picked = gate.pytest_argv(root, (FAILED_A, FAILED_B), 100)
     assert FAILED_A in picked and FAILED_B in picked and "scripts/tests" not in picked
