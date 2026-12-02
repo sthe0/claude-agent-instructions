@@ -4,7 +4,7 @@ description: Two successive static code readings each named a wrong fix site for
 type: reference
 schema: difficulty/v1
 generality: 0
-generalized_into: []
+generalized_into: [static-root-cause-chain-is-a-hypothesis]
 resolution_confirmed_by_user: "the0, r14 order agreement 2026-12-02 (root cause accepted as an observed mechanism, not a hypothesis)"
 refs: [a-fix-at-the-failing-site-leaves-siblings-of-the-same-form]
 created: 2026-12-03
