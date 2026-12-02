@@ -307,9 +307,10 @@ def resume_world(tmp_path, monkeypatch):
         monkeypatch.delenv(name, raising=False)
     monkeypatch.setenv("CLAUDE_CODE_SESSION_ID", "agentctl-test-session")
     config = tmp_path / "config"
-    skill = config / "skills" / "thinker"
-    skill.mkdir(parents=True)
-    (skill / "SKILL.md").write_text("# stub thinker skill for tests\n", encoding="utf-8")
+    for kind in ("thinker", "developer", "code-reviewer"):
+        skill = config / "skills" / kind
+        skill.mkdir(parents=True)
+        (skill / "SKILL.md").write_text(f"# stub {kind} skill for tests\n", encoding="utf-8")
     monkeypatch.setenv("HOME", str(tmp_path / "home"))
     monkeypatch.setenv("CLAUDE_CONFIG_DIR", str(config))
     monkeypatch.setenv("CLAUDE_AGENT_HOME", str(config))
@@ -334,7 +335,9 @@ class Dispatch:
         return EXECUTE_BRIEF in self.prompt
 
 
-def dispatch(monkeypatch, home, workdir) -> Dispatch:
+def dispatch(monkeypatch, home, workdir, *, kind: str = "developer", extra=()) -> Dispatch:
+    """One spawn of the stage's work (stage 1 is executed by `spawn:developer`); `kind` and
+    `extra` (more argv) let a test dispatch a review or a planning consult on the same stage."""
     spawn = reuse._load_spawn()
     prompts: list[str] = []
     real = spawn.assemble_prompt
@@ -352,7 +355,9 @@ def dispatch(monkeypatch, home, workdir) -> Dispatch:
     monkeypatch.setattr(spawn.proc_tree, "launch_supervised", launch)
     workdir.mkdir(parents=True, exist_ok=True)
     try:
-        rc = spawn.main(reuse._spawn_argv(home, workdir, reuse.STAGE))
+        argv = reuse._spawn_argv(home, workdir, reuse.STAGE)
+        argv[argv.index("--kind") + 1] = kind
+        rc = spawn.main(argv + list(extra))
     except reuse._Launched as launched:
         return Dispatch(reuse.Spawned(launched.cmd, launched.env, launched.cwd), prompts)
     raise AssertionError(f"setup: the spawn did not reach the launch (rc={rc})")
@@ -487,6 +492,100 @@ class TestResume:
             f"BEHAVIOUR: {situation}: the brief says execute={spawned.says_execute} while the engine "
             f"started={engine_started}")
         assert engine_started == (situation != "resumed-withdrawn")
+
+
+NOT_EXECUTORS = [
+    pytest.param("code-reviewer", (), id="code-reviewer"),
+    pytest.param("thinker", (), id="thinker"),
+    pytest.param("developer", ("--planning-only",), id="planning-only-developer"),
+]
+
+
+class TestOnlyTheExecutorIsHanded:
+    """The block starts a child on the stage's work, so only the spawn that carries the stage out
+    gets it: every route by which it reaches a child (first spawn, resume, the held block kept when
+    the parent is unreadable, `--prompt-only`, `--dry-run`) is read for the spawn's kind and its
+    `--planning-only` flag."""
+
+    @pytest.mark.parametrize("kind, extra", NOT_EXECUTORS)
+    def test_a_spawn_that_is_not_the_executors_work_gets_no_block_and_no_start(
+            self, kind, extra, resume_world, tmp_path, monkeypatch):
+        home, workdir = tmp_path / "home", tmp_path / "work"
+        hold_subplan(reuse._parent_session(home), reuse.PARENT)
+        spawned = dispatch(monkeypatch, home, workdir, kind=kind, extra=extra)
+        _path, _sha, _data, record = _read_exported(spawned.spawned.env[HANDOFF_ENV])
+        assert "approved_subplan" not in record
+        assert not spawned.says_execute
+        child_store = reuse._start_child_engine(monkeypatch, home, spawned.spawned)
+        assert not norm_handoff.started_approved(child_store.load(spawned.child))
+        assert child_store.load(spawned.child).node == Node.CLASSIFIED.value
+
+    def test_the_executors_work_spawn_still_gets_both(self, resume_world, tmp_path, monkeypatch):
+        home, workdir = tmp_path / "home", tmp_path / "work"
+        hold_subplan(reuse._parent_session(home), reuse.PARENT)
+        spawned = dispatch(monkeypatch, home, workdir)
+        record = _read_exported(spawned.spawned.env[HANDOFF_ENV])[3]
+        assert norm_handoff.approved_block(record) is not None and spawned.says_execute
+
+    @pytest.mark.parametrize("kind, extra", NOT_EXECUTORS + [pytest.param("developer", (), id="executor")])
+    def test_the_prompt_only_and_dry_run_routes_agree_with_the_launch(
+            self, kind, extra, resume_world, tmp_path, monkeypatch, capsys):
+        home, workdir = tmp_path / "home", tmp_path / "work"
+        hold_subplan(reuse._parent_session(home), reuse.PARENT)
+        workdir.mkdir()
+        spawn = reuse._load_spawn()
+        argv = reuse._spawn_argv(home, workdir, reuse.STAGE)
+        argv[argv.index("--kind") + 1] = kind
+        executes = kind == "developer" and not extra
+        assert (EXECUTE_BRIEF in spawn.assembled_prompt(argv + list(extra))) == executes
+        monkeypatch.setattr(spawn.shutil, "which", lambda *a, **k: "/usr/bin/claude")
+        assert spawn.main(argv + list(extra) + ["--dry-run"]) == 0
+        out = capsys.readouterr().out
+        assert (EXECUTE_BRIEF in out) == executes
+        assert ('"approved_subplan"' in out) == executes
+
+    @pytest.mark.parametrize("kind, extra", NOT_EXECUTORS)
+    def test_a_spawn_that_is_not_the_executor_leaves_the_started_child_alone(
+            self, kind, extra, resume_world, tmp_path, monkeypatch):
+        """The executor's started session is neither resumed by such a spawn (its start withdrawn
+        and its stages cleared) nor displaced as the stage's child: a re-dispatch of the executor
+        resumes it and says execute."""
+        home, workdir, first, child_store = started_child(monkeypatch, tmp_path)
+        before = child_store.load(first.child).to_dict()
+        other = dispatch(monkeypatch, home, workdir, kind=kind, extra=extra)
+        assert other.child != first.child
+        assert not other.says_execute
+        assert child_store.load(first.child).to_dict() == before
+        again = dispatch(monkeypatch, home, workdir)
+        assert again.child == first.child and again.says_execute
+        assert norm_handoff.started_approved(child_store.load(first.child))
+
+    @pytest.mark.parametrize("kind, extra", NOT_EXECUTORS)
+    def test_the_held_block_is_not_kept_for_such_a_spawn_when_the_parent_is_unreadable(
+            self, kind, extra, resume_world, tmp_path, monkeypatch):
+        _home, _workdir, first, child_store = started_child(monkeypatch, tmp_path)
+        prior = child_store.load(first.child)
+
+        def broken(*_a, **_k):
+            raise OSError("parent state unreadable")
+
+        monkeypatch.setattr(sub_plan, "read", broken)
+        keep = reuse._load_spawn().keep_held_block_when_parent_unreadable
+        record: dict = {}
+        keep(record, prior, reuse.PARENT, 1, child_store, hand_subplan=False)
+        assert record == {}, "an unreadable parent put the block on a spawn that is not the executor's"
+        keep(record, prior, reuse.PARENT, 1, child_store, hand_subplan=True)
+        assert norm_handoff.approved_block(record) is not None
+
+    def test_the_rule_names_the_kind_the_flag_and_the_stages_executor(self):
+        rule = reuse._load_spawn().hands_approved_subplan
+        assert rule("developer", False, "spawn:developer")
+        assert not rule("developer", True, "spawn:developer")
+        assert not rule("developer", False, "spawn:tech-writer")
+        assert not rule("developer", False, "in_thread")
+        assert not rule("developer", False, None)
+        assert not rule("code-reviewer", False, "spawn:code-reviewer")
+        assert not rule("thinker", False, "spawn:thinker")
 
 
 # --- departures of a started child ---------------------------------------------------------------

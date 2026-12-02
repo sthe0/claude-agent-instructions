@@ -2634,9 +2634,13 @@ def norm_handoff_record(
     store,
     workdir: "str | None" = None,
     permission_mode: "str | None" = None,
+    hand_subplan: bool = False,
 ) -> "dict | None":
     """The handoff record for the stage this spawn works for, or `None` when the
     session, its plan or the stage is unavailable (the spawn is then not linked).
+    `hand_subplan` puts the stage's approved sub-plan block on the record: only the spawn
+    that carries the stage out (`hands_approved_subplan`) is handed it, any other spawn on the
+    stage gets the record it always did.
     Writes nothing: the caller writes the record (`norm_handoff.write_record`) once the
     brief has assembled. Same in-process engine seam as
     `load_engine_stage_grants`; never touches the parent session's state file.
@@ -2677,8 +2681,17 @@ def norm_handoff_record(
         rule_patterns=resource_set["rule_patterns"],
         launch_dir=workdir or None,
         parent_level=len(state.plan_stack),
-        approved_subplan=_approved_subplan_for(state, stage_index, store),
+        approved_subplan=_approved_subplan_for(state, stage_index, store) if hand_subplan else None,
     )
+
+
+def hands_approved_subplan(kind: str, planning_only: bool, stage_executor: "str | None") -> bool:
+    """Whether a spawn of `kind` is the one that carries the stage out, and so is handed the stage's
+    approved sub-plan and starts executing it: the stage's own executor kind, in a work spawn. A
+    review spawn, a `--planning-only` consult and a kind the stage does not name execute nothing
+    of the stage; a block on their record would start them on the stage's work."""
+    return (kind not in REVIEW_KINDS and not planning_only
+            and stage_executor is not None and stage_executor == f"spawn:{kind}")
 
 
 def _approved_subplan_for(state, stage_index: int, store) -> "dict | None":
@@ -2694,15 +2707,16 @@ def _approved_subplan_for(state, stage_index: int, store) -> "dict | None":
 
 
 def keep_held_block_when_parent_unreadable(record: dict, prior, parent_session: str,
-                                           stage_index: int, store) -> None:
+                                           stage_index: int, store, *, hand_subplan: bool = True) -> None:
     """A re-dispatch of a child that started on the approved sub-plan, when the parent's records
     cannot be read now: the child's adopted block stays what it was (written into the fresh
     record), because an unreadable parent says nothing about the approval -- unlike a parent that
     reads and holds no approved record, whose record carries no block and so withdraws the start.
-    Changes `record` in place; a child that did not start approved, or a readable parent, leaves it."""
+    Changes `record` in place; a child that did not start approved, a readable parent, or a spawn
+    that is not handed the block (`hand_subplan` false) leaves it."""
     from agentctl import sub_plan
 
-    if not norm_handoff.started_approved(prior):
+    if not hand_subplan or not norm_handoff.started_approved(prior):
         return
     try:
         sub_plan.read(store.load(parent_session), stage_index, store)
@@ -3741,6 +3755,7 @@ def _main(argv: list[str] | None, prompt_only: bool) -> "int | str":
     # (ADR-0010 § Amendment) turns it off; off is the same unlinked path a failed record takes.
     handoff_record: "dict | None" = None
     handoff_store = None
+    hand_subplan = False
     names_a_stage = bool(args.session) and args.stage_index is not None
     if names_a_stage and not child_contour_linking_enabled(constants=constants):
         print(
@@ -3752,10 +3767,13 @@ def _main(argv: list[str] | None, prompt_only: bool) -> "int | str":
         from agentctl.store import FileStateStore
 
         handoff_store = FileStateStore(args.state_root) if args.state_root is not None else FileStateStore()
+        hand_subplan = hands_approved_subplan(
+            args.kind, bool(getattr(args, "planning_only", False)), executor_of_stage(handoff_store, args.session, args.stage_index))
         try:
             handoff_record = norm_handoff_record(
                 args.session, args.stage_index, args.kind, depth_next, engine_grants,
                 store=handoff_store, workdir=workdir, permission_mode=permission_mode,
+                hand_subplan=hand_subplan,
             )
         except Exception as exc:
             print(f"warning: norm handoff unavailable, spawning unlinked: {exc}", file=sys.stderr)
@@ -3785,10 +3803,17 @@ def _main(argv: list[str] | None, prompt_only: bool) -> "int | str":
     )
     resumed_transcript: "Path | None" = None
     resumed_state = None
+    leaves_started_child = (
+        resumed is not None and not hand_subplan and norm_handoff.started_approved(resumed[2]))
+    if leaves_started_child:
+        # A spawn that is not the stage's executor never continues, withdraws the start of or
+        # takes over the child record of the executor's started session.
+        resumed = None
     if resumed is not None:
         own_session, resumed_transcript, resumed_state = resumed
         keep_held_block_when_parent_unreadable(
-            handoff_record, resumed_state, args.session, args.stage_index, handoff_store)
+            handoff_record, resumed_state, args.session, args.stage_index, handoff_store,
+            hand_subplan=hand_subplan)
     else:
         own_session = str(uuid.uuid4()) if child_linked else None
     child_starts = child_linked and norm_handoff.child_starts_approved(handoff_record, resumed_state)
@@ -3917,7 +3942,7 @@ def _main(argv: list[str] | None, prompt_only: bool) -> "int | str":
             child_settings = settings_for(False)
             if child_settings is None:
                 return 2
-    if child_linked and not args.dry_run:
+    if child_linked and not args.dry_run and not leaves_started_child:
         try:
             norm_handoff.write_child_session(
                 handoff_store.root, args.session, args.stage_index,
