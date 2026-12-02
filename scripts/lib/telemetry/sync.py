@@ -907,6 +907,8 @@ def run(session: "str | None" = None, budget_s: "float | None" = None) -> dict:
     stems = sorted(stems, key=lambda s: s != session)
 
     committed, deferred, retried = [], [], []
+    runner = store.CheckpointRunner()
+    runner.start_if_active()
 
     def commit_replayed(stem, result):
         if _commit_due(stem, result["inserted"], begun, session, skipped):
@@ -933,9 +935,12 @@ def run(session: "str | None" = None, budget_s: "float | None" = None) -> dict:
             _spawn_retry(stem, begun, session)
             retried.append(stem)
     finally:
-        _write_sync_end(begun, kind, committed=len(committed), deferred=len(deferred), retries=len(retried))
+        passes = runner.stop()
+        _write_sync_end(begun, kind, committed=len(committed), deferred=len(deferred), retries=len(retried),
+                        checkpoint_passes=passes)
     return {"kind": kind, "visited": stems, "committed": committed, "deferred": deferred, "retried": retried,
-            "unattached": filed["unattached"], "tokens": collected, NO_TIME_ROWS: skipped[NO_TIME_ROWS]}
+            "unattached": filed["unattached"], "tokens": collected, NO_TIME_ROWS: skipped[NO_TIME_ROWS],
+            "checkpoint_passes": passes}
 
 
 def _materialize_recording_failure(sessions: "list[str]") -> dict:
@@ -967,9 +972,12 @@ def _write_sync_end(begun: datetime, kind: str, **counts) -> None:
     write transaction this sync held (store.reset_lock_hold() at its start), measured before this
     row's own write. The hold names this sync's own in-transaction work only: each BEGIN IMMEDIATE
     is timed from the moment it returns, so the wait a queued BEGIN spends on another writer's lock
-    stays outside it. The acceptance bound (5000 ms) judges that work, and
-    store.WAL_AUTOCHECKPOINT_PAGES bounds a COMMIT's checkpoint pass — on the live record the
-    dominant such work — so it cannot stretch a hold past the bound by size alone."""
+    stays outside it. The acceptance bound (5000 ms) judges that work; since PR 12 the checkpoint
+    pass is no longer part of it — the in-COMMIT pass is off (store.WAL_AUTOCHECKPOINT_PAGES = 0)
+    and the checkpoint runner runs PRAGMA wal_checkpoint(PASSIVE) outside every transaction, at
+    least once per store.CHECKPOINT_PERIOD_S while a sync runs and once at its stop — so a pass
+    cannot stretch a hold at all. The row also carries `checkpoint_passes`, the passes the runner
+    made during this sync (at least one on a healthy record: stop() always runs one final pass)."""
     fields = {"kind": kind, "trigger_start": _iso(begun), "max_lock_hold_ms": store.max_lock_hold_ms(), **counts}
     _write_own(SYNC_END, fields)
 
@@ -1036,6 +1044,8 @@ def run_retry(stem: str, parent_begun: str, parent_session: "str | None" = None)
 
 def _retry_holding_lock(stem: str, begun: datetime, session: "str | None") -> dict:
     store.reset_lock_hold()
+    runner = store.CheckpointRunner()
+    runner.start_if_active()
     skipped = {NO_TIME_ROWS: 0}
     ceiling = begun + timedelta(seconds=RETRY_CEILING_S)
     outcome, inserted, attempts, committed = "ceiling", 0, 0, False
@@ -1060,6 +1070,8 @@ def _retry_holding_lock(stem: str, begun: datetime, session: "str | None") -> di
             _sleep(wait)
             wait = min(wait * 2, BACKOFF_MAX_S)
     finally:
-        _write_sync_end(begun, "retry", committed=int(committed), attempts=attempts)
+        passes = runner.stop()
+        _write_sync_end(begun, "retry", committed=int(committed), attempts=attempts,
+                        checkpoint_passes=passes)
     return {"kind": "retry", "stem": stem, "outcome": outcome, "attempts": attempts, "committed": committed,
             "inserted": inserted}

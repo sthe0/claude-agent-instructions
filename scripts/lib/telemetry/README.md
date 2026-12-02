@@ -104,12 +104,16 @@ is timed from the moment it returns to its COMMIT or ROLLBACK, so the load-depen
 a queued BEGIN spends on another writer's lock stays outside the number, and the 5000 ms
 acceptance bound (`store.max_lock_hold_ms` per sync window, reset at each sync's start,
 reported on its `sync.end`) judges the work a sync does inside the lock, never the queue
-before it. The in-transaction cost the bound is held against is itself bounded: every
-writable connection sets `PRAGMA wal_autocheckpoint` to
-`store.WAL_AUTOCHECKPOINT_PAGES` (200 pages, ~800 KiB at 4 KiB pages) instead of SQLite's
-default 1000, so a COMMIT's checkpoint pass — on the live record the dominant inner cost
-of a sync (fsync of a multi-MiB pass on the 6.2 GB record, amplified by a near-full disk)
-— cannot stretch a hold past the bound by size alone.
+before it. Since PR 12 the checkpoint pass is out of that work entirely: every writable
+connection sets `PRAGMA wal_autocheckpoint` to `store.WAL_AUTOCHECKPOINT_PAGES` (0 — the
+in-COMMIT pass is off, and the pragma carries the constant, so no connection falls back to
+SQLite's default), and the checkpoint runner (`store.CheckpointRunner`, started by every
+sync and retry) runs `PRAGMA wal_checkpoint(PASSIVE)` on a connection of its own, outside
+every write transaction, at least once per `store.CHECKPOINT_PERIOD_S` (1 s) while a sync
+runs and once more when it stops — so a pass cannot stretch a hold at all, and the WAL is
+still bounded: the backlog a sync's writes leave is copied into the record within the
+period after they end. Each `sync.end` carries `checkpoint_passes`, the passes the runner
+made (at least one on a healthy record).
 
 **Export, merge and round trip** (`portability.py`). `telemetry.py export --out F [--with-text]`
 writes a gzip JSON-lines file, created 0600, from the record opened read-only: a header (origin,
