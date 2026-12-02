@@ -30,6 +30,8 @@ CREDENTIAL_ENV = "A3_STUB_KEY"
 INSTALL_TIMEOUT_S = 120
 LAUNCH_TIMEOUT_S = 150
 
+SUPPORT_KIND = "skill-support"
+
 Member = tuple[int, str, str]
 
 
@@ -55,7 +57,8 @@ def seeded_members() -> list[Member]:
     for index in range(len(LAYER_NAMES) + 1):
         members += [(index, "rules", "CLAUDE.md"), (index, "memory-index", "MEMORY.md"),
                     (index, "skill", f"a3-skill-l{index}"), (index, "skill", f"specializations/a3-role-l{index}"),
-                    (index, "agent", f"a3-agent-l{index}.md")]
+                    (index, "agent", f"a3-agent-l{index}.md"),
+                    (index, SUPPORT_KIND, f"specializations/_shared/a3-support-l{index}.md")]
     return members
 
 
@@ -77,6 +80,8 @@ def marker_files() -> dict[str, str]:
         agent = f"a3-agent-l{index}.md"
         marker = member_marker(index, "agent", agent)
         files[f"{base}/agents/{agent}"] = f"---\nname: a3-agent-l{index}\ndescription: {marker}\n---\n{marker}\n"
+        support = f"specializations/_shared/a3-support-l{index}.md"
+        files[f"{base}/skills/{support}"] = member_marker(index, SUPPORT_KIND, support) + "\n"
     return files
 
 
@@ -173,10 +178,28 @@ def member_key(member: dict) -> Member:
 
 def members_seen(text: str, members: list[dict]) -> dict[str, bool]:
     """Per seeded member of the manifest, whether its marker is in ``text``; keyed ``L<layer>:<kind>:<name>``.
-    A member the world did not seed (a real Core skill of the copied agent home) is not a member of this check."""
+    A member the world did not seed (a real Core skill of the copied agent home) is not a member of this check,
+    and neither is a support file: the model reads one on demand through its file tools, so the first chat
+    request holds no marker of it (``support_carried`` checks that the view carries it)."""
     seeded = set(seeded_members())
     return {f"L{layer}:{kind}:{name}": member_marker(layer, kind, name) in text
-            for layer, kind, name in map(member_key, members) if (layer, kind, name) in seeded}
+            for layer, kind, name in map(member_key, members)
+            if (layer, kind, name) in seeded and kind != SUPPORT_KIND}
+
+
+def support_carried(integration: Path, members: list[dict]) -> dict[str, bool]:
+    """Per seeded support file of the manifest, whether the installed view holds it, byte-equal to its source;
+    keyed ``L<layer>:<kind>:<name>``."""
+    seeded = set(seeded_members())
+    view = Path(integration) / "config-dir"
+    out = {}
+    for member in members:
+        if member["kind"] != SUPPORT_KIND or member_key(member) not in seeded:
+            continue
+        copy, source = view / member["view"], Path(member["source"])
+        out[f"L{member['layer']}:{member['kind']}:{member['name']}"] = (
+            copy.is_file() and source.is_file() and copy.read_bytes() == source.read_bytes())
+    return out
 
 
 def members_missing(members: list[dict]) -> list[str]:

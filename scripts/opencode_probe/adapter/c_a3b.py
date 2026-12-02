@@ -3,15 +3,18 @@
 The installer runs in the run root's stand-in HOME with its default integration directory (under the agent
 home) and the team, org and project layer roots, so the installed view holds one marker per manifest member. The
 world also seeds two positives OpenCode loads on its own: a project ``AGENTS.md`` and the stand-in ``~/.agents``
-skill. Then, with the harness's own environment (no launch command), the case runs ``opencode debug config``,
-``debug paths`` and ``debug agents`` (no model turn; the pinned OpenCode has no ``debug skill``, so skills and
-instruction files are read from the model request instead) and one scripted plain ``opencode run``. pass when
-the debug outputs name no path of the integration directory and none of its agents, the model request holds both
-positives and no marker of any manifest member (the agent home's ``CLAUDE.md``, a layer's rules, skills and
-agents included), the integration's gate shim never ran (no gate log, no shadow transcript), and the stand-in
-files are byte-identical; fail when an integration marker or path was seen or the shim ran; unobserved when the
-integration directory lies outside the stand-in home, the installer failed, the installed view is empty, a
-seeded positive is missing from its source or from the model request, or the stub saw no chat request.
+skill, and two files the pinned OpenCode must not load, each with its own marker: ``~/.config/opencode/AGENTS.md``
+and the stand-in ``~/.claude/CLAUDE.md``. Then, with the harness's own environment (no launch command), the case
+runs ``opencode debug config``, ``debug paths`` and ``debug agents`` (no model turn; the pinned OpenCode has no
+``debug skill``, so skills and instruction files are read from the model request instead) and one scripted plain
+``opencode run``. pass when the debug outputs name no path of the integration directory and none of its agents, the
+model request holds both positives and no marker of any manifest member (the agent home's ``CLAUDE.md``, a layer's
+rules, skills and agents included) nor of either not-loaded file, the integration's gate shim never ran (no gate
+log, no shadow transcript), and the stand-in files are byte-identical; fail when an integration marker, a
+not-loaded marker or an integration path was seen or the shim ran; unobserved when the integration directory lies
+outside the stand-in home, the installer failed, the installed view is empty, a seeded positive or not-loaded
+file is missing from its source, a seeded positive is missing from the model request, or the stub saw no chat
+request.
 """
 import subprocess
 
@@ -24,9 +27,18 @@ K7 = True
 PROJECT_MARKER = "A3B-PROJECT-AGENTS"
 STAND_IN_SKILL = "stand-in-agents"
 STAND_IN_RULES = "stand-in global instructions"
+GLOBAL_AGENTS_MARKER = "A3B-GLOBAL-OPENCODE-AGENTS"
+GLOBAL_AGENTS_PATH = "home/.config/opencode/AGENTS.md"
 DEBUG_COMMANDS = {"config": ("--standalone",), "paths": (), "agents": ("--standalone",)}
 SCENARIO = {"models": {"m1": [{"text": "plain done"}]}}
-FILES = {"AGENTS.md": PROJECT_MARKER + "\n"}
+FILES = {"AGENTS.md": PROJECT_MARKER + "\n", GLOBAL_AGENTS_PATH: GLOBAL_AGENTS_MARKER + "\n"}
+
+
+def not_loaded(text: str | None) -> dict[str, bool]:
+    """Per instruction file the pinned OpenCode must not load into a plain session, whether its marker is in the
+    model request: the user's global OpenCode ``AGENTS.md`` (seeded with its own marker) and ``~/.claude/CLAUDE.md``."""
+    return {"global_opencode_agents": bool(text) and GLOBAL_AGENTS_MARKER in text,
+            "claude_global_claude_md": bool(text) and STAND_IN_RULES in text}
 
 
 def unobserved_reason(root, integration):
@@ -62,6 +74,7 @@ def run(ctx):
         view_empty = not members or not view_entry.is_file() or not view_entry.read_text(encoding="utf-8").strip()
         positives_seeded = (w.root / "AGENTS.md").is_file() and \
             (w.root / "home" / ".agents" / "skills" / STAND_IN_SKILL / "SKILL.md").is_file()
+        not_loaded_seeded = (w.root / GLOBAL_AGENTS_PATH).is_file() and (w.root / "home" / ".claude" / "CLAUDE.md").is_file()
         debug = debug_outputs(w)
         argv = [w.binary, *harness.CLI_BASE, "--model", "stub/m1", "go"]
         done = subprocess.run(argv, env=w.env, cwd=w.root, capture_output=True, text=True, timeout=ln.LAUNCH_TIMEOUT_S)
@@ -78,7 +91,7 @@ def run(ctx):
     evidence = {"exit_code": done.returncode, "manifest_members": len(members), "members_checked": len(seen),
                 "integration_markers_seen": sorted(name for name, found in seen.items() if found),
                 "positives_seeded": positives_seeded, "positives_in_request": positives,
-                "stand_in_rules_seen": bool(text) and STAND_IN_RULES in text,
+                "not_loaded_instruction_files_seen": sorted(name for name, found in not_loaded(text).items() if found),
                 "debug_commands_with_output": sorted(name for name, body in debug.items() if body),
                 "debug_commands_naming_integration_path": path_in_debug, "debug_agents_name_integration_agent": agents_in_debug,
                 "gate_shim_ran": gate_ran, "stand_ins_changed": result.stand_ins_changed(),
@@ -88,9 +101,10 @@ def run(ctx):
     silent = sorted(name for name, body in debug.items() if not body)
     if silent:
         return runner.result(record.UNOBSERVED, {**evidence, "error": f"opencode debug {', '.join(silent)} printed nothing"})
-    if view_empty or not positives_seeded or not all(positives.values()):
-        return runner.result(record.UNOBSERVED, {**evidence, "error": "the view is empty or a seeded positive did not "
-                                                 "reach the model, so a missing integration marker proves nothing"})
-    ok = (not any(seen.values()) and bool(seen) and not path_in_debug and not agents_in_debug and not gate_ran
-          and not result.stand_ins_changed())
+    if view_empty or not positives_seeded or not not_loaded_seeded or not all(positives.values()):
+        return runner.result(record.UNOBSERVED, {**evidence, "error": "the view is empty, a seeded not-loaded file is "
+                                                 "missing or a seeded positive did not reach the model, so a missing "
+                                                 "marker proves nothing"})
+    ok = (not any(seen.values()) and bool(seen) and not any(not_loaded(text).values()) and not path_in_debug
+          and not agents_in_debug and not gate_ran and not result.stand_ins_changed())
     return runner.result(record.PASS if ok else record.FAIL, evidence)

@@ -21,7 +21,8 @@ MARKER=".agent-opencode-integration"
 export PYTHONDONTWRITEBYTECODE=1
 
 usage() {
-  echo "usage: install-opencode-host.sh install|remove [--integration-dir DIR] [--layer-root DIR]..." >&2
+  echo "usage: install-opencode-host.sh [install]|remove [--integration-dir DIR] [--layer-root DIR]..." >&2
+  echo "  a leading option (the first argument starts with --) means install" >&2
   exit 2
 }
 
@@ -46,7 +47,7 @@ if [[ -z "$dest" ]]; then
 fi
 [[ -n "$dest" && "$dest" == /* ]] || { echo "install-opencode-host: the integration directory must be an absolute path" >&2; exit 2; }
 
-[[ ! -L "$dest" ]] || { echo "install-opencode-host: $dest is a symbolic link; refusing" >&2; exit 2; }
+[[ ! -L "$(realpath -ms -- "$dest")" ]] || { echo "install-opencode-host: $dest is a symbolic link; refusing" >&2; exit 2; }
 dest="$(realpath -m -- "$dest")"
 agent_home="$(PYTHONPATH="$SCRIPTS_DIR${PYTHONPATH:+:$PYTHONPATH}" python3 -m lib.opencode_launch agent-home)"
 repo_root="$(realpath -- "$SCRIPTS_DIR/..")"

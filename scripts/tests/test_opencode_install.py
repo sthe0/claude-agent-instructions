@@ -61,6 +61,7 @@ def test_install_only_writes_integration_dir(world):
 def test_a_leading_option_without_a_verb_installs_and_a_bare_call_does_not(world):
     bare = world.run(["bash", str(ow.INSTALLER)])
     assert bare.returncode == 2 and "usage" in bare.stderr
+    assert "a leading option" in bare.stderr and "means install" in bare.stderr
     assert not world.integration.exists()
     done = world.run(["bash", str(ow.INSTALLER), "--integration-dir", str(world.integration)])
     assert done.returncode == 0, done.stderr
@@ -385,7 +386,7 @@ def test_installer_refuses_the_filesystem_root(world):
     before = ow.digest_tree(world.root, skip=(world.records,))
     done = world.run(["bash", str(ow.INSTALLER), "install", "--integration-dir", "/"])
     refused(done, before, world)
-    assert "refusing" in done.stderr
+    assert "is, or contains" in done.stderr
 
 
 def test_installer_refuses_a_non_empty_directory_it_did_not_make(world):
@@ -406,8 +407,9 @@ def test_installer_installs_into_an_empty_existing_directory(world):
     assert (empty / ".agent-opencode-integration").is_file()
 
 
+@pytest.mark.parametrize("spelling", ["", "/", "/."])
 @pytest.mark.parametrize("command", ["install", "remove"])
-def test_installer_refuses_a_symbolic_link_destination(world, command):
+def test_installer_refuses_a_symbolic_link_destination(world, command, spelling):
     target = world.root / "target"
     target.mkdir()
     (target / ".agent-opencode-integration").write_text("planted\n", encoding="utf-8")
@@ -415,7 +417,7 @@ def test_installer_refuses_a_symbolic_link_destination(world, command):
     link = world.root / "link"
     link.symlink_to(target)
     before = ow.digest_tree(world.root, skip=(world.records,))
-    done = world.run(["bash", str(ow.INSTALLER), command, "--integration-dir", str(link)])
+    done = world.run(["bash", str(ow.INSTALLER), command, "--integration-dir", f"{link}{spelling}"])
     assert done.returncode == 2, (done.stdout, done.stderr)
     assert "symbolic link" in done.stderr
     assert ow.digest_tree(world.root, skip=(world.records,)) == before
@@ -565,9 +567,10 @@ def test_a_single_call_argv_reaches_the_launch_with_the_single_call_agent(world,
     assert recorded[recorded.index("--model") + 1] == "stub/m1"
 
 
+@pytest.mark.opencode_credential
 @pytest.mark.skipif(os.environ.get("AGENT_OPENCODE_CREDENTIAL_TESTS") != "1",
                     reason="runs against this machine's real provider settings: set AGENT_OPENCODE_CREDENTIAL_TESTS=1")
-def test_preflight_against_the_per_machine_provider():
+def test_preflight_against_per_machine_provider():
     """The credential convention as this machine has it: a provider resolves and the credential check passes.
     Reads the settings and names no value."""
     assert opencode_env.provider_config() is not None
@@ -633,6 +636,25 @@ def test_probe_member_seen_only_with_its_own_marker(seeded_layers):
     assert not any(ln.members_seen("", members).values())
 
 
+def test_probe_support_file_is_checked_in_the_view_and_not_by_a_model_marker(seeded_layers):
+    world, integration = seeded_layers
+    layers = [item for layer in ln.layer_roots(world.root) for item in ("--layer-root", str(layer))]
+    built = subprocess.run([sys.executable, str(ow.REPO / "scripts" / "opencode-view.py"), "build",
+                            "--integration-dir", str(integration), *layers],
+                           env={**world.env, "PYTHONPATH": str(ow.REPO / "scripts")},
+                           capture_output=True, text=True, timeout=120)
+    assert built.returncode == 0, built.stderr
+    members = ln.manifest(world, integration)
+    carried = ln.support_carried(integration, members)
+    assert sorted(carried) == [f"L{index}:skill-support:specializations/_shared/a3-support-l{index}.md"
+                               for index in range(len(ln.LAYER_NAMES) + 1)]
+    assert all(carried.values())
+    assert not any("skill-support" in name for name in ln.members_seen("", members))
+    (integration / "config-dir" / "skills" / "specializations" / "_shared" / "a3-support-l2.md").unlink()
+    lost = ln.support_carried(integration, members)
+    assert [name for name, found in lost.items() if not found] == ["L2:skill-support:specializations/_shared/a3-support-l2.md"]
+
+
 def test_probe_markers_are_distinct_per_member():
     markers = [ln.member_marker(*key) for key in ln.seeded_members()]
     assert len(set(markers)) == len(markers)
@@ -654,6 +676,18 @@ def test_a3_scenario_runs_the_engine_classify_through_the_shell():
     assert any("agentctl-cli.py classify" in command and c_a3.SESSION in command for command in commands)
 
 
+def test_a3b_requires_both_not_loaded_markers_absent():
+    assert c_a3b.GLOBAL_AGENTS_PATH in c_a3b.FILES
+    assert c_a3b.FILES[c_a3b.GLOBAL_AGENTS_PATH].strip() == c_a3b.GLOBAL_AGENTS_MARKER
+    assert c_a3b.GLOBAL_AGENTS_MARKER != c_a3b.STAND_IN_RULES
+    assert not any(c_a3b.not_loaded("nothing of either").values())
+    only_global = c_a3b.not_loaded(f"x {c_a3b.GLOBAL_AGENTS_MARKER} y")
+    assert only_global == {"global_opencode_agents": True, "claude_global_claude_md": False}
+    only_claude = c_a3b.not_loaded(f"x {c_a3b.STAND_IN_RULES} y")
+    assert only_claude == {"global_opencode_agents": False, "claude_global_claude_md": True}
+    assert not any(c_a3b.not_loaded(None).values())
+
+
 def test_a3b_debug_calls_are_the_ones_opencode_2_3_2_accepts():
     assert set(c_a3b.DEBUG_COMMANDS) == {"config", "paths", "agents"}
     assert c_a3b.DEBUG_COMMANDS["paths"] == ()
@@ -664,7 +698,9 @@ def test_adapter_subject_files_include_launch_path():
     named = set(adapter.SUBJECT_FILES)
     for path in ("scripts/opencode-launchers.sh", "scripts/install-opencode-host.sh", "scripts/opencode-view.py",
                  "scripts/lib/opencode_launch.py", "scripts/lib/opencode_host_config.py",
-                 "scripts/lib/opencode_env.py", "integrations/opencode/config.template.json"):
+                 "scripts/lib/opencode_env.py", "scripts/lib/opencode_spawn.py",
+                 "scripts/agentctl/cli_session.py", "scripts/agentctl/cli_plan.py",
+                 "integrations/opencode/config.template.json"):
         assert path in named
         assert (ow.REPO / path).is_file()
 

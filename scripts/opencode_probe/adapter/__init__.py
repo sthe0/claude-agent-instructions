@@ -11,14 +11,21 @@ SUBJECT_FILES = [
     "scripts/lib/git_cwd.py",
     "scripts/lib/shell_tokens.py",
     "scripts/lib/engine_session_binding.py",
+    # The bind path A3 drives: `start` binds in cli_session.py, `classify` in cli_plan.py, the binding store
+    # that saves each verb's state is in cli_common.py, and the rule is in runtime_host.py. agentctl/cli.py
+    # (verb dispatch and the `--host` flag) and state.py (the host_binds field) carry no bind decision, so a
+    # change there that moved one would be a change of one of these four files.
     "scripts/agentctl/runtime_host.py",
     "scripts/agentctl/cli_common.py",
+    "scripts/agentctl/cli_session.py",
+    "scripts/agentctl/cli_plan.py",
     "scripts/opencode-launchers.sh",
     "scripts/install-opencode-host.sh",
     "scripts/opencode-view.py",
     "scripts/lib/opencode_env.py",
     "scripts/lib/opencode_host_config.py",
     "scripts/lib/opencode_launch.py",
+    "scripts/lib/opencode_spawn.py",
     "integrations/opencode/config.template.json",
     "scripts/verify-layout-contract.sh",
     "scripts/canon_writers.toml",

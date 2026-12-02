@@ -26,7 +26,10 @@ each `--layer-root` after it (a team, org or project root: its `CLAUDE.md`, `ski
   skills  `skills/<name>/**` for each directory that holds a `SKILL.md` (at any depth: `skills/specializations/
           <role>` is the skill `specializations/<role>`); a later layer's skill of the same name replaces the
           earlier one whole
-  agents  `agents/<name>.md` (not `README.md`), as an OpenCode subagent with the same description and body
+  support the other files below `skills/` that sit in no skill directory (`skills/specializations/_shared/*`,
+          which each specialist's `SKILL.md` links to), copied with their path; a later layer's file of the same
+          path replaces the earlier one
+  agents `agents/<name>.md` (not `README.md`), as an OpenCode subagent with the same description and body
 
 Nothing here is tracked in a repository: the view lives only under the integration directory. `check` exits 0
 when the directory equals what `build` would write, else 1 and names each missing, extra or changed file.
@@ -117,6 +120,25 @@ def skill_files(layer: Path) -> dict[str, dict[str, bytes]]:
     return found
 
 
+def support_files(layer: Path) -> dict[str, bytes]:
+    """The bytes of every regular file below `skills/` that sits in no skill directory, keyed by its path below
+    `skills/` (`specializations/_shared/marker-protocol.md`, which each specialist's `SKILL.md` links to). The model
+    reads them on demand through its file tools, so they carry no marker in the first request; a later layer's file
+    of the same path replaces the earlier one."""
+    root = layer / "skills"
+    if not root.is_dir():
+        return {}
+    skill_dirs = {marker.parent for marker in root.rglob("SKILL.md")}
+    found = {}
+    for path in sorted(root.rglob("*")):
+        relative = path.relative_to(root)
+        if (not path.is_file() or SKIPPED_DIRS & set(relative.parts) or path.name.endswith(SKIPPED_SUFFIXES)
+                or skill_dirs & set(path.parents)):
+            continue
+        found[relative.as_posix()] = path.read_bytes()
+    return found
+
+
 def subagent_text(source: str) -> str:
     """An OpenCode subagent file from a Claude agent file: the description and the body, mode subagent."""
     match = FRONTMATTER.match(source)
@@ -137,16 +159,20 @@ def agent_files(layer: Path) -> dict[str, str]:
 def render(layers: list[Path]) -> dict[str, bytes]:
     """The whole view as relative path -> bytes."""
     skills: dict[str, dict[str, bytes]] = {}
+    support: dict[str, bytes] = {}
     agents: dict[str, str] = {}
     entries = []
     for layer in layers:
         entries.append(entry_text(layer))
         skills.update(skill_files(layer))
+        support.update(support_files(layer))
         agents.update(agent_files(layer))
     view = {VIEW_ENTRY: "\n".join(part for part in entries if part).encode("utf-8")}
     for name, files in skills.items():
         for relative, data in files.items():
             view[f"skills/{name}/{relative}"] = data
+    for relative, data in support.items():
+        view[f"skills/{relative}"] = data
     for name, text in agents.items():
         view[f"agents/{name}"] = text.encode("utf-8")
     return view
@@ -154,12 +180,15 @@ def render(layers: list[Path]) -> dict[str, bytes]:
 
 def manifest(layers: list[Path]) -> list[dict]:
     """Every source file the view carries, one member per file: `kind` (rules, import, memory-index, skill,
-    agent), `layer` (index into `layers`), `name`, `source`, and `view` (the path in the view that carries
-    it, relative to the view directory). A skill or agent a later layer replaces is not a member."""
+    skill-support, agent), `layer` (index into `layers`), `name`, `source`, and `view` (the path in the view that
+    carries it, relative to the view directory). A skill, support file or agent a later layer replaces is not a
+    member."""
     members: list[dict] = []
     owner: dict[str, int] = {}
     for index, layer in enumerate(layers):
         for name in skill_files(layer):
+            owner[f"skills/{name}"] = index
+        for name in support_files(layer):
             owner[f"skills/{name}"] = index
         for name in agent_files(layer):
             owner[f"agents/{name}"] = index
@@ -181,6 +210,10 @@ def manifest(layers: list[Path]) -> list[dict]:
                 members.append({"kind": "skill", "layer": index, "name": name,
                                 "source": str(layer / "skills" / name / "SKILL.md"),
                                 "view": f"skills/{name}/SKILL.md"})
+        for name in support_files(layer):
+            if owner[f"skills/{name}"] == index:
+                members.append({"kind": "skill-support", "layer": index, "name": name,
+                                "source": str(layer / "skills" / name), "view": f"skills/{name}"})
         for name in agent_files(layer):
             if owner[f"agents/{name}"] == index:
                 members.append({"kind": "agent", "layer": index, "name": name, "source": str(layer / "agents" / name),

@@ -34,8 +34,24 @@ def ambient(monkeypatch):
 
 
 def bound_on_claude(root="root-A") -> SessionState:
+    """A task begun by a Claude Code root: it stamps CLAUDE_CODE_SESSION_ID, so claude is the ambient host."""
     state = SessionState(session_id=SESSION, task_id=TASK)
-    runtime_host.bind_runtime_host(state, HOST_CLAUDE, require=True, root_session_id=root)
+    os.environ["CLAUDE_CODE_SESSION_ID"] = "claude-a"
+    try:
+        runtime_host.bind_runtime_host(state, HOST_CLAUDE, require=True, root_session_id=root)
+    finally:
+        os.environ.pop("CLAUDE_CODE_SESSION_ID", None)
+    return state
+
+
+def bound_explicitly_on_cursor(root="root-A") -> SessionState:
+    """A Claude Code root that chose `--host cursor` against its own harness."""
+    state = SessionState(session_id=SESSION, task_id=TASK)
+    os.environ["CLAUDE_CODE_SESSION_ID"] = "claude-a"
+    try:
+        runtime_host.bind_runtime_host(state, "cursor", require=True, root_session_id=root)
+    finally:
+        os.environ.pop("CLAUDE_CODE_SESSION_ID", None)
     return state
 
 
@@ -85,6 +101,7 @@ def test_takeover_through_engine_and_real_quality_row_writer_marks_mixed(tmp_pat
     monkeypatch.setattr(cli_final, "TASK_QUALITY_LOG", quality)
 
     monkeypatch.setenv("AGENTCTL_HARNESS_SESSION_ID", "root-A")
+    monkeypatch.setenv("CLAUDE_CODE_SESSION_ID", "root-A")
     store_a = _BindingStore("root-A", SESSION)
     cli.cmd_start(ns(session=SESSION, task=TASK, goal="g", done_criterion="dc", criterion_type="measurable",
                      recursion_depth=0, host=HOST_CLAUDE), store=store_a)
@@ -97,6 +114,7 @@ def test_takeover_through_engine_and_real_quality_row_writer_marks_mixed(tmp_pat
     cli.cmd_approve(ns(session=SESSION, by="user"), store=store_a)
     assert FileStateStore(tmp_path / "states").load(SESSION).runtime_host == HOST_CLAUDE
 
+    monkeypatch.delenv("CLAUDE_CODE_SESSION_ID")
     monkeypatch.setenv("AGENTCTL_RUNTIME_HOST", HOST_OPENCODE)
     monkeypatch.setenv("AGENTCTL_HARNESS_SESSION_ID", "root-B")
     store_b = _BindingStore("root-B", SESSION)
@@ -219,6 +237,57 @@ def test_depth_zero_root_may_take_over():
     state = bound_on_claude()
     take_over(state, root="root-B", AGENTCTL_RUNTIME_HOST="opencode", AGENT_RECURSION_DEPTH="0")
     assert state.runtime_host == HOST_OPENCODE
+
+
+def test_each_bind_records_the_host_its_own_process_named():
+    claude = bound_on_claude()
+    assert (claude.host_binds[0]["host"], claude.host_binds[0]["ambient_host"]) == (HOST_CLAUDE, HOST_CLAUDE)
+    cursor = bound_explicitly_on_cursor()
+    assert (cursor.host_binds[0]["host"], cursor.host_binds[0]["ambient_host"]) == ("cursor", HOST_CLAUDE)
+
+
+def test_explicit_cross_host_binding_survives_a_new_claude_root():
+    state = bound_explicitly_on_cursor()
+    take_over(state, root="root-B", CLAUDE_CODE_SESSION_ID="claude-b")
+    assert state.runtime_host == "cursor"
+    assert [b["host"] for b in state.host_binds] == ["cursor", "cursor"]
+
+
+def test_explicit_cross_host_binding_survives_a_new_claude_root_saving_through_the_binding_store(
+        tmp_path, monkeypatch):
+    from agentctl import store as store_module
+    from agentctl.cli_common import _BindingStore
+
+    monkeypatch.setattr(store_module, "DEFAULT_ROOT", tmp_path / "states")
+    monkeypatch.setenv("CLAUDE_CONFIG_DIR", str(tmp_path / "home"))
+    saved = bound_explicitly_on_cursor()
+    FileStateStore(tmp_path / "states").save(saved)
+    monkeypatch.setenv("CLAUDE_CODE_SESSION_ID", "claude-b")
+    store = _BindingStore("root-B", SESSION)
+    store.save(store.load(SESSION))
+    kept = FileStateStore(tmp_path / "states").load(SESSION)
+    assert kept.runtime_host == "cursor"
+    assert [b["root_session_id"] for b in kept.host_binds] == ["root-A", "root-B"]
+
+
+def test_explicit_cross_host_binding_is_not_moved_by_a_launched_opencode_root_either():
+    state = bound_explicitly_on_cursor()
+    take_over(state, root="root-B", AGENTCTL_RUNTIME_HOST="opencode")
+    assert state.runtime_host == "cursor"
+
+
+def test_explicit_cross_host_binding_changes_by_an_explicit_host_of_a_new_root():
+    state = bound_explicitly_on_cursor()
+    assert take_over(state, root="root-B", explicit=HOST_CLAUDE, CLAUDE_CODE_SESSION_ID="claude-b") == HOST_CLAUDE
+    assert [b["host"] for b in state.host_binds] == ["cursor", HOST_CLAUDE]
+
+
+def test_a_bind_without_a_recorded_ambient_host_is_not_flipped_by_a_signal():
+    state = bound_on_claude()
+    del state.host_binds[-1]["ambient_host"]
+    take_over(state, root="root-B", AGENTCTL_RUNTIME_HOST="opencode")
+    assert state.runtime_host == HOST_CLAUDE
+    assert take_over(state, root="root-C", explicit=HOST_OPENCODE) == HOST_OPENCODE
 
 
 def test_host_from_launch_setting_not_model():

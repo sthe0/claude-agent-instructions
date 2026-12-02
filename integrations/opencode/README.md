@@ -248,13 +248,18 @@ without touching the user's own OpenCode setup, so a plain `opencode` stays what
   SIGTERM, SIGINT, SIGHUP and SIGQUIT (the server is stopped with it); the password is redacted from the output.
   When no `opencode-provider` is set the launch reads the `provider` block of the user's OpenCode config; if that
   block holds an API key by value the launch refuses and names `opencode-credential-env` /
-  `opencode-credential-file` instead, so no key value is copied into a generated file.
+  `opencode-credential-file` instead, so no key value is copied into a generated file. The check reads only
+  `apiKey` / `api_key`: a secret written literally into a provider's `headers` (or any other field) is **not**
+  detected and is copied into the generated config; keep such a value out of `headers` and name it by
+  `{env:NAME}` or `{file:PATH}`.
 - **Instruction view** — `scripts/opencode-view.py build|check|manifest [--integration-dir DIR] [--layer-root DIR]...`
   generates `config-dir/` from the agent home and each layer root: `AGENTS.md` (each layer's `CLAUDE.md` with
   `@path` imports inlined, plus its `agent-memory/MEMORY.md`), `skills/` and `agents/` (description and
   `mode: subagent`). A skill is a directory holding a `SKILL.md` at any depth below `skills/` (so
   `skills/specializations/<role>` is one) and is named by its path; a later layer's skill replaces the earlier
-  one only when it is the same directory. `build` records the layer roots in `config-dir.layers.json`, which
+  one only when it is the same directory. The other files below `skills/` that sit in no skill directory
+  (`skills/specializations/_shared/marker-protocol.md`, which each specialist's `SKILL.md` links to) are copied
+  with their path; a later layer's file of the same path replaces the earlier one. `build` records the layer roots in `config-dir.layers.json`, which
   `check` and `manifest` read when given no `--layer-root`. `manifest` prints one member per source file
   (`kind`, `layer`, `name`, `source`, `view`), which the adapter case A3 iterates. The view lives in the
   integration directory and is never tracked; `check` exits 1 on a missing, extra or changed file.
@@ -267,16 +272,21 @@ without touching the user's own OpenCode setup, so a plain `opencode` stays what
   Without an `opencode-provider`, the provider block of the user's own OpenCode config is used, read only.
 - **Takeover** — `scripts/agentctl/runtime_host.py`: on a state that records at least one root session by id, a
   root session id it has not seen, from a process that is no spawned child (`AGENT_RECURSION_DEPTH` 0 or unset,
-  no `AGENTCTL_OWN_SESSION`), with an explicit host or `AGENTCTL_RUNTIME_HOST=opencode` / `CLAUDE_CODE_SESSION_ID`
-  naming the other host, rebinds the task to that host and appends a `host_binds` entry (at `classify`, and on
-  the first state-saving verb of the new root). The same root session contradicting its host stays refused, and a
-  state with no recorded root id (bound before `host_binds`, or without a harness id) keeps the sticky refusal.
+  no `AGENTCTL_OWN_SESSION`), with an explicit host, or with `AGENTCTL_RUNTIME_HOST=opencode` /
+  `CLAUDE_CODE_SESSION_ID` naming the other host, rebinds the task to that host and appends a `host_binds` entry
+  (at `classify`, and on the first state-saving verb of the new root). The ambient signal alone takes a task over
+  only when the bound host was itself the ambient one at its bind: each entry records `ambient_host` (what its
+  root's own process named), and a host chosen explicitly against the root's harness (a Claude root bound with
+  `--host cursor`) changes only by an explicit host of a new root. An entry written before `ambient_host` existed
+  reads as not ambient, so a signal never flips such a binding either. The same root session contradicting its
+  host stays refused, and a state with no recorded root id (bound before `host_binds`, or without a harness id)
+  keeps the sticky refusal.
   `agent-report.py host-comparison` reads such a task as `mixed`.
 
 Tests: `scripts/tests/test_opencode_install.py`, `test_opencode_view.py`, `test_opencode_credentials.py`,
 `test_host_takeover.py` over the scratch world `scripts/tests/opencode_launch_world.py`; live cases A3, A3b and
-A3d of the adapter probe phase. `test_preflight_against_the_per_machine_provider` runs only with
-`AGENT_OPENCODE_CREDENTIAL_TESTS=1`: it reads this machine's real provider settings (and prints no value).
+A3d of the adapter probe phase. `test_preflight_against_per_machine_provider` (marker `opencode_credential`) runs
+only with `AGENT_OPENCODE_CREDENTIAL_TESTS=1`: it reads this machine's real provider settings (and prints no value).
 
 ## Refreshing the table
 

@@ -2907,8 +2907,10 @@ class SessionState:
     # Harness version seen when the host was bound (AGENTCTL_RUNTIME_HOST_VERSION), or None.
     harness_version: str | None = None
     # One entry per distinct root session that bound this task, in order:
-    # {root_session_id, host, harness_version, bound_at}. A state bound before this field
-    # existed holds a leading all-null entry, so the host of that stretch reads as unknown.
+    # {root_session_id, host, ambient_host, harness_version, bound_at}. A state bound before this field
+    # existed holds a leading all-null entry, so the host of that stretch reads as unknown. `ambient_host`
+    # is the host the root's own process named at its bind (runtime_host.detect_host); an entry without it
+    # reads as "the host was not the ambient one".
     host_binds: list[dict] = field(default_factory=list)
     # Epoch seconds at which this state was built by `start` or `reset`: the lower bound of the
     # spawn-cost rows this cycle may attribute to its stages (a reopened task reuses the plan

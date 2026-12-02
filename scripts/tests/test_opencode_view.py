@@ -115,6 +115,28 @@ def test_layers_sharing_a_container_directory_keep_each_others_skills(tmp_path):
     assert (skills / "team-role" / "SKILL.md").is_file()
 
 
+def test_files_below_skills_outside_any_skill_directory_are_in_the_view_with_their_path(tmp_path):
+    world = ow.LaunchWorld(tmp_path)
+    shared = world.agent_home / "skills" / "specializations" / "_shared"
+    shared.mkdir(parents=True)
+    (shared / "marker-protocol.md").write_text("CORE-PROTOCOL\n", encoding="utf-8")
+    (shared / "__pycache__").mkdir()
+    (shared / "__pycache__" / "x.pyc").write_bytes(b"\0")
+    team = layer(tmp_path, "team")
+    (team / "skills" / "specializations" / "_shared").mkdir(parents=True)
+    (team / "skills" / "specializations" / "_shared" / "marker-protocol.md").write_text("TEAM-PROTOCOL\n", encoding="utf-8")
+    (team / "skills" / "specializations" / "_shared" / "extra.md").write_text("TEAM-EXTRA\n", encoding="utf-8")
+    assert world.install("--layer-root", str(team)).returncode == 0
+    skills = world.integration / "config-dir" / "skills" / "specializations" / "_shared"
+    assert (skills / "marker-protocol.md").read_text(encoding="utf-8") == "TEAM-PROTOCOL\n"
+    assert (skills / "extra.md").read_text(encoding="utf-8") == "TEAM-EXTRA\n"
+    assert not (skills / "__pycache__").exists()
+    members = json.loads(view_cmd(world, "manifest", "--integration-dir", str(world.integration)).stdout)
+    support = {(m["layer"], m["name"]) for m in members if m["kind"] == "skill-support"}
+    assert support == {(1, "specializations/_shared/marker-protocol.md"), (1, "specializations/_shared/extra.md")}
+    assert view_cmd(world, "check", "--integration-dir", str(world.integration)).returncode == 0
+
+
 def test_manifest_leaves_out_a_skill_a_later_layer_replaces(tmp_path):
     world = ow.LaunchWorld(tmp_path)
     shadow = tmp_path / "shadow"

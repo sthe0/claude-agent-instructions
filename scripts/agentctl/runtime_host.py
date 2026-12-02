@@ -121,9 +121,20 @@ def record_root_bind(state, root_session_id: "str | None") -> None:
     state.host_binds.append({
         "root_session_id": root_session_id,
         "host": state.runtime_host,
+        "ambient_host": detect_host(),
         "harness_version": version,
         "bound_at": dt.datetime.now(dt.timezone.utc).isoformat(timespec="seconds"),
     })
+
+
+def _bound_host_was_ambient(state) -> bool:
+    """Whether the host the state is bound to was the host its latest root session's own process named at its
+    bind. Only then may an ambient signal alone move the task to another host: a host a root chose against its
+    own harness (a Claude root bound with `--host cursor`) changes only by an explicit host of a new root.
+    An entry written before `ambient_host` existed has no recorded ambient host and reads as not ambient, so a
+    legacy binding that may have been explicit is never flipped by a signal."""
+    rooted = [bind for bind in state.host_binds if bind.get("root_session_id")]
+    return bool(rooted) and rooted[-1].get("ambient_host") == state.runtime_host
 
 
 def bind_runtime_host(
@@ -137,9 +148,12 @@ def bind_runtime_host(
     changes); a root session id the state has not seen, on a state that records
     at least one root session by id, called from a process that is no spawned
     child, is a takeover — an explicit host, else the strong ambient signal
-    (AGENTCTL_RUNTIME_HOST=opencode, or CLAUDE_CODE_SESSION_ID), that differs
-    from the bound host rebinds the state, and the new root session is appended
-    to host_binds with that host. A legacy state or a root-less first bind holds
+    (AGENTCTL_RUNTIME_HOST=opencode, or CLAUDE_CODE_SESSION_ID) when the bound
+    host was itself the ambient one at its bind (host_binds' `ambient_host`),
+    that differs from the bound host rebinds the state, and the new root session
+    is appended to host_binds with that host. A host a root chose explicitly
+    against its own harness changes only by an explicit host of a new root. A
+    legacy state or a root-less first bind holds
     no recorded root id, so nothing there is a takeover. A matching or absent
     host is a no-op returning the bound value.
 
@@ -152,7 +166,7 @@ def bind_runtime_host(
     which host to dispatch through."""
     if state.runtime_host is not None:
         if _is_takeover(state, root_session_id):
-            taken = explicit or _strong_signal()
+            taken = explicit or (_strong_signal() if _bound_host_was_ambient(state) else None)
             if taken and taken != state.runtime_host:
                 state.runtime_host = resolve_host(taken)
         elif explicit and explicit != state.runtime_host:

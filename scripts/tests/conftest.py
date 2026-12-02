@@ -87,12 +87,24 @@ class _NoSkipGuard:
             session.exitstatus = pytest.ExitCode.TESTS_FAILED
 
 
+class _OpencodeCredentialMarker:
+    """Registers the marker of the test that reads this machine's real provider settings; it is skipped
+    unless AGENT_OPENCODE_CREDENTIAL_TESTS=1."""
+
+    def pytest_configure(self, config):
+        config.addinivalue_line(
+            "markers", "opencode_credential: reads this machine's real OpenCode provider settings "
+                       "(runs only with AGENT_OPENCODE_CREDENTIAL_TESTS=1)")
+
+
 def pytest_addhooks(pluginmanager):
     # This conftest's pytest_addoption must stay slow_selection's own function
     # (test_slow_selection pins that), so the no-skip option rides on a separate plugin;
     # pytest_addoption is historic, so a plugin registered here still adds its option.
     if not pluginmanager.has_plugin("telemetry-no-skip"):
         pluginmanager.register(_NoSkipGuard(), "telemetry-no-skip")
+    if not pluginmanager.has_plugin("opencode-credential-marker"):
+        pluginmanager.register(_OpencodeCredentialMarker(), "opencode-credential-marker")
     _test_report.register(pluginmanager)
     if not pluginmanager.has_plugin("core-shuffle"):
         pluginmanager.register(_core_shuffle, "core-shuffle")
