@@ -228,6 +228,25 @@ ground = "_RULE.match splits a Tool(spec) permission rule into tool name and spe
 hits = 1
 reviewed_by = "developer"
 
+[sites."scripts/opencode-view.py::<module>::re.compile"]
+class = "structural"
+ground = "Compiles IMPORT_LINE, which matches a line holding only an @path import of a CLAUDE.md, and FRONTMATTER, which splits a file's leading --- block from its body; the instruction files' own syntax, never the meaning of free text."
+hits = 2
+hit_classes = ["structural", "structural"]
+reviewed_by = "developer"
+
+[sites."scripts/opencode-view.py::inline_imports::pattern.match"]
+class = "structural"
+ground = "IMPORT_LINE.match recognises an @path import line so the view inlines the named file; a line that does not fit stays as written, so no verdict depends on a guess about meaning."
+hits = 1
+reviewed_by = "developer"
+
+[sites."scripts/opencode-view.py::subagent_text::pattern.match"]
+class = "structural"
+ground = "FRONTMATTER.match splits an agent file's frontmatter block from its body to rewrite it into the OpenCode agent format; a file without the block is passed through, so no verdict depends on a guess about meaning."
+hits = 1
+reviewed_by = "developer"
+
 [sites."scripts/lib/opencode_env.py::user_config_provider::pattern.sub"]
 class = "structural"
 ground = "_COMMENTS.sub removes the JSONC comments of the user's OpenCode config before json.loads reads its provider block; syntax stripping, no verdict depends on the match."
