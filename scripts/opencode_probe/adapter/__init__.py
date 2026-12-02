@@ -12,9 +12,10 @@ SUBJECT_FILES = [
     "scripts/lib/shell_tokens.py",
     "scripts/lib/engine_session_binding.py",
     # The bind path A3 drives: `start` binds in cli_session.py, `classify` in cli_plan.py, the binding store
-    # that saves each verb's state is in cli_common.py, and the rule is in runtime_host.py. agentctl/cli.py
-    # (verb dispatch and the `--host` flag) and state.py (the host_binds field) carry no bind decision, so a
-    # change there that moved one would be a change of one of these four files.
+    # that saves each verb's state is in cli_common.py, the rule is in runtime_host.py and the host_binds field
+    # it appends to is in state.py. agentctl/cli.py (verb dispatch and the `--host` flag) carries no bind
+    # decision, so a change there that moved one would be a change of one of these five files.
+    "scripts/agentctl/state.py",
     "scripts/agentctl/runtime_host.py",
     "scripts/agentctl/cli_common.py",
     "scripts/agentctl/cli_session.py",

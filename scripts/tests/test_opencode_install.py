@@ -697,7 +697,7 @@ def test_adapter_subject_files_include_launch_path():
     for path in ("scripts/opencode-launchers.sh", "scripts/install-opencode-host.sh", "scripts/opencode-view.py",
                  "scripts/lib/opencode_launch.py", "scripts/lib/opencode_host_config.py",
                  "scripts/lib/opencode_env.py", "scripts/lib/opencode_spawn.py",
-                 "scripts/agentctl/cli_session.py", "scripts/agentctl/cli_plan.py",
+                 "scripts/agentctl/cli_session.py", "scripts/agentctl/cli_plan.py", "scripts/agentctl/state.py",
                  "integrations/opencode/config.template.json"):
         assert path in named
         assert (ow.REPO / path).is_file()
