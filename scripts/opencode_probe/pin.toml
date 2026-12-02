@@ -2,9 +2,9 @@ version = "2.3.2"
 
 [last_pass.adapter]
 version = "2.3.2"
-suite_sha256 = "4932e3d746242fb4e560604a6d50b73f8b3c05b94710610f903672b4fffc737c"
-run = "20261202T074130Z"
-record_sha256 = "4e33561d1e21ebd532f2696f92bb3e75b0781edc4a30e470c8ca3c89a139baee"
+suite_sha256 = "76a33c244125b583bef25b2170ad487826d87f10c60d53a831750d71f1e5e437"
+run = "20261202T154201Z"
+record_sha256 = "d58edea6b2d683f632bd4f6eaf9156c808260d50950c121d84fb31445cb869d7"
 
 [last_pass.child]
 version = "2.3.2"
