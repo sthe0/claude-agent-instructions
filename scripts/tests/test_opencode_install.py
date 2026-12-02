@@ -58,6 +58,15 @@ def test_install_only_writes_integration_dir(world):
     assert world.user_config.read_text(encoding="utf-8") == ow.USER_CONFIG
 
 
+def test_a_leading_option_without_a_verb_installs_and_a_bare_call_does_not(world):
+    bare = world.run(["bash", str(ow.INSTALLER)])
+    assert bare.returncode == 2 and "usage" in bare.stderr
+    assert not world.integration.exists()
+    done = world.run(["bash", str(ow.INSTALLER), "--integration-dir", str(world.integration)])
+    assert done.returncode == 0, done.stderr
+    assert (world.integration / ".agent-opencode-integration").is_file()
+
+
 def test_remove_only_deletes_integration_dir(world):
     installed(world)
     bystander = world.root / "bystander.txt"

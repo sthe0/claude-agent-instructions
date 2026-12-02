@@ -1,8 +1,10 @@
 #!/usr/bin/env bash
 # install-opencode-host.sh — install or remove the OpenCode host's integration directory.
 #
-#   install-opencode-host.sh install [--integration-dir DIR] [--layer-root DIR]...
+#   install-opencode-host.sh [install] [--integration-dir DIR] [--layer-root DIR]...
 #   install-opencode-host.sh remove  [--integration-dir DIR]
+#
+# `install` is the default when the first argument is an option; a call with no argument prints the usage.
 #
 # The integration directory is DIR, else $AGENT_OPENCODE_HOME, else `opencode` under the agent home. Install
 # writes only there: the gate shim (a copy of integrations/opencode/plugin/) and the generated instruction view
@@ -24,8 +26,12 @@ usage() {
 }
 
 [[ $# -ge 1 ]] || usage
-command="$1"
-shift
+if [[ "$1" == --* ]]; then
+  command=install
+else
+  command="$1"
+  shift
+fi
 dest=""
 layer_roots=()
 while [[ $# -gt 0 ]]; do
