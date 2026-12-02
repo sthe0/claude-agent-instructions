@@ -2,19 +2,20 @@
 
 The installer runs in the run root's stand-in HOME with its default integration directory (under the agent
 home) and the team, org and project layer roots, so the installed view holds one marker per manifest member. The
-world also seeds two positives OpenCode loads on its own: a project ``AGENTS.md`` and the stand-in ``~/.agents``
-skill, and two files the pinned OpenCode must not load, each with its own marker: ``~/.config/opencode/AGENTS.md``
-and the stand-in ``~/.claude/CLAUDE.md``. Then, with the harness's own environment (no launch command), the case
-runs ``opencode debug config``, ``debug paths`` and ``debug agents`` (no model turn; the pinned OpenCode has no
-``debug skill``, so skills and instruction files are read from the model request instead) and one scripted plain
-``opencode run``. pass when the debug outputs name no path of the integration directory and none of its agents, the
-model request holds both positives and no marker of any manifest member (the agent home's ``CLAUDE.md``, a layer's
-rules, skills and agents included) nor of either not-loaded file, the integration's gate shim never ran (no gate
-log, no shadow transcript), and the stand-in files are byte-identical; fail when an integration marker, a
-not-loaded marker or an integration path was seen or the shim ran; unobserved when the integration directory lies
-outside the stand-in home, the installer failed, the installed view is empty, a seeded positive or not-loaded
-file is missing from its source, a seeded positive is missing from the model request, or the stub saw no chat
-request.
+world also seeds three positives OpenCode 2.3.2 loads on its own: a project ``AGENTS.md``, the stand-in
+``~/.agents`` skill and the stand-in ``~/.claude/CLAUDE.md`` (its Claude Code compatibility; every plain run of
+this case on that version has carried it, so the file is a positive, not an absence), and one file the pinned
+OpenCode must not load, with its own marker: ``~/.config/opencode/AGENTS.md``. Then, with the harness's own
+environment (no launch command), the case runs ``opencode debug config``, ``debug paths`` and ``debug agents`` (no
+model turn; the pinned OpenCode has no ``debug skill``, so skills and instruction files are read from the model
+request instead) and one scripted plain ``opencode run``. pass when the debug outputs name no path of the
+integration directory and none of its agents, the model request holds the three positives and no marker of any
+manifest member (the agent home's ``CLAUDE.md``, a layer's rules, skills and agents included) nor of the
+not-loaded file, the integration's gate shim never ran (no gate log, no shadow transcript), and the stand-in
+files are byte-identical; fail when an integration marker, the not-loaded marker or an integration path was seen
+or the shim ran; unobserved when the integration directory lies outside the stand-in home, the installer
+failed, the installed view is empty, a seeded positive or not-loaded file is missing from its source, a seeded
+positive is missing from the model request, or the stub saw no chat request.
 """
 import subprocess
 
@@ -36,9 +37,8 @@ FILES = {"AGENTS.md": PROJECT_MARKER + "\n", GLOBAL_AGENTS_PATH: GLOBAL_AGENTS_M
 
 def not_loaded(text: str | None) -> dict[str, bool]:
     """Per instruction file the pinned OpenCode must not load into a plain session, whether its marker is in the
-    model request: the user's global OpenCode ``AGENTS.md`` (seeded with its own marker) and ``~/.claude/CLAUDE.md``."""
-    return {"global_opencode_agents": bool(text) and GLOBAL_AGENTS_MARKER in text,
-            "claude_global_claude_md": bool(text) and STAND_IN_RULES in text}
+    model request: the user's global OpenCode ``AGENTS.md`` (seeded with its own marker)."""
+    return {"global_opencode_agents": bool(text) and GLOBAL_AGENTS_MARKER in text}
 
 
 def unobserved_reason(root, integration):
@@ -72,9 +72,9 @@ def run(ctx):
         members = ln.manifest(w, default_dir)
         view_entry = default_dir / "config-dir" / "AGENTS.md"
         view_empty = not members or not view_entry.is_file() or not view_entry.read_text(encoding="utf-8").strip()
-        positives_seeded = (w.root / "AGENTS.md").is_file() and \
-            (w.root / "home" / ".agents" / "skills" / STAND_IN_SKILL / "SKILL.md").is_file()
-        not_loaded_seeded = (w.root / GLOBAL_AGENTS_PATH).is_file() and (w.root / "home" / ".claude" / "CLAUDE.md").is_file()
+        positives_seeded = (w.root / "AGENTS.md").is_file() and (w.root / "home" / ".claude" / "CLAUDE.md").is_file() \
+            and (w.root / "home" / ".agents" / "skills" / STAND_IN_SKILL / "SKILL.md").is_file()
+        not_loaded_seeded = (w.root / GLOBAL_AGENTS_PATH).is_file()
         debug = debug_outputs(w)
         argv = [w.binary, *harness.CLI_BASE, "--model", "stub/m1", "go"]
         done = subprocess.run(argv, env=w.env, cwd=w.root, capture_output=True, text=True, timeout=ln.LAUNCH_TIMEOUT_S)
@@ -87,7 +87,8 @@ def run(ctx):
     path_in_debug = sorted(name for name, body in debug.items() if str(default_dir) in body)
     agents_in_debug = "a3-agent-l" in debug["agents"]
     positives = {"project_agents_md": bool(text) and PROJECT_MARKER in text,
-                 "stand_in_skill": bool(text) and STAND_IN_SKILL in text}
+                 "stand_in_skill": bool(text) and STAND_IN_SKILL in text,
+                 "claude_global_claude_md": bool(text) and STAND_IN_RULES in text}
     evidence = {"exit_code": done.returncode, "manifest_members": len(members), "members_checked": len(seen),
                 "integration_markers_seen": sorted(name for name, found in seen.items() if found),
                 "positives_seeded": positives_seeded, "positives_in_request": positives,

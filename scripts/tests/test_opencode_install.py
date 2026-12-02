@@ -676,15 +676,13 @@ def test_a3_scenario_runs_the_engine_classify_through_the_shell():
     assert any("agentctl-cli.py classify" in command and c_a3.SESSION in command for command in commands)
 
 
-def test_a3b_requires_both_not_loaded_markers_absent():
+def test_a3b_requires_the_global_opencode_agents_marker_absent_and_the_claude_global_file_is_a_positive():
     assert c_a3b.GLOBAL_AGENTS_PATH in c_a3b.FILES
     assert c_a3b.FILES[c_a3b.GLOBAL_AGENTS_PATH].strip() == c_a3b.GLOBAL_AGENTS_MARKER
     assert c_a3b.GLOBAL_AGENTS_MARKER != c_a3b.STAND_IN_RULES
     assert not any(c_a3b.not_loaded("nothing of either").values())
-    only_global = c_a3b.not_loaded(f"x {c_a3b.GLOBAL_AGENTS_MARKER} y")
-    assert only_global == {"global_opencode_agents": True, "claude_global_claude_md": False}
-    only_claude = c_a3b.not_loaded(f"x {c_a3b.STAND_IN_RULES} y")
-    assert only_claude == {"global_opencode_agents": False, "claude_global_claude_md": True}
+    assert c_a3b.not_loaded(f"x {c_a3b.GLOBAL_AGENTS_MARKER} y") == {"global_opencode_agents": True}
+    assert c_a3b.not_loaded(f"x {c_a3b.STAND_IN_RULES} y") == {"global_opencode_agents": False}
     assert not any(c_a3b.not_loaded(None).values())
 
 
