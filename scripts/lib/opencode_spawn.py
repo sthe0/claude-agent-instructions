@@ -107,18 +107,19 @@ def in_harness_root() -> bool:
     return harness_root_of(config_root.agent_home(), core.state_dir()) is not None
 
 
-def probe_record_problem(state: Path, version: str) -> str | None:
-    """Why the child-phase probe has no current accepted record for this tree and binary, else None."""
+def probe_record_problem(state: Path, version: str, phase_name: str = PROBE_PHASE) -> str | None:
+    """Why the probe phase (the child phase by default) has no current accepted record for this tree and
+    binary, else None."""
     from opencode_probe import core, record
 
     try:
-        phase = core.get_phase(PROBE_PHASE)
+        phase = core.get_phase(phase_name)
         suite_hash = core.phase_hash(phase)
     except core.InternalError as exc:
         return str(exc)
-    found = record.latest_record(state, PROBE_PHASE, version, suite_hash)
+    found = record.latest_record(state, phase_name, version, suite_hash)
     if found is None:
-        return f"no `{PROBE_PHASE}` probe record for version {version} and phase hash {suite_hash[:12]} under {state}"
+        return f"no `{phase_name}` probe record for version {version} and phase hash {suite_hash[:12]} under {state}"
     path, rec = found
     problems = record.record_problems(phase, path, rec, None)
     return "; ".join(problems) if problems else None

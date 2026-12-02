@@ -222,6 +222,48 @@ Strict (all gated by `STRICT_DENYING_ROW_RULES`):
 If a denying row cannot be mapped to a mechanism the record proves, do not weaken the check or
 exempt the row: stop and report it with the record path (stopping rule K7).
 
+## Installing and launching the OpenCode host
+
+Difficulty removed: the gate shim, the generated instruction view and the provider must reach a session
+without touching the user's own OpenCode setup, so a plain `opencode` stays what the user made it.
+
+- **Installer** — `scripts/install-opencode-host.sh install|remove [--integration-dir DIR] [--layer-root DIR]...`.
+  The integration directory is `DIR`, else `$AGENT_OPENCODE_HOME`, else `opencode` under the agent home.
+  Install writes only there (marker `.agent-opencode-integration`, a copy of `plugin/` as `agent-gates/`, the view
+  `config-dir/`); remove deletes only a directory that carries the marker. It never reads or writes the user's
+  OpenCode config, the Claude settings or a repository.
+- **Launch command** — `scripts/opencode-launchers.sh` defines `opencode_launch [--serve [--connection-file PATH]]
+  [opencode args]` and `opencode_env_export` (the `unset` / `export` lines for the current shell); both run
+  `scripts/lib/opencode_launch.py`. The launch refuses unless the binary is the pinned version, the integration
+  is installed, the adapter probe record is passing (waived inside a probe run root), a provider is
+  configured and the credential resolves. The session runs under an isolated environment: XDG roots inside the
+  integration directory, `OPENCODE_CONFIG` (a 0600 file generated from `config.template.json` plus the provider
+  block), `OPENCODE_CONFIG_DIR` (the view), `OPENCODE_DISABLE_PROJECT_CONFIG`, `OPENCODE_CONFIG_CONTENT` (the
+  `agent-single-call` definition, deny-all), `AGENTCTL_RUNTIME_HOST=opencode`; `CLAUDE_CODE_SESSION_ID` and
+  `AGENTCTL_HARNESS_SESSION_ID` are dropped, so `claude` is never involved. `--serve` runs `opencode serve` on a
+  free loopback port with a generated password and writes `{host, port, password}` to a 0600 connection file
+  (default `<integration>/state/connection.json`), removed on exit; the password is redacted from the output.
+- **Instruction view** — `scripts/opencode-view.py build|check [--integration-dir DIR] [--layer-root DIR]...`
+  generates `config-dir/` from the agent home and each layer root: `AGENTS.md` (each layer's `CLAUDE.md` with
+  `@path` imports inlined, plus its `agent-memory/MEMORY.md`), `skills/` (a later layer's skill replaces the
+  earlier whole) and `agents/` (description and `mode: subagent`). It lives in the integration directory and is
+  never tracked; `check` exits 1 on a missing, extra or changed file.
+- **Credential convention** — `scripts/lib/opencode_host_config.py`: each setting (`opencode-provider`,
+  `opencode-model-low|medium|high`, `opencode-credential-env`, `opencode-credential-file`) is read from its
+  environment variable (`AGENT_OPENCODE_PROVIDER` as JSON, `AGENT_OPENCODE_MODEL_<TIER>`,
+  `AGENT_OPENCODE_CREDENTIAL_ENV`), then from `opencode.local.toml` under the agent home, and nowhere else;
+  `opencode-credential-file` is read from the file only, because the gates deny the paths the file names. The
+  key is named by a variable or kept in a 0600 file and is never written into a generated config.
+  Without an `opencode-provider`, the provider block of the user's own OpenCode config is used, read only.
+- **Takeover** — `scripts/agentctl/runtime_host.py`: a root session id the state has not seen, with an explicit
+  host or `AGENTCTL_RUNTIME_HOST=opencode` / `CLAUDE_CODE_SESSION_ID` naming the other host, rebinds the task
+  to that host and appends a `host_binds` entry; the same root session contradicting its host stays refused.
+  `agent-report.py host-comparison` reads such a task as `mixed`.
+
+Tests: `scripts/tests/test_opencode_install.py`, `test_opencode_view.py`, `test_opencode_credentials.py`,
+`test_host_takeover.py` over the scratch world `scripts/tests/opencode_launch_world.py`; live cases A3, A3b and
+A3d of the adapter probe phase.
+
 ## Refreshing the table
 
 1. Run the probe against the installed binary and pin the passing mechanisms record

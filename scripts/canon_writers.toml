@@ -164,6 +164,10 @@
 "scripts/lib/host_llm.py" = { disposition = "not-canon", category = "not-canon", reason = "per-call sandbox home under the fleet temp root, pruned by itself" }
 "scripts/lib/opencode_env.py" = { disposition = "not-canon", category = "not-canon", reason = "writes the generated OpenCode config and creates the isolated config, data and cache directories under the fleet temp root" }
 "scripts/lib/opencode_spawn.py" = { disposition = "not-canon", category = "not-canon", reason = "writes one spawn's config, extra hook rows and empty XDG directories under the OpenCode integration directory in the agent home; no tracked file" }
+"scripts/install-opencode-host.sh" = { disposition = "exempt", category = "exempt-config-root", reason = "installs and removes only the OpenCode integration directory in the agent home (shim copy, marker, generated view); remove refuses a directory without the marker; no tracked file" }
+"scripts/lib/opencode_launch.py" = { disposition = "not-canon", category = "not-canon", reason = "writes the launch's private config under the integration directory and the 0600 connection file at the path the caller names or under the integration state directory; no tracked file" }
+"scripts/opencode-view.py" = { disposition = "not-canon", category = "not-canon", reason = "generates and removes the instruction view only in a directory named config-dir inside the integration directory of the agent home; refuses any other directory" }
+"scripts/opencode_probe/adapter/launched.py" = { disposition = "not-canon", category = "not-canon", reason = "writes the launched-case scenario files under the isolated probe run root of the stand-in home" }
 "scripts/lib/judge_ledger.py" = { disposition = "not-canon", category = "not-canon", reason = "judge ledger under ~/.local/log" }
 "scripts/lib/kind_baselines.py" = { disposition = "not-canon", category = "not-canon", reason = "table of permission rules such as Bash(git commit:*); writes no file" }
 "scripts/lib/mcp_registration.py" = { disposition = "not-canon", category = "not-canon", reason = "atomic rewrite of the user's MCP registration file outside the repo" }

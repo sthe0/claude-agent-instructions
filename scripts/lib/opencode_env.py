@@ -3,7 +3,8 @@
 One module builds what `lib.host_llm` hands the child: the XDG_* and OPENCODE_* isolation that keeps
 the user's own OpenCode config out of the call, the tool-less agent `agent-single-call` (every tool
 denied), and the generated config file that carries the provider. The per-machine settings live in
-the uncommitted `opencode.local.toml` under the agent home:
+the uncommitted `opencode.local.toml` under the agent home, each also settable from the environment
+(`lib.opencode_host_config` holds the names, the order and the one setting that is file-only):
 
     opencode-provider = { id = "<provider id>", base_url = "<OpenAI-compatible base URL>" }
     opencode-model-low = "<model id>"       # also -medium, -high; "<provider id>/<model id>" is accepted
@@ -20,14 +21,12 @@ import os
 import re
 import shutil
 import tempfile
-import tomllib
 from pathlib import Path
 
-from .config_root import agent_home
+from . import opencode_host_config
+from .opencode_host_config import SETTINGS_FILE, TIERS
 
 AGENT_NAME = "agent-single-call"
-SETTINGS_FILE = "opencode.local.toml"
-TIERS = ("low", "medium", "high")
 OPENAI_COMPATIBLE_PACKAGE = "aisdk:@ai-sdk/openai-compatible"
 DISABLE_AUTOUPDATE = "OPENCODE_DISABLE_AUTOUPDATE"
 ISOLATION_ENV_KEYS = (
@@ -38,11 +37,7 @@ _COMMENTS = re.compile(r'"(?:\\.|[^"\\])*"|//[^\n]*|/\*.*?\*/', re.S)
 
 
 def settings() -> dict:
-    path = agent_home() / SETTINGS_FILE
-    try:
-        return tomllib.loads(path.read_text(encoding="utf-8"))
-    except (OSError, ValueError):
-        return {}
+    return opencode_host_config.resolve()
 
 
 def user_config_provider() -> dict | None:

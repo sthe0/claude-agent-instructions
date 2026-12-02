@@ -1,9 +1,11 @@
 """Sticky per-session binding: which coordination host (Claude Code or Cursor)
 this session dispatches specialists and advisory judges through.
 
-A session binds ONCE (best-effort at start/reset, required at classify) and
-never rebinds mid-flight: the coordinating process itself does not change host
-partway through a task, and every downstream spawn (dispatch.py's
+A session binds (best-effort at start/reset, required at classify) and a root
+session never rebinds mid-flight: the coordinating process itself does not change
+host partway through a task. Only a NEW root session taking the task over, on the
+other host, rebinds it (see bind_runtime_host), and the takeover is kept in
+state.host_binds. Every downstream spawn (dispatch.py's
 spawn_cli_for) and every judge/extractor call (advisor.py, marker_extract.py)
 reads this ONE field rather than re-detecting per call — so a transient
 environment change (e.g. CURSOR_API_KEY unset mid-session) can never silently
@@ -38,6 +40,9 @@ class HostConflictError(Exception):
     """An explicit --host contradicts the session's already-bound runtime_host."""
 
 
+BINDABLE_HOSTS = (*HOSTS, HOST_OPENCODE)
+
+
 def detect_host() -> "str | None":
     """Best-effort ambient host detection; None when no signal is conclusive.
 
@@ -57,13 +62,29 @@ def detect_host() -> "str | None":
     return HOST_CURSOR if ok else None
 
 
+def _strong_signal() -> "str | None":
+    """The ambient host named by the process's own markers, without the Cursor
+    preflight: a takeover must not follow a mere runnable CLI on PATH."""
+    if os.environ.get("AGENTCTL_RUNTIME_HOST") == HOST_OPENCODE:
+        return HOST_OPENCODE
+    if os.environ.get("CLAUDE_CODE_SESSION_ID"):
+        return HOST_CLAUDE
+    return None
+
+
+def _is_new_root(state, root_session_id: "str | None") -> bool:
+    return bool(root_session_id) and not any(
+        bind.get("root_session_id") == root_session_id for bind in state.host_binds
+    )
+
+
 def resolve_host(explicit: "str | None" = None) -> str:
     """Resolve the host for one bind attempt: an explicit host wins outright
     over auto-detection. Raises HostAmbiguousError when neither determines
     one."""
     if explicit:
-        if explicit not in HOSTS:
-            raise ValueError(f"unknown host {explicit!r}; must be one of {HOSTS}")
+        if explicit not in BINDABLE_HOSTS:
+            raise ValueError(f"unknown host {explicit!r}; must be one of {BINDABLE_HOSTS}")
         return explicit
     host = detect_host()
     if host is None:
@@ -101,9 +122,13 @@ def bind_runtime_host(
 ) -> "str | None":
     """Bind state.runtime_host, sticky once set, and record the root session in host_binds.
 
-    Already bound: a contradicting explicit host raises HostConflictError (the
-    host never changes mid-session); a matching or absent explicit host is a
-    no-op returning the bound value.
+    Already bound: a contradicting explicit host raises HostConflictError for a
+    root session the state already records (a running session's host never
+    changes); a root session id the state has not seen is a takeover — an explicit
+    host, else the strong ambient signal (AGENTCTL_RUNTIME_HOST=opencode, or
+    CLAUDE_CODE_SESSION_ID), that differs from the bound host rebinds the state,
+    and the new root session is appended to host_binds with that host. A matching
+    or absent host is a no-op returning the bound value.
 
     Unbound + require=False (cmd_start/cmd_reset's best-effort touchpoint): an
     ambiguous resolution is swallowed (returns None, leaves the session
@@ -113,11 +138,15 @@ def bind_runtime_host(
     HostAmbiguousError — a session must not reach EXECUTING without knowing
     which host to dispatch through."""
     if state.runtime_host is not None:
-        if explicit and explicit != state.runtime_host:
+        if _is_new_root(state, root_session_id):
+            taken = explicit or _strong_signal()
+            if taken and taken != state.runtime_host:
+                state.runtime_host = resolve_host(taken)
+        elif explicit and explicit != state.runtime_host:
             raise HostConflictError(
                 f"session is already bound to runtime_host={state.runtime_host!r}; "
                 f"refusing to rebind to {explicit!r} (the host is sticky for the "
-                "life of a session)"
+                "life of a root session)"
             )
         record_root_bind(state, root_session_id)
         return state.runtime_host
