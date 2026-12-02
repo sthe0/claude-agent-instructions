@@ -1377,8 +1377,11 @@ def test_parent_confirms_the_text_it_read_and_no_other(contour):
 
 
 def test_the_two_readers_of_a_confirmation_agree_after_a_restatement(contour):
-    """`sub_plan.read` + `reconstruction_confirmed` (the dispatch side) and the live check of the
-    method refusal (the child's submission side) answer alike at each point of the sequence."""
+    """`sub_plan.read` + `reconstruction_confirmed` (the record reader: it fills a sub-plan record's
+    confirmation from the parent's state, and the handoff block is built from it) and the live check
+    of the method refusal (the child's submission side) answer alike at each point of the sequence.
+    No dispatch gate refuses on the confirmation: its readers are the child's own method check and
+    the handoff block (`sub_plan.approved_for_handoff`), which is left out when it is missing."""
     assert contour.submit(reviewed=False)["ok"] is True
 
     def readers() -> tuple[bool, bool]:
@@ -1390,6 +1393,15 @@ def test_the_two_readers_of_a_confirmation_agree_after_a_restatement(contour):
     assert readers() == (False, False), "a restatement unconfirms it for both readers"
     assert contour.confirm_reconstruction()["ok"] is True
     assert readers() == (True, True)
+
+
+def test_the_reply_to_a_stated_reconstruction_names_the_verb_that_carries_the_method(contour):
+    """`plan --reconstruction` is run before `submit-plan` and also by a child that already
+    executes, whose method moves through `replan --plan`: the reply names both, not `submit-plan`
+    alone."""
+    assert contour.submit(reviewed=False)["ok"] is True
+    detail = _child_states(contour, RECONSTRUCTION + " and the suite stays green")["detail"]
+    assert "`submit-plan`" in detail and "`replan --plan`" in detail, detail
 
 
 def _own_replan(contour, method: str):

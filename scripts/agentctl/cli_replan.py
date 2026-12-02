@@ -10,6 +10,7 @@ from . import (
     carry_forward,
     grant_shadow,
     grounding_gate,
+    norm_handoff,
     order_approvals,
     plugins,
     premise,
@@ -261,6 +262,20 @@ def _agent_fire_ack_refusal(
     return (refused, None) if refused is not None else (None, crossing)
 
 
+def _routed_to_parent(state: SessionState, reason: str, **data) -> Directive:
+    """The refusal of a session that started on the approved sub-plan when the decision is not
+    its own (a departure from the handed order, a ceiling or backstop the user clears): it
+    ends the session with `REPLAN:` naming `reason`, the way `_effort_fire_refusal` returns a
+    linked child's fire. Nothing is written: the parent's dispatch reads the child's own record."""
+    link = state.parent_link or {}
+    return Directive(
+        False, state.node, "norm_mismatch", f"{reason}; {norm_handoff.ROUTE_TO_PARENT}",
+        marker="REPLAN",
+        data={"blockers": [reason], "reason": reason, "norm_mismatch": True,
+              "parent_session": link.get("parent_session"), "stage_index": link.get("stage_index"),
+              **data})
+
+
 def _agent_renegotiation_refusal(
     state: SessionState, decision: str, doc,
 ) -> tuple[str | None, dict | None]:
@@ -270,6 +285,14 @@ def _agent_renegotiation_refusal(
     if decision != "continue":
         return f"{decision!r} changes the order's scope or ends it; that is the user's decision", None
     if doc is None or _ledgered_order_key(state) is None:
+        if doc is None and norm_handoff.started_approved(state):
+            backstopped, _ = _since_user_backstop_gate(
+                state, lambda: None, decision="renegotiation_continue",
+                axis="replans_since_user_decision",
+                backstop=Thresholds().effort_replan_backstop(), what="continuing a renegotiation",
+                cleared_by="a user approval, fire-acknowledgement or renegotiation")
+            if backstopped is not None:
+                return backstopped, None
         return "the order has no user-approved version to continue within", None
     if state.renegotiation_ceiling_difficulty_id is None:
         diff = state.difficulty
@@ -774,6 +797,8 @@ def _cmd_replan(args, *, store: StateStore, runner: Runner | None = None,
         warnings=warnings, planless=args.plan is None)
     if ctx.planless:
         return _replan_planless(ctx)
+    if norm_handoff.started_approved(ctx.state):
+        return _replan_started_with_plan(ctx)
     refusal = _replan_entry_gates(ctx)
     if refusal is not None:
         return refusal
@@ -896,6 +921,10 @@ def _replan_renegotiation_gate(ctx: _ReplanContext) -> Directive | None:
     _log_gate(state, "diagnosing_replan", rrblock, passed=not rrblock)
     if rrblock:
         decision = getattr(args, "renegotiation_decision", None)
+        started = norm_handoff.started_approved(state)
+        if not decision and started:
+            return _routed_to_parent(state, "replan blocked: " + rrblock[0],
+                                     replan_count=cross_replan_count)
         if not decision:
             state.renegotiation_ceiling_difficulty_id = _difficulty_id(state.difficulty)
             store.save(state)
@@ -926,6 +955,9 @@ def _replan_renegotiation_gate(ctx: _ReplanContext) -> Directive | None:
         crossing = None
         if renegotiated_by.casefold() == AGENT_ACTOR:
             refusal, crossing = _agent_renegotiation_refusal(state, decision, order_doc)
+            if refusal is not None and started:
+                return _routed_to_parent(state, f"renegotiation by the agent refused: {refusal}",
+                                         replan_count=cross_replan_count)
             if refusal is not None:
                 return Directive(
                     False, state.node, "renegotiate",
@@ -1987,12 +2019,36 @@ def _replan_apply_substantive(ctx: _ReplanContext) -> Directive:
         change_class=change_class, continuation=ctx.continuation, **replan_cause)
 
 
+def _replan_started_with_plan(ctx: _ReplanContext) -> Directive:
+    """`replan --plan` of a session that started on the sub-plan the user approved: it holds no
+    plan to replace, so the plan given is only judged against the handoff by the comparison
+    `approve` makes of a linked child's plan (`_autonomy_for(against_handoff=True)`: the
+    inherited order's digest, the parent's check, the grants). A plan that departs from it is
+    refused and routed to the parent; one inside it is refused too, naming the plan-less
+    replan that self-approves. Pure: no state is written."""
+    state, args = ctx.state, ctx.args
+    try:
+        doc = load_plan(args.plan, strict=False)
+    except (OSError, PlanError) as exc:
+        return Directive(False, state.node, "replan", f"the plan {args.plan} does not load: {exc}")
+    boundary = _autonomy_for(state, doc, against_handoff=True)
+    if boundary["eligible"]:
+        return Directive(False, state.node, "replan", norm_handoff.STARTED_PLAN_IN_ORDER)
+    return _routed_to_parent(
+        state, "the plan departs from the order this session was handed: "
+        + "; ".join(boundary["reason_texts"]),
+        departure=list(boundary["reasons"]),
+        extra_resources=[r["name"] for r in boundary["extra_resources"]])
+
+
 def _replan_planless(ctx: _ReplanContext) -> Directive:
     """The replan of a small-change session, which holds no plan to correct: it runs the
     gates that govern leaving the DIAGNOSING cycle (effort fire, nested difficulty, a
     complete difficulty record, the renegotiation ceiling, re-norming, the routed fault),
     then re-arms the failed stage and returns to VERIFYING. It edits no norm, so a
-    difficulty record naming norm targets is refused: that fix is a plan's `renorms`."""
+    difficulty record naming norm targets is refused: that fix is a plan's `renorms`. A
+    `--breaks-condition` it names goes through the same objection gate as a plan's replan
+    (`_condition_objection_gate`): it is held until the level that set the condition decides."""
     state, store, args = ctx.state, ctx.store, ctx.args
     if state.weight_class != WeightClass.SMALL_CHANGE.value or state.plan_path:
         return Directive(False, state.node, "replan",
@@ -2018,12 +2074,16 @@ def _replan_planless(ctx: _ReplanContext) -> Directive:
     refusal = _replan_closure_gates(ctx)
     if refusal is not None:
         return refusal
+    refusal = _condition_objection_gate(ctx)
+    if refusal is not None:
+        return refusal
 
     if ctx.normalize_factor:
         state.difficulty.normalization = Normalization(
             factor=ctx.normalize_factor, level=ctx.normalize_level, destination=None)
         _log_normalize_event(state, factor=ctx.normalize_factor, level=ctx.normalize_level,
                              destination=None, in_diagnosis=True)
+    _consume_objections(ctx)
     replan_cause = _replan_cause(state, getattr(args, "reason", None))
     _flush_order_effort(state, store=store)
     for s in state.stages:

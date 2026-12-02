@@ -171,7 +171,7 @@ class Child:
         self.run("plan", session=sid, reconstruction=reconstruction)
         if between is not None:
             confirmed = between()
-            owed_nothing = "reconstruction_sha256" not in (confirmed.get("data") or {})
+            owed_nothing = "below the size line" in (confirmed.get("detail") or "")
             assert confirmed.get("ok") is True or owed_nothing, \
                 f"the parent's confirmation before the submission failed: {confirmed}"
         return self.run("submit_plan", session=sid, plan=plan)

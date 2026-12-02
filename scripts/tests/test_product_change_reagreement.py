@@ -2313,14 +2313,20 @@ def _setter_case_a_parent_replanning_its_own_plan_objects_to_its_own_condition(r
     unconfirmed = cli.cmd_replan(ns(session="p", plan=str(tmp_path / "past.toml"), breaks_condition=["B1"]),
                                  store=store)
     assert unconfirmed.ok is False and "plan --reconstruction" in _text_of(unconfirmed), _text_of(unconfirmed)
-    from agentctl import sub_plan
     reconstruction = "the order asks for the stage-4 change"
-    middle = store.load("p")
-    sub_plan.write_reconstruction(middle, 4, reconstruction)
-    store.save(middle)
-    grandparent = store.load("g")
-    sub_plan.write_reconstruction_confirmation(grandparent, 4, "g", reconstruction)
-    store.save(grandparent)
+    stated = cli.cmd_plan(ns(session="p", reconstruction=reconstruction), store=store)
+    assert stated.ok, (stated.detail, stated.data)
+    still_unconfirmed = cli.cmd_replan(
+        ns(session="p", plan=str(tmp_path / "past.toml"), breaks_condition=["B1"]), store=store)
+    assert still_unconfirmed.ok is False and "confirm" in _text_of(still_unconfirmed), \
+        _text_of(still_unconfirmed)
+    read = cli.cmd_approve_stage_resources(
+        ns(session="g", stage=4, confirm_reconstruction=True, reconstruction_sha256=None), store=store)
+    assert read.ok is False and read.data["reconstruction"] == reconstruction, read
+    confirmed = cli.cmd_approve_stage_resources(
+        ns(session="g", stage=4, confirm_reconstruction=True,
+           reconstruction_sha256=read.data["reconstruction_sha256"]), store=store)
+    assert confirmed.ok, (confirmed.detail, confirmed.data)
     past = cli.cmd_replan(ns(session="p", plan=str(tmp_path / "past.toml"), breaks_condition=["B1"]),
                           store=store)
     assert past.ok, (past.detail, past.data)

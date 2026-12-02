@@ -703,7 +703,15 @@ def _reconstruction_unrecorded(mp):
                lambda state, doc, store, **_kw: [], raising=True)
 
 
+def _approved_subplan_child_replans(mp):
+    """A child handed the user's approved sub-plan ignores it: no start is decided from the
+    block, so the child plans again and its brief tells it to plan."""
+    mp.setattr("agentctl.norm_handoff.child_starts_approved",
+               lambda handoff, prior=None: False, raising=True)
+
+
 MUTANTS = {
+    "approved_subplan_child_replans": _approved_subplan_child_replans,
     "any_setter_decision_unblocks": _any_setter_decision_unblocks,
     "product_replan_unrouted": _product_replan_unrouted,
     "old_form_mark_ignored": _old_form_mark_ignored,

@@ -17,6 +17,7 @@ from . import (
     grant_shadow,
     grounding,
     grounding_gate,
+    norm_handoff,
     plugins,
     pane_title,
     plugins_premise,
@@ -142,7 +143,7 @@ def _method_before_reconstruction_blockers(state: SessionState, doc, store: Stat
     is unrecorded or not confirmed by the session that ordered the stage. A pushed frame, a plan
     without a record, a stage at or below the line, and a parent that cannot be read are not
     refused here. `act` names what the caller does once the confirmation is there (`submit-plan`
-    submits the method; a replan applies a moved one)."""
+    submits the method; a replan applies a plan that changes what the user approved)."""
     record = doc.meta.sub_plan
     link = state.parent_link or {}
     if (record is None or record.stage <= 0 or state.plan_stack or not link.get("parent_session")
@@ -648,8 +649,14 @@ def cmd_classify(args, *, store: StateStore, runner: Runner | None = None) -> Di
         runtime_host.bind_runtime_host(state, getattr(args, "host", None), require=True)
     except (runtime_host.HostAmbiguousError, runtime_host.HostConflictError) as exc:
         return Directive(False, state.node, "noop", str(exc))
+    refusal = norm_handoff.started_refusal(state, "classify")
+    if refusal is not None:
+        return Directive(False, state.node, "noop", refusal)
     _adopt_parent_difficulty(state)
     _adopt_norm_handoff(state, store)
+    if norm_handoff.started_approved(state):
+        store.save(state)
+        return Directive(True, state.node, "next_stage", norm_handoff.STARTED_DETAIL)
     thr = Thresholds()
     sig = Signals(
         is_chat=bool(getattr(args, "chat", False)),
@@ -755,6 +762,9 @@ def cmd_classify(args, *, store: StateStore, runner: Runner | None = None) -> Di
 
 def cmd_plan(args, *, store: StateStore, runner: Runner | None = None) -> Directive:
     state = _require(store, args.session)
+    refusal = norm_handoff.started_refusal(state, "plan")
+    if refusal is not None:
+        return Directive(False, state.node, "noop", refusal)
     reconstruction = (getattr(args, "reconstruction", None) or "").strip()
     if reconstruction:
         stage_index = (state.parent_link or {}).get("stage_index")
@@ -773,7 +783,8 @@ def cmd_plan(args, *, store: StateStore, runner: Runner | None = None) -> Direct
                 True, state.node, "await_plan",
                 f"the reconstruction of stage {stage_index} is recorded; the parent reads it and "
                 f"confirms the text it read with `{sub_plan.CONFIRMATION_WRITER} --reconstruction-sha256 "
-                f"<digest>`, then submit-plan carries the method")
+                f"<digest>`, then `submit-plan` (before the plan is approved) or `replan --plan` "
+                f"(once it executes) carries the method")
     state.node = transition(state.node, "plan")
     state.log("plan")
     store.save(state)
@@ -782,6 +793,9 @@ def cmd_plan(args, *, store: StateStore, runner: Runner | None = None) -> Direct
 
 def cmd_submit_plan(args, *, store: StateStore, runner: Runner | None = None) -> Directive:
     state = _require(store, args.session)
+    refusal = norm_handoff.started_refusal(state, "submit-plan")
+    if refusal is not None:
+        return Directive(False, state.node, "noop", refusal)
     _fire_refusal = _judge_and_refuse(state, store, args, effort_segments.ACT_SUBMIT_PLAN, "submit_plan")
     if _fire_refusal is not None:
         return _fire_refusal

@@ -114,10 +114,11 @@ def build_record(
     return record
 
 
-def _approved_subplan(record: dict) -> "dict | None":
-    """The record's `approved_subplan` block when it is whole (a sub-plan id, a reconstruction and a
-    confirmation naming its confirmer and the reconstruction's digest), else None: a block that is
-    half there starts no child executing."""
+def approved_block(record: dict) -> "dict | None":
+    """The `approved_subplan` block of a handoff record or an adopted link when it is whole (a
+    sub-plan id, a reconstruction and a confirmation naming its confirmer and the reconstruction's
+    digest), else None: a block that is half there starts no child executing. The one reader of the
+    block: the adoption, the spawn's brief and the resume rules all go through it."""
     block = record.get("approved_subplan")
     if not isinstance(block, dict):
         return None
@@ -236,10 +237,82 @@ def verify_env_value(raw: str) -> tuple[dict | None, str | None]:
         "norm_lineage": lineage,
         "created_at": record.get("created_at") if isinstance(record.get("created_at"), str) else None,
     }
-    approved = _approved_subplan(record)
+    approved = approved_block(record)
     if approved is not None:
         link["approved_subplan"] = approved
     return link, None
+
+
+# The `approval.by` of a child that started executing an approved sub-plan instead of planning.
+START_APPROVAL_BY = "approved-subplan-start"
+
+
+def started_approved(state) -> bool:
+    """Whether `state` (a child's engine session) is executing the sub-plan the user approved: its
+    plan approval was passed by the start, not by a plan of its own, and the link it holds still
+    carries the block. A norm-changed resume wipes the approval, so this turns false with it."""
+    approval = getattr(state, "approval", None)
+    link = getattr(state, "parent_link", None)
+    return bool(approval is not None and approval.passed and approval.by == START_APPROVAL_BY
+                and link is not None and approved_block(link) is not None)
+
+
+#: The verbs a started child is told to run next, in the one place every text below (and the
+#: brief) reads them from; `STARTED_WAY_ON_VERBS` lists each so a test can check they exist.
+START_VERB = "next-stage"
+RESULT_VERBS = ("record-result", "verify-final")
+DEPARTURE_VERBS = ("declare", "investigate", "critique", "replan")
+LEAVE_ORDER_MARKER = "REPLAN:"
+STARTED_WAY_ON_VERBS = (START_VERB, *RESULT_VERBS, *DEPARTURE_VERBS)
+_STARTED_CONTINUE = (f"run `{START_VERB}`, do the work, then `{RESULT_VERBS[0]}` and "
+                     f"`{RESULT_VERBS[1]}`")
+STARTED_DETAIL = ("started on the sub-plan the user approved for the stage you were handed, with no "
+                  f"plan of your own to write: {_STARTED_CONTINUE}")
+STARTED_REFUSALS = {
+    "classify": ("this session is already started: the user approved the sub-plan of its stage, so "
+                 f"there is nothing to classify; {_STARTED_CONTINUE}"),
+    "plan": ("this session has no plan to write: the user approved the sub-plan of its stage and "
+             f"the session started on it; {_STARTED_CONTINUE}. To change course inside the "
+             f"approved order run `{'`, `'.join(DEPARTURE_VERBS)}`; to leave the order end the "
+             f"session with `{LEAVE_ORDER_MARKER}`"),
+    "approve": ("nothing to approve: the start passed this session's plan approval from the user's "
+                f"approval of the sub-plan; {_STARTED_CONTINUE}"),
+}
+STARTED_REFUSALS["submit-plan"] = STARTED_REFUSALS["plan"]
+ROUTE_TO_PARENT = (f"this session cannot decide it: end it with `{LEAVE_ORDER_MARKER}` naming this "
+                   "reason -- the parent's dispatch verifies it and opens its own difficulty")
+STARTED_PLAN_IN_ORDER = ("this session started on the sub-plan the user approved and holds no plan to "
+                         "replace; the plan you gave stays inside the handed order, its check and its "
+                         f"grants, so correct the course without it: after the difficulty cycle run "
+                         f"`{DEPARTURE_VERBS[3]}` with no `--plan`, which the session approves itself")
+
+
+def started_refusal(state, verb: str) -> "str | None":
+    """The refusal text of `verb` on a session that started on the approved sub-plan (naming who
+    acts next and with which verb), or None when the session did not start that way or the verb
+    is not one a started session refuses."""
+    if not started_approved(state):
+        return None
+    return STARTED_REFUSALS.get(verb)
+
+
+def child_starts_approved(handoff: dict, prior=None) -> bool:
+    """Whether the child a spawn hands `handoff` (a record, or the link adopted from it) executes
+    the approved sub-plan: the ONE predicate of "started approved", read by the child's adoption,
+    by the spawn's brief and by the resume rules, so the engine and the brief cannot disagree.
+
+    A child with no session yet (or one that has not been linked) starts when the block is whole.
+    A resumed child keeps executing only when it had started on this very block (same sub-plan
+    id) and the stage's norm is unchanged; any other resume leaves it on the plan path."""
+    block = approved_block(handoff)
+    if block is None:
+        return False
+    link = getattr(prior, "parent_link", None)
+    if prior is None or link is None:
+        return prior is None or getattr(prior, "node", None) == "CLASSIFIED"
+    held = approved_block(link)
+    return bool(started_approved(prior) and held is not None and held["id"] == block["id"]
+                and link.get("norm_digest") == handoff.get("norm_digest"))
 
 
 def child_session_path(state_root: Path | str, parent_session: str, stage_index: int) -> Path:

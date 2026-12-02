@@ -78,6 +78,7 @@ from .state import (
     frame_path,
     new_stage_uid,
     stage_uid_key,
+    Actor,
     AGENT_ACTOR,
     CheckKind,
     Criterion,
@@ -85,21 +86,26 @@ from .state import (
     Difficulty,
     canonical_normalization_destination,
     EFFORT_FIRE_FINISHED_WORK,
+    GateRecord,
     is_settled,
     is_skipped,
     LANDED_GIT_ERROR_EXIT,
+    Means,
     Node,
     NORMALIZATION_DESTINATIONS,
     NORMALIZATION_LEVELS,
     PARENT_DIFFICULTY_ENV,
     parse_parent_difficulty,
     plan_review_scope_for_pair,
+    Route,
     SessionState,
     Stage,
     StageReview,
     StageStatus,
+    Subject,
     WeightClass,
 )
+from .stage_norm import StageNorm
 from .store import FileStateStore, StateStore, safe_session_id as _safe_session_id
 
 
@@ -1894,6 +1900,40 @@ def _adopt_norm_handoff(state: SessionState, store: StateStore) -> None:
     state.log("norm_handoff", parent_session=adopted["parent_session"],
               stage_index=adopted["stage_index"], depth=adopted["depth"],
               norm_digest=adopted["norm_digest"])
+    if (state.node == Node.CLASSIFIED.value and not state.stages
+            and norm_handoff.child_starts_approved(adopted)):
+        _start_approved(state, adopted)
+
+
+def _start_approved(state: SessionState, link: dict) -> None:
+    """Start a freshly linked child on the sub-plan the user approved: the handed stage becomes its
+    one in-thread stage under the approval the start passes (`START_APPROVAL_BY`), and the session
+    enters EXECUTING with no order agreement, plan, submission or review of its own -- the user
+    approved this sub-plan and its reconstruction was confirmed before the spawn. Shaped like the
+    small-change session (`cmd_classify`), whose verbs and gates then apply; `started_approved`
+    tells it apart."""
+    norm = StageNorm.from_dict(link["norm"])
+    state.weight_class = WeightClass.SMALL_CHANGE.value
+    state.route = Route.IN_THREAD.value
+    state.approval = GateRecord("plan_approval", armed=True, passed=True,
+                                by=norm_handoff.START_APPROVAL_BY)
+    state.stages = [Stage(
+        index=1,
+        title=norm.title,
+        subject=Subject(material=norm.material, result=norm.result, invariants=norm.invariants),
+        means=Means(means=norm.means, method=norm.method),
+        actor=Actor(executor="in_thread"),
+        criterion=Criterion(
+            criterion_type=norm.criterion_type, done_criterion=norm.done_criterion,
+            verify_command=norm.verify_command, expected_exit=norm.expected_exit,
+            verify_venue=norm.verify_venue, verify_kind=norm.verify_kind, landed=norm.landed,
+            verify_venue_at_final=norm.verify_venue_at_final),
+        conditions=norm.conditions,
+    )]
+    state.assign_stage_uids()
+    state.node = transition(state.node, "start_approved")
+    state.log("start_approved", sub_plan=link["approved_subplan"]["id"],
+              parent_session=link["parent_session"], stage_index=link["stage_index"])
 
 
 def _done_criterion_or_handoff(state: SessionState) -> str:
@@ -2126,7 +2166,7 @@ def _self_approve_detail(autonomy: dict, *, replan: bool) -> str:
     return f"{kind} is inside the boundary the user approved for this order; run `approve --by agent`"
 
 
-def _autonomy_for(state: SessionState, doc) -> dict:
+def _autonomy_for(state: SessionState, doc, *, against_handoff: bool = False) -> dict:
     """`gates.autonomy_boundary` for `doc`, against the ledger of the order this session
     was user-approved under (the baseline plan's order key), so a changed order reads as
     `order_changed` rather than as an empty ledger of its own.
@@ -2134,17 +2174,20 @@ def _autonomy_for(state: SessionState, doc) -> dict:
     A plan that declares `[meta.order] parent_norm` is judged by `gates.
     parent_norm_boundary` against the adopted handoff alone and never falls back to the
     ledger: the parent stage's own approval is the boundary it serves, and a ledger
-    record, if one exists, belongs to a different order."""
+    record, if one exists, belongs to a different order. `against_handoff` judges a plan
+    that way even when it declares none, which then reads as an edit of the inherited order
+    (a session that started on the approved sub-plan holds no plan whose declaration could
+    be trusted to name it)."""
     protected = _resources.protected_permission_surfaces(
         repo_root=state.repo_root, delivery_worktree=state.delivery_worktree,
         ledger_dir=str(order_approvals._root(None)),
     )
     view = plan_resources.compute_boundary_view(doc, order_digest(doc), venue=_venue_for(doc))
     order = doc.meta.order
-    if order is not None and order.parent_norm:
+    if against_handoff or (order is not None and order.parent_norm):
         held, held_unresolved = _handoff_held(state.parent_link, _venue_for(doc))
         return gates.parent_norm_boundary(
-            state.parent_link, order.parent_norm,
+            state.parent_link, order.parent_norm if order is not None else None,
             [(c.command, c.expected_exit) for c in doc.meta.final_check
              if c.kind == CheckKind.SHELL.value],
             view.resources, held,

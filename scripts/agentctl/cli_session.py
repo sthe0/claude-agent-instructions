@@ -10,6 +10,7 @@ from . import (
     delivery,
     gates,
     ledger,
+    norm_handoff,
     plugins,
     plugins_ledger,
     runtime_host,
@@ -55,6 +56,8 @@ def cmd_start(args, *, store: StateStore, runner: Runner | None = None) -> Direc
     _adopt_norm_handoff(state, store)
     state.log("start", task=state.task_id)
     store.save(state)
+    if norm_handoff.started_approved(state):
+        return Directive(True, state.node, "next_stage", norm_handoff.STARTED_DETAIL)
     return Directive(True, state.node, "classify", "session registered; run classify next")
 
 

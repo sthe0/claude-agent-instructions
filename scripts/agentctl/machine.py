@@ -11,6 +11,8 @@ The graph (happy path + carve-outs):
   CLASSIFIED --classify--> ROUTED
   ROUTED --plan--> PLANNING            (substantive)
   ROUTED --execute--> EXECUTING        (small-change carve-out: approval auto-passed)
+  CLASSIFIED --start_approved--> EXECUTING  (a linked child handed a stage whose sub-plan the user
+                                          approved starts executing it: no plan of its own)
   ROUTED --(chat)                       terminal
   PLANNING --submit_plan--> PLAN_READY
   PLAN_READY --approve--> APPROVED      (plan-approval gate passes)
@@ -64,6 +66,7 @@ TRANSITIONS: dict[str, tuple[str, str]] = {
     # already PASSED.
     "finalize_partitioned": (Node.PARTITIONED.value, Node.VERIFYING.value),
     "execute_small": (Node.ROUTED.value, Node.EXECUTING.value),
+    "start_approved": (Node.CLASSIFIED.value, Node.EXECUTING.value),
     "verify": (Node.EXECUTING.value, Node.VERIFYING.value),
     "next_stage": (Node.VERIFYING.value, Node.EXECUTING.value),
     "final": (Node.VERIFYING.value, Node.RESOLUTION.value),

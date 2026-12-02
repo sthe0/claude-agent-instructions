@@ -13,6 +13,7 @@ from . import (
     effort,
     gates,
     mandate as mandate_rules,
+    norm_handoff,
     order_approvals,
     plan_resources,
     plugins,
@@ -458,6 +459,9 @@ def cmd_approve(args, *, store: StateStore, runner: Runner | None = None) -> Dir
     # because confirm-delivery is a reachable, audit-logged escape (gates.py's
     # plan_presentation_blockers docstring has the full justification).
     state = _require(store, args.session)
+    refusal = norm_handoff.started_refusal(state, "approve")
+    if refusal is not None:
+        return Directive(False, state.node, "noop", refusal)
     # Node guard: approve is only legal from PLAN_READY. Return a legible directive for
     # other nodes so the caller gets an actionable message instead of an uncaught
     # TransitionError bubbling from the transition table (#339).

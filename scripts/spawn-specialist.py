@@ -492,12 +492,15 @@ def order_part_section(
     return brief_order.order_section_lines(parts) if new_form else []
 
 
-def own_contour_brief_lines(args: argparse.Namespace, own_plan: "Path | None" = None) -> list[str]:
+def own_contour_brief_lines(args: argparse.Namespace, own_plan: "Path | None" = None,
+                            *, started: bool = False) -> list[str]:
     """The brief section of a linked child, in place of `## The engine belongs to the
     parent`: its own engine contour, the channel that moves it, the plan file it alone
     may write, the route for a norm that is wrong, and the terminal state. The verbs are
     quoted from the channel's own verb set so the brief cannot name a set the channel
-    does not run."""
+    does not run. `started` is `norm_handoff.child_starts_approved` for this spawn: the
+    child's session starts executing the sub-plan the user approved, so it is told to
+    execute and not to plan; every verb it is told to run comes from `norm_handoff`."""
     verbs = ", ".join(f"`{v}`" for v in sorted(OWN_CONTOUR_VERBS))
     channel = f"python3 {Path(SCRIPTS_DIR) / 'agentctl-own.py'}"
     review_driver = own_contour_review_command()
@@ -520,35 +523,63 @@ def own_contour_brief_lines(args: argparse.Namespace, own_plan: "Path | None" = 
         "`present-plan`, `reset`, ...) is the parent's: return a marker "
         f"({marker_source}) instead of calling it.",
         "",
-        "Path to EXECUTING: `classify`, `plan`, write a plan of your own that declares "
-        "the parent stage's norm digest as `[meta.order] parent_norm` and carries its "
-        "`verify_command` verbatim in its final checks, `submit-plan`, `plan-review` "
-        "(an independent thinker's review), `approve --by agent`, `partition` (no "
-        "flags), `next-stage`.",
-        "",
-        "Small-change path: when your change is within the small-change bound, `classify "
-        "--changed-lines <n>` settles it without a plan — then `next-stage`, edit, "
-        "`record-result --status passed` and `verify-final`. Return `COMPLETED:` only "
-        "once your session is at RESOLUTION (`status` shows it); from any earlier node the "
-        "stage is not closed.",
-        "",
         *(
             [
-                f"Your plan file is `{own_plan}`: yours alone, writable while you plan and "
-                "frozen once you execute (to change it then, `replan`); submit it with "
-                f"`{channel} submit-plan --plan {own_plan}`.",
+                "You start executing. The user approved the sub-plan for your stage, and the "
+                "reconstruction of your order was confirmed before you were spawned, so you "
+                "write, submit and review no plan. Your session is already at EXECUTING with "
+                f"that stage as its one stage: `{norm_handoff.START_VERB}`, do the work, "
+                f"`{norm_handoff.RESULT_VERBS[0]} --status passed` and "
+                f"`{norm_handoff.RESULT_VERBS[1]}`. Return `COMPLETED:` only once your "
+                "session is at RESOLUTION (`status` shows it); from any earlier node the "
+                "stage is not closed. `classify`, `plan`, `submit-plan` and `approve` refuse "
+                "on this session, each naming the verb to run instead.",
+                "",
+                "If a stage fails, run `" + "`, `".join(norm_handoff.DEPARTURE_VERBS[:3])
+                + "` and then `" + norm_handoff.DEPARTURE_VERBS[3] + "` with no `--plan`: "
+                "the session approves that replan itself while the course stays inside your "
+                "order. A `replan --plan` is judged against the order you were handed: one "
+                "inside it is refused (use the plan-less `replan`); one outside it (another "
+                "or no `parent_norm`, the parent's check dropped, a resource your handoff does "
+                f"not grant) is refused and routed to the parent: return `{norm_handoff.LEAVE_ORDER_MARKER}` "
+                "naming the reason. A `replan --breaks-condition <id>` waits for the level that "
+                "set the condition to decide; do not decide it yourself. The replan ceiling is "
+                f"routed to the parent the same way (`{norm_handoff.LEAVE_ORDER_MARKER}`).",
                 "",
             ]
-            if own_plan is not None
-            else []
+            if started
+            else [
+                "Path to EXECUTING: `classify`, `plan`, write a plan of your own that "
+                "declares the parent stage's norm digest as `[meta.order] parent_norm` and "
+                "carries its `verify_command` verbatim in its final checks, `submit-plan`, "
+                "`plan-review` (an independent thinker's review), `approve --by agent`, "
+                "`partition` (no flags), `next-stage`.",
+                "",
+                "Small-change path: when your change is within the small-change bound, "
+                "`classify --changed-lines <n>` settles it without a plan — then "
+                "`next-stage`, edit, `record-result --status passed` and `verify-final`. "
+                "Return `COMPLETED:` only once your session is at RESOLUTION (`status` "
+                "shows it); from any earlier node the stage is not closed.",
+                "",
+                *(
+                    [
+                        f"Your plan file is `{own_plan}`: yours alone, writable while you "
+                        "plan and frozen once you execute (to change it then, `replan`); "
+                        f"submit it with `{channel} submit-plan --plan {own_plan}`.",
+                        "",
+                    ]
+                    if own_plan is not None
+                    else []
+                ),
+                f"To have your plan reviewed, run `{review_driver} --plan <plan>`: it walks "
+                "the plan, spawns one read-only thinker per unit and per pair, records each "
+                "verdict and composes the pass on your own session. Pass no `--session` — "
+                "it comes from your contour (`AGENTCTL_OWN_SESSION`) — and no `--ledger`. A "
+                "`revise` verdict blocks `approve --by agent`: amend the plan, `submit-plan` "
+                "it again and re-run the command.",
+                "",
+            ]
         ),
-        f"To have your plan reviewed, run `{review_driver} --plan <plan>`: it walks the "
-        "plan, spawns one read-only thinker per unit and per pair, records each verdict "
-        "and composes the pass on your own session. Pass no `--session` — it comes from "
-        "your contour (`AGENTCTL_OWN_SESSION`) — and no `--ledger`. A `revise` verdict "
-        "blocks `approve --by agent`: amend the plan, `submit-plan` it again and re-run "
-        "the command.",
-        "",
         "If the norm itself is wrong — it cannot be met as stated — run `declare`, "
         "`investigate`, then `critique --failure-address normative --norm-target "
         "parent` (and the four cause flags `critique` requires) through the channel, and "
@@ -598,6 +629,7 @@ def assemble_prompt(
     own_contour: bool = False,
     own_plan: "Path | None" = None,
     push_rules: "Sequence[str]" = (),
+    started: bool = False,
 ) -> str:
     constraints = (argv_text.read_arg_text(args.constraints) or "").rstrip()
     done_criterion = argv_text.read_arg_text(args.done_criterion)
@@ -684,7 +716,7 @@ def assemble_prompt(
         scope_lines.append("")
         sections += scope_lines
     if own_contour:
-        sections += own_contour_brief_lines(args, own_plan)
+        sections += own_contour_brief_lines(args, own_plan, started=started)
     else:
         sections += [
             "## The engine belongs to the parent",
@@ -2661,6 +2693,23 @@ def _approved_subplan_for(state, stage_index: int, store) -> "dict | None":
         return None
 
 
+def keep_held_block_when_parent_unreadable(record: dict, prior, parent_session: str,
+                                           stage_index: int, store) -> None:
+    """A re-dispatch of a child that started on the approved sub-plan, when the parent's records
+    cannot be read now: the child's adopted block stays what it was (written into the fresh
+    record), because an unreadable parent says nothing about the approval -- unlike a parent that
+    reads and holds no approved record, whose record carries no block and so withdraws the start.
+    Changes `record` in place; a child that did not start approved, or a readable parent, leaves it."""
+    from agentctl import sub_plan
+
+    if not norm_handoff.started_approved(prior):
+        return
+    try:
+        sub_plan.read(store.load(parent_session), stage_index, store)
+    except Exception:
+        record["approved_subplan"] = dict(norm_handoff.approved_block(prior.parent_link))
+
+
 def own_contour_allow_rule() -> str:
     """The one permission rule a linked child receives for driving its own session: the
     channel script by absolute path. Never an `agentctl-cli.py` rule — the verbs the
@@ -2883,12 +2932,26 @@ def refresh_resumed_child_link(store, state, env_value: str, *, keep_approval: b
     if adopted is None:
         raise ValueError(f"fresh handoff does not verify: {reason}")
     old = state.parent_link or {}
+    was_started = norm_handoff.started_approved(state)
     state.parent_link = adopted
     state.recursion_depth = adopted["depth"]
     if keep_approval:
         state.log("norm_handoff_refreshed", parent_session=adopted["parent_session"],
                   stage_index=adopted["stage_index"], old_norm_digest=old.get("norm_digest"),
                   norm_digest=adopted["norm_digest"])
+        store.save(state)
+        return
+    if was_started:
+        # The start stands on the block the old link held; without it nothing approved the
+        # session, so it returns to the state a session adopting a handoff without the block
+        # begins in and plans (or classifies) as any child does.
+        state.approval = GateRecord(state.approval.name)
+        state.stages, state.current_stage = [], None
+        state.weight_class = state.route = None
+        state.node = Node.CLASSIFIED.value
+        state.log("norm_handoff_refreshed", parent_session=adopted["parent_session"],
+                  stage_index=adopted["stage_index"], old_norm_digest=old.get("norm_digest"),
+                  norm_digest=adopted["norm_digest"], start_withdrawn=True)
         store.save(state)
         return
     state.approval = GateRecord(state.approval.name)
@@ -3724,8 +3787,11 @@ def _main(argv: list[str] | None, prompt_only: bool) -> "int | str":
     resumed_state = None
     if resumed is not None:
         own_session, resumed_transcript, resumed_state = resumed
+        keep_held_block_when_parent_unreadable(
+            handoff_record, resumed_state, args.session, args.stage_index, handoff_store)
     else:
         own_session = str(uuid.uuid4()) if child_linked else None
+    child_starts = child_linked and norm_handoff.child_starts_approved(handoff_record, resumed_state)
 
     add_dir_argv: list[str] = []
     if topo_pair is not None:
@@ -3760,7 +3826,7 @@ def _main(argv: list[str] | None, prompt_only: bool) -> "int | str":
             topo_bundle += "\n\n" + check_scripts_brief_section(topo_check_scripts)
     push_rules = push_allow_rules(linked, args.stage_index, args.kind)
 
-    def brief(own_contour: bool) -> str:
+    def brief(own_contour: bool, started: bool = False) -> str:
         return assemble_prompt(
             args,
             depth_next,
@@ -3775,10 +3841,11 @@ def _main(argv: list[str] | None, prompt_only: bool) -> "int | str":
             own_contour=own_contour,
             own_plan=own_plan_path(own_session) if own_contour else None,
             push_rules=push_rules,
+            started=own_contour and started,
         )
 
     try:
-        prompt = brief(child_linked)
+        prompt = brief(child_linked, child_starts)
     except ValueError as exc:
         print(f"error: {exc}", file=sys.stderr)
         log_refused(
@@ -3836,7 +3903,9 @@ def _main(argv: list[str] | None, prompt_only: bool) -> "int | str":
             handoff_env_value = norm_handoff.format_env_value(path, sha)
             if resumed_state is not None and resumed_state.parent_link is not None:
                 refresh_resumed_child_link(
-                    handoff_store, resumed_state, handoff_env_value, keep_approval=not norm_fixed,
+                    handoff_store, resumed_state, handoff_env_value,
+                    keep_approval=not norm_fixed and (
+                        not norm_handoff.started_approved(resumed_state) or child_starts),
                 )
         except Exception as exc:
             print(f"warning: norm handoff not written, spawning unlinked: {exc}", file=sys.stderr)
