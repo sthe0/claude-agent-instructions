@@ -1176,15 +1176,27 @@ def test_opaque_credential_read_judged(linked):
         assert re.fullmatch(row["matcher"], oe.BUILTIN_TOOLS[opencode_tool]), opencode_tool
 
 
+def hook_unverifiable_env(env) -> list:
+    """The names in `env` that make the resource-grant hook hold a `python3 -c` segment unverifiable
+    (its own `env_blocker` rule, read from the hook's constants)."""
+    from resource_grant_hook_support import load_hook
+
+    hook = load_hook()
+    return sorted(name for name in env if name in hook.GIT_ENV_EXACT or name.startswith(hook.GIT_ENV_PREFIX)
+                  or (name.startswith("PYTHON") and name not in hook.PYTHON_ENV_HARMLESS))
+
+
 def judge_path_report(linked, proc) -> str:
-    """Where the path to the opaque-code judge stopped: the bridge's own answer and the resource-grant
-    hook's log rows (decision, reason class, reason), for a failure message."""
+    """Where the path to the opaque-code judge stopped: the bridge's own answer, the resource-grant
+    hook's log rows (decision, reason class, reason) and the ambient variables that make the hook
+    hold the code unverifiable, for a failure message."""
     rows = []
     for log in sorted(linked.tmp.rglob("*.jsonl")):
         if log.parent.name == "resource-uses":
             rows += [line for line in log.read_text(encoding="utf-8").splitlines() if line]
     return (f"the judge was never launched. bridge stdout: {proc.stdout[-600:]!r}; "
-            f"bridge stderr: {proc.stderr[-600:]!r}; hook log rows: {rows[-3:]}")
+            f"bridge stderr: {proc.stderr[-600:]!r}; hook log rows: {rows[-3:]}; "
+            f"unverifiable variables in the test process's environment: {hook_unverifiable_env(os.environ)}")
 
 
 def test_opaque_credential_read_reaches_the_judge_and_is_denied(linked):
