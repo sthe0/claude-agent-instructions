@@ -298,8 +298,7 @@ def run_report(machine: Machine, quality: Path) -> dict:
     return json.loads(done.stdout)
 
 
-@pytest.mark.parametrize("missing", [(), ("child-session",)], ids=["child-session-present", "child-session-missing"])
-def test_opencode_root_rows_reach_host_comparison(machine, missing):
+def _root_rows_reach_host_comparison(machine, missing):
     from agentctl import cli_final
 
     machine.p6_missing(*missing)
@@ -320,6 +319,14 @@ def test_opencode_root_rows_reach_host_comparison(machine, missing):
     else:
         assert row["tokens"] == TOKENS_SUMMED and row["models"] == FIRST_USE_MODELS
         assert group["models"] == FIRST_USE_MODELS
+
+
+def test_opencode_root_rows_reach_host_comparison(machine):
+    _root_rows_reach_host_comparison(machine, ())
+
+
+def test_opencode_root_rows_reach_host_comparison_child_session_missing(machine):
+    _root_rows_reach_host_comparison(machine, ("child-session",))
 
 
 def test_child_sessions_summed_into_root(machine):
