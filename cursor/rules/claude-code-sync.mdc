@@ -49,6 +49,8 @@ Coordination cycle: Need → Options → Plan → Resources → Execution → Ve
 
 Claude Code's `AskUserQuestion` maps to Cursor's **AskQuestion** tool when the host attaches it; if AskQuestion is not in the tool list, ask the same fixed-choice question in prose (Recommended first). Do not invent a settings toggle — attachment is host/model-gated.
 
+For short chat replies, lead with what happened or what you found, as you would with a colleague. Keep terms and numbers precise, and say when the cause is unknown. See the Russian example in `CLAUDE.md` § Instruction language.
+
 **Web search language.** `WebSearch` / `WebFetch` queries use the **dialogue language** (same as replies); English is additive for docs/API, not a default substitute. Detail: `planner/SKILL.md` § Research; `CLAUDE.md` § Acting without asking.
 
 ## Acting without asking
