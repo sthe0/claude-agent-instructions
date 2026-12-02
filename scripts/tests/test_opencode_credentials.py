@@ -158,7 +158,13 @@ CREDENTIAL_SHAPES = (
     re.compile(r"-----BEGIN [A-Z ]*PRIVATE KEY"),
     re.compile(r"""(?i)(api[_-]?key|token|password|secret)["']?\s*[:=]\s*["'][A-Za-z0-9_\-]{16,}["']"""),
 )
-STAGE_BASE_REF = "refs/cognition-opencode/stage-7-done"
+OPENCODE_PATH_MARK = "opencode"
+# Literal stand-ins the probe cases and the spawn tests plant on purpose; a match carrying none of them is a hit.
+STAND_IN_VALUES = ("c1-secret-token-value", "c2-secret-token-value", "p3-integration-dir-skill",
+                   "p3-project-opencode-skill", "p3-project-claude-skill", "p3-project-agents-skill",
+                   "remember-token-ZEBRA", "sk-live-not-for-print")
+KNOWN_SCANNED = ("scripts/lib/opencode_host_config.py", "scripts/opencode-launchers.sh",
+                 "integrations/opencode/config.template.json")
 
 
 def _git(*argv):
@@ -167,20 +173,22 @@ def _git(*argv):
 
 
 def _scanned_files():
-    """The files this stage added or changed (against the stage's base ref, and uncommitted ones), plus the
-    integration directory's own files. A base ref that does not resolve is a failure, not an empty scan."""
-    names = set(p for p in (ow.REPO / "integrations" / "opencode").rglob("*") if p.is_file())
-    for arguments in (("diff", "--name-only", STAGE_BASE_REF, "HEAD"), ("ls-files", "-m", "-o", "--exclude-standard")):
+    """Every tracked file of the OpenCode host (its path names it), plus every modified or untracked file. The set
+    comes from the tree alone, so it is the same in a copy of the repository that carries no local refs."""
+    names = set()
+    for arguments, keep in ((("ls-files",), lambda n: OPENCODE_PATH_MARK in n),
+                            (("ls-files", "-m", "-o", "--exclude-standard"), lambda n: True)):
         listed = _git(*arguments)
-        assert listed.returncode == 0, f"git {' '.join(arguments)} failed (does {STAGE_BASE_REF} resolve?): {listed.stderr}"
-        names.update(ow.REPO / n for n in listed.stdout.splitlines() if (ow.REPO / n).is_file())
+        assert listed.returncode == 0, f"git {' '.join(arguments)} failed: {listed.stderr}"
+        names.update(ow.REPO / n for n in listed.stdout.splitlines() if keep(n) and (ow.REPO / n).is_file())
     return sorted(names)
 
 
-def test_scan_fails_when_the_base_ref_does_not_resolve(monkeypatch):
-    monkeypatch.setattr(sys.modules[__name__], "STAGE_BASE_REF", "refs/does-not-exist/at-all")
-    with pytest.raises(AssertionError, match="does-not-exist"):
-        _scanned_files()
+def test_scan_covers_the_host_files_and_every_shape_can_match():
+    scanned = {str(p.relative_to(ow.REPO)) for p in _scanned_files()}
+    assert set(KNOWN_SCANNED) <= scanned
+    samples = ("sk-" + "a" * 24, "AKIA" + "A" * 16, "-----BEGIN RSA " + "PRIVATE KEY", 'token = "' + "b" * 20 + '"')
+    assert all(any(shape.search(sample) for shape in CREDENTIAL_SHAPES) for sample in samples)
 
 
 def test_added_files_denylist_scan():
@@ -193,7 +201,8 @@ def test_added_files_denylist_scan():
             text = path.read_text(encoding="utf-8")
         except (OSError, UnicodeDecodeError):
             continue
-        hits += [f"{path.relative_to(ow.REPO)}: {shape.pattern}" for shape in CREDENTIAL_SHAPES if shape.search(text)]
+        hits += [f"{path.relative_to(ow.REPO)}: {found.group(0)}" for shape in CREDENTIAL_SHAPES
+                 for found in shape.finditer(text) if not any(value in found.group(0) for value in STAND_IN_VALUES)]
     assert hits == []
 
 

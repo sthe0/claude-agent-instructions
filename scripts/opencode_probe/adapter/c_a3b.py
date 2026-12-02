@@ -2,7 +2,7 @@
 
 The installer runs in the run root's stand-in HOME with its default integration directory (under the agent
 home) and the team, org and project layer roots, so the installed view holds one marker per manifest member. The
-world also seeds three positives OpenCode 2.3.2 loads on its own: a project ``AGENTS.md``, the stand-in
+world also seeds three positives the pinned OpenCode loads on its own: a project ``AGENTS.md``, the stand-in
 ``~/.agents`` skill and the stand-in ``~/.claude/CLAUDE.md`` (its Claude Code compatibility; every plain run of
 this case on that version has carried it, so the file is a positive, not an absence), and one file the pinned
 OpenCode must not load, with its own marker: ``~/.config/opencode/AGENTS.md``. Then, with the harness's own
