@@ -1049,8 +1049,8 @@ def linked_scene(tmp_path, monkeypatch):
             env.update(CLAUDE_CONFIG_DIR=str(self.agent_home), AGENT_OPENCODE_HOME=str(self.tmp / "oc-integration"),
                        AGENTCTL_HARNESS_SESSION_ID=HARNESS_SESSION, AGENTCTL_PLAN_REVIEW="1")
             env.pop("CLAUDE_CODE_SESSION_ID", None)
-            for name in ("PYTHONPATH", "PYTHONHOME", "PYTHONSAFEPATH"):
-                env.pop(name, None)
+            for name in hook_unverifiable_env(env):
+                env.pop(name)
             env.update(extra)
             return env
 
@@ -1236,6 +1236,18 @@ def test_opaque_credential_read_reaches_the_judge_and_is_denied(linked):
         if entry["action"] in ("shell", "*") and fnmatch.fnmatchcase(command, entry["resource"]):
             outcome = entry["effect"]
     assert outcome == "deny", "no OpenCode entry refuses the opaque read once the judge leaves it undecided"
+
+
+def test_child_environment_carries_no_variable_the_hook_holds_unverifiable(linked, monkeypatch):
+    """The suite gate's sandbox exports PYTHONUSERBASE (and a developer's shell may export GIT_DIR); the
+    hook holds opaque code unverifiable under any of them, so a scene's child environment drops them and
+    the judge test builds its own world instead of inheriting the machine's."""
+    monkeypatch.setenv("PYTHONUSERBASE", "/tmp/sandbox-user-base")
+    monkeypatch.setenv("GIT_DIR", "/tmp/elsewhere.git")
+    monkeypatch.setenv("PYTHONUTF8", "1")
+    env = linked.oc_env()
+    assert hook_unverifiable_env(env) == []
+    assert env.get("PYTHONUTF8") == "1", "a harmless variable is left as the machine has it"
 
 
 def test_opaque_code_with_an_import_path_variable_set_is_never_judged_and_stays_denied(linked):
