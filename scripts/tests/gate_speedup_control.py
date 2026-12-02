@@ -176,7 +176,6 @@ from lib import test_slots  # noqa: E402
 SELFTEST_TOTAL, SELFTEST_PER_RUN = 8, 4
 SELFTEST_HOLD_S = 30
 SELFTEST_POLL_S = 0.05
-SELFTEST_WAIT_S = 1.0
 MIN_FREE_GB = 10
 WAIT_TOLERANCE_S = 2.0
 LIMITERS = ("slots", "none")
@@ -241,7 +240,9 @@ def _fake_run(args: argparse.Namespace) -> int:
     queued = time.time()
     if args.limiter == "slots":
         limits = test_slots.Limits(SELFTEST_TOTAL, SELFTEST_PER_RUN, directory)
-        holder = test_slots.acquire(args.want, limits=limits, poll_s=SELFTEST_POLL_S)
+        waiting = directory / f"waiting-{os.getpid()}"
+        holder = test_slots.acquire(args.want, limits=limits, poll_s=SELFTEST_POLL_S,
+                                    on_wait=lambda _holders: waiting.touch())
         wait_s = holder.wait_s
     else:
         fds = []
@@ -310,8 +311,10 @@ def slots_selftest(limiter: str) -> int:
             if not (first_line and second_line):
                 problems.append("the first two runs did not both take their slots")
             third = runs.start(SELFTEST_PER_RUN)
-            early = third.acquired(SELFTEST_WAIT_S + 0.5)
-            if early is None:
+            # A slow interpreter startup says nothing about whether acquire actually blocked.
+            waiting = directory / f"waiting-{third.pid}"
+            outcome = _wait_for(lambda: "waiting" if waiting.exists() else third.acquired(0), 15)
+            if outcome == "waiting":
                 os.kill(first.pid, signal.SIGKILL)
                 first.proc.wait()
                 late = third.acquired(5)
@@ -321,15 +324,18 @@ def slots_selftest(limiter: str) -> int:
                     problems.append(f"the third run waited {late['wait_s']} s")
                 elif first.pid in {pid for _, pid in test_slots.held(directory)}:
                     problems.append("the killed holder still holds slots")
+            elif outcome is None:
+                problems.append("the third run neither entered the queue nor acquired slots")
             else:
-                problems.append(f"the third run did not wait (wait_s={early['wait_s']})")
-            time.sleep(10 * SELFTEST_POLL_S)
-        if sampler.max_held > SELFTEST_TOTAL:
-            problems.insert(0, f"LIMIT EXCEEDED: held={sampler.max_held} > {SELFTEST_TOTAL}")
+                problems.append(f"the third run did not wait (wait_s={outcome['wait_s']})")
+        # All surviving holders are still alive, even if the sampler missed their acquisition.
+        max_held = max(sampler.max_held, sampler.count())
+        if max_held > SELFTEST_TOTAL:
+            problems.insert(0, f"LIMIT EXCEEDED: held={max_held} > {SELFTEST_TOTAL}")
     finally:
         runs.stop()
         shutil.rmtree(directory, ignore_errors=True)
-    _say(f"slots-selftest (limiter {limiter}): max held {sampler.max_held} of {SELFTEST_TOTAL}")
+    _say(f"slots-selftest (limiter {limiter}): max held {max_held} of {SELFTEST_TOTAL}")
     for problem in problems:
         _say(problem)
     _say("FAIL" if problems else "OK")
