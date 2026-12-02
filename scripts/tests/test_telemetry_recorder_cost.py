@@ -102,16 +102,13 @@ def marks(session: str):
         conn.close()
 
 
-def _warm() -> None:
-    store.replay("warm-up")
-
-
 def test_replay_on_command_path_within_one_deadline(monkeypatch):
-    _warm()
+    # Replaying an absent spool returns before opening or migrating the record.
+    assert store.transact(lambda conn: None)["committed"]
     live.emit_event("s1", "note", "telemetry:test", {})
-    monkeypatch.setattr(store, "DEADLINE_S", 0.3)
 
-    with held("s1.lock"):
+    with monkeypatch.context() as locked_store, held("s1.lock"):
+        locked_store.setattr(store, "DEADLINE_S", 0.3)
         began = time.monotonic()
         locked = recorder.replay_on_command_path("s1")
         elapsed = time.monotonic() - began
