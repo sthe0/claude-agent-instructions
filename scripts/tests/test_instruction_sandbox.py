@@ -662,7 +662,7 @@ def test_offline_child_never_borrows_auth_or_inherits_a_provider_route(tmp_path,
     live = _load_live()
     monkeypatch.setattr(live.host_llm, "_lend_auth", lambda env: pytest.fail("borrowed caller auth"))
     env, status = live.build_child_env({
-        "PATH": "/bin", "ANTHROPIC_API_KEY": "caller-key", "CLAUDE_CODE_OAUTH_TOKEN": "caller-token",
+        "PATH": os.environ["PATH"], "ANTHROPIC_API_KEY": "caller-key", "CLAUDE_CODE_OAUTH_TOKEN": "caller-token",
         "ANTHROPIC_BASE_URL": "https://provider.invalid", "HTTPS_PROXY": "http://proxy.invalid",
     }, tmp_path, offline=True)
     assert status == "offline" and env["ANTHROPIC_API_KEY"] != "caller-key"
