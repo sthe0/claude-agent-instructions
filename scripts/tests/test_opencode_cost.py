@@ -743,6 +743,8 @@ def test_spawn_row_carries_the_priced_usage_of_the_childs_session(tmp_path, monk
     world = World(tmp_path / "spawn-world")
     for key, value in world.env.items():
         monkeypatch.setenv(key, value)
+    # Set first, so the undo also removes the marker the in-process spawner run binds in the environment.
+    monkeypatch.setenv("AGENTCTL_RUNTIME_HOST", "")
     for name in ("AGENTCTL_RUNTIME_HOST", "CLAUDE_CODE_SESSION_ID", "AGENTCTL_HARNESS_SESSION_ID", "CLAUDE_CONFIG_DIR",
                  "AGENTCTL_ROOT_HOST", "AGENTCTL_ROOT_SESSION_ID", "AGENTCTL_OWN_SESSION", "XDG_DATA_HOME"):
         monkeypatch.delenv(name, raising=False)
