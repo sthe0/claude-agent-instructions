@@ -2645,7 +2645,20 @@ def norm_handoff_record(
         rule_patterns=resource_set["rule_patterns"],
         launch_dir=workdir or None,
         parent_level=len(state.plan_stack),
+        approved_subplan=_approved_subplan_for(state, stage_index, store),
     )
+
+
+def _approved_subplan_for(state, stage_index: int, store) -> "dict | None":
+    """The block `sub_plan.approved_for_handoff` gives for the stage, None when it gives none or
+    the parent's records cannot be read: the spawn is never refused for it, the child then starts
+    as it always did."""
+    from agentctl import sub_plan
+
+    try:
+        return sub_plan.approved_for_handoff(state, stage_index, store)
+    except Exception:
+        return None
 
 
 def own_contour_allow_rule() -> str:

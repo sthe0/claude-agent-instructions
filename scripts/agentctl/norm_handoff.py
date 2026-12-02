@@ -64,6 +64,7 @@ def build_record(
     add_dirs: list[str] | None = None,
     launch_dir: str | None = None,
     parent_level: int | None = None,
+    approved_subplan: dict | None = None,
 ) -> dict:
     """The handoff record. `parent_lineage` is the parent session's own
     `parent_link.norm_lineage` (None for a session nobody linked); the record's lineage
@@ -80,7 +81,10 @@ def build_record(
     harness reads the project's settings from however far the child later `cd`s. `parent_level` is
     the stack level of the plan the parent was running when it handed the stage over: where the
     parent-side copy of the stage's estimate sits, however the parent's stack moves afterwards;
-    written only when given (a record without it reads the parent's current level)."""
+    written only when given (a record without it reads the parent's current level).
+    `approved_subplan` is `sub_plan.approved_for_handoff`'s block (the id of the sub-plan the user
+    approved, with the reconstruction and its confirmation): written only when given, and a child
+    that reads it starts executing; a record without it starts the child as it always did."""
     record = {
         "schema": HANDOFF_SCHEMA,
         "parent_session": parent_session,
@@ -105,7 +109,28 @@ def build_record(
         record["parent_level"] = parent_level
     if closure_digest is not None:
         record["closure_digest"] = closure_digest
+    if approved_subplan is not None:
+        record["approved_subplan"] = dict(approved_subplan)
     return record
+
+
+def _approved_subplan(record: dict) -> "dict | None":
+    """The record's `approved_subplan` block when it is whole (a sub-plan id, a reconstruction and a
+    confirmation naming its confirmer and the reconstruction's digest), else None: a block that is
+    half there starts no child executing."""
+    block = record.get("approved_subplan")
+    if not isinstance(block, dict):
+        return None
+    confirmation = block.get("confirmation")
+    if not isinstance(confirmation, dict):
+        return None
+    parts = (block.get("id"), block.get("reconstruction"),
+             confirmation.get("confirmer"), confirmation.get("reconstruction_sha256"))
+    if not all(isinstance(part, str) and part for part in parts):
+        return None
+    return {"id": block["id"], "reconstruction": block["reconstruction"],
+            "confirmation": {"confirmer": confirmation["confirmer"],
+                             "reconstruction_sha256": confirmation["reconstruction_sha256"]}}
 
 
 def format_env_value(path: Path | str, sha256: str) -> str:
@@ -191,7 +216,7 @@ def verify_env_value(raw: str) -> tuple[dict | None, str | None]:
     if (last.get("session") != parent_session or last.get("stage_index") != stage_index
             or last.get("norm_digest") != norm_digest):
         return None, "handoff norm_lineage does not end in the parent stage it names"
-    return {
+    link = {
         "handoff": str(Path(path_text)),
         "sha256": digest,
         "parent_session": parent_session,
@@ -210,7 +235,11 @@ def verify_env_value(raw: str) -> tuple[dict | None, str | None]:
         "depth": depth,
         "norm_lineage": lineage,
         "created_at": record.get("created_at") if isinstance(record.get("created_at"), str) else None,
-    }, None
+    }
+    approved = _approved_subplan(record)
+    if approved is not None:
+        link["approved_subplan"] = approved
+    return link, None
 
 
 def child_session_path(state_root: Path | str, parent_session: str, stage_index: int) -> Path:

@@ -1004,6 +1004,29 @@ def read(state, stage_index: int, store_=None, children=None) -> SubPlanRecord |
     return record
 
 
+def approved_for_handoff(state, stage_index: int, store_=None) -> dict | None:
+    """What a work dispatch of stage `stage_index` hands its child so the child starts executing:
+    the id of the sub-plan the user approved and the reconstruction with its confirmation, or None
+    when the stage has no such sub-plan. Held only when the stage is not dispatched just to plan,
+    the user's approval of the sub-plan is on record with an id equal to the live record's, and the
+    record's reconstruction is the one the parent confirmed. A passing method review alone is not
+    held (the user's approval is the id the child starts on), and a record that is not readable or
+    not on record holds nothing: the child then starts as it always did."""
+    entry = approval_entry(state, stage_index)
+    if entry.get("planning"):
+        return None
+    try:
+        record = read(state, stage_index, store_)
+    except Exception:
+        return None
+    if record is None or subplan_approval_problem(entry, record) is not None:
+        return None
+    if not reconstruction_confirmed(record):
+        return None
+    return {"id": approval_digest(record), "reconstruction": record.reconstruction,
+            "confirmation": dict(record.parent_confirmation)}
+
+
 def mirror_into_record(state, stage_index: int, store_, *, minutes, usd, basis: str, who: str,
                        corrections: list[dict]) -> None:
     """Write an agreed correction into the record of the stage: the frame's own record in `state`,
