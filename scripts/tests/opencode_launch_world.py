@@ -52,7 +52,7 @@ serving = args[:1] == ["serve"]
 password = os.environ.get("OPENCODE_SERVER_PASSWORD", "")
 env = {{k: v for k, v in os.environ.items() if k != "OPENCODE_SERVER_PASSWORD"}}
 (record / ("serve.json" if serving else "launch.json")).write_text(json.dumps({{
-    "argv": args, "env": env, "cwd": os.getcwd(), "password_in_env": bool(password),
+    "argv": args, "env": env, "cwd": os.getcwd(), "password_in_env": bool(password), "pid": os.getpid(),
     "config": json.loads(config.read_text()) if config.is_file() else None,
     "config_mode": (config.stat().st_mode & 0o777) if config.is_file() else None,
 }}))
@@ -172,11 +172,11 @@ class RunningServe:
 
     def __init__(self, world: LaunchWorld, args: list[str], more: dict[str, str]):
         self.world = world
-        self.connection = Path(args[args.index("--connection-file") + 1]) if "--connection-file" in args \
-            else world.integration / "state" / "connection.json"
         argv = [sys.executable, "-m", "lib.opencode_launch", "launch", "--serve", *args]
         self.proc = subprocess.Popen(argv, env=world.env(**more), cwd=world.work, stdout=subprocess.PIPE,
                                      stderr=subprocess.PIPE, text=True)
+        self.connection = Path(args[args.index("--connection-file") + 1]) if "--connection-file" in args \
+            else world.integration / "state" / f"connection.{self.proc.pid}.json"
 
     def wait_for_connection(self, timeout: float = 30.0) -> dict | None:
         deadline = time.time() + timeout

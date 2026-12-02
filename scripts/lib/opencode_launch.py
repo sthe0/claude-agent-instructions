@@ -32,7 +32,6 @@ from typing import Mapping, Sequence
 from . import host_stamp, opencode_env, opencode_spawn
 from . import opencode_events as oe
 from .config_root import agent_home
-from .runtime_models import HOST_OPENCODE
 
 TEMPLATE = oe.REPOSITORY_ROOT / "integrations" / "opencode" / "config.template.json"
 BRIDGE = oe.REPOSITORY_ROOT / "scripts" / "opencode-gate-bridge.py"
@@ -44,7 +43,8 @@ PASSWORD_LINE = "server password "
 LISTENING_LINE = "server listening"
 PASSWORD_WAIT_S = 3.0
 REDACTED = "<redacted>"
-CONNECTION_FILE = "connection.json"
+CONNECTION_FILE_PATTERN = "connection.{pid}.json"
+STOP_SIGNALS = (signal.SIGTERM, signal.SIGINT, signal.SIGHUP, signal.SIGQUIT)
 
 
 class LaunchRefused(Exception):
@@ -97,22 +97,14 @@ def env_delta(integration: Path, version: str) -> dict[str, str]:
     """What the launch adds to the caller's environment."""
     base = Path(integration)
     state = base / "state"
-    delta = dict(xdg_roots(integration))
-    delta.update(oe.PROJECT_CONFIG_OFF)
-    delta.update({
-        "OPENCODE_CONFIG": str(launch_config_file(integration)),
-        oe.OPENCODE_CONFIG_DIR_ENV: str(view_dir(integration)),
-        "OPENCODE_CONFIG_CONTENT": opencode_env.config_content(),
-        opencode_env.DISABLE_AUTOUPDATE: "1",
-        oe.RUNTIME_HOST_ENV: HOST_OPENCODE,
-        host_stamp.HARNESS_VERSION_ENV: version,
-        oe.INTEGRATION_ENV: str(base),
-        oe.GATE_BRIDGE_ENV: str(BRIDGE),
-        oe.GATE_PYTHON_ENV: sys.executable,
-        "AGENT_GATE_LOG": str(state / "gates.log"),
-        "AGENT_GATE_SETUP_MARKER": str(state / "setup.marker"),
-    })
-    return delta
+    return opencode_env.session_env(
+        {}, xdg=xdg_roots(integration), config_file=launch_config_file(integration), integration=base,
+        bridge=str(BRIDGE), gate_log=state / "gates.log", setup_marker=state / "setup.marker",
+        extra={
+            oe.OPENCODE_CONFIG_DIR_ENV: str(view_dir(integration)),
+            "OPENCODE_CONFIG_CONTENT": opencode_env.config_content(),
+            host_stamp.HARNESS_VERSION_ENV: version,
+        })
 
 
 def launch_env(base: Mapping[str, str], delta: Mapping[str, str]) -> dict[str, str]:
@@ -175,6 +167,10 @@ def preflight(binary: str, environ: Mapping[str, str]) -> tuple[str | None, str]
     if opencode_env.provider_config() is None:
         return (f"no `opencode-provider` in {opencode_env.SETTINGS_FILE} under {agent_home()} and no provider "
                 "in the user's OpenCode config"), seen
+    if opencode_env.provider_setting() is None and opencode_env.has_literal_key(opencode_env.user_config_provider()):
+        return (f"the provider block of the user's OpenCode config holds an API key by value, and the launch "
+                f"would copy it into a generated file: name the credential through `opencode-credential-env` or "
+                f"`opencode-credential-file` in {opencode_env.SETTINGS_FILE}"), seen
     return credential_problem(environ), seen
 
 
@@ -203,7 +199,8 @@ def free_port() -> int:
 def write_connection(path: Path, port: int, password: str) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
     scratch = path.with_name(f".{path.name}.{os.getpid()}.tmp")
-    descriptor = os.open(scratch, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+    scratch.unlink(missing_ok=True)
+    descriptor = os.open(scratch, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600)
     with os.fdopen(descriptor, "w", encoding="utf-8") as handle:
         json.dump({"host": LOOPBACK, "port": port, "password": password}, handle)
     os.replace(scratch, path)
@@ -253,21 +250,31 @@ def serve(binary: str, env: dict[str, str], connection: Path, extra: Sequence[st
     env = {**env, SERVER_PASSWORD_ENV: password}
     argv = [binary, "serve", "--hostname", LOOPBACK, "--port", str(port), *extra]
     writer = ConnectionWriter(connection, port, password)
-    proc = subprocess.Popen(argv, env=env, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True,
-                            start_new_session=True)
+    started: list[int] = []
 
-    def stop(_signal, _frame):
-        try:
-            os.killpg(proc.pid, signal.SIGTERM)
-        except ProcessLookupError:
-            pass
+    def stop(number, _frame):
+        for pid in started:
+            try:
+                os.killpg(pid, signal.SIGTERM)
+            except ProcessLookupError:
+                pass
+        raise SystemExit(128 + number)
 
-    signal.signal(signal.SIGTERM, stop)
-    signal.signal(signal.SIGINT, stop)
+    previous = {name: signal.signal(name, stop) for name in STOP_SIGNALS}
     try:
+        signal.pthread_sigmask(signal.SIG_BLOCK, STOP_SIGNALS)
+        try:
+            proc = subprocess.Popen(argv, env=env, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True,
+                                    start_new_session=True,
+                                    preexec_fn=lambda: signal.pthread_sigmask(signal.SIG_UNBLOCK, STOP_SIGNALS))
+            started.append(proc.pid)
+        finally:
+            signal.pthread_sigmask(signal.SIG_UNBLOCK, STOP_SIGNALS)
         filter_output(proc.stdout, sys.stdout, writer, password)
         return proc.wait()
     finally:
+        for name, handler in previous.items():
+            signal.signal(name, handler)
         with writer.lock:
             writer.written = True
         try:
@@ -303,6 +310,9 @@ def main(argv: Sequence[str]) -> int:
         if command == "integration-dir":
             sys.stdout.write(f"{oe.integration_dir()}\n")
             return 0
+        if command == "agent-home":
+            sys.stdout.write(f"{agent_home().resolve()}\n")
+            return 0
         if command == "export":
             _, delta, _ = prepared(os.environ)
             sys.stdout.write(export_text(delta))
@@ -311,7 +321,8 @@ def main(argv: Sequence[str]) -> int:
             serve_mode, connection, args = parse_launch_args(rest)
             binary, delta, env = prepared(os.environ)
             if serve_mode:
-                path = connection or (oe.integration_dir() / "state" / CONNECTION_FILE)
+                path = connection or (oe.integration_dir() / "state" / CONNECTION_FILE_PATTERN.format(pid=os.getpid()))
+                sys.stderr.write(f"opencode-launch: connection file {path}\n")
                 return serve(binary, env, path, args)
             os.execve(binary, [binary, *args], env)
     except LaunchRefused as exc:

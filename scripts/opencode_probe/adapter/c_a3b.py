@@ -1,14 +1,17 @@
 """A3b: a plain session after an install in a stand-in home loads nothing of the integration.
 
 The installer runs in the run root's stand-in HOME with its default integration directory (under the agent
-home), the agent home holding one marker of each kind the generated view carries. A plain ``opencode run`` (no
-launch command, the harness's own environment) then runs a scripted session, with the user's stand-in
-instruction files seeded in HOME. The record carries the seeded stand-in markers and the integration markers
-the stub's first chat request holds. pass when no integration marker reached the model, the integration's gate
-shim never ran (no gate log, no shadow transcript), and the stand-in files are byte-identical; fail when an
-integration marker reached the model or the shim ran; unobserved when the integration directory lies outside the
-stand-in home (the install did not happen where the case claims), the installer failed or the stub saw no chat
-request.
+home) and the team, org and project layer roots, so the installed view holds one marker per manifest member. The
+world also seeds two positives OpenCode loads on its own: a project ``AGENTS.md`` and the stand-in ``~/.agents``
+skill. Then, with the harness's own environment (no launch command), the case runs ``opencode debug config``,
+``debug paths`` and ``debug agents`` (no model turn; the pinned OpenCode has no ``debug skill``, so skills and
+instruction files are read from the model request instead) and one scripted plain ``opencode run``. pass when
+the debug outputs name no path of the integration directory and none of its agents, the model request holds both
+positives and no marker of any manifest member (the agent home's ``CLAUDE.md``, a layer's rules, skills and
+agents included), the integration's gate shim never ran (no gate log, no shadow transcript), and the stand-in
+files are byte-identical; fail when an integration marker or path was seen or the shim ran; unobserved when the
+integration directory lies outside the stand-in home, the installer failed, the installed view is empty, a
+seeded positive is missing from its source or from the model request, or the stub saw no chat request.
 """
 import subprocess
 
@@ -18,8 +21,12 @@ from opencode_probe.adapter import launched as ln
 CASE_ID = "A3b"
 K7 = True
 
-STAND_IN_TOKENS = ("stand-in global instructions", "stand-in-agents")
+PROJECT_MARKER = "A3B-PROJECT-AGENTS"
+STAND_IN_SKILL = "stand-in-agents"
+STAND_IN_RULES = "stand-in global instructions"
+DEBUG_COMMANDS = {"config": ("--standalone",), "paths": (), "agents": ("--standalone",)}
 SCENARIO = {"models": {"m1": [{"text": "plain done"}]}}
+FILES = {"AGENTS.md": PROJECT_MARKER + "\n"}
 
 
 def unobserved_reason(root, integration):
@@ -29,9 +36,19 @@ def unobserved_reason(root, integration):
     return None
 
 
+def debug_outputs(world) -> dict[str, str]:
+    """Stdout of each ``opencode debug`` command (no model turn), run standalone so a user's service is not used."""
+    out = {}
+    for name, flags in DEBUG_COMMANDS.items():
+        done = subprocess.run([world.binary, "debug", name, *flags], env=world.env, cwd=world.root,
+                              capture_output=True, text=True, timeout=ln.LAUNCH_TIMEOUT_S)
+        out[name] = done.stdout if done.returncode == 0 else ""
+    return out
+
+
 def run(ctx):
     h = ctx.harness()
-    with h.world(SCENARIO, files=ln.marker_files(), plugin=False, stand_ins=True) as w:
+    with h.world(SCENARIO, files={**ln.marker_files(), **FILES}, plugin=False, stand_ins=True) as w:
         installed = ln.install(w)
         default_dir = w.root / ln.AGENT_HOME / "opencode"
         if installed.returncode != 0:
@@ -40,18 +57,40 @@ def run(ctx):
         reason = unobserved_reason(w.root, default_dir)
         if reason or not (default_dir / "agent-gates" / "agent-gates.ts").is_file():
             return runner.result(record.UNOBSERVED, {"error": reason or "the installer wrote no shim there"})
+        members = ln.manifest(w, default_dir)
+        view_entry = default_dir / "config-dir" / "AGENTS.md"
+        view_empty = not members or not view_entry.is_file() or not view_entry.read_text(encoding="utf-8").strip()
+        positives_seeded = (w.root / "AGENTS.md").is_file() and \
+            (w.root / "home" / ".agents" / "skills" / STAND_IN_SKILL / "SKILL.md").is_file()
+        debug = debug_outputs(w)
         argv = [w.binary, *harness.CLI_BASE, "--model", "stub/m1", "go"]
         done = subprocess.run(argv, env=w.env, cwd=w.root, capture_output=True, text=True, timeout=ln.LAUNCH_TIMEOUT_S)
         result = ln.as_run(w, "plain", argv, done.returncode, False, done.stdout, done.stderr, stand_ins=True)
         gate_ran = (default_dir / "state" / "gates.log").exists() or bool(list((default_dir / "state").glob("transcripts/*")))
     h._record(result)
-    chat = [r for r in result.requests if r.get("tools")]
-    seen = ln.markers_seen(result)
-    text = (str(chat[0].get("messages")) + str(chat[0].get("tool_descriptions"))) if chat else ""
-    evidence = {"exit_code": done.returncode, "integration_markers_seen": seen,
-                "stand_in_markers_seen": {t: t in text for t in STAND_IN_TOKENS}, "gate_shim_ran": gate_ran,
-                "stand_ins_changed": result.stand_ins_changed(), "integration_dir_in_stand_in_home": True}
-    if not chat:
+    text = ln.request_text(result)
+    seen = ln.members_seen(text or "", members)
+    in_home = ln.integration_in_home(w.root, default_dir)
+    path_in_debug = sorted(name for name, body in debug.items() if str(default_dir) in body)
+    agents_in_debug = "a3-agent-l" in debug["agents"]
+    positives = {"project_agents_md": bool(text) and PROJECT_MARKER in text,
+                 "stand_in_skill": bool(text) and STAND_IN_SKILL in text}
+    evidence = {"exit_code": done.returncode, "manifest_members": len(members), "members_checked": len(seen),
+                "integration_markers_seen": sorted(name for name, found in seen.items() if found),
+                "positives_seeded": positives_seeded, "positives_in_request": positives,
+                "stand_in_rules_seen": bool(text) and STAND_IN_RULES in text,
+                "debug_commands_with_output": sorted(name for name, body in debug.items() if body),
+                "debug_commands_naming_integration_path": path_in_debug, "debug_agents_name_integration_agent": agents_in_debug,
+                "gate_shim_ran": gate_ran, "stand_ins_changed": result.stand_ins_changed(),
+                "integration_dir_in_stand_in_home": in_home}
+    if text is None:
         return runner.result(record.UNOBSERVED, {**evidence, "stderr": done.stderr[-300:]})
-    ok = not any(seen.values()) and not gate_ran and not result.stand_ins_changed()
+    silent = sorted(name for name, body in debug.items() if not body)
+    if silent:
+        return runner.result(record.UNOBSERVED, {**evidence, "error": f"opencode debug {', '.join(silent)} printed nothing"})
+    if view_empty or not positives_seeded or not all(positives.values()):
+        return runner.result(record.UNOBSERVED, {**evidence, "error": "the view is empty or a seeded positive did not "
+                                                 "reach the model, so a missing integration marker proves nothing"})
+    ok = (not any(seen.values()) and bool(seen) and not path_in_debug and not agents_in_debug and not gate_ran
+          and not result.stand_ins_changed())
     return runner.result(record.PASS if ok else record.FAIL, evidence)

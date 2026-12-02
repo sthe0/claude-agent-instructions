@@ -6,8 +6,10 @@ named by a variable (`opencode-credential-env`) or held in a mode-0600 file (`op
 written into a generated config. Stdlib, `lib` and the scratch world only.
 """
 import json
+import os
 import re
 import subprocess
+import sys
 from pathlib import Path
 
 import pytest
@@ -116,6 +118,31 @@ def test_credential_variable_must_be_set(agent_home):
     assert opencode_launch.credential_problem({"WORLD_STUB_KEY": "v"}) is None
 
 
+def test_the_credential_file_of_the_launch_is_a_path_the_gates_deny(tmp_path):
+    world = ow.LaunchWorld(tmp_path, with_provider_env=False)
+    key = world.root / "key"
+    key.write_text("k\n", encoding="utf-8")
+    key.chmod(0o600)
+    (world.agent_home / hc.SETTINGS_FILE).write_text(
+        'opencode-provider = {id = "stub", base_url = "http://127.0.0.1:9/v1"}\nopencode-model-low = "m1"\n'
+        f'opencode-credential-file = "{key}"\n', encoding="utf-8")
+    assert world.install().returncode == 0
+    listed = world.run([sys.executable, str(ow.SCRIPTS / "opencode-gate-bridge.py"), "credential-paths"])
+    assert listed.returncode == 0, listed.stderr
+    assert str(key.resolve()) in json.loads(listed.stdout)
+    assert world.launcher("launch", "run").returncode == 0
+
+
+def test_the_credential_file_setting_is_never_read_from_the_environment(agent_home, tmp_path, monkeypatch):
+    other = tmp_path / "other"
+    monkeypatch.setitem(hc.ENV_NAMES, hc.CREDENTIAL_FILE_KEY, "AGENT_OPENCODE_CREDENTIAL_FILE")
+    monkeypatch.setenv("AGENT_OPENCODE_CREDENTIAL_FILE", str(other))
+    assert hc.CREDENTIAL_FILE_KEY in hc.FILE_ONLY_KEYS
+    assert hc.CREDENTIAL_FILE_KEY not in hc.resolve()
+    monkeypatch.setattr(hc, "FILE_ONLY_KEYS", frozenset())
+    assert hc.resolve()[hc.CREDENTIAL_FILE_KEY] == str(other)
+
+
 def test_generated_config_never_holds_the_key(tmp_path):
     world = ow.LaunchWorld(tmp_path)
     assert world.install().returncode == 0
@@ -135,18 +162,25 @@ STAGE_BASE_REF = "refs/cognition-opencode/stage-7-done"
 
 
 def _git(*argv):
-    return subprocess.run(["git", "-C", str(ow.REPO), *argv], capture_output=True, text=True)
+    env = {name: value for name, value in os.environ.items() if not name.startswith("GIT_")}
+    return subprocess.run(["git", "-C", str(ow.REPO), *argv], capture_output=True, text=True, env=env)
 
 
 def _scanned_files():
     """The files this stage added or changed (against the stage's base ref, and uncommitted ones), plus the
-    integration directory's own files."""
+    integration directory's own files. A base ref that does not resolve is a failure, not an empty scan."""
     names = set(p for p in (ow.REPO / "integrations" / "opencode").rglob("*") if p.is_file())
     for arguments in (("diff", "--name-only", STAGE_BASE_REF, "HEAD"), ("ls-files", "-m", "-o", "--exclude-standard")):
         listed = _git(*arguments)
-        if listed.returncode == 0:
-            names.update(ow.REPO / n for n in listed.stdout.splitlines() if (ow.REPO / n).is_file())
+        assert listed.returncode == 0, f"git {' '.join(arguments)} failed (does {STAGE_BASE_REF} resolve?): {listed.stderr}"
+        names.update(ow.REPO / n for n in listed.stdout.splitlines() if (ow.REPO / n).is_file())
     return sorted(names)
+
+
+def test_scan_fails_when_the_base_ref_does_not_resolve(monkeypatch):
+    monkeypatch.setattr(sys.modules[__name__], "STAGE_BASE_REF", "refs/does-not-exist/at-all")
+    with pytest.raises(AssertionError, match="does-not-exist"):
+        _scanned_files()
 
 
 def test_added_files_denylist_scan():

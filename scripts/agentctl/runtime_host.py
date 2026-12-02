@@ -72,10 +72,20 @@ def _strong_signal() -> "str | None":
     return None
 
 
-def _is_new_root(state, root_session_id: "str | None") -> bool:
-    return bool(root_session_id) and not any(
-        bind.get("root_session_id") == root_session_id for bind in state.host_binds
-    )
+def _is_spawned_child() -> bool:
+    """A specialist's process carries its recursion depth or its own engine session; neither is a
+    root session, so neither may take a task over."""
+    depth = os.environ.get("AGENT_RECURSION_DEPTH", "")
+    return bool(os.environ.get("AGENTCTL_OWN_SESSION")) or (depth.isdigit() and int(depth) > 0)
+
+
+def _is_takeover(state, root_session_id: "str | None") -> bool:
+    """A takeover is a root session the state has not recorded, on a state that records at least one
+    root session by id. A legacy state (only the all-null leading entry) and a state first bound
+    without a harness id hold no recorded root, so a call there cannot be told from the running
+    root and keeps the sticky refusal."""
+    recorded = [bind.get("root_session_id") for bind in state.host_binds if bind.get("root_session_id")]
+    return bool(root_session_id) and bool(recorded) and root_session_id not in recorded and not _is_spawned_child()
 
 
 def resolve_host(explicit: "str | None" = None) -> str:
@@ -124,11 +134,14 @@ def bind_runtime_host(
 
     Already bound: a contradicting explicit host raises HostConflictError for a
     root session the state already records (a running session's host never
-    changes); a root session id the state has not seen is a takeover — an explicit
-    host, else the strong ambient signal (AGENTCTL_RUNTIME_HOST=opencode, or
-    CLAUDE_CODE_SESSION_ID), that differs from the bound host rebinds the state,
-    and the new root session is appended to host_binds with that host. A matching
-    or absent host is a no-op returning the bound value.
+    changes); a root session id the state has not seen, on a state that records
+    at least one root session by id, called from a process that is no spawned
+    child, is a takeover — an explicit host, else the strong ambient signal
+    (AGENTCTL_RUNTIME_HOST=opencode, or CLAUDE_CODE_SESSION_ID), that differs
+    from the bound host rebinds the state, and the new root session is appended
+    to host_binds with that host. A legacy state or a root-less first bind holds
+    no recorded root id, so nothing there is a takeover. A matching or absent
+    host is a no-op returning the bound value.
 
     Unbound + require=False (cmd_start/cmd_reset's best-effort touchpoint): an
     ambiguous resolution is swallowed (returns None, leaves the session
@@ -138,7 +151,7 @@ def bind_runtime_host(
     HostAmbiguousError — a session must not reach EXECUTING without knowing
     which host to dispatch through."""
     if state.runtime_host is not None:
-        if _is_new_root(state, root_session_id):
+        if _is_takeover(state, root_session_id):
             taken = explicit or _strong_signal()
             if taken and taken != state.runtime_host:
                 state.runtime_host = resolve_host(taken)

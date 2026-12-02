@@ -19,8 +19,8 @@ import tomllib
 from typing import Mapping
 
 from .config_root import agent_home
+from .opencode_events import SETTINGS_FILE
 
-SETTINGS_FILE = "opencode.local.toml"
 SOURCE_ORDER = ("env", "file")
 TIERS = ("low", "medium", "high")
 PROVIDER_KEY = "opencode-provider"

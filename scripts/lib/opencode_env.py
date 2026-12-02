@@ -20,11 +20,15 @@ import json
 import os
 import re
 import shutil
+import sys
 import tempfile
 from pathlib import Path
+from typing import Mapping
 
+from . import opencode_events as oe
 from . import opencode_host_config
 from .opencode_host_config import SETTINGS_FILE, TIERS
+from .runtime_models import HOST_OPENCODE
 
 AGENT_NAME = "agent-single-call"
 OPENAI_COMPATIBLE_PACKAGE = "aisdk:@ai-sdk/openai-compatible"
@@ -80,6 +84,23 @@ def model_setting(complexity: str) -> str | None:
 
 def _bare_model(launch_id: str) -> str:
     return launch_id.split("/", 1)[-1]
+
+
+_KEY_NAMES = frozenset({"apikey", "api_key"})
+_REFERENCE = re.compile(r"\{(env|file):[^{}]+\}")
+
+
+def has_literal_key(block: object) -> bool:
+    """True when `block` (a provider block read from the user's OpenCode config) holds an API key by
+    value: any `apiKey` string that is not an `{env:NAME}` or `{file:PATH}` reference."""
+    if isinstance(block, dict):
+        return any(
+            (str(name).lower() in _KEY_NAMES and isinstance(value, str) and not _REFERENCE.fullmatch(value))
+            or has_literal_key(value)
+            for name, value in block.items())
+    if isinstance(block, list):
+        return any(has_literal_key(item) for item in block)
+    return False
 
 
 def provider_config() -> dict | None:
@@ -144,6 +165,31 @@ def _write_if_changed(path: Path, text: str) -> None:
     scratch = path.with_name(f"{path.name}.{os.getpid()}.tmp")
     scratch.write_text(text, encoding="utf-8")
     os.replace(scratch, path)
+
+
+def session_env(
+    base: Mapping[str, str], *, xdg: Mapping[str, str], config_file: Path, integration: Path, bridge: str,
+    gate_log: Path, setup_marker: Path, extra: Mapping[str, str] | None = None,
+) -> dict[str, str]:
+    """The environment of an OpenCode session bound to the integration: `base`, the XDG roots, project
+    config off, the config file, the runtime-host marker and the variables that point the gate shim at
+    the bridge, its log and its setup marker. The launch and a spawned child both build theirs here;
+    `extra` holds what only one of them sets."""
+    env = dict(base)
+    env.update(xdg)
+    env.update(oe.PROJECT_CONFIG_OFF)
+    env.update({
+        "OPENCODE_CONFIG": str(config_file),
+        DISABLE_AUTOUPDATE: "1",
+        oe.RUNTIME_HOST_ENV: HOST_OPENCODE,
+        oe.INTEGRATION_ENV: str(integration),
+        oe.GATE_BRIDGE_ENV: bridge,
+        oe.GATE_PYTHON_ENV: sys.executable,
+        "AGENT_GATE_LOG": str(gate_log),
+        "AGENT_GATE_SETUP_MARKER": str(setup_marker),
+    })
+    env.update(extra or {})
+    return env
 
 
 def run_kwargs(base_env: dict | None = None) -> dict:

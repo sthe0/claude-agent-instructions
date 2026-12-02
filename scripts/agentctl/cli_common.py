@@ -3862,7 +3862,8 @@ class _BindingStore(FileStateStore):
 
     def save(self, state) -> None:
         if _safe_session_id(state.session_id) == self._session:
-            runtime_host.record_root_bind(state, self._harness)
+            if state.runtime_host is not None:
+                runtime_host.bind_runtime_host(state, None, root_session_id=self._harness)
         super().save(state)
         if _safe_session_id(state.session_id) != self._session:
             return

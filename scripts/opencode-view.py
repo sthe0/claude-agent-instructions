@@ -3,6 +3,12 @@
 
     opencode-view.py build [--integration-dir DIR] [--layer-root DIR]...
     opencode-view.py check [--integration-dir DIR] [--layer-root DIR]...
+    opencode-view.py manifest [--integration-dir DIR] [--layer-root DIR]...
+
+`build` records its layer roots in `config-dir.layers.json` beside the view (outside it); `check` and
+`manifest` without `--layer-root` read them back, so a check compares against the layers the view was built
+from. `manifest` prints, as JSON, every source file the view carries (kind, layer index, name, source path and
+the view path that carries it): the list a test walks to see that each one reached the model.
 
 Difficulty removed: Claude Code reads `CLAUDE.md` with its `@` imports, skills and agents from the agent
 home; OpenCode reads its own entry file (`AGENTS.md`), `skills/` and `agents/` from the config directory it is
@@ -17,7 +23,9 @@ each `--layer-root` after it (a team, org or project root: its `CLAUDE.md`, `ski
 
   entry   `CLAUDE.md` of each layer, its `@path` import lines replaced by the file they name (the constants and
           the global memory index come in this way), then `agent-memory/MEMORY.md`, all joined into `AGENTS.md`
-  skills  `skills/<name>/**`; a later layer's skill of the same name replaces the earlier one whole
+  skills  `skills/<name>/**` for each directory that holds a `SKILL.md` (at any depth: `skills/specializations/
+          <role>` is the skill `specializations/<role>`); a later layer's skill of the same name replaces the
+          earlier one whole
   agents  `agents/<name>.md` (not `README.md`), as an OpenCode subagent with the same description and body
 
 Nothing here is tracked in a repository: the view lives only under the integration directory. `check` exits 0
@@ -26,6 +34,7 @@ when the directory equals what `build` would write, else 1 and names each missin
 from __future__ import annotations
 
 import argparse
+import json
 import re
 import shutil
 import sys
@@ -43,6 +52,7 @@ SKIPPED_DIRS = frozenset({"__pycache__"})
 SKIPPED_SUFFIXES = (".pyc",)
 AGENT_README = "README.md"
 LAYER_MEMORY_INDEX = Path("agent-memory") / "MEMORY.md"
+LAYERS_FILE = "config-dir.layers.json"
 
 
 def _expand(spec: str, base: Path) -> Path:
@@ -55,9 +65,10 @@ def _expand(spec: str, base: Path) -> Path:
     return path if path.is_absolute() else base / path
 
 
-def inline_imports(path: Path, depth: int = IMPORT_DEPTH, seen: tuple[Path, ...] = ()) -> str:
+def inline_imports(path: Path, depth: int = IMPORT_DEPTH, seen: tuple[Path, ...] = (),
+                   found: list[Path] | None = None) -> str:
     """The file's text with each `@path` line replaced by that file's text; a line that names no readable
-    file stays as written."""
+    file stays as written. `found` collects the files that were inlined."""
     text = path.read_text(encoding="utf-8")
     if depth <= 0:
         return text
@@ -66,7 +77,9 @@ def inline_imports(path: Path, depth: int = IMPORT_DEPTH, seen: tuple[Path, ...]
         match = IMPORT_LINE.match(line)
         target = _expand(match.group(1), path.parent) if match else None
         if target is not None and target.is_file() and target.resolve() not in seen:
-            out.append(inline_imports(target, depth - 1, (*seen, path.resolve())).rstrip("\n"))
+            if found is not None:
+                found.append(target)
+            out.append(inline_imports(target, depth - 1, (*seen, path.resolve()), found).rstrip("\n"))
         else:
             out.append(line)
     return "\n".join(out) + "\n"
@@ -81,13 +94,17 @@ def entry_text(layer: Path) -> str:
 
 
 def skill_files(layer: Path) -> dict[str, dict[str, bytes]]:
-    """Per skill directory name, the bytes of every regular file below it, keyed by the path in the skill."""
+    """Per skill, the bytes of every regular file below it, keyed by the path in the skill. A skill is a
+    directory that holds a `SKILL.md`, at any depth below `skills/` (`skills/specializations/<role>` is one),
+    and its name is its path below `skills/`: two layers' skills replace each other only when they are the
+    same directory, never because they share a container such as `specializations`."""
     found: dict[str, dict[str, bytes]] = {}
     root = layer / "skills"
     if not root.is_dir():
         return found
-    for skill in sorted(root.iterdir()):
-        if not skill.is_dir() or skill.name in SKIPPED_DIRS:
+    for marker in sorted(root.rglob("SKILL.md")):
+        skill = marker.parent
+        if SKIPPED_DIRS & set(skill.relative_to(root).parts):
             continue
         files = {}
         for path in sorted(skill.rglob("*")):
@@ -96,7 +113,7 @@ def skill_files(layer: Path) -> dict[str, dict[str, bytes]]:
                     or path.name.endswith(SKIPPED_SUFFIXES)):
                 continue
             files[relative.as_posix()] = path.read_bytes()
-        found[skill.name] = files
+        found[skill.relative_to(root).as_posix()] = files
     return found
 
 
@@ -135,6 +152,42 @@ def render(layers: list[Path]) -> dict[str, bytes]:
     return view
 
 
+def manifest(layers: list[Path]) -> list[dict]:
+    """Every source file the view carries, one member per file: `kind` (rules, import, memory-index, skill,
+    agent), `layer` (index into `layers`), `name`, `source`, and `view` (the path in the view that carries
+    it, relative to the view directory). A skill or agent a later layer replaces is not a member."""
+    members: list[dict] = []
+    owner: dict[str, int] = {}
+    for index, layer in enumerate(layers):
+        for name in skill_files(layer):
+            owner[f"skills/{name}"] = index
+        for name in agent_files(layer):
+            owner[f"agents/{name}"] = index
+    for index, layer in enumerate(layers):
+        claude = layer / "CLAUDE.md"
+        if claude.is_file():
+            imported: list[Path] = []
+            inline_imports(claude, found=imported)
+            members.append({"kind": "rules", "layer": index, "name": "CLAUDE.md", "source": str(claude),
+                            "view": VIEW_ENTRY})
+            members += [{"kind": "import", "layer": index, "name": path.name, "source": str(path),
+                         "view": VIEW_ENTRY} for path in imported]
+        memory = layer / LAYER_MEMORY_INDEX
+        if memory.is_file():
+            members.append({"kind": "memory-index", "layer": index, "name": memory.name, "source": str(memory),
+                            "view": VIEW_ENTRY})
+        for name in skill_files(layer):
+            if owner[f"skills/{name}"] == index:
+                members.append({"kind": "skill", "layer": index, "name": name,
+                                "source": str(layer / "skills" / name / "SKILL.md"),
+                                "view": f"skills/{name}/SKILL.md"})
+        for name in agent_files(layer):
+            if owner[f"agents/{name}"] == index:
+                members.append({"kind": "agent", "layer": index, "name": name, "source": str(layer / "agents" / name),
+                                "view": f"agents/{name}"})
+    return members
+
+
 def actual(directory: Path) -> dict[str, bytes]:
     if not directory.is_dir():
         return {}
@@ -164,20 +217,33 @@ def problems(directory: Path, layers: list[Path]) -> list[str]:
     return out
 
 
+def layers_file(integration: Path) -> Path:
+    return Path(integration) / LAYERS_FILE
+
+
 def _layers(extra: list[str]) -> list[Path]:
     return [config_root.agent_home(), *(Path(root) for root in extra)]
 
 
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description=__doc__.split("\n", 1)[0])
-    parser.add_argument("command", choices=("build", "check"))
+    parser.add_argument("command", choices=("build", "check", "manifest"))
     parser.add_argument("--integration-dir", default=None)
     parser.add_argument("--layer-root", action="append", default=[])
     args = parser.parse_args(argv)
     integration = Path(args.integration_dir) if args.integration_dir else oe.integration_dir()
-    directory, layers = view_dir(integration), _layers(args.layer_root)
+    recorded = layers_file(integration)
+    extra = args.layer_root
+    if not extra and args.command != "build" and recorded.is_file():
+        extra = json.loads(recorded.read_text(encoding="utf-8"))
+    directory, layers = view_dir(integration), _layers(extra)
+    if args.command == "manifest":
+        print(json.dumps(manifest(layers), indent=2))
+        return 0
     if args.command == "build":
-        print(f"view: {build(directory, layers)} files in {directory}")
+        count = build(directory, layers)
+        recorded.write_text(json.dumps([str(Path(root).resolve()) for root in extra]), encoding="utf-8")
+        print(f"view: {count} files in {directory}")
         return 0
     found = problems(directory, layers)
     for line in found[:20]:

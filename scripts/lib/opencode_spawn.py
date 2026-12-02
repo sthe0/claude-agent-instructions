@@ -503,21 +503,10 @@ def child_env(base: Mapping[str, str], layout: SpawnLayout, bridge: str) -> dict
     """The child's environment: `base`, which the spawner has already cleared of the parent's harness ids
     (`dropped_env`), the per-spawn roots, the config file and the variables that point the shim at the
     bridge, its log and the extra rows."""
-    env = dict(base)
-    env.update(layout.xdg)
-    env.update(oe.PROJECT_CONFIG_OFF)
-    env.update({
-        "OPENCODE_CONFIG": str(layout.config_file),
-        opencode_env.DISABLE_AUTOUPDATE: "1",
-        oe.RUNTIME_HOST_ENV: HOST_OPENCODE,
-        oe.INTEGRATION_ENV: str(layout.integration),
-        oe.EXTRA_ROWS_ENV: str(layout.extra_rows_file),
-        oe.GATE_BRIDGE_ENV: bridge,
-        oe.GATE_PYTHON_ENV: sys.executable,
-        "AGENT_GATE_LOG": str(layout.gate_log),
-        "AGENT_GATE_SETUP_MARKER": str(layout.setup_marker),
-    })
-    return env
+    return opencode_env.session_env(
+        base, xdg=layout.xdg, config_file=layout.config_file, integration=layout.integration, bridge=bridge,
+        gate_log=layout.gate_log, setup_marker=layout.setup_marker,
+        extra={oe.EXTRA_ROWS_ENV: str(layout.extra_rows_file)})
 
 
 def launch_argv(kind: str, model: str) -> list[str]:

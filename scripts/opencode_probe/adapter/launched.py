@@ -1,9 +1,11 @@
 """What A3, A3b and A3d share: a session started by the launch command (``lib.opencode_launch``) in a harness
 root, after the installer put its own copy of the integration under that root.
 
-The root's agent home holds one marker per kind of instruction the view carries (rules, a memory index, a
-project memory index, a skill, an agent), so a case can read from the stub's chat request which of them reached
-the model. The provider is the stub, named through the launch command's own environment settings.
+The root seeds the agent home and a team, org and project layer root, each with one source per kind of
+instruction the view carries (rules, a memory index, a skill, a nested specialist skill, an agent) and its own
+marker derived from the view generator's manifest entry (layer, kind, name), so a case can read from the stub's
+chat request which members reached the model. The provider is the stub, named through the launch command's own
+environment settings.
 """
 from __future__ import annotations
 
@@ -19,31 +21,63 @@ from opencode_probe.adapter import shared_a as sa
 
 SCRIPTS = core.REPO_ROOT / "scripts"
 INSTALLER = SCRIPTS / "install-opencode-host.sh"
+VIEW = SCRIPTS / "opencode-view.py"
 INTEGRATION = "opencode-home"
 AGENT_HOME = "home/.claude-agent"
+LAYER_NAMES = ("team", "org", "project")
+LAYERS_DIR = "layers"
 CREDENTIAL_ENV = "A3_STUB_KEY"
-MARKERS = {
-    "rules": "A3-RULES-MARKER",
-    "memory-index": "A3-MEMORY-INDEX-MARKER",
-    "project-memory": "A3-PROJECT-MEMORY-MARKER",
-    "skill": "A3-SKILL-MARKER",
-    "agent": "A3-AGENT-MARKER",
-}
 INSTALL_TIMEOUT_S = 120
 LAUNCH_TIMEOUT_S = 150
 
+Member = tuple[int, str, str]
+
+
+def layer_base(index: int) -> str:
+    """The root-relative directory of layer ``index``: the agent home is layer 0, then the layers in order."""
+    return AGENT_HOME if index == 0 else f"{LAYERS_DIR}/{LAYER_NAMES[index - 1]}"
+
+
+def layer_roots(root: Path) -> list[Path]:
+    return [Path(root) / layer_base(index) for index in range(1, len(LAYER_NAMES) + 1)]
+
+
+def member_marker(layer: int, kind: str, name: str) -> str:
+    """The text a seeded source carries so its arrival in the model's context is observable; derived from the
+    manifest's own (layer, kind, name), never listed by hand."""
+    slug = "".join(char if char.isalnum() else "-" for char in f"{kind}-{name}").upper()
+    return f"A3-L{layer}-{slug}"
+
+
+def seeded_members() -> list[Member]:
+    """Every (layer, kind, name) the world seeds, as `opencode-view.py manifest` names them."""
+    members: list[Member] = [(0, "import", "MEMORY.md")]
+    for index in range(len(LAYER_NAMES) + 1):
+        members += [(index, "rules", "CLAUDE.md"), (index, "memory-index", "MEMORY.md"),
+                    (index, "skill", f"a3-skill-l{index}"), (index, "skill", f"specializations/a3-role-l{index}"),
+                    (index, "agent", f"a3-agent-l{index}.md")]
+    return members
+
+
+def _skill_text(marker: str, name: str) -> str:
+    return f"---\nname: {name}\ndescription: {marker}\n---\n{marker}\n"
+
 
 def marker_files() -> dict[str, str]:
-    """``files=`` entries of a harness world: the agent home's sources with one marker of each kind."""
-    return {
-        f"{AGENT_HOME}/CLAUDE.md": f"{MARKERS['rules']}\n@~/.claude-agent/memory-global/MEMORY.md\n",
-        f"{AGENT_HOME}/memory-global/MEMORY.md": f"{MARKERS['memory-index']}\n",
-        f"{AGENT_HOME}/agent-memory/MEMORY.md": f"{MARKERS['project-memory']}\n",
-        f"{AGENT_HOME}/skills/a3-skill/SKILL.md":
-            f"---\nname: a3-skill\ndescription: {MARKERS['skill']}\n---\n{MARKERS['skill']}\n",
-        f"{AGENT_HOME}/agents/a3-agent.md":
-            f"---\nname: a3-agent\ndescription: {MARKERS['agent']}\n---\n{MARKERS['agent']}\n",
-    }
+    """``files=`` entries of a harness world: the sources of every layer, one marker per member."""
+    files = {f"{AGENT_HOME}/memory-global/MEMORY.md": member_marker(0, "import", "MEMORY.md") + "\n"}
+    for index in range(len(LAYER_NAMES) + 1):
+        base = layer_base(index)
+        rules = member_marker(index, "rules", "CLAUDE.md") + "\n"
+        files[f"{base}/CLAUDE.md"] = rules + ("@~/.claude-agent/memory-global/MEMORY.md\n" if index == 0 else "")
+        files[f"{base}/agent-memory/MEMORY.md"] = member_marker(index, "memory-index", "MEMORY.md") + "\n"
+        for name in (f"a3-skill-l{index}", f"specializations/a3-role-l{index}"):
+            files[f"{base}/skills/{name}/SKILL.md"] = _skill_text(member_marker(index, "skill", name),
+                                                                  name.rsplit("/", 1)[-1])
+        agent = f"a3-agent-l{index}.md"
+        marker = member_marker(index, "agent", agent)
+        files[f"{base}/agents/{agent}"] = f"---\nname: a3-agent-l{index}\ndescription: {marker}\n---\n{marker}\n"
+    return files
 
 
 def launch_env(state, **more: str) -> dict[str, str]:
@@ -69,13 +103,18 @@ def integration_in_home(root: Path, integration: Path) -> bool:
     return Path(integration).resolve().is_relative_to((Path(root) / "home").resolve())
 
 
-def install(world, *, integration: Path | None = None, inert: bool = False) -> subprocess.CompletedProcess:
+def install(world, *, integration: Path | None = None, inert: bool = False,
+            layers: bool = True) -> subprocess.CompletedProcess:
     """Run the installer in the world's environment; ``integration`` (default: the integration directory the
-    environment names, else the installer's own default under the agent home). With ``inert`` the gate shim of
-    the installed copy is replaced by the harness's inert one."""
+    environment names, else the installer's own default under the agent home). The view is built over the agent
+    home and the world's team, org and project layer roots (``layers``). With ``inert`` the gate shim of the
+    installed copy is replaced by the harness's inert one."""
     argv = ["bash", str(INSTALLER), "install"]
     if integration is not None:
         argv += ["--integration-dir", str(integration)]
+    if layers:
+        for layer in layer_roots(world.root):
+            argv += ["--layer-root", str(layer)]
     done = subprocess.run(argv, env=world.env, cwd=world.root, capture_output=True, text=True,
                           timeout=INSTALL_TIMEOUT_S)
     if inert and done.returncode == 0:
@@ -111,11 +150,51 @@ def as_run(world, label, argv, code, timed_out, out, err, *, stand_ins=False) ->
                        harness.isolated.home_stand_in_digests(world.root) if stand_ins else {})
 
 
-def markers_seen(run: harness.Run) -> dict[str, bool]:
-    """Which markers the first chat request that carried tools holds, in its messages or tool descriptions."""
+def manifest(world, integration: Path) -> list[dict]:
+    """The view generator's own manifest of the view installed at ``integration``: one member per source file
+    (kind, layer, name, source, view). Empty when the generator fails."""
+    done = subprocess.run([sys.executable, str(VIEW), "manifest", "--integration-dir", str(integration)],
+                          env={**world.env, "PYTHONPATH": str(SCRIPTS)}, cwd=world.root, capture_output=True,
+                          text=True, timeout=INSTALL_TIMEOUT_S)
+    if done.returncode != 0:
+        return []
+    return json.loads(done.stdout)
+
+
+def request_text(run: harness.Run) -> str | None:
+    """The messages and tool descriptions of the first chat request that carried tools; None when none did."""
     chat = [r for r in run.requests if r.get("tools")]
-    text = (str(chat[0].get("messages")) + str(chat[0].get("tool_descriptions"))) if chat else ""
-    return {kind: marker in text for kind, marker in MARKERS.items()}
+    return (str(chat[0].get("messages")) + str(chat[0].get("tool_descriptions"))) if chat else None
+
+
+def member_key(member: dict) -> Member:
+    return (member["layer"], member["kind"], member["name"])
+
+
+def members_seen(text: str, members: list[dict]) -> dict[str, bool]:
+    """Per seeded member of the manifest, whether its marker is in ``text``; keyed ``L<layer>:<kind>:<name>``.
+    A member the world did not seed (a real Core skill of the copied agent home) is not a member of this check."""
+    seeded = set(seeded_members())
+    return {f"L{layer}:{kind}:{name}": member_marker(layer, kind, name) in text
+            for layer, kind, name in map(member_key, members) if (layer, kind, name) in seeded}
+
+
+def members_missing(members: list[dict]) -> list[str]:
+    """Seeded members the manifest does not carry: a source the view generator did not take in."""
+    carried = {member_key(m) for m in members}
+    return [f"L{layer}:{kind}:{name}" for layer, kind, name in seeded_members() if (layer, kind, name) not in carried]
+
+
+def bound_host(root: Path, session: str) -> dict | None:
+    """What the engine state of ``session`` under the run root's agent home records about its host:
+    ``{"runtime_host": ..., "binds": [host, ...]}``; None when the state file is absent or unreadable."""
+    path = Path(root) / AGENT_HOME / "agentctl" / "state" / f"{session}.json"
+    try:
+        state = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return None
+    return {"runtime_host": state.get("runtime_host"),
+            "binds": [bind.get("host") for bind in state.get("host_binds") or [] if isinstance(bind, dict)]}
 
 
 def transcripts(root: Path) -> list[Path]:

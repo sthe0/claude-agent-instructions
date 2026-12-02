@@ -212,7 +212,14 @@ reviewed_by = "developer"
 
 [sites."scripts/lib/opencode_env.py::<module>::re.compile"]
 class = "structural"
-ground = "Compiles _COMMENTS, which matches a JSON string literal or a // or /* */ comment so JSONC comments can be dropped before parsing; JSON syntax, never meaning."
+ground = "Compiles _COMMENTS, which matches a JSON string literal or a // or /* */ comment so JSONC comments can be dropped before parsing, and _REFERENCE, which matches OpenCode's own {env:NAME} / {file:PATH} reference syntax; the config format's syntax, never the meaning of free text."
+hits = 2
+hit_classes = ["structural", "structural"]
+reviewed_by = "developer"
+
+[sites."scripts/lib/opencode_env.py::has_literal_key::pattern.fullmatch"]
+class = "structural"
+ground = "_REFERENCE.fullmatch tells an apiKey written as an {env:NAME} or {file:PATH} reference from one written by value; the verdict fails closed (anything not exactly a reference is refused), so no verdict depends on a guess about meaning."
 hits = 1
 reviewed_by = "developer"
 

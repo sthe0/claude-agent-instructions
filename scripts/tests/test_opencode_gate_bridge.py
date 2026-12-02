@@ -1544,11 +1544,14 @@ def test_adapter_phase_declares_its_cases():
 
     phase = core.get_phase("adapter")
     infos = {c.case_id: c for c in core.phase_cases(phase)}
-    assert phase.anchor == "A1" and set(infos) == {"A1", "A2", "A4", "A5", "A6"}
+    assert phase.anchor == "A1" and set(infos) == {"A1", "A2", "A3", "A3b", "A3d", "A4", "A5", "A6"}
     assert (infos["A1"].k7, infos["A2"].k7, infos["A4"].k7) == (True, True, False)
     assert (infos["A5"].k7, infos["A6"].k7) == (True, True)
+    assert all(infos[name].k7 for name in ("A3", "A3b", "A3d"))
     assert infos["A1"].rests_on_plugin_deny and infos["A4"].rests_on_plugin_deny and infos["A6"].rests_on_plugin_deny
+    assert infos["A3d"].rests_on_plugin_deny
     assert not infos["A2"].rests_on_plugin_deny and not infos["A5"].rests_on_plugin_deny
+    assert not infos["A3"].rests_on_plugin_deny and not infos["A3b"].rests_on_plugin_deny
 
 
 def test_adapter_record_with_a4_absent_pins_in_a_scratch_copy(tmp_path):
@@ -1567,8 +1570,8 @@ def test_adapter_record_with_a4_absent_pins_in_a_scratch_copy(tmp_path):
     state = tmp_path / "state"
     run_dir = record.new_record_dir(state)
     cases = {}
-    for case_id, status in (("A1", record.PASS), ("A2", record.PASS), ("A4", record.ABSENT), ("A5", record.PASS),
-                            ("A6", record.PASS)):
+    for case_id, status in (("A1", record.PASS), ("A2", record.PASS), ("A3", record.PASS), ("A3b", record.PASS),
+                            ("A3d", record.PASS), ("A4", record.ABSENT), ("A5", record.PASS), ("A6", record.PASS)):
         cases[case_id] = {"status": status, "evidence": {"synthetic": True, "p4": "absent"}}
     (run_dir / "events").mkdir()
     root = state / "runs" / "root.synthetic"

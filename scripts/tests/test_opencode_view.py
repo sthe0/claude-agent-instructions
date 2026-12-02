@@ -4,6 +4,7 @@ Each kind of source (rules, memory index, project memory index, skill, agent) in
 marker, so a kind or a layer that did not reach the view is named by the missing marker.
 """
 import importlib.util
+import json
 import sys
 from pathlib import Path
 
@@ -19,6 +20,7 @@ def layer(root: Path, name: str) -> Path:
         "agent-memory/MEMORY.md": f"PROJECT-MEMORY-{name}\n",
         f"skills/{name}-skill/SKILL.md": f"SKILL-{name}\n",
         f"skills/{name}-skill/refs/more.md": f"SKILL-REF-{name}\n",
+        f"skills/specializations/{name}-role/SKILL.md": f"---\nname: {name}-role\ndescription: ROLE-{name}\n---\n",
         f"agents/{name}-agent.md": f"---\nname: {name}-agent\ndescription: AGENT-{name}\n---\nbody-{name}\n",
         "agents/README.md": "not an agent\n",
     }.items():
@@ -78,6 +80,61 @@ def test_later_layer_skill_replaces_the_earlier_whole(tmp_path):
     assert world.install("--layer-root", str(shadow)).returncode == 0
     skill = world.integration / "config-dir" / "skills" / "world-skill"
     assert (skill / "SKILL.md").read_text(encoding="utf-8") == "SHADOWED\n"
+
+
+LAYER_NAMES = ("team", "org", "project")
+
+
+def test_manifest_names_every_kind_in_every_layer_and_each_is_in_the_view(tmp_path):
+    world = ow.LaunchWorld(tmp_path)
+    roots = [layer(tmp_path, name) for name in LAYER_NAMES]
+    argv = [item for root in roots for item in ("--layer-root", str(root))]
+    assert world.install(*argv).returncode == 0
+    done = view_cmd(world, "manifest", "--integration-dir", str(world.integration))
+    assert done.returncode == 0, done.stderr
+    members = json.loads(done.stdout)
+    found = {(m["layer"], m["kind"], m["name"]) for m in members}
+    for index, name in enumerate(LAYER_NAMES, start=1):
+        for kind, member in (("rules", "CLAUDE.md"), ("memory-index", "MEMORY.md"), ("skill", f"{name}-skill"),
+                             ("skill", f"specializations/{name}-role"), ("agent", f"{name}-agent.md")):
+            assert (index, kind, member) in found, (index, kind, member)
+    assert not any(m["name"] == "README.md" for m in members)
+    view = world.integration / "config-dir"
+    for member in members:
+        assert (view / member["view"]).is_file(), member
+
+
+def test_layers_sharing_a_container_directory_keep_each_others_skills(tmp_path):
+    world = ow.LaunchWorld(tmp_path)
+    (world.agent_home / "skills" / "specializations" / "dev").mkdir(parents=True)
+    (world.agent_home / "skills" / "specializations" / "dev" / "SKILL.md").write_text("CORE-DEV\n", encoding="utf-8")
+    team = layer(tmp_path, "team")
+    assert world.install("--layer-root", str(team)).returncode == 0
+    skills = world.integration / "config-dir" / "skills" / "specializations"
+    assert (skills / "dev" / "SKILL.md").read_text(encoding="utf-8") == "CORE-DEV\n"
+    assert (skills / "team-role" / "SKILL.md").is_file()
+
+
+def test_manifest_leaves_out_a_skill_a_later_layer_replaces(tmp_path):
+    world = ow.LaunchWorld(tmp_path)
+    shadow = tmp_path / "shadow"
+    (shadow / "skills" / "world-skill").mkdir(parents=True)
+    (shadow / "skills" / "world-skill" / "SKILL.md").write_text("SHADOWED\n", encoding="utf-8")
+    assert world.install("--layer-root", str(shadow)).returncode == 0
+    members = json.loads(view_cmd(world, "manifest", "--integration-dir", str(world.integration)).stdout)
+    owners = [m["layer"] for m in members if m["name"] == "world-skill"]
+    assert owners == [1]
+
+
+def test_check_reads_the_layers_the_view_was_built_from(tmp_path):
+    world = ow.LaunchWorld(tmp_path)
+    team = layer(tmp_path, "team")
+    assert world.install("--layer-root", str(team)).returncode == 0
+    checked = view_cmd(world, "check", "--integration-dir", str(world.integration))
+    assert checked.returncode == 0, checked.stdout
+    (team / "CLAUDE.md").write_text("RULES-team-changed\n", encoding="utf-8")
+    stale = view_cmd(world, "check", "--integration-dir", str(world.integration))
+    assert stale.returncode == 1 and "changed: AGENTS.md" in stale.stdout
 
 
 def test_build_refuses_a_directory_that_is_not_a_view(tmp_path):

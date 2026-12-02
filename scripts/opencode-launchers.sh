@@ -5,8 +5,9 @@
 #   opencode_launch [args...]                       start the pinned OpenCode in the integration's environment
 #   opencode_launch --serve [--connection-file P]   start `opencode serve` there, headless, on a free loopback
 #                                                   port with a password; the connection ({host, port, password},
-#                                                   mode 0600) is written to P, else to state/connection.json
-#                                                   under the integration directory, and removed on exit
+#                                                   mode 0600) is written to P, else to state/connection.<pid>.json
+#                                                   under the integration directory (the path is printed to
+#                                                   standard error), and removed on exit, also on SIGHUP/SIGQUIT
 #   opencode_env_export                             print the launch environment as shell lines (`eval` them)
 #
 # Bare `opencode` is untouched: it loads nothing of the integration. The launch drops the caller's

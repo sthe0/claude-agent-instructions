@@ -40,8 +40,24 @@ if [[ -z "$dest" ]]; then
 fi
 [[ -n "$dest" && "$dest" == /* ]] || { echo "install-opencode-host: the integration directory must be an absolute path" >&2; exit 2; }
 
+[[ ! -L "$dest" ]] || { echo "install-opencode-host: $dest is a symbolic link; refusing" >&2; exit 2; }
+dest="$(realpath -m -- "$dest")"
+agent_home="$(PYTHONPATH="$SCRIPTS_DIR${PYTHONPATH:+:$PYTHONPATH}" python3 -m lib.opencode_launch agent-home)"
+repo_root="$(realpath -- "$SCRIPTS_DIR/..")"
+for protected in / "$HOME" "$agent_home" "$repo_root"; do
+  protected="$(realpath -m -- "$protected")"
+  if [[ "$dest" == "$protected" || "$protected" == "$dest"/* ]]; then
+    echo "install-opencode-host: $dest is, or contains, $protected; refusing" >&2
+    exit 2
+  fi
+done
+
 case "$command" in
   install)
+    if [[ -d "$dest" && ! -f "$dest/$MARKER" && -n "$(ls -A -- "$dest")" ]]; then
+      echo "install-opencode-host: $dest exists, is not empty and was not installed by this script; refusing" >&2
+      exit 2
+    fi
     mkdir -p "$dest/agent-gates" "$dest/state" "$dest/data"
     echo "agent opencode integration; remove with install-opencode-host.sh remove" > "$dest/$MARKER"
     cp "$PLUGIN_DIR/agent-gates.ts" "$PLUGIN_DIR/package.json" "$dest/agent-gates/"

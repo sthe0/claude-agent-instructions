@@ -5,8 +5,10 @@ Real binds on a real file-backed state (`FileStateStore`), real host rows (`host
 list the quality-row writer derives from `host_binds`) and the real report (`agent-report.py host-comparison`).
 """
 import json
+import os
 import subprocess
 import sys
+from argparse import Namespace
 from pathlib import Path
 
 import pytest
@@ -25,7 +27,8 @@ NOW = "2026-11-20T00:00:00Z"
 
 @pytest.fixture(autouse=True)
 def ambient(monkeypatch):
-    for name in ("CLAUDE_CODE_SESSION_ID", "AGENTCTL_RUNTIME_HOST"):
+    for name in ("CLAUDE_CODE_SESSION_ID", "AGENTCTL_RUNTIME_HOST", "AGENTCTL_HARNESS_SESSION_ID",
+                 "AGENT_RECURSION_DEPTH", "AGENTCTL_OWN_SESSION"):
         monkeypatch.delenv(name, raising=False)
     monkeypatch.setenv(host_stamp.HARNESS_VERSION_ENV, "1.0.0")
 
@@ -37,8 +40,6 @@ def bound_on_claude(root="root-A") -> SessionState:
 
 
 def take_over(state, root="root-B", explicit=None, **env):
-    import os
-
     saved = {name: os.environ.get(name) for name in env}
     os.environ.update(env)
     try:
@@ -65,33 +66,65 @@ def test_running_session_ambient_signal_does_not_rebind():
     assert state.runtime_host == HOST_CLAUDE
 
 
-def test_takeover_keeps_state_and_marks_mixed(tmp_path):
-    store = FileStateStore(tmp_path / "states")
-    state = bound_on_claude()
-    state.history.append({"event": "classify"})
-    store.save(state)
+def ns(**kw):
+    return Namespace(**kw)
 
-    resumed = store.load(SESSION)
-    assert take_over(resumed, AGENTCTL_RUNTIME_HOST="opencode") == HOST_OPENCODE
-    store.save(resumed)
 
-    kept = store.load(SESSION)
-    assert (kept.session_id, kept.task_id) == (SESSION, TASK)
-    assert kept.history[0]["event"] == "classify"
+def test_takeover_through_engine_and_real_quality_row_writer_marks_mixed(tmp_path, monkeypatch, venued_fixtures_dir):
+    """Two root sessions drive one engine session with the verbs a real root runs (each through the
+    binding store `agentctl` itself uses); the quality row is the one `resolve` writes, and the report
+    reads it."""
+    from agentctl import cli, cli_final, cost, store as store_module
+    from agentctl.cli_common import _BindingStore
+    from conftest import STAGE_OBSERVATIONS
+
+    monkeypatch.setattr(store_module, "DEFAULT_ROOT", tmp_path / "states")
+    monkeypatch.setattr(cost, "COST_LOG", tmp_path / "no-spawn-costs.jsonl")
+    monkeypatch.setenv("CLAUDE_CONFIG_DIR", str(tmp_path / "home"))
+    quality = tmp_path / "quality.jsonl"
+    monkeypatch.setattr(cli_final, "TASK_QUALITY_LOG", quality)
+
+    monkeypatch.setenv("AGENTCTL_HARNESS_SESSION_ID", "root-A")
+    store_a = _BindingStore("root-A", SESSION)
+    cli.cmd_start(ns(session=SESSION, task=TASK, goal="g", done_criterion="dc", criterion_type="measurable",
+                     recursion_depth=0, host=HOST_CLAUDE), store=store_a)
+    assert cli.cmd_classify(ns(
+        session=SESSION, chat=False, changed_lines=200, files=5, wall_clock_min=60, tracker_key=None,
+        architectural=True, external_effect=False, new_dependency=False, public_api_change=False,
+        host=HOST_CLAUDE, deliverable_kind=""), store=store_a).ok
+    cli.cmd_plan(ns(session=SESSION), store=store_a)
+    cli.cmd_submit_plan(ns(session=SESSION, plan=str(venued_fixtures_dir / "plan_two_stage.toml")), store=store_a)
+    cli.cmd_approve(ns(session=SESSION, by="user"), store=store_a)
+    assert FileStateStore(tmp_path / "states").load(SESSION).runtime_host == HOST_CLAUDE
+
+    monkeypatch.setenv("AGENTCTL_RUNTIME_HOST", HOST_OPENCODE)
+    monkeypatch.setenv("AGENTCTL_HARNESS_SESSION_ID", "root-B")
+    store_b = _BindingStore("root-B", SESSION)
+    cli.cmd_partition(ns(session=SESSION, m1=False, m2=False, m3=False, m4=False,
+                         m3_severe=False, m4_severe=False), store=store_b)
+    kept = FileStateStore(tmp_path / "states").load(SESSION)
     assert kept.runtime_host == HOST_OPENCODE
-    binds = kept.host_binds
-    assert [(b["root_session_id"], b["host"]) for b in binds] == [("root-A", HOST_CLAUDE), ("root-B", HOST_OPENCODE)]
-    assert all(b.get("harness_version") == "1.0.0" and b.get("bound_at") for b in binds)
+    assert (kept.session_id, kept.task_id) == (SESSION, TASK)
+    assert any(h.get("event") == "classify" for h in kept.history)
+    assert [(b["root_session_id"], b["host"]) for b in kept.host_binds] == [
+        ("root-A", HOST_CLAUDE), ("root-B", HOST_OPENCODE)]
+    assert all(b.get("harness_version") == "1.0.0" and b.get("bound_at") for b in kept.host_binds)
 
-    rows = tmp_path / "quality.jsonl"
-    stamps = []
-    for root, host in (("root-A", HOST_CLAUDE), ("root-B", HOST_OPENCODE)):
-        stamps.append({"ts": "2026-11-10T10:00:00+00:00", "session": SESSION, "task_id": TASK,
-                       "weight_class": "SUBSTANTIVE", "quality": 4, "total_cost_usd": 1.0,
-                       **host_stamp.stamp(host, "1.0.0", ["m"], root),
-                       "hosts": [b["host"] for b in binds]})
-    rows.write_text("".join(json.dumps(r) + "\n" for r in stamps), encoding="utf-8")
-    report = run_report(tmp_path, rows)
+    for observation in STAGE_OBSERVATIONS[:2]:
+        cli.cmd_next_stage(ns(session=SESSION), store=store_b)
+        cli.cmd_record_result(ns(session=SESSION, status="passed", actual="ok", control="reviewed: ok",
+                                 observation=observation, cost_log=None), store=store_b)
+    cli.cmd_verify_final(ns(session=SESSION), store=store_b)
+    cli.cmd_plugin_record(ns(session=SESSION, plugin="experience", phase="searched", note=""), store=store_b)
+    cli.cmd_plugin_record(ns(session=SESSION, plugin="experience", phase="skipped", note="test fixture"),
+                          store=store_b)
+    done = cli.cmd_resolve(ns(session=SESSION, by="user", quality=5, quality_by="user-confirmed",
+                              quality_note=None, cost_log=None), store=store_b)
+    assert done.ok, done.message
+
+    row = json.loads(quality.read_text(encoding="utf-8").splitlines()[-1])
+    assert row["hosts"] == [HOST_CLAUDE, HOST_OPENCODE]
+    report = run_report(tmp_path, quality)
     assert list(report["groups"]) == ["mixed"]
     assert report["groups"]["mixed"]["tasks"] == 1
 
@@ -128,16 +161,64 @@ def test_new_root_without_a_signal_keeps_the_bound_host():
     assert state.runtime_host == HOST_CLAUDE
 
 
-def test_same_state_dir_and_ledgers(tmp_path):
-    from lib import config_root
+def test_state_dir_and_ledgers_are_the_same_under_launch_env_and_claude_env(tmp_path):
+    """The launch env moves the XDG roots into the integration directory; the state dir and the ledgers the
+    engine writes to must not follow them."""
+    from lib import opencode_launch
 
-    assert config_root.agentctl_state_dir() == config_root.agentctl_state_dir()
-    store = FileStateStore(tmp_path / "states")
+    script = ("import sys; sys.path.insert(0, %r); from lib import config_root; "
+              "from agentctl import cli_final; "
+              "print(config_root.agentctl_state_dir()); print(cli_final.TASK_QUALITY_LOG)") % str(SCRIPTS)
+    home = tmp_path / "home"
+    (home / ".claude-agent").mkdir(parents=True)
+
+    def probe(env):
+        done = subprocess.run([sys.executable, "-c", script], env=env, capture_output=True, text=True, timeout=120)
+        assert done.returncode == 0, done.stderr
+        return done.stdout.splitlines()
+
+    base = {"HOME": str(home), "PATH": os.environ["PATH"]}
+    claude = probe({**base, "CLAUDE_CODE_SESSION_ID": "c"})
+    integration = tmp_path / "integration"
+    delta = opencode_launch.xdg_roots(integration)
+    launched = probe({**base, **delta, "AGENTCTL_RUNTIME_HOST": "opencode"})
+    assert launched == claude
+    assert str(integration) not in "".join(launched)
+
+
+def test_legacy_state_keeps_the_sticky_refusal():
+    state = SessionState(session_id=SESSION, task_id=TASK)
+    state.runtime_host = HOST_CLAUDE
+    assert [b.get("root_session_id") for b in state.host_binds] in ([], [None])
+    with pytest.raises(runtime_host.HostConflictError):
+        runtime_host.bind_runtime_host(state, HOST_OPENCODE, require=True, root_session_id="the-running-root")
+    take_over(state, root="the-running-root", AGENTCTL_RUNTIME_HOST="opencode")
+    assert state.runtime_host == HOST_CLAUDE
+
+
+def test_state_first_bound_without_a_root_id_keeps_the_sticky_refusal():
+    state = SessionState(session_id=SESSION, task_id=TASK)
+    runtime_host.bind_runtime_host(state, HOST_CLAUDE, require=True, root_session_id=None)
+    with pytest.raises(runtime_host.HostConflictError):
+        runtime_host.bind_runtime_host(state, HOST_OPENCODE, require=True, root_session_id="r1")
+    take_over(state, root="r1", AGENTCTL_RUNTIME_HOST="opencode")
+    assert state.runtime_host == HOST_CLAUDE
+
+
+@pytest.mark.parametrize("marker", [{"AGENT_RECURSION_DEPTH": "1"}, {"AGENTCTL_OWN_SESSION": "child-engine"}])
+def test_spawned_child_cannot_take_over(marker):
     state = bound_on_claude()
-    store.save(state)
-    take_over(state, AGENTCTL_RUNTIME_HOST="opencode")
-    store.save(state)
-    assert sorted(p.name for p in (tmp_path / "states").glob("*.json")) == [f"{SESSION}.json"]
+    with pytest.raises(runtime_host.HostConflictError):
+        take_over(state, root="child-root", explicit=HOST_OPENCODE, **marker)
+    take_over(state, root="child-root", AGENTCTL_RUNTIME_HOST="opencode", **marker)
+    assert state.runtime_host == HOST_CLAUDE
+    assert [b["root_session_id"] for b in state.host_binds] == ["root-A", "child-root"]
+
+
+def test_depth_zero_root_may_take_over():
+    state = bound_on_claude()
+    take_over(state, root="root-B", AGENTCTL_RUNTIME_HOST="opencode", AGENT_RECURSION_DEPTH="0")
+    assert state.runtime_host == HOST_OPENCODE
 
 
 def test_host_from_launch_setting_not_model():
