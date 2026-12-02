@@ -70,6 +70,7 @@ from agentctl.plan import (  # parse the TOML plan for a single-stage brief proj
 )
 from agentctl import plan_store  # an older plan version's referenced files, by hash
 from agentctl.stage_norm import StageNorm
+from agentctl.cli_common import _archive_difficulty  # files an open difficulty record the way every other exit from the cycle does
 from agentctl.state import PARENT_DIFFICULTY_ENV, GateRecord, Node, format_parent_difficulty
 from agentctl.render import (  # build_site_prompt is the one place a spawn's plan content is built
     SitePrompt,
@@ -541,10 +542,16 @@ def own_contour_brief_lines(args: argparse.Namespace, own_plan: "Path | None" = 
                 "order. A `replan --plan` is judged against the order you were handed: one "
                 "inside it is refused (use the plan-less `replan`); one outside it (another "
                 "or no `parent_norm`, the parent's check dropped, a resource your handoff does "
-                f"not grant) is refused and routed to the parent: return `{norm_handoff.LEAVE_ORDER_MARKER}` "
-                "naming the reason. A `replan --breaks-condition <id>` waits for the level that "
-                "set the condition to decide; do not decide it yourself. The replan ceiling is "
-                f"routed to the parent the same way (`{norm_handoff.LEAVE_ORDER_MARKER}`).",
+                f"not grant) is refused and routed to the parent: record the mismatch with "
+                f"{norm_handoff.PARENT_NORM_CRITIQUE} (run `critique` again on the open difficulty), then "
+                f"return `{norm_handoff.LEAVE_ORDER_MARKER}` naming the reason; the parent's dispatch "
+                "verifies that record, and a marker without it reaches the parent as a plain replan "
+                "proposal. A `replan --breaks-condition <id>` is refused until the level that "
+                "set the condition decides the objection; do not decide it yourself, and do not wait "
+                f"for it: return `{norm_handoff.LEAVE_ORDER_MARKER}` naming the condition and the "
+                "objection id the refusal gives; once it is decided the same replan, run again in this session, passes. The replan "
+                "ceiling is routed to the parent the same way as a departure from the order "
+                f"({norm_handoff.PARENT_NORM_CRITIQUE}, then `{norm_handoff.LEAVE_ORDER_MARKER}`).",
                 "",
             ]
             if started
@@ -2962,6 +2969,9 @@ def refresh_resumed_child_link(store, state, env_value: str, *, keep_approval: b
         state.approval = GateRecord(state.approval.name)
         state.stages, state.current_stage = [], None
         state.weight_class = state.route = None
+        # A difficulty open over the withdrawn start (a routed departure) names a norm the
+        # parent has since changed; the session restarts without a cycle to close it in.
+        _archive_difficulty(state)
         state.node = Node.CLASSIFIED.value
         state.log("norm_handoff_refreshed", parent_session=adopted["parent_session"],
                   stage_index=adopted["stage_index"], old_norm_digest=old.get("norm_digest"),

@@ -79,6 +79,7 @@ from .cli_common import (
     _archive_difficulty,
     _agent_self_decision_refusal,
     _since_user_backstop_gate,
+    _since_user_backstop_refusal,
     _record_backstop_crossing,
     _crossing_data,
     _self_approve_detail,
@@ -284,15 +285,13 @@ def _agent_renegotiation_refusal(
     crossing it would be (None below the backstop)."""
     if decision != "continue":
         return f"{decision!r} changes the order's scope or ends it; that is the user's decision", None
+    if doc is None and norm_handoff.started_approved(state):
+        backstopped = _since_user_backstop_refusal(
+            state, "replans_since_user_decision", Thresholds().effort_replan_backstop(),
+            "continuing a renegotiation",
+            "a user approval, fire-acknowledgement or renegotiation")
+        return (f"{backstopped}; " if backstopped else "") + norm_handoff.STARTED_NO_METHOD_APPROVAL, None
     if doc is None or _ledgered_order_key(state) is None:
-        if doc is None and norm_handoff.started_approved(state):
-            backstopped, _ = _since_user_backstop_gate(
-                state, lambda: None, decision="renegotiation_continue",
-                axis="replans_since_user_decision",
-                backstop=Thresholds().effort_replan_backstop(), what="continuing a renegotiation",
-                cleared_by="a user approval, fire-acknowledgement or renegotiation")
-            if backstopped is not None:
-                return backstopped, None
         return "the order has no user-approved version to continue within", None
     if state.renegotiation_ceiling_difficulty_id is None:
         diff = state.difficulty
@@ -1205,6 +1204,19 @@ def _objection_refusal(state: SessionState, message: str, **data) -> Directive:
                      data={"blockers": [message], **data})
 
 
+def _returned_for_decision(state: SessionState, refusal: Directive, pending: list[str]) -> Directive:
+    """The condition-break refusal of a session that started on the approved sub-plan: the decision
+    is the setter's, run in another session, and a spawned child cannot wait for it, so the refusal
+    ends the session with `REPLAN:` naming the objection. Nothing is written beyond the objection
+    the refusal already saved; the parent receives the marker as a plain replan proposal."""
+    link = state.parent_link or {}
+    return Directive(
+        False, state.node, "replan", f"{refusal.detail}; {norm_handoff.RETURN_FOR_DECISION}",
+        marker="REPLAN",
+        data={**refusal.data, "pending_objections": pending, "parent_session": link.get("parent_session"),
+              "stage_index": link.get("stage_index")})
+
+
 def _own_plan_conditions(state: SessionState) -> dict[str, list[int]]:
     """The binding conditions the session's own plan states on its stages, as condition id -> the
     stages stating it. This session is the level that set them, so it may object to one when it
@@ -1319,8 +1331,11 @@ def _condition_objection_gate(ctx: _ReplanContext) -> Directive | None:
         ctx.objections_to_consume = lifted
         return None
     store.save(state)
-    return _objection_refusal(state, "; ".join(blockers),
-                              objections=[o["id"] for o in pending + kept])
+    refusal = _objection_refusal(state, "; ".join(blockers),
+                                 objections=[o["id"] for o in pending + kept])
+    if pending and norm_handoff.started_approved(state):
+        return _returned_for_decision(state, refusal, [o["id"] for o in pending])
+    return refusal
 
 
 def _root_order_conditions(state: SessionState) -> tuple[dict, ...]:

@@ -262,38 +262,78 @@ def started_approved(state) -> bool:
 START_VERB = "next-stage"
 RESULT_VERBS = ("record-result", "verify-final")
 DEPARTURE_VERBS = ("declare", "investigate", "critique", "replan")
+NORMALIZE_VERB = "normalize"
 LEAVE_ORDER_MARKER = "REPLAN:"
-STARTED_WAY_ON_VERBS = (START_VERB, *RESULT_VERBS, *DEPARTURE_VERBS)
+STARTED_WAY_ON_VERBS = (START_VERB, *RESULT_VERBS, *DEPARTURE_VERBS, NORMALIZE_VERB)
+#: The critique by which a child records that the mismatch is in its parent stage's norm: the
+#: record the parent's dispatch verifies before it opens its own difficulty.
+PARENT_NORM_CRITIQUE = f"`{DEPARTURE_VERBS[2]} --failure-address normative --norm-target parent`"
 _STARTED_CONTINUE = (f"run `{START_VERB}`, do the work, then `{RESULT_VERBS[0]}` and "
                      f"`{RESULT_VERBS[1]}`")
 STARTED_DETAIL = ("started on the sub-plan the user approved for the stage you were handed, with no "
                   f"plan of your own to write: {_STARTED_CONTINUE}")
-STARTED_REFUSALS = {
+_STARTED_PREFIX = {
     "classify": ("this session is already started: the user approved the sub-plan of its stage, so "
-                 f"there is nothing to classify; {_STARTED_CONTINUE}"),
+                 "there is nothing to classify; "),
     "plan": ("this session has no plan to write: the user approved the sub-plan of its stage and "
-             f"the session started on it; {_STARTED_CONTINUE}. To change course inside the "
-             f"approved order run `{'`, `'.join(DEPARTURE_VERBS)}`; to leave the order end the "
-             f"session with `{LEAVE_ORDER_MARKER}`"),
+             "the session started on it; "),
     "approve": ("nothing to approve: the start passed this session's plan approval from the user's "
-                f"approval of the sub-plan; {_STARTED_CONTINUE}"),
+                "approval of the sub-plan; "),
 }
-STARTED_REFUSALS["submit-plan"] = STARTED_REFUSALS["plan"]
-ROUTE_TO_PARENT = (f"this session cannot decide it: end it with `{LEAVE_ORDER_MARKER}` naming this "
-                   "reason -- the parent's dispatch verifies it and opens its own difficulty")
+_STARTED_PREFIX["submit-plan"] = _STARTED_PREFIX["plan"]
+_STARTED_COURSE = (f". To change course inside the approved order run `{'`, `'.join(DEPARTURE_VERBS)}`; "
+                   f"to leave the order end the session with `{LEAVE_ORDER_MARKER}`")
+ROUTE_TO_PARENT = (f"this session cannot decide it: record the mismatch with {PARENT_NORM_CRITIQUE} "
+                   f"(the difficulty is open: run `{DEPARTURE_VERBS[2]}` again with the cause flags "
+                   f"you gave), then end the session with `{LEAVE_ORDER_MARKER}` -- the parent's "
+                   "dispatch verifies that record and opens its own difficulty; without it the parent "
+                   "receives the marker as a plain replan proposal")
+RETURN_FOR_DECISION = (
+    f"this session cannot wait for the decision: end it with `{LEAVE_ORDER_MARKER}` naming the "
+    "condition and the objection id above -- the parent receives it as a plain replan proposal, "
+    "records no method approval, and the level named above decides with `condition-decide`; once "
+    "decided, the same replan run again in this session passes")
+STARTED_NO_METHOD_APPROVAL = (
+    "no parent method approval is recorded for this session and none is asked: it started on the "
+    "sub-plan the user approved and holds no order version of its own to continue within; the "
+    "decision belongs to the one who owns the backstop, the user, through the parent")
 STARTED_PLAN_IN_ORDER = ("this session started on the sub-plan the user approved and holds no plan to "
                          "replace; the plan you gave stays inside the handed order, its check and its "
                          f"grants, so correct the course without it: after the difficulty cycle run "
                          f"`{DEPARTURE_VERBS[3]}` with no `--plan`, which the session approves itself")
 
 
+def started_next_clause(state) -> str:
+    """What a started session does next, read from its node: the verb a refusal names has to be
+    one the engine accepts there (`next-stage` in DIAGNOSING is refused)."""
+    node = getattr(state, "node", None)
+    if node == "EXECUTING" and state.active_stage() is not None:
+        return f"do the work of the active stage, then `{RESULT_VERBS[0]}` and `{RESULT_VERBS[1]}`"
+    if node == "VERIFYING":
+        return f"run `{START_VERB if state.ready_stages() else RESULT_VERBS[1]}`"
+    if node == "DIAGNOSING":
+        difficulty = state.difficulty
+        if difficulty is None or difficulty.declaration is None:
+            return f"run `{DEPARTURE_VERBS[0]}` (a stage failed: its difficulty is yours to work)"
+        if difficulty.investigation is None:
+            return f"run `{DEPARTURE_VERBS[1]}`"
+        if difficulty.critique is None:
+            return f"run `{DEPARTURE_VERBS[2]}`"
+        normalization = difficulty.normalization
+        if normalization is None or not (normalization.factor or "").strip():
+            return f"run `{NORMALIZE_VERB}`, then `{DEPARTURE_VERBS[3]}` with no `--plan`"
+        return f"run `{DEPARTURE_VERBS[3]}` with no `--plan`"
+    return _STARTED_CONTINUE
+
+
 def started_refusal(state, verb: str) -> "str | None":
     """The refusal text of `verb` on a session that started on the approved sub-plan (naming who
-    acts next and with which verb), or None when the session did not start that way or the verb
-    is not one a started session refuses."""
-    if not started_approved(state):
+    acts next and with which verb, the one its node accepts), or None when the session did not
+    start that way or the verb is not one a started session refuses."""
+    if not started_approved(state) or verb not in _STARTED_PREFIX:
         return None
-    return STARTED_REFUSALS.get(verb)
+    course = _STARTED_COURSE if verb in ("plan", "submit-plan") else ""
+    return f"{_STARTED_PREFIX[verb]}{started_next_clause(state)}{course}"
 
 
 def child_starts_approved(handoff: dict, prior=None) -> bool:
