@@ -355,9 +355,21 @@ def test_installer_refuses_a_destination_that_is_or_holds_its_repository(tmp_pat
 
 
 def test_installer_refuses_the_agent_home_named_through_the_environment(world):
+    (world.agent_home / ".agent-opencode-integration").write_text("planted, so only the guard can refuse\n",
+                                                                  encoding="utf-8")
     before = ow.digest_tree(world.root, skip=(world.records,))
     done = world.install(AGENT_OPENCODE_HOME=str(world.agent_home))
     refused(done, before, world)
+    assert "is, or contains" in done.stderr
+
+
+def test_installer_refuses_the_home_even_when_it_carries_the_marker(world):
+    (world.home / ".agent-opencode-integration").write_text("planted, so only the guard can refuse\n",
+                                                            encoding="utf-8")
+    before = ow.digest_tree(world.root, skip=(world.records,))
+    done = world.run(["bash", str(ow.INSTALLER), "remove", "--integration-dir", str(world.home)])
+    refused(done, before, world)
+    assert "is, or contains" in done.stderr
 
 
 def test_installer_refuses_the_filesystem_root(world):
