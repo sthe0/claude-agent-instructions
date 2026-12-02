@@ -6,6 +6,10 @@ Sub-index of `memory-global/leaves/experience/`. Pointed at from `memory-global/
 
 Most recent first. (Migrated 2026-06-11 from the older task-centric format — the prior 12 leaves were merged into these 7 by recurring difficulty.)
 
+## 2026-12
+
+- [2026-12-03 — A load-flake root-caused twice by static reading was wrong both times; the first instrumented full-package repro run named the real loser](2026-12-03-2026-12-02-load-flake-static-reading-loser-named-by-repro.md) — Two successive static code readings each named a wrong fix site for a delivered concurrency test load-flake (the second provably a no-op through an existing error-code bridge); the first instrumented full-package run observed the actual loser - a commit-fence Conflict wrapped non-retryable at the pool store Commit site.
+
 ## 2026-10
 
 - [2026-10-12 — The replan gates that must admit a correction stall it, or strand the session, instead](2026-10-12-replan-gate-machinery-wedges-correction.md) — A refinement replan blocked by premise-enumeration staleness, and a criterion-narrowing replan classified substantive that strands the session at PARTITIONED with every stage passed, until an engine refinement landed.
