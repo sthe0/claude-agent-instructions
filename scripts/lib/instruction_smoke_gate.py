@@ -9,7 +9,7 @@ filesystem and the sandbox are the edges (``run_smoke``, ``evaluate_landing``).
 
 Two enforcement points call this module: scripts/land-branch.py (before its push) and
 githooks/pre-push (through scripts/instruction-smoke-gate.py). Contract of the record:
-``instruction-smoke/v1`` JSON under ``<git common dir>/instruction-smoke/<candidate_sha>.json``.
+``instruction-smoke/v2`` JSON under ``<git common dir>/instruction-smoke/<candidate_sha>.json``.
 
 Fail closed throughout: a missing, unreadable or inconsistent record and any git error are
 refusals, never admissions.

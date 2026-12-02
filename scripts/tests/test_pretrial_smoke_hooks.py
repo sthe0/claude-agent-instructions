@@ -57,7 +57,7 @@ def test_i437_smoke_requires_live_hook_check():
 
 def test_i437_live_hook_probe_runs_with_edit_tool():
     live = _load_live_script()
-    marker_argv = live.build_argv("haiku")
+    marker_argv = live.build_argv("fixture-a")
     assert ["--tools", ""] == marker_argv[-2:], "setup: the marker probe no longer disables its tools"
 
     build_hook_probe_argv = getattr(live, "build_hook_probe_argv", None)
@@ -65,7 +65,7 @@ def test_i437_live_hook_probe_runs_with_edit_tool():
     assert callable(build_hook_probe_argv), (
         "BEHAVIOUR: instruction-sandbox-live.py has no builder for a hook probe launch"
     )
-    argv = build_hook_probe_argv("haiku")
+    argv = build_hook_probe_argv("fixture-a")
     enabled = _enabled_tools(argv)
     assert "Edit" in enabled or "default" in enabled, (
         f"BEHAVIOUR: the hook probe launch does not enable the Edit tool: {argv}"
@@ -103,7 +103,7 @@ def _probe(live, monkeypatch, tmp_path, stream: str, edit_file: bool) -> tuple[s
         return "ok", stream, 0
 
     monkeypatch.setattr(live, "run_launch", fake_launch)
-    return live.run_hook_probe("haiku", {}, root, 5)
+    return live.run_hook_probe("fixture-a", {}, root, 5)
 
 
 def test_required_checks_include_live_hook_gate():
@@ -157,7 +157,7 @@ def test_live_hook_probe_names_the_failure_reason(monkeypatch, tmp_path):
 
 def test_core_marker_probe_keeps_tools_disabled():
     live = _load_live_script()
-    argv = live.build_argv("haiku")
+    argv = live.build_argv("fixture-a")
 
     assert argv[-2:] == ["--tools", ""], f"the marker probe enables tools: {argv}"
     assert "live:core-marker" in instruction_smoke_gate.REQUIRED_CHECKS
@@ -190,7 +190,7 @@ def test_live_hook_probe_target_is_a_real_file_in_a_removed_private_dir(monkeypa
         return "ok", DENY_EVENT, 0
 
     monkeypatch.setattr(live, "run_launch", fake_launch)
-    live.run_hook_probe("haiku", {}, root, 5)
+    live.run_hook_probe("fixture-a", {}, root, 5)
 
     assert seen["is_symlink"] is False, "BEHAVIOUR: the probe target is a symlink"
     assert seen["parent"] == parent, "BEHAVIOUR: the probe target is not under the private dir"
@@ -205,7 +205,7 @@ def test_live_hook_probe_unavailable_when_probe_dir_cannot_be_created(monkeypatc
     launched = []
     monkeypatch.setattr(live, "run_launch", lambda *a, **k: launched.append(1) or ("ok", DENY_EVENT, 0))
 
-    kind, detail = live.run_hook_probe("haiku", {}, root, 5)
+    kind, detail = live.run_hook_probe("fixture-a", {}, root, 5)
 
     assert kind == "unavailable" and detail == "no-probe-dir", (
         f"BEHAVIOUR: an uncreatable probe dir was reported {kind} {detail}"
@@ -221,7 +221,7 @@ def test_live_hook_probe_unavailable_when_the_gate_exempts_the_probe_dir(monkeyp
     launched = []
     monkeypatch.setattr(live, "run_launch", lambda *a, **k: launched.append(1) or ("ok", APPLIED_EVENT, 0))
 
-    kind, detail = live.run_hook_probe("haiku", {"TMPDIR": str(tmp_path)}, root, 5)
+    kind, detail = live.run_hook_probe("fixture-a", {"TMPDIR": str(tmp_path)}, root, 5)
 
     assert kind == "unavailable" and detail.startswith("probe-dir-exempt"), (
         f"BEHAVIOUR: a probe dir the gate exempts was reported {kind} {detail}"
@@ -234,7 +234,7 @@ def _exempt_probe_report(live, monkeypatch, tmp_path, env):
     (root / "home").mkdir(parents=True)
     monkeypatch.setattr(live, "PROBE_DIR_PARENT", str(tmp_path))
     monkeypatch.setattr(live, "run_launch", lambda *a, **k: ("ok", APPLIED_EVENT, 0))
-    return live.run_hook_probe("haiku", env, root, 5)
+    return live.run_hook_probe("fixture-a", env, root, 5)
 
 
 def test_probe_dir_exempt_report_names_the_probe_dir_the_scratch_root_and_tmpdir(monkeypatch, tmp_path):

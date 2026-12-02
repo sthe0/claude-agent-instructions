@@ -877,9 +877,9 @@ def test_explicit_provider_model_reaches_the_launch_argv(live_root, stub_claude)
     _live(live_root, stub_claude("echo"))
     argv = Path(f"{stub_claude.log}.argv").read_bytes().split(b"\0")
     assert argv[argv.index(b"--model") + 1] == b"fixture"
-    _live(live_root, stub_claude("echo"), "--model", "sonnet")
+    _live(live_root, stub_claude("echo"), "--model", "fixture-b")
     argv = Path(f"{stub_claude.log}.argv").read_bytes().split(b"\0")
-    assert argv[argv.index(b"--model") + 1] == b"sonnet"
+    assert argv[argv.index(b"--model") + 1] == b"fixture-b"
 
 
 def test_live_without_a_lendable_credential_is_unavailable_auth(live_root, stub_claude, tmp_path):
@@ -973,13 +973,13 @@ def test_verify_maps_timeout_and_launch_exit_to_unavailable(verify_root, verify_
 def test_verify_model_reaches_both_live_launches_and_a_failed_launch_names_its_cause(verify_root, verify_world):
     _, env = verify_world
     seen = []
-    for model_args in ((), ("--model", "sonnet")):
+    for model_args in ((), ("--model", "fixture-b")):
         Path(f"{env['STUB_LOG']}.launches").unlink(missing_ok=True)
         _verify(verify_root, env, *model_args)
         launches = Path(f"{env['STUB_LOG']}.launches").read_bytes().split(b"@@LAUNCH@@\0")[1:]
         seen.append([a.split(b"\0")[a.split(b"\0").index(b"--model") + 1] for a in launches])
-    assert seen == [[b"fixture"] * 2, [b"sonnet"] * 2]
-    _, checks = _verify(verify_root, env, "--model", "sonnet", mode="modelerr")
+    assert seen == [[b"fixture"] * 2, [b"fixture-b"] * 2]
+    _, checks = _verify(verify_root, env, "--model", "fixture-b", mode="modelerr")
     assert checks["live:core-marker"][1].startswith("launch-exit=1 There's an issue with the selected model")
 
 

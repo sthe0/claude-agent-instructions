@@ -546,9 +546,9 @@ def test_the_gate_and_the_probe_share_the_local_fixture_label():
 def test_run_smoke_passes_the_chosen_model_to_the_runner_and_records_it(world, tmp_path):
     tip = world.surface_commit()
     runner = stub_runner()
-    gate.run_smoke(world.work, runner=runner, sandbox_parent=tmp_path, model="sonnet")
-    assert runner.kwargs == [{"model": "sonnet"}]
-    assert gate.load_record(world.work / ".git", tip)["model"] == "sonnet"
+    gate.run_smoke(world.work, runner=runner, sandbox_parent=tmp_path, model="fixture-b")
+    assert runner.kwargs == [{"model": "fixture-b"}]
+    assert gate.load_record(world.work / ".git", tip)["model"] == "fixture-b"
 
 
 def test_a_record_without_a_model_counts_as_the_default_model():
@@ -560,13 +560,13 @@ def test_a_record_without_a_model_counts_as_the_default_model():
 
 def test_a_record_of_another_model_is_reused_only_when_it_passed():
     default = gate.DEFAULT_MODEL
-    passed = {**make_record("a" * 40, "b" * 40), "model": "sonnet"}
+    passed = {**make_record("a" * 40, "b" * 40), "model": "fixture-b"}
     assert gate.record_for_model(passed, default) is passed
     assert gate.record_for_model(passed, None) is passed
-    unavailable = {**make_record("a" * 40, "b" * 40, statuses={LIVE: gate.UNAVAILABLE}), "model": "sonnet"}
+    unavailable = {**make_record("a" * 40, "b" * 40, statuses={LIVE: gate.UNAVAILABLE}), "model": "fixture-b"}
     assert gate.record_for_model(unavailable, default) is None
     assert gate.record_for_model(unavailable, None) is None
-    assert gate.record_for_model(unavailable, "sonnet") is unavailable
+    assert gate.record_for_model(unavailable, "fixture-b") is unavailable
 
 
 def test_default_runner_passes_the_model_to_the_verify_script(tmp_path, monkeypatch):
@@ -584,9 +584,9 @@ def test_default_runner_passes_the_model_to_the_verify_script(tmp_path, monkeypa
         return Done()
 
     monkeypatch.setattr(gate, "_run_process", fake_process)
-    gate.default_runner(tmp_path, "c" * 40, tmp_path, 7, model="sonnet")
+    gate.default_runner(tmp_path, "c" * 40, tmp_path, 7, model="fixture-b")
     verify = [c for c in calls if c[0].endswith("instruction-sandbox-verify.sh")]
-    assert verify[0][1:] == ["--timeout", "7", "--model", "sonnet", str(tmp_path)]
+    assert verify[0][1:] == ["--timeout", "7", "--model", "fixture-b", str(tmp_path)]
 
 
 def test_run_smoke_unavailable_is_refused_until_waived(world, tmp_path):

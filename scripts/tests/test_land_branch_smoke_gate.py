@@ -187,9 +187,9 @@ def test_a_stored_admitted_record_is_reused_without_a_launch(world, capsys):
 def test_smoke_model_reaches_the_runner_and_the_record(world, capsys):
     sha = feature(world, {"CLAUDE.md": "new rules\n"})
     inner = stub_runner()
-    code, _, _ = land(world, capsys, "--smoke-model", "sonnet", runner=Counting(inner))
-    assert code == 0 and inner.kwargs == [{"model": "sonnet"}]
-    assert gate.load_record(gate.git_common_dir(world.work), sha)["model"] == "sonnet"
+    code, _, _ = land(world, capsys, "--smoke-model", "fixture-b", runner=Counting(inner))
+    assert code == 0 and inner.kwargs == [{"model": "fixture-b"}]
+    assert gate.load_record(gate.git_common_dir(world.work), sha)["model"] == "fixture-b"
 
 
 def test_without_smoke_model_the_runner_gets_the_default_model(world, capsys):
@@ -201,9 +201,9 @@ def test_without_smoke_model_the_runner_gets_the_default_model(world, capsys):
 
 def test_without_smoke_model_a_stored_unavailable_record_of_another_model_is_not_waived_in_place(world, capsys):
     sha = feature(world, {"CLAUDE.md": "new rules\n"})
-    world.store({**make_record(sha, world.base, statuses={LIVE: gate.UNAVAILABLE}), "model": "sonnet"})
+    world.store({**make_record(sha, world.base, statuses={LIVE: gate.UNAVAILABLE}), "model": "fixture-b"})
     inner = stub_runner()
-    code, _, _ = land(world, capsys, "--smoke-waiver", "sonnet not served", runner=Counting(inner))
+    code, _, _ = land(world, capsys, "--smoke-waiver", "fixture-b not served", runner=Counting(inner))
     assert code == 0 and inner.kwargs == [{"model": gate.DEFAULT_MODEL}]
     stored = gate.load_record(gate.git_common_dir(world.work), sha)
     assert stored["model"] == gate.DEFAULT_MODEL and stored["waiver"] is None and stored["result"] == gate.PASS
@@ -211,8 +211,8 @@ def test_without_smoke_model_a_stored_unavailable_record_of_another_model_is_not
 
 def test_without_smoke_model_an_already_waived_record_of_another_model_is_not_admitted(world, capsys):
     sha = feature(world, {"CLAUDE.md": "new rules\n"})
-    record = {**make_record(sha, world.base, statuses={LIVE: gate.UNAVAILABLE}), "model": "sonnet"}
-    record["waiver"] = {"reason": "sonnet not served", "at": "2026-10-17T00:00:00Z", "detail": ""}
+    record = {**make_record(sha, world.base, statuses={LIVE: gate.UNAVAILABLE}), "model": "fixture-b"}
+    record["waiver"] = {"reason": "fixture-b not served", "at": "2026-10-17T00:00:00Z", "detail": ""}
     world.store(record)
     inner = stub_runner()
     code, _, _ = land(world, capsys, runner=Counting(inner))
@@ -221,26 +221,26 @@ def test_without_smoke_model_an_already_waived_record_of_another_model_is_not_ad
 
 def test_a_stored_pass_of_another_model_is_reused(world, capsys):
     sha = feature(world, {"CLAUDE.md": "new rules\n"})
-    world.store({**make_record(sha, world.base), "model": "haiku"})
-    code, _, _ = land(world, capsys, "--smoke-model", "sonnet", runner=Counting())
+    world.store({**make_record(sha, world.base), "model": "fixture-a"})
+    code, _, _ = land(world, capsys, "--smoke-model", "fixture-b", runner=Counting())
     assert code == 0 and remote_main(world) == sha
 
 
 def test_a_stored_unavailable_record_of_another_model_is_not_waived_in_place(world, capsys):
     sha = feature(world, {"CLAUDE.md": "new rules\n"})
-    world.store({**make_record(sha, world.base, statuses={LIVE: gate.UNAVAILABLE}), "model": "haiku"})
+    world.store({**make_record(sha, world.base, statuses={LIVE: gate.UNAVAILABLE}), "model": "fixture-a"})
     inner = stub_runner()
-    code, out, _ = land(world, capsys, "--smoke-model", "sonnet", "--smoke-waiver", "haiku not served",
+    code, out, _ = land(world, capsys, "--smoke-model", "fixture-b", "--smoke-waiver", "fixture-a not served",
                         runner=Counting(inner))
-    assert code == 0 and inner.kwargs == [{"model": "sonnet"}]
+    assert code == 0 and inner.kwargs == [{"model": "fixture-b"}]
     stored = gate.load_record(gate.git_common_dir(world.work), sha)
-    assert stored["model"] == "sonnet" and stored["waiver"] is None and stored["result"] == gate.PASS
+    assert stored["model"] == "fixture-b" and stored["waiver"] is None and stored["result"] == gate.PASS
 
 
 def test_a_stored_unavailable_record_of_the_same_model_is_still_waived_in_place(world, capsys):
     sha = feature(world, {"CLAUDE.md": "new rules\n"})
-    world.store({**make_record(sha, world.base, statuses={LIVE: gate.UNAVAILABLE}), "model": "sonnet"})
-    code, _, _ = land(world, capsys, "--smoke-model", "sonnet", "--smoke-waiver", "offline", runner=Counting())
+    world.store({**make_record(sha, world.base, statuses={LIVE: gate.UNAVAILABLE}), "model": "fixture-b"})
+    code, _, _ = land(world, capsys, "--smoke-model", "fixture-b", "--smoke-waiver", "offline", runner=Counting())
     assert code == 0 and remote_main(world) == sha
 
 
