@@ -13,7 +13,9 @@ The report lists exactly and in full:
    layer, reason and the gap it covers; a layer without a table is listed with no exemptions;
 3. every `refused` row of the single-call ledger and the spawn-cost log, with site, reason and time.
 
-Nothing is sampled or summarized away; a section with nothing open is an empty list.
+Nothing is sampled or summarized away; a section with nothing open is an empty list. A difficulty
+record opened before records carried a host counts under its session's host. State files and ledger
+lines the report cannot read are counted and printed (`unreadable`), never dropped silently.
 """
 from __future__ import annotations
 
@@ -24,7 +26,7 @@ import sys
 from pathlib import Path
 
 from lib import config_root, hook_parity
-from lib.agent_report.common import LOG_DIR, SPAWN_COST_LOG, parse_ts_or_none, read_jsonl_rows
+from lib.agent_report.common import LOG_DIR, SPAWN_COST_LOG, parse_ts_or_none
 from lib.host_llm import LEDGER_NAME
 
 OPENCODE_HOST = "opencode"
@@ -51,17 +53,22 @@ def _record(session: str, task_id, record: dict, suspended: bool) -> dict:
             "origin": record.get("origin"), "mismatch": declaration.get("mismatch"), "suspended": suspended}
 
 
-def open_difficulties(state_dir: Path | None) -> list[dict]:
-    """The open difficulty records with host opencode, by session id then record order."""
+def open_difficulties(state_dir: Path | None) -> tuple[list[dict], int]:
+    """The open difficulty records on opencode, by session id then record order, and the count of
+    state files that could not be read. A record opened before the host was stamped on records has
+    the host of its session (`runtime_host`)."""
     found: list[dict] = []
+    unreadable = 0
     if state_dir is None or not state_dir.is_dir():
-        return found
+        return found, unreadable
     for path in sorted(state_dir.glob("*.json")):
         try:
             data = json.loads(path.read_text(encoding="utf-8"))
         except (OSError, ValueError):
+            unreadable += 1
             continue
         if not isinstance(data, dict):
+            unreadable += 1
             continue
         session = data.get("session_id") or path.stem
         task_id = data.get("task_id") if isinstance(data.get("task_id"), str) else None
@@ -71,8 +78,8 @@ def open_difficulties(state_dir: Path | None) -> list[dict]:
         if isinstance(stack, list):
             records += [(r, True) for r in stack if isinstance(r, dict)]
         found.extend(_record(session, task_id, r, suspended) for r, suspended in records
-                     if r.get("host") == OPENCODE_HOST)
-    return found
+                     if (r.get("host") or data.get("runtime_host")) == OPENCODE_HOST)
+    return found, unreadable
 
 
 def exemptions(layer_roots: list[Path]) -> list[dict]:
@@ -103,22 +110,49 @@ def _single_call_reason(row: dict) -> str | None:
     return reason if isinstance(reason, str) else None
 
 
-def refusals(single_call_log: Path, spawn_log: Path) -> list[dict]:
+def _ledger_rows(path: Path) -> tuple[list[dict], int]:
+    """The JSON-object lines of a ledger and the count of lines that are not (malformed or not an object)."""
+    rows: list[dict] = []
+    unreadable = 0
+    if not path.exists():
+        return rows, unreadable
+    with path.open(encoding="utf-8") as ledger:
+        for line in ledger:
+            if not line.strip():
+                continue
+            try:
+                row = json.loads(line)
+            except ValueError:
+                unreadable += 1
+                continue
+            if isinstance(row, dict):
+                rows.append(row)
+            else:
+                unreadable += 1
+    return rows, unreadable
+
+
+def refusals(single_call_log: Path, spawn_log: Path) -> tuple[list[dict], int]:
+    """Every refused single call and spawn, and the count of ledger lines that could not be read."""
     out: list[dict] = []
-    for row in read_jsonl_rows(single_call_log, warn=False):
+    single, bad_single = _ledger_rows(single_call_log)
+    spawn, bad_spawn = _ledger_rows(spawn_log)
+    for row in single:
         if row.get("outcome") == REFUSED:
             out.append({"ledger": "single-call", "site": row.get("site"), "reason": _single_call_reason(row),
                         "ts": _iso(row.get("ts"))})
-    for row in read_jsonl_rows(spawn_log, warn=False):
+    for row in spawn:
         if row.get("event") == REFUSED:
             out.append({"ledger": "spawn-cost", "site": f"spawn:{row.get('kind')}", "reason": row.get("reason"),
                         "ts": _iso(row.get("ts"))})
-    return out
+    return out, bad_single + bad_spawn
 
 
 def report(state_dir: Path | None, layer_roots: list[Path], single_call_log: Path, spawn_log: Path) -> dict:
-    return {"difficulties": open_difficulties(state_dir), "exemptions": exemptions(layer_roots),
-            "refusals": refusals(single_call_log, spawn_log)}
+    difficulties, unreadable_states = open_difficulties(state_dir)
+    refused, unreadable_lines = refusals(single_call_log, spawn_log)
+    return {"difficulties": difficulties, "exemptions": exemptions(layer_roots), "refusals": refused,
+            "unreadable": {"state_files": unreadable_states, "ledger_lines": unreadable_lines}}
 
 
 def render_text(data: dict) -> str:
@@ -135,6 +169,10 @@ def render_text(data: dict) -> str:
     lines.append(f"Refused calls and spawns: {len(data['refusals'])}")
     for r in data["refusals"]:
         lines.append(f"  {r['ts']} {r['ledger']} {r['site']}: {r['reason']}")
+    unreadable = data["unreadable"]
+    if unreadable["state_files"] or unreadable["ledger_lines"]:
+        lines.append(f"Not read: {unreadable['state_files']} state files / {unreadable['ledger_lines']} ledger "
+                     f"lines unreadable, so the lists above may be short")
     return "\n".join(lines) + "\n"
 
 

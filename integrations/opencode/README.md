@@ -291,11 +291,21 @@ only with `AGENT_OPENCODE_CREDENTIAL_TESTS=1`: it reads this machine's real prov
 ## Cost, tokens and models of an OpenCode run, and what is open on the host
 
 An OpenCode run that reports no cost (a proxied model reports zero) must not read as a task that cost
-nothing. `scripts/lib/opencode_cost.py` is the one reader of the OpenCode store (`opencode/opencode.db` under the
-process's `XDG_DATA_HOME`, table `session_v2`, with assistant messages in `session_message`) and gives tokens,
-cost and the ordered models of a session. Four writers take their usage from it: the single-call ledger
-(`host_llm`), the spawn-cost log (`spawn-specialist.py`), the quality row `resolve` writes, and the root's row in
-the telemetry record (`sessions.cost_usd`, `tokens`, `models`; migration `013_session_cost.sql`).
+nothing. `scripts/lib/opencode_cost.py` is the one reader of the OpenCode store (`opencode/opencode.db`, table
+`session_v2`, with assistant messages in `session_message`) and gives tokens, cost and the ordered models of a
+session. Four writers take their usage from it: the single-call ledger (`host_llm`), the spawn-cost log
+(`spawn-specialist.py`), the quality row `resolve` writes, and the root's row in the telemetry record
+(`sessions.cost_usd`, `tokens`, `models`; migration `013_session_cost.sql`).
+
+- The store is the integration's own: `data/opencode/opencode.db` under the integration directory
+  (`AGENT_OPENCODE_HOME`, else `opencode/` in the agent home), where an OpenCode root and its spawns write. A
+  row writer never reads the caller's `XDG_DATA_HOME`, so the user's plain OpenCode store is not opened by them,
+  and the reader opens the store read-only. The single-call ledger reads the single-call store (the data home of
+  `opencode_env.run_kwargs()`).
+- A store the reader does not recognise (a table without a column it needs) is unknown, not an error: the row is
+  still written, with `cost_usd` null.
+- A telemetry sync that reads an unknown figure leaves the `cost_usd`, `tokens` and `models` the row already
+  holds; only a known figure replaces them.
 
 - A value the store does not give is `UNKNOWN_COST` (None), never 0. A zero or absent cost of a proxied model stays
   unknown unless the machine prices the model: `opencode-prices.toml` beside the agent home's other per-machine
@@ -308,6 +318,22 @@ the telemetry record (`sessions.cost_usd`, `tokens`, `models`; migration `013_se
   session drove the child's engine session and not its spawner's.
 - What the store holds is what the pinned mechanisms record's case P6 lists as confirmed. Each item of its
   `missing` list (`store`, `schema`, `tokens`, `per-message-model`, `child-session`) nulls the fields that rest on it.
+  Without that record (none pinned, or it does not match the pin) every item counts as missing and every figure is
+  unknown. A token column that is NULL makes that one token field unknown.
+- The layout of `session_message` is not confirmed by the P6 record: P6 read the per-message models over
+  OpenCode's serve HTTP API, not from SQLite. The reader reads models from that table when it exists and gives
+  `models` unknown when it does not; the layout it expects comes from a probe database, not from P6.
+- What `total_cost_usd` and `root_cost_usd` of a quality row hold, per host. On every host `total_cost_usd` is the
+  priced spawns' total (None when a spawn is unpriced). On an OpenCode root's row `root_cost_usd` is the root's own
+  cost (its session and the sessions linked to it); a Claude row has no such key, its root's cost is not recorded.
+  `host-comparison` adds the same two parts for the host that has both (root plus spawns) and takes the spawns
+  alone for a Claude row, so a Claude task is compared on its spawns only; an unknown part makes the whole task's
+  cost unknown, not partial.
+- The effort ledger (`scripts/agentctl/effort.py`: `refresh_spend`, `refresh_subtree_spend`, the row booking) skips
+  a spawn row whose `cost_usd` is not a number. A spawn of an OpenCode child with an unknown cost therefore adds
+  nothing to a task's booked spend, so the spend scale of the effort trigger reads low by that spawn. The effort
+  output does not yet say on how many rows spend is unknown: showing it needs a field on the session state and a
+  change to `state.py` and `cli_common.py`, which the adapter phase pins by hash.
 
 A difficulty record carries `host`, the coordination host of the session when the record was opened (None on an
 older record). `agent-report.py opencode-defects [--json] [--layer-root DIR]...` lists in full the open

@@ -41,6 +41,7 @@ TOKEN_FIELDS = {"input": "tokens_input", "output": "tokens_output", "reasoning":
                 "cache_read": "tokens_cache_read", "cache_write": "tokens_cache_write"}
 PRICE_FIELDS = {"input": "input_per_mtok", "output": "output_per_mtok", "reasoning": "output_per_mtok",
                 "cache_read": "cache_read_per_mtok", "cache_write": "cache_write_per_mtok"}
+REQUIRED_COLUMNS = frozenset({"id", "parent_id", "model", "cost", *TOKEN_FIELDS.values()})
 _MILLION = 1_000_000
 
 
@@ -58,6 +59,15 @@ def data_home(environ: Mapping[str, str] | None = None) -> Path:
     """The XDG data directory an OpenCode process of this environment keeps its store under."""
     env = os.environ if environ is None else environ
     return Path(env.get("XDG_DATA_HOME") or Path.home() / ".local" / "share")
+
+
+def integration_data_home() -> Path:
+    """The XDG data directory of the integration's OpenCode processes (a root launch and a spawned
+    child alike). Every row writer that reads a root's figures looks here, never at the data
+    directory of its own process: that one may be the user's plain OpenCode store."""
+    from lib import opencode_events, opencode_launch
+
+    return Path(opencode_launch.xdg_roots(opencode_events.integration_dir())["XDG_DATA_HOME"])
 
 
 def prices_path() -> Path:
@@ -149,7 +159,9 @@ def _price_of(row: sqlite3.Row, prices: Mapping) -> float | None:
         return None
     total = 0.0
     for field, column in TOKEN_FIELDS.items():
-        count = row[column] or 0
+        count = row[column]
+        if count is None:
+            return None
         rate = price.get(PRICE_FIELDS[field])
         if count and not isinstance(rate, (int, float)):
             return None
@@ -174,7 +186,9 @@ def _cost(rows: Sequence[sqlite3.Row], prices: Mapping, tokens_known: bool) -> f
 
 
 def _tokens(rows: Sequence[sqlite3.Row]) -> dict:
-    return {field: sum(r[column] or 0 for r in rows) for field, column in TOKEN_FIELDS.items()}
+    """Summed token counts; a field any row leaves NULL is unknown (None), not 0."""
+    return {field: None if any(r[column] is None for r in rows) else sum(r[column] for r in rows)
+            for field, column in TOKEN_FIELDS.items()}
 
 
 def _models(con: sqlite3.Connection, ids: Sequence[str]) -> list | None:
@@ -217,6 +231,8 @@ def usage_of(session_ids: Iterable[str], *, home: Path | str, missing: Iterable[
     if con is None:
         return UNKNOWN
     try:
+        if not REQUIRED_COLUMNS <= {c[1] for c in con.execute(f"pragma table_info({USAGE_TABLE})")}:
+            return UNKNOWN
         rows: list[sqlite3.Row] = []
         for session_id in ids:
             family = _family(con, session_id, SUM_CHILD_SESSIONS)
@@ -248,8 +264,8 @@ def root_session_ids(engine_session: str | None, host_binds: Sequence[Mapping] =
 def root_usage(engine_session: str | None, host_binds: Sequence[Mapping] = (), *, home: Path | str | None = None,
                missing: Iterable[str] | None = None, prices: Mapping | None = None) -> Usage:
     ids = root_session_ids(engine_session, host_binds)
-    return usage_of(ids, home=home or data_home(), missing=p6_missing() if missing is None else missing,
-                    prices=prices)
+    return usage_of(ids, home=home or integration_data_home(),
+                    missing=p6_missing() if missing is None else missing, prices=prices)
 
 
 def spawn_session_ids(own_session: str | None, spawner_session: str | None) -> list[str]:

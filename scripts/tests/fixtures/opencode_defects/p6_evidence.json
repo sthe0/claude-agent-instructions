@@ -1,6 +1,7 @@
 {
   "source": {
     "run": "20261126T124242Z",
+    "record_sha256": "022d4cf8ba15f8ca43fff728cc8e60beea042145ab406221e00173f38b74271e",
     "phase": "mechanisms",
     "case": "P6",
     "status": "pass",

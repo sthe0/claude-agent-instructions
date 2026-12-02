@@ -846,7 +846,8 @@ def materialize(sessions: "list[str]") -> dict:
         usage = usages[session]
         if usage is not None:
             conn.execute(
-                "UPDATE sessions SET cost_usd = ?, tokens = ?, models = ? WHERE session_id = ?",
+                "UPDATE sessions SET cost_usd = COALESCE(?, cost_usd), tokens = COALESCE(?, tokens), "
+                "models = COALESCE(?, models) WHERE session_id = ?",
                 (usage.cost, None if usage.tokens is None else json.dumps(usage.tokens, sort_keys=True),
                  None if usage.models is None else json.dumps(usage.models), session))
         if head:

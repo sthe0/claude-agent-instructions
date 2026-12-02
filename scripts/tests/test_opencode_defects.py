@@ -23,13 +23,14 @@ import pytest
 from agentctl import cli, cli_common
 from agentctl.state import Declaration
 from lib.agent_report import opencode_defects
+from opencode_probe import core
 from test_difficulty_stack import _declare, _executing, _fail, ns
 
 SCRIPTS = Path(__file__).resolve().parents[1]
 FIXTURES = Path(__file__).resolve().parent / "fixtures" / "opencode_defects"
 SINGLE_CALL_FIXTURE = FIXTURES / "single_call_refused.jsonl"
 SPAWN_FIXTURE = FIXTURES / "spawn_refused.jsonl"
-OPENCODE_VERSION = "2.3.2"
+OPENCODE_VERSION = core.read_pin()["version"]
 
 
 def _host(monkeypatch, host: str) -> None:
@@ -116,11 +117,14 @@ def test_lists_exactly_open_items(store, venued_fixtures_dir, monkeypatch, tmp_p
 
     nested = store.load("oc-nested")
     assert [r.host for r in nested.difficulty_stack] == ["opencode"] and nested.difficulty.host == "opencode"
-    unstamped = tmp_path / "state" / "legacy.json"
     legacy = json.loads((tmp_path / "state" / "oc-active.json").read_text(encoding="utf-8"))
     legacy["session_id"] = "legacy"
     legacy["difficulty"].pop("host", None)
-    unstamped.write_text(json.dumps(legacy), encoding="utf-8")
+    (tmp_path / "state" / "legacy.json").write_text(json.dumps(legacy), encoding="utf-8")
+    foreign = json.loads((tmp_path / "state" / "claude-open.json").read_text(encoding="utf-8"))
+    foreign["session_id"] = "legacy-claude"
+    foreign["difficulty"].pop("host", None)
+    (tmp_path / "state" / "legacy-claude.json").write_text(json.dumps(foreign), encoding="utf-8")
 
     empty = tmp_path / "empty.jsonl"
     empty.write_text("", encoding="utf-8")
@@ -128,12 +132,32 @@ def test_lists_exactly_open_items(store, venued_fixtures_dir, monkeypatch, tmp_p
     assert done.returncode == 0, done.stderr
     data = json.loads(done.stdout)
     found = sorted((d["session"], d["suspended"]) for d in data["difficulties"])
-    assert found == [("oc-active", False), ("oc-nested", False), ("oc-nested", True)], found
+    assert found == [("legacy", False), ("oc-active", False), ("oc-nested", False), ("oc-nested", True)], found
     assert data["refusals"] == []
+    assert data["unreadable"] == {"state_files": 0, "ledger_lines": 0}
     assert data["exemptions"] == [], "Core's table exempts nothing, so the section is an empty list"
 
     text = run_report(state_dir=tmp_path / "state", single=empty, spawn=empty)
-    assert text.returncode == 0 and "Open difficulty records on opencode: 3" in text.stdout
+    assert text.returncode == 0 and "Open difficulty records on opencode: 4" in text.stdout
+    assert "unreadable" not in text.stdout
+
+
+def test_unreadable_entries_are_counted_and_printed(tmp_path):
+    state = tmp_path / "state"
+    state.mkdir()
+    (state / "broken.json").write_text("{not json", encoding="utf-8")
+    (state / "list.json").write_text("[1]", encoding="utf-8")
+    single = tmp_path / "single.jsonl"
+    single.write_text('{"outcome": "ok"}\nnot json\n[1]\n', encoding="utf-8")
+    spawn = tmp_path / "spawn.jsonl"
+    spawn.write_text('{"event": "refused", "kind": "developer", "reason": "r", "ts": "2026-12-02T19:07:21+00:00"}\n'
+                     '{"event": \n', encoding="utf-8")
+
+    data = json.loads(run_report("--json", state_dir=state, single=single, spawn=spawn).stdout)
+    assert data["unreadable"] == {"state_files": 2, "ledger_lines": 3}
+    assert [r["site"] for r in data["refusals"]] == ["spawn:developer"]
+    text = run_report(state_dir=state, single=single, spawn=spawn).stdout
+    assert "2 state files / 3 ledger lines unreadable" in text
 
 
 def test_defects_lists_exemptions_per_layer(monkeypatch, tmp_path):
@@ -163,7 +187,8 @@ def test_refusals_listed(tmp_path):
                       encoding="utf-8")
     spawn.write_text(json.dumps(ok_spawn) + "\n" + SPAWN_FIXTURE.read_text(encoding="utf-8"), encoding="utf-8")
 
-    found = opencode_defects.refusals(single, spawn)
+    found, unreadable = opencode_defects.refusals(single, spawn)
+    assert unreadable == 0
     assert found == [
         {"ledger": "single-call", "site": "scripts/agentctl/advisor.py:judge_deferring_disposition",
          "reason": "provider_unconfigured: no `opencode-provider` in opencode.local.toml and no provider in the "
@@ -203,7 +228,7 @@ def test_refusal_fixtures_match_what_the_writers_write(tmp_path, monkeypatch):
     ledgers.mkdir()
     (ledgers / "single.jsonl").write_text(rig.ledger_text(), encoding="utf-8")
     shutil.copy(world.home / ".local" / "log" / "claude-spawn-costs.jsonl", ledgers / "spawn.jsonl")
-    live = opencode_defects.refusals(ledgers / "single.jsonl", ledgers / "spawn.jsonl")
+    live, _ = opencode_defects.refusals(ledgers / "single.jsonl", ledgers / "spawn.jsonl")
     assert [(r["ledger"], r["site"]) for r in live] == [
         ("single-call", held_call["site"]), ("spawn-cost", "spawn:developer")]
     assert all(r["reason"] and r["ts"] for r in live)
