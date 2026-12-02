@@ -166,7 +166,6 @@ enumerator finds and says why each one is routed or exempt. A test
 | `scripts/opencode_probe/isolated.py`:`home_stand_in_digests` | not a binding | Hashes the files of the probe's stand-in home directory before and after a run to show the run left them unchanged; no plan is involved. |
 | `scripts/opencode_probe/mechanisms/c_p8.py`:`_digest` | not a binding | Hashes a file of the probe's own sandbox to show a mechanism left it untouched; no plan is involved. |
 | `scripts/opencode_probe/userconfig.py`:`digest_tree` | not a binding | Hashes the user's OpenCode config files to show the probe did not modify them; no plan is involved. |
-| `scripts/tests/opencode_launch_world.py`:`digest_tree` | not a binding | Hashes the files of a test's scratch home before and after an install or launch to show they were left unchanged; no plan is involved. |
 | `scripts/hook-plan-delivery-gate.py`:`_already_stamped` | not a binding | Compares a stamp's receipt digest with the receipt, both recorded. |
 | `scripts/plan-review-topological.py`:`Driver.launch` | not a binding | Recomputes the root digest the reviewer attests: the sha256 of the index bytes. A positive control of the enumerator. |
 | `scripts/spawn-specialist.py`:`load_review_doc` | not a binding | Computes the digest a `--review-topo` reviewer attests: the loader's index digest for a plan, the sha256 of the file's bytes for an order draft; it compares nothing. |
