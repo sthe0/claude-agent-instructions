@@ -669,10 +669,13 @@ def test_offline_child_never_borrows_auth_or_inherits_a_provider_route(tmp_path,
     assert not {"CLAUDE_CODE_OAUTH_TOKEN", "ANTHROPIC_BASE_URL", "HTTPS_PROXY"} & env.keys()
 
 
-def test_default_probe_stops_if_network_isolation_is_unavailable(live_root, monkeypatch, capsys):
+@pytest.mark.parametrize("refuse_socket", [False, True], ids=["unshare", "loopback-socket"])
+def test_default_probe_stops_if_network_isolation_is_unavailable(live_root, monkeypatch, capsys, refuse_socket):
     live = _load_live()
 
     def unavailable():
+        if refuse_socket:
+            raise PermissionError("socket denied")
         raise live.hermetic_run.NamespaceError("namespace denied")
 
     monkeypatch.setattr(live.hermetic_run, "enter_namespaces", unavailable)

@@ -298,17 +298,17 @@ def test_hook_probe_launch_drops_the_recursion_depth_but_marker_launch_keeps_it(
     root = tmp_path / "root"
     (root / "home").mkdir(parents=True)
     monkeypatch.setenv("AGENT_RECURSION_DEPTH", "2")
-    monkeypatch.setattr(live.host_llm, "_lend_auth", lambda env: "ok")
-    monkeypatch.setattr(live.host_llm, "AUTHENTICATED_TOKEN_STATUSES", ("ok",))
+    monkeypatch.setattr(live.hermetic_run, "enter_namespaces", lambda: None)
     monkeypatch.setattr(live, "PROBE_DIR_PARENT", str(tmp_path))
     monkeypatch.setattr(live, "probe_target_is_gated", lambda target, env: True)
     seen = {}
 
-    def fake_launch(argv, env, cwd, timeout, prompt=""):
+    def fake_launch(argv, env, cwd, timeout, prompt, *, offline, target=None):
+        assert offline
         seen["depth"] = env.get("AGENT_RECURSION_DEPTH")
         return "ok", DENY_EVENT, 0
 
-    monkeypatch.setattr(live, "run_launch", fake_launch)
+    monkeypatch.setattr(live, "probe_launch", fake_launch)
 
     live.main(["--root", str(root), "--cwd", str(root), "--expect", "x"])
     assert seen["depth"] == "2", "setup: the marker launch lost the recursion depth"

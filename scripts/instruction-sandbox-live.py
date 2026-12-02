@@ -275,14 +275,15 @@ PROBE_DIR_PARENT = "/dev/shm"
 
 
 def build_child_env(caller_env: dict, root: Path, *, offline: bool = False) -> tuple[dict, str]:
-    """The offline child inherits only its executable path, temporary directory and locale.
+    """The offline child inherits its executable path, temporary directory, locale and recursion depth.
 
     For the opt-in provider check, return (child env, credential status). `caller_env` must be the caller's
     UNMODIFIED environment: `_lend_auth` finds the credentials through
     `harness_config_root()`, i.e. the real CLAUDE_CONFIG_DIR, before any
     sandbox override is applied."""
     if offline:
-        env = {k: caller_env[k] for k in ("PATH", "TMPDIR", "LANG", "LC_ALL") if k in caller_env}
+        inherited = ("PATH", "TMPDIR", "LANG", "LC_ALL", "AGENT_RECURSION_DEPTH")
+        env = {k: caller_env[k] for k in inherited if k in caller_env}
         env.update(ANTHROPIC_API_KEY="smoke-fixture", CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC="1")
         status = "offline"
     else:
@@ -556,7 +557,7 @@ def main(argv: list[str] | None = None) -> int:
     if offline:
         try:
             hermetic_run.enter_namespaces()
-        except hermetic_run.NamespaceError as exc:
+        except (hermetic_run.NamespaceError, OSError) as exc:
             print(f"UNAVAILABLE network isolation: {exc}")
             return EXIT_UNAVAILABLE
     elif not args.model:
