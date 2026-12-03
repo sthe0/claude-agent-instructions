@@ -368,10 +368,9 @@ STARTED_NO_METHOD_APPROVAL = (
     "no parent method approval is recorded for this session and none is asked: it started on the "
     "sub-plan the user approved and holds no order version of its own to continue within; the "
     "decision belongs to the one who owns the backstop, the user, through the parent")
-STARTED_PLAN_IN_ORDER = ("this session started on the sub-plan the user approved and holds no plan to "
-                         "replace; the plan you gave stays inside the handed order, its check and its "
-                         f"grants, so correct the course without it: after the difficulty cycle run "
-                         f"`{DEPARTURE_VERBS[3]}` with no `--plan`, which the session approves itself")
+_STARTED_PLAN_IN_ORDER = ("this session started on the sub-plan the user approved and holds no plan to "
+                          "replace; the plan you gave stays inside the handed order, its check and its "
+                          "grants, so it is not needed: ")
 
 
 def condition_not_recorded(ids, state=None) -> str:
@@ -420,6 +419,13 @@ def started_next_clause(state) -> str:
     if node == "RESOLUTION":
         return "the stage is closed: return `COMPLETED:`"
     return _STARTED_CONTINUE
+
+
+def started_plan_in_order(state) -> str:
+    """The refusal of `replan --plan` for a started session whose plan stays inside the handed
+    order: there is no plan to replace, and what the session does next is read from its node by
+    the same function every other refusal of a started session reads."""
+    return f"{_STARTED_PLAN_IN_ORDER}{started_next_clause(state)}"
 
 
 def started_refusal(state, verb: str) -> "str | None":

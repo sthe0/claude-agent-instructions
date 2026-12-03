@@ -2050,7 +2050,7 @@ def _replan_started_with_plan(ctx: _ReplanContext) -> Directive:
     unrecorded = list(dict.fromkeys(getattr(args, "breaks_condition", None) or ()))
     note = f"; {norm_handoff.condition_not_recorded(unrecorded, state)}" if unrecorded else ""
     if boundary["eligible"]:
-        return Directive(False, state.node, "replan", norm_handoff.STARTED_PLAN_IN_ORDER + note)
+        return Directive(False, state.node, "replan", norm_handoff.started_plan_in_order(state) + note)
     return _routed_to_parent(
         state, "the plan departs from the order this session was handed: "
         + "; ".join(boundary["reason_texts"]) + note,

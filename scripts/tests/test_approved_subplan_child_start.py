@@ -1255,7 +1255,7 @@ class TestDepartures:
         world.fail()
         before = _snapshot(world.state())
         refused = world.replan(plan=world.in_order)
-        assert not refused.ok and refused.detail == norm_handoff.STARTED_PLAN_IN_ORDER
+        assert not refused.ok and refused.detail == norm_handoff.started_plan_in_order(world.state())
         assert refused.marker != "REPLAN" and "norm_mismatch" not in (refused.data or {})
         assert _snapshot(world.state()) == before, "a refused plan changed the session"
         assert norm_handoff.DEPARTURE_VERBS[3] in refused.detail
@@ -1280,6 +1280,27 @@ class TestDepartures:
         assert routed.data["norm_mismatch"] is True
         assert norm_handoff.route_to_parent(world.state()) in routed.detail
         assert world.state().node == Node.DIAGNOSING.value
+
+
+def test_a_grandchild_and_a_resumed_child_count_review_rounds_from_zero(departing):
+    """The review-round count is keyed by task id, and every session in this world is started under
+    the same task name: the child (a grandchild of the root of the order, under a parent that is a
+    child itself) takes a task id of its own at its first adoption and keeps it when it is started
+    again, so the rounds its parent and grandparent spent are never read as its own."""
+    world = departing(linked_parent=True)
+    grand, parent = world.store.load(DEP_GRAND), world.store.load(DEP_PARENT)
+    child = world.state()
+    assert len({grand.task_id, parent.task_id, child.task_id}) == 3, (
+        grand.task_id, parent.task_id, child.task_id)
+    for task in (grand.task_id, parent.task_id):
+        task_accumulator.add(task, "review_rounds", 26)
+    own = lambda: task_accumulator.get(world.state().task_id)["per_axis_totals"]["review_rounds"]
+    assert own() == 0
+    resumed = cli.cmd_start(ns(session=DEP_CHILD, task="norm-handoff", goal="", done_criterion="",
+                               criterion_type="measurable", recursion_depth=0, if_absent=True),
+                            store=world.store)
+    assert resumed.ok and "no-op" in resumed.detail, resumed
+    assert world.state().task_id == child.task_id and own() == 0, "a resumed child took another task id"
 
 
 @pytest.mark.parametrize("departure", [
@@ -1927,6 +1948,64 @@ def test_a_plan_path_refusal_names_the_verb_its_node_accepts_and_that_verb_is_th
 
     _every_plan_path_refusal_names(world, norm_handoff.START_VERB)
     assert cli.cmd_next_stage(ns(session=DEP_CHILD), store=store).ok
+
+
+def _in_order_replan_names(world, expected: str) -> None:
+    before = _snapshot(world.state())
+    refused = world.replan(plan=world.in_order)
+    assert not refused.ok, refused
+    assert refused.detail.startswith("this session started on the sub-plan the user approved"), refused.detail
+    assert f"`{expected}`" in refused.detail, (world.state().node, expected, refused.detail)
+    assert _snapshot(world.state()) == before, "a refused plan changed the session"
+
+
+def test_the_refusal_of_an_in_order_plan_names_the_verb_its_node_accepts_and_that_verb_is_then_run(
+        departing, monkeypatch):
+    """`replan --plan` of a plan inside the handed order is refused at every node the replan verb
+    reaches that refusal from; each time the text names the verb that node accepts, and the walk
+    runs that verb (the old text named the plan-less `replan` at every node)."""
+    world = departing()
+    store = world.store
+    assert world.state().node == Node.EXECUTING.value
+    _in_order_replan_names(world, norm_handoff.START_VERB)
+    assert cli.cmd_next_stage(ns(session=DEP_CHILD), store=store).ok
+
+    _in_order_replan_names(world, norm_handoff.RESULT_VERBS[0])
+    cli.cmd_record_result(ns(session=DEP_CHILD, status="failed", actual="boom"), store=store)
+    assert world.state().node == Node.DIAGNOSING.value
+
+    _in_order_replan_names(world, "declare")
+    assert cli.cmd_declare(ns(session=DEP_CHILD, expected="e", actual="a", mismatch="m"), store=store).ok
+    _in_order_replan_names(world, "investigate")
+    assert cli.cmd_investigate(ns(session=DEP_CHILD, localized_expectation="le", localized_actual="la",
+                                  hypotheses=["h1", "h2"]), store=store).ok
+    _in_order_replan_names(world, "critique")
+    assert cli.cmd_critique(ns(
+        session=DEP_CHILD, functional_ground="fg", replanning_task="rt", failure_address="resource",
+        cause_category="implementation_defect", machinery_induced="false", mechanism="none",
+        functional_place="verification"), store=store).ok
+    _in_order_replan_names(world, norm_handoff.NORMALIZE_VERB)
+    assert cli.cmd_normalize(ns(session=DEP_CHILD, factor="reproducible cause", level="note"),
+                             store=store).ok
+    _in_order_replan_names(world, "replan")
+    assert world.replan().ok
+    assert world.state().node == Node.VERIFYING.value
+
+    _in_order_replan_names(world, norm_handoff.START_VERB)
+    assert cli.cmd_next_stage(ns(session=DEP_CHILD), store=store).ok
+    delivered = world.tmp / "venue" / "tests"
+    delivered.mkdir(parents=True, exist_ok=True)
+    (delivered / "test_mod.py").write_text("def test_it():\n    pass\n", encoding="utf-8")
+    monkeypatch.chdir(world.tmp / "venue")
+    passed = cli.cmd_record_result(ns(
+        session=DEP_CHILD, status="passed", actual="ok", control="reviewed: ok",
+        observation=STAGE_OBSERVATIONS[0]), store=store)
+    assert passed.ok, (passed.detail, passed.data)
+    assert world.state().node == Node.VERIFYING.value and not world.state().ready_stages()
+    _in_order_replan_names(world, norm_handoff.RESULT_VERBS[1])
+    assert cli.cmd_verify_final(ns(session=DEP_CHILD), store=store).ok
+    assert world.state().node == Node.RESOLUTION.value
+    _in_order_replan_names(world, "COMPLETED:")
 
 
 def test_a_plan_path_refusal_after_the_last_stage_passed_names_verify_final(
