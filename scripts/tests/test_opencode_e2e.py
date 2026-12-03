@@ -355,3 +355,25 @@ def test_deny_verdict_counts_only_a_hook_refusal():
     assert e2e.denial_status(wrong_script, call, "deny: hook-other x", False)["status"] == record.FAIL
     assert e2e.denial_status(wrong_script, call, part, False)["status"] == record.FAIL
     assert e2e.denial_status(hook, call, "deny: hook-other x", False)["status"] == record.FAIL
+
+
+def test_no_drive_without_current_probe_records(tmp_path, monkeypatch):
+    problems = e2e.probe_preflight_problems(tmp_path)
+    phases = core.discover_phases()
+    assert all(any(p.startswith(f"{phase.name}:") for p in problems) for phase in phases)
+    with pytest.raises(e2e.DriveError, match="no live drive"):
+        e2e.drive(e2e.resolve_real_paths({"HOME": str(tmp_path), "AGENT_OPENCODE_PROBE_STATE": str(tmp_path / "s")}))
+    assert e2e.main(["negative", "--inert-deny", "child"]) == 2
+
+    e4 = {"cases": {"E4": {"status": record.PASS, "evidence": {"after_carries_answer": True}}}}
+    monkeypatch.setattr(record, "check_phase", lambda *a, **k: [])
+    monkeypatch.setattr(record, "latest_record", lambda *a, **k: (tmp_path / "r.json", e4))
+    assert e2e.probe_preflight_problems(tmp_path) == []
+    e4["cases"]["E4"]["evidence"]["after_carries_answer"] = False
+    assert any("E4" in p for p in e2e.probe_preflight_problems(tmp_path))
+    monkeypatch.setattr(record, "latest_record", lambda *a, **k: None)
+    assert any("E4" in p for p in e2e.probe_preflight_problems(tmp_path))
+    monkeypatch.setattr(record, "check_phase", lambda *a, **k: ["mechanisms: stale"])
+    monkeypatch.setattr(record, "latest_record", lambda *a, **k: (tmp_path / "r.json", e4))
+    e4["cases"]["E4"]["evidence"]["after_carries_answer"] = True
+    assert e2e.probe_preflight_problems(tmp_path) == ["mechanisms: stale"] * len(phases)

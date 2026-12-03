@@ -700,8 +700,28 @@ def negative_install_problems(inert: str, negdir: Path, root_integration: Path, 
     return problems
 
 
+def probe_preflight_problems(state: Path, phases=None, probe_dir: Path = core.PROBE_DIR) -> list[str]:
+    """Why a drive may not start: a phase without a current passing record and pin, or E4 not observed true."""
+    phases = core.discover_phases(probe_dir) if phases is None else phases
+    problems = []
+    for phase in phases:
+        problems += record.check_phase(state, phase, require_pass=True, case_ids=None, probe_dir=probe_dir)
+    mechanisms = next((p for p in phases if p.name == "mechanisms"), None)
+    if mechanisms is None:
+        return problems + ["no mechanisms phase to read the E4 observation from"]
+    found = record.latest_record(state, mechanisms.name, core.read_pin(probe_dir)["version"],
+                                 core.phase_hash(mechanisms, probe_dir))
+    entry = found[1]["cases"].get("E4") if found else None
+    if not entry or not (entry.get("evidence") or {}).get("after_carries_answer"):
+        problems.append("mechanisms/E4: the answer is not observed in the question's after entry")
+    return problems
+
+
 def drive(real: RealPaths, inert: str | None = None) -> tuple[dict, Path]:
     """One drive. Returns ({step: {status, evidence}}, run root). ``inert`` is "root", "child" or None."""
+    problems = probe_preflight_problems(real.state)
+    if problems:
+        raise DriveError("no live drive before the probe records are current and passing: " + "; ".join(problems))
     trees_before = {name: git_status(tree) for name, tree in core_trees().items()}
     config_before = userconfig.digest_tree(real.home)
     binary_problem = core.binary_problem()
