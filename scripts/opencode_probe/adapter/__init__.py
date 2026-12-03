@@ -69,6 +69,7 @@ SUBJECT_FILES = [
     "scripts/hook-telemetry-session-end.py",
     "scripts/hook-term-neutrality.py",
     "scripts/hook-turn-end-gate.py",
+    "scripts/timer_arm_detect.py",
     "scripts/verify-experience-leaf.py",
     "scripts/verify-leaf-structure.py",
     "scripts/verify-no-conflict-markers.py",
