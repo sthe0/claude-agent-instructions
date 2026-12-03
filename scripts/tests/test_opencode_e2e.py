@@ -1069,6 +1069,25 @@ def test_gates_off_is_the_closed_list_the_stage_invariant_allows(tmp_path, monke
     assert "CLAUDE_PUBLISHED_TEXT_GATE" not in env
 
 
+def test_a_negatives_root_is_the_harness_root_for_the_spawner_under_its_own_state_dir(tmp_path, monkeypatch):
+    from lib import opencode_spawn
+
+    fake_opencode(tmp_path, monkeypatch)
+    negative = tmp_path / "state" / "negative" / "20260101T000000Z"
+    negative.mkdir(parents=True)
+    root = isolated.make_root(negative)
+    env = e2e.build_env(root, negative)
+    assert env["AGENT_OPENCODE_PROBE_STATE"] == str(negative)
+    agent_home = Path(env["CLAUDE_AGENT_HOME"])
+    assert opencode_spawn.harness_root_of(agent_home, Path(env["AGENT_OPENCODE_PROBE_STATE"])) == root
+    assert opencode_spawn.harness_root_of(agent_home, tmp_path / "state") is None
+    normal = e2e.build_env(isolated.make_root(tmp_path / "state"))
+    assert normal["AGENT_OPENCODE_PROBE_STATE"] == str(core.state_dir())
+    source = (SCRIPTS / "opencode-e2e.py").read_text(encoding="utf-8")
+    body = source[source.index("def drive_in_root("):source.index("def spine_problems(")]
+    assert "env = build_env(root, base)" in body
+
+
 def test_each_rendering_is_witnessed_and_written_before_it_is_presented(tmp_path):
     layout = planted_layout(tmp_path)
     steps = dict(e2e.root_steps(layout))

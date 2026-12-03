@@ -1052,10 +1052,12 @@ def install_specialization_skills(agent_home: Path) -> list[str]:
     return placed
 
 
-def build_env(root: Path) -> dict:
+def build_env(root: Path, state: Path | None = None) -> dict:
     """The environment of the run: the probe suite's isolated one, a copy of the pinned binary and a ``claude``
     stand-in under ``<root>/bin`` first on PATH. The user's installed ``opencode`` is not on the way of any
-    call the run makes, and a launch of ``claude`` fails loudly and leaves a trace the drive reads."""
+    call the run makes, and a launch of ``claude`` fails loudly and leaves a trace the drive reads.
+    ``state`` is the probe state dir the run's processes see: the one holding ``runs/<root>``, which is how
+    the spawner recognises the harness's own root (a negative's root lies under ``negative/<stamp>/runs``)."""
     env = isolated.isolated_env(root)
     isolated.assert_scratch_in_effect(root, env)
     install_specialization_skills(Path(env["CLAUDE_AGENT_HOME"]))
@@ -1066,7 +1068,7 @@ def build_env(root: Path) -> dict:
     env["PATH"] = os.pathsep.join([str(Path(root) / "bin"), env.get("PATH", "")])
     env.update({"AGENT_OPENCODE_BIN": binary, CREDENTIAL_ENV: "e2e-dummy-credential",
                 "PYTHONPATH": str(SCRIPTS), "AGENTCTL_SCRATCH_ROOTS": "/tmp",
-                "AGENT_OPENCODE_PROBE_STATE": str(core.state_dir())})
+                "AGENT_OPENCODE_PROBE_STATE": str(state or core.state_dir())})
     env.update(GATES_OFF)
     return env
 
@@ -1162,7 +1164,7 @@ def drive(real: RealPaths, inert: str | None = None) -> tuple[dict, Path]:
 
 
 def drive_in_root(real, inert, root, base, started, trees_before, config_before) -> dict:
-    env = build_env(root)
+    env = build_env(root, base)
     preferred = resolver_variables_in(env)
     if preferred:
         raise DriveError(f"the run's env carries settings the resolver prefers to the file: {preferred}")
