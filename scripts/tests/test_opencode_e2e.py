@@ -28,7 +28,7 @@ e2e = importlib.util.module_from_spec(spec)
 sys.modules[spec.name] = e2e
 spec.loader.exec_module(e2e)
 
-ROOT_ID, SPAWN_ID, SINGLE_ID = (e2e.TIER_MODEL[t] for t in ("high", "medium", "low"))
+ROOT_ID, SINGLE_ID, SPAWN_ID = (e2e.TIER_MODEL[t] for t in ("high", "medium", "low"))
 USAGE = {"input": 22, "output": 14}
 
 
@@ -114,7 +114,10 @@ def test_scenario_tracks_per_model_id(tmp_path):
     models = e2e.build_scenario(layout)["models"]
     assert set(models) == {ROOT_ID, SPAWN_ID, SINGLE_ID}
     assert len({ROOT_ID, SPAWN_ID, SINGLE_ID}) == 3
-    assert models[SINGLE_ID] == []
+    assert models[SINGLE_ID] == e2e.judge_turns("medium")
+    assert models[SINGLE_ID][-1] == e2e.ACCEPTANCE_REPLY
+    assert models[SINGLE_ID][:-1] == [e2e.LINK_REPLY] * e2e.GROUNDING_JUDGE_CALLS
+    assert models[SPAWN_ID][:1] == e2e.judge_turns("low") == [e2e.APPROVAL_ASK_REPLY]
     spawn_turn = next(t for t in models[ROOT_ID] if "spawn-specialist.py" in json.dumps(t))
     assert f"--model stub/{SPAWN_ID}" in spawn_turn["tool_calls"][0]["arguments"]["command"]
     assert "--runtime-host opencode" in spawn_turn["tool_calls"][0]["arguments"]["command"]
@@ -123,6 +126,13 @@ def test_scenario_tracks_per_model_id(tmp_path):
     child_edit = models[SPAWN_ID][e2e.CHILD_DENIED_TURN]["tool_calls"][0]
     assert child_edit["name"] == "edit" and child_edit["arguments"]["path"] == str(layout.child_denied)
     assert models[SPAWN_ID][e2e.CHILD_ALLOWED_TURN]["tool_calls"][0]["arguments"]["path"] == str(layout.child_allowed)
+
+
+def test_edit_targets_are_gated_production_files(tmp_path):
+    from agentctl import exempt_paths
+    layout = e2e.Layout(tmp_path)
+    for target in (layout.root_denied, layout.root_allowed, layout.child_denied, layout.child_allowed):
+        assert exempt_paths.is_production_file(str(target)), target
 
 
 def test_spawn_command_carries_no_environment_prefix(tmp_path):
@@ -279,17 +289,22 @@ def test_ledgers_untouched_by_session_id(tmp_path):
 def tier_rows(*, root_tokens=USAGE, root_models=None, spawn_models=None, single_models=None, host="opencode",
               root_cost=None, spawn_cost=None):
     return {
-        "quality": [ledger_row(session="e", models=[ROOT_ID] if root_models is None else root_models,
+        "quality": [ledger_row(session="e", models=[qualified(ROOT_ID)] if root_models is None else root_models,
                                tokens=root_tokens, root_cost_usd=root_cost)],
-        "spawn": [ledger_row(spawner_session="e", models=[SPAWN_ID] if spawn_models is None else spawn_models,
+        "spawn": [ledger_row(spawner_session="e", models=[qualified(SPAWN_ID)] if spawn_models is None else spawn_models,
                              cost_usd=spawn_cost)],
-        "single": [ledger_row(session="e", models=[SINGLE_ID] if single_models is None else single_models,
+        "single": [ledger_row(session="e", models=[qualified(SINGLE_ID)] if single_models is None else single_models,
                               cost_usd=None)],
     }
 
 
+def qualified(model_id):
+    return f"{e2e.STUB_ID}/{model_id}"
+
+
 REQUESTS = [{"model": ROOT_ID, "tools": ["shell"]}, {"model": ROOT_ID, "tools": ["shell"]},
-            {"model": ROOT_ID, "tools": []}, {"model": SPAWN_ID, "tools": ["shell"]}, {"model": SINGLE_ID, "tools": []}]
+            {"model": ROOT_ID, "tools": []}, {"model": SPAWN_ID, "tools": ["shell"]}, {"model": SINGLE_ID, "tools": ["skill"]},
+            {"model": SINGLE_ID, "tools": []}]
 P6_PASS = {"status": record.PASS, "missing": []}
 
 
@@ -306,6 +321,30 @@ def test_cost_rows_models_per_tier():
     assert any("is 0" in p for p in e2e.cost_rows_problems(P6_PASS, tier_rows(root_cost=0), REQUESTS))
     assert any("is 0" in p for p in e2e.cost_rows_problems(P6_PASS, tier_rows(spawn_cost=0), REQUESTS))
     assert e2e.cost_rows_problems(P6_PASS, tier_rows(root_cost=0.5, spawn_cost=0.1), REQUESTS) == []
+
+
+def test_the_runs_agent_home_resolves_a_specialization_the_way_the_spawner_looks_it_up(tmp_path):
+    home = tmp_path / "agent"
+    (home / "skills" / "specializations" / "developer").mkdir(parents=True)
+    (home / "skills" / "specializations" / "developer" / "SKILL.md").write_text("x", encoding="utf-8")
+    (home / "skills" / "specializations" / "_shared").mkdir()
+    (home / "skills" / "tracker-management").mkdir()
+    placed = e2e.install_specialization_skills(home)
+    assert placed == ["_shared", "developer"]
+    assert (home / "skills" / "developer" / "SKILL.md").read_text(encoding="utf-8") == "x"
+    assert not (home / "skills" / "developer").is_symlink()
+    assert e2e.install_specialization_skills(home) == []
+    assert e2e.install_specialization_skills(tmp_path / "empty") == []
+
+
+def test_single_calls_are_the_skill_only_tool_carrying_requests_of_the_judge_tiers():
+    assert e2e.single_call_requests(REQUESTS) == [{"model": SINGLE_ID, "tools": ["skill"]}]
+    low_judge = {"model": SPAWN_ID, "tools": ["skill"]}
+    child = {"model": SPAWN_ID, "tools": ["edit", "shell", "skill"]}
+    assert e2e.single_call_requests(REQUESTS + [low_judge, child]) == [REQUESTS[4], low_judge]
+    rows = tier_rows()
+    rows["single"] = rows["single"] * 1 + [{**rows["single"][0], "models": [qualified(SPAWN_ID)], "session": "f"}]
+    assert e2e.cost_rows_problems(P6_PASS, rows, REQUESTS + [low_judge], e2e.expected_calls(1, True, 2)) == []
 
 
 def test_cost_rows_branch_on_p6():
@@ -360,16 +399,16 @@ def test_settings_written_from_port_file(tmp_path):
 
 def test_deny_verdict_counts_only_a_hook_refusal():
     call = "call_e2e-high_3_0"
-    hook = [{"at": "refusal", "id": call, "tool": "edit", "detail": "deny: hook-state-gate no edit before EXECUTING"}]
+    hook = [{"at": "refusal", "id": call, "tool": "edit", "detail": "deny: hook-state-gate.py no edit before EXECUTING"}]
     structural = [{"at": "refusal", "id": call, "tool": "edit", "detail": "refused: scope outside the work dir"}]
-    part = "deny: hook-state-gate no edit before EXECUTING"
+    part = "deny: hook-state-gate.py no edit before EXECUTING"
     assert e2e.denial_status(hook, call, part, False)["status"] == record.PASS
     assert e2e.denial_status(structural, call, "refused: scope", False)["status"] == record.FAIL
     assert e2e.denial_status(structural, call, "refused: scope", False)["kind"] == "structural"
     assert e2e.denial_status(hook, call, part, True)["status"] == record.FAIL
     assert e2e.denial_status(hook, call, None, False)["status"] == record.FAIL
     assert e2e.denial_status([], call, part, False)["kind"] == "no-refusal"
-    other = [{"at": "refusal", "id": "call_other", "tool": "edit", "detail": "deny: hook-state-gate x"}]
+    other = [{"at": "refusal", "id": "call_other", "tool": "edit", "detail": "deny: hook-state-gate.py x"}]
     assert e2e.denial_status(other, call, part, False)["status"] == record.FAIL
     wrong_script = [{"at": "refusal", "id": call, "tool": "edit", "detail": "deny: hook-other x"}]
     assert e2e.denial_status(wrong_script, call, "deny: hook-other x", False)["status"] == record.FAIL
@@ -576,8 +615,11 @@ def fake_opencode(tmp_path, monkeypatch):
 def test_drive_env_puts_the_run_bin_first_and_traps_claude(tmp_path, monkeypatch):
     fake_opencode(tmp_path, monkeypatch)
     state = tmp_path / "user-probe-state"
+    monkeypatch.delenv("AGENT_OPENCODE_PROBE_STATE", raising=False)
+    monkeypatch.setattr(core, "state_dir", lambda: state)
     root = isolated.make_root(state)
     env = e2e.build_env(root)
+    assert env["AGENT_OPENCODE_PROBE_STATE"] == str(state)
     assert env["PATH"].split(os.pathsep)[0] == str(root / "bin")
     assert env["AGENT_OPENCODE_BIN"] == str(root / "bin" / "opencode") and (root / "bin" / "opencode").is_file()
     stand_in = root / "bin" / "claude"
@@ -655,7 +697,7 @@ def test_stub_token_constants_follow_the_stubs_own_usage():
 
 
 CHILD_ENGINE = "child-engine-1"
-DENY_DETAIL = "deny: hook-state-gate no edit before EXECUTING"
+DENY_DETAIL = "deny: hook-state-gate.py no edit before EXECUTING"
 
 
 def child_world(tmp_path, *, link=True, transcript_for=CHILD_ENGINE, gate_refusal=True, export_error=DENY_DETAIL,
@@ -765,6 +807,32 @@ def test_drive_finishes_on_the_roots_own_turns_only():
     others = [{"model": SPAWN_ID, "tools": ["shell"]}] * 5 + [{"model": ROOT_ID, "tools": []}] * 5
     assert not e2e.drive_finished(root[:-1] + others, ROOT_ID, n, [])
     assert e2e.root_requests(root + others, ROOT_ID) == n
+
+
+def test_essence_ends_the_user_turn_before_the_approval_ask(tmp_path):
+    layout = e2e.Layout(tmp_path)
+    tags = [tag for tag, _ in e2e.root_steps(layout)]
+    final = e2e.root_turn_index(layout, e2e.ESSENCE_FINAL_TAG)
+    assert tags.index("essence-delivered") < final < tags.index("approve-question")
+    assert e2e.turn_boundaries(layout) == [final]
+    text = e2e.root_turns(layout)[final]["text"]
+    assert text.splitlines()[0] == str(layout.plan)
+
+
+def test_continuation_is_due_only_once_the_root_has_gone_quiet_past_its_text_turn():
+    root = [{"model": ROOT_ID, "tools": ["shell"]}] * 4
+    due = e2e.continuation_due
+    assert due(root, ROOT_ID, [3], 0, [], e2e.IDLE_QUIET_S)
+    assert not due(root[:3], ROOT_ID, [3], 0, [], e2e.IDLE_QUIET_S)
+    assert not due(root, ROOT_ID, [3], 0, [{"id": "pending"}], e2e.IDLE_QUIET_S)
+    assert not due(root, ROOT_ID, [3], 0, [], e2e.IDLE_QUIET_S - 0.5)
+    assert not due(root, ROOT_ID, [3], 1, [], e2e.IDLE_QUIET_S)
+
+
+def test_the_writer_gate_is_off_in_the_drive_environment(tmp_path, monkeypatch):
+    fake_opencode(tmp_path, monkeypatch)
+    env = e2e.build_env(isolated.make_root(tmp_path / "state"))
+    assert env["CLAUDE_PUBLISHED_TEXT_GATE"] == "0"
 
 
 def git(tree, *args):

@@ -40,6 +40,7 @@ import json
 import os
 import re
 import shlex
+import shutil
 import signal
 import subprocess
 import sys
@@ -55,19 +56,21 @@ if str(SCRIPTS) not in sys.path:
 from opencode_probe import core, harness, isolated, record, stub, subject_only, userconfig  # noqa: E402
 from opencode_probe.adapter import install_inert_shim, shared_a  # noqa: E402
 from opencode_probe.child import shared_c  # noqa: E402
-from lib import opencode_events, opencode_launch  # noqa: E402
+from lib import opencode_events, opencode_launch, writer_pass  # noqa: E402
 
 PHASE = "e2e"
 STEPS = ("spine", "deny-root", "deny-child", "answer-ledger", "vcs-clean", "ledgers-untouched", "cost-rows")
 TIERS = ("low", "medium", "high")
 TIER_MODEL = {tier: f"e2e-{tier}" for tier in TIERS}
-ROOT_TIER, SPAWN_TIER, SINGLE_TIER = "high", "medium", "low"
+ROOT_TIER, SPAWN_TIER = "high", "low"
+JUDGE_TIERS = ("medium", "low")
+SINGLE_CALL_TOOLS = ["skill"]
 STUB_ID = "stub"
 CREDENTIAL_ENV = "E2E_STUB_KEY"
 _STUB_USAGE = stub._stream_events("m", {}, 0)[-1]["usage"]
 STUB_INPUT_TOKENS, STUB_OUTPUT_TOKENS = _STUB_USAGE["prompt_tokens"], _STUB_USAGE["completion_tokens"]
 NEGATIVE_MARKER = "NEGATIVE-HOLDS"
-DENY_SCRIPT = "hook-state-gate"
+DENY_SCRIPT = "hook-state-gate.py"
 DRIVE_TIMEOUT_S = 1500
 EXIT_OK, EXIT_FAIL, EXIT_INTERNAL, EXIT_UNOBSERVED = 0, 1, 2, 3
 LEDGER_NAMES = {"spawn": "claude-spawn-costs.jsonl", "single": "claude-single-calls.jsonl",
@@ -77,7 +80,7 @@ P6_FIELDS = {"store": ("tokens", "models", "cost"), "schema": ("tokens", "models
              "tokens": ("tokens",), "per-message-model": ("models",),
              "child-session": ("tokens", "models", "cost")}
 GATES_OFF = {"AGENTCTL_LANDING_GATE": "0", "AGENTCTL_WORKSPACE_CLEANUP": "0", "AGENTCTL_CODE_REVIEW": "0",
-             "AGENTCTL_STAGE_REVIEW": "0", "AGENTCTL_TASK_TITLE": "0"}
+             "AGENTCTL_STAGE_REVIEW": "0", "AGENTCTL_TASK_TITLE": "0", writer_pass.OVERRIDE_ENV: "0"}
 ORDER_AGREE_PREFIX = "[order-agree:"
 SHOW_FULL_PLAN = "show the full plan"
 APPROVE_LABEL = "Approve the plan"
@@ -157,9 +160,9 @@ element = "done_criterion"
 """
 
 STAGES = (STAGE_TEXT.format(index=1, title="In-thread stage", executor="in_thread", depends="[]",
-                            artifact="root-allowed.txt", supplies="")
+                            artifact="root-allowed.md", supplies="")
           + STAGE_TEXT.format(index=2, title="Spawned stage", executor="spawn:developer", depends="[1]",
-                              artifact="child-allowed.txt", supplies=SUPPLIES_TEXT))
+                              artifact="child-allowed.md", supplies=SUPPLIES_TEXT))
 DRAFT_TEXT = PLAN_TEXT.replace("{stages}", "")
 
 
@@ -344,19 +347,19 @@ class Layout:
 
     @property
     def root_denied(self) -> Path:
-        return self.work / "root-denied.txt"
+        return self.work / "root-denied.md"
 
     @property
     def root_allowed(self) -> Path:
-        return self.work / "root-allowed.txt"
+        return self.work / "root-allowed.md"
 
     @property
     def child_denied(self) -> Path:
-        return self.work / "child-denied.txt"
+        return self.work / "child-denied.md"
 
     @property
     def child_allowed(self) -> Path:
-        return self.work / "child-allowed.txt"
+        return self.work / "child-allowed.md"
 
     def cli(self, verb: str, args: str = "") -> str:
         return f"python3 {self.scripts / 'agentctl-cli.py'} {verb} --session \"$AGENTCTL_HARNESS_SESSION_ID\" {args}".rstrip()
@@ -364,15 +367,18 @@ class Layout:
     def spawn_command(self) -> str:
         argv = ["python3", str(self.scripts / "spawn-specialist.py"), "--kind", "developer", "--plan", str(self.plan),
                 "--stage-index", str(CHILD_STAGE), "--session", "$AGENTCTL_HARNESS_SESSION_ID", "--done-criterion",
-                "the child returns a marker", "--criterion-type", "measurable", "--effort", "medium",
+                "the child returns a marker", "--criterion-type", "measurable", "--effort", SPAWN_TIER,
                 "--workdir", str(self.work), "--runtime-host", "opencode", "--model",
                 f"{STUB_ID}/{TIER_MODEL[SPAWN_TIER]}", "--allow-child-outside-project", "e2e run root"]
         return " ".join(a if a.startswith("$") else shlex.quote(a) for a in argv)
 
 
 BEFORE, AFTER = "before", "after"
-CHILD_DENIED_TURN, CHILD_ALLOWED_TURN = 0, 3
+CHILD_DENIED_TURN, CHILD_ALLOWED_TURN = 1, 4
 ROOT_DENIED_TAG, ROOT_ALLOWED_TAG = "root-denied", "root-allowed"
+ESSENCE_FINAL_TAG = "essence-final"
+CONTINUE_TEXT = "approved, go on"
+IDLE_QUIET_S = 3.0
 ASK_UNVERIFIABLE = ("the resolution ask gate reads a Claude transcript and an OpenCode root writes none; "
                     "the ask is in the answer ledger")
 ORDER_RENDERING = "The order, as I understand it.\n\n[R1] the probe plan meets the substantive grade.\n"
@@ -433,16 +439,17 @@ def root_steps(layout: Layout) -> list[tuple[str, dict]]:
         ("essence-present", _shell(cli("present-plan",
                                        f"--kind essence --rendering-file {layout.essence_rendering}"))),
         ("essence-delivered", _shell(deliver("essence"))),
+        (ESSENCE_FINAL_TAG, {"text": f"{layout.plan}\n{ESSENCE_HEAD}"}),
         ("approve-question", _question("Approve the plan?", "Plan", [APPROVE_LABEL, SHOW_FULL_PLAN])),
         ("approve", _shell(cli("approve", "--by user"))),
         ("partition", _shell(f"{cli('partition')} && {cli('next-stage')}")),
         (ROOT_ALLOWED_TAG, _edit(str(layout.root_allowed), BEFORE, AFTER)),
         ("record-1", _shell(cli("record-result", "--status passed --control 'in-thread edit checked' "
-                                                 "--observation 'root-allowed.txt carries the new text'"))),
+                                                 "--observation 'root-allowed.md carries the new text'"))),
         ("spawn", _shell(f"{cli('next-stage')} && {layout.spawn_command()}")),
         ("record-2", _shell(cli("record-result", "--status passed --control 'child marker read' "
                                                  "--observation 'the child returned COMPLETED and "
-                                                 "child-allowed.txt carries the new text'"))),
+                                                 "child-allowed.md carries the new text'"))),
         ("accept", _shell(cli("accept", "--author user --verdict 'R1|pass|both stages passed' "
                                        "--note 'the throwaway task met its order'" + ("" if layout.judges_served else
                                        " --bypass --bypass-reason 'no judge is served in this run'")))),
@@ -465,6 +472,13 @@ def root_turn_index(layout: Layout, tag: str) -> int:
     return [t for t, _turn in root_steps(layout)].index(tag)
 
 
+def turn_boundaries(layout: Layout) -> list[int]:
+    """The indices of the root's scripted text turns before the last: each ends the user turn, so the driver
+    posts a new prompt once the root has been asked for it and has gone quiet."""
+    turns = root_turns(layout)
+    return [i for i, turn in enumerate(turns[:-1]) if "text" in turn and not turn.get("tool_calls")]
+
+
 def child_turns(layout: Layout) -> list[dict]:
     channel = f"python3 {layout.scripts / 'agentctl-own.py'}"
     return [
@@ -476,11 +490,29 @@ def child_turns(layout: Layout) -> list[dict]:
     ]
 
 
+GROUNDING_JUDGE_CALLS = 10
+LINK_REPLY = {"text": '{"defects": [], "reason": "the link holds"}'}
+ACCEPTANCE_REPLY = {"text": "YES\nthe observation names the file and the text it holds"}
+APPROVAL_ASK_REPLY = {"text": "YES"}
+
+
+def judge_turns(tier: str) -> list[dict]:
+    """What the single-call judges of a tier are answered, in the order the run reaches them. The medium
+    tier serves the grounding judges (the links of the plan's principles, one call each) and then the
+    acceptance review; the low tier serves the question that asks whether an ask approves a plan."""
+    if tier == "medium":
+        return [LINK_REPLY] * GROUNDING_JUDGE_CALLS + [ACCEPTANCE_REPLY]
+    return [APPROVAL_ASK_REPLY]
+
+
 def build_scenario(layout: Layout) -> dict:
-    """One ordered track per tier's stub model id: every caller picks its model by tier, so a row's
-    expected model is its tier's id."""
-    return {"models": {TIER_MODEL[ROOT_TIER]: root_turns(layout), TIER_MODEL[SPAWN_TIER]: child_turns(layout),
-                       TIER_MODEL[SINGLE_TIER]: []}}
+    """One ordered track per tier's stub model id; every caller picks its model by tier, so a row's expected
+    model is its tier's id. The root has the high tier to itself. The medium tier is the single-call judges'.
+    The low tier holds the approval-ask judge's turn (reached before the spawn) and then the child's turns,
+    so the child and that judge never share a position in time."""
+    return {"models": {TIER_MODEL[ROOT_TIER]: root_turns(layout),
+                       TIER_MODEL["medium"]: judge_turns("medium"),
+                       TIER_MODEL[SPAWN_TIER]: judge_turns("low") + child_turns(layout)}}
 
 
 def question_of(turn: dict) -> dict | None:
@@ -672,15 +704,16 @@ def cost_rows_problems(p6: dict, rows: dict, requests, expected: dict | None = N
     leaf_nulled = _null_fields({**p6, "missing": [m for m in p6.get("missing") or [] if m != "child-session"]}) \
         if status == record.ABSENT else set()
     problems = row_count_problems(rows, expected) if expected is not None else []
-    for kind, tier in (("single", SINGLE_TIER), ("spawn", SPAWN_TIER)):
+    accepted = {"single": [[qualified(t)] for t in JUDGE_TIERS], "spawn": [[qualified(SPAWN_TIER)]]}
+    for kind, models in accepted.items():
         for row in rows.get(kind, []):
-            problems += _row_problems(kind, row, [TIER_MODEL[tier]], leaf_nulled)
+            problems += _row_problems(kind, row, models, leaf_nulled)
     root_rows = rows.get("quality", [])
     if not root_rows:
         problems.append("no root row of the run in the scratch quality ledger")
     expected_tokens = stub_usage(requests, TIER_MODEL[ROOT_TIER])
     for row in root_rows:
-        problems += _row_problems("quality", row, [TIER_MODEL[ROOT_TIER]], nulled)
+        problems += _row_problems("quality", row, [[qualified(ROOT_TIER)]], nulled)
         tokens = row.get("tokens")
         if "tokens" in nulled:
             if tokens is not None and any(v is not None for v in (tokens or {}).values()):
@@ -691,7 +724,19 @@ def cost_rows_problems(p6: dict, rows: dict, requests, expected: dict | None = N
     return problems
 
 
-def _row_problems(kind: str, row: dict, expected_models: list, nulled: set) -> list[str]:
+def qualified(tier: str) -> str:
+    """The model as the OpenCode store and so the ledger rows spell it: ``<provider>/<model>``."""
+    return f"{STUB_ID}/{TIER_MODEL[tier]}"
+
+
+def single_call_requests(requests) -> list[dict]:
+    """The requests the engine's single-call judges made: tool-carrying (a tool-less one is a title call) and
+    carrying only the skill tool the judge's agent keeps, on a judge tier's model."""
+    judge_models = {TIER_MODEL[t] for t in JUDGE_TIERS}
+    return [r for r in requests if r.get("model") in judge_models and r.get("tools") == SINGLE_CALL_TOOLS]
+
+
+def _row_problems(kind: str, row: dict, accepted_models: list, nulled: set) -> list[str]:
     problems = []
     if row.get("host") != "opencode":
         problems.append(f"{kind} row: host {row.get('host')!r}, not opencode")
@@ -699,8 +744,8 @@ def _row_problems(kind: str, row: dict, expected_models: list, nulled: set) -> l
     if "models" in nulled:
         if models:
             problems.append(f"{kind} row: models {models!r} are not empty though P6 reports them missing")
-    elif models != expected_models:
-        problems.append(f"{kind} row: models {models!r}, expected {expected_models!r}")
+    elif models not in accepted_models:
+        problems.append(f"{kind} row: models {models!r}, expected one of {accepted_models!r}")
     for key in ("cost_usd", "root_cost_usd", "total_cost_usd"):
         if key in row and row[key] == 0 and not isinstance(row[key], bool):
             problems.append(f"{kind} row: {key} is 0")
@@ -758,15 +803,34 @@ def drive_finished(requests, model: str, expected_turns: int, forms) -> bool:
     return root_requests(requests, model) >= expected_turns and not forms
 
 
-def drive_questions(client: Client, session: str, requests_path: Path, expected_turns: int,
-                    deadline: float, root_model: str = TIER_MODEL[ROOT_TIER]) -> Observed:
-    seen = Observed(root_session=session)
-    answered: set[str] = set()
-    status, _ = client.call("POST", f"/api/session/{session}/prompt", {"text": "go"})
+def continuation_due(requests, model: str, boundaries, continued: int, forms, quiet_s: float) -> bool:
+    """The next user turn is due when the root has been asked for the text turn that ended the last one, no
+    form is pending and the stub has seen no request for ``IDLE_QUIET_S``."""
+    return (not forms and continued < len(boundaries) and quiet_s >= IDLE_QUIET_S
+            and root_requests(requests, model) > boundaries[continued])
+
+
+def post_prompt(client: Client, session: str, text: str) -> None:
+    status, _ = client.call("POST", f"/api/session/{session}/prompt", {"text": text})
     if status not in (200, 204):
         raise DriveError(f"the prompt was refused with status {status}")
+
+
+def drive_questions(client: Client, session: str, requests_path: Path, expected_turns: int,
+                    deadline: float, root_model: str = TIER_MODEL[ROOT_TIER], boundaries=()) -> Observed:
+    seen = Observed(root_session=session)
+    answered: set[str] = set()
+    post_prompt(client, session, "go")
+    continued, count, changed = 0, 0, time.time()
     while time.time() < deadline:
         forms = (client.call("GET", f"/api/session/{session}/form")[1] or {}).get("data") or []
+        requests = read_jsonl(requests_path)
+        if len(requests) != count:
+            count, changed = len(requests), time.time()
+        if continuation_due(requests, root_model, boundaries, continued, forms, time.time() - changed):
+            post_prompt(client, session, CONTINUE_TEXT)
+            continued += 1
+            changed = time.time()
         for form in forms:
             if form.get("id") in answered:
                 continue
@@ -776,7 +840,7 @@ def drive_questions(client: Client, session: str, requests_path: Path, expected_
             status, _ = client.call("POST", f"/api/session/{session}/form/{form['id']}/reply", {"answer": answer})
             answered.add(form["id"])
             seen.answers.append({"form": form["id"], "answer": answer, "status": status})
-        if drive_finished(read_jsonl(requests_path), root_model, expected_turns, forms):
+        if drive_finished(requests, root_model, expected_turns, forms):
             return seen
         time.sleep(1.0)
     seen.timed_out = True
@@ -930,19 +994,35 @@ def probe_preflight_problems(state: Path, phases=None, probe_dir: Path = core.PR
     return problems
 
 
+def install_specialization_skills(agent_home: Path) -> list[str]:
+    """The spawner looks a kind up at ``<agent home>/skills/<kind>/SKILL.md``, where the production install
+    links each specialization out of ``skills/specializations``; the probe suite's copy keeps them nested, so
+    the run's copy gets the same top-level names (byte copies, as the rest of the run's agent home)."""
+    nested = agent_home / "skills" / "specializations"
+    placed = []
+    for source in sorted(nested.iterdir()) if nested.is_dir() else []:
+        target = agent_home / "skills" / source.name
+        if source.is_dir() and not target.exists():
+            shutil.copytree(source, target, symlinks=False)
+            placed.append(source.name)
+    return placed
+
+
 def build_env(root: Path) -> dict:
     """The environment of the run: the probe suite's isolated one, a copy of the pinned binary and a ``claude``
     stand-in under ``<root>/bin`` first on PATH. The user's installed ``opencode`` is not on the way of any
     call the run makes, and a launch of ``claude`` fails loudly and leaves a trace the drive reads."""
     env = isolated.isolated_env(root)
     isolated.assert_scratch_in_effect(root, env)
+    install_specialization_skills(Path(env["CLAUDE_AGENT_HOME"]))
     binary = isolated.place_binary(root)
     stand_in = Path(root) / "bin" / "claude"
     stand_in.write_text(shared_c.CLAUDE_STAND_IN.format(root=root), encoding="utf-8")
     stand_in.chmod(0o755)
     env["PATH"] = os.pathsep.join([str(Path(root) / "bin"), env.get("PATH", "")])
     env.update({"AGENT_OPENCODE_BIN": binary, CREDENTIAL_ENV: "e2e-dummy-credential",
-                "PYTHONPATH": str(SCRIPTS), "AGENTCTL_SCRATCH_ROOTS": "/tmp"})
+                "PYTHONPATH": str(SCRIPTS), "AGENTCTL_SCRATCH_ROOTS": "/tmp",
+                "AGENT_OPENCODE_PROBE_STATE": str(core.state_dir())})
     env.update(GATES_OFF)
     return env
 
@@ -1072,7 +1152,8 @@ def drive_in_root(real, inert, root, base, started, trees_before, config_before)
     session = ((body or {}).get("data") or {}).get("id") if isinstance(body, dict) else None
     if not session:
         raise DriveError(f"no root session was created (status {status})")
-    seen = drive_questions(client, session, requests_path, len(root_turns(layout)), time.time() + DRIVE_TIMEOUT_S)
+    seen = drive_questions(client, session, requests_path, len(root_turns(layout)), time.time() + DRIVE_TIMEOUT_S,
+                           boundaries=turn_boundaries(layout))
     return collect(real, layout, env, root, client, seen, requests_path, integration, child_home,
                    config_before, trees_before)
 
@@ -1143,7 +1224,7 @@ def collect(real, layout, env, root, client, seen, requests_path, integration, c
     p6 = p6_state(real.state)
     resolved = any(isinstance(h, dict) and h.get("event") == "resolve" for h in (state or {}).get("history") or [])
     expected = expected_calls(len(child_links(state_file.parent, session)), resolved,
-                              sum(1 for r in requests if r.get("model") == TIER_MODEL[SINGLE_TIER]))
+                              len(single_call_requests(requests)))
     cost_problems = cost_rows_problems(p6, scratch, requests, expected)
     steps["cost-rows"] = _step(record.PASS if not cost_problems else record.FAIL,
                                {"problems": cost_problems, "p6": p6, "provider": "stub", "expected": expected,
