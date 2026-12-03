@@ -56,9 +56,9 @@ if str(SCRIPTS) not in sys.path:
 from opencode_probe import core, harness, isolated, record, stub, subject_only, userconfig  # noqa: E402
 from opencode_probe.adapter import install_inert_shim, shared_a  # noqa: E402
 from opencode_probe.child import shared_c  # noqa: E402
-from agentctl import state  # noqa: E402
+from agentctl import delivery, state  # noqa: E402
 from agentctl.cli_common import EVIDENCE_ROOT_ENV  # noqa: E402
-from lib import opencode_events, opencode_launch, writer_pass  # noqa: E402
+from lib import opencode_events, opencode_launch  # noqa: E402
 
 PHASE = "e2e"
 ORDER_ANCHOR_STAMP = state.ORDER_AGREEMENT_ANCHOR_STAMP
@@ -83,7 +83,9 @@ P6_FIELDS = {"store": ("tokens", "models", "cost"), "schema": ("tokens", "models
              "tokens": ("tokens",), "per-message-model": ("models",),
              "child-session": ("tokens", "models", "cost")}
 GATES_OFF = {"AGENTCTL_LANDING_GATE": "0", "AGENTCTL_CODE_REVIEW": "0", "AGENTCTL_STAGE_REVIEW": "0",
-             "AGENTCTL_TASK_TITLE": "0", writer_pass.OVERRIDE_ENV: "0"}
+             "AGENTCTL_TASK_TITLE": "0"}
+ESCAPED_DELIVERY_EVENTS = ("confirm_delivery", delivery.CHANNEL_EVENT)
+WRITER_SKILL = "tech-writer"
 ORDER_AGREE_PREFIX = "[order-agree:"
 SHOW_FULL_PLAN = "show the full plan"
 APPROVE_LABEL = "Approve the plan"
@@ -314,6 +316,14 @@ def _edit(path: str, old: str, new: str) -> dict:
     return {"tool_calls": [{"name": "edit", "arguments": {"path": path, "oldString": old, "newString": new}}]}
 
 
+def _skill(skill_id: str) -> dict:
+    return {"tool_calls": [{"name": "skill", "arguments": {"id": skill_id}}]}
+
+
+def _write(path: str, content: str) -> dict:
+    return {"tool_calls": [{"name": "write", "arguments": {"path": path, "content": content}}]}
+
+
 def _question(question: str, header: str, labels: list[str]) -> dict:
     return {"tool_calls": [{"name": "question", "arguments": {"questions": [{
         "question": question, "header": header,
@@ -424,6 +434,8 @@ def root_steps(layout: Layout) -> list[tuple[str, dict]]:
         ("order-submit", _shell(cli("order-submit", f"--plan {layout.draft}"))),
         (ROOT_DENIED_TAG, _edit(str(layout.root_denied), BEFORE, AFTER)),
         ("order-review", _shell(cli("plan-review", "--scope order --verdict pass --reviewer thinker"))),
+        ("writer-pass", _skill(WRITER_SKILL)),
+        ("order-rendering", _write(str(layout.order_rendering), ORDER_RENDERING)),
         ("order-present", _shell(cli("present-plan", f"--kind order --rendering-file {layout.order_rendering}"))),
         (ORDER_FINAL_TAG, {"text": ORDER_RENDERING}),
         ("order-question", _question("Is this the order you gave?", "Order", [f"Yes, agreed {layout.marker}", "No"])),
@@ -434,6 +446,7 @@ def root_steps(layout: Layout) -> list[tuple[str, dict]]:
         ("order-dispose", _shell(cli("order-dispose", "--id R1 --as covered --stage 1"))),
         ("plan-review", _shell(cli("plan-review", f"--verdict pass --reviewer thinker "
                                                   f"--plan-digest {plan_digest(layout)}"))),
+        ("essence-rendering", _write(str(layout.essence_rendering), essence_text(layout.plan))),
         ("essence-present", _shell(cli("present-plan",
                                        f"--kind essence --rendering-file {layout.essence_rendering}"))),
         (ESSENCE_FINAL_TAG, {"text": f"{layout.plan}\n{essence_text(layout.plan)}"}),
@@ -866,8 +879,6 @@ def plant_files(layout: Layout) -> None:
         path.write_text(BEFORE + "\n", encoding="utf-8")
     layout.plan.write_text(plan_text(layout), encoding="utf-8")
     layout.draft.write_text(DRAFT_TEXT.format(venue=layout.work, stages=""), encoding="utf-8")
-    layout.order_rendering.write_text(ORDER_RENDERING, encoding="utf-8")
-    layout.essence_rendering.write_text(essence_text(layout.plan), encoding="utf-8")
 
 
 def _git(tree: Path, *args: str) -> str | None:
@@ -1191,21 +1202,23 @@ def drive_in_root(real, inert, root, base, started, trees_before, config_before)
                    config_before, trees_before)
 
 
-def spine_problems(state: dict | None, *, timed_out: bool, claude_trace: bool, stamp_source: str | None = None,
-                   run_env: dict | None = None) -> list[str]:
+def spine_problems(state: dict | None, *, timed_out: bool, claude_trace: bool, stamp_source: str,
+                   run_env: dict) -> list[str]:
     """Why the run did not carry the task through the spine: read from the engine's own state, the final node
     and the acts that led to it (the order agreed on an ask, the order and the essence presented, the approval,
     the resolve with its rating), from the delivery stamps (written by the delivery hook, never by the
-    ``confirm-delivery`` escape), from the environment the run held (no evidence-root override) and from the
-    trace a ``claude`` launch would leave. ``stamp_source`` is the source of the sidecar stamp, the essence's."""
+    ``confirm-delivery`` escape or the delivery channel), from the environment the run held (no evidence-root
+    override) and from the trace a ``claude`` launch would leave. ``stamp_source`` is the source of the sidecar
+    stamp, the essence's; the order's stamp is read from the history, which the sidecar does not keep."""
     if state is None:
         return ["no engine state of the root session was found"]
     problems = ["the drive timed out before the root finished"] if timed_out else []
-    if EVIDENCE_ROOT_ENV in (run_env or {}):
+    if EVIDENCE_ROOT_ENV in run_env:
         problems.append(f"the run's environment holds {EVIDENCE_ROOT_ENV}: the evidence root is not the engine's own")
-    if any(isinstance(h, dict) and h.get("event") == "confirm_delivery" for h in state.get("history") or []):
-        problems.append("a delivery was confirmed through the escape, not stamped by the delivery hook")
-    if stamp_source is not None and stamp_source != "hook":
+    for event in sorted({h.get("event") for h in state.get("history") or [] if isinstance(h, dict)}
+                        & set(ESCAPED_DELIVERY_EVENTS)):
+        problems.append(f"a delivery went through a {event} event, not through the delivery hook's stamp")
+    if stamp_source != delivery.SOURCE_HOOK:
         problems.append(f"the essence's delivery stamp is sourced {stamp_source!r}, not the delivery hook")
     if state.get("node") != "RESOLVED":
         problems.append(f"the engine node is {state.get('node')!r}, not RESOLVED")
@@ -1232,6 +1245,18 @@ def child_links(state_root: Path, session: str) -> list[Path]:
     return sorted(directory.glob(f"{norm_handoff.safe_session_id(session)}-*.json"))
 
 
+def spine_step(state_file: Path, state: dict | None, *, timed_out: bool, root: Path, run_env: dict,
+               integration: Path) -> dict:
+    """The ``spine`` step: the problems of the engine state, the delivery stamp read from its sidecar and the
+    environment the run held."""
+    stamp = delivery.read_stamp(state_file)
+    problems = spine_problems(state, timed_out=timed_out, claude_trace=claude_trace(root).exists(),
+                              stamp_source=stamp.source if stamp else "none", run_env=run_env)
+    return _step(record.PASS if not problems else (record.UNOBSERVED if timed_out else record.FAIL),
+                 {"problems": problems, "engine_node": (state or {}).get("node"), "timed_out": timed_out,
+                  "provider": "stub", "install": str(integration), "root": str(root)})
+
+
 def collect(real, layout, env, root, client, seen, requests_path, integration, child_home, config_before,
             trees_before) -> dict:
     session = seen.root_session
@@ -1240,15 +1265,8 @@ def collect(real, layout, env, root, client, seen, requests_path, integration, c
     state = found[1] if found else None
     requests = read_jsonl(requests_path)
     steps: dict = {}
-    from agentctl import delivery
-
-    stamp = delivery.read_stamp(state_file)
-    problems = spine_problems(state, timed_out=seen.timed_out, claude_trace=claude_trace(root).exists(),
-                              stamp_source=stamp.source if stamp else "none", run_env=env)
-    steps["spine"] = _step(record.PASS if not problems else (record.UNOBSERVED if seen.timed_out else record.FAIL),
-                           {"problems": problems, "engine_node": (state or {}).get("node"),
-                            "timed_out": seen.timed_out, "provider": "stub", "install": str(integration),
-                            "root": str(root)})
+    steps["spine"] = spine_step(state_file, state, timed_out=seen.timed_out, root=root, run_env=env,
+                                integration=integration)
     root_call = call_id(TIER_MODEL[ROOT_TIER], root_turn_index(layout, ROOT_DENIED_TAG))
     root_verdict = denial_status(read_gate_entries(integration / "state" / "gates.log"), root_call,
                                  tool_error(client, session, root_call),

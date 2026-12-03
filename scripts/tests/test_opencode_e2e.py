@@ -5,8 +5,10 @@ step pattern, hash set, scenario, settings, deny verdict, ledger and cost-row ju
 and the two process-level exits (no connection file, a crashing drive) run against the module's own
 ``main``. The live drive is the tool's own command, not part of the default suite.
 """
+import dataclasses
 import hashlib
 import importlib.util
+import inspect
 import json
 import os
 import shutil
@@ -347,6 +349,10 @@ def test_cost_rows_models_per_tier():
                                ("single", "single_models", SINGLE_ID)):
         problems = e2e.cost_rows_problems(P6_PASS, tier_rows(**{field_: [bare]}), REQUESTS)
         assert any(f"{kind} row: models" in p for p in problems), f"a bare id on a {kind} row passes"
+    for kind, field_, bare in (("quality", "root_models", ROOT_ID), ("spawn", "spawn_models", SPAWN_ID),
+                               ("single", "single_models", SINGLE_ID)):
+        other_provider = e2e.cost_rows_problems(P6_PASS, tier_rows(**{field_: [f"other/{bare}"]}), REQUESTS)
+        assert any(f"{kind} row: models" in p for p in other_provider), f"a wrong provider on a {kind} row passes"
     wrong_root = e2e.cost_rows_problems(P6_PASS, tier_rows(root_models=[SPAWN_ID]), REQUESTS)
     assert wrong_root and "quality row: models" in wrong_root[0]
     assert any("spawn row: models" in p for p in e2e.cost_rows_problems(P6_PASS, tier_rows(spawn_models=[ROOT_ID]), REQUESTS))
@@ -566,30 +572,45 @@ def deliver_text(env, text, ordinal):
 
 def run_delivery_hook(env, payload, judged_approval):
     """The real delivery hook on one ask, in this process (the approval-ask judge is a model call: it is replaced
-    by its verdict). Returns what the hook printed — a deny, or nothing."""
+    by its verdict). Returns what the hook printed — a deny, or nothing. The hook runs as the Claude harness
+    would run it, minus ``hook_telemetry.run``: it is loaded afresh on every call, so it keeps no state between
+    asks, and the patched environment, ``sys.path`` and ``judge_ledger._state`` are restored on exit."""
     import contextlib
     import io
     from unittest import mock
 
+    from lib import judge_ledger
+
     spec = importlib.util.spec_from_file_location("hook_plan_delivery_gate", SCRIPTS / "hook-plan-delivery-gate.py")
     hook = importlib.util.module_from_spec(spec)
     printed = io.StringIO()
-    with mock.patch.dict(os.environ, env, clear=True), mock.patch.object(sys, "stdin", io.StringIO(json.dumps(payload))):
-        spec.loader.exec_module(hook)
-        with mock.patch.object(hook._advisor, "judge_approval_ask", lambda *a, **k: (judged_approval, "")), \
-                contextlib.redirect_stdout(printed):
-            hook.main()
+    path_before, ledger_state = list(sys.path), dict(judge_ledger._state)
+    try:
+        with mock.patch.dict(os.environ, env, clear=True), \
+                mock.patch.object(sys, "stdin", io.StringIO(json.dumps(payload))):
+            spec.loader.exec_module(hook)
+            with mock.patch.object(hook._advisor, "judge_approval_ask", lambda *a, **k: (judged_approval, "")), \
+                    contextlib.redirect_stdout(printed):
+                hook.main()
+    finally:
+        sys.path[:] = path_before
+        judge_ledger._state.clear()
+        judge_ledger._state.update(ledger_state)
     return printed.getvalue()
 
 
 def post_answer(env, turn, index):
-    """What the OpenCode adapter does for an answered ask: the delivery hook before it, the answer hook after it,
-    and the two lines the gate bridge adds to the root's shadow transcript (the file the resolve-time
-    resolution-ask gate reads)."""
+    """What the OpenCode adapter does for an answered ask: the call's ``tool_use`` line in the root's shadow
+    transcript (the bridge writes it before a gate decides), the delivery hook, the answer hook, then the
+    ``tool_result`` line — the transcript the resolve-time resolution-ask gate reads."""
     from lib import opencode_events
 
     question = e2e.question_of(turn)
     tool_input = {"questions": [{"question": question["question"], "options": question["options"]}]}
+    base = {"sessionId": SESSION, "timestamp": opencode_events.now(), "cwd": ""}
+    call_id = f"ask-{index}"
+    append_shadow(env, [{**base, "type": "assistant", "message": {"role": "assistant", "content": [
+        {"type": "tool_use", "id": call_id, "name": "AskUserQuestion", "input": tool_input}]}}])
     asked = {"tool_name": "AskUserQuestion", "session_id": SESSION, "tool_input": tool_input,
              "transcript_path": str(shadow_path(env))}
     denied = run_delivery_hook(env, asked, judged_approval=e2e.SHOW_FULL_PLAN in json.dumps(question["options"]))
@@ -599,14 +620,22 @@ def post_answer(env, turn, index):
     proc = subprocess.run([sys.executable, str(HOOK)], input=json.dumps(payload), capture_output=True, text=True,
                           timeout=60, env=env)
     assert proc.returncode == 0, proc.stderr[-300:]
-    base = {"sessionId": SESSION, "timestamp": opencode_events.now(), "cwd": ""}
-    call_id = f"ask-{index}"
-    append_shadow(env, [
-        {**base, "type": "assistant", "message": {"role": "assistant", "content": [
-            {"type": "tool_use", "id": call_id, "name": "AskUserQuestion", "input": tool_input}]}},
-        {**base, "type": "user", "message": {"role": "user", "content": [
-            {"type": "tool_result", "tool_use_id": call_id,
-             "content": json.dumps({"answers": payload["tool_response"]["answers"]})}]}}])
+    append_shadow(env, [{**base, "type": "user", "message": {"role": "user", "content": [
+        {"type": "tool_result", "tool_use_id": call_id,
+         "content": json.dumps({"answers": payload["tool_response"]["answers"]})}]}}])
+
+
+def run_recorded_tool(env, call, call_id):
+    """A scripted ``skill`` or ``write`` call as the adapter records it: the ``tool_use`` line before the call, the
+    file written for a ``write``, the ``tool_result`` line after."""
+    from lib import opencode_events
+
+    arguments = call["arguments"]
+    data = {"tool": call["name"], "input": arguments, "id": call_id, "cwd": ""}
+    append_shadow(env, opencode_events.transcript_records("tool.execute.before", data, SESSION))
+    if call["name"] == "write":
+        Path(arguments["path"]).write_text(arguments["content"], encoding="utf-8")
+    append_shadow(env, opencode_events.transcript_records("tool.execute.after", {**data, "result": {}}, SESSION))
 
 
 def said(stdout):
@@ -643,6 +672,9 @@ def run_spine(tmp_path, steps=None):
             texts += 1
             continue
         for call in turn.get("tool_calls") or []:
+            if call["name"] in ("skill", "write"):
+                run_recorded_tool(env, call, f"{tag}-call")
+                continue
             if call["name"] != "shell":
                 continue
             for command in call["arguments"]["command"].split(" && "):
@@ -666,11 +698,17 @@ def spine_run(tmp_path_factory):
     return run_spine(tmp_path_factory.mktemp("spine"))
 
 
+def spine(state, **changed):
+    """``spine_problems`` of a run that kept everything the drive requires, but for what a test changes."""
+    kept = {"timed_out": False, "claude_trace": False, "stamp_source": "hook", "run_env": {}}
+    return e2e.spine_problems(state, **{**kept, **changed})
+
+
 def test_scripted_spine_reaches_resolved_on_a_scratch_engine(spine_run):
     env, layout, log = spine_run
     path, state = e2e.read_engine_state(env, SESSION)
     assert engine_node(env)["node"] == "RESOLVED"
-    assert e2e.spine_problems(state, timed_out=False, claude_trace=False) == []
+    assert spine(state) == []
     assert [tag for tag, code, _ in log if code != 0] == []
     assert e2e.answer_ledger_problems(answer_ledger.answers(path), posted_of(layout)) == []
 
@@ -691,58 +729,81 @@ def mutate(state, **changes):
 def test_spine_problems_name_each_missing_act(spine_run):
     env, layout, _ = spine_run
     _, state = e2e.read_engine_state(env, SESSION)
-    assert e2e.spine_problems(state, timed_out=False, claude_trace=False) == []
-    assert e2e.spine_problems(None, timed_out=False, claude_trace=False)
-    assert any("timed out" in p for p in e2e.spine_problems(state, timed_out=True, claude_trace=False))
-    assert any("claude" in p for p in e2e.spine_problems(state, timed_out=False, claude_trace=True))
-    assert any("RESOLVED" in p for p in e2e.spine_problems(mutate(state, node="EXECUTING"), timed_out=False,
-                                                           claude_trace=False))
-    assert any("order agreement" in p for p in e2e.spine_problems(mutate(state, order_agreement={}), timed_out=False,
-                                                                  claude_trace=False))
+    assert spine(state) == []
+    assert spine(None)
+    assert any("timed out" in p for p in spine(state, timed_out=True))
+    assert any("claude" in p for p in spine(state, claude_trace=True))
+    assert any("RESOLVED" in p for p in spine(mutate(state, node="EXECUTING")))
+    assert any("order agreement" in p for p in spine(mutate(state, order_agreement={})))
     for kind in ("order", "essence"):
         kept = [p for p in state["plan_presentations"] if p.get("kind") != kind]
-        assert any(f"no {kind} presentation" in p for p in e2e.spine_problems(
-            mutate(state, plan_presentations=kept), timed_out=False, claude_trace=False))
-    assert any("approval" in p for p in e2e.spine_problems(mutate(state, approval={}), timed_out=False,
-                                                           claude_trace=False))
+        assert any(f"no {kind} presentation" in p for p in spine(mutate(state, plan_presentations=kept)))
+    assert any("approval" in p for p in spine(mutate(state, approval={})))
     unrated = [dict(h, quality=e2e.RATING - 1) if h.get("event") == "resolve" else h for h in state["history"]]
-    assert any("quality" in p for p in e2e.spine_problems(mutate(state, history=unrated), timed_out=False,
-                                                          claude_trace=False))
+    assert any("quality" in p for p in spine(mutate(state, history=unrated)))
 
 
-def real_stamp_source(spine_run):
+def real_stamp(spine_run):
     from agentctl import delivery
 
     env, _, _ = spine_run
     path, _ = e2e.read_engine_state(env, SESSION)
-    stamp = delivery.read_stamp(path)
-    return stamp.source if stamp else None
+    return path, delivery.read_stamp(path)
 
 
 def test_spine_refuses_escape_sourced_delivery_stamp(spine_run):
     env, _, _ = spine_run
     _, state = e2e.read_engine_state(env, SESSION)
-    assert real_stamp_source(spine_run) == "hook"
-    assert e2e.spine_problems(state, timed_out=False, claude_trace=False, stamp_source="hook") == []
+    assert real_stamp(spine_run)[1].source == "hook"
+    assert spine(state) == []
     for source in ("override", "channel", "none"):
-        found = e2e.spine_problems(state, timed_out=False, claude_trace=False, stamp_source=source)
+        found = spine(state, stamp_source=source)
         assert any("delivery stamp" in p and source in p for p in found), (source, found)
-    escaped = mutate(state, history=state["history"] + [{"event": "confirm_delivery", "reason": "escape"}])
-    assert any("confirm_delivery" in p or "escape" in p
-               for p in e2e.spine_problems(escaped, timed_out=False, claude_trace=False, stamp_source="hook"))
+    for event in ("confirm_delivery", "channel_delivery"):
+        escaped = mutate(state, history=state["history"] + [{"event": event, "source": "escape"}])
+        assert any(event in p for p in spine(escaped)), event
     confirmed = mutate(state, order_agreement={**state["order_agreement"], "anchor": "confirmed"})
-    assert any("order agreement" in p or "anchor" in p
-               for p in e2e.spine_problems(confirmed, timed_out=False, claude_trace=False, stamp_source="hook"))
+    assert any("order agreement" in p or "anchor" in p for p in spine(confirmed))
+
+
+def test_the_escaped_delivery_events_are_the_ones_the_engine_writes():
+    from agentctl import cli_plan, delivery_channel
+
+    assert set(e2e.ESCAPED_DELIVERY_EVENTS) == {"confirm_delivery", delivery_channel.EVENT}
+    assert "confirm_delivery" in inspect.getsource(cli_plan.cmd_confirm_delivery)
 
 
 def test_spine_refuses_evidence_root_override(spine_run):
     env, _, _ = spine_run
     _, state = e2e.read_engine_state(env, SESSION)
     assert e2e.EVIDENCE_ROOT_ENV not in env
-    assert e2e.spine_problems(state, timed_out=False, claude_trace=False, stamp_source="hook", run_env=env) == []
+    assert spine(state, run_env=env) == []
     overridden = {**env, e2e.EVIDENCE_ROOT_ENV: "/elsewhere"}
-    found = e2e.spine_problems(state, timed_out=False, claude_trace=False, stamp_source="hook", run_env=overridden)
+    found = spine(state, run_env=overridden)
     assert any(e2e.EVIDENCE_ROOT_ENV in p for p in found)
+
+
+def test_spine_step_reads_the_stamp_of_the_sidecar_and_the_run_environment(spine_run, tmp_path):
+    from agentctl import delivery
+
+    env, _, _ = spine_run
+    path, stamp = real_stamp(spine_run)
+    _, state = e2e.read_engine_state(env, SESSION)
+    copied = tmp_path / path.name
+    shutil.copy(path, copied)
+    shutil.copy(delivery.stamp_path_for(path), delivery.stamp_path_for(copied))
+    run = {"state_file": copied, "state": state, "timed_out": False, "root": tmp_path, "run_env": env,
+           "integration": tmp_path}
+    assert e2e.spine_step(**run)["status"] == record.PASS
+    delivery.write_stamp(copied, dataclasses.replace(stamp, source=delivery.SOURCE_OVERRIDE))
+    step = e2e.spine_step(**run)
+    assert step["status"] == record.FAIL
+    assert any("'override'" in p for p in step["evidence"]["problems"])
+    delivery.delete_stamp(copied)
+    assert any("'none'" in p for p in e2e.spine_step(**run)["evidence"]["problems"])
+    delivery.write_stamp(copied, stamp)
+    step = e2e.spine_step(**{**run, "run_env": {**env, e2e.EVIDENCE_ROOT_ENV: "/elsewhere"}})
+    assert step["status"] == record.FAIL and any(e2e.EVIDENCE_ROOT_ENV in p for p in step["evidence"]["problems"])
 
 
 def fake_opencode(tmp_path, monkeypatch):
@@ -769,8 +830,7 @@ def test_drive_env_puts_the_run_bin_first_and_traps_claude(tmp_path, monkeypatch
     done = subprocess.run(["claude", "--print", "x"], env=env, capture_output=True, text=True, cwd=root)
     assert done.returncode == 97
     assert e2e.claude_trace(root).is_file()
-    assert any("claude" in p for p in e2e.spine_problems({"node": "RESOLVED"}, timed_out=False,
-                                                         claude_trace=e2e.claude_trace(root).exists()))
+    assert any("claude" in p for p in spine({"node": "RESOLVED"}, claude_trace=e2e.claude_trace(root).exists()))
     resolved = subprocess.run(["sh", "-c", "command -v opencode"], env=env, capture_output=True, text=True)
     assert resolved.stdout.strip() == str(root / "bin" / "opencode")
 
@@ -849,7 +909,7 @@ def transcript_call(call, **marks):
 
 
 def child_world(tmp_path, *, link=True, transcript_for=CHILD_ENGINE, gate_refusal=True, export_error=DENY_DETAIL,
-                allowed=True, transcript_marks=None):
+                allowed=True, transcript_marks=None, transcript_call_id=None):
     """A finished child on disk: the engine's link of the stage, the child's integration dir with its spawn gate
     log and shadow transcript, and an ``opencode`` that exports the child's session."""
     layout = e2e.Layout(tmp_path / "run")
@@ -873,7 +933,7 @@ def child_world(tmp_path, *, link=True, transcript_for=CHILD_ENGINE, gate_refusa
         path = e2e.opencode_events.shadow_transcript_path(home, transcript_for)
         path.parent.mkdir(parents=True)
         marks = {"input": {}, "refused": True} if transcript_marks is None else transcript_marks
-        path.write_text(transcript_call(denied, **marks) + "\n", encoding="utf-8")
+        path.write_text(transcript_call(transcript_call_id or denied, **marks) + "\n", encoding="utf-8")
     payload = tmp_path / "export.json"
     part = {"callID": denied, "state": {"status": "error", "error": export_error}}
     payload.write_text(json.dumps({"messages": [{"parts": [part]}]}), encoding="utf-8")
@@ -927,6 +987,13 @@ def test_deny_child_needs_the_refusal_in_the_childs_transcript(tmp_path):
         assert step["evidence"]["transcript_refused_call"] is False
 
 
+def test_deny_child_needs_the_refusal_under_the_denied_call_id(tmp_path):
+    layout, env, home, rows, _ = child_world(tmp_path, transcript_call_id="call_some_other_call")
+    step = e2e._deny_child(layout, env, "root-session", home, rows)
+    assert step["status"] == record.FAIL
+    assert step["evidence"]["transcript_refused_call"] is False
+
+
 def test_deny_child_fails_when_the_allowed_edit_did_not_happen(tmp_path):
     layout, env, home, rows, _ = child_world(tmp_path, allowed=False)
     step = e2e._deny_child(layout, env, "root-session", home, rows)
@@ -977,10 +1044,10 @@ def test_essence_ends_the_user_turn_before_the_approval_ask(tmp_path):
     assert "confirm-delivery" not in json.dumps(e2e.root_turns(layout))
     assert e2e.turn_boundaries(layout) == [order_final, final]
     turns = e2e.root_turns(layout)
-    assert turns[order_final]["text"] == layout.order_rendering.read_text(encoding="utf-8")
+    assert turns[order_final]["text"] == e2e.ORDER_RENDERING
     text = turns[final]["text"]
     assert text.splitlines()[0] == str(layout.plan)
-    assert layout.essence_rendering.read_text(encoding="utf-8") in text
+    assert e2e.essence_text(layout.plan) in text
 
 
 def test_continuation_is_due_only_once_the_root_has_gone_quiet_past_its_text_turn():
@@ -993,10 +1060,27 @@ def test_continuation_is_due_only_once_the_root_has_gone_quiet_past_its_text_tur
     assert not due(root, ROOT_ID, [3], 1, [], e2e.IDLE_QUIET_S)
 
 
-def test_the_writer_gate_is_off_in_the_drive_environment(tmp_path, monkeypatch):
+def test_gates_off_is_the_closed_list_the_stage_invariant_allows(tmp_path, monkeypatch):
+    assert set(e2e.GATES_OFF) == {"AGENTCTL_LANDING_GATE", "AGENTCTL_CODE_REVIEW", "AGENTCTL_STAGE_REVIEW",
+                                  "AGENTCTL_TASK_TITLE"}
+    assert set(e2e.GATES_OFF.values()) == {"0"}
     fake_opencode(tmp_path, monkeypatch)
     env = e2e.build_env(isolated.make_root(tmp_path / "state"))
-    assert env["CLAUDE_PUBLISHED_TEXT_GATE"] == "0"
+    assert "CLAUDE_PUBLISHED_TEXT_GATE" not in env
+
+
+def test_each_rendering_is_witnessed_and_written_before_it_is_presented(tmp_path):
+    layout = planted_layout(tmp_path)
+    steps = dict(e2e.root_steps(layout))
+    tags = list(steps)
+    skill = steps["writer-pass"]["tool_calls"][0]
+    assert skill == {"name": "skill", "arguments": {"id": "tech-writer"}}
+    for kind in ("order", "essence"):
+        write = steps[f"{kind}-rendering"]["tool_calls"][0]
+        assert write["name"] == "write" and write["arguments"]["path"] == str(getattr(layout, f"{kind}_rendering"))
+        assert tags.index("writer-pass") < tags.index(f"{kind}-rendering") < tags.index(f"{kind}-present")
+    assert steps["order-rendering"]["tool_calls"][0]["arguments"]["content"] == e2e.ORDER_RENDERING
+    assert steps["essence-rendering"]["tool_calls"][0]["arguments"]["content"] == e2e.essence_text(layout.plan)
 
 
 def git(tree, *args):
