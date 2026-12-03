@@ -43,6 +43,7 @@ process.chdir(scenario.cwd);
 const mod = await import(shim);
 const hooks = {};
 const synthetic = [];
+const pulls = [];
 const sessionGets = [];
 const failing = new Set(scenario.failing || []);
 const sleep = (ms) => new Promise((done) => setTimeout(done, ms));
@@ -70,9 +71,11 @@ const ctx = {
     if (!scenario.iterator) { hooks.event = fn; return null; }
     const queued = [];
     const waiting = [];
-    hooks.event = async (event) => { waiting.length ? waiting.shift()({ value: event, done: false }) : queued.push(event); };
+    const started = Date.now();
+    const handed = (event) => { pulls.push(Date.now() - started); return { value: event, done: false }; };
+    hooks.event = async (event) => { waiting.length ? waiting.shift()(handed(event)) : queued.push(event); };
     return { [Symbol.asyncIterator]: () => ({
-      next: () => (queued.length ? Promise.resolve({ value: queued.shift(), done: false }) : new Promise((wake) => waiting.push(wake))),
+      next: () => (queued.length ? Promise.resolve(handed(queued.shift())) : new Promise((wake) => waiting.push(wake))),
     }) };
   } },
 };
@@ -93,7 +96,7 @@ for (const step of scenario.steps) {
   results.push({ threw, input: step.input });
 }
 await Promise.all(unawaited);
-console.log(JSON.stringify({ results, synthetic, sessionGets, hooks: Object.keys(hooks), setupThrew }));
+console.log(JSON.stringify({ results, synthetic, sessionGets, hooks: Object.keys(hooks), setupThrew, pulls }));
 """
 
 
@@ -1578,6 +1581,8 @@ def test_every_deciding_hook_waits_for_what_was_announced_before_it(tmp_path, de
     result = _shim(tmp_path, steps, session_get_delays=[800], iterator=iterator,
                    AGENT_GATE_EXTRA_ROWS=str(rows_file), RECORD_FILE=str(tmp_path / "seen.jsonl"))
     assert [s["threw"] for s in result["results"]] == [None, None, None]
+    if iterator:
+        assert len(result["pulls"]) == 2 and result["pulls"][1] < 600, "the loop waited for a forward before reading on"
     assert {e["event"]: e["has_text"] for e in _recorded(tmp_path / "seen.jsonl")} == {"SessionStart": False,
                                                                                       decided: True}
     kinds = [e["at"] for e in _gate_log(tmp_path)]

@@ -1329,3 +1329,12 @@ def test_phase_discovery_old_glob_misses_e_modules(monkeypatch, tmp_path):
     assert [p.name for p in core.get_phase("alpha", probe).case_files] == ["c_a1.py", "c_a2.py", "e1_thing.py"]
 
 
+def test_a7_judges_the_first_run_of_a_row_not_a_later_one():
+    from opencode_probe.adapter import c_a7
+
+    marks = [{"event": "Stop", "texts": []}, {"event": "Stop", "texts": ["said"]}]
+    assert c_a7._held(marks, "Stop", "said") == (True, False)
+    assert c_a7._held(list(reversed(marks)), "Stop", "said") == (True, True)
+    assert c_a7._held(marks, "PreToolUse", "said") == (False, False)
+
+
