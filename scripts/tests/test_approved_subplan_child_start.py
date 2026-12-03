@@ -552,6 +552,53 @@ class TestOnlyTheExecutorIsHanded:
         record = _read_exported(spawned.spawned.env[HANDOFF_ENV])[3]
         assert norm_handoff.approved_block(record) is not None and spawned.says_execute
 
+    @pytest.mark.parametrize("kind, extra", NOT_EXECUTORS)
+    def test_the_work_spawn_after_such_a_spawn_starts_on_a_session_of_its_own(
+            self, kind, extra, resume_world, tmp_path, monkeypatch):
+        """A consult (or a review) leaves a linked engine session at CLASSIFIED and its
+        transcript, recorded as the stage's child. The executor's work spawn, handed the block,
+        does not resume it: it gets a session that starts, the brief says execute, and the earlier
+        session is left as it was."""
+        home, workdir = tmp_path / "home", tmp_path / "work"
+        hold_subplan(reuse._parent_session(home), reuse.PARENT)
+        first = dispatch(monkeypatch, home, workdir, kind=kind, extra=extra)
+        child_store = reuse._start_child_engine(monkeypatch, home, first.spawned)
+        reuse._write_transcript(workdir, first.child)
+        before = child_store.load(first.child).to_dict()
+        work = dispatch(monkeypatch, home, workdir)
+        assert work.child != first.child, "BEHAVIOUR: the work spawn resumed the consult's session"
+        assert work.spawned.option("--resume") is None
+        assert work.says_execute
+        reuse._start_child_engine(monkeypatch, home, work.spawned)
+        state = child_store.load(work.child)
+        assert norm_handoff.started_approved(state) and state.node == Node.EXECUTING.value
+        assert child_store.load(first.child).to_dict() == before
+        reuse._write_transcript(workdir, work.child)
+        again = dispatch(monkeypatch, home, workdir)
+        assert again.child == work.child and again.says_execute, (
+            "a re-dispatch of the executor must resume the session the work spawn started")
+
+    @pytest.mark.parametrize("kind, extra", NOT_EXECUTORS)
+    def test_the_prompt_only_and_dry_run_routes_of_the_work_spawn_after_such_a_spawn_say_execute(
+            self, kind, extra, resume_world, tmp_path, monkeypatch, capsys):
+        home, workdir = tmp_path / "home", tmp_path / "work"
+        hold_subplan(reuse._parent_session(home), reuse.PARENT)
+        first = dispatch(monkeypatch, home, workdir, kind=kind, extra=extra)
+        child_store = reuse._start_child_engine(monkeypatch, home, first.spawned)
+        reuse._write_transcript(workdir, first.child)
+        before = child_store.load(first.child).to_dict()
+        spawn = reuse._load_spawn()
+        argv = reuse._spawn_argv(home, workdir, reuse.STAGE)
+        argv[argv.index("--kind") + 1] = "developer"
+        assert EXECUTE_BRIEF in spawn.assembled_prompt(argv)
+        monkeypatch.setattr(spawn.shutil, "which", lambda *a, **k: "/usr/bin/claude")
+        assert spawn.main(argv + ["--dry-run"]) == 0
+        out = capsys.readouterr().out
+        assert EXECUTE_BRIEF in out and '"approved_subplan"' in out
+        assert child_store.load(first.child).to_dict() == before
+        assert norm_handoff.read_child_session(child_store.root, reuse.PARENT, 1)["session"] == first.child, (
+            "a dry run took over the stage's child record")
+
     @pytest.mark.parametrize("kind, extra", NOT_EXECUTORS + [pytest.param("developer", (), id="executor")])
     def test_the_prompt_only_and_dry_run_routes_agree_with_the_launch(
             self, kind, extra, resume_world, tmp_path, monkeypatch, capsys):
