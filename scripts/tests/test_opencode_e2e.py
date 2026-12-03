@@ -766,11 +766,53 @@ def test_spine_refuses_escape_sourced_delivery_stamp(spine_run):
     assert any("order agreement" in p or "anchor" in p for p in spine(confirmed))
 
 
-def test_the_escaped_delivery_events_are_the_ones_the_engine_writes():
-    from agentctl import cli_plan, delivery_channel
+def test_the_escaped_delivery_events_are_the_ones_the_engine_writes(tmp_path):
+    from agentctl import delivery, delivery_channel
 
     assert set(e2e.ESCAPED_DELIVERY_EVENTS) == {"confirm_delivery", delivery_channel.EVENT}
-    assert "confirm_delivery" in inspect.getsource(cli_plan.cmd_confirm_delivery)
+    env, _, _ = run_spine(tmp_path, steps=lambda layout: up_to_the_order_presentation(layout))
+    done = subprocess.run(
+        [sys.executable, str(SCRIPTS / "agentctl-cli.py"), "confirm-delivery", "--session", SESSION, "--kind", "order",
+         "--by", "tester", "--note", "scratch engine", "--escape-reason", delivery.DELIVERY_ESCAPE_REASONS[0]],
+        capture_output=True, text=True, timeout=60, env=env)
+    assert done.returncode == 0, said(done.stdout)
+    _, state = e2e.read_engine_state(env, SESSION)
+    logged = {h["event"] for h in state["history"]} & set(e2e.ESCAPED_DELIVERY_EVENTS)
+    assert logged == {"confirm_delivery"}
+    assert any("confirm_delivery" in p for p in spine(state))
+
+
+def up_to_the_order_presentation(layout):
+    steps = e2e.root_steps(layout)
+    return steps[:[tag for tag, _ in steps].index("order-present") + 1]
+
+
+def test_spine_requires_the_writer_gate_to_have_bound_each_presentation(spine_run):
+    env, _, _ = spine_run
+    _, state = e2e.read_engine_state(env, SESSION)
+    gate = [h for h in state["history"] if h["event"] == "present_plan_writer_gate"]
+    assert {(h["kind"], h["outcome"]) for h in gate} == {("order", "bound"), ("essence", "bound")}
+    for outcome in ("no_transcript", "override", "unreadable", "allowed"):
+        weakened = [dict(h, outcome=outcome) if h.get("kind") == "essence" else h for h in state["history"]]
+        found = spine(mutate(state, history=weakened))
+        assert any("essence presentation" in p and outcome in p for p in found), (outcome, found)
+    for kind in ("order", "essence"):
+        absent = [h for h in state["history"] if not (h["event"] == "present_plan_writer_gate" and h["kind"] == kind)]
+        assert any(f"{kind} presentation" in p and "none" in p for p in spine(mutate(state, history=absent)))
+
+
+def test_presenting_a_rendering_without_a_writer_pass_is_refused_by_the_engine(tmp_path):
+    def without_writer_pass(layout):
+        return [(tag, turn) for tag, turn in e2e.root_steps(layout) if tag != "writer-pass"]
+
+    with pytest.raises(AssertionError, match=r"order-present[\s\S]*tech-writer witness"):
+        run_spine(tmp_path, steps=without_writer_pass)
+
+
+def test_collect_records_the_spine_step_from_the_run_environment():
+    body = inspect.getsource(e2e.collect)
+    assert 'steps["spine"] = spine_step(state_file, state,' in body
+    assert "run_env=env" in body and "timed_out=seen.timed_out" in body
 
 
 def test_spine_refuses_evidence_root_override(spine_run):
@@ -820,7 +862,7 @@ def test_drive_env_puts_the_run_bin_first_and_traps_claude(tmp_path, monkeypatch
     monkeypatch.delenv("AGENT_OPENCODE_PROBE_STATE", raising=False)
     monkeypatch.setattr(core, "state_dir", lambda: state)
     root = isolated.make_root(state)
-    env = e2e.build_env(root)
+    env = e2e.build_env(root, state)
     assert env["AGENT_OPENCODE_PROBE_STATE"] == str(state)
     assert env["PATH"].split(os.pathsep)[0] == str(root / "bin")
     assert env["AGENT_OPENCODE_BIN"] == str(root / "bin" / "opencode") and (root / "bin" / "opencode").is_file()
@@ -1065,7 +1107,7 @@ def test_gates_off_is_the_closed_list_the_stage_invariant_allows(tmp_path, monke
                                   "AGENTCTL_TASK_TITLE"}
     assert set(e2e.GATES_OFF.values()) == {"0"}
     fake_opencode(tmp_path, monkeypatch)
-    env = e2e.build_env(isolated.make_root(tmp_path / "state"))
+    env = e2e.build_env(isolated.make_root(tmp_path / "state"), tmp_path / "state")
     assert "CLAUDE_PUBLISHED_TEXT_GATE" not in env
 
 
@@ -1081,8 +1123,8 @@ def test_a_negatives_root_is_the_harness_root_for_the_spawner_under_its_own_stat
     agent_home = Path(env["CLAUDE_AGENT_HOME"])
     assert opencode_spawn.harness_root_of(agent_home, Path(env["AGENT_OPENCODE_PROBE_STATE"])) == root
     assert opencode_spawn.harness_root_of(agent_home, tmp_path / "state") is None
-    normal = e2e.build_env(isolated.make_root(tmp_path / "state"))
-    assert normal["AGENT_OPENCODE_PROBE_STATE"] == str(core.state_dir())
+    normal = e2e.build_env(isolated.make_root(tmp_path / "state"), tmp_path / "state")
+    assert normal["AGENT_OPENCODE_PROBE_STATE"] == str(tmp_path / "state")
     source = (SCRIPTS / "opencode-e2e.py").read_text(encoding="utf-8")
     body = source[source.index("def drive_in_root("):source.index("def spine_problems(")]
     assert "env = build_env(root, base)" in body

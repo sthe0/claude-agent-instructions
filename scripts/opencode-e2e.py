@@ -1052,7 +1052,7 @@ def install_specialization_skills(agent_home: Path) -> list[str]:
     return placed
 
 
-def build_env(root: Path, state: Path | None = None) -> dict:
+def build_env(root: Path, state: Path) -> dict:
     """The environment of the run: the probe suite's isolated one, a copy of the pinned binary and a ``claude``
     stand-in under ``<root>/bin`` first on PATH. The user's installed ``opencode`` is not on the way of any
     call the run makes, and a launch of ``claude`` fails loudly and leaves a trace the drive reads.
@@ -1068,7 +1068,7 @@ def build_env(root: Path, state: Path | None = None) -> dict:
     env["PATH"] = os.pathsep.join([str(Path(root) / "bin"), env.get("PATH", "")])
     env.update({"AGENT_OPENCODE_BIN": binary, CREDENTIAL_ENV: "e2e-dummy-credential",
                 "PYTHONPATH": str(SCRIPTS), "AGENTCTL_SCRATCH_ROOTS": "/tmp",
-                "AGENT_OPENCODE_PROBE_STATE": str(state or core.state_dir())})
+                "AGENT_OPENCODE_PROBE_STATE": str(state)})
     env.update(GATES_OFF)
     return env
 
@@ -1204,6 +1204,17 @@ def drive_in_root(real, inert, root, base, started, trees_before, config_before)
                    config_before, trees_before)
 
 
+def writer_gate_problems(state: dict) -> list[str]:
+    """The writer gate lets a presentation through when it finds no transcript, cannot read it or is switched
+    off, so a presentation counts only when its logged ``present_plan_writer_gate`` outcome is ``bound``."""
+    outcomes: dict[str, list] = {}
+    for h in state.get("history") or []:
+        if isinstance(h, dict) and h.get("event") == "present_plan_writer_gate":
+            outcomes.setdefault(h.get("kind"), []).append(h.get("outcome"))
+    return [f"the writer gate of the {kind} presentation did not bind: logged outcomes {outcomes.get(kind) or 'none'}"
+            for kind in ("order", "essence") if set(outcomes.get(kind) or ["none"]) != {"bound"}]
+
+
 def spine_problems(state: dict | None, *, timed_out: bool, claude_trace: bool, stamp_source: str,
                    run_env: dict) -> list[str]:
     """Why the run did not carry the task through the spine: read from the engine's own state, the final node
@@ -1222,6 +1233,7 @@ def spine_problems(state: dict | None, *, timed_out: bool, claude_trace: bool, s
         problems.append(f"a delivery went through a {event} event, not through the delivery hook's stamp")
     if stamp_source != delivery.SOURCE_HOOK:
         problems.append(f"the essence's delivery stamp is sourced {stamp_source!r}, not the delivery hook")
+    problems += writer_gate_problems(state)
     if state.get("node") != "RESOLVED":
         problems.append(f"the engine node is {state.get('node')!r}, not RESOLVED")
     agreement = state.get("order_agreement") or {}
