@@ -1119,7 +1119,7 @@ def _child_norm_mismatch(
         return None, f"child state {child_id} is unreadable: {exc}"
     if child is None or not child.parent_link:
         return None, ""
-    return _verify_child_escalation(state, stage, child_id, child)
+    return _verify_child_escalation(state, stage, child_id, child, with_filed=False)
 
 
 def _repeat_norm_mismatch(

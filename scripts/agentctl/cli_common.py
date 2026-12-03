@@ -3876,19 +3876,25 @@ def _fail_stage_into_diagnosing(
 
 def _verify_child_escalation(
     state: SessionState, stage: Stage, child_id: str, child: SessionState,
+    *, with_filed: bool = True,
 ) -> tuple[dict | None, str]:
     """`(record, "")` when one of `child`'s live difficulty records (open, or suspended under
     a nested one) carries an `escalated_to` link and a current `parent` norm target on
     `stage`'s norm of this session; else `(None, reason)`. When several records qualify, one
     this session has not adopted is preferred, so `adopt-escalation` reaches each in turn
     instead of stopping at an already adopted one. The checks `_child_norm_mismatch`
-    documents, minus the transcript lookup: `adopt-escalation` names the child directly."""
+    documents, minus the transcript lookup: `adopt-escalation` names the child directly.
+
+    `with_filed` also reads the records the child filed in `closed_difficulties` (a withdrawn
+    start files its open one there). `adopt-escalation` wants them; the dispatch route does
+    not: a REPLAN reports the difficulty the child holds now, and an older filed escalation
+    must not turn an unrelated later REPLAN into a `norm_mismatch`."""
     link = child.parent_link or {}
     if link.get("parent_session") != state.session_id or link.get("stage_index") != stage.index:
         return None, (f"child {child_id} is not linked to stage {stage.index} of this session "
                       f"(parent_session={link.get('parent_session')!r}, "
                       f"stage_index={link.get('stage_index')!r})")
-    found, reason = gates.child_escalations(stage, child, state)
+    found, reason = gates.child_escalations(stage, child, state if with_filed else None)
     if not found:
         return None, f"child {child_id} {reason}"
     unadopted = [e for e in found

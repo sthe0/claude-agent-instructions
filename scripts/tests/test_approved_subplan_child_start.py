@@ -368,11 +368,35 @@ def dispatch(monkeypatch, home, workdir, *, kind: str = "developer", extra=()) -
     raise AssertionError(f"setup: the spawn did not reach the launch (rc={rc})")
 
 
-def started_child(monkeypatch, tmp_path):
+def parent_at_executing_through_the_verbs(home, venued_fixtures_dir) -> FileStateStore:
+    """The parent `reuse._parent_session` builds, but with the venued plan, which `submit-plan`
+    accepts: every verb is ok and the session stands at EXECUTING stage 1 (the shared fixture's
+    own plan fails verification and leaves the parent at PLANNING)."""
+    root = reuse._state_dir(home)
+    steps = [
+        ("start", dict(session=reuse.PARENT, task="parent", goal="g", done_criterion="dc", host="claude")),
+        ("classify", dict(session=reuse.PARENT, architectural=True, changed_lines=200,
+                          wall_clock_min=60, host="claude")),
+        ("plan", dict(session=reuse.PARENT)),
+        ("submit-plan", dict(session=reuse.PARENT, plan=str(venued_fixtures_dir / "plan_two_stage.toml"))),
+        ("approve", dict(session=reuse.PARENT, by="user")),
+        ("partition", dict(session=reuse.PARENT)),
+        ("next-stage", dict(session=reuse.PARENT)),
+    ]
+    for verb, flags in steps:
+        assert reuse._cli(root, verb, **flags)["ok"], f"setup: {verb} was refused"
+    store = FileStateStore(root)
+    assert store.load(reuse.PARENT).node == Node.EXECUTING.value
+    return store
+
+
+def started_child(monkeypatch, tmp_path, venued_fixtures_dir=None):
     """A parent holding the approved sub-plan, its first dispatch, and the child engine session
-    started under that dispatch's handoff (the transcript a resume needs is written)."""
+    started under that dispatch's handoff (the transcript a resume needs is written). With
+    `venued_fixtures_dir` the parent is built at EXECUTING through the verbs."""
     home, workdir = tmp_path / "home", tmp_path / "work"
-    store = reuse._parent_session(home)
+    store = (reuse._parent_session(home) if venued_fixtures_dir is None
+             else parent_at_executing_through_the_verbs(home, venued_fixtures_dir))
     hold_subplan(store, reuse.PARENT)
     first = dispatch(monkeypatch, home, workdir)
     assert first.says_execute, "setup: a first dispatch of the approved sub-plan must say execute"
@@ -466,42 +490,49 @@ class TestResume:
             "BEHAVIOUR: a withdrawn start left a difficulty open at CLASSIFIED")
         assert [d["uid"] for d in state.closed_difficulties] == [before.difficulty.uid]
 
-    def test_an_escalation_filed_by_a_withdrawn_start_is_still_an_orphan_and_is_adopted(
-            self, resume_world, tmp_path, monkeypatch):
-        """The child routed its difficulty to the parent's norm and the parent has not adopted it
-        when the start is withdrawn, which files the record: the parent's orphan gate and
-        `adopt-escalation` still see it; once adopted it is no orphan and is not adopted twice."""
-        home, workdir, first, child_store = started_child(monkeypatch, tmp_path)
-        child = first.child
-        assert cli.cmd_next_stage(ns(session=child), store=child_store).ok
-        cli.cmd_record_result(ns(session=child, status="failed", actual="boom"), store=child_store)
-        cli.cmd_declare(ns(session=child, expected="e", actual="a", mismatch="m"), store=child_store)
-        cli.cmd_investigate(ns(session=child, localized_expectation="le", localized_actual="la",
-                               hypotheses=["h1", "h2"]), store=child_store)
-        returned = cli.cmd_critique(ns(
-            session=child, functional_ground="fg", replanning_task="rt", failure_address="normative",
-            norm_targets=["parent"], cause_category="implementation_defect", machinery_induced="false",
-            mechanism="none", functional_place="verification"), store=child_store)
-        assert returned.marker == "REPLAN", returned
-        uid = child_store.load(child).difficulty.uid
+    def _withdrawn_after_escalating(self, monkeypatch, tmp_path, venued_fixtures_dir):
+        """The child routed its difficulty to the parent's norm, the parent (built at EXECUTING
+        through the verbs) has not adopted it, and a re-dispatch under another sub-plan withdraws
+        the start (which files the record)."""
+        home, workdir, first, child_store = started_child(monkeypatch, tmp_path, venued_fixtures_dir)
+        uid = _escalate(child_store, first.child)
         parent_changes_the_subplan(child_store)
         dispatch(monkeypatch, home, workdir)
-        withdrawn = child_store.load(child)
+        withdrawn = child_store.load(first.child)
         assert withdrawn.difficulty is None and [d["uid"] for d in withdrawn.closed_difficulties] == [uid]
+        return FileStateStore(reuse._state_dir(home)), child_store, first.child, uid
 
-        parent_store = FileStateStore(reuse._state_dir(home))
+    def test_an_escalation_filed_by_a_withdrawn_start_is_an_orphan_and_the_adopt_verb_adopts_it(
+            self, resume_world, tmp_path, monkeypatch, venued_fixtures_dir):
+        """The parent's orphan gate lists the filed escalation; the real `adopt-escalation` verb,
+        run from a parent built through the verbs at EXECUTING, adopts it into a difficulty of the
+        parent's own, after which the orphan list is empty."""
+        parent_store, child_store, child, uid = self._withdrawn_after_escalating(
+            monkeypatch, tmp_path, venued_fixtures_dir)
+        withdrawn = child_store.load(child)
         parent = parent_store.load(reuse.PARENT)
-        orphans = gates.escalation_orphans(parent, [withdrawn])
-        assert [(o["child_session"], o["child_uid"]) for o in orphans] == [(child, uid)], (
-            "BEHAVIOUR: a withdrawn start hid an unadopted escalation from the orphan gate")
-        verified, reason = cli_common._verify_child_escalation(parent, parent.stage(1), child, withdrawn)
-        assert verified is not None and verified["child_uid"] == uid, reason
-        parent.difficulty = state_mod.Difficulty(escalated_from={
-            "child_session": child, "child_uid": uid, "norm_digest": verified["norm_digest"]})
+        assert parent.node == Node.EXECUTING.value
+        assert [(o["child_session"], o["child_uid"]) for o in gates.escalation_orphans(parent, [withdrawn])] == [
+            (child, uid)], "BEHAVIOUR: a withdrawn start hid an unadopted escalation from the orphan gate"
+        adopted = cli.cmd_adopt_escalation(ns(session=reuse.PARENT, child=child), store=parent_store)
+        assert adopted.action == "investigate" and adopted.marker == "OVERCOME-DIFFICULTY", adopted
+        after = parent_store.load(reuse.PARENT)
+        assert after.node == Node.DIAGNOSING.value
+        assert after.difficulty.escalated_from["child_uid"] == uid
+        assert gates.escalation_orphans(after, [withdrawn]) == []
+
+    def test_a_filed_record_is_no_orphan_once_the_parent_adopted_it(
+            self, resume_world, tmp_path, monkeypatch, venued_fixtures_dir):
+        parent_store, child_store, child, uid = self._withdrawn_after_escalating(
+            monkeypatch, tmp_path, venued_fixtures_dir)
+        withdrawn = child_store.load(child)
+        adopted = cli.cmd_adopt_escalation(ns(session=reuse.PARENT, child=child), store=parent_store)
+        assert adopted.action == "investigate", adopted
+        parent = parent_store.load(reuse.PARENT)
         assert gates.escalation_orphans(parent, [withdrawn]) == []
         assert gates.child_escalations(parent.stage(1), withdrawn, parent)[0] == []
 
-    def test_a_closed_record_the_parent_adopted_or_that_never_escalated_is_not_an_orphan(
+    def test_a_filed_record_that_never_escalated_is_no_orphan(
             self, resume_world, tmp_path, monkeypatch):
         home, workdir, first, child_store = started_child(monkeypatch, tmp_path)
         child = first.child
@@ -514,6 +545,42 @@ class TestResume:
         assert [d["uid"] for d in withdrawn.closed_difficulties] and withdrawn.difficulty is None
         parent = FileStateStore(reuse._state_dir(home)).load(reuse.PARENT)
         assert gates.escalation_orphans(parent, [withdrawn]) == []
+
+    def test_a_later_replan_of_the_child_is_not_made_a_norm_mismatch_by_an_older_filed_escalation(
+            self, resume_world, tmp_path, monkeypatch, venued_fixtures_dir):
+        """The dispatch route reads the difficulty the child holds when its REPLAN arrives, not
+        what it filed earlier: the filed escalation stays the parent's to adopt, and the REPLAN
+        stays the ordinary one."""
+        parent_store, child_store, child, uid = self._withdrawn_after_escalating(
+            monkeypatch, tmp_path, venued_fixtures_dir)
+        parent = parent_store.load(reuse.PARENT)
+        stderr = f"spawn-specialist: transcript=/nowhere/projects/{child}.jsonl\n"
+        mismatch, _reason = cli_dispatch._child_norm_mismatch(parent, child_store, parent.stage(1), stderr)
+        assert mismatch is None, "BEHAVIOUR: an older filed escalation became this REPLAN's norm_mismatch"
+        verified, why = cli_common._verify_child_escalation(
+            parent, parent.stage(1), child, child_store.load(child))
+        assert verified is not None and verified["child_uid"] == uid, why
+
+    def test_an_escalation_filed_by_an_effort_return_is_an_orphan_the_parent_adopts(
+            self, resume_world, tmp_path, monkeypatch, venued_fixtures_dir):
+        """`_effort_return` files the open record as a withdrawn start does, so an escalation the
+        child routed from that cycle is the parent's orphan, adopted by the real verb. This drives
+        the function directly from DIAGNOSING; the `submit-plan` / `order-submit` verbs that call it
+        are not run here (by reading the code, not tested)."""
+        home, workdir, first, child_store = started_child(monkeypatch, tmp_path, venued_fixtures_dir)
+        child = first.child
+        uid = _escalate(child_store, child)
+        state = child_store.load(child)
+        assert state.node == Node.DIAGNOSING.value
+        cli_common._effort_return(state, "first_plan_return")
+        child_store.save(state)
+        parent_store = FileStateStore(reuse._state_dir(home))
+        assert [o["child_uid"] for o in gates.escalation_orphans(
+            parent_store.load(reuse.PARENT), [child_store.load(child)])] == [uid]
+        adopted = cli.cmd_adopt_escalation(ns(session=reuse.PARENT, child=child), store=parent_store)
+        assert adopted.action == "investigate", adopted
+        assert gates.escalation_orphans(
+            parent_store.load(reuse.PARENT), [child_store.load(child)]) == []
 
     def test_a_resume_under_the_same_block_keeps_the_start_and_says_execute(
             self, resume_world, tmp_path, monkeypatch):
@@ -919,7 +986,7 @@ class TestSessionChoice:
 
 import dataclasses  # noqa: E402
 
-from agentctl import cli_common, cli_condition, gates, task_accumulator  # noqa: E402
+from agentctl import cli_common, cli_condition, cli_dispatch, gates, task_accumulator  # noqa: E402
 from agentctl.config import Thresholds  # noqa: E402
 from agentctl.dispatch import RunResult  # noqa: E402
 from agentctl.state import condition_decide_marker  # noqa: E402
