@@ -48,10 +48,10 @@ PARENT = "lk-parent"
 
 SIMPLE_CHECK = "python3 -m pytest -q mod.py"
 SIMPLE_NEGCTL = "python3 -m pytest -q mod.py -k no_such_test"
-PIPE_CHECK = "F=mod.py; python3 -m pytest -q $F | tail -n 3"
-PIPE_NEGCTL = "F=mod.py; python3 -m pytest -q $F -k no_such_test | tail -n 3"
-EXPORT_CHECK = "python3 -m pytest -q $(ls mod.py) | tail -n 3"
-EXPORT_NEGCTL = "python3 -m pytest -q $(ls mod.py) -k no_such_test | tail -n 3"
+VARIABLE_CHECK = "F=mod.py; python3 -m pytest -q $F | tail -n 3"
+VARIABLE_NEGCTL = "F=mod.py; python3 -m pytest -q $F -k no_such_test | tail -n 3"
+SUBSTITUTION_CHECK = "python3 -m pytest -q $(ls mod.py) | tail -n 3"
+SUBSTITUTION_NEGCTL = "python3 -m pytest -q $(ls mod.py) -k no_such_test | tail -n 3"
 SHELL_CHECK = "LOG=$(mktemp) python3 -m pytest -q mod.py | tail -n 3 | tee $LOG"
 SHELL_NEGCTL = "LOG=$(mktemp) python3 -m pytest -q mod.py -k no_such_test | tail -n 3"
 
@@ -250,11 +250,11 @@ def case_c06(w, entry):
 
 
 def case_c11(w, entry):
-    _plan_path_case(w, verify=PIPE_CHECK, negctl=PIPE_NEGCTL, rounds=0, case="C11")
+    _plan_path_case(w, verify=VARIABLE_CHECK, negctl=VARIABLE_NEGCTL, rounds=0, case="C11")
 
 
 def case_c12(w, entry):
-    _plan_path_case(w, verify=EXPORT_CHECK, negctl=EXPORT_NEGCTL, rounds=0, case="C12")
+    _plan_path_case(w, verify=SUBSTITUTION_CHECK, negctl=SUBSTITUTION_NEGCTL, rounds=0, case="C12")
 
 
 def case_c13(w, entry):
