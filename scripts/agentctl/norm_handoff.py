@@ -411,6 +411,30 @@ def child_starts_approved(handoff: dict, prior=None) -> bool:
                 and link.get("norm_digest") == handoff.get("norm_digest"))
 
 
+RESUME, FRESH, FRESH_LEAVING = "resume", "fresh", "fresh-leaving"
+
+
+def session_choice(handoff: dict, prior, *, found: bool, hands_block: bool) -> str:
+    """Which engine session a spawn for a stage takes, the one decision the first spawn, the
+    resume, the refresh of a held block, `--prompt-only` and `--dry-run` all read.
+
+    `found` is whether a resumable linked session exists for the stage, `prior` its state (None
+    when its engine never started), `hands_block` whether the spawn is the executor's work spawn.
+    A spawn handed the block resumes only a session that `child_starts_approved`; any other found
+    session is left as it is (a consult's, the executor's own plan-path session, one started on
+    another block or on another norm) and a fresh session, which starts, takes the stage's child
+    record. A spawn without the block resumes, except that one not handed the block at all
+    (`hands_block` false) never touches a session that started on it: FRESH_LEAVING, a fresh
+    session that does not take the child record over."""
+    if not found:
+        return FRESH
+    if approved_block(handoff) is not None:
+        return RESUME if child_starts_approved(handoff, prior) else FRESH
+    if hands_block or not started_approved(prior):
+        return RESUME
+    return FRESH_LEAVING
+
+
 def child_session_path(state_root: Path | str, parent_session: str, stage_index: int) -> Path:
     return Path(state_root) / CHILD_SESSIONS_DIRNAME / f"{safe_session_id(parent_session)}-{stage_index}.json"
 

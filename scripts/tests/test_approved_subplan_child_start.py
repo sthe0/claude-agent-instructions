@@ -724,6 +724,197 @@ class TestOnlyTheExecutorIsHanded:
         assert not rule("thinker", False, "spawn:thinker")
 
 
+# --- the session a spawn takes: the table of `norm_handoff.session_choice` -------------------------
+
+def _prior(kind: str):
+    """The engine state of a session a spawn can find for the stage, in the shapes of the table
+    (README, Resume): None for a session whose engine never started."""
+    if kind == "never-started":
+        return None
+    other_block = {**approved_block_of(), "id": "b" * 64}
+    started = kind.startswith("started")
+    link = None if kind.startswith("unlinked") else {
+        "norm_digest": "n2" if kind == "started-other-norm" else "n1",
+        **({"approved_subplan": other_block if kind == "started-other-block" else approved_block_of()}
+           if started else {})}
+    state = state_mod.SessionState(session_id="prior", task_id="t", parent_link=link)
+    state.node = Node.EXECUTING.value if started or kind == "unlinked-executing" else Node.CLASSIFIED.value
+    if started:
+        state.approval = state_mod.GateRecord(
+            "plan_approval", armed=True, passed=True, by=norm_handoff.START_APPROVAL_BY)
+    return state
+
+
+CHOICE_TABLE = [
+    # (state found, handed a block, the executor's work spawn, expected choice)
+    ("linked-unstarted", True, True, norm_handoff.FRESH),
+    ("started-same", True, True, norm_handoff.RESUME),
+    ("started-other-block", True, True, norm_handoff.FRESH),
+    ("started-other-norm", True, True, norm_handoff.FRESH),
+    ("unlinked-classified", True, True, norm_handoff.RESUME),
+    ("unlinked-executing", True, True, norm_handoff.FRESH),
+    ("never-started", True, True, norm_handoff.RESUME),
+    *[(kind, False, True, norm_handoff.RESUME) for kind in (
+        "linked-unstarted", "started-same", "started-other-block", "started-other-norm",
+        "unlinked-classified", "unlinked-executing", "never-started")],
+    *[(kind, False, False, norm_handoff.RESUME) for kind in (
+        "linked-unstarted", "unlinked-classified", "unlinked-executing", "never-started")],
+    *[(kind, False, False, norm_handoff.FRESH_LEAVING) for kind in (
+        "started-same", "started-other-block", "started-other-norm")],
+]
+
+
+@pytest.mark.parametrize("kind, block, executor, expected", CHOICE_TABLE)
+def test_session_choice_is_the_table_of_the_readme(kind, block, executor, expected):
+    handoff = {"norm_digest": "n1", **({"approved_subplan": approved_block_of()} if block else {})}
+    assert norm_handoff.session_choice(
+        handoff, _prior(kind), found=True, hands_block=executor) == expected
+    assert norm_handoff.session_choice(
+        handoff, None, found=False, hands_block=executor) == norm_handoff.FRESH
+
+
+@pytest.mark.parametrize("kind", ["linked-unstarted", "started-same", "started-other-block",
+                                  "started-other-norm", "unlinked-classified", "unlinked-executing",
+                                  "never-started"])
+def test_a_block_is_resumed_exactly_where_the_start_predicate_holds(kind):
+    """The resume choice of a spawn handed the block and the brief's 'execute' are one predicate."""
+    handoff = {"norm_digest": "n1", "approved_subplan": approved_block_of()}
+    prior = _prior(kind)
+    resumed = norm_handoff.session_choice(handoff, prior, found=True, hands_block=True) == norm_handoff.RESUME
+    assert resumed == norm_handoff.child_starts_approved(handoff, prior)
+
+
+def _escalate(child_store, child: str) -> str:
+    """The child fails its stage and routes the difficulty to the parent's norm; returns its uid."""
+    assert cli.cmd_next_stage(ns(session=child), store=child_store).ok
+    cli.cmd_record_result(ns(session=child, status="failed", actual="boom"), store=child_store)
+    cli.cmd_declare(ns(session=child, expected="e", actual="a", mismatch="m"), store=child_store)
+    cli.cmd_investigate(ns(session=child, localized_expectation="le", localized_actual="la",
+                           hypotheses=["h1", "h2"]), store=child_store)
+    returned = cli.cmd_critique(ns(
+        session=child, functional_ground="fg", replanning_task="rt", failure_address="normative",
+        norm_targets=["parent"], cause_category="implementation_defect", machinery_induced="false",
+        mechanism="none", functional_place="verification"), store=child_store)
+    assert returned.marker == "REPLAN", returned
+    return child_store.load(child).difficulty.uid
+
+
+def _left_session_holds_no_gate(parent_store, child_store, left: str, *, escalated_uid=None) -> None:
+    """A linked child that was left (not resumed, never resolved) is still listed as the parent's
+    child but holds none of the parent's gates: only an escalation it filed is the parent's to
+    adopt (`escalation_orphans`)."""
+    parent = parent_store.load(reuse.PARENT)
+    children = cli_common._linked_children(child_store, reuse.PARENT)
+    assert left in {c.session_id for c in children}
+    assert child_store.load(left).node != Node.RESOLVED.value
+    assert [(o["child_session"], o["child_uid"]) for o in gates.escalation_orphans(parent, children)] == (
+        [(left, escalated_uid)] if escalated_uid else [])
+
+
+class TestSessionChoice:
+    """Each cell of the table the spawn's code decides, through a real spawn up to the launch."""
+
+    @pytest.mark.parametrize("escalated", [False, True], ids=["plain", "escalated-to-the-parent"])
+    def test_a_second_approved_subplan_gets_a_fresh_session_that_executes_not_the_one_started_on_the_first(
+            self, escalated, resume_world, tmp_path, monkeypatch):
+        """Row 4: the child started on block X; the parent has since had Y approved (the norm is
+        unchanged). The work spawn is not told to plan on X's session: it gets a session that
+        starts on Y and takes the child record; X stays linked and as it was, with its
+        escalation, if it made one, still the parent's to adopt."""
+        home, workdir, first, child_store = started_child(monkeypatch, tmp_path)
+        old = norm_handoff.approved_block(child_store.load(first.child).parent_link)
+        uid = _escalate(child_store, first.child) if escalated else None
+        parent_store = FileStateStore(reuse._state_dir(home))
+        hold_subplan(parent_store, reuse.PARENT, method="the method the user approved afterwards")
+        before = child_store.load(first.child).to_dict()
+        second = dispatch(monkeypatch, home, workdir)
+        assert second.child != first.child, "BEHAVIOUR: the work spawn resumed the session started on block X"
+        assert second.spawned.option("--resume") is None and second.says_execute
+        reuse._start_child_engine(monkeypatch, home, second.spawned)
+        state = child_store.load(second.child)
+        assert norm_handoff.started_approved(state) and state.node == Node.EXECUTING.value
+        assert norm_handoff.approved_block(state.parent_link)["id"] != old["id"]
+        assert child_store.load(first.child).to_dict() == before
+        assert norm_handoff.read_child_session(
+            child_store.root, reuse.PARENT, 1)["session"] == second.child
+        _left_session_holds_no_gate(parent_store, child_store, first.child, escalated_uid=uid)
+        reuse._write_transcript(workdir, second.child)
+        again = dispatch(monkeypatch, home, workdir)
+        assert again.child == second.child and again.says_execute
+
+    def test_the_executors_own_plan_path_session_is_left_when_the_work_spawn_is_handed_a_block_later(
+            self, resume_world, tmp_path, monkeypatch):
+        """Row 2: the first work spawn found the parent holding no approved sub-plan, so its child
+        plans on its own. While that stays so a re-dispatch resumes it; once a block exists the
+        work spawn gets a session that starts on it, and the plan-path session is left: its
+        transcript is not continued, it stays linked and unresolved, and holds no gate."""
+        home, workdir = tmp_path / "home", tmp_path / "work"
+        parent_store = reuse._parent_session(home)
+        first = dispatch(monkeypatch, home, workdir)
+        assert not first.says_execute
+        child_store = reuse._start_child_engine(monkeypatch, home, first.spawned)
+        reuse._write_transcript(workdir, first.child)
+        resumed = dispatch(monkeypatch, home, workdir)
+        assert resumed.child == first.child and not resumed.says_execute
+        hold_subplan(parent_store, reuse.PARENT)
+        before = child_store.load(first.child).to_dict()
+        work = dispatch(monkeypatch, home, workdir)
+        assert work.child != first.child and work.spawned.option("--resume") is None
+        assert work.says_execute
+        reuse._start_child_engine(monkeypatch, home, work.spawned)
+        assert norm_handoff.started_approved(child_store.load(work.child))
+        assert child_store.load(first.child).to_dict() == before
+        _left_session_holds_no_gate(parent_store, child_store, first.child)
+
+    def test_after_a_withdrawn_start_the_next_work_spawn_gets_a_session_that_starts(
+            self, resume_world, tmp_path, monkeypatch):
+        """Row 5: the parent held no block at a re-dispatch, which withdrew the start (the session
+        is at CLASSIFIED with a link without the block); once a block is approved again the work
+        spawn starts a fresh session rather than telling that one to plan."""
+        home, workdir, first, child_store = started_child(monkeypatch, tmp_path)
+        parent_changes_the_subplan(child_store)
+        withdrawn = dispatch(monkeypatch, home, workdir)
+        assert withdrawn.child == first.child and not withdrawn.says_execute
+        parent_store = FileStateStore(reuse._state_dir(home))
+        hold_subplan(parent_store, reuse.PARENT)
+        work = dispatch(monkeypatch, home, workdir)
+        assert work.child != first.child and work.says_execute
+        reuse._start_child_engine(monkeypatch, home, work.spawned)
+        assert norm_handoff.started_approved(child_store.load(work.child))
+
+    def test_an_unlinked_session_at_classified_is_resumed_and_started_by_the_work_spawn(
+            self, resume_world, tmp_path, monkeypatch):
+        """Row 6: a session recorded as the stage's child whose engine holds no link and is still
+        at CLASSIFIED adopts the handoff of the resume on its first verb and starts."""
+        home, workdir = tmp_path / "home", tmp_path / "work"
+        parent_store = reuse._parent_session(home)
+        hold_subplan(parent_store, reuse.PARENT)
+        first = dispatch(monkeypatch, home, workdir)
+        child_store = FileStateStore(reuse._state_dir(home))
+        _start(child_store, first.child)
+        assert child_store.load(first.child).parent_link is None
+        reuse._write_transcript(workdir, first.child)
+        second = dispatch(monkeypatch, home, workdir)
+        assert second.child == first.child and second.spawned.option("--resume") == first.child
+        assert second.says_execute
+        monkeypatch.setenv(HANDOFF_ENV, second.spawned.env[HANDOFF_ENV])
+        directive = plan_verb_call(child_store, first.child, "classify")
+        assert directive.ok and directive.action == "next_stage", directive
+        assert norm_handoff.started_approved(child_store.load(first.child))
+
+    def test_a_session_whose_engine_never_started_is_resumed_and_told_to_execute(
+            self, resume_world, tmp_path, monkeypatch):
+        """Row 7: only the transcript exists; the resume carries the handoff and the brief says
+        execute, as for a first spawn."""
+        home, workdir = tmp_path / "home", tmp_path / "work"
+        hold_subplan(reuse._parent_session(home), reuse.PARENT)
+        first = dispatch(monkeypatch, home, workdir)
+        reuse._write_transcript(workdir, first.child)
+        second = dispatch(monkeypatch, home, workdir)
+        assert second.child == first.child and second.spawned.option("--resume") == first.child
+        assert second.says_execute
+
+
 # --- departures of a started child ---------------------------------------------------------------
 
 import dataclasses  # noqa: E402

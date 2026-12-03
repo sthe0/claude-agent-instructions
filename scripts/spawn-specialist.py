@@ -3815,19 +3815,17 @@ def _main(argv: list[str] | None, prompt_only: bool) -> "int | str":
     )
     resumed_transcript: "Path | None" = None
     resumed_state = None
-    leaves_started_child = (
-        resumed is not None and not hand_subplan and norm_handoff.started_approved(resumed[2]))
-    if leaves_started_child:
-        # A spawn that is not the stage's executor never continues, withdraws the start of or
-        # takes over the child record of the executor's started session.
-        resumed = None
-    elif resumed is not None and resumed[2] is not None and norm_handoff.approved_block(
-            handoff_record) is not None and not norm_handoff.started_approved(resumed[2]):
-        # The executor's work spawn, handed the block, meets a session that never started on one
-        # (the engine session a consult or a review spawn on the stage left, which holds a link
-        # without the block and cannot be started from it). It mints a fresh session, which
-        # starts, and takes the stage's child record over; the earlier session stays a linked
-        # child as it was, so its escalations remain the parent's to adopt.
+    # The one decision (norm_handoff.session_choice; the table is in the README's Resume
+    # paragraph). With a block handed, a found session is resumed only where it starts on that
+    # block; any other, the executor's own earlier plan-path session and a consult's, a review's
+    # or a planning-only spawn's included, is left linked as it was and a fresh session takes
+    # the stage's child record. Without a block it is resumed, except that a spawn that is not
+    # the executor's never takes the record from a session that started.
+    choice = (norm_handoff.session_choice(
+        handoff_record, resumed[2], found=True, hands_block=hand_subplan)
+        if resumed is not None else norm_handoff.FRESH)
+    leaves_started_child = choice == norm_handoff.FRESH_LEAVING
+    if choice != norm_handoff.RESUME:
         resumed = None
     if resumed is not None:
         own_session, resumed_transcript, resumed_state = resumed
