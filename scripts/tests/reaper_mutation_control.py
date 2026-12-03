@@ -307,6 +307,87 @@ CATALOGUE: "dict[str, Mutant]" = {
         'except KeyboardInterrupt as exc:\n            outcome, detail = "error", f"{type(exc).__name__}: {exc}"',
         _ids(T_GIT, "test_one_branch_failing_does_not_stop_the_others"),
     ),
+    "gwu-opt-in-removed": Mutant(
+        GIT_WORKTREES,
+        "if ahead and unlanded_enabled():",
+        "if ahead:",
+        _ids(T_GIT, "test_opt_in_absent_unlanded_worktree_is_kept_and_remove_refuses"),
+    ),
+    "gwu-branch-deleted": Mutant(
+        GIT_WORKTREES,
+        "verdict = _judge_unlanded(entry, ctx, repo, ahead, True)\n"
+        "    if verdict.action != REMOVE:\n"
+        "        raise RemovalRefused(verdict.reason)\n"
+        "    _git_checked(repo, \"worktree\", \"remove\", entry.path)",
+        "verdict = _judge_unlanded(entry, ctx, repo, ahead, True)\n"
+        "    if verdict.action != REMOVE:\n"
+        "        raise RemovalRefused(verdict.reason)\n"
+        "    _git_checked(repo, \"worktree\", \"remove\", entry.path)\n"
+        "    _git_checked(repo, \"branch\", \"-D\", branch)",
+        _ids(T_GIT, "test_opt_in_on_all_conditions_met_unlanded_worktree_is_removed_with_branch_intact"),
+    ),
+    "gwu-mount-removed": Mutant(
+        GIT_WORKTREES,
+        "if facts.mount_inside is not None:",
+        "if False:",
+        _ids(T_GIT, "test_mount_inside_keeps_and_is_never_sized"),
+    ),
+    "gwu-ignored-allowed": Mutant(
+        GIT_WORKTREES,
+        "if inventory.ignored and not (override is not None and override.allow_ignored):",
+        "if False:",
+        _ids(T_GIT, "test_non_cache_ignored_file_keeps_and_allow_ignored_removes"),
+    ),
+    "gwu-untracked-clean": Mutant(
+        GIT_WORKTREES,
+        "if inventory.uncommitted or inventory.untracked:\n"
+        "        return Verdict(",
+        "if inventory.uncommitted:\n"
+        "        return Verdict(",
+        _ids(T_GIT, "test_untracked_only_unlanded_worktree_is_kept"),
+    ),
+    "gwu-idle-git-pointer": Mutant(
+        GIT_WORKTREES,
+        "if entry.name == \".git\" and current == root:",
+        "if False:",
+        _ids(T_GIT, "test_idle_clock_ignores_the_git_pointer"),
+    ),
+    "gwu-publish-no-read-back": Mutant(
+        GIT_WORKTREES,
+        "if read_back != head:",
+        "if False:",
+        _ids(T_GIT, "test_publication_without_read_back_is_refused"),
+    ),
+    "gwu-seam-unset-ignored": Mutant(
+        GIT_WORKTREES,
+        "seam = secrets_check_command()\n"
+        "    if seam is None:\n"
+        "        raise RemovalRefused(\"secrets check not configured for this machine\")",
+        "seam = secrets_check_command() or \"true\"",
+        _ids(T_GIT, "test_publication_seam_unset_is_refused"),
+    ),
+    "gwu-secrets-gate-ignored": Mutant(
+        GIT_WORKTREES,
+        "code, detail = _run_gate(shlex.split(seam), patch, entry.path, CHECK_TIMEOUT_S)\n"
+        "    if code != 0:\n"
+        "        raise RemovalRefused(f\"secrets gate failed ({code}): {detail or 'no output'}\")",
+        "code, detail = _run_gate(shlex.split(seam), patch, entry.path, CHECK_TIMEOUT_S)\n"
+        "    if False:\n"
+        "        raise RemovalRefused(f\"secrets gate failed ({code}): {detail or 'no output'}\")",
+        _ids(T_GIT, "test_publication_with_a_failing_seams_gate_is_refused"),
+    ),
+    "gwu-org-gate-ignored": Mutant(
+        GIT_WORKTREES,
+        "code, detail = _run_gate([sys.executable or \"python3\", checker, \"-\"],\n"
+        "                             patch, entry.path, CHECK_TIMEOUT_S)\n"
+        "    if code != 0:\n"
+        "        raise RemovalRefused(\"org-neutral gate failed\" if code == 1 else f\"checker error: {detail}\")",
+        "code, detail = _run_gate([sys.executable or \"python3\", checker, \"-\"],\n"
+        "                             patch, entry.path, CHECK_TIMEOUT_S)\n"
+        "    if False:\n"
+        "        raise RemovalRefused(\"org-neutral gate failed\" if code == 1 else f\"checker error: {detail}\")",
+        _ids(T_GIT, "test_publication_with_a_failing_org_gate_is_refused"),
+    ),
     "basetemp-live-lock": Mutant(
         PYTEST_BASETEMP, "if pid_alive(pid):", "if False:",
         _ids(T_BASETEMP, "test_dir_with_a_live_lock_pid_is_kept",
