@@ -343,6 +343,36 @@ def test_quality_row_holds_only_the_turns_up_to_the_resolve(tmp_path):
     assert any("tokens" in p for p in e2e.cost_rows_problems(P6_PASS, tier_rows(root_tokens=held), requests))
 
 
+def test_cost_rows_step_keeps_the_rows_it_read_as_stored():
+    root_tokens = {"input": e2e.STUB_INPUT_TOKENS * 2, "output": e2e.STUB_OUTPUT_TOKENS * 2}
+    rows = tier_rows(root_tokens=root_tokens, root_cost=0.25, spawn_cost=0.5)
+    rows["single"][0]["tokens"] = {"input": None, "output": None}
+    rows["single"][0]["user_note"] = "not a judged field"
+    step = e2e.cost_rows_step(P6_PASS, rows, REQUESTS, e2e.expected_calls(1, True, 1), root_turns=2)
+    assert step["status"] == record.PASS, step["evidence"]["problems"]
+    evidence = step["evidence"]
+    assert evidence["ledger_rows"] == [
+        {"ledger": e2e.LEDGER_NAMES["spawn"], "tier": "low", "host": "opencode", "models": [qualified(SPAWN_ID)],
+         "cost_usd": 0.5},
+        {"ledger": e2e.LEDGER_NAMES["single"], "tier": "medium", "host": "opencode", "models": [qualified(SINGLE_ID)],
+         "tokens": {"input": None, "output": None}, "cost_usd": None},
+        {"ledger": e2e.LEDGER_NAMES["quality"], "tier": "high", "host": "opencode", "models": [qualified(ROOT_ID)],
+         "tokens": root_tokens, "root_cost_usd": 0.25}]
+    assert evidence["root_turns"] == {
+        "model": ROOT_ID, "requests_with_tools": 2, "counted": 2,
+        "usage_per_turn": {"input": e2e.STUB_INPUT_TOKENS, "output": e2e.STUB_OUTPUT_TOKENS},
+        "expected_tokens": root_tokens}
+    assert evidence["rows"] == {"quality": 1, "spawn": 1, "single": 1}
+
+
+def test_cost_rows_evidence_shows_a_null_token_field_and_a_failing_row():
+    rows = tier_rows(root_tokens=None, root_models=[])
+    step = e2e.cost_rows_step(P6_PASS, rows, REQUESTS, e2e.expected_calls(1, True, 1))
+    assert step["status"] == record.FAIL and step["evidence"]["problems"]
+    quality = next(r for r in step["evidence"]["ledger_rows"] if r["ledger"] == e2e.LEDGER_NAMES["quality"])
+    assert quality["tokens"] is None and "tokens" in quality and quality["tier"] is None
+
+
 def test_cost_rows_models_per_tier():
     assert e2e.cost_rows_problems(P6_PASS, tier_rows(), REQUESTS) == []
     for kind, field_, bare in (("quality", "root_models", ROOT_ID), ("spawn", "spawn_models", SPAWN_ID),
@@ -801,6 +831,16 @@ def test_spine_requires_the_writer_gate_to_have_bound_each_presentation(spine_ru
         assert any(f"{kind} presentation" in p and "none" in p for p in spine(mutate(state, history=absent)))
 
 
+def test_spine_refuses_a_kind_whose_writer_gate_logged_bound_once_and_something_else_once(spine_run):
+    env, _, _ = spine_run
+    _, state = e2e.read_engine_state(env, SESSION)
+    for kind in ("order", "essence"):
+        first = next(h for h in state["history"] if h["event"] == "present_plan_writer_gate" and h["kind"] == kind)
+        mixed = [*state["history"], dict(first, outcome="allowed")]
+        found = spine(mutate(state, history=mixed))
+        assert any(f"{kind} presentation" in p and "allowed" in p for p in found), (kind, found)
+
+
 def test_presenting_a_rendering_without_a_writer_pass_is_refused_by_the_engine(tmp_path):
     def without_writer_pass(layout):
         return [(tag, turn) for tag, turn in e2e.root_steps(layout) if tag != "writer-pass"]
@@ -809,7 +849,8 @@ def test_presenting_a_rendering_without_a_writer_pass_is_refused_by_the_engine(t
         run_spine(tmp_path, steps=without_writer_pass)
 
 
-def test_collect_records_the_spine_step_from_the_run_environment():
+def test_collect_source_text_passes_the_run_environment_to_the_spine_step():
+    """A weak pin: it reads the source of ``collect``, which no unit test runs, so it pins the call's spelling."""
     body = inspect.getsource(e2e.collect)
     assert 'steps["spine"] = spine_step(state_file, state,' in body
     assert "run_env=env" in body and "timed_out=seen.timed_out" in body

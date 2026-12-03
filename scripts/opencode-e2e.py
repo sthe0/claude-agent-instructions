@@ -677,9 +677,13 @@ def stub_usage(requests, model: str, turns: int | None = None) -> dict:
     tools (a tool-less request is the title call, which consumes no turn and is not the session's own). With
     ``turns`` only the first that many count: a quality row is written when the resolve runs, so the turns
     the root takes after it are not in the row."""
-    n = sum(1 for r in requests if r.get("model") == model and r.get("tools"))
-    n = n if turns is None else min(n, turns)
+    n = counted_turns(requests, model, turns)
     return {"input": STUB_INPUT_TOKENS * n, "output": STUB_OUTPUT_TOKENS * n}
+
+
+def counted_turns(requests, model: str, turns: int | None = None) -> int:
+    n = sum(1 for r in requests if r.get("model") == model and r.get("tools"))
+    return n if turns is None else min(n, turns)
 
 
 def _null_fields(p6: dict) -> set:
@@ -740,6 +744,35 @@ def cost_rows_problems(p6: dict, rows: dict, requests, expected: dict | None = N
                 or tokens.get("output") != expected_tokens["output"] or not (tokens.get("input") or 0) > 0:
             problems.append(f"quality row: tokens {tokens!r} differ from the stub's usage {expected_tokens!r}")
     return problems
+
+
+COST_ROW_FIELDS = ("host", "models", "tokens", "cost_usd", "root_cost_usd", "total_cost_usd")
+
+
+def cost_rows_evidence(rows: dict, requests, root_turns: int | None = None) -> dict:
+    """What the cost-rows step read, for the record: each row of the run's three ledgers with the fields the
+    rule judges, as stored (a null stays null, an absent field stays absent), and the stub's side of the
+    root's token comparison. The tier is the one the row's model names, null when it names none."""
+    tier_of = {qualified(tier): tier for tier in TIER_MODEL}
+    ledger_rows = []
+    for kind, ledger in LEDGER_NAMES.items():
+        for row in rows.get(kind, []):
+            named = [tier_of[m] for m in row.get("models") or [] if m in tier_of]
+            ledger_rows.append({"ledger": ledger, "tier": named[0] if len(set(named)) == 1 else None,
+                                **{k: row[k] for k in COST_ROW_FIELDS if k in row}})
+    root_model = TIER_MODEL[ROOT_TIER]
+    return {"ledger_rows": ledger_rows,
+            "root_turns": {"model": root_model, "requests_with_tools": counted_turns(requests, root_model),
+                           "counted": counted_turns(requests, root_model, root_turns),
+                           "usage_per_turn": {"input": STUB_INPUT_TOKENS, "output": STUB_OUTPUT_TOKENS},
+                           "expected_tokens": stub_usage(requests, root_model, root_turns)}}
+
+
+def cost_rows_step(p6: dict, rows: dict, requests, expected: dict, root_turns: int | None = None) -> dict:
+    problems = cost_rows_problems(p6, rows, requests, expected, root_turns=root_turns)
+    return _step(record.PASS if not problems else record.FAIL,
+                 {"problems": problems, "p6": p6, "provider": "stub", "expected": expected,
+                  "rows": {k: len(v) for k, v in rows.items()}, **cost_rows_evidence(rows, requests, root_turns)})
 
 
 def qualified(tier: str) -> str:
@@ -1274,7 +1307,8 @@ def spine_step(state_file: Path, state: dict | None, *, timed_out: bool, root: P
                               stamp_source=stamp.source if stamp else "none", run_env=run_env)
     return _step(record.PASS if not problems else (record.UNOBSERVED if timed_out else record.FAIL),
                  {"problems": problems, "engine_node": (state or {}).get("node"),
-                  "writer_gate": writer_gate_outcomes(state), "timed_out": timed_out, "provider": "stub", "install": str(integration), "root": str(root)})
+                  "writer_gate": writer_gate_outcomes(state), "timed_out": timed_out, "provider": "stub",
+                  "install": str(integration), "root": str(root)})
 
 
 def collect(real, layout, env, root, client, seen, requests_path, integration, child_home, config_before,
@@ -1309,11 +1343,8 @@ def collect(real, layout, env, root, client, seen, requests_path, integration, c
     resolved = any(isinstance(h, dict) and h.get("event") == "resolve" for h in (state or {}).get("history") or [])
     expected = expected_calls(len(child_links(state_file.parent, session)), resolved,
                               len(single_call_requests(requests)))
-    cost_problems = cost_rows_problems(p6, scratch, requests, expected,
-                                       root_turns=root_turns_through_resolve(layout))
-    steps["cost-rows"] = _step(record.PASS if not cost_problems else record.FAIL,
-                               {"problems": cost_problems, "p6": p6, "provider": "stub", "expected": expected,
-                                "rows": {k: len(v) for k, v in scratch.items()}})
+    steps["cost-rows"] = cost_rows_step(p6, scratch, requests, expected,
+                                        root_turns=root_turns_through_resolve(layout))
     return steps
 
 
