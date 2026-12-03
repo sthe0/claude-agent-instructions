@@ -173,8 +173,10 @@ CATALOGUE: "dict[str, Mutant]" = {
     ),
     "worktree-remove-force": Mutant(
         GIT_WORKTREES,
-        '_git_checked(repo, "worktree", "remove", entry.path)',
-        '_git_checked(repo, "worktree", "remove", "--force", entry.path)',
+        '# Unforced on purpose: git itself refuses a worktree that turned dirty since the scan.\n'
+        '    _git_checked(repo, "worktree", "remove", entry.path)',
+        '# Unforced on purpose: git itself refuses a worktree that turned dirty since the scan.\n'
+        '    _git_checked(repo, "worktree", "remove", "--force", entry.path)',
         _ids(
             T_GIT,
             "test_remove_refuses_a_worktree_that_turned_dirty_after_the_scan",
