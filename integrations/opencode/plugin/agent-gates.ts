@@ -278,7 +278,12 @@ function install(ctx, failures) {
     if (sessions.has(id)) return sessions.get(id);
     try {
       if (typeof ctx.session.get !== "function") throw new Error("ctx.session.get is not available");
-      const found = (await ctx.session.get({ sessionID: id }))?.location?.directory;
+      let timer;
+      const answer = await Promise.race([
+        ctx.session.get({ sessionID: id }),
+        new Promise((_, reject) => { timer = setTimeout(() => reject(new Error(`ctx.session.get timed out after ${BRIDGE_TIMEOUT_MS} ms`)), BRIDGE_TIMEOUT_MS); }),
+      ]).finally(() => clearTimeout(timer));
+      const found = answer?.location?.directory;
       if (typeof found !== "string" || !isAbsolute(found)) throw new Error("ctx.session.get gave no absolute directory");
       sessions.set(id, found);
       return found;

@@ -152,9 +152,10 @@ def waiter_armed(entries: list[dict]) -> bool:
 
 def ask_emitted(entries: list[dict]) -> bool:
     """True when an `AskUserQuestion` tool_use was emitted in these entries — the
-    inline way a turn signals it is seeking closure rather than deferring it."""
+    inline way a turn signals it is seeking closure rather than deferring it. A call the
+    OpenCode adapter marked `refused` never reached the user, so it is not an ask."""
     return any(
-        tool_use.get("name") == "AskUserQuestion"
+        tool_use.get("name") == "AskUserQuestion" and not tool_use.get("refused")
         for tool_use in _assistant_tool_uses(entries)
     )
 

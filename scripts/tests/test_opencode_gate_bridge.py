@@ -986,8 +986,8 @@ def test_shadow_transcript_is_claude_format(tmp_path):
     assert lines[0]["message"]["content"][0] == {"type": "text", "text": data["prompt"]["text"]}
 
 
-def _text_data(text="the final answer", session="ses_t", ordinal=0):
-    return {"sessionID": session, "assistantMessageID": f"msg_{ordinal}", "ordinal": ordinal, "text": text}
+def _text_data(text="the final answer", session="ses_t", ordinal=0, message=None):
+    return {"sessionID": session, "assistantMessageID": message or f"msg_{ordinal}", "ordinal": ordinal, "text": text}
 
 
 def test_text_event_appends_assistant_text_record(tmp_path):
@@ -1056,6 +1056,25 @@ def test_repeated_text_event_writes_one_record(tmp_path):
     assert _event(tmp_path, "session.text.ended", _text_data(session="ses_other"), []).returncode == 0
     assert len(_recorded(path)) == 2
     assert len(_recorded(tmp_path / "oc" / "state" / "transcripts" / "ses_other.jsonl")) == 1
+
+
+def test_text_key_is_the_message_and_the_ordinal_together(tmp_path):
+    path = tmp_path / "oc" / "state" / "transcripts" / "ses_t.jsonl"
+    for ordinal in (0, 1):
+        assert _event(tmp_path, "session.text.ended", _text_data(ordinal=ordinal, message="msg_a"), []).returncode == 0
+    assert len(_recorded(path)) == 2
+    for message in ("msg_b", "msg_c"):
+        assert _event(tmp_path, "session.text.ended", _text_data(ordinal=0, message=message), []).returncode == 0
+    assert len(_recorded(path)) == 4
+
+
+def test_redacting_a_call_without_an_id_touches_no_record(tmp_path):
+    path = tmp_path / "t.jsonl"
+    path.write_text(json.dumps({"type": "assistant", "message": {"role": "assistant", "content": [
+        {"type": "tool_use", "name": "Read", "input": {"file_path": "/x"}}]}}) + "\n", encoding="utf-8")
+    assert oe.redact_transcript_call(path, None) is False
+    (record,) = _recorded(path)
+    assert record["message"]["content"][0]["input"] == {"file_path": "/x"}
 
 
 def _credentials(tmp_path, as_directory=True):
@@ -1286,6 +1305,15 @@ def test_every_tool_call_is_refused_when_the_session_directory_cannot_be_had(tmp
     if "sessions" not in options:
         assert {e["at"] for e in log} >= {"session-directory-error"}
     assert not any(e["at"] == "session-directory-error" and "ses_g" not in e["sessionID"] for e in log)
+
+
+def test_a_directory_lookup_that_never_answers_is_bounded_and_refuses_the_call(tmp_path):
+    steps = [{"hook": "tool.execute.before", "input": {"tool": "read", "sessionID": "ses_slow", "id": "c0",
+                                                       "input": {"path": str(tmp_path / "x")}}}]
+    result = _shim(tmp_path, steps, session_get_delays=[6000], AGENT_GATE_BRIDGE_TIMEOUT_MS="1000")
+    assert [r["threw"] for r in result["results"]] == [f"refused: directory read refused: {UNKNOWN_DIRECTORY}"]
+    errors = [e for e in _gate_log(tmp_path) if e["at"] == "session-directory-error"]
+    assert len(errors) == 1 and "timed out" in errors[0]["error"]
 
 
 def test_a_failed_directory_lookup_is_not_cached_and_a_successful_one_is(tmp_path):
@@ -2699,10 +2727,13 @@ def test_no_hook_script_or_claude_wiring_changed():
     changed = _changed_since_start()
     wired = {p for p in changed if re.fullmatch(r"scripts/hook-[^/]+\.py", p) or p.startswith("settings/")
              or p == "scripts/install-reminder-hooks.sh"}
-    assert wired <= UNREADABLE_INPUT_HOOKS, sorted(wired - UNREADABLE_INPUT_HOOKS)
+    assert wired <= UNREADABLE_INPUT_HOOKS | REFUSED_CALL_HOOKS, \
+        sorted(wired - UNREADABLE_INPUT_HOOKS - REFUSED_CALL_HOOKS)
 
 
 UNREADABLE_INPUT_HOOKS = {"scripts/hook-guard-canon-readonly.py", "scripts/hook-guard-permission-surface.py"}
+# The one hook edit that reads the bridge's `refused` mark on a transcript call: a refused ask is not an ask.
+REFUSED_CALL_HOOKS = {"scripts/hook-turn-end-gate.py"}
 
 
 SHARED_CORE = ("core", "harness", "runner", "record", "negative", "paths", "stub", "isolated", "cli",

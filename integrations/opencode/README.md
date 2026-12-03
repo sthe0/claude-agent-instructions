@@ -148,8 +148,10 @@ that mechanism was seen to refuse.
   that reads the transcript (plan delivery, turn end) finds what was said before the call or turn end it
   decides. A call the shim refuses itself (setup, project config, denied tool, unknown directory, grep path),
   or whose verdict failed, is sent to the bridge as `tool.refused`, which makes sure the transcript holds that
-  call with an empty input: a text before a refused call is then not the text a turn ended with. Case A7 of the adapter probe phase observes this: a stand-in
-  `PreToolUse` row for the question tool and a `Stop` row record the texts the transcript holds when they run.
+  call with an empty input: a text before a refused call is then not the text a turn ended with. A refused
+  call carries `refused: true`, so the turn-end guardians do not count a refused question as an ask. Case A7
+  of the adapter probe phase observes this: a stand-in `PreToolUse` row for the question tool and a `Stop`
+  row record the texts the transcript holds when they run.
 - **Grep.** The credential check compares real paths (symlinks resolved on both sides, a tail that does
   not exist yet kept), against the session directory above.
   A result is filtered per file block; when the search root holds a credential path and the text is not

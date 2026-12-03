@@ -279,6 +279,8 @@ def redact_transcript_call(path: Path, tool_use_id) -> bool:
     """Take the input of one recorded tool call out of the shadow transcript: the call was refused after the
     rows were shown it, and the transcript must not keep the file content or command of a refused call.
     Answers whether the transcript held the call."""
+    if tool_use_id is None:
+        return False
     found = False
     with _transcript_lock(path):
         try:

@@ -576,9 +576,12 @@ _user_text = transcript_read.message_text
 
 
 def _invocations_in(msg: dict) -> set[str]:
-    """Every tool name / skill id / subagent_type invoked by an assistant message."""
+    """Every tool name / skill id / subagent_type invoked by an assistant message; a call the
+    OpenCode adapter marked `refused` was not invoked."""
     out: set[str] = set()
     for item in transcript_read.tool_use_blocks(msg):
+        if item.get("refused"):
+            continue
         tool_input = item.get("input") or {}
         if not isinstance(tool_input, dict):
             tool_input = {}
