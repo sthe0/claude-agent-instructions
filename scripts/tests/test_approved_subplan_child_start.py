@@ -868,6 +868,28 @@ def test_session_choice_is_the_table_of_the_readme(kind, block, executor, expect
         handoff, None, found=False, is_executor_work=executor) == norm_handoff.FRESH
 
 
+REVIEW_TABLE = [
+    # (kind of the spawn that started the found session or None, a review's choice)
+    ("developer", norm_handoff.FRESH_LEAVING),
+    ("code-reviewer", norm_handoff.RESUME),
+    (None, norm_handoff.RESUME),
+]
+
+
+@pytest.mark.parametrize("started_by, expected", REVIEW_TABLE)
+def test_a_review_resumes_only_a_session_a_spawn_of_its_own_kind_started(started_by, expected):
+    handoff = {"norm_digest": "n1", "kind": "code-reviewer"}
+    prior = _prior("linked-unstarted")
+    if started_by is not None:
+        prior.parent_link["kind"] = started_by
+    assert norm_handoff.session_choice(
+        handoff, prior, found=True, is_executor_work=False, is_review=True) == expected
+    assert norm_handoff.session_choice(
+        handoff, None, found=True, is_executor_work=False, is_review=True) == norm_handoff.RESUME
+    assert norm_handoff.session_choice(
+        handoff, prior, found=True, is_executor_work=False) == norm_handoff.RESUME
+
+
 @pytest.mark.parametrize("kind", ["linked-unstarted", "started-same", "started-other-block",
                                   "started-other-norm", "unlinked-classified", "unlinked-executing",
                                   "never-started"])
@@ -909,6 +931,27 @@ def _left_session_holds_no_gate(parent_store, child_store, left: str, *, escalat
 
 class TestSessionChoice:
     """Each cell of the table the spawn's code decides, through a real spawn up to the launch."""
+
+    @pytest.mark.parametrize("review_kind", ["code-reviewer", "thinker"])
+    def test_a_review_of_a_stage_whose_developer_ran_linked_gets_a_fresh_session_not_the_developers(
+            self, review_kind, resume_world, tmp_path, monkeypatch):
+        """The developer's session holds its own work in context: a reviewer that resumed it would
+        read the implementation turn, not the delivery; it neither resumes it nor takes the stage's
+        child record, so the developer's re-dispatch still resumes its own session."""
+        home, workdir = tmp_path / "home", tmp_path / "work"
+        reuse._parent_session(home)
+        first = dispatch(monkeypatch, home, workdir)
+        child_store = reuse._start_child_engine(monkeypatch, home, first.spawned)
+        reuse._write_transcript(workdir, first.child)
+        before = child_store.load(first.child).to_dict()
+        review = dispatch(monkeypatch, home, workdir, kind=review_kind)
+        assert review.child != first.child, (
+            f"BEHAVIOUR: the {review_kind} resumed the developer's session: "
+            f"{review.spawned.session_args()}")
+        assert "--resume" not in review.spawned.cmd
+        assert child_store.load(first.child).to_dict() == before
+        again = dispatch(monkeypatch, home, workdir)
+        assert again.child == first.child and again.spawned.option("--resume") == first.child
 
     @pytest.mark.parametrize("escalated", [False, True], ids=["plain", "escalated-to-the-parent"])
     def test_a_second_approved_subplan_gets_a_fresh_session_that_executes_not_the_one_started_on_the_first(

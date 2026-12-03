@@ -3829,7 +3829,8 @@ def _main(argv: list[str] | None, prompt_only: bool) -> "int | str":
     # not the executor's work never takes the record from a session that started. The renewal of
     # a held block below runs after the choice and does not read it.
     choice = (norm_handoff.session_choice(
-        handoff_record, resumed[2], found=True, is_executor_work=hand_subplan)
+        handoff_record, resumed[2], found=True, is_executor_work=hand_subplan,
+        is_review=args.kind in REVIEW_KINDS)
         if resumed is not None else norm_handoff.FRESH)
     leaves_started_child = choice == norm_handoff.FRESH_LEAVING
     if choice != norm_handoff.RESUME:

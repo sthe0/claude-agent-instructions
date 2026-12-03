@@ -454,13 +454,24 @@ def child_starts_approved(handoff: dict, prior=None) -> bool:
 RESUME, FRESH, FRESH_LEAVING = "resume", "fresh", "fresh-leaving"
 
 
-def session_choice(handoff: dict, prior, *, found: bool, is_executor_work: bool) -> str:
+def _spawned_as_another_kind(handoff: dict, prior) -> bool:
+    """Whether the session `prior` adopted its link from a spawn of a kind other than the one
+    `handoff` is for (a session whose engine never started, or holds no link, names none)."""
+    kind = (getattr(prior, "parent_link", None) or {}).get("kind")
+    return kind is not None and kind != handoff.get("kind")
+
+
+def session_choice(handoff: dict, prior, *, found: bool, is_executor_work: bool,
+                   is_review: bool = False) -> str:
     """Which engine session a spawn for a stage takes, the one decision the first spawn, the
     resume, `--prompt-only` and `--dry-run` all read.
 
     `found` is whether a resumable linked session exists for the stage, `prior` its state (None
     when its engine never started), `is_executor_work` whether the spawn is the executor's work
-    spawn, the one that is handed the stage's approved block when the parent holds one. With a
+    spawn, the one that is handed the stage's approved block when the parent holds one,
+    `is_review` whether it is a review (a read of the delivery that must not start from the
+    context of the session that wrote it): a review never resumes a session another kind's spawn
+    started, and leaves it as it is (FRESH_LEAVING). With a
     block in `handoff`, `is_executor_work` is not read: a spawn handed the block resumes only a
     session that `child_starts_approved`; any other found session is left as it is (a consult's,
     the executor's own plan-path session, one started on another block or on another norm) and a
@@ -471,6 +482,8 @@ def session_choice(handoff: dict, prior, *, found: bool, is_executor_work: bool)
     a held block on the record; it runs after this choice and does not read it.)"""
     if not found:
         return FRESH
+    if is_review and _spawned_as_another_kind(handoff, prior):
+        return FRESH_LEAVING
     if approved_block(handoff) is not None:
         return RESUME if child_starts_approved(handoff, prior) else FRESH
     if is_executor_work or not started_approved(prior):
