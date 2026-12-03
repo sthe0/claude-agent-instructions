@@ -54,6 +54,7 @@
 "scripts/opencode_probe/child/c_c4.py" = { disposition = "not-canon", category = "not-canon", reason = "creates and removes a temporary directory outside the isolated run root that the child's grep and glob name as their path, and writes one file in it; no tracked file" }
 "scripts/opencode_probe/child/linked_parent.py" = { disposition = "not-canon", category = "not-canon", reason = "writes the parent's two-stage plan file and engine state under the isolated run root's agent home; no tracked file" }
 "scripts/opencode_probe/child/shared_c.py" = { disposition = "not-canon", category = "not-canon", reason = "creates the child's working directory and the skill link in the isolated run root's agent home, and runs the spawner there; no tracked file" }
+"scripts/opencode-e2e.py" = { disposition = "not-canon", category = "not-canon", reason = "writes the throwaway task's plan, planted files, scenario and settings under the run root it makes in the probe state dir, and the record under the probe state dir; the Core trees and the user's ledgers and OpenCode config are only read" }
 "scripts/opencode_probe/paths.py" = { disposition = "not-canon", category = "not-canon", reason = "holds the scripted tool calls whose marker files (touch) the probe asks OpenCode to write under the isolated run root; the module itself writes no tracked file" }
 
 # --- exempt-landing: the sync / landing path itself ---
