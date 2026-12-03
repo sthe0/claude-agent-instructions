@@ -93,13 +93,14 @@ def write_launch_config(integration: Path) -> Path:
     return path
 
 
-def env_delta(integration: Path, version: str) -> dict[str, str]:
-    """What the launch adds to the caller's environment."""
+def env_delta(integration: Path, version: str, environ: Mapping[str, str] | None = None) -> dict[str, str]:
+    """What the launch adds to the caller's environment (``environ``, the process environment by default)."""
     base = Path(integration)
     state = base / "state"
     return opencode_env.session_env(
         {}, xdg=xdg_roots(integration), config_file=launch_config_file(integration), integration=base,
         bridge=str(BRIDGE), gate_log=state / "gates.log", setup_marker=state / "setup.marker",
+        state_home=opencode_env.launching_state_home(os.environ if environ is None else environ),
         extra={
             oe.OPENCODE_CONFIG_DIR_ENV: str(view_dir(integration)),
             "OPENCODE_CONFIG_CONTENT": opencode_env.config_content(),
@@ -186,7 +187,7 @@ def prepared(environ: Mapping[str, str]) -> tuple[str, dict[str, str], dict[str,
     (integration / "state").mkdir(parents=True, exist_ok=True)
     for path in xdg_roots(integration).values():
         Path(path).mkdir(parents=True, exist_ok=True)
-    delta = env_delta(integration, version)
+    delta = env_delta(integration, version, environ)
     return binary, delta, launch_env(environ, delta)
 
 

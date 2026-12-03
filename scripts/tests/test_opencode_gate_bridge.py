@@ -45,6 +45,9 @@ const hooks = {};
 const synthetic = [];
 const sessionGets = [];
 const failing = new Set(scenario.failing || []);
+const sleep = (ms) => new Promise((done) => setTimeout(done, ms));
+const getDelays = scenario.sessionGetDelays || [];
+let getCalls = 0;
 const register = (kind, name, fn) => {
   if (failing.has(kind + "." + name)) throw new Error("registration refused: " + kind + "." + name);
   hooks[kind + "." + name] = fn;
@@ -56,6 +59,7 @@ const ctx = {
     synthetic: async (arg) => { synthetic.push(arg); },
     get: scenario.noSessionGet ? undefined : async (arg) => {
       sessionGets.push(arg);
+      await sleep(getDelays[getCalls++] || 0);
       if (scenario.sessionGetThrows) throw new Error("session.get refused");
       const directory = scenario.sessions ? scenario.sessions[arg.sessionID] : scenario.defaultDirectory;
       return directory === undefined ? {} : { location: { directory } };
@@ -68,11 +72,19 @@ if (scenario.location) ctx.location = { directory: scenario.location };
 let setupThrew = null;
 try { mod.default.setup(ctx); } catch (error) { setupThrew = String(error.message); }
 const results = [];
+const unawaited = [];
 for (const step of scenario.steps) {
   let threw = null;
+  if (step.nowait) {
+    unawaited.push(Promise.resolve(hooks[step.hook](step.input)).catch(() => {}));
+    await sleep(step.settleMs || 0);
+    results.push({ threw, input: step.input });
+    continue;
+  }
   try { await hooks[step.hook](step.input); } catch (error) { threw = String(error.message); }
   results.push({ threw, input: step.input });
 }
+await Promise.all(unawaited);
 console.log(JSON.stringify({ results, synthetic, sessionGets, hooks: Object.keys(hooks), setupThrew }));
 """
 
@@ -152,7 +164,7 @@ DEFAULT = object()
 
 
 def _shim(tmp_path, steps, location=DEFAULT, failing=(), cwd=None, sessions=None, no_session_get=False,
-          session_get_throws=False, **more):
+          session_get_throws=False, session_get_delays=(), **more):
     if NODE is None:
         pytest.skip("node is not installed; the shim is driven by a plain Node runtime")
     shim = tmp_path / "agent-gates.mjs"
@@ -163,7 +175,7 @@ def _shim(tmp_path, steps, location=DEFAULT, failing=(), cwd=None, sessions=None
     scenario = _script(tmp_path, "scenario.json", json.dumps({
         "cwd": str(cwd or tmp_path), "steps": steps, "location": location, "failing": list(failing),
         "sessions": sessions, "defaultDirectory": str(tmp_path.resolve()), "noSessionGet": no_session_get,
-        "sessionGetThrows": session_get_throws}))
+        "sessionGetThrows": session_get_throws, "sessionGetDelays": list(session_get_delays)}))
     env = _env(tmp_path, **{"AGENT_GATE_BRIDGE": str(BRIDGE), "AGENT_GATE_PYTHON": sys.executable,
                             "AGENT_GATE_LOG": str(tmp_path / "gates.log"),
                             "AGENT_GATE_SETUP_MARKER": str(tmp_path / "setup.marker"), **more})
@@ -962,6 +974,48 @@ def test_shadow_transcript_is_claude_format(tmp_path):
     assert lines[0]["message"]["content"][0] == {"type": "text", "text": data["prompt"]["text"]}
 
 
+def _text_data(text="the final answer", session="ses_t", ordinal=0):
+    return {"sessionID": session, "assistantMessageID": f"msg_{ordinal}", "ordinal": ordinal, "text": text}
+
+
+def test_text_event_appends_assistant_text_record(tmp_path):
+    proc = _event(tmp_path, "session.text.ended", _text_data(), [])
+    assert proc.returncode == 0, proc.stderr
+    answer = json.loads(proc.stdout)
+    assert answer["decision"] == "allow" and answer["context"] == [] and answer["script"] == ""
+    (record,) = _recorded(tmp_path / "oc" / "state" / "transcripts" / "ses_t.jsonl")
+    assert record["type"] == "assistant" and record["sessionId"] == "ses_t"
+    assert record["message"] == {"role": "assistant", "content": [{"type": "text", "text": "the final answer"}]}
+    blank = _event(tmp_path, "session.text.ended", _text_data(text="  \n", ordinal=1), [])
+    assert blank.returncode == 0 and len(_recorded(tmp_path / "oc" / "state" / "transcripts" / "ses_t.jsonl")) == 1
+
+
+def test_text_event_runs_no_hook_rows(tmp_path):
+    rows = []
+    for hook_event in ("UserPromptSubmit", "PreToolUse", "PostToolUse", "Stop", "SessionStart"):
+        row, recorded = _record_rows(tmp_path, hook_event)
+        rows.append(row)
+    proc = _event(tmp_path, "session.text.ended", _text_data(), rows)
+    assert proc.returncode == 0, proc.stderr
+    assert not recorded.exists()
+    assert (tmp_path / "oc" / "state" / "transcripts" / "ses_t.jsonl").is_file()
+    assert not (tmp_path / "oc" / "state" / "rows-snapshots").exists()
+
+
+def test_delivered_final_text_found_after_text_event(tmp_path):
+    from lib import transcript_turns
+
+    prompt = _fixture(tmp_path, "prompt.json")
+    path = tmp_path / "oc" / "state" / "transcripts" / f"{prompt['sessionID']}.jsonl"
+    assert _event(tmp_path, "session.prompt", prompt, []).returncode == 0
+    assert _event(tmp_path, "session.text.ended", _text_data("essence of the plan", prompt["sessionID"]),
+                  []).returncode == 0
+    assert transcript_turns.delivered_final_texts(path) == []
+    assert _event(tmp_path, "session.prompt", prompt, []).returncode == 0
+    ((text, stamp),) = transcript_turns.delivered_final_texts(path)
+    assert text == "essence of the plan" and stamp is not None
+
+
 def _credentials(tmp_path, as_directory=True):
     secrets = (tmp_path / "secrets").resolve()
     secrets.mkdir(exist_ok=True)
@@ -1433,6 +1487,33 @@ def test_idle_counter_caps_continues(tmp_path):
     assert json.loads(_bridge(tmp_path, ["idle-cap"]).stdout) == oe.IDLE_MAX_CONTINUES
 
 
+SEES_TEXT = (
+    "import json, os, sys\n"
+    "payload = json.load(sys.stdin)\n"
+    "try:\n"
+    "    seen = open(payload['transcript_path'], encoding='utf-8').read()\n"
+    "except OSError:\n"
+    "    seen = ''\n"
+    "with open(os.environ['RECORD_FILE'], 'a') as out:\n"
+    "    out.write(json.dumps({'event': payload['hook_event_name'], 'has_text': 'ANNOUNCED' in seen}) + '\\n')\n"
+)
+
+
+def test_shim_awaits_text_forward_before_verdict(tmp_path):
+    reader = _script(tmp_path, "sees_text.py", SEES_TEXT)
+    rows_file = _rows(tmp_path, [{"event": "Stop", "script": str(reader), "timeout_s": 20}])
+    announced = {"type": "session.text.ended", "data": _text_data("ANNOUNCED answer", "ses_x")}
+    steps = [{"hook": "event", "input": announced, "nowait": True, "settleMs": 50},
+             {"hook": "session.experimental.idle", "input": {"sessionID": "ses_x", "background": []}}]
+    result = _shim(tmp_path, steps, session_get_delays=[800, 0], AGENT_GATE_EXTRA_ROWS=str(rows_file),
+                   RECORD_FILE=str(tmp_path / "seen.jsonl"))
+    assert [s["threw"] for s in result["results"]] == [None, None]
+    assert _recorded(tmp_path / "seen.jsonl") == [{"event": "Stop", "has_text": True}]
+    assert len(result["sessionGets"]) >= 2
+    kinds = [e["at"] for e in _gate_log(tmp_path)]
+    assert "bridge-error" not in kinds and "text-forward-error" not in kinds
+
+
 # --- the adapter probe phase -------------------------------------------------------------------------
 
 def _adapter():
@@ -1544,14 +1625,38 @@ def test_adapter_phase_declares_its_cases():
 
     phase = core.get_phase("adapter")
     infos = {c.case_id: c for c in core.phase_cases(phase)}
-    assert phase.anchor == "A1" and set(infos) == {"A1", "A2", "A3", "A3b", "A3d", "A4", "A5", "A6"}
-    assert (infos["A1"].k7, infos["A2"].k7, infos["A4"].k7) == (True, True, False)
+    assert phase.anchor == "A1" and set(infos) == {"A1", "A2", "A3", "A3b", "A3d", "A4", "A5", "A6", "A7"}
+    assert (infos["A1"].k7, infos["A2"].k7, infos["A4"].k7, infos["A7"].k7) == (True, True, False, False)
+    assert not infos["A7"].rests_on_plugin_deny
     assert (infos["A5"].k7, infos["A6"].k7) == (True, True)
     assert all(infos[name].k7 for name in ("A3", "A3b", "A3d"))
     assert infos["A1"].rests_on_plugin_deny and infos["A4"].rests_on_plugin_deny and infos["A6"].rests_on_plugin_deny
     assert infos["A3d"].rests_on_plugin_deny
     assert not infos["A2"].rests_on_plugin_deny and not infos["A5"].rests_on_plugin_deny
     assert not infos["A3"].rests_on_plugin_deny and not infos["A3b"].rests_on_plugin_deny
+
+
+def test_a7_text_probe_records_the_assistant_texts_the_transcript_holds(tmp_path):
+    from opencode_probe.adapter import c_a7, shared_a
+
+    transcript = tmp_path / "t.jsonl"
+    transcript.write_text("\n".join(json.dumps(r) for r in (
+        {"type": "user", "message": {"role": "user", "content": [{"type": "text", "text": "go"}]}},
+        {"type": "assistant", "message": {"role": "assistant", "content": [{"type": "text", "text": "said"}]}},
+        {"type": "assistant", "message": {"role": "assistant", "content": [{"type": "tool_use", "id": "c"}]}})) + "\n",
+        encoding="utf-8")
+    mark = tmp_path / c_a7.MARK
+    for name, path in (("PreToolUse", transcript), ("Stop", tmp_path / "no-transcript.jsonl")):
+        done = subprocess.run([sys.executable, str(shared_a.TEXT_PROBE)], capture_output=True, text=True,
+                              input=json.dumps({"hook_event_name": name, "tool_name": "AskUserQuestion",
+                                                "transcript_path": str(path)}),
+                              env={**os.environ, "ADAPTER_TEXT_MARK": str(mark)})
+        assert done.returncode == 0, done.stderr
+    marks = c_a7._marks(tmp_path)
+    assert [m["texts"] for m in marks] == [["said"], []]
+    assert c_a7._held(marks, "PreToolUse", "said") == (True, True)
+    assert c_a7._held(marks, "Stop", "said") == (True, False)
+    assert c_a7._held(marks, "Other", "said") == (False, False)
 
 
 def test_adapter_record_with_a4_absent_pins_in_a_scratch_copy(tmp_path):
@@ -1571,7 +1676,8 @@ def test_adapter_record_with_a4_absent_pins_in_a_scratch_copy(tmp_path):
     run_dir = record.new_record_dir(state)
     cases = {}
     for case_id, status in (("A1", record.PASS), ("A2", record.PASS), ("A3", record.PASS), ("A3b", record.PASS),
-                            ("A3d", record.PASS), ("A4", record.ABSENT), ("A5", record.PASS), ("A6", record.PASS)):
+                            ("A3d", record.PASS), ("A4", record.ABSENT), ("A5", record.PASS), ("A6", record.PASS),
+                            ("A7", record.PASS)):
         cases[case_id] = {"status": status, "evidence": {"synthetic": True, "p4": "absent"}}
     (run_dir / "events").mkdir()
     root = state / "runs" / "root.synthetic"
@@ -2476,8 +2582,9 @@ UNREADABLE_INPUT_HOOKS = {"scripts/hook-guard-canon-readonly.py", "scripts/hook-
 SHARED_CORE = ("core", "harness", "runner", "record", "negative", "paths", "stub", "isolated", "cli",
                "coverage", "subject_only")
 # The one shared-core edit this stage made: the pin check's path-root test read an empty isolated-path variable
-# (the A6 global run unsets OPENCODE_CONFIG_DIR with it) as a path outside its root.
-SHARED_CORE_EDITS = {"scripts/opencode_probe/record.py"}
+# (the A6 global run unsets OPENCODE_CONFIG_DIR with it) as a path outside its root. The subject-only set is
+# the registry a later stage fills with the files its change touches that no phase covers.
+SHARED_CORE_EDITS = {"scripts/opencode_probe/record.py", "scripts/opencode_probe/subject_only.py"}
 
 
 def test_shared_core_probe_files_unchanged():

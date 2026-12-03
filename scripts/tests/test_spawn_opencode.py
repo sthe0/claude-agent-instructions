@@ -249,6 +249,17 @@ def test_spawn_under_opencode_launches_opencode_no_claude(world):
     assert seen["config"]["agents"]["specialist-developer"]["permissions"]
 
 
+def test_spawn_row_names_the_extractor_model_of_the_host_that_extracted(world):
+    done = world.spawn("developer")
+    assert done.returncode == 0, done.stderr[-600:]
+    [row] = [r for r in world.ledger() if r.get("event") == "spawn"]
+    assert row["extractor_invoked"] is True, row
+    from lib import marker_extract
+
+    assert row["extractor_model"] and "/" in row["extractor_model"], row
+    assert row["extractor_model"] != marker_extract.model("claude"), "the Claude spelling was written for an OpenCode row"
+
+
 def _shim_home(world, name: str) -> Path:
     home = world.root / name
     (home / "agent-gates").mkdir(parents=True)

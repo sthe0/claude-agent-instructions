@@ -39,7 +39,7 @@ PARENT_ROW = EXTRACT["child_session"]["parent_row"]
 CHILD_ROW = EXTRACT["child_session"]["child_rows"][0]
 ROOT_ID, CHILD_ID = PARENT_ROW["id"], CHILD_ROW["id"]
 MODEL_NAMES = {"m1": "model-b", "m2": "model-a"}
-FIRST_USE_MODELS = ["model-b", "model-a"]
+FIRST_USE_MODELS = ["stub/model-b", "model-a"]
 STORED_COSTS = (0.5, 0.25)
 TOKENS_SUMMED = {"input": 66, "output": 42, "reasoning": 0, "cache_read": 0, "cache_write": 0}
 OPENCODE_VERSION = core.read_pin()["version"]
@@ -448,6 +448,32 @@ def test_reader_resolves_session_from_binding_file(machine, monkeypatch):
     for harness in ("claude-1", "ses_a", "ses_b"):
         drive(harness, "mixed-e", when)
     assert opencode_cost.root_session_ids("mixed-e", [foreign, *ordered]) == ["ses_b", "ses_a"]
+
+
+def test_childs_own_engine_binding_is_not_an_opencode_session(machine, monkeypatch):
+    when = dt.datetime(2026, 11, 10, tzinfo=dt.timezone.utc)
+    drive = engine_session_binding.record_drive
+    build_store(machine.data, [session_row("ses_c", cost=0.125)], child=False)
+
+    drive("child-self", "child-self", when)
+    drive("ses_c", "child-self", when)
+    assert opencode_cost.spawn_session_ids("child-self", "spawner-p") == ["ses_c"]
+    assert opencode_cost.spawn_usage("child-self", "spawner-p", home=machine.data).cost == pytest.approx(0.125)
+
+    drive("child-only-self", "child-only-self", when)
+    assert opencode_cost.spawn_session_ids("child-only-self", "spawner-p") == []
+    assert opencode_cost.spawn_usage("child-only-self", "spawner-p", home=machine.data).cost is None
+
+
+def test_models_are_spelled_with_the_provider_when_the_store_gives_one(machine):
+    path = build_store(machine.data, child=False)
+    sql(path, f"update {opencode_cost.MESSAGE_TABLE} set data = ? where type = ? and session_id = ?",
+        json.dumps({"model": json.dumps({"id": "model-b", "providerID": "stub"})}), "assistant", ROOT_ID)
+    assert opencode_cost.usage_of([ROOT_ID], home=machine.data, missing=frozenset()).models == ["stub/model-b"]
+    sql(path, f"update {opencode_cost.MESSAGE_TABLE} set data = ? where type = ? and session_id = ?",
+        json.dumps({"model": {"id": "model-b"}}), "assistant", ROOT_ID)
+    assert opencode_cost.usage_of([ROOT_ID], home=machine.data, missing=frozenset()).models == ["model-b"]
+    assert opencode_cost._model_id({"id": "model-b", "providerID": "stub"}) == "model-b"
 
 
 ABSENT_NULLS = {

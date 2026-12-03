@@ -52,6 +52,7 @@ PROJECT_CONFIG_OFF = {PROJECT_CONFIG_OFF_ENV: "1"}
 RUNTIME_HOST_ENV = "AGENTCTL_RUNTIME_HOST"
 HARNESS_SESSION_ENV = "AGENTCTL_HARNESS_SESSION_ID"
 OWN_SESSION_ENV = "AGENTCTL_OWN_SESSION"
+LAUNCH_STATE_HOME_ENV = "AGENTCTL_LAUNCH_STATE_HOME"
 INTEGRATION_ENV = "AGENT_OPENCODE_HOME"
 CHILD_INTEGRATION_ENV = "AGENT_OPENCODE_CHILD_HOME"
 EXTRA_ROWS_ENV = "AGENT_GATE_EXTRA_ROWS"
@@ -170,6 +171,9 @@ EVENT_OF = {
     "session.prompt": "UserPromptSubmit", "session.created": "SessionStart",
     "session.deleted": "SessionEnd", "experimental.idle": "Stop",
 }
+# The text an assistant message ended with (data: sessionID, assistantMessageID, ordinal, text). No hook row runs
+# for it: the bridge only writes it into the shadow transcript, where the gates that read the transcript find it.
+TEXT_EVENT = "session.text.ended"
 # The events whose verdict can refuse something: a tool call, a prompt, the end of a turn.
 DECIDING_EVENTS = frozenset({"tool.execute.before", "session.prompt", "experimental.idle"})
 
@@ -1049,6 +1053,12 @@ def transcript_records(event: str, data: dict, session: str, *, plugin: frozense
                        servers: frozenset[str] = frozenset()) -> list[dict]:
     """The Claude-format transcript lines an event adds to the shadow transcript."""
     base = {"sessionId": session, "timestamp": now(), "cwd": data.get("cwd", "")}
+    if event == TEXT_EVENT:
+        text = data.get("text")
+        if not isinstance(text, str) or not text.strip():
+            return []
+        return [{**base, "type": "assistant", "uuid": str(uuid.uuid4()),
+                 "message": {"role": "assistant", "content": [{"type": "text", "text": text}]}}]
     if event == "session.prompt":
         text = ((data.get("prompt") or {}).get("text")) or ""
         return [{**base, "type": "user", "uuid": str(uuid.uuid4()),

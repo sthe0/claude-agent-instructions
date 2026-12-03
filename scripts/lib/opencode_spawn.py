@@ -505,6 +505,7 @@ def child_env(base: Mapping[str, str], layout: SpawnLayout, bridge: str) -> dict
     return opencode_env.session_env(
         base, xdg=layout.xdg, config_file=layout.config_file, integration=layout.integration, bridge=bridge,
         gate_log=layout.gate_log, setup_marker=layout.setup_marker,
+        state_home=opencode_env.launching_state_home(base),
         extra={oe.EXTRA_ROWS_ENV: str(layout.extra_rows_file)})
 
 

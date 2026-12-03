@@ -542,17 +542,87 @@ def test_the_launch_and_a_spawned_child_build_their_environment_in_one_function(
 
     monkeypatch.setattr(opencode_env, "session_env", recording)
     integration = world.integration
-    delta = opencode_launch.env_delta(integration, "1.2.3")
+    delta = opencode_launch.env_delta(integration, "1.2.3", {})
     layout = opencode_spawn.spawn_layout("abc", integration)
     child = opencode_spawn.child_env({}, layout, "bridge-path")
     assert len(calls) == 2
     shared = (oe.RUNTIME_HOST_ENV, oe.INTEGRATION_ENV, oe.GATE_BRIDGE_ENV, oe.GATE_PYTHON_ENV,
-              opencode_env.DISABLE_AUTOUPDATE, *oe.PROJECT_CONFIG_OFF)
+              oe.LAUNCH_STATE_HOME_ENV, opencode_env.DISABLE_AUTOUPDATE, *oe.PROJECT_CONFIG_OFF)
     assert child[oe.RUNTIME_HOST_ENV] == delta[oe.RUNTIME_HOST_ENV] == HOST_OPENCODE
     for name in shared:
         assert name in child and name in delta, name
     assert {name: child[name] for name in shared if name != oe.GATE_BRIDGE_ENV} == \
         {name: delta[name] for name in shared if name != oe.GATE_BRIDGE_ENV}
+
+
+def test_launching_state_home_takes_the_carried_value_then_xdg_then_the_default(tmp_path, monkeypatch):
+    monkeypatch.setenv("HOME", str(tmp_path / "home"))
+    carried, xdg = str(tmp_path / "carried"), str(tmp_path / "xdg")
+    env = {oe.LAUNCH_STATE_HOME_ENV: carried, "XDG_STATE_HOME": xdg}
+    assert opencode_env.launching_state_home(env) == carried
+    assert opencode_env.launching_state_home({"XDG_STATE_HOME": xdg}) == xdg
+    assert opencode_env.launching_state_home({oe.LAUNCH_STATE_HOME_ENV: "relative", "XDG_STATE_HOME": xdg}) == xdg
+    assert opencode_env.launching_state_home({"XDG_STATE_HOME": "relative"}) == str(tmp_path / "home" / ".local" / "state")
+    assert opencode_env.launching_state_home({}) == str(tmp_path / "home" / ".local" / "state")
+
+
+def test_launch_and_child_record_the_state_home_of_the_launching_process(world, tmp_path):
+    launching = str(tmp_path / "launching-state")
+    delta = opencode_launch.env_delta(world.integration, "1.2.3", {"XDG_STATE_HOME": launching})
+    assert delta[oe.LAUNCH_STATE_HOME_ENV] == launching
+    assert delta["XDG_STATE_HOME"] == str(world.integration / "xdg-state")
+    inside = {"XDG_STATE_HOME": delta["XDG_STATE_HOME"], oe.LAUNCH_STATE_HOME_ENV: launching}
+    assert opencode_launch.env_delta(world.integration, "1.2.3", inside)[oe.LAUNCH_STATE_HOME_ENV] == launching
+    layout = opencode_spawn.spawn_layout("abc", world.integration)
+    from_claude = opencode_spawn.child_env({"XDG_STATE_HOME": launching}, layout, "bridge-path")
+    from_opencode = opencode_spawn.child_env(inside, layout, "bridge-path")
+    for child in (from_claude, from_opencode):
+        assert child[oe.LAUNCH_STATE_HOME_ENV] == launching
+        assert child["XDG_STATE_HOME"] == str(layout.directory / "state")
+
+
+def test_launcher_passes_the_launching_state_home_to_the_session(world, tmp_path):
+    installed(world)
+    launching = str(tmp_path / "launching-state")
+    done = world.launcher("launch", "run", XDG_STATE_HOME=launching)
+    assert done.returncode == 0, done.stderr
+    env = world.record()["env"]
+    assert env[oe.LAUNCH_STATE_HOME_ENV] == launching
+    assert env["XDG_STATE_HOME"] == str(world.integration / "xdg-state")
+
+
+def test_evidence_dir_of_an_opencode_session_lies_outside_the_agent_home(tmp_path, monkeypatch):
+    from agentctl import cli_common
+    from lib import config_root
+
+    assert cli_common.LAUNCH_STATE_HOME_ENV == oe.LAUNCH_STATE_HOME_ENV
+    monkeypatch.delenv(cli_common.EVIDENCE_ROOT_ENV, raising=False)
+    monkeypatch.setenv("AGENTCTL_SCRATCH_ROOTS", str(tmp_path / "no-scratch-here"))
+    launching = tmp_path / "launching-state"
+    session_xdg = config_root.agent_home() / "opencode" / "xdg-state"
+    monkeypatch.setenv("XDG_STATE_HOME", str(session_xdg))
+    monkeypatch.delenv(cli_common.LAUNCH_STATE_HOME_ENV, raising=False)
+    with pytest.raises(cli_common.EvidenceDirError, match="refused"):
+        cli_common._evidence_session_dir("ses", "stage-1")
+    monkeypatch.setenv(cli_common.LAUNCH_STATE_HOME_ENV, str(launching))
+    assert cli_common._evidence_session_dir("ses", "stage-1") == launching / "agentctl-evidence" / "ses" / "stage-1"
+    monkeypatch.setenv(cli_common.LAUNCH_STATE_HOME_ENV, "relative/state")
+    with pytest.raises(cli_common.EvidenceDirError, match="refused"):
+        cli_common._evidence_session_dir("ses", "stage-1")
+    override = tmp_path / "override"
+    monkeypatch.setenv(cli_common.LAUNCH_STATE_HOME_ENV, str(launching))
+    monkeypatch.setenv(cli_common.EVIDENCE_ROOT_ENV, str(override))
+    assert cli_common._evidence_session_dir("ses", "stage-1") == override / "ses" / "stage-1"
+
+
+def test_evidence_dir_under_a_scratch_root_is_still_refused_with_the_launching_state_home(tmp_path, monkeypatch):
+    from agentctl import cli_common
+
+    monkeypatch.delenv(cli_common.EVIDENCE_ROOT_ENV, raising=False)
+    monkeypatch.setenv("XDG_STATE_HOME", str(tmp_path / "elsewhere"))
+    monkeypatch.setenv(cli_common.LAUNCH_STATE_HOME_ENV, str(tmp_path))
+    with pytest.raises(cli_common.EvidenceDirError, match="scratch root"):
+        cli_common._evidence_session_dir("ses", "stage-1")
 
 
 def test_a_single_call_argv_reaches_the_launch_with_the_single_call_agent(world, monkeypatch):

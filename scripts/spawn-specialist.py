@@ -4336,7 +4336,9 @@ def _main(argv: list[str] | None, prompt_only: bool) -> "int | str":
         "stage_index": args.stage_index,
         "plan_path": str(args.plan),
         "extractor_invoked": extraction is not None,
-        "extractor_model": marker_extract.model() if extraction is not None else None,
+        "extractor_model": (
+            marker_extract.model(HOST_OPENCODE if under_opencode else "claude") if extraction is not None else None
+        ),
         "extractor_degraded": extraction.degraded if extraction is not None else None,
         "extraction_reason": extraction.reason if extraction is not None else None,
         "outcome_class": outcome_class,

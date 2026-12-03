@@ -140,6 +140,12 @@ that mechanism was seen to refuse.
   a gap the gates leave open. For `edit`, the bridge reads the target file to check that `oldString` matches.
   It does not copy the file contents it read into the shadow transcript; the edit arguments supplied by the
   model are still part of the call.
+- **Assistant text.** The shim forwards the text an assistant message ended with (`session.text.ended`) to the
+  bridge, which only appends it to the shadow transcript as an assistant text record; no row runs for it. The
+  hooks that decide (`tool.execute.before`, `session.prompt`, `experimental.idle`) wait for the session's
+  pending text forwards first, so a gate that reads the transcript (plan delivery, turn end) finds what was
+  said before the call or turn end it decides. Case A7 of the adapter probe phase observes this: a stand-in
+  `PreToolUse` row for the question tool and a `Stop` row record the texts the transcript holds when they run.
 - **Grep.** The credential check compares real paths (symlinks resolved on both sides, a tail that does
   not exist yet kept), against the session directory above.
   A result is filtered per file block; when the search root holds a credential path and the text is not
@@ -241,7 +247,10 @@ without touching the user's own OpenCode setup, so a plain `opencode` stays what
   configured and the credential resolves. The session runs under an isolated environment: XDG roots inside the
   integration directory, `OPENCODE_CONFIG` (a 0600 file generated from `config.template.json` plus the provider
   block), `OPENCODE_CONFIG_DIR` (the view), `OPENCODE_DISABLE_PROJECT_CONFIG`, `OPENCODE_CONFIG_CONTENT` (the
-  `agent-single-call` definition, deny-all), `AGENTCTL_RUNTIME_HOST=opencode`; `CLAUDE_CODE_SESSION_ID` and
+  `agent-single-call` definition, deny-all), `AGENTCTL_RUNTIME_HOST=opencode`, `AGENTCTL_LAUNCH_STATE_HOME` (the
+  state home the launching process had, kept when already set; a spawned child gets it too, and the engine puts
+  its evidence dir under it, since `XDG_STATE_HOME` of the session lies in the integration directory);
+  `CLAUDE_CODE_SESSION_ID` and
   `AGENTCTL_HARNESS_SESSION_ID` are dropped, so `claude` is never involved. `--serve` runs `opencode serve` on a
   free loopback port with a generated password and writes `{host, port, password}` to a 0600 connection file
   (default `<integration>/state/connection.<pid>.json`, the path printed to standard error), removed on exit and on

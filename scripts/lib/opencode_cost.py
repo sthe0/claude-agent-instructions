@@ -151,6 +151,22 @@ def _model_id(raw) -> str | None:
     return None
 
 
+def _model_spelling(raw) -> str | None:
+    """A message's model as the host names it elsewhere: `providerID/id` when the store gives a provider,
+    the bare id otherwise. Prices stay keyed by the bare id (`_model_id`)."""
+    model = _model_id(raw)
+    if isinstance(raw, str):
+        try:
+            raw = json.loads(raw)
+        except ValueError:
+            pass
+    if model and isinstance(raw, dict):
+        provider = raw.get("providerID")
+        if isinstance(provider, str) and provider:
+            return f"{provider}/{model}"
+    return model
+
+
 def _price_of(row: sqlite3.Row, prices: Mapping) -> float | None:
     """The cost of a row from its token counts and the machine's price row of its model."""
     model = _model_id(row["model"])
@@ -206,7 +222,7 @@ def _models(con: sqlite3.Connection, ids: Sequence[str]) -> list | None:
             data = json.loads(message["data"])
         except (TypeError, ValueError):
             continue
-        model = _model_id(data.get("model")) if isinstance(data, dict) else None
+        model = _model_spelling(data.get("model")) if isinstance(data, dict) else None
         if model and model not in seen:
             seen.append(model)
     if not seen:
@@ -269,10 +285,11 @@ def root_usage(engine_session: str | None, host_binds: Sequence[Mapping] = (), *
 
 
 def spawn_session_ids(own_session: str | None, spawner_session: str | None) -> list[str]:
-    """The child's OpenCode session ids: those that drove its own engine session and not its spawner's."""
+    """The child's OpenCode session ids: those that drove its own engine session, not its spawner's, and
+    not the engine session itself (the engine binds its own id to itself; that is no OpenCode session)."""
     driving = engine_session_binding.harness_sessions_driving(own_session or "")
     spawner = set(engine_session_binding.harness_sessions_driving(spawner_session or ""))
-    return [s for s in driving if s not in spawner]
+    return [s for s in driving if s not in spawner and s != own_session]
 
 
 def spawn_usage(own_session: str | None, spawner_session: str | None, *, home: Path | str,

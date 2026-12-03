@@ -13,6 +13,9 @@ argument nobody classified, ``patch``, a path in a form OpenCode's resolver was 
 session directory, a session started without ``OPENCODE_DISABLE_PROJECT_CONFIG``, a write into the session's own
 config directory or the integration directory, a rows snapshot that is missing or changed.
 
+The event ``session.text.ended`` decides nothing: it appends the assistant text to the shadow transcript, runs
+no row and needs no rows snapshot.
+
 The rows are the Core parity table's, plus each non-home layer root's, plus the table-shaped file named by
 ``AGENT_GATE_EXTRA_ROWS``, read once at the session's first event into a snapshot; the answer's ``digest`` names
 it and the shim sends it back with every later event (``rowsDigest``). A parity table without a PreToolUse row
@@ -107,6 +110,10 @@ def bridge_event(name: str, data: dict, roots: list[Path], *, environ=None) -> d
     digest = data.pop("rowsDigest", None)
     session = oe.payload_session_id(data.get("sessionID") or "", env)
     transcript = oe.shadow_transcript_path(oe.integration_dir(), session) if session else None
+    if name == oe.TEXT_EVENT:
+        if transcript is not None:
+            oe.append_transcript(transcript, oe.transcript_records(name, data, session))
+        return _output(oe.Decision(), digest)
     try:
         if name in REFUSING_EVENTS:
             oe.require_project_config_off(env)
@@ -164,7 +171,7 @@ def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     sub = parser.add_subparsers(dest="command", required=True)
     event = sub.add_parser("event")
-    event.add_argument("name", choices=sorted(oe.EVENT_OF))
+    event.add_argument("name", choices=sorted([*oe.EVENT_OF, oe.TEXT_EVENT]))
     event.add_argument("--layer-root", action="append", default=[])
     event.set_defaults(func=cmd_event)
     replay = sub.add_parser("replay")

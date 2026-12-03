@@ -167,18 +167,31 @@ def _write_if_changed(path: Path, text: str) -> None:
     os.replace(scratch, path)
 
 
+def launching_state_home(environ: Mapping[str, str]) -> str:
+    """The state home the process that launches an OpenCode session has: the one it already carries from its
+    own launch, else `XDG_STATE_HOME` (absolute), else `~/.local/state`. The session's own `XDG_STATE_HOME`
+    lies in the integration directory, so the engine reads this variable to place its evidence where a
+    Claude session of the same user would."""
+    for name in (oe.LAUNCH_STATE_HOME_ENV, "XDG_STATE_HOME"):
+        value = environ.get(name)
+        if value and os.path.isabs(value):
+            return value
+    return str(Path.home() / ".local" / "state")
+
+
 def session_env(
     base: Mapping[str, str], *, xdg: Mapping[str, str], config_file: Path, integration: Path, bridge: str,
-    gate_log: Path, setup_marker: Path, extra: Mapping[str, str] | None = None,
+    gate_log: Path, setup_marker: Path, state_home: str, extra: Mapping[str, str] | None = None,
 ) -> dict[str, str]:
     """The environment of an OpenCode session bound to the integration: `base`, the XDG roots, project
-    config off, the config file, the runtime-host marker and the variables that point the gate shim at
-    the bridge, its log and its setup marker. The launch and a spawned child both build theirs here;
-    `extra` holds what only one of them sets."""
+    config off, the config file, the runtime-host marker, the state home of the launching process
+    (`launching_state_home`) and the variables that point the gate shim at the bridge, its log and its setup
+    marker. The launch and a spawned child both build theirs here; `extra` holds what only one of them sets."""
     env = dict(base)
     env.update(xdg)
     env.update(oe.PROJECT_CONFIG_OFF)
     env.update({
+        oe.LAUNCH_STATE_HOME_ENV: state_home,
         "OPENCODE_CONFIG": str(config_file),
         DISABLE_AUTOUPDATE: "1",
         oe.RUNTIME_HOST_ENV: HOST_OPENCODE,

@@ -15,6 +15,7 @@ ASSETS = Path(__file__).resolve().parent / "assets"
 DENY_ALL = ASSETS / "deny_all.py"
 DENY_TOUCH = ASSETS / "deny_touch.py"
 STOP_BLOCK_ONCE = ASSETS / "stop_block_once.py"
+TEXT_PROBE = ASSETS / "text_probe.py"
 
 REFUSE_MARK = "// gate:refuse"
 HOLD_MARK = "// gate:hold"
