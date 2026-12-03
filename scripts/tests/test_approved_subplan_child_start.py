@@ -13,6 +13,7 @@ driven up to the launch by `spawn-specialist.py main`. Nothing here reaches a mo
 """
 from __future__ import annotations
 
+import dataclasses
 import json
 
 import pytest
@@ -294,6 +295,33 @@ class TestStart:
         assert passed.ok, passed
         final = cli.cmd_verify_final(ns(session="asp-child"), store=store)
         assert final.ok, final
+        assert store.load("asp-child").node == Node.RESOLUTION.value
+
+    def test_a_started_child_closes_its_final_check_at_its_delivery_venue_not_the_parents_repo_root(
+            self, store, venued_fixtures_dir, monkeypatch, tmp_path):
+        """The parent's norm declares its final check at `repo_root`, a tree that holds the change only
+        once the parent lands it; the child cannot land, so its final check runs where it delivered."""
+        delivery, repo_root = tmp_path / "delivery", tmp_path / "repo_root"
+        delivery.mkdir()
+        repo_root.mkdir()
+        (delivery / "delivered.txt").write_text("x")
+        record = handoff_record(venued_fixtures_dir)
+        norm = StageNorm.from_dict(record["norm"])
+        norm = dataclasses.replace(norm, verify_command="test -f delivered.txt", expected_exit=0,
+                                   verify_venue="delivery", verify_venue_at_final="repo_root")
+        record["norm"], record["norm_digest"] = norm.to_dict(), norm.norm_digest()
+        record["norm_lineage"][-1]["norm_digest"] = norm.norm_digest()
+        child_start(store, monkeypatch, record)
+        child = store.load("asp-child")
+        child.repo_root, child.delivery_worktree = str(repo_root), str(delivery)
+        store.save(child)
+        assert cli.cmd_next_stage(ns(session="asp-child"), store=store).ok
+        passed = cli.cmd_record_result(ns(
+            session="asp-child", status="passed", actual="ok", control="reviewed: ok",
+            observation=STAGE_OBSERVATIONS[0]), store=store)
+        assert passed.ok, passed
+        final = cli.cmd_verify_final(ns(session="asp-child"), store=store)
+        assert final.ok, f"BEHAVIOUR: the child's final check ran at the parent's repo_root: {final.detail}"
         assert store.load("asp-child").node == Node.RESOLUTION.value
 
 

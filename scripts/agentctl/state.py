@@ -3348,7 +3348,13 @@ class SessionState:
         of the two declared fields verify-final reads. cmd_dispatch and
         cmd_record_result never call this — they always resolve verify_venue,
         because during execution the delivery venue is the only tree where the
-        un-landed change exists."""
+        un-landed change exists.
+
+        A linked child never lands: the tree its parent's final check names (`repo_root`) holds
+        the child's change only once the parent lands it, so the child's final check observes
+        its own `verify_venue`."""
+        if self.parent_link is not None:
+            return self.resolve_check_venue(criterion.verify_venue)
         return self.resolve_check_venue(criterion.verify_venue_at_final or criterion.verify_venue)
 
     # --- landed check synthesis --------------------------------------------
