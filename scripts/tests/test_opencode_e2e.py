@@ -118,6 +118,9 @@ def test_scenario_tracks_per_model_id(tmp_path):
     assert models[SINGLE_ID][-1] == e2e.ACCEPTANCE_REPLY
     assert models[SINGLE_ID][:-1] == [e2e.LINK_REPLY] * e2e.GROUNDING_JUDGE_CALLS
     assert models[SPAWN_ID][:1] == e2e.judge_turns("low") == [e2e.APPROVAL_ASK_REPLY]
+    assert models[SPAWN_ID][-1] == e2e.MARKER_REPLY
+    assert models[SPAWN_ID][-2] == e2e.child_turns(layout)[-1]
+    assert e2e.GROUNDING_JUDGE_CALLS == e2e.PLAN_TEXT.replace("{stages}", e2e.STAGES).count("[stage.principle]") == 2
     spawn_turn = next(t for t in models[ROOT_ID] if "spawn-specialist.py" in json.dumps(t))
     assert f"--model stub/{SPAWN_ID}" in spawn_turn["tool_calls"][0]["arguments"]["command"]
     assert "--runtime-host opencode" in spawn_turn["tool_calls"][0]["arguments"]["command"]
@@ -883,6 +886,14 @@ def test_the_scripted_approval_ask_carries_the_show_full_plan_marker(tmp_path):
     turn = dict(e2e.root_steps(layout))["approve-question"]
     options = turn["tool_calls"][0]["arguments"]["questions"][0]["options"]
     assert any(state.SHOW_FULL_PLAN_MARKER in o["label"] for o in options)
+
+
+def test_the_scripted_marker_reply_is_one_the_extractor_classifies_as_completed():
+    from lib import marker_extract
+    allowed = ("COMPLETED", "INCOMPLETE")
+    got = marker_extract._attempt(lambda argv, timeout: marker_extract.RunResult(0, e2e.MARKER_REPLY["text"]),
+                                  ["x"], 1, allowed)
+    assert got.outcome == marker_extract.OUTCOME_CLASSIFIED and got.marker == "COMPLETED"
 
 
 def test_vcs_clean_fails_on_an_unreadable_tree(tmp_path):

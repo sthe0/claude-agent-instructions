@@ -491,16 +491,18 @@ def child_turns(layout: Layout) -> list[dict]:
     ]
 
 
-GROUNDING_JUDGE_CALLS = 3
+GROUNDING_JUDGE_CALLS = STAGES.count("[stage.principle]")
 LINK_REPLY = {"text": '{"defects": [], "reason": "the link holds"}'}
 ACCEPTANCE_REPLY = {"text": "YES\nthe observation names the file and the text it holds"}
 APPROVAL_ASK_REPLY = {"text": "YES"}
+MARKER_REPLY = {"text": "MARKER: COMPLETED\nDIGEST: the child edited its allowed file\nPLAN: NONE"}
 
 
 def judge_turns(tier: str) -> list[dict]:
     """What the single-call judges of a tier are answered, in the order the run reaches them. The medium
-    tier serves the grounding judges (the links of the plan's principles, one call each) and then the
-    acceptance review; the low tier serves the question that asks whether an ask approves a plan."""
+    tier serves the grounding judges (one call per stage principle's link) and then the acceptance review;
+    the low tier serves the question that asks whether an ask approves a plan, and, after the child's own
+    turns, the extraction of the child's terminal marker."""
     if tier == "medium":
         return [LINK_REPLY] * GROUNDING_JUDGE_CALLS + [ACCEPTANCE_REPLY]
     return [APPROVAL_ASK_REPLY]
@@ -513,7 +515,7 @@ def build_scenario(layout: Layout) -> dict:
     so the child and that judge never share a position in time."""
     return {"models": {TIER_MODEL[ROOT_TIER]: root_turns(layout),
                        TIER_MODEL["medium"]: judge_turns("medium"),
-                       TIER_MODEL[SPAWN_TIER]: judge_turns("low") + child_turns(layout)}}
+                       TIER_MODEL[SPAWN_TIER]: judge_turns("low") + child_turns(layout) + [MARKER_REPLY]}}
 
 
 def question_of(turn: dict) -> dict | None:
