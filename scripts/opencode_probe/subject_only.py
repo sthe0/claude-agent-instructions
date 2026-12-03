@@ -13,6 +13,7 @@ SUBJECT_ONLY: dict[str, str] = {
     "scripts/lib/agent_report/host_comparison.py": E2E,
     "scripts/lib/agent_report/opencode_defects.py": E2E,
     "scripts/agentctl/cost.py": E2E,
+    "scripts/agentctl/cli_dispatch.py": E2E,
     "scripts/agentctl/cli_difficulty.py": E2E,
     "scripts/agentctl/cli_final.py": E2E,
     "scripts/lib/telemetry/store.py": E2E,
