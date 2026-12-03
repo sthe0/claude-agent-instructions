@@ -1,7 +1,7 @@
 {
   "source": {
-    "run": "20261203T093220Z",
-    "record_sha256": "82e4aae403ec5c7ae0408cc233bcb32df231bb3ccd5ee9c09559a2f2c4191366",
+    "run": "20261203T121351Z",
+    "record_sha256": "f3c5ab62162b10400856a3135ae846eaf906d52135e7289fde554bc0f438d74e",
     "phase": "mechanisms",
     "case": "P6",
     "status": "pass",
