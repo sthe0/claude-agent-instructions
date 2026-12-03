@@ -855,7 +855,8 @@ def test_vcs_clean_compares_status_head_and_refs(tmp_path):
     assert set(before["delivery"]) == {"status", "head", "refs"}
     assert e2e.vcs_clean_problems(before, {"delivery": e2e.tree_state(repo)}) == []
     git(repo, "branch", "stray")
-    assert e2e.vcs_clean_problems(before, {"delivery": e2e.tree_state(repo)}) == ["delivery: refs changed"]
+    assert e2e.vcs_clean_problems(before, {"delivery": e2e.tree_state(repo)}) == [
+        "delivery: refs changed: refs/heads/stray"]
     git(repo, "branch", "-D", "stray")
     (repo / "b.txt").write_text("b\n", encoding="utf-8")
     assert e2e.vcs_clean_problems(before, {"delivery": e2e.tree_state(repo)}) == ["delivery: status changed"]
@@ -863,6 +864,25 @@ def test_vcs_clean_compares_status_head_and_refs(tmp_path):
     git(repo, "commit", "-q", "--allow-empty", "-m", "second")
     changed = e2e.vcs_clean_problems(before, {"delivery": e2e.tree_state(repo)})
     assert "delivery: head changed" in changed
+
+
+def test_vcs_clean_ignores_remote_tracking_refs_that_a_sibling_worktree_moves(tmp_path):
+    repo = make_repo(tmp_path / "repo")
+    before = {"delivery": e2e.tree_state(repo)}
+    head = git(repo, "rev-parse", "HEAD").strip()
+    git(repo, "update-ref", "refs/remotes/origin/moved", head)
+    assert e2e.vcs_clean_problems(before, {"delivery": e2e.tree_state(repo)}) == []
+    git(repo, "update-ref", "refs/heads/kept", head)
+    assert e2e.vcs_clean_problems(before, {"delivery": e2e.tree_state(repo)}) == [
+        "delivery: refs changed: refs/heads/kept"]
+
+
+def test_the_scripted_approval_ask_carries_the_show_full_plan_marker(tmp_path):
+    from agentctl import state
+    layout = e2e.Layout(tmp_path)
+    turn = dict(e2e.root_steps(layout))["approve-question"]
+    options = turn["tool_calls"][0]["arguments"]["questions"][0]["options"]
+    assert any(state.SHOW_FULL_PLAN_MARKER in o["label"] for o in options)
 
 
 def test_vcs_clean_fails_on_an_unreadable_tree(tmp_path):

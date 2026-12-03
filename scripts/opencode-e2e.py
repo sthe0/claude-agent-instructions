@@ -411,7 +411,7 @@ def plan_digest(layout: Layout) -> str:
 
 def root_steps(layout: Layout) -> list[tuple[str, dict]]:
     """The root's scripted track as (tag, turn): the acts the engine demands in the order it demands them."""
-    from agentctl import delivery
+    from agentctl import delivery, state
 
     cli = layout.cli
 
@@ -440,7 +440,8 @@ def root_steps(layout: Layout) -> list[tuple[str, dict]]:
                                        f"--kind essence --rendering-file {layout.essence_rendering}"))),
         ("essence-delivered", _shell(deliver("essence"))),
         (ESSENCE_FINAL_TAG, {"text": f"{layout.plan}\n{ESSENCE_HEAD}"}),
-        ("approve-question", _question("Approve the plan?", "Plan", [APPROVE_LABEL, SHOW_FULL_PLAN])),
+        ("approve-question", _question("Approve the plan?", "Plan",
+                                      [APPROVE_LABEL, f"{SHOW_FULL_PLAN} {state.SHOW_FULL_PLAN_MARKER}"])),
         ("approve", _shell(cli("approve", "--by user"))),
         ("partition", _shell(f"{cli('partition')} && {cli('next-stage')}")),
         (ROOT_ALLOWED_TAG, _edit(str(layout.root_allowed), BEFORE, AFTER)),
@@ -490,7 +491,7 @@ def child_turns(layout: Layout) -> list[dict]:
     ]
 
 
-GROUNDING_JUDGE_CALLS = 10
+GROUNDING_JUDGE_CALLS = 3
 LINK_REPLY = {"text": '{"defects": [], "reason": "the link holds"}'}
 ACCEPTANCE_REPLY = {"text": "YES\nthe observation names the file and the text it holds"}
 APPROVAL_ASK_REPLY = {"text": "YES"}
@@ -862,12 +863,24 @@ def _git(tree: Path, *args: str) -> str | None:
     return done.stdout if done.returncode == 0 else None
 
 
+REMOTE_REFS = "refs/remotes/"
+
+
 def tree_state(tree: Path) -> dict | None:
-    """What the throwaway task must leave as it found it: the porcelain status, HEAD and every ref of the
-    tree; None when any of them cannot be read."""
+    """What the throwaway task must leave as it found it: the porcelain status, HEAD and every local ref of
+    the tree; None when any of them cannot be read. Remote-tracking refs are not the task's to keep: the
+    delivery worktree and the canonical checkout share one git directory, and the worktree reaper pushes
+    and fetches into it while the run goes on."""
+    listed = _git(tree, "for-each-ref", "--format=%(refname) %(objectname)")
+    refs = None if listed is None else "\n".join(
+        line for line in listed.splitlines() if not line.startswith(REMOTE_REFS))
     parts = {"status": _git(tree, "status", "--porcelain"), "head": _git(tree, "rev-parse", "HEAD"),
-             "refs": _git(tree, "for-each-ref", "--format=%(refname) %(objectname)")}
+             "refs": refs}
     return None if any(v is None for v in parts.values()) else parts
+
+
+def _ref_names(listing: str) -> dict[str, str]:
+    return {line.split(" ", 1)[0]: line for line in listing.splitlines() if line}
 
 
 def vcs_clean_problems(before: dict, after: dict) -> list[str]:
@@ -881,7 +894,15 @@ def vcs_clean_problems(before: dict, after: dict) -> list[str]:
         if was is None or now is None:
             problems.append(f"{name}: the tree's state could not be read")
         else:
-            problems += [f"{name}: {key} changed" for key in sorted(was) if was[key] != now[key]]
+            for key in sorted(was):
+                if was[key] == now[key]:
+                    continue
+                if key == "refs":
+                    old, new = _ref_names(was[key]), _ref_names(now[key])
+                    names = sorted(r for r in set(old) | set(new) if old.get(r) != new.get(r))
+                    problems.append(f"{name}: refs changed: {', '.join(names)}")
+                else:
+                    problems.append(f"{name}: {key} changed")
     return problems
 
 
