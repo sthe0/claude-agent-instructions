@@ -2,14 +2,14 @@
   "about": "Each fixture is the hook input of one entry of an event log of the pinned mechanisms record (runs/<pin run>/<source> under the probe state directory), line numbers 1-based. @STATE@ stands for the probe state directory. sha256 is of the fixture file.",
   "state_token": "@STATE@",
   "fixtures": {
-    "shell_before.json": {"source": "events/P1.jsonl", "line": 112, "sha256": "57e8b2910f37f88a09267c551f4d4f2df680375d3d521dc91ee2f2de86a5c224"},
-    "write_before.json": {"source": "events/P1.jsonl", "line": 132, "sha256": "fc59425304cc60c02aa2648d0ab3180048c36ea3513bad9a880628312ac4ba91"},
-    "read_before.json": {"source": "events/P1.jsonl", "line": 164, "sha256": "343543dc119b4ff2ab51cc7cfec0120df5f772ddefa68e591b5406ecf34aac02"},
-    "grep_before.json": {"source": "events/P1.jsonl", "line": 196, "sha256": "ddf23b7fa8ff05d25e8ffbe4bb85ecbf8f4be47a61c1f9cdc8776acd14dfd1c2"},
-    "inner_tool_before.json": {"source": "events/P1.jsonl", "line": 1527, "sha256": "73be159c8cc9c12476b30926b2d07fb4b792b772e47a2681a85268f17eeda292"},
-    "prompt.json": {"source": "events/E14.jsonl", "line": 19, "sha256": "1c076808f5edcffc621bf8e7d4ba82fbdf07ca7b2dab6b745b83ca40e20dc688"},
-    "question_before.json": {"source": "events/E4.jsonl", "line": 39, "sha256": "9fb863ab2527eff383a9f7112cdcd9e666627ef693b8d844e8cd5ef00409c11d"},
-    "question_after.json": {"source": "events/E4.jsonl", "line": 42, "sha256": "9d8e91fa64f99bc3addc219d3835af744b103d39bd0d8c19b587ab939e966092"}
+    "shell_before.json": {"source": "events/P1.jsonl", "line": 112, "sha256": "9854b6e59461e05612038e56ecf44a19b1297cba4ad6304a4d4a9284a33d182c"},
+    "write_before.json": {"source": "events/P1.jsonl", "line": 132, "sha256": "d84c2b4746f737354c905ff2b8c0e5bb8ece39107371bd65041d3357f2aba144"},
+    "read_before.json": {"source": "events/P1.jsonl", "line": 164, "sha256": "744216e5d46ce349eb57fb1bec53004b01c8accfc850f101910145aa2c619c72"},
+    "grep_before.json": {"source": "events/P1.jsonl", "line": 196, "sha256": "2f970eeb16e6703f399c16f28a784c15b108a398e743458a73b8deed637f167e"},
+    "inner_tool_before.json": {"source": "events/P1.jsonl", "line": 1528, "sha256": "ad7f4b4e3c6c749ed778f773088424db8adf721130dbf01bc7f79ec448b6361f"},
+    "prompt.json": {"source": "events/E14.jsonl", "line": 19, "sha256": "002bec571acc02eec9736ed87e3adcbd1ee86065d005f3bf64c7bb887c0629cb"},
+    "question_before.json": {"source": "events/E4.jsonl", "line": 39, "sha256": "9fb9f660e6d61173c3db03e0f3c98460ed2a77dff5b9d1bc25e3734e44226965"},
+    "question_after.json": {"source": "events/E4.jsonl", "line": 42, "sha256": "4ca83aab358cef3959b9c18654daaca5ed6238de994eb30554c33045ec3f930a"}
   },
   "synthetic": ["bash_unresolvable.json"]
 }
