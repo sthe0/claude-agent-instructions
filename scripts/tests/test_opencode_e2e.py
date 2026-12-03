@@ -40,6 +40,13 @@ def own_world(tmp_path, monkeypatch):
     monkeypatch.setenv("AGENT_OPENCODE_PROBE_STATE", str(tmp_path / "user-probe-state"))
 
 
+def planted_layout(tmp_path, **kwargs):
+    """A layout whose files are planted: the scripted turns carry the text of the plan the run presents."""
+    layout = e2e.Layout(tmp_path, **kwargs)
+    e2e.plant_files(layout)
+    return layout
+
+
 def write_e2e_record(state, cases, *, sha="abc", version="1.2.3", phase=e2e.PHASE, stamp="20260101T000000Z"):
     directory = state / e2e.PHASE / stamp
     directory.mkdir(parents=True)
@@ -113,7 +120,7 @@ def test_resolution_ask_carries_the_marker_in_an_option_and_resolve_needs_no_esc
     from agentctl import state
     from lib import transcript_turns
 
-    steps = dict(e2e.root_steps(e2e.Layout(tmp_path)))
+    steps = dict(e2e.root_steps(planted_layout(tmp_path)))
     ask = steps["resolution-question"]["tool_calls"][0]["arguments"]
     assert transcript_turns.has_marker_option(ask, state.RESOLUTION_ASK_MARKER)
     assert state.RESOLUTION_ASK_MARKER not in ask["questions"][0]["question"]
@@ -122,7 +129,7 @@ def test_resolution_ask_carries_the_marker_in_an_option_and_resolve_needs_no_esc
 
 
 def test_scenario_tracks_per_model_id(tmp_path):
-    layout = e2e.Layout(tmp_path)
+    layout = planted_layout(tmp_path)
     models = e2e.build_scenario(layout)["models"]
     assert set(models) == {ROOT_ID, SPAWN_ID, SINGLE_ID}
     assert len({ROOT_ID, SPAWN_ID, SINGLE_ID}) == 3
@@ -304,9 +311,9 @@ def test_ledgers_untouched_by_session_id(tmp_path):
 def tier_rows(*, root_tokens=USAGE, root_models=None, spawn_models=None, single_models=None, host="opencode",
               root_cost=None, spawn_cost=None):
     return {
-        "quality": [ledger_row(session="e", models=[ROOT_ID] if root_models is None else root_models,
+        "quality": [ledger_row(session="e", models=[qualified(ROOT_ID)] if root_models is None else root_models,
                                tokens=root_tokens, root_cost_usd=root_cost)],
-        "spawn": [ledger_row(spawner_session="e", models=[SPAWN_ID] if spawn_models is None else spawn_models,
+        "spawn": [ledger_row(spawner_session="e", models=[qualified(SPAWN_ID)] if spawn_models is None else spawn_models,
                              cost_usd=spawn_cost)],
         "single": [ledger_row(session="e", models=[qualified(SINGLE_ID)] if single_models is None else single_models,
                               cost_usd=None)],
@@ -324,7 +331,7 @@ P6_PASS = {"status": record.PASS, "missing": []}
 
 
 def test_quality_row_holds_only_the_turns_up_to_the_resolve(tmp_path):
-    layout = e2e.Layout(tmp_path)
+    layout = planted_layout(tmp_path)
     turns = e2e.root_turns_through_resolve(layout)
     steps = [tag for tag, _ in e2e.root_steps(layout)]
     assert steps[turns - 1] == "resolve" and steps[turns:] == ["done"]
@@ -336,8 +343,10 @@ def test_quality_row_holds_only_the_turns_up_to_the_resolve(tmp_path):
 
 def test_cost_rows_models_per_tier():
     assert e2e.cost_rows_problems(P6_PASS, tier_rows(), REQUESTS) == []
-    assert any("quality row: models" in p
-               for p in e2e.cost_rows_problems(P6_PASS, tier_rows(root_models=[qualified(ROOT_ID)]), REQUESTS))
+    for kind, field_, bare in (("quality", "root_models", ROOT_ID), ("spawn", "spawn_models", SPAWN_ID),
+                               ("single", "single_models", SINGLE_ID)):
+        problems = e2e.cost_rows_problems(P6_PASS, tier_rows(**{field_: [bare]}), REQUESTS)
+        assert any(f"{kind} row: models" in p for p in problems), f"a bare id on a {kind} row passes"
     wrong_root = e2e.cost_rows_problems(P6_PASS, tier_rows(root_models=[SPAWN_ID]), REQUESTS)
     assert wrong_root and "quality row: models" in wrong_root[0]
     assert any("spawn row: models" in p for p in e2e.cost_rows_problems(P6_PASS, tier_rows(spawn_models=[ROOT_ID]), REQUESTS))
@@ -527,33 +536,77 @@ def spine_env(tmp_path):
             "AGENTCTL_LIVE_JUDGES": "0", **e2e.GATES_OFF}
 
 
+def shadow_path(env):
+    from lib import opencode_events
+
+    return opencode_events.shadow_transcript_path(Path(env["AGENT_OPENCODE_HOME"]), SESSION)
+
+
+def append_shadow(env, records):
+    path = shadow_path(env)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    with open(path, "a", encoding="utf-8") as fh:
+        fh.writelines(json.dumps(line) + "\n" for line in records)
+
+
+def shadow_prompt(text):
+    from lib import opencode_events
+
+    return opencode_events.transcript_records("session.prompt", {"prompt": {"text": text}}, SESSION)
+
+
+def deliver_text(env, text, ordinal):
+    """What the bridge records for a text-only turn: the assistant text, then the prompt that ends the user turn."""
+    from lib import opencode_events
+
+    data = {"text": text, "assistantMessageID": "msg", "ordinal": ordinal}
+    append_shadow(env, opencode_events.transcript_records(opencode_events.TEXT_EVENT, data, SESSION)
+                  + shadow_prompt(e2e.CONTINUE_TEXT))
+
+
+def run_delivery_hook(env, payload, judged_approval):
+    """The real delivery hook on one ask, in this process (the approval-ask judge is a model call: it is replaced
+    by its verdict). Returns what the hook printed — a deny, or nothing."""
+    import contextlib
+    import io
+    from unittest import mock
+
+    spec = importlib.util.spec_from_file_location("hook_plan_delivery_gate", SCRIPTS / "hook-plan-delivery-gate.py")
+    hook = importlib.util.module_from_spec(spec)
+    printed = io.StringIO()
+    with mock.patch.dict(os.environ, env, clear=True), mock.patch.object(sys, "stdin", io.StringIO(json.dumps(payload))):
+        spec.loader.exec_module(hook)
+        with mock.patch.object(hook._advisor, "judge_approval_ask", lambda *a, **k: (judged_approval, "")), \
+                contextlib.redirect_stdout(printed):
+            hook.main()
+    return printed.getvalue()
+
+
 def post_answer(env, turn, index):
-    """What the OpenCode adapter's after entry hands the answer hook: the question and the picked label."""
+    """What the OpenCode adapter does for an answered ask: the delivery hook before it, the answer hook after it,
+    and the two lines the gate bridge adds to the root's shadow transcript (the file the resolve-time
+    resolution-ask gate reads)."""
+    from lib import opencode_events
+
     question = e2e.question_of(turn)
-    payload = {"tool_name": "AskUserQuestion", "session_id": SESSION,
-               "tool_input": {"questions": [{"question": question["question"], "options": question["options"]}]},
+    tool_input = {"questions": [{"question": question["question"], "options": question["options"]}]}
+    asked = {"tool_name": "AskUserQuestion", "session_id": SESSION, "tool_input": tool_input,
+             "transcript_path": str(shadow_path(env))}
+    denied = run_delivery_hook(env, asked, judged_approval=e2e.SHOW_FULL_PLAN in json.dumps(question["options"]))
+    assert denied == "", f"the delivery gate refused the ask: {denied[:300]}"
+    payload = {"tool_name": "AskUserQuestion", "session_id": SESSION, "tool_input": tool_input,
                "tool_response": {"answers": {question["question"]: e2e.reply_to(turn, index)}}}
     proc = subprocess.run([sys.executable, str(HOOK)], input=json.dumps(payload), capture_output=True, text=True,
                           timeout=60, env=env)
     assert proc.returncode == 0, proc.stderr[-300:]
-    append_shadow_ask(env, payload, f"ask-{index}")
-
-
-def append_shadow_ask(env, payload, call_id):
-    """The two lines the gate bridge adds to the root's shadow transcript for an answered ask — the file the
-    resolve-time resolution-ask gate reads."""
-    from lib import opencode_events
-
-    path = opencode_events.shadow_transcript_path(Path(env["AGENT_OPENCODE_HOME"]), SESSION)
-    path.parent.mkdir(parents=True, exist_ok=True)
     base = {"sessionId": SESSION, "timestamp": opencode_events.now(), "cwd": ""}
-    lines = [{**base, "type": "assistant", "message": {"role": "assistant", "content": [
-                 {"type": "tool_use", "id": call_id, "name": "AskUserQuestion", "input": payload["tool_input"]}]}},
-             {**base, "type": "user", "message": {"role": "user", "content": [
-                 {"type": "tool_result", "tool_use_id": call_id,
-                  "content": json.dumps({"answers": payload["tool_response"]["answers"]})}]}}]
-    with open(path, "a", encoding="utf-8") as fh:
-        fh.writelines(json.dumps(line) + "\n" for line in lines)
+    call_id = f"ask-{index}"
+    append_shadow(env, [
+        {**base, "type": "assistant", "message": {"role": "assistant", "content": [
+            {"type": "tool_use", "id": call_id, "name": "AskUserQuestion", "input": tool_input}]}},
+        {**base, "type": "user", "message": {"role": "user", "content": [
+            {"type": "tool_result", "tool_use_id": call_id,
+             "content": json.dumps({"answers": payload["tool_response"]["answers"]})}]}}])
 
 
 def said(stdout):
@@ -570,18 +623,24 @@ def said(stdout):
 
 def run_spine(tmp_path, steps=None):
     """The root's scripted shell calls against the real engine in a state dir under ``tmp_path``: the engine
-    commands run for real, the question turns land in the answer ledger as the hook writes them, the planted
-    edits and the spawn are not run (the spawn is a model launch)."""
+    commands run for real, the text turns and the question turns land in the shadow transcript as the bridge writes
+    them, the real delivery hook stamps what they delivered, and the answer hook records each reply in the answer
+    ledger; the planted edits and the spawn are not run (the spawn is a model launch)."""
     env = spine_env(tmp_path)
     layout = e2e.Layout(tmp_path / "run", judges_served=False)
     layout.root.mkdir()
     e2e.plant_files(layout)
     layout.marker = e2e.order_agree_marker(layout.draft)
-    asked, log = 0, []
+    asked, texts, log = 0, 0, []
+    append_shadow(env, shadow_prompt("the task"))
     for tag, turn in (e2e.root_steps(layout) if steps is None else steps(layout)):
         if e2e.question_of(turn):
             post_answer(env, turn, asked)
             asked += 1
+            continue
+        if turn.get("text") and not turn.get("tool_calls"):
+            deliver_text(env, turn["text"], texts)
+            texts += 1
             continue
         for call in turn.get("tool_calls") or []:
             if call["name"] != "shell":
@@ -649,6 +708,41 @@ def test_spine_problems_name_each_missing_act(spine_run):
     unrated = [dict(h, quality=e2e.RATING - 1) if h.get("event") == "resolve" else h for h in state["history"]]
     assert any("quality" in p for p in e2e.spine_problems(mutate(state, history=unrated), timed_out=False,
                                                           claude_trace=False))
+
+
+def real_stamp_source(spine_run):
+    from agentctl import delivery
+
+    env, _, _ = spine_run
+    path, _ = e2e.read_engine_state(env, SESSION)
+    stamp = delivery.read_stamp(path)
+    return stamp.source if stamp else None
+
+
+def test_spine_refuses_escape_sourced_delivery_stamp(spine_run):
+    env, _, _ = spine_run
+    _, state = e2e.read_engine_state(env, SESSION)
+    assert real_stamp_source(spine_run) == "hook"
+    assert e2e.spine_problems(state, timed_out=False, claude_trace=False, stamp_source="hook") == []
+    for source in ("override", "channel", "none"):
+        found = e2e.spine_problems(state, timed_out=False, claude_trace=False, stamp_source=source)
+        assert any("delivery stamp" in p and source in p for p in found), (source, found)
+    escaped = mutate(state, history=state["history"] + [{"event": "confirm_delivery", "reason": "escape"}])
+    assert any("confirm_delivery" in p or "escape" in p
+               for p in e2e.spine_problems(escaped, timed_out=False, claude_trace=False, stamp_source="hook"))
+    confirmed = mutate(state, order_agreement={**state["order_agreement"], "anchor": "confirmed"})
+    assert any("order agreement" in p or "anchor" in p
+               for p in e2e.spine_problems(confirmed, timed_out=False, claude_trace=False, stamp_source="hook"))
+
+
+def test_spine_refuses_evidence_root_override(spine_run):
+    env, _, _ = spine_run
+    _, state = e2e.read_engine_state(env, SESSION)
+    assert e2e.EVIDENCE_ROOT_ENV not in env
+    assert e2e.spine_problems(state, timed_out=False, claude_trace=False, stamp_source="hook", run_env=env) == []
+    overridden = {**env, e2e.EVIDENCE_ROOT_ENV: "/elsewhere"}
+    found = e2e.spine_problems(state, timed_out=False, claude_trace=False, stamp_source="hook", run_env=overridden)
+    assert any(e2e.EVIDENCE_ROOT_ENV in p for p in found)
 
 
 def fake_opencode(tmp_path, monkeypatch):
@@ -747,8 +841,15 @@ CHILD_ENGINE = "child-engine-1"
 DENY_DETAIL = "deny: hook-state-gate.py no edit before EXECUTING"
 
 
+def transcript_call(call, **marks):
+    """The line the gate bridge leaves for a tool call: the call as a ``tool_use``, its input taken out and
+    ``refused`` set once the call was refused."""
+    part = {"type": "tool_use", "id": call, "name": "edit", **marks}
+    return json.dumps({"type": "assistant", "message": {"role": "assistant", "content": [part]}})
+
+
 def child_world(tmp_path, *, link=True, transcript_for=CHILD_ENGINE, gate_refusal=True, export_error=DENY_DETAIL,
-                allowed=True):
+                allowed=True, transcript_marks=None):
     """A finished child on disk: the engine's link of the stage, the child's integration dir with its spawn gate
     log and shadow transcript, and an ``opencode`` that exports the child's session."""
     layout = e2e.Layout(tmp_path / "run")
@@ -771,7 +872,8 @@ def child_world(tmp_path, *, link=True, transcript_for=CHILD_ENGINE, gate_refusa
     if transcript_for:
         path = e2e.opencode_events.shadow_transcript_path(home, transcript_for)
         path.parent.mkdir(parents=True)
-        path.write_text("{}\n", encoding="utf-8")
+        marks = {"input": {}, "refused": True} if transcript_marks is None else transcript_marks
+        path.write_text(transcript_call(denied, **marks) + "\n", encoding="utf-8")
     payload = tmp_path / "export.json"
     part = {"callID": denied, "state": {"status": "error", "error": export_error}}
     payload.write_text(json.dumps({"messages": [{"parts": [part]}]}), encoding="utf-8")
@@ -816,6 +918,15 @@ def test_deny_child_reads_the_error_from_the_childs_session_not_the_gate_log(tmp
     assert e2e._deny_child(layout, env, "root-session", home, [])["status"] == record.FAIL
 
 
+def test_deny_child_needs_the_refusal_in_the_childs_transcript(tmp_path):
+    for marks in ({"input": {"filePath": "x"}}, {"input": {}}, {"input": {"filePath": "x"}, "refused": True}):
+        layout, env, home, rows, _ = child_world(tmp_path / str(len(str(marks))), transcript_marks=marks)
+        step = e2e._deny_child(layout, env, "root-session", home, rows)
+        assert step["status"] == record.FAIL, marks
+        assert any("no refused tool_use" in p for p in step["evidence"]["problems"]), marks
+        assert step["evidence"]["transcript_refused_call"] is False
+
+
 def test_deny_child_fails_when_the_allowed_edit_did_not_happen(tmp_path):
     layout, env, home, rows, _ = child_world(tmp_path, allowed=False)
     step = e2e._deny_child(layout, env, "root-session", home, rows)
@@ -857,13 +968,19 @@ def test_drive_finishes_on_the_roots_own_turns_only():
 
 
 def test_essence_ends_the_user_turn_before_the_approval_ask(tmp_path):
-    layout = e2e.Layout(tmp_path)
+    layout = planted_layout(tmp_path)
     tags = [tag for tag, _ in e2e.root_steps(layout)]
     final = e2e.root_turn_index(layout, e2e.ESSENCE_FINAL_TAG)
-    assert tags.index("essence-delivered") < final < tags.index("approve-question")
-    assert e2e.turn_boundaries(layout) == [final]
-    text = e2e.root_turns(layout)[final]["text"]
+    order_final = e2e.root_turn_index(layout, e2e.ORDER_FINAL_TAG)
+    assert tags.index("order-present") < order_final < tags.index("order-question")
+    assert tags.index("essence-present") < final < tags.index("approve-question")
+    assert "confirm-delivery" not in json.dumps(e2e.root_turns(layout))
+    assert e2e.turn_boundaries(layout) == [order_final, final]
+    turns = e2e.root_turns(layout)
+    assert turns[order_final]["text"] == layout.order_rendering.read_text(encoding="utf-8")
+    text = turns[final]["text"]
     assert text.splitlines()[0] == str(layout.plan)
+    assert layout.essence_rendering.read_text(encoding="utf-8") in text
 
 
 def test_continuation_is_due_only_once_the_root_has_gone_quiet_past_its_text_turn():
@@ -926,7 +1043,7 @@ def test_vcs_clean_ignores_remote_tracking_refs_that_a_sibling_worktree_moves(tm
 
 def test_the_scripted_approval_ask_carries_the_show_full_plan_marker(tmp_path):
     from agentctl import state
-    layout = e2e.Layout(tmp_path)
+    layout = planted_layout(tmp_path)
     turn = dict(e2e.root_steps(layout))["approve-question"]
     options = turn["tool_calls"][0]["arguments"]["questions"][0]["options"]
     assert any(state.SHOW_FULL_PLAN_MARKER in o["label"] for o in options)

@@ -57,9 +57,11 @@ from opencode_probe import core, harness, isolated, record, stub, subject_only, 
 from opencode_probe.adapter import install_inert_shim, shared_a  # noqa: E402
 from opencode_probe.child import shared_c  # noqa: E402
 from agentctl import state  # noqa: E402
+from agentctl.cli_common import EVIDENCE_ROOT_ENV  # noqa: E402
 from lib import opencode_events, opencode_launch, writer_pass  # noqa: E402
 
 PHASE = "e2e"
+ORDER_ANCHOR_STAMP = state.ORDER_AGREEMENT_ANCHOR_STAMP
 STEPS = ("spine", "deny-root", "deny-child", "answer-ledger", "vcs-clean", "ledgers-untouched", "cost-rows")
 TIERS = ("low", "medium", "high")
 TIER_MODEL = {tier: f"e2e-{tier}" for tier in TIERS}
@@ -80,8 +82,8 @@ SESSION_KEYS = ("session", "spawner_session", "root_session_id")
 P6_FIELDS = {"store": ("tokens", "models", "cost"), "schema": ("tokens", "models", "cost"),
              "tokens": ("tokens",), "per-message-model": ("models",),
              "child-session": ("tokens", "models", "cost")}
-GATES_OFF = {"AGENTCTL_LANDING_GATE": "0", "AGENTCTL_WORKSPACE_CLEANUP": "0", "AGENTCTL_CODE_REVIEW": "0",
-             "AGENTCTL_STAGE_REVIEW": "0", "AGENTCTL_TASK_TITLE": "0", writer_pass.OVERRIDE_ENV: "0"}
+GATES_OFF = {"AGENTCTL_LANDING_GATE": "0", "AGENTCTL_CODE_REVIEW": "0", "AGENTCTL_STAGE_REVIEW": "0",
+             "AGENTCTL_TASK_TITLE": "0", writer_pass.OVERRIDE_ENV: "0"}
 ORDER_AGREE_PREFIX = "[order-agree:"
 SHOW_FULL_PLAN = "show the full plan"
 APPROVE_LABEL = "Approve the plan"
@@ -377,6 +379,7 @@ class Layout:
 BEFORE, AFTER = "before", "after"
 CHILD_DENIED_TURN, CHILD_ALLOWED_TURN = 1, 4
 ROOT_DENIED_TAG, ROOT_ALLOWED_TAG = "root-denied", "root-allowed"
+ORDER_FINAL_TAG = "order-final"
 ESSENCE_FINAL_TAG = "essence-final"
 CONTINUE_TEXT = "approved, go on"
 IDLE_QUIET_S = 3.0
@@ -410,13 +413,9 @@ def plan_digest(layout: Layout) -> str:
 
 def root_steps(layout: Layout) -> list[tuple[str, dict]]:
     """The root's scripted track as (tag, turn): the acts the engine demands in the order it demands them."""
-    from agentctl import delivery, state
+    from agentctl import state
 
     cli = layout.cli
-
-    def deliver(kind: str) -> str:
-        return cli("confirm-delivery", f"--kind {kind} --by user --note 'no delivery hook in the throwaway run' "
-                   f"--escape-reason {shlex.quote(delivery.DELIVERY_ESCAPE_REASONS[0])}")
 
     return [
         ("start", _shell(cli("start", "--task e2e --goal 'a throwaway task through the spine' "
@@ -426,7 +425,7 @@ def root_steps(layout: Layout) -> list[tuple[str, dict]]:
         (ROOT_DENIED_TAG, _edit(str(layout.root_denied), BEFORE, AFTER)),
         ("order-review", _shell(cli("plan-review", "--scope order --verdict pass --reviewer thinker"))),
         ("order-present", _shell(cli("present-plan", f"--kind order --rendering-file {layout.order_rendering}"))),
-        ("order-delivered", _shell(deliver("order"))),
+        (ORDER_FINAL_TAG, {"text": ORDER_RENDERING}),
         ("order-question", _question("Is this the order you gave?", "Order", [f"Yes, agreed {layout.marker}", "No"])),
         ("order-agree", _shell(cli("order-agree", "--note 'as stated'"))),
         ("order-raise", _shell(cli("order-raise", "--id R1 --element 'the probe plan meets the substantive grade'"))),
@@ -437,8 +436,7 @@ def root_steps(layout: Layout) -> list[tuple[str, dict]]:
                                                   f"--plan-digest {plan_digest(layout)}"))),
         ("essence-present", _shell(cli("present-plan",
                                        f"--kind essence --rendering-file {layout.essence_rendering}"))),
-        ("essence-delivered", _shell(deliver("essence"))),
-        (ESSENCE_FINAL_TAG, {"text": f"{layout.plan}\n{ESSENCE_HEAD}"}),
+        (ESSENCE_FINAL_TAG, {"text": f"{layout.plan}\n{essence_text(layout.plan)}"}),
         ("approve-question", _question("Approve the plan?", "Plan",
                                       [APPROVE_LABEL, f"{SHOW_FULL_PLAN} {state.SHOW_FULL_PLAN_MARKER}"])),
         ("approve", _shell(cli("approve", "--by user"))),
@@ -711,7 +709,7 @@ def cost_rows_problems(p6: dict, rows: dict, requests, expected: dict | None = N
     leaf_nulled = _null_fields({**p6, "missing": [m for m in p6.get("missing") or [] if m != "child-session"]}) \
         if status == record.ABSENT else set()
     problems = row_count_problems(rows, expected) if expected is not None else []
-    accepted = {"single": [[qualified(t)] for t in JUDGE_TIERS], "spawn": [[TIER_MODEL[SPAWN_TIER]]]}
+    accepted = {"single": [[qualified(t)] for t in JUDGE_TIERS], "spawn": [[qualified(SPAWN_TIER)]]}
     for kind, models in accepted.items():
         for row in rows.get(kind, []):
             problems += _row_problems(kind, row, models, leaf_nulled)
@@ -720,7 +718,7 @@ def cost_rows_problems(p6: dict, rows: dict, requests, expected: dict | None = N
         problems.append("no root row of the run in the scratch quality ledger")
     expected_tokens = stub_usage(requests, TIER_MODEL[ROOT_TIER], root_turns)
     for row in root_rows:
-        problems += _row_problems("quality", row, [[TIER_MODEL[ROOT_TIER]]], nulled)
+        problems += _row_problems("quality", row, [[qualified(ROOT_TIER)]], nulled)
         tokens = row.get("tokens")
         if "tokens" in nulled:
             if tokens is not None and any(v is not None for v in (tokens or {}).values()):
@@ -732,8 +730,8 @@ def cost_rows_problems(p6: dict, rows: dict, requests, expected: dict | None = N
 
 
 def qualified(tier: str) -> str:
-    """The model as a single-call row spells it, ``<provider>/<model>``; the spawn and quality rows read the
-    model id from the session's own messages (``opencode_cost._models``) and carry the bare id."""
+    """The model as every cost row spells it, ``<provider>/<model>``: the single-call, spawn and quality rows
+    share the store's ``providerID/id`` spelling."""
     return f"{STUB_ID}/{TIER_MODEL[tier]}"
 
 
@@ -1193,18 +1191,27 @@ def drive_in_root(real, inert, root, base, started, trees_before, config_before)
                    config_before, trees_before)
 
 
-def spine_problems(state: dict | None, *, timed_out: bool, claude_trace: bool) -> list[str]:
+def spine_problems(state: dict | None, *, timed_out: bool, claude_trace: bool, stamp_source: str | None = None,
+                   run_env: dict | None = None) -> list[str]:
     """Why the run did not carry the task through the spine: read from the engine's own state, the final node
     and the acts that led to it (the order agreed on an ask, the order and the essence presented, the approval,
-    the resolve with its rating), and from the trace a ``claude`` launch would leave."""
+    the resolve with its rating), from the delivery stamps (written by the delivery hook, never by the
+    ``confirm-delivery`` escape), from the environment the run held (no evidence-root override) and from the
+    trace a ``claude`` launch would leave. ``stamp_source`` is the source of the sidecar stamp, the essence's."""
     if state is None:
         return ["no engine state of the root session was found"]
     problems = ["the drive timed out before the root finished"] if timed_out else []
+    if EVIDENCE_ROOT_ENV in (run_env or {}):
+        problems.append(f"the run's environment holds {EVIDENCE_ROOT_ENV}: the evidence root is not the engine's own")
+    if any(isinstance(h, dict) and h.get("event") == "confirm_delivery" for h in state.get("history") or []):
+        problems.append("a delivery was confirmed through the escape, not stamped by the delivery hook")
+    if stamp_source is not None and stamp_source != "hook":
+        problems.append(f"the essence's delivery stamp is sourced {stamp_source!r}, not the delivery hook")
     if state.get("node") != "RESOLVED":
         problems.append(f"the engine node is {state.get('node')!r}, not RESOLVED")
     agreement = state.get("order_agreement") or {}
-    if agreement.get("evidence") != "ask" or not agreement.get("anchor"):
-        problems.append("the order agreement is not confirmed on an ask")
+    if agreement.get("evidence") != "ask" or agreement.get("anchor") != ORDER_ANCHOR_STAMP:
+        problems.append("the order agreement is not confirmed on an ask anchored on the delivery hook's stamp")
     kinds = {p.get("kind") for p in state.get("plan_presentations") or [] if isinstance(p, dict)}
     problems += [f"no {kind} presentation recorded" for kind in ("order", "essence") if kind not in kinds]
     if not (state.get("approval") or {}).get("passed"):
@@ -1233,7 +1240,11 @@ def collect(real, layout, env, root, client, seen, requests_path, integration, c
     state = found[1] if found else None
     requests = read_jsonl(requests_path)
     steps: dict = {}
-    problems = spine_problems(state, timed_out=seen.timed_out, claude_trace=claude_trace(root).exists())
+    from agentctl import delivery
+
+    stamp = delivery.read_stamp(state_file)
+    problems = spine_problems(state, timed_out=seen.timed_out, claude_trace=claude_trace(root).exists(),
+                              stamp_source=stamp.source if stamp else "none", run_env=env)
     steps["spine"] = _step(record.PASS if not problems else (record.UNOBSERVED if seen.timed_out else record.FAIL),
                            {"problems": problems, "engine_node": (state or {}).get("node"),
                             "timed_out": seen.timed_out, "provider": "stub", "install": str(integration),
@@ -1316,6 +1327,24 @@ def child_tool_error(env: dict, home: Path, sessions, wanted_call: str, timeout:
     return None
 
 
+def transcript_refused_call(transcript: Path, wanted_call: str) -> bool:
+    """Whether the shadow transcript holds the call as a ``tool_use`` marked ``refused`` with its input taken
+    out: the transcript's own account of a refusal, apart from the gate log and the tool part's error."""
+    try:
+        lines = Path(transcript).read_text(encoding="utf-8").splitlines()
+    except OSError:
+        return False
+    for line in lines:
+        try:
+            content = (json.loads(line).get("message") or {}).get("content") or []
+        except (ValueError, AttributeError):
+            continue
+        for part in content:
+            if isinstance(part, dict) and part.get("type") == "tool_use" and part.get("id") == wanted_call:
+                return part.get("refused") is True and not part.get("input")
+    return False
+
+
 def _deny_child(layout: Layout, env: dict, session: str, home: Path, spawn_rows) -> dict:
     """The child's denial, from the child's own records: the shadow transcript under the child's engine
     session id (the engine's link of the stage), and the error on its tool part in its own OpenCode session."""
@@ -1336,10 +1365,13 @@ def _deny_child(layout: Layout, env: dict, session: str, home: Path, spawn_rows)
         problems.append(f"the engine holds no child session link for stage {CHILD_STAGE}")
     elif not transcript.is_file():
         problems.append(f"no shadow transcript {transcript.name} for the child's engine session")
+    elif not transcript_refused_call(transcript, denied):
+        problems.append(f"the child's shadow transcript holds no refused tool_use for {denied}")
     if not allowed:
         problems.append("the child's allowed edit did not take effect")
     transcripts = sorted(p.name for p in (home / "state" / "transcripts").glob("*.jsonl"))
     evidence = {**verdict, "allowed_edit_took_effect": allowed, "child_engine_session": engine_id,
+                "transcript_refused_call": bool(transcript and transcript_refused_call(transcript, denied)),
                 "transcripts": transcripts, "child_sessions": child_sessions, "problems": problems}
     status = verdict["status"]
     if status == record.PASS and problems:
