@@ -466,6 +466,55 @@ class TestResume:
             "BEHAVIOUR: a withdrawn start left a difficulty open at CLASSIFIED")
         assert [d["uid"] for d in state.closed_difficulties] == [before.difficulty.uid]
 
+    def test_an_escalation_filed_by_a_withdrawn_start_is_still_an_orphan_and_is_adopted(
+            self, resume_world, tmp_path, monkeypatch):
+        """The child routed its difficulty to the parent's norm and the parent has not adopted it
+        when the start is withdrawn, which files the record: the parent's orphan gate and
+        `adopt-escalation` still see it; once adopted it is no orphan and is not adopted twice."""
+        home, workdir, first, child_store = started_child(monkeypatch, tmp_path)
+        child = first.child
+        assert cli.cmd_next_stage(ns(session=child), store=child_store).ok
+        cli.cmd_record_result(ns(session=child, status="failed", actual="boom"), store=child_store)
+        cli.cmd_declare(ns(session=child, expected="e", actual="a", mismatch="m"), store=child_store)
+        cli.cmd_investigate(ns(session=child, localized_expectation="le", localized_actual="la",
+                               hypotheses=["h1", "h2"]), store=child_store)
+        returned = cli.cmd_critique(ns(
+            session=child, functional_ground="fg", replanning_task="rt", failure_address="normative",
+            norm_targets=["parent"], cause_category="implementation_defect", machinery_induced="false",
+            mechanism="none", functional_place="verification"), store=child_store)
+        assert returned.marker == "REPLAN", returned
+        uid = child_store.load(child).difficulty.uid
+        parent_changes_the_subplan(child_store)
+        dispatch(monkeypatch, home, workdir)
+        withdrawn = child_store.load(child)
+        assert withdrawn.difficulty is None and [d["uid"] for d in withdrawn.closed_difficulties] == [uid]
+
+        parent_store = FileStateStore(reuse._state_dir(home))
+        parent = parent_store.load(reuse.PARENT)
+        orphans = gates.escalation_orphans(parent, [withdrawn])
+        assert [(o["child_session"], o["child_uid"]) for o in orphans] == [(child, uid)], (
+            "BEHAVIOUR: a withdrawn start hid an unadopted escalation from the orphan gate")
+        verified, reason = cli_common._verify_child_escalation(parent, parent.stage(1), child, withdrawn)
+        assert verified is not None and verified["child_uid"] == uid, reason
+        parent.difficulty = state_mod.Difficulty(escalated_from={
+            "child_session": child, "child_uid": uid, "norm_digest": verified["norm_digest"]})
+        assert gates.escalation_orphans(parent, [withdrawn]) == []
+        assert gates.child_escalations(parent.stage(1), withdrawn, parent)[0] == []
+
+    def test_a_closed_record_the_parent_adopted_or_that_never_escalated_is_not_an_orphan(
+            self, resume_world, tmp_path, monkeypatch):
+        home, workdir, first, child_store = started_child(monkeypatch, tmp_path)
+        child = first.child
+        assert cli.cmd_next_stage(ns(session=child), store=child_store).ok
+        cli.cmd_record_result(ns(session=child, status="failed", actual="boom"), store=child_store)
+        cli.cmd_declare(ns(session=child, expected="e", actual="a", mismatch="m"), store=child_store)
+        parent_changes_the_subplan(child_store)
+        dispatch(monkeypatch, home, workdir)
+        withdrawn = child_store.load(child)
+        assert [d["uid"] for d in withdrawn.closed_difficulties] and withdrawn.difficulty is None
+        parent = FileStateStore(reuse._state_dir(home)).load(reuse.PARENT)
+        assert gates.escalation_orphans(parent, [withdrawn]) == []
+
     def test_a_resume_under_the_same_block_keeps_the_start_and_says_execute(
             self, resume_world, tmp_path, monkeypatch):
         home, workdir, first, child_store = started_child(monkeypatch, tmp_path)
@@ -544,6 +593,21 @@ class TestOnlyTheExecutorIsHanded:
         child_store = reuse._start_child_engine(monkeypatch, home, spawned.spawned)
         assert not norm_handoff.started_approved(child_store.load(spawned.child))
         assert child_store.load(spawned.child).node == Node.CLASSIFIED.value
+
+    def test_a_session_scoped_spawn_naming_no_stage_is_unlinked_and_never_starts_a_child(
+            self, resume_world, tmp_path, monkeypatch):
+        """`--session` without `--stage-index` names no stage, so no handoff record (and no
+        sub-plan block) is built: the child is not linked and the start rule is never reached,
+        not on the first spawn and not on a re-dispatch of the same shape."""
+        home, workdir = tmp_path / "home", tmp_path / "work"
+        hold_subplan(reuse._parent_session(home), reuse.PARENT)
+        for _ in range(2):
+            spawned = reuse._spawn(monkeypatch, home, workdir, stage_index=None)
+            assert HANDOFF_ENV not in spawned.env and reuse.OWN_ENV not in spawned.env
+            assert EXECUTE_BRIEF not in reuse._load_spawn().assembled_prompt(
+                reuse._spawn_argv(home, workdir, None))
+        assert norm_handoff.read_child_session(
+            reuse._state_dir(home), reuse.PARENT, reuse.STAGE) is None
 
     def test_the_executors_work_spawn_still_gets_both(self, resume_world, tmp_path, monkeypatch):
         home, workdir = tmp_path / "home", tmp_path / "work"
@@ -664,7 +728,7 @@ class TestOnlyTheExecutorIsHanded:
 
 import dataclasses  # noqa: E402
 
-from agentctl import cli_condition, gates, task_accumulator  # noqa: E402
+from agentctl import cli_common, cli_condition, gates, task_accumulator  # noqa: E402
 from agentctl.config import Thresholds  # noqa: E402
 from agentctl.dispatch import RunResult  # noqa: E402
 from agentctl.state import condition_decide_marker  # noqa: E402
@@ -853,7 +917,8 @@ class TestDepartures:
                              session_id=DEP_CHILD, now=None)
         routed = world.replan()
         assert not routed.ok and routed.marker == "REPLAN", routed
-        assert routed.data["norm_mismatch"] is True and norm_handoff.ROUTE_TO_PARENT in routed.detail
+        assert routed.data["norm_mismatch"] is True
+        assert norm_handoff.route_to_parent(world.state()) in routed.detail
         assert world.state().node == Node.DIAGNOSING.value
 
 
@@ -882,7 +947,7 @@ def test_departure_leaving_order_routed_to_parent(departure, departing):
     routed = world.replan(plan=world.plan(f"{departure}.toml", text))
     assert not routed.ok and routed.marker == "REPLAN", routed
     assert routed.data["norm_mismatch"] is True and routed.data["parent_session"] == DEP_PARENT
-    assert norm_handoff.ROUTE_TO_PARENT in routed.detail
+    assert norm_handoff.route_to_parent(world.state()) in routed.detail
     assert routed.detail.startswith("the plan departs from the order this session was handed")
     expected_reason = {
         "no_parent_norm": gates.PARENT_NORM_DIGEST_MISMATCH,
@@ -1011,7 +1076,7 @@ def test_the_marker_alone_reaches_the_parent_as_a_plain_replan_proposal(departin
     state = world.store.load(DEP_PARENT)
     assert state.node == Node.EXECUTING.value and state.difficulty is None
     assert len(world.parent_rows("norm_mismatch_unverified")) == 1
-    assert "plain replan proposal" in norm_handoff.ROUTE_TO_PARENT
+    assert "plain replan proposal" in norm_handoff.route_to_parent(world.state())
 
 
 def test_a_condition_break_refusal_ends_the_child_with_replan_naming_the_objection(
@@ -1129,6 +1194,128 @@ def test_the_since_user_backstop_is_named_beside_it_on_a_started_child(departing
     assert f"replans_since_user_decision is {backstop}" in routed.detail
     assert norm_handoff.STARTED_NO_METHOD_APPROVAL in routed.detail
     assert "does not load" not in routed.detail
+
+
+# --- the routed refusal names the way on from the node and difficulty it is run in --------------
+
+_CYCLE = ("record-result", "declare", "investigate")
+
+
+def _cycle_step(world, step: str) -> None:
+    store = world.store
+    if step == "record-result":
+        cli.cmd_record_result(ns(session=DEP_CHILD, status="failed", actual="boom"), store=store)
+        assert world.state().node == Node.DIAGNOSING.value
+    elif step == "declare":
+        assert cli.cmd_declare(ns(session=DEP_CHILD, expected="e", actual="a", mismatch="m"),
+                               store=store).ok
+    else:
+        assert cli.cmd_investigate(ns(session=DEP_CHILD, localized_expectation="le",
+                                      localized_actual="la", hypotheses=["h1", "h2"]), store=store).ok
+
+
+def _outside_plan(world) -> str:
+    return world.plan(_OUTSIDE_PLAN, _spliced(final_checks=((PARENT_CHECK, 0),)))
+
+
+def test_a_routed_departure_from_executing_names_a_way_that_is_walked(departing, venued_fixtures_dir):
+    """At EXECUTING `critique` is refused, so the refusal does not tell the child to run it: it names
+    the failed stage result that opens the cycle, and walking that verifies at the parent."""
+    world = departing(real_parent=venued_fixtures_dir)
+    assert cli.cmd_next_stage(ns(session=DEP_CHILD), store=world.store).ok
+    before = _snapshot(world.state())
+    routed = world.replan(plan=_outside_plan(world))
+    assert not routed.ok and routed.marker == "REPLAN" and world.state().node == Node.EXECUTING.value
+    assert _snapshot(world.state()) == before
+    assert f"`{norm_handoff.RESULT_VERBS[0]} --status failed`" in routed.detail, routed.detail
+    assert "again" not in routed.detail
+    for step in _CYCLE:
+        _cycle_step(world, step)
+    returned = world.critique_parent_norm()
+    assert returned.ok and returned.marker == "REPLAN", returned
+    verified = world.dispatch_parent()
+    assert verified.data.get("norm_mismatch") is not None, verified
+    assert world.parent_rows("norm_mismatch") and not world.parent_rows("norm_mismatch_unverified")
+
+
+@pytest.mark.parametrize("upto,names", [
+    ("record-result", ("declare", "investigate")), ("declare", ("investigate",)), ("investigate", ())])
+def test_a_routed_departure_in_a_partial_cycle_names_the_verbs_still_owed_and_they_are_walked(
+        upto, names, departing, venued_fixtures_dir):
+    world = departing(real_parent=venued_fixtures_dir)
+    assert cli.cmd_next_stage(ns(session=DEP_CHILD), store=world.store).ok
+    for step in _CYCLE[:_CYCLE.index(upto) + 1]:
+        _cycle_step(world, step)
+    routed = world.replan(plan=_outside_plan(world))
+    assert not routed.ok and routed.marker == "REPLAN" and world.state().node == Node.DIAGNOSING.value
+    assert "again" not in routed.detail
+    for verb in names:
+        assert f"`{verb}`" in routed.detail, (verb, routed.detail)
+    assert norm_handoff.PARENT_NORM_CRITIQUE in routed.detail
+    for step in _CYCLE[_CYCLE.index(upto) + 1:]:
+        _cycle_step(world, step)
+    assert world.critique_parent_norm().marker == "REPLAN"
+    assert world.dispatch_parent().data.get("norm_mismatch") is not None
+
+
+def test_a_routed_departure_after_a_parent_norm_critique_says_to_end_with_the_marker(departing):
+    world = departing()
+    world.fail(address="normative", norm_targets=["parent"])
+    routed = world.replan(plan=_outside_plan(world))
+    assert not routed.ok and routed.marker == "REPLAN"
+    assert "already names the parent's norm" in routed.detail
+    assert f"`{norm_handoff.DEPARTURE_VERBS[2]}` again" not in routed.detail
+
+
+# --- a refusal after the parent-norm critique agrees with the critique ---------------------------
+
+def test_a_plan_path_refusal_after_a_parent_norm_critique_ends_with_the_marker_not_a_planless_replan(
+        departing):
+    """The critique said to end with `REPLAN:`; a plan-less replan of that record is refused, so the
+    refusal of `plan` and `classify` must not name it."""
+    world = departing()
+    world.fail(address="normative", norm_targets=["parent"])
+    for verb in ("plan", "classify"):
+        refused = plan_verb_call(world.store, DEP_CHILD, verb)
+        assert not refused.ok, (verb, refused)
+        assert f"end the session with `{norm_handoff.LEAVE_ORDER_MARKER}`" in refused.detail
+        assert "with no `--plan`" not in refused.detail and norm_handoff.NORMALIZE_VERB not in refused.detail
+    planless = world.replan()
+    assert not planless.ok and "edits no norm" in planless.detail, "the clause names an act that works"
+
+
+def test_a_plan_path_refusal_at_resolution_names_the_completed_return(
+        store, venued_fixtures_dir, monkeypatch):
+    child_start(store, monkeypatch, handoff_record(venued_fixtures_dir))
+    assert cli.cmd_next_stage(ns(session="asp-child"), store=store).ok
+    assert cli.cmd_record_result(ns(
+        session="asp-child", status="passed", actual="ok", control="reviewed: ok",
+        observation=STAGE_OBSERVATIONS[0]), store=store).ok
+    assert cli.cmd_verify_final(ns(session="asp-child"), store=store).ok
+    assert store.load("asp-child").node == Node.RESOLUTION.value
+    for verb in ("plan", "classify"):
+        refused = plan_verb_call(store, "asp-child", verb)
+        assert not refused.ok and "return `COMPLETED:`" in refused.detail, refused.detail
+        assert f"`{norm_handoff.START_VERB}`" not in refused.detail
+
+
+# --- a replan --plan that names a condition break says it was not recorded ------------------------
+
+@pytest.mark.parametrize("plan_kind", ["in_order", "outside"])
+def test_a_replan_plan_naming_a_condition_break_says_it_was_not_recorded_and_the_planless_one_raises_it(
+        plan_kind, departing):
+    world = departing(conditions=(_CONDITION,))
+    world.fail()
+    plan = world.in_order if plan_kind == "in_order" else _outside_plan(world)
+    before = _snapshot(world.state())
+    refused = world.replan(plan=plan, breaks=["B1"])
+    assert not refused.ok and "`--breaks-condition` `B1` was not recorded" in refused.detail, refused
+    assert _snapshot(world.state()) == before, "a refused plan recorded an objection"
+    raised = world.replan(breaks=["B1"])
+    assert not raised.ok and "cannot be broken until" in raised.detail, raised
+    assert raised.data["objections"]
+    plain = world.replan(plan=plan)
+    assert "was not recorded" not in plain.detail, "a plan naming no condition got the note"
 
 
 # --- the refusal of a plan-path verb names the verb its node accepts -----------------------------

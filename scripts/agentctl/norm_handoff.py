@@ -283,11 +283,53 @@ _STARTED_PREFIX = {
 _STARTED_PREFIX["submit-plan"] = _STARTED_PREFIX["plan"]
 _STARTED_COURSE = (f". To change course inside the approved order run `{'`, `'.join(DEPARTURE_VERBS)}`; "
                    f"to leave the order end the session with `{LEAVE_ORDER_MARKER}`")
-ROUTE_TO_PARENT = (f"this session cannot decide it: record the mismatch with {PARENT_NORM_CRITIQUE} "
-                   f"(the difficulty is open: run `{DEPARTURE_VERBS[2]}` again with the cause flags "
-                   f"you gave), then end the session with `{LEAVE_ORDER_MARKER}` -- the parent's "
-                   "dispatch verifies that record and opens its own difficulty; without it the parent "
-                   "receives the marker as a plain replan proposal")
+_PLAIN_PROPOSAL = "the parent receives the marker as a plain replan proposal"
+_PARENT_VERIFIES = "the parent's dispatch verifies that record and opens its own difficulty"
+
+
+def names_parent_norm(state) -> bool:
+    """Whether the open difficulty's critique already records that the fault is in the parent's norm."""
+    from . import gates
+    difficulty = getattr(state, "difficulty", None)
+    return bool(difficulty is not None and difficulty.critique is not None and any(
+        target.get("kind") == gates.NORM_TARGET_KIND_PARENT for target in difficulty.norm_targets))
+
+
+def route_to_parent(state) -> str:
+    """What a started session does to hand a decision that is not its own to the parent, read from
+    its node and difficulty record: the critique naming the parent's norm is a verb of the
+    difficulty cycle, which only DIAGNOSING accepts, so the act named has to start where the
+    session is (`critique` out of EXECUTING, or before `declare` and `investigate`, is refused)."""
+    mark = f"end the session with `{LEAVE_ORDER_MARKER}`"
+    node = getattr(state, "node", None)
+    if node != "DIAGNOSING":
+        cycle = ""
+        if node == "EXECUTING" and state.active_stage() is not None:
+            cycle = (f"; to hand the parent a record it can verify, the cycle opens on a failed stage: "
+                     f"run `{RESULT_VERBS[0]} --status failed`, then `{DEPARTURE_VERBS[0]}`, "
+                     f"`{DEPARTURE_VERBS[1]}` and {PARENT_NORM_CRITIQUE}, and then {mark} -- "
+                     f"{_PARENT_VERIFIES}")
+        return f"this session cannot decide it: {mark} -- {_PLAIN_PROPOSAL}{cycle}"
+    if names_parent_norm(state):
+        return (f"this session cannot decide it: your critique already names the parent's norm: "
+                f"{mark} -- {_PARENT_VERIFIES}")
+    difficulty = state.difficulty
+    if difficulty is None or difficulty.declaration is None:
+        steps = (DEPARTURE_VERBS[0], DEPARTURE_VERBS[1])
+    elif difficulty.investigation is None:
+        steps = (DEPARTURE_VERBS[1],)
+    else:
+        steps = ()
+    if steps:
+        record = ("record the mismatch: run " + ", then ".join(f"`{v}`" for v in steps)
+                  + f", then {PARENT_NORM_CRITIQUE}")
+    elif difficulty.critique is None:
+        record = f"record the mismatch with {PARENT_NORM_CRITIQUE}"
+    else:
+        record = (f"record the mismatch with {PARENT_NORM_CRITIQUE} (the difficulty is open: run "
+                  f"`{DEPARTURE_VERBS[2]}` again with the cause flags you gave)")
+    return (f"this session cannot decide it: {record}, then {mark} -- {_PARENT_VERIFIES}; without "
+            f"it {_PLAIN_PROPOSAL}")
 RETURN_FOR_DECISION = (
     f"this session cannot wait for the decision: end it with `{LEAVE_ORDER_MARKER}` naming the "
     "condition and the objection id above -- the parent receives it as a plain replan proposal, "
@@ -301,6 +343,15 @@ STARTED_PLAN_IN_ORDER = ("this session started on the sub-plan the user approved
                          "replace; the plan you gave stays inside the handed order, its check and its "
                          f"grants, so correct the course without it: after the difficulty cycle run "
                          f"`{DEPARTURE_VERBS[3]}` with no `--plan`, which the session approves itself")
+
+
+def condition_not_recorded(ids) -> str:
+    """The sentence a refusal of `replan --plan` adds when the call named `--breaks-condition`:
+    the refusal returns before the objection gate, so the condition break was not raised."""
+    named = ", ".join(f"`{i}`" for i in ids)
+    return (f"`--breaks-condition` {named} was not recorded by this refusal: only the plan-less "
+            f"`{DEPARTURE_VERBS[3]} --breaks-condition ...` raises the objection that the level which "
+            "set the condition decides")
 
 
 def started_next_clause(state) -> str:
@@ -319,10 +370,15 @@ def started_next_clause(state) -> str:
             return f"run `{DEPARTURE_VERBS[1]}`"
         if difficulty.critique is None:
             return f"run `{DEPARTURE_VERBS[2]}`"
+        if names_parent_norm(state):
+            return (f"end the session with `{LEAVE_ORDER_MARKER}` (your critique names the parent's "
+                    "norm, which this session cannot edit: the parent's dispatch verifies it)")
         normalization = difficulty.normalization
         if normalization is None or not (normalization.factor or "").strip():
             return f"run `{NORMALIZE_VERB}`, then `{DEPARTURE_VERBS[3]}` with no `--plan`"
         return f"run `{DEPARTURE_VERBS[3]}` with no `--plan`"
+    if node == "RESOLUTION":
+        return "the stage is closed: return `COMPLETED:`"
     return _STARTED_CONTINUE
 
 

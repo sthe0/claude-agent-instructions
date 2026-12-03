@@ -3888,7 +3888,7 @@ def _verify_child_escalation(
         return None, (f"child {child_id} is not linked to stage {stage.index} of this session "
                       f"(parent_session={link.get('parent_session')!r}, "
                       f"stage_index={link.get('stage_index')!r})")
-    found, reason = gates.child_escalations(stage, child)
+    found, reason = gates.child_escalations(stage, child, state)
     if not found:
         return None, f"child {child_id} {reason}"
     unadopted = [e for e in found

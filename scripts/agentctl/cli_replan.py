@@ -270,7 +270,7 @@ def _routed_to_parent(state: SessionState, reason: str, **data) -> Directive:
     linked child's fire. Nothing is written: the parent's dispatch reads the child's own record."""
     link = state.parent_link or {}
     return Directive(
-        False, state.node, "norm_mismatch", f"{reason}; {norm_handoff.ROUTE_TO_PARENT}",
+        False, state.node, "norm_mismatch", f"{reason}; {norm_handoff.route_to_parent(state)}",
         marker="REPLAN",
         data={"blockers": [reason], "reason": reason, "norm_mismatch": True,
               "parent_session": link.get("parent_session"), "stage_index": link.get("stage_index"),
@@ -2047,11 +2047,13 @@ def _replan_started_with_plan(ctx: _ReplanContext) -> Directive:
     except (OSError, PlanError) as exc:
         return Directive(False, state.node, "replan", f"the plan {args.plan} does not load: {exc}")
     boundary = _autonomy_for(state, doc, against_handoff=True)
+    unrecorded = list(dict.fromkeys(getattr(args, "breaks_condition", None) or ()))
+    note = f"; {norm_handoff.condition_not_recorded(unrecorded)}" if unrecorded else ""
     if boundary["eligible"]:
-        return Directive(False, state.node, "replan", norm_handoff.STARTED_PLAN_IN_ORDER)
+        return Directive(False, state.node, "replan", norm_handoff.STARTED_PLAN_IN_ORDER + note)
     return _routed_to_parent(
         state, "the plan departs from the order this session was handed: "
-        + "; ".join(boundary["reason_texts"]),
+        + "; ".join(boundary["reason_texts"]) + note,
         departure=list(boundary["reasons"]),
         extra_resources=[r["name"] for r in boundary["extra_resources"]])
 

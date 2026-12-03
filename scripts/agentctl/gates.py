@@ -1252,21 +1252,21 @@ def verify_escalation_record(stage, rec) -> tuple[dict | None, str]:
     predicate behind the dispatch route, `adopt-escalation` and the `escalation_orphans` gate,
     so what the gate lists is exactly what the command adopts."""
     current = stage_norm_digest(stage)
-    targets = [t for t in rec.norm_targets
+    targets = [t for t in rec_field(rec, "norm_targets") or []
                if t.get("target") == NORM_TARGET_PARENT and t.get("kind") == NORM_TARGET_KIND_PARENT]
     if not targets:
         return None, "names no parent norm target"
-    if not rec.escalated_to:
+    if not rec_field(rec, "escalated_to"):
         return None, "carries no escalated_to link"
     if not any(t.get("baseline") == current for t in targets):
         return None, (f"parent norm target is stale: its baseline is not stage "
                       f"{stage.index}'s current norm digest")
-    decl = rec.declaration
-    if decl is None or not all((getattr(decl, f) or "").strip()
+    decl = rec_field(rec, "declaration")
+    if decl is None or not all((rec_field(decl, f) or "").strip()
                                for f in ("expected", "actual", "mismatch")):
         return None, "declaration lacks expected, actual or mismatch"
     decl = _stating_declaration(rec) or decl
-    return {"child_uid": rec.uid, "stage_index": stage.index, "norm_digest": current,
+    return {"child_uid": rec_field(rec, "uid"), "stage_index": stage.index, "norm_digest": current,
             "declaration": {f: rec_field(decl, f) for f in ("expected", "actual", "mismatch")}}, ""
 
 
@@ -1282,13 +1282,25 @@ def _stating_declaration(rec):
     return None
 
 
-def child_escalations(stage, child: SessionState) -> tuple[list[dict], str]:
+def child_escalations(stage, child: SessionState,
+                      parent_state: SessionState | None = None) -> tuple[list[dict], str]:
     """The verified escalations among `child`'s live difficulty records (the open one first,
     then the suspended ancestors, innermost first), each as `verify_escalation_record`
     returns it plus `child_session`; with none, `([], reason)` naming the first record's
     refusal. A suspended record is a legitimate escalation: the child opened a new
-    difficulty over it after routing it to the parent's norm."""
+    difficulty over it after routing it to the parent's norm.
+
+    With `parent_state`, a record the child has filed in `closed_difficulties` also counts
+    while that session holds no counterpart for it: a withdrawn start files the open record
+    there (`refresh_resumed_child_link`), and an escalation the parent never adopted must not
+    vanish from the parent's view with it. An adopted one is the parent's own difficulty and
+    is not read again."""
     live = [r for r in (child.difficulty, *reversed(child.difficulty_stack)) if r is not None]
+    if parent_state is not None:
+        live += [r for r in reversed(child.closed_difficulties)
+                 if rec_field(r, "escalated_to")
+                 and escalation_counterpart(parent_state, rec_field(r, "uid"),
+                                            child.session_id) is None]
     if not live:
         return [], "holds no open difficulty"
     found: list[dict] = []
@@ -1317,7 +1329,7 @@ def escalation_orphans(state: SessionState, children) -> list[dict]:
             stage = state.stage(link.get("stage_index"))
         except KeyError:
             continue
-        found, _ = child_escalations(stage, child)
+        found, _ = child_escalations(stage, child, state)
         orphans.extend({k: v for k, v in e.items() if k != "declaration"} for e in found
                        if escalation_counterpart(state, e["child_uid"], child.session_id) is None)
     return orphans
