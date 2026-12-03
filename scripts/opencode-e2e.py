@@ -56,6 +56,7 @@ if str(SCRIPTS) not in sys.path:
 from opencode_probe import core, harness, isolated, record, stub, subject_only, userconfig  # noqa: E402
 from opencode_probe.adapter import install_inert_shim, shared_a  # noqa: E402
 from opencode_probe.child import shared_c  # noqa: E402
+from agentctl import state  # noqa: E402
 from lib import opencode_events, opencode_launch, writer_pass  # noqa: E402
 
 PHASE = "e2e"
@@ -84,7 +85,7 @@ GATES_OFF = {"AGENTCTL_LANDING_GATE": "0", "AGENTCTL_WORKSPACE_CLEANUP": "0", "A
 ORDER_AGREE_PREFIX = "[order-agree:"
 SHOW_FULL_PLAN = "show the full plan"
 APPROVE_LABEL = "Approve the plan"
-RATING_LABEL = "5 - the task is resolved"
+RATING_LABEL = f"5 - the task is resolved {state.RESOLUTION_ASK_MARKER}"
 CHILD_HOME_DIR = "child-home"
 CHILD_STAGE, RATING = 2, 5
 NOT_COMPARED = ("team, org and project trees have no org-neutral name in Core: only the delivery worktree and "
@@ -379,8 +380,6 @@ ROOT_DENIED_TAG, ROOT_ALLOWED_TAG = "root-denied", "root-allowed"
 ESSENCE_FINAL_TAG = "essence-final"
 CONTINUE_TEXT = "approved, go on"
 IDLE_QUIET_S = 3.0
-ASK_UNVERIFIABLE = ("the resolution ask gate reads a Claude transcript and an OpenCode root writes none; "
-                    "the ask is in the answer ledger")
 ORDER_RENDERING = "The order, as I understand it.\n\n[R1] the probe plan meets the substantive grade.\n"
 ESSENCE_HEAD = ("The plan, in essence: one in-thread stage and one spawned stage.\n"
                 "[order-exempt: detected host is not claude]\n"
@@ -458,9 +457,9 @@ def root_steps(layout: Layout) -> list[tuple[str, dict]]:
         ("experience-search", _shell(cli("plugin-record", "--plugin experience --phase searched"))),
         ("experience-skip", _shell(cli("plugin-record", "--plugin experience --phase skipped "
                                                         "--note 'a throwaway task leaves no experience leaf'"))),
-        ("resolution-question", _question("[resolution-ask] Is the task resolved?", "Resolution",
+        ("resolution-question", _question("Is the task resolved?", "Resolution",
                                           [RATING_LABEL, "No"])),
-        ("resolve", _shell(cli("resolve", f"--by user --quality {RATING} --resolution-ask-unverifiable {shlex.quote(ASK_UNVERIFIABLE)}"))),
+        ("resolve", _shell(cli("resolve", f"--by user --quality {RATING}"))),
         ("done", {"text": "e2e root done"}),
     ]
 
@@ -662,10 +661,13 @@ def p6_state(state: Path | None = None, probe_dir: Path = core.PROBE_DIR) -> dic
         return {"status": None, "missing": []}
 
 
-def stub_usage(requests, model: str) -> dict:
+def stub_usage(requests, model: str, turns: int | None = None) -> dict:
     """The usage the stub reported for the model's scripted turns: a fixed amount per request that carried
-    tools (a tool-less request is the title call, which consumes no turn and is not the session's own)."""
+    tools (a tool-less request is the title call, which consumes no turn and is not the session's own). With
+    ``turns`` only the first that many count: a quality row is written when the resolve runs, so the turns
+    the root takes after it are not in the row."""
     n = sum(1 for r in requests if r.get("model") == model and r.get("tools"))
+    n = n if turns is None else min(n, turns)
     return {"input": STUB_INPUT_TOKENS * n, "output": STUB_OUTPUT_TOKENS * n}
 
 
@@ -696,10 +698,12 @@ def row_count_problems(rows: dict, expected: dict) -> list[str]:
     return problems
 
 
-def cost_rows_problems(p6: dict, rows: dict, requests, expected: dict | None = None) -> list[str]:
-    """Every row on host opencode with its tier's stub id; the root rows' tokens equal the stub's usage or are
-    null (never 0) for what P6 reports missing; no cost field equals 0; with ``expected`` the rows match the
-    engine's records of the run one to one."""
+def cost_rows_problems(p6: dict, rows: dict, requests, expected: dict | None = None,
+                       root_turns: int | None = None) -> list[str]:
+    """Every row on host opencode with its tier's stub id; the root rows' tokens equal the stub's usage of the
+    root's first ``root_turns`` turns (all of them when None) or are null (never 0) for what P6 reports
+    missing; no cost field equals 0; with ``expected`` the rows match the engine's records of the run one to
+    one."""
     status = p6.get("status")
     if status not in (record.PASS, record.ABSENT):
         return [f"the mechanisms record's P6 status is {status!r}: no basis to judge the token fields"]
@@ -707,16 +711,16 @@ def cost_rows_problems(p6: dict, rows: dict, requests, expected: dict | None = N
     leaf_nulled = _null_fields({**p6, "missing": [m for m in p6.get("missing") or [] if m != "child-session"]}) \
         if status == record.ABSENT else set()
     problems = row_count_problems(rows, expected) if expected is not None else []
-    accepted = {"single": [[qualified(t)] for t in JUDGE_TIERS], "spawn": [[qualified(SPAWN_TIER)]]}
+    accepted = {"single": [[qualified(t)] for t in JUDGE_TIERS], "spawn": [[TIER_MODEL[SPAWN_TIER]]]}
     for kind, models in accepted.items():
         for row in rows.get(kind, []):
             problems += _row_problems(kind, row, models, leaf_nulled)
     root_rows = rows.get("quality", [])
     if not root_rows:
         problems.append("no root row of the run in the scratch quality ledger")
-    expected_tokens = stub_usage(requests, TIER_MODEL[ROOT_TIER])
+    expected_tokens = stub_usage(requests, TIER_MODEL[ROOT_TIER], root_turns)
     for row in root_rows:
-        problems += _row_problems("quality", row, [[qualified(ROOT_TIER)]], nulled)
+        problems += _row_problems("quality", row, [[TIER_MODEL[ROOT_TIER]]], nulled)
         tokens = row.get("tokens")
         if "tokens" in nulled:
             if tokens is not None and any(v is not None for v in (tokens or {}).values()):
@@ -728,8 +732,16 @@ def cost_rows_problems(p6: dict, rows: dict, requests, expected: dict | None = N
 
 
 def qualified(tier: str) -> str:
-    """The model as the OpenCode store and so the ledger rows spell it: ``<provider>/<model>``."""
+    """The model as a single-call row spells it, ``<provider>/<model>``; the spawn and quality rows read the
+    model id from the session's own messages (``opencode_cost._models``) and carry the bare id."""
     return f"{STUB_ID}/{TIER_MODEL[tier]}"
+
+
+def root_turns_through_resolve(layout: "Layout") -> int:
+    """How many scripted root turns the quality row can hold: those up to and including the one that runs the
+    resolve, which writes the row."""
+    tags = [tag for tag, _ in root_steps(layout)]
+    return tags.index("resolve") + 1
 
 
 def single_call_requests(requests) -> list[dict]:
@@ -1248,7 +1260,8 @@ def collect(real, layout, env, root, client, seen, requests_path, integration, c
     resolved = any(isinstance(h, dict) and h.get("event") == "resolve" for h in (state or {}).get("history") or [])
     expected = expected_calls(len(child_links(state_file.parent, session)), resolved,
                               len(single_call_requests(requests)))
-    cost_problems = cost_rows_problems(p6, scratch, requests, expected)
+    cost_problems = cost_rows_problems(p6, scratch, requests, expected,
+                                       root_turns=root_turns_through_resolve(layout))
     steps["cost-rows"] = _step(record.PASS if not cost_problems else record.FAIL,
                                {"problems": cost_problems, "p6": p6, "provider": "stub", "expected": expected,
                                 "rows": {k: len(v) for k, v in scratch.items()}})

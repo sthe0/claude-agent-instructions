@@ -109,6 +109,18 @@ def test_pin_current_hash_set(tmp_path):
     assert e2e.e2e_hash(fake) != before
 
 
+def test_resolution_ask_carries_the_marker_in_an_option_and_resolve_needs_no_escape(tmp_path):
+    from agentctl import state
+    from lib import transcript_turns
+
+    steps = dict(e2e.root_steps(e2e.Layout(tmp_path)))
+    ask = steps["resolution-question"]["tool_calls"][0]["arguments"]
+    assert transcript_turns.has_marker_option(ask, state.RESOLUTION_ASK_MARKER)
+    assert state.RESOLUTION_ASK_MARKER not in ask["questions"][0]["question"]
+    resolve = steps["resolve"]["tool_calls"][0]["arguments"]["command"]
+    assert "--resolution-ask-unverifiable" not in resolve
+
+
 def test_scenario_tracks_per_model_id(tmp_path):
     layout = e2e.Layout(tmp_path)
     models = e2e.build_scenario(layout)["models"]
@@ -292,9 +304,9 @@ def test_ledgers_untouched_by_session_id(tmp_path):
 def tier_rows(*, root_tokens=USAGE, root_models=None, spawn_models=None, single_models=None, host="opencode",
               root_cost=None, spawn_cost=None):
     return {
-        "quality": [ledger_row(session="e", models=[qualified(ROOT_ID)] if root_models is None else root_models,
+        "quality": [ledger_row(session="e", models=[ROOT_ID] if root_models is None else root_models,
                                tokens=root_tokens, root_cost_usd=root_cost)],
-        "spawn": [ledger_row(spawner_session="e", models=[qualified(SPAWN_ID)] if spawn_models is None else spawn_models,
+        "spawn": [ledger_row(spawner_session="e", models=[SPAWN_ID] if spawn_models is None else spawn_models,
                              cost_usd=spawn_cost)],
         "single": [ledger_row(session="e", models=[qualified(SINGLE_ID)] if single_models is None else single_models,
                               cost_usd=None)],
@@ -311,8 +323,21 @@ REQUESTS = [{"model": ROOT_ID, "tools": ["shell"]}, {"model": ROOT_ID, "tools": 
 P6_PASS = {"status": record.PASS, "missing": []}
 
 
+def test_quality_row_holds_only_the_turns_up_to_the_resolve(tmp_path):
+    layout = e2e.Layout(tmp_path)
+    turns = e2e.root_turns_through_resolve(layout)
+    steps = [tag for tag, _ in e2e.root_steps(layout)]
+    assert steps[turns - 1] == "resolve" and steps[turns:] == ["done"]
+    requests = [{"model": ROOT_ID, "tools": ["shell"]}] * (turns + 1)
+    held = {"input": e2e.STUB_INPUT_TOKENS * turns, "output": e2e.STUB_OUTPUT_TOKENS * turns}
+    assert e2e.cost_rows_problems(P6_PASS, tier_rows(root_tokens=held), requests, root_turns=turns) == []
+    assert any("tokens" in p for p in e2e.cost_rows_problems(P6_PASS, tier_rows(root_tokens=held), requests))
+
+
 def test_cost_rows_models_per_tier():
     assert e2e.cost_rows_problems(P6_PASS, tier_rows(), REQUESTS) == []
+    assert any("quality row: models" in p
+               for p in e2e.cost_rows_problems(P6_PASS, tier_rows(root_models=[qualified(ROOT_ID)]), REQUESTS))
     wrong_root = e2e.cost_rows_problems(P6_PASS, tier_rows(root_models=[SPAWN_ID]), REQUESTS)
     assert wrong_root and "quality row: models" in wrong_root[0]
     assert any("spawn row: models" in p for p in e2e.cost_rows_problems(P6_PASS, tier_rows(spawn_models=[ROOT_ID]), REQUESTS))
@@ -498,6 +523,7 @@ def spine_env(tmp_path):
     config.mkdir()
     return {**base, "HOME": str(tmp_path), "CLAUDE_CONFIG_DIR": str(config),
             "AGENTCTL_HARNESS_SESSION_ID": SESSION, "AGENTCTL_RUNTIME_HOST": "opencode",
+            "AGENT_OPENCODE_HOME": str(tmp_path / "integration"),
             "AGENTCTL_LIVE_JUDGES": "0", **e2e.GATES_OFF}
 
 
@@ -510,6 +536,24 @@ def post_answer(env, turn, index):
     proc = subprocess.run([sys.executable, str(HOOK)], input=json.dumps(payload), capture_output=True, text=True,
                           timeout=60, env=env)
     assert proc.returncode == 0, proc.stderr[-300:]
+    append_shadow_ask(env, payload, f"ask-{index}")
+
+
+def append_shadow_ask(env, payload, call_id):
+    """The two lines the gate bridge adds to the root's shadow transcript for an answered ask — the file the
+    resolve-time resolution-ask gate reads."""
+    from lib import opencode_events
+
+    path = opencode_events.shadow_transcript_path(Path(env["AGENT_OPENCODE_HOME"]), SESSION)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    base = {"sessionId": SESSION, "timestamp": opencode_events.now(), "cwd": ""}
+    lines = [{**base, "type": "assistant", "message": {"role": "assistant", "content": [
+                 {"type": "tool_use", "id": call_id, "name": "AskUserQuestion", "input": payload["tool_input"]}]}},
+             {**base, "type": "user", "message": {"role": "user", "content": [
+                 {"type": "tool_result", "tool_use_id": call_id,
+                  "content": json.dumps({"answers": payload["tool_response"]["answers"]})}]}}]
+    with open(path, "a", encoding="utf-8") as fh:
+        fh.writelines(json.dumps(line) + "\n" for line in lines)
 
 
 def said(stdout):
