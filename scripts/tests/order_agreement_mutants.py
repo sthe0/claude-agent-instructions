@@ -710,6 +710,12 @@ def _approved_subplan_child_replans(mp):
                lambda handoff, prior=None: False, raising=True)
 
 
+def _child_link_off(mp):
+    """The child-contour kill switch answers off: every spawn and dispatch of a plan stage goes
+    out unlinked, as it did while the switch row shipped off."""
+    mp.setattr("agentctl.config.child_contour_linking_enabled", lambda *a, **k: False, raising=True)
+
+
 MUTANTS = {
     "approved_subplan_child_replans": _approved_subplan_child_replans,
     "any_setter_decision_unblocks": _any_setter_decision_unblocks,
@@ -787,6 +793,7 @@ MUTANTS = {
     "brief_order_part_unchecked": _brief_order_part_unchecked,
     "dispatch_size_unpassed": _dispatch_size_unpassed,
     "reconstruction_unrecorded": _reconstruction_unrecorded,
+    "child_link_off": _child_link_off,
 }
 
 

@@ -44,11 +44,11 @@ import proc_tree  # sibling module in scripts/; supervised launch + recursive te
 from agentctl import grants  # the sole validator every materialized rule/add_dir passes through
 from agentctl import brief_order  # the size line a brief is judged against and its five order parts
 from agentctl import classify  # the recorded class of a session read as a size
+from agentctl import config as agentctl_config  # the kill-switch resolver is reached as an attribute so a test can swap it
 from agentctl.config import (  # the one definition of the child-contour kill switch
     CHILD_CONTOUR_LINKING_ENV,
     CHILD_CONTOUR_LINKING_KEY,
     Thresholds,
-    child_contour_linking_enabled,
     child_noanswer_recovery_enabled,
     resource_grant_hook_enabled,
     resource_grant_hook_timeout_s,
@@ -3775,7 +3775,7 @@ def _main(argv: list[str] | None, prompt_only: bool) -> "int | str":
     handoff_store = None
     hand_subplan = False
     names_a_stage = bool(args.session) and args.stage_index is not None
-    if names_a_stage and not child_contour_linking_enabled(constants=constants):
+    if names_a_stage and not agentctl_config.child_contour_linking_enabled(constants=constants):
         print(
             f"note: child-contour linking is off ({CHILD_CONTOUR_LINKING_KEY} in config.md, "
             f"override {CHILD_CONTOUR_LINKING_ENV}=1), spawning unlinked",

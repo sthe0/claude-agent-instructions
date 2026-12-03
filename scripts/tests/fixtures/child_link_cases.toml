@@ -1,0 +1,125 @@
+# The recorded cases in which a linked child (a specialist spawned for a parent stage and
+# engine-linked to it, ADR-0010) was refused, stalled, or had linking switched off.
+# One entry per case; `test_child_link_cases.py` drives each recorded state through a real
+# spawn with linking on and asserts the expected behaviour below. Fields:
+#   id        Cnn, the case's id in the case record (the test id is `test_link_case[Cnn]`)
+#   state     the recorded state the case started from
+#   refusal   what the child was refused with, or where it stalled
+#   cause     the recorded cause
+#   expected  what the linked path does instead, which the test asserts
+#   reachable false when the linked child never reaches the recorded refusal at all (it is
+#             started on the approved sub-plan and does not plan or review); the test then
+#             drives the start route and the in-order departure route and asserts the
+#             refusal arises on neither
+
+[[case]]
+id = "C01"
+state = "A linked developer child delivered and verified its change in its own worktree, then ran its own final verification."
+refusal = "The child's final check ran at the parent's repository root, which holds the change only after the parent lands it, so the child returned REPLAN."
+cause = "The norm handoff copies the parent's final-check venue into the child, which cannot land, so its contour cannot close."
+expected = "A child's final check observes the child's own delivery venue; the child closes its final check with the change delivered and nothing landed."
+reachable = true
+
+[[case]]
+id = "C02"
+state = "A stage was dispatched linked; the child planned for itself and tried to approve its own plan."
+refusal = "approve --by agent refused: unresolved-not-in-handoff for the verify command and the negative control, a review-round counter far above the threshold, the order not enumerated."
+cause = "The child's check texts were not resolvable against the parent handoff, and a task-wide review-round counter inherited from the parent was above the threshold."
+expected = "The child's verify and negative-control texts, copied from the parent's stage, count as the parent's norm; the review-round counter is the child's own and starts at zero; the child's plan self-approves on the parent norm."
+reachable = true
+
+[[case]]
+id = "C03"
+state = "A small stage, already reviewed in the parent's plan and approved by the user, was dispatched linked; the child planned it again in its own contour."
+refusal = "Six dispatches with no code edit: the child's own review returned revise on every pair, and approve --by agent was blocked by the review-round counter and by unresolved-not-in-handoff on its verify command."
+cause = "The child re-planned and re-reviewed an already approved stage, and the parent's review-round counter was inherited."
+expected = "A child handed the user's approved sub-plan starts executing without planning or reviewing; neither the start nor an in-order departure reaches the recorded refusal."
+reachable = false
+
+[[case]]
+id = "C04"
+state = "A task after its second stage, with repeated linked-child developer dispatches of the following stage."
+refusal = "A spend-scale effort fire: the attributed cost was a multiple of the plan's estimate since approval."
+cause = "Repeated linked-child dispatches (the child replans, with its own reviews) multiplied cost, and the plan's estimate had no term for them."
+expected = "A re-dispatch of a started child resumes the same session and tells it to execute; the child runs no plan and no review round, so a re-dispatch adds no review rounds."
+reachable = true
+
+[[case]]
+id = "C05"
+state = "A large stage approved by the user was dispatched linked for the first time."
+refusal = "The child returned PERMISSION-REQUEST with no code: approve --by agent refused on the review-round counter, resource-not-in-handoff for the worktree write, unresolved-not-in-handoff on the parent's negative control copied verbatim, and no order recorded in the child."
+cause = "Counter inherited from the parent, no write grant for the worktree, the parent's check text not covered by the handoff, and no order in the child."
+expected = "The handoff carries the write grant for the stage's output, the counter is the child's own, the parent's negative-control text is the norm, and the child's plan carries an order that names the parent's norm; the plan self-approves."
+reachable = true
+
+[[case]]
+id = "C06"
+state = "A linked child escalated with no code; the parent walked the child's approval by hand."
+refusal = "Autonomy refused with unresolved-not-in-handoff on the parent's verify and negative control and an inherited counter; presenting the child's plan was then refused by the writer-pass gate, which looks for the writer's witness in the child's own transcript."
+cause = "The writer-pass gate cannot be satisfied by a root presenting a child's plan."
+expected = "The child's plan self-approves on the parent norm with no presentation to a human, so the writer-pass gate is not on its way, and the counter is the child's own."
+reachable = true
+
+[[case]]
+id = "C07"
+state = "A stage of a split-pull-request task, whose plan had passed three reviews in the parent and the user's approval, was dispatched linked; the child planned it again."
+refusal = "No source edit: five rounds of the child's own plan review, most pairs still revising, then an escalation asking for read access, an override, or waiving the child plan."
+cause = "The child duplicated the parent's planning and review, and after its own compaction it could not read its per-pair review transcripts."
+expected = "A child handed the approved sub-plan starts executing; it has no plan review, so there is no review transcript to read, and neither the start nor an in-order departure reaches the recorded refusal."
+reachable = false
+
+[[case]]
+id = "C08"
+state = "A stage reopened for the fourth time was dispatched linked after four reviews in the parent and the user's approval."
+refusal = "No edit: the child's plan review returned revise on all pairs wanting a negative-control leg; adding it made the plan non-self-approvable (unresolved-not-in-handoff); the child escalated and its final output carried no marker."
+cause = "An inherited review counter plus a negative-control text the child added outside the handoff."
+expected = "A child handed the approved sub-plan starts executing and does not write a plan; an in-order departure carrying an added negative-control text is answered by the started child's way on, not by the recorded refusal."
+reachable = false
+
+[[case]]
+id = "C09"
+state = "A code-reviewer spawn for a stage whose developer had run as a linked child."
+refusal = "The reviewer came up inside the developer child's contour, referred to memory of the earlier implementation turn, saw the stage's added directories removed, and returned PERMISSION-REQUEST with no review."
+cause = "Linking resumed the developer's session for the reviewer, so the read was not independent and the grants were missing."
+expected = "A review spawn never resumes a session another kind's spawn started: it gets a fresh session of its own."
+reachable = true
+
+[[case]]
+id = "C10"
+state = "A late stage whose plan passed several stage-scoped and whole-plan reviews and the user's approval was dispatched linked."
+refusal = "No edit: six plan reviews of the child's own plan all revise; the override was refused by the review-round backstop and the missing child order; the child escalated."
+cause = "The child's reviewers could not read the earlier check directories under the plans directory, and the override was blocked by the backstop and the missing child order."
+expected = "A child handed the approved sub-plan starts executing; it holds no plan review and needs no override, and neither the start nor an in-order departure reaches the recorded refusal."
+reachable = false
+
+[[case]]
+id = "C11"
+state = "A stage was dispatched linked after a compaction; the child froze with its plan waiting for approval."
+refusal = "approve --by agent refused with unresolved-not-in-handoff."
+cause = "Only a final check carrying the parent's verify text counted as the norm; the child's stage verify command and negative control, a compound shell command, resolved to opaque items the handoff's wildcard rules do not cover, so even a byte-identical copy was uncovered."
+expected = "A stage verify command and negative control that are byte-identical to the parent's compound command are the norm; the plan self-approves."
+reachable = true
+
+[[case]]
+id = "C12"
+state = "A stage was dispatched linked after a compaction that dropped the default; the venue was in no project."
+refusal = "The first dispatch was refused as outside any project; the linked developer then escalated with no edit on unresolved-not-in-handoff for its verify command and negative control."
+cause = "A venue outside any project, then the same parent-norm boundary defect as C11."
+expected = "The child's stage checks, identical to the parent's compound command, are the norm and the plan self-approves. The outside-project refusal does not depend on linking and is pinned by its own tests."
+reachable = true
+
+[[case]]
+id = "C13"
+state = "A linked developer child on a late stage of a ticket-driven pull-request task; its plan had passed review and it then sat in its own plan-review loop."
+refusal = "approve --by agent refused with unresolved-not-in-handoff; six review rounds, a planning fire, and a REPLAN with no code."
+cause = "A compound parent verify command (variables, command substitution, pipes) copied into a stage verify command or negative control was refused; only the parent's verify carried byte for byte as a final check was exempt."
+expected = "The same copy, with variables, command substitution and pipes, is the norm in a stage verify command and a negative control as well as in a final check; the plan self-approves."
+reachable = true
+
+[[case]]
+id = "C14"
+state = "A child escalated its stage's norm; the parent issued a new plan version; the next dispatch resumed the same child session, which was stuck in its difficulty cycle."
+refusal = "Two runs with no code: adopt-escalation refused because the norm target was stale."
+cause = "The child's difficulty stayed bound to the old norm, and resuming it reset only approved nodes."
+expected = "After the parent issues a new approved block for the stage, the next dispatch does not resume the stuck session: it leaves it as it was, with its escalation still the parent's to adopt, and starts a fresh child that executes and is not in the difficulty cycle."
+reachable = true
