@@ -5408,6 +5408,19 @@ def _check_text(origin: str, source: str) -> str | None:
     return None
 
 
+def _parent_check_texts(norm: dict) -> set[str]:
+    """The command texts the parent stage's norm itself holds: its `verify_command` and the
+    negative control its check-definition place declares. A child plan copying one of them
+    into any engine-executed element (a stage's `verify_command`, `negative_control`, or a
+    `final_check`) runs what the parent already approved."""
+    texts = {(norm.get("verify_command") or "").strip()}
+    for place in norm.get("negative_control_place") or ():
+        if isinstance(place, (list, tuple)) and place and isinstance(place[0], str):
+            texts.add(place[0].strip())
+    texts.discard("")
+    return texts
+
+
 def parent_norm_boundary(parent_link: dict | None, order_parent_norm: str | None,
                          final_checks, resources, held_resources, *,
                          unresolved, held_unresolved, max_depth: int,
@@ -5422,8 +5435,9 @@ def parent_norm_boundary(parent_link: dict | None, order_parent_norm: str | None
     the plan's unresolved items (`BoundaryView.unresolved`: identity, origin, source) and
     `held_unresolved` the identities of the handoff's own unresolved grant entries. An
     unresolved item is covered only by an identical identity in the handoff, or, when it
-    is the final check that carries the parent's own `verify_command`, because it is the
-    norm itself, or when its command text (an engine-executed fixed text or a declared
+    is an engine-executed text (a stage's `verify_command` or `negative_control`, a
+    `final_check`) that is the parent's own `verify_command` or declared negative control
+    (`_parent_check_texts`), because it is the norm itself, or when its command text (an engine-executed fixed text or a declared
     exact Bash rule) is covered, segment by segment, by a `Bash(<prefix>:*)` rule the
     handoff holds (`grants.bash_command_covered_by_rules`, the matcher the harness-side
     cover uses): the parent's wildcard already authorizes that command, whichever rule
@@ -5494,9 +5508,10 @@ def parent_norm_boundary(parent_link: dict | None, order_parent_norm: str | None
         if extra:
             reasons.append(PARENT_NORM_RESOURCE_NOT_IN_HANDOFF)
         held_identities = [list(identity) for identity in held_unresolved]
+        norm_texts = _parent_check_texts(norm)
         for item in unresolved:
-            is_the_norm = (carried and item.get("origin") == "final_check"
-                           and (item.get("source") or "").strip() == verify)
+            is_the_norm = (item.get("origin") in ENGINE_EXECUTED_ORIGINS
+                           and (item.get("source") or "").strip() in norm_texts)
             if (is_the_norm or list(item["identity"]) in held_identities
                     or text_covered(item.get("origin") or "", item.get("source") or "")):
                 continue

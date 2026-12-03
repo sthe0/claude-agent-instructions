@@ -20,12 +20,14 @@ there and not at collection or setup; the seven `--pass` tests pin what already 
 """
 from __future__ import annotations
 
+import dataclasses
+
 import pytest
 
 from agentctl import resources as agentctl_resources
 from conftest import declare_venue
 from test_child_approval import (
-    PARENT_CHECK, Child, _assert_named, _autonomy, _covering_grants, _refusal, _spliced,
+    PARENT_CHECK, Child, _assert_named, _autonomy, _covering_grants, _parent_norm, _refusal, _spliced,
     _with_stage_grant, _with_stage_verify,
 )
 
@@ -128,6 +130,42 @@ def test_pytest_stage_check_covered_by_held_pytest_wildcard(child):
     d, _ = _submit(child, text, held=[PYTEST_WILDCARD], drop_venue_write=True)
     _assert_self_approves(d, "pytest's write on its venue under a pytest wildcard the handoff holds")
     assert child.run("approve", session="child-1", by="agent")["ok"] is True
+
+
+# --- a check the parent stage's norm itself holds -------------------------------------
+
+COMPOUND_PARENT_CHECK = f"{PARENT_CHECK} && {SCRIPT_CHECK}"
+
+
+def _child_of_parent_holding(child: Child, tmp_path, **norm_fields) -> None:
+    norm = dataclasses.replace(_parent_norm(tmp_path), **norm_fields)
+    child.norm = norm
+    child.digest = norm.norm_digest()
+
+
+def test_stage_verify_copied_from_parent_compound_check_is_the_norm(child, tmp_path):
+    _child_of_parent_holding(child, tmp_path, verify_command=COMPOUND_PARENT_CHECK)
+    text = _with_stage_verify(
+        _plan_text(child, final_checks=((COMPOUND_PARENT_CHECK, 0),)), COMPOUND_PARENT_CHECK)
+    d, _ = _submit(child, text)
+    _assert_self_approves(d, "a stage verify_command copied verbatim from the parent's compound check")
+    assert child.run("approve", session="child-1", by="agent")["ok"] is True
+
+
+def test_negative_control_copied_from_parent_check_definition_is_the_norm(child, tmp_path):
+    _child_of_parent_holding(child, tmp_path, negative_control_place=((SCRIPT_CHECK, None),))
+    text = _with_stage_negative_control(_plan_text(child), SCRIPT_CHECK)
+    d, _ = _submit(child, text)
+    _assert_self_approves(d, "a stage negative_control copied verbatim from the parent's check definition")
+
+
+def test_changed_copy_of_parent_check_is_not_the_norm(child, tmp_path):
+    _child_of_parent_holding(child, tmp_path, verify_command=COMPOUND_PARENT_CHECK)
+    text = _with_stage_verify(
+        _plan_text(child, final_checks=((COMPOUND_PARENT_CHECK, 0),)),
+        f"{COMPOUND_PARENT_CHECK} && {OTHER_CHECK}")
+    d, _ = _submit(child, text)
+    _assert_named(d, "unresolved-not-in-handoff")
 
 
 # --- what stays refused ---------------------------------------------------------------
