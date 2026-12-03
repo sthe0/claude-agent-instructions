@@ -1204,13 +1204,19 @@ def drive_in_root(real, inert, root, base, started, trees_before, config_before)
                    config_before, trees_before)
 
 
-def writer_gate_problems(state: dict) -> list[str]:
-    """The writer gate lets a presentation through when it finds no transcript, cannot read it or is switched
-    off, so a presentation counts only when its logged ``present_plan_writer_gate`` outcome is ``bound``."""
+def writer_gate_outcomes(state: dict | None) -> dict[str, list]:
+    """The logged ``present_plan_writer_gate`` outcomes of the engine state, per presentation kind."""
     outcomes: dict[str, list] = {}
-    for h in state.get("history") or []:
+    for h in (state or {}).get("history") or []:
         if isinstance(h, dict) and h.get("event") == "present_plan_writer_gate":
             outcomes.setdefault(h.get("kind"), []).append(h.get("outcome"))
+    return outcomes
+
+
+def writer_gate_problems(state: dict) -> list[str]:
+    """The writer gate lets a presentation through when it finds no transcript, cannot read it or is switched
+    off, so a presentation counts only when its logged outcome is ``bound``."""
+    outcomes = writer_gate_outcomes(state)
     return [f"the writer gate of the {kind} presentation did not bind: logged outcomes {outcomes.get(kind) or 'none'}"
             for kind in ("order", "essence") if set(outcomes.get(kind) or ["none"]) != {"bound"}]
 
@@ -1267,8 +1273,8 @@ def spine_step(state_file: Path, state: dict | None, *, timed_out: bool, root: P
     problems = spine_problems(state, timed_out=timed_out, claude_trace=claude_trace(root).exists(),
                               stamp_source=stamp.source if stamp else "none", run_env=run_env)
     return _step(record.PASS if not problems else (record.UNOBSERVED if timed_out else record.FAIL),
-                 {"problems": problems, "engine_node": (state or {}).get("node"), "timed_out": timed_out,
-                  "provider": "stub", "install": str(integration), "root": str(root)})
+                 {"problems": problems, "engine_node": (state or {}).get("node"),
+                  "writer_gate": writer_gate_outcomes(state), "timed_out": timed_out, "provider": "stub", "install": str(integration), "root": str(root)})
 
 
 def collect(real, layout, env, root, client, seen, requests_path, integration, child_home, config_before,

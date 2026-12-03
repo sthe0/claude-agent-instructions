@@ -836,7 +836,9 @@ def test_spine_step_reads_the_stamp_of_the_sidecar_and_the_run_environment(spine
     shutil.copy(delivery.stamp_path_for(path), delivery.stamp_path_for(copied))
     run = {"state_file": copied, "state": state, "timed_out": False, "root": tmp_path, "run_env": env,
            "integration": tmp_path}
-    assert e2e.spine_step(**run)["status"] == record.PASS
+    passed = e2e.spine_step(**run)
+    assert passed["status"] == record.PASS
+    assert passed["evidence"]["writer_gate"] == {"order": ["bound"], "essence": ["bound"]}
     delivery.write_stamp(copied, dataclasses.replace(stamp, source=delivery.SOURCE_OVERRIDE))
     step = e2e.spine_step(**run)
     assert step["status"] == record.FAIL
