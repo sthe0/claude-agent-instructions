@@ -2544,6 +2544,18 @@ ground = "CONFIG_ROW.match reads a config.md table row and the key is then compa
 hits = 1
 reviewed_by = "developer"
 
+[sites."scripts/opencode-e2e.py::<module>::re.compile"]
+class = "structural"
+ground = "Compiles DENY_DETAIL, the `deny: <script>` prefix the hook bridge writes at the head of a refusal detail in the gate log; a machine-written line format, not free text."
+hits = 1
+reviewed_by = "developer"
+
+[sites."scripts/opencode-e2e.py::denial_status::pattern.match"]
+class = "structural"
+ground = "DENY_DETAIL.match reads the script name from the gate log's `deny: <script>` prefix, and the name is then compared for exact equality with the expected hook script; log-line syntax, no meaning is decided."
+hits = 1
+reviewed_by = "developer"
+
 [sites."scripts/opencode_probe/mechanisms/e13_combined_credential_deny.py::_gate_checks::re.findall"]
 class = "structural"
 ground = "Counts the fixed `  Line N: ` match lines of the built-in grep's output text to compare with its recomputed `Found N matches` header; an output format, not a meaning."
