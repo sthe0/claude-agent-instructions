@@ -152,7 +152,7 @@ def preflight(model: str | None, environ: Mapping[str, str] | None = None) -> Re
     seen = binary_version(binary)
     if seen != pinned:
         return Refusal("version-not-pin", f"{binary} reports {seen!r}, the pin is {pinned!r}")
-    directory = oe.integration_dir()
+    directory = oe.child_integration_dir()
     if not shim_file(directory).is_file():
         return Refusal("not-installed", f"the gate shim is not installed: {shim_file(directory)} is missing")
     state = core.state_dir()
@@ -467,7 +467,7 @@ class SpawnLayout(NamedTuple):
 
 def spawn_layout(spawn_id: str, integration: Path | None = None) -> SpawnLayout:
     """The paths of one spawn under the integration directory. Names only; nothing is created."""
-    home = Path(integration or oe.integration_dir())
+    home = Path(integration or oe.child_integration_dir())
     directory = home / "spawns" / spawn_id
     return SpawnLayout(
         directory, directory / "config.json", directory / "extra-rows.toml", directory / "gates.log",

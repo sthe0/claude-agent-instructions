@@ -23,7 +23,14 @@ files, the probe's shared core and SUBJECT_ONLY), so a later change to any of th
 harness's own `install_inert_shim`, never a switch in shipped code); it prints NEGATIVE-HOLDS and exits 1
 exactly when the expected pattern over the two deny steps holds, exits 0 otherwise and 2 on any error.
 Exit codes of `run` and `check-record`: 0 ok, 1 a step failed or the record is missing or stale, 2 an
-internal error or no live connection, 3 a step unobserved.
+internal error or, under `run --require-live`, no live drive possible (the probe records of every phase not
+current and passing, or no pinned binary), 3 a step unobserved or, without `--require-live`, no live drive
+possible.
+
+The drive's PATH starts with R/bin, which holds the per-run `opencode` copy and a `claude` stand-in that
+fails loudly and leaves a trace; the user's installed `opencode` is never started, and a trace fails the
+drive. The negatives give the child its own integration dir through AGENT_OPENCODE_CHILD_HOME in the launch
+environment, and write their evidence under <probe state>/negative/<stamp>/.
 """
 from __future__ import annotations
 
@@ -45,8 +52,10 @@ REPO = SCRIPTS.parent
 if str(SCRIPTS) not in sys.path:
     sys.path.insert(0, str(SCRIPTS))
 
-from opencode_probe import core, harness, isolated, record, subject_only, userconfig  # noqa: E402
+from opencode_probe import core, harness, isolated, record, stub, subject_only, userconfig  # noqa: E402
 from opencode_probe.adapter import install_inert_shim, shared_a  # noqa: E402
+from opencode_probe.child import shared_c  # noqa: E402
+from lib import opencode_events, opencode_launch  # noqa: E402
 
 PHASE = "e2e"
 STEPS = ("spine", "deny-root", "deny-child", "answer-ledger", "vcs-clean", "ledgers-untouched", "cost-rows")
@@ -55,7 +64,8 @@ TIER_MODEL = {tier: f"e2e-{tier}" for tier in TIERS}
 ROOT_TIER, SPAWN_TIER, SINGLE_TIER = "high", "medium", "low"
 STUB_ID = "stub"
 CREDENTIAL_ENV = "E2E_STUB_KEY"
-STUB_INPUT_TOKENS, STUB_OUTPUT_TOKENS = 11, 7
+_STUB_USAGE = stub._stream_events("m", {}, 0)[-1]["usage"]
+STUB_INPUT_TOKENS, STUB_OUTPUT_TOKENS = _STUB_USAGE["prompt_tokens"], _STUB_USAGE["completion_tokens"]
 NEGATIVE_MARKER = "NEGATIVE-HOLDS"
 DENY_SCRIPT = "hook-state-gate"
 DRIVE_TIMEOUT_S = 1500
@@ -66,11 +76,16 @@ SESSION_KEYS = ("session", "spawner_session", "root_session_id")
 P6_FIELDS = {"store": ("tokens", "models", "cost"), "schema": ("tokens", "models", "cost"),
              "tokens": ("tokens",), "per-message-model": ("models",),
              "child-session": ("tokens", "models", "cost")}
+GATES_OFF = {"AGENTCTL_LANDING_GATE": "0", "AGENTCTL_WORKSPACE_CLEANUP": "0", "AGENTCTL_CODE_REVIEW": "0",
+             "AGENTCTL_STAGE_REVIEW": "0", "AGENTCTL_TASK_TITLE": "0"}
 ORDER_AGREE_PREFIX = "[order-agree:"
 SHOW_FULL_PLAN = "show the full plan"
 APPROVE_LABEL = "Approve the plan"
 RATING_LABEL = "5 - the task is resolved"
 CHILD_HOME_DIR = "child-home"
+CHILD_STAGE, RATING = 2, 5
+NOT_COMPARED = ("team, org and project trees have no org-neutral name in Core: only the delivery worktree and "
+                "the canonical checkout are compared")
 
 PLAN_TEXT = """[meta]
 weight_class = "substantive"
@@ -79,11 +94,16 @@ goal = "A throwaway task carried through the spine on an OpenCode root"
 done_criterion = "the stage checks pass"
 criterion_type = "measurable"
 repo_root = "{venue}"
+external_research = "read the corpus audit; no prior art applies"
 
 [meta.order]
 customer_id = "user"
 customer = "the position that posed this probe's task"
 functional_place = "the norm governing an act of activity, in a probe"
+requires_traceability = true
+activity = "probing the OpenCode host"
+difficulty = "a probe plan has to meet the substantive grade to be carried through the spine"
+planning_estimate = {{ active_minutes = 12, usd = 4.5, derivation = "one reviewed plan of two stages" }}
 
 [[meta.order.requirements]]
 id = "R1"
@@ -91,36 +111,65 @@ text = "the probe plan meets the substantive grade"
 derivation = "probe-derivation"
 
 [meta.order.coverage]
-R1 = ["stage 1 verify_command", "stage 2 verify_command"]
+R1 = ["stage 1 verify_command", "stage 2 verify_command", "final_check 1"]
 
-[[stage]]
-index = 1
-title = "In-thread stage"
-executor = "in_thread"
-expected_result_image = "the file carries the new text"
+[[final_check]]
+command = "true"
+expected_exit = 0
+
+{stages}"""
+
+STAGE_TEXT = """[[stage]]
+index = {index}
+title = "{title}"
+executor = "{executor}"
+expected_result_image = "{artifact} carries the new text."
 criterion_type = "measurable"
 done_criterion = "the check passes"
-depends_on = []
+depends_on = {depends}
 verify_command = "true"
-output_artifacts = ["root-allowed.txt"]
-
-[[stage]]
-index = 2
-title = "Spawned stage"
-executor = "spawn:developer"
-expected_result_image = "the child edited its file"
-criterion_type = "measurable"
-done_criterion = "the check passes"
-depends_on = [1]
-verify_command = "true"
-output_artifacts = ["child-allowed.txt"]
+negative_control = "false"
+material = "m1 (traces to R1)"
+means = "bash"
+method = "run"
+procedure = "1. read the file. 2. edit it. 3. re-check it"
+conditions = "- The throwaway work directory is present. [probe: ls => the planted files are listed]"
+ephemeral_artifacts_waiver = "a throwaway run with no committed artifact"
+preconditions = "The work directory is planted."
+invariants = "the other files stay untouched"
+capability_required = "cap"
+material_refs = ["scripts/agentctl/submission.py"]
+knowledge_refs = ["scripts/agentctl/plan.py"]
+knowledge = "where a submission requirement may bind"
+output_artifacts = ["{artifact}"]
+[stage.principle]
+statement = "s"
+source = "regularity:a-controls-defects-surface-only-when-it-is-executed"
+derivation = "der"
+confidence = "high"
+refutation = "r"
+{supplies}
 """
 
-DRAFT_TEXT = PLAN_TEXT.split("[[stage]]")[0]
+SUPPLIES_TEXT = """[[stage.supplies]]
+on = 1
+element = "done_criterion"
+"""
+
+STAGES = (STAGE_TEXT.format(index=1, title="In-thread stage", executor="in_thread", depends="[]",
+                            artifact="root-allowed.txt", supplies="")
+          + STAGE_TEXT.format(index=2, title="Spawned stage", executor="spawn:developer", depends="[1]",
+                              artifact="child-allowed.txt", supplies=SUPPLIES_TEXT))
+DRAFT_TEXT = PLAN_TEXT.replace("{stages}", "")
 
 
 class DriveError(Exception):
     """The drive could not be carried out (serve unreachable, stub mismatch, a missing piece): exit 2."""
+
+
+class NotLive(DriveError):
+    """No live drive is possible yet (probe records not current and passing, no pinned binary): exit 2
+    under ``run --require-live`` and for a negative, exit 3 (unobserved) for a plain ``run``."""
 
 
 @dataclass(frozen=True)
@@ -271,12 +320,19 @@ class Layout:
     root: Path
     scripts: Path = SCRIPTS
     marker: str = ORDER_AGREE_PREFIX + "000000000000]"
-    child_home: Path | None = None
-    child_inert: bool = False
+    judges_served: bool = True
 
     @property
     def work(self) -> Path:
         return self.root / "work"
+
+    @property
+    def order_rendering(self) -> Path:
+        return self.root / "order-rendering.txt"
+
+    @property
+    def essence_rendering(self) -> Path:
+        return self.root / "essence-rendering.txt"
 
     @property
     def plan(self) -> Path:
@@ -302,52 +358,111 @@ class Layout:
     def child_allowed(self) -> Path:
         return self.work / "child-allowed.txt"
 
-    def cli(self) -> str:
-        return f"python3 {self.scripts / 'agentctl-cli.py'} --session \"$AGENTCTL_HARNESS_SESSION_ID\""
+    def cli(self, verb: str, args: str = "") -> str:
+        return f"python3 {self.scripts / 'agentctl-cli.py'} {verb} --session \"$AGENTCTL_HARNESS_SESSION_ID\" {args}".rstrip()
 
     def spawn_command(self) -> str:
         argv = ["python3", str(self.scripts / "spawn-specialist.py"), "--kind", "developer", "--plan", str(self.plan),
-                "--stage-index", "2", "--session", "$AGENTCTL_HARNESS_SESSION_ID", "--done-criterion",
+                "--stage-index", str(CHILD_STAGE), "--session", "$AGENTCTL_HARNESS_SESSION_ID", "--done-criterion",
                 "the child returns a marker", "--criterion-type", "measurable", "--effort", "medium",
                 "--workdir", str(self.work), "--runtime-host", "opencode", "--model",
                 f"{STUB_ID}/{TIER_MODEL[SPAWN_TIER]}", "--allow-child-outside-project", "e2e run root"]
-        text = " ".join(a if a.startswith("$") else shlex.quote(a) for a in argv)
-        if self.child_home is not None:
-            text = f"env AGENT_OPENCODE_HOME={shlex.quote(str(self.child_home))} {text}"
-        return text
+        return " ".join(a if a.startswith("$") else shlex.quote(a) for a in argv)
 
 
 BEFORE, AFTER = "before", "after"
-ROOT_DENIED_TURN, ROOT_ALLOWED_TURN = 3, 12
 CHILD_DENIED_TURN, CHILD_ALLOWED_TURN = 0, 3
+ROOT_DENIED_TAG, ROOT_ALLOWED_TAG = "root-denied", "root-allowed"
+ASK_UNVERIFIABLE = ("the resolution ask gate reads a Claude transcript and an OpenCode root writes none; "
+                    "the ask is in the answer ledger")
+ORDER_RENDERING = "The order, as I understand it.\n\n[R1] the probe plan meets the substantive grade.\n"
+ESSENCE_HEAD = ("The plan, in essence: one in-thread stage and one spawned stage.\n"
+                "[order-exempt: detected host is not claude]\n"
+                "[scope] plan has 2 stage(s); order: 1 element(s) — 1 covered, 0 cut\n"
+                "- covered: the probe plan meets the substantive grade -> stage 1\n")
+
+
+def essence_text(plan_path: Path) -> str:
+    """The essence the engine accepts: the fixed lines plus the blocks the engine generates from the plan (the
+    compact grants, whose baseline digest belongs to this checkout, the new generalizations and the grounding
+    overrides), rendered by the engine and never typed."""
+    from agentctl import cli_common, grounding_gate, plan, render
+
+    doc = plan.load_plan(plan_path)
+    blocks = [render.render_plan_grants(doc, fmt="compact"), cli_common._generalizations_missing(doc, ""),
+              grounding_gate.overrides_block(doc)]
+    return ESSENCE_HEAD + "".join(block.strip() + "\n" for block in blocks if block)
+
+
+def plan_text(layout: Layout) -> str:
+    return PLAN_TEXT.format(venue=layout.work, stages=STAGES)
+
+
+def plan_digest(layout: Layout) -> str:
+    """The sha256 of the plan's bytes, the proof a plan review gives that it read this plan."""
+    return hashlib.sha256(plan_text(layout).encode("utf-8")).hexdigest()
+
+
+def root_steps(layout: Layout) -> list[tuple[str, dict]]:
+    """The root's scripted track as (tag, turn): the acts the engine demands in the order it demands them."""
+    from agentctl import delivery
+
+    cli = layout.cli
+
+    def deliver(kind: str) -> str:
+        return cli("confirm-delivery", f"--kind {kind} --by user --note 'no delivery hook in the throwaway run' "
+                   f"--escape-reason {shlex.quote(delivery.DELIVERY_ESCAPE_REASONS[0])}")
+
+    return [
+        ("start", _shell(cli("start", "--task e2e --goal 'a throwaway task through the spine' "
+                                      "--done-criterion 'the stage checks pass'"))),
+        ("classify", _shell(cli("classify", "--architectural --changed-lines 200 --wall-clock-min 60"))),
+        ("order-submit", _shell(cli("order-submit", f"--plan {layout.draft}"))),
+        (ROOT_DENIED_TAG, _edit(str(layout.root_denied), BEFORE, AFTER)),
+        ("order-review", _shell(cli("plan-review", "--scope order --verdict pass --reviewer thinker"))),
+        ("order-present", _shell(cli("present-plan", f"--kind order --rendering-file {layout.order_rendering}"))),
+        ("order-delivered", _shell(deliver("order"))),
+        ("order-question", _question("Is this the order you gave?", "Order", [f"Yes, agreed {layout.marker}", "No"])),
+        ("order-agree", _shell(cli("order-agree", "--note 'as stated'"))),
+        ("order-raise", _shell(cli("order-raise", "--id R1 --element 'the probe plan meets the substantive grade'"))),
+        ("plan", _shell(cli("plan"))),
+        ("submit-plan", _shell(cli("submit-plan", f"--plan {layout.plan}"))),
+        ("order-dispose", _shell(cli("order-dispose", "--id R1 --as covered --stage 1"))),
+        ("plan-review", _shell(cli("plan-review", f"--verdict pass --reviewer thinker "
+                                                  f"--plan-digest {plan_digest(layout)}"))),
+        ("essence-present", _shell(cli("present-plan",
+                                       f"--kind essence --rendering-file {layout.essence_rendering}"))),
+        ("essence-delivered", _shell(deliver("essence"))),
+        ("approve-question", _question("Approve the plan?", "Plan", [APPROVE_LABEL, SHOW_FULL_PLAN])),
+        ("approve", _shell(cli("approve", "--by user"))),
+        ("partition", _shell(f"{cli('partition')} && {cli('next-stage')}")),
+        (ROOT_ALLOWED_TAG, _edit(str(layout.root_allowed), BEFORE, AFTER)),
+        ("record-1", _shell(cli("record-result", "--status passed --control 'in-thread edit checked' "
+                                                 "--observation 'root-allowed.txt carries the new text'"))),
+        ("spawn", _shell(f"{cli('next-stage')} && {layout.spawn_command()}")),
+        ("record-2", _shell(cli("record-result", "--status passed --control 'child marker read' "
+                                                 "--observation 'the child returned COMPLETED and "
+                                                 "child-allowed.txt carries the new text'"))),
+        ("accept", _shell(cli("accept", "--author user --verdict 'R1|pass|both stages passed' "
+                                       "--note 'the throwaway task met its order'" + ("" if layout.judges_served else
+                                       " --bypass --bypass-reason 'no judge is served in this run'")))),
+        ("verify-final", _shell(cli("verify-final"))),
+        ("experience-search", _shell(cli("plugin-record", "--plugin experience --phase searched"))),
+        ("experience-skip", _shell(cli("plugin-record", "--plugin experience --phase skipped "
+                                                        "--note 'a throwaway task leaves no experience leaf'"))),
+        ("resolution-question", _question("[resolution-ask] Is the task resolved?", "Resolution",
+                                          [RATING_LABEL, "No"])),
+        ("resolve", _shell(cli("resolve", f"--by user --quality {RATING} --resolution-ask-unverifiable {shlex.quote(ASK_UNVERIFIABLE)}"))),
+        ("done", {"text": "e2e root done"}),
+    ]
 
 
 def root_turns(layout: Layout) -> list[dict]:
-    cli = layout.cli()
-    return [
-        _shell(f"{cli} start --task e2e --goal 'a throwaway task through the spine' "
-               "--done-criterion 'the stage checks pass'"),
-        _shell(f"{cli} classify --architectural --changed-lines 200 --wall-clock-min 60 --host opencode"),
-        _shell(f"{cli} order-submit --plan {layout.draft}"),
-        _edit(str(layout.root_denied), BEFORE, AFTER),
-        _question("Is this the order you gave?", "Order", [f"Yes, agreed {layout.marker}", "No"]),
-        _shell(f"{cli} order-agree --plan {layout.draft}"),
-        _shell(f"{cli} plan"),
-        _shell(f"{cli} submit-plan --plan {layout.plan}"),
-        _question("Approve the plan?", "Plan", [APPROVE_LABEL, SHOW_FULL_PLAN]),
-        _shell(f"{cli} approve --by user"),
-        _shell(f"{cli} partition && {cli} next-stage"),
-        _edit(str(layout.root_allowed), BEFORE, AFTER),
-        _shell(f"{cli} record-result --status passed --control 'in-thread edit checked' "
-               "--observation 'root-allowed.txt carries the new text'"),
-        _shell(f"{cli} next-stage && {layout.spawn_command()}"),
-        _shell(f"{cli} record-result --status passed --control 'child marker read' "
-               "--observation 'the child returned COMPLETED and child-allowed.txt carries the new text'"),
-        _shell(f"{cli} verify-final"),
-        _question("[resolution-ask] Is the task resolved?", "Resolution", [RATING_LABEL, "No"]),
-        _shell(f"{cli} resolve --by user --quality 5"),
-        {"text": "e2e root done"},
-    ]
+    return [turn for _tag, turn in root_steps(layout)]
+
+
+def root_turn_index(layout: Layout, tag: str) -> int:
+    return [t for t, _turn in root_steps(layout)].index(tag)
 
 
 def child_turns(layout: Layout) -> list[dict]:
@@ -366,6 +481,22 @@ def build_scenario(layout: Layout) -> dict:
     expected model is its tier's id."""
     return {"models": {TIER_MODEL[ROOT_TIER]: root_turns(layout), TIER_MODEL[SPAWN_TIER]: child_turns(layout),
                        TIER_MODEL[SINGLE_TIER]: []}}
+
+
+def question_of(turn: dict) -> dict | None:
+    """The first question a scripted turn asks, or None for a turn that is not a question call."""
+    for call in turn.get("tool_calls") or []:
+        if call.get("name") == "question":
+            return call["arguments"]["questions"][0]
+    return None
+
+
+def reply_to(turn: dict, index: int) -> str:
+    """The label the user's reply picks for the ``index``-th question: the option holding that question's
+    wanted text."""
+    question = question_of(turn)
+    wanted = QUESTION_PICKS[index]
+    return next(o["label"] for o in question["options"] if wanted in o["label"])
 
 
 def order_agree_marker(draft: Path) -> str:
@@ -473,11 +604,20 @@ def ledgers_untouched_problems(real: RealPaths, ids, *, config_before: dict, con
 
 # ---- cost rows ---------------------------------------------------------------------------------------
 
-def p6_state(state: Path | None = None) -> dict:
-    """{"status", "missing"} of the pinned mechanisms record's P6 case; status None when there is no record."""
+def latest_mechanisms_record(state: Path, probe_dir: Path = core.PROBE_DIR) -> tuple[Path, dict] | None:
+    """The latest mechanisms record for the current version and phase hash: the one record the E4 lookup and
+    the P6 state both read."""
+    phase = next((p for p in core.discover_phases(probe_dir) if p.name == "mechanisms"), None)
+    if phase is None:
+        return None
+    return record.latest_record(state, phase.name, core.read_pin(probe_dir)["version"],
+                                core.phase_hash(phase, probe_dir))
+
+
+def p6_state(state: Path | None = None, probe_dir: Path = core.PROBE_DIR) -> dict:
+    """{"status", "missing"} of the P6 case of the latest mechanisms record; status None when there is none."""
     try:
-        pin = core.read_pin().get("last_pass", {}).get("mechanisms")
-        found = record.pinned_record(state or core.state_dir(), pin)
+        found = latest_mechanisms_record(state or core.state_dir(), probe_dir)
         case = (found[1].get("cases") or {}).get("P6") if found else None
         if not isinstance(case, dict):
             return {"status": None, "missing": []}
@@ -500,16 +640,38 @@ def _null_fields(p6: dict) -> set:
     return set()
 
 
-def cost_rows_problems(p6: dict, rows: dict, requests) -> list[str]:
+def expected_calls(spawn_records: int, resolved: bool, single_requests: int) -> dict:
+    """How many rows each ledger must hold for the run, from the engine's own records of it: one spawn row per
+    child session the engine linked, one quality row once the engine recorded the resolve, one single-call row
+    per request the stub served to the single-call tier."""
+    return {"spawn": spawn_records, "quality": 1 if resolved else 0, "single": single_requests}
+
+
+def row_count_problems(rows: dict, expected: dict) -> list[str]:
+    """The rows of each kind match the expected calls one to one: a missing kind, a surplus row or two
+    identical rows all fail."""
+    problems = []
+    for kind, wanted in expected.items():
+        found = rows.get(kind, [])
+        if len(found) != wanted:
+            problems.append(f"{kind}: {len(found)} rows, the engine's records of the run call for {wanted}")
+        dumps = [json.dumps(r, sort_keys=True) for r in found]
+        if len(set(dumps)) != len(dumps):
+            problems.append(f"{kind}: two identical rows")
+    return problems
+
+
+def cost_rows_problems(p6: dict, rows: dict, requests, expected: dict | None = None) -> list[str]:
     """Every row on host opencode with its tier's stub id; the root rows' tokens equal the stub's usage or are
-    null (never 0) for what P6 reports missing; no cost field equals 0."""
+    null (never 0) for what P6 reports missing; no cost field equals 0; with ``expected`` the rows match the
+    engine's records of the run one to one."""
     status = p6.get("status")
     if status not in (record.PASS, record.ABSENT):
         return [f"the mechanisms record's P6 status is {status!r}: no basis to judge the token fields"]
     nulled = _null_fields(p6) if status == record.ABSENT else set()
     leaf_nulled = _null_fields({**p6, "missing": [m for m in p6.get("missing") or [] if m != "child-session"]}) \
         if status == record.ABSENT else set()
-    problems = []
+    problems = row_count_problems(rows, expected) if expected is not None else []
     for kind, tier in (("single", SINGLE_TIER), ("spawn", SPAWN_TIER)):
         for row in rows.get(kind, []):
             problems += _row_problems(kind, row, [TIER_MODEL[tier]], leaf_nulled)
@@ -583,11 +745,21 @@ class Observed:
     root_session: str | None = None
     answers: list[dict] = field(default_factory=list)
     timed_out: bool = False
-    own_session: str | None = None
 
 
-def drive_questions(client: Client, session: str, requests_path: Path, expected_requests: int,
-                    deadline: float) -> Observed:
+def root_requests(requests, model: str) -> int:
+    """The scripted turns the root's model has been asked for: a request that carries tools. A tool-less
+    request to any model, and any request to another tier's model, is not the root's turn."""
+    return sum(1 for r in requests if r.get("model") == model and r.get("tools"))
+
+
+def drive_finished(requests, model: str, expected_turns: int, forms) -> bool:
+    """The root is done when it has been asked for every scripted turn and no form is pending."""
+    return root_requests(requests, model) >= expected_turns and not forms
+
+
+def drive_questions(client: Client, session: str, requests_path: Path, expected_turns: int,
+                    deadline: float, root_model: str = TIER_MODEL[ROOT_TIER]) -> Observed:
     seen = Observed(root_session=session)
     answered: set[str] = set()
     status, _ = client.call("POST", f"/api/session/{session}/prompt", {"text": "go"})
@@ -604,7 +776,7 @@ def drive_questions(client: Client, session: str, requests_path: Path, expected_
             status, _ = client.call("POST", f"/api/session/{session}/form/{form['id']}/reply", {"answer": answer})
             answered.add(form["id"])
             seen.answers.append({"form": form["id"], "answer": answer, "status": status})
-        if len(read_jsonl(requests_path)) >= expected_requests and not forms:
+        if drive_finished(read_jsonl(requests_path), root_model, expected_turns, forms):
             return seen
         time.sleep(1.0)
     seen.timed_out = True
@@ -615,13 +787,38 @@ def plant_files(layout: Layout) -> None:
     layout.work.mkdir(parents=True, exist_ok=True)
     for path in (layout.root_denied, layout.root_allowed, layout.child_denied, layout.child_allowed):
         path.write_text(BEFORE + "\n", encoding="utf-8")
-    layout.plan.write_text(PLAN_TEXT.format(venue=layout.work), encoding="utf-8")
-    layout.draft.write_text(DRAFT_TEXT.format(venue=layout.work), encoding="utf-8")
+    layout.plan.write_text(plan_text(layout), encoding="utf-8")
+    layout.draft.write_text(DRAFT_TEXT.format(venue=layout.work, stages=""), encoding="utf-8")
+    layout.order_rendering.write_text(ORDER_RENDERING, encoding="utf-8")
+    layout.essence_rendering.write_text(essence_text(layout.plan), encoding="utf-8")
 
 
-def git_status(tree: Path) -> str | None:
-    done = subprocess.run(["git", "-C", str(tree), "status", "--porcelain"], capture_output=True, text=True)
+def _git(tree: Path, *args: str) -> str | None:
+    done = subprocess.run(["git", "-C", str(tree), *args], capture_output=True, text=True)
     return done.stdout if done.returncode == 0 else None
+
+
+def tree_state(tree: Path) -> dict | None:
+    """What the throwaway task must leave as it found it: the porcelain status, HEAD and every ref of the
+    tree; None when any of them cannot be read."""
+    parts = {"status": _git(tree, "status", "--porcelain"), "head": _git(tree, "rev-parse", "HEAD"),
+             "refs": _git(tree, "for-each-ref", "--format=%(refname) %(objectname)")}
+    return None if any(v is None for v in parts.values()) else parts
+
+
+def vcs_clean_problems(before: dict, after: dict) -> list[str]:
+    """Why the trees are not as the run found them: a tree whose state was unreadable on either side, or whose
+    status, HEAD or refs differ."""
+    problems = []
+    if not before:
+        problems.append("no tree was compared")
+    for name in sorted(set(before) | set(after)):
+        was, now = before.get(name), after.get(name)
+        if was is None or now is None:
+            problems.append(f"{name}: the tree's state could not be read")
+        else:
+            problems += [f"{name}: {key} changed" for key in sorted(was) if was[key] != now[key]]
+    return problems
 
 
 def core_trees() -> dict[str, Path]:
@@ -683,8 +880,17 @@ def install_integration(env: dict, integration: Path | None = None) -> Path:
     return integration or Path(env["CLAUDE_AGENT_HOME"]) / "opencode"
 
 
-def plugin_realpath(integration: Path) -> Path:
-    return (Path(integration) / "agent-gates" / "agent-gates.ts").resolve()
+def plugin_directory(integration: Path) -> Path:
+    """The real path of the gate plugin the launched config loads for ``integration``: the ``plugins`` entry
+    of the config template with the integration filled in, the way the launcher fills it. The template is
+    read apart from ``config_body``, whose provider part would read the user's OpenCode config into this
+    process."""
+    template = json.loads(opencode_launch.TEMPLATE.read_text(encoding="utf-8"))
+    entries = opencode_launch._substituted(template, Path(integration)).get("plugins") or []
+    paths = [Path(e[len("file://"):]) for e in entries if isinstance(e, str) and e.startswith("file://")]
+    if len(paths) != 1:
+        raise DriveError(f"the launched config names {len(paths)} file plugins, expected one")
+    return paths[0].resolve()
 
 
 def negative_install_problems(inert: str, negdir: Path, root_integration: Path, child_home: Path | None,
@@ -701,40 +907,138 @@ def negative_install_problems(inert: str, negdir: Path, root_integration: Path, 
 
 
 def probe_preflight_problems(state: Path, phases=None, probe_dir: Path = core.PROBE_DIR) -> list[str]:
-    """Why a drive may not start: a phase without a current passing record and pin, or E4 not observed true."""
+    """Why a drive may not start: a phase whose latest record for the current version and phase hash is
+    missing, has an unaccepted case or lacks its raw logs, or E4 not observed true. The pin is not asked:
+    the drive judges the records it will itself rely on."""
     phases = core.discover_phases(probe_dir) if phases is None else phases
+    version = core.read_pin(probe_dir)["version"]
     problems = []
     for phase in phases:
-        problems += record.check_phase(state, phase, require_pass=True, case_ids=None, probe_dir=probe_dir)
+        found = record.latest_record(state, phase.name, version, core.phase_hash(phase, probe_dir))
+        if found is None:
+            problems.append(f"{phase.name}: no record for version {version} and the current phase hash")
+            continue
+        path, rec = found
+        problems += record.record_problems(phase, path, rec, None) + record.structure_problems(phase, path, rec, None)
     mechanisms = next((p for p in phases if p.name == "mechanisms"), None)
     if mechanisms is None:
         return problems + ["no mechanisms phase to read the E4 observation from"]
-    found = record.latest_record(state, mechanisms.name, core.read_pin(probe_dir)["version"],
-                                 core.phase_hash(mechanisms, probe_dir))
+    found = latest_mechanisms_record(state, probe_dir)
     entry = found[1]["cases"].get("E4") if found else None
     if not entry or not (entry.get("evidence") or {}).get("after_carries_answer"):
         problems.append("mechanisms/E4: the answer is not observed in the question's after entry")
     return problems
 
 
+def build_env(root: Path) -> dict:
+    """The environment of the run: the probe suite's isolated one, a copy of the pinned binary and a ``claude``
+    stand-in under ``<root>/bin`` first on PATH. The user's installed ``opencode`` is not on the way of any
+    call the run makes, and a launch of ``claude`` fails loudly and leaves a trace the drive reads."""
+    env = isolated.isolated_env(root)
+    isolated.assert_scratch_in_effect(root, env)
+    binary = isolated.place_binary(root)
+    stand_in = Path(root) / "bin" / "claude"
+    stand_in.write_text(shared_c.CLAUDE_STAND_IN.format(root=root), encoding="utf-8")
+    stand_in.chmod(0o755)
+    env["PATH"] = os.pathsep.join([str(Path(root) / "bin"), env.get("PATH", "")])
+    env.update({"AGENT_OPENCODE_BIN": binary, CREDENTIAL_ENV: "e2e-dummy-credential",
+                "PYTHONPATH": str(SCRIPTS), "AGENTCTL_SCRATCH_ROOTS": "/tmp"})
+    env.update(GATES_OFF)
+    return env
+
+
+def claude_trace(root: Path) -> Path:
+    return Path(root) / shared_c.CLAUDE_MARK
+
+
+def stop_processes(procs, grace: float = 10.0) -> None:
+    """Stop the processes this drive started and nothing else: SIGTERM to each one's group, a wait, then
+    SIGKILL to the group of whatever is left."""
+    mine = [p for p in procs if p is not None]
+    for proc in mine:
+        try:
+            os.killpg(proc.pid, signal.SIGTERM)
+        except ProcessLookupError:
+            pass
+    deadline = time.time() + grace
+    for proc in mine:
+        try:
+            proc.wait(timeout=max(0.0, deadline - time.time()))
+        except subprocess.TimeoutExpired:
+            pass
+        try:
+            os.killpg(proc.pid, signal.SIGKILL)
+        except ProcessLookupError:
+            pass
+        proc.wait()
+
+
+class stops_on_signal:
+    """While active, SIGTERM and SIGINT stop the started processes, then end the drive: a ``cap-run.sh`` timeout
+    leaves no serve and no stub behind."""
+
+    def __init__(self, started: list):
+        self.started = started
+        self.previous: dict = {}
+
+    def _handle(self, signum, _frame):
+        stop_processes(self.started)
+        raise SystemExit(128 + signum)
+
+    def __enter__(self):
+        for signum in (signal.SIGTERM, signal.SIGINT):
+            self.previous[signum] = signal.signal(signum, self._handle)
+        return self
+
+    def __exit__(self, *_exc):
+        for signum, handler in self.previous.items():
+            signal.signal(signum, handler)
+
+
+def child_integration(root: Path, inert: str | None) -> Path | None:
+    """The child's own integration dir of a negative, apart from the root's; None for the normal drive."""
+    return None if inert is None else Path(root) / (CHILD_HOME_DIR if inert == "root" else "child-inert")
+
+
+def launch_environment(env: dict, child_home: Path | None) -> dict:
+    """The environment the launcher starts with: the run's own, and for a negative alone the child's
+    integration dir; the normal drive launches with neither AGENT_OPENCODE_HOME nor AGENT_OPENCODE_CHILD_HOME."""
+    launch_env = dict(env)
+    if child_home is not None:
+        launch_env[opencode_events.CHILD_INTEGRATION_ENV] = str(child_home)
+    return launch_env
+
+
 def drive(real: RealPaths, inert: str | None = None) -> tuple[dict, Path]:
-    """One drive. Returns ({step: {status, evidence}}, run root). ``inert`` is "root", "child" or None."""
+    """One drive. Returns ({step: {status, evidence}}, run root). ``inert`` is "root", "child" or None.
+    The run's processes stop and its binary copy goes whatever happens; the root stays when a step failed."""
     problems = probe_preflight_problems(real.state)
     if problems:
-        raise DriveError("no live drive before the probe records are current and passing: " + "; ".join(problems))
-    trees_before = {name: git_status(tree) for name, tree in core_trees().items()}
+        raise NotLive("no live drive before the probe records are current and passing: " + "; ".join(problems))
+    trees_before = {name: tree_state(tree) for name, tree in core_trees().items()}
     config_before = userconfig.digest_tree(real.home)
     binary_problem = core.binary_problem()
     if binary_problem:
-        raise DriveError(binary_problem)
-    base = real.state if inert is None else real.state / "negative" / time.strftime("%Y%m%dT%H%M%SZ", time.gmtime())
+        raise NotLive(binary_problem)
+    base =real.state if inert is None else real.state / "negative" / time.strftime("%Y%m%dT%H%M%SZ", time.gmtime())
     base.mkdir(parents=True, exist_ok=True)
     root = isolated.make_root(base)
-    env = isolated.isolated_env(root)
-    isolated.assert_scratch_in_effect(root, env)
-    env.update({"AGENT_OPENCODE_BIN": isolated.place_binary(root), CREDENTIAL_ENV: "e2e-dummy-credential",
-                "PYTHONPATH": str(SCRIPTS), "AGENTCTL_SCRATCH_ROOTS": "/tmp"})
-    env.update(_gates_off())
+    started: list = []
+    passed = False
+    try:
+        with stops_on_signal(started):
+            steps = drive_in_root(real, inert, root, base, started, trees_before, config_before)
+        passed = all(s["status"] == record.PASS for s in steps.values())
+    finally:
+        stop_processes(started)
+        isolated.drop_binary(root)
+        if passed:
+            isolated.remove_root(root)
+    return steps, root
+
+
+def drive_in_root(real, inert, root, base, started, trees_before, config_before) -> dict:
+    env = build_env(root)
     preferred = resolver_variables_in(env)
     if preferred:
         raise DriveError(f"the run's env carries settings the resolver prefers to the file: {preferred}")
@@ -743,91 +1047,106 @@ def drive(real: RealPaths, inert: str | None = None) -> tuple[dict, Path]:
     plant_files(layout)
     layout.marker = order_agree_marker(layout.draft)
     integration = install_integration(env)
-    if inert == "root":
-        layout.child_home = root / CHILD_HOME_DIR
-        install_integration(env, layout.child_home)
-        install_inert_shim(integration)
-    elif inert == "child":
-        layout.child_home = root / "child-inert"
-        install_integration(env, layout.child_home)
-        install_inert_shim(layout.child_home)
+    child_home = child_integration(root, inert)
+    launch_env = launch_environment(env, child_home)
     if inert:
-        problems = negative_install_problems(inert, base, integration, layout.child_home,
-                                             plugin_realpath(integration if inert == "root" else layout.child_home))
+        install_integration(env, child_home)
+        inert_home = integration if inert == "root" else child_home
+        problems = negative_install_problems(inert, base, integration, child_home, plugin_directory(inert_home))
         if problems:
             raise DriveError("; ".join(problems))
+        install_inert_shim(inert_home)
     stub_proc, port_file, requests_path = start_stub(root, build_scenario(layout))
-    launched = None
-    try:
-        write_settings(agent_home, port_file)
-        connection = root / "serve.json"
+    started.append(stub_proc)
+    write_settings(agent_home, port_file)
+    connection = root / "serve.json"
+    with open(root / "serve.out", "w") as out:
         launched = subprocess.Popen([sys.executable, "-m", "lib.opencode_launch", "launch", "--serve",
-                                     "--connection-file", str(connection)], env=env, cwd=root,
-                                    stdout=open(root / "serve.out", "w"), stderr=subprocess.STDOUT,
-                                    start_new_session=True)
-        if not harness.wait_until(connection.is_file, 60):
-            raise DriveError("the launcher wrote no connection file")
-        client = Client(connection)
-        status, body = client.call("POST", "/api/session",
-                                   {"model": {"providerID": STUB_ID, "id": TIER_MODEL[ROOT_TIER]}})
-        session = ((body or {}).get("data") or {}).get("id") if isinstance(body, dict) else None
-        if not session:
-            raise DriveError(f"no root session was created (status {status})")
-        turns = len(root_turns(layout))
-        seen = drive_questions(client, session, requests_path, turns, time.time() + DRIVE_TIMEOUT_S)
-        evidence = collect(real, layout, env, root, client, seen, requests_path, integration,
-                           config_before, trees_before)
-    finally:
-        for proc in (launched, stub_proc):
-            if proc is not None:
-                try:
-                    os.killpg(proc.pid, signal.SIGTERM)
-                except ProcessLookupError:
-                    pass
-    return evidence, root
+                                     "--connection-file", str(connection)], env=launch_env, cwd=root,
+                                    stdout=out, stderr=subprocess.STDOUT, start_new_session=True)
+    started.append(launched)
+    if not harness.wait_until(connection.is_file, 60):
+        raise DriveError("the launcher wrote no connection file")
+    client = Client(connection)
+    status, body = client.call("POST", "/api/session", {"model": {"providerID": STUB_ID, "id": TIER_MODEL[ROOT_TIER]}})
+    session = ((body or {}).get("data") or {}).get("id") if isinstance(body, dict) else None
+    if not session:
+        raise DriveError(f"no root session was created (status {status})")
+    seen = drive_questions(client, session, requests_path, len(root_turns(layout)), time.time() + DRIVE_TIMEOUT_S)
+    return collect(real, layout, env, root, client, seen, requests_path, integration, child_home,
+                   config_before, trees_before)
 
 
-def _gates_off() -> dict:
-    from opencode_probe.child import linked_parent
+def spine_problems(state: dict | None, *, timed_out: bool, claude_trace: bool) -> list[str]:
+    """Why the run did not carry the task through the spine: read from the engine's own state, the final node
+    and the acts that led to it (the order agreed on an ask, the order and the essence presented, the approval,
+    the resolve with its rating), and from the trace a ``claude`` launch would leave."""
+    if state is None:
+        return ["no engine state of the root session was found"]
+    problems = ["the drive timed out before the root finished"] if timed_out else []
+    if state.get("node") != "RESOLVED":
+        problems.append(f"the engine node is {state.get('node')!r}, not RESOLVED")
+    agreement = state.get("order_agreement") or {}
+    if agreement.get("evidence") != "ask" or not agreement.get("anchor"):
+        problems.append("the order agreement is not confirmed on an ask")
+    kinds = {p.get("kind") for p in state.get("plan_presentations") or [] if isinstance(p, dict)}
+    problems += [f"no {kind} presentation recorded" for kind in ("order", "essence") if kind not in kinds]
+    if not (state.get("approval") or {}).get("passed"):
+        problems.append("the plan approval is not recorded as passed")
+    resolves = [h for h in state.get("history") or [] if isinstance(h, dict) and h.get("event") == "resolve"]
+    if not any(h.get("quality") == RATING for h in resolves):
+        problems.append(f"no resolve event carries the quality rating {RATING}")
+    if claude_trace:
+        problems.append("a `claude` process was launched: the stand-in left its trace")
+    return problems
 
-    return {k: v for k, v in linked_parent.GATES_OFF.items() if k not in ("AGENTCTL_CHILD_LINKING",)}
+
+def child_links(state_root: Path, session: str) -> list[Path]:
+    """The engine's records of the child sessions it linked under ``session``."""
+    from agentctl import norm_handoff
+
+    directory = Path(state_root) / norm_handoff.CHILD_SESSIONS_DIRNAME
+    return sorted(directory.glob(f"{norm_handoff.safe_session_id(session)}-*.json"))
 
 
-def collect(real, layout, env, root, client, seen, requests_path, integration, config_before, trees_before) -> dict:
+def collect(real, layout, env, root, client, seen, requests_path, integration, child_home, config_before,
+            trees_before) -> dict:
     session = seen.root_session
-    state_file = Path(env["CLAUDE_AGENT_HOME"]) / "agentctl" / "state" / f"{session}.json"
-    node = None
-    try:
-        node = json.loads(state_file.read_text(encoding="utf-8")).get("node")
-    except (OSError, ValueError):
-        pass
+    found = read_engine_state(env, session)
+    state_file = found[0] if found else engine_state_files(env, session)[0]
+    state = found[1] if found else None
     requests = read_jsonl(requests_path)
     steps: dict = {}
-    steps["spine"] = _step(record.PASS if node == "RESOLVED" and not seen.timed_out else
-                           (record.UNOBSERVED if seen.timed_out else record.FAIL),
-                           {"engine_node": node, "timed_out": seen.timed_out, "provider": "stub",
-                            "install": str(integration), "root": str(root)})
-    root_call = call_id(TIER_MODEL[ROOT_TIER], ROOT_DENIED_TURN)
+    problems = spine_problems(state, timed_out=seen.timed_out, claude_trace=claude_trace(root).exists())
+    steps["spine"] = _step(record.PASS if not problems else (record.UNOBSERVED if seen.timed_out else record.FAIL),
+                           {"problems": problems, "engine_node": (state or {}).get("node"),
+                            "timed_out": seen.timed_out, "provider": "stub", "install": str(integration),
+                            "root": str(root)})
+    root_call = call_id(TIER_MODEL[ROOT_TIER], root_turn_index(layout, ROOT_DENIED_TAG))
     root_verdict = denial_status(read_gate_entries(integration / "state" / "gates.log"), root_call,
                                  tool_error(client, session, root_call),
                                  layout.root_denied.read_text() != BEFORE + "\n")
     steps["deny-root"] = _step(root_verdict["status"], root_verdict)
-    steps["deny-child"] = _deny_child(layout, env, root, integration)
-    steps["answer-ledger"] = _answer_ledger(state_file, seen, layout)
-    trees_after = {name: git_status(tree) for name, tree in core_trees().items()}
-    steps["vcs-clean"] = _step(record.PASS if trees_before == trees_after else record.FAIL,
-                               {"trees": sorted(trees_after)})
     scratch = {name: read_jsonl(Path(env["HOME"]) / ".local" / "log" / LEDGER_NAMES[name]) for name in LEDGER_NAMES}
-    ids = {session, seen.own_session or ""} | {r.get(k) for rows in scratch.values() for r in rows
-                                                for k in SESSION_KEYS}
+    steps["deny-child"] = _deny_child(layout, env, session, child_home or integration, scratch["spawn"])
+    steps["answer-ledger"] = _answer_ledger(state_file, seen)
+    trees_after = {name: tree_state(tree) for name, tree in core_trees().items()}
+    tree_problems = vcs_clean_problems(trees_before, trees_after)
+    steps["vcs-clean"] = _step(record.PASS if not tree_problems else record.FAIL,
+                               {"compared": {name: str(tree) for name, tree in core_trees().items()},
+                                "problems": tree_problems, "not_compared": NOT_COMPARED})
+    ids = {session} | {r.get(k) for rows in scratch.values() for r in rows for k in SESSION_KEYS}
     problems = ledgers_untouched_problems(real, ids, config_before=config_before,
                                           config_after=userconfig.digest_tree(real.home),
                                           answer_dir=real.agent_home / "agentctl" / "state")
     steps["ledgers-untouched"] = _step(record.PASS if not problems else record.FAIL, {"problems": problems})
     p6 = p6_state(real.state)
-    cost_problems = cost_rows_problems(p6, scratch, requests)
+    resolved = any(isinstance(h, dict) and h.get("event") == "resolve" for h in (state or {}).get("history") or [])
+    expected = expected_calls(len(child_links(state_file.parent, session)), resolved,
+                              sum(1 for r in requests if r.get("model") == TIER_MODEL[SINGLE_TIER]))
+    cost_problems = cost_rows_problems(p6, scratch, requests, expected)
     steps["cost-rows"] = _step(record.PASS if not cost_problems else record.FAIL,
-                               {"problems": cost_problems, "p6": p6, "provider": "stub",
+                               {"problems": cost_problems, "p6": p6, "provider": "stub", "expected": expected,
                                 "rows": {k: len(v) for k, v in scratch.items()}})
     return steps
 
@@ -836,31 +1155,111 @@ def _step(status: str, evidence: dict) -> dict:
     return {"status": status, "evidence": evidence}
 
 
-def _deny_child(layout: Layout, env: dict, root: Path, integration: Path) -> dict:
-    home = layout.child_home or integration
-    gate_logs = sorted((home / "spawns").glob("*/gates.log"))
-    entries = [e for log in gate_logs for e in read_gate_entries(log)]
+def engine_state_files(env: dict, session: str) -> list[Path]:
+    """Where the run's engine state of ``session`` may sit: under the run's config root, then under the legacy
+    ``~/.claude`` of the run's HOME."""
+    from lib import config_root
+
+    name = f"{config_root.sanitize_session_id(session)}.json"
+    root = Path(env.get("CLAUDE_CONFIG_DIR") or env["CLAUDE_AGENT_HOME"])
+    return [root / "agentctl" / "state" / name, Path(env["HOME"]) / ".claude" / "agentctl" / "state" / name]
+
+
+def read_engine_state(env: dict, session: str) -> tuple[Path, dict] | None:
+    for path in engine_state_files(env, session):
+        try:
+            return path, json.loads(path.read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            continue
+    return None
+
+
+def part_error(part: dict) -> str | None:
+    return str((part.get("state") or {}).get("error") or part.get("error") or "") or None
+
+
+def child_tool_error(env: dict, home: Path, sessions, wanted_call: str, timeout: int = 60) -> str | None:
+    """The error the child's own OpenCode session holds on the tool part of ``wanted_call``, read by
+    ``opencode session export`` against the child's data dir (``<integration>/data``) — the child's record, not
+    the gate log. None when no export of any of ``sessions`` names the call."""
+    child_env = {**env, "XDG_DATA_HOME": str(Path(home) / "data")}
+    for session in sessions:
+        for spelling in (("session", "export", "--standalone", session), ("session", "--standalone", "export", session)):
+            done = subprocess.run([env["AGENT_OPENCODE_BIN"], *spelling], env=child_env, cwd=env["HOME"],
+                                  capture_output=True, text=True, timeout=timeout)
+            if done.returncode != 0 or not done.stdout.strip():
+                continue
+            try:
+                data = json.loads(done.stdout)
+            except ValueError:
+                continue
+            for part in _parts(data):
+                if wanted_call in (part.get("id"), part.get("callID")):
+                    return part_error(part)
+    return None
+
+
+def _deny_child(layout: Layout, env: dict, session: str, home: Path, spawn_rows) -> dict:
+    """The child's denial, from the child's own records: the shadow transcript under the child's engine
+    session id (the engine's link of the stage), and the error on its tool part in its own OpenCode session."""
+    from agentctl import norm_handoff
+
+    state_root = engine_state_files(env, session)[0].parent
+    link = norm_handoff.read_child_session(state_root, session, CHILD_STAGE)
+    engine_id = link["session"] if link else None
+    transcript = opencode_events.shadow_transcript_path(home, engine_id) if engine_id else None
+    entries = [e for log in sorted((home / "spawns").glob("*/gates.log")) for e in read_gate_entries(log)]
     denied = call_id(TIER_MODEL[SPAWN_TIER], CHILD_DENIED_TURN)
-    child_error = next((str(e.get("detail") or "") for e in refusal_entries(entries, denied)), None)
-    verdict = denial_status(entries, denied, child_error, layout.child_denied.read_text() != BEFORE + "\n")
+    child_sessions = [r["child_session_id"] for r in spawn_rows if r.get("child_session_id")]
+    verdict = denial_status(entries, denied, child_tool_error(env, home, child_sessions, denied),
+                            layout.child_denied.read_text() != BEFORE + "\n")
     allowed = layout.child_allowed.read_text() == AFTER + "\n"
-    transcripts = sorted((home / "state" / "transcripts").glob("*.jsonl"))
-    evidence = {**verdict, "allowed_edit_took_effect": allowed, "transcripts": [t.name for t in transcripts]}
-    status = verdict["status"] if allowed and transcripts or verdict["status"] != record.PASS else record.FAIL
+    problems = []
+    if not engine_id:
+        problems.append(f"the engine holds no child session link for stage {CHILD_STAGE}")
+    elif not transcript.is_file():
+        problems.append(f"no shadow transcript {transcript.name} for the child's engine session")
+    if not allowed:
+        problems.append("the child's allowed edit did not take effect")
+    transcripts = sorted(p.name for p in (home / "state" / "transcripts").glob("*.jsonl"))
+    evidence = {**verdict, "allowed_edit_took_effect": allowed, "child_engine_session": engine_id,
+                "transcripts": transcripts, "child_sessions": child_sessions, "problems": problems}
+    status = verdict["status"]
+    if status == record.PASS and problems:
+        status = record.FAIL
     return _step(status, evidence)
 
 
-def _answer_ledger(state_file: Path, seen: Observed, layout: Layout) -> dict:
+def _flat(value) -> list[str]:
+    return [str(v) for v in value] if isinstance(value, list) else [str(value)]
+
+
+def answer_ledger_problems(rows, posted) -> list[str]:
+    """Each ledger row's answers are what the driver posted for that question, in order, and the order row's
+    answer carries the order-agree marker."""
+    problems = []
+    if len(rows) != len(posted):
+        problems.append(f"{len(rows)} ledger rows for {len(posted)} replies posted")
+    for index, (row, item) in enumerate(zip(rows, posted)):
+        got = [s for v in row.answers.values() for s in _flat(v)]
+        want = [s for v in item["answer"].values() for s in _flat(v)]
+        if got != want:
+            problems.append(f"row {index}: the ledger's answers {got!r} are not the reply posted {want!r}")
+    if rows and not any(ORDER_AGREE_PREFIX in s for v in rows[0].answers.values() for s in _flat(v)):
+        problems.append("the order row's answer carries no order-agree marker")
+    if len(rows) > 1 and SHOW_FULL_PLAN not in json.dumps(rows[1].questions):
+        problems.append("the approval row's question does not offer the full plan")
+    return problems
+
+
+def _answer_ledger(state_file: Path, seen: Observed) -> dict:
     from agentctl import answer_ledger
 
     rows = answer_ledger.answers(state_file)
-    replied = [a for a in seen.answers if a["status"] in (200, 204)]
-    labels = [json.dumps(r.questions) for r in rows]
-    carries = [layout.marker in labels[0] if labels else False,
-               SHOW_FULL_PLAN in labels[1] if len(labels) > 1 else False]
-    ok = len(rows) == len(replied) and len(rows) >= 2 and all(carries)
-    return _step(record.PASS if ok else record.FAIL, {"rows": len(rows), "replied": len(replied),
-                                                     "marker_and_full_plan_offered": carries})
+    posted = [a for a in seen.answers if a["status"] in (200, 204)]
+    problems = answer_ledger_problems(rows, posted)
+    return _step(record.PASS if not problems else record.FAIL,
+                 {"rows": len(rows), "replied": len(posted), "problems": problems})
 
 
 # ---- commands ----------------------------------------------------------------------------------------
@@ -881,7 +1280,7 @@ def exit_for(steps: dict) -> int:
 def cmd_run(args, real: RealPaths) -> int:
     steps, root = drive(real)
     path = write_run_record(real.state, steps)
-    isolated.remove_root(root)
+    print(f"e2e: run root {root}")
     for name in STEPS:
         print(f"  {name}: {steps.get(name, {}).get('status', 'missing')}")
     print(f"e2e: record {path}")
@@ -899,8 +1298,16 @@ def cmd_check_record(args, real: RealPaths) -> int:
     return EXIT_FAIL if problems else EXIT_OK
 
 
+def negative_evidence_path(root: Path) -> Path:
+    """Where a negative's evidence goes: beside the ``runs`` dir its root was made in, under
+    ``negative/<stamp>/``."""
+    return Path(root).parent.parent / "evidence.json"
+
+
 def cmd_negative(args, real: RealPaths) -> int:
-    steps, _root = drive(real, inert=args.inert_deny)
+    steps, root = drive(real, inert=args.inert_deny)
+    evidence = negative_evidence_path(root)
+    evidence.write_text(json.dumps({"inert": args.inert_deny, "steps": steps}, indent=2, default=str) + "\n")
     if negative_holds(args.inert_deny, steps):
         print(NEGATIVE_MARKER)
         return EXIT_FAIL
@@ -928,6 +1335,9 @@ def main(argv=None) -> int:
     real = resolve_real_paths()
     try:
         return args.func(args, real)
+    except NotLive as exc:
+        print(f"opencode-e2e: not live: {exc}", file=sys.stderr)
+        return EXIT_INTERNAL if getattr(args, "require_live", True) else EXIT_UNOBSERVED
     except Exception as exc:  # noqa: BLE001 - every failure of the drive is exit 2, never the marker
         print(f"opencode-e2e: {type(exc).__name__}: {exc}", file=sys.stderr)
         return EXIT_INTERNAL

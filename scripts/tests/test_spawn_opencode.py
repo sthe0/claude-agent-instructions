@@ -249,6 +249,39 @@ def test_spawn_under_opencode_launches_opencode_no_claude(world):
     assert seen["config"]["agents"]["specialist-developer"]["permissions"]
 
 
+def _shim_home(world, name: str) -> Path:
+    home = world.root / name
+    (home / "agent-gates").mkdir(parents=True)
+    (home / "agent-gates" / "agent-gates.ts").write_text("// other shim\n", encoding="utf-8")
+    return home
+
+
+def test_child_integration_dir_defaults_to_the_spawners_own(world):
+    world.spawn("developer")
+    seen = world.opencode_record()
+    assert seen["env"]["AGENT_OPENCODE_HOME"] == str(world.integration)
+    assert list((world.integration / "spawns").glob("*/config.json"))
+
+
+def test_child_home_variable_names_the_childs_integration_dir(world):
+    other = _shim_home(world, "child-home")
+    done = world.spawn("developer", environ={"AGENT_OPENCODE_CHILD_HOME": str(other)})
+    assert done.returncode == 0, done.stderr[-400:]
+    seen = world.opencode_record()
+    assert seen["env"]["AGENT_OPENCODE_HOME"] == str(other)
+    assert list((other / "spawns").glob("*/config.json"))
+    assert not (world.integration / "spawns").exists()
+    assert seen["config"]["plugins"] == [f"file://{other / 'agent-gates'}"]
+
+
+def test_child_home_without_the_shim_is_refused_not_installed(world):
+    bare = world.root / "bare-home"
+    bare.mkdir()
+    done = world.spawn("developer", environ={"AGENT_OPENCODE_CHILD_HOME": str(bare)})
+    assert done.returncode == 4 and "(not-installed)" in done.stderr
+    assert world.opencode_record() is None
+
+
 def test_spawn_argv_matches_p7_shape(world):
     world.spawn("thinker")
     argv = world.opencode_record()["argv"]

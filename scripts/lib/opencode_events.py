@@ -53,6 +53,7 @@ RUNTIME_HOST_ENV = "AGENTCTL_RUNTIME_HOST"
 HARNESS_SESSION_ENV = "AGENTCTL_HARNESS_SESSION_ID"
 OWN_SESSION_ENV = "AGENTCTL_OWN_SESSION"
 INTEGRATION_ENV = "AGENT_OPENCODE_HOME"
+CHILD_INTEGRATION_ENV = "AGENT_OPENCODE_CHILD_HOME"
 EXTRA_ROWS_ENV = "AGENT_GATE_EXTRA_ROWS"
 OPENCODE_CONFIG_ENV = "OPENCODE_CONFIG"
 OPENCODE_CONFIG_DIR_ENV = "OPENCODE_CONFIG_DIR"
@@ -206,6 +207,13 @@ def integration_dir() -> Path:
     """The integration directory: ``AGENT_OPENCODE_HOME`` when set, else ``opencode`` under the agent home."""
     override = os.environ.get(INTEGRATION_ENV)
     return Path(override) if override else config_root.agent_home() / "opencode"
+
+
+def child_integration_dir() -> Path:
+    """The integration directory a spawned child runs from: ``AGENT_OPENCODE_CHILD_HOME`` in the spawner's
+    own environment when set, else the spawner's own integration directory."""
+    override = os.environ.get(CHILD_INTEGRATION_ENV)
+    return Path(override) if override else integration_dir()
 
 
 def transcripts_dir(directory: Path) -> Path:

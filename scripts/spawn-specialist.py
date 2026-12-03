@@ -4062,7 +4062,8 @@ def _main(argv: list[str] | None, prompt_only: bool) -> "int | str":
     opencode_config: "dict | None" = None
     opencode_rows: "list[dict]" = []
     if under_opencode:
-        opencode_config = opencode_spawn.child_config(args.kind, opencode_plan, opencode_spawn.shim_file().parent)
+        opencode_config = opencode_spawn.child_config(
+            args.kind, opencode_plan, opencode_spawn.shim_file(opencode_spawn.oe.child_integration_dir()).parent)
         if resource_grant_hook:
             opencode_rows.append(opencode_spawn.resource_grant_row(
                 RESOURCE_GRANT_HOOK_MATCHER, str(Path(SCRIPTS_DIR) / "hook-resource-grant-check.py"),

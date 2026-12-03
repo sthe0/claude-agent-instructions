@@ -1065,6 +1065,20 @@ def test_g2_env_denies_a_pythonuserbase_prefix_on_the_spawner():
     assert "PYTHONUSERBASE" in message
 
 
+@pytest.mark.parametrize("name", ["AGENT_OPENCODE_HOME", "AGENT_OPENCODE_CHILD_HOME"])
+def test_g2_env_denies_an_opencode_integration_dir_prefix_on_the_spawner(name):
+    command = f"{name}=/x python3 /a/scripts/spawn-specialist.py --kind developer --runtime-host opencode"
+    decision, branch, message = decide_detailed("Bash", {"command": command}, "/tmp", "default", None)
+    assert (decision, branch) == ("deny", "G2-env")
+    assert name in message
+
+
+def test_g2_env_denies_an_env_wrapped_opencode_integration_dir_on_the_spawner():
+    command = "env AGENT_OPENCODE_HOME=/x python3 /a/scripts/spawn-specialist.py --kind developer"
+    decision, branch, _ = decide_detailed("Bash", {"command": command}, "/tmp", "default", None)
+    assert (decision, branch) == ("deny", "G2-env")
+
+
 def test_g2_env_allows_a_config_dir_prefix_on_a_program_that_launches_no_child():
     command = "CLAUDE_CONFIG_DIR=/x python3 scripts/agent-report.py"
     assert decide("Bash", {"command": command}, "/tmp", "default", None) == "allow"
