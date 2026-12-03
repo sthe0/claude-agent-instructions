@@ -836,6 +836,52 @@ def test_agent_replan_after_agent_ack_refuses_coverage_waiver(eng):
     assert "coverage-waiver is not accepted" in refused["detail"]
 
 
+def test_customer_coack_over_agent_ack_reopens_the_waiver_path(eng):
+    """First-ack-wins made an agent-acknowledged fire un-acknowledgeable by the user
+    it belonged to: when the corrective replan was banked before the fire, the
+    operative delta is empty by design, the closing replan's coverage waiver stayed
+    refused, and no exit existed. A customer co-ack supersedes the agent's
+    governance — the agent ack stays, the difficulty stops being agent-governed —
+    and the same replan passes with the waiver."""
+    replans_fire(eng)
+    eng.diagnose("a1")
+    assert ack(eng)["ok"] is True
+    state = eng.state("a1")
+    assert state.agent_ack_difficulty_ids
+    untouched = eng.write(plan_text().replace('title = "', 'title = "Edited ', 1))
+    refused = eng.run("replan", session="a1", plan=untouched, coverage_waiver="by design",
+                      reopen=[1])
+    assert refused["ok"] is False
+    assert "coverage-waiver is not accepted" in refused["detail"]
+
+    co = eng.run("fire_acknowledge", session="a1", by="user", decision="continue",
+                 note="correction predates the fire")
+    assert co["ok"] is True, co
+    state = eng.state("a1")
+    fire = state.effort_fires[-1]
+    assert fire["ack"]["by"] == "agent"
+    assert fire["customer_ack"]["by"] == "user"
+    assert state.agent_ack_difficulty_ids == []
+
+    landed = eng.run("replan", session="a1", plan=untouched, coverage_waiver="by design",
+                     reopen=[1])
+    assert landed["ok"] is True, landed
+
+
+def test_customer_coack_is_once_and_agent_repeat_stays_noop(eng):
+    replans_fire(eng)
+    eng.diagnose("a1")
+    assert ack(eng)["ok"] is True
+    first = eng.run("fire_acknowledge", session="a1", by="user", decision="continue")
+    assert first["ok"] is True
+    again = eng.run("fire_acknowledge", session="a1", by="user", decision="abandon")
+    assert again["action"] == "noop"
+    assert "customer-acknowledged" in again["detail"]
+    assert eng.state("a1").node != Node.BLOCKED.value
+    agent_repeat = ack(eng)
+    assert agent_repeat["action"] == "noop"
+
+
 def test_agent_cannot_acknowledge_with_continue_or_abandon(eng):
     replans_fire(eng)
     eng.diagnose("a1")
