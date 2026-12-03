@@ -17,7 +17,7 @@ import json
 
 import pytest
 
-from agentctl import cli, norm_handoff, sub_plan
+from agentctl import cli, cli_final, norm_handoff, sub_plan
 from agentctl import state as state_mod
 from agentctl.own_contour import OWN_CONTOUR_VERBS
 from agentctl.state import Node
@@ -835,9 +835,9 @@ CHOICE_TABLE = [
 def test_session_choice_is_the_table_of_the_readme(kind, block, executor, expected):
     handoff = {"norm_digest": "n1", **({"approved_subplan": approved_block_of()} if block else {})}
     assert norm_handoff.session_choice(
-        handoff, _prior(kind), found=True, hands_block=executor) == expected
+        handoff, _prior(kind), found=True, is_executor_work=executor) == expected
     assert norm_handoff.session_choice(
-        handoff, None, found=False, hands_block=executor) == norm_handoff.FRESH
+        handoff, None, found=False, is_executor_work=executor) == norm_handoff.FRESH
 
 
 @pytest.mark.parametrize("kind", ["linked-unstarted", "started-same", "started-other-block",
@@ -847,7 +847,8 @@ def test_a_block_is_resumed_exactly_where_the_start_predicate_holds(kind):
     """The resume choice of a spawn handed the block and the brief's 'execute' are one predicate."""
     handoff = {"norm_digest": "n1", "approved_subplan": approved_block_of()}
     prior = _prior(kind)
-    resumed = norm_handoff.session_choice(handoff, prior, found=True, hands_block=True) == norm_handoff.RESUME
+    resumed = norm_handoff.session_choice(
+        handoff, prior, found=True, is_executor_work=True) == norm_handoff.RESUME
     assert resumed == norm_handoff.child_starts_approved(handoff, prior)
 
 
@@ -980,6 +981,35 @@ class TestSessionChoice:
         second = dispatch(monkeypatch, home, workdir)
         assert second.child == first.child and second.spawned.option("--resume") == first.child
         assert second.says_execute
+
+    def test_an_unreadable_parent_does_not_renew_a_held_block_over_a_norm_that_changed(
+            self, resume_world, tmp_path, monkeypatch):
+        """Row 4b with a parent that cannot be read at the work spawn: the child escalated the
+        stage's norm and the parent has since changed it (the child's link and its escalation name
+        the old digest, the record the spawn builds names the stage's current one), so the child is
+        resumed while its block was approved for the old norm. The renewed link must not carry
+        that block: the record the child is handed holds none, and the session, at CLASSIFIED, is
+        told to plan rather than holding a block it cannot start on."""
+        home, workdir, first, child_store = started_child(monkeypatch, tmp_path)
+        _escalate(child_store, first.child)
+        old_norm = "0" * 64
+        escalated = child_store.load(first.child)
+        assert escalated.parent_link["norm_digest"] != old_norm
+        escalated.parent_link["norm_digest"] = old_norm
+        escalated.difficulty.escalated_to["norm_digest"] = old_norm
+        child_store.save(escalated)
+
+        def broken(*_a, **_k):
+            raise OSError("parent state unreadable")
+
+        monkeypatch.setattr(sub_plan, "read", broken)
+        work = dispatch(monkeypatch, home, workdir)
+        assert work.child == first.child and work.spawned.option("--resume") == first.child
+        assert not work.says_execute
+        state = child_store.load(first.child)
+        assert norm_handoff.approved_block(state.parent_link) is None, (
+            "BEHAVIOUR: a held block was renewed over a norm that changed since it was approved")
+        assert not norm_handoff.started_approved(state) and state.node == Node.CLASSIFIED.value
 
 
 # --- departures of a started child ---------------------------------------------------------------
@@ -1338,6 +1368,33 @@ def test_the_marker_alone_reaches_the_parent_as_a_plain_replan_proposal(departin
     assert "plain replan proposal" in norm_handoff.route_to_parent(world.state())
 
 
+def test_an_escalation_the_child_filed_before_its_replan_is_a_plain_proposal_the_parent_adopts(
+        departing, venued_fixtures_dir):
+    """The dispatch reads the difficulty the child holds when its `REPLAN:` arrives, not the records
+    it filed: nothing in a filed record says which return it belongs to (no timestamp, and a
+    withdrawn start's record looks the same), so the escalation the child filed first reaches the
+    parent as a plain replan proposal and is the parent's to adopt with the real verb."""
+    world = departing(real_parent=venued_fixtures_dir)
+    world.fail()
+    returned = world.critique_parent_norm()
+    assert returned.ok and returned.marker == "REPLAN", returned
+    state = world.state()
+    uid = state.difficulty.uid
+    cli_common._effort_return(state, "first_plan_return")
+    world.store.save(state)
+    assert world.state().difficulty is None
+    assert [d["uid"] for d in world.state().closed_difficulties] == [uid]
+
+    plain = world.dispatch_parent()
+    assert "norm_mismatch" not in plain.data and plain.marker == "REPLAN", plain
+    assert len(world.parent_rows("norm_mismatch_unverified")) == 1 and not world.parent_rows("norm_mismatch")
+    parent = world.store.load(DEP_PARENT)
+    assert [o["child_uid"] for o in gates.escalation_orphans(parent, [world.state()])] == [uid]
+    adopted = cli.cmd_adopt_escalation(ns(session=DEP_PARENT, child=DEP_CHILD), store=world.store)
+    assert adopted.action == "investigate" and adopted.marker == "OVERCOME-DIFFICULTY", adopted
+    assert gates.escalation_orphans(world.store.load(DEP_PARENT), [world.state()]) == []
+
+
 def test_a_condition_break_refusal_ends_the_child_with_replan_naming_the_objection(
         departing, venued_fixtures_dir):
     world = departing(real_parent=venued_fixtures_dir, conditions=(_CONDITION,))
@@ -1460,10 +1517,10 @@ def test_the_since_user_backstop_is_named_beside_it_on_a_started_child(departing
 _CYCLE = ("record-result", "declare", "investigate")
 
 
-def _cycle_step(world, step: str) -> None:
+def _cycle_step(world, step: str, *, actual: str = "boom") -> None:
     store = world.store
     if step == "record-result":
-        cli.cmd_record_result(ns(session=DEP_CHILD, status="failed", actual="boom"), store=store)
+        cli.cmd_record_result(ns(session=DEP_CHILD, status="failed", actual=actual), store=store)
         assert world.state().node == Node.DIAGNOSING.value
     elif step == "declare":
         assert cli.cmd_declare(ns(session=DEP_CHILD, expected="e", actual="a", mismatch="m"),
@@ -1497,18 +1554,39 @@ def test_a_routed_departure_from_executing_names_a_way_that_is_walked(departing,
     assert world.parent_rows("norm_mismatch") and not world.parent_rows("norm_mismatch_unverified")
 
 
-def _to_node(world, node: str, monkeypatch) -> None:
-    """Walk the started child to a node that holds no failed stage."""
+# The rule `norm_handoff.cycle_entry` states, one row per (node, a stage active, a stage ready): the
+# verbs the refusal names, in order, to reach the difficulty cycle, or None where none does.
+_NEXT, _FAILED, _FINAL = "`next-stage`", "`record-result --status failed`", "`verify-final`"
+_ENTRY_TABLE = {
+    "executing_no_stage": ("EXECUTING", (_NEXT, _FAILED)),
+    "executing_active_stage": ("EXECUTING", (_FAILED,)),
+    "verifying_stage_ready": ("VERIFYING", (_NEXT, _FAILED)),
+    "verifying_none_ready": ("VERIFYING", (_FINAL,)),
+    "resolution": ("RESOLUTION", None),
+}
+
+
+def _passing_venue(world, monkeypatch, *, passes: bool = True):
+    """The directory the parent's check runs in, holding the module test it runs."""
+    venue = world.tmp
+    monkeypatch.chdir(venue)
+    (venue / "tests").mkdir(parents=True, exist_ok=True)
+    (venue / "mod.py").write_text("", encoding="utf-8")
+    body = "pass" if passes else "assert False"
+    (venue / "tests" / "test_mod.py").write_text(f"def test_mod():\n    {body}\n", encoding="utf-8")
+    return venue
+
+
+def _to_node(world, key: str, monkeypatch) -> None:
+    """Walk the started child to the row `key` of the table, by the real verbs."""
     store = world.store
-    if node == "VERIFYING":
+    if key == "executing_active_stage":
+        assert cli.cmd_next_stage(ns(session=DEP_CHILD), store=store).ok
+    elif key == "verifying_stage_ready":
         world.fail()
         assert world.replan().ok
-    elif node == "RESOLUTION":
-        venue = world.tmp
-        monkeypatch.chdir(venue)
-        (venue / "tests").mkdir(parents=True, exist_ok=True)
-        (venue / "mod.py").write_text("", encoding="utf-8")
-        (venue / "tests" / "test_mod.py").write_text("def test_mod():\n    pass\n", encoding="utf-8")
+    elif key in ("verifying_none_ready", "resolution"):
+        _passing_venue(world, monkeypatch)
         for index in range(1, len(world.state().stages) + 1):
             started = cli.cmd_next_stage(ns(session=DEP_CHILD), store=store)
             assert started.ok, started
@@ -1516,31 +1594,78 @@ def _to_node(world, node: str, monkeypatch) -> None:
                 session=DEP_CHILD, status="passed", actual="ok", control="reviewed: ok",
                 observation=STAGE_OBSERVATIONS[index - 1]), store=store)
             assert passed.ok, passed
+        if key == "resolution":
+            final = cli.cmd_verify_final(ns(session=DEP_CHILD), store=store)
+            assert final.ok, final
+    state = world.state()
+    assert state.node == getattr(Node, _ENTRY_TABLE[key][0]).value
+    assert (state.active_stage() is not None) is (key == "executing_active_stage"), key
+    assert bool(state.ready_stages()) is (key in ("executing_no_stage", "verifying_stage_ready")), key
+
+
+def _enter_cycle(world, key: str, monkeypatch) -> None:
+    """Run the verbs the table names for `key`, as the refusal names them, up to DIAGNOSING with
+    `declare` owed."""
+    store = world.store
+    if key == "verifying_none_ready":
+        # The check's own verdict is stood in for: what the test pins is the route a failing
+        # check opens (VERIFYING -> DIAGNOSING), not the pytest run behind it.
+        monkeypatch.setattr(cli_final, "_evaluate_final_checks",
+                            lambda state, store, runner: (["final check failed"], None))
         final = cli.cmd_verify_final(ns(session=DEP_CHILD), store=store)
-        assert final.ok, final
-    assert world.state().node == getattr(Node, node).value
+        assert not final.ok, "the final check failed, which opens the cycle"
+    else:
+        if key in ("executing_no_stage", "verifying_stage_ready"):
+            assert cli.cmd_next_stage(ns(session=DEP_CHILD), store=store).ok
+        _cycle_step(world, "record-result", actual="boom once more")
+    assert world.state().node == Node.DIAGNOSING.value
 
 
-@pytest.mark.parametrize("node", ["EXECUTING", "VERIFYING", "RESOLUTION"])
-def test_a_routed_departure_from_a_node_with_no_failed_stage_says_no_verified_record_can_be_made(
-        node, departing, monkeypatch):
-    """From these nodes the plain marker is all the child can send: the text says so rather than
-    leaving the cycle's steps unnamed, and the node still has no failed stage after the refusal."""
-    world = departing()
-    _to_node(world, node, monkeypatch)
+def _names_in_order(detail: str, fragments) -> None:
+    at = -1
+    for fragment in fragments:
+        found = detail.find(fragment, at + 1)
+        assert found > at, (fragment, detail)
+        at = found
+
+
+@pytest.mark.parametrize("key", list(_ENTRY_TABLE))
+def test_a_routed_departure_names_the_way_into_the_cycle_its_node_takes_and_the_way_is_walked(
+        key, departing, venued_fixtures_dir, monkeypatch):
+    """At each node the rule distinguishes, the refusal names the verbs that node accepts to reach a
+    record the parent verifies, in order, and running them does; at RESOLUTION, the one node whose
+    verbs cannot open the cycle, it says so and the plain marker is all the parent gets."""
+    world = departing(real_parent=venued_fixtures_dir)
+    _to_node(world, key, monkeypatch)
+    node, way = _ENTRY_TABLE[key]
     before = _snapshot(world.state())
     routed = world.replan(plan=_outside_plan(world))
     assert not routed.ok and routed.marker == "REPLAN" and world.state().node == getattr(Node, node).value
-    assert "no record the parent can verify can be made" in routed.detail, routed.detail
-    assert norm_handoff.PARENT_NORM_CRITIQUE not in routed.detail
     assert _snapshot(world.state()) == before
-    if node == "EXECUTING":
-        assert "no stage is active" in routed.detail
-        assert cli.cmd_next_stage(ns(session=DEP_CHILD), store=world.store).ok, "a stage can be started"
-        with_stage = world.replan(plan=_outside_plan(world))
-        assert "no record the parent can verify" not in with_stage.detail, "the route of the active stage"
-    else:
-        assert f"node={node}" in routed.detail
+    detail = routed.detail
+    assert "again" not in detail
+    if way is None:
+        assert f"no record the parent can verify can be made from node={node}" in detail, detail
+        assert "`reject`" in detail and norm_handoff.PARENT_NORM_CRITIQUE not in detail
+        for verb in (_NEXT, _FAILED, _FINAL):
+            assert verb not in detail, (verb, detail)
+        assert not cli.cmd_next_stage(ns(session=DEP_CHILD), store=world.store).ok
+        assert not cli.cmd_declare(ns(session=DEP_CHILD, expected="e", actual="a", mismatch="m"),
+                                   store=world.store).ok
+        assert world.dispatch_parent().data.get("norm_mismatch") is None
+        assert world.parent_rows("norm_mismatch_unverified")
+        return
+    assert "no record the parent can verify" not in detail, detail
+    _names_in_order(detail, (*way, "`declare`", "`investigate`", norm_handoff.PARENT_NORM_CRITIQUE,
+                             f"end the session with `{norm_handoff.LEAVE_ORDER_MARKER}`"))
+    _enter_cycle(world, key, monkeypatch)
+    for step in _CYCLE[1:]:
+        _cycle_step(world, step)
+    returned = world.critique_parent_norm()
+    assert returned.ok and returned.marker == "REPLAN", returned
+    verified = world.dispatch_parent()
+    assert verified.data.get("norm_mismatch") is not None, verified
+    assert world.parent_rows("norm_mismatch") and not world.parent_rows("norm_mismatch_unverified")
 
 
 @pytest.mark.parametrize("upto,names", [
@@ -1623,30 +1748,69 @@ def test_a_replan_plan_naming_a_condition_break_says_it_was_not_recorded_and_the
     assert "was not recorded" not in plain.detail, "a plan naming no condition got the note"
 
 
-@pytest.mark.parametrize("active_stage", [False, True], ids=["no_active_stage", "active_stage"])
-def test_the_note_on_a_condition_break_at_executing_names_the_way_to_the_planless_replan_and_that_way_works(
-        active_stage, departing):
-    """At EXECUTING the plan-less replan the note used to name is refused (node=DIAGNOSING); the
-    note says so, and the way it names (a failed stage, the cycle, then the plan-less replan) raises
-    the objection."""
+@pytest.mark.parametrize("key", list(_ENTRY_TABLE))
+def test_the_note_on_a_condition_break_names_the_way_its_node_takes_to_the_planless_replan_and_it_works(
+        key, departing, monkeypatch):
+    """The plan-less replan the note names is refused outside DIAGNOSING (node=DIAGNOSING): at each
+    node of the table the note names the verbs that node accepts to get there, from the rule the
+    route text reads, and running them, the cycle, then the plan-less replan raises the objection;
+    at RESOLUTION it says no verb of this session gets there."""
     world = departing(conditions=(_CONDITION,))
-    if active_stage:
-        assert cli.cmd_next_stage(ns(session=DEP_CHILD), store=world.store).ok
-    assert world.state().node == Node.EXECUTING.value
+    _to_node(world, key, monkeypatch)
+    node, way = _ENTRY_TABLE[key]
     before = _snapshot(world.state())
     refused = world.replan(plan=world.in_order, breaks=["B1"])
-    assert not refused.ok and "`--breaks-condition` `B1` was not recorded" in refused.detail, refused
-    assert "refused at node=EXECUTING" in refused.detail, refused.detail
-    assert "`record-result` with status failed" in refused.detail, refused.detail
+    detail = refused.detail
+    assert not refused.ok and "`--breaks-condition` `B1` was not recorded" in detail, refused
+    assert f"refused at node={node}" in detail, detail
     assert _snapshot(world.state()) == before
-
+    if way is None:
+        assert "cannot open the difficulty cycle" in detail and "is taken at DIAGNOSING" not in detail
+        for verb in (_NEXT, _FAILED, _FINAL):
+            assert verb not in detail, (verb, detail)
+        return
+    assert "is taken at DIAGNOSING" in detail, detail
+    _names_in_order(detail, (*way, "`declare`", "`investigate`", "`critique`"))
     planless = world.replan(breaks=["B1"])
-    assert not planless.ok and "node=DIAGNOSING" in planless.detail and "node=EXECUTING" in planless.detail
+    assert not planless.ok and "node=DIAGNOSING" in planless.detail and f"node={node}" in planless.detail
     assert _snapshot(world.state()) == before, "the refused plan-less replan recorded an objection"
 
-    world.fail()
+    _enter_cycle(world, key, monkeypatch)
+    for step in _CYCLE[1:]:
+        _cycle_step(world, step)
+    assert cli.cmd_critique(ns(
+        session=DEP_CHILD, functional_ground="fg", replanning_task="rt", failure_address="resource",
+        cause_category="implementation_defect", machinery_induced="false", mechanism="none",
+        functional_place="verification"), store=world.store).ok
+    assert cli.cmd_normalize(ns(session=DEP_CHILD, factor="reproducible cause", level="note"),
+                             store=world.store).ok
     raised = world.replan(breaks=["B1"])
     assert not raised.ok and "cannot be broken until" in raised.detail and raised.data["objections"], raised
+
+
+@pytest.mark.parametrize("plan_kind", ["in_order", "outside"])
+@pytest.mark.parametrize("key", list(_ENTRY_TABLE))
+def test_the_joined_refusal_of_a_plan_naming_a_condition_break_does_not_contradict_itself_at_any_node(
+        key, plan_kind, departing, monkeypatch):
+    """`replan --plan P --breaks-condition` joins the note and, for a plan outside the order, the
+    route text into one message: wherever one names a way into the cycle the other names the same,
+    and where one says no verb opens it the other does not name one."""
+    world = departing(conditions=(_CONDITION,))
+    _to_node(world, key, monkeypatch)
+    node, way = _ENTRY_TABLE[key]
+    plan = world.in_order if plan_kind == "in_order" else _outside_plan(world)
+    joined = world.replan(plan=plan, breaks=["B1"]).detail
+    assert "was not recorded" in joined, joined
+    if way is None:
+        assert "cannot open the difficulty cycle" in joined
+        for verb in (_NEXT, _FAILED, _FINAL, "is taken at DIAGNOSING", "once it is open"):
+            assert verb not in joined, (verb, joined)
+        return
+    assert "cannot open the difficulty cycle" not in joined and "no record the parent can verify" not in joined
+    for fragment in way:
+        assert fragment in joined, (fragment, joined)
+    if plan_kind == "outside":
+        assert joined.count(way[0]) == 2, "the note and the route text name the same entry"
 
 
 # --- the refusal of a plan-path verb names the verb its node accepts -----------------------------

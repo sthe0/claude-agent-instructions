@@ -295,26 +295,49 @@ def names_parent_norm(state) -> bool:
         target.get("kind") == gates.NORM_TARGET_KIND_PARENT for target in difficulty.norm_targets))
 
 
+def cycle_entry(state) -> "str | None":
+    """How a started session gets from its node into the difficulty cycle (DIAGNOSING, where the
+    critique naming the parent's norm runs), the ONE rule every text that names that way reads,
+    from (node, whether a stage is active, whether one is ready): a failed stage result opens it,
+    and a stage is made active by `next-stage`, which EXECUTING with no active stage and VERIFYING
+    with a ready stage both accept; with none ready only a failing `verify-final` opens it. None
+    where no verb of the session does: RESOLUTION, whose one way out is the user's `reject`."""
+    node = getattr(state, "node", None)
+    failed = f"`{RESULT_VERBS[0]} --status failed`"
+    if node == "EXECUTING":
+        if state.active_stage() is not None:
+            return f"run {failed}"
+        return f"run `{START_VERB}`, then {failed}"
+    if node == "VERIFYING":
+        if state.ready_stages():
+            return f"run `{START_VERB}`, then {failed}"
+        return (f"run `{RESULT_VERBS[1]}`, which opens the cycle only if its final checks fail "
+                "(if they pass this session is at its resolution)")
+    return None
+
+
+def _no_cycle_from(node) -> str:
+    reject = "; only the user's `reject` re-opens a stage there" if node == "RESOLUTION" else ""
+    return f"this session cannot open the difficulty cycle from node={node}{reject}"
+
+
 def route_to_parent(state) -> str:
     """What a started session does to hand a decision that is not its own to the parent, read from
     its node and difficulty record: the critique naming the parent's norm is a verb of the
     difficulty cycle, which only DIAGNOSING accepts, so the act named has to start where the
-    session is (`critique` out of EXECUTING, or before `declare` and `investigate`, is refused)."""
+    session is (`critique` out of EXECUTING, or before `declare` and `investigate`, is refused;
+    the way into the cycle from the other nodes is `cycle_entry`)."""
     mark = f"end the session with `{LEAVE_ORDER_MARKER}`"
     node = getattr(state, "node", None)
     if node != "DIAGNOSING":
-        cycle = ""
-        if node == "EXECUTING" and state.active_stage() is not None:
-            cycle = (f"; to hand the parent a record it can verify, the cycle opens on a failed stage: "
-                     f"run `{RESULT_VERBS[0]} --status failed`, then `{DEPARTURE_VERBS[0]}`, "
+        entry = cycle_entry(state)
+        if entry is None:
+            cycle = f"; no record the parent can verify can be made from node={node}: {_no_cycle_from(node)}"
+        else:
+            cycle = (f"; to hand the parent a record it can verify, the difficulty cycle has to be "
+                     f"open: {entry}; once it is open run `{DEPARTURE_VERBS[0]}`, "
                      f"`{DEPARTURE_VERBS[1]}` and {PARENT_NORM_CRITIQUE}, and then {mark} -- "
                      f"{_PARENT_VERIFIES}")
-        elif node == "EXECUTING":
-            cycle = ("; no record the parent can verify can be made from here: no stage is active, so "
-                     "no stage result can open the difficulty cycle")
-        else:
-            cycle = (f"; no record the parent can verify can be made from node={node}: the difficulty "
-                     "cycle opens only on a failed stage result, which this node does not take")
         return f"this session cannot decide it: {mark} -- {_PLAIN_PROPOSAL}{cycle}"
     if names_parent_norm(state):
         return (f"this session cannot decide it: your critique already names the parent's norm: "
@@ -355,7 +378,8 @@ def condition_not_recorded(ids, state=None) -> str:
     """The sentence a refusal of `replan --plan` adds when the call named `--breaks-condition`:
     the refusal returns before the objection gate, so the condition break was not raised. The
     plan-less replan that does raise it is accepted only at DIAGNOSING (`planless_replan_refusal`),
-    so at any other node the sentence names the way there: a stage that fails, then the cycle."""
+    so at any other node the sentence names the way there, from the same rule as `route_to_parent`
+    (`cycle_entry`), so one joined refusal never says both that a way exists and that none does."""
     named = ", ".join(f"`{i}`" for i in ids)
     raising = f"`{DEPARTURE_VERBS[3]} --breaks-condition ...`"
     sentence = (f"`--breaks-condition` {named} was not recorded by this refusal: only the plan-less "
@@ -363,9 +387,11 @@ def condition_not_recorded(ids, state=None) -> str:
     node = getattr(state, "node", None)
     if node is None or node == "DIAGNOSING":
         return sentence
-    return (f"{sentence}; it is refused at node={node}, and is taken after a stage has failed "
-            f"(`{RESULT_VERBS[0]}` with status failed) and the difficulty cycle "
-            f"(`{'`, `'.join(DEPARTURE_VERBS[:3])}`) is complete")
+    entry = cycle_entry(state)
+    if entry is None:
+        return f"{sentence}; it is refused at node={node}, and {_no_cycle_from(node)}"
+    return (f"{sentence}; it is refused at node={node}, and is taken at DIAGNOSING: {entry}; once "
+            f"the cycle is open complete it (`{'`, `'.join(DEPARTURE_VERBS[:3])}`) and run it there")
 
 
 def started_next_clause(state) -> str:
@@ -428,23 +454,26 @@ def child_starts_approved(handoff: dict, prior=None) -> bool:
 RESUME, FRESH, FRESH_LEAVING = "resume", "fresh", "fresh-leaving"
 
 
-def session_choice(handoff: dict, prior, *, found: bool, hands_block: bool) -> str:
+def session_choice(handoff: dict, prior, *, found: bool, is_executor_work: bool) -> str:
     """Which engine session a spawn for a stage takes, the one decision the first spawn, the
-    resume, the refresh of a held block, `--prompt-only` and `--dry-run` all read.
+    resume, `--prompt-only` and `--dry-run` all read.
 
     `found` is whether a resumable linked session exists for the stage, `prior` its state (None
-    when its engine never started), `hands_block` whether the spawn is the executor's work spawn.
-    A spawn handed the block resumes only a session that `child_starts_approved`; any other found
-    session is left as it is (a consult's, the executor's own plan-path session, one started on
-    another block or on another norm) and a fresh session, which starts, takes the stage's child
-    record. A spawn without the block resumes, except that one not handed the block at all
-    (`hands_block` false) never touches a session that started on it: FRESH_LEAVING, a fresh
-    session that does not take the child record over."""
+    when its engine never started), `is_executor_work` whether the spawn is the executor's work
+    spawn, the one that is handed the stage's approved block when the parent holds one. With a
+    block in `handoff`, `is_executor_work` is not read: a spawn handed the block resumes only a
+    session that `child_starts_approved`; any other found session is left as it is (a consult's,
+    the executor's own plan-path session, one started on another block or on another norm) and a
+    fresh session, which starts, takes the stage's child record. Without a block in `handoff` the
+    spawn resumes, except that one that is not the executor's work never touches a session that
+    started: FRESH_LEAVING, a fresh session that does not take the child record over. (Where the
+    work spawn's parent could not be read, `keep_held_block_when_parent_unreadable` then renews
+    a held block on the record; it runs after this choice and does not read it.)"""
     if not found:
         return FRESH
     if approved_block(handoff) is not None:
         return RESUME if child_starts_approved(handoff, prior) else FRESH
-    if hands_block or not started_approved(prior):
+    if is_executor_work or not started_approved(prior):
         return RESUME
     return FRESH_LEAVING
 

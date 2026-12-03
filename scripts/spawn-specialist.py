@@ -2721,8 +2721,11 @@ def keep_held_block_when_parent_unreadable(record: dict, prior, parent_session: 
     cannot be read now: the child's adopted block stays what it was (written into the fresh
     record), because an unreadable parent says nothing about the approval -- unlike a parent that
     reads and holds no approved record, whose record carries no block and so withdraws the start.
-    Changes `record` in place; a child that did not start approved, a readable parent, or a spawn
-    that is not handed the block (`hand_subplan` false) leaves it."""
+    The block is kept only where the child would start on the completed record
+    (`norm_handoff.child_starts_approved`): when the stage's norm has changed since, the block was
+    approved for another norm and is not renewed. Changes `record` in place; a child that did not
+    start approved, a readable parent, or a spawn that is not handed the block (`hand_subplan`
+    false) leaves it."""
     from agentctl import sub_plan
 
     if not hand_subplan or not norm_handoff.started_approved(prior):
@@ -2730,7 +2733,10 @@ def keep_held_block_when_parent_unreadable(record: dict, prior, parent_session: 
     try:
         sub_plan.read(store.load(parent_session), stage_index, store)
     except Exception:
-        record["approved_subplan"] = dict(norm_handoff.approved_block(prior.parent_link))
+        held = dict(norm_handoff.approved_block(prior.parent_link))
+        held_norm = (prior.parent_link or {}).get("norm_digest")
+        if record.get("norm_digest", held_norm) == held_norm:
+            record["approved_subplan"] = held
 
 
 def own_contour_allow_rule() -> str:
@@ -3816,13 +3822,14 @@ def _main(argv: list[str] | None, prompt_only: bool) -> "int | str":
     resumed_transcript: "Path | None" = None
     resumed_state = None
     # The one decision (norm_handoff.session_choice; the table is in the README's Resume
-    # paragraph). With a block handed, a found session is resumed only where it starts on that
-    # block; any other, the executor's own earlier plan-path session and a consult's, a review's
-    # or a planning-only spawn's included, is left linked as it was and a fresh session takes
-    # the stage's child record. Without a block it is resumed, except that a spawn that is not
-    # the executor's never takes the record from a session that started.
+    # paragraph). With a block in the record, a found session is resumed only where it starts on
+    # that block; any other, the executor's own earlier plan-path session and a consult's, a
+    # review's or a planning-only spawn's included, is left linked as it was and a fresh session
+    # takes the stage's child record. Without a block it is resumed, except that a spawn that is
+    # not the executor's work never takes the record from a session that started. The renewal of
+    # a held block below runs after the choice and does not read it.
     choice = (norm_handoff.session_choice(
-        handoff_record, resumed[2], found=True, hands_block=hand_subplan)
+        handoff_record, resumed[2], found=True, is_executor_work=hand_subplan)
         if resumed is not None else norm_handoff.FRESH)
     leaves_started_child = choice == norm_handoff.FRESH_LEAVING
     if choice != norm_handoff.RESUME:
