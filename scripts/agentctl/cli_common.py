@@ -1897,12 +1897,27 @@ def _adopt_norm_handoff(state: SessionState, store: StateStore) -> None:
         return
     state.parent_link = adopted
     state.recursion_depth = adopted["depth"]
+    _separate_task_from_parent(state, store, adopted["parent_session"])
     state.log("norm_handoff", parent_session=adopted["parent_session"],
               stage_index=adopted["stage_index"], depth=adopted["depth"],
               norm_digest=adopted["norm_digest"])
     if (state.node == Node.CLASSIFIED.value and not state.stages
             and norm_handoff.child_starts_approved(adopted)):
         _start_approved(state, adopted)
+
+
+def _separate_task_from_parent(state: SessionState, store: StateStore, parent_session: str) -> None:
+    """A linked child counts its review rounds from zero: the counters (`task_accumulator`) are
+    keyed by task id, so a child started under its parent's task id would read the parent's
+    count, and the review budget its parent spent would refuse the child's own approval. The
+    spawn hook already gives a spawned session a task id of its own; this gives one to a child
+    that was started by hand under the parent's. Runs on the first adoption only, before the
+    session has written to any task-keyed record."""
+    parent = store.load(parent_session)
+    if parent is not None and parent.task_id == state.task_id:
+        own = f"{state.task_id}-{state.session_id[:8]}"
+        state.log("task_separated_from_parent", parent_task=state.task_id, task=own)
+        state.task_id = own
 
 
 def _start_approved(state: SessionState, link: dict) -> None:

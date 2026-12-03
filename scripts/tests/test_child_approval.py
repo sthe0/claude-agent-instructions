@@ -26,7 +26,7 @@ from pathlib import Path
 
 import pytest
 
-from agentctl import cli, norm_handoff, plan_resources
+from agentctl import cli, norm_handoff, plan_resources, task_accumulator
 from agentctl import resources as agentctl_resources
 from agentctl.config import Thresholds
 from agentctl.plan import _order_place_digest, _venue_for, load_plan, order_digest, plan_meta_digest
@@ -158,14 +158,14 @@ class Child:
         return str(path)
 
     def submit(self, plan: str, sid: str = "child-1", *, reconstruction=_UNSET,
-               between=_UNSET) -> dict:
+               between=_UNSET, task: str | None = None) -> dict:
         """Start, classify and plan a substantive session and submit `plan`. `reconstruction`
         is stated with `plan`, and `between` runs after it and before the submission (the
         parent's confirmation of the reconstruction); left out, each is the child's own
         `reconstruction` / `between` attribute (None: none)."""
         reconstruction = self.reconstruction if reconstruction is _UNSET else reconstruction
         between = self.between if between is _UNSET else between
-        self.run("start", session=sid, task=f"task-{sid}", goal="g", done_criterion="dc")
+        self.run("start", session=sid, task=task or f"task-{sid}", goal="g", done_criterion="dc")
         self.run("classify", session=sid, architectural=True, changed_lines=200,
                  wall_clock_min=60)
         self.run("plan", session=sid, reconstruction=reconstruction)
@@ -238,6 +238,23 @@ def test_in_norm_child_plan_self_approves(child):
     rows = [h for h in state.history if h.get("event") == "approve"]
     assert rows and rows[-1].get("basis") == "parent_norm"
     assert rows[-1].get("by") == "agent"
+
+
+def test_child_started_under_the_parents_task_counts_review_rounds_from_zero(child):
+    """The review budget the parent spent is the parent's: a child that was started by hand
+    under the parent's own task id reads its own, empty count, so its approval is not refused
+    for rounds it never ran."""
+    plan = child.write(_spliced(parent_norm=child.digest, final_checks=((PARENT_CHECK, 0),)))
+    child.link(grants=_covering_grants(plan))
+    parent_task = child.store.load("parent-s").task_id
+    task_accumulator.add(parent_task, "review_rounds", 26)
+    d = child.submit(plan, task=parent_task)
+    state = child.state()
+    assert state.task_id != parent_task, "the child kept the parent's task id"
+    assert task_accumulator.get(state.task_id)["per_axis_totals"]["review_rounds"] == 0
+    assert task_accumulator.get(parent_task)["per_axis_totals"]["review_rounds"] == 26
+    assert _autonomy(d).get("eligible") is True, _autonomy(d)
+    assert child.run("approve", session="child-1", by="agent")["ok"] is True
 
 
 def test_digest_mismatch_is_named(child):
