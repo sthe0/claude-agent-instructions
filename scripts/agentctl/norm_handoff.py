@@ -309,6 +309,12 @@ def route_to_parent(state) -> str:
                      f"run `{RESULT_VERBS[0]} --status failed`, then `{DEPARTURE_VERBS[0]}`, "
                      f"`{DEPARTURE_VERBS[1]}` and {PARENT_NORM_CRITIQUE}, and then {mark} -- "
                      f"{_PARENT_VERIFIES}")
+        elif node == "EXECUTING":
+            cycle = ("; no record the parent can verify can be made from here: no stage is active, so "
+                     "no stage result can open the difficulty cycle")
+        else:
+            cycle = (f"; no record the parent can verify can be made from node={node}: the difficulty "
+                     "cycle opens only on a failed stage result, which this node does not take")
         return f"this session cannot decide it: {mark} -- {_PLAIN_PROPOSAL}{cycle}"
     if names_parent_norm(state):
         return (f"this session cannot decide it: your critique already names the parent's norm: "
@@ -345,13 +351,21 @@ STARTED_PLAN_IN_ORDER = ("this session started on the sub-plan the user approved
                          f"`{DEPARTURE_VERBS[3]}` with no `--plan`, which the session approves itself")
 
 
-def condition_not_recorded(ids) -> str:
+def condition_not_recorded(ids, state=None) -> str:
     """The sentence a refusal of `replan --plan` adds when the call named `--breaks-condition`:
-    the refusal returns before the objection gate, so the condition break was not raised."""
+    the refusal returns before the objection gate, so the condition break was not raised. The
+    plan-less replan that does raise it is accepted only at DIAGNOSING (`planless_replan_refusal`),
+    so at any other node the sentence names the way there: a stage that fails, then the cycle."""
     named = ", ".join(f"`{i}`" for i in ids)
-    return (f"`--breaks-condition` {named} was not recorded by this refusal: only the plan-less "
-            f"`{DEPARTURE_VERBS[3]} --breaks-condition ...` raises the objection that the level which "
-            "set the condition decides")
+    raising = f"`{DEPARTURE_VERBS[3]} --breaks-condition ...`"
+    sentence = (f"`--breaks-condition` {named} was not recorded by this refusal: only the plan-less "
+                f"{raising} raises the objection that the level which set the condition decides")
+    node = getattr(state, "node", None)
+    if node is None or node == "DIAGNOSING":
+        return sentence
+    return (f"{sentence}; it is refused at node={node}, and is taken after a stage has failed "
+            f"(`{RESULT_VERBS[0]}` with status failed) and the difficulty cycle "
+            f"(`{'`, `'.join(DEPARTURE_VERBS[:3])}`) is complete")
 
 
 def started_next_clause(state) -> str:

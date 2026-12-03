@@ -2048,7 +2048,7 @@ def _replan_started_with_plan(ctx: _ReplanContext) -> Directive:
         return Directive(False, state.node, "replan", f"the plan {args.plan} does not load: {exc}")
     boundary = _autonomy_for(state, doc, against_handoff=True)
     unrecorded = list(dict.fromkeys(getattr(args, "breaks_condition", None) or ()))
-    note = f"; {norm_handoff.condition_not_recorded(unrecorded)}" if unrecorded else ""
+    note = f"; {norm_handoff.condition_not_recorded(unrecorded, state)}" if unrecorded else ""
     if boundary["eligible"]:
         return Directive(False, state.node, "replan", norm_handoff.STARTED_PLAN_IN_ORDER + note)
     return _routed_to_parent(

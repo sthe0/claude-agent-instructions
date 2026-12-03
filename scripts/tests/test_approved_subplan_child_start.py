@@ -996,7 +996,8 @@ class Departing:
         """The child's stage fails and it works the difficulty up to its critique (and, for a
         resource fault, its normalization): the state a departure is attempted from."""
         store = self.store
-        assert cli.cmd_next_stage(ns(session=DEP_CHILD), store=store).ok
+        if self.state().active_stage() is None:
+            assert cli.cmd_next_stage(ns(session=DEP_CHILD), store=store).ok
         cli.cmd_record_result(ns(session=DEP_CHILD, status="failed", actual="boom"), store=store)
         assert self.state().node == Node.DIAGNOSING.value
         cli.cmd_declare(ns(session=DEP_CHILD, expected="e", actual="a", mismatch="m"), store=store)
@@ -1429,6 +1430,52 @@ def test_a_routed_departure_from_executing_names_a_way_that_is_walked(departing,
     assert world.parent_rows("norm_mismatch") and not world.parent_rows("norm_mismatch_unverified")
 
 
+def _to_node(world, node: str, monkeypatch) -> None:
+    """Walk the started child to a node that holds no failed stage."""
+    store = world.store
+    if node == "VERIFYING":
+        world.fail()
+        assert world.replan().ok
+    elif node == "RESOLUTION":
+        venue = world.tmp
+        monkeypatch.chdir(venue)
+        (venue / "tests").mkdir(parents=True, exist_ok=True)
+        (venue / "mod.py").write_text("", encoding="utf-8")
+        (venue / "tests" / "test_mod.py").write_text("def test_mod():\n    pass\n", encoding="utf-8")
+        for index in range(1, len(world.state().stages) + 1):
+            started = cli.cmd_next_stage(ns(session=DEP_CHILD), store=store)
+            assert started.ok, started
+            passed = cli.cmd_record_result(ns(
+                session=DEP_CHILD, status="passed", actual="ok", control="reviewed: ok",
+                observation=STAGE_OBSERVATIONS[index - 1]), store=store)
+            assert passed.ok, passed
+        final = cli.cmd_verify_final(ns(session=DEP_CHILD), store=store)
+        assert final.ok, final
+    assert world.state().node == getattr(Node, node).value
+
+
+@pytest.mark.parametrize("node", ["EXECUTING", "VERIFYING", "RESOLUTION"])
+def test_a_routed_departure_from_a_node_with_no_failed_stage_says_no_verified_record_can_be_made(
+        node, departing, monkeypatch):
+    """From these nodes the plain marker is all the child can send: the text says so rather than
+    leaving the cycle's steps unnamed, and the node still has no failed stage after the refusal."""
+    world = departing()
+    _to_node(world, node, monkeypatch)
+    before = _snapshot(world.state())
+    routed = world.replan(plan=_outside_plan(world))
+    assert not routed.ok and routed.marker == "REPLAN" and world.state().node == getattr(Node, node).value
+    assert "no record the parent can verify can be made" in routed.detail, routed.detail
+    assert norm_handoff.PARENT_NORM_CRITIQUE not in routed.detail
+    assert _snapshot(world.state()) == before
+    if node == "EXECUTING":
+        assert "no stage is active" in routed.detail
+        assert cli.cmd_next_stage(ns(session=DEP_CHILD), store=world.store).ok, "a stage can be started"
+        with_stage = world.replan(plan=_outside_plan(world))
+        assert "no record the parent can verify" not in with_stage.detail, "the route of the active stage"
+    else:
+        assert f"node={node}" in routed.detail
+
+
 @pytest.mark.parametrize("upto,names", [
     ("record-result", ("declare", "investigate")), ("declare", ("investigate",)), ("investigate", ())])
 def test_a_routed_departure_in_a_partial_cycle_names_the_verbs_still_owed_and_they_are_walked(
@@ -1507,6 +1554,32 @@ def test_a_replan_plan_naming_a_condition_break_says_it_was_not_recorded_and_the
     assert raised.data["objections"]
     plain = world.replan(plan=plan)
     assert "was not recorded" not in plain.detail, "a plan naming no condition got the note"
+
+
+@pytest.mark.parametrize("active_stage", [False, True], ids=["no_active_stage", "active_stage"])
+def test_the_note_on_a_condition_break_at_executing_names_the_way_to_the_planless_replan_and_that_way_works(
+        active_stage, departing):
+    """At EXECUTING the plan-less replan the note used to name is refused (node=DIAGNOSING); the
+    note says so, and the way it names (a failed stage, the cycle, then the plan-less replan) raises
+    the objection."""
+    world = departing(conditions=(_CONDITION,))
+    if active_stage:
+        assert cli.cmd_next_stage(ns(session=DEP_CHILD), store=world.store).ok
+    assert world.state().node == Node.EXECUTING.value
+    before = _snapshot(world.state())
+    refused = world.replan(plan=world.in_order, breaks=["B1"])
+    assert not refused.ok and "`--breaks-condition` `B1` was not recorded" in refused.detail, refused
+    assert "refused at node=EXECUTING" in refused.detail, refused.detail
+    assert "`record-result` with status failed" in refused.detail, refused.detail
+    assert _snapshot(world.state()) == before
+
+    planless = world.replan(breaks=["B1"])
+    assert not planless.ok and "node=DIAGNOSING" in planless.detail and "node=EXECUTING" in planless.detail
+    assert _snapshot(world.state()) == before, "the refused plan-less replan recorded an objection"
+
+    world.fail()
+    raised = world.replan(breaks=["B1"])
+    assert not raised.ok and "cannot be broken until" in raised.detail and raised.data["objections"], raised
 
 
 # --- the refusal of a plan-path verb names the verb its node accepts -----------------------------
