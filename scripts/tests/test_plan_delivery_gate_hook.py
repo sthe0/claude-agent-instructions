@@ -540,6 +540,17 @@ def test_bridge_written_transcript_delivers_essence(tmp_path):
     assert not pres._is_deny(proc) and pres._stamp(tmp_path, "r1c") is None
 
 
+def test_bridge_written_text_followed_by_a_tool_call_gets_no_stamp(tmp_path):
+    _state_with_receipt(tmp_path, "r1d", "APPROVED")
+    prompt = {"sessionID": "ses_b", "prompt": {"text": "go"}}
+    text = {"sessionID": "ses_b", "assistantMessageID": "msg_1", "ordinal": 0, "text": pres.RENDERING}
+    call = {"sessionID": "ses_b", "id": "call_1", "tool": "read", "input": {"path": str(tmp_path / "x")}}
+    transcript = _bridge_transcript(tmp_path, "ses_b", [("session.prompt", prompt), ("session.text.ended", text),
+                                                        ("tool.execute.before", call), ("session.prompt", prompt)])
+    proc = pres.run_hook(pres.ask_payload("r1d", transcript, with_marker=False), tmp_path)
+    assert not pres._is_deny(proc) and pres._stamp(tmp_path, "r1d") is None
+
+
 def test_stamp_still_written_at_plan_ready(tmp_path):
     _state_with_receipt(tmp_path, "r2", "PLAN_READY")
     proc = pres.run_hook(pres.ask_payload("r2", _delivered_transcript(tmp_path)), tmp_path)

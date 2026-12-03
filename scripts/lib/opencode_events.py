@@ -174,6 +174,13 @@ EVENT_OF = {
 # The text an assistant message ended with (data: sessionID, assistantMessageID, ordinal, text). No hook row runs
 # for it: the bridge only writes it into the shadow transcript, where the gates that read the transcript find it.
 TEXT_EVENT = "session.text.ended"
+# The key of a text record in the shadow transcript (message id and part ordinal): a text announced twice, by
+# the callback and by the iterator of one subscription, is written once.
+TEXT_KEY = "textKey"
+# A tool call the shim refused itself, or whose bridge answer failed before the call was recorded (data:
+# sessionID, id, tool). No row runs for it: the bridge only makes sure the shadow transcript holds the call, with
+# an empty input, so a text before it is not read as the text a turn ended with.
+REFUSED_EVENT = "tool.refused"
 # The events whose verdict can refuse something: a tool call, a prompt, the end of a turn.
 DECIDING_EVENTS = frozenset({"tool.execute.before", "session.prompt", "experimental.idle"})
 
@@ -240,20 +247,44 @@ def _transcript_lock(path: Path):
         yield
 
 
-def append_transcript(path: Path, records: list[dict]) -> None:
-    with _transcript_lock(path), path.open("a", encoding="utf-8") as handle:
-        for record in records:
-            handle.write(json.dumps(record) + "\n")
+def _recorded_values(path: Path, key: str) -> set:
+    values = set()
+    try:
+        lines = path.read_text(encoding="utf-8").splitlines()
+    except OSError:
+        return values
+    for line in lines:
+        try:
+            value = json.loads(line).get(key)
+        except (ValueError, AttributeError):
+            continue
+        if value is not None:
+            values.add(value)
+    return values
 
 
-def redact_transcript_call(path: Path, tool_use_id) -> None:
+def append_transcript(path: Path, records: list[dict], *, once_by: str | None = None) -> None:
+    """Append ``records``; with ``once_by`` a record whose value for that key is already in the transcript is
+    left out (a record without the key is always written)."""
+    with _transcript_lock(path):
+        if once_by:
+            seen = _recorded_values(path, once_by)
+            records = [r for r in records if r.get(once_by) is None or r[once_by] not in seen]
+        with path.open("a", encoding="utf-8") as handle:
+            for record in records:
+                handle.write(json.dumps(record) + "\n")
+
+
+def redact_transcript_call(path: Path, tool_use_id) -> bool:
     """Take the input of one recorded tool call out of the shadow transcript: the call was refused after the
-    rows were shown it, and the transcript must not keep the file content or command of a refused call."""
+    rows were shown it, and the transcript must not keep the file content or command of a refused call.
+    Answers whether the transcript held the call."""
+    found = False
     with _transcript_lock(path):
         try:
             lines = path.read_text(encoding="utf-8").splitlines()
         except OSError:
-            return
+            return False
         kept = []
         for line in lines:
             try:
@@ -263,12 +294,14 @@ def redact_transcript_call(path: Path, tool_use_id) -> None:
                         part["input"] = {}
                         part["refused"] = True
                         line = json.dumps(record)
+                        found = True
             except (ValueError, AttributeError):
                 pass
             kept.append(line)
         temporary = path.with_name(f".{path.name}.{os.getpid()}.tmp")
         temporary.write_text("\n".join(kept) + ("\n" if kept else ""), encoding="utf-8")
         os.replace(temporary, path)
+    return found
 
 
 def payload_session_id(opencode_session: str, environ=None) -> str:
@@ -1057,8 +1090,18 @@ def transcript_records(event: str, data: dict, session: str, *, plugin: frozense
         text = data.get("text")
         if not isinstance(text, str) or not text.strip():
             return []
+        record = {**base, "type": "assistant", "uuid": str(uuid.uuid4()),
+                  "message": {"role": "assistant", "content": [{"type": "text", "text": text}]}}
+        message, ordinal = data.get("assistantMessageID"), data.get("ordinal")
+        if message is not None and ordinal is not None:
+            record[TEXT_KEY] = f"{message}:{ordinal}"
+        return [record]
+    if event == REFUSED_EVENT:
+        tool = data.get("tool") or ""
         return [{**base, "type": "assistant", "uuid": str(uuid.uuid4()),
-                 "message": {"role": "assistant", "content": [{"type": "text", "text": text}]}}]
+                 "message": {"role": "assistant", "content": [
+                     {"type": "tool_use", "id": data.get("id"), "name": claude_tool(tool, plugin, servers) or tool,
+                      "input": {}, "refused": True}]}}]
     if event == "session.prompt":
         text = ((data.get("prompt") or {}).get("text")) or ""
         return [{**base, "type": "user", "uuid": str(uuid.uuid4()),

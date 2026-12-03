@@ -57,6 +57,7 @@ const MARKER = process.env.AGENT_GATE_SETUP_MARKER || "";
 const DENIED_TOOLS = new Set(["opencode_worktree_create", "opencode_worktree_remove", "opencode_session_move"]);
 const WITHHELD = "[search output withheld: it could not be checked against the credential paths]";
 const TEXT_EVENT = "session.text.ended"; // the bridge's name for the text an assistant message ended with (opencode_events.TEXT_EVENT)
+const REFUSED_EVENT = "tool.refused"; // the bridge's name for a call refused outside it (opencode_events.REFUSED_EVENT)
 const NO_MATCH = "No matches found"; // OpenCode 2.3.2's whole answer to a grep with no hit (probe A6, search_and_output)
 
 function log(entry) {
@@ -299,15 +300,39 @@ function install(ctx, failures) {
   const gate = pathGate(credentials);
   const idle = new Map();
   const greps = new Map();
-  // The text an assistant message ended with is written into the shadow transcript by the bridge, one forward
-  // after another in the order OpenCode announced them. Each session keeps the tail of that chain; a hook that
-  // asks the bridge for a decision awaits it first, so a text announced before the decision is in the transcript
-  // the decision's rows read. A chain never rejects.
-  const texts = new Map();
-  const pendingText = (sessionID) => texts.get(sessionID) || Promise.resolve();
+  // What OpenCode announces about a session (the text an assistant message ended with, the session's creation
+  // and deletion) and the calls the shim refused are forwarded to the bridge one after another in the order
+  // they arrived. Each session keeps the tail of that chain; a hook that asks the bridge for a decision awaits
+  // it first, so everything announced before the decision is in the transcript the decision's rows read. A
+  // link joins the chain in the tick its event arrives, before any await: nothing else in flight (another
+  // event's forward, a directory lookup) can order a later hook's decision ahead of it. A chain never rejects.
+  const forwards = new Map();
+  const pendingForwards = (sessionID) => forwards.get(sessionID) || Promise.resolve();
+  const chained = (sessionID, work) => {
+    if (typeof sessionID !== "string" || !sessionID) return Promise.resolve(work()).catch((error) => log({ at: "forward-error", error: String(error).slice(0, 200) }));
+    const link = pendingForwards(sessionID)
+      .then(work)
+      .catch((error) => log({ at: "forward-error", sessionID, error: String(error).slice(0, 200) }));
+    forwards.set(sessionID, link);
+    link.then(() => {
+      if (forwards.get(sessionID) === link) forwards.delete(sessionID);
+    });
+    return link;
+  };
   const asked = async (name, input, cwd) => {
-    await pendingText(input && input.sessionID);
+    await pendingForwards(input && input.sessionID);
     return verdict(name, input, cwd);
+  };
+  // A call refused here, or whose verdict failed, never reached the bridge's own record of the call: the bridge
+  // is told, so the transcript holds the call (without its input) and a text before it is not read as the text
+  // a turn ended with. The refusal does not wait for it.
+  const turnDown = (input, message) => {
+    const data = { sessionID: input && input.sessionID, id: input && input.id, tool: input && input.tool };
+    chained(data.sessionID, async () => {
+      const answer = await verdict(REFUSED_EVENT, data, "");
+      if (answer.failed) log({ at: "bridge-error", event: REFUSED_EVENT, error: answer.failed });
+    });
+    refuse(message);
   };
   let shellBound = true;
   log({ at: "loaded", credential_paths: credentials.length });
@@ -316,40 +341,40 @@ function install(ctx, failures) {
     const tool = input.tool;
     if (unavailable) {
       log({ at: "refusal", mechanism: "PreToolUse", id: input.id, tool, reason: "setup failed" });
-      refuse(refused("gate-setup", `the agent gates did not set up (${unavailable}); ${tool} refused`));
+      turnDown(input, refused("gate-setup", `the agent gates did not set up (${unavailable}); ${tool} refused`));
       return;
     }
     if (!PROJECT_CONFIG_OFF) {
       log({ at: "refusal", mechanism: "PreToolUse", id: input.id, tool, reason: "project config not off" });
-      refuse(refused("project-config", "OPENCODE_DISABLE_PROJECT_CONFIG=1 is not set (or OPENCODE_CONFIG_PROJECT_DISABLE is), so the session may have loaded code from the project's own OpenCode config"));
+      turnDown(input, refused("project-config", "OPENCODE_DISABLE_PROJECT_CONFIG=1 is not set (or OPENCODE_CONFIG_PROJECT_DISABLE is), so the session may have loaded code from the project's own OpenCode config"));
       return;
     }
     if (DENIED_TOOLS.has(tool)) {
       log({ at: "refusal", mechanism: "PreToolUse", id: input.id, tool, reason: "denied by name" });
-      refuse(refused("refused-tool", `${tool} is denied by the agent gates`));
+      turnDown(input, refused("refused-tool", `${tool} is denied by the agent gates`));
       return;
     }
     if (tool === "shell" && !shellBound) {
       log({ at: "refusal", mechanism: "PreToolUse", id: input.id, tool, reason: "shell hook not registered" });
-      refuse(refused("gate-setup", "shell is refused: the shell hook that binds a shell to the OpenCode session did not register"));
+      turnDown(input, refused("gate-setup", "shell is refused: the shell hook that binds a shell to the OpenCode session did not register"));
       return;
     }
     const cwd = await directory(input);
     if (!cwd) {
       log({ at: "refusal", mechanism: "PreToolUse", id: input.id, tool, reason: "session directory unknown" });
-      refuse(refused("directory", `${tool} refused: the directory its session runs in is unknown, so no path or command can be placed`));
+      turnDown(input, refused("directory", `${tool} refused: the directory its session runs in is unknown, so no path or command can be placed`));
       return;
     }
     if (tool === "grep") {
       const path = searchRoot(cwd, input);
       if (path === null) {
         log({ at: "refusal", mechanism: "PreToolUse", id: input.id, tool, reason: "search path not resolvable" });
-        refuse(refused("path-form", "grep refused: its search path is in a form OpenCode's resolver was not recorded to handle"));
+        turnDown(input, refused("path-form", "grep refused: its search path is in a form OpenCode's resolver was not recorded to handle"));
         return;
       }
       if (gate().refused(path)) {
         log({ at: "refusal", mechanism: "PreToolUse", id: input.id, tool, reason: "credential path" });
-        refuse(`deny: agent-gates credential path: ${path}`);
+        turnDown(input, `deny: agent-gates credential path: ${path}`);
         return;
       }
       greps.set(input.id, path);
@@ -359,7 +384,7 @@ function install(ctx, failures) {
       const reason = answer.failed ? refused("gate-setup", answer.failed) : answer.reason || refused("gate-setup", "the gate bridge answered no decision");
       log({ at: "refusal", mechanism: "PreToolUse", id: input.id, tool, script: answer.script || "bridge", detail: String(reason).slice(0, 200) });
       greps.delete(input.id);
-      refuse(reason);
+      turnDown(input, reason);
       return;
     }
     if (tool === "shell" && typeof input.input?.command === "string") {
@@ -424,38 +449,32 @@ function install(ctx, failures) {
     log({ at: "register", hook: "shell.create.before", ok: false, error: String(error) });
   }
 
-  // The chain of a session is joined in the tick the event arrives, before any await: nothing else in flight
-  // (another event's forward, a directory lookup) can order a later hook's decision ahead of the text.
   const forwardText = (event) => {
     const sessionID = event.data?.sessionID;
     if (typeof sessionID !== "string" || !sessionID) return Promise.resolve();
     const data = { ...event.data };
-    const link = pendingText(sessionID)
-      .then(async () => {
-        const answer = await verdict(TEXT_EVENT, data, await directory(data));
-        if (answer.failed) log({ at: "bridge-error", event: TEXT_EVENT, error: answer.failed });
-      })
-      .catch((error) => log({ at: "text-forward-error", sessionID, error: String(error).slice(0, 200) }));
-    texts.set(sessionID, link);
-    link.then(() => {
-      if (texts.get(sessionID) === link) texts.delete(sessionID);
+    return chained(sessionID, async () => {
+      const answer = await verdict(TEXT_EVENT, data, await directory(data));
+      if (answer.failed) log({ at: "bridge-error", event: TEXT_EVENT, error: answer.failed });
     });
-    return link;
   };
-  const forwardSession = async (event) => {
-    const names = { "session.created": "session.created", "session.deleted": "session.deleted" };
-    const name = names[event?.type];
-    if (!name) return;
-    const answer = await asked(name, { sessionID: event.data?.sessionID, ...event.data }, await directory({ sessionID: event.data?.sessionID, ...event.data }));
-    if (answer.failed) log({ at: "bridge-error", event: name, error: answer.failed });
-    for (const line of answer.context || []) log({ at: "context", sessionID: event.data?.sessionID, text: line });
+  const forwardSession = (event) => {
+    const name = event?.type === "session.created" || event?.type === "session.deleted" ? event.type : "";
+    if (!name) return Promise.resolve();
+    const data = { sessionID: event.data?.sessionID, ...event.data };
+    return chained(data.sessionID, async () => {
+      const answer = await verdict(name, data, await directory(data));
+      if (answer.failed) log({ at: "bridge-error", event: name, error: answer.failed });
+      for (const line of answer.context || []) log({ at: "context", sessionID: data.sessionID, text: line });
+    });
   };
   const forward = (event) => (event?.type === TEXT_EVENT ? forwardText(event) : forwardSession(event));
   try {
     const sub = ctx.event.subscribe(forward);
     if (sub && sub[Symbol.asyncIterator]) {
+      // No forward is awaited here: the next event must join its session's chain in the tick it is read.
       (async () => {
-        for await (const event of sub) forward(event).catch((error) => log({ at: "event-forward-error", error: String(error).slice(0, 200) }));
+        for await (const event of sub) forward(event);
       })().catch((error) => log({ at: "event-stream-error", error: String(error) }));
     }
   } catch (error) {

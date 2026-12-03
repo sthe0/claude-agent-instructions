@@ -84,7 +84,7 @@ from lib import shell_tokens
 from lib import project_root
 from lib import opencode_cost  # tokens, cost and models of an OpenCode session, unknown when its store does not give them
 from lib import host_llm, opencode_spawn  # the host a session is bound to; the OpenCode host's preflight, permission mapping, argv and event stream
-from lib.runtime_models import HOST_OPENCODE
+from lib.runtime_models import HOST_CLAUDE, HOST_OPENCODE
 from agentctl import exempt_paths
 try:
     from lib.telemetry import live  # the spawn event; fail-open, a no-op under AGENTCTL_TELEMETRY=off
@@ -4337,7 +4337,7 @@ def _main(argv: list[str] | None, prompt_only: bool) -> "int | str":
         "plan_path": str(args.plan),
         "extractor_invoked": extraction is not None,
         "extractor_model": (
-            marker_extract.model(HOST_OPENCODE if under_opencode else "claude") if extraction is not None else None
+            marker_extract.model(HOST_OPENCODE if under_opencode else HOST_CLAUDE) if extraction is not None else None
         ),
         "extractor_degraded": extraction.degraded if extraction is not None else None,
         "extraction_reason": extraction.reason if extraction is not None else None,

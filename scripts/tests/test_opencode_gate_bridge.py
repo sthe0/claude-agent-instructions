@@ -66,7 +66,15 @@ const ctx = {
     },
   },
   shell: { hook: (name, fn) => register("shell", name, fn) },
-  event: { subscribe: (fn) => { hooks.event = fn; return null; } },
+  event: { subscribe: (fn) => {
+    if (!scenario.iterator) { hooks.event = fn; return null; }
+    const queued = [];
+    const waiting = [];
+    hooks.event = async (event) => { waiting.length ? waiting.shift()({ value: event, done: false }) : queued.push(event); };
+    return { [Symbol.asyncIterator]: () => ({
+      next: () => (queued.length ? Promise.resolve({ value: queued.shift(), done: false }) : new Promise((wake) => waiting.push(wake))),
+    }) };
+  } },
 };
 if (scenario.location) ctx.location = { directory: scenario.location };
 let setupThrew = null;
@@ -164,7 +172,7 @@ DEFAULT = object()
 
 
 def _shim(tmp_path, steps, location=DEFAULT, failing=(), cwd=None, sessions=None, no_session_get=False,
-          session_get_throws=False, session_get_delays=(), **more):
+          session_get_throws=False, session_get_delays=(), iterator=False, **more):
     if NODE is None:
         pytest.skip("node is not installed; the shim is driven by a plain Node runtime")
     shim = tmp_path / "agent-gates.mjs"
@@ -175,7 +183,8 @@ def _shim(tmp_path, steps, location=DEFAULT, failing=(), cwd=None, sessions=None
     scenario = _script(tmp_path, "scenario.json", json.dumps({
         "cwd": str(cwd or tmp_path), "steps": steps, "location": location, "failing": list(failing),
         "sessions": sessions, "defaultDirectory": str(tmp_path.resolve()), "noSessionGet": no_session_get,
-        "sessionGetThrows": session_get_throws, "sessionGetDelays": list(session_get_delays)}))
+        "sessionGetThrows": session_get_throws, "sessionGetDelays": list(session_get_delays),
+        "iterator": iterator}))
     env = _env(tmp_path, **{"AGENT_GATE_BRIDGE": str(BRIDGE), "AGENT_GATE_PYTHON": sys.executable,
                             "AGENT_GATE_LOG": str(tmp_path / "gates.log"),
                             "AGENT_GATE_SETUP_MARKER": str(tmp_path / "setup.marker"), **more})
@@ -1016,6 +1025,36 @@ def test_delivered_final_text_found_after_text_event(tmp_path):
     assert text == "essence of the plan" and stamp is not None
 
 
+def test_text_followed_by_a_tool_call_is_not_the_delivered_final_text(tmp_path):
+    from lib import transcript_turns
+
+    prompt = _fixture(tmp_path, "prompt.json")
+    path = tmp_path / "oc" / "state" / "transcripts" / f"{prompt['sessionID']}.jsonl"
+    call = {**_fixture(tmp_path, "read_before.json"), "sessionID": prompt["sessionID"]}
+    assert _event(tmp_path, "session.prompt", prompt, []).returncode == 0
+    assert _event(tmp_path, "session.text.ended", _text_data("before the call", prompt["sessionID"]),
+                  []).returncode == 0
+    assert _event(tmp_path, "tool.execute.before", call, []).returncode == 0
+    assert _event(tmp_path, "session.prompt", prompt, []).returncode == 0
+    assert transcript_turns.delivered_final_texts(path) == []
+    assert _event(tmp_path, "session.text.ended", _text_data("after the call", prompt["sessionID"], ordinal=1),
+                  []).returncode == 0
+    assert _event(tmp_path, "session.prompt", prompt, []).returncode == 0
+    ((text, stamp),) = transcript_turns.delivered_final_texts(path)
+    assert text == "after the call" and stamp is not None
+
+
+def test_repeated_text_event_writes_one_record(tmp_path):
+    path = tmp_path / "oc" / "state" / "transcripts" / "ses_t.jsonl"
+    for _ in range(2):
+        assert _event(tmp_path, "session.text.ended", _text_data(), []).returncode == 0
+    assert len(_recorded(path)) == 1
+    assert _event(tmp_path, "session.text.ended", _text_data(ordinal=1), []).returncode == 0
+    assert _event(tmp_path, "session.text.ended", _text_data(session="ses_other"), []).returncode == 0
+    assert len(_recorded(path)) == 2
+    assert len(_recorded(tmp_path / "oc" / "state" / "transcripts" / "ses_other.jsonl")) == 1
+
+
 def _credentials(tmp_path, as_directory=True):
     secrets = (tmp_path / "secrets").resolve()
     secrets.mkdir(exist_ok=True)
@@ -1511,7 +1550,89 @@ def test_shim_awaits_text_forward_before_verdict(tmp_path):
     assert _recorded(tmp_path / "seen.jsonl") == [{"event": "Stop", "has_text": True}]
     assert len(result["sessionGets"]) >= 2
     kinds = [e["at"] for e in _gate_log(tmp_path)]
-    assert "bridge-error" not in kinds and "text-forward-error" not in kinds
+    assert "bridge-error" not in kinds and "forward-error" not in kinds
+
+
+def _decided_step(tmp_path, decided):
+    if decided == "PreToolUse":
+        return {"hook": "tool.execute.before", "input": {"tool": "read", "id": "c1", "sessionID": "ses_x",
+                                                         "input": {"path": str(tmp_path / "x")}}}
+    if decided == "UserPromptSubmit":
+        return {"hook": "session.prompt", "input": {**_fixture(tmp_path, "prompt.json"), "sessionID": "ses_x"}}
+    return {"hook": "session.experimental.idle", "input": {"sessionID": "ses_x", "background": []}}
+
+
+@pytest.mark.parametrize("iterator", [False, True], ids=["callback", "iterator"])
+@pytest.mark.parametrize("decided", ["PreToolUse", "UserPromptSubmit", "Stop"])
+def test_every_deciding_hook_waits_for_what_was_announced_before_it(tmp_path, decided, iterator):
+    """A slow ``session.created`` forward, then the text, then a decision whose row reads the transcript: the text
+    is in it when the row of any deciding hook runs, and the session's start was forwarded before the text."""
+    reader = _script(tmp_path, "sees_text.py", SEES_TEXT)
+    rows_file = _rows(tmp_path, [{"event": e, "script": str(reader), "timeout_s": 20}
+                                 for e in ("SessionStart", decided)])
+    steps = [{"hook": "event", "input": {"type": "session.created", "data": {"sessionID": "ses_x"}},
+              "nowait": True, "settleMs": 50},
+             {"hook": "event", "input": {"type": "session.text.ended", "data": _text_data("ANNOUNCED answer", "ses_x")},
+              "nowait": True, "settleMs": 50},
+             _decided_step(tmp_path, decided)]
+    result = _shim(tmp_path, steps, session_get_delays=[800], iterator=iterator,
+                   AGENT_GATE_EXTRA_ROWS=str(rows_file), RECORD_FILE=str(tmp_path / "seen.jsonl"))
+    assert [s["threw"] for s in result["results"]] == [None, None, None]
+    assert {e["event"]: e["has_text"] for e in _recorded(tmp_path / "seen.jsonl")} == {"SessionStart": False,
+                                                                                      decided: True}
+    kinds = [e["at"] for e in _gate_log(tmp_path)]
+    assert "bridge-error" not in kinds and "forward-error" not in kinds
+
+
+def _refused_then_text_transcript(tmp_path, refusal, tool="read", **more):
+    reader = _script(tmp_path, "sees_text.py", SEES_TEXT)
+    rows_file = _rows(tmp_path, [{"event": "Stop", "script": str(reader), "timeout_s": 20}])
+    call = {"tool": tool, "id": "c9", "sessionID": "ses_x", "input": {"path": str(tmp_path / "x"), "secret": "VALUE"}}
+    steps = [{"hook": "event", "input": {"type": "session.text.ended", "data": _text_data("ANNOUNCED answer", "ses_x")}},
+             {"hook": "tool.execute.before", "input": call},
+             {"hook": "session.experimental.idle", "input": {"sessionID": "ses_x", "background": []}}]
+    result = _shim(tmp_path, steps, **{"AGENT_GATE_EXTRA_ROWS": str(rows_file), "RECORD_FILE": str(tmp_path / "seen.jsonl"),
+                                       **more})
+    assert result["results"][1]["threw"] and result["results"][1]["threw"].startswith(refusal)
+    return _recorded(tmp_path / "oc" / "state" / "transcripts" / "ses_x.jsonl")
+
+
+@pytest.mark.parametrize("case", ["denied-by-name", "directory-unknown", "bridge-failure"])
+def test_a_call_refused_outside_the_bridge_still_stands_in_the_transcript_after_the_text(tmp_path, case):
+    from lib import transcript_turns
+
+    if case == "denied-by-name":
+        records = _refused_then_text_transcript(tmp_path, "refused: refused-tool", tool="opencode_worktree_create")
+    elif case == "directory-unknown":
+        records = _refused_then_text_transcript(tmp_path, "refused: directory", location="", no_session_get=True)
+    else:
+        broken = tmp_path / "broken-rows.toml"
+        broken.write_text("[[row\n", encoding="utf-8")
+        records = _refused_then_text_transcript(tmp_path, "refused: gate-setup", AGENT_GATE_EXTRA_ROWS=str(broken))
+    blocks = [part for record in records for part in record["message"]["content"]]
+    assert [b["type"] for b in blocks] == ["text", "tool_use"]
+    assert blocks[1]["id"] == "c9" and blocks[1]["input"] == {} and blocks[1]["refused"] is True
+    assert "VALUE" not in json.dumps(records)
+    path = tmp_path / "oc" / "state" / "transcripts" / "ses_x.jsonl"
+    assert _event(tmp_path, "session.prompt", {**_fixture(tmp_path, "prompt.json"), "sessionID": "ses_x"},
+                  []).returncode == 0
+    assert transcript_turns.delivered_final_texts(path) == []
+
+
+def test_refused_call_event_does_not_duplicate_a_call_the_bridge_already_recorded(tmp_path):
+    call = _fixture(tmp_path, "read_before.json")
+    denier = _script(tmp_path, "denier.py", DENIER)
+    row = {"event": "PreToolUse", "script": str(denier), "timeout_s": 20}
+    assert _event(tmp_path, "tool.execute.before", call, [row]).returncode == 0
+    path = tmp_path / "oc" / "state" / "transcripts" / f"{call['sessionID']}.jsonl"
+    before = _recorded(path)
+    assert _event(tmp_path, "tool.refused", {"sessionID": call["sessionID"], "id": call["id"],
+                                             "tool": call["tool"]}, []).returncode == 0
+    assert _recorded(path) == before
+    assert before[-1]["message"]["content"][0]["refused"] is True
+    assert _event(tmp_path, "tool.refused", {"sessionID": call["sessionID"], "id": "other", "tool": "read"},
+                  []).returncode == 0
+    assert [r["message"]["content"][0]["id"] for r in _recorded(path)] == [call["id"], "other"]
 
 
 # --- the adapter probe phase -------------------------------------------------------------------------

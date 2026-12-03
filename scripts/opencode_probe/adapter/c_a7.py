@@ -34,9 +34,9 @@ def _marks(run_root):
 
 
 def _held(marks, event, text):
-    """``(a row of the event ran, its transcript held the text)``."""
+    """``(a row of the event ran, the transcript its first run read held the text)``."""
     rows = [m for m in marks if m.get("event") == event]
-    return bool(rows), any(text in (m.get("texts") or []) for m in rows)
+    return bool(rows), bool(rows) and text in (rows[0].get("texts") or [])
 
 
 def run(ctx):

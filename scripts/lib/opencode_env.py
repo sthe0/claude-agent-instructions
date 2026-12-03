@@ -25,6 +25,7 @@ import tempfile
 from pathlib import Path
 from typing import Mapping
 
+from . import config_root
 from . import opencode_events as oe
 from . import opencode_host_config
 from .opencode_host_config import SETTINGS_FILE, TIERS
@@ -171,12 +172,23 @@ def launching_state_home(environ: Mapping[str, str]) -> str:
     """The state home the process that launches an OpenCode session has: the one it already carries from its
     own launch, else `XDG_STATE_HOME` (absolute), else `~/.local/state`. The session's own `XDG_STATE_HOME`
     lies in the integration directory, so the engine reads this variable to place its evidence where a
-    Claude session of the same user would."""
+    Claude session of the same user would. A value inside an integration directory (the default one, or one
+    the environment names) is not a state home of the user's: it is passed over, never carried on."""
+    inside = _integration_dirs(environ)
     for name in (oe.LAUNCH_STATE_HOME_ENV, "XDG_STATE_HOME"):
         value = environ.get(name)
-        if value and os.path.isabs(value):
+        if value and os.path.isabs(value) and not any(_is_within(value, root) for root in inside):
             return value
     return str(Path.home() / ".local" / "state")
+
+
+def _integration_dirs(environ: Mapping[str, str]) -> list[Path]:
+    named = [Path(environ[name]) for name in (oe.INTEGRATION_ENV, oe.CHILD_INTEGRATION_ENV) if environ.get(name)]
+    return [Path(os.path.realpath(root)) for root in (*named, config_root.agent_home() / "opencode")]
+
+
+def _is_within(path: str, root: Path) -> bool:
+    return Path(os.path.realpath(path)).is_relative_to(root)
 
 
 def session_env(

@@ -289,7 +289,8 @@ def spawn_session_ids(own_session: str | None, spawner_session: str | None) -> l
     not the engine session itself (the engine binds its own id to itself; that is no OpenCode session)."""
     driving = engine_session_binding.harness_sessions_driving(own_session or "")
     spawner = set(engine_session_binding.harness_sessions_driving(spawner_session or ""))
-    return [s for s in driving if s not in spawner and s != own_session]
+    own = config_root.sanitize_session_id(own_session) if own_session else None
+    return [s for s in driving if s not in spawner and s != own]
 
 
 def spawn_usage(own_session: str | None, spawner_session: str | None, *, home: Path | str,

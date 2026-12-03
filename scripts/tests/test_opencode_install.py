@@ -566,6 +566,21 @@ def test_launching_state_home_takes_the_carried_value_then_xdg_then_the_default(
     assert opencode_env.launching_state_home({}) == str(tmp_path / "home" / ".local" / "state")
 
 
+def test_launching_state_home_passes_over_a_value_inside_an_integration_directory(tmp_path, monkeypatch):
+    from lib import config_root
+
+    monkeypatch.setenv("HOME", str(tmp_path / "home"))
+    default = str(tmp_path / "home" / ".local" / "state")
+    outside = str(tmp_path / "xdg")
+    custom, child = tmp_path / "custom-integration", tmp_path / "child-integration"
+    named = {oe.INTEGRATION_ENV: str(custom), oe.CHILD_INTEGRATION_ENV: str(child)}
+    for inside in (custom / "xdg-state", child / "spawns" / "abc" / "state", config_root.agent_home() / "opencode" / "xdg-state"):
+        assert opencode_env.launching_state_home({**named, "XDG_STATE_HOME": str(inside)}) == default
+        assert opencode_env.launching_state_home({**named, oe.LAUNCH_STATE_HOME_ENV: str(inside),
+                                                  "XDG_STATE_HOME": outside}) == outside
+    assert opencode_env.launching_state_home({**named, "XDG_STATE_HOME": outside}) == outside
+
+
 def test_launch_and_child_record_the_state_home_of_the_launching_process(world, tmp_path):
     launching = str(tmp_path / "launching-state")
     delta = opencode_launch.env_delta(world.integration, "1.2.3", {"XDG_STATE_HOME": launching})

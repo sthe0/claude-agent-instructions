@@ -464,6 +464,9 @@ def test_childs_own_engine_binding_is_not_an_opencode_session(machine, monkeypat
     assert opencode_cost.spawn_session_ids("child-only-self", "spawner-p") == []
     assert opencode_cost.spawn_usage("child-only-self", "spawner-p", home=machine.data).cost is None
 
+    drive("child:odd.self", "child:odd.self", when)
+    assert opencode_cost.spawn_session_ids("child:odd.self", "spawner-p") == []
+
 
 def test_models_are_spelled_with_the_provider_when_the_store_gives_one(machine):
     path = build_store(machine.data, child=False)

@@ -141,10 +141,14 @@ that mechanism was seen to refuse.
   It does not copy the file contents it read into the shadow transcript; the edit arguments supplied by the
   model are still part of the call.
 - **Assistant text.** The shim forwards the text an assistant message ended with (`session.text.ended`) to the
-  bridge, which only appends it to the shadow transcript as an assistant text record; no row runs for it. The
-  hooks that decide (`tool.execute.before`, `session.prompt`, `experimental.idle`) wait for the session's
-  pending text forwards first, so a gate that reads the transcript (plan delivery, turn end) finds what was
-  said before the call or turn end it decides. Case A7 of the adapter probe phase observes this: a stand-in
+  bridge, which only appends it to the shadow transcript as an assistant text record (once for a message id and
+  part ordinal); no row runs for it. The text, the session's `session.created` / `session.deleted` and the
+  refusals below are forwarded one after another per session, in the order they arrived, and the hooks that
+  decide (`tool.execute.before`, `session.prompt`, `experimental.idle`) wait for that chain first, so a gate
+  that reads the transcript (plan delivery, turn end) finds what was said before the call or turn end it
+  decides. A call the shim refuses itself (setup, project config, denied tool, unknown directory, grep path),
+  or whose verdict failed, is sent to the bridge as `tool.refused`, which makes sure the transcript holds that
+  call with an empty input: a text before a refused call is then not the text a turn ended with. Case A7 of the adapter probe phase observes this: a stand-in
   `PreToolUse` row for the question tool and a `Stop` row record the texts the transcript holds when they run.
 - **Grep.** The credential check compares real paths (symlinks resolved on both sides, a tail that does
   not exist yet kept), against the session directory above.
