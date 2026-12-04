@@ -1883,6 +1883,7 @@ def _adopt_norm_handoff(state: SessionState, store: StateStore) -> None:
     if link is not None:
         if raw and raw != norm_handoff.format_env_value(link["handoff"], link["sha256"]):
             state.log("norm_handoff_ignored", reason="session already linked", value=raw[:200])
+        _separate_task_from_parent(state, store, link["parent_session"])
         return
     if not raw:
         return
@@ -1911,8 +1912,10 @@ def _separate_task_from_parent(state: SessionState, store: StateStore, parent_se
     keyed by task id, so a child started under its parent's task id would read the parent's
     count, and the review budget its parent spent would refuse the child's own approval. The
     spawn hook already gives a spawned session a task id of its own; this gives one to a child
-    that was started by hand under the parent's. Runs on the first adoption only, before the
-    session has written to any task-keyed record."""
+    that was started by hand under the parent's. Runs at every adoption pass, so a `reset` that
+    copies the link onto a new state under the parent's task id, and a child linked before this
+    separation existed, are separated too; a task id that already differs from the parent's is
+    left alone, so a second pass changes nothing."""
     parent = store.load(parent_session)
     if parent is not None and parent.task_id == state.task_id:
         own = f"{state.task_id}-{state.session_id[:8]}"

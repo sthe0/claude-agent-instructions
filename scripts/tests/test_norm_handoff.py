@@ -21,7 +21,8 @@ from pathlib import Path
 
 import pytest
 
-from agentctl import cli
+from agentctl import cli, task_accumulator
+from agentctl.cli_common import _utcnow
 from conftest import spawn_handoff
 from agentctl import state as state_module
 from agentctl.plan import load_plan
@@ -494,3 +495,55 @@ def test_state_at_the_previous_version_loads_unlinked(store):
     assert loaded.schema_version == state_module.SCHEMA_VERSION - 1
     _start(store, "m2")
     assert store.load("m2").schema_version == state_module.SCHEMA_VERSION
+
+
+# --- a linked child keeps its own task id ---------------------------------------
+
+def _parent_with_spent_review_rounds(store):
+    """A parent session on task `norm-handoff` whose task has already spent two review rounds."""
+    _start(store, "parent-s")
+    for _ in range(2):
+        task_accumulator.add("norm-handoff", "review_rounds", 1, session_id="parent-s", now=_utcnow())
+
+
+def test_a_reset_inside_a_linked_child_keeps_the_childs_task_apart_from_its_parents(
+        monkeypatch, store, tmp_path, venued_fixtures_dir):
+    """`reset` copies the prior link onto the new state, so the adoption sees a session that is
+    already linked: the separation from the parent's task has to run there as well, or the
+    child counts the review rounds its parent spent."""
+    _parent_with_spent_review_rounds(store)
+    _link(monkeypatch, store, tmp_path, venued_fixtures_dir, "c-reset")
+    assert store.load("c-reset").task_id != "norm-handoff", \
+        "setup: the first adoption does not separate the task"
+
+    cli.cmd_reset(ns(session="c-reset", task="norm-handoff", goal="", done_criterion="",
+                     criterion_type="measurable", recursion_depth=0, force=True), store=store)
+
+    child = store.load("c-reset")
+    assert child.parent_link is not None, "setup: the reset dropped the link"
+    assert child.task_id != "norm-handoff", \
+        "BEHAVIOUR: a child reset onto its parent's task id keeps the parent's task id"
+    assert task_accumulator.get(child.task_id)["per_axis_totals"]["review_rounds"] == 0, \
+        "BEHAVIOUR: the reset child reads the review rounds its parent spent"
+
+
+def test_a_child_linked_under_its_parents_task_is_separated_at_its_next_adoption_pass(
+        monkeypatch, store, tmp_path, venued_fixtures_dir):
+    """A child linked before the separation existed (its parent absent from the store at the
+    time, so nothing was separated) is separated the next time the adoption runs; a second pass
+    changes nothing."""
+    _link(monkeypatch, store, tmp_path, venued_fixtures_dir, "c-legacy")
+    assert store.load("c-legacy").task_id == "norm-handoff", \
+        "setup: the legacy child is not under the parent's task"
+    _parent_with_spent_review_rounds(store)
+
+    legacy = store.load("c-legacy")
+    cli._adopt_norm_handoff(legacy, store)
+    separated = legacy.task_id
+    cli._adopt_norm_handoff(legacy, store)
+
+    assert separated != "norm-handoff", \
+        "BEHAVIOUR: an already-linked child under its parent's task id is not separated"
+    assert legacy.task_id == separated, "the separation is not idempotent"
+    separations = [e for e in legacy.history if e["event"] == "task_separated_from_parent"]
+    assert len(separations) == 1
