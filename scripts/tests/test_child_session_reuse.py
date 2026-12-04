@@ -9,6 +9,12 @@ same, it is not RESOLVED, the norm it adopted is the stage's current norm and it
 transcript exists; otherwise it mints a fresh one as before. The own channel also admits
 `order-raise` / `order-dispose`.
 
+Two spawns never resume that session: one of another kind than the session's (the record
+names the kind of the spawn that started it) and a review, which reads a delivery and must
+not start from the context of the session that wrote it. A review also leaves a session of no
+known kind. Such a spawn gets a session of its own and leaves the record to the stage's
+child (`norm_handoff.session_choice`: FRESH_LEAVING).
+
 Six tests fail on the base tree at their `BEHAVIOUR:` assertion; the rest pin what must
 stay as on base. The spawn is driven up to the child launch through the stubbed launcher of
 `test_child_contour_gate`; the launcher writes no transcript, so a test that expects a

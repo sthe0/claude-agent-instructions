@@ -12,6 +12,12 @@
 #             drives the route that reaches it (the start, or for a re-dispatch case the
 #             resume) and the in-order departure route, and asserts the refusal arises on
 #             neither. A case marked true is driven on the plan path through the real verbs
+#   refusal_tokens  only on a case with reachable = false: words of the recorded refusal that
+#             no reply of the started child, on either route, may carry
+# The test reads `id`, `reachable` and `refusal_tokens`; `state`, `refusal`, `cause` and
+# `expected` are the record the case's test is written from (a test checks each is present).
+# A `cause` or `expected` that begins "Reading:" is the test's reading of the record, not
+# its wording.
 
 [[case]]
 id = "C01"
@@ -26,7 +32,7 @@ id = "C02"
 state = "A stage was dispatched linked; the child planned for itself and tried to approve its own plan."
 refusal = "approve --by agent refused: unresolved-not-in-handoff for the verify command and the negative control, a review-round counter far above the threshold, the order not enumerated."
 cause = "The child's check texts were not resolvable against the parent handoff, and a task-wide review-round counter inherited from the parent was above the threshold."
-expected = "The child's verify and negative-control texts, copied from the parent's stage, count as the parent's norm; the review-round counter is the child's own and starts at zero; the child's plan self-approves on the parent norm."
+expected = "Reading: the child's verify and negative-control texts, copied from the parent's stage, count as the parent's norm (a changed copy does not); the review-round counter is the child's own and starts at zero; the child's plan self-approves on the parent norm."
 reachable = true
 
 [[case]]
@@ -36,6 +42,7 @@ refusal = "Six dispatches with no code edit: the child's own review returned rev
 cause = "The child re-planned and re-reviewed an already approved stage, and the parent's review-round counter was inherited."
 expected = "A child handed the user's approved sub-plan starts executing without planning or reviewing; neither the start nor an in-order departure reaches the recorded refusal."
 reachable = false
+refusal_tokens = ["unresolved-not-in-handoff", "review_rounds", "review-round"]
 
 [[case]]
 id = "C04"
@@ -68,6 +75,7 @@ refusal = "No source edit: five rounds of the child's own plan review, most pair
 cause = "The child duplicated the parent's planning and review, and after its own compaction it could not read its per-pair review transcripts."
 expected = "A child handed the approved sub-plan starts executing; it has no plan review, so there is no review transcript to read, and neither the start nor an in-order departure reaches the recorded refusal."
 reachable = false
+refusal_tokens = ["unresolved-not-in-handoff", "review_rounds", "review-round"]
 
 [[case]]
 id = "C08"
@@ -76,13 +84,14 @@ refusal = "No edit: the child's plan review returned revise on all pairs wanting
 cause = "An inherited review counter plus a negative-control text the child added outside the handoff."
 expected = "A child handed the approved sub-plan starts executing and does not write a plan; an in-order departure carrying an added negative-control text is answered by the started child's way on, not by the recorded refusal."
 reachable = false
+refusal_tokens = ["unresolved-not-in-handoff", "review_rounds", "review-round"]
 
 [[case]]
 id = "C09"
 state = "A code-reviewer spawn for a stage whose developer had run as a linked child."
 refusal = "The reviewer came up inside the developer child's contour, referred to memory of the earlier implementation turn, saw the stage's added directories removed, and returned PERMISSION-REQUEST with no review."
-cause = "Linking resumed the developer's session for the reviewer, so the read was not independent and the grants were missing."
-expected = "A review spawn never resumes a session another kind's spawn started: it gets a fresh session of its own."
+cause = "Reading: the reviewer's spawn was given the session the developer's spawn had started, so the read was not independent."
+expected = "A review spawn never resumes a session another kind's spawn started: it gets a fresh session of its own, with the plan directory of that session and not the developer's."
 reachable = true
 
 [[case]]
@@ -92,6 +101,7 @@ refusal = "No edit: six plan reviews of the child's own plan all revise; the ove
 cause = "The child's reviewers could not read the earlier check directories under the plans directory, and the override was blocked by the backstop and the missing child order."
 expected = "A child handed the approved sub-plan starts executing; it holds no plan review and needs no override, and neither the start nor an in-order departure reaches the recorded refusal."
 reachable = false
+refusal_tokens = ["unresolved-not-in-handoff", "review_rounds", "backstop", "review-round"]
 
 [[case]]
 id = "C11"
@@ -121,6 +131,6 @@ reachable = true
 id = "C14"
 state = "A child escalated its stage's norm; the parent issued a new plan version; the next dispatch resumed the same child session, which was stuck in its difficulty cycle."
 refusal = "Two runs with no code: adopt-escalation refused because the norm target was stale."
-cause = "The child's difficulty stayed bound to the old norm, and resuming it reset only approved nodes."
+cause = "Reading: the child's difficulty stayed bound to the old norm when the next dispatch resumed it."
 expected = "After the parent issues a new plan version of the stage, the next dispatch resumes the child that escalated that norm and renews its link to the new norm; the child's replan then self-approves on the new norm and closes the escalated difficulty, so the child is not left in the cycle."
 reachable = true
