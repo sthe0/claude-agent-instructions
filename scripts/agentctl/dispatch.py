@@ -18,7 +18,7 @@ from pathlib import Path
 from typing import Callable
 
 from lib import argv_text
-from lib.runtime_models import HOST_CLAUDE, HOST_CURSOR, HOSTS
+from lib.runtime_models import HOST_CLAUDE, HOST_CURSOR, HOST_OPENCODE, HOSTS
 
 from .state import CheckVenue, CriterionType, Stage
 
@@ -26,7 +26,7 @@ REPO_ROOT = Path(__file__).resolve().parent.parent.parent
 SPAWN_CLI = REPO_ROOT / "scripts" / "spawn-specialist.py"
 SPAWN_CLI_CURSOR = REPO_ROOT / "scripts" / "spawn-cursor-specialist.py"
 
-_SPAWN_CLI_BY_HOST = {HOST_CLAUDE: SPAWN_CLI, HOST_CURSOR: SPAWN_CLI_CURSOR}
+_SPAWN_CLI_BY_HOST = {HOST_CLAUDE: SPAWN_CLI, HOST_CURSOR: SPAWN_CLI_CURSOR, HOST_OPENCODE: SPAWN_CLI}
 
 
 def spawn_cli_for(host: str) -> Path:
@@ -288,6 +288,8 @@ def build_argv(
         effort,
     ]
     argv.extend(["--stage-index", str(stage.index)])
+    if runtime_host == HOST_OPENCODE:
+        argv.extend(["--runtime-host", HOST_OPENCODE])
     # Present only when the caller has a live engine session to hand -- the
     # stage's own dispatch, never a review spawn (plugins_review_dispatch.py
     # gives those --workdir instead). Combined with --stage-index and a

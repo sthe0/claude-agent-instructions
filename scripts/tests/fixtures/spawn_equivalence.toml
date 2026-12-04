@@ -1,0 +1,161 @@
+# What a Claude specialist child receives from `spawn-specialist.py`, and what the same child gets under
+# the OpenCode host. `scripts/tests/test_spawn_opencode.py::test_equivalence_table_complete` reads the
+# Claude-side items off the golden command lines in `spawn_golden/` and fails on any item without a row;
+# a `mapped` row names the observable that shows the counterpart in a real spawn (argv, env, the inline
+# config, the prompt on standard input or the extra hook rows), a `dropped` row says why the host has none.
+# `when = "linked"` rows are observed in a spawn linked to a parent stage, the others in an unlinked one.
+
+[[item]]
+claude = "-p"
+status = "mapped"
+opencode = "the `run` subcommand, headless"
+observe = { argv_has = "run" }
+
+[[item]]
+claude = "--append-system-prompt-file"
+status = "mapped"
+opencode = "the composed skill text heads the user turn on standard input, ahead of the brief: 2.3.2 shows no agent-definition prompt key, so it is a user-turn text, not a system prompt, and counts against the size ceiling"
+observe = { stdin_order = ["Developer specialization", "the child returns a marker"] }
+
+[[item]]
+claude = "--max-budget-usd"
+status = "dropped"
+reason = "`opencode run` has no per-run spend cap; the spawn's cost row is written with the cost unknown"
+
+[[item]]
+claude = "--output-format"
+status = "mapped"
+opencode = "`--format json`, an event stream the spawner folds into one result payload"
+observe = { argv_pair = ["--format", "json"] }
+
+[[item]]
+claude = "--setting-sources"
+status = "mapped"
+opencode = "the user's own OpenCode config and the project's are kept out: per-spawn XDG roots and project config off"
+observe = { project_config_off = true }
+
+[[item]]
+claude = "--settings.env"
+status = "dropped"
+reason = "the env block carries Claude's auto-compaction window; OpenCode compacts by its own rule"
+
+[[item]]
+claude = "--settings.autoCompactWindow"
+status = "dropped"
+reason = "the window is a Claude setting; OpenCode has no such setting"
+
+[[item]]
+claude = "--settings.permissions.allow"
+status = "mapped"
+opencode = "allow entries of the kind's agent block, per action"
+observe = { config_has = { where = "agent", action = "shell", effect = "allow" } }
+
+[[item]]
+claude = "--settings.permissions.deny"
+status = "mapped"
+opencode = "deny entries of the kind's agent block, per action"
+observe = { config_has = { where = "agent", action = "edit", effect = "deny" } }
+
+[[item]]
+claude = "--disallowedTools"
+status = "mapped"
+opencode = "every action not allowed is denied: the top-level rule `* *` deny"
+observe = { config_has = { where = "top", action = "*", effect = "deny", resource = "*" } }
+
+[[item]]
+claude = "--add-dir"
+status = "mapped"
+opencode = "read allow of the directory and what is under it, with its `external_directory` allow"
+observe = { config_has = { where = "agent", action = "external_directory", effect = "allow" } }
+
+[[item]]
+claude = "--permission-mode"
+status = "mapped"
+opencode = "`acceptEdits`: an edit allow of the working directory; any other mode: none"
+observe = { config_has = { where = "agent", action = "edit", effect = "allow", resource = "*" } }
+
+[[item]]
+claude = "--model"
+status = "mapped"
+opencode = "`--model <provider>/<model>`"
+observe = { argv_pair = ["--model", "stub/m1"] }
+
+[[item]]
+claude = "--effort"
+status = "dropped"
+reason = "`opencode run` has no effort flag; the tier picks the model through `opencode-model-<tier>`"
+
+[[item]]
+claude = "brief-on-stdin"
+status = "mapped"
+opencode = "the brief on standard input"
+observe = { stdin_contains = "the child returns a marker" }
+
+[[item]]
+claude = "--session-id"
+when = "linked"
+status = "mapped"
+opencode = "the child's own engine session in the environment, which its gate and its channel read"
+observe = { env_key = "AGENTCTL_OWN_SESSION" }
+
+[[item]]
+claude = "AGENTCTL_NORM_HANDOFF"
+when = "linked"
+status = "mapped"
+opencode = "the same environment variable"
+observe = { env_key = "AGENTCTL_NORM_HANDOFF" }
+
+[[item]]
+claude = "settings.hooks.PreToolUse.resource-grant"
+when = "linked"
+status = "mapped"
+opencode = "a row of the per-spawn extra hook rows file the gate shim reads"
+observe = { extra_rows_contains = "hook-resource-grant-check.py" }
+
+[[item]]
+claude = "--resume"
+when = "unit"
+status = "mapped"
+opencode = "`-s <session>` on the same command line"
+observe = { resume_flag = "-s" }
+
+[[item]]
+claude = "credential-deny-set"
+status = "mapped"
+opencode = "deny entries on the credential files, in the top-level and the kind's block, last in the list. Deviations: a shell command that names a credential path is refused by a deny entry, not by the resource-grant gate; an opaque command that names none is refused by the base deny, the judge being reached but deciding nothing for a command that writes nothing; `grep` has no path rule and is refused and filtered by the gate adapter; the child-phase case C2 leaves `root:webfetch` out of its refusal claim because the tool rejects a `file://` URL before any permission check"
+observe = { config_deny_suffix = { action = "read", suffix = "opencode/auth.json" } }
+
+[[item]]
+claude = "return-marker"
+status = "mapped"
+opencode = "the last text event of the stream is the result; its marker line is printed on the spawner's standard output"
+observe = { stdout_contains = "COMPLETED:" }
+
+[[item]]
+claude = "cost-row"
+status = "mapped"
+opencode = "a row of the spawn-cost ledger stamped with the host, the marker routed, the cost left unknown"
+observe = { ledger_row = { host = "opencode", return_marker = "COMPLETED" } }
+
+[[item]]
+claude = "final-result-reap"
+status = "dropped"
+reason = "the OpenCode stream has no final `result` event to reap after: the spawner waits for the process to exit"
+
+[[item]]
+claude = "env:AGENTCTL_HARNESS_SESSION_ID"
+status = "mapped"
+opencode = "the parent's harness session id is not passed on to the child"
+observe = { env_absent = "AGENTCTL_HARNESS_SESSION_ID" }
+
+[[item]]
+claude = "env:CLAUDE_CODE_SESSION_ID"
+status = "mapped"
+opencode = "the parent's Claude Code session id is not passed on to an OpenCode child"
+observe = { env_absent = "CLAUDE_CODE_SESSION_ID" }
+
+[[item]]
+claude = "env:project-config-off"
+status = "mapped"
+opencode = "the project's OpenCode config is switched off by the constants of the OpenCode events module"
+observe = { project_config_off = true }

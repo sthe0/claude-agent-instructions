@@ -12,6 +12,7 @@ VIEWS = {
     "hooks": "hooks",
     "time-profile": "time_profile",
     "host-comparison": "host_comparison",
+    "opencode-defects": "opencode_defects",
 }
 
 

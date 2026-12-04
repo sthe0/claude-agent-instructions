@@ -1,3 +1,29 @@
+[sites."scripts/lib/shell_write_scope.py::<module>::re.compile"]
+class = "structural"
+ground = "Compiles shell patterns for variable assignments, name-binding commands, and tilde-plus or tilde-minus path components."
+hits = 3
+hit_classes = ["structural", "structural", "structural"]
+reviewed_by = "developer"
+
+[sites."scripts/lib/shell_write_scope.py::assigned_names::pattern.findall"]
+class = "structural"
+ground = "Collects assignment names and argument spans following shell binding commands so potentially rebound variables are not expanded from the process environment."
+hits = 2
+hit_classes = ["structural", "structural"]
+reviewed_by = "developer"
+
+[sites."scripts/lib/shell_write_scope.py::assigned_names::re.findall"]
+class = "structural"
+ground = "Extracts identifier-shaped words from a binding command's arguments; it does not decide whether the command actually binds each name."
+hits = 1
+reviewed_by = "developer"
+
+[sites."scripts/lib/shell_write_scope.py::has_unexpanded_syntax::pattern.search"]
+class = "structural"
+ground = "Detects a literal tilde-plus or tilde-minus at the start of a path component."
+hits = 1
+reviewed_by = "developer"
+
 [sites."cursor/scripts/lint-cursor-mirror-cochange.py::main::pattern.search"]
 class = "meaning-decision"
 ground = "CURSOR_RELEVANT.search over the staged CLAUDE.md diff: a keyword list (Cursor, AskUserQuestion, Hard gate, ...) alone decides whether the diff is cursor-relevant and so whether a mirror co-change is required, with no judge."
@@ -91,6 +117,12 @@ ground = "_ORDER_ANCHOR_RE.findall collects the '[R1]'/'[P1]'/'[K1]' anchors of 
 hits = 1
 reviewed_by = "developer"
 
+[sites."scripts/lib/opencode_events.py::Row.matches::re.fullmatch"]
+class = "structural"
+ground = "Matches a parity row's tool-name matcher against the Claude-style tool name of a call, the same fullmatch of tool names the host's own hook matcher applies; tool-name syntax, no free-text meaning."
+hits = 1
+reviewed_by = "developer"
+
 [sites."scripts/agentctl/cli_order.py::_order_draft_violations::re.fullmatch"]
 class = "structural"
 ground = "Checks an order item id has the form R<n>/P<n>/K<n> the rendering shows as an anchor; an identifier shape, not free-text meaning."
@@ -175,6 +207,56 @@ reviewed_by = "developer"
 [sites."scripts/lib/landing_gate.py::defuse::pattern.sub"]
 class = "structural"
 ground = "_PUSH_RIGHTS.sub rewrites permission/denied wording in a gate message so a downstream log scan does not misread it as a push-rights failure; output sanitization, no verdict depends on the match."
+hits = 1
+reviewed_by = "developer"
+
+[sites."scripts/lib/opencode_env.py::<module>::re.compile"]
+class = "structural"
+ground = "Compiles _COMMENTS, which matches a JSON string literal or a // or /* */ comment so JSONC comments can be dropped before parsing, and _REFERENCE, which matches OpenCode's own {env:NAME} / {file:PATH} reference syntax; the config format's syntax, never the meaning of free text."
+hits = 2
+hit_classes = ["structural", "structural"]
+reviewed_by = "developer"
+
+[sites."scripts/lib/opencode_env.py::has_literal_key::pattern.fullmatch"]
+class = "structural"
+ground = "_REFERENCE.fullmatch tells an apiKey written as an {env:NAME} or {file:PATH} reference from one written by value; the verdict fails closed (anything not exactly a reference is refused), so no verdict depends on a guess about meaning."
+hits = 1
+reviewed_by = "developer"
+
+[sites."scripts/lib/opencode_spawn.py::<module>::re.compile"]
+class = "structural"
+ground = "Compiles _RULE, which splits a permission rule written as Tool(spec) into its tool name and spec; the rule grammar's own syntax, never the meaning of free text."
+hits = 1
+reviewed_by = "developer"
+
+[sites."scripts/lib/opencode_spawn.py::_parse_rule::pattern.match"]
+class = "structural"
+ground = "_RULE.match splits a Tool(spec) permission rule into tool name and spec; a rule that does not fit is reported as unmapped, so no verdict depends on a guess about meaning."
+hits = 1
+reviewed_by = "developer"
+
+[sites."scripts/opencode-view.py::<module>::re.compile"]
+class = "structural"
+ground = "Compiles IMPORT_LINE, which matches a line holding only an @path import of a CLAUDE.md, and FRONTMATTER, which splits a file's leading --- block from its body; the instruction files' own syntax, never the meaning of free text."
+hits = 2
+hit_classes = ["structural", "structural"]
+reviewed_by = "developer"
+
+[sites."scripts/opencode-view.py::inline_imports::pattern.match"]
+class = "structural"
+ground = "IMPORT_LINE.match recognises an @path import line so the view inlines the named file; a line that does not fit stays as written, so no verdict depends on a guess about meaning."
+hits = 1
+reviewed_by = "developer"
+
+[sites."scripts/opencode-view.py::subagent_text::pattern.match"]
+class = "structural"
+ground = "FRONTMATTER.match splits an agent file's frontmatter block from its body to rewrite it into the OpenCode agent format; a file without the block is passed through, so no verdict depends on a guess about meaning."
+hits = 1
+reviewed_by = "developer"
+
+[sites."scripts/lib/opencode_env.py::user_config_provider::pattern.sub"]
+class = "structural"
+ground = "_COMMENTS.sub removes the JSONC comments of the user's OpenCode config before json.loads reads its provider block; syntax stripping, no verdict depends on the match."
 hits = 1
 reviewed_by = "developer"
 
@@ -2459,6 +2541,93 @@ reviewed_by = "developer"
 [sites."scripts/lib/agent_report/host_comparison.py::abandon_window_days::pattern.match"]
 class = "structural"
 ground = "CONFIG_ROW.match reads a config.md table row and the key is then compared for exact equality with the constant's name; table syntax, not meaning."
+hits = 1
+reviewed_by = "developer"
+
+[sites."scripts/opencode-e2e.py::<module>::re.compile"]
+class = "structural"
+ground = "Compiles DENY_DETAIL, the `deny: <script>` prefix the hook bridge writes at the head of a refusal detail in the gate log; a machine-written line format, not free text."
+hits = 1
+reviewed_by = "developer"
+
+[sites."scripts/opencode-e2e.py::denial_status::pattern.match"]
+class = "structural"
+ground = "DENY_DETAIL.match reads the script name from the gate log's `deny: <script>` prefix, and the name is then compared for exact equality with the expected hook script; log-line syntax, no meaning is decided."
+hits = 1
+reviewed_by = "developer"
+
+[sites."scripts/opencode_probe/mechanisms/e13_combined_credential_deny.py::_gate_checks::re.findall"]
+class = "structural"
+ground = "Counts the fixed `  Line N: ` match lines of the built-in grep's output text to compare with its recomputed `Found N matches` header; an output format, not a meaning."
+hits = 1
+reviewed_by = "developer"
+
+[sites."scripts/opencode_probe/mechanisms/e13_combined_credential_deny.py::_gate_checks::re.match"]
+class = "structural"
+ground = "Reads the `Found N matches` header of the built-in grep's output text that the gate recomputes; a fixed output format, not a meaning."
+hits = 1
+reviewed_by = "developer"
+
+[sites."scripts/opencode_probe/adapter/binary_facts.py::<module>::re.compile"]
+class = "structural"
+ground = "Compiles TOOL_DIRECTORY_GLOB and the three patterns that read the global config directories out of the pinned OpenCode binary's source text (home-relative names, the XDG config call, the system directory); program syntax of a binary, no meaning of free text."
+hits = 4
+hit_classes = ["structural", "structural", "structural", "structural"]
+reviewed_by = "developer"
+
+[sites."scripts/opencode_probe/adapter/binary_facts.py::global_names::pattern.findall"]
+class = "structural"
+ground = "GLOBAL_HOME_DIRECTORY.findall lists the home-relative directory names the binary's config discovery joins to the home directory; code shape of a binary, not free-text meaning."
+hits = 1
+reviewed_by = "developer"
+
+[sites."scripts/opencode_probe/adapter/binary_facts.py::global_names::pattern.search"]
+class = "structural"
+ground = "GLOBAL_XDG_CONFIG.search and SYSTEM_DIRECTORY.search report whether the binary's discovery reads the XDG config directory and which system directory it defaults to; code shape of a binary, not free-text meaning."
+hits = 2
+hit_classes = ["structural", "structural"]
+reviewed_by = "developer"
+
+[sites."scripts/opencode_probe/adapter/binary_facts.py::_names::re.findall"]
+class = "structural"
+ground = "Reads the double-quoted string literals of a JavaScript array declaration found in the binary's source text; token syntax, not meaning."
+hits = 1
+reviewed_by = "developer"
+
+[sites."scripts/opencode_probe/adapter/binary_facts.py::_scan_declaration::re.search"]
+class = "structural"
+ground = "Locates the scan-name and config-file array declarations in the pinned binary's source text by their code shape; program syntax of the binary, no meaning of free text."
+hits = 2
+hit_classes = ["structural", "structural"]
+reviewed_by = "developer"
+
+[sites."scripts/opencode_probe/adapter/binary_facts.py::context::re.finditer"]
+class = "structural"
+ground = "Cuts a fixed window of the binary's source text around each occurrence of a pattern for the probe's evidence record; excerpting, no verdict depends on what the match means."
+hits = 1
+reviewed_by = "developer"
+
+[sites."scripts/opencode_probe/adapter/binary_facts.py::has_tool_directory_glob::pattern.search"]
+class = "structural"
+ground = "TOOL_DIRECTORY_GLOB.search reports whether the binary's source text spells a tool-directory glob; code-shape test on a binary, not free-text meaning."
+hits = 1
+reviewed_by = "developer"
+
+[sites."scripts/opencode_probe/adapter/binary_facts.py::plugin_directory_names::re.search"]
+class = "structural"
+ground = "Reads the plugin directory names the binary scans from the array declared next to the plugin-discover call; program syntax of the binary, no meaning of free text."
+hits = 1
+reviewed_by = "developer"
+
+[sites."scripts/opencode_probe/adapter/facts_routes.py::_slug::re.sub"]
+class = "structural"
+ground = "Replaces every run of characters outside A-Za-z0-9 with a hyphen to build a file-name slug from a route member id; identifier syntax, no meaning."
+hits = 1
+reviewed_by = "developer"
+
+[sites."scripts/opencode_probe/adapter/facts_routes.py::tool_name::re.sub"]
+class = "structural"
+ground = "Replaces non-word characters of a route member id with underscores to build the probe tool's identifier; identifier syntax, no meaning."
 hits = 1
 reviewed_by = "developer"
 

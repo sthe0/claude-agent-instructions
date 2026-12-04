@@ -65,6 +65,12 @@ Setup and distribution, the git workflow, the verification-guard suite, and laye
 - [Plan review: routes, severity, round budget](../scripts/agentctl/README.md#topological-review--the-review-route-of-a-spawn-route-plan) — how a plan is reviewed (pairwise on a SPAWN route, whole-plan otherwise), the `blocking:`/`note:` concern severity, the reviewer memory, and the task-level `review_rounds` counter that fires the round release.
 - [Planning-convergence contradictions ledger](operations/planning-convergence-contradictions.toml) — the eight doc-versus-mechanism contradictions found in the plan-review engine, each closed by a literal in a repo file or tracked by an issue.
 - [Pre-land full-suite gate](operations/pre-land-full-suite-gate.md) — the full test suite run on a committed candidate before it lands on `main`: a failure the remote tip does not already have refuses the landing; the record, the exemption for memory and docs, the waiver and what the gate does not cover.
+- [Running the OpenCode host](operations/opencode-host.md) — installing the OpenCode host, launching a session on it, spawning specialists under it, takeover between hosts and what the gates do not cover.
+- [OpenCode provider and credentials](operations/opencode-credentials.md) — the per-machine settings, where the API key may live and what a launch refuses.
+- [The OpenCode probe suite and version pin](operations/opencode-probe.md) — measuring the pinned OpenCode version, the phases and cases, and the upgrade procedure.
+- [OpenCode hook parity](operations/opencode-parity.md) — the checked table of which OpenCode mechanism carries each wired hook, and the strict rules.
+- [Comparing coordination hosts](operations/host-comparison.md) — `agent-report.py host-comparison`: task figures per host, the `mixed` group and how cost stays unknown rather than zero.
+- [What is open on the OpenCode host](operations/opencode-defects.md) — `agent-report.py opencode-defects`: open difficulty records, parity exemptions and refused calls in one list.
 - [Pre-land instruction smoke test](operations/pre-land-instruction-smoke-test.md) — loading a committed candidate revision into a throw-away sandbox, running its own static checks plus a tool-less live session, and what that does and does not catch; plus the landing gate that makes `land-branch.py` and the pre-push hook require an admitted smoke record before an instruction-surface change reaches `main`.
 
 ## Decisions — architecture decision records

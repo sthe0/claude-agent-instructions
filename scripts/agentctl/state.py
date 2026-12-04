@@ -718,6 +718,11 @@ class Difficulty:
     # empty on a record whose critique has prose fields only. No SCHEMA_VERSION bump: an absent
     # key loads as the empty dict and an older engine ignores the key.
     cause: dict = field(default_factory=dict)
+    # The coordination host of the session that opened the record (`runtime_host` at the time),
+    # stamped once by the record factory so a record can be split by host. None on a record
+    # written before the field and on a session never bound to a host; no SCHEMA_VERSION bump,
+    # for the reason of `cause`.
+    host: str | None = None
 
     def complete(self) -> bool:
         return (
@@ -749,6 +754,7 @@ class Difficulty:
             escalated_to=dict(d.get("escalated_to") or {}),
             escalated_from=dict(d.get("escalated_from") or {}),
             cause=dict(d.get("cause") or {}),
+            host=d.get("host") if isinstance(d.get("host"), str) else None,
             # A record written before schema 48 carries no identity: it becomes a level-0
             # stage-origin root. Its uid is derived from its content, not drawn at random,
             # so every load of the same unsaved legacy file names the record the same way
@@ -2907,8 +2913,10 @@ class SessionState:
     # Harness version seen when the host was bound (AGENTCTL_RUNTIME_HOST_VERSION), or None.
     harness_version: str | None = None
     # One entry per distinct root session that bound this task, in order:
-    # {root_session_id, host, harness_version, bound_at}. A state bound before this field
-    # existed holds a leading all-null entry, so the host of that stretch reads as unknown.
+    # {root_session_id, host, ambient_host, harness_version, bound_at}. A state bound before this field
+    # existed holds a leading all-null entry, so the host of that stretch reads as unknown. `ambient_host`
+    # is the host the root's own process named at its bind (runtime_host.detect_host); an entry without it
+    # reads as "the host was not the ambient one".
     host_binds: list[dict] = field(default_factory=list)
     # Epoch seconds at which this state was built by `start` or `reset`: the lower bound of the
     # spawn-cost rows this cycle may attribute to its stages (a reopened task reuses the plan

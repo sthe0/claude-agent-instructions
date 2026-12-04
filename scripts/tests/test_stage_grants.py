@@ -1167,6 +1167,7 @@ SETTINGS_REFERENCE_CLASSIFICATION: dict[str, str] = {
     "instruction-sandbox-live.py": "writer",
     "lib/config_root.py": "mention",
     "lib/hook_fragments.py": "reader",
+    "lib/hook_parity.py": "reader",
     "lib/hook_wiring.py": "writer",
     "lib/host_llm.py": "reader",
     "lib/instruction-sandbox-canon-snapshot.sh": "reader",

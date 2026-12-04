@@ -531,6 +531,9 @@ def probe_launch(argv: list[str], env: dict, cwd: Path, timeout: float, prompt: 
 
 
 def main(argv: list[str] | None = None) -> int:
+    if host_llm.exempt_skip("scripts/instruction-sandbox-live.py:build_argv"):
+        print("UNAVAILABLE exempt-under-opencode")
+        return 3
     parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     parser.add_argument("--root", type=Path, required=True)
     parser.add_argument("--cwd", type=Path, required=True)
