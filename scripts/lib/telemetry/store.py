@@ -28,6 +28,7 @@ import json
 import os
 import re
 import sqlite3
+import threading
 import time
 import urllib.parse
 import uuid
@@ -68,12 +69,15 @@ MERGE_CHUNK_ROWS = 50_000
 # Once the WAL holds this many pages, a COMMIT runs the checkpoint pass inside the transaction.
 # SQLite's default (1000 pages) made that pass the dominant in-transaction cost of a sync on the
 # live record (2026-11-27 diagnosis: isolated 5.5-6.6 s holds, max 18265.184 ms, no committed-row
-# scaling, on the 6.2 GB record with FTS5 and 16 secondary indexes — the fsync of a ~4 MiB pass,
-# amplified by the near-full disk). 200 pages bounds a pass to ~800 KiB at 4 KiB pages, keeping
-# the longest hold inside the 5000 ms acceptance bound; the hold itself stays defined by _begin
-# and _commit (BEGIN IMMEDIATE's return to COMMIT), so a queued BEGIN's wait on the writer
-# lock stays outside it.
-WAL_AUTOCHECKPOINT_PAGES = 200
+# scaling, on the 6.2 GB record with FTS5 and 16 secondary indexes — the fsync of a multi-MiB
+# pass, amplified by the near-full disk). Bounding it to 200 pages kept a pass ~800 KiB but the
+# live reader-blocked shape still paid seconds inside the lock (stage 31 measured 6840.311 ms on
+# an accumulated WAL). PR 12 moves the pass out of the write transaction entirely: the value is 0
+# — the in-COMMIT pass is off on every writable connection (the pragma below still carries this
+# constant, so no connection can fall back to SQLite's default) — and the checkpoint runner in
+# sync.py keeps the WAL bounded between transactions instead (PRAGMA wal_checkpoint(PASSIVE) on
+# its own connection; stage 31 measured the same shape at max 155.902 ms with the pass outside).
+WAL_AUTOCHECKPOINT_PAGES = 0
 
 _clock = time.monotonic
 _sleep = time.sleep
@@ -161,6 +165,121 @@ def reset_lock_hold() -> None:
     """Start a new measuring window: each sync resets it, so its sync.end carries its own longest
     write transaction, not an earlier sync's in the same process."""
     _hold["max_ms"] = 0.0
+
+
+# --- the checkpoint pass outside the write transaction ---------------------------------
+# PR 12. With WAL_AUTOCHECKPOINT_PAGES = 0 a COMMIT no longer runs the checkpoint pass inside
+# the write transaction, so the WAL grows while a sync writes and while readers keep a pass from
+# completing. The runner below is what bounds it again: PRAGMA wal_checkpoint(PASSIVE) on a
+# connection of its own, never inside another writer's transaction. It runs while sync.run (and
+# the retry) hold the write lock's busy periods, so the accumulated backlog is copied to the main
+# file within the runner's period after a sync's own writes end, not left to a connection close.
+
+# The runner's period, in seconds: one PASSIVE pass at least this often while a sync is running.
+CHECKPOINT_PERIOD_S = 1.0
+# The runner's connection busy timeout and stop()'s join budget, in seconds. A pass waits on
+# no writer (PASSIVE returns immediately when the write lock is held), so the busy timeout only
+# guards the connect on a busy record.
+CHECKPOINT_BUSY_S = 5.0
+CHECKPOINT_JOIN_S = 10.0
+
+
+class CheckpointRunner(threading.Thread):
+    """A daemon thread that runs PRAGMA wal_checkpoint(PASSIVE) on its own connection every
+    CHECKPOINT_PERIOD_S while a sync runs, plus one final pass when stop() wakes it: a sync
+    that finished faster than the period still checkpointed, so the backlog a sync's writes
+    leave in the WAL is copied into the record within the period, never left to a connection
+    close (only the sync.end row, written after stop() returns, rides in the WAL to the next
+    sync's runner — one row's pages, so the WAL stays bounded). PASSIVE never blocks writers —
+    it copies what it can without the write lock and returns — so a pass cannot add to
+    max_lock_hold_ms.
+
+    The connection's whole lifecycle (create, use, close) stays inside run()'s thread: a
+    connection created in another thread raises ProgrammingError on every execute, and on
+    close() too (the sqlite3 check_same_thread default), so stop() only signals and joins,
+    and the thread closes its own connection in its finally.
+
+    `active` is decided once, at construction, from the store's own configuration: the
+    runner runs only while the in-COMMIT pass is off (WAL_AUTOCHECKPOINT_PAGES == 0). The
+    load-shape test's control configuration — wal_autocheckpoint=200, the in-COMMIT pass
+    left in place, the production shape PR 12 replaced — constructs a runner that does
+    nothing: no thread, no connection, zero passes, so the runner never turns the control
+    into something it is not.
+
+    A failing pass is counted (errors) and stops the thread: while the in-COMMIT pass is off
+    the runner is the only checkpoint mechanism a sync has, so a checkpoint that cannot run
+    must surface as a pass count that stops growing, not spin silently against a broken
+    record.
+    """
+
+    def __init__(self):
+        super().__init__(daemon=True)
+        self.active = WAL_AUTOCHECKPOINT_PAGES == 0
+        self._passes = 0
+        self._errors = 0
+        self._stop_event = threading.Event()
+        self._launch_count = 0  # not `_started`: that name collides with threading.Thread's own
+        self._conn: "sqlite3.Connection | None" = None
+
+    @property
+    def passes(self) -> int:
+        """The passes made so far (written by the runner thread, read after stop() joins it)."""
+        return self._passes
+
+    @property
+    def errors(self) -> int:
+        return self._errors
+
+    def start_if_active(self) -> None:
+        if self.active:
+            self.start()
+            self._launch_count += 1
+
+    def _one_pass(self) -> bool:
+        """One PASSIVE pass on the runner's own connection. Returns True when the thread must
+        stop: the stop signal (after the pass — a stop always yields at least one pass on a
+        healthy record, which is what makes the runner observable without wall-clock waiting),
+        or an error (never spin against a broken record)."""
+        try:
+            self._conn.execute("PRAGMA wal_checkpoint(PASSIVE)").fetchall()
+            self._passes += 1
+        except Exception:
+            self._errors += 1
+            return True
+        return self._stop_event.is_set()
+
+    def run(self) -> None:
+        try:
+            # mode=rw: the runner never creates the record (a checkpoint pass on a record
+            # that does not exist yet has nothing to do; connect() with a plain path would
+            # create an empty one, which _open's own guard forbids). A connect that cannot
+            # open the record is the first failing pass: counted, not raised through the
+            # threading module's stderr hook.
+            try:
+                self._conn = sqlite3.connect(
+                    "file:" + urllib.parse.quote(str(config_root.telemetry_db())) + "?mode=rw", uri=True,
+                    timeout=CHECKPOINT_BUSY_S, isolation_level=None)
+            except Exception:
+                self._errors += 1
+                return
+            while not self._one_pass():
+                self._stop_event.wait(CHECKPOINT_PERIOD_S)
+        finally:
+            conn, self._conn = self._conn, None
+            if conn is not None:
+                try:
+                    conn.close()
+                except sqlite3.Error:
+                    pass
+
+    def stop(self) -> int:
+        """Wake the runner for one final pass, wait for it, return the pass count. Never
+        raises: a runner that never started (inactive) returns the count it has."""
+        if not self._launch_count:
+            return self._passes
+        self._stop_event.set()
+        self.join(timeout=CHECKPOINT_JOIN_S)
+        return self._passes
 
 
 # --- record creation, origin, migrations -------------------------------------------

@@ -1240,11 +1240,8 @@ def _open_writer_when_reader_waits(fifo: Path, proc) -> int:
     raise AssertionError(f"the CLI never reached the sync point (rc={proc.poll()})")
 
 
-def interrupt_start_at(tmp_path, sync_env: str, signals_held: bool = False):
-    """Run `start` in a subprocess and deliver SIGTERM while it waits at the sync point `sync_env`.
-    The point is released only after the process ended, so the signal is the only way past it;
-    at a point inside a region that holds signals back, the signal cannot get the process past
-    it, so the point is released right after the signal is sent."""
+def interrupt_start_at(tmp_path, sync_env: str):
+    """Deliver SIGTERM at the named FIFO, then wake the CLI to process the pending signal."""
     from test_decision_log_isolation import CLI, isolated_home_env
     fifo = tmp_path / "sync.fifo"
     os.mkfifo(fifo)
@@ -1255,16 +1252,16 @@ def interrupt_start_at(tmp_path, sync_env: str, signals_held: bool = False):
          "--session", INTERRUPTED_SESSION, "--task", "t", "--goal", "g", "--done-criterion", "d",
          "--criterion-type", "measurable"],
         env=env, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
-    writer = _open_writer_when_reader_waits(fifo, proc)
     try:
-        proc.send_signal(signal.SIGTERM)
-        if signals_held:
-            os.close(writer)
-            writer = None
+        # Keep the CLI at this boundary until SIGTERM is queued. EOF lets its main
+        # thread return from read() even if another thread received the signal.
+        with os.fdopen(_open_writer_when_reader_waits(fifo, proc), "wb"):
+            proc.send_signal(signal.SIGTERM)
         out, err = proc.communicate(timeout=CLI_WAIT_S)
     finally:
-        if writer is not None:
-            os.close(writer)
+        if proc.poll() is None:
+            proc.kill()
+            proc.wait()
     return proc.returncode, out, err
 
 
@@ -1290,7 +1287,7 @@ def test_interrupt_inside_finish_after_row_writes_no_second_row(tmp_path):
 
 
 def test_interrupt_between_row_append_and_its_flag_writes_no_second_row(tmp_path):
-    rc, _, err = interrupt_start_at(tmp_path, recorder.SYNC_BEFORE_FLAG_ENV, signals_held=True)
+    rc, _, err = interrupt_start_at(tmp_path, recorder.SYNC_BEFORE_FLAG_ENV)
     rows = command_rows(INTERRUPTED_SESSION)
     assert rc == 143, err
     assert [(r["command"], r["outcome"]) for r in rows] == [("start", "ok")], rows

@@ -11,9 +11,9 @@ argv actually launched, the CLI exit, the InstructionsLoaded load record, the
 structured-reply diagnostic and a bounded, redacted reply excerpt.
 
 Usage (probe mode — one run, raw evidence, no verdict assertions):
-  smoke_marker_control.py --probe --out <file.json> [--model haiku]
+  smoke_marker_control.py --probe --out <file.json> [--model LABEL]
 Usage (control mode):
-  smoke_marker_control.py --runs <n> --broken-runs <m> --out <file.json> [--model haiku]
+  smoke_marker_control.py --runs <n> --broken-runs <m> --out <file.json> [--model LABEL]
 
 Exit: 0 every run completed a CLI session and the verdicts came out as required
       (intact runs PASS, broken runs FAIL marker-missing with a non-empty load
@@ -39,7 +39,7 @@ BUILD_TIMEOUT_S = 600
 LAUNCH_TIMEOUT_S = 480
 STATIC_TIMEOUT_S = 900
 VERIFY_TIMEOUT_S = LAUNCH_TIMEOUT_S + STATIC_TIMEOUT_S
-MODEL = "haiku"
+MODEL = "smoke-fixture"
 
 EXIT_OK, EXIT_BAD, EXIT_USAGE, EXIT_UNAVAILABLE = 0, 1, 2, 3
 

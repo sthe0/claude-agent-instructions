@@ -212,6 +212,8 @@ Durable, non-self-evident facts about systems / processes / org structure / code
 
 All text in `~/claude-agent-instructions/` and `.claude/agent-memory/` is **English** by default (non-English needs an adjacent `> **Language exception:** …`); user-facing replies match the language the user writes in — including every `AskUserQuestion`'s text. Full rule: [policy.md](skills/self-improvement/policy.md) § Instruction language.
 
+Answer short questions as you would answer a colleague in the team chat. Start with what happened or what you found. Use everyday language and keep technical terms and numbers precise. If the cause is still unknown, say so plainly. For example, in Russian: «Локально поправил, все 18 тестов прошли. В прод пока не выкатил».
+
 ---
 
 ## Instructions repository (git)

@@ -627,14 +627,13 @@ def test_chat_routes_answer_for_tasks_and_listed_sessions_only(tmp_path):
 
 def test_the_stream_sends_one_attention_event_per_change(tmp_path):
     root = routes_root(tmp_path)
-    path = put(root, ALPHA, WORKING)
+    path = root.transcripts_root / PROJECT / f"{H_A}.jsonl"
     with serving(root, guarded=False, locator=ROUTE_LOCATOR) as server:
         conn, response = open_stream(server)
         assert next_frame(response)[0] == "event: snapshot"
         assert event_data(next_frame(response))["tasks"][ALPHA]["waiting"] == "choice"
         with open(path, "ab") as handle:
-            handle.write(lines_of([assistant(1, text("finished"), stop="end_turn")]))
-        os.remove(root.transcripts_root / PROJECT / f"{H_A}.jsonl")
+            handle.write(lines_of([tool_result(2, "q1"), assistant(1, text("finished"), stop="end_turn")]))
         frame = next_frame(response)
         assert frame[0] == "event: attention" and event_data(frame)["tasks"][ALPHA]["waiting"] == "idle"
         expect_silence(response)

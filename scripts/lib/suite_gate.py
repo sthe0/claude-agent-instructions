@@ -782,7 +782,7 @@ def pytest_argv(root: Path, select: Sequence[str], timeout_s: int, extra_tasks: 
     return [
         str(cap_run), *headroom, "--timeout", str(timeout_s + KILL_GRACE_S + CAP_RUN_SLACK_S), "--",
         *wrapper, sys.executable, "-m", "pytest", *(select or ["scripts/tests"]),
-        "-q", "--continue-on-collection-errors", "--rootdir", str(root / "core"),
+        "-q", "--continue-on-collection-errors", "--rootdir", str((root / "core").resolve()),
         "-p", PLUGIN_MODULE, "-p", "no:cacheprovider", "--junitxml", str(root / JUNIT_NAME),
         *extra_args,
     ]

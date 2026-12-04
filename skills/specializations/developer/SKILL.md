@@ -33,6 +33,8 @@ When the monorepo uses a non-standard build (custom `make` macros, Bazel, intern
 
 When the planner spawns you for a read-only planning consult, the permission estimate for the stages you will execute is **your** responsibility, not the planner's: you know which commit hooks, negative-control scripts, scratch and scratchpad reads your procedure runs. Answer with a `RESOURCE-REQUEST:` block inside `COMPLETED:` ([_shared/marker-protocol.md](../_shared/marker-protocol.md) § RESOURCE-REQUEST): per stage, the **full** set of allow rules and added directories, each with the procedure step that needs it — not only what the plan seems to lack. Change no code in the consult.
 
+**Writes and VCS operations are resources too, not only reads.** A file your procedure writes — a stage sub-plan TOML under `~/.claude-agent/own-plans/…` — is an `add_dirs` **write** entry; a commit on your working branch is a `vcs_ref` resource (`op: "commit"`, `remote: "."`). Four consults named neither while their stages went on to make 30 plan-file writes and 2 branch commits on missing grants (drift ledger, 2026-11) — name them, so the stages start with the grants they will actually use.
+
 ## Before writing code
 
 1. **Stage sub-plan detailing.** Before coding, expand the planner's stage into explicit sub-actions: read the relevant code, name the file/symbol each sub-action touches, and retrieve domain-specialized principles to ground your method choices:

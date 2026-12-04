@@ -9,7 +9,7 @@ filesystem and the sandbox are the edges (``run_smoke``, ``evaluate_landing``).
 
 Two enforcement points call this module: scripts/land-branch.py (before its push) and
 githooks/pre-push (through scripts/instruction-smoke-gate.py). Contract of the record:
-``instruction-smoke/v1`` JSON under ``<git common dir>/instruction-smoke/<candidate_sha>.json``.
+``instruction-smoke/v2`` JSON under ``<git common dir>/instruction-smoke/<candidate_sha>.json``.
 
 Fail closed throughout: a missing, unreadable or inconsistent record and any git error are
 refusals, never admissions.
@@ -31,13 +31,13 @@ from .landing_gate import (  # noqa: F401  (re-exported: callers use ``gate.<nam
     object_exists, one_line, read_record, resolve_commit, short,
 )
 
-SCHEMA = "instruction-smoke/v1"
+SCHEMA = "instruction-smoke/v2"
 RECORD_DIR = "instruction-smoke"
 SANDBOX_SCRIPT = "scripts/instruction-sandbox.sh"
 DEFAULT_REMOTE = "origin"
 DEFAULT_TRUNK = "main"
 DEFAULT_TIMEOUT_S = 480  # instruction-sandbox-live.py's DEFAULT_TIMEOUT_S: one live launch
-DEFAULT_MODEL = "haiku"  # instruction-sandbox-live.py's DEFAULT_MODEL: what a record without a model used
+DEFAULT_MODEL = "smoke-fixture"  # Local protocol label; the gate never selects a provider.
 BUILD_TIMEOUT_S = 600
 STATIC_TIMEOUT_S = 900
 
@@ -386,7 +386,7 @@ def _run_process(argv: list[str], timeout_s: int) -> subprocess.CompletedProcess
 
 def default_runner(repo: Path, candidate_sha: str, root: Path, timeout_s: int,
                    *, model: str) -> SandboxRun:
-    """Build the sandbox of the candidate, then run the verify recipe (one live ``claude -p``)."""
+    """Build the sandbox of the candidate, then run the verify recipe with the offline CLI transport."""
     scripts = Path(__file__).resolve().parents[1]
     build = _run_process(
         [str(scripts / "instruction-sandbox.sh"), "--source", str(repo),
