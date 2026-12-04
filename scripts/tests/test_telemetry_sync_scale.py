@@ -1029,3 +1029,130 @@ def test_checkpoint_runner_copies_the_accumulated_wal_into_the_record(live_env, 
     [end] = (e["fields"] for e in _own(sync.SYNC_END))
     assert end["checkpoint_passes"] >= 1
     assert after - before >= 1024 * 1024
+
+
+# --- PR 13: the runner's pacing bounds the disk-I/O coupling --------------------------------
+#
+# Stage 34's fresh-window judge confirmed the disk-I/O coupling on the live record (a pass's
+# page I/O and a sync's COMMIT fsyncs serialize on the disk even though the pass never takes
+# the write lock) and stage 35 measured the pacing candidates on a live-shape copy: at the
+# chosen period (10 s) a sync's writes end between passes, where the 1 s control broke the
+# 5000 ms acceptance bound (7396.959 ms). The invariant below is the deterministic half of
+# that property: the runner's loop waits the chosen period between passes (observed on a
+# fake clock), so a pass's I/O window starts inside a sync's write phase at most once per
+# CHECKPOINT_PERIOD_S of that phase, and checkpointing still runs after the syncs end (the
+# production sync's stop() yields the final pass; the driven loop keeps passing past the
+# phase). The hold bound itself stays where the stage 35 measurement and the stage 38 live
+# judge read it.
+
+_COMMIT_COST_S = 0.5  # one COMMIT's fake-clock cost: a sync's write phase spans fake seconds
+
+
+class _CommitCost:
+    """Every COMMIT pays a cost on the fake clock, so a sync's write phase spans
+    fake-clock seconds the runner's passes are counted against."""
+
+    def __init__(self, conn, clock):
+        object.__setattr__(self, "_conn", conn)
+        object.__setattr__(self, "_clock", clock)
+
+    def __getattr__(self, name):
+        return getattr(object.__getattribute__(self, "_conn"), name)
+
+    def __setattr__(self, name, value):
+        setattr(object.__getattribute__(self, "_conn"), name, value)
+
+    def execute(self, sql, *args):
+        if sql.strip().upper() == "COMMIT":
+            object.__getattribute__(self, "_clock")[0] += _COMMIT_COST_S
+        return object.__getattribute__(self, "_conn").execute(sql, *args)
+
+
+class _DrivenStopEvent:
+    """A stop event for driving the runner's loop synchronously in the test thread: wait()
+    records the timeout the loop passes (the pacing under test) and advances the fake clock
+    by it, and the event sets itself after a fixed number of waits, so run() returns without
+    a real sleep or a background thread."""
+
+    def __init__(self, clock, waits, after_waits=4):
+        self._clock = clock
+        self._waits = waits
+        self._after_waits = after_waits
+        self._stopped = False
+
+    def is_set(self):
+        return self._stopped
+
+    def set(self):
+        self._stopped = True
+
+    def wait(self, timeout=None):
+        self._waits.append(timeout)
+        self._clock[0] += timeout
+        if len(self._waits) >= self._after_waits:
+            self._stopped = True
+        return self._stopped
+
+
+def test_pacing_bounds_pass_overlap_with_a_syncs_write_phase(live_env, monkeypatch):
+    """PR 13's invariant, the deterministic half: while the runner is active at the chosen
+    pacing, a pass's I/O window starts inside a sync's write phase at most once per
+    CHECKPOINT_PERIOD_S of that phase — the disk-I/O coupling the pacing bounds, the
+    lock-level claim of PR 12 being true but not the whole story — and checkpointing still
+    runs after the syncs end. The sync's write phase is driven on the fake clock (its COMMITs
+    pay a fixed cost) and the runner's loop is driven synchronously against the same clock,
+    so no assertion reads a wall-clock duration; the hold bound stays where the stage 35
+    measurement and the stage 38 live judge read it."""
+    clock = [0.0]
+    monkeypatch.setattr(store, "_hold_clock", lambda: clock[0])
+    real_connect = sqlite3.connect
+    monkeypatch.setattr(sqlite3, "connect",
+                        lambda *a, **k: _CommitCost(real_connect(*a, **k), clock))
+    anchor, reader = _anchor_and_reader()
+    try:
+        _accumulate_wal()
+        assert os.path.getsize(str(store.record_path()) + "-wal") >= 1024 * 1024
+        reader.rollback()
+        reader.close()
+
+        # the production flow: a real sync with its runner, whose stop() yields the final
+        # pass — checkpointing still runs after the syncs end
+        _emit("s-paced")
+        write_began = clock[0]
+        sync.run("s-paced")
+        write_ended = clock[0]
+    finally:
+        anchor.close()
+
+    [end] = (e["fields"] for e in _own(sync.SYNC_END))
+    assert end["checkpoint_passes"] >= 1
+    assert write_ended - write_began > 0  # the write phase spans fake-clock seconds
+
+    # the driven loop: the same runner code, run synchronously from the write phase's start
+    # on the fake clock, its waits recorded — the pacing itself
+    clock[0] = write_began
+    waits, pass_starts = [], []
+    runner = store.CheckpointRunner()
+    with monkeypatch.context() as driven:
+        real_one_pass = store.CheckpointRunner._one_pass
+
+        def recording_one_pass(runner_self):
+            pass_starts.append(clock[0])
+            return real_one_pass(runner_self)
+
+        driven.setattr(store.CheckpointRunner, "_one_pass", recording_one_pass)
+        runner._stop_event = _DrivenStopEvent(clock, waits)
+        runner.run()
+
+    assert waits, "the runner never waited"
+    assert all(timeout == store.CHECKPOINT_PERIOD_S for timeout in waits), waits
+    gaps = [later - earlier for earlier, later in zip(pass_starts, pass_starts[1:])]
+    assert all(gap >= store.CHECKPOINT_PERIOD_S for gap in gaps), gaps
+    # the pacing bound: at most one pass window per period of the sync's write phase
+    inside = [t for t in pass_starts if write_began <= t <= write_ended]
+    per_period = int((write_ended - write_began) // store.CHECKPOINT_PERIOD_S) + 1
+    assert len(inside) <= per_period, (inside, per_period)
+    # checkpointing still runs after the syncs end: the first pass past the phase lands
+    # within one period of its end
+    after = [t for t in pass_starts if t > write_ended]
+    assert after and after[0] - write_ended <= store.CHECKPOINT_PERIOD_S, after

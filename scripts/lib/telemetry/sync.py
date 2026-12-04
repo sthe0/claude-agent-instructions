@@ -976,8 +976,13 @@ def _write_sync_end(begun: datetime, kind: str, **counts) -> None:
     pass is no longer part of it — the in-COMMIT pass is off (store.WAL_AUTOCHECKPOINT_PAGES = 0)
     and the checkpoint runner runs PRAGMA wal_checkpoint(PASSIVE) outside every transaction, at
     least once per store.CHECKPOINT_PERIOD_S while a sync runs and once at its stop — so a pass
-    cannot stretch a hold at all. The row also carries `checkpoint_passes`, the passes the runner
-    made during this sync (at least one on a healthy record: stop() always runs one final pass)."""
+    cannot stretch a hold at the lock level. PR 13 paces the runner (CHECKPOINT_PERIOD_S = 10 s,
+    the candidate stage 35 measured) because a pass still shares the disk with the sync writing
+    concurrently: at the lock level a pass cannot take the write lock, but its page I/O and the
+    sync's COMMIT fsyncs serialize on the disk, and that disk-I/O coupling is what the pacing
+    bounds — no multi-second pass I/O inside a sync's write phase. The row also carries
+    `checkpoint_passes`, the passes the runner made during this sync (at least one on a healthy
+    record: stop() always runs one final pass)."""
     fields = {"kind": kind, "trigger_start": _iso(begun), "max_lock_hold_ms": store.max_lock_hold_ms(), **counts}
     _write_own(SYNC_END, fields)
 
