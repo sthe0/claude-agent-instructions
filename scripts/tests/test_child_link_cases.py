@@ -116,20 +116,28 @@ class LinkWorld:
     def state(self, sid):
         return self.store.load(sid)
 
-    def child_plan(self, record, name="child.toml", *, verify=None, negctl=None, final=None) -> str:
+    def child_plan(self, record, name="child.toml", *, verify=None, negctl=None, final=None,
+                   venues=False, final_venue=None) -> str:
         """A one-stage plan of the child's own for stage 1: its checks copied from the parent's stage
-        and an order that names the parent's norm (`record` is the handoff the child holds)."""
+        and an order that names the parent's norm (`record` is the handoff the child holds). With
+        `venues` it declares the parent plan's two venues, its stage check at the delivery venue
+        and, copied from the parent's stage, the final-time venue `repo_root`; `final_venue` sets
+        the venue of the plan-level final check."""
         digest = record["norm_digest"] if record else "f" * 64
         verify = self.verify if verify is None else verify
         negctl = self.negctl if negctl is None else negctl
         final = verify if final is None else final
         head, sep, tail = PLAN_FIXTURE.read_text(encoding="utf-8").partition("\n[[stage]]")
-        stage = tail.partition("\n[[stage]]")[0].replace(
-            "depends_on = []\n",
-            f"depends_on = []\nverify_command = {json.dumps(verify)}\nnegative_control = {json.dumps(negctl)}\n", 1)
+        stage_fields = f"verify_command = {json.dumps(verify)}\nnegative_control = {json.dumps(negctl)}\n"
+        if venues:
+            head = head.replace("[meta]\n", f"[meta]\nrepo_root = {json.dumps(str(self.venue))}\n"
+                                f"delivery_worktree = {json.dumps(str(self.delivery))}\n", 1)
+            stage_fields += 'verify_venue = "delivery"\nverify_venue_at_final = "repo_root"\n'
+        stage = tail.partition("\n[[stage]]")[0].replace("depends_on = []\n", "depends_on = []\n" + stage_fields, 1)
         order = SUBSTANTIVE_ORDER.replace("functional_place =", f'parent_norm = "{digest}"\nfunctional_place =')
+        venue_line = f"venue = {json.dumps(final_venue)}\n" if final_venue else ""
         text = (head + "\n" + order + sep + stage
-                + f"\n[[final_check]]\ncommand = {json.dumps(final)}\nexpected_exit = 0\n")
+                + f"\n[[final_check]]\ncommand = {json.dumps(final)}\nexpected_exit = 0\n{venue_line}")
         path = self.tmp / name
         path.write_text(declare_venue(text, self.venue), encoding="utf-8")
         return str(path)
@@ -198,25 +206,43 @@ def _child_counts_from_zero(w, sid):
 
 # --- one function per recorded case -----------------------------------------------------------
 
-def case_c01(w, entry):
-    w = w(venues=True, subplan=True, verify="test -f mod.py", negctl="test -f other_mod.py")
-    env = w.spawn()
-    sid = w.start_child(env)
-    (w.delivery / "mod.py").write_text("x = 1\n", encoding="utf-8")
+def _delivers_and_closes_its_final_check(w, sid, *, case):
+    """The child delivers its change into its own worktree (the parent's repository root, where the
+    parent's final check runs, holds it only after the parent lands) and closes its final check."""
     assert not (w.venue / "mod.py").exists(), "setup: the parent's repository root already holds the change"
-    child = w.state(sid)
-    child.repo_root, child.delivery_worktree = str(w.venue), str(w.delivery)
-    w.store.save(child)
-    norm = StageNorm.from_dict(w.record(env)["norm"]) if w.record(env) else None
-    assert norm is not None and norm.verify_venue_at_final == "repo_root", (
-        "BEHAVIOUR: the handoff does not carry the parent's final-check venue to the child")
+    (w.delivery / "mod.py").write_text("x = 1\n", encoding="utf-8")
+    assert cli.cmd_partition(ns(session=sid, m1=False, m2=False, m3=False, m4=False, m3_severe=False,
+                                m4_severe=False, unit=None), store=w.store).ok
     assert cli.cmd_next_stage(ns(session=sid), store=w.store).ok
     passed = cli.cmd_record_result(ns(session=sid, status="passed", actual="ok", control="reviewed: ok",
                                       observation=STAGE_OBSERVATIONS[0]), store=w.store)
     assert passed.ok, passed
     final = cli.cmd_verify_final(ns(session=sid), store=w.store)
-    assert final.ok, f"BEHAVIOUR: the child's final check did not close at its delivery venue: {final.detail}"
+    assert final.ok, f"BEHAVIOUR: {case}: the child's final check did not close at its delivery venue: {final.detail}"
     assert w.state(sid).node == Node.RESOLUTION.value
+
+
+def _linked_child_with_venues(w, *, case, final_venue=None):
+    """A plan-path child under a parent whose stage checks at `delivery` and whose final-time venue is
+    `repo_root`: the child's own plan declares both venues and copies that final-time venue."""
+    w = w(venues=True, verify="test -f mod.py", negctl="test -f other_mod.py")
+    env = w.spawn()
+    sid = w.start_child(env)
+    record = w.record(env)
+    assert record is not None, f"LINK: {case}: the spawn handed the child no norm handoff"
+    norm = StageNorm.from_dict(record["norm"])
+    assert norm.verify_venue_at_final == "repo_root", (
+        f"setup: {case}: the handoff does not carry the parent's final-time venue")
+    plan = w.child_plan(record, venues=True, final_venue=final_venue)
+    state = _approves_on_the_parent_norm(w, sid, plan, case=case)
+    assert (state.repo_root, state.delivery_worktree) == (str(w.venue), str(w.delivery)), (
+        f"setup: {case}: the child's plan did not set the two venues")
+    return w, sid
+
+
+def case_c01(w, entry):
+    w, sid = _linked_child_with_venues(w, case="C01")
+    _delivers_and_closes_its_final_check(w, sid, case="C01")
 
 
 def _plan_path_case(w, *, verify, negctl, rounds, case):

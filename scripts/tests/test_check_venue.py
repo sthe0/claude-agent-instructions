@@ -187,6 +187,42 @@ def test_final_check_repo_root_venue_opt_in_uses_canon(store, tmp_path):
     assert cap.calls[-1] == ["bash", "-c", f"cd {shlex.quote(str(repo_root))} && pytest -q"]
 
 
+LINK = {"norm": {}, "norm_digest": "0" * 64, "grants": [], "depth": 1}
+
+
+def _final_time_repo_root_stage():
+    stage = _stage("pytest -q", status=StageStatus.PASSED.value)
+    stage.criterion.verify_venue_at_final = "repo_root"
+    return stage
+
+
+def test_stage_reverify_at_final_time_venue_repo_root_runs_in_canon_when_unlinked(store, tmp_path):
+    repo_root, worktree = tmp_path / "repo", tmp_path / "wt"
+    repo_root.mkdir()
+    worktree.mkdir()
+    cap = _CaptureAll()
+    store.save(_verifying("v7", [_final_time_repo_root_stage()], repo_root=str(repo_root),
+                          delivery_worktree=str(worktree)))
+    assert cli.cmd_verify_final(ns(session="v7"), store=store, runner=cap).ok
+    assert ["bash", "-c", f"cd {shlex.quote(str(repo_root))} && pytest -q"] in cap.calls
+
+
+def test_a_linked_childs_stage_reverify_ignores_the_inherited_final_time_venue(store, tmp_path):
+    """A linked child never lands, so the tree its parent's final check names holds its change only
+    after the parent lands it: its stage re-run observes its own delivery venue."""
+    repo_root, worktree = tmp_path / "repo", tmp_path / "wt"
+    repo_root.mkdir()
+    worktree.mkdir()
+    cap = _CaptureAll()
+    child = _verifying("v8", [_final_time_repo_root_stage()], repo_root=str(repo_root),
+                       delivery_worktree=str(worktree))
+    child.parent_link = dict(LINK)
+    store.save(child)
+    assert cli.cmd_verify_final(ns(session="v8"), store=store, runner=cap).ok
+    assert ["bash", "-c", f"cd {shlex.quote(str(worktree))} && pytest -q"] in cap.calls
+    assert ["bash", "-c", f"cd {shlex.quote(str(repo_root))} && pytest -q"] not in cap.calls
+
+
 # --- refusal: a declared but missing venue refuses without failing the stage ----
 
 def test_missing_delivery_worktree_refuses_without_failing_stage(store, tmp_path):
