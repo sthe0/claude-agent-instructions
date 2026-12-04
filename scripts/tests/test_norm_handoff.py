@@ -527,6 +527,33 @@ def test_a_reset_inside_a_linked_child_keeps_the_childs_task_apart_from_its_pare
         "BEHAVIOUR: the reset child reads the review rounds its parent spent"
 
 
+def test_a_reset_of_a_resolved_child_onto_its_parents_task_is_a_reopening_of_the_childs_own_task(
+        monkeypatch, store, tmp_path, venued_fixtures_dir):
+    """The reset argument names the parent's task, and adoption turns it into the child's own
+    task id, which the closed prior session holds: that is the same task re-entered, so the reopen
+    gate asks for its reason and the accumulator counts it."""
+    _parent_with_spent_review_rounds(store)
+    _link(monkeypatch, store, tmp_path, venued_fixtures_dir, "c-reopen")
+    path = store.path("c-reopen")
+    data = json.loads(path.read_text(encoding="utf-8"))
+    data["node"] = state_module.Node.RESOLVED.value
+    data["resolution"]["passed"] = True
+    path.write_text(json.dumps(data), encoding="utf-8")
+    closed = store.load("c-reopen")
+    args = dict(session="c-reopen", task="norm-handoff", goal="", done_criterion="",
+                criterion_type="measurable", recursion_depth=0)
+
+    refused = cli.cmd_reset(ns(**args), store=store)
+
+    assert not refused.ok, "BEHAVIOUR: a resolved child reopened with no reason"
+    assert store.load("c-reopen").node == state_module.Node.RESOLVED.value, "the refused reset changed the child"
+    reopened = cli.cmd_reset(ns(reopen_reason="the user asked for another lap", **args), store=store)
+    assert reopened.ok and reopened.data["resolved_reentry_count"] == 1, reopened.detail
+    child = store.load("c-reopen")
+    assert child.task_id == closed.task_id != "norm-handoff"
+    assert task_accumulator.get(child.task_id)["per_axis_totals"]["resolved_reentry"] == 1
+
+
 def test_a_child_linked_under_its_parents_task_is_separated_at_its_next_adoption_pass(
         monkeypatch, store, tmp_path, venued_fixtures_dir):
     """A child linked before the separation existed (its parent absent from the store at the

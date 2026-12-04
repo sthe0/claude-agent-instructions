@@ -61,16 +61,6 @@ def cmd_start(args, *, store: StateStore, runner: Runner | None = None) -> Direc
     return Directive(True, state.node, "classify", "session registered; run classify next")
 
 
-def _reset_criterion_type(prior, args) -> str:
-    """The criterion type of the session a reset builds: the type the user agreed in the prior
-    session's order when it is the same task being re-entered, the argument's (default measurable)
-    otherwise — an order agreed for one task says nothing about another."""
-    agreement = prior.order_agreement if prior is not None else None
-    if agreement is not None and agreement.criterion_type and prior.task_id == args.task:
-        return agreement.criterion_type
-    return getattr(args, "criterion_type", CriterionType.MEASURABLE.value)
-
-
 def cmd_reset(args, *, store: StateStore, runner: Runner | None = None) -> Directive:
     """Re-arm a session for a NEW task once its prior task is closed. Refuses to
     discard a live prior task (not RESOLVED/ROUTED/BLOCKED) unless --force, so a
@@ -98,15 +88,35 @@ def cmd_reset(args, *, store: StateStore, runner: Runner | None = None) -> Direc
         )
     reopen_reason = (getattr(args, "reopen_reason", None) or "").strip()
     reopen_decision = (getattr(args, "reopen_user_decision", None) or "").strip()
-    reopening = prior is not None and prior.node == Node.RESOLVED.value and prior.task_id == args.task
+    new = SessionState(
+        session_id=args.session,
+        task_id=args.task,
+        goal=getattr(args, "goal", "") or "",
+        overall_done_criterion=getattr(args, "done_criterion", "") or "",
+        overall_criterion_type=getattr(args, "criterion_type", CriterionType.MEASURABLE.value),
+        recursion_depth=int(getattr(args, "recursion_depth", 0) or 0),
+    )
+    runtime_host.bind_runtime_host(new, getattr(args, "host", None), require=False)
+    _adopt_parent_difficulty(new)
+    if prior is not None and prior.parent_link is not None:
+        # Spawn lineage belongs to the session, not to one task: a reset inside the same
+        # child process stays linked to the stage that spawned it.
+        new.parent_link = dict(prior.parent_link)
+        new.recursion_depth = new.parent_link["depth"]
+    _adopt_norm_handoff(new, store)
+    # The task the new session has is known only now: adoption gives a linked child a task
+    # id of its own, which is the one its prior session (a closed task of the same child) holds,
+    # so "the same task" is read against it and not against the `--task` argument.
+    same_task = prior is not None and prior.task_id == new.task_id
+    reopening = same_task and prior.node == Node.RESOLVED.value
     reentry_count = (
         int(task_accumulator.get(prior.task_id)["per_axis_totals"].get("resolved_reentry", 0) or 0)
         if reopening else 0
     )
     reentry_blockers = gates.resolved_reentry_blockers(
         prior.node if prior is not None else None,
-        task_id=args.task,
-        same_task=reopening,
+        task_id=new.task_id,
+        same_task=same_task,
         reopen_count=reentry_count,
         reason=reopen_reason,
         user_decision=reopen_decision,
@@ -119,31 +129,17 @@ def cmd_reset(args, *, store: StateStore, runner: Runner | None = None) -> Direc
     if prior is not None:
         _refresh_spend(prior, store, _cost_rows(args), prior.plan_path)
         _flush_order_effort(prior, store=store)
-    new = SessionState(
-        session_id=args.session,
-        task_id=args.task,
-        goal=getattr(args, "goal", "") or "",
-        overall_done_criterion=getattr(args, "done_criterion", "") or "",
-        overall_criterion_type=_reset_criterion_type(prior, args),
-        recursion_depth=int(getattr(args, "recursion_depth", 0) or 0),
-    )
-    runtime_host.bind_runtime_host(new, getattr(args, "host", None), require=False)
-    _adopt_parent_difficulty(new)
-    if (
-        new.parent_difficulty is None and prior is not None and prior.parent_difficulty
-        and prior.task_id == new.task_id
-    ):
+    agreement = prior.order_agreement if prior is not None else None
+    if same_task and agreement is not None and agreement.criterion_type:
+        # The type the user agreed for this order stays when the same task is re-entered; an
+        # order agreed for one task says nothing about another.
+        new.overall_criterion_type = agreement.criterion_type
+    if new.parent_difficulty is None and same_task and prior.parent_difficulty:
         # The session was spawned under that parent difficulty; a later `reset` of the
         # same task runs without the spawn's env and must not turn it into a parentless
         # root. A reset to a different task starts unrelated work, which must not stay
         # nested under a parent record that may long since have closed.
         new.parent_difficulty = dict(prior.parent_difficulty)
-    if prior is not None and prior.parent_link is not None:
-        # Spawn lineage belongs to the session, not to one task: a reset inside the same
-        # child process stays linked to the stage that spawned it.
-        new.parent_link = dict(prior.parent_link)
-        new.recursion_depth = new.parent_link["depth"]
-    _adopt_norm_handoff(new, store)
     new.log("reset", task=new.task_id, prior_task=(prior.task_id if prior else None))
     if reopening:
         # Counted in the accumulator, which survives this command; logged on the new
