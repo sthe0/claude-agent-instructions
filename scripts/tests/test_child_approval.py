@@ -69,13 +69,15 @@ def _spliced(*, parent_norm: str | None = None, order_text: str = SUBSTANTIVE_OR
 
 
 def _parent_plan(tmp_path: Path, *, verify: str | None = PARENT_CHECK,
-                 criterion_type: str = "measurable") -> str:
-    """The parent's own plan: the fixture with stage 1's check and criterion type set."""
+                 criterion_type: str = "measurable", negctl: str | None = None) -> str:
+    """The parent's own plan: the fixture with stage 1's check, negative control and criterion type set."""
     head, sep, tail = FIXTURE.read_text(encoding="utf-8").partition("\n[[stage]]")
     tail = tail.replace('criterion_type = "measurable"\n',
                         f'criterion_type = "{criterion_type}"\n', 1)
     if verify is not None:
         tail = tail.replace("depends_on = []\n", f'depends_on = []\nverify_command = "{verify}"\n', 1)
+    if negctl is not None:
+        tail = tail.replace("depends_on = []\n", f'depends_on = []\nnegative_control = "{negctl}"\n', 1)
     path = tmp_path / "parent.toml"
     path.write_text(declare_venue(head + "\n" + SUBSTANTIVE_ORDER + sep + tail, tmp_path),
                     encoding="utf-8")
@@ -539,21 +541,42 @@ def test_gate_covers_an_unresolved_item_only_by_an_identical_identity(tmp_path):
                  held_unresolved=held)["eligible"] is True
 
 
-def test_gate_exempts_only_the_final_check_that_is_the_parent_norm(tmp_path):
-    norm = _parent_norm(tmp_path)
-    parent_check = {"identity": ["final-check", PARENT_CHECK], "origin": "final_check",
-                    "source": f" {PARENT_CHECK}\n"}
-    assert _gate(_link_dict(norm), norm.norm_digest(), [(PARENT_CHECK, 0)],
-                 unresolved=[parent_check])["eligible"] is True
-    as_stage_check = {**parent_check, "origin": "verify_command"}
-    assert _gate(_link_dict(norm), norm.norm_digest(), [(PARENT_CHECK, 0)],
-                 unresolved=[as_stage_check])["reasons"] == ["unresolved-not-in-handoff"]
-    other_check = {"identity": ["final-check", "true"], "origin": "final_check", "source": "true"}
-    assert _gate(_link_dict(norm), norm.norm_digest(), [(PARENT_CHECK, 0)],
-                 unresolved=[other_check])["reasons"] == ["unresolved-not-in-handoff"]
-    wrong_exit = _gate(_link_dict(norm), norm.norm_digest(), [(PARENT_CHECK, 1)],
-                       unresolved=[parent_check])
-    assert wrong_exit["reasons"] == ["parent-check-dropped", "unresolved-not-in-handoff"]
+PARENT_NEGCTL = "python3 -m pytest -q tests/test_mod.py -k no_such_test | tail -n 3"
+
+
+def _unresolved_item(origin: str, source: str) -> dict:
+    return {"identity": [origin, source], "origin": origin, "source": source}
+
+
+def test_gate_exempts_an_engine_executed_text_that_is_the_parent_norm_and_no_other(tmp_path):
+    norm = _parent_norm(tmp_path, negctl=PARENT_NEGCTL)
+    link, digest = _link_dict(norm), norm.norm_digest()
+
+    def reasons(item, final_checks=((PARENT_CHECK, 0),)):
+        return _gate(link, digest, list(final_checks), unresolved=[item])["reasons"]
+
+    for origin in ("final_check", "verify_command", "negative_control"):
+        assert reasons(_unresolved_item(origin, f" {PARENT_CHECK}\n")) == [], origin
+        assert reasons(_unresolved_item(origin, PARENT_NEGCTL)) == [], origin
+    assert reasons(_unresolved_item("final_check", "true")) == ["unresolved-not-in-handoff"]
+    wrong_exit = _gate(link, digest, [(PARENT_CHECK, 1)],
+                       unresolved=[_unresolved_item("final_check", PARENT_CHECK)])
+    assert wrong_exit["reasons"] == ["parent-check-dropped"]
+
+
+def test_gate_does_not_exempt_a_declared_rule_or_a_changed_copy_of_the_parent_norm(tmp_path):
+    norm = _parent_norm(tmp_path, negctl=PARENT_NEGCTL)
+    link, digest = _link_dict(norm), norm.norm_digest()
+
+    def reasons(item):
+        return _gate(link, digest, [(PARENT_CHECK, 0)], unresolved=[item])["reasons"]
+
+    assert reasons(_unresolved_item("declared", PARENT_CHECK)) == ["unresolved-not-in-handoff"]
+    assert reasons(_unresolved_item("declared", f"Bash({PARENT_CHECK})")) == ["unresolved-not-in-handoff"]
+    for changed in (PARENT_CHECK.replace("-q ", "-q  "), PARENT_CHECK.replace("tests/test_mod.py", "'tests/test_mod.py'"),
+                    PARENT_NEGCTL.replace("tail -n 3", "tail -n 4")):
+        for origin in ("final_check", "verify_command", "negative_control"):
+            assert reasons(_unresolved_item(origin, changed)) == ["unresolved-not-in-handoff"], (origin, changed)
 
 
 def test_declaring_parent_norm_moves_the_order_keys(tmp_path):
