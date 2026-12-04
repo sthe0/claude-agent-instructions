@@ -24,6 +24,7 @@ BRIDGE = SCRIPTS / "opencode-gate-bridge.py"
 SHIM_DIR = REPO / "integrations" / "opencode" / "plugin"
 FIXTURES = Path(__file__).resolve().parent / "fixtures" / "opencode_events"
 START_REF = "refs/cognition-opencode/stage-6-start"
+TRUNK_REF = "origin/main"
 STATE_TOKEN = "@STATE@"
 NODE = shutil.which("node")
 
@@ -2720,7 +2721,26 @@ def _changed_since_start():
                              text=True, check=True).stdout.split()
     untracked = subprocess.run(["git", "-C", str(REPO), "ls-files", "--others", "--exclude-standard"],
                                capture_output=True, text=True, check=True).stdout.split()
-    return set(tracked) | set(untracked)
+    return _own_changes(set(tracked), _differs_from_trunk()) | set(untracked)
+
+
+def _differs_from_trunk():
+    """Tracked paths whose content or mode differs from ``TRUNK_REF``; ``None`` where that ref is not set."""
+    trunk = subprocess.run(["git", "-C", str(REPO), "diff", "--name-only", TRUNK_REF], capture_output=True,
+                           text=True)
+    return set(trunk.stdout.split()) if trunk.returncode == 0 else None
+
+
+def _own_changes(changed, differs_from_trunk):
+    """A path that changed since the stage's start but equals the trunk came in with a trunk merge."""
+    return changed if differs_from_trunk is None else changed & differs_from_trunk
+
+
+def test_a_change_that_came_with_a_trunk_merge_is_not_the_stage_s_own():
+    changed = {"scripts/hook-merged.py", "scripts/hook-edited.py"}
+    assert _own_changes(changed, {"scripts/hook-edited.py", "docs/other.md"}) == {"scripts/hook-edited.py"}
+    assert _own_changes(changed, set()) == set()
+    assert _own_changes(changed, None) == changed
 
 
 def test_no_hook_script_or_claude_wiring_changed():
