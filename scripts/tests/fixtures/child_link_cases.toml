@@ -9,8 +9,9 @@
 #   expected  what the linked path does instead, which the test asserts
 #   reachable false when the linked child never reaches the recorded refusal at all (it is
 #             started on the approved sub-plan and does not plan or review); the test then
-#             drives the start route and the in-order departure route and asserts the
-#             refusal arises on neither
+#             drives the route that reaches it (the start, or for a re-dispatch case the
+#             resume) and the in-order departure route, and asserts the refusal arises on
+#             neither. A case marked true is driven on the plan path through the real verbs
 
 [[case]]
 id = "C01"
@@ -41,8 +42,8 @@ id = "C04"
 state = "A task after its second stage, with repeated linked-child developer dispatches of the following stage."
 refusal = "A spend-scale effort fire: the attributed cost was a multiple of the plan's estimate since approval."
 cause = "Repeated linked-child dispatches (the child replans, with its own reviews) multiplied cost, and the plan's estimate had no term for them."
-expected = "A re-dispatch of a started child resumes the same session and tells it to execute; the child runs no plan and no review round, so a re-dispatch adds no review rounds."
-reachable = true
+expected = "A re-dispatch of a started child resumes the same session and tells it to execute; the child runs no plan and no review round, and neither does its in-order departure, so neither adds review rounds."
+reachable = false
 
 [[case]]
 id = "C05"
@@ -121,5 +122,5 @@ id = "C14"
 state = "A child escalated its stage's norm; the parent issued a new plan version; the next dispatch resumed the same child session, which was stuck in its difficulty cycle."
 refusal = "Two runs with no code: adopt-escalation refused because the norm target was stale."
 cause = "The child's difficulty stayed bound to the old norm, and resuming it reset only approved nodes."
-expected = "After the parent issues a new approved block for the stage, the next dispatch does not resume the stuck session: it leaves it as it was, with its escalation still the parent's to adopt, and starts a fresh child that executes and is not in the difficulty cycle."
+expected = "After the parent issues a new plan version of the stage, the next dispatch resumes the child that escalated that norm and renews its link to the new norm; the child's replan then self-approves on the new norm and closes the escalated difficulty, so the child is not left in the cycle."
 reachable = true

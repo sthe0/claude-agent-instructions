@@ -12,10 +12,13 @@ The tests run with the spawn as `agentctl.config.child_contour_linking_enabled` 
 mutant `child_link_off` (`order_agreement_mutants.py`) makes that resolver answer off, so every
 spawn below is unlinked and every case's assertion about its link-on fact fails on its own.
 
-State the library writes to stand a case's recorded state up (everything else goes through the
-verbs): the parent's review-round count (`task_accumulator.add`), the child's `repo_root` and
-`delivery_worktree` (C01) and the transcript file a resume needs (`_write_transcript`, C04, C09,
-C14).
+State written through the library, not through a verb (everything else goes through the verbs):
+the parent's review-round count (`task_accumulator.add`: C02, C03, C05–C08, C10); the parent's
+stage 1 at EXECUTING with its approved sub-plan (`_executing`, `hold_subplan`: the spawn tests'
+parent and the user's approval, in C03, C04, C07, C08, C10 and, through `parent_at_executing_
+through_the_verbs`, C04); the transcript file a resume needs (`_write_transcript`: C04, C09,
+C14); the parent's plan file, edited in place to stand for the new plan version a parent's
+replan installs (C14).
 """
 from __future__ import annotations
 
@@ -66,52 +69,26 @@ def _isolated_env(tmp_path, monkeypatch):
     monkeypatch.setenv("AGENTCTL_REPLAN_AUTHORIZATION", "0")
 
 
-class LinkWorld:
-    """A parent session executing stage 1 of its own plan, and the spawns it makes for that stage."""
+def _parent_plan_text(venued, venue, *, verify, negctl, delivery=None) -> str:
+    """The shared two-stage plan with stage 1 given `verify` and `negctl` (checks no other fixture
+    states), a write grant for the venue `venue`, and, with `delivery`, the two venues of a stage
+    checked in its delivery worktree and finally at the repository root."""
+    head, sep, tail = (venued / "plan_two_stage.toml").read_text(encoding="utf-8").partition("\n[[stage]]")
+    fields = (f"verify_command = {json.dumps(verify)}\nnegative_control = {json.dumps(negctl)}\n"
+              f'grants = {{ add_dirs = [{{ path = {json.dumps(str(venue))}, mode = "write" }}] }}\n')
+    if delivery is not None:
+        head = head.replace("[meta]\n", f"[meta]\ndelivery_worktree = {json.dumps(str(delivery))}\n", 1)
+        fields += 'verify_venue = "delivery"\nverify_venue_at_final = "repo_root"\n'
+    return head + sep + tail.replace("depends_on = []\n", "depends_on = []\n" + fields, 1)
 
-    def __init__(self, store, tmp_path, monkeypatch, venued, *, verify=SIMPLE_CHECK, negctl=SIMPLE_NEGCTL,
-                 subplan=False, venues=False, review_rounds=0):
-        self.store, self.tmp, self.mp, self.venued = store, tmp_path, monkeypatch, venued
+
+class ChildDriver:
+    """The walk of a linked child's own engine session through the verbs: its plan, its approval on
+    the parent's norm, its failure and its departure. `store` holds the parent and the child."""
+
+    def __init__(self, store, tmp_path, venue, *, verify=SIMPLE_CHECK, negctl=SIMPLE_NEGCTL):
+        self.store, self.tmp, self.venue, self.verify, self.negctl = store, tmp_path, venue, verify, negctl
         self.delivery = tmp_path / "delivery"
-        self.venue = tmp_path / "repo"
-        self.venue.mkdir()
-        self.verify, self.negctl = verify, negctl
-        plans = tmp_path / "parent-plans"
-        plans.mkdir()
-        head, sep, tail = (venued / "plan_two_stage.toml").read_text(encoding="utf-8").partition("\n[[stage]]")
-        head = head.replace(f"repo_root = {json.dumps(str(tmp_path))}", f"repo_root = {json.dumps(str(self.venue))}")
-        assert str(self.venue) in head, "setup: the fixture's venue line was not found"
-        fields = (f"verify_command = {json.dumps(verify)}\nnegative_control = {json.dumps(negctl)}\n"
-                  f'grants = {{ add_dirs = [{{ path = {json.dumps(str(self.venue))}, mode = "write" }}] }}\n')
-        if venues:
-            self.delivery.mkdir()
-            head = head.replace("[meta]\n", f"[meta]\ndelivery_worktree = {json.dumps(str(self.delivery))}\n", 1)
-            fields += 'verify_venue = "delivery"\nverify_venue_at_final = "repo_root"\n'
-        tail = tail.replace("depends_on = []\n", "depends_on = []\n" + fields, 1)
-        (plans / "parent.toml").write_text(head + sep + tail, encoding="utf-8")
-        _executing(store, PARENT, plans, plan="parent.toml")
-        self.parent_task = store.load(PARENT).task_id
-        if review_rounds:
-            task_accumulator.add(self.parent_task, "review_rounds", review_rounds)
-        if subplan:
-            hold_subplan(store, PARENT)
-
-    def spawn(self, kind="developer"):
-        rc, env = _spawn(self.mp, self.tmp, self.venued, PARENT, stage_index=1, kind=kind)
-        assert env is not None, f"setup: the spawn did not reach the launch (rc={rc})"
-        return env
-
-    def record(self, env):
-        return _read_exported(env[HANDOFF_ENV])[3] if env.get(HANDOFF_ENV) else None
-
-    def start_child(self, env) -> str:
-        """The child engine session, started under the handoff the spawn exported (when it exported one)."""
-        sid = env.get(OWN_ENV) or "lk-unlinked-child"
-        if env.get(HANDOFF_ENV):
-            self.mp.setenv(HANDOFF_ENV, env[HANDOFF_ENV])
-        _start(self.store, sid)
-        self.mp.delenv(HANDOFF_ENV, raising=False)
-        return sid
 
     def state(self, sid):
         return self.store.load(sid)
@@ -172,6 +149,49 @@ class LinkWorld:
         return cli.cmd_replan(ns(session=sid, plan=plan, breaks_condition=[], renegotiation_decision=None,
                                  renegotiated_by=None, renegotiation_note=None, renormalize=False,
                                  reason=None), store=self.store)
+
+
+class LinkWorld(ChildDriver):
+    """A parent session executing stage 1 of its own plan, and the spawns it makes for that stage."""
+
+    def __init__(self, store, tmp_path, monkeypatch, venued, *, verify=SIMPLE_CHECK, negctl=SIMPLE_NEGCTL,
+                 subplan=False, venues=False, review_rounds=0):
+        venue = tmp_path / "repo"
+        venue.mkdir()
+        super().__init__(store, tmp_path, venue, verify=verify, negctl=negctl)
+        self.mp, self.venued = monkeypatch, venued
+        plans = tmp_path / "parent-plans"
+        plans.mkdir()
+        if venues:
+            self.delivery.mkdir()
+        text = _parent_plan_text(venued, venue, verify=verify, negctl=negctl,
+                                 delivery=self.delivery if venues else None)
+        replaced = text.replace(f"repo_root = {json.dumps(str(tmp_path))}", f"repo_root = {json.dumps(str(venue))}")
+        assert replaced != text, "setup: the fixture's venue line was not found"
+        (plans / "parent.toml").write_text(replaced, encoding="utf-8")
+        _executing(store, PARENT, plans, plan="parent.toml")
+        self.parent_task = store.load(PARENT).task_id
+        if review_rounds:
+            task_accumulator.add(self.parent_task, "review_rounds", review_rounds)
+        if subplan:
+            hold_subplan(store, PARENT)
+
+    def spawn(self, kind="developer"):
+        rc, env = _spawn(self.mp, self.tmp, self.venued, PARENT, stage_index=1, kind=kind)
+        assert env is not None, f"setup: the spawn did not reach the launch (rc={rc})"
+        return env
+
+    def record(self, env):
+        return _read_exported(env[HANDOFF_ENV])[3] if env.get(HANDOFF_ENV) else None
+
+    def start_child(self, env) -> str:
+        """The child engine session, started under the handoff the spawn exported (when it exported one)."""
+        sid = env.get(OWN_ENV) or "lk-unlinked-child"
+        if env.get(HANDOFF_ENV):
+            self.mp.setenv(HANDOFF_ENV, env[HANDOFF_ENV])
+        _start(self.store, sid)
+        self.mp.delenv(HANDOFF_ENV, raising=False)
+        return sid
 
 
 @pytest.fixture
@@ -295,6 +315,9 @@ REFUSAL_REASONS = {
 }
 
 
+UNREACHABLE_ROUTE = "start and in-order departure"
+
+
 def _unreachable_case(w, case, *, rounds, plan_kwargs=None):
     """A child handed the user's approved sub-plan neither plans nor reviews: its start is the
     route in, its in-order departure the other. The recorded refusal arises on neither."""
@@ -320,23 +343,24 @@ def _unreachable_case(w, case, *, rounds, plan_kwargs=None):
     assert departing.marker != "REPLAN" and "norm_mismatch" not in (departing.data or {})
     assert w.replan(sid).ok, "BEHAVIOUR: the way on the refusal names does not work"
     assert w.state(sid).node == Node.VERIFYING.value
+    return UNREACHABLE_ROUTE
 
 
 def case_c03(w, entry):
-    _unreachable_case(w, "C03", rounds=73)
+    return _unreachable_case(w, "C03", rounds=73)
 
 
 def case_c07(w, entry):
-    _unreachable_case(w, "C07", rounds=99)
+    return _unreachable_case(w, "C07", rounds=99)
 
 
 def case_c08(w, entry):
-    _unreachable_case(w, "C08", rounds=78,
-                      plan_kwargs=dict(negctl="python3 -m pytest -q mod.py -k an_added_leg"))
+    return _unreachable_case(w, "C08", rounds=78,
+                             plan_kwargs=dict(negctl="python3 -m pytest -q mod.py -k an_added_leg"))
 
 
 def case_c10(w, entry):
-    _unreachable_case(w, "C10", rounds=15)
+    return _unreachable_case(w, "C10", rounds=15)
 
 
 def _dispatch_world(monkeypatch, tmp_path, venued, *, subplan=True):
@@ -369,7 +393,14 @@ def case_c04(resume, monkeypatch, tmp_path, venued):
         f"BEHAVIOUR: the re-dispatch did not resume the started child: {second.spawned.session_args()}")
     state = child_store.load(sid)
     assert state.node == Node.EXECUTING.value and norm_handoff.started_approved(state)
-    assert task_accumulator.get(state.task_id)["per_axis_totals"]["review_rounds"] == 0
+    driver = ChildDriver(child_store, tmp_path, tmp_path / "repo")
+    driver.fail(sid)
+    assert driver.replan(sid).ok, "BEHAVIOUR: the started child's in-order departure does not go on"
+    after = child_store.load(sid)
+    assert task_accumulator.get(after.task_id)["per_axis_totals"]["review_rounds"] == 0
+    assert not [e for e in after.history if "review" in e.get("event", "")], (
+        "BEHAVIOUR: the started child's departure ran a review")
+    return UNREACHABLE_ROUTE
 
 
 def case_c09(resume, monkeypatch, tmp_path, venued):
@@ -383,27 +414,66 @@ def case_c09(resume, monkeypatch, tmp_path, venued):
         f"reviewer={reviewer} {review.spawned.session_args()}")
 
 
-def case_c14(resume, monkeypatch, tmp_path, venued):
-    home, workdir, _ = _dispatch_world(monkeypatch, tmp_path, venued)
+def _dispatch_world_with_plan_path_child(monkeypatch, tmp_path, venued):
+    """A parent executing stage 1 of a plan that gives the stage checks (no sub-plan block is held),
+    its first developer dispatch, and the child engine session that planned for itself under that
+    dispatch's handoff, was approved on the parent's norm and is about to start the stage."""
+    home, workdir = tmp_path / "home", tmp_path / "work"
+    venue = tmp_path / "repo"
+    venue.mkdir()
+    plans = tmp_path / "parent-plans"
+    plans.mkdir()
+    text = _parent_plan_text(venued, venue, verify=SIMPLE_CHECK, negctl=SIMPLE_NEGCTL)
+    (plans / "plan_two_stage.toml").write_text(
+        text.replace(f"repo_root = {json.dumps(str(tmp_path))}", f"repo_root = {json.dumps(str(venue))}"),
+        encoding="utf-8")
+    store = parent_at_executing_through_the_verbs(home, plans)
     first = dispatch(monkeypatch, home, workdir)
     sid, child_store = _start_dispatched(monkeypatch, home, workdir, first.spawned)
-    assert sid is not None, "BEHAVIOUR: the first dispatch is not linked"
+    assert sid is not None and not first.says_execute, "BEHAVIOUR: the first dispatch is not a linked plan-path start"
+    driver = ChildDriver(child_store, tmp_path, venue)
+    record = _read_exported(first.spawned.env[HANDOFF_ENV])[3]
+    monkeypatch.setenv(HANDOFF_ENV, first.spawned.env[HANDOFF_ENV])
+    _approves_on_the_parent_norm(driver, sid, driver.child_plan(record), case="C14")
+    monkeypatch.delenv(HANDOFF_ENV)
+    assert cli.cmd_partition(ns(session=sid, m1=False, m2=False, m3=False, m4=False, m3_severe=False,
+                                m4_severe=False, unit=None), store=child_store).ok
+    return home, workdir, store, child_store, sid
+
+
+def case_c14(resume, monkeypatch, tmp_path, venued):
+    home, workdir, parent_store, child_store, sid = _dispatch_world_with_plan_path_child(
+        monkeypatch, tmp_path, venued)
     uid = _escalate(child_store, sid)
-    parent_store = FileStateStore(reuse._state_dir(home))
-    hold_subplan(parent_store, reuse.PARENT, method="the method the parent issued as a new plan version")
-    left_as_it_was = child_store.load(sid).to_dict()
+    driver = ChildDriver(child_store, tmp_path, tmp_path / "repo")
+    first_digest = child_store.load(sid).parent_link["norm_digest"]
+    cli.cmd_normalize(ns(session=sid, factor="reproducible cause", level="note"), store=child_store)
+    early = driver.replan(sid, plan=driver.child_plan({"norm_digest": first_digest}))
+    assert not early.ok and "norm target parent" in " ".join((early.data or {}).get("blockers", [])), (
+        "setup: a replan before the parent fixed its norm is not held back by the escalation")
+    plan_file = Path(parent_store.load(reuse.PARENT).plan_path)
+    plan_file.write_text(plan_file.read_text(encoding="utf-8").replace(
+        'title = "Scaffold module"', 'title = "Scaffold module, as the parent now words it"'), encoding="utf-8")
     second = dispatch(monkeypatch, home, workdir)
-    fresh = second.spawned.env.get(OWN_ENV)
-    assert fresh is not None and fresh != sid and "--resume" not in second.spawned.cmd, (
-        f"BEHAVIOUR: the next dispatch resumed the stuck child: {second.spawned.session_args()}")
-    assert second.says_execute
-    reuse._start_child_engine(monkeypatch, home, second.spawned)
-    fresh_state = child_store.load(fresh)
-    assert fresh_state.difficulty is None and fresh_state.node == Node.EXECUTING.value, (
-        "BEHAVIOUR: the fresh child starts inside a difficulty cycle")
-    assert child_store.load(sid).to_dict() == left_as_it_was
-    stuck = child_store.load(sid)
-    assert stuck.difficulty is not None and stuck.difficulty.uid == uid
+    assert second.spawned.option("--resume") == sid, (
+        f"BEHAVIOUR: the dispatch after the parent's new plan version did not resume the child that "
+        f"escalated that norm: {second.spawned.session_args()}")
+    record = _read_exported(second.spawned.env[HANDOFF_ENV])[3]
+    assert record["norm_digest"] != first_digest, "setup: the parent's plan edit did not change the stage's norm"
+    resumed = child_store.load(sid)
+    assert resumed.parent_link["norm_digest"] == record["norm_digest"], (
+        "BEHAVIOUR: the resumed child's link was not renewed to the parent's new norm")
+    assert resumed.difficulty is not None and resumed.difficulty.uid == uid
+    monkeypatch.setenv(HANDOFF_ENV, second.spawned.env[HANDOFF_ENV])
+    replanned = driver.replan(sid, plan=driver.child_plan(record))
+    assert _autonomy(replanned).get("action") == "self_approve" and _autonomy(replanned).get("basis") == "parent_norm", (
+        f"BEHAVIOUR: the resumed child's replan on the parent's new norm is not self-approvable: "
+        f"{replanned.detail} {replanned.data}")
+    assert driver.approve_by_agent(sid).ok
+    after = child_store.load(sid)
+    assert after.difficulty is None and [d["uid"] for d in after.closed_difficulties] == [uid], (
+        "BEHAVIOUR: the escalated difficulty was not closed by the replan on the new norm")
+    assert after.approval.passed and after.approval.by == "agent"
 
 
 WORLD_CASES = {"C01": case_c01, "C02": case_c02, "C03": case_c03, "C05": case_c05, "C06": case_c06,
@@ -435,9 +505,11 @@ def test_link_case(case_id, world, resume_world, monkeypatch, tmp_path, venued_f
     """The recorded case, run with the link on: its recorded refusal or stall does not arise."""
     entry = CASES[case_id]
     if case_id in WORLD_CASES:
-        WORLD_CASES[case_id](world, entry)
+        route = WORLD_CASES[case_id](world, entry)
     else:
-        DISPATCH_CASES[case_id](resume_world, monkeypatch, tmp_path, venued_fixtures_dir)
+        route = DISPATCH_CASES[case_id](resume_world, monkeypatch, tmp_path, venued_fixtures_dir)
+    assert (route == UNREACHABLE_ROUTE) == (not entry["reachable"]), (
+        f"{case_id}: the fixture says reachable={entry['reachable']}, the test drove route {route!r}")
 
 
 def test_dispatch_default_links_child(world, monkeypatch, tmp_path, venued_fixtures_dir):
