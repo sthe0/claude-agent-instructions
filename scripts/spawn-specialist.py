@@ -2900,10 +2900,10 @@ def _iter_workdir_transcripts(workdir: str) -> list[Path]:
 def resumable_child_session(
     store, parent_session: str, stage_index: int, workdir: str, norm_digest: str,
 ):
-    """`(session, transcript, state)` of the linked child last spawned for the parent
+    """`(session, transcript, state, kind)` of the linked child last spawned for the parent
     stage when a re-dispatch can resume it, else None (the spawn then mints a fresh
     session). `state` is the child's engine session state, None when its engine never
-    started.
+    started; `kind` the spawn kind its child-session record names, None when it names none.
 
     Resumable only when this spawn runs in the workdir it ran in, its engine session is
     not RESOLVED, its transcript is under that workdir's project directory, and either
@@ -2939,7 +2939,7 @@ def resumable_child_session(
     for root in projects_roots():
         transcript = root / name / f"{session}.jsonl"
         if transcript.is_file():
-            return session, transcript, state
+            return session, transcript, state, record["kind"]
     return None
 
 
@@ -3830,13 +3830,13 @@ def _main(argv: list[str] | None, prompt_only: bool) -> "int | str":
     # a held block below runs after the choice and does not read it.
     choice = (norm_handoff.session_choice(
         handoff_record, resumed[2], found=True, is_executor_work=hand_subplan,
-        is_review=args.kind in REVIEW_KINDS)
+        is_review=args.kind in REVIEW_KINDS, recorded_kind=resumed[3])
         if resumed is not None else norm_handoff.FRESH)
     leaves_started_child = choice == norm_handoff.FRESH_LEAVING
     if choice != norm_handoff.RESUME:
         resumed = None
     if resumed is not None:
-        own_session, resumed_transcript, resumed_state = resumed
+        own_session, resumed_transcript, resumed_state, _ = resumed
         keep_held_block_when_parent_unreadable(
             handoff_record, resumed_state, args.session, args.stage_index, handoff_store,
             hand_subplan=hand_subplan)
@@ -3972,7 +3972,7 @@ def _main(argv: list[str] | None, prompt_only: bool) -> "int | str":
         try:
             norm_handoff.write_child_session(
                 handoff_store.root, args.session, args.stage_index,
-                session=own_session, workdir=workdir,
+                session=own_session, workdir=workdir, kind=args.kind,
             )
         except Exception as exc:
             print(f"warning: child-session record not written, a re-dispatch will start a "

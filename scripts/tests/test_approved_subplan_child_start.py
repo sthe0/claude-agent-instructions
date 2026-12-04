@@ -853,26 +853,43 @@ def test_session_choice_is_the_table_of_the_readme(kind, block, executor, expect
         handoff, None, found=False, is_executor_work=executor) == norm_handoff.FRESH
 
 
-REVIEW_TABLE = [
-    # (kind of the spawn that started the found session or None, a review's choice)
-    ("developer", norm_handoff.FRESH_LEAVING),
-    ("code-reviewer", norm_handoff.RESUME),
-    (None, norm_handoff.RESUME),
+KIND_TABLE = [
+    # (the spawn's kind, review, executor's work, block handed, kind in the child-session record,
+    #  kind in the adopted link or "-" for a link naming none or no linked state, choice)
+    ("code-reviewer", True, False, False, "developer", "-", norm_handoff.FRESH_LEAVING),
+    ("code-reviewer", True, False, False, None, "developer", norm_handoff.FRESH_LEAVING),
+    ("code-reviewer", True, False, False, "developer", "developer", norm_handoff.FRESH_LEAVING),
+    ("code-reviewer", True, False, False, "thinker", "-", norm_handoff.FRESH_LEAVING),
+    ("code-reviewer", True, False, False, None, "-", norm_handoff.FRESH_LEAVING),
+    ("code-reviewer", True, False, False, "code-reviewer", "-", norm_handoff.RESUME),
+    ("code-reviewer", True, False, False, None, "code-reviewer", norm_handoff.RESUME),
+    ("developer", False, True, False, "code-reviewer", "-", norm_handoff.FRESH),
+    ("developer", False, True, True, "code-reviewer", "-", norm_handoff.FRESH),
+    ("developer", False, True, False, "developer", "-", norm_handoff.RESUME),
+    ("developer", False, True, False, None, "-", norm_handoff.RESUME),
+    ("planner", False, False, False, "developer", "-", norm_handoff.FRESH_LEAVING),
+    ("planner", False, False, False, "planner", "-", norm_handoff.RESUME),
 ]
 
 
-@pytest.mark.parametrize("started_by, expected", REVIEW_TABLE)
-def test_a_review_resumes_only_a_session_a_spawn_of_its_own_kind_started(started_by, expected):
-    handoff = {"norm_digest": "n1", "kind": "code-reviewer"}
+@pytest.mark.parametrize("spawn_kind, review, executor, block, recorded, link_kind, expected", KIND_TABLE)
+def test_a_spawn_never_resumes_a_session_another_kind_started(
+        spawn_kind, review, executor, block, recorded, link_kind, expected):
+    """The kind comes from the stage's child-session record (what the spawner wrote), not only
+    from the link the session adopted: a session whose engine never started names none there."""
+    handoff = {"norm_digest": "n1", "kind": spawn_kind,
+               **({"approved_subplan": approved_block_of()} if block else {})}
     prior = _prior("linked-unstarted")
-    if started_by is not None:
-        prior.parent_link["kind"] = started_by
+    if link_kind != "-":
+        prior.parent_link["kind"] = link_kind
     assert norm_handoff.session_choice(
-        handoff, prior, found=True, is_executor_work=False, is_review=True) == expected
-    assert norm_handoff.session_choice(
-        handoff, None, found=True, is_executor_work=False, is_review=True) == norm_handoff.RESUME
-    assert norm_handoff.session_choice(
-        handoff, prior, found=True, is_executor_work=False) == norm_handoff.RESUME
+        handoff, prior, found=True, is_executor_work=executor, is_review=review,
+        recorded_kind=recorded) == expected
+    never_started = None if link_kind == "-" else prior
+    if never_started is None:
+        assert norm_handoff.session_choice(
+            handoff, None, found=True, is_executor_work=executor, is_review=review,
+            recorded_kind=recorded) == expected
 
 
 @pytest.mark.parametrize("kind", ["linked-unstarted", "started-same", "started-other-block",
@@ -935,6 +952,42 @@ class TestSessionChoice:
             f"{review.spawned.session_args()}")
         assert "--resume" not in review.spawned.cmd
         assert child_store.load(first.child).to_dict() == before
+        again = dispatch(monkeypatch, home, workdir)
+        assert again.child == first.child and again.spawned.option("--resume") == first.child
+
+    @pytest.mark.parametrize("review_kind", ["code-reviewer", "thinker"])
+    def test_a_developer_dispatch_after_a_review_gets_a_session_of_its_own_not_the_reviewers(
+            self, review_kind, resume_world, tmp_path, monkeypatch):
+        """With no developer session yet, the review's session takes the stage's child record; the
+        record names its kind, so the developer that follows does not resume the reviewer's
+        transcript and takes the record over, and its own re-dispatch then resumes it."""
+        home, workdir = tmp_path / "home", tmp_path / "work"
+        reuse._parent_session(home)
+        review = dispatch(monkeypatch, home, workdir, kind=review_kind)
+        reuse._write_transcript(workdir, review.child)
+        recorded = norm_handoff.read_child_session(reuse._state_dir(home), reuse.PARENT, reuse.STAGE)
+        assert (recorded["session"], recorded["kind"]) == (review.child, review_kind)
+        developer = dispatch(monkeypatch, home, workdir)
+        assert developer.child != review.child, (
+            f"BEHAVIOUR: the developer resumed the {review_kind}'s session: {developer.spawned.session_args()}")
+        assert "--resume" not in developer.spawned.cmd
+        reuse._write_transcript(workdir, developer.child)
+        again = dispatch(monkeypatch, home, workdir)
+        assert again.child == developer.child and again.spawned.option("--resume") == developer.child
+
+    def test_a_review_of_a_developer_session_whose_engine_never_started_gets_a_fresh_session(
+            self, resume_world, tmp_path, monkeypatch):
+        """That session holds no link, so the link names no kind; the child-session record does."""
+        home, workdir = tmp_path / "home", tmp_path / "work"
+        reuse._parent_session(home)
+        first = dispatch(monkeypatch, home, workdir)
+        reuse._write_transcript(workdir, first.child)
+        review = dispatch(monkeypatch, home, workdir, kind="code-reviewer")
+        assert review.child != first.child, (
+            f"BEHAVIOUR: the reviewer resumed the developer's session: {review.spawned.session_args()}")
+        assert "--resume" not in review.spawned.cmd
+        recorded = norm_handoff.read_child_session(reuse._state_dir(home), reuse.PARENT, reuse.STAGE)
+        assert (recorded["session"], recorded["kind"]) == (first.child, "developer")
         again = dispatch(monkeypatch, home, workdir)
         assert again.child == first.child and again.spawned.option("--resume") == first.child
 

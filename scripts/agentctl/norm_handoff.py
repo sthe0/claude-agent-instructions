@@ -460,15 +460,16 @@ def child_starts_approved(handoff: dict, prior=None) -> bool:
 RESUME, FRESH, FRESH_LEAVING = "resume", "fresh", "fresh-leaving"
 
 
-def _spawned_as_another_kind(handoff: dict, prior) -> bool:
-    """Whether the session `prior` adopted its link from a spawn of a kind other than the one
-    `handoff` is for (a session whose engine never started, or holds no link, names none)."""
-    kind = (getattr(prior, "parent_link", None) or {}).get("kind")
-    return kind is not None and kind != handoff.get("kind")
+def _kind_of_found_session(prior, recorded_kind: "str | None") -> "str | None":
+    """The kind of the spawn that started the found session: the one the spawner wrote into the
+    stage's child-session record, else (a record written before it carried one) the kind of the
+    link the session adopted. None when neither names one (an engine that never started, a
+    handoff refused at adoption, an old record): the session is then of no known kind."""
+    return recorded_kind or (getattr(prior, "parent_link", None) or {}).get("kind")
 
 
 def session_choice(handoff: dict, prior, *, found: bool, is_executor_work: bool,
-                   is_review: bool = False) -> str:
+                   is_review: bool = False, recorded_kind: "str | None" = None) -> str:
     """Which engine session a spawn for a stage takes, the one decision the first spawn, the
     resume, `--prompt-only` and `--dry-run` all read.
 
@@ -476,8 +477,14 @@ def session_choice(handoff: dict, prior, *, found: bool, is_executor_work: bool,
     when its engine never started), `is_executor_work` whether the spawn is the executor's work
     spawn, the one that is handed the stage's approved block when the parent holds one,
     `is_review` whether it is a review (a read of the delivery that must not start from the
-    context of the session that wrote it): a review never resumes a session another kind's spawn
-    started, and leaves it as it is (FRESH_LEAVING). With a
+    context of the session that wrote it), `recorded_kind` the kind the stage's child-session
+    record names for the found session (`_kind_of_found_session`).
+
+    A spawn never resumes a session another kind's spawn started: a review leaves it as it is
+    (FRESH_LEAVING), and so does a spawn that is not the executor's work; the executor's work
+    spawn, and a spawn handed a block, gets a fresh session that takes the stage's child record
+    from it (FRESH). A review also leaves a session of no known kind: it cannot tell the
+    developer's context from its own. With a
     block in `handoff`, `is_executor_work` is not read: a spawn handed the block resumes only a
     session that `child_starts_approved`; any other found session is left as it is (a consult's,
     the executor's own plan-path session, one started on another block or on another norm) and a
@@ -488,8 +495,12 @@ def session_choice(handoff: dict, prior, *, found: bool, is_executor_work: bool,
     a held block on the record; it runs after this choice and does not read it.)"""
     if not found:
         return FRESH
-    if is_review and _spawned_as_another_kind(handoff, prior):
+    kind = _kind_of_found_session(prior, recorded_kind)
+    same_kind = kind == handoff.get("kind")
+    if is_review and not same_kind:
         return FRESH_LEAVING
+    if kind is not None and not same_kind:
+        return FRESH if is_executor_work or approved_block(handoff) is not None else FRESH_LEAVING
     if approved_block(handoff) is not None:
         return RESUME if child_starts_approved(handoff, prior) else FRESH
     if is_executor_work or not started_approved(prior):
@@ -503,12 +514,15 @@ def child_session_path(state_root: Path | str, parent_session: str, stage_index:
 
 def write_child_session(
     state_root: Path | str, parent_session: str, stage_index: int, *, session: str, workdir: str,
+    kind: "str | None" = None,
 ) -> Path:
-    """Record the engine session and spawn workdir of the linked child last spawned for
-    `(parent_session, stage_index)`, replacing any earlier record (temp file + rename)."""
+    """Record the engine session, spawn workdir and spawn kind of the linked child last spawned
+    for `(parent_session, stage_index)`, replacing any earlier record (temp file + rename). The
+    kind is what a later spawn reads to tell a session another kind started from its own."""
     final = child_session_path(state_root, parent_session, stage_index)
     final.parent.mkdir(parents=True, exist_ok=True)
-    payload = json.dumps({"session": session, "workdir": workdir}, sort_keys=True) + "\n"
+    body = {"session": session, "workdir": workdir, **({"kind": kind} if kind else {})}
+    payload = json.dumps(body, sort_keys=True) + "\n"
     fd, tmp = tempfile.mkstemp(dir=final.parent, prefix=".child-session-", suffix=".tmp")
     try:
         with os.fdopen(fd, "w", encoding="utf-8") as fh:
@@ -524,8 +538,9 @@ def write_child_session(
 
 
 def read_child_session(state_root: Path | str, parent_session: str, stage_index: int) -> dict | None:
-    """The `{"session", "workdir"}` record of the previous linked child of the stage, or
-    None when there is none or it cannot be read -- a fresh child is then spawned."""
+    """The `{"session", "workdir", "kind"}` record of the previous linked child of the stage
+    (`kind` None for a record written without one), or None when there is none or it cannot
+    be read -- a fresh child is then spawned."""
     try:
         record = json.loads(child_session_path(state_root, parent_session, stage_index).read_text(encoding="utf-8"))
     except (OSError, ValueError):
@@ -535,4 +550,5 @@ def read_child_session(state_root: Path | str, parent_session: str, stage_index:
     session, workdir = record.get("session"), record.get("workdir")
     if not (isinstance(session, str) and session and isinstance(workdir, str) and workdir):
         return None
-    return {"session": session, "workdir": workdir}
+    kind = record.get("kind")
+    return {"session": session, "workdir": workdir, "kind": kind if isinstance(kind, str) and kind else None}
