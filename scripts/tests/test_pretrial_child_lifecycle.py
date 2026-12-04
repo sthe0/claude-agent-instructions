@@ -28,7 +28,7 @@ from test_child_session_reuse import (
     STAGE,
     _assert_resumed,
     _first_child,
-    _isolated_env,  # noqa: F401 - autouse fixture
+    _isolated_env,  # noqa: F401 - autouse fixture; also stands the stub developer skill up under tmp_path/config
     _spawn,
     _start_child_engine,
     _write_transcript,
@@ -138,9 +138,6 @@ def _run_wrapper_against_stub(tmp_path: Path, *, hold: str) -> tuple[bool, str]:
     workdir.mkdir()
     config = tmp_path / "config"
     (config / "projects").mkdir(parents=True)
-    skill = config / "skills" / "developer"
-    skill.mkdir(parents=True)
-    (skill / "SKILL.md").write_text("# stub developer skill for tests\n", encoding="utf-8")
     project = _load_spawn()._project_dir_name(str(workdir))
     transcript = config / "projects" / project / "stub-child-session.jsonl"
     bin_dir = tmp_path / "bin"
@@ -362,9 +359,6 @@ def _run_wrapper(tmp_path: Path, build_stub) -> tuple[bool, str, "int | None"]:
     workdir.mkdir()
     config = tmp_path / "config"
     (config / "projects").mkdir(parents=True)
-    skill = config / "skills" / "developer"
-    skill.mkdir(parents=True)
-    (skill / "SKILL.md").write_text("# stub developer skill for tests\n", encoding="utf-8")
     project = _load_spawn()._project_dir_name(str(workdir))
     transcript = config / "projects" / project / "stub-child-session.jsonl"
     bin_dir = tmp_path / "bin"
