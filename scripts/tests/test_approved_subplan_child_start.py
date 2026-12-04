@@ -1933,7 +1933,8 @@ def test_the_joined_refusal_of_a_plan_naming_a_condition_break_does_not_contradi
     assert "was not recorded" in joined, joined
     if way is None:
         assert "cannot open the difficulty cycle" in joined
-        for verb in (_NEXT, _FAILED, _FINAL, "is taken at DIAGNOSING", "once it is open"):
+        for verb in (_NEXT, _FAILED, _FINAL, "is taken at DIAGNOSING", "once it is open",
+                     f"`{norm_handoff.DEPARTURE_VERBS[3]}` with no `--plan`"):
             assert verb not in joined, (verb, joined)
         return
     assert "cannot open the difficulty cycle" not in joined and "no record the parent can verify" not in joined
@@ -1941,6 +1942,25 @@ def test_the_joined_refusal_of_a_plan_naming_a_condition_break_does_not_contradi
         assert fragment in joined, (fragment, joined)
     if plan_kind == "outside":
         assert joined.count(way[0]) == 2, "the note and the route text name the same entry"
+
+
+@pytest.mark.parametrize("plan_kind", ["in_order", "outside"])
+def test_the_joined_refusal_after_a_critique_naming_the_parents_norm_names_no_planless_way(
+        plan_kind, departing):
+    """At DIAGNOSING once the critique names the parent's norm, a plan-less replan of that record is
+    refused (the started session ends with `REPLAN:`), so the note on a condition break, which
+    names the plan-less replan as the one that raises the objection, must not be the only way
+    the joined text names."""
+    world = departing(conditions=(_CONDITION,))
+    _escalate(world.store, DEP_CHILD)
+    assert world.state().node == Node.DIAGNOSING.value and norm_handoff.names_parent_norm(world.state())
+    plan = world.in_order if plan_kind == "in_order" else _outside_plan(world)
+    joined = world.replan(plan=plan, breaks=["B1"]).detail
+    assert "was not recorded" in joined, joined
+    planless = f"`{norm_handoff.DEPARTURE_VERBS[3]}` with no `--plan`"
+    assert planless not in joined, (
+        f"BEHAVIOUR: the joined refusal names a plan-less replan that this record cannot take: {joined}")
+    assert f"`{norm_handoff.LEAVE_ORDER_MARKER}`" in joined, joined
 
 
 # --- the refusal of a plan-path verb names the verb its node accepts -----------------------------
@@ -1994,6 +2014,14 @@ def _in_order_replan_names(world, expected: str) -> None:
     assert not refused.ok, refused
     assert refused.detail.startswith("this session started on the sub-plan the user approved"), refused.detail
     assert f"`{expected}`" in refused.detail, (world.state().node, expected, refused.detail)
+    node = world.state().node
+    opens_cycle = node in (Node.EXECUTING.value, Node.VERIFYING.value)
+    names_course = ("To change course inside the approved order" in refused.detail
+                    and f"`{norm_handoff.LEAVE_ORDER_MARKER}`" in refused.detail
+                    and f"`{norm_handoff.DEPARTURE_VERBS[3]}` with no `--plan`" in refused.detail)
+    assert names_course is opens_cycle, (
+        f"BEHAVIOUR: at node={node} the refusal {'lacks' if opens_cycle else 'carries'} the way to "
+        f"change course: {refused.detail}")
     assert _snapshot(world.state()) == before, "a refused plan changed the session"
 
 

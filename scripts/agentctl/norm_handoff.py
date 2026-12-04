@@ -424,8 +424,17 @@ def started_next_clause(state) -> str:
 def started_plan_in_order(state) -> str:
     """The refusal of `replan --plan` for a started session whose plan stays inside the handed
     order: there is no plan to replace, and what the session does next is read from its node by
-    the same function every other refusal of a started session reads."""
-    return f"{_STARTED_PLAN_IN_ORDER}{started_next_clause(state)}"
+    the same function every other refusal of a started session reads. At EXECUTING and VERIFYING
+    the text also names the way to change course (the plan-less replan is taken only at
+    DIAGNOSING, so the way there is `cycle_entry`) and the way to leave the order; the other nodes
+    already name their own next verb, and RESOLUTION has no way into the cycle."""
+    text = f"{_STARTED_PLAN_IN_ORDER}{started_next_clause(state)}"
+    entry = cycle_entry(state)
+    if entry is None:
+        return text
+    return (f"{text}. To change course inside the approved order, open the difficulty cycle: {entry}, "
+            f"then `{'`, `'.join(DEPARTURE_VERBS)}` with no `--plan`; to leave the order end the "
+            f"session with `{LEAVE_ORDER_MARKER}`")
 
 
 def started_refusal(state, verb: str) -> "str | None":
