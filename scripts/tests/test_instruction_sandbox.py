@@ -658,6 +658,56 @@ def test_child_env_overrides_scrubs_and_lends_without_copying(tmp_path, monkeypa
     assert not list(root.rglob(".credentials.json"))
 
 
+def test_offline_child_never_borrows_auth_or_inherits_a_provider_route(tmp_path, monkeypatch):
+    live = _load_live()
+    monkeypatch.setattr(live.host_llm, "_lend_auth", lambda env: pytest.fail("borrowed caller auth"))
+    env, status = live.build_child_env({
+        "PATH": os.environ["PATH"], "ANTHROPIC_API_KEY": "caller-key", "CLAUDE_CODE_OAUTH_TOKEN": "caller-token",
+        "ANTHROPIC_BASE_URL": "https://provider.invalid", "HTTPS_PROXY": "http://proxy.invalid",
+    }, tmp_path, offline=True)
+    assert status == "offline" and env["ANTHROPIC_API_KEY"] != "caller-key"
+    assert not {"CLAUDE_CODE_OAUTH_TOKEN", "ANTHROPIC_BASE_URL", "HTTPS_PROXY"} & env.keys()
+
+
+@pytest.mark.parametrize("refuse_socket", [False, True], ids=["unshare", "loopback-socket"])
+def test_default_probe_stops_if_network_isolation_is_unavailable(live_root, monkeypatch, capsys, refuse_socket):
+    live = _load_live()
+
+    def unavailable():
+        if refuse_socket:
+            raise PermissionError("socket denied")
+        raise live.hermetic_run.NamespaceError("namespace denied")
+
+    monkeypatch.setattr(live.hermetic_run, "enter_namespaces", unavailable)
+    monkeypatch.setattr(live, "run_launch", lambda *a, **k: pytest.fail("started unisolated CLI"))
+    rc = live.main(["--root", str(live_root), "--cwd", str(live_root), "--expect", "token"])
+    assert rc == live.EXIT_UNAVAILABLE and "network isolation" in capsys.readouterr().out
+
+
+def test_offline_hook_fixture_requests_edit_only_after_the_cli_returns_the_read(tmp_path):
+    from lib.instruction_smoke_transport import reply_block
+
+    target = tmp_path / "target"
+    request = {"tools": [{"name": "Read"}, {"name": "Edit"}], "messages": []}
+    read = reply_block(request, target)
+    assert read["name"] == "Read" and read["input"] == {"file_path": str(target)}
+    request["messages"].append({"role": "user", "content": [{"type": "tool_result", "tool_use_id": read["id"]}]})
+    edit = reply_block(request, target)
+    assert edit["name"] == "Edit" and edit["input"]["file_path"] == str(target)
+    request["messages"].append({"role": "user", "content": [{"type": "tool_result", "tool_use_id": edit["id"]}]})
+    assert reply_block(request, target)["type"] == "text"
+
+
+def test_offline_hook_requires_the_deny_on_the_scripted_edit():
+    live = _load_live()
+    read, edit = live.instruction_smoke_transport.READ_ID, live.instruction_smoke_transport.EDIT_ID
+    result = {"type": "tool_result", "tool_use_id": read, "content": live.HOOK_DENY_TEXT}
+    event = {"type": "user", "message": {"content": [result]}}
+    assert live.hook_probe_diagnosis(json.dumps(event), "original", "original", tool_use_id=edit)[0] != "pass"
+    result["tool_use_id"] = edit
+    assert live.hook_probe_diagnosis(json.dumps(event), "original", "original", tool_use_id=edit)[0] == "pass"
+
+
 def test_child_env_keeps_caller_env_auth(tmp_path, monkeypatch):
     live = _load_live()
     monkeypatch.setenv("CLAUDE_CONFIG_DIR", str(tmp_path / "empty"))
@@ -740,7 +790,7 @@ def live_root(tmp_path):
 
 
 def _live(root: Path, env: dict, *extra: str, expect=("tok-abc",)) -> subprocess.CompletedProcess:
-    args = ["python3", str(LIVE), "--root", str(root), "--cwd", str(root)]
+    args = ["python3", str(LIVE), "--provider-live", "--model", "fixture", "--root", str(root), "--cwd", str(root)]
     for token in expect:
         args += ["--expect", token]
     return _run([*args, *extra], env)
@@ -826,14 +876,13 @@ def test_live_failed_stream_launch_with_only_init_on_stdout_prefers_stderr(live_
     assert res.stdout.splitlines() == ["UNAVAILABLE launch-exit=1 model not served"]
 
 
-def test_live_model_flag_reaches_the_launch_argv_and_defaults_to_haiku(live_root, stub_claude):
-    live = _load_live()
+def test_explicit_provider_model_reaches_the_launch_argv(live_root, stub_claude):
     _live(live_root, stub_claude("echo"))
     argv = Path(f"{stub_claude.log}.argv").read_bytes().split(b"\0")
-    assert argv[argv.index(b"--model") + 1] == live.DEFAULT_MODEL.encode()
-    _live(live_root, stub_claude("echo"), "--model", "sonnet")
+    assert argv[argv.index(b"--model") + 1] == b"fixture"
+    _live(live_root, stub_claude("echo"), "--model", "fixture-b")
     argv = Path(f"{stub_claude.log}.argv").read_bytes().split(b"\0")
-    assert argv[argv.index(b"--model") + 1] == b"sonnet"
+    assert argv[argv.index(b"--model") + 1] == b"fixture-b"
 
 
 def test_live_without_a_lendable_credential_is_unavailable_auth(live_root, stub_claude, tmp_path):
@@ -879,7 +928,7 @@ def verify_root(verify_world):
 
 
 def _verify(root: Path, env: dict, *args: str, mode: str = "echo"):
-    res = _run([str(VERIFY), *args, str(root)], {**env, "STUB_MODE": mode})
+    res = _run([str(VERIFY), "--provider-live", "--model", "fixture", *args, str(root)], {**env, "STUB_MODE": mode})
     checks = {}
     for line in res.stdout.splitlines():
         if line.startswith("CHECK "):
@@ -926,15 +975,14 @@ def test_verify_maps_timeout_and_launch_exit_to_unavailable(verify_root, verify_
 
 def test_verify_model_reaches_both_live_launches_and_a_failed_launch_names_its_cause(verify_root, verify_world):
     _, env = verify_world
-    default = _load_live().DEFAULT_MODEL.encode()
     seen = []
-    for model_args in ((), ("--model", "sonnet")):
+    for model_args in ((), ("--model", "fixture-b")):
         Path(f"{env['STUB_LOG']}.launches").unlink(missing_ok=True)
         _verify(verify_root, env, *model_args)
         launches = Path(f"{env['STUB_LOG']}.launches").read_bytes().split(b"@@LAUNCH@@\0")[1:]
         seen.append([a.split(b"\0")[a.split(b"\0").index(b"--model") + 1] for a in launches])
-    assert seen == [[default] * 2, [b"sonnet"] * 2]
-    _, checks = _verify(verify_root, env, "--model", "sonnet", mode="modelerr")
+    assert seen == [[b"fixture"] * 2, [b"fixture-b"] * 2]
+    _, checks = _verify(verify_root, env, "--model", "fixture-b", mode="modelerr")
     assert checks["live:core-marker"][1].startswith("launch-exit=1 There's an issue with the selected model")
 
 

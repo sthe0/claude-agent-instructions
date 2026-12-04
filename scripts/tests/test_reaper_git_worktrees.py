@@ -19,8 +19,11 @@ import pytest
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
+from reaper import liveness  # noqa: E402
 from reaper.builtin import git_worktrees as gw  # noqa: E402
-from reaper.contract import KEEP, REMOVE, ReapContext, path_owned  # noqa: E402
+from reaper.contract import (  # noqa: E402
+    KEEP, REMOVE, ReapContext, RemovalRefused, path_owned,
+)
 from session_scope.registry import ScopeRecord  # noqa: E402
 
 HOUR = 3600.0
@@ -876,3 +879,509 @@ def test_scan_leaves_the_remote_alone(backup_repo, monkeypatch):
     forbid_push(monkeypatch)
     gw.scan(make_ctx(repo))
     assert remote_sha(repo, "feat-scan") == ""
+
+
+# ── the unlanded kind (opt-in `git-worktrees-unlanded`) ─────────────────────
+
+PASS_CLI = Path(gw.__file__).resolve().parents[2] / "worktree-pass.py"
+
+SEAM_CMD = f"{sys.executable} -c 'import sys; sys.stdin.read()'"
+
+
+def age_tree(path: Path, hours: float) -> None:
+    # Back-date every entry (the unlanded idle clock is the newest mtime of the tree,
+    # so a whole-tree stamp is what makes a worktree "idle past the floor" in a test).
+    stamp = time.time() - hours * HOUR
+    for dirpath, dirnames, filenames in os.walk(path):
+        for name in dirnames + filenames:
+            os.utime(os.path.join(dirpath, name), (stamp, stamp))
+        os.utime(dirpath, (stamp, stamp))
+
+
+def write_overrides(home: Path, text: str) -> None:
+    (home / "reaper" / "worktree-overrides.toml").write_text(text, encoding="utf-8")
+
+
+def free_sweep(monkeypatch) -> None:
+    monkeypatch.setattr(liveness, "sweep_holders", lambda *a, **k: liveness.HolderSweep())
+
+
+@pytest.fixture
+def unlanded_repo(repo, monkeypatch) -> Repo:
+    # The unlanded kind armed: opt-in true, floor 60 days, the agent home (and with it
+    # the opt-in file, the overrides file and the engine/scopes stores) redirected to
+    # the throw-away world, and an empty process sweep (no /proc walk in tests).
+    home = repo.root / "agent-home"
+    (home / "reaper").mkdir(parents=True)
+    (home / "reaper" / "opt-in.toml").write_text(
+        "git-worktrees-unlanded = true\n\n[params.git-worktrees-unlanded]\nfloor_days = 60\n",
+        encoding="utf-8")
+    monkeypatch.setenv("CLAUDE_CONFIG_DIR", str(home))
+    free_sweep(monkeypatch)
+    return repo
+
+
+def test_opt_in_absent_unlanded_worktree_is_kept_and_remove_refuses(repo, monkeypatch):
+    home = repo.root / "agent-home"
+    (home / "reaper").mkdir(parents=True)
+    monkeypatch.setenv("CLAUDE_CONFIG_DIR", str(home))
+    free_sweep(monkeypatch)
+    wt = repo.add_worktree("dark", branch="feat-dark")
+    repo.commit(wt, "d.txt", "d\n", "d")
+    age_tree(wt, 90 * 24)
+    ctx = make_ctx(repo)
+    verdict = {v.path: v for v in gw.scan(ctx)}[str(wt)]
+    assert (verdict.action, verdict.reason) == (KEEP, "unlanded 1")
+    with pytest.raises(RemovalRefused):
+        gw.remove(str(wt), ctx)
+    assert wt.exists()
+    assert branch_exists(repo, "feat-dark")
+
+
+def test_opt_in_on_all_conditions_met_unlanded_worktree_is_removed_with_branch_intact(unlanded_repo):
+    repo = unlanded_repo
+    wt = repo.add_worktree("clean", branch="feat-unl")
+    sha = repo.commit(wt, "u.txt", "u\n", "unlanded work")
+    age_tree(wt, 90 * 24)
+    ctx = make_ctx(repo)
+    verdict = {v.path: v for v in gw.scan(ctx)}[str(wt)]
+    assert verdict.action == REMOVE
+    assert "branch preserved" in verdict.reason
+    gw.remove(str(wt), ctx)
+    assert not wt.exists()
+    assert branch_exists(repo, "feat-unl")
+    assert repo.git(repo.main, "rev-parse", "refs/heads/feat-unl").strip() == sha
+
+
+def test_floor_not_met_keeps_and_allow_below_floor_removes(unlanded_repo):
+    repo = unlanded_repo
+    home = repo.root / "agent-home"
+    wt = repo.add_worktree("young", branch="feat-young")
+    repo.commit(wt, "y.txt", "y\n", "y")
+    age_tree(wt, 30 * 24)
+    verdict = verdicts_by_path(repo)[str(wt)]
+    assert verdict.action == KEEP
+    assert "under the 60d floor" in verdict.reason
+    write_overrides(home, f'[[override]]\npath = "{wt}"\nallow_below_floor = true\n')
+    assert verdicts_by_path(repo)[str(wt)].action == REMOVE
+
+
+def test_dirty_unlanded_worktree_is_kept_with_the_contents_in_the_reason(unlanded_repo):
+    repo = unlanded_repo
+    wt = repo.add_worktree("mod", branch="feat-mod")
+    repo.commit(wt, "m.txt", "m\n", "m")
+    (wt / "m.txt").write_text("edited\n", encoding="utf-8")
+    (wt / "new.txt").write_text("x\n", encoding="utf-8")
+    age_tree(wt, 90 * 24)
+    verdict = verdicts_by_path(repo)[str(wt)]
+    assert verdict.action == KEEP
+    assert "uncommitted [m.txt]" in verdict.reason
+    assert "untracked [new.txt]" in verdict.reason
+
+
+def test_untracked_only_unlanded_worktree_is_kept(unlanded_repo):
+    repo = unlanded_repo
+    wt = repo.add_worktree("untr", branch="feat-untr")
+    repo.commit(wt, "u.txt", "u\n", "u")
+    (wt / "loose.txt").write_text("x\n", encoding="utf-8")
+    age_tree(wt, 90 * 24)
+    verdict = verdicts_by_path(repo)[str(wt)]
+    assert verdict.action == KEEP
+    assert "untracked [loose.txt]" in verdict.reason
+
+
+def test_non_cache_ignored_file_keeps_and_allow_ignored_removes(unlanded_repo):
+    repo = unlanded_repo
+    home = repo.root / "agent-home"
+    wt = repo.add_worktree("ign", branch="feat-ign")
+    (wt / ".gitignore").write_text("*.secret\n__pycache__/\n*.pyc\n", encoding="utf-8")
+    repo.git(wt, "add", ".gitignore")
+    repo.git(wt, "commit", "-q", "-m", "gitignore")
+    repo.commit(wt, "i.txt", "i\n", "i")
+    (wt / "key.secret").write_text("hunter2\n", encoding="utf-8")
+    age_tree(wt, 90 * 24)
+    verdict = verdicts_by_path(repo)[str(wt)]
+    assert verdict.action == KEEP
+    assert "ignored non-cache [key.secret]" in verdict.reason
+    write_overrides(home, f'[[override]]\npath = "{wt}"\nallow_ignored = true\n')
+    assert verdicts_by_path(repo)[str(wt)].action == REMOVE
+
+
+def test_cache_only_ignored_unlanded_worktree_is_removable(unlanded_repo):
+    repo = unlanded_repo
+    wt = repo.add_worktree("cache", branch="feat-cache")
+    (wt / ".gitignore").write_text("*.secret\n__pycache__/\n*.pyc\n", encoding="utf-8")
+    repo.git(wt, "add", ".gitignore")
+    repo.git(wt, "commit", "-q", "-m", "gitignore")
+    repo.commit(wt, "i.txt", "i\n", "i")
+    (wt / "__pycache__").mkdir()
+    (wt / "__pycache__" / "m.pyc").write_bytes(b"\x00\x01")
+    age_tree(wt, 90 * 24)
+    assert verdicts_by_path(repo)[str(wt)].action == REMOVE
+
+
+def test_mount_inside_keeps_and_is_never_sized(unlanded_repo, monkeypatch):
+    repo = unlanded_repo
+    wt = repo.add_worktree("mnt", branch="feat-mnt")
+    repo.commit(wt, "u.txt", "u\n", "u")
+    (wt / "under").mkdir()
+    (wt / "under" / "f.txt").write_text("f\n", encoding="utf-8")
+    repo.git(wt, "add", "-A")
+    repo.git(wt, "commit", "-q", "-m", "mount fixture")
+    age_tree(wt, 90 * 24)
+    real_st_dev = gw._st_dev
+    planted = str(wt / "under")
+
+    def fake_dev(path: str):
+        dev = real_st_dev(path)
+        if dev is not None and os.path.normpath(path).startswith(planted + os.sep):
+            return dev + 1
+        return dev
+
+    monkeypatch.setattr(gw, "_st_dev", fake_dev)
+    ctx = make_ctx(repo)
+    verdict = {v.path: v for v in gw.scan(ctx)}[str(wt)]
+    assert verdict.action == KEEP
+    assert "mount inside" in verdict.reason
+    row = gw.worktree_detail(str(wt), ctx)
+    assert row["size_bytes"] is None
+    assert "mount inside" in str(row["reason"])
+
+
+def test_held_unlanded_worktree_is_kept(unlanded_repo, monkeypatch):
+    repo = unlanded_repo
+    wt = repo.add_worktree("heldwt", branch="feat-heldwt")
+    repo.commit(wt, "h.txt", "h\n", "h")
+    age_tree(wt, 90 * 24)
+    sweep = liveness.HolderSweep(held={"cwd": [str(wt)]})
+    monkeypatch.setattr(liveness, "sweep_holders", lambda *a, **k: sweep)
+    verdict = verdicts_by_path(repo)[str(wt)]
+    assert verdict.action == KEEP
+    assert "held" in verdict.reason
+
+
+def test_probe_error_keeps_the_unlanded_worktree(unlanded_repo, monkeypatch):
+    repo = unlanded_repo
+    wt = repo.add_worktree("err", branch="feat-err")
+    repo.commit(wt, "e.txt", "e\n", "e")
+    age_tree(wt, 90 * 24)
+
+    def boom(root: str) -> None:
+        raise OSError("unreadable tree")
+
+    monkeypatch.setattr(gw, "walk_facts", boom)
+    verdict = verdicts_by_path(repo)[str(wt)]
+    assert verdict.action == KEEP
+    assert verdict.reason.startswith("unlanded 1, error")
+
+
+def test_idle_clock_ignores_the_git_pointer(unlanded_repo):
+    repo = unlanded_repo
+    wt = repo.add_worktree("gitfresh", branch="feat-gitfresh")
+    repo.commit(wt, "u.txt", "u\n", "u")
+    age_tree(wt, 90 * 24)
+    os.utime(wt / ".git", (time.time(), time.time()))  # a fresh pointer must not tick the clock
+    assert verdicts_by_path(repo)[str(wt)].action == REMOVE
+
+
+def test_landed_rule_unchanged_under_opt_in(unlanded_repo):
+    repo = unlanded_repo
+    wt = repo.add_worktree("ld", branch="feat-ld")
+    repo.commit(wt, "l.txt", "l\n", "l")
+    repo.land_fast_forward("feat-ld")
+    age(wt, 48)
+    ctx = make_ctx(repo)
+    verdict = {v.path: v for v in gw.scan(ctx)}[str(wt)]
+    assert (verdict.action, verdict.reason) == (
+        REMOVE, "landed branch worktree, stale, unowned, clean")
+    gw.remove(str(wt), ctx)
+    assert not wt.exists()
+    assert not branch_exists(repo, "feat-ld")
+
+
+# ── overrides and publication (the supervised pass) ────────────────────────
+
+def test_keep_override_is_honoured(unlanded_repo):
+    repo = unlanded_repo
+    home = repo.root / "agent-home"
+    wt, _ = unpushed_branch(repo, "feat-mark")
+    age_tree(wt, 90 * 24)
+    write_overrides(home, f'[[override]]\npath = "{wt}"\nkeep = true\nkeep_reason = "user mark"\n')
+    verdict = verdicts_by_path(repo)[str(wt)]
+    assert (verdict.action, verdict.reason) == (KEEP, "user mark")
+
+
+def test_allowances_widen_exactly_the_named_checks(unlanded_repo):
+    repo = unlanded_repo
+    home = repo.root / "agent-home"
+    wt = repo.add_worktree("narrow", branch="feat-narrow")
+    (wt / ".gitignore").write_text("*.secret\n", encoding="utf-8")
+    repo.git(wt, "add", ".gitignore")
+    repo.git(wt, "commit", "-q", "-m", "gitignore")
+    repo.commit(wt, "i.txt", "i\n", "i")
+    (wt / "key.secret").write_text("s\n", encoding="utf-8")
+    age_tree(wt, 30 * 24)  # under the floor, and holding a non-cache ignored file
+    assert verdicts_by_path(repo)[str(wt)].action == KEEP
+    write_overrides(home, f'[[override]]\npath = "{wt}"\nallow_ignored = true\n')
+    verdict = verdicts_by_path(repo)[str(wt)]
+    assert verdict.action == KEEP  # the floor is not waived by the ignored allowance
+    assert "under the 60d floor" in verdict.reason
+    write_overrides(home, f'[[override]]\npath = "{wt}"\nallow_below_floor = true\n')
+    verdict = verdicts_by_path(repo)[str(wt)]
+    assert verdict.action == KEEP  # the ignored clause is not waived by the floor allowance
+    assert "ignored non-cache" in verdict.reason
+    write_overrides(
+        home, f'[[override]]\npath = "{wt}"\nallow_below_floor = true\nallow_ignored = true\n')
+    assert verdicts_by_path(repo)[str(wt)].action == REMOVE
+
+
+def test_publication_seam_unset_is_refused(unlanded_repo):
+    repo = unlanded_repo
+    home = repo.root / "agent-home"
+    install_checker(repo, checker_exiting(0))
+    wt, _ = unpushed_branch(repo, "feat-pub")
+    age_tree(wt, 90 * 24)
+    write_overrides(home, f'[[override]]\npath = "{wt}"\nallow_publish = true\n')
+    ctx = make_ctx(repo)
+    with pytest.raises(RemovalRefused) as caught:
+        gw.publish(str(wt), ctx)
+    assert "secrets" in str(caught.value)
+    assert remote_sha(repo, "feat-pub") == ""
+
+
+def test_publication_refused_without_allow_publish(unlanded_repo):
+    repo = unlanded_repo
+    home = repo.root / "agent-home"
+    install_checker(repo, checker_exiting(0))
+    wt, _ = unpushed_branch(repo, "feat-noseam")
+    age_tree(wt, 90 * 24)
+    write_overrides(home, f"secrets_check_command = \"{SEAM_CMD}\"\n")
+    ctx = make_ctx(repo)
+    with pytest.raises(RemovalRefused) as caught:
+        gw.publish(str(wt), ctx)
+    assert "not allowed" in str(caught.value)
+
+
+def test_publication_without_read_back_is_refused(unlanded_repo, monkeypatch):
+    repo = unlanded_repo
+    home = repo.root / "agent-home"
+    install_checker(repo, checker_exiting(0))
+    wt, _ = unpushed_branch(repo, "feat-readback")
+    age_tree(wt, 90 * 24)
+    write_overrides(
+        home,
+        f"secrets_check_command = \"{SEAM_CMD}\"\n\n"
+        f"[[override]]\npath = \"{wt}\"\nallow_publish = true\n",
+    )
+    ctx = make_ctx(repo)
+    monkeypatch.setattr(gw, "_ls_remote", lambda repo_, ref: "")
+    with pytest.raises(RemovalRefused) as caught:
+        gw.publish(str(wt), ctx)
+    assert "read-back" in str(caught.value)
+    monkeypatch.setattr(gw, "_ls_remote", lambda repo_, ref: "0" * 40)
+    with pytest.raises(RemovalRefused) as caught:
+        gw.publish(str(wt), ctx)
+    assert "read-back" in str(caught.value)
+
+
+def test_publication_with_a_failing_seams_gate_is_refused(unlanded_repo):
+    repo = unlanded_repo
+    home = repo.root / "agent-home"
+    install_checker(repo, checker_exiting(0))
+    wt, _ = unpushed_branch(repo, "feat-badseam")
+    age_tree(wt, 90 * 24)
+    write_overrides(
+        home,
+        f'secrets_check_command = "{sys.executable} -c '
+        f'\'import sys; sys.stdin.read(); sys.exit(1)\'"\n\n'
+        f'[[override]]\npath = "{wt}"\nallow_publish = true\n',
+    )
+    ctx = make_ctx(repo)
+    with pytest.raises(RemovalRefused) as caught:
+        gw.publish(str(wt), ctx)
+    assert "secrets gate failed" in str(caught.value)
+    assert remote_sha(repo, "backup/feat-badseam") == ""
+
+
+def test_publication_with_a_failing_org_gate_is_refused(unlanded_repo):
+    repo = unlanded_repo
+    home = repo.root / "agent-home"
+    install_checker(repo, checker_exiting(1))
+    wt, _ = unpushed_branch(repo, "feat-badorg")
+    age_tree(wt, 90 * 24)
+    write_overrides(
+        home,
+        f"secrets_check_command = \"{SEAM_CMD}\"\n\n"
+        f"[[override]]\npath = \"{wt}\"\nallow_publish = true\n",
+    )
+    ctx = make_ctx(repo)
+    with pytest.raises(RemovalRefused) as caught:
+        gw.publish(str(wt), ctx)
+    assert "org-neutral gate failed" in str(caught.value)
+    assert remote_sha(repo, "backup/feat-badorg") == ""
+
+
+def test_publication_pushes_backup_ref_reads_back_and_commits_the_edits(unlanded_repo):
+    repo = unlanded_repo
+    home = repo.root / "agent-home"
+    install_checker(repo, checker_exiting(0))
+    wt, _ = unpushed_branch(repo, "feat-pub2")
+    (wt / ".gitignore").write_text("*.secret\n", encoding="utf-8")
+    repo.git(wt, "add", ".gitignore")
+    repo.git(wt, "commit", "-q", "-m", "gitignore")
+    (wt / "base.txt").write_text("edited\n", encoding="utf-8")  # uncommitted
+    (wt / "extra.txt").write_text("new\n", encoding="utf-8")  # untracked
+    (wt / "key.secret").write_text("hunter2\n", encoding="utf-8")  # ignored, never published
+    age_tree(wt, 90 * 24)
+    write_overrides(
+        home,
+        f"secrets_check_command = \"{SEAM_CMD}\"\n\n[[override]]\npath = \"{wt}\"\nallow_publish = true\n",
+    )
+    ctx = make_ctx(repo)
+    out = gw.publish(str(wt), ctx)
+    head = repo.git(wt, "rev-parse", "HEAD").strip()
+    assert out["push_sha"] == head and out["read_back_sha"] == head
+    assert out["checks"] == ["org-neutral", "secrets"]
+    assert remote_sha(repo, "backup/feat-pub2") == head
+    names = repo.git(repo.origin, "ls-tree", "-r", "--name-only", "backup/feat-pub2").split()
+    assert "key.secret" not in names  # ignored files never travel
+    assert "extra.txt" in names  # uncommitted edits were committed before the push
+    assert repo.git(wt, "status", "--porcelain").strip() == ""  # clean after the commit
+
+
+# ── the detail listing and the recorded answers ────────────────────────────
+
+def test_detail_row_names_size_branch_head_and_inventories(unlanded_repo):
+    repo = unlanded_repo
+    wt, sha = unpushed_branch(repo, "feat-det")
+    (wt / "untracked.txt").write_text("x\n", encoding="utf-8")
+    age_tree(wt, 90 * 24)
+    ctx = make_ctx(repo)
+    row = gw.worktree_detail(str(wt), ctx)
+    assert row["present"] is True
+    assert row["branch"] == "feat-det"
+    assert row["head"] == sha
+    assert isinstance(row["size_bytes"], int) and row["size_bytes"] > 0
+    assert row["untracked"] == ["untracked.txt"]
+    assert row["uncommitted"] == []
+    assert row["ignored"] == []
+    assert row["unlanded"][0]["sha"] == sha
+    assert row["unlanded"][0]["message"] == "work on feat-det"
+
+
+def test_detail_of_absent_path_is_already_gone_with_branch_state(unlanded_repo):
+    repo = unlanded_repo
+    wt, sha = unpushed_branch(repo, "feat-abs")
+    shutil.rmtree(wt)
+    row = gw.worktree_detail(str(wt), make_ctx(repo))
+    assert (row["present"], row["verdict"]) == (False, "already-gone")
+    assert row["branch"] == "feat-abs"
+    assert row["head"] == sha
+    assert row["branch_still_points"] is True
+
+
+def test_apply_drives_exactly_the_recorded_outcomes(unlanded_repo):
+    repo = unlanded_repo
+    keep_wt, _ = unpushed_branch(repo, "feat-keepans")
+    rm_wt, sha = unpushed_branch(repo, "feat-rmans")
+    age_tree(keep_wt, 90 * 24)
+    age_tree(rm_wt, 90 * 24)
+    ctx = make_ctx(repo)
+    keep_row = gw.apply_answer(str(keep_wt), {"action": "keep", "reason": "still needed"}, ctx)
+    rm_row = gw.apply_answer(str(rm_wt), {"action": "remove"}, ctx)
+    assert (keep_row["action"], keep_row["refusal"]) == ("keep", "still needed")
+    assert keep_wt.exists()
+    assert (rm_row["action"], rm_row["refusal"]) == ("removed", None)
+    assert rm_row["branch"] == "feat-rmans"
+    assert rm_row["head"] == sha
+    assert rm_row["branch_intact"] is True
+    assert not rm_wt.exists()
+    assert branch_exists(repo, "feat-rmans")
+    assert repo.git(repo.main, "rev-parse", "refs/heads/feat-rmans").strip() == sha
+
+
+def test_apply_already_gone_path_is_recorded_with_branch_state(unlanded_repo):
+    repo = unlanded_repo
+    wt, sha = unpushed_branch(repo, "feat-gone")
+    age_tree(wt, 90 * 24)
+    shutil.rmtree(wt)
+    row = gw.apply_answer(str(wt), {"action": "remove"}, make_ctx(repo))
+    assert row["action"] == "already-gone"
+    assert row["head"] == sha
+    assert row["branch_intact"] is True
+
+
+def test_apply_keep_answer_on_a_landed_worktree_uses_the_landed_rule(unlanded_repo):
+    repo = unlanded_repo
+    wt = repo.add_worktree("ldapply", branch="feat-ldapply")
+    repo.commit(wt, "l.txt", "l\n", "l")
+    repo.land_fast_forward("feat-ldapply")
+    age(wt, 48)
+    row = gw.apply_answer(str(wt), {"action": "remove"}, make_ctx(repo))
+    assert row["action"] == "removed"
+    assert not wt.exists()
+    assert not branch_exists(repo, "feat-ldapply")  # the landed rule still deletes the branch
+
+
+# ── the thin CLI (scripts/worktree-pass.py) ────────────────────────────────
+
+def run_cli(*args: str) -> "subprocess.CompletedProcess":
+    return subprocess.run([sys.executable, str(PASS_CLI), *args],
+                          capture_output=True, text=True, timeout=120)
+
+
+def load_pass_module():
+    import importlib.util
+    spec = importlib.util.spec_from_file_location("worktree_pass_cli", PASS_CLI)
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module
+
+
+def test_cli_help_exits_zero(repo):
+    done = run_cli("--help")
+    assert done.returncode == 0
+    assert "list" in done.stdout and "apply" in done.stdout
+
+
+def test_cli_record_keep_and_allow_write_override_rows(unlanded_repo, tmp_path):
+    marked = tmp_path / "marked"
+    marked.mkdir()
+    done = run_cli("record-keep", "--path", str(marked), "--reason", "mine")
+    assert done.returncode == 0, done.stderr
+    allowed = tmp_path / "allowed"
+    allowed.mkdir()
+    done = run_cli("record-allow", "--path", str(allowed), "--publish", "--below-floor")
+    assert done.returncode == 0, done.stderr
+    overrides = gw.load_overrides()
+    assert overrides[str(marked)].keep is True
+    assert overrides[str(marked)].keep_reason == "mine"
+    assert overrides[str(allowed)].allow_publish is True
+    assert overrides[str(allowed)].allow_below_floor is True
+    assert overrides[str(allowed)].allow_ignored is False
+    assert gw.secrets_check_command() is None
+
+
+def test_cli_list_and_apply_write_json_rows(unlanded_repo, tmp_path):
+    repo = unlanded_repo
+    wt, _ = unpushed_branch(repo, "feat-cli")
+    age_tree(wt, 90 * 24)
+    paths_file = tmp_path / "paths.txt"
+    paths_file.write_text(f"{wt}\n", encoding="utf-8")
+    answers_file = tmp_path / "answers.json"
+    answers_file.write_text(json.dumps([{"path": str(wt), "action": "remove"}]) + "\n",
+                            encoding="utf-8")
+    listed = tmp_path / "listed.json"
+    cli = load_pass_module()
+    assert cli.main(["list", "--paths-file", str(paths_file), "--out", str(listed)]) == 0
+    rows = json.loads(listed.read_text(encoding="utf-8"))
+    assert rows[0]["present"] is True
+    assert rows[0]["branch"] == "feat-cli"
+    assert isinstance(rows[0]["size_bytes"], int)
+    out = tmp_path / "out.json"
+    assert cli.main(["apply", "--paths-file", str(paths_file),
+                     "--answers-file", str(answers_file), "--out", str(out)]) == 0
+    rows = json.loads(out.read_text(encoding="utf-8"))
+    assert rows[0]["action"] == "removed"
+    assert rows[0]["branch_intact"] is True
+    assert not wt.exists()

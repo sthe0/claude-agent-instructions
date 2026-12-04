@@ -65,7 +65,7 @@ to opt out (e.g. a release branch cut from the landed tip must outlive it).
       tree — and whether the diff touches the instruction surface. A diff that
       does is landed only on an admitted smoke record bound to the candidate
       and that remote tip: a stored record is reused, otherwise the smoke runs
-      here (one live `claude -p` launch, minutes). Exactly one "SMOKE: ..."
+      here (real CLI and hooks in an offline sandbox). Exactly one "SMOKE: ..."
       line is printed before the push. --smoke-waiver REASON admits an
       UNAVAILABLE live launch with the reason recorded; --smoke-timeout bounds
       that launch. The pre-push hook (githooks/pre-push) re-checks the same
@@ -640,7 +640,7 @@ def main(argv=None, *, runner=None, suite_runner=None) -> int:
     )
     parser.add_argument(
         "--smoke-model", metavar="ALIAS", default=None,
-        help=f"model for the live launches of the instruction smoke (default: {gate.DEFAULT_MODEL}); "
+        help=f"protocol label for the instruction smoke loopback fixture (default: {gate.DEFAULT_MODEL}); "
              "a stored record of another model is reused only when it passed",
     )
     parser.add_argument(

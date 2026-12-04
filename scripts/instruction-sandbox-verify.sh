@@ -1,10 +1,11 @@
 #!/usr/bin/env bash
 # Run the smoke-test recipe against an instruction-sandbox root (see
 # instruction-sandbox.sh and docs/operations/pre-land-instruction-smoke-test.md).
-# Usage: instruction-sandbox-verify.sh [--no-live] [--timeout <seconds>] <root>
+# Usage: instruction-sandbox-verify.sh [--no-live | --provider-live --model ALIAS] [--timeout S] <root>
 #   --no-live   skip the live `claude -p` launches (no marker is written)
 #   --timeout   bound for each live launch (default: the live script's own)
-#   --model     model alias for each live launch (default: the live script's own, haiku)
+#   Default: real CLI and hooks, network-isolated with a scripted loopback transport.
+#   --provider-live --model ALIAS   explicitly test the configured provider connection
 #
 # Prints one `CHECK <name> PASS|FAIL|UNAVAILABLE <detail>` line per check:
 #   static:lint-prose-length  static:verify-layout-contract
@@ -40,8 +41,10 @@ die() { echo "instruction-sandbox-verify: $*" >&2; exit 2; }
 no_live=""
 timeout_args=()
 model_args=()
+provider_args=()
 while [[ $# -gt 0 ]]; do
   case "$1" in
+    --provider-live) provider_args=(--provider-live); shift ;;
     --no-live) no_live=1; shift ;;
     --timeout) [[ $# -ge 2 ]] || die "--timeout needs a value"; timeout_args=(--timeout "$2"); shift 2 ;;
     --model) [[ $# -ge 2 ]] || die "--model needs a value"; model_args=(--model "$2"); shift 2 ;;
@@ -51,6 +54,7 @@ while [[ $# -gt 0 ]]; do
   esac
 done
 [[ $# -eq 1 ]] || { usage >&2; exit 2; }
+if [[ ${#provider_args[@]} -gt 0 && ${#model_args[@]} -eq 0 ]]; then die "--provider-live requires --model"; fi
 root="$(readlink -f "$1")"
 [[ -f "$root/sandbox.env" && -d "$root/core" && -d "$root/home" ]] \
   || die "not an instruction-sandbox root: $1"
@@ -141,7 +145,7 @@ live_check() {
   local expect=()
   for t in "$@"; do expect+=(--expect "$t"); done
   out="$(python3 "$here/instruction-sandbox-live.py" --root "$root" --cwd "$cwd" \
-           ${timeout_args[@]+"${timeout_args[@]}"} ${model_args[@]+"${model_args[@]}"} "${expect[@]}" 2>/dev/null)" || rc=$?
+           ${timeout_args[@]+"${timeout_args[@]}"} ${provider_args[@]+"${provider_args[@]}"} ${model_args[@]+"${model_args[@]}"} "${expect[@]}" 2>/dev/null)" || rc=$?
   case "$rc" in
     0) report PASS "live:$name" ;;
     1) reason="$(sed -n 's/^reason //p' <<< "$out" | head -n 1)"
@@ -159,7 +163,7 @@ live_check() {
 live_hook_check() {
   local out rc=0 reason
   out="$(python3 "$here/instruction-sandbox-live.py" --root "$root" --cwd "$root" \
-           --probe hook-gate-deny --stream-out "$root/hook-probe/stream.jsonl" ${timeout_args[@]+"${timeout_args[@]}"} ${model_args[@]+"${model_args[@]}"} 2>/dev/null)" || rc=$?
+           --probe hook-gate-deny --stream-out "$root/hook-probe/stream.jsonl" ${timeout_args[@]+"${timeout_args[@]}"} ${provider_args[@]+"${provider_args[@]}"} ${model_args[@]+"${model_args[@]}"} 2>/dev/null)" || rc=$?
   case "$rc" in
     0) report PASS live:hook-gate-deny ;;
     1) report FAIL live:hook-gate-deny "$(tr '\n' ' ' <<< "${out:0:450}")" ;;
