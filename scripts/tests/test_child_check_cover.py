@@ -168,6 +168,27 @@ def test_changed_copy_of_parent_check_is_not_the_norm(child, tmp_path):
     _assert_named(d, "unresolved-not-in-handoff")
 
 
+def test_parent_verify_reads_tag_is_not_a_check_text_of_the_norm(child, tmp_path):
+    """The check-definition place carries the parent's `verify_reads` under the tag
+    `"verify_reads"`: a label for a list of paths, not a command the parent approved. A
+    child stage whose `verify_command` is that word runs something the norm never held."""
+    _child_of_parent_holding(
+        child, tmp_path, negative_control_place=(("verify_reads", ("src/a.py",)),))
+    text = _with_stage_verify(_plan_text(child), "verify_reads")
+    d, _ = _submit(child, text)
+    _assert_named(d, "unresolved-not-in-handoff")
+    assert "verify_reads" in _unresolved_sources(d)
+
+
+def test_parent_negative_control_with_waiver_beside_verify_reads_is_still_the_norm(child, tmp_path):
+    _child_of_parent_holding(
+        child, tmp_path,
+        negative_control_place=((SCRIPT_CHECK, "no harness"), ("verify_reads", ("src/a.py",))))
+    text = _with_stage_negative_control(_plan_text(child), SCRIPT_CHECK)
+    d, _ = _submit(child, text)
+    _assert_self_approves(d, "a stage negative_control copied from a check definition that also declares verify_reads")
+
+
 # --- what stays refused ---------------------------------------------------------------
 
 

@@ -5410,12 +5410,15 @@ def _check_text(origin: str, source: str) -> str | None:
 
 def _parent_check_texts(norm: dict) -> set[str]:
     """The command texts the parent stage's norm itself holds: its `verify_command` and the
-    negative control its check-definition place declares. A child plan copying one of them
+    negative control its check-definition place declares (the pair's first element; the
+    tagged `verify_reads` element is a list of paths, not a command). A child plan copying one of them
     into any engine-executed element (a stage's `verify_command`, `negative_control`, or a
     `final_check`) runs what the parent already approved."""
     texts = {(norm.get("verify_command") or "").strip()}
     for place in norm.get("negative_control_place") or ():
-        if isinstance(place, (list, tuple)) and place and isinstance(place[0], str):
+        is_control_and_waiver = (isinstance(place, (list, tuple)) and len(place) == 2
+                                 and not isinstance(place[1], (list, tuple)))
+        if is_control_and_waiver and isinstance(place[0], str):
             texts.add(place[0].strip())
     texts.discard("")
     return texts
