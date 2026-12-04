@@ -36,7 +36,7 @@ from agentctl.grants import GrantValidationError
 from agentctl.grants import derive_stage_grants
 from agentctl.state import Actor, Criterion, Means, Stage, Subject
 from dr_p_dropped import validator_refusals
-from test_stage_grants import _to_executing, _write_declared_grants_plan, ns
+from test_stage_grants import _to_executing, _write_declared_grants_plan, _write_plan_with_grants_block, ns
 
 SCRIPT = Path(__file__).resolve().parent.parent / "spawn-specialist.py"
 
@@ -224,6 +224,43 @@ def test_load_engine_stage_grants_returns_none_for_an_unknown_stage_index(
     plan_path = _write_declared_grants_plan(fixtures_dir, tmp_path)
     _to_executing(store, sid, fixtures_dir, plan_path=plan_path)
     assert MOD.load_engine_stage_grants(sid, 99, "developer", state_root=tmp_path / "state") is None
+
+
+def _write_add_dirs_plan(fixtures_dir, tmp_path) -> tuple[str, Path, Path]:
+    write_dir, read_dir = tmp_path / "venue", tmp_path / "reference"
+    plan = _write_plan_with_grants_block(
+        fixtures_dir, tmp_path,
+        "[stage.grants]\nallow = [\"Bash(git status:*)\"]\n"
+        f'add_dirs = [{{ path = "{write_dir}", mode = "write" }}, {{ path = "{read_dir}", mode = "read" }}]\n',
+        "plan_two_stage_add_dirs.toml",
+    )
+    return plan, write_dir, read_dir
+
+
+@pytest.mark.parametrize("kind", ["thinker", "code-reviewer"])
+def test_a_review_kind_reads_every_directory_the_stage_names_and_no_more(store, fixtures_dir, tmp_path, kind):
+    sid = f"spawn-review-read-dirs-{kind}"
+    plan, write_dir, read_dir = _write_add_dirs_plan(fixtures_dir, tmp_path)
+    _to_executing(store, sid, fixtures_dir, plan_path=plan)
+    dirs = MOD.load_review_read_dirs(sid, 1, kind, state_root=tmp_path / "state")
+    assert sorted(dirs) == sorted([str(write_dir), str(read_dir)])
+    assert MOD.load_engine_stage_grants(sid, 1, kind, state_root=tmp_path / "state") is None
+
+
+@pytest.mark.parametrize("kind", ["developer", "planner", "tech-writer"])
+def test_a_kind_that_is_not_a_review_kind_gets_no_read_projection(store, fixtures_dir, tmp_path, kind):
+    sid = f"spawn-review-read-dirs-none-{kind}"
+    plan, _write_dir, _read_dir = _write_add_dirs_plan(fixtures_dir, tmp_path)
+    _to_executing(store, sid, fixtures_dir, plan_path=plan)
+    assert MOD.load_review_read_dirs(sid, 1, kind, state_root=tmp_path / "state") == []
+
+
+def test_a_review_kind_gets_no_read_projection_for_an_unknown_session_or_stage(store, fixtures_dir, tmp_path):
+    sid = "spawn-review-read-dirs-unknown"
+    plan, _write_dir, _read_dir = _write_add_dirs_plan(fixtures_dir, tmp_path)
+    _to_executing(store, sid, fixtures_dir, plan_path=plan)
+    assert MOD.load_review_read_dirs("no-such-session", 1, "thinker", state_root=tmp_path / "state") == []
+    assert MOD.load_review_read_dirs(sid, 99, "thinker", state_root=tmp_path / "state") == []
 
 
 # --- (E) build_child_settings(..., engine_grants=...) -----------------------

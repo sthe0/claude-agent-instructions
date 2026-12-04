@@ -311,7 +311,7 @@ def cycle_entry(state) -> "str | None":
     if node == "VERIFYING":
         if state.ready_stages():
             return f"run `{START_VERB}`, then {failed}"
-        return (f"run `{RESULT_VERBS[1]}`, which opens the cycle only if its final checks fail "
+        return (f"run `{RESULT_VERBS[1]}`, which opens the cycle if a final check fails "
                 "(if they pass this session is at its resolution)")
     return None
 
@@ -489,11 +489,13 @@ def session_choice(handoff: dict, prior, *, found: bool, is_executor_work: bool,
     context of the session that wrote it), `recorded_kind` the kind the stage's child-session
     record names for the found session (`_kind_of_found_session`).
 
-    A spawn never resumes a session another kind's spawn started: a review leaves it as it is
-    (FRESH_LEAVING), and so does a spawn that is not the executor's work; the executor's work
-    spawn, and a spawn handed a block, gets a fresh session that takes the stage's child record
-    from it (FRESH). A review also leaves a session of no known kind: it cannot tell the
-    developer's context from its own. With a
+    A review is always a fresh session that leaves the stage's child record as it is
+    (FRESH_LEAVING), whether it finds a session or not, the earlier review's included: it reads the
+    delivery from outside, never from the context of the session that wrote it or of an earlier
+    review, and it never takes the record the executor's re-dispatch resumes from. A spawn never
+    resumes a session another kind's spawn started: it leaves it as it is (FRESH_LEAVING) when it
+    is not the executor's work; the executor's work spawn, and a spawn handed a block, gets a
+    fresh session that takes the stage's child record from it (FRESH). With a
     block in `handoff`, `is_executor_work` is not read: a spawn handed the block resumes only a
     session that `child_starts_approved`; any other found session is left as it is (a consult's,
     the executor's own plan-path session, one started on another block or on another norm) and a
@@ -502,12 +504,12 @@ def session_choice(handoff: dict, prior, *, found: bool, is_executor_work: bool,
     started: FRESH_LEAVING, a fresh session that does not take the child record over. (Where the
     work spawn's parent could not be read, `keep_held_block_when_parent_unreadable` then renews
     a held block on the record; it runs after this choice and does not read it.)"""
+    if is_review:
+        return FRESH_LEAVING
     if not found:
         return FRESH
     kind = _kind_of_found_session(prior, recorded_kind)
     same_kind = kind == handoff.get("kind")
-    if is_review and not same_kind:
-        return FRESH_LEAVING
     if kind is not None and not same_kind:
         return FRESH if is_executor_work or approved_block(handoff) is not None else FRESH_LEAVING
     if approved_block(handoff) is not None:

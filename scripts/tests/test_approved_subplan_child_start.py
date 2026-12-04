@@ -740,8 +740,9 @@ class TestOnlyTheExecutorIsHanded:
         out = capsys.readouterr().out
         assert EXECUTE_BRIEF in out and '"approved_subplan"' in out
         assert child_store.load(first.child).to_dict() == before
-        assert norm_handoff.read_child_session(child_store.root, reuse.PARENT, 1)["session"] == first.child, (
-            "a dry run took over the stage's child record")
+        record = norm_handoff.read_child_session(child_store.root, reuse.PARENT, 1)
+        owner = None if kind in ("code-reviewer", "thinker") else first.child
+        assert (record or {}).get("session") == owner, "a dry run took over the stage's child record"
 
     @pytest.mark.parametrize("kind, extra", NOT_EXECUTORS + [pytest.param("developer", (), id="executor")])
     def test_the_prompt_only_and_dry_run_routes_agree_with_the_launch(
@@ -861,15 +862,29 @@ KIND_TABLE = [
     ("code-reviewer", True, False, False, "developer", "developer", norm_handoff.FRESH_LEAVING),
     ("code-reviewer", True, False, False, "thinker", "-", norm_handoff.FRESH_LEAVING),
     ("code-reviewer", True, False, False, None, "-", norm_handoff.FRESH_LEAVING),
-    ("code-reviewer", True, False, False, "code-reviewer", "-", norm_handoff.RESUME),
-    ("code-reviewer", True, False, False, None, "code-reviewer", norm_handoff.RESUME),
+    ("code-reviewer", True, False, False, "code-reviewer", "-", norm_handoff.FRESH_LEAVING),
+    ("code-reviewer", True, False, False, None, "code-reviewer", norm_handoff.FRESH_LEAVING),
+    ("thinker", True, False, False, "thinker", "-", norm_handoff.FRESH_LEAVING),
+    ("thinker", True, False, True, "thinker", "-", norm_handoff.FRESH_LEAVING),
     ("developer", False, True, False, "code-reviewer", "-", norm_handoff.FRESH),
     ("developer", False, True, True, "code-reviewer", "-", norm_handoff.FRESH),
     ("developer", False, True, False, "developer", "-", norm_handoff.RESUME),
     ("developer", False, True, False, None, "-", norm_handoff.RESUME),
     ("planner", False, False, False, "developer", "-", norm_handoff.FRESH_LEAVING),
     ("planner", False, False, False, "planner", "-", norm_handoff.RESUME),
+    # a --planning-only consult is a spawn that is not the executor's work
+    ("developer", False, False, False, "developer", "-", norm_handoff.RESUME),
+    ("developer", False, False, False, "planner", "-", norm_handoff.FRESH_LEAVING),
 ]
+
+
+@pytest.mark.parametrize("spawn_kind", ["code-reviewer", "thinker"])
+def test_a_review_never_takes_the_stage_record_even_where_no_session_was_found(spawn_kind):
+    """A review that finds nothing is still FRESH_LEAVING: a FRESH choice writes the stage's
+    child record, and the next developer dispatch would resume the reviewer's session."""
+    handoff = {"norm_digest": "n1", "kind": spawn_kind}
+    assert norm_handoff.session_choice(
+        handoff, None, found=False, is_executor_work=False, is_review=True) == norm_handoff.FRESH_LEAVING
 
 
 @pytest.mark.parametrize("spawn_kind, review, executor, block, recorded, link_kind, expected", KIND_TABLE)
@@ -958,15 +973,15 @@ class TestSessionChoice:
     @pytest.mark.parametrize("review_kind", ["code-reviewer", "thinker"])
     def test_a_developer_dispatch_after_a_review_gets_a_session_of_its_own_not_the_reviewers(
             self, review_kind, resume_world, tmp_path, monkeypatch):
-        """With no developer session yet, the review's session takes the stage's child record; the
-        record names its kind, so the developer that follows does not resume the reviewer's
-        transcript and takes the record over, and its own re-dispatch then resumes it."""
+        """With no developer session yet, the review writes no stage record, so the developer that
+        follows has nothing of the reviewer's to resume, takes the record, and its own
+        re-dispatch then resumes it."""
         home, workdir = tmp_path / "home", tmp_path / "work"
         reuse._parent_session(home)
         review = dispatch(monkeypatch, home, workdir, kind=review_kind)
         reuse._write_transcript(workdir, review.child)
-        recorded = norm_handoff.read_child_session(reuse._state_dir(home), reuse.PARENT, reuse.STAGE)
-        assert (recorded["session"], recorded["kind"]) == (review.child, review_kind)
+        assert norm_handoff.read_child_session(reuse._state_dir(home), reuse.PARENT, reuse.STAGE) is None, (
+            f"BEHAVIOUR: the {review_kind} wrote the stage's child record")
         developer = dispatch(monkeypatch, home, workdir)
         assert developer.child != review.child, (
             f"BEHAVIOUR: the developer resumed the {review_kind}'s session: {developer.spawned.session_args()}")

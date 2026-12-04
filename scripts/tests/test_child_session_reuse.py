@@ -11,9 +11,10 @@ transcript exists; otherwise it mints a fresh one as before. The own channel als
 
 Two spawns never resume that session: one of another kind than the session's (the record
 names the kind of the spawn that started it) and a review, which reads a delivery and must
-not start from the context of the session that wrote it. A review also leaves a session of no
-known kind. Such a spawn gets a session of its own and leaves the record to the stage's
-child (`norm_handoff.session_choice`: FRESH_LEAVING).
+not start from the context of the session that wrote it nor of an earlier review. A review
+is always a fresh session and never writes the stage's record, so the executor's re-dispatch
+resumes the executor's session after any number of reviews (`norm_handoff.session_choice`:
+FRESH_LEAVING; the table by sequence of kinds is `REUSE_SEQUENCES`).
 
 Six tests fail on the base tree at their `BEHAVIOUR:` assertion; the rest pin what must
 stay as on base. The spawn is driven up to the child launch through the stubbed launcher of
@@ -58,9 +59,10 @@ def _isolated_env(tmp_path, monkeypatch):
     # a Cursor CLI that only some machines have.
     monkeypatch.setenv("CLAUDE_CODE_SESSION_ID", "agentctl-test-session")
     config = tmp_path / "config"
-    skill = config / "skills" / "thinker"
-    skill.mkdir(parents=True)
-    (skill / "SKILL.md").write_text("# stub thinker skill for tests\n", encoding="utf-8")
+    for kind in ("thinker", "developer", "code-reviewer"):
+        skill = config / "skills" / kind
+        skill.mkdir(parents=True)
+        (skill / "SKILL.md").write_text(f"# stub {kind} skill for tests\n", encoding="utf-8")
     monkeypatch.setenv("HOME", str(tmp_path / "home"))
     monkeypatch.setenv("CLAUDE_CONFIG_DIR", str(config))
     monkeypatch.setenv("CLAUDE_AGENT_HOME", str(config))
@@ -87,9 +89,17 @@ class Spawned:
         return {name: self.option(name) for name in ("--session-id", "--resume") if name in self.cmd}
 
 
-def _spawn(monkeypatch, home: Path, workdir: Path, *, stage_index: int | None = STAGE) -> Spawned:
+def _kind_argv(home: Path, workdir: Path, stage_index: int | None, kind: str) -> list[str]:
+    argv = _spawn_argv(home, workdir, stage_index)
+    argv[argv.index("--kind") + 1] = kind
+    return argv
+
+
+def _spawn(monkeypatch, home: Path, workdir: Path, *, stage_index: int | None = STAGE,
+           kind: str = "developer") -> Spawned:
     """One spawn for the parent session, run up to the child launch; linked for stage 1
-    unless `stage_index` is None."""
+    unless `stage_index` is None. The stage's executor is the developer, so the default spawn is
+    the executor's work and `thinker` / `code-reviewer` are reviews of it."""
     spawn = _load_spawn()
     monkeypatch.setattr(spawn.shutil, "which", lambda *a, **k: "/usr/bin/claude")
 
@@ -99,7 +109,7 @@ def _spawn(monkeypatch, home: Path, workdir: Path, *, stage_index: int | None = 
     monkeypatch.setattr(spawn.proc_tree, "launch_supervised", launch)
     workdir.mkdir(parents=True, exist_ok=True)
     try:
-        rc = spawn.main(_spawn_argv(home, workdir, stage_index))
+        rc = spawn.main(_kind_argv(home, workdir, stage_index, kind))
     except _Launched as launched:
         return Spawned(launched.cmd, launched.env, launched.cwd)
     raise AssertionError(f"setup: the spawn did not reach the launch (rc={rc})")
@@ -298,13 +308,62 @@ def test_changed_stage_norm_mints_fresh_session(tmp_path, monkeypatch):
     _assert_fresh(second, child)
 
 
+# Reuse by sequence of kinds (the stage's executor is the developer). Row: the spawns in
+# order; for the last one, whether it resumes the first spawn's session ("first") or mints a
+# fresh one ("fresh"); and whose session the stage's record names after all of them
+# ("first" = the first spawn's, "last" = the last spawn's).
+REUSE_SEQUENCES = [
+    pytest.param(("developer", "developer"), "first", "first", id="developer-then-developer"),
+    pytest.param(("developer", "code-reviewer", "developer"), "first", "first",
+                 id="developer-review-developer-resumes-the-developer"),
+    pytest.param(("developer", "thinker", "developer"), "first", "first",
+                 id="developer-thinker-developer-resumes-the-developer"),
+    pytest.param(("developer", "code-reviewer"), "fresh", "first", id="review-leaves-the-record"),
+    pytest.param(("developer", "code-reviewer", "code-reviewer"), "fresh", "first",
+                 id="reviewer-after-reviewer-is-fresh"),
+    pytest.param(("code-reviewer", "code-reviewer"), "fresh", None,
+                 id="reviewer-first-then-reviewer-is-fresh-and-no-record"),
+    pytest.param(("code-reviewer", "developer"), "fresh", "last",
+                 id="a-developer-after-a-review-takes-the-record"),
+]
+
+
+@pytest.mark.parametrize("kinds, last_session, record_names", REUSE_SEQUENCES)
+def test_which_session_a_spawn_of_each_kind_takes_and_what_the_record_keeps(
+        tmp_path, monkeypatch, kinds, last_session, record_names):
+    home, workdir = tmp_path / "home", tmp_path / "work"
+    _parent_session(home)
+    spawns = []
+    for kind in kinds:
+        for earlier in spawns:
+            _write_transcript(workdir, earlier.option("--session-id") or earlier.option("--resume"))
+        spawns.append(_spawn(monkeypatch, home, workdir, kind=kind))
+    first, last = spawns[0], spawns[-1]
+    first_session = first.option("--session-id")
+    seen = [s.option("--session-id") or s.option("--resume") for s in spawns]
+    if last_session == "first":
+        _assert_resumed(last, first_session)
+    else:
+        assert last.option("--session-id") and "--resume" not in last.cmd, (
+            f"BEHAVIOUR: the last spawn of {kinds} resumed a session: {last.session_args()}")
+        assert seen.count(last.option("--session-id")) == 1, (
+            f"BEHAVIOUR: {kinds} reused a session id: {seen}")
+    if record_names is None:
+        assert not _record_path(home).exists(), "BEHAVIOUR: a review wrote the stage's record"
+    else:
+        named = json.loads(_record_path(home).read_text(encoding="utf-8"))["session"]
+        expected = first_session if record_names == "first" else last.option("--session-id")
+        assert named == expected, (
+            f"BEHAVIOUR: the record names {named}, not the {record_names} spawn's session: {seen}")
+
+
 def test_dry_run_writes_no_child_session_record(tmp_path, monkeypatch):
     home, workdir = tmp_path / "home", tmp_path / "work"
     _parent_session(home)
     workdir.mkdir()
     spawn = _load_spawn()
     monkeypatch.setattr(spawn.shutil, "which", lambda *a, **k: "/usr/bin/claude")
-    assert spawn.main([*_spawn_argv(home, workdir, STAGE), "--dry-run"]) == 0
+    assert spawn.main([*_kind_argv(home, workdir, STAGE, "developer"), "--dry-run"]) == 0
     assert not _record_path(home).exists()
 
 

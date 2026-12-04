@@ -2319,6 +2319,15 @@ def load_engine_stage_grants(
     executable — spawn-specialist.py already trusts the engine's Python
     surface directly for the plan-brief projection, so the grant read uses
     the same seam instead of introducing a second, shell-mediated one."""
+    data = _stage_grants_data(session_id, stage_index, state_root)
+    if data is None or data.get("executor") != f"spawn:{kind}":
+        return None
+    return data.get("grants", [])
+
+
+def _stage_grants_data(session_id: str, stage_index: int, state_root: "Path | None") -> "dict | None":
+    """The engine's `stage-grants` answer for the stage (its `executor` and `grants`), or `None`
+    when the session or the stage cannot be resolved."""
     from agentctl import cli as agentctl_cli
     from agentctl.store import FileStateStore
 
@@ -2330,11 +2339,39 @@ def load_engine_stage_grants(
         )
     except KeyError:
         return None
-    if not directive.ok:
-        return None
-    if directive.data.get("executor") != f"spawn:{kind}":
-        return None
-    return directive.data.get("grants", [])
+    return directive.data if directive.ok else None
+
+
+def load_review_read_dirs(
+    session_id: str,
+    stage_index: int,
+    kind: str,
+    state_root: "Path | None" = None,
+) -> list[str]:
+    """The directories a review kind reads the stage's work in: every directory the stage's
+    grants name, whatever the mode, offered as read only (`child_permission_settings` pairs each
+    with `Read` allow and `Edit` deny). Empty for a kind that is not a review kind, for a stage
+    the kind executes itself (it holds the stage's own grants then), and when the stage cannot be
+    resolved. The stage's allow rules, its VCS resources and the executor's own plan and evidence
+    directories are not here: they are what carrying the stage out needs, and a review does not."""
+    if kind not in REVIEW_KINDS:
+        return []
+    data = _stage_grants_data(session_id, stage_index, state_root)
+    if data is None or data.get("executor") == f"spawn:{kind}":
+        return []
+    paths: list[str] = []
+    for entry in data.get("grants", []):
+        path = entry.get("path")
+        mode = entry.get("mode")
+        if path is None or mode is None:
+            continue
+        grants.validate_add_dir(path, "read")
+        if any(ch in path for ch in "*?[]{}"):
+            # a `Read` allow built on a glob path would name more than the stage declared
+            continue
+        if path not in paths:
+            paths.append(path)
+    return paths
 
 
 def executor_of_stage(store, session_id: str, stage_index: int) -> "str | None":
@@ -3734,6 +3771,11 @@ def _main(argv: list[str] | None, prompt_only: bool) -> "int | str":
     # already-approved plan's grants_sha256 (computed purely from the
     # PlanDoc's own declared/derived grants).
     evidence_dir: "str | None" = None
+    # A review kind is never the stage's executor, so engine_grants is None for it; what it
+    # reviews lies in the directories the stage's grants name, which it reads from here, as read
+    # only. Held apart from engine_grants so that no reader of those (the handoff record's
+    # resources, the grant-widening check, the permission mode, the write guards) sees a grant.
+    review_read_dirs: list[str] = []
     if args.session is not None and args.stage_index is not None:
         engine_grants = load_engine_stage_grants(
             args.session, args.stage_index, args.kind, state_root=args.state_root
@@ -3753,6 +3795,10 @@ def _main(argv: list[str] | None, prompt_only: bool) -> "int | str":
                     },
                 )
                 return EXIT_GRANT_WIDENING
+        if topo_pair is None:
+            review_read_dirs = load_review_read_dirs(
+                args.session, args.stage_index, args.kind, state_root=args.state_root
+            )
         from agentctl import cli as agentctl_cli
 
         try:
@@ -3823,15 +3869,16 @@ def _main(argv: list[str] | None, prompt_only: bool) -> "int | str":
     resumed_state = None
     # The one decision (norm_handoff.session_choice; the table is in the README's Resume
     # paragraph). With a block in the record, a found session is resumed only where it starts on
-    # that block; any other, the executor's own earlier plan-path session and a consult's, a
-    # review's or a planning-only spawn's included, is left linked as it was and a fresh session
-    # takes the stage's child record. Without a block it is resumed, except that a spawn that is
-    # not the executor's work never takes the record from a session that started. The renewal of
-    # a held block below runs after the choice and does not read it.
-    choice = (norm_handoff.session_choice(
-        handoff_record, resumed[2], found=True, is_executor_work=hand_subplan,
-        is_review=args.kind in REVIEW_KINDS, recorded_kind=resumed[3])
-        if resumed is not None else norm_handoff.FRESH)
+    # that block; any other, the executor's own earlier plan-path session and a consult's or a
+    # planning-only spawn's included, is left linked as it was and a fresh session takes the
+    # stage's child record. Without a block it is resumed, except that a spawn that is not the
+    # executor's work never takes the record from a session that started. A review is always a
+    # fresh session that leaves the record as it is. The renewal of a held block below runs
+    # after the choice and does not read it.
+    choice = norm_handoff.session_choice(
+        handoff_record, resumed[2] if resumed is not None else None, found=resumed is not None,
+        is_executor_work=hand_subplan, is_review=args.kind in REVIEW_KINDS,
+        recorded_kind=resumed[3] if resumed is not None else None)
     leaves_started_child = choice == norm_handoff.FRESH_LEAVING
     if choice != norm_handoff.RESUME:
         resumed = None
@@ -3858,6 +3905,8 @@ def _main(argv: list[str] | None, prompt_only: bool) -> "int | str":
         for view_dir in site.add_dirs:
             add_dir_argv.extend(["--add-dir", view_dir])
     add_dir_argv.extend(repo_root_add_dir_args(args.kind, workdir))
+    for review_dir in review_read_dirs:
+        add_dir_argv.extend(["--add-dir", review_dir])
     grant_add_dir_argv: list[str] = []
     if engine_grants:
         grant_add_dir_argv.extend(stage_grant_add_dir_args(engine_grants))
@@ -3911,7 +3960,7 @@ def _main(argv: list[str] | None, prompt_only: bool) -> "int | str":
     # plans-directory grant was withheld above), the directories of the plan's check
     # scripts: Read allow + Edit deny, the same directional pair plans_permission_rules
     # uses for its own read kinds.
-    read_dirs = [Path(d) for d in site.add_dirs] + topo_check_dirs
+    read_dirs = [Path(d) for d in site.add_dirs] + topo_check_dirs + [Path(d) for d in review_read_dirs]
 
     def settings_for(linked: bool) -> "dict | None":
         """The child's `--settings` payload, or None after a refusal was logged. Built
