@@ -19,8 +19,10 @@ State written through the library, not through a verb (everything else goes thro
 the parent's review-round count (`task_accumulator.add`: C02, C03, C05-C08, C10); the user's
 approved sub-plan of the parent's stage 1 (`hold_subplan`, which writes the planning child's
 holder session and the parent's reconstruction, confirmation and approval records: C03, C04, C07,
-C08, C10); the transcript file a resume needs (`_write_transcript`: C04, C09, C14); the parent's
-plan file, edited in place to stand for the new plan version a parent's replan installs (C14).
+C08, C10); the transcript file a resume needs (`_write_transcript`: C04, C09, C14). C14's parent side goes
+through `adopt-escalation`, the critique, `normalize` and `replan --plan` of the parent; the
+parent's approval of that new plan version (a plan review and the user's approval) is not run, so
+the re-dispatch that follows is made from the parent at PLAN_READY.
 """
 from __future__ import annotations
 
@@ -215,7 +217,7 @@ def _approves_on_the_parent_norm(w, sid, plan, *, case, resubmit=False):
     submitted = w.resubmit(sid, plan) if resubmit else w.submit(sid, plan)
     autonomy = _autonomy(submitted)
     assert autonomy.get("action") == "self_approve", (
-        f"BEHAVIOUR: {case}: the child's plan is not routed to self-approval: "
+        f"LINK: {case}: the child's plan is not routed to self-approval: "
         f"ok={submitted.ok} marker={submitted.marker} detail={(submitted.detail or '')[:600]} "
         f"reasons={autonomy.get('reasons')} data={json.dumps(submitted.data, default=str)[:1500]}")
     assert autonomy.get("basis") == "parent_norm"
@@ -345,7 +347,32 @@ def case_c13(w):
     _plan_path_case(w, verify=SHELL_CHECK, negctl=SHELL_NEGCTL, rounds=0, case="C13")
 
 
-UNREACHABLE_ROUTE = "start and in-order departure"
+LEGS_DRIVEN: set[str] = set()
+
+
+def _started_child_legs(driver, sid, record, case, *, plan_kwargs=None):
+    """The two routes of a started child, the one the recorded refusal would arise on: its approval
+    and its in-order departure with a plan of its own. It arises on neither. The case id is added
+    to `LEGS_DRIVEN` once both ran, which `test_link_case` reads for a case with reachable = false."""
+    state = driver.state(sid)
+    reasons = CASES[case]["refusal_tokens"]
+    assert norm_handoff.started_approved(state), (
+        f"LINK: {case}: the child handed the approved sub-plan did not start executing")
+    assert state.node == Node.EXECUTING.value and state.plan_path is None and len(state.stages) == 1
+    refused = driver.approve_by_agent(sid)
+    assert not refused.ok and refused.detail == norm_handoff.started_refusal(state, "approve")
+    assert not any(r in (refused.detail or "") for r in reasons)
+    assert not any(r in json.dumps(refused.data or {}) for r in reasons)
+    _child_counts_from_zero(driver, sid)
+    driver.fail(sid)
+    departing = driver.replan(sid, plan=driver.child_plan(record, **(plan_kwargs or {})))
+    assert not departing.ok
+    assert not any(r in (departing.detail or "") for r in reasons)
+    assert not any(r in json.dumps(departing.data or {}) for r in reasons)
+    assert departing.marker != "REPLAN" and "norm_mismatch" not in (departing.data or {})
+    assert driver.replan(sid).ok, "BEHAVIOUR: the way on the refusal names does not work"
+    assert driver.state(sid).node == Node.VERIFYING.value
+    LEGS_DRIVEN.add(case)
 
 
 def _unreachable_case(w, case, *, rounds, plan_kwargs=None):
@@ -354,26 +381,7 @@ def _unreachable_case(w, case, *, rounds, plan_kwargs=None):
     w = w(subplan=True, review_rounds=rounds)
     env = w.spawn()
     sid = w.start_child(env)
-    state = w.state(sid)
-    reasons = CASES[case]["refusal_tokens"]
-    assert norm_handoff.started_approved(state), (
-        f"LINK: {case}: the child handed the approved sub-plan did not start executing")
-    assert state.node == Node.EXECUTING.value and state.plan_path is None and len(state.stages) == 1
-    refused = w.approve_by_agent(sid)
-    assert not refused.ok and refused.detail == norm_handoff.started_refusal(state, "approve")
-    assert not any(r in (refused.detail or "") for r in reasons)
-    assert not any(r in json.dumps(refused.data or {}) for r in reasons)
-    _child_counts_from_zero(w, sid)
-    w.fail(sid)
-    plan = w.child_plan(w.record(env), **(plan_kwargs or {}))
-    departing = w.replan(sid, plan=plan)
-    assert not departing.ok
-    assert not any(r in (departing.detail or "") for r in reasons)
-    assert not any(r in json.dumps(departing.data or {}) for r in reasons)
-    assert departing.marker != "REPLAN" and "norm_mismatch" not in (departing.data or {})
-    assert w.replan(sid).ok, "BEHAVIOUR: the way on the refusal names does not work"
-    assert w.state(sid).node == Node.VERIFYING.value
-    return UNREACHABLE_ROUTE
+    _started_child_legs(w, sid, w.record(env), case, plan_kwargs=plan_kwargs)
 
 
 def case_c03(w):
@@ -414,7 +422,8 @@ def _start_dispatched(monkeypatch, home, workdir, spawned):
 
 
 def case_c04(resume, monkeypatch, tmp_path, venued):
-    home, workdir, _ = _dispatch_world(monkeypatch, tmp_path, venued)
+    home, workdir, venue = _dispatch_world_with_stage_grants(monkeypatch, tmp_path, venued)
+    hold_subplan(FileStateStore(reuse._state_dir(home)), reuse.PARENT)
     first = dispatch(monkeypatch, home, workdir)
     sid, child_store = _start_dispatched(monkeypatch, home, workdir, first.spawned)
     assert sid is not None and first.says_execute, "LINK: the first dispatch is not a linked start"
@@ -423,14 +432,12 @@ def case_c04(resume, monkeypatch, tmp_path, venued):
         f"BEHAVIOUR: the re-dispatch did not resume the started child: {second.spawned.session_args()}")
     state = child_store.load(sid)
     assert state.node == Node.EXECUTING.value and norm_handoff.started_approved(state)
-    driver = ChildDriver(child_store, tmp_path, tmp_path / "repo")
-    driver.fail(sid)
-    assert driver.replan(sid).ok, "BEHAVIOUR: the started child's in-order departure does not go on"
+    record = _read_exported(second.spawned.env[HANDOFF_ENV])[3]
+    driver = ChildDriver(child_store, tmp_path, venue)
+    _started_child_legs(driver, sid, record, "C04")
     after = child_store.load(sid)
-    assert task_accumulator.get(after.task_id)["per_axis_totals"]["review_rounds"] == 0
     assert not [e for e in after.history if "review" in e.get("event", "")], (
         "BEHAVIOUR: the started child's departure ran a review")
-    return UNREACHABLE_ROUTE
 
 
 def _add_dirs(spawned) -> list[str]:
@@ -454,9 +461,20 @@ def case_c09(resume, monkeypatch, tmp_path, venued):
     assert [Path(d).name for d in own_plans] == [reviewer], (
         f"BEHAVIOUR: the reviewer's spawn carries the plan directory of {[Path(d).name for d in own_plans]}, "
         f"not only that of its own session {reviewer}")
-    assert str(venue) not in _add_dirs(review.spawned), (
-        f"the reviewer's spawn carries the developer's write add-dir {venue}: stage grants materialize "
-        f"for the stage's own executor kind only")
+    assert str(venue) in _add_dirs(review.spawned), (
+        f"BEHAVIOUR: the reviewer's spawn does not carry the developer's venue {venue} as an add-dir: "
+        f"{_add_dirs(review.spawned)}")
+    developer_permissions = json.loads(developer.spawned.option("--settings"))["permissions"]
+    assert f"Edit(/{venue}/**)" in developer_permissions["allow"], (
+        "setup: the developer's settings do not allow writing the venue")
+    permissions = json.loads(review.spawned.option("--settings"))["permissions"]
+    assert f"Read(/{venue}/**)" in permissions["allow"], (
+        f"BEHAVIOUR: the reviewer's settings do not allow reading the developer's venue: {permissions['allow']}")
+    assert not [rule for rule in permissions["allow"]
+                if rule.split("(")[0] in ("Edit", "Write", "MultiEdit", "NotebookEdit") and str(venue) in rule], (
+        f"BEHAVIOUR: the reviewer's settings allow writing the developer's venue: {permissions['allow']}")
+    assert f"Edit(/{venue}/**)" in permissions["deny"], (
+        f"BEHAVIOUR: the reviewer's settings do not deny writing the developer's venue: {permissions.get('deny')}")
 
 
 def _dispatch_world_with_stage_grants(monkeypatch, tmp_path, venued):
@@ -504,9 +522,28 @@ def case_c14(resume, monkeypatch, tmp_path, venued):
     early = driver.replan(sid, plan=driver.child_plan({"norm_digest": first_digest}))
     assert not early.ok and "norm target parent" in " ".join((early.data or {}).get("blockers", [])), (
         "setup: a replan before the parent fixed its norm is not held back by the escalation")
+    adopted = cli.cmd_adopt_escalation(ns(session=reuse.PARENT, child=sid), store=parent_store)
+    assert adopted.action == "investigate", f"BEHAVIOUR: the parent did not adopt the child's escalation: {adopted}"
+    cli.cmd_investigate(ns(session=reuse.PARENT, localized_expectation="le", localized_actual="la",
+                           hypotheses=["h1", "h2"]), store=parent_store)
+    critiqued = cli.cmd_critique(ns(
+        session=reuse.PARENT, functional_ground="fg", replanning_task="rt", failure_address="normative",
+        norm_targets=["stage:1"], cause_category="implementation_defect", machinery_induced="false",
+        mechanism="none", functional_place="verification"), store=parent_store)
+    assert critiqued.ok, critiqued
+    cli.cmd_normalize(ns(session=reuse.PARENT, factor="a stage title that names no artifact", level="note"),
+                      store=parent_store)
     plan_file = Path(parent_store.load(reuse.PARENT).plan_path)
-    plan_file.write_text(plan_file.read_text(encoding="utf-8").replace(
+    new_version = plan_file.with_name("parent-v2.toml")
+    new_version.write_text(plan_file.read_text(encoding="utf-8").replace(
         'title = "Scaffold module"', 'title = "Scaffold module, as the parent now words it"'), encoding="utf-8")
+    parent_replanned = cli.cmd_replan(ns(session=reuse.PARENT, plan=str(new_version), breaks_condition=[],
+                                         renegotiation_decision=None, renegotiated_by=None,
+                                         renegotiation_note=None, renormalize=False, reason=None,
+                                         reopen=None), store=parent_store)
+    assert parent_replanned.ok, f"setup: the parent's replan onto the new plan version: {parent_replanned}"
+    assert parent_store.load(reuse.PARENT).plan_path == str(new_version), (
+        "setup: the parent's replan did not install the new plan version")
     second = dispatch(monkeypatch, home, workdir)
     assert second.spawned.option("--resume") == sid, (
         f"BEHAVIOUR: the dispatch after the parent's new plan version did not resume the child that "
@@ -551,20 +588,22 @@ def test_every_fixture_entry_states_its_case():
         for field in ("state", "refusal", "cause", "expected"):
             assert entry.get(field), f"{entry['id']} has no {field}"
         assert isinstance(entry.get("reachable"), bool), entry["id"]
-        assert not (entry.get("refusal_tokens") and entry["reachable"]), (
-            f"{entry['id']}: refusal_tokens belong on a case with reachable = false")
+        assert bool(entry.get("refusal_tokens")) == (not entry["reachable"]), (
+            f"{entry['id']}: refusal_tokens belong on a case with reachable = false, and on every one")
 
 
 @pytest.mark.parametrize("case_id", LINK_CASE_PARAMS)
 def test_link_case(case_id, world, resume_world, monkeypatch, tmp_path, venued_fixtures_dir):
     """The recorded case, run with the link on: its recorded refusal or stall does not arise."""
     entry = CASES[case_id]
+    LEGS_DRIVEN.discard(case_id)
     if case_id in WORLD_CASES:
-        route = WORLD_CASES[case_id](world)
+        WORLD_CASES[case_id](world)
     else:
-        route = DISPATCH_CASES[case_id](resume_world, monkeypatch, tmp_path, venued_fixtures_dir)
-    assert (route == UNREACHABLE_ROUTE) == (not entry["reachable"]), (
-        f"{case_id}: the fixture says reachable={entry['reachable']}, the test drove route {route!r}")
+        DISPATCH_CASES[case_id](resume_world, monkeypatch, tmp_path, venued_fixtures_dir)
+    assert (case_id in LEGS_DRIVEN) == (not entry["reachable"]), (
+        f"{case_id}: the fixture says reachable={entry['reachable']}, and the case "
+        f"{'ran' if case_id in LEGS_DRIVEN else 'did not run'} the approval and departure legs of a started child")
 
 
 def test_a_childs_plan_level_final_check_naming_repo_root_closes_at_its_delivery_venue(world):

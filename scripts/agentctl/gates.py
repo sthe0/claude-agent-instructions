@@ -64,6 +64,7 @@ from .plan import (
     expected_order_anchor_ids,
     is_two_sided,
     names_check,
+    negative_control_text,
     order_anchor_ids,
     planning_cost_line,
     understanding_cost_line,
@@ -5414,12 +5415,8 @@ def _parent_check_texts(norm: dict) -> set[str]:
     tagged `verify_reads` element is a list of paths, not a command). A child plan copying one of them
     into any engine-executed element (a stage's `verify_command`, `negative_control`, or a
     `final_check`) runs what the parent already approved."""
-    texts = {(norm.get("verify_command") or "").strip()}
-    for place in norm.get("negative_control_place") or ():
-        is_control_and_waiver = (isinstance(place, (list, tuple)) and len(place) == 2
-                                 and not isinstance(place[1], (list, tuple)))
-        if is_control_and_waiver and isinstance(place[0], str):
-            texts.add(place[0].strip())
+    texts = {(norm.get("verify_command") or "").strip(),
+             (negative_control_text(norm.get("negative_control_place")) or "").strip()}
     texts.discard("")
     return texts
 

@@ -189,6 +189,19 @@ def test_parent_negative_control_with_waiver_beside_verify_reads_is_still_the_no
     _assert_self_approves(d, "a stage negative_control copied from a check definition that also declares verify_reads")
 
 
+@pytest.mark.parametrize("place, text", [
+    (((SCRIPT_CHECK, None),), SCRIPT_CHECK),
+    (((SCRIPT_CHECK, "no harness"), ("verify_reads", ("src/a.py",))), SCRIPT_CHECK),
+    ([[SCRIPT_CHECK, None], ["verify_reads", ["src/a.py"]]], SCRIPT_CHECK),
+    ((("verify_reads", ("src/a.py",)),), None),
+    ((), None),
+    (None, None),
+])
+def test_negative_control_text_is_the_pairs_first_element_and_never_the_verify_reads_tag(place, text):
+    from agentctl.plan import negative_control_text
+    assert negative_control_text(place) == text
+
+
 # --- what stays refused ---------------------------------------------------------------
 
 

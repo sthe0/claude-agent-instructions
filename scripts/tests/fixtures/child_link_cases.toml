@@ -12,8 +12,8 @@
 #             drives the route that reaches it (the start, or for a re-dispatch case the
 #             resume) and the in-order departure route, and asserts the refusal arises on
 #             neither. A case marked true is driven on the plan path through the real verbs
-#   refusal_tokens  only on a case with reachable = false: words of the recorded refusal that
-#             no reply of the started child, on either route, may carry
+#   refusal_tokens  on every case with reachable = false, and only there: words of the recorded
+#             refusal that no reply of the started child, on either route, may carry
 # The test reads `id`, `reachable` and `refusal_tokens`; `state`, `refusal`, `cause` and
 # `expected` are the record the case's test is written from (a test checks each is present).
 # A `cause` or `expected` that begins "Reading:" is the test's reading of the record, not
@@ -51,6 +51,7 @@ refusal = "A spend-scale effort fire: the attributed cost was a multiple of the 
 cause = "Repeated linked-child dispatches (the child replans, with its own reviews) multiplied cost, and the plan's estimate had no term for them."
 expected = "A re-dispatch of a started child resumes the same session and tells it to execute; the child runs no plan and no review round, and neither does its in-order departure, so neither adds review rounds."
 reachable = false
+refusal_tokens = ["unresolved-not-in-handoff", "review_rounds", "review-round"]
 
 [[case]]
 id = "C05"

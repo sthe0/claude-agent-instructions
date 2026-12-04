@@ -3221,6 +3221,18 @@ def negative_control_place(stage) -> tuple:
     )
 
 
+def negative_control_text(place) -> str | None:
+    """The negative control's command text held by a `negative_control_place` (or its stored list
+    form), or None when the place declares no control. The pair is the one element whose second
+    member is not a sequence; the tagged `verify_reads` element holds a list of paths."""
+    for element in place or ():
+        is_pair = (isinstance(element, (list, tuple)) and len(element) == 2
+                   and not isinstance(element[1], (list, tuple)))
+        if is_pair and isinstance(element[0], str):
+            return element[0]
+    return None
+
+
 def delivery_place(stage) -> tuple:
     """The edge deliveries as a contribution to a change-decision key: a ONE-element tuple
     holding the per-edge deliveries TAGGED with this field's name, or the EMPTY tuple when
