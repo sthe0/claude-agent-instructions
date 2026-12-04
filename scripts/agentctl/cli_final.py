@@ -65,7 +65,6 @@ from .cli_common import (
     _venue_tree_identity,
     _check_definition_digest,
     _cached_check_hit,
-    _resolve_or_refuse,
     _refuse_missing_cwd,
     _landed_check_result,
     _require,
@@ -475,7 +474,8 @@ def _evaluate_final_checks_in(
                 return refuse(check_id, None, f"final_check '{label}' refused: {refusal}")
             entries.append(entry)
             continue
-        cwd, refusal = _resolve_or_refuse(state, fc.venue)
+        cwd = state.resolve_plan_final_check_venue(fc.venue)
+        refusal = _refuse_missing_cwd(state, cwd)
         if refusal:
             return refuse(check_id, cwd, f"final_check '{fc.label or fc.command}' refused: {refusal}")
         tree_id, tree_sha = tree_of(cwd)

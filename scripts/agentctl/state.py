@@ -3357,6 +3357,16 @@ class SessionState:
             return self.resolve_check_venue(criterion.verify_venue)
         return self.resolve_check_venue(criterion.verify_venue_at_final or criterion.verify_venue)
 
+    def resolve_plan_final_check_venue(self, venue: str) -> str | None:
+        """Resolve the venue of a plan-level `[[final_check]]` at verify-final. A linked child
+        never lands, so a final check naming `repo_root` (the parent's, which the child's plan
+        copies) would observe a tree that holds the child's change only after the parent lands
+        it: the child's own delivery venue is where it runs, as for its stage checks
+        (`resolve_final_check_venue`)."""
+        if self.parent_link is not None:
+            return self.resolve_check_venue(CheckVenue.DELIVERY.value)
+        return self.resolve_check_venue(venue)
+
     # --- landed check synthesis --------------------------------------------
     def render_landed_command(self, spec: "LandedSpec") -> tuple[str | None, str | None]:
         """Render the ONE durable shell script for a `kind = "landed"` check:

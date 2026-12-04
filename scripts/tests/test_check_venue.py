@@ -19,8 +19,10 @@ from agentctl import cli
 from agentctl.dispatch import RunResult
 from agentctl.state import (
     Actor,
+    CheckKind,
     Criterion,
     FinalCheck,
+    LandedSpec,
     GateRecord,
     Means,
     Node,
@@ -221,6 +223,52 @@ def test_a_linked_childs_stage_reverify_ignores_the_inherited_final_time_venue(s
     assert cli.cmd_verify_final(ns(session="v8"), store=store, runner=cap).ok
     assert ["bash", "-c", f"cd {shlex.quote(str(worktree))} && pytest -q"] in cap.calls
     assert ["bash", "-c", f"cd {shlex.quote(str(repo_root))} && pytest -q"] not in cap.calls
+
+
+def _child_with_plan_final_check(sid, repo_root, worktree, venue):
+    child = _verifying(sid, [_stage("true", status=StageStatus.PASSED.value)],
+                       repo_root=str(repo_root), delivery_worktree=str(worktree),
+                       final_check=[FinalCheck(command="pytest -q", venue=venue)])
+    child.parent_link = dict(LINK)
+    return child
+
+
+def test_a_linked_childs_plan_final_check_naming_repo_root_runs_in_its_delivery_worktree(store, tmp_path):
+    """The child's plan copies the parent's `[[final_check]]`, which names `repo_root`; that tree
+    holds the child's change only after the parent lands it, so the check runs where the change is."""
+    repo_root, worktree = tmp_path / "repo", tmp_path / "wt"
+    repo_root.mkdir()
+    worktree.mkdir()
+    cap = _CaptureAll()
+    store.save(_child_with_plan_final_check("v9", repo_root, worktree, "repo_root"))
+    assert cli.cmd_verify_final(ns(session="v9"), store=store, runner=cap).ok
+    assert cap.calls[-1] == ["bash", "-c", f"cd {shlex.quote(str(worktree))} && pytest -q"]
+    assert ["bash", "-c", f"cd {shlex.quote(str(repo_root))} && pytest -q"] not in cap.calls
+
+
+def test_a_linked_childs_landed_check_still_asks_the_canonical_tree_whether_the_change_landed(store, tmp_path):
+    """Pinned, not fixed: a child never lands, so its landed check cannot pass. The landed script
+    renders against `repo_root` whatever the venue; refusing such a check at approval, or skipping it
+    for a child, is a decision about the landed axis outside this stage's venue rule."""
+    repo_root, worktree = tmp_path / "repo", tmp_path / "wt"
+    repo_root.mkdir()
+    worktree.mkdir()
+    landed = Stage(
+        index=1, title="s1", subject=Subject(material="m", result="img"),
+        means=Means(means="bash", method="run"), actor=Actor(executor="in_thread"),
+        criterion=Criterion(criterion_type="measurable", done_criterion="c",
+                            verify_kind=CheckKind.LANDED.value,
+                            landed=LandedSpec(target="main", delivered_stage=1)),
+        outcome=Outcome(status=StageStatus.PASSED.value, delivered_head="deadbeef"),
+    )
+    child = _verifying("v11", [landed], repo_root=str(repo_root), delivery_worktree=str(worktree))
+    child.parent_link = dict(LINK)
+    store.save(child)
+    cap = _CaptureAll(code=1)
+    d = cli.cmd_verify_final(ns(session="v11"), store=store, runner=cap)
+    assert d.ok is False
+    assert any("landed check" in f for f in d.data["failures"])
+    assert any(str(repo_root) in call[-1] for call in cap.calls)
 
 
 # --- refusal: a declared but missing venue refuses without failing the stage ----

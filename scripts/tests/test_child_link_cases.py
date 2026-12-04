@@ -512,6 +512,14 @@ def test_link_case(case_id, world, resume_world, monkeypatch, tmp_path, venued_f
         f"{case_id}: the fixture says reachable={entry['reachable']}, the test drove route {route!r}")
 
 
+def test_a_childs_plan_level_final_check_naming_repo_root_closes_at_its_delivery_venue(world):
+    """C01's other half: the same child, whose plan-level `[[final_check]]` (not its stage check)
+    names the parent's `repo_root`, closes it on the change in its own worktree."""
+    w, sid = _linked_child_with_venues(world, case="C01-plan-level", final_venue="repo_root")
+    assert w.state(sid).final_check[0].venue == "repo_root", "setup: the child's final check does not name repo_root"
+    _delivers_and_closes_its_final_check(w, sid, case="C01-plan-level")
+
+
 def test_dispatch_default_links_child(world, monkeypatch, tmp_path, venued_fixtures_dir):
     """A dispatch of a plan stage with the shipped config and no AGENTCTL_CHILD_LINKING links the
     child: the harness's own variable (conftest) is removed, so the config.md row decides."""
