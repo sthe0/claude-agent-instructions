@@ -29,19 +29,20 @@ A plain session — bare `opencode` — loads nothing of the integration and sta
 
 ## Specialists under OpenCode
 
-`scripts/spawn-specialist.py` starts an `opencode run` child instead of `claude -p` when the session is bound to OpenCode. The child is an OpenCode agent named `specialist-<kind>`, with its own config, data and state roots under the integration directory (`AGENT_OPENCODE_CHILD_HOME` overrides which one). Its permissions are the Claude-shaped allow and deny rules mapped to OpenCode rules, per action, with the credential paths always denied.
+`scripts/spawn-specialist.py` starts an `opencode run` child instead of `claude -p` when the session is bound to OpenCode. The child is an OpenCode agent named `specialist-<kind>`, with its own config, state and cache directories per spawn under the integration directory (`AGENT_OPENCODE_CHILD_HOME` overrides which one). The data directory (`XDG_DATA_HOME`) is shared by all spawns, at `<integration>/data`, and removing a spawn's directory keeps it. Its permissions are the Claude-shaped allow and deny rules mapped to OpenCode rules, per action, with the credential paths always denied.
 
-A spawn is refused, never redirected to Claude, for one of these reasons: no binary, a version that is not the pin, the shim not installed, no current child-phase probe record, no provider, no credentials, no model. The reason is written to the spawn-cost log and listed by [opencode-defects.md](opencode-defects.md). The same rule holds for one-shot calls (judges, extractors) through `host_llm.launch_single_call`: a site that decides something refuses; a site with a safe default fails open and logs the failure.
+A spawn is refused, never redirected to Claude, for one of these reasons: no binary, a version that is not the pin, the shim not installed, no current child-phase probe record, no provider, no credentials, no model, a grant of the stage that has no OpenCode rule to map to (`unmapped-grant`), or a redirected config root (`config-root`). The reason is written to the spawn-cost log and listed by [opencode-defects.md](opencode-defects.md). The same rule holds for one-shot calls (judges, extractors) through `host_llm.launch_single_call`: a site that decides something refuses; a site with a safe default fails open and logs the failure.
 
 ## What the gates cover
 
-The shim sees tool calls, prompts, shell calls and idle events that the model makes (a tool call is judged in the `tool.execute.before` hook), so the gates cover model tool calls only. They do not cover:
+The shim judges every tool call the model makes, its shell calls included, in the `tool.execute.before` hook; it also sees prompts and idle events. So the gates cover model tool calls only. They do not cover:
 
 - a shell command the user types in the interface (`!`) or sends through the server's shell route — it runs with no hook, which is why `--serve` carries a password;
-- Code Mode `execute`, which reaches no shell;
 - a program that writes by its own logic (`perl -pi`, an inline interpreter): the shell check reads redirects and a list of write commands, a class and not a complete set.
 
-These limits, with the probe cases that measured them, are in [opencode-parity.md](opencode-parity.md) and [opencode-probe.md](opencode-probe.md). Case P9 shows that the `shell.create.before` hook can put the session id into a shell call's environment; the shim also sets `AGENTCTL_RUNTIME_HOST` there through its `shell.hook`.
+Code Mode `execute` is covered, with one limit that is a property of OpenCode: `execute` itself reaches no shell, and the tool hook sees the inner calls it makes (probe case E3, path `root:execute-inner`), so those inner calls are judged like any other tool call. See [integrations/opencode/README.md](../../integrations/opencode/README.md).
+
+These limits, with the probe cases that measured them, are in [opencode-parity.md](opencode-parity.md) and [opencode-probe.md](opencode-probe.md). Case P9 shows that the `shell.create.before` hook can put the session id into a shell call's environment. The shim's `shell.hook` does one thing in that environment: it sets `AGENTCTL_RUNTIME_HOST`; it does not judge the call.
 
 ## Where cost goes
 

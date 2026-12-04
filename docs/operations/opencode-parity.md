@@ -4,7 +4,7 @@ Difficulty removed: Claude Code wires a hook by event, matcher and script, and O
 
 ## The table
 
-`integrations/opencode/parity.toml` is the Core layer's table. It opens with the probe tables copied from the pinned mechanisms record (`probe_paths` and `probe_mechanisms`) and then has one `[[row]]` per row of the installer's `DESIRED` list in `scripts/install-reminder-hooks.sh`. A row repeats the hook as the layer wires it, says in `difficulty` what goes wrong on the host if the hook is lost, names the OpenCode mechanism that carries it (`tool.execute.before`, `tool.execute.after`, `session.prompt`, `session.created`, `session.deleted`, `experimental.idle`, `permission.evaluate`, `child-session idle` or `none`) and lists the probe paths that mechanism covers.
+`integrations/opencode/parity.toml` is the Core layer's table. It opens with the probe tables copied from the pinned mechanisms record (`probe_paths` and `probe_mechanisms`) and then has one `[[row]]` per row of the installer's `DESIRED` list in `scripts/install-reminder-hooks.sh`. A row repeats the hook as the layer wires it, says in `difficulty` what goes wrong on the host if the hook is lost, names the OpenCode mechanism that carries it (`tool.execute.before`, `tool.execute.after`, `session.prompt`, `session.created`, `session.deleted`, `session.execution.succeeded`, `experimental.idle`, `permission.evaluate`, `child-session idle` or `none`) and lists the probe paths that mechanism covers.
 
 A hook is **denying** when its event can refuse a call (`PreToolUse`, `PermissionRequest`), whatever the script does. Only a non-denying row may be exempt, with a `reason` and the gap it covers (`covers_gap`).
 
@@ -31,4 +31,4 @@ The Core table covers Core's hooks. A Team or Personal layer that wires its own 
 
 1. Run the probe against the installed binary and pin the passing mechanisms record ([opencode-probe.md](opencode-probe.md)).
 2. Replace the two probe blocks with the output of `hook-parity.py probe-header`.
-3. Add or remove rows to match the installer, then run `check --layer core --strict` and the tests; a test fails when the header differs from the pinned record.
+3. Add or remove rows to match the installer, then run `check --layer core --strict` and the tests; `test_probe_paths_match_record` in `scripts/tests/test_hook_parity.py` fails when the header differs from the pinned record (it skips on a machine with no pinned record).

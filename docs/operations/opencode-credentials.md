@@ -9,7 +9,7 @@ Difficulty removed: the OpenCode host needs a model provider and an API key, and
 | `opencode-provider` | a table `{id, base_url}` naming the model provider | `AGENT_OPENCODE_PROVIDER`, as JSON |
 | `opencode-model-low`, `opencode-model-medium`, `opencode-model-high` | the `<provider>/<model>` used for each model tier | `AGENT_OPENCODE_MODEL_LOW`, `_MEDIUM`, `_HIGH` |
 | `opencode-credential-env` | the name of the environment variable that holds the API key (the name, not the key) | `AGENT_OPENCODE_CREDENTIAL_ENV` |
-| `opencode-credential-file` | the path of a file that holds the API key; the file must be mode 0600 | none: read from the file only |
+| `opencode-credential-file` | the path of a file that holds the API key; the launch requires mode 0600 | none: read from the file only |
 
 A setting is looked up in the environment first and then in the file; the first source that holds it wins. The file is `opencode.local.toml` directly under the agent home. Nothing else is read: a file of that name in a repository, in memory or in the working directory is ignored, so a credential left there does nothing and is never copied.
 
@@ -19,13 +19,18 @@ A setting is looked up in the environment first and then in the file; the first 
 
 The key is named by a variable (`opencode-credential-env`) or kept in a 0600 file (`opencode-credential-file`). It stays in the environment or in that file and is never in the repository, never in a generated config and never in a log. The generated OpenCode config refers to the key by name, and the launch's output replaces the server password with a placeholder.
 
-When no `opencode-provider` is set, the launch reads the `provider` block of the user's own OpenCode config, read only. If that block holds an API key by value, the launch refuses and names `opencode-credential-env` and `opencode-credential-file` instead.
+When no `opencode-provider` is set, the launch reads the `provider` block of the user's own OpenCode config, read only. If that block holds an API key by value, the launch refuses and names `opencode-credential-env` and `opencode-credential-file` instead. Only the launch makes this check: the spawn preflight does not look for a literal key.
 
 Limit: the check reads only `apiKey` and `api_key`. A secret written literally into a provider's `headers`, or any other field, is not detected and would be copied into the generated config. Name such a value with `{env:NAME}` or `{file:PATH}`.
 
 ## What the launch and a spawn refuse
 
-Both refuse with a named reason and never fall back to another host: no provider, no credentials, and (for a spawn) no model. Pass `--model <provider>/<model>` to a spawn or set `opencode-model-<tier>`. The reasons are listed in [opencode-defects.md](opencode-defects.md).
+Both refuse with a named reason and never fall back to another host: no provider, no credentials, and (for a spawn) no model. The two check the credential differently:
+
+- **Launch:** the variable named by `opencode-credential-env` must be set, or the file named by `opencode-credential-file` must be readable, be mode 0600 and be one of the paths the gates deny. A file that is not on that list is refused with the instruction to name it in `opencode.local.toml`. The launch also refuses a provider block that holds a literal key.
+- **Spawn:** the variable must be set, or the file must be readable. It checks neither the mode nor the gates' deny list, and it does not look for a literal key.
+
+Pass `--model <provider>/<model>` to a spawn or set `opencode-model-<tier>`. The reasons are listed in [opencode-defects.md](opencode-defects.md).
 
 ## Minimal example
 

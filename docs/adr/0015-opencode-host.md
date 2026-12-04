@@ -30,5 +30,5 @@ The hypothesis that failed first was a prose rule ("the OpenCode user must keep 
 
 - The Claude Code host keeps working unchanged; the OpenCode host adds the shim, the launcher and the probe suite.
 - Upgrading OpenCode is a deliberate act: run the probe suite, pin the new passing records, refresh the parity table.
-- Open limits are written down, not hidden: a shell command a user runs from the interface (`!`) is not bound to an engine session, a program that writes by its own logic escapes the shell write check, and a spawn whose cost the store does not report adds nothing to the booked spend. Details are in the operations pages above.
+- Open limits are written down, not hidden: a shell command a user runs from the interface (`!`) is not bound to an engine session, a program that writes by its own logic escapes the shell write check, and a spawn whose cost the store does not report is left out of the booked spend and counted as unpriced, never as zero. Details are in the operations pages above.
 - Assumption: the pinned record's measurements hold for the pinned binary only; a different binary invalidates them, which is why the launch checks the version.
