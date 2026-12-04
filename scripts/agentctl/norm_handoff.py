@@ -530,9 +530,46 @@ def write_child_session(
     """Record the engine session, spawn workdir and spawn kind of the linked child last spawned
     for `(parent_session, stage_index)`, replacing any earlier record (temp file + rename). The
     kind is what a later spawn reads to tell a session another kind started from its own."""
-    final = child_session_path(state_root, parent_session, stage_index)
+    return _write_session_record(
+        child_session_path(state_root, parent_session, stage_index),
+        {"session": session, "workdir": workdir, **({"kind": kind} if kind else {})})
+
+
+def leaving_session_path(state_root: Path | str, parent_session: str, stage_index: int, session: str) -> Path:
+    return Path(state_root) / CHILD_SESSIONS_DIRNAME / (
+        f"{safe_session_id(parent_session)}-{stage_index}-leaving-{safe_session_id(session)}.json")
+
+
+def write_leaving_session(
+    state_root: Path | str, parent_session: str, stage_index: int, *, session: str, workdir: str,
+    kind: "str | None" = None,
+) -> Path:
+    """Record a linked child spawned for the stage that does not take the stage's child record
+    (`FRESH_LEAVING`: a review, a consult), under a file of its own per session. It authorizes
+    the adoption of the spawn's handoff by that session (`child_session_names`) and nothing
+    else: no spawn resumes from it, and the record the executor's re-dispatch resumes from is
+    not touched."""
+    return _write_session_record(
+        leaving_session_path(state_root, parent_session, stage_index, session),
+        {"session": session, "workdir": workdir, **({"kind": kind} if kind else {})})
+
+
+def child_session_names(state_root: Path | str, parent_session: str, stage_index: int, session: str) -> bool:
+    """Whether the spawner wrote a record for `session` as a linked child of the stage: the
+    stage's child record names it, or it has a record of its own as a leaving spawn."""
+    record = read_child_session(state_root, parent_session, stage_index)
+    if record is not None and record["session"] == session:
+        return True
+    try:
+        leaving = json.loads(
+            leaving_session_path(state_root, parent_session, stage_index, session).read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return False
+    return isinstance(leaving, dict) and leaving.get("session") == session
+
+
+def _write_session_record(final: Path, body: dict) -> Path:
     final.parent.mkdir(parents=True, exist_ok=True)
-    body = {"session": session, "workdir": workdir, **({"kind": kind} if kind else {})}
     payload = json.dumps(body, sort_keys=True) + "\n"
     fd, tmp = tempfile.mkstemp(dir=final.parent, prefix=".child-session-", suffix=".tmp")
     try:

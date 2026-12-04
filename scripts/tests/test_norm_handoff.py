@@ -21,7 +21,7 @@ from pathlib import Path
 
 import pytest
 
-from agentctl import cli, task_accumulator
+from agentctl import cli, norm_handoff, task_accumulator
 from agentctl.cli_common import _utcnow
 from conftest import spawn_handoff
 from agentctl import state as state_module
@@ -574,3 +574,16 @@ def test_a_child_linked_under_its_parents_task_is_separated_at_its_next_adoption
     assert legacy.task_id == separated, "the separation is not idempotent"
     separations = [e for e in legacy.history if e["event"] == "task_separated_from_parent"]
     assert len(separations) == 1
+
+
+def test_a_leaving_session_is_named_without_touching_the_stage_record(tmp_path):
+    norm_handoff.write_child_session(tmp_path, "parent", 3, session="exec", workdir="/w", kind="developer")
+    norm_handoff.write_leaving_session(tmp_path, "parent", 3, session="rev", workdir="/w", kind="thinker")
+    assert norm_handoff.read_child_session(tmp_path, "parent", 3)["session"] == "exec", (
+        "BEHAVIOUR: a leaving spawn's record replaced the stage's child record")
+    assert norm_handoff.child_session_names(tmp_path, "parent", 3, "rev"), (
+        "BEHAVIOUR: a leaving spawn's session is not named, so its handoff cannot be adopted")
+    assert norm_handoff.child_session_names(tmp_path, "parent", 3, "exec")
+    assert not norm_handoff.child_session_names(tmp_path, "parent", 3, "other")
+    assert not norm_handoff.child_session_names(tmp_path, "parent", 4, "rev"), (
+        "a leaving record names the session for its own stage only")

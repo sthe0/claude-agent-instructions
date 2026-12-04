@@ -348,6 +348,10 @@ def test_which_session_a_spawn_of_each_kind_takes_and_what_the_record_keeps(
             f"BEHAVIOUR: the last spawn of {kinds} resumed a session: {last.session_args()}")
         assert seen.count(last.option("--session-id")) == 1, (
             f"BEHAVIOUR: {kinds} reused a session id: {seen}")
+    for session in seen:
+        assert norm_handoff.child_session_names(_state_dir(home), PARENT, STAGE, session), (
+            f"BEHAVIOUR: no spawner-written record names the session {session} in {kinds}, so "
+            "the engine would not adopt the handoff it was spawned with")
     if record_names is None:
         assert not _record_path(home).exists(), "BEHAVIOUR: a review wrote the stage's record"
     else:

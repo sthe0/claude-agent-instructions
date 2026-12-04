@@ -4017,9 +4017,13 @@ def _main(argv: list[str] | None, prompt_only: bool) -> "int | str":
             child_settings = settings_for(False)
             if child_settings is None:
                 return 2
-    if child_linked and not args.dry_run and not leaves_started_child:
+    if child_linked and not args.dry_run:
+        # A spawn that leaves the stage's record (a review, a consult) still needs its own
+        # session named for the engine to adopt its handoff; it gets a record of its own.
+        write_record = (norm_handoff.write_leaving_session if leaves_started_child
+                        else norm_handoff.write_child_session)
         try:
-            norm_handoff.write_child_session(
+            write_record(
                 handoff_store.root, args.session, args.stage_index,
                 session=own_session, workdir=workdir, kind=args.kind,
             )

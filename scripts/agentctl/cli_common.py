@@ -1865,8 +1865,8 @@ def _handoff_spawn_refusal(state: SessionState, adopted: dict, store: StateStore
     directory = (Path(root) / norm_handoff.HANDOFF_DIRNAME).absolute()
     if Path(adopted["handoff"]).absolute().parent != directory:
         return f"handoff file is not under {directory}"
-    record = norm_handoff.read_child_session(root, adopted["parent_session"], adopted["stage_index"])
-    if record is None or record["session"] != state.session_id:
+    if not norm_handoff.child_session_names(
+            root, adopted["parent_session"], adopted["stage_index"], state.session_id):
         return "no spawner-written child-session record names this session"
     return None
 
