@@ -24,7 +24,7 @@ BRIDGE = SCRIPTS / "opencode-gate-bridge.py"
 SHIM_DIR = REPO / "integrations" / "opencode" / "plugin"
 FIXTURES = Path(__file__).resolve().parent / "fixtures" / "opencode_events"
 START_REF = "refs/cognition-opencode/stage-6-start"
-TRUNK_REF = "origin/main"
+DONE_REF = "refs/cognition-opencode/stage-6-done"
 STATE_TOKEN = "@STATE@"
 NODE = shutil.which("node")
 
@@ -2712,35 +2712,55 @@ def test_adapter_record_a6_holds():
 
 # --- guards on what this stage may not change --------------------------------------------------------
 
+def _git_lines(repo, *args):
+    return subprocess.run(["git", "-C", str(repo), *args], capture_output=True, text=True,
+                          check=True).stdout.split()
+
+
+def _ref_is_set(repo, ref):
+    return subprocess.run(["git", "-C", str(repo), "rev-parse", "-q", "--verify", ref], capture_output=True,
+                          text=True).returncode == 0
+
+
+def _stage_changes(repo, start_ref, done_ref):
+    """Paths the stage changed: ``start_ref..done_ref`` once the stage is closed, so later commits and
+    trunk merges stay out; the working tree against ``start_ref`` while it is open. ``None`` where
+    ``start_ref`` is not set."""
+    if not _ref_is_set(repo, start_ref):
+        return None
+    if _ref_is_set(repo, done_ref):
+        return set(_git_lines(repo, "diff", "--name-only", start_ref, done_ref))
+    return (set(_git_lines(repo, "diff", "--name-only", start_ref))
+            | set(_git_lines(repo, "ls-files", "--others", "--exclude-standard")))
+
+
 def _changed_since_start():
-    probe = subprocess.run(["git", "-C", str(REPO), "rev-parse", "-q", "--verify", START_REF],
-                           capture_output=True, text=True)
-    if probe.returncode != 0:
+    changed = _stage_changes(REPO, START_REF, DONE_REF)
+    if changed is None:
         pytest.skip(f"{START_REF} is not set in this checkout")
-    tracked = subprocess.run(["git", "-C", str(REPO), "diff", "--name-only", START_REF], capture_output=True,
-                             text=True, check=True).stdout.split()
-    untracked = subprocess.run(["git", "-C", str(REPO), "ls-files", "--others", "--exclude-standard"],
-                               capture_output=True, text=True, check=True).stdout.split()
-    return _own_changes(set(tracked), _differs_from_trunk()) | set(untracked)
+    return changed
 
 
-def _differs_from_trunk():
-    """Tracked paths whose content or mode differs from ``TRUNK_REF``; ``None`` where that ref is not set."""
-    trunk = subprocess.run(["git", "-C", str(REPO), "diff", "--name-only", TRUNK_REF], capture_output=True,
-                           text=True)
-    return set(trunk.stdout.split()) if trunk.returncode == 0 else None
+def test_stage_changes_stop_at_the_stage_s_closing_ref(tmp_path):
+    def git(*args):
+        subprocess.run(["git", "-C", str(tmp_path), "-c", "user.name=t", "-c", "user.email=t@example.invalid",
+                        *args], capture_output=True, text=True, check=True)
 
+    def commit(name):
+        (tmp_path / name).write_text(name)
+        git("add", name)
+        git("commit", "-q", "-m", name)
 
-def _own_changes(changed, differs_from_trunk):
-    """A path that changed since the stage's start but equals the trunk came in with a trunk merge."""
-    return changed if differs_from_trunk is None else changed & differs_from_trunk
-
-
-def test_a_change_that_came_with_a_trunk_merge_is_not_the_stage_s_own():
-    changed = {"scripts/hook-merged.py", "scripts/hook-edited.py"}
-    assert _own_changes(changed, {"scripts/hook-edited.py", "docs/other.md"}) == {"scripts/hook-edited.py"}
-    assert _own_changes(changed, set()) == set()
-    assert _own_changes(changed, None) == changed
+    git("init", "-q")
+    commit("before")
+    assert _stage_changes(tmp_path, "refs/t/start", "refs/t/done") is None
+    git("update-ref", "refs/t/start", "HEAD")
+    commit("in-stage")
+    (tmp_path / "untracked").write_text("x")
+    assert _stage_changes(tmp_path, "refs/t/start", "refs/t/done") == {"in-stage", "untracked"}
+    git("update-ref", "refs/t/done", "HEAD")
+    commit("after-stage")
+    assert _stage_changes(tmp_path, "refs/t/start", "refs/t/done") == {"in-stage"}
 
 
 def test_no_hook_script_or_claude_wiring_changed():
