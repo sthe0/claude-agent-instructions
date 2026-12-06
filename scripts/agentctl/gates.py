@@ -33,6 +33,7 @@ compose to: an unavailable judge stalls the pass safely instead of waving it thr
 from __future__ import annotations
 
 import copy
+import datetime as dt
 import hashlib
 import json
 import os
@@ -1228,6 +1229,39 @@ def escalation_counterpart(parent_state: SessionState, child_uid: str,
     if any(holds(r) for r in with_descendants([*below, *parent_state.closed_difficulties])):
         return ESCALATION_CLOSED
     return None
+
+
+def escalations_filed_since(parent_state: SessionState, child: SessionState,
+                            since: float) -> list[dict]:
+    """The `child` escalations routed to `parent_state`'s session whose first routing
+    (`filed_at`) falls no earlier than the whole second `since` falls in, each with whether
+    `parent_state` holds a counterpart (`adopted`, and `counterpart` as
+    `escalation_counterpart` gives it). Only the top-level records are read
+    (`escalation_records`), closed ones included, whatever norm they were routed against; a
+    record without a filing time is read as older than any run and is not listed. A child
+    whose parent link names another session lists nothing."""
+    if (child.parent_link or {}).get("parent_session") != parent_state.session_id:
+        return []
+    floor = int(since)
+    filed: list[dict] = []
+    for rec in escalation_records(child):
+        link = rec_field(rec, "escalated_to") or {}
+        stamp = rec_field(rec, "filed_at") or ""
+        if link.get("parent_session") != parent_state.session_id or not stamp:
+            continue
+        try:
+            second = int(dt.datetime.fromisoformat(stamp).timestamp())
+        except ValueError:
+            continue
+        if second < floor:
+            continue
+        uid = rec_field(rec, "uid")
+        counterpart = escalation_counterpart(parent_state, uid, child.session_id)
+        filed.append({"child_session": child.session_id, "child_uid": uid, "filed_at": stamp,
+                      "stage_index": link.get("stage_index"),
+                      "norm_digest": link.get("norm_digest"),
+                      "adopted": counterpart is not None, "counterpart": counterpart})
+    return filed
 
 
 def escalation_status(child_difficulty, parent_state: SessionState | None,

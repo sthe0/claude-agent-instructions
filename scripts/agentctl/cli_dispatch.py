@@ -157,6 +157,7 @@ def _is_recursion_refusal(result) -> bool:
     )
 
 
+NAMED_ESCALATIONS_KEY = "child_escalations_filed"
 _CHILD_OUTSIDE_PROJECT_EXIT = 2
 
 
@@ -1333,10 +1334,40 @@ def _end_child_run(store: StateStore, state: SessionState, run: dict,
 
 def cmd_dispatch(args, *, store: StateStore, runner: Runner | None = None,
                  perm_checker=None, method_runner=None) -> Directive:
+    launch: dict = {}
     directive = _dispatch(args, store=store, runner=runner, perm_checker=perm_checker,
-                          method_runner=method_runner)
+                          method_runner=method_runner, launch=launch)
+    _name_filed_escalations(directive, args.session, store, launch)
     judge_on_parent(args.session, effort_segments.ACT_DESCENDANT_DISPATCH, store=store, rows=_cost_rows(args))
     return directive
+
+
+def _name_filed_escalations(directive: Directive, parent_id: str, store: StateStore,
+                            launch: dict) -> None:
+    """Name in `directive`, for any return marker, the escalation records the child this
+    dispatch launched filed no earlier than the start of the run this dispatch opened. The
+    start and the launched child's session were noted by `_dispatch` as they happened (the
+    run itself may have been dropped since, as a resumed child's is); with no run opened,
+    or no child session the launch reported, nothing is named and nothing changes. The
+    records are read from the stored state after the dispatch's own routing, so one the
+    norm-mismatch route adopted shows as adopted. Names only: nothing is refused."""
+    child_id = launch.get("child_session")
+    if "run_started" not in launch or not child_id or child_id == parent_id:
+        return
+    try:
+        parent, child = store.load(parent_id), store.load(child_id)
+    except (OSError, ValueError, KeyError, TypeError, AttributeError):
+        return
+    if parent is None or child is None:
+        return
+    filed = gates.escalations_filed_since(parent, child, launch["run_started"])
+    directive.data[NAMED_ESCALATIONS_KEY] = filed
+    if filed:
+        listed = "; ".join(
+            f"{r['child_uid']} (filed {r['filed_at']}, "
+            f"{'adopted by this session' if r['adopted'] else 'not adopted by this session'})"
+            for r in filed)
+        directive.detail += f" -- escalation records the child filed in this run: {listed}"
 
 
 def _unread_brief_refusal(state, stage, doc, unread, by: str) -> Directive | None:
@@ -1420,7 +1451,11 @@ def _stage_approval_refusal(state, store, stage, *, subplan_only: bool,
 
 
 def _dispatch(args, *, store: StateStore, runner: Runner | None = None,
-              perm_checker=None, method_runner=None) -> Directive:
+              perm_checker=None, method_runner=None, launch: dict | None = None) -> Directive:
+    """`launch`, when given, receives what `cmd_dispatch` needs after the return and cannot
+    read back from the state: `run_started` (the start of the run this dispatch opened,
+    set only when it opened one) and `child_session` (the session the launch reported)."""
+    launch = {} if launch is None else launch
     state = _require(store, args.session)
     _fire_refusal = _judge_and_refuse(state, store, args, effort_segments.ACT_DISPATCH, "dispatch")
     if _fire_refusal is not None:
@@ -1523,6 +1558,8 @@ def _dispatch(args, *, store: StateStore, runner: Runner | None = None,
         sub_plan.set_planning_mark(state, stage.index, subplan_only)
     child_run = None if dry_run else _begin_child_run(store, state, stage,
                                                       planning_only=subplan_only)
+    if child_run is not None:
+        launch["run_started"] = child_run["started"]
     result = None
     try:
         result = dispatch_stage(
@@ -1551,7 +1588,8 @@ def _dispatch(args, *, store: StateStore, runner: Runner | None = None,
                 _carry_hook_stamps(store, state)
         else:
             transcript = _parse_transcript_path(getattr(result, "stderr", "") or "")
-            _end_child_run(store, state, child_run, Path(transcript).stem if transcript else None)
+            launch["child_session"] = Path(transcript).stem if transcript else None
+            _end_child_run(store, state, child_run, launch["child_session"])
     if dry_run:
         # #10: a dry-run is a pure preview — no event log, no state save, no
         # marker routing. The echoed command is the whole result.

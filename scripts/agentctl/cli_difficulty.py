@@ -23,6 +23,7 @@ from .state import (
     SessionState,
 )
 from .store import StateStore
+import datetime as dt
 import os
 import subprocess
 from dataclasses import asdict
@@ -30,6 +31,7 @@ from lib import config_root
 from lib.telemetry import cause as cause_lib
 from .cli_common import (
     REPO_ROOT,
+    _utcnow,
     live,
     _open_difficulty,
     _difficulty_cap_directive,
@@ -59,6 +61,25 @@ def _escalation_link(difficulty, parent_link: dict | None) -> dict:
     return {"parent_session": parent_link["parent_session"],
             "stage_index": parent_link["stage_index"],
             "norm_digest": parent_norm["baseline"]}
+
+
+def _filing_time() -> str:
+    return dt.datetime.fromtimestamp(_utcnow(), dt.timezone.utc).isoformat(timespec="seconds")
+
+
+def _stamp_first_routing(difficulty, filed_at: str | None = None) -> None:
+    """Date `difficulty` when it carries an escalation link and no date yet. The date is
+    the first routing's and is never rewritten -- not by a later critique, not by a nested
+    close, and not when a write empties the link (the date stays, the link goes)."""
+    if difficulty.escalated_to and not difficulty.filed_at:
+        difficulty.filed_at = filed_at or _filing_time()
+
+
+def _earliest_filing(records) -> str | None:
+    """The earliest `filed_at` among the dated `records` and everything filed under them."""
+    dated = [(dt.datetime.fromisoformat(r.filed_at), r.filed_at)
+             for r in gates.with_descendants(records) if r.filed_at]
+    return min(dated)[1] if dated else None
 
 
 def _release_reflection_open(state: SessionState) -> bool:
@@ -430,6 +451,7 @@ def cmd_critique(args, *, store: StateStore, runner: Runner | None = None) -> Di
     state.difficulty.norm_targets = (
         [t for t in snapshots if t["target"] not in held] + inherited)
     state.difficulty.escalated_to = _escalation_link(state.difficulty, state.parent_link)
+    _stamp_first_routing(state.difficulty)
     state.difficulty.critique = Critique(
         functional_ground=args.functional_ground,
         replanning_task=args.replanning_task,
@@ -613,6 +635,7 @@ def cmd_difficulty_close(args, *, store: StateStore, runner: Runner | None = Non
     # A parent-kind target moved onto `parent` is the child's escalation, now carried by
     # the record the child session will return REPLAN from: it needs the typed link too.
     parent.escalated_to = _escalation_link(parent, state.parent_link)
+    _stamp_first_routing(parent, _earliest_filing([closed, *parent.children]))
     parent.children.append(closed)
     state.difficulty = parent
     state.log("difficulty_close", uid=closed.uid, parent_uid=parent.uid, level=closed.level,

@@ -722,6 +722,12 @@ class Difficulty:
     # on a record that is no escalation and on every record written before schema 54.
     escalated_to: dict = field(default_factory=dict)
     escalated_from: dict = field(default_factory=dict)
+    # When the record was first routed to the parent (ISO-8601 UTC, whole seconds), kept apart
+    # from `escalated_to` so a write that empties the link does not lose the date. Empty on a
+    # record never routed and on one routed before this field existed; such a record is read as
+    # older than any run. No SCHEMA_VERSION bump: an absent key loads as "" and an older engine
+    # ignores the key.
+    filed_at: str = ""
     # The structured cause stated at critique (lib/telemetry/cause.py): cause_category,
     # machinery_induced, mechanism, functional_place, cause_note and the table version of each
     # enumerated field. Kept on the record, not inside `Critique`, for the reason of norm_targets;
@@ -762,6 +768,7 @@ class Difficulty:
             normalization_waiver=d.get("normalization_waiver"),
             escalated_to=dict(d.get("escalated_to") or {}),
             escalated_from=dict(d.get("escalated_from") or {}),
+            filed_at=str(d.get("filed_at") or ""),
             cause=dict(d.get("cause") or {}),
             met_in=difficulty_phase.phase_of(d.get("met_in")),
             # A record written before schema 48 carries no identity: it becomes a level-0
