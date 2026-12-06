@@ -1,36 +1,49 @@
 """The child start: when a linked child entered execution, with what link state, and what the
 planning before that entry cost.
 
-A dispatch records a run of the child in the parent's `effort_child_runs`. The run now carries
-the child's execution entry (the timestamp of its first `start_approved` / `next_stage` event),
-the link flags at dispatch, and the plan submissions and review pairs the child's history holds
-before that entry. A dispatch made with the child-contour switch off leaves a kept run of its
-own that adds no minutes. `agent-report.py child_start` prints, per child, those records beside
-the tool calls (counted at import from the transcript events dated before the entry) and the
-child's parent-accounting cost split at the entry, and attributes the planning-time sub-plan
-building and review cost per stage.
+A dispatch records a run of the child in the parent's `effort_child_runs`. The run carries the
+child's execution entry (the timestamp of its first `start_approved` / `next_stage` event), the
+link flags at dispatch, and the accepted plan submissions and review pairs the child's history
+holds before that entry. A dispatch that leaves no linked child of its own (the contour switch
+off, an unlinked spawn, a resumed session an earlier run holds) leaves a kept run marked
+`no_linked_child`, closed where it began: it adds no minutes, is never a child's effort, and is
+listed apart in the report. `agent-report.py child_start` prints, per child, those records beside
+the tool calls (the `tool_use` blocks of the child's transcript, cut at the entry) and the
+child's parent-accounting cost prorated by time at the entry, and, per sub-plan record, the
+planning cost -- every figure with the budget it measures.
 
-Fixtures are real: sessions in a `FileStateStore`, dispatches through `cmd_dispatch` with a fake
-runner, the importer over a generated transcript, the report through its entry point. The two
-sides of each cut -- before and after the entry, kept and dropped -- are asserted separately.
+Fixtures are library-written: sessions saved through a `FileStateStore`, dispatches through
+`cmd_dispatch` with a fake runner, the report through its `agent-report.py` entry point.
+Both sides of each cut -- before and after the entry, kept and listed -- are asserted
+separately.
 """
 from __future__ import annotations
 
+import copy
 import datetime as dt
+import importlib.util
 import json
+from pathlib import Path
 
 import pytest
 
-from agentctl import cli, effort, state as state_mod
+from agentctl import child_runs, child_start, cli, effort, effort_segments, state as state_mod
 from agentctl.dispatch import RunResult
 from agentctl.store import FileStateStore
+from lib import config_root
+from lib.agent_report import child_start as report
+from lib.agent_report.common import parse_ts_utc
 from order_agreement_mutants import mutant  # noqa: F401  (autouse: plants ORDER_AGREEMENT_MUTANT)
+from telemetry_import_support import world  # noqa: F401  (world: the fixture)
+from telemetry_live_support import query
 from test_escalation_closure import (  # noqa: F401  (fixtures_dir: the fixture the helpers read)
     CHILD, PARENT, _child, _executing, fixtures_dir, ns,
 )
 
 DONE = "COMPLETED: the stage is done\n"
 ENTRY_TS = "2026-03-01T10:00:07+00:00"
+SCRIPTS = Path(__file__).resolve().parent.parent
+RUN_START = 1_767_225_600.0  # 2026-01-01T00:00:00Z
 
 
 def _history_of(store, session):
@@ -54,15 +67,25 @@ def _linked_run(store, fixtures_dir, tmp_path, monkeypatch):
 
 
 def _stamp_child(store, events):
-    """Give the child's history `events` appended at the positions and times a real run would
-    have left (the commands that write them need the whole review machinery; what they leave
-    in the history is one dated event each)."""
+    """Give the child's history `events` inserted at the positions (relative to its entry) a
+    real run would have left them (the commands that write them need the whole review
+    machinery; what they leave in the history is one dated event each)."""
     child = store.load(CHILD)
     entry = next(i for i, e in enumerate(child.history) if e["event"] == "next_stage")
     for position, event in events:
         child.history.insert(entry + position, dict(event))
     store.save(child)
 
+
+def _never_entered_child(store):
+    store.save(state_mod.SessionState(
+        session_id=CHILD, task_id="t", recursion_depth=1,
+        parent_link={"parent_session": PARENT, "stage_index": 1,
+                     "created_at": "2026-01-01T00:00:00+00:00"},
+        history=[{"event": "start", "ts": ENTRY_TS}]))
+
+
+# --- the record a dispatch leaves ----------------------------------------------------------------
 
 def test_a_linked_run_records_the_childs_execution_entry(store, fixtures_dir, tmp_path, monkeypatch):
     run = _linked_run(store, fixtures_dir, tmp_path, monkeypatch)
@@ -76,16 +99,13 @@ def test_a_linked_run_records_the_link_flags_at_dispatch(store, fixtures_dir, tm
     assert run.get("link_flags") == {
         "linking_enabled": True, "planning_only": False, "approved_subplan": False,
         "linked": True}, f"BEHAVIOUR: link flags are {run.get('link_flags')!r}"
+    assert not child_start.is_kept_run(run)
 
 
 def test_a_child_that_never_entered_execution_has_no_entry_and_its_runs_flag_says_so(
         store, fixtures_dir, tmp_path, monkeypatch):
     _executing(store, PARENT, fixtures_dir)
-    store.save(state_mod.SessionState(
-        session_id=CHILD, task_id="t", recursion_depth=1,
-        parent_link={"parent_session": PARENT, "stage_index": 1,
-                     "created_at": "2026-01-01T00:00:00+00:00"},
-        history=[{"event": "start", "ts": ENTRY_TS}]))
+    _never_entered_child(store)
     _dispatch_returning(store)
     run = store.load(PARENT).effort_child_runs[0]
     assert run["child_session"] == CHILD
@@ -112,6 +132,27 @@ def test_counts_are_cut_at_the_entry_not_taken_over_the_whole_history(
         f"BEHAVIOUR: start counts are {counts!r}")
 
 
+def test_a_refused_submission_and_a_review_that_is_no_pair_are_not_counted(
+        store, fixtures_dir, tmp_path, monkeypatch):
+    _executing(store, PARENT, fixtures_dir)
+    _child(store, fixtures_dir, tmp_path, monkeypatch)
+    accepted = {"event": "submit_plan", "plan": "p", "verified": True, "ts": ENTRY_TS}
+    refused = {"event": "submit_plan", "plan": "p", "verified": False, "ts": ENTRY_TS}
+    whole = {"event": "plan_review", "scope": "whole", "ts": ENTRY_TS}
+    pair = {"event": "plan_review", "scope": "topo:1->2", "ts": ENTRY_TS}
+    _stamp_child(store, [(0, accepted), (0, refused), (0, refused), (0, whole), (0, pair)])
+    _dispatch_returning(store)
+    counts = store.load(PARENT).effort_child_runs[0]["start_counts"]
+    assert counts["review_pairs"] == 1, f"BEHAVIOUR: a whole-plan review counted as a pair ({counts!r})"
+    child = store.load(CHILD)
+    entry = next(i for i, e in enumerate(child.history) if e["event"] == "next_stage")
+    held = sum(e["event"] == "submit_plan" and e.get("verified") is not False for e in child.history[:entry])
+    assert held >= 1 and counts["plan_submissions"] == held, (
+        f"BEHAVIOUR: submissions counted {counts['plan_submissions']}, accepted ones are {held}")
+
+
+# --- a dispatch that leaves no linked child: kept, marked, never a child's effort ------------------
+
 def test_a_run_dispatched_with_the_switch_off_is_kept_and_adds_no_minutes(
         store, fixtures_dir, tmp_path, monkeypatch):
     _linked_run(store, fixtures_dir, tmp_path, monkeypatch)
@@ -124,6 +165,7 @@ def test_a_run_dispatched_with_the_switch_off_is_kept_and_adds_no_minutes(
     assert off["child_session"] is None and off["ended"] == off["started"]
     assert off["link_flags"] == {"linking_enabled": False, "planning_only": False,
                                  "approved_subplan": False, "linked": False}
+    assert child_start.is_kept_run(off)
     assert store.load(PARENT).effort_actuals.get(effort.ACTUAL_MINUTES_KEY) == minutes_before
     later = dt.datetime.now().timestamp() + 600
     parent = store.load(PARENT)
@@ -132,7 +174,7 @@ def test_a_run_dispatched_with_the_switch_off_is_kept_and_adds_no_minutes(
     assert with_off == pytest.approx(effort.child_run_minutes(parent, later))
 
 
-def test_a_linked_dispatch_whose_spawn_made_no_child_is_still_dropped_with_its_gap_booked(
+def test_a_linked_dispatch_whose_spawn_made_no_child_is_kept_marked_with_its_gap_booked(
         store, fixtures_dir, tmp_path, monkeypatch):
     _executing(store, PARENT, fixtures_dir)
     parent = store.load(PARENT)
@@ -148,21 +190,63 @@ def test_a_linked_dispatch_whose_spawn_made_no_child_is_still_dropped_with_its_g
     cli.cmd_dispatch(ns(session=PARENT, budget="medium", complexity="medium", dry_run=False),
                      store=store, runner=runner)
     after = store.load(PARENT)
-    assert after.effort_child_runs == []
+    [kept] = after.effort_child_runs
+    assert child_start.is_kept_run(kept), f"BEHAVIOUR: the run left is {kept!r}"
+    assert kept["child_session"] is None and kept["ended"] == kept["started"]
+    assert kept["link_flags"]["linked"] is False and kept["link_flags"]["linking_enabled"] is True
     assert after.effort_actuals[effort.ACTUAL_MINUTES_KEY] == pytest.approx(4.0)
 
 
-# --- the report: tool calls, cost split at the entry, planning cost per stage -------------------
+def test_a_dispatch_resuming_a_session_an_earlier_run_holds_refreshes_that_runs_start_record(
+        store, fixtures_dir, tmp_path, monkeypatch):
+    _executing(store, PARENT, fixtures_dir)
+    _never_entered_child(store)
+    _dispatch_returning(store)
+    first = store.load(PARENT).effort_child_runs[0]
+    assert first["child_session"] == CHILD and first["execution_entry"] is None
+    child = store.load(CHILD)
+    child.history.append({"event": "next_stage", "ts": ENTRY_TS})
+    store.save(child)
 
-import importlib.util  # noqa: E402
-from pathlib import Path  # noqa: E402
+    _dispatch_returning(store)
+    first, second = store.load(PARENT).effort_child_runs
+    assert first["execution_entry"] == ENTRY_TS, (
+        f"BEHAVIOUR: the first run's entry after the resume is {first['execution_entry']!r}")
+    assert second["child_session"] is None and second["resumed_child"] == CHILD
+    assert child_start.is_kept_run(second) and second["ended"] == second["started"]
+    assert not child_start.is_kept_run(first)
 
-from telemetry_import_support import at, reply, world  # noqa: E402,F401  (world: the fixture)
-from telemetry_live_support import query  # noqa: E402
 
-SCRIPTS = Path(__file__).resolve().parent.parent
-RUN_START = 1_767_225_600.0  # 2026-01-01T00:00:00Z, the importer fixtures' base
+def test_the_kept_run_is_never_booked_as_a_linked_childs_effort(
+        store, fixtures_dir, tmp_path, monkeypatch):
+    _executing(store, PARENT, fixtures_dir)
+    base = dt.datetime.now().timestamp()
+    linked = {"child_session": CHILD, "stage_index": 1, "started": base, "ended": base + 120,
+              "dispatcher_pid": 1, "link_flags": {"linked": True}}
+    kept = {"child_session": None, "stage_index": 1, "started": base + 60, "ended": base + 60,
+            "dispatcher_pid": 1, "link_flags": {"linked": False}}
+    child_start.kept_run(kept)
+    parent = store.load(PARENT)
+    parent.effort_child_runs = [copy.deepcopy(linked)]
+    alone = copy.deepcopy(parent)
+    parent.effort_child_runs = [copy.deepcopy(linked), copy.deepcopy(kept)]
+    now = base + 600
 
+    assert effort.child_run_minutes(parent, now) == pytest.approx(effort.child_run_minutes(alone, now))
+    assert effort.child_run_minutes(parent, now) == pytest.approx(2.0)
+
+    effort.book_child_runs(parent, now)
+    effort.book_child_runs(alone, now)
+    assert parent.effort_segments.get("child_minutes_booked") == pytest.approx(
+        alone.effort_segments.get("child_minutes_booked"))
+
+    runs = copy.deepcopy(parent.effort_child_runs)
+    child_runs.close_dead_runs(runs, store.root, PARENT, alive=lambda pid: False)
+    assert runs == parent.effort_child_runs, "BEHAVIOUR: closing dead runs touched a run"
+    assert child_runs.gap_loss_min([], kept) == 0.0
+
+
+# --- the report ---------------------------------------------------------------------------------
 
 def _agent_report():
     spec = importlib.util.spec_from_file_location("agent_report_cli", SCRIPTS / "agent-report.py")
@@ -176,52 +260,55 @@ def _report(capsys, *args):
     return json.loads(capsys.readouterr().out)
 
 
+def _iso(epoch):
+    return dt.datetime.fromtimestamp(epoch, dt.timezone.utc).isoformat(timespec="seconds")
+
+
 def _write(path, rows):
     path.write_text("".join(json.dumps(r) + "\n" for r in rows), encoding="utf-8")
     return path
 
 
 def _spawn_row(seconds, cost, *, minutes=1, stage=1, child=None, spawner=None, sha=None, kind="developer"):
-    return {"ts": at(seconds), "event": "spawn", "kind": kind, "cost_usd": cost,
+    return {"ts": _iso(RUN_START + seconds), "event": "spawn", "kind": kind, "cost_usd": cost,
             "duration_ms": minutes * 60_000, "stage_index": stage, "plan_path": "plan.toml",
             "child_session_id": child, "spawner_session": spawner, "plan_sha256": sha}
 
 
-def _tool_use(seconds, call_id, tool):
-    return reply(seconds, f"m-{call_id}", [{"type": "tool_use", "id": call_id, "name": tool, "input": {}}])
+def _tool_use(epoch, call_id, tool="Read"):
+    return {"type": "assistant", "timestamp": _iso(epoch),
+            "message": {"id": f"m-{call_id}", "content": [
+                {"type": "tool_use", "id": call_id, "name": tool, "input": {}}]}}
 
 
-def test_the_importer_records_each_tool_call_of_a_transcript_once(world):
-    two_in_one = reply(2, "two", [{"type": "tool_use", "id": "b", "name": "Edit", "input": {}},
-                                  {"type": "tool_use", "id": "c", "name": "Bash", "input": {"command": "ls"}}])
-    world.transcript("C", [_tool_use(1, "a", "Read"), two_in_one])
-    world.run(include_transcripts=True)
-    rows = query("SELECT json_extract(fields, '$.tool') FROM events WHERE session_id = ? AND kind = 'tool_call'",
-                 "C")
-    assert sorted(r[0] for r in rows) == ["Bash", "Edit", "Read"], (
-        f"BEHAVIOUR: imported tool calls are {rows!r}")
-    assert world.run(include_transcripts=True)["rows_added"] == 0
+def _save(world, session, *, runs=(), records=None, history=None, parent=None, depth=0):
+    fields = {"parent_link": parent} if parent else {}
+    FileStateStore(world.state_dir).save(state_mod.SessionState(
+        session_id=session, task_id="t", recursion_depth=depth, history=history or [],
+        effort_child_runs=list(runs), sub_plan_records=records or {}, **fields))
 
 
-def _parent_state(world, session, *, runs=(), records=None, history=None, extra=None):
-    data = {"session_id": session, "task_id": "t", "recursion_depth": 0, "history": history or [],
-            "effort_child_runs": list(runs), "sub_plan_records": records or {}, **(extra or {})}
-    (world.state_dir / f"{session}.json").write_text(json.dumps(data), encoding="utf-8")
+def _stamped(seconds_apart, count):
+    return [{"event": f"e{i}", "ts": _iso(RUN_START + i * seconds_apart)} for i in range(count)]
+
+
+FLAGS = {"linking_enabled": True, "planning_only": False, "approved_subplan": False, "linked": True}
+
+
+def _run(child, entry, *, flags=None, stage=1, counts=None):
+    return {"child_session": child, "stage_index": stage, "started": RUN_START,
+            "ended": RUN_START + 1200, "dispatcher_pid": 1, "execution_entry": entry,
+            "start_counts": counts or {"plan_submissions": 0, "review_pairs": 0},
+            "link_flags": dict(flags or FLAGS)}
 
 
 def test_the_child_start_view_prints_a_childs_counts_tool_calls_and_cost_cut_at_the_entry(
         world, tmp_path, capsys):
-    entry = at(600)
-    run = {"child_session": "C1", "stage_index": 1, "started": RUN_START, "ended": RUN_START + 1200,
-           "dispatcher_pid": 1, "execution_entry": entry,
-           "start_counts": {"plan_submissions": 2, "review_pairs": 1},
-           "link_flags": {"linking_enabled": True, "planning_only": False,
-                          "approved_subplan": False, "linked": True}}
-    _parent_state(world, "P", runs=[run])
-    world.transcript("C1", [_tool_use(100, "a", "Read"), _tool_use(200, "b", "Edit"),
-                            _tool_use(599, "c", "Bash"), _tool_use(601, "d", "Edit"),
-                            _tool_use(900, "e", "Read")])
-    world.run(include_transcripts=True)
+    entry = _iso(RUN_START + 600)
+    _save(world, "P", runs=[_run("C1", entry, counts={"plan_submissions": 2, "review_pairs": 1})])
+    world.transcript("C1", [_tool_use(RUN_START + 100, "a"), _tool_use(RUN_START + 200, "b", "Edit"),
+                            _tool_use(RUN_START + 599, "c", "Bash"), _tool_use(RUN_START + 601, "d", "Edit"),
+                            _tool_use(RUN_START + 900, "e")])
     costs = _write(tmp_path / "costs.jsonl", [_spawn_row(1200, 2.0, minutes=20, child="C1")])
     [row] = _report(capsys, "--cost-log", str(costs))["children"]
     assert (row["parent"], row["stage_index"], row["child_session"]) == ("P", 1, "C1")
@@ -230,45 +317,156 @@ def test_the_child_start_view_prints_a_childs_counts_tool_calls_and_cost_cut_at_
     assert (row["tool_calls_before_entry"], row["tool_calls_after_entry"]) == (3, 2)
     assert row["cost_before_entry_usd"] == pytest.approx(1.0)
     assert row["cost_after_entry_usd"] == pytest.approx(1.0)
+    assert row["cost_split"] == "prorated_by_time"
     assert row["link_flags"]["linked"] is True
 
 
-def test_a_child_without_tool_call_rows_or_cost_row_reports_them_as_unknown_not_zero(
+def test_a_childs_tool_calls_are_counted_although_the_session_has_live_events(
         world, tmp_path, capsys):
-    run = {"child_session": "C2", "stage_index": 1, "started": RUN_START, "ended": RUN_START + 60,
-           "dispatcher_pid": 1, "execution_entry": at(30),
-           "start_counts": {"plan_submissions": 0, "review_pairs": 0}}
-    _parent_state(world, "P", runs=[run])
+    entry = _iso(RUN_START + 300)
+    _save(world, "P", runs=[_run("C1", entry)])
+    world.live_event("C1", "prompt", "k-1", {})
+    world.transcript("C1", [_tool_use(RUN_START + 10, "a"), _tool_use(RUN_START + 20, "a"),
+                            _tool_use(RUN_START + 400, "b")])
+    [row] = _report(capsys, "--cost-log", str(tmp_path / "none.jsonl"))["children"]
+    assert (row["tool_calls_before_entry"], row["tool_calls_after_entry"]) == (1, 1), (
+        f"BEHAVIOUR: a live child's tool calls are {row['tool_calls_before_entry']!r} / "
+        f"{row['tool_calls_after_entry']!r}; a block id seen twice counts once")
+
+
+def test_the_importer_writes_no_tool_call_rows(world):
+    world.transcript("C", [_tool_use(RUN_START + 1, "a"), _tool_use(RUN_START + 2, "b", "Bash")])
+    world.run(include_transcripts=True)
+    rows = query("SELECT COUNT(*) FROM events WHERE kind = 'tool_call'")
+    assert rows[0][0] == 0, f"BEHAVIOUR: the importer wrote {rows[0][0]} tool_call rows"
+
+
+def test_a_child_without_a_transcript_or_cost_row_reports_them_as_unknown_not_zero(
+        world, tmp_path, capsys):
+    _save(world, "P", runs=[_run("C2", _iso(RUN_START + 30))])
     [row] = _report(capsys, "--cost-log", str(tmp_path / "none.jsonl"))["children"]
     assert row["tool_calls_before_entry"] is None
     assert row["cost_before_entry_usd"] is None
 
 
+def test_each_child_is_listed_once_and_a_resume_is_listed_apart(world, tmp_path, capsys):
+    resumed = {"child_session": None, "stage_index": 1, "started": RUN_START + 5000,
+               "ended": RUN_START + 5000, "dispatcher_pid": 1, "no_linked_child": True,
+               "resumed_child": "C1", "link_flags": dict(FLAGS, linked=False)}
+    off = {"child_session": None, "stage_index": 2, "started": RUN_START, "ended": RUN_START,
+           "dispatcher_pid": 1, "no_linked_child": True,
+           "link_flags": dict(FLAGS, linking_enabled=False, linked=False)}
+    unlinked = dict(off, stage_index=3, link_flags=dict(FLAGS, linked=False))
+    in_flight = {"child_session": None, "stage_index": 4, "started": RUN_START, "ended": None,
+                 "dispatcher_pid": 1}
+    _save(world, "P", runs=[_run("C1", _iso(RUN_START + 30)), resumed, off, unlinked, in_flight])
+    out = _report(capsys, "--cost-log", str(tmp_path / "none.jsonl"))
+    assert [c["child_session"] for c in out["children"]] == ["C1"]
+    assert out["children"][0]["later_dispatches"] == 1
+    assert [(u["stage_index"], u["reason"], u["resumed_child"]) for u in out["unlinked_dispatches"]] == [
+        (1, "resumed_child", "C1"), (2, "contour_switch_off", None), (3, "no_linked_child", None)]
+    assert all("cost_usd" not in u and "start_counts" not in u for u in out["unlinked_dispatches"])
+
+
+def test_a_real_dispatch_and_a_resume_read_back_as_one_child_and_one_kept_run(
+        store, fixtures_dir, tmp_path, monkeypatch, capsys):
+    projects = tmp_path / "projects"
+    projects.mkdir()
+    monkeypatch.setattr(config_root, "agentctl_state_dir", lambda: store.root)
+    monkeypatch.setattr(config_root, "iter_transcripts",
+                        lambda pattern="*/*.jsonl": sorted(projects.glob(pattern)))
+    _executing(store, PARENT, fixtures_dir)
+    _child(store, fixtures_dir, tmp_path, monkeypatch)
+    _dispatch_returning(store)
+    entry_ts = next(e["ts"] for e in _history_of(store, CHILD) if e["event"] == "next_stage")
+    entry = parse_ts_utc(entry_ts).timestamp()
+    (projects / "p").mkdir()
+    _write(projects / "p" / f"{CHILD}.jsonl", [_tool_use(entry - 5, "a"), _tool_use(entry - 1, "b"),
+                                              _tool_use(entry + 5, "c")])
+    ended = entry + 10
+    row = _spawn_row(0, 2.0, minutes=0, child=CHILD)
+    row["ts"], row["duration_ms"] = _iso(ended), 20_000
+    costs = _write(tmp_path / "costs.jsonl", [row])
+    _dispatch_returning(store)
+
+    out = _report(capsys, "--cost-log", str(costs))
+    [child] = out["children"]
+    assert child["child_session"] == CHILD and child["execution_entry"] == entry_ts
+    assert (child["tool_calls_before_entry"], child["tool_calls_after_entry"]) == (2, 1)
+    assert child["cost_before_entry_usd"] == pytest.approx(1.0, abs=0.06)
+    assert child["later_dispatches"] == 1
+    [kept] = out["unlinked_dispatches"]
+    assert kept["reason"] == "resumed_child" and kept["resumed_child"] == CHILD
+
+
 def test_a_dispatch_made_with_the_switch_off_is_listed_apart_from_the_children(world, tmp_path, capsys):
     off = {"child_session": None, "stage_index": 2, "started": RUN_START, "ended": RUN_START,
-           "dispatcher_pid": 1, "link_flags": {"linking_enabled": False, "planning_only": False,
-                                               "approved_subplan": False, "linked": False}}
-    _parent_state(world, "P", runs=[off])
+           "dispatcher_pid": 1, "no_linked_child": True,
+           "link_flags": {"linking_enabled": False, "planning_only": False,
+                          "approved_subplan": False, "linked": False}}
+    _save(world, "P", runs=[off])
     out = _report(capsys, "--cost-log", str(tmp_path / "none.jsonl"))
     assert out["children"] == []
-    assert [(r["parent"], r["stage_index"], r["link_flags"]["linking_enabled"])
-            for r in out["unlinked_dispatches"]] == [("P", 2, False)]
+    assert [(r["parent"], r["stage_index"], r["link_flags"]["linking_enabled"], r["reason"])
+            for r in out["unlinked_dispatches"]] == [("P", 2, False, "contour_switch_off")]
 
+
+# --- the budget every figure measures -----------------------------------------------------------
+
+def test_the_budget_labels_follow_where_the_ledger_books_a_spawn_row():
+    ledger = {"session_floor": 0.0}
+    planning = effort_segments.open_arming(ledger, effort_segments.PLANNING, None, "test", 100.0, "t")
+    effort_segments.close_arming(ledger, planning["arming_id"], effort_segments.ACT_DISPATCH, 200.0, 5.0)
+    stage = effort_segments.open_arming(ledger, f"{effort_segments.STAGE_PREFIX}u1", None, "test", 200.0, "t")
+    in_planning = effort_segments.book(ledger, 150.0, 2.0, 0.0, "spawn")
+    in_stage = effort_segments.book(ledger, 250.0, 3.0, 0.0, "spawn")
+    assert in_planning["segment"] == effort_segments.PLANNING and in_planning["booked"]["usd"] == 2.0
+    assert in_stage["segment"].startswith(effort_segments.STAGE_PREFIX) and in_stage["booked"]["usd"] == 3.0
+    assert stage["booked"]["usd"] == 3.0, "the whole row lands in one arming; the entry splits nothing"
+    assert effort_segments.PLANNING in report.BUDGET_PLANNING
+    assert "stage" in report.BUDGET_STAGE
+
+
+def test_every_figure_carries_its_budget_in_both_forms(world, tmp_path, capsys):
+    _save(world, "P", runs=[
+        _run("C1", _iso(RUN_START + 30)),
+        _run("C2", _iso(RUN_START + 30), flags=dict(FLAGS, planning_only=True), stage=2)],
+        history=_stamped(60, 8), records={"0:1": {"stage": 1, "building_place": {
+            "session": "P", "pushed": 1, "popped": 3}, "reviews": []}})
+    costs = str(tmp_path / "none.jsonl")
+    out = _report(capsys, "--cost-log", costs)
+    assert {c["child_session"]: c["budget"] for c in out["children"]} == {
+        "C1": report.BUDGET_STAGE, "C2": report.BUDGET_PLANNING}
+    assert [p["budget"] for p in out["planning"]] == [report.BUDGET_PLANNING]
+    assert report.BUDGET_STAGE in out["budgets"]["child"] and report.BUDGET_PLANNING in out["budgets"]["planning"]
+
+    assert _agent_report().main(["child_start", "--cost-log", costs]) == 0
+    text = capsys.readouterr().out
+    assert f"child C1 [{report.BUDGET_STAGE}]" in text
+    assert f"child C2 [{report.BUDGET_PLANNING}]" in text
+    assert f"[{report.BUDGET_PLANNING}]: building" in text
+    assert "prorated by time" in text and "never per run" in text
+
+
+# --- planning cost per sub-plan record ----------------------------------------------------------
 
 def _record(stage, *, place, shas=()):
     return {"stage": stage, "building_place": place,
             "reviews": [{"kind": "method", "verdict": "pass", "plan_sha256": s} for s in shas]}
 
 
-def test_planning_cost_is_attributed_per_stage_by_building_place_and_review_records(
+def _planning(capsys, costs):
+    return {(r["session"], r["record_key"]): r for r in _report(capsys, "--cost-log", str(costs))["planning"]}
+
+
+def test_planning_cost_is_attributed_per_record_by_building_place_and_review_records(
         world, tmp_path, capsys):
-    history = [{"event": f"e{i}", "ts": at(i * 60)} for i in range(14)]
-    _parent_state(world, "P", history=history, records={
+    _save(world, "P", history=_stamped(60, 14), records={
         "0:1": _record(1, place={"session": "P", "pushed": 3, "popped": 6}, shas=["aaa"]),
         "0:2": _record(2, place={"session": "P", "pushed": 8, "popped": 11}, shas=["bbb"])})
-    _parent_state(world, "H", history=[{"event": "start", "ts": at(0)}], extra={
-        "recursion_depth": 1, "parent_link": {"parent_session": "P", "stage_index": 3}},
-        records={"3": _record(3, place={"session": "H"}, shas=["ccc"])})
+    _save(world, "H", history=[{"event": "start", "ts": _iso(RUN_START)}], depth=1,
+          parent={"parent_session": "P", "stage_index": 3},
+          records={"3": _record(3, place={"session": "H"}, shas=["ccc"])})
     in_first, outside, in_second = 4 * 60 + 30, 7 * 60 + 30, 9 * 60 + 30
     costs = _write(tmp_path / "costs.jsonl", [
         _spawn_row(in_first, 0.5, spawner="P"),
@@ -278,22 +476,88 @@ def test_planning_cost_is_attributed_per_stage_by_building_place_and_review_reco
         _spawn_row(in_second + 1, 0.1, spawner="P", sha="bbb", kind="thinker"),
         _spawn_row(in_second + 2, 0.3, spawner="P", sha="bbb", kind="thinker"),
         _spawn_row(2000, 1.5, minutes=10, child="H", spawner="P"),
-        _spawn_row(2100, 0.6, spawner="P", sha="ccc", kind="thinker"),
+        _spawn_row(2100, 0.6, spawner="H", sha="ccc", kind="thinker"),
     ])
-    planning = {(r["parent"], r["stage_index"]): r
-                for r in _report(capsys, "--cost-log", str(costs))["planning"]}
+    planning = _planning(capsys, costs)
     got = {k: (round(r["building_usd"], 6), round(r["review_usd"], 6)) for k, r in planning.items()}
-    assert got == {("P", 1): (0.5, 0.2), ("P", 2): (0.3, 0.4), ("P", 3): (1.5, 0.6)}, (
-        f"BEHAVIOUR: planning cost per stage is {got!r}")
-    assert planning[("P", 2)]["review_spawns"] == 2
-    assert planning[("P", 3)]["building_session"] == "H"
+    assert got == {("P", "0:1"): (0.5, 0.2), ("P", "0:2"): (0.3, 0.4), ("H", "3"): (1.5, 0.6)}, (
+        f"BEHAVIOUR: planning cost per record is {got!r}")
+    assert planning[("P", "0:2")]["review_spawns"] == 2
+    assert planning[("H", "3")]["building_session"] == "H"
+    assert planning[("H", "3")]["parent_session"] == "P" and planning[("H", "3")]["parent_stage"] == 3
+
+
+def test_a_nested_frames_record_is_a_row_of_its_own_beside_the_top_level_record_of_that_stage(
+        world, tmp_path, capsys):
+    _save(world, "P", history=_stamped(60, 14), records={
+        "0:1": _record(1, place={"session": "P", "pushed": 3, "popped": 6}),
+        "1:1": _record(1, place={"session": "P", "pushed": 8, "popped": 11})})
+    costs = _write(tmp_path / "costs.jsonl", [
+        _spawn_row(4 * 60 + 30, 0.5, spawner="P"), _spawn_row(9 * 60 + 30, 0.3, spawner="P")])
+    planning = _planning(capsys, costs)
+    assert {k: round(r["building_usd"], 6) for k, r in planning.items()} == {
+        ("P", "0:1"): 0.5, ("P", "1:1"): 0.3}, f"BEHAVIOUR: rows are {sorted(planning)!r}"
+    assert {r["level"] for r in planning.values()} == {0, 1}
+
+
+def test_a_childs_own_record_and_the_parents_record_of_the_same_stage_are_separate_rows(
+        world, tmp_path, capsys):
+    _save(world, "P", history=_stamped(60, 8), records={
+        "3": _record(3, place={"session": "P", "pushed": 2, "popped": 5})})
+    _save(world, "H", history=[{"event": "start", "ts": _iso(RUN_START)},
+                               {"event": "next_stage", "ts": _iso(RUN_START + 2000)}],
+          depth=1, parent={"parent_session": "P", "stage_index": 3},
+          records={"3": _record(3, place={"session": "H"})})
+    costs = _write(tmp_path / "costs.jsonl", [
+        _spawn_row(3 * 60, 0.4, spawner="P"),
+        _spawn_row(1500, 1.5, child="H", spawner="P"),
+        _spawn_row(2500, 9.0, child="H", spawner="P")])
+    planning = _planning(capsys, costs)
+    assert {k: round(r["building_usd"], 6) for k, r in planning.items()} == {
+        ("P", "3"): 0.4, ("H", "3"): 1.5}, (
+        f"BEHAVIOUR: the child's building is cut at its entry; rows are "
+        f"{ {k: r['building_usd'] for k, r in planning.items()} !r}")
+
+
+def test_a_reconstruction_record_is_no_sub_plan_and_has_no_row(world, tmp_path, capsys):
+    _save(world, "P", history=_stamped(60, 8), records={
+        "reconstruction:2": _record(2, place={"session": "P", "pushed": 2, "popped": 5}, shas=["rrr"])})
+    costs = _write(tmp_path / "costs.jsonl", [
+        _spawn_row(3 * 60, 0.4, spawner="P"), _spawn_row(3 * 60 + 1, 0.2, spawner="P", sha="rrr")])
+    assert _planning(capsys, costs) == {}
+
+
+def test_a_spawn_row_is_counted_for_one_record_only(world, tmp_path, capsys):
+    _save(world, "P", history=_stamped(60, 14), records={
+        "0:1": _record(1, place={"session": "P", "pushed": 3, "popped": 11}, shas=["aaa"]),
+        "1:1": _record(1, place={"session": "P", "pushed": 5, "popped": 8}, shas=["aaa"])})
+    costs = _write(tmp_path / "costs.jsonl", [
+        _spawn_row(6 * 60, 0.5, spawner="P"),
+        _spawn_row(6 * 60 + 1, 0.2, spawner="P", sha="aaa", kind="thinker")])
+    rows = _planning(capsys, costs).values()
+    assert sum(r["building_usd"] for r in rows) == pytest.approx(0.5), (
+        f"BEHAVIOUR: a building row counted for several records: {[r['building_usd'] for r in rows]!r}")
+    assert sum(r["review_usd"] for r in rows) == pytest.approx(0.2)
+    assert sum(r["review_spawns"] for r in rows) == 1
+
+
+def test_a_review_of_the_plan_hash_by_a_session_that_did_not_build_it_is_not_counted(
+        world, tmp_path, capsys):
+    _save(world, "H", history=[{"event": "start", "ts": _iso(RUN_START)}], depth=1,
+          parent={"parent_session": "P", "stage_index": 3},
+          records={"3": _record(3, place={"session": "B"}, shas=["ccc"])})
+    _save(world, "B", history=[{"event": "start", "ts": _iso(RUN_START)}])
+    costs = _write(tmp_path / "costs.jsonl", [
+        _spawn_row(100, 0.6, spawner="B", sha="ccc", kind="thinker"),
+        _spawn_row(101, 0.2, spawner="H", sha="ccc", kind="thinker"),
+        _spawn_row(102, 5.0, spawner="X", sha="ccc", kind="thinker")])
+    [row] = _planning(capsys, costs).values()
+    assert (round(row["review_usd"], 6), row["review_spawns"]) == (0.8, 2), (
+        f"BEHAVIOUR: review of a foreign session counted: {row!r}")
 
 
 def test_the_view_prints_a_text_form_too(world, tmp_path, capsys):
-    run = {"child_session": "C1", "stage_index": 1, "started": RUN_START, "ended": RUN_START + 60,
-           "dispatcher_pid": 1, "execution_entry": at(30),
-           "start_counts": {"plan_submissions": 1, "review_pairs": 0}}
-    _parent_state(world, "P", runs=[run])
+    _save(world, "P", runs=[_run("C1", _iso(RUN_START + 30), counts={"plan_submissions": 1, "review_pairs": 0})])
     assert _agent_report().main(["child_start", "--cost-log", str(tmp_path / "none.jsonl")]) == 0
     text = capsys.readouterr().out
     assert "child C1" in text and "stage 1" in text and "plan submissions 1" in text

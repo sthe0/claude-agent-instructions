@@ -717,9 +717,9 @@ def _child_link_off(mp):
 
 
 def _child_start_counts_unrecorded(mp):
-    """A dispatch's run never records the child's execution entry, so no count can be cut at
-    it."""
-    mp.setattr("agentctl.child_start.execution_entry", lambda history: None, raising=True)
+    """The child's execution entry is never found in its history, so a dispatch's run records
+    no entry and its counts are not cut at one (they take the whole history)."""
+    mp.setattr("agentctl.child_start.entry_position", lambda history: None, raising=True)
 
 
 MUTANTS = {

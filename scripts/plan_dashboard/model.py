@@ -20,7 +20,7 @@ import time
 from pathlib import Path
 from types import SimpleNamespace
 
-from agentctl import child_runs, cost, effort
+from agentctl import child_runs, child_start, cost, effort
 from lib import config_root, engine_session_binding, transcript_cost
 
 SCHEMA = "plan-dashboard/v1"
@@ -323,7 +323,8 @@ def _stage_windows(events, state) -> list[dict]:
                            if e.get("event") == "record_result_attempt" and e.get("stage") == number)
         window = _window("stage", f"stage {number}", start, end, attempts=attempts, _stage=number)
         for run in runs:
-            if run.get("stage_index") == number and (began := _epoch(run.get("started"))) is not None:
+            if (run.get("stage_index") == number and not child_start.is_kept_run(run)
+                    and (began := _epoch(run.get("started"))) is not None):
                 window["children"].append(_window(
                     "child run", run.get("child_session") or "child run", began, _epoch(run.get("ended"))))
         out.append(window)

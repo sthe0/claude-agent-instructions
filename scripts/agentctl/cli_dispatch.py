@@ -1298,19 +1298,26 @@ def _end_child_run(store: StateStore, state: SessionState, run: dict,
     from a `finally`, and must neither mask the spawn's own exception nor lose the marker of
     a child that finished. The run's child is the session the spawn reported if it is a
     child of this stage, else the earliest unclaimed one found in the state directory. A
-    spawn that made no linked child was unlinked: its run is dropped."""
+    spawn that made no linked child of its own is kept as a closed run marked
+    `no_linked_child` (`child_start.kept_run`), its gap minutes booked as before; when it
+    resumed a session an earlier run holds, the run is marked `resumed_child` and the
+    earlier run's start record is read again from the child's history now."""
     fresh = _carry_hook_stamps(store, state)
     if fresh is not None:
         _carry_closed_runs(state, fresh, run)
     state_dir = _state_dir(store)
+    resumed = None
     if state_dir is not None and not run.get("child_session"):
         taken = {r.get("child_session") for r in state.effort_child_runs if r is not run}
-        if (reported_session and reported_session not in taken and child_runs.is_child_of(
-                state_dir, state.session_id, reported_session, run.get("stage_index"))):
+        reported_child = bool(reported_session and child_runs.is_child_of(
+            state_dir, state.session_id, reported_session, run.get("stage_index")))
+        if reported_child and reported_session not in taken:
             run["child_session"] = reported_session
         else:
             run["child_session"] = child_runs.discover_child(
                 state_dir, state.session_id, run, state.effort_child_runs)
+            if not run["child_session"] and reported_child:
+                resumed = reported_session
     if run.get("child_session"):
         _note_child_start(store, run)
         run["ended"] = max(run["started"], _utcnow())
@@ -1320,9 +1327,12 @@ def _end_child_run(store: StateStore, state: SessionState, run: dict,
             _refresh_spend(state, store, _cost_rows(argparse.Namespace()), state.plan_path)
         _judge_act(state, effort_segments.ACT_SPAWNED_PLANNER_RUN_END, store=store)
     else:
-        state.effort_child_runs[:] = [r for r in state.effort_child_runs if r is not run]
+        child_start.kept_run(run, resumed_child=resumed)
+        for held in state.effort_child_runs:
+            if resumed and held is not run and held.get("child_session") == resumed:
+                _note_child_start(store, held)
         # The hook left the part of each prompt gap inside this run to it (and noted it on
-        # the run in the file); the run is gone, so book it as the hook would have.
+        # the run in the file); the run adds no minutes, so book the gap as the hook would have.
         lost = child_runs.gap_loss_min(fresh.effort_child_runs if fresh is not None else (), run)
         if lost:
             actuals = state.effort_actuals
@@ -1347,7 +1357,8 @@ def _name_filed_escalations(directive: Directive, parent_id: str, store: StateSt
     """Name in `directive`, for any return marker, the escalation records the child this
     dispatch launched filed no earlier than the start of the run this dispatch opened. The
     start and the launched child's session were noted by `_dispatch` as they happened (the
-    run itself may have been dropped since, as a resumed child's is); with no run opened,
+    run itself may be a kept no-child run since, as a resumed child's is, which holds no
+    child_session); with no run opened,
     or no child session the launch reported, nothing is named and nothing changes. The
     records are read from the stored state after the dispatch's own routing, so one the
     norm-mismatch route adopted shows as adopted. Names only: nothing is refused."""

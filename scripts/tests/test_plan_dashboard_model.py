@@ -553,6 +553,19 @@ def test_phase_windows_come_from_the_history(tmp_path):
     assert (child["kind"], child["label"], child["wall_clock_s"]) == ("child run", "kid", 840)
 
 
+def test_a_kept_run_with_no_linked_child_draws_no_child_window(tmp_path):
+    state = phased_state()
+    state.effort_child_runs.append({
+        "child_session": None, "stage_index": 2, "started": m(90).timestamp(),
+        "ended": m(90).timestamp(), "dispatcher_pid": 0, "no_linked_child": True,
+        "link_flags": {"linking_enabled": False, "linked": False}})
+    root = build_fixture_root(tmp_path, [state], ledger_rows=LEDGER, now=NOW,
+                              transcripts={"phased": TRANSCRIPT})
+    stage_two = by_label(detail(root, "phased")["phases"])["stage 2"]
+    assert [c["label"] for c in stage_two["children"]] == ["kid"], (
+        f"BEHAVIOUR: stage 2 draws {[c['label'] for c in stage_two['children']]!r}")
+
+
 def test_estimate_flags_mark_inferred_values_only(tmp_path):
     phases = by_label(detail(phased_root(tmp_path), "phased")["phases"])
     assert phases["planning"]["estimate"]["wall_clock_s"] is True

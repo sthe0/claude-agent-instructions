@@ -441,8 +441,11 @@ def test_unlinked_dispatch_records_no_child_run(store, tmp_path, monkeypatch):
     monkeypatch.setattr(cli_dispatch, "dispatch_stage", _spawn_stub(store, seen, make_child=False))
     _dispatch(store)
     runs = json.loads(store.path("P").read_text(encoding="utf-8")).get("effort_child_runs", [])
-    assert runs == [], (
-        f"BEHAVIOUR: a spawn that made no linked child leaves no run behind, got {runs}"
+    assert len(runs) == 1 and runs[0]["child_session"] is None, (
+        f"BEHAVIOUR: a spawn that made no linked child leaves one kept run with no child, got {runs}"
+    )
+    assert runs[0]["no_linked_child"] is True and runs[0]["ended"] == runs[0]["started"], (
+        f"BEHAVIOUR: the kept run is marked and covers no time, got {runs[0]}"
     )
 
 
@@ -708,9 +711,11 @@ def test_spawn_that_turns_out_unlinked_loses_no_prompt_gap(store, tmp_path, monk
     assert len(runs) == 1, f"setup: a dispatch that may link opens a run, got {runs}"
     assert booked == pytest.approx(15.0, abs=0.1), (
         f"BEHAVIOUR: the 5 minutes of the gap the hook left to the open run are booked when "
-        f"the spawn made no linked child and the run is dropped, 15 in all, got {booked}"
+        f"the spawn made no linked child and the run is kept closed, 15 in all, got {booked}"
     )
-    assert store.load("P").effort_child_runs == [], "setup: the unlinked run is dropped"
+    [kept] = store.load("P").effort_child_runs
+    assert kept["no_linked_child"] and kept["ended"] == kept["started"], (
+        "setup: the unlinked run is kept closed where it began")
 
 
 def test_linked_dispatch_does_not_book_the_covered_part_of_the_gap_again(

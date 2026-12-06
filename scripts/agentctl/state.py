@@ -725,8 +725,10 @@ class Difficulty:
     # When the record was first routed to the parent (ISO-8601 UTC, whole seconds), kept apart
     # from `escalated_to` so a write that empties the link does not lose the date. Empty on a
     # record never routed and on one routed before this field existed; such a record is read as
-    # older than any run. No SCHEMA_VERSION bump: an absent key loads as "" and an older engine
-    # ignores the key.
+    # older than any run. No SCHEMA_VERSION bump: an absent key loads as "", and the version is
+    # not compared on load, so a bump would not stop an older engine. Known limitation: an older
+    # engine ignores the key on load and its first save drops it (its asdict has no such field),
+    # so under mixed engine versions a dated record silently becomes undated and is never named.
     filed_at: str = ""
     # The structured cause stated at critique (lib/telemetry/cause.py): cause_category,
     # machinery_induced, mechanism, functional_place, cause_note and the table version of each
