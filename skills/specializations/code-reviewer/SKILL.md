@@ -28,6 +28,15 @@ Shared contract + the `CLARIFY:` / `PERMISSION-REQUEST:` formats live in [_share
 
 Plus **consistency** with the project's review norms (DRY, no cross-module private imports, the repo's conventions). An architecture reviewers would reject gets reversed in review — flag it now.
 
+## Evidence discipline — what may justify an "ok"
+
+A claim about the change is **checked** only by evidence of the form the claim needs; anything less is itself a finding. Four rules, each grounded in a real miss (2026-12-06: an external reviewer caught a route-pinning gap our stage review had passed):
+
+- **A dataflow claim carries a carrier-level trace.** To assert «X reaches Y», cite the field→field chain with `file:line` at every hop; a list of file names where the data *should* live is not evidence. (The pinned route was declared "reaching the model call" on four file citations while the chain broke in an input struct that had no route field.)
+- **One check item = one guarantee.** Split bundled claims before judging; an "ok" on the visible half of a bundle silently passes the hidden half. («Recorded in history» was true while «governs the call» was false, in one item.)
+- **A promise in a diff comment or PR description is a checkable claim.** Trace it to the point that enforces it before relying on it; intent narration is not mechanism. (A workflow comment promised "pre-gate runs keep the compiled-in route" — true by accident of one code path, unenforced.)
+- **A pinning guarantee needs a driven mismatch scenario.** Happy-path agreement between configuration and intent proves nothing; drive a worker/input that deviates and observe the pinned value win. (The live run's worker config coincided with the pinned route, so it could not distinguish pinning from configuration.)
+
 ## Use the mechanical scanners
 
 Run `/code-review` and / or `/simplify` on the diff as part of your pass and fold their output into your findings — do not re-derive by hand what a scanner already finds. Those are **tools**; your added value is the reviewing **judgment** and prioritization on the three axes above.
