@@ -688,9 +688,13 @@ def _stamp_during_dispatch(store, monkeypatch, *, make_child, linking_off=False,
 def test_dispatch_with_linking_off_leaves_the_prompt_gap_as_on_base(store, tmp_path, monkeypatch):
     _dispatch_ready(store, tmp_path)
     runs, booked = _stamp_during_dispatch(store, monkeypatch, make_child=False, linking_off=True)
-    assert runs == [], (
-        f"BEHAVIOUR: a dispatch that cannot be linked records no run, not even while the "
-        f"spawn blocks, got {runs}"
+    assert len(runs) == 1 and runs[0]["child_session"] is None and runs[0]["started"] == runs[0]["ended"], (
+        f"BEHAVIOUR: a dispatch that cannot be linked keeps one run that is closed on the spot "
+        f"(start == end, no child), so it covers none of a prompt gap while the spawn blocks, "
+        f"got {runs}"
+    )
+    assert runs[0]["link_flags"]["linking_enabled"] is False, (
+        f"BEHAVIOUR: the kept run records that the contour switch was off, got {runs[0]}"
     )
     assert booked == pytest.approx(15.0, abs=0.1), (
         f"BEHAVIOUR: with linking off a prompt during the spawn books its whole 15-minute "
