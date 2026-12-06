@@ -24,8 +24,8 @@ import pytest
 from agentctl import cli, state as state_mod
 from agentctl.dispatch import RunResult
 from test_escalation_closure import (  # noqa: F401  (fixtures_dir: the fixture the helpers read)
-    CHILD, PARENT, REPLAN_TEXT, _child, _critique, _executing, _nested_escalation,
-    fixtures_dir, ns,
+    CHILD, PARENT, REPLAN_TEXT, _child, _child_closes, _critique, _executing,
+    _nested_escalation, _refresh_child_after_parent_fix, fixtures_dir, ns,
 )
 
 DONE = "COMPLETED: the stage is done\n"
@@ -153,9 +153,9 @@ def test_the_filing_time_is_not_the_time_the_record_was_archived(store, fixtures
     _critique(store)
     filed = clock.iso()
     clock.advance(500)
-    child = store.load(CHILD)
-    cli._archive_difficulty(child)
-    store.save(child)
+    _refresh_child_after_parent_fix(store, tmp_path)
+    closed = _child_closes(store, fixtures_dir)
+    assert closed.ok, closed.detail
     [archived] = store.load(CHILD).closed_difficulties
     assert archived["filed_at"] == filed, (
         f"BEHAVIOUR: the archived record is dated {archived['filed_at']!r}, not {filed!r}")
@@ -213,6 +213,8 @@ MARKERS = [
     pytest.param(REPLAN_TEXT, id="REPLAN"),
     pytest.param("CLARIFY:\nQuestion: which file?\nResumes with: the edit\n", id="CLARIFY"),
     pytest.param("ESCALATE: the spec is ambiguous\n", id="ESCALATE"),
+    pytest.param("PERMISSION-REQUEST:\nAction: push\nWhy: needed\nFallback if denied: stop\n",
+                 id="PERMISSION-REQUEST"),
     pytest.param("the child said nothing the protocol knows\n", id="no-marker"),
 ]
 
@@ -267,9 +269,10 @@ def test_a_closed_difficultys_record_is_named(store, fixtures_dir, tmp_path, mon
     def child_files_and_closes():
         clock.advance(2)
         _critique(store)
-        child = store.load(CHILD)
-        cli._archive_difficulty(child)
-        store.save(child)
+        clock.advance(1)
+        _refresh_child_after_parent_fix(store, tmp_path)
+        closed = _child_closes(store, fixtures_dir)
+        assert closed.ok, closed.detail
 
     directive = _dispatch(store, during=child_files_and_closes)
     state = store.load(CHILD)
@@ -398,15 +401,57 @@ def test_a_replan_after_a_named_record_is_not_refused_on_its_account(
     directive = _dispatch(store, DONE, during=lambda: (clock.advance(1), _critique(store)))
     assert _named(directive)
     assert directive.ok, f"BEHAVIOUR: naming refused the dispatch ({directive.detail})"
-    cli.cmd_record_result(ns(session=PARENT, status="failed", actual="boom"), store=store)
-    cli.cmd_declare(ns(session=PARENT, expected="e", actual="a", mismatch="m"), store=store)
-    cli.cmd_investigate(ns(session=PARENT, localized_expectation="le", localized_actual="la",
-                           hypotheses=["h one", "h two"]), store=store)
-    cli.cmd_critique(ns(session=PARENT, functional_ground="fg", replanning_task="rt",
-                        failure_address="resource", cause_category="implementation_defect",
-                        machinery_induced="false", mechanism="none",
-                        functional_place="verification"), store=store)
-    cli.cmd_normalize(ns(session=PARENT, factor="reproducible cause", level="note"), store=store)
+    failed = cli.cmd_record_result(ns(session=PARENT, status="failed", actual="boom"), store=store)
+    assert failed.action == "declare" and failed.node == "DIAGNOSING", (
+        f"BEHAVIOUR: the failed result did not open the difficulty: {failed.detail}")
+    steps = [
+        cli.cmd_declare(ns(session=PARENT, expected="e", actual="a", mismatch="m"), store=store),
+        cli.cmd_investigate(ns(session=PARENT, localized_expectation="le", localized_actual="la",
+                               hypotheses=["h one", "h two"]), store=store),
+        cli.cmd_critique(ns(session=PARENT, functional_ground="fg", replanning_task="rt",
+                            failure_address="resource", cause_category="implementation_defect",
+                            machinery_induced="false", mechanism="none",
+                            functional_place="verification"), store=store),
+        cli.cmd_normalize(ns(session=PARENT, factor="reproducible cause", level="note"), store=store),
+    ]
+    for step in steps:
+        assert step.ok, f"BEHAVIOUR: a step before the replan failed: {step.detail}"
     replan = cli.cmd_replan(ns(session=PARENT, plan=str(fixtures_dir / "plan_two_stage_refined.toml")),
                             store=store)
+    assert replan.ok, f"BEHAVIOUR: the replan was refused: {replan.detail}"
     assert "escalat" not in replan.detail.lower(), replan.detail
+
+
+# --- a spawn that launched no child names nothing --------------------------------------------
+
+def _dispatch_result(store, result, *, during=None):
+    def runner(argv, cwd=None):
+        if during is not None:
+            during()
+        return result
+    return cli.cmd_dispatch(ns(session=PARENT, budget="medium", complexity="medium",
+                               dry_run=False), store=store, runner=runner)
+
+
+REFUSALS = [
+    pytest.param(RunResult(3, stdout="", stderr="spawn-specialist: max-recursion-depth=5 reached\n"),
+                 id="recursion-cap"),
+    pytest.param(RunResult(3, stdout="LOOP_DETECTED:\nAncestor order: the stage\n",
+                           stderr="spawn-specialist: refused\n"), id="norm-loop"),
+    pytest.param(RunResult(4, stdout="Refusal: grant-widening\nRule: Bash(git push:*)\n", stderr=""),
+                 id="grant-widening"),
+    pytest.param(RunResult(2, stdout="Refusal: child-outside-project\n", stderr=""),
+                 id="outside-project"),
+    pytest.param(RunResult(0, stdout=DONE, stderr="spawn-specialist: transcript=<not-found-within-10s>\n"),
+                 id="transcript-not-found"),
+]
+
+
+@pytest.mark.parametrize("result", REFUSALS)
+def test_a_dispatch_that_launched_no_child_names_nothing_and_does_not_raise(
+        store, fixtures_dir, tmp_path, monkeypatch, clock, result):
+    _ready(store, fixtures_dir, tmp_path, monkeypatch)
+    directive = _dispatch_result(store, result, during=lambda: (clock.advance(1), _critique(store)))
+    assert NAMED not in directive.data, (
+        f"BEHAVIOUR: a spawn with no reported child named {directive.data.get(NAMED)!r}")
+    assert store.load(PARENT) is not None
