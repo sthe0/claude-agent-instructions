@@ -530,13 +530,6 @@ def _bash_fields(command) -> "dict | None":
     return {"program": program, "verb": verb}
 
 
-def _tool_call_id(line_event_id: str, call_id) -> str:
-    """The id of the `tool_call` row of one tool_use block: a UUIDv5 over its line's row id and
-    the block's own id, so a line holding several calls names each once and a re-import finds
-    them again."""
-    return str(uuid.uuid5(uuid.UUID(line_event_id), f"tool_use:{call_id}"))
-
-
 def _transcript_consumer(session: str):
     pending = {}
 
@@ -548,10 +541,6 @@ def _transcript_consumer(session: str):
             for block in blocks if isinstance(blocks, list) else []:
                 if not isinstance(block, dict):
                     continue
-                if block.get("type") == "tool_use" and isinstance(block.get("name"), str):
-                    added += _put_event(conn, _tool_call_id(line.event_id, block.get("id")), session,
-                                        "tool_call", "transcript:tool_use",
-                                        _iso(line.obj.get("timestamp")), {"tool": block["name"]})
                 if block.get("type") == "tool_use" and block.get("name") == "Bash":
                     pending[block.get("id")] = (block.get("input") or {}).get("command")
                 elif block.get("type") == "tool_result" and block.get("tool_use_id") in pending:

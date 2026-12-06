@@ -57,7 +57,7 @@ read. Imported rows get a UUIDv5 id over (origin, path, offset, line sha256), so
 run adds nothing and the same file under a new inode adds nothing. A live event wins: a
 session that has live events (or a spool or end marker) gets no transcript rows and no
 imported history, and a line a live event back-references is not inserted (a live event that
-arrives later deletes the imported row). The transcript importer writes one `tool_call` event (`fields {"tool": <name>}`, id a UUIDv5 over the line's event id and the `tool_use` block id) per `tool_use` block, so `agent-report.py child_start` can count a child's tool calls before and after its execution entry (`test_the_importer_records_each_tool_call_of_a_transcript_once`). A child session's contour attaches to its parent's
+arrives later deletes the imported row). A child session's contour attaches to its parent's
 task row. Counted losses (malformed lines, unreadable sources) are per session in the report;
 the modes that cannot be counted per session are named in `uncounted_modes`.
 
