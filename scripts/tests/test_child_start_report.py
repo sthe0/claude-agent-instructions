@@ -150,3 +150,150 @@ def test_a_linked_dispatch_whose_spawn_made_no_child_is_still_dropped_with_its_g
     after = store.load(PARENT)
     assert after.effort_child_runs == []
     assert after.effort_actuals[effort.ACTUAL_MINUTES_KEY] == pytest.approx(4.0)
+
+
+# --- the report: tool calls, cost split at the entry, planning cost per stage -------------------
+
+import importlib.util  # noqa: E402
+from pathlib import Path  # noqa: E402
+
+from telemetry_import_support import at, reply, world  # noqa: E402,F401  (world: the fixture)
+from telemetry_live_support import query  # noqa: E402
+
+SCRIPTS = Path(__file__).resolve().parent.parent
+RUN_START = 1_767_225_600.0  # 2026-01-01T00:00:00Z, the importer fixtures' base
+
+
+def _agent_report():
+    spec = importlib.util.spec_from_file_location("agent_report_cli", SCRIPTS / "agent-report.py")
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module
+
+
+def _report(capsys, *args):
+    assert _agent_report().main(["child_start", "--format", "json", *args]) == 0
+    return json.loads(capsys.readouterr().out)
+
+
+def _write(path, rows):
+    path.write_text("".join(json.dumps(r) + "\n" for r in rows), encoding="utf-8")
+    return path
+
+
+def _spawn_row(seconds, cost, *, minutes=1, stage=1, child=None, spawner=None, sha=None, kind="developer"):
+    return {"ts": at(seconds), "event": "spawn", "kind": kind, "cost_usd": cost,
+            "duration_ms": minutes * 60_000, "stage_index": stage, "plan_path": "plan.toml",
+            "child_session_id": child, "spawner_session": spawner, "plan_sha256": sha}
+
+
+def _tool_use(seconds, call_id, tool):
+    return reply(seconds, f"m-{call_id}", [{"type": "tool_use", "id": call_id, "name": tool, "input": {}}])
+
+
+def test_the_importer_records_each_tool_call_of_a_transcript_once(world):
+    two_in_one = reply(2, "two", [{"type": "tool_use", "id": "b", "name": "Edit", "input": {}},
+                                  {"type": "tool_use", "id": "c", "name": "Bash", "input": {"command": "ls"}}])
+    world.transcript("C", [_tool_use(1, "a", "Read"), two_in_one])
+    world.run(include_transcripts=True)
+    rows = query("SELECT json_extract(fields, '$.tool') FROM events WHERE session_id = ? AND kind = 'tool_call'",
+                 "C")
+    assert sorted(r[0] for r in rows) == ["Bash", "Edit", "Read"], (
+        f"BEHAVIOUR: imported tool calls are {rows!r}")
+    assert world.run(include_transcripts=True)["rows_added"] == 0
+
+
+def _parent_state(world, session, *, runs=(), records=None, history=None, extra=None):
+    data = {"session_id": session, "task_id": "t", "recursion_depth": 0, "history": history or [],
+            "effort_child_runs": list(runs), "sub_plan_records": records or {}, **(extra or {})}
+    (world.state_dir / f"{session}.json").write_text(json.dumps(data), encoding="utf-8")
+
+
+def test_the_child_start_view_prints_a_childs_counts_tool_calls_and_cost_cut_at_the_entry(
+        world, tmp_path, capsys):
+    entry = at(600)
+    run = {"child_session": "C1", "stage_index": 1, "started": RUN_START, "ended": RUN_START + 1200,
+           "dispatcher_pid": 1, "execution_entry": entry,
+           "start_counts": {"plan_submissions": 2, "review_pairs": 1},
+           "link_flags": {"linking_enabled": True, "planning_only": False,
+                          "approved_subplan": False, "linked": True}}
+    _parent_state(world, "P", runs=[run])
+    world.transcript("C1", [_tool_use(100, "a", "Read"), _tool_use(200, "b", "Edit"),
+                            _tool_use(599, "c", "Bash"), _tool_use(601, "d", "Edit"),
+                            _tool_use(900, "e", "Read")])
+    world.run(include_transcripts=True)
+    costs = _write(tmp_path / "costs.jsonl", [_spawn_row(1200, 2.0, minutes=20, child="C1")])
+    [row] = _report(capsys, "--cost-log", str(costs))["children"]
+    assert (row["parent"], row["stage_index"], row["child_session"]) == ("P", 1, "C1")
+    assert row["execution_entry"] == entry
+    assert row["start_counts"] == {"plan_submissions": 2, "review_pairs": 1}
+    assert (row["tool_calls_before_entry"], row["tool_calls_after_entry"]) == (3, 2)
+    assert row["cost_before_entry_usd"] == pytest.approx(1.0)
+    assert row["cost_after_entry_usd"] == pytest.approx(1.0)
+    assert row["link_flags"]["linked"] is True
+
+
+def test_a_child_without_tool_call_rows_or_cost_row_reports_them_as_unknown_not_zero(
+        world, tmp_path, capsys):
+    run = {"child_session": "C2", "stage_index": 1, "started": RUN_START, "ended": RUN_START + 60,
+           "dispatcher_pid": 1, "execution_entry": at(30),
+           "start_counts": {"plan_submissions": 0, "review_pairs": 0}}
+    _parent_state(world, "P", runs=[run])
+    [row] = _report(capsys, "--cost-log", str(tmp_path / "none.jsonl"))["children"]
+    assert row["tool_calls_before_entry"] is None
+    assert row["cost_before_entry_usd"] is None
+
+
+def test_a_dispatch_made_with_the_switch_off_is_listed_apart_from_the_children(world, tmp_path, capsys):
+    off = {"child_session": None, "stage_index": 2, "started": RUN_START, "ended": RUN_START,
+           "dispatcher_pid": 1, "link_flags": {"linking_enabled": False, "planning_only": False,
+                                               "approved_subplan": False, "linked": False}}
+    _parent_state(world, "P", runs=[off])
+    out = _report(capsys, "--cost-log", str(tmp_path / "none.jsonl"))
+    assert out["children"] == []
+    assert [(r["parent"], r["stage_index"], r["link_flags"]["linking_enabled"])
+            for r in out["unlinked_dispatches"]] == [("P", 2, False)]
+
+
+def _record(stage, *, place, shas=()):
+    return {"stage": stage, "building_place": place,
+            "reviews": [{"kind": "method", "verdict": "pass", "plan_sha256": s} for s in shas]}
+
+
+def test_planning_cost_is_attributed_per_stage_by_building_place_and_review_records(
+        world, tmp_path, capsys):
+    history = [{"event": f"e{i}", "ts": at(i * 60)} for i in range(14)]
+    _parent_state(world, "P", history=history, records={
+        "0:1": _record(1, place={"session": "P", "pushed": 3, "popped": 6}, shas=["aaa"]),
+        "0:2": _record(2, place={"session": "P", "pushed": 8, "popped": 11}, shas=["bbb"])})
+    _parent_state(world, "H", history=[{"event": "start", "ts": at(0)}], extra={
+        "recursion_depth": 1, "parent_link": {"parent_session": "P", "stage_index": 3}},
+        records={"3": _record(3, place={"session": "H"}, shas=["ccc"])})
+    in_first, outside, in_second = 4 * 60 + 30, 7 * 60 + 30, 9 * 60 + 30
+    costs = _write(tmp_path / "costs.jsonl", [
+        _spawn_row(in_first, 0.5, spawner="P"),
+        _spawn_row(in_first + 1, 0.2, spawner="P", sha="aaa", kind="thinker"),
+        _spawn_row(outside, 0.7, spawner="P"),
+        _spawn_row(in_second, 0.3, spawner="P"),
+        _spawn_row(in_second + 1, 0.1, spawner="P", sha="bbb", kind="thinker"),
+        _spawn_row(in_second + 2, 0.3, spawner="P", sha="bbb", kind="thinker"),
+        _spawn_row(2000, 1.5, minutes=10, child="H", spawner="P"),
+        _spawn_row(2100, 0.6, spawner="P", sha="ccc", kind="thinker"),
+    ])
+    planning = {(r["parent"], r["stage_index"]): r
+                for r in _report(capsys, "--cost-log", str(costs))["planning"]}
+    got = {k: (round(r["building_usd"], 6), round(r["review_usd"], 6)) for k, r in planning.items()}
+    assert got == {("P", 1): (0.5, 0.2), ("P", 2): (0.3, 0.4), ("P", 3): (1.5, 0.6)}, (
+        f"BEHAVIOUR: planning cost per stage is {got!r}")
+    assert planning[("P", 2)]["review_spawns"] == 2
+    assert planning[("P", 3)]["building_session"] == "H"
+
+
+def test_the_view_prints_a_text_form_too(world, tmp_path, capsys):
+    run = {"child_session": "C1", "stage_index": 1, "started": RUN_START, "ended": RUN_START + 60,
+           "dispatcher_pid": 1, "execution_entry": at(30),
+           "start_counts": {"plan_submissions": 1, "review_pairs": 0}}
+    _parent_state(world, "P", runs=[run])
+    assert _agent_report().main(["child_start", "--cost-log", str(tmp_path / "none.jsonl")]) == 0
+    text = capsys.readouterr().out
+    assert "child C1" in text and "stage 1" in text and "plan submissions 1" in text
