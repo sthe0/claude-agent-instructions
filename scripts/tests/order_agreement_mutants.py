@@ -716,6 +716,12 @@ def _child_link_off(mp):
     mp.setattr("agentctl.config.child_contour_linking_enabled", lambda *a, **k: False, raising=True)
 
 
+def _child_start_counts_unrecorded(mp):
+    """A dispatch's run never records the child's execution entry, so no count can be cut at
+    it."""
+    mp.setattr("agentctl.child_start.execution_entry", lambda history: None, raising=True)
+
+
 MUTANTS = {
     "approved_subplan_child_replans": _approved_subplan_child_replans,
     "any_setter_decision_unblocks": _any_setter_decision_unblocks,
@@ -794,6 +800,7 @@ MUTANTS = {
     "dispatch_size_unpassed": _dispatch_size_unpassed,
     "reconstruction_unrecorded": _reconstruction_unrecorded,
     "child_link_off": _child_link_off,
+    "child_start_counts_unrecorded": _child_start_counts_unrecorded,
 }
 
 

@@ -10,6 +10,7 @@ import os
 from pathlib import Path
 from lib import widening_targets, kind_baselines, transcript_stops
 from . import (
+    child_start,
     continuations,
     gates,
     grants as _grants,
@@ -1195,20 +1196,42 @@ def _spawn_would_link() -> bool:
     return agentctl_config.child_contour_linking_enabled()
 
 
-def _begin_child_run(store: StateStore, state: SessionState, stage) -> dict | None:
+def _link_flags_at_dispatch(state: SessionState, store: StateStore, stage, *,
+                            planning_only: bool, linking_enabled: bool) -> dict:
+    """The link flags a dispatch of `stage` starts with (see `child_start.link_flags`): a stage
+    whose sub-plan the user approved hands its child that approval, which the parent's records
+    answer; a parent whose records cannot be read hands none."""
+    try:
+        approved = (not planning_only
+                    and sub_plan.approved_for_handoff(state, stage.index, store) is not None)
+    except Exception:
+        approved = False
+    return child_start.link_flags(linking_enabled=linking_enabled, planning_only=planning_only,
+                                  approved_subplan=approved)
+
+
+def _begin_child_run(store: StateStore, state: SessionState, stage, *,
+                     planning_only: bool = False) -> dict | None:
     """Record the dispatch as an open child run and persist it BEFORE the blocking spawn,
     so a hook or a second reader sees the interval while the child is still running. Runs a
     dead dispatcher left open are closed first: the new run's child would otherwise be
-    attributed to the oldest of them. None when the spawn cannot be linked: nothing is
-    recorded."""
-    if not _spawn_would_link():
+    attributed to the oldest of them. A spawn that cannot be linked (the contour switch is
+    off) leaves a run of its own that is already closed, so it adds no minutes; None is
+    returned for it, as nothing is open."""
+    linking = _spawn_would_link()
+    flags = _link_flags_at_dispatch(state, store, stage, planning_only=planning_only,
+                                    linking_enabled=linking)
+    if not linking:
+        state.effort_child_runs.append(
+            child_start.switched_off_run(stage.index, _utcnow(), os.getpid(), flags))
+        store.save(state)
         return None
     state_dir = _state_dir(store)
     if state_dir is not None:
         child_runs.close_dead_runs(state.effort_child_runs, state_dir, state.session_id)
     run = {
         "child_session": None, "stage_index": stage.index, "started": _utcnow(),
-        "ended": None, "dispatcher_pid": os.getpid(),
+        "ended": None, "dispatcher_pid": os.getpid(), "link_flags": flags,
     }
     state.effort_child_runs.append(run)
     store.save(state)
@@ -1254,6 +1277,17 @@ def _carry_hook_stamps(store: StateStore, state: SessionState) -> SessionState |
     return fresh
 
 
+def _note_child_start(store: StateStore, run: dict) -> None:
+    """Write the child's start record into `run` from the child's own history. A child whose
+    state cannot be read leaves the run as it was: this runs from a `finally`."""
+    try:
+        child = store.load(run["child_session"])
+    except Exception:
+        return
+    if child is not None:
+        child_start.note_child_start(run, child.history)
+
+
 def _end_child_run(store: StateStore, state: SessionState, run: dict,
                    reported_session: str | None = None) -> None:
     """Close `run` after the spawn returned or raised, and persist. The prompt stamps the
@@ -1277,6 +1311,7 @@ def _end_child_run(store: StateStore, state: SessionState, run: dict,
             run["child_session"] = child_runs.discover_child(
                 state_dir, state.session_id, run, state.effort_child_runs)
     if run.get("child_session"):
+        _note_child_start(store, run)
         run["ended"] = max(run["started"], _utcnow())
         effort.book_child_runs(state, _utcnow())
         current = effort_segments.current_arming(state.effort_segments)
@@ -1486,7 +1521,8 @@ def _dispatch(args, *, store: StateStore, runner: Runner | None = None,
         evidence_dir = None
     if not dry_run and stage.place is not None:
         sub_plan.set_planning_mark(state, stage.index, subplan_only)
-    child_run = None if dry_run else _begin_child_run(store, state, stage)
+    child_run = None if dry_run else _begin_child_run(store, state, stage,
+                                                      planning_only=subplan_only)
     result = None
     try:
         result = dispatch_stage(
