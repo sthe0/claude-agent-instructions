@@ -7,7 +7,7 @@
 
 ## Context
 
-The Claude-agent system is distributed to multiple developers. Each may edit the shared
+The agent system is distributed to multiple developers. Each may edit the shared
 instructions. Conflicts arise in three distinct classes, only the first of which git resolves:
 
 1. **Textual** — two edits to the same lines. Git detects it. Solved.
