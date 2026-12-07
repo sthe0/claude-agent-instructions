@@ -41,6 +41,7 @@ from agentctl.state import (
 )
 from agentctl.stage_norm import StageNorm
 from agentctl import sub_plan
+from agentctl.plan import load_plan, review_ids
 from agentctl.sub_plan import BuildingPlace, SubPlanRecord
 from conftest import STAGE_OBSERVATIONS, spawn_handoff
 from lib import config_root
@@ -1100,3 +1101,59 @@ def test_a_child_plan_revised_edited_and_resubmitted_costs_both_reviewers_as_rev
         f"{row['review_spawns']} spawns")
     assert (row["building_spawns"], row["building_usd"]) == (1, pytest.approx(log.usd["child_run"])), (
         "BEHAVIOUR: a reviewer spawn is counted as building cost, or the child's run is not")
+
+
+def _pair_round(contour, log, plan, tag, *, first_verdict, spawner):
+    """One stage-by-stage round on `plan` through `plan-review --scope topo:<id>`: the first id
+    gets `first_verdict`, the others pass. The reviewer row of each id carries the digest the
+    engine recorded for that pair's review."""
+    ids = review_ids(load_plan(plan))
+    assert len(ids) >= 2, "a round of one id proves no round"
+    for n, rid in enumerate(ids):
+        verdict = first_verdict if n == 0 else "pass"
+        argv = ["plan-review", "--verdict", verdict, "--reviewer", "thinker", "--target", plan,
+                "--scope", f"topo:{rid}", "--plan-digest", SPAWN.plan_file_digest(plan)]
+        argv += ["--concern", "blocking: the pair skips the migration"] if verdict == "revise" else []
+        code, body, err = contour.own(*argv)
+        assert body.get("ok") is True, (rid, code, body, err)
+        attested = [e["plan_sha256"] for e in contour.store.load(base.CHILD).history
+                    if e["event"] == "plan_pair_review" and e["pair"] == rid][-1]
+        log.add(f"pair_{tag}_{rid}", spawner if n % 2 else None, plan, kind="thinker", pair=rid,
+                sha=attested)
+    return ids
+
+
+def test_a_child_plan_reviewed_stage_by_stage_through_the_composing_verb_costs_every_pair_row_as_review(
+        contour, home_store, tmp_path, capsys, home_viewing):
+    store, log = home_store, home_viewing
+    parent, child = base.PARENT, base.CHILD
+    assert contour.submit(reviewed=False)["ok"] is True
+    plan = contour.plan
+    log.add("child_run", parent, store.load(parent).plan_path, child=child)
+    first = _submitted_digests(store, child)[-1]
+    ids = _pair_round(contour, log, plan, "v1", first_verdict="revise", spawner=parent)
+    assert contour.own("plan-review-compose", "--target", plan)[1].get("ok") is False, (
+        "the fixture: a round with a revise on one pair is no pass to compose")
+    Path(plan).write_text(Path(plan).read_text(encoding="utf-8").replace(
+        "split the module", "another way of splitting the module"), encoding="utf-8")
+    with contour.as_child():
+        assert contour.child.run("submit_plan", session=child, plan=plan)["ok"] is True
+    second = _submitted_digests(store, child)[-1]
+    assert second != first
+    _pair_round(contour, log, plan, "v2", first_verdict="pass", spawner=parent)
+    composed = contour.own("plan-review-compose", "--target", plan)[1]
+    assert composed.get("ok") is True, composed
+    attested = [e["plan_sha256"] for e in store.load(child).history if e["event"] == "plan_review_compose"]
+    assert attested == [second], "the composing verb attests the second version's bytes"
+
+    pair_rows = [r for r in log.rows() if r.get("review_pair") is not None]
+    assert len(pair_rows) == 2 * len(ids)
+    assert {r["plan_sha256"] for r in pair_rows} == {first, second}
+    assert all(r.get("plan_review") for r in pair_rows)
+    assert any(r.get("spawner_session") is None for r in pair_rows), "a pair reviewer with no --session"
+    row = _record_row(_payload(capsys, log), "1", session=child)
+    pair_usd = sum(usd for name, usd in log.usd.items() if name.startswith("pair_"))
+    assert row["review_spawns"] == 2 * len(ids) and row["review_usd"] == pytest.approx(pair_usd), (
+        f"BEHAVIOUR: the record's review cost is {row['review_usd']!r} over {row['review_spawns']} spawns, "
+        "the pair rounds of both versions are review cost")
+    assert (row["building_spawns"], row["building_usd"]) == (1, pytest.approx(log.usd["child_run"]))
