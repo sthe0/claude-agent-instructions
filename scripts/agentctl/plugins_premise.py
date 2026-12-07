@@ -144,7 +144,7 @@ def _plan_content_digest(doc: "plan.PlanDoc") -> str:
     return plan.plan_content_digest(doc)
 
 
-def coverage_block(state, bag, *, doc=None) -> str | None:
+def coverage_block(state, bag, *, doc=None, locale: str = "en") -> str | None:
     """The scope-coverage block the presented essence must carry — the plan's stage
     count, what it does with each element of the order, and every LIVE risk
     acceptance discharging a `revise` concern — or None when no plan is submitted
@@ -167,7 +167,8 @@ def coverage_block(state, bag, *, doc=None) -> str | None:
         for ra in getattr(state, "risk_acceptances", [])
         if not gates._risk_acceptance_stale(ra, doc)
     ]
-    return premise.render_coverage_block(elements, len(doc.stages), accepted_risks=accepted_risks)
+    return premise.render_coverage_block(elements, len(doc.stages), accepted_risks=accepted_risks,
+                                         locale=locale)
 
 
 def coverage_block_missing_lines(block: str, rendering_text: str) -> list[str]:
@@ -266,10 +267,30 @@ def premise_blockers(state, bag, *, include_essence_coverage: bool = True) -> li
         # cut (or covered, or raised) AFTER the essence was presented leaves the
         # receipt's plan_sha256 valid, because the order bag is not plan bytes.
         if receipt is not None and receipt.plan_path == plan_path:
-            missing = coverage_block_missing_lines(
-                coverage_block(state, bag, doc=doc), receipt.rendering_text)
-            if missing:
-                blockers.append(_essence_coverage_blocker(missing))
+            # A pointer-form receipt (manifests bound) is checked the same way,
+            # against its binding instead of the rendering's bytes: the coverage
+            # manifest regenerated NOW must still hash to the sha256 the
+            # essence's pointer line stated. A verbatim-form (or legacy) receipt
+            # keeps the line-containment check.
+            if getattr(receipt, "manifests", None):
+                from . import presentation_manifests
+
+                entry = next((m for m in receipt.manifests
+                              if m.get("kind") == "coverage"), None)
+                fresh = presentation_manifests.coverage_manifest_sha256(
+                    state, bag, doc, locale=getattr(receipt, "locale", "") or "en")
+                if fresh is not None and (entry is None or entry.get("sha256") != fresh):
+                    blockers.append(
+                        "the presented essence binds a coverage manifest that no "
+                        "longer matches the live order bag (an element was covered, "
+                        "cut or risk-accepted after it was presented) — re-present "
+                        "with `agentctl present-plan --kind essence`"
+                    )
+            else:
+                missing = coverage_block_missing_lines(
+                    coverage_block(state, bag, doc=doc), receipt.rendering_text)
+                if missing:
+                    blockers.append(_essence_coverage_blocker(missing))
 
     return blockers
 

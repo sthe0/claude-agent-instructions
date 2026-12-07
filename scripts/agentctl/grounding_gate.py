@@ -272,16 +272,29 @@ def review_pass_blockers(doc, exempt, *, runner, weight_class, warnings, only=No
 # --- the essence -------------------------------------------------------------------------------------
 
 
-def overrides_block(doc) -> str:
+OVERRIDES_LABELS = {
+    # `locale` selects the header/empty-line vocabulary only; the `- stage N:
+    # reason (source: ...)` line shape is locale-neutral by construction.
+    "en": (OVERRIDES_HEADER, NO_OVERRIDES_LINE),
+    "ru": ("Переопределения укоренения (на утверждение):",
+           "- нет: ни один шаг не сохраняет источник, который суд укоренения счёл дефектным"),
+}
+
+
+def overrides_block(doc, locale: str = "en") -> str:
     """Every grounding override of the plan with its reason, generated from the plan and never
-    hand-maintained: present-plan requires this block's text inside an essence."""
-    lines = [OVERRIDES_HEADER]
+    hand-maintained: present-plan requires this block's text inside an essence. `locale`
+    selects the header/empty-line vocabulary only (state.PRESENTATION_LOCALES; unknown
+    values collapse to "en", en byte-identical to the pre-locale output)."""
+    from .state import resolve_locale
+    header, empty_line = OVERRIDES_LABELS[resolve_locale(locale)]
+    lines = [header]
     for stage in doc.stages:
         reason = stage_override(stage)
         if reason is not None:
             lines.append(f"- stage {stage.index}: {reason} (source: {stage.principle.source})")
     if len(lines) == 1:
-        lines.append(NO_OVERRIDES_LINE)
+        lines.append(empty_line)
     return "\n".join(lines) + "\n"
 
 

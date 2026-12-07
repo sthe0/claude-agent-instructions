@@ -1347,6 +1347,32 @@ class ReattestStash:
 # data.get(..., [])), never at the individual-record level.
 PLAN_PRESENTATION_RENDERING_CAP_BYTES = 64 * 1024
 
+# The pointer line an essence carries per engine-generated block in the pointer
+# form of presentation: a machine binding, deliberately locale-NEUTRAL
+# so the bytes the user is shown and the bytes the stamp verifies can never drift
+# apart across locales — the localized text lives inside the manifest, not in the
+# line that names it. `kind` is one of MANIFEST_BLOCK_KINDS, `count` the number of
+# what the manifest holds (stages, order elements, entries, overrides).
+MANIFEST_BLOCK_KINDS = ("grants", "coverage", "generalizations", "overrides")
+MANIFEST_POINTER_LINE_FMT = "[manifest] kind={kind} path={path} sha256={sha256} count={count}"
+
+# The locales the presentation generators carry a label vocabulary for. Unknown
+# or unresolvable values collapse to "en" — a deliberate pin: refusing an
+# unresolvable locale would recreate the rendering cap's silent-block failure
+# mode for a non-technical reason, and the collapsed value keeps both the
+# receipt and the manifest it names consistent by construction.
+PRESENTATION_LOCALES = ("en", "ru")
+
+
+def resolve_locale(value: str | None) -> str:
+    return value if value in PRESENTATION_LOCALES else "en"
+
+# The per-stage essence floor line: the pointer-form essence must
+# carry one per stage, naming the stage's check — the floor the verbatim blocks
+# used to give the reader for free. `check` is the stage's verify_command when it
+# has one, else its done criterion, whitespace-collapsed to one line.
+STAGE_FLOOR_LINE_FMT = "[stage-floor] stage={index} check={check}"
+
 #: Disposition of an effort fire raised when every stage was already PASSED or SKIPPED
 #: (`effort.record_fire(finished_work=True)`): recorded with its retier data, never
 #: diagnosed, never held unacknowledged.
@@ -1425,6 +1451,23 @@ class PlanPresentation:
     # The order understanding digest the rendering was made from (schema 60); set only
     # on an order-kind receipt, None on every other kind and on older receipts.
     understanding_sha256: str | None = None
+    # The dialogue locale the presentation was rendered for: the generators'
+    # label vocabulary selects on it, and the approve-side consumer regenerates
+    # in it. Empty on every legacy receipt (absent key -> "" via from_dict's
+    # .get, no SCHEMA_VERSION bump) and on a verbatim-form presentation made
+    # before the field existed — consumers treat empty as "en".
+    locale: str = ""
+    # The pointer-form manifests this presentation bound: one dict per
+    # engine-generated block — {kind, path, sha256, count} — the hash binding
+    # the essence's pointer lines state. None on every legacy receipt (absent
+    # key -> None, no SCHEMA_VERSION bump) and on a verbatim-form presentation
+    # (no manifests were written).
+    manifests: list | None = None
+    # The remote head the grants manifest embedded: recorded beside
+    # the manifest hashes so a re-present after the remote moved is a NEW
+    # presentation, never a satisfied idempotency over a stale head. None on
+    # legacy receipts and when the plan derives no grants manifest.
+    remote_head: str | None = None
 
     @classmethod
     def from_dict(cls, d: dict) -> "PlanPresentation":
@@ -1437,6 +1480,9 @@ class PlanPresentation:
             presented_ts=d["presented_ts"],
             grants_sha256=d.get("grants_sha256"),
             understanding_sha256=d.get("understanding_sha256"),
+            locale=d.get("locale", ""),
+            manifests=d.get("manifests"),
+            remote_head=d.get("remote_head"),
         )
 
 

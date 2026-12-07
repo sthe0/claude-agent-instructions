@@ -74,6 +74,7 @@ from .state import (
     PlanPresentation,
     PlanReview,
     plan_review_scope_stage_index,
+    resolve_locale,
     SHOW_FULL_PLAN_MARKER,
     Stage,
     Subject,
@@ -875,6 +876,47 @@ def cmd_plan_generalizations(args, *, store=None, runner=None) -> Directive:
     return Directive(True, "(render)", "inspect", block, data={"generalizations_block": block})
 
 
+def _pointer_form_essence(state, bag, target: str, text: str, locale: str):
+    """The pointer-form essence checks: write the four engine-generated blocks as
+    hash-bound manifest files under the session's evidence area, require one
+    pointer line per manifest plus one floor line per stage in the rendering,
+    and regenerate-and-compare every manifest at stamp — a stale or tampered
+    file can never be stamped. Returns (manifest bindings, remote head) on
+    success, or a refusal Directive. The verbatim checks stay in the caller for
+    `--blocks verbatim` and for sessions with the presentation gate off."""
+    from . import presentation_manifests
+
+    try:
+        doc = load_plan(target)
+    except (OSError, PlanError):
+        return None, None  # surfaced already by the exemption/anchor checks above
+    plan_sha = _plan_file_sha256(target)
+    entries, head = presentation_manifests.compose_manifests(
+        state, bag, doc, locale=locale, plan_sha256=plan_sha)
+    bindings, problems = presentation_manifests.bind_manifests(
+        state.session_id, entries, locale, plan_sha)
+    if problems:
+        return Directive(False, state.node, "noop",
+                         "cannot present essence: " + "; ".join(problems),
+                         data={"manifest_problems": problems})
+    pointer_lines = [presentation_manifests.pointer_line(
+                        b["kind"], b["path"], b["sha256"], b["count"]) for b in bindings]
+    floor_lines = presentation_manifests.stage_floor_lines(doc)
+    missing_pointers = [line for line in pointer_lines if line not in text]
+    missing_floors = [line for line in floor_lines if line not in text]
+    if missing_pointers or missing_floors:
+        return Directive(
+            False, state.node, "noop",
+            "essence rendering omits the manifest pointer lines and/or the "
+            "per-stage floor lines; stamping nothing — paste these lines into "
+            "it verbatim and re-run: " + "; ".join(missing_pointers + missing_floors),
+            data={"pointer_lines": pointer_lines, "floor_lines": floor_lines,
+                  "missing_pointer_lines": missing_pointers,
+                  "missing_floor_lines": missing_floors},
+        )
+    return bindings, head
+
+
 def cmd_present_plan(args, *, store: StateStore, runner: Runner | None = None) -> Directive:
     """Stamp a PlanPresentation receipt: proof the coordinator rendered the plan
     for the user, bound to the exact plan version (plan_sha256) and the exact
@@ -927,6 +969,13 @@ def cmd_present_plan(args, *, store: StateStore, runner: Runner | None = None) -
             f"essence/full always present state.plan_path ({state.plan_path!r})",
         )
     target = explicit_plan or state.plan_path
+    # The dialogue locale this rendering was made for (unknown/omitted -> "en"),
+    # threaded into the pointer-form generators and recorded on the receipt for
+    # every kind; pointer_bindings/pointer_head stay empty unless the essence's
+    # pointer form below fills them.
+    locale = resolve_locale(getattr(args, "locale", None) or "en")
+    pointer_bindings: list | None = None
+    pointer_head = None
     if kind in (PLAN_PRESENTATION_KIND_ESSENCE, PLAN_PRESENTATION_KIND_REPLAN_DIFF):
         refusal = _order_agreement_refusal(state, target, "noop", f"present {kind}")
         if refusal is not None:
@@ -1018,50 +1067,79 @@ def cmd_present_plan(args, *, store: StateStore, runner: Runner | None = None) -
         # (no order bag exists, and the gate half is equally silent) or when plan
         # presentation is inactive.
         bag = state.plugins.get("premise")
-        if bag is not None and gates.plan_presentation_active(state):
-            block = plugins_premise.coverage_block(state, bag)
-            missing = plugins_premise.coverage_block_missing_lines(block, text)
-            if missing:
-                return Directive(
-                    False, state.node, "noop",
-                    "essence rendering omits the scope-coverage block; stamping "
-                    "nothing — paste these lines into it verbatim and re-run: "
-                    + "; ".join(missing),
-                    data={"coverage_block": block, "missing_lines": missing},
-                )
-        # Same containment discipline, this time over the COMPACT grants
-        # projection — the essence is the approval ask's raw material, so a
-        # plan that grants anything must show the reader what, right here,
-        # not only in the on-request `full`/`plan-grants` detail view.
+        # The four engine-generated blocks leave the essence in the pointer form
+        # (default): hash-bound manifest files under the session's evidence
+        # area, one pointer line each plus one floor line per stage, verified
+        # regenerate-and-compare at stamp. `--blocks verbatim` keeps today's
+        # byte-identical inline containment checks for plans that fit the cap;
+        # with the presentation gate off, both modes fall back to the verbatim
+        # checks exactly as before.
+        blocks_mode = getattr(args, "blocks", None) or "pointer"
+        if blocks_mode not in ("pointer", "verbatim"):
+            return Directive(
+                False, state.node, "noop",
+                f"unknown --blocks value {blocks_mode!r}; expected pointer or verbatim",
+            )
         try:
             _grants_doc = load_plan(target)
         except (OSError, PlanError):
             _grants_doc = None  # surfaced already by the coverage/anchor checks above
-        if _grants_doc is not None and plan_has_any_grants(_grants_doc):
-            compact_grants_block = render_plan_grants(_grants_doc, fmt="compact")
-            if compact_grants_block.strip() not in text:
-                return Directive(
-                    False, state.node, "noop",
-                    "essence rendering omits the grants block; stamping nothing — "
-                    "paste this block into it verbatim and re-run",
-                    data={"grants_block": compact_grants_block},
-                )
-        if _grants_doc is not None and grounding.is_substantive(_grants_doc):
-            generalizations_block = _generalizations_missing(_grants_doc, text)
-            if generalizations_block is not None:
-                return Directive(
-                    False, state.node, "noop",
-                    "essence rendering omits the new-generalizations block; stamping "
-                    "nothing — paste this block into it verbatim and re-run",
-                    data={"generalizations_block": generalizations_block},
-                )
-            if grounding_gate.essence_overrides_problems(_grants_doc, text):
-                return Directive(
-                    False, state.node, "noop",
-                    "essence rendering omits the grounding-overrides block; stamping "
-                    "nothing — paste this block into it verbatim and re-run",
-                    data={"overrides_block": grounding_gate.overrides_block(_grants_doc)},
-                )
+        if blocks_mode == "pointer" and gates.plan_presentation_active(state):
+            result = _pointer_form_essence(state, bag, target, text, locale)
+            if isinstance(result, Directive):
+                return result
+            pointer_bindings, pointer_head = result
+        else:
+            # The scope-coverage block must be IN the essence — checked the same
+            # mechanical way the `full` branch above checks stage anchors (containment
+            # of engine-generated lines, never a read of the essence's own prose).
+            # A COURTESY, not the authority: plugins_premise.premise_blockers re-checks
+            # it at `approve`. It lives here because the essence is emitted as a turn's
+            # FINAL text message, so discovering the omission at `approve` would cost
+            # the whole present -> timer -> ask cycle — hence: stamp NOTHING, hand the
+            # block back verbatim to paste. Silent when the premise plugin is not armed
+            # (no order bag exists, and the gate half is equally silent) or when plan
+            # presentation is inactive.
+            if bag is not None and gates.plan_presentation_active(state):
+                block = plugins_premise.coverage_block(state, bag)
+                missing = plugins_premise.coverage_block_missing_lines(block, text)
+                if missing:
+                    return Directive(
+                        False, state.node, "noop",
+                        "essence rendering omits the scope-coverage block; stamping "
+                        "nothing — paste these lines into it verbatim and re-run: "
+                        + "; ".join(missing),
+                        data={"coverage_block": block, "missing_lines": missing},
+                    )
+            # Same containment discipline, this time over the COMPACT grants
+            # projection — the essence is the approval ask's raw material, so a
+            # plan that grants anything must show the reader what, right here,
+            # not only in the on-request `full`/`plan-grants` detail view.
+            if _grants_doc is not None and plan_has_any_grants(_grants_doc):
+                compact_grants_block = render_plan_grants(_grants_doc, fmt="compact")
+                if compact_grants_block.strip() not in text:
+                    return Directive(
+                        False, state.node, "noop",
+                        "essence rendering omits the grants block; stamping nothing — "
+                        "paste this block into it verbatim and re-run",
+                        data={"grants_block": compact_grants_block},
+                    )
+            if _grants_doc is not None and grounding.is_substantive(_grants_doc):
+                generalizations_block = _generalizations_missing(_grants_doc, text)
+                if generalizations_block is not None:
+                    return Directive(
+                        False, state.node, "noop",
+                        "essence rendering omits the new-generalizations block; stamping "
+                        "nothing — paste this block into it verbatim and re-run",
+                        data={"generalizations_block": generalizations_block},
+                    )
+                if grounding_gate.essence_overrides_problems(_grants_doc, text):
+                    return Directive(
+                        False, state.node, "noop",
+                        "essence rendering omits the grounding-overrides block; stamping "
+                        "nothing — paste this block into it verbatim and re-run",
+                        data={"overrides_block": grounding_gate.overrides_block(_grants_doc)},
+                    )
 
         # Refuse to stamp a receipt for a plan `approve` would refuse on premise
         # grounds — reverses the #60 "present, then discover at approve"
@@ -1118,6 +1196,9 @@ def cmd_present_plan(args, *, store: StateStore, runner: Runner | None = None) -
         rendering_text=text,
         presented_ts=time.time(),
         grants_sha256=presented_grants_sha256,
+        locale=locale,
+        manifests=pointer_bindings,
+        remote_head=pointer_head,
     )
     _record_plan_presentation(state, presentation)
     # D9 capture: what the user said when sending a PRIOR presentation of this plan
@@ -1431,6 +1512,18 @@ def register(sub, add):
                          "plan back (a correction or rejection), captured for history "
                          "only; omit on a first presentation or a clean approval — never "
                          "required")
+    sp.add_argument("--blocks", choices=["pointer", "verbatim"], default="pointer",
+                    help="essence form for the four engine-generated blocks: "
+                         "pointer (default) writes them as hash-bound manifest "
+                         "files under the session's evidence area and requires "
+                         "one pointer line each plus one floor line per stage; "
+                         "verbatim keeps today's byte-identical inline blocks "
+                         "for plans that fit the rendering cap")
+    sp.add_argument("--locale", default=None,
+                    help="the dialogue locale the rendering was made for "
+                         "(en or ru; unknown or omitted values collapse to en) — "
+                         "selects the generators' label vocabulary and is "
+                         "recorded on the receipt")
     sp = add("confirm-delivery"); sp.add_argument("--session", required=True)
     sp.add_argument("--kind", choices=list(PLAN_PRESENTATION_KINDS), default=PLAN_PRESENTATION_KIND_ESSENCE,
                     help="which presentation's delivery this override confirms — must "

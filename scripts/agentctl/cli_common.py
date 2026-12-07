@@ -2070,9 +2070,9 @@ def _grounding_inputs(doc) -> dict:
     }
 
 
-def _generalizations_block(doc) -> str:
+def _generalizations_block(doc, locale: str = "en") -> str:
     corpus = grounding.load_ground_corpus(**_grounding_inputs(doc))
-    return render_plan_generalizations(doc, corpus)
+    return render_plan_generalizations(doc, corpus, locale)
 
 
 def _generalizations_missing(doc, text: str) -> str | None:
