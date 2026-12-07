@@ -5,10 +5,10 @@ type: feedback
 schema: principle/v1
 converted_from: leaf/v1
 grounded_in: [regularity:a-stage-bundling-several-independent-units-of-work-costs-more-than-any-single-cost-tier-prices, regularity:effort-divergence-trigger, regularity:agentctl-acceptance-judge-gate]
-grounding_judged: dd9002e4c8cbda8c8f327bd84170743b887ce41999eaa1694d344cf0dedb7887
-grounding_override: The judge cannot verify the given regularities effort-divergence-trigger and agentctl-acceptance-judge-gate, which are system facts read from code; the rule rests on them, so they stay as grounds.
 created: 2026-08-25
 last_verified: 2026-11-12
+grounding_override: "The judge cannot verify the given regularities effort-divergence-trigger and agentctl-acceptance-judge-gate, which are system facts read from code; the rule rests on them, so they stay as grounds."
+grounding_judged: cb3c63052c521e2d7b0d24781346674d4327d2baab227dd483a4ec025bcd3977
 ---
 
 # Plan cost_tier underestimates a multi-slice stage

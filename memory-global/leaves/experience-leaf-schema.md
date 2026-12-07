@@ -91,9 +91,9 @@ The tag is a **σ-sentinel, not σ machinery** — its sole present purpose is t
 
 Understanding an order and planning are work of the same kind as a stage ([order-and-method.md](order-and-method.md)), so a leaf can say which kind of work the difficulty was met in, and what understanding an order of its type has cost.
 
-**`met_in`** is an optional frontmatter line, `met_in: [understanding, planning, stage]`, listing the phases the difficulty was met in. The allowed values are exactly `understanding`, `planning` and `stage` (`PHASES` in `scripts/lib/difficulty_phase.py`, line 14; the field name is `FIELD` at line 15). `record-experience.py new` and `extend` take `--met-in` with those three choices, and a leaf without the line stays valid and means no phase was recorded.
+**`met_in`** is an optional frontmatter line, `met_in: [understanding, planning, stage]`, listing the phases the difficulty was met in. The allowed values are exactly `understanding`, `planning` and `stage` (`PHASES` in `scripts/lib/difficulty_phase.py`; the field name is `FIELD` there). `record-experience.py new` and `extend` take `--met-in` with those three choices, and a leaf without the line stays valid and means no phase was recorded.
 
-**`## Understanding effort`** is an optional section holding one fenced `toml` block (`scripts/lib/understanding_effort.py`, lines 22–29). A leaf records the effort of understanding an order of the type it describes:
+**`## Understanding effort`** is an optional section holding one fenced `toml` block (`scripts/lib/understanding_effort.py`). A leaf records the effort of understanding an order of the type it describes:
 
 ```toml
 [estimate]
