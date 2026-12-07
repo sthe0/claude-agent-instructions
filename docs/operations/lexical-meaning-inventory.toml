@@ -824,9 +824,15 @@ reviewed_by = "developer"
 
 [sites."scripts/agentctl/render.py::<module>::re.compile"]
 class = "structural"
-ground = "_FIELD_LINE, _HEADING_LINE, _STAGE_HEADING and _HUNK_HEADER compile the fixed line syntax of the engine's own plan rendering (a bold field label, a markdown heading, a '## Stage N:' heading) and of a unified-diff hunk header; they locate parts of a diff, they decide no meaning."
-hits = 4
-hit_classes = ["structural", "structural", "structural", "structural"]
+ground = "_FIELD_LINE, _HEADING_LINE, _STAGE_HEADING, _HUNK_HEADER and _PROCEDURE_STEP_RE compile the fixed line syntax of the engine's own plan rendering (a bold field label, a markdown heading, a '## Stage N:' heading, a unified-diff hunk header) and the '(N) ' numbered-step mark of the executor's own procedure text; they locate parts of a diff or of a procedure, they decide no meaning."
+hits = 5
+hit_classes = ["structural", "structural", "structural", "structural", "structural"]
+reviewed_by = "developer"
+
+[sites."scripts/agentctl/render.py::_procedure_steps::pattern.finditer"]
+class = "structural"
+ground = "_PROCEDURE_STEP_RE.finditer locates the '(N) ' numbered-step marks of the executor's own procedure text, to pair each declared grant with the step that uses it; a procedure without numbered marks yields no pairs and every grant pairs as unpaired, so it decides no meaning."
+hits = 1
 reviewed_by = "developer"
 
 [sites."scripts/agentctl/render.py::_section_opened_by::pattern.match"]
