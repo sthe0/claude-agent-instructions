@@ -33,13 +33,14 @@ import pytest
 
 from agentctl import (
     child_runs, child_start, cli, cli_common, cli_dispatch, effort, effort_segments, norm_handoff,
-    state as state_mod, store as store_mod,
+    own_contour, state as state_mod, store as store_mod,
 )
 from agentctl.dispatch import RunResult
 from agentctl.state import (
     Actor, Criterion, GateRecord, Means, Node, Outcome, Partition, Stage, StageStatus, Subject,
 )
 from agentctl.stage_norm import StageNorm
+from agentctl import sub_plan
 from agentctl.sub_plan import BuildingPlace, SubPlanRecord
 from conftest import STAGE_OBSERVATIONS, spawn_handoff
 from lib import config_root
@@ -48,9 +49,11 @@ from lib.agent_report.common import parse_ts_utc
 from order_agreement_mutants import mutant  # noqa: F401  (autouse: plants ORDER_AGREEMENT_MUTANT)
 from telemetry_import_support import world  # noqa: F401  (world: the fixture)
 from telemetry_live_support import query
+import test_subplan_presentation_dispatch as base
 from test_escalation_closure import (  # noqa: F401  (fixtures_dir: the fixture the helpers read)
     CHILD, PARENT, _child, _executing, fixtures_dir, ns,
 )
+from test_subplan_presentation_dispatch import contour, home_store  # noqa: F401  (fixtures)
 
 DONE = "COMPLETED: the stage is done\n"
 ENTRY_TS = "2026-03-01T10:00:07+00:00"
@@ -479,8 +482,7 @@ class Log:
                 if round(total / self.UNIT) & round(usd / self.UNIT)}
 
 
-@pytest.fixture
-def viewing(store, fixtures_dir, tmp_path, monkeypatch):
+def _viewing(store, tmp_path, monkeypatch):
     """The report reads the store the verbs wrote and the transcripts under `projects/`."""
     projects = tmp_path / "projects"
     (projects / "p").mkdir(parents=True)
@@ -491,6 +493,22 @@ def viewing(store, fixtures_dir, tmp_path, monkeypatch):
     log.path.write_text("", encoding="utf-8")
     log.projects = projects / "p"
     return log
+
+
+@pytest.fixture
+def viewing(store, fixtures_dir, tmp_path, monkeypatch):
+    return _viewing(store, tmp_path, monkeypatch)
+
+
+@pytest.fixture
+def home_viewing(home_store, tmp_path, monkeypatch):
+    """`viewing` over the store of `test_subplan_presentation_dispatch` (its contour and frame
+    carrier run in it); the sessions there are `base.PARENT` and `base.CHILD`."""
+    monkeypatch.setenv("CLAUDE_PUBLISHED_TEXT_GATE", "0")
+    for name in ("AGENTCTL_NORM_HANDOFF", "CLAUDE_CODE_SESSION_ID", "AGENT_RECURSION_DEPTH",
+                 own_contour.OWN_SESSION_ENV):
+        monkeypatch.delenv(name, raising=False)
+    return _viewing(home_store, tmp_path, monkeypatch)
 
 
 def _plan_file(fixtures_dir, path, tag):
@@ -981,3 +999,104 @@ def test_a_cost_log_with_a_row_cut_mid_character_or_no_object_is_read_around_the
         handle.write(b'[1, 2]\n{"event": "spawn", "ts": "2026-01-01T00:00:00+00:00", "x": "\xd0')
     [child] = _payload(capsys, log)["children"]
     assert child["cost_usd"] == pytest.approx(log.usd["child_run"])
+
+
+# --- rework 4: sub-plan records and reviews built by the engine's own verbs --------------------------
+
+def _plan_review(store, sid, plan, verdict, *, scope=None):
+    """`plan-review` as the parent session runs it over `plan` (the digest a pass is bound to is
+    the file's bytes)."""
+    done = cli.cmd_plan_review(
+        ns(session=sid, target=plan, scope=scope, verdict=verdict, reviewer="thinker",
+           concerns=["blocking: the method skips the migration"] if verdict == "revise" else None,
+           note="", plan_digest=SPAWN.plan_file_digest(plan) if verdict == "pass" else None,
+           regression_command=None), store=store)
+    assert done.ok, done.detail
+
+
+def _rewrite_and_resubmit(store, sid, plan, old="split the module", new="another way of splitting the module"):
+    Path(plan).write_text(Path(plan).read_text(encoding="utf-8").replace(old, new), encoding="utf-8")
+    done = cli.cmd_submit_plan(ns(session=sid, plan=plan), store=store)
+    assert done.ok, done.detail
+    return store.load(sid).history[-1]["plan_sha256"]
+
+
+def _submitted_digests(store, sid):
+    return [e["plan_sha256"] for e in store.load(sid).history
+            if e["event"] == "submit_plan" and e.get("plan_sha256")]
+
+
+def test_a_frame_plan_revised_edited_and_resubmitted_costs_both_reviewers_as_review_and_none_as_building(
+        home_store, venued_fixtures_dir, tmp_path, capsys, home_viewing):
+    store, log = home_store, home_viewing
+    parent = base.PARENT
+    assert base._frame_submission(store, venued_fixtures_dir, tmp_path).ok
+    sub = str(tmp_path / "frame.toml")
+    first = _submitted_digests(store, parent)[-1]
+    log.add("build", parent, sub)
+    log.add("rev_v1", None, sub, kind="thinker", review=True)
+    _plan_review(store, parent, sub, "revise")
+    second = _rewrite_and_resubmit(store, parent, sub)
+    assert second != first
+    log.add("rev_v2", parent, sub, kind="thinker", review=True)
+    _plan_review(store, parent, sub, "pass")
+    _resolve_inner_and_pop(store, parent)
+
+    rows = {r["plan_sha256"]: r for r in log.rows() if r.get("plan_review")}
+    assert set(rows) == {first, second}, "each reviewer's row carries the digest of the version it read"
+    assert rows[first].get("spawner_session") is None, "the first reviewer is spawned with no --session"
+    record = sub_plan.SubPlanRecord.from_dict(store.load(parent).sub_plan_records["0:1"])
+    assert first not in {r.get("plan_sha256") for r in record.reviews}, (
+        "the fixture: the first version's review is in the history only, not in the record")
+    assert record.building_place.popped is not None, "the pop closed the frame interval"
+
+    row = _record_row(_payload(capsys, log), "0:1", session=parent)
+    assert row["review_spawns"] == 2 and row["review_usd"] == pytest.approx(
+        log.usd["rev_v1"] + log.usd["rev_v2"]), (
+        f"BEHAVIOUR: the record's review cost is {row['review_usd']!r} over {row['review_spawns']} spawns, "
+        "a round of any verdict on any version is review cost")
+    assert (row["building_spawns"], row["building_usd"]) == (1, pytest.approx(log.usd["build"])), (
+        "BEHAVIOUR: a reviewer spawn is counted as building cost")
+
+
+def _child_review(contour, verdict, plan):
+    argv = ["plan-review", "--verdict", verdict, "--reviewer", "thinker", "--target", plan]
+    argv += ["--plan-digest", SPAWN.plan_file_digest(plan)] if verdict == "pass" else [
+        "--concern", "blocking: the method skips the migration"]
+    code, body, err = contour.own(*argv)
+    assert body.get("ok") is True, (code, body, err)
+
+
+def test_a_child_plan_revised_edited_and_resubmitted_costs_both_reviewers_as_review_and_none_as_building(
+        contour, home_store, tmp_path, capsys, home_viewing):
+    store, log = home_store, home_viewing
+    parent, child = base.PARENT, base.CHILD
+    assert contour.submit(reviewed=False)["ok"] is True
+    plan = contour.plan
+    first = _submitted_digests(store, child)[-1]
+    log.add("child_run", parent, store.load(parent).plan_path, child=child)
+    log.add("rev_v1", parent, plan, kind="thinker", review=True)
+    _child_review(contour, "revise", plan)
+    Path(plan).write_text(Path(plan).read_text(encoding="utf-8").replace(
+        "split the module", "another way of splitting the module"), encoding="utf-8")
+    with contour.as_child():
+        assert contour.child.run("submit_plan", session=child, plan=plan)["ok"] is True
+    second = _submitted_digests(store, child)[-1]
+    assert second != first
+    log.add("rev_v2", None, plan, kind="thinker", review=True)
+    _child_review(contour, "pass", plan)
+
+    rows = {r["plan_sha256"]: r for r in log.rows() if r.get("plan_review")}
+    assert set(rows) == {first, second}
+    assert rows[second].get("spawner_session") is None, "the second reviewer is spawned with no --session"
+    record = sub_plan.SubPlanRecord.from_dict(store.load(child).sub_plan_records["1"])
+    assert record.building_place.session == child and record.building_place.pushed is None
+    assert first not in {r.get("plan_sha256") for r in record.reviews}
+
+    row = _record_row(_payload(capsys, log), "1", session=child)
+    assert row["review_spawns"] == 2 and row["review_usd"] == pytest.approx(
+        log.usd["rev_v1"] + log.usd["rev_v2"]), (
+        f"BEHAVIOUR: the child-built record's review cost is {row['review_usd']!r} over "
+        f"{row['review_spawns']} spawns")
+    assert (row["building_spawns"], row["building_usd"]) == (1, pytest.approx(log.usd["child_run"])), (
+        "BEHAVIOUR: a reviewer spawn is counted as building cost, or the child's run is not")
