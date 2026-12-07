@@ -1465,3 +1465,56 @@ def test_dry_run_redacts_a_provider_block_from_the_users_config(tmp_path):
     assert dry_config(done)["provider"] == {"p": "<redacted>"}
 
 
+# --- a declared acceptance home ---------------------------------------------------------
+
+def declared_world(tmp_path, monkeypatch, *, declared: bool = True, shim: str = "// gate shim\n", record: bool = True):
+    """A scratch World whose agent home is declared as the acceptance home of a scratch login home that
+    registers hooks and holds an installed shim; returns `(world, spawner)`, the spawner loaded on the
+    world's environment with the login home pointed at the scratch one."""
+    from lib import declared_home
+
+    world = World(tmp_path, harness=False, record=record)
+    login = world.home / ".claude-agent"
+    for root, text in ((login, "// gate shim\n"), (world.agent_home, shim)):
+        (root / "opencode" / "agent-gates").mkdir(parents=True)
+        (root / "opencode" / "agent-gates" / "agent-gates.ts").write_text(text, encoding="utf-8")
+        (root / "settings.json").write_text(json.dumps({"hooks": {"PreToolUse": [{"hooks": [{"command": "guard"}]}]}}))
+    if declared:
+        (login / "agentctl").mkdir()
+        (login / "agentctl" / declared_home.DECLARATION_NAME).write_text(f"{world.agent_home}\n", encoding="utf-8")
+    for key, value in world.env.items():
+        monkeypatch.setenv(key, value)
+    for name in ("CLAUDE_CONFIG_DIR", "CLAUDE_CODE_SESSION_ID"):
+        monkeypatch.delenv(name, raising=False)
+    spawner = load_spawner()
+    monkeypatch.setattr(spawner, "_login_home", lambda: str(world.home))
+    return world, spawner
+
+
+def test_declared_acceptance_home_admitted_on_opencode(tmp_path, monkeypatch):
+    from lib import opencode_spawn
+
+    world, spawner = declared_world(tmp_path, monkeypatch)
+    assert spawner.opencode_config_root_refusal() is None
+    assert opencode_spawn.preflight("stub/m1") is None
+
+
+def test_declared_home_without_the_installed_shim_refused_on_opencode(tmp_path, monkeypatch):
+    world, spawner = declared_world(tmp_path, monkeypatch, shim="// another shim\n")
+    refusal = spawner.opencode_config_root_refusal()
+    assert refusal is not None and "gate shim installed under the declared home" in refusal
+    (world.agent_home / "opencode" / "agent-gates" / "agent-gates.ts").unlink()
+    assert "no installed gate shim" in spawner.opencode_config_root_refusal()
+
+
+def test_declared_home_on_opencode_still_requires_the_probe_record(tmp_path, monkeypatch):
+    world, spawner = declared_world(tmp_path, monkeypatch, record=False)
+    assert spawner.opencode_config_root_refusal() is None
+    assert preflight_code(world, monkeypatch) == "no-probe-record"
+
+
+def test_undeclared_home_with_the_login_shim_stays_refused_on_opencode(tmp_path, monkeypatch):
+    world, spawner = declared_world(tmp_path, monkeypatch, declared=False)
+    assert "is none of the login home's config roots" in spawner.opencode_config_root_refusal()
+
+

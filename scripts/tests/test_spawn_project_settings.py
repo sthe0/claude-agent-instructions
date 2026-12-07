@@ -16,6 +16,7 @@ from __future__ import annotations
 
 import importlib.util
 import json
+import os
 from argparse import Namespace
 from pathlib import Path
 
@@ -315,3 +316,102 @@ def test_child_started_in_the_parents_project_root_loads_project_sources(tmp_pat
     _login_home_with_transcript(tmp_path, monkeypatch, project)
     monkeypatch.setattr(MOD.exempt_paths, "builtin_scratch_roots", lambda: [])
     assert MOD.user_only_reason(str(project), "not the delivery venue", PARENT_SESSION) is None
+
+
+# --- a declared acceptance home -------------------------------------------------------
+
+LOGIN_HOOKS = {"PreToolUse": [{"matcher": "Edit", "hooks": [{"type": "command", "command": "guard"}]}]}
+
+
+def _acceptance_world(tmp_path: Path, monkeypatch, *, declared: bool = True, hooks: dict | None = LOGIN_HOOKS) -> "tuple[Path, Path]":
+    """A scratch login home whose agent root registers LOGIN_HOOKS and a prepared home that
+    registers `hooks`; the environment names the prepared home as the config root and agent
+    home, and no session is the parent."""
+    from lib import declared_home
+
+    home = tmp_path / "home"
+    login = home / ".claude-agent"
+    (login / "agentctl").mkdir(parents=True)
+    (login / "settings.json").write_text(json.dumps({"hooks": LOGIN_HOOKS}))
+    accepted = tmp_path / "acceptance-home"
+    accepted.mkdir()
+    (accepted / "settings.json").write_text(json.dumps({"hooks": hooks}))
+    if declared:
+        (login / "agentctl" / declared_home.DECLARATION_NAME).write_text(f"{accepted}\n")
+    monkeypatch.setattr(MOD, "_login_home", lambda: str(home))
+    monkeypatch.setenv("HOME", str(home))
+    monkeypatch.setenv("CLAUDE_CONFIG_DIR", str(accepted))
+    monkeypatch.setenv("CLAUDE_AGENT_HOME", str(accepted))
+    monkeypatch.delenv("CLAUDE_CODE_SESSION_ID", raising=False)
+    return home, accepted
+
+
+def test_config_root_refusal_admits_a_declared_acceptance_home(tmp_path, monkeypatch, config_root_check_armed):
+    from lib import config_root
+
+    _, accepted = _acceptance_world(tmp_path, monkeypatch)
+    assert MOD.config_root_refusal() is None
+    assert str(config_root.agentctl_state_dir()).startswith(str(accepted) + "/")
+
+
+def test_declared_home_holding_the_parents_transcript_refuses_another_config_root(tmp_path, monkeypatch, config_root_check_armed):
+    home, accepted = _acceptance_world(tmp_path, monkeypatch)
+    folder = accepted / "projects" / MOD._project_dir_name(str(tmp_path / "proj"))
+    folder.mkdir(parents=True)
+    (folder / f"{PARENT_SESSION}.jsonl").write_text(json.dumps({"type": "user", "cwd": str(tmp_path / "proj")}) + "\n")
+    monkeypatch.setenv("CLAUDE_CODE_SESSION_ID", PARENT_SESSION)
+    assert MOD.config_root_refusal() is None
+    monkeypatch.delenv("CLAUDE_CONFIG_DIR")
+    refusal = MOD.config_root_refusal()
+    assert refusal is not None and "holds the parent session's transcript" in refusal and str(accepted) in refusal
+
+
+def test_config_root_refusal_refuses_an_undeclared_home_with_the_present_reason(tmp_path, monkeypatch, config_root_check_armed):
+    home, accepted = _acceptance_world(tmp_path, monkeypatch, declared=False)
+    login_roots = sorted(os.path.realpath(home / name) for name in MOD.CONFIG_ROOT_NAMES)
+    assert MOD.config_root_refusal() == (
+        f"the child's config root {os.path.realpath(accepted)} is none of the login home's config roots "
+        f"({', '.join(login_roots)})")
+
+
+def test_env_variables_alone_never_admit_a_home(tmp_path, monkeypatch, config_root_check_armed):
+    home, accepted = _acceptance_world(tmp_path, monkeypatch, declared=False)
+    for name in ("CLAUDE_CONFIG_DIR", "CLAUDE_AGENT_HOME", "AGENT_OPENCODE_HOME", "AGENT_OPENCODE_CHILD_HOME",
+                 "CLAUDE_PROJECT_DIR", "AGENTCTL_SCRATCH_ROOTS", "AGENTCTL_HOME"):
+        monkeypatch.setenv(name, str(accepted))
+    assert MOD.config_root_refusal() is not None
+    assert MOD.opencode_config_root_refusal() is not None
+
+
+def test_declaration_is_refused_to_the_sessions_edit_write_and_bash(tmp_path, monkeypatch):
+    import importlib.util
+    from lib import declared_home
+
+    spec = importlib.util.spec_from_file_location("guard_for_declaration", Path(__file__).resolve().parent.parent / "hook-guard-permission-surface.py")
+    guard = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(guard)
+    home, accepted = _acceptance_world(tmp_path, monkeypatch)
+    login = home / ".claude-agent"
+    monkeypatch.setenv("CLAUDE_AGENT_HOME", str(login))
+    monkeypatch.setenv("CLAUDE_CONFIG_DIR", str(login))
+    target = str(login / "agentctl" / declared_home.DECLARATION_NAME)
+    settings = str(login / "settings.json")
+    read = lambda path: Path(path).read_text() if Path(path).exists() else ""
+    other = tmp_path / "other"
+    calls = {
+        "Edit": ({"file_path": target, "old_string": str(accepted), "new_string": str(other)},
+                 {"file_path": settings, "old_string": '"guard"', "new_string": '"other"'}),
+        "Write": ({"file_path": target, "content": f"{other}\n"},
+                  {"file_path": settings, "content": json.dumps({"hooks": {}})}),
+        "Bash": ({"command": f"echo {other} > {target}"}, {"command": f"echo {{}} > {settings}"}),
+    }
+    for tool, (declaration_call, settings_call) in calls.items():
+        refused_settings = guard.decide(tool, settings_call, str(tmp_path), "default", read)
+        assert refused_settings == "ask", tool
+        assert guard.decide(tool, declaration_call, str(tmp_path), "default", read) == refused_settings, tool
+
+
+def test_declared_home_without_the_login_hook_wiring_refused(tmp_path, monkeypatch, config_root_check_armed):
+    _, accepted = _acceptance_world(tmp_path, monkeypatch, hooks={})
+    refusal = MOD.config_root_refusal()
+    assert refusal is not None and "does not register the hooks of the login root" in refusal and str(accepted) in refusal
