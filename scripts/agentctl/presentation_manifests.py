@@ -90,9 +90,15 @@ def compose_manifests(state, bag, doc, *, locale: str, plan_sha256: str):
         entries.append({"kind": "generalizations", "text": _generalizations_manifest(block),
                         "count": _generalization_count(block)})
         entries.append({"kind": "overrides",
-                        "text": grounding_gate.overrides_block(doc, locale),
+                        "text": _overrides_manifest(doc, grounding_gate, locale),
                         "count": _override_count(doc, grounding_gate)})
     return entries, head
+
+
+def _overrides_manifest(doc, grounding_gate, locale: str) -> str:
+    count = _override_count(doc, grounding_gate)
+    return (grounding_gate.overrides_block(doc, locale).rstrip("\n")
+            + f"\n{MANIFEST_CLOSE_LINE} overrides={count}\n")
 
 
 def _plan_has_any_grants(doc) -> bool:
