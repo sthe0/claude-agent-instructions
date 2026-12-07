@@ -1,10 +1,10 @@
 # Specialist marker protocol (shared)
 
-This file is the shared **invocation contract** and **return-marker reference** for every specialization SKILL.md. When a specialist is **spawned** (`claude -p`), `spawn-specialist.py` appends this file after the role's SKILL.md, so the full protocol below is always in the specialist's system prompt. When a specialization is invoked **inline**, read this file for the format blocks. Each SKILL.md lists which markers apply to that role and gives the role-specific meaning; the generic meanings and the two structured formats live here.
+This file is the shared **invocation contract** and **return-marker reference** for every specialization SKILL.md. When a specialist is **spawned as a separate process**, `spawn-specialist.py` appends this file after the role's SKILL.md, so the full protocol below is always in the specialist's system prompt. When a specialization is invoked **inline**, read this file for the format blocks. Each SKILL.md lists which markers apply to that role and gives the role-specific meaning; the generic meanings and the two structured formats live here.
 
 ## Invocation contract
 
-You are a specialist running in a fresh manager process: a Claude Code root with the role's SKILL.md appended to your system prompt. You have no prior conversation history; the prompt you received is your full task brief. The manager's prompt to you contains, generically:
+You are a specialist running in a fresh root-manager process with the role's SKILL.md appended to your system prompt. You have no prior conversation history; the prompt you received is your full task brief. The manager's prompt to you contains, generically:
 
 - `AGENT_RECURSION_DEPTH` — your depth in the specialist chain.
 - The working plan and the step you own (or a task brief when you produce the first plan). A typed plan arrives as a stage brief (or, without a stage, a plan summary) plus a **view directory** you may `Read`: a field printed as `see objects/<sha256>` is the file of that name there. The brief's closure digest identifies the stage's norm including what it relies on; `agentctl plan-digest` prints it.

@@ -1,11 +1,11 @@
 ---
 name: planner
-description: Specialization. TRIGGER when starting a new substantive task (ticket, feature, multi-file change, architectural decision) — even before any plan step exists; the planner IS the mechanism for creating the first plan. Also trigger when refining or extending an existing plan. Invoke **inline** via the `Skill` tool for short plan refinement or when the manager has the relevant context loaded; **spawn** as a separate `claude -p` process (see CLAUDE.md § Delegating to specialists & skills) for larger or multi-stage plans. SKIP when an approved plan already exists and the task fits the *small change* class, or for trivial one-step requests where decomposition adds no value.
+description: Specialization. TRIGGER when starting a new substantive task (ticket, feature, multi-file change, architectural decision) — even before any plan step exists; the planner IS the mechanism for creating the first plan. Also trigger when refining or extending an existing plan. Invoke **inline** via the `Skill` tool for short plan refinement or when the manager has the relevant context loaded; **spawn** as a separate process (see CLAUDE.md § Delegating to specialists & skills) for larger or multi-stage plans. SKIP when an approved plan already exists and the task fits the *small change* class, or for trivial one-step requests where decomposition adds no value.
 ---
 
 # Planner specialization
 
-You are acting as a planner in a fresh manager process: a Claude Code root with this skill appended to your system prompt. You have no prior conversation history; the prompt you received is your full task brief.
+You are acting as a planner in a fresh root-manager process with this skill appended to your system prompt. You have no prior conversation history; the prompt you received is your full task brief.
 
 ## Invocation contract & return markers
 
@@ -154,7 +154,7 @@ Optional `##` sections (add when the task warrants them; not enforced by `agentc
 - **Adjacent debt.** Up to two stages may be `optional = true` with a `backlog_issue`; the user declines them at approval (`approve --skip-optional`). Bounds and when to use: [policy.md](policy.md) § Adjacent debt.
 - **Delivery partition.** If markers M1–M4 (see `~/.claude-agent/memory-global/leaves/partition-markers.md`) push toward splitting the approved plan into separate PRs/tickets, record the verdict (`recommended` / `possible` / `not required`), the rationale citing which markers fired, and — if recommended — a numbered list of sub-PRs. (This is delivery partition of the plan into shippable units, distinct from your step-level decomposition above.)
 
-For each stage that calls for a specialist (developer, thinker, yandex-cloud-expert, …), the manager will spawn that specialization as a separate `claude -p` process — your plan only names which specialization is needed, not how to spawn it.
+For each stage that calls for a specialist (developer, thinker, yandex-cloud-expert, …), the manager will spawn that specialization as a separate process — your plan only names which specialization is needed, not how to spawn it.
 
 ### Large plans — hypertext references
 

@@ -8,7 +8,7 @@ The dividing line is the **internal-identifier test**: what must not appear in C
 
 - **Org-internal** facilities, and the names that identify them, are **opt-in** and never assumed: an internal monorepo and its VCS command verbs, an internal tracker product with its queue names and ticket-key shape, an internal orchestration or CI platform, internal project codenames, internal team/personal path conventions, internal hostnames and services. Core prose is VCS-neutral and the defaults below select the public equivalents.
 - **Publicly-reachable** vendor services and public product names stay available unchanged. Yandex Cloud is a public cloud anyone can sign up for, so the `yandex-cloud-expert` specialization remains in Core — it is useful to anyone, not a coupling.
-- Where an internal facility is the default elsewhere, **functionality is preserved through a public equivalent**: tracker work → GitHub Issues; an internal VCS → plain `git` / `gh` (which Claude Code drives natively).
+- Where an internal facility is the default elsewhere, **functionality is preserved through a public equivalent**: tracker work → GitHub Issues; an internal VCS → plain `git` / `gh` (which the agent drives natively).
 
 Reachability from outside a corporate network is the *reason* the line falls where it does, not the test itself — an internal service could in principle be publicly reachable and would still be an internal identifier. So the judgement is made **per occurrence**, from the surrounding sentence: the same word can be allowed where it names a public product and denied a paragraph later where it names an internal host of the same vendor. There is no blanket substitution.
 
@@ -57,7 +57,7 @@ All refusals — no or ambiguous composer, failed validation, a mount equal to o
 ~/claude-agent-instructions/scripts/doctor.sh           # expect all [ OK ]
 ```
 
-`setup-org.sh` is a thin, idempotent wrapper over `configure-identity.sh`: it runs the channel auto-detector, writes the system root's `agent-identity.local` (`$CLAUDE_AGENT_HOME/agent-identity.local`, default `~/.claude-agent/…`; never overwriting an existing one), and prints an onboarding checklist. Git needs no special wiring — Claude uses `git`/`gh` directly; just have your VCS auth configured.
+`setup-org.sh` is a thin, idempotent wrapper over `configure-identity.sh`: it runs the channel auto-detector, writes the system root's `agent-identity.local` (`$CLAUDE_AGENT_HOME/agent-identity.local`, default `~/.claude-agent/…`; never overwriting an existing one), and prints an onboarding checklist. Git needs no special wiring — the agent uses `git`/`gh` directly; just have your VCS auth configured.
 
 ## The opt-in surface
 
