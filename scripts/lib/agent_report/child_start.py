@@ -457,7 +457,8 @@ def planning_rows(states: list[dict], spawn: list[dict], only: str | None) -> tu
                         and start <= r["_end"] < (end + 1.0 if end is not None else float("inf"))]
         else:
             building = [(r, _cost(r) * _fraction_before(r, built["entry"])) for r in spawn
-                        if session and r.get("child_session_id") == session and not _is_review_row(r)
+                        if session and session in (r.get("child_session_id"), r.get("spawner_session"))
+                        and not _is_review_row(r)
                         and r["_id"] not in claimed and _fraction_before(r, built["entry"]) > 0.0]
         claimed.update({r["_id"]: usd for r, usd in building})
         buildings[index] = building

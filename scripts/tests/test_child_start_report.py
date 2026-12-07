@@ -13,9 +13,12 @@ child's parent-accounting cost prorated by time at the entry, and, per sub-plan 
 planning cost -- every figure with the budget it measures.
 
 Fixtures are library-written: sessions through the engine's verbs on a `FileStateStore`
-(`start` ... `push-subplan`, `dispatch` with a fake runner), sub-plan records through
-`SubPlanRecord(...).to_dict()`, cost rows through `spawn_cost_entry`, the report through its
-`agent-report.py` entry point. No test writes a run, a record, an arming or a cost row by hand.
+(`start` ... `push-subplan`, `dispatch` with a fake runner), cost rows through `spawn_cost_entry`,
+the report through its `agent-report.py` entry point. No test writes a run, an arming or a cost
+row by hand. The sub-plan records of the review-cost and revise tests come from the engine's own
+`submit-plan` / `plan-review` / `pop-subplan` verbs; the older building-cost tests
+(`_record_places`, `_child_built`) still store a `SubPlanRecord(...).to_dict()` placed where the
+engine's history places it.
 Both sides of each cut -- before and after the entry, kept and listed, booked here and elsewhere --
 are asserted separately.
 """
@@ -672,6 +675,11 @@ def test_every_spawn_row_is_labelled_by_the_arming_the_engine_booked_it_in(
     assert len(set(booked.values())) >= 2, (
         f"the route must book rows under two budgets or the label proves nothing: {booked!r}")
     assert _labels(log) == booked, "BEHAVIOUR: a row's label is not that of the arming that booked it"
+    assert booked["frame_build"].endswith(effort_segments.SOURCE_FALLBACK_CAPPED) and "stage" in booked["frame_build"], (
+        f"a frame's rows book to the parent stage's arming, its budget unfolded to the capped planning fallback: {booked!r}")
+    armings = store.load(PARENT).effort_segments["armings"]
+    assert [a["segment"] for a in armings].count(effort_segments.PLANNING) == 1, (
+        f"no second planning arming opens while a frame is on the stack: {[a['segment'] for a in armings]!r}")
 
 
 def _linked_child(store, fixtures_dir, tmp_path, monkeypatch, log, plan, *, sid=CHILD, stage=1):
@@ -749,6 +757,38 @@ def test_a_review_of_a_copy_at_an_unmatched_path_is_not_booked_and_its_path_spel
     labels = _labels(log)
     assert labels["copy_review"] == labels["spelled_review"] == report.BUDGET_NOT_BOOKED
     assert labels["exact_review"] != report.BUDGET_NOT_BOOKED
+
+
+def test_a_row_no_sessions_file_names_rolls_up_to_the_spawners_nearest_ancestor(
+        store, fixtures_dir, tmp_path, monkeypatch, viewing):
+    log = viewing
+    plan = _parent_executing(store, fixtures_dir, tmp_path, log)
+    _linked_child(store, fixtures_dir, tmp_path, monkeypatch, log,
+                  _plan_file(fixtures_dir, tmp_path / "c.toml", "child"))
+    stray = tmp_path / "stray.toml"
+    stray.write_text(Path(plan).read_text(encoding="utf-8"), encoding="utf-8")
+    log.add("stray_child_row", CHILD, stray)
+    _closing(store, PARENT, log, STAGE_OBSERVATIONS[0])
+
+    booked = _booked_labels(store, log, {"stray_child_row": PARENT})
+    label = _labels(log)["stray_child_row"]
+    assert label != report.BUDGET_NOT_BOOKED and label == booked["stray_child_row"], (
+        "BEHAVIOUR: a descendant's row no plan file names is not labelled by its nearest ancestor's "
+        f"booking ({label!r} against {booked!r})")
+
+
+def test_a_reconstruction_a_child_states_is_no_planning_record(
+        store, fixtures_dir, tmp_path, monkeypatch, capsys, viewing):
+    log = viewing
+    _executing(store, PARENT, fixtures_dir)
+    _child(store, fixtures_dir, tmp_path, monkeypatch)
+    stated = cli.cmd_plan(ns(session=CHILD, reconstruction="the order, as understood"), store=store)
+    assert stated.ok, stated.detail
+    assert sub_plan.reconstruction_key(1) in store.load(CHILD).sub_plan_records, (
+        "the fixture: the engine stored the reconstruction beside the stage's record")
+    payload = _payload(capsys, log)
+    assert [p for p in payload["planning"] if str(p["record_key"]).startswith("reconstruction:")] == [], (
+        "BEHAVIOUR: a stated reconstruction is shown as a sub-plan record")
 
 
 def test_two_sessions_on_one_plan_file_are_told_apart_by_the_spawner_else_the_latest_floor(
@@ -959,6 +999,11 @@ def test_a_childs_row_cuts_tool_calls_and_cost_at_the_entry_and_the_resume_is_li
 
     text = _text(capsys, "--cost-log", str(log.path))
     assert f"child {CHILD}" in text and "tool calls 2 before / 1 after" in text and "resumed_child" in text
+    assert "prorated by time" in text and "before / " in text and "after the entry" in text, (
+        "BEHAVIOUR: the text form does not say the split at the entry is prorated by time")
+    assert all(f"  {note}" in text for note in (report.NOTE_CLAIMED, report.NOTE_SPLIT, report.NOTE_CUTS)), (
+        "BEHAVIOUR: the text form does not carry the notes the JSON form does")
+    assert report.NOTE_SPLIT in out["notes"], "the JSON form carries the same split note"
 
 
 def test_a_child_with_no_transcript_or_cost_row_is_unknown_not_zero_and_an_undecodable_transcript_stops_nothing(
@@ -1087,6 +1132,7 @@ def test_a_child_plan_revised_edited_and_resubmitted_costs_both_reviewers_as_rev
     plan = contour.plan
     first = _submitted_digests(store, child)[-1]
     log.add("child_run", parent, store.load(parent).plan_path, child=child)
+    log.add("child_planner", child, plan, kind="planner")
     log.add("rev_v1", parent, plan, kind="thinker", review=True)
     _child_review(contour, "revise", plan)
     Path(plan).write_text(Path(plan).read_text(encoding="utf-8").replace(
@@ -1110,8 +1156,10 @@ def test_a_child_plan_revised_edited_and_resubmitted_costs_both_reviewers_as_rev
         log.usd["rev_v1"] + log.usd["rev_v2"]), (
         f"BEHAVIOUR: the child-built record's review cost is {row['review_usd']!r} over "
         f"{row['review_spawns']} spawns")
-    assert (row["building_spawns"], row["building_usd"]) == (1, pytest.approx(log.usd["child_run"])), (
-        "BEHAVIOUR: a reviewer spawn is counted as building cost, or the child's run is not")
+    assert (row["building_spawns"], row["building_usd"]) == (
+        2, pytest.approx(log.usd["child_run"] + log.usd["child_planner"])), (
+        "BEHAVIOUR: a reviewer spawn is counted as building cost, or the child's run, or a planner "
+        f"the child spawned itself before its entry, is not (counted {row['building_spawns']})")
 
 
 def _pair_round(contour, log, plan, tag, *, first_verdict, spawner):
@@ -1171,7 +1219,7 @@ def test_a_child_plan_reviewed_stage_by_stage_through_the_composing_verb_costs_e
 
 
 def test_the_run_of_a_child_a_planning_only_dispatch_launched_is_labelled_by_the_dispatchers_booking(
-        store, fixtures_dir, tmp_path, monkeypatch, viewing):
+        store, fixtures_dir, tmp_path, monkeypatch, capsys, viewing):
     log = viewing
     plan = _parent_executing(store, fixtures_dir, tmp_path, log)
     _child(store, fixtures_dir, tmp_path, monkeypatch)
@@ -1191,6 +1239,14 @@ def test_the_run_of_a_child_a_planning_only_dispatch_launched_is_labelled_by_the
     assert booked["planning_run"] != booked["planning"], "the fixture: the run is booked in the stage's arming"
     assert _labels(log)["planning_run"] == booked["planning_run"], (
         "BEHAVIOUR: the run row of a planning-only child is not labelled by the dispatcher's booking")
+
+    time.sleep(1.1)
+    log.add("work_run", PARENT, plan, child=CHILD)
+    [child] = _payload(capsys, log)["children"]
+    assert child["later_dispatches"] == 1 and child["budget"].startswith("mixed: "), (
+        f"BEHAVIOUR: a child dispatched twice shows its budget as {child['budget']!r}")
+    assert set(child["cost_by_budget"]) == set(child["budget"][len("mixed: "):].split(" + ")) and len(
+        child["cost_by_budget"]) == 2, "each row is labelled with the budget of the dispatch it was written under"
 
 
 def _frame_with_service_stage_running(store, fixtures_dir, tmp_path, log):

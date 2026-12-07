@@ -54,7 +54,9 @@ def read_jsonl_rows(path: Path, warn: bool = True) -> list[dict]:
     """Every well-formed JSON-object line of a ledger; a missing file yields no rows.
 
     A line that is not a JSON object, or is malformed (a row cut mid-character included), is
-    skipped, with a stderr warning unless `warn` is false.
+    skipped, with a stderr warning unless `warn` is false. The file is decoded with
+    `errors="replace"`: a bad byte inside an otherwise complete line becomes U+FFFD rather than
+    dropping the row, and a non-object row is dropped for every view that reads through here.
     """
     if not path.exists():
         return []
