@@ -1,5 +1,6 @@
 """Mutants for the pointer-form presentation tests (planview redesign stages 2-3:
-present-side stamping and approve-side containment).
+present-side stamping, approve-side containment, the stage-4 replan-delta
+presentation and per-kind caps).
 
 Each entry: the file (repo-relative), an anchor that must occur exactly once in
 it, the replacement that breaks the production behaviour in one place, and the
@@ -93,5 +94,49 @@ MUTANTS = [
         "replacement": "locale = \"en\"",
         "tests": ["scripts/tests/test_manifest_approve_gate.py::"
                   "test_approve_regenerates_in_recorded_locale"],
+    },
+    # stage 4: the replan-delta presentation and the per-kind caps
+    {
+        "name": "changed_set_signature_only",
+        "file": "scripts/agentctl/plan.py",
+        "anchor": "        if (new_rules - old_rules) or (new_dirs - old_dirs):",
+        "replacement": "        if False:",
+        "tests": ["scripts/tests/test_delta_presentation.py::"
+                  "test_changed_set_includes_grants_grown_stage",
+                  "scripts/tests/test_delta_presentation.py::"
+                  "test_grants_grown_stage_at_pointer_granularity"],
+    },
+    {
+        "name": "grants_delta_needs_present_turn_context",
+        "file": "scripts/agentctl/cli_plan.py",
+        "anchor": "    superseded = _recorded_superseded(state, plan_sha) or snapshot_sha",
+        "replacement": "    superseded = snapshot_sha",
+        "tests": ["scripts/tests/test_delta_presentation.py::"
+                  "test_delta_receipt_is_essence_kind_and_gates_approve"],
+    },
+    {
+        "name": "delta_offered_on_first_presentation",
+        "file": "scripts/agentctl/cli_plan.py",
+        "anchor": "    if not snapshot_sha or snapshot_sha == plan_sha:",
+        "replacement": "    if snapshot_sha == \"\":",
+        "tests": ["scripts/tests/test_delta_presentation.py::"
+                  "test_first_presentation_is_never_delta"],
+    },
+    {
+        "name": "essence_cap_bound_to_full_kind",
+        "file": "scripts/agentctl/cli_plan.py",
+        "anchor": "    cap = (PLAN_PRESENTATION_ESSENCE_CAP_BYTES\n"
+                  "           if kind == PLAN_PRESENTATION_KIND_ESSENCE else PLAN_PRESENTATION_RENDERING_CAP_BYTES)",
+        "replacement": "    cap = PLAN_PRESENTATION_RENDERING_CAP_BYTES",
+        "tests": ["scripts/tests/test_presentation_caps.py::"
+                  "test_full_rendering_in_band_refused_while_pointer_essence_passes"],
+    },
+    {
+        "name": "cap_constant_ignores_basis",
+        "file": "scripts/agentctl/state.py",
+        "anchor": "PLAN_PRESENTATION_ESSENCE_CAP_BYTES = 585728",
+        "replacement": "PLAN_PRESENTATION_ESSENCE_CAP_BYTES = 65536",
+        "tests": ["scripts/tests/test_presentation_caps.py::"
+                  "test_essence_cap_equals_measured_basis"],
     },
 ]

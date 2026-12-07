@@ -2328,23 +2328,41 @@ GRANTS_MANIFEST_LABELS = {
            "stages": "stages", "allow": "allow", "dirs": "add_dirs",
            "derived": "derived", "dropped": "dropped"},
 }
+# The grants-delta section a replan's grants manifest carries: locale-neutral
+# machine tokens only (the `[grants-delta]` anchors, the superseded digest, the
+# grown entries verbatim), so the manifest's bytes cannot drift across locales.
+GRANTS_DELTA_ANNOT = "[grants-delta]"
 
 
-def render_grants_manifest(doc: PlanDoc, locale: str = "en", plan_sha256: str = "") -> tuple[str, str | None]:
+def render_grants_manifest(doc: PlanDoc, locale: str = "en", plan_sha256: str = "",
+                           grants_delta: "dict | None" = None) -> tuple[str, str | None]:
     """The grants block in manifest form — what the pointer-form essence points
     at instead of carrying inline: per-stage sections, each declared grant
     paired to the procedure step that names it, every derived entry verbatim,
     the remote head embedded and a closing counts line. Deterministic over
     (plan bytes via plan_sha256, venue, head, locale); the compact projection
     is NOT duplicated here (it stays derivable via plan-grants). Returns
-    (manifest text, remote head)."""
+    (manifest text, remote head).
+
+    `grants_delta` ({superseded, stages: [{index, allow, dirs}]}, all entries the
+    ADDED rules/dirs of the grown stages) carries the replan's grants-delta
+    section — the pointer-granularity surface for a stage whose grant set grew:
+    the header names the superseded digest and one `[grants-delta]` group per
+    grown stage lists what widened. Still deterministic over (plan, superseded
+    digest, venue, head, locale) — the caller resolves the superseded plan from
+    its RECORDED digest, never a present-turn context, so re-presenting the
+    same plan version regenerates byte-identical manifest bytes."""
     from .state import resolve_locale
     locale = resolve_locale(locale)
     labels = GRANTS_MANIFEST_LABELS[locale]
     venue = _venue_for(doc)
     head = _remote_head_for(doc, venue=venue)
-    lines = [f"{labels['header']}: plan={plan_sha256[:12]} remote_head={head or '(none)'} "
-             f"locale={locale}"]
+    superseded = (grants_delta or {}).get("superseded") or ""
+    header = (f"{labels['header']}: plan={plan_sha256[:12]} remote_head={head or '(none)'} "
+              f"locale={locale}")
+    if superseded:
+        header += f" superseded={superseded[:12]}"
+    lines = [header]
     total_allow = total_dirs = total_derived = total_dropped = 0
     for s in doc.stages:
         declared, derived, dropped = _stage_declared_and_derived_grants(s, venue, head)
@@ -2379,8 +2397,23 @@ def render_grants_manifest(doc: PlanDoc, locale: str = "en", plan_sha256: str = 
         total_dropped += len(dropped)
     lines.append(f"{labels['close']} {labels['stages']}={len(doc.stages)} "
                  f"{labels['allow']}={total_allow} {labels['dirs']}={total_dirs} "
-                 f"{labels['derived']}={total_derived} {labels['dropped']}={total_dropped}")
+                 f"{labels['derived']}={total_derived} {labels['dropped']}={total_dropped}"
+                 + (f" grown={_grants_delta_count(grants_delta)}" if grants_delta else ""))
+    if grants_delta:
+        lines.append(f"{GRANTS_DELTA_ANNOT} superseded={superseded[:12]}")
+        stage_titles = {s.index: s.title for s in doc.stages}
+        for entry in grants_delta.get("stages", []):
+            added = list(entry.get("allow", [])) + list(entry.get("dirs", []))
+            lines.append(f"{GRANTS_DELTA_ANNOT} stage {entry.get('index')} "
+                         f"({stage_titles.get(entry.get('index'), '')}) grew +{len(added)}")
+            lines.extend(f"  + {item}" for item in entry.get("allow", []))
+            lines.extend(f"  + {item}" for item in entry.get("dirs", []))
     return "\n".join(lines) + "\n", head
+
+
+def _grants_delta_count(grants_delta: "dict | None") -> int:
+    return sum(len(e.get("allow", [])) + len(e.get("dirs", []))
+               for e in (grants_delta or {}).get("stages", []))
 
 
 GENERALIZATIONS_HEADER = "New generalizations (for approval):"

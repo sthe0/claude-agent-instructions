@@ -39,11 +39,14 @@ from .plan import (
     changed_parts,
     check_venue_warnings,
     grants_sha256,
+    grants_delta_entries,
     load_order_draft,
     load_plan,
     load_plan_with_digest,
+    parse_plan,
     understanding_digest,
     plan_has_any_grants,
+    replan_changed_stages,
     verify_command_reachability_blockers,
     cost_tier_floor_advisories,
     final_check_duplicate_warnings,
@@ -51,7 +54,12 @@ from .plan import (
     whole_suite_warnings,
     dropped_grants_report,
 )
-from .render import plan_render_stage_arg_type, plan_summary_text, render_plan_grants
+from .render import (
+    plan_render_stage_arg_type,
+    plan_summary_text,
+    render_plan_grants,
+    render_grants_manifest,
+)
 from .state import (
     Actor,
     AUTHORIZE_REPLAN_MARKER,
@@ -65,6 +73,8 @@ from .state import (
     ORDER_EXEMPT_LINKED,
     ORDER_EXEMPT_SPAWNED,
     order_agree_marker,
+    PLAN_PRESENTATION_ESSENCE_CAP_BYTES,
+    REPLAN_DELTA_LINE_FMT,
     PLAN_PRESENTATION_KIND_ESSENCE,
     PLAN_PRESENTATION_KIND_FULL,
     PLAN_PRESENTATION_KIND_ORDER,
@@ -85,6 +95,7 @@ from .store import StateStore
 import re
 from .cli_common import (
     _plan_file_sha256,
+    _read_plan_version_snapshot,
     _write_plan_version_snapshot,
     _flush_order_effort,
     _adopt_parent_difficulty,
@@ -237,10 +248,15 @@ def _deliver_presentation_via_channel(state: SessionState, presentation, raw: by
     ))
 
 
-def _read_presented_rendering(args, state: SessionState) -> tuple[bytes, str, Directive | None]:
+def _read_presented_rendering(args, state: SessionState, kind: str = "") -> tuple[bytes, str, Directive | None]:
     """`(bytes, text, refusal)` of the `--rendering-file` a presentation is stamped for:
     the refusal names a missing, unreadable, over-cap or non-UTF-8 file, in which case
-    the first two are empty."""
+    the first two are empty. The cap is PER KIND: the essence kind (the pointer form
+    and its replan-delta shape) is sized from the measured essence shapes
+    (PLAN_PRESENTATION_ESSENCE_CAP_BYTES), every other kind keeps the 64 KiB
+    rendering cap — two separate thresholds so the pointer form can carry an
+    r45e-class plan's mandated lines past 64 KiB while a stage-enumerated `full`
+    rendering of the same plan stays refused at its own, unchanged cap."""
     rendering_file = getattr(args, "rendering_file", None)
     if not rendering_file:
         return b"", "", Directive(False, state.node, "noop", "--rendering-file is required")
@@ -248,11 +264,13 @@ def _read_presented_rendering(args, state: SessionState) -> tuple[bytes, str, Di
         raw = Path(rendering_file).read_bytes()
     except OSError as exc:
         return b"", "", Directive(False, state.node, "noop", f"cannot read rendering file: {exc}")
-    if len(raw) > PLAN_PRESENTATION_RENDERING_CAP_BYTES:
+    cap = (PLAN_PRESENTATION_ESSENCE_CAP_BYTES
+           if kind == PLAN_PRESENTATION_KIND_ESSENCE else PLAN_PRESENTATION_RENDERING_CAP_BYTES)
+    if len(raw) > cap:
         return b"", "", Directive(
             False, state.node, "noop",
             f"rendering is {len(raw)} bytes, over the "
-            f"{PLAN_PRESENTATION_RENDERING_CAP_BYTES}-byte cap — trim it, never "
+            f"{cap}-byte cap — trim it, never "
             "truncate silently; the recorded receipt must match what the user saw",
         )
     try:
@@ -385,7 +403,7 @@ def _present_order(args, state: SessionState, *, store: StateStore) -> Directive
     if blockers:
         return Directive(False, state.node, "noop", "cannot present order",
                          data={"blockers": blockers})
-    raw, text, refusal = _read_presented_rendering(args, state)
+    raw, text, refusal = _read_presented_rendering(args, state, PLAN_PRESENTATION_KIND_ORDER)
     if refusal is not None:
         return refusal
     missing, extra = _order_anchor_problems(doc, text)
@@ -876,14 +894,96 @@ def cmd_plan_generalizations(args, *, store=None, runner=None) -> Directive:
     return Directive(True, "(render)", "inspect", block, data={"generalizations_block": block})
 
 
-def _pointer_form_essence(state, bag, target: str, text: str, locale: str):
+def _snapshot_digest(state) -> "str | None":
+    """The sha256 of the approved-plan snapshot (`state.plan_snapshot_path`), or
+    None when no snapshot exists / it is unreadable — the digest of the plan
+    version a replan's delta is rendered against."""
+    snap = getattr(state, "plan_snapshot_path", "") or ""
+    if not snap or not Path(snap).is_file():
+        return None
+    digest = _plan_file_sha256(snap)
+    return digest or None
+
+
+def _recorded_superseded(state, plan_sha: str) -> "str | None":
+    """The superseded digest a PRIOR essence receipt of this same plan version
+    recorded, or None. The delta's grants manifest regenerates from the RECORDED
+    digest — never a fresh present-turn read — so a re-present after the live
+    baseline moved still reproduces byte-identical manifest bytes."""
+    for p in reversed(state.plan_presentations):
+        if (p.kind == PLAN_PRESENTATION_KIND_ESSENCE and p.plan_sha256 == plan_sha
+                and getattr(p, "superseded_sha256", None)):
+            return p.superseded_sha256
+    return None
+
+
+def _load_superseded_doc(store, state, superseded: str):
+    """The superseded plan's doc, resolved from its recorded digest: the plan-
+    version snapshot store first (every submitted version is content-addressed
+    there), then the approved-plan snapshot when it still hashes to the digest.
+    None when neither resolves — fail-closed in the caller."""
+    data = _read_plan_version_snapshot(store, state, superseded)
+    if data is None:
+        snap = getattr(state, "plan_snapshot_path", "") or ""
+        if snap and Path(snap).is_file() and _plan_file_sha256(snap) == superseded:
+            data = Path(snap).read_bytes()
+    if data is None:
+        return None
+    import tomllib
+
+    try:
+        raw = tomllib.loads(data.decode("utf-8"))
+    except (tomllib.TOMLDecodeError, UnicodeDecodeError):
+        return None
+    return parse_plan(raw, strict=False)
+
+
+def _replan_delta(store, state, doc, plan_sha: str):
+    """The delta context for presenting a replan against a plan already approved
+    in this order's boundary, or `(None, None)` on the first presentation of the
+    order's plan (no approved baseline, or the baseline IS this plan version —
+    never a delta then). The changed-set is structural-signifference OR grant
+    growth (`plan.replan_changed_stages`); the grants-grown stages are surfaced
+    at pointer granularity through the grants manifest's grants-delta section.
+    The superseded digest is a RECORDED input, mirroring the locale pattern:
+    reused from the prior essence receipt of this same plan version so the
+    manifests regenerate identically at re-present. Returns
+    `(delta | None, refusal | None)` — the refusal is fail-closed when the
+    superseded version cannot be resolved from its recorded digest."""
+    snapshot_sha = _snapshot_digest(state)
+    if not snapshot_sha or snapshot_sha == plan_sha:
+        return None, None
+    superseded = _recorded_superseded(state, plan_sha) or snapshot_sha
+    old_doc = _load_superseded_doc(store, state, superseded)
+    if old_doc is None:
+        return None, Directive(
+            False, state.node, "noop",
+            f"cannot present this replan as a delta: the superseded plan version "
+            f"{superseded[:12]} is not resolvable from its recorded digest (no "
+            "plan-version snapshot, and the approved snapshot no longer hashes "
+            "to it) — re-submit that version or present with --blocks verbatim",
+        )
+    changed, grown = replan_changed_stages(old_doc, doc)
+    grants_delta = grants_delta_entries(old_doc, doc, grown) if grown else None
+    return {
+        "superseded": superseded,
+        "changed_stages": sorted(changed),
+        "unchanged_count": len(doc.stages) - len(changed),
+        "grants_delta": grants_delta,
+    }, None
+
+
+def _pointer_form_essence(store, state, bag, target: str, text: str, locale: str, delta=None):
     """The pointer-form essence checks: write the four engine-generated blocks as
     hash-bound manifest files under the session's evidence area, require one
     pointer line per manifest plus one floor line per stage in the rendering,
     and regenerate-and-compare every manifest at stamp — a stale or tampered
-    file can never be stamped. Returns (manifest bindings, remote head) on
-    success, or a refusal Directive. The verbatim checks stay in the caller for
-    `--blocks verbatim` and for sessions with the presentation gate off."""
+    file can never be stamped. A replan's DELTA (`delta`, from _replan_delta)
+    re-renders the grants manifest with its grants-delta section and requires
+    the delta line naming the superseded digest and the unchanged-stage count.
+    Returns (manifest bindings, remote head) on success, or a refusal Directive.
+    The verbatim checks stay in the caller for `--blocks verbatim` and for
+    sessions with the presentation gate off."""
     from . import presentation_manifests
 
     try:
@@ -893,6 +993,15 @@ def _pointer_form_essence(state, bag, target: str, text: str, locale: str):
     plan_sha = _plan_file_sha256(target)
     entries, head = presentation_manifests.compose_manifests(
         state, bag, doc, locale=locale, plan_sha256=plan_sha)
+    if delta and delta.get("grants_delta"):
+        grants_delta = dict(delta["grants_delta"])
+        grants_delta["superseded"] = delta["superseded"]
+        for i, entry in enumerate(entries):
+            if entry["kind"] == "grants":
+                delta_text, head = render_grants_manifest(
+                    doc, locale, plan_sha, grants_delta=grants_delta)
+                entries[i] = {"kind": "grants", "text": delta_text,
+                              "count": entry["count"]}
     bindings, problems = presentation_manifests.bind_manifests(
         state.session_id, entries, locale, plan_sha)
     if problems:
@@ -902,17 +1011,25 @@ def _pointer_form_essence(state, bag, target: str, text: str, locale: str):
     pointer_lines = [presentation_manifests.pointer_line(
                         b["kind"], b["path"], b["sha256"], b["count"]) for b in bindings]
     floor_lines = presentation_manifests.stage_floor_lines(doc)
+    delta_line = (REPLAN_DELTA_LINE_FMT.format(superseded=delta["superseded"][:12],
+                                               count=delta["unchanged_count"])
+                  if delta else None)
     missing_pointers = [line for line in pointer_lines if line not in text]
     missing_floors = [line for line in floor_lines if line not in text]
-    if missing_pointers or missing_floors:
+    missing_delta = [delta_line] if delta_line and delta_line not in text else []
+    if missing_pointers or missing_floors or missing_delta:
         return Directive(
             False, state.node, "noop",
             "essence rendering omits the manifest pointer lines and/or the "
-            "per-stage floor lines; stamping nothing — paste these lines into "
-            "it verbatim and re-run: " + "; ".join(missing_pointers + missing_floors),
+            "per-stage floor lines" + (" and/or the replan-delta line" if delta else "")
+            + "; stamping nothing — paste these lines into "
+            "it verbatim and re-run: "
+            + "; ".join(missing_pointers + missing_floors + missing_delta),
             data={"pointer_lines": pointer_lines, "floor_lines": floor_lines,
+                  "delta_line": delta_line,
                   "missing_pointer_lines": missing_pointers,
-                  "missing_floor_lines": missing_floors},
+                  "missing_floor_lines": missing_floors,
+                  "missing_delta_line": missing_delta},
         )
     return bindings, head
 
@@ -976,6 +1093,7 @@ def cmd_present_plan(args, *, store: StateStore, runner: Runner | None = None) -
     locale = resolve_locale(getattr(args, "locale", None) or "en")
     pointer_bindings: list | None = None
     pointer_head = None
+    delta = None
     if kind in (PLAN_PRESENTATION_KIND_ESSENCE, PLAN_PRESENTATION_KIND_REPLAN_DIFF):
         refusal = _order_agreement_refusal(state, target, "noop", f"present {kind}")
         if refusal is not None:
@@ -1004,7 +1122,7 @@ def cmd_present_plan(args, *, store: StateStore, runner: Runner | None = None) -
                 False, state.node, "noop", "cannot present replan_diff",
                 data={"blockers": prblock},
             )
-    raw, text, refusal = _read_presented_rendering(args, state)
+    raw, text, refusal = _read_presented_rendering(args, state, kind)
     if refusal is not None:
         return refusal
 
@@ -1109,7 +1227,11 @@ def cmd_present_plan(args, *, store: StateStore, runner: Runner | None = None) -
         except (OSError, PlanError):
             _grants_doc = None  # surfaced already by the coverage/anchor checks above
         if blocks_mode == "pointer" and gates.plan_presentation_active(state):
-            result = _pointer_form_essence(state, bag, target, text, locale)
+            delta, delta_refusal = _replan_delta(store, state, _grants_doc,
+                                                 _plan_file_sha256(target))
+            if delta_refusal is not None:
+                return delta_refusal
+            result = _pointer_form_essence(store, state, bag, target, text, locale, delta)
             if isinstance(result, Directive):
                 return result
             pointer_bindings, pointer_head = result
@@ -1199,6 +1321,7 @@ def cmd_present_plan(args, *, store: StateStore, runner: Runner | None = None) -
         locale=locale,
         manifests=pointer_bindings,
         remote_head=pointer_head,
+        superseded_sha256=delta["superseded"] if delta else None,
     )
     _record_plan_presentation(state, presentation)
     # D9 capture: what the user said when sending a PRIOR presentation of this plan
@@ -1239,6 +1362,15 @@ def cmd_present_plan(args, *, store: StateStore, runner: Runner | None = None) -
             "next_steps": next_steps,
             "closing_arming": figures,
         }
+        if delta:
+            # the replan's changed-set, handed to the coordinator so the delta
+            # rendering can show the CHANGED stages in full (the unchanged ones
+            # stay at pointer granularity: floor lines + manifest pointers)
+            data["replan_delta"] = {
+                "superseded": delta["superseded"],
+                "changed_stages": delta["changed_stages"],
+                "unchanged_count": delta["unchanged_count"],
+            }
         override = _agent_review_override(state)
         if override is not None:
             data["agent_review_override"] = override

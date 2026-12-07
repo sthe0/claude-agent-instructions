@@ -1345,7 +1345,24 @@ class ReattestStash:
 # from_dict. Grandfathering therefore happens at the LIST level only
 # (SessionState.plan_presentations: absent key -> empty list via from_dict's
 # data.get(..., [])), never at the individual-record level.
+# The rendering cap for the full/order/replan_diff kinds: a stage-enumerated
+# rendering (or a diff/order rendering) above this size is refused, never
+# silently truncated — the recorded receipt must match what the user saw.
 PLAN_PRESENTATION_RENDERING_CAP_BYTES = 64 * 1024
+
+# The rendering cap for the essence kind (the pointer form and its replan-delta
+# shape included). Measured basis: scripts/measure-essence-shapes.py rendered the
+# pointer essence and a realistic delta essence (a three-stage changed-set plus
+# the widest plan's grants-delta) for the six widest real plans
+# (/home/the0/claude-agent-instructions-planview-redesign.inputs/cap-basis.json):
+# the largest essence measured max_bytes 291986, chosen_cap 585728 the smallest
+# multiple of 4096 at or above 2 * max_bytes — the same measured-margin form as
+# memory-index-max-bytes. The constant equals cap-basis.json's chosen_cap exactly
+# and is pinned there by test_presentation_caps.test_essence_cap_equals_measured_basis
+# (import-and-compare, so the number can never drift from its basis). Essence
+# carries pointer lines and per-stage floor lines where the full kind carries
+# whole stages — the essence cap is the measured chosen_cap, not a hand-pick.
+PLAN_PRESENTATION_ESSENCE_CAP_BYTES = 585728
 
 # The pointer line an essence carries per engine-generated block in the pointer
 # form of presentation: a machine binding, deliberately locale-NEUTRAL
@@ -1372,6 +1389,16 @@ def resolve_locale(value: str | None) -> str:
 # used to give the reader for free. `check` is the stage's verify_command when it
 # has one, else its done criterion, whitespace-collapsed to one line.
 STAGE_FLOOR_LINE_FMT = "[stage-floor] stage={index} check={check}"
+
+# The delta line a replan's pointer-form essence must carry (the changed-set is
+# signature-difference OR grant growth; every stage not in it is unchanged): a
+# locale-neutral machine token naming the superseded plan's digest (12 hex, the
+# same name form the grants manifest header uses) and the unchanged-stage count,
+# so the bytes the user is shown and the bytes the stamp verifies cannot drift
+# apart across locales. Required only when the plan being presented differs from
+# the approved baseline — the first presentation of an order's plan is never a
+# delta.
+REPLAN_DELTA_LINE_FMT = "[replan-delta] superseded={superseded} unchanged={count}"
 
 #: Disposition of an effort fire raised when every stage was already PASSED or SKIPPED
 #: (`effort.record_fire(finished_work=True)`): recorded with its retier data, never
@@ -1468,6 +1495,15 @@ class PlanPresentation:
     # presentation, never a satisfied idempotency over a stale head. None on
     # legacy receipts and when the plan derives no grants manifest.
     remote_head: str | None = None
+    # The sha256 of the superseded (approved-baseline) plan version a DELTA
+    # essence was rendered against: the grants manifest's grants-delta section
+    # is a deterministic function of the current plan, THIS digest, the venue,
+    # the remote head and the locale, so re-presenting the same plan version
+    # reuses the digest recorded here (never a fresh present-turn read) and
+    # regenerates byte-identical manifests. None on every non-delta receipt
+    # (first presentations included) and on legacy receipts (absent key -> None,
+    # no SCHEMA_VERSION bump — the same grandfathering the locale field uses).
+    superseded_sha256: str | None = None
 
     @classmethod
     def from_dict(cls, d: dict) -> "PlanPresentation":
@@ -1483,6 +1519,7 @@ class PlanPresentation:
             locale=d.get("locale", ""),
             manifests=d.get("manifests"),
             remote_head=d.get("remote_head"),
+            superseded_sha256=d.get("superseded_sha256"),
         )
 
 
