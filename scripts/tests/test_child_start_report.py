@@ -718,6 +718,13 @@ def test_a_parent_spawned_review_of_a_childs_plan_file_is_labelled_by_the_childs
         store.load(CHILD).effort_segments["armings"][0]), "the fixture must book it in the child's planning"
     assert booked["parent_review_of_child_plan"] != booked["parent_own"], (
         f"the row must be one the parent's own label would get wrong: {booked!r}")
+    parents_ledger = store.load(PARENT).effort_segments
+    for row in report._spawn_rows(log.path):
+        name = next(n for n, usd in log.usd.items() if round(usd / log.UNIT) == round(row["cost_usd"] / log.UNIT))
+        if name == "child_own":
+            rolled_up = _label_of(effort_segments.booking_owner(parents_ledger, effort.row_written_at(row))[0])
+            assert rolled_up != booked[name], (
+                f"the fixture: the parent's roll-up would label {name} differently from the child's own record")
     assert _labels(log) == {**booked, **{n: v for n, v in _labels(log).items() if n not in owner}}, (
         "BEHAVIOUR: a row is not labelled by the ledger of the session that booked it")
 
@@ -915,8 +922,12 @@ def test_without_a_record_the_childs_run_is_all_in_the_childs_row_and_split_by_t
     run = _linked_run(store, fixtures_dir, tmp_path, monkeypatch)
     entry = parse_ts_utc(run["execution_entry"]).timestamp()
     log.add("child_run", PARENT, store.load(PARENT).plan_path, child=CHILD, at=entry + 30, minutes=1)
-    [child] = _payload(capsys, log)["children"]
+    payload = _payload(capsys, log)
+    [child] = payload["children"]
     cost = log.usd["child_run"]
+    assert [p for p in payload["planning"] if CHILD in (p["session"], p.get("record_key"))] == [], (
+        "BEHAVIOUR: a planning record row exists although the engine stored no record")
+    assert not any(p["building_spawns"] for p in payload["planning"]), "no record, so no building cost"
     assert child["planning_claimed_usd"] == 0
     assert child["cost_before_entry_usd"] == pytest.approx(cost / 2)
     assert child["cost_after_entry_usd"] == pytest.approx(cost / 2)
@@ -1157,6 +1168,29 @@ def test_a_child_plan_reviewed_stage_by_stage_through_the_composing_verb_costs_e
         f"BEHAVIOUR: the record's review cost is {row['review_usd']!r} over {row['review_spawns']} spawns, "
         "the pair rounds of both versions are review cost")
     assert (row["building_spawns"], row["building_usd"]) == (1, pytest.approx(log.usd["child_run"]))
+
+
+def test_the_run_of_a_child_a_planning_only_dispatch_launched_is_labelled_by_the_dispatchers_booking(
+        store, fixtures_dir, tmp_path, monkeypatch, viewing):
+    log = viewing
+    plan = _parent_executing(store, fixtures_dir, tmp_path, log)
+    _child(store, fixtures_dir, tmp_path, monkeypatch)
+    base._described(store, PARENT, lazy=True, in_thread=False)
+    base._put(store, base._rec(1), PARENT)
+    planned = _dispatch_returning(store, subplan_only=True)
+    assert planned.action == "await_subplan_approval", planned
+    [run] = store.load(PARENT).effort_child_runs
+    assert run["link_flags"]["planning_only"] is True and run["child_session"] == CHILD
+    log.add("planning_run", PARENT, plan, child=CHILD)
+    assert base._present_and_approve(store, tmp_path, sid=PARENT).ok
+    assert base._agent_approves_stage_resources(store, sid=PARENT).ok
+    assert _dispatch_returning(store).ok is not False
+    _closing(store, PARENT, log, STAGE_OBSERVATIONS[0])
+
+    booked = _booked_labels(store, log, {"planning": PARENT, "planning_run": PARENT})
+    assert booked["planning_run"] != booked["planning"], "the fixture: the run is booked in the stage's arming"
+    assert _labels(log)["planning_run"] == booked["planning_run"], (
+        "BEHAVIOUR: the run row of a planning-only child is not labelled by the dispatcher's booking")
 
 
 def _frame_with_service_stage_running(store, fixtures_dir, tmp_path, log):
