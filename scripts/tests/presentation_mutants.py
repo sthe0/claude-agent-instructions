@@ -139,4 +139,18 @@ MUTANTS = [
         "tests": ["scripts/tests/test_presentation_caps.py::"
                   "test_essence_cap_equals_measured_basis"],
     },
+    # stage 5: the integration battery's own decision point — an r45e-class
+    # wide plan (mandated blocks over the 64 KiB inline cap) must reach the
+    # pointer form, never fall back to the verbatim inline checks its blocks
+    # cannot fit
+    {
+        "name": "r45e_class_essence_falls_back_to_verbatim",
+        "file": "scripts/agentctl/cli_plan.py",
+        "anchor": '        if blocks_mode == "pointer" and gates.plan_presentation_active(state):',
+        "replacement": '        if blocks_mode == "pointer" and gates.plan_presentation_active(state) '
+                       'and (not _grants_doc or len(render_plan_grants(_grants_doc, fmt="compact")) '
+                       '<= PLAN_PRESENTATION_RENDERING_CAP_BYTES):',
+        "tests": ["scripts/tests/test_presentation_battery.py::"
+                  "test_r45e_class_presented_and_approved_through_manifests"],
+    },
 ]

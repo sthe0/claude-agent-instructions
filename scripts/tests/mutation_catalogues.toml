@@ -40,6 +40,16 @@ module = "scripts/tests/suite_gate_mutation_control.py"
 tests = ["scripts/tests/test_suite_gate.py::test_the_catalogue_control_is_green_and_every_anchor_matches_once"]
 
 [[catalogue]]
+name = "presentation"
+module = "scripts/tests/presentation_mutation_control.py"
+tests = [
+  "scripts/tests/test_presentation_mutation_catalogue.py::test_the_catalogue_names_exactly_the_expected_bounds",
+  "scripts/tests/test_presentation_mutation_catalogue.py::test_every_anchor_matches_exactly_once_in_the_delivery_tree",
+  "scripts/tests/test_presentation_mutation_catalogue.py::test_mutant_is_killed",
+  "scripts/tests/test_presentation_mutation_catalogue.py::test_the_control_is_green_on_the_unmutated_copy",
+]
+
+[[catalogue]]
 name = "reaper"
 module = "scripts/tests/reaper_mutation_control.py"
 tests = ["scripts/tests/test_reaper_runner.py::test_every_catalogue_mutant_is_killed_and_the_control_is_green"]

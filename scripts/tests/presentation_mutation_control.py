@@ -149,6 +149,17 @@ def run_stage2(root: Path) -> int:
     return EXIT_SURVIVED
 
 
+def rewritten_files() -> "list[str]":
+    """Every repository file a mutant rewrites — the narrowed dependency set
+    the suite gate keys a stored catalogue pass on (mutation_catalogues.toml)."""
+    return sorted({m["file"] for m in discover(DEFAULT_ROOT)})
+
+
+def named_tests() -> "list[str]":
+    """Every in-repo test that must kill a mutant of this catalogue."""
+    return sorted({t for m in discover(DEFAULT_ROOT) for t in m["tests"]})
+
+
 def main(argv=None) -> int:
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument("--root", type=Path, default=DEFAULT_ROOT)
