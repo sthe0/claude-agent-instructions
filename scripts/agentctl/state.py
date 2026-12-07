@@ -727,9 +727,9 @@ class Difficulty:
     # record never routed and on one routed before this field existed; such a record is read as
     # older than any run. No SCHEMA_VERSION bump: an absent key loads as "", and the version is
     # not compared on load, so a bump would not stop an older engine. By reading the loader and
-    # asdict (no older engine was run): such an engine would ignore the key on load and drop it
-    # on its first save, so under mixed engine versions a dated record would become undated and
-    # never be named.
+    # asdict (no older engine was run): the one case that loses the date is a live Difficulty
+    # that an older engine loads and saves again: it ignores the key on load and drops it on
+    # that save, so the record becomes undated and is never named.
     filed_at: str = ""
     # The structured cause stated at critique (lib/telemetry/cause.py): cause_category,
     # machinery_induced, mechanism, functional_place, cause_note and the table version of each

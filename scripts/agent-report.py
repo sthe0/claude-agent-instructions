@@ -14,8 +14,10 @@ Views:
                   [--format text|json] [--half-life D] [--by-sha] [--check]
   child_start     one row per linked child (not per run): execution entry, link flags, plan
                   submissions, review pairs, tool calls and cost (prorated by time) before and
-                  after the entry, each with its budget; dispatches that left no child; planning
-                  cost per sub-plan record
+                  after the entry, each labelled with the budget of the segment the engine booked
+                  its spawn row to (`cost_by_budget`; `not booked` where none did); the part a
+                  planning record counts (`planning_claimed_usd`); dispatches that left no child;
+                  planning cost per sub-plan record (building and review, by budget); `notes`
                   [--format text|json] [--cost-log PATH] [--session ID]
   core-version    per Core HEAD x weight class from the telemetry record: convergence,
                   reliability, resources, causes, mechanisms, losses
