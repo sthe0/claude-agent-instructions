@@ -200,6 +200,8 @@ def test_generators_localize_labels_only(fixtures_dir, tmp_path):
     ru = render_plan_grants(doc, fmt="compact", locale="ru")
     assert ru != en
     # every machine token — rule, DR-provenance tag, stage index — identical
+    # (DR-O is the one this fixture actually derives, from output_artifacts)
+    assert "DR-O=" in en and "DR-O=" in ru
     for rule in ("DR-O=", "DR-E=", "DR-V="):
         assert en.count(rule) == ru.count(rule)
     assert "[stage 1]" not in en  # compact form names stages inline; indexes stay

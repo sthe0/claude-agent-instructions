@@ -25,9 +25,9 @@ MUTANTS = [
     {
         "name": "locale_swaps_machine_tokens",
         "file": "scripts/agentctl/render.py",
-        "anchor": 'parts.append(f"DR-V={len(dr_v)}" + labels["derived"])',
-        "replacement": 'parts.append(("DR-V=" if locale == "en" else "ДР-V=") '
-                       '+ str(len(dr_v)) + labels["derived"])',
+        "anchor": 'parts.append("DR-O=[" + ", ".join(dr_o) + "]")',
+        "replacement": 'parts.append(("DR-O=[" if locale == "en" else "ДР-O=[") '
+                       '+ ", ".join(dr_o) + "]")',
         "tests": ["scripts/tests/test_manifest_presentation.py::"
                   "test_generators_localize_labels_only"],
     },
