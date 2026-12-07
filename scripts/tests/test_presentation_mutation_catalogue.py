@@ -45,8 +45,8 @@ def test_every_anchor_matches_exactly_once_in_the_delivery_tree():
 
 @pytest.mark.parametrize("name", EXPECTED_MUTANTS)
 def test_mutant_is_killed(name):
-    assert control.run_mutant(name) == control.EXIT_KILLED
+    assert control.run_mutant(control.DEFAULT_ROOT, name) == control.EXIT_KILLED
 
 
 def test_the_control_is_green_on_the_unmutated_copy():
-    assert control.run_control() == control.EXIT_SURVIVED
+    assert control.run_control(control.DEFAULT_ROOT) == control.EXIT_SURVIVED
