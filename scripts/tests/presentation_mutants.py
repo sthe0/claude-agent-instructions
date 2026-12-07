@@ -1,4 +1,5 @@
-"""Mutants for the pointer-form presentation tests (planview redesign stage 2).
+"""Mutants for the pointer-form presentation tests (planview redesign stages 2-3:
+present-side stamping and approve-side containment).
 
 Each entry: the file (repo-relative), an anchor that must occur exactly once in
 it, the replacement that breaks the production behaviour in one place, and the
@@ -54,5 +55,43 @@ MUTANTS = [
         "replacement": "missing_floors = []",
         "tests": ["scripts/tests/test_manifest_presentation.py::"
                   "test_essence_floor_survives_pointer_granularity"],
+    },
+    {
+        "name": "approve_skips_pointer_rehash",
+        "file": "scripts/agentctl/presentation_manifests.py",
+        "anchor": "if hashlib.sha256(data).hexdigest() != entry.get(\"sha256\"):",
+        "replacement": "if False:",
+        "tests": ["scripts/tests/test_manifest_approve_gate.py::"
+                  "test_approve_fails_closed_on_altered_manifest"],
+    },
+    {
+        "name": "approve_missing_manifest_fails_open",
+        "file": "scripts/agentctl/presentation_manifests.py",
+        "anchor": "blockers.append(\n"
+                  "                f\"the presented essence binds a {entry.get('kind')} manifest that \"\n"
+                  "                f\"is missing at {path} — re-present with `agentctl present-plan \"\n"
+                  "                \"--kind essence`\"\n"
+                  "            )",
+        "replacement": "pass",
+        "tests": ["scripts/tests/test_manifest_approve_gate.py::"
+                  "test_approve_fails_closed_on_missing_manifest"],
+    },
+    {
+        "name": "legacy_receipt_takes_pointer_path",
+        "file": "scripts/agentctl/plugins_premise.py",
+        "anchor": "if getattr(receipt, \"manifests\", None):",
+        "replacement": "if getattr(receipt, \"manifests\", None) is None:",
+        "tests": ["scripts/tests/test_manifest_approve_gate.py::"
+                  "test_legacy_receipt_keeps_verbatim_containment",
+                  "scripts/tests/test_manifest_approve_gate.py::"
+                  "test_approve_verifies_pointers_against_current_state"],
+    },
+    {
+        "name": "approve_ignores_recorded_locale",
+        "file": "scripts/agentctl/presentation_manifests.py",
+        "anchor": "locale = getattr(receipt, \"locale\", \"\") or \"en\"",
+        "replacement": "locale = \"en\"",
+        "tests": ["scripts/tests/test_manifest_approve_gate.py::"
+                  "test_approve_regenerates_in_recorded_locale"],
     },
 ]

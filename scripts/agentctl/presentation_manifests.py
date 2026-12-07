@@ -181,6 +181,61 @@ def coverage_manifest_sha256(state, bag, doc, locale: str = "en") -> str | None:
     return hashlib.sha256(text.encode("utf-8")).hexdigest()
 
 
+def approve_manifest_blockers(state, bag, doc, receipt) -> list[str]:
+    """Approve-time containment for a pointer-form receipt: every manifest the
+    essence bound must still be on disk hashing to the sha256 its pointer line
+    stated, the pointer line must actually sit in the rendered essence, and the
+    coverage manifest regenerated from CURRENT state (the same drift semantics
+    the verbatim arm's coverage_block_missing_lines gives) must still hash to
+    the binding. A manifest that cannot be looked at — missing, altered, or
+    drifted by a later order-bag move — is a blocker carrying the re-present
+    route, never a silent pass. Regeneration runs in the receipt's RECORDED
+    locale, so a locale mismatch between present and approve cannot pass
+    containment. Receipts with no manifest data never reach this: the caller
+    dispatches on the receipt's own shape."""
+    import hashlib
+
+    locale = getattr(receipt, "locale", "") or "en"
+    blockers: list[str] = []
+    bindings = receipt.manifests or []
+    for entry in bindings:
+        path = Path(entry.get("path", ""))
+        data = path.read_bytes() if path.is_file() else None
+        if data is None:
+            blockers.append(
+                f"the presented essence binds a {entry.get('kind')} manifest that "
+                f"is missing at {path} — re-present with `agentctl present-plan "
+                "--kind essence`"
+            )
+            continue
+        if hashlib.sha256(data).hexdigest() != entry.get("sha256"):
+            blockers.append(
+                f"the presented essence binds a {entry.get('kind')} manifest whose "
+                f"bytes no longer hash to the sha256 the pointer line states "
+                f"({path}) — re-present with `agentctl present-plan --kind "
+                "essence`"
+            )
+        if pointer_line(entry.get("kind"), entry.get("path", ""),
+                        entry.get("sha256", ""),
+                        entry.get("count", 0)) not in receipt.rendering_text:
+            blockers.append(
+                f"the presented essence does not carry the pointer line for its "
+                f"{entry.get('kind')} manifest — re-present with `agentctl "
+                "present-plan --kind essence`"
+            )
+    coverage_entry = next((m for m in bindings if m.get("kind") == "coverage"), None)
+    fresh = coverage_manifest_sha256(state, bag, doc, locale=locale)
+    if fresh is not None and (coverage_entry is None
+                              or coverage_entry.get("sha256") != fresh):
+        blockers.append(
+            "the presented essence binds a coverage manifest that no longer "
+            "matches the live order bag (an element was covered, cut or "
+            "risk-accepted after it was presented) — re-present with "
+            "`agentctl present-plan --kind essence`"
+        )
+    return blockers
+
+
 def _write_bytes(path: Path, data: bytes) -> None:
     """The single write seam — a test monkeypatches this to stand in for a
     concurrent writer between the manifest write and the read-back rehash."""

@@ -267,25 +267,18 @@ def premise_blockers(state, bag, *, include_essence_coverage: bool = True) -> li
         # cut (or covered, or raised) AFTER the essence was presented leaves the
         # receipt's plan_sha256 valid, because the order bag is not plan bytes.
         if receipt is not None and receipt.plan_path == plan_path:
-            # A pointer-form receipt (manifests bound) is checked the same way,
-            # against its binding instead of the rendering's bytes: the coverage
-            # manifest regenerated NOW must still hash to the sha256 the
-            # essence's pointer line stated. A verbatim-form (or legacy) receipt
-            # keeps the line-containment check.
+            # A pointer-form receipt (manifests bound) is checked against its
+            # bindings — each manifest re-hashed on disk, its pointer line in
+            # the essence, the coverage manifest regenerated NOW in the receipt's
+            # recorded locale — all fail-closed in presentation_manifests. A
+            # verbatim-form (or legacy: no manifest data, no recorded locale)
+            # receipt keeps TODAY's line-containment check, byte-identical: the
+            # dispatch is on the receipt's own shape, never on an engine version.
             if getattr(receipt, "manifests", None):
                 from . import presentation_manifests
 
-                entry = next((m for m in receipt.manifests
-                              if m.get("kind") == "coverage"), None)
-                fresh = presentation_manifests.coverage_manifest_sha256(
-                    state, bag, doc, locale=getattr(receipt, "locale", "") or "en")
-                if fresh is not None and (entry is None or entry.get("sha256") != fresh):
-                    blockers.append(
-                        "the presented essence binds a coverage manifest that no "
-                        "longer matches the live order bag (an element was covered, "
-                        "cut or risk-accepted after it was presented) — re-present "
-                        "with `agentctl present-plan --kind essence`"
-                    )
+                blockers += presentation_manifests.approve_manifest_blockers(
+                    state, bag, doc, receipt)
             else:
                 missing = coverage_block_missing_lines(
                     coverage_block(state, bag, doc=doc), receipt.rendering_text)
