@@ -1177,6 +1177,9 @@ def _pair_round(contour, log, plan, tag, *, first_verdict, spawner):
         assert body.get("ok") is True, (rid, code, body, err)
         attested = [e["plan_sha256"] for e in contour.store.load(base.CHILD).history
                     if e["event"] == "plan_pair_review" and e["pair"] == rid][-1]
+        assert attested == SPAWN.plan_file_digest(plan), (
+            "the digest the engine attests for a pair is the one a pair reviewer's spawn writes "
+            "(the plan file's bytes, test_spawn_topo_review.py runs that spawn through main)")
         log.add(f"pair_{tag}_{rid}", spawner if n % 2 else None, plan, kind="thinker", pair=rid,
                 sha=attested)
     return ids
