@@ -40,7 +40,7 @@ from agentctl.state import (
     Actor, Criterion, GateRecord, Means, Node, Outcome, Partition, Stage, StageStatus, Subject,
 )
 from agentctl.stage_norm import StageNorm
-from agentctl import sub_plan
+from agentctl import plan_refs, sub_plan
 from agentctl.plan import load_plan, review_ids
 from agentctl.sub_plan import BuildingPlace, SubPlanRecord
 from conftest import STAGE_OBSERVATIONS, spawn_handoff
@@ -1157,3 +1157,87 @@ def test_a_child_plan_reviewed_stage_by_stage_through_the_composing_verb_costs_e
         f"BEHAVIOUR: the record's review cost is {row['review_usd']!r} over {row['review_spawns']} spawns, "
         "the pair rounds of both versions are review cost")
     assert (row["building_spawns"], row["building_usd"]) == (1, pytest.approx(log.usd["child_run"]))
+
+
+def _frame_with_service_stage_running(store, fixtures_dir, tmp_path, log):
+    """A parent executing stage 1 with a pushed frame whose service plan is submitted, approved
+    and entered by the engine's own verbs; rows are written before the service stage and while it runs."""
+    plan = _plan_file(fixtures_dir, tmp_path / "p.toml", "parent")
+    sub = _plan_file(fixtures_dir, tmp_path / "sub.toml", "service")
+    _begin(store, PARENT)
+    _submit(store, PARENT, plan, log)
+    _execute(store, PARENT)
+    time.sleep(1.1)
+    _push(store, PARENT, sub)
+    log.add("frame_build", PARENT, sub)
+    _classify_plan(store, PARENT)
+    _submit(store, PARENT, sub, log)
+    _execute(store, PARENT)
+    log.add("service_stage", PARENT, sub)
+    return plan, sub
+
+
+def test_a_row_written_while_a_service_stage_runs_in_a_frame_is_labelled_by_the_arming_that_booked_it(
+        store, fixtures_dir, tmp_path, viewing):
+    log = viewing
+    _frame_with_service_stage_running(store, fixtures_dir, tmp_path, log)
+    _closing(store, PARENT, log, STAGE_OBSERVATIONS[0])
+    booked = _booked_labels(store, log, {"frame_build": PARENT, "service_stage": PARENT})
+    assert booked["service_stage"] != booked["frame_build"], (
+        f"the fixture: the service stage's own arming books under another label: {booked!r}")
+    labels = _labels(log)
+    assert {n: labels[n] for n in booked} == booked, (
+        "BEHAVIOUR: a row written while a service stage runs is not labelled by the arming that booked it")
+
+
+def test_a_row_in_an_inner_frame_and_one_in_the_outer_after_it_pops_each_take_the_label_of_their_arming(
+        store, fixtures_dir, tmp_path, viewing):
+    log = viewing
+    plan = _parent_executing(store, fixtures_dir, tmp_path, log)
+    outer, inner = (_plan_file(fixtures_dir, tmp_path / f"{n}.toml", n) for n in ("outer", "inner"))
+    time.sleep(1.1)
+    _push(store, PARENT, outer)
+    log.add("outer_before", PARENT, outer)
+    _classify_plan(store, PARENT)
+    _submit(store, PARENT, outer, log)
+    _execute(store, PARENT)
+    time.sleep(1.1)
+    _push(store, PARENT, inner)
+    log.add("inner_row", PARENT, inner)
+    _classify_plan(store, PARENT)
+    _submit(store, PARENT, inner, log)
+    _resolve_inner_and_pop(store, PARENT)
+    time.sleep(2.1)
+    cli.cmd_next_stage(ns(session=PARENT), store=store)
+    log.add("outer_after", PARENT, outer)
+    _closing(store, PARENT, log)
+    owner = {"outer_before": PARENT, "inner_row": PARENT, "outer_after": PARENT}
+    booked = _booked_labels(store, log, owner)
+    labels = _labels(log)
+    assert {n: labels[n] for n in owner} == booked, (
+        "BEHAVIOUR: a row of a nested frame, or of the outer one after the inner popped, is not "
+        f"labelled by the arming that booked it: {labels!r} against {booked!r}")
+    assert booked["inner_row"] != booked["outer_after"], (
+        f"the fixture: the two rows are booked in different armings: {booked!r}")
+
+
+def test_a_frame_plan_with_externalized_fields_is_reviewed_by_the_digest_the_real_submission_records(
+        store, fixtures_dir, tmp_path, capsys, viewing):
+    log = viewing
+    row_digests = {}
+
+    def externalize_then_review(sub):
+        plain = SPAWN.plan_file_digest(sub)
+        plan_refs.plan_externalize(sub, stage=1, field="expected_result_image")
+        assert list(Path(sub).parent.glob("*.parts")), "the fixture: a referenced file exists beside the index"
+        assert SPAWN.plan_file_digest(sub) != plain, "the fixture: externalizing resealed the index bytes"
+        row_digests["row"] = log.add("rev_externalized", PARENT, sub, kind="thinker", review=True)["plan_sha256"]
+
+    _plan, sub, digest = _frame_world(store, fixtures_dir, tmp_path, log, before_submit=externalize_then_review)
+    assert row_digests["row"] == digest, (
+        "BEHAVIOUR: the reviewer row's digest is not the plan_sha256 the real submit-plan recorded for "
+        "the externalized plan")
+    row = _record_row(_payload(capsys, log), "0:1")
+    assert row["review_spawns"] == 1 and row["review_usd"] == pytest.approx(log.usd["rev_externalized"]), (
+        f"BEHAVIOUR: the externalized plan's reviewer is not tied to the record: {row['review_usd']!r} "
+        f"over {row['review_spawns']} spawns (frame_review read the file before it was externalized)")
