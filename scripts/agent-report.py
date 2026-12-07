@@ -12,8 +12,10 @@ Views:
   hooks           decisions (deny / nudge / silent) per hook and engine gate
   time-profile    where session wall-clock goes: decayed mean ± SE per mechanism,
                   [--format text|json] [--half-life D] [--by-sha] [--check]
-  child_start     per linked child: execution entry, link flags, plan submissions, review pairs,
-                  tool calls and cost before the entry; planning cost per stage
+  child_start     one row per linked child (not per run): execution entry, link flags, plan
+                  submissions, review pairs, tool calls and cost (prorated by time) before and
+                  after the entry, each with its budget; dispatches that left no child; planning
+                  cost per sub-plan record
                   [--format text|json] [--cost-log PATH] [--session ID]
   core-version    per Core HEAD x weight class from the telemetry record: convergence,
                   reliability, resources, causes, mechanisms, losses

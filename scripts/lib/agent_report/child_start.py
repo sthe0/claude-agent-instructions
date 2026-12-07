@@ -31,7 +31,16 @@ current when it returned): the child's figures are the stage's TASK ESTIMATE, be
 the entry alike -- the entry splits the figure in this view, not in the ledger -- except those of
 a planning-only dispatch (`link_flags.planning_only`), which return before the stage is entered
 and are booked to the PLANNING budget; the planning figures (sub-plan building and review) are
-the PLANNING budget. Every row and line carries its budget.
+the PLANNING budget. A child dispatched more than once (a planning-only run, then a resumed
+one) has each spawn row labelled by the dispatch under which it was written, and the row
+carries `cost_by_budget`; its `budget` is then `mixed`. Every row and line carries its budget.
+
+A spawn row a planning record counts is shown once: in the planning row, and in the child's row
+only as `planning_claimed_usd`. The reverse case is stated in the output's notes: a child that
+builds and executes in one run has no row a record claims, so its planning cost is in the
+child's prorated before-entry figure. The tool calls and the cost are cut at the entry's
+timestamp, the counts of `start_counts` by position in the history; timestamps carry whole
+seconds, so the two cuts can differ by up to one second of events.
 
 One row per child, not per run: a dispatch that left no child of its own (the switch off, an
 unlinked spawn, a resumed session an earlier run holds) is listed apart, with its reason, and
@@ -52,13 +61,21 @@ from pathlib import Path
 
 import transcript_read
 from agentctl import effort_segments
-from agentctl.child_start import ENTRY_EVENTS, NO_LINKED_CHILD_KEY
+from agentctl.child_start import NO_LINKED_CHILD_KEY, execution_entry
 from lib import config_root
 from lib.agent_report.common import SPAWN_COST_LOG, parse_ts_utc, read_jsonl_rows
 
 BUDGET_STAGE = f"{effort_segments.STAGE_PREFIX.rstrip(':')} task estimate"
 BUDGET_PLANNING = f"{effort_segments.PLANNING} budget"
 RECONSTRUCTION_PREFIX = "reconstruction:"
+NOTE_CLAIMED = ("A spawn row a planning record counts is shown once, in the planning rows; the "
+                "child's cost leaves it out and names it as planning_claimed_usd.")
+NOTE_ONE_RUN = ("A child that builds its sub-plan and executes in one run shows building $0: its "
+                "spawn row ends after the entry, so no record claims it, and the planning cost "
+                "sits in the child's prorated before-entry figure.")
+NOTE_CUTS = ("Tool calls and cost are cut at the entry's timestamp, the plan-submission and "
+             "review counts by position in the child's history; history timestamps carry whole "
+             "seconds, so the two cuts can differ by up to one second of events.")
 
 
 def _load_states() -> list[dict]:
@@ -112,7 +129,7 @@ def _tool_call_times(session: str):
     for path in paths:
         try:
             entries = list(transcript_read.iter_transcript(path))
-        except OSError:
+        except (OSError, ValueError):
             continue
         readable = True
         for line_no, entry in enumerate(entries):
@@ -143,6 +160,34 @@ def _split_cost(rows: list[dict], entry: float | None):
     return before, after
 
 
+def _run_budget(run: dict) -> str:
+    flags = run.get("link_flags") if isinstance(run.get("link_flags"), dict) else {}
+    return BUDGET_PLANNING if flags.get("planning_only") else BUDGET_STAGE
+
+
+def _row_budget(row: dict, dispatches: list[dict]) -> str:
+    """The budget `row` was booked under: that of the child's latest dispatch begun before the
+    row was written (a row is written when its spawn returns, inside the dispatch that made it)."""
+    budget = _run_budget(dispatches[0])
+    for run in dispatches:
+        started = run.get("started")
+        if isinstance(started, (int, float)) and started <= row["_end"]:
+            budget = _run_budget(run)
+    return budget
+
+
+def _by_budget(rows: list[dict], dispatches: list[dict], entry: float | None) -> dict:
+    groups: dict[str, list[dict]] = {}
+    for row in rows:
+        groups.setdefault(_row_budget(row, dispatches), []).append(row)
+    out = {}
+    for label, group in sorted(groups.items()):
+        before, after = _split_cost(group, entry)
+        out[label] = {"usd": sum(_cost(r) for r in group),
+                      "before_entry_usd": before, "after_entry_usd": after}
+    return out
+
+
 def _kept_reason(run: dict) -> str:
     flags = run.get("link_flags") if isinstance(run.get("link_flags"), dict) else {}
     if run.get("resumed_child"):
@@ -152,7 +197,10 @@ def _kept_reason(run: dict) -> str:
     return "no_linked_child"
 
 
-def child_rows(states: list[dict], spawn: list[dict], only: str | None) -> tuple[list, list]:
+def child_rows(states: list[dict], spawn: list[dict], only: str | None,
+               claimed: set | frozenset = frozenset()) -> tuple[list, list]:
+    """One row per child and the dispatches that left no child. A spawn row in `claimed` (a
+    planning record counted it) is left out of the child's cost and summed apart."""
     children, kept = [], []
     for state in states:
         parent = state["session_id"]
@@ -174,17 +222,26 @@ def child_rows(states: list[dict], spawn: list[dict], only: str | None) -> tuple
             listed.add(child)
             entry = _seconds(run.get("execution_entry"))
             calls = _tool_call_times(child)
-            cost_rows = [r for r in spawn if r.get("child_session_id") == child]
+            dispatches = sorted([r for r in runs if child in (r.get("child_session"), r.get("resumed_child"))],
+                                key=lambda r: r.get("started") if isinstance(r.get("started"), (int, float)) else 0.0)
+            own = [r for r in spawn if r.get("child_session_id") == child]
+            cost_rows = [r for r in own if r["_id"] not in claimed]
+            claimed_usd = sum(_cost(r) for r in own if r["_id"] in claimed)
+            by_budget = _by_budget(cost_rows, dispatches, entry)
             before, after = _split_cost(cost_rows, entry)
+            if not cost_rows and own and entry is not None:
+                before = after = 0.0
+            budgets = list(by_budget) or [_run_budget(run)]
             known = calls is not None and entry is not None
             children.append({
                 "parent": parent, "stage_index": run.get("stage_index"), "child_session": child,
-                "budget": BUDGET_PLANNING if (flags or {}).get("planning_only") else BUDGET_STAGE,
+                "budget": budgets[0] if len(budgets) == 1 else "mixed: " + " + ".join(budgets),
                 "execution_entry": run.get("execution_entry"),
                 "link_flags": flags, "start_counts": run.get("start_counts"),
                 "tool_calls_before_entry": sum(t < entry for t in calls) if known else None,
                 "tool_calls_after_entry": sum(t >= entry for t in calls) if known else None,
-                "cost_usd": sum(_cost(r) for r in cost_rows) if cost_rows else None,
+                "cost_usd": sum(_cost(r) for r in cost_rows) if own else None,
+                "cost_by_budget": by_budget, "planning_claimed_usd": claimed_usd,
                 "cost_before_entry_usd": before, "cost_after_entry_usd": after,
                 "cost_split": "prorated_by_time",
                 "later_dispatches": sum(1 for r in runs if r.get("resumed_child") == child),
@@ -209,7 +266,8 @@ def _level_of(key: str):
     return int(head) if sep and head.isdigit() else None
 
 
-def planning_rows(states: list[dict], spawn: list[dict], only: str | None) -> list:
+def planning_rows(states: list[dict], spawn: list[dict], only: str | None) -> tuple[list, set]:
+    """The planning rows and the ids of the spawn rows they count."""
     out, claimed = [], set()
     by_session = {s["session_id"]: s for s in states}
     for state in sorted(states, key=lambda s: s["session_id"]):
@@ -236,10 +294,7 @@ def planning_rows(states: list[dict], spawn: list[dict], only: str | None) -> li
                             and not r.get("plan_sha256") and r["_id"] not in claimed
                             and start is not None and end is not None and start <= r["_end"] <= end]
             else:
-                builder = by_session.get(session) or {}
-                entry = next((e.get("ts") for e in builder.get("history") or ()
-                              if isinstance(e, dict) and e.get("event") in ENTRY_EVENTS), None)
-                cut = _seconds(entry)
+                cut = _seconds(execution_entry((by_session.get(session) or {}).get("history")))
                 building = [r for r in spawn if r.get("child_session_id") == session
                             and r["_id"] not in claimed
                             and (cut is None or r["_end"] <= cut)] if session else []
@@ -252,16 +307,17 @@ def planning_rows(states: list[dict], spawn: list[dict], only: str | None) -> li
                 "building_usd": sum(_cost(r) for r in building), "building_spawns": len(building),
                 "review_usd": sum(_cost(r) for r in reviews), "review_spawns": len(reviews),
             })
-    return out
+    return out, claimed
 
 
 def build_payload(cost_log: Path, only: str | None = None) -> dict:
     states, spawn = _load_states(), _spawn_rows(cost_log)
-    children, kept = child_rows(states, spawn, only)
-    return {"budgets": {"child": f"{BUDGET_STAGE} (a planning-only dispatch: {BUDGET_PLANNING})",
+    planning, claimed = planning_rows(states, spawn, only)
+    children, kept = child_rows(states, spawn, only, claimed)
+    return {"budgets": {"child": f"{BUDGET_STAGE} (a dispatch that only plans: {BUDGET_PLANNING})",
                         "planning": BUDGET_PLANNING},
-            "children": children, "unlinked_dispatches": kept,
-            "planning": planning_rows(states, spawn, only)}
+            "children": children, "unlinked_dispatches": kept, "planning": planning,
+            "notes": [NOTE_CLAIMED, NOTE_ONE_RUN, NOTE_CUTS]}
 
 
 def _usd(value) -> str:
@@ -278,6 +334,9 @@ def render_text(payload: dict) -> str:
         counts = c["start_counts"] or {}
         flags = c["link_flags"] or {}
         later = f"; resumed in {c['later_dispatches']} later dispatch(es)" if c["later_dispatches"] else ""
+        by_budget = "".join(f"; {label} {_usd(f['usd'])}" for label, f in c["cost_by_budget"].items())
+        claimed = (f"; planning records claim {_usd(c['planning_claimed_usd'])} (listed below)"
+                   if c["planning_claimed_usd"] else "")
         lines.append(
             f"  {c['parent']} stage {c['stage_index']} child {c['child_session']} [{c['budget']}]: "
             f"entry {c['execution_entry'] or 'none'}; "
@@ -285,8 +344,8 @@ def render_text(payload: dict) -> str:
             f"review pairs {_num(counts.get('review_pairs'))}; "
             f"tool calls {_num(c['tool_calls_before_entry'])} before / {_num(c['tool_calls_after_entry'])} after; "
             f"cost {_usd(c['cost_usd'])} in all, prorated by time "
-            f"{_usd(c['cost_before_entry_usd'])} before / {_usd(c['cost_after_entry_usd'])} after the entry; "
-            f"flags {json.dumps(flags, sort_keys=True)}{later}")
+            f"{_usd(c['cost_before_entry_usd'])} before / {_usd(c['cost_after_entry_usd'])} after the entry"
+            f"{by_budget}{claimed}; flags {json.dumps(flags, sort_keys=True)}{later}")
     lines.append("Dispatches that left no child of their own (no figures; never a child's effort)")
     for u in payload["unlinked_dispatches"]:
         resumed = f", resumed {u['resumed_child']}" if u["resumed_child"] else ""
@@ -300,6 +359,8 @@ def render_text(payload: dict) -> str:
             f"building {_usd(p['building_usd'])} "
             f"({p['building_spawns']} spawns, by {p['building_session'] or 'n/a'}), "
             f"review {_usd(p['review_usd'])} ({p['review_spawns']} spawns)")
+    lines.append("Notes")
+    lines.extend(f"  {note}" for note in payload["notes"])
     return "\n".join(lines)
 
 

@@ -27,7 +27,7 @@ from pathlib import Path
 
 import pytest
 
-from agentctl import child_runs, child_start, cli, cli_common, effort, effort_segments, state as state_mod
+from agentctl import child_runs, child_start, cli, cli_common, cli_dispatch, effort, effort_segments, state as state_mod
 from agentctl.dispatch import RunResult
 from agentctl.store import FileStateStore
 from lib import config_root
@@ -50,11 +50,11 @@ def _history_of(store, session):
     return store.load(session).history
 
 
-def _dispatch_returning(store, stdout=DONE, *, child=CHILD):
+def _dispatch_returning(store, stdout=DONE, *, child=CHILD, **flags):
     stderr = f"spawn-specialist: transcript=/nowhere/projects/{child}.jsonl\n" if child else ""
     runner = lambda argv, cwd=None: RunResult(0, stdout=stdout, stderr=stderr)
     return cli.cmd_dispatch(ns(session=PARENT, budget="medium", complexity="medium",
-                               dry_run=False), store=store, runner=runner)
+                               dry_run=False, **flags), store=store, runner=runner)
 
 
 def _linked_run(store, fixtures_dir, tmp_path, monkeypatch):
@@ -567,6 +567,61 @@ def test_every_figure_carries_its_budget_in_both_forms(world, tmp_path, capsys):
     assert "prorated by time" in text and "never per run" in text
 
 
+def test_a_childs_spawn_rows_are_labelled_by_the_run_they_were_booked_under(
+        store, fixtures_dir, tmp_path, monkeypatch, capsys):
+    projects = tmp_path / "projects"
+    projects.mkdir()
+    monkeypatch.setattr(config_root, "agentctl_state_dir", lambda: store.root)
+    monkeypatch.setattr(config_root, "iter_transcripts",
+                        lambda pattern="*/*.jsonl": sorted(projects.glob(pattern)))
+    _executing(store, PARENT, fixtures_dir)
+    _child(store, fixtures_dir, tmp_path, monkeypatch)
+    monkeypatch.setattr(cli_dispatch, "_stage_approval_refusal", lambda *a, **k: None)
+    first = _dispatch_returning(store, subplan_only=True)
+    second = _dispatch_returning(store)
+    parent = store.load(PARENT)
+    assert len(parent.effort_child_runs) == 2, f"{first.action}: {first.detail}; {second.action}: {second.detail}"
+    planned, resumed = parent.effort_child_runs
+    assert planned["link_flags"]["planning_only"] is True and resumed["resumed_child"] == CHILD
+    planned["started"], planned["ended"] = RUN_START, RUN_START + 500
+    resumed["started"] = resumed["ended"] = RUN_START + 1000
+    store.save(parent)
+    costs = _write(tmp_path / "costs.jsonl", [
+        _spawn_row(100, 2.0, child=CHILD), _spawn_row(1100, 3.0, child=CHILD)])
+
+    out = _report(capsys, "--cost-log", str(costs))
+    [child] = out["children"]
+    by_budget = {label: round(figures["usd"], 6) for label, figures in child["cost_by_budget"].items()}
+    assert by_budget == {report.BUDGET_PLANNING: 2.0, report.BUDGET_STAGE: 3.0}, (
+        f"BEHAVIOUR: the child's cost by budget is {by_budget!r}")
+    assert child["cost_usd"] == pytest.approx(5.0)
+    assert report.BUDGET_PLANNING in child["budget"] and report.BUDGET_STAGE in child["budget"]
+
+    assert _agent_report().main(["child_start", "--cost-log", str(costs)]) == 0
+    text = capsys.readouterr().out
+    assert f"{report.BUDGET_PLANNING} $2.00" in text and f"{report.BUDGET_STAGE} $3.00" in text
+
+
+def test_a_childs_rows_of_one_run_carry_the_budget_of_that_run(world, tmp_path, capsys):
+    _save(world, "P", runs=[_run("C1", _iso(RUN_START + 30), flags=dict(FLAGS, planning_only=True))])
+    costs = _write(tmp_path / "costs.jsonl", [_spawn_row(100, 2.0, child="C1")])
+    [child] = _report(capsys, "--cost-log", str(costs))["children"]
+    assert child["budget"] == report.BUDGET_PLANNING
+    assert set(child["cost_by_budget"]) == {report.BUDGET_PLANNING}
+
+
+def test_an_undecodable_transcript_means_unknown_tool_calls_and_does_not_stop_the_report(
+        world, tmp_path, capsys):
+    _save(world, "P", runs=[_run("C1", _iso(RUN_START + 30))])
+    path = world.transcript("C1", [_tool_use(RUN_START + 10, "a")])
+    with path.open("ab") as handle:
+        handle.write(b'{"type": "assistant", "text": "\xd0"}\n')
+    costs = _write(tmp_path / "costs.jsonl", [_spawn_row(100, 2.0, child="C1")])
+    [child] = _report(capsys, "--cost-log", str(costs))["children"]
+    assert child["tool_calls_before_entry"] is None and child["tool_calls_after_entry"] is None
+    assert child["cost_usd"] == pytest.approx(2.0)
+
+
 # --- planning cost per sub-plan record ----------------------------------------------------------
 
 def _record(stage, *, place, shas=()):
@@ -680,3 +735,58 @@ def test_the_view_prints_a_text_form_too(world, tmp_path, capsys):
     assert _agent_report().main(["child_start", "--cost-log", str(tmp_path / "none.jsonl")]) == 0
     text = capsys.readouterr().out
     assert "child C1" in text and "stage 1" in text and "plan submissions 1" in text
+
+
+# --- a spawn row is shown once: planning claims it, the child row does not repeat it ---------------
+
+def _child_with_own_record(world):
+    _save(world, "P", runs=[_run("H", _iso(RUN_START + 2000))])
+    _save(world, "H", history=[{"event": "start", "ts": _iso(RUN_START)},
+                               {"event": "next_stage", "ts": _iso(RUN_START + 2000)}],
+          depth=1, parent={"parent_session": "P", "stage_index": 1},
+          records={"1": _record(1, place={"session": "H"})})
+
+
+def test_a_row_a_planning_record_claims_is_not_repeated_in_the_childs_cost(world, tmp_path, capsys):
+    _child_with_own_record(world)
+    costs = _write(tmp_path / "costs.jsonl", [
+        _spawn_row(1500, 1.5, child="H", spawner="P"), _spawn_row(2500, 9.0, child="H", spawner="P")])
+    out = _report(capsys, "--cost-log", str(costs))
+    [planning] = out["planning"]
+    [child] = out["children"]
+    assert planning["building_usd"] == pytest.approx(1.5)
+    assert child["planning_claimed_usd"] == pytest.approx(1.5)
+    assert child["cost_usd"] == pytest.approx(9.0), (
+        f"BEHAVIOUR: the child row's cost is {child['cost_usd']!r}, the planning row's 1.5 is in it again")
+    assert child["cost_before_entry_usd"] == pytest.approx(0.0)
+    assert child["cost_after_entry_usd"] == pytest.approx(9.0)
+
+    assert _agent_report().main(["child_start", "--cost-log", str(costs)]) == 0
+    text = capsys.readouterr().out
+    assert "planning records claim $1.50" in text
+
+
+def test_a_child_with_every_row_claimed_shows_zero_not_unknown(world, tmp_path, capsys):
+    _child_with_own_record(world)
+    costs = _write(tmp_path / "costs.jsonl", [_spawn_row(1500, 1.5, child="H", spawner="P")])
+    [child] = _report(capsys, "--cost-log", str(costs))["children"]
+    assert child["cost_usd"] == pytest.approx(0.0) and child["planning_claimed_usd"] == pytest.approx(1.5)
+    assert child["cost_before_entry_usd"] == pytest.approx(0.0)
+
+
+def test_a_child_that_builds_and_executes_in_one_run_shows_the_reverse_case_in_both_forms(
+        world, tmp_path, capsys):
+    _child_with_own_record(world)
+    costs = _write(tmp_path / "costs.jsonl", [_spawn_row(2600, 4.0, minutes=20, child="H", spawner="P")])
+    out = _report(capsys, "--cost-log", str(costs))
+    [planning] = out["planning"]
+    [child] = out["children"]
+    assert planning["building_usd"] == pytest.approx(0.0), "the row ends after the entry: no record claims it"
+    assert child["planning_claimed_usd"] == pytest.approx(0.0)
+    assert child["cost_usd"] == pytest.approx(4.0)
+    assert child["cost_before_entry_usd"] > 0.0, "the planning share sits in the prorated before-entry figure"
+    assert report.NOTE_ONE_RUN in out["notes"] and report.NOTE_CUTS in out["notes"]
+
+    assert _agent_report().main(["child_start", "--cost-log", str(costs)]) == 0
+    text = capsys.readouterr().out
+    assert report.NOTE_ONE_RUN in text and report.NOTE_CUTS in text
