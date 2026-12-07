@@ -83,7 +83,7 @@ from agentctl import tool_contracts  # the one parser of an interpreter call's s
 from lib import shell_tokens
 from lib import project_root
 from lib import opencode_cost  # tokens, cost and models of an OpenCode session, unknown when its store does not give them
-from lib.declared_home import declared_home_admission  # a user-declared acceptance home
+from lib.declared_home import declared_home_admission, declared_refusal  # a user-declared acceptance home
 from lib import host_llm, opencode_spawn  # the host a session is bound to; the OpenCode host's preflight, permission mapping, argv and event stream
 from lib.runtime_models import HOST_CLAUDE, HOST_OPENCODE
 from agentctl import exempt_paths
@@ -943,8 +943,10 @@ def _declared_home(login_roots: "set[str]", opencode: bool) -> "tuple[str | None
     home = os.path.realpath(agent_home())
     if home in login_roots:
         return None, None
-    admitted, refusal = declared_home_admission(home, _login_home(), CONFIG_ROOT_NAMES, opencode)
-    return (home if admitted else None), refusal
+    login = _login_home()
+    if declared_home_admission(home, login, CONFIG_ROOT_NAMES, opencode):
+        return home, None
+    return None, declared_refusal(home, login, CONFIG_ROOT_NAMES, opencode)
 
 
 def _store_and_home_refusal(login_roots: "set[str]") -> "str | None":

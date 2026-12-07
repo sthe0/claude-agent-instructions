@@ -78,17 +78,25 @@ def guards_problem(home: str, login_home: str, root_names: Sequence[str], openco
     return None
 
 
-def declared_home_admission(
-    home: str, login_home: str, root_names: Sequence[str], opencode: bool,
-) -> "tuple[bool, str | None]":
-    """`(admitted, refusal)` for `home` as an agent home. Admitted when the user declared it and it
-    carries the login root's guards; `refusal` names the missing guard of a declared home, and is
-    None for an undeclared one, where the ordinary refusal applies."""
+def login_guards_hold(home: str, login_home: str, root_names: Sequence[str], opencode: bool) -> bool:
+    return guards_problem(home, login_home, root_names, opencode) is None
+
+
+def declared_home_admission(home: str, login_home: str, root_names: Sequence[str], opencode: bool) -> bool:
+    """Whether `home` is admitted as an agent home: the user declared it and it carries the
+    login root's guards. Both checks stay separate positive assignments, the fixed mutation
+    anchors of the stage's controls."""
     declared = home_is_declared(home, login_home, root_names)
-    if not declared:
-        return False, None
-    problem = guards_problem(home, login_home, root_names, opencode)
-    return problem is None, problem
+    guarded = login_guards_hold(home, login_home, root_names, opencode)
+    return declared and guarded
+
+
+def declared_refusal(home: str, login_home: str, root_names: Sequence[str], opencode: bool) -> str | None:
+    """The missing guard of a declared home; None for an undeclared one, where the ordinary
+    refusal applies."""
+    if not home_is_declared(home, login_home, root_names):
+        return None
+    return guards_problem(home, login_home, root_names, opencode)
 
 
 def is_declaration_path(path: str) -> bool:
