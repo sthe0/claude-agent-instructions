@@ -52,7 +52,9 @@ Before decomposing anything, state explicitly for yourself and in the plan:
 
 ### Order agreement phase
 
-For a substantive task the user agrees your understanding of the order before any stage exists: write the stage-less `[meta.order]` draft, `order-submit` it, review it (`plan-review --scope order` through the topological driver), `present-plan --kind order`, ask with the `[order-agree:<digest>]` marker, then `order-agree`; only then write stages. Fields, verdicts and exemptions: [policy.md](policy.md) § Order agreement.
+For a substantive task the user agrees their side of the order before any stage exists: the place, what is missing, the product and its acceptance checks in their activity's terms. Your own side (method, how the product is built) is shown beside it and not agreed, and a binding condition is asked as "does the user have any", never as a choice of mechanism. Write the stage-less `[meta.order]` draft, `order-submit` it, review it (`plan-review --scope order` through the topological driver), `present-plan --kind order`, ask with the `[order-agree:<digest>]` marker, then `order-agree`; only then write stages, and a stage is an order in the same two-sided form.
+Understanding the order and planning are work of the same kind as a stage: each gets an estimate, shown beside the order and not agreed apart, and its own recorded experience.
+Fields, verdicts, exemptions, sub-plans and service plans: [policy.md](policy.md) § Order agreement, [order-and-method.md](../../../memory-global/leaves/order-and-method.md).
 
 ### Numbers and deadlines without a source
 

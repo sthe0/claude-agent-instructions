@@ -14,6 +14,8 @@ Loaded into every session via `@~/.claude-agent/memory-global/MEMORY.md` import 
 
 - [Coordination and reasoning practices sub-index](leaves/coordination/MEMORY.md) — coordination, reasoning, planning, verification and engineering-practice leaves (the first group is also named inline in CLAUDE.md); one pointer here keeps the root index small.
 
+- [Order and method](leaves/order-and-method.md) — the two sides of an order (only the user's is agreed), method vs how the product is built vs a result in the user's terms, binding conditions, plan after the order, the same relation at each level of delegation, the size line, understanding and planning as work with estimates, the user line vs the difficulty line of an overrun.
+
 ## Tooling and mechanics
 
 - [Language-reminder hook coverage gap](leaves/language-reminder-hook-coverage-gap.md) — `hook-prompt-reminders.py` language check fires only on `UserPromptSubmit`; a pure tool-only/task-notification continuation turn gets no nudge — verify dialogue language yourself.

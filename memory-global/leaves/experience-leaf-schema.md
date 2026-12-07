@@ -87,6 +87,30 @@ Agent-system friction observed while resolving this task — missing affordance,
 
 The tag is a **σ-sentinel, not σ machinery** — its sole present purpose is to let `scripts/sigma-sentinel.py` measure the build-trigger for σ (condition **(A)**, re-refutation of an already-promoted principle) without yet building the operator. See [sigma-build-trigger.md](../../docs/sigma-build-trigger.md). `verify-experience-leaf.py` accepts it as an unknown-but-valid key (no validator change), exactly like `generality`.
 
+### The `met_in` field and the `## Understanding effort` section
+
+Understanding an order and planning are work of the same kind as a stage ([order-and-method.md](order-and-method.md)), so a leaf can say which kind of work the difficulty was met in, and what understanding an order of its type has cost.
+
+**`met_in`** is an optional frontmatter line, `met_in: [understanding, planning, stage]`, listing the phases the difficulty was met in. The allowed values are exactly `understanding`, `planning` and `stage` (`PHASES` in `scripts/lib/difficulty_phase.py`, line 14; the field name is `FIELD` at line 15). `record-experience.py new` and `extend` take `--met-in` with those three choices, and a leaf without the line stays valid and means no phase was recorded.
+
+**`## Understanding effort`** is an optional section holding one fenced `toml` block (`scripts/lib/understanding_effort.py`, lines 22–29). A leaf records the effort of understanding an order of the type it describes:
+
+```toml
+[estimate]
+minutes = 20.0        # minutes, dollars or both; each row needs at least one
+usd = 1.5
+author = "<who authored the figure>"     # required
+confirmer = "<who agreed to it>"         # optional; without it the figure is an estimate nobody has confirmed
+
+[[actuals]]
+minutes = 35.0
+usd = 2.4
+session = "<session the effort was met in>"   # required
+date = "YYYY-MM-DD"                           # required
+```
+
+`[estimate]` takes `minutes`, `usd`, `author` and `confirmer`; each `[[actuals]]` row takes `minutes`, `usd`, `session` and `date`. A number is finite and not negative, and a text field is not empty. Any other key is refused. `record-experience.py understanding-effort --leaf <path> --kind estimate|actual` writes the block (line 648), and `verify-experience-leaf.py` checks it on a `schema: difficulty/v1` leaf. A leaf without the section stays valid.
+
 ## Ticket-driven work
 
 When the task is a ticket (`ABC-123`), the **full structured record lives in the ticket** — the `tracker-management` skill posts the Difficulty / Order & criterion / Context / Working-plan body as the resolution comment. The leaf is then a **thin pointer**:

@@ -26,3 +26,7 @@ The design hypothesis was that a prose rule in `CLAUDE.md` plus a reviewer's jud
 - Where the hook cannot run (Cursor, headless runs, a machine without the hook) the order stays unagreed; the exemption is visible in `classify` and `status`, not silent.
 - The design is pinned by mutants (`scripts/tests/order_agreement_mutants.py`) and an end-to-end CLI test.
 - Assumption A2: the root reconstructs the order in-thread and writes the order-only draft itself; no new return marker is added to the specialist protocol. A spawned planner authoring the draft would need one.
+
+## Amendment (2026-12-08): the agreement covers the customer's side only — see ADR-0015
+
+[ADR-0015](0015-order-method-separation.md) narrows what the user agrees. This ADR's title and decisions 1–6 speak of the user agreeing "the agent's understanding of the order". With the amendment, the user agrees their own side: the place, what is missing, the product in their own terms, the acceptance checks and the binding conditions. The executor's side of the same order is shown beside it and is not put to agreement. The mechanisms of decisions 2–6 (the stage-less draft, the base review, the answer-evidenced `order-agree`, the gate, the challenge) are unchanged; they now apply to the customer's side, and a change of method that keeps the result and the checks stays with the executor. This ADR remains Proposed.
