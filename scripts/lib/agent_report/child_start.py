@@ -31,7 +31,9 @@ current when it returned): the child's figures are the stage's TASK ESTIMATE, be
 the entry alike -- the entry splits the figure in this view, not in the ledger -- except those of
 a planning-only dispatch (`link_flags.planning_only`), which return before the stage is entered
 and are booked to the PLANNING budget; the planning figures (sub-plan building and review) are
-the PLANNING budget. A child dispatched more than once (a planning-only run, then a resumed
+the PLANNING budget for a record a child built in its own session, and the stage TASK ESTIMATE
+for a record built in a pushed frame (`push-subplan` needs the parent EXECUTING and opens no
+planning arming under a frame, so the rows book to the parent's stage). A child dispatched more than once (a planning-only run, then a resumed
 one) has each spawn row labelled by the dispatch under which it was written, and the row
 carries `cost_by_budget`; its `budget` is then `mixed`. Every row and line carries its budget.
 
@@ -303,7 +305,8 @@ def planning_rows(states: list[dict], spawn: list[dict], only: str | None) -> tu
                 "session": holder, "record_key": str(key), "level": _level_of(str(key)),
                 "stage_index": record["stage"],
                 "parent_session": link.get("parent_session"), "parent_stage": link.get("stage_index"),
-                "budget": BUDGET_PLANNING, "building_session": session,
+                "budget": BUDGET_STAGE if "pushed" in place else BUDGET_PLANNING,
+                "building_session": session,
                 "building_usd": sum(_cost(r) for r in building), "building_spawns": len(building),
                 "review_usd": sum(_cost(r) for r in reviews), "review_spawns": len(reviews),
             })
@@ -315,7 +318,7 @@ def build_payload(cost_log: Path, only: str | None = None) -> dict:
     planning, claimed = planning_rows(states, spawn, only)
     children, kept = child_rows(states, spawn, only, claimed)
     return {"budgets": {"child": f"{BUDGET_STAGE} (a dispatch that only plans: {BUDGET_PLANNING})",
-                        "planning": BUDGET_PLANNING},
+                        "planning": f"{BUDGET_PLANNING} (a record built in a pushed frame: {BUDGET_STAGE})"},
             "children": children, "unlinked_dispatches": kept, "planning": planning,
             "notes": [NOTE_CLAIMED, NOTE_ONE_RUN, NOTE_CUTS]}
 

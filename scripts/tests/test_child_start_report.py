@@ -556,15 +556,29 @@ def test_every_figure_carries_its_budget_in_both_forms(world, tmp_path, capsys):
     out = _report(capsys, "--cost-log", costs)
     assert {c["child_session"]: c["budget"] for c in out["children"]} == {
         "C1": report.BUDGET_STAGE, "C2": report.BUDGET_PLANNING}
-    assert [p["budget"] for p in out["planning"]] == [report.BUDGET_PLANNING]
+    assert [p["budget"] for p in out["planning"]] == [report.BUDGET_STAGE]
     assert report.BUDGET_STAGE in out["budgets"]["child"] and report.BUDGET_PLANNING in out["budgets"]["planning"]
 
     assert _agent_report().main(["child_start", "--cost-log", costs]) == 0
     text = capsys.readouterr().out
     assert f"child C1 [{report.BUDGET_STAGE}]" in text
     assert f"child C2 [{report.BUDGET_PLANNING}]" in text
-    assert f"[{report.BUDGET_PLANNING}]: building" in text
+    assert f"[{report.BUDGET_STAGE}]: building" in text
     assert "prorated by time" in text and "never per run" in text
+
+
+def test_a_record_built_in_a_pushed_frame_reads_the_stage_budget_one_built_by_a_child_the_planning_budget(
+        world, tmp_path, capsys):
+    _save(world, "P", history=_stamped(60, 14), records={
+        "0:1": _record(1, place={"session": "P", "pushed": 3, "popped": 6})})
+    _save(world, "H", history=[{"event": "start", "ts": _iso(RUN_START)}], depth=1,
+          parent={"parent_session": "P", "stage_index": 3},
+          records={"3": _record(3, place={"session": "H"})})
+    planning = _planning(capsys, str(tmp_path / "none.jsonl"))
+    assert {k: r["budget"] for k, r in planning.items()} == {
+        ("P", "0:1"): report.BUDGET_STAGE, ("H", "3"): report.BUDGET_PLANNING}, (
+        "BEHAVIOUR: a push-subplan frame is pushed while the parent's stage arming is open and "
+        "no planning arming opens under a frame, so its spawn rows book to the stage budget")
 
 
 def test_a_childs_spawn_rows_are_labelled_by_the_run_they_were_booked_under(
