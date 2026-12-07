@@ -504,6 +504,36 @@ def test_ts8_cost_log_row_carries_review_pair_and_plan_sha256(capsys, topo_units
     assert "review_topo_unit" not in logged[0]
 
 
+def _real_run_row(monkeypatch, tmp_path, plan: Path, kind: str, *extra: str) -> dict:
+    logged = _stub_child_launch(monkeypatch, tmp_path)
+    argv = [a for a in _base_argv(kind, plan) if a != "--dry-run"] + list(extra)
+    assert MOD.main(argv) == 0
+    [row] = logged
+    return row
+
+
+@pytest.mark.parametrize("extra", [("--plan-review",), ("--review-topo", "2-1")],
+                         ids=["whole-plan", "pair"])
+def test_a_review_spawn_run_through_main_logs_a_plan_review_row_with_the_files_digest(
+        topo_units_dir, two_stage_plan, monkeypatch, tmp_path, extra):
+    row = _real_run_row(monkeypatch, tmp_path, two_stage_plan, "thinker", *extra)
+    assert row["plan_review"] is True
+    assert row["plan_sha256"] == _plan_sha(two_stage_plan)
+
+
+def test_a_unit_review_spawn_run_through_main_logs_a_plan_review_row_with_the_files_digest(
+        topo_units_dir, order_plan, monkeypatch, tmp_path):
+    row = _real_run_row(monkeypatch, tmp_path, order_plan, "thinker", "--review-topo", "unit:base")
+    assert row["plan_review"] is True
+    assert row["plan_sha256"] == _plan_sha(order_plan)
+
+
+def test_a_thinker_spawn_with_neither_flag_run_through_main_is_no_plan_review(
+        topo_units_dir, two_stage_plan, monkeypatch, tmp_path):
+    row = _real_run_row(monkeypatch, tmp_path, two_stage_plan, "thinker")
+    assert "plan_review" not in row and row["plan_sha256"] is None
+
+
 def test_ts8_ordinary_spawn_cost_log_row_carries_none_for_both_fields(capsys, topo_units_dir, two_stage_plan, monkeypatch, tmp_path):
     logged = _stub_child_launch(monkeypatch, tmp_path)
     argv = [a for a in _base_argv("developer", two_stage_plan) if a != "--dry-run"]
