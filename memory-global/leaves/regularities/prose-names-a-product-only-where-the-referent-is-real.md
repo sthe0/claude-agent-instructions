@@ -5,7 +5,7 @@ type: reference
 schema: regularity/v1
 generality: 1
 induced_from: []
-order_derived: si-debrand-claude-mentions
+rule_derived: "The debrand rule of si-debrand-claude-mentions: instruction prose names the product only where the referent is real; the order fixed the replaceable class, and the kept kinds carry their reasons in the task inventory."
 introduced_by: si-debrand-claude-mentions
 created: 2026-12-07
 last_verified: 2026-12-07
@@ -20,23 +20,11 @@ Instruction prose has two kinds of product mentions. A mention whose referent is
 
 Level 1 — ranges over instruction and documentation prose that describes the agent system's own mechanics. It is not claimed for mentions of the product as the product (install instructions, host comparison, version requirements), where the brand name IS the information.
 
-Generalized from an order on 2026-12-07.
-
-## Derived from order
-
-<!-- Language exception: the user's order of 2026-12-07 (two messages) and the challenge that fixed the class boundary, quoted verbatim in Russian; an English rendering follows. -->
-
-«Давай отдельной правкой после текущей уберем из инструкций ссылки на claude, claude code там, где можно без них обойтись. А там, где обойтись нельзя – назовим мне причину, почему нельзя.»
-
-«Причем не только из инструкций разработчика/рецензента»
-
-«А зачем нам явно говорить в инструкциях об устройстве spawn-specialist.py? Зачем нам реальные пути? Зачем нам трейлер атрибуции?»
-
-English rendering: Let's make a separate edit that removes from the instructions the references to claude / claude code wherever we can do without them; and where we cannot do without them, name me the reason why we cannot. — And not only from the developer/reviewer instructions. — Why do we need to say explicitly in the instructions what spawn-specialist.py is made of? Why do we need real paths? Why do we need the attribution trailer?
+Written from the debrand rule of 2026-12-07 (rule_derived); no experience source yet.
 
 ## Induced from
 
-No leaf: this regularity is generalized from the order quoted in "Derived from order" above, not from recorded experience or a rule leaf.
+No leaf: this regularity is written from the debrand rule named in rule_derived, not from recorded experience; an experience source, when one appears, supersedes the rule mark.
 
 ## Refutation
 
