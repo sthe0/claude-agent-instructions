@@ -12,10 +12,12 @@ the tool calls (the `tool_use` blocks of the child's transcript, cut at the entr
 child's parent-accounting cost prorated by time at the entry, and, per sub-plan record, the
 planning cost -- every figure with the budget it measures.
 
-Fixtures are library-written: sessions saved through a `FileStateStore`, dispatches through
-`cmd_dispatch` with a fake runner, the report through its `agent-report.py` entry point.
-Both sides of each cut -- before and after the entry, kept and listed -- are asserted
-separately.
+Fixtures are library-written: sessions through the engine's verbs on a `FileStateStore`
+(`start` ... `push-subplan`, `dispatch` with a fake runner), sub-plan records through
+`SubPlanRecord(...).to_dict()`, cost rows through `spawn_cost_entry`, the report through its
+`agent-report.py` entry point. No test writes a run, a record, an arming or a cost row by hand.
+Both sides of each cut -- before and after the entry, kept and listed, booked here and elsewhere --
+are asserted separately.
 """
 from __future__ import annotations
 
@@ -23,13 +25,23 @@ import copy
 import datetime as dt
 import importlib.util
 import json
+import time
+import types
 from pathlib import Path
 
 import pytest
 
-from agentctl import child_runs, child_start, cli, cli_common, cli_dispatch, effort, effort_segments, state as state_mod
+from agentctl import (
+    child_runs, child_start, cli, cli_common, cli_dispatch, effort, effort_segments, norm_handoff,
+    state as state_mod, store as store_mod,
+)
 from agentctl.dispatch import RunResult
-from agentctl.store import FileStateStore
+from agentctl.state import (
+    Actor, Criterion, GateRecord, Means, Node, Outcome, Partition, Stage, StageStatus, Subject,
+)
+from agentctl.stage_norm import StageNorm
+from agentctl.sub_plan import BuildingPlace, SubPlanRecord
+from conftest import STAGE_OBSERVATIONS, spawn_handoff
 from lib import config_root
 from lib.agent_report import child_start as report
 from lib.agent_report.common import parse_ts_utc
@@ -43,7 +55,6 @@ from test_escalation_closure import (  # noqa: F401  (fixtures_dir: the fixture 
 DONE = "COMPLETED: the stage is done\n"
 ENTRY_TS = "2026-03-01T10:00:07+00:00"
 SCRIPTS = Path(__file__).resolve().parent.parent
-RUN_START = 1_767_225_600.0  # 2026-01-01T00:00:00Z
 
 
 def _history_of(store, session):
@@ -347,6 +358,28 @@ def test_the_kept_run_a_real_dispatch_leaves_moves_no_minute_across_the_arming_b
         f"BEHAVIOUR: the kept run of a {route} dispatch moved booked minutes ({booked!r} against {alone!r})")
 
 
+def test_a_dead_dispatchers_zero_length_close_is_no_interval_and_moves_no_booking_window(
+        store, fixtures_dir, tmp_path, monkeypatch):
+    """The run a real dispatch leaves for a child that never entered execution, closed by
+    `close_dead_runs` once its dispatcher is gone, ends where it began and carries no kept mark."""
+    _executing(store, PARENT, fixtures_dir)
+    _never_entered_child(store)
+    _dispatch_returning(store)
+    [run] = store.load(PARENT).effort_child_runs
+    run["ended"] = None
+    child_runs.close_dead_runs([run], store.root, PARENT, alive=lambda pid: False)
+    assert run["child_session"] == CHILD and run["ended"] == run["started"]
+    assert not child_start.is_kept_run(run), "the route under test is the one with no kept mark"
+    assert effort.child_run_intervals([run]) == [], (
+        "BEHAVIOUR: a closed run of zero length is an interval")
+    run["started"] = run["ended"] = BASE + 200
+    _, alone, alone_marks = _book_route()
+    _, booked, marks = _book_route([run])
+    assert booked == pytest.approx(alone) and marks == alone_marks, (
+        f"BEHAVIOUR: the zero-length close moved the booking window ({booked!r} against {alone!r}, "
+        f"marks {marks!r})")
+
+
 def test_a_prompt_between_the_kept_run_and_the_next_linked_run_books_as_without_the_kept_run(
         store, fixtures_dir, tmp_path, monkeypatch):
     def world(kept):
@@ -365,7 +398,17 @@ def test_a_prompt_between_the_kept_run_and_the_next_linked_run_books_as_without_
     assert with_kept.effort_segments["child_mark"] == alone.effort_segments["child_mark"]
 
 
-# --- the report ---------------------------------------------------------------------------------
+# --- the report: the world the engine's verbs leave, the cost rows its spawner writes ------------
+
+def _load_spawn():
+    spec = importlib.util.spec_from_file_location("spawn_specialist_child_start", SCRIPTS / "spawn-specialist.py")
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module
+
+
+SPAWN = _load_spawn()
+
 
 def _agent_report():
     spec = importlib.util.spec_from_file_location("agent_report_cli", SCRIPTS / "agent-report.py")
@@ -379,19 +422,13 @@ def _report(capsys, *args):
     return json.loads(capsys.readouterr().out)
 
 
+def _text(capsys, *args):
+    assert _agent_report().main(["child_start", *args]) == 0
+    return capsys.readouterr().out
+
+
 def _iso(epoch):
-    return dt.datetime.fromtimestamp(epoch, dt.timezone.utc).isoformat(timespec="seconds")
-
-
-def _write(path, rows):
-    path.write_text("".join(json.dumps(r) + "\n" for r in rows), encoding="utf-8")
-    return path
-
-
-def _spawn_row(seconds, cost, *, minutes=1, stage=1, child=None, spawner=None, sha=None, kind="developer"):
-    return {"ts": _iso(RUN_START + seconds), "event": "spawn", "kind": kind, "cost_usd": cost,
-            "duration_ms": minutes * 60_000, "stage_index": stage, "plan_path": "plan.toml",
-            "child_session_id": child, "spawner_session": spawner, "plan_sha256": sha}
+    return dt.datetime.fromtimestamp(epoch, dt.timezone.utc).isoformat()
 
 
 def _tool_use(epoch, call_id, tool="Read"):
@@ -400,407 +437,547 @@ def _tool_use(epoch, call_id, tool="Read"):
                 {"type": "tool_use", "id": call_id, "name": tool, "input": {}}]}}
 
 
-def _save(world, session, *, runs=(), records=None, history=None, parent=None, depth=0):
-    fields = {"parent_link": parent} if parent else {}
-    FileStateStore(world.state_dir).save(state_mod.SessionState(
-        session_id=session, task_id="t", recursion_depth=depth, history=history or [],
-        effort_child_runs=list(runs), sub_plan_records=records or {}, **fields))
+def _write(path, rows):
+    path.write_text("".join(json.dumps(r) + "\n" for r in rows), encoding="utf-8")
+    return path
 
 
-def _stamped(seconds_apart, count):
-    return [{"event": f"e{i}", "ts": _iso(RUN_START + i * seconds_apart)} for i in range(count)]
+class Log:
+    """The spawn-cost log. Each row is the one `spawn_cost_entry` builds for the spawn's argv and
+    is written at the real clock (or at `at`, epoch seconds). Row k costs 2**k thousandths of a
+    USD (small enough to stay under every effort budget), so the sum a ledger booked in one
+    arming names the rows it took in."""
+
+    UNIT = 0.001
+
+    def __init__(self, path):
+        self.path, self.usd = path, {}
+
+    def add(self, name, session, plan, *, kind="developer", child=None, review=False, pair=None,
+            sha=None, minutes=1, at=None, stage=1):
+        usd = self.UNIT * 2 ** len(self.usd)
+        argv = ["--kind", kind, "--plan", str(plan), "--done-criterion", "x", "--criterion-type",
+                "measurable", "--complexity", "medium", "--effort", "medium", "--stage-index", str(stage)]
+        argv += ["--session", session] if session else []
+        argv += ["--plan-review"] if review else []
+        row = SPAWN.spawn_cost_entry(
+            SPAWN.build_parser().parse_args(argv),
+            ts=_iso(at if at is not None else dt.datetime.now().timestamp()), cap="3.00", depth=1,
+            cost_usd=usd, duration_ms=minutes * 60_000, marker="COMPLETED", marker_source="child",
+            exit_code=0, malformed=False, extraction=None, outcome_class=None, child_session_id=child,
+            transcript_path=None, topo_pair=pair, topo_plan_sha256=sha)
+        with self.path.open("a", encoding="utf-8") as handle:
+            handle.write(json.dumps(row) + "\n")
+        self.usd[name] = usd
+        return row
+
+    def rows(self):
+        return [json.loads(line) for line in self.path.read_text(encoding="utf-8").splitlines()]
+
+    def named(self, total):
+        return {name for name, usd in self.usd.items()
+                if round(total / self.UNIT) & round(usd / self.UNIT)}
 
 
-FLAGS = {"linking_enabled": True, "planning_only": False, "approved_subplan": False, "linked": True}
+@pytest.fixture
+def viewing(store, fixtures_dir, tmp_path, monkeypatch):
+    """The report reads the store the verbs wrote and the transcripts under `projects/`."""
+    projects = tmp_path / "projects"
+    (projects / "p").mkdir(parents=True)
+    monkeypatch.setattr(config_root, "agentctl_state_dir", lambda: store.root)
+    monkeypatch.setattr(config_root, "iter_transcripts",
+                        lambda pattern="*/*.jsonl": sorted(projects.glob(pattern)))
+    log = Log(tmp_path / "costs.jsonl")
+    log.path.write_text("", encoding="utf-8")
+    log.projects = projects / "p"
+    return log
 
 
-def _run(child, entry, *, flags=None, stage=1, counts=None):
-    return {"child_session": child, "stage_index": stage, "started": RUN_START,
-            "ended": RUN_START + 1200, "dispatcher_pid": 1, "execution_entry": entry,
-            "start_counts": counts or {"plan_submissions": 0, "review_pairs": 0},
-            "link_flags": dict(flags or FLAGS)}
+def _plan_file(fixtures_dir, path, tag):
+    """A plan of its own bytes (a comment names it), so no two plan files share a digest."""
+    path.write_text((fixtures_dir / "plan_two_stage.toml").read_text(encoding="utf-8")
+                    + f"\n# {tag}\n", encoding="utf-8")
+    return str(path)
 
 
-def test_the_child_start_view_prints_a_childs_counts_tool_calls_and_cost_cut_at_the_entry(
-        world, tmp_path, capsys):
-    entry = _iso(RUN_START + 600)
-    _save(world, "P", runs=[_run("C1", entry, counts={"plan_submissions": 2, "review_pairs": 1})])
-    world.transcript("C1", [_tool_use(RUN_START + 100, "a"), _tool_use(RUN_START + 200, "b", "Edit"),
-                            _tool_use(RUN_START + 599, "c", "Bash"), _tool_use(RUN_START + 601, "d", "Edit"),
-                            _tool_use(RUN_START + 900, "e")])
-    costs = _write(tmp_path / "costs.jsonl", [_spawn_row(1200, 2.0, minutes=20, child="C1")])
-    [row] = _report(capsys, "--cost-log", str(costs))["children"]
-    assert (row["parent"], row["stage_index"], row["child_session"]) == ("P", 1, "C1")
-    assert row["execution_entry"] == entry
-    assert row["start_counts"] == {"plan_submissions": 2, "review_pairs": 1}
-    assert (row["tool_calls_before_entry"], row["tool_calls_after_entry"]) == (3, 2)
-    assert row["cost_before_entry_usd"] == pytest.approx(1.0)
-    assert row["cost_after_entry_usd"] == pytest.approx(1.0)
-    assert row["cost_split"] == "prorated_by_time"
-    assert row["link_flags"]["linked"] is True
+def _begin(store, sid):
+    cli.cmd_start(ns(session=sid, task="t", goal="g", done_criterion="dc",
+                     criterion_type="measurable", recursion_depth=0, host="claude"), store=store)
+    cli.cmd_classify(ns(session=sid, chat=False, changed_lines=200, files=5, wall_clock_min=60,
+                        tracker_key=None, architectural=True, external_effect=False,
+                        new_dependency=False, public_api_change=False, host="claude"), store=store)
+    cli.cmd_plan(ns(session=sid), store=store)
 
 
-def test_a_childs_tool_calls_are_counted_although_the_session_has_live_events(
-        world, tmp_path, capsys):
-    entry = _iso(RUN_START + 300)
-    _save(world, "P", runs=[_run("C1", entry)])
-    world.live_event("C1", "prompt", "k-1", {})
-    world.transcript("C1", [_tool_use(RUN_START + 10, "a"), _tool_use(RUN_START + 20, "a"),
-                            _tool_use(RUN_START + 400, "b")])
-    [row] = _report(capsys, "--cost-log", str(tmp_path / "none.jsonl"))["children"]
-    assert (row["tool_calls_before_entry"], row["tool_calls_after_entry"]) == (1, 1), (
-        f"BEHAVIOUR: a live child's tool calls are {row['tool_calls_before_entry']!r} / "
-        f"{row['tool_calls_after_entry']!r}; a block id seen twice counts once")
+def _submit(store, sid, plan, log=None):
+    done = cli.cmd_submit_plan(
+        ns(session=sid, plan=plan, cost_log=str(log.path) if log else None), store=store)
+    assert done.ok, done.detail
+    return store.load(sid).history[-1]["plan_sha256"]
+
+
+def _execute(store, sid):
+    cli.cmd_approve(ns(session=sid, by="user"), store=store)
+    cli.cmd_partition(ns(session=sid, m1=False, m2=False, m3=False, m4=False,
+                         m3_severe=False, m4_severe=False), store=store)
+    done = cli.cmd_next_stage(ns(session=sid), store=store)
+    assert done.ok, done.detail
+
+
+def _executing_on(store, sid, plan, log=None):
+    _begin(store, sid)
+    digest = _submit(store, sid, plan, log)
+    _execute(store, sid)
+    return digest
+
+
+def _push(store, sid, plan):
+    pushed = cli.cmd_push_subplan(ns(session=sid, plan=plan, task="svc", originating_stage=1),
+                                  store=store)
+    assert pushed.ok, pushed.detail
+
+
+def _resolve_inner_and_pop(store, sid):
+    inner = store.load(sid)
+    inner.stages = [Stage(
+        index=1, title="inner stage", subject=Subject(material="m", result="img"),
+        means=Means(means="Edit", method="do"), actor=Actor(executor="in_thread"),
+        criterion=Criterion(criterion_type="measurable", done_criterion="done"),
+        outcome=Outcome(status=StageStatus.PASSED.value))]
+    inner.resolution = GateRecord("resolution", armed=True, passed=True, by="tester")
+    inner.node = Node.RESOLVED.value
+    inner.partition = Partition(verdict="single")
+    inner.current_stage = None
+    store.save(inner)
+    popped = cli.cmd_pop_subplan(ns(session=sid), store=store)
+    assert popped.ok, popped.detail
+
+
+def _record_places(store, sid, keys):
+    """Store the sub-plan records of the frames the history shows (outermost pushed first), each
+    as `SubPlanRecord.to_dict()` built where the engine's history places it."""
+    state = store.load(sid)
+    pushes, stack, spans = [], [], {}
+    for index, event in enumerate(state.history):
+        if event["event"] == "push_subplan":
+            stack.append(index)
+        elif event["event"] == "pop_subplan":
+            pushed = stack.pop()
+            spans[pushed] = index
+    for key, pushed in zip(keys, sorted(spans)):
+        state.sub_plan_records[key] = SubPlanRecord(
+            stage=1, building_place=BuildingPlace(session=sid, pushed=pushed, popped=spans[pushed]),
+            reviews=[]).to_dict()
+    store.save(state)
+    return {key: (pushed, spans[pushed]) for key, pushed in zip(keys, sorted(spans))}
+
+
+def _closing(store, sid, log, observation=STAGE_OBSERVATIONS[1]):
+    done = cli.cmd_record_result(
+        ns(session=sid, status="passed", actual="ok", control="reviewed: ok",
+           observation=observation, cost_log=str(log.path)), store=store)
+    assert done.ok, done.detail
+
+
+def _label_of(arming):
+    segment = arming["segment"]
+    base = (report.BUDGET_PLANNING if segment == effort_segments.PLANNING
+            else report.BUDGET_STAGE if segment.startswith(effort_segments.STAGE_PREFIX)
+            else f"{segment} budget")
+    return f"{base}, {arming['budget_source']}"
+
+
+def _booked_labels(store, log, owner):
+    """Row name -> the label of the arming the engine booked it in, read from the ledger of the
+    session that booked it (`owner`: row name -> session): the row's bit is in exactly that
+    arming's USD."""
+    out = {}
+    for name, session in owner.items():
+        armings = store.load(session).effort_segments["armings"]
+        homes = [a for a in armings if name in log.named(a["booked"]["usd"])]
+        assert len(homes) == 1, (
+            f"the engine booked {name} in {len(homes)} armings of {session}: "
+            f"{[(a['segment'], a['booked']) for a in armings]}")
+        out[name] = _label_of(homes[0])
+    return out
+
+
+def _labels(log):
+    """Row name -> the label the report gives the row."""
+    states = report._load_states()
+    bookings = report.Bookings(states)
+    rows = report._spawn_rows(log.path)
+    ids = {round(r["cost_usd"] / log.UNIT): bookings.label(r) for r in rows}
+    return {name: ids[round(usd / log.UNIT)] for name, usd in log.usd.items()}
+
+
+# --- R2: each spawn row is labelled with the arming the engine booked it to --------------------
+
+def _classify_plan(store, sid):
+    cli.cmd_classify(ns(session=sid, chat=False, changed_lines=200, files=5, wall_clock_min=60,
+                        tracker_key=None, architectural=True, external_effect=False,
+                        new_dependency=False, public_api_change=False, host="claude"), store=store)
+    cli.cmd_plan(ns(session=sid), store=store)
+
+
+def _frame_world(store, fixtures_dir, tmp_path, log, before_submit=lambda sub: None):
+    plan = _plan_file(fixtures_dir, tmp_path / "p.toml", "parent")
+    sub = _plan_file(fixtures_dir, tmp_path / "sub.toml", "service")
+    _begin(store, PARENT)
+    log.add("planning", PARENT, plan)
+    _submit(store, PARENT, plan, log)
+    _execute(store, PARENT)
+    log.add("stage", PARENT, plan)
+    time.sleep(1.1)  # history stamps are whole seconds: a row before the push must not floor into the window
+    _push(store, PARENT, sub)
+    log.add("frame_build", PARENT, sub)
+    _classify_plan(store, PARENT)
+    log.add("frame_review", PARENT, sub, kind="thinker", review=True)
+    before_submit(sub)
+    digest = _submit(store, PARENT, sub, log)
+    _resolve_inner_and_pop(store, PARENT)
+    _record_places(store, PARENT, ["0:1"])
+    cli.cmd_next_stage(ns(session=PARENT), store=store)
+    time.sleep(2.1)  # the replayed frame window ends one second after the pop
+    log.add("closing", PARENT, plan, stage=2)
+    _closing(store, PARENT, log)
+    return plan, sub, digest
+
+
+def test_every_spawn_row_is_labelled_by_the_arming_the_engine_booked_it_in(
+        store, fixtures_dir, tmp_path, viewing):
+    log = viewing
+    _frame_world(store, fixtures_dir, tmp_path, log)
+    owner = {name: PARENT for name in log.usd}
+    booked = _booked_labels(store, log, owner)
+    assert len(set(booked.values())) >= 2, (
+        f"the route must book rows under two budgets or the label proves nothing: {booked!r}")
+    assert _labels(log) == booked, "BEHAVIOUR: a row's label is not that of the arming that booked it"
+
+
+def _linked_child(store, fixtures_dir, tmp_path, monkeypatch, log, plan, *, sid=CHILD, stage=1):
+    """A child linked to the parent's stage `stage` by the spawn handoff a real spawn exports,
+    begun on its own plan file and submitted against the log."""
+    norm = StageNorm.from_stage(store.load(PARENT).stage(stage))
+    record = norm_handoff.build_record(
+        parent_session=PARENT, stage_index=stage, kind="developer", norm=norm, grants=[],
+        depth=1, parent_lineage=None)
+    monkeypatch.setenv(norm_handoff.NORM_HANDOFF_ENV, spawn_handoff(store.root, record, sid))
+    _begin(store, sid)
+    monkeypatch.delenv(norm_handoff.NORM_HANDOFF_ENV)
+    assert store.load(sid).parent_link, "the child is not linked to the parent"
+
+
+def _parent_executing(store, fixtures_dir, tmp_path, log):
+    plan = _plan_file(fixtures_dir, tmp_path / "p.toml", "parent")
+    _begin(store, PARENT)
+    log.add("planning", PARENT, plan)
+    _submit(store, PARENT, plan, log)
+    _execute(store, PARENT)
+    return plan
+
+
+def test_a_parent_spawned_review_of_a_childs_plan_file_is_labelled_by_the_childs_ledger(
+        store, fixtures_dir, tmp_path, monkeypatch, viewing):
+    log = viewing
+    plan = _parent_executing(store, fixtures_dir, tmp_path, log)
+    cplan = _plan_file(fixtures_dir, tmp_path / "c.toml", "child")
+    _linked_child(store, fixtures_dir, tmp_path, monkeypatch, log, cplan)
+    log.add("parent_review_of_child_plan", PARENT, cplan, kind="thinker", review=True)
+    log.add("parent_own", PARENT, plan)
+    log.add("child_own", CHILD, cplan)
+    _submit(store, CHILD, cplan, log)
+    _execute(store, CHILD)
+    log.add("child_later", CHILD, cplan)
+    _closing(store, CHILD, log, STAGE_OBSERVATIONS[0])
+    _closing(store, PARENT, log, STAGE_OBSERVATIONS[0])
+
+    owner = {"planning": PARENT, "parent_own": PARENT, "parent_review_of_child_plan": CHILD,
+             "child_own": CHILD, "child_later": CHILD}
+    booked = _booked_labels(store, log, owner)
+    assert booked["parent_review_of_child_plan"] == _label_of(
+        store.load(CHILD).effort_segments["armings"][0]), "the fixture must book it in the child's planning"
+    assert booked["parent_review_of_child_plan"] != booked["parent_own"], (
+        f"the row must be one the parent's own label would get wrong: {booked!r}")
+    assert _labels(log) == {**booked, **{n: v for n, v in _labels(log).items() if n not in owner}}, (
+        "BEHAVIOUR: a row is not labelled by the ledger of the session that booked it")
+
+
+def test_a_review_of_a_copy_at_an_unmatched_path_is_not_booked_and_its_path_spelling_matters(
+        store, fixtures_dir, tmp_path, viewing):
+    log = viewing
+    plan = _parent_executing(store, fixtures_dir, tmp_path, log)
+    (tmp_path / "x").mkdir()
+    spelled = str(tmp_path) + "/x/../p.toml"
+    copy_path = tmp_path / "copy.toml"
+    copy_path.write_text(Path(plan).read_text(encoding="utf-8"), encoding="utf-8")
+    log.add("copy_review", PARENT, copy_path, kind="thinker", review=True)
+    log.add("spelled_review", PARENT, spelled, kind="thinker", review=True)
+    log.add("exact_review", PARENT, plan, kind="thinker", review=True)
+    _closing(store, PARENT, log, STAGE_OBSERVATIONS[0])
+
+    booked = {n: [a for a in store.load(PARENT).effort_segments["armings"]
+                  if n in log.named(a["booked"]["usd"])] for n in ("copy_review", "spelled_review", "exact_review")}
+    assert [len(v) for v in booked.values()] == [0, 0, 1], (
+        f"the engine ties a row to a plan by the path's exact text: {booked!r}")
+    labels = _labels(log)
+    assert labels["copy_review"] == labels["spelled_review"] == report.BUDGET_NOT_BOOKED
+    assert labels["exact_review"] != report.BUDGET_NOT_BOOKED
+
+
+def test_two_sessions_on_one_plan_file_are_told_apart_by_the_spawner_else_the_latest_floor(
+        store, fixtures_dir, tmp_path, viewing):
+    log = viewing
+    plan = _parent_executing(store, fixtures_dir, tmp_path, log)
+    restarted = "restarted-session"
+    _begin(store, restarted)
+    log.add("by_first", PARENT, plan)
+    log.add("by_second", restarted, plan)
+    log.add("no_spawner", None, plan)
+    _submit(store, restarted, plan, log)
+    _execute(store, restarted)
+    _closing(store, PARENT, log, STAGE_OBSERVATIONS[0])
+    _closing(store, restarted, log, STAGE_OBSERVATIONS[0])
+
+    first, second = (store.load(s).effort_segments["armings"] for s in (PARENT, restarted))
+    in_first = {n: [a for a in first if n in log.named(a["booked"]["usd"])] for n in log.usd}
+    in_second = {n: [a for a in second if n in log.named(a["booked"]["usd"])] for n in log.usd}
+    assert in_first["no_spawner"] and in_second["no_spawner"], (
+        "a row with no spawner is booked by every session on the file")
+    labels = _labels(log)
+    assert labels["by_first"] == _label_of(in_first["by_first"][0])
+    assert labels["by_second"] == _label_of(in_second["by_second"][0])
+    assert labels["no_spawner"] == _label_of(in_second["no_spawner"][0]), (
+        "BEHAVIOUR: a row with no spawner is not labelled by the session whose ledger began latest")
+    assert _label_of(in_first["by_first"][0]) != _label_of(in_second["by_second"][0]), (
+        "the fixture must put the two sessions in different budgets")
+
+
+# --- C3: the review cost of a sub-plan is every reviewer spawn of it, tied by plan version -----------
+
+def _payload(capsys, log):
+    return _report(capsys, "--cost-log", str(log.path))
+
+
+def _record_row(payload, key, session=PARENT):
+    [row] = [p for p in payload["planning"] if p["session"] == session and p["record_key"] == key]
+    return row
+
+
+def test_the_review_cost_of_a_sub_plan_is_every_reviewer_spawn_tied_by_plan_version_whatever_its_path_or_spawner(
+        store, fixtures_dir, tmp_path, capsys, viewing):
+    log = viewing
+    state = {}
+
+    def reviews(sub):
+        sub = Path(sub)
+        (tmp_path / "x").mkdir()
+        copy_path = tmp_path / "copy.toml"
+        copy_path.write_text(sub.read_text(encoding="utf-8"), encoding="utf-8")
+        other = tmp_path / "other.toml"
+        other.write_text(sub.read_text(encoding="utf-8") + "# a version the history does not hold\n",
+                         encoding="utf-8")
+        state["digest"] = SPAWN.plan_file_digest(str(sub))
+        log.add("rev_whole", "other-session", sub, kind="thinker", review=True)
+        log.add("rev_pair", PARENT, sub, kind="thinker", pair="1-2", sha=state["digest"])
+        log.add("rev_copy", PARENT, copy_path, kind="thinker", review=True)
+        log.add("rev_spelled", PARENT, str(tmp_path) + "/x/../sub.toml", kind="thinker", review=True)
+        log.add("rev_unrecorded_bytes", PARENT, other, kind="thinker", review=True)
+        log.add("dev_of_another_session", "other-session", sub)
+
+    _plan, _sub, digest = _frame_world(store, fixtures_dir, tmp_path, log, before_submit=reviews)
+    assert state["digest"] == digest, "the spawn's digest is not the digest the plan history recorded"
+    for row in log.rows():
+        if row.get("plan_review") or row.get("review_pair"):
+            assert row["plan_sha256"] in {digest, SPAWN.plan_file_digest(str(tmp_path / "other.toml"))}
+
+    row = _record_row(_payload(capsys, log), "0:1")
+    tied = ["frame_review", "rev_whole", "rev_pair", "rev_copy", "rev_spelled"]
+    assert row["review_spawns"] == len(tied) and row["review_usd"] == pytest.approx(
+        sum(log.usd[n] for n in tied)), (
+        f"BEHAVIOUR: the record's review cost is {row['review_usd']!r} over {row['review_spawns']} spawns, "
+        f"the version-tied reviews are {tied}")
+    assert (row["building_spawns"], row["building_usd"]) == (1, pytest.approx(log.usd["frame_build"]))
+    assert row["cost_by_budget"].keys() >= {report.BUDGET_NOT_BOOKED}, (
+        "a review of a copy at another path is review cost of the sub-plan, labelled not booked")
+    labels = _labels(log)
+    assert labels["rev_copy"] == labels["rev_spelled"] == report.BUDGET_NOT_BOOKED
+    assert labels["rev_whole"] == labels["frame_review"] != report.BUDGET_NOT_BOOKED
+
+
+def test_a_row_is_counted_for_one_record_only_and_the_innermost_frame_takes_its_own_rows(
+        store, fixtures_dir, tmp_path, capsys, viewing, monkeypatch):
+    clock = types.SimpleNamespace(now=0.0)
+
+    class Ticking:
+        @staticmethod
+        def now(tz=None):
+            clock.now += 10
+            return dt.datetime.fromtimestamp(BASE + clock.now, dt.timezone.utc)
+
+    monkeypatch.setattr(store_mod, "dt", types.SimpleNamespace(datetime=Ticking, timezone=dt.timezone))
+    log = viewing
+    plan = _parent_executing(store, fixtures_dir, tmp_path, log)
+    outer, inner = (_plan_file(fixtures_dir, tmp_path / f"{n}.toml", n) for n in ("outer", "inner"))
+    _push(store, PARENT, outer)
+    _classify_plan(store, PARENT)
+    _submit(store, PARENT, outer)
+    _execute(store, PARENT)
+    _push(store, PARENT, inner)
+    _classify_plan(store, PARENT)
+    _submit(store, PARENT, inner)
+    _resolve_inner_and_pop(store, PARENT)
+    _resolve_inner_and_pop(store, PARENT)
+    _record_places(store, PARENT, ["0:1", "1:1"])
+
+    events = [(e["event"], parse_ts_utc(e["ts"]).timestamp()) for e in _history_of(store, PARENT)
+              if e["event"] in ("push_subplan", "pop_subplan")]
+    assert [e for e, _ in events] == ["push_subplan", "push_subplan", "pop_subplan", "pop_subplan"]
+    (_, push1), (_, push2), (_, pop2), (_, pop1) = events
+    log.add("outer_before", PARENT, outer, at=push1 + 2)
+    log.add("inner_only", PARENT, inner, at=push2 + 2)
+    log.add("outer_after", PARENT, outer, at=pop2 + 4)
+    log.add("after_the_frames", PARENT, plan, at=pop1 + 4)
+
+    payload = _payload(capsys, log)
+    outer_row, inner_row = _record_row(payload, "0:1"), _record_row(payload, "1:1")
+    assert (inner_row["building_spawns"], inner_row["building_usd"]) == (1, pytest.approx(log.usd["inner_only"])), (
+        f"BEHAVIOUR: the inner frame's record counts {inner_row['building_spawns']} spawns")
+    assert (outer_row["building_spawns"], outer_row["building_usd"]) == (
+        2, pytest.approx(log.usd["outer_before"] + log.usd["outer_after"])), (
+        f"BEHAVIOUR: the outer frame's record counts {outer_row['building_spawns']} spawns, "
+        "the frame around a nested one takes the rows of the nested one")
+    assert sum(p["building_spawns"] for p in payload["planning"]) == 3
+
+
+# --- R1: a record a child built, on the data the engine stores ---------------------------------------
+
+def _child_built(store, fixtures_dir, tmp_path, monkeypatch, log):
+    run = _linked_run(store, fixtures_dir, tmp_path, monkeypatch)
+    child = store.load(CHILD)
+    child.sub_plan_records["1"] = SubPlanRecord(
+        stage=1, building_place=BuildingPlace(session=CHILD), reviews=[]).to_dict()
+    store.save(child)
+    return parse_ts_utc(run["execution_entry"]).timestamp()
+
+
+def test_a_record_a_child_built_costs_its_run_before_the_entry_and_the_childs_row_shows_the_rest(
+        store, fixtures_dir, tmp_path, monkeypatch, capsys, viewing):
+    log = viewing
+    entry = _child_built(store, fixtures_dir, tmp_path, monkeypatch, log)
+    plan = store.load(PARENT).plan_path
+    log.add("child_run", PARENT, plan, child=CHILD, at=entry + 30, minutes=1)
+    cost = log.usd["child_run"]
+
+    payload = _payload(capsys, log)
+    record = _record_row(payload, "1", session=CHILD)
+    assert (record["building_spawns"], record["building_usd"]) == (1, pytest.approx(cost / 2)), (
+        f"BEHAVIOUR: the child-built record's building cost is {record['building_usd']!r}, "
+        "the half of the run before the child's entry")
+    [child] = payload["children"]
+    assert child["planning_claimed_usd"] == pytest.approx(cost / 2)
+    assert child["cost_before_entry_usd"] == pytest.approx(0.0, abs=1e-12)
+    assert child["cost_after_entry_usd"] == pytest.approx(cost / 2)
+    assert child["cost_usd"] == pytest.approx(cost / 2)
+    label = _labels(log)["child_run"]
+    assert set(record["cost_by_budget"]) == {label} and set(child["cost_by_budget"]) == {label}
+    assert payload["notes"] and any("split" in n for n in payload["notes"])
+    assert record["building_usd"] + child["cost_usd"] == pytest.approx(cost), (
+        "BEHAVIOUR: the row is counted under more or fewer headings than one")
+    lines = [ln for ln in _text(capsys, "--cost-log", str(log.path)).splitlines()
+             if f"{CHILD} record 1 " in ln]
+    assert len(lines) == 1 and lines[0].count(label) == 2, (
+        "one planning heading for the record, the label once in its head and once in its figures")
+
+
+def test_without_a_record_the_childs_run_is_all_in_the_childs_row_and_split_by_time(
+        store, fixtures_dir, tmp_path, monkeypatch, capsys, viewing):
+    log = viewing
+    run = _linked_run(store, fixtures_dir, tmp_path, monkeypatch)
+    entry = parse_ts_utc(run["execution_entry"]).timestamp()
+    log.add("child_run", PARENT, store.load(PARENT).plan_path, child=CHILD, at=entry + 30, minutes=1)
+    [child] = _payload(capsys, log)["children"]
+    cost = log.usd["child_run"]
+    assert child["planning_claimed_usd"] == 0
+    assert child["cost_before_entry_usd"] == pytest.approx(cost / 2)
+    assert child["cost_after_entry_usd"] == pytest.approx(cost / 2)
+
+
+# --- the child's own row: tool calls and cost cut at the entry, listed, text form ----------------------
+
+def test_a_childs_row_cuts_tool_calls_and_cost_at_the_entry_and_the_resume_is_listed_apart(
+        store, fixtures_dir, tmp_path, monkeypatch, capsys, viewing):
+    log = viewing
+    run = _linked_run(store, fixtures_dir, tmp_path, monkeypatch)
+    entry_ts = run["execution_entry"]
+    entry = parse_ts_utc(entry_ts).timestamp()
+    _write(log.projects / f"{CHILD}.jsonl", [
+        _tool_use(entry - 5, "a"), _tool_use(entry - 1, "b"), _tool_use(entry - 1, "b", "Edit"),
+        _tool_use(entry + 5, "c")])
+    log.add("child_run", PARENT, store.load(PARENT).plan_path, child=CHILD, at=entry + 30, minutes=1)
+    _dispatch_returning(store)
+
+    out = _payload(capsys, log)
+    [child] = out["children"]
+    assert child["child_session"] == CHILD and child["execution_entry"] == entry_ts
+    assert (child["tool_calls_before_entry"], child["tool_calls_after_entry"]) == (2, 1), (
+        "a block id seen twice counts once; the cut is at the entry")
+    assert child["cost_before_entry_usd"] == pytest.approx(log.usd["child_run"] / 2)
+    assert child["cost_split"] == "prorated_by_time" and child["later_dispatches"] == 1
+    [kept] = out["unlinked_dispatches"]
+    assert kept["reason"] == "resumed_child" and kept["resumed_child"] == CHILD
+
+    text = _text(capsys, "--cost-log", str(log.path))
+    assert f"child {CHILD}" in text and "tool calls 2 before / 1 after" in text and "resumed_child" in text
+
+
+def test_a_child_with_no_transcript_or_cost_row_is_unknown_not_zero_and_an_undecodable_transcript_stops_nothing(
+        store, fixtures_dir, tmp_path, monkeypatch, capsys, viewing):
+    log = viewing
+    run = _linked_run(store, fixtures_dir, tmp_path, monkeypatch)
+    [child] = _payload(capsys, log)["children"]
+    assert child["tool_calls_before_entry"] is None and child["cost_before_entry_usd"] is None
+
+    entry = parse_ts_utc(run["execution_entry"]).timestamp()
+    path = _write(log.projects / f"{CHILD}.jsonl", [_tool_use(entry - 5, "a")])
+    with path.open("ab") as handle:
+        handle.write(b'{"type": "assistant", "text": "\xd0"}\n')
+    log.add("child_run", PARENT, store.load(PARENT).plan_path, child=CHILD, at=entry + 30)
+    [child] = _payload(capsys, log)["children"]
+    assert child["tool_calls_before_entry"] is None and child["tool_calls_after_entry"] is None
+    assert child["cost_usd"] == pytest.approx(log.usd["child_run"])
+
+
+def test_a_session_with_two_transcripts_one_of_them_undecodable_shows_no_count(
+        store, fixtures_dir, tmp_path, monkeypatch, capsys, viewing):
+    log = viewing
+    run = _linked_run(store, fixtures_dir, tmp_path, monkeypatch)
+    entry = parse_ts_utc(run["execution_entry"]).timestamp()
+    _write(log.projects / f"{CHILD}.jsonl", [_tool_use(entry - 5, "a")])
+    other = log.projects.parent / "q"
+    other.mkdir()
+    bad = _write(other / f"{CHILD}.jsonl", [_tool_use(entry - 4, "b")])
+    with bad.open("ab") as handle:
+        handle.write(b'{"type": "assistant", "text": "\xd0"}\n')
+    [child] = _payload(capsys, log)["children"]
+    assert child["tool_calls_before_entry"] is None, (
+        "BEHAVIOUR: a count over the one transcript that decodes is shown as the session's")
 
 
 def test_the_importer_writes_no_tool_call_rows(world):
-    world.transcript("C", [_tool_use(RUN_START + 1, "a"), _tool_use(RUN_START + 2, "b", "Bash")])
+    world.transcript("C", [_tool_use(BASE + 1, "a"), _tool_use(BASE + 2, "b", "Bash")])
     world.run(include_transcripts=True)
     rows = query("SELECT COUNT(*) FROM events WHERE kind = 'tool_call'")
     assert rows[0][0] == 0, f"BEHAVIOUR: the importer wrote {rows[0][0]} tool_call rows"
 
 
-def test_a_child_without_a_transcript_or_cost_row_reports_them_as_unknown_not_zero(
-        world, tmp_path, capsys):
-    _save(world, "P", runs=[_run("C2", _iso(RUN_START + 30))])
-    [row] = _report(capsys, "--cost-log", str(tmp_path / "none.jsonl"))["children"]
-    assert row["tool_calls_before_entry"] is None
-    assert row["cost_before_entry_usd"] is None
-
-
-def test_each_child_is_listed_once_and_a_resume_is_listed_apart(world, tmp_path, capsys):
-    resumed = {"child_session": None, "stage_index": 1, "started": RUN_START + 5000,
-               "ended": RUN_START + 5000, "dispatcher_pid": 1, "no_linked_child": True,
-               "resumed_child": "C1", "link_flags": dict(FLAGS, linked=False)}
-    off = {"child_session": None, "stage_index": 2, "started": RUN_START, "ended": RUN_START,
-           "dispatcher_pid": 1, "no_linked_child": True,
-           "link_flags": dict(FLAGS, linking_enabled=False, linked=False)}
-    unlinked = dict(off, stage_index=3, link_flags=dict(FLAGS, linked=False))
-    in_flight = {"child_session": None, "stage_index": 4, "started": RUN_START, "ended": None,
-                 "dispatcher_pid": 1}
-    _save(world, "P", runs=[_run("C1", _iso(RUN_START + 30)), resumed, off, unlinked, in_flight])
-    out = _report(capsys, "--cost-log", str(tmp_path / "none.jsonl"))
-    assert [c["child_session"] for c in out["children"]] == ["C1"]
-    assert out["children"][0]["later_dispatches"] == 1
-    assert [(u["stage_index"], u["reason"], u["resumed_child"]) for u in out["unlinked_dispatches"]] == [
-        (1, "resumed_child", "C1"), (2, "contour_switch_off", None), (3, "no_linked_child", None)]
-    assert all("cost_usd" not in u and "start_counts" not in u for u in out["unlinked_dispatches"])
-
-
-def test_a_real_dispatch_and_a_resume_read_back_as_one_child_and_one_kept_run(
-        store, fixtures_dir, tmp_path, monkeypatch, capsys):
-    projects = tmp_path / "projects"
-    projects.mkdir()
-    monkeypatch.setattr(config_root, "agentctl_state_dir", lambda: store.root)
-    monkeypatch.setattr(config_root, "iter_transcripts",
-                        lambda pattern="*/*.jsonl": sorted(projects.glob(pattern)))
-    _executing(store, PARENT, fixtures_dir)
-    _child(store, fixtures_dir, tmp_path, monkeypatch)
-    _dispatch_returning(store)
-    entry_ts = next(e["ts"] for e in _history_of(store, CHILD) if e["event"] == "next_stage")
-    entry = parse_ts_utc(entry_ts).timestamp()
-    (projects / "p").mkdir()
-    _write(projects / "p" / f"{CHILD}.jsonl", [_tool_use(entry - 5, "a"), _tool_use(entry - 1, "b"),
-                                              _tool_use(entry + 5, "c")])
-    ended = entry + 10
-    row = _spawn_row(0, 2.0, minutes=0, child=CHILD)
-    row["ts"], row["duration_ms"] = _iso(ended), 20_000
-    costs = _write(tmp_path / "costs.jsonl", [row])
-    _dispatch_returning(store)
-
-    out = _report(capsys, "--cost-log", str(costs))
-    [child] = out["children"]
-    assert child["child_session"] == CHILD and child["execution_entry"] == entry_ts
-    assert (child["tool_calls_before_entry"], child["tool_calls_after_entry"]) == (2, 1)
-    assert child["cost_before_entry_usd"] == pytest.approx(1.0, abs=0.06)
-    assert child["later_dispatches"] == 1
-    [kept] = out["unlinked_dispatches"]
-    assert kept["reason"] == "resumed_child" and kept["resumed_child"] == CHILD
-
-
-def test_a_dispatch_made_with_the_switch_off_is_listed_apart_from_the_children(world, tmp_path, capsys):
-    off = {"child_session": None, "stage_index": 2, "started": RUN_START, "ended": RUN_START,
-           "dispatcher_pid": 1, "no_linked_child": True,
-           "link_flags": {"linking_enabled": False, "planning_only": False,
-                          "approved_subplan": False, "linked": False}}
-    _save(world, "P", runs=[off])
-    out = _report(capsys, "--cost-log", str(tmp_path / "none.jsonl"))
-    assert out["children"] == []
-    assert [(r["parent"], r["stage_index"], r["link_flags"]["linking_enabled"], r["reason"])
-            for r in out["unlinked_dispatches"]] == [("P", 2, False, "contour_switch_off")]
-
-
-# --- the budget every figure measures -----------------------------------------------------------
-
-def test_the_budget_labels_follow_where_the_ledger_books_a_spawn_row():
-    ledger = {"session_floor": 0.0}
-    planning = effort_segments.open_arming(ledger, effort_segments.PLANNING, None, "test", 100.0, "t")
-    effort_segments.close_arming(ledger, planning["arming_id"], effort_segments.ACT_DISPATCH, 200.0, 5.0)
-    stage = effort_segments.open_arming(ledger, f"{effort_segments.STAGE_PREFIX}u1", None, "test", 200.0, "t")
-    in_planning = effort_segments.book(ledger, 150.0, 2.0, 0.0, "spawn")
-    in_stage = effort_segments.book(ledger, 250.0, 3.0, 0.0, "spawn")
-    assert in_planning["segment"] == effort_segments.PLANNING and in_planning["booked"]["usd"] == 2.0
-    assert in_stage["segment"].startswith(effort_segments.STAGE_PREFIX) and in_stage["booked"]["usd"] == 3.0
-    assert stage["booked"]["usd"] == 3.0, "the whole row lands in one arming; the entry splits nothing"
-    assert effort_segments.PLANNING in report.BUDGET_PLANNING
-    assert "stage" in report.BUDGET_STAGE
-
-
-def test_every_figure_carries_its_budget_in_both_forms(world, tmp_path, capsys):
-    _save(world, "P", runs=[
-        _run("C1", _iso(RUN_START + 30)),
-        _run("C2", _iso(RUN_START + 30), flags=dict(FLAGS, planning_only=True), stage=2)],
-        history=_stamped(60, 8), records={"0:1": {"stage": 1, "building_place": {
-            "session": "P", "pushed": 1, "popped": 3}, "reviews": []}})
-    costs = str(tmp_path / "none.jsonl")
-    out = _report(capsys, "--cost-log", costs)
-    assert {c["child_session"]: c["budget"] for c in out["children"]} == {
-        "C1": report.BUDGET_STAGE, "C2": report.BUDGET_PLANNING}
-    assert [p["budget"] for p in out["planning"]] == [report.BUDGET_STAGE]
-    assert report.BUDGET_STAGE in out["budgets"]["child"] and report.BUDGET_PLANNING in out["budgets"]["planning"]
-
-    assert _agent_report().main(["child_start", "--cost-log", costs]) == 0
-    text = capsys.readouterr().out
-    assert f"child C1 [{report.BUDGET_STAGE}]" in text
-    assert f"child C2 [{report.BUDGET_PLANNING}]" in text
-    assert f"[{report.BUDGET_STAGE}]: building" in text
-    assert "prorated by time" in text and "never per run" in text
-
-
-def test_a_record_built_in_a_pushed_frame_reads_the_stage_budget_one_built_by_a_child_the_planning_budget(
-        world, tmp_path, capsys):
-    _save(world, "P", history=_stamped(60, 14), records={
-        "0:1": _record(1, place={"session": "P", "pushed": 3, "popped": 6})})
-    _save(world, "H", history=[{"event": "start", "ts": _iso(RUN_START)}], depth=1,
-          parent={"parent_session": "P", "stage_index": 3},
-          records={"3": _record(3, place={"session": "H"})})
-    planning = _planning(capsys, str(tmp_path / "none.jsonl"))
-    assert {k: r["budget"] for k, r in planning.items()} == {
-        ("P", "0:1"): report.BUDGET_STAGE, ("H", "3"): report.BUDGET_PLANNING}, (
-        "BEHAVIOUR: a push-subplan frame is pushed while the parent's stage arming is open and "
-        "no planning arming opens under a frame, so its spawn rows book to the stage budget")
-
-
-def test_a_childs_spawn_rows_are_labelled_by_the_run_they_were_booked_under(
-        store, fixtures_dir, tmp_path, monkeypatch, capsys):
-    projects = tmp_path / "projects"
-    projects.mkdir()
-    monkeypatch.setattr(config_root, "agentctl_state_dir", lambda: store.root)
-    monkeypatch.setattr(config_root, "iter_transcripts",
-                        lambda pattern="*/*.jsonl": sorted(projects.glob(pattern)))
-    _executing(store, PARENT, fixtures_dir)
-    _child(store, fixtures_dir, tmp_path, monkeypatch)
-    monkeypatch.setattr(cli_dispatch, "_stage_approval_refusal", lambda *a, **k: None)
-    first = _dispatch_returning(store, subplan_only=True)
-    second = _dispatch_returning(store)
-    parent = store.load(PARENT)
-    assert len(parent.effort_child_runs) == 2, f"{first.action}: {first.detail}; {second.action}: {second.detail}"
-    planned, resumed = parent.effort_child_runs
-    assert planned["link_flags"]["planning_only"] is True and resumed["resumed_child"] == CHILD
-    planned["started"], planned["ended"] = RUN_START, RUN_START + 500
-    resumed["started"] = resumed["ended"] = RUN_START + 1000
-    store.save(parent)
-    costs = _write(tmp_path / "costs.jsonl", [
-        _spawn_row(100, 2.0, child=CHILD), _spawn_row(1100, 3.0, child=CHILD)])
-
-    out = _report(capsys, "--cost-log", str(costs))
-    [child] = out["children"]
-    by_budget = {label: round(figures["usd"], 6) for label, figures in child["cost_by_budget"].items()}
-    assert by_budget == {report.BUDGET_PLANNING: 2.0, report.BUDGET_STAGE: 3.0}, (
-        f"BEHAVIOUR: the child's cost by budget is {by_budget!r}")
-    assert child["cost_usd"] == pytest.approx(5.0)
-    assert report.BUDGET_PLANNING in child["budget"] and report.BUDGET_STAGE in child["budget"]
-
-    assert _agent_report().main(["child_start", "--cost-log", str(costs)]) == 0
-    text = capsys.readouterr().out
-    assert f"{report.BUDGET_PLANNING} $2.00" in text and f"{report.BUDGET_STAGE} $3.00" in text
-
-
-def test_a_childs_rows_of_one_run_carry_the_budget_of_that_run(world, tmp_path, capsys):
-    _save(world, "P", runs=[_run("C1", _iso(RUN_START + 30), flags=dict(FLAGS, planning_only=True))])
-    costs = _write(tmp_path / "costs.jsonl", [_spawn_row(100, 2.0, child="C1")])
-    [child] = _report(capsys, "--cost-log", str(costs))["children"]
-    assert child["budget"] == report.BUDGET_PLANNING
-    assert set(child["cost_by_budget"]) == {report.BUDGET_PLANNING}
-
-
-def test_an_undecodable_transcript_means_unknown_tool_calls_and_does_not_stop_the_report(
-        world, tmp_path, capsys):
-    _save(world, "P", runs=[_run("C1", _iso(RUN_START + 30))])
-    path = world.transcript("C1", [_tool_use(RUN_START + 10, "a")])
-    with path.open("ab") as handle:
-        handle.write(b'{"type": "assistant", "text": "\xd0"}\n')
-    costs = _write(tmp_path / "costs.jsonl", [_spawn_row(100, 2.0, child="C1")])
-    [child] = _report(capsys, "--cost-log", str(costs))["children"]
-    assert child["tool_calls_before_entry"] is None and child["tool_calls_after_entry"] is None
-    assert child["cost_usd"] == pytest.approx(2.0)
-
-
-# --- planning cost per sub-plan record ----------------------------------------------------------
-
-def _record(stage, *, place, shas=()):
-    return {"stage": stage, "building_place": place,
-            "reviews": [{"kind": "method", "verdict": "pass", "plan_sha256": s} for s in shas]}
-
-
-def _planning(capsys, costs):
-    return {(r["session"], r["record_key"]): r for r in _report(capsys, "--cost-log", str(costs))["planning"]}
-
-
-def test_planning_cost_is_attributed_per_record_by_building_place_and_review_records(
-        world, tmp_path, capsys):
-    _save(world, "P", history=_stamped(60, 14), records={
-        "0:1": _record(1, place={"session": "P", "pushed": 3, "popped": 6}, shas=["aaa"]),
-        "0:2": _record(2, place={"session": "P", "pushed": 8, "popped": 11}, shas=["bbb"])})
-    _save(world, "H", history=[{"event": "start", "ts": _iso(RUN_START)}], depth=1,
-          parent={"parent_session": "P", "stage_index": 3},
-          records={"3": _record(3, place={"session": "H"}, shas=["ccc"])})
-    in_first, outside, in_second = 4 * 60 + 30, 7 * 60 + 30, 9 * 60 + 30
-    costs = _write(tmp_path / "costs.jsonl", [
-        _spawn_row(in_first, 0.5, spawner="P"),
-        _spawn_row(in_first + 1, 0.2, spawner="P", sha="aaa", kind="thinker"),
-        _spawn_row(outside, 0.7, spawner="P"),
-        _spawn_row(in_second, 0.3, spawner="P"),
-        _spawn_row(in_second + 1, 0.1, spawner="P", sha="bbb", kind="thinker"),
-        _spawn_row(in_second + 2, 0.3, spawner="P", sha="bbb", kind="thinker"),
-        _spawn_row(2000, 1.5, minutes=10, child="H", spawner="P"),
-        _spawn_row(2100, 0.6, spawner="H", sha="ccc", kind="thinker"),
-    ])
-    planning = _planning(capsys, costs)
-    got = {k: (round(r["building_usd"], 6), round(r["review_usd"], 6)) for k, r in planning.items()}
-    assert got == {("P", "0:1"): (0.5, 0.2), ("P", "0:2"): (0.3, 0.4), ("H", "3"): (1.5, 0.6)}, (
-        f"BEHAVIOUR: planning cost per record is {got!r}")
-    assert planning[("P", "0:2")]["review_spawns"] == 2
-    assert planning[("H", "3")]["building_session"] == "H"
-    assert planning[("H", "3")]["parent_session"] == "P" and planning[("H", "3")]["parent_stage"] == 3
-
-
-def test_a_nested_frames_record_is_a_row_of_its_own_beside_the_top_level_record_of_that_stage(
-        world, tmp_path, capsys):
-    _save(world, "P", history=_stamped(60, 14), records={
-        "0:1": _record(1, place={"session": "P", "pushed": 3, "popped": 6}),
-        "1:1": _record(1, place={"session": "P", "pushed": 8, "popped": 11})})
-    costs = _write(tmp_path / "costs.jsonl", [
-        _spawn_row(4 * 60 + 30, 0.5, spawner="P"), _spawn_row(9 * 60 + 30, 0.3, spawner="P")])
-    planning = _planning(capsys, costs)
-    assert {k: round(r["building_usd"], 6) for k, r in planning.items()} == {
-        ("P", "0:1"): 0.5, ("P", "1:1"): 0.3}, f"BEHAVIOUR: rows are {sorted(planning)!r}"
-    assert {r["level"] for r in planning.values()} == {0, 1}
-
-
-def test_a_childs_own_record_and_the_parents_record_of_the_same_stage_are_separate_rows(
-        world, tmp_path, capsys):
-    _save(world, "P", history=_stamped(60, 8), records={
-        "3": _record(3, place={"session": "P", "pushed": 2, "popped": 5})})
-    _save(world, "H", history=[{"event": "start", "ts": _iso(RUN_START)},
-                               {"event": "next_stage", "ts": _iso(RUN_START + 2000)}],
-          depth=1, parent={"parent_session": "P", "stage_index": 3},
-          records={"3": _record(3, place={"session": "H"})})
-    costs = _write(tmp_path / "costs.jsonl", [
-        _spawn_row(3 * 60, 0.4, spawner="P"),
-        _spawn_row(1500, 1.5, child="H", spawner="P"),
-        _spawn_row(2500, 9.0, child="H", spawner="P")])
-    planning = _planning(capsys, costs)
-    assert {k: round(r["building_usd"], 6) for k, r in planning.items()} == {
-        ("P", "3"): 0.4, ("H", "3"): 1.5}, (
-        f"BEHAVIOUR: the child's building is cut at its entry; rows are "
-        f"{ {k: r['building_usd'] for k, r in planning.items()} !r}")
-
-
-def test_a_reconstruction_record_is_no_sub_plan_and_has_no_row(world, tmp_path, capsys):
-    _save(world, "P", history=_stamped(60, 8), records={
-        "reconstruction:2": _record(2, place={"session": "P", "pushed": 2, "popped": 5}, shas=["rrr"])})
-    costs = _write(tmp_path / "costs.jsonl", [
-        _spawn_row(3 * 60, 0.4, spawner="P"), _spawn_row(3 * 60 + 1, 0.2, spawner="P", sha="rrr")])
-    assert _planning(capsys, costs) == {}
-
-
-def test_a_spawn_row_is_counted_for_one_record_only(world, tmp_path, capsys):
-    _save(world, "P", history=_stamped(60, 14), records={
-        "0:1": _record(1, place={"session": "P", "pushed": 3, "popped": 11}, shas=["aaa"]),
-        "1:1": _record(1, place={"session": "P", "pushed": 5, "popped": 8}, shas=["aaa"])})
-    costs = _write(tmp_path / "costs.jsonl", [
-        _spawn_row(6 * 60, 0.5, spawner="P"),
-        _spawn_row(6 * 60 + 1, 0.2, spawner="P", sha="aaa", kind="thinker")])
-    rows = _planning(capsys, costs).values()
-    assert sum(r["building_usd"] for r in rows) == pytest.approx(0.5), (
-        f"BEHAVIOUR: a building row counted for several records: {[r['building_usd'] for r in rows]!r}")
-    assert sum(r["review_usd"] for r in rows) == pytest.approx(0.2)
-    assert sum(r["review_spawns"] for r in rows) == 1
-
-
-def test_a_review_of_the_plan_hash_by_a_session_that_did_not_build_it_is_not_counted(
-        world, tmp_path, capsys):
-    _save(world, "H", history=[{"event": "start", "ts": _iso(RUN_START)}], depth=1,
-          parent={"parent_session": "P", "stage_index": 3},
-          records={"3": _record(3, place={"session": "B"}, shas=["ccc"])})
-    _save(world, "B", history=[{"event": "start", "ts": _iso(RUN_START)}])
-    costs = _write(tmp_path / "costs.jsonl", [
-        _spawn_row(100, 0.6, spawner="B", sha="ccc", kind="thinker"),
-        _spawn_row(101, 0.2, spawner="H", sha="ccc", kind="thinker"),
-        _spawn_row(102, 5.0, spawner="X", sha="ccc", kind="thinker")])
-    [row] = _planning(capsys, costs).values()
-    assert (round(row["review_usd"], 6), row["review_spawns"]) == (0.8, 2), (
-        f"BEHAVIOUR: review of a foreign session counted: {row!r}")
-
-
-def test_the_view_prints_a_text_form_too(world, tmp_path, capsys):
-    _save(world, "P", runs=[_run("C1", _iso(RUN_START + 30), counts={"plan_submissions": 1, "review_pairs": 0})])
-    assert _agent_report().main(["child_start", "--cost-log", str(tmp_path / "none.jsonl")]) == 0
-    text = capsys.readouterr().out
-    assert "child C1" in text and "stage 1" in text and "plan submissions 1" in text
-
-
-# --- a spawn row is shown once: planning claims it, the child row does not repeat it ---------------
-
-def _child_with_own_record(world):
-    _save(world, "P", runs=[_run("H", _iso(RUN_START + 2000))])
-    _save(world, "H", history=[{"event": "start", "ts": _iso(RUN_START)},
-                               {"event": "next_stage", "ts": _iso(RUN_START + 2000)}],
-          depth=1, parent={"parent_session": "P", "stage_index": 1},
-          records={"1": _record(1, place={"session": "H"})})
-
-
-def test_a_row_a_planning_record_claims_is_not_repeated_in_the_childs_cost(world, tmp_path, capsys):
-    _child_with_own_record(world)
-    costs = _write(tmp_path / "costs.jsonl", [
-        _spawn_row(1500, 1.5, child="H", spawner="P"), _spawn_row(2500, 9.0, child="H", spawner="P")])
-    out = _report(capsys, "--cost-log", str(costs))
-    [planning] = out["planning"]
-    [child] = out["children"]
-    assert planning["building_usd"] == pytest.approx(1.5)
-    assert child["planning_claimed_usd"] == pytest.approx(1.5)
-    assert child["cost_usd"] == pytest.approx(9.0), (
-        f"BEHAVIOUR: the child row's cost is {child['cost_usd']!r}, the planning row's 1.5 is in it again")
-    assert child["cost_before_entry_usd"] == pytest.approx(0.0)
-    assert child["cost_after_entry_usd"] == pytest.approx(9.0)
-
-    assert _agent_report().main(["child_start", "--cost-log", str(costs)]) == 0
-    text = capsys.readouterr().out
-    assert "planning records claim $1.50" in text
-
-
-def test_a_child_with_every_row_claimed_shows_zero_not_unknown(world, tmp_path, capsys):
-    _child_with_own_record(world)
-    costs = _write(tmp_path / "costs.jsonl", [_spawn_row(1500, 1.5, child="H", spawner="P")])
-    [child] = _report(capsys, "--cost-log", str(costs))["children"]
-    assert child["cost_usd"] == pytest.approx(0.0) and child["planning_claimed_usd"] == pytest.approx(1.5)
-    assert child["cost_before_entry_usd"] == pytest.approx(0.0)
-
-
-def test_a_child_that_builds_and_executes_in_one_run_shows_the_reverse_case_in_both_forms(
-        world, tmp_path, capsys):
-    _child_with_own_record(world)
-    costs = _write(tmp_path / "costs.jsonl", [_spawn_row(2600, 4.0, minutes=20, child="H", spawner="P")])
-    out = _report(capsys, "--cost-log", str(costs))
-    [planning] = out["planning"]
-    [child] = out["children"]
-    assert planning["building_usd"] == pytest.approx(0.0), "the row ends after the entry: no record claims it"
-    assert child["planning_claimed_usd"] == pytest.approx(0.0)
-    assert child["cost_usd"] == pytest.approx(4.0)
-    assert child["cost_before_entry_usd"] > 0.0, "the planning share sits in the prorated before-entry figure"
-    assert report.NOTE_ONE_RUN in out["notes"] and report.NOTE_CUTS in out["notes"]
-
-    assert _agent_report().main(["child_start", "--cost-log", str(costs)]) == 0
-    text = capsys.readouterr().out
-    assert report.NOTE_ONE_RUN in text and report.NOTE_CUTS in text
+def test_a_cost_log_with_a_row_cut_mid_character_or_no_object_is_read_around_them(
+        store, fixtures_dir, tmp_path, monkeypatch, capsys, viewing):
+    log = viewing
+    run = _linked_run(store, fixtures_dir, tmp_path, monkeypatch)
+    entry = parse_ts_utc(run["execution_entry"]).timestamp()
+    log.add("child_run", PARENT, store.load(PARENT).plan_path, child=CHILD, at=entry + 30)
+    with log.path.open("ab") as handle:
+        handle.write(b'[1, 2]\n{"event": "spawn", "ts": "2026-01-01T00:00:00+00:00", "x": "\xd0')
+    [child] = _payload(capsys, log)["children"]
+    assert child["cost_usd"] == pytest.approx(log.usd["child_run"])

@@ -11,38 +11,44 @@ dispatch was made with and the plan submissions and pair reviews the child's his
 before that entry; this view prints them beside what only the ledgers can tell:
 
   tool calls     the `tool_use` blocks of the child's transcript, counted before and after the
-                 entry; `n/a` where no transcript of the child is found
-  cost           the child's row in the spawn-cost log (the parent accounting), split at the
-                 entry PRORATED BY TIME (the row has no finer time, so the split is an estimate:
+                 entry; `n/a` where no transcript of the child is found or one cannot be decoded
+  cost           the child's rows in the spawn-cost log (the parent accounting), split at the
+                 entry PRORATED BY TIME (a row has no finer time, so the split is an estimate:
                  the share of the row's wall-clock before the entry); `n/a` where there is no
                  row or the child never entered execution
   planning       per sub-plan record, keyed by the session that holds it and the record's own
                  key (a nested frame's record, a child's own stage and the top-level stage of
                  the same number are separate rows; `reconstruction:` records are no sub-plan
-                 and are skipped): the building cost -- the spawn rows of the session that
-                 built the sub-plan inside the span it was on the frame stack, or the child
-                 that built it -- and the review cost, the spawn rows of the holding or
-                 building session whose plan hash a review record of the sub-plan names; a
-                 spawn row is counted for one record only
+                 and are skipped): the REVIEW cost -- every reviewer spawn of the sub-plan, a
+                 round of any verdict, the plan reviewed whole, stage by stage or stage-scoped:
+                 a row is tied to the record by the plan version its digest names, among the
+                 versions the building session's history holds for the sub-plan's file -- and
+                 the BUILDING cost: the spawn rows of the session that built the sub-plan inside
+                 the span it was on the frame stack, or, for a child that built it, the part of
+                 the child's rows before its execution entry; a spawn row is counted for one
+                 record only
 
-Which budget each figure measures (effort ledger: `effort_segments.book` adds a cost row, whole,
-to the arming whose span covers its write time, so a spawn's row lands in the budget that was
-current when it returned): the child's figures are the stage's TASK ESTIMATE, before and after
-the entry alike -- the entry splits the figure in this view, not in the ledger -- except those of
-a planning-only dispatch (`link_flags.planning_only`), which return before the stage is entered
-and are booked to the PLANNING budget; the planning figures (sub-plan building and review) are
-the PLANNING budget for a record a child built in its own session, and the stage TASK ESTIMATE
-for a record built in a pushed frame (`push-subplan` needs the parent EXECUTING and opens no
-planning arming under a frame, so the rows book to the parent's stage). A child dispatched more than once (a planning-only run, then a resumed
-one) has each spawn row labelled by the dispatch under which it was written, and the row
-carries `cost_by_budget`; its `budget` is then `mixed`. Every row and line carries its budget.
+The budget of a figure is read per spawn row, from the ledger that booked it: `effort.refresh_spend`
+books a row to the session whose plan file it names (`plan_path`, exact text), a linked
+descendant's row to its nearest ancestor (`refresh_subtree_spend`), and
+`effort_segments.book` adds it, whole, to the arming whose span covers its write time. This view
+finds the booking session in the stored states and asks the same lookup the booking uses
+(`effort_segments.booking_owner`, the only change in `effort_segments.py`) for the segment, and
+prints the segment's budget and its source. The booking session is the one whose plan file the
+row names (the live file, a path with a watermark, a frame's file, or a popped frame's file
+between its push and one second after its pop, replayed from the history), never an ancestor of
+the row's spawner; where two sessions share the path it is the spawner itself, else the one whose
+ledger began latest before the row (also the rule for a row with no `spawner_session`); a row no
+session's file names rolls up to the spawner's nearest ancestor. So a review a parent spawns on a
+child's plan file for its own purposes is booked, and labelled, in the child's ledger: the engine
+tells the role by whose plan file is reviewed. The view infers nothing from the kind of place or
+the moment: a row no ledger takes in is labelled `not booked`. A figure over rows of several
+budgets is `mixed` and carries the per-budget figures.
 
 A spawn row a planning record counts is shown once: in the planning row, and in the child's row
-only as `planning_claimed_usd`. The reverse case is stated in the output's notes: a child that
-builds and executes in one run has no row a record claims, so its planning cost is in the
-child's prorated before-entry figure. The tool calls and the cost are cut at the entry's
-timestamp, the counts of `start_counts` by position in the history; timestamps carry whole
-seconds, so the two cuts can differ by up to one second of events.
+only as `planning_claimed_usd` (a row split at the entry gives the record its before-entry
+share and keeps the rest). The tool calls and the cost are cut at the entry's timestamp, the
+counts of `start_counts` by position in the history; the history timestamps carry whole seconds.
 
 One row per child, not per run: a dispatch that left no child of its own (the switch off, an
 unlinked spawn, a resumed session an earlier run holds) is listed apart, with its reason, and
@@ -56,28 +62,33 @@ the main session's own tokens are not split.
 from __future__ import annotations
 
 import argparse
+import copy
 import glob
 import json
 import sys
 from pathlib import Path
 
 import transcript_read
-from agentctl import effort_segments
-from agentctl.child_start import NO_LINKED_CHILD_KEY, execution_entry
+from agentctl import effort, effort_segments
+from agentctl.child_start import NO_LINKED_CHILD_KEY, entry_position, execution_entry
 from lib import config_root
 from lib.agent_report.common import SPAWN_COST_LOG, parse_ts_utc, read_jsonl_rows
 
 BUDGET_STAGE = f"{effort_segments.STAGE_PREFIX.rstrip(':')} task estimate"
 BUDGET_PLANNING = f"{effort_segments.PLANNING} budget"
+BUDGET_NOT_BOOKED = "not booked"
 RECONSTRUCTION_PREFIX = "reconstruction:"
+PLAN_FILE_EVENTS = {"submit_plan": "plan", "replan": "plan",
+                    "plan_review": "target", "plan_pair_review": "target"}
 NOTE_CLAIMED = ("A spawn row a planning record counts is shown once, in the planning rows; the "
                 "child's cost leaves it out and names it as planning_claimed_usd.")
-NOTE_ONE_RUN = ("A child that builds its sub-plan and executes in one run shows building $0: its "
-                "spawn row ends after the entry, so no record claims it, and the planning cost "
-                "sits in the child's prorated before-entry figure.")
+NOTE_SPLIT = ("A child that builds its sub-plan and executes in one run has the spawn row of that "
+              "run split at its execution entry, prorated by time (an estimate): the before-entry "
+              "share is the record's building cost, the rest stays in the child's cost.")
 NOTE_CUTS = ("Tool calls and cost are cut at the entry's timestamp, the plan-submission and "
              "review counts by position in the child's history; history timestamps carry whole "
-             "seconds, so the two cuts can differ by up to one second of events.")
+             "seconds, so the cuts can differ by about one second of events (read from the code, "
+             "not pinned by a test).")
 
 
 def _load_states() -> list[dict]:
@@ -123,71 +134,166 @@ def _cost(row: dict) -> float:
     return float(value) if isinstance(value, (int, float)) else 0.0
 
 
+def _is_review_row(row: dict) -> bool:
+    return bool(row.get("plan_review")) or row.get("review_pair") is not None
+
+
 def _tool_call_times(session: str):
     """Seconds of each `tool_use` block in the transcript(s) of `session`, once per block id (a
-    block without one by its place); None when no transcript is found or readable."""
-    paths = config_root.iter_transcripts(f"*/{glob.escape(session)}.jsonl")
-    seen, times, readable = set(), [], False
+    block without one by its place); None when no transcript is found or any cannot be decoded
+    (a count over part of a session's transcripts is not shown as known)."""
+    paths = list(config_root.iter_transcripts(f"*/{glob.escape(session)}.jsonl"))
+    seen, times = set(), []
     for path in paths:
         try:
             entries = list(transcript_read.iter_transcript(path))
         except (OSError, ValueError):
-            continue
-        readable = True
+            return None
         for line_no, entry in enumerate(entries):
             message = entry.get("message") if isinstance(entry, dict) else None
             at = _seconds(entry.get("timestamp")) if isinstance(entry, dict) else None
-            for block_no, block in enumerate(transcript_read.tool_use_blocks(message) if isinstance(message, dict) else ()):
+            blocks = transcript_read.tool_use_blocks(message) if isinstance(message, dict) else ()
+            for block_no, block in enumerate(blocks):
                 key = block.get("id") or (str(path), line_no, block_no)
                 if at is not None and key not in seen:
                     seen.add(key)
                     times.append(at)
-    return times if readable else None
+    return times if paths else None
 
 
-def _split_cost(rows: list[dict], entry: float | None):
-    """The cost of `rows` before and after `entry`, prorated by time: each row's share of
-    wall-clock before the entry."""
+def _fraction_before(row: dict, entry: float | None) -> float:
+    """The share of the row's wall-clock before `entry` (all of it for a child with no entry)."""
+    if entry is None:
+        return 1.0
+    start, end = row["_start"], row["_end"]
+    if end <= start:
+        return 1.0 if entry >= end else 0.0
+    return min(1.0, max(0.0, (entry - start) / (end - start)))
+
+
+def _split_cost(rows: list[dict], entry: float | None, claimed: dict | None = None):
+    """The cost of `rows` before and after `entry`, prorated by time, less what records claimed
+    (the claim takes the before-entry share first)."""
     if not rows or entry is None:
         return None, None
+    claimed = claimed or {}
     before = after = 0.0
     for row in rows:
-        cost, start, end = _cost(row), row["_start"], row["_end"]
-        if end <= start:
-            fraction = 1.0 if entry >= end else 0.0
-        else:
-            fraction = min(1.0, max(0.0, (entry - start) / (end - start)))
-        before += cost * fraction
-        after += cost * (1.0 - fraction)
+        cost = _cost(row)
+        share = cost * _fraction_before(row, entry)
+        taken = claimed.get(row["_id"], 0.0)
+        before += max(0.0, share - taken)
+        after += (cost - share) - max(0.0, taken - share)
     return before, after
 
 
-def _run_budget(run: dict) -> str:
-    flags = run.get("link_flags") if isinstance(run.get("link_flags"), dict) else {}
-    return BUDGET_PLANNING if flags.get("planning_only") else BUDGET_STAGE
+# --- the budget a spawn row was booked to -------------------------------------------------------
+
+class Bookings:
+    """Which session's ledger took a spawn row in, and under which arming, read from the stored
+    states the way the engine booked it (see the module docstring)."""
+
+    def __init__(self, states: list[dict]):
+        self.states = {s["session_id"]: s for s in states}
+        self._files = {sid: self._holdings(s) for sid, s in self.states.items()}
+        self._ledgers: dict[str, dict] = {}
+
+    @staticmethod
+    def _holdings(state: dict) -> dict[str, list]:
+        """Plan file -> the (start, end) windows in which the session's booking reads it: the
+        live file, every path it holds a watermark for and every frame's file without bound;
+        a file a popped frame built, from its push to its pop (replayed from the history: the
+        pop drops the watermark of the frame's file, so stored state no longer tells which of
+        that file's rows the engine took in)."""
+        out: dict[str, list] = {}
+        open_ends = []
+        for path in [state.get("plan_path"), *(state.get("effort_spend_seen") or {})] + [
+                f.get("plan_path") for f in state.get("plan_stack") or () if isinstance(f, dict)]:
+            if isinstance(path, str):
+                out.setdefault(path, []).append((None, None))
+        for event in state.get("history") or ():
+            if not isinstance(event, dict):
+                continue
+            if event.get("event") == "push_subplan" and isinstance(event.get("child_plan"), str):
+                window = [_seconds(event.get("ts")), None, event["child_plan"]]
+                open_ends.append(window)
+            elif event.get("event") == "pop_subplan" and open_ends:
+                window = open_ends.pop()
+                window[1] = (_seconds(event.get("ts")) or 0.0) + 1.0
+                out.setdefault(window[2], []).append((window[0], window[1]))
+        for window in open_ends:
+            out.setdefault(window[2], []).append((window[0], None))
+        return out
+
+    def _ledger(self, session: str) -> dict:
+        if session not in self._ledgers:
+            self._ledgers[session] = copy.deepcopy(self.states[session].get("effort_segments") or {})
+        return self._ledgers[session]
+
+    def _floor_ok(self, session: str, at: float) -> bool:
+        floor = self._ledger(session).get("session_floor")
+        return floor is None or at >= floor
+
+    def ancestors(self, session) -> list[str]:
+        """The linked parents of `session`, nearest first (a cycle ends the walk)."""
+        out = []
+        while isinstance(session, str) and session in self.states:
+            link = self.states[session].get("parent_link")
+            session = link.get("parent_session") if isinstance(link, dict) else None
+            if not isinstance(session, str) or session in out:
+                break
+            out.append(session)
+        return out
+
+    def booker(self, row: dict, at: float) -> str | None:
+        """The session whose ledger booked `row`: the session whose plan file the row names, never
+        an ancestor of the row's spawner (a descendant's row is booked by the roll-up, not by
+        path); several such sessions (a restarted session on one plan file) -> the spawner itself,
+        else the one whose ledger began latest before the row; none -> the spawner's nearest
+        ancestor, which books a descendant's rows by `spawner_session`; none -> nobody."""
+        spawner = row.get("spawner_session")
+        above = self.ancestors(spawner)
+        path = row.get("plan_path")
+        found = [sid for sid, files in self._files.items()
+                 if sid not in above and self._floor_ok(sid, at) and any(
+                     (start is None or at >= start) and (end is None or at < end)
+                     for start, end in files.get(path, ()))]
+        if found:
+            if spawner in found:
+                return spawner
+            return max(found, key=lambda sid: (self._ledger(sid).get("session_floor") or 0.0, sid))
+        return next((sid for sid in above if self._floor_ok(sid, at)), None)
+
+    def label(self, row: dict) -> str:
+        at = effort.row_written_at(row)
+        session = self.booker(row, at)
+        arming = effort_segments.booking_owner(self._ledger(session), at)[0] if session else None
+        if arming is None:
+            return BUDGET_NOT_BOOKED
+        segment = arming["segment"]
+        base = (BUDGET_PLANNING if segment == effort_segments.PLANNING
+                else BUDGET_STAGE if segment.startswith(effort_segments.STAGE_PREFIX)
+                else f"{segment} budget")
+        return f"{base}, {arming.get('budget_source')}"
 
 
-def _row_budget(row: dict, dispatches: list[dict]) -> str:
-    """The budget `row` was booked under: that of the child's latest dispatch begun before the
-    row was written (a row is written when its spawn returns, inside the dispatch that made it)."""
-    budget = _run_budget(dispatches[0])
-    for run in dispatches:
-        started = run.get("started")
-        if isinstance(started, (int, float)) and started <= row["_end"]:
-            budget = _run_budget(run)
-    return budget
-
-
-def _by_budget(rows: list[dict], dispatches: list[dict], entry: float | None) -> dict:
+def _by_budget(rows: list[dict], entry: float | None, claimed: dict | None = None) -> dict:
     groups: dict[str, list[dict]] = {}
     for row in rows:
-        groups.setdefault(_row_budget(row, dispatches), []).append(row)
+        groups.setdefault(row["_budget"], []).append(row)
     out = {}
     for label, group in sorted(groups.items()):
-        before, after = _split_cost(group, entry)
-        out[label] = {"usd": sum(_cost(r) for r in group),
+        before, after = _split_cost(group, entry, claimed)
+        out[label] = {"usd": sum(_cost(r) - (claimed or {}).get(r["_id"], 0.0) for r in group),
                       "before_entry_usd": before, "after_entry_usd": after}
     return out
+
+
+def _budget_text(labels) -> str:
+    labels = sorted(set(labels))
+    if not labels:
+        return "n/a"
+    return labels[0] if len(labels) == 1 else "mixed: " + " + ".join(labels)
 
 
 def _kept_reason(run: dict) -> str:
@@ -200,9 +306,10 @@ def _kept_reason(run: dict) -> str:
 
 
 def child_rows(states: list[dict], spawn: list[dict], only: str | None,
-               claimed: set | frozenset = frozenset()) -> tuple[list, list]:
-    """One row per child and the dispatches that left no child. A spawn row in `claimed` (a
-    planning record counted it) is left out of the child's cost and summed apart."""
+               claimed: dict | None = None) -> tuple[list, list]:
+    """One row per child and the dispatches that left no child. What a planning record counted
+    of a spawn row (`claimed`: row id -> USD) is left out of the child's cost and summed apart."""
+    claimed = claimed or {}
     children, kept = [], []
     for state in states:
         parent = state["session_id"]
@@ -224,32 +331,28 @@ def child_rows(states: list[dict], spawn: list[dict], only: str | None,
             listed.add(child)
             entry = _seconds(run.get("execution_entry"))
             calls = _tool_call_times(child)
-            dispatches = sorted([r for r in runs if child in (r.get("child_session"), r.get("resumed_child"))],
-                                key=lambda r: r.get("started") if isinstance(r.get("started"), (int, float)) else 0.0)
             own = [r for r in spawn if r.get("child_session_id") == child]
-            cost_rows = [r for r in own if r["_id"] not in claimed]
-            claimed_usd = sum(_cost(r) for r in own if r["_id"] in claimed)
-            by_budget = _by_budget(cost_rows, dispatches, entry)
-            before, after = _split_cost(cost_rows, entry)
-            if not cost_rows and own and entry is not None:
-                before = after = 0.0
-            budgets = list(by_budget) or [_run_budget(run)]
+            by_budget = _by_budget(own, entry, claimed)
+            before, after = _split_cost(own, entry, claimed)
             known = calls is not None and entry is not None
             children.append({
                 "parent": parent, "stage_index": run.get("stage_index"), "child_session": child,
-                "budget": budgets[0] if len(budgets) == 1 else "mixed: " + " + ".join(budgets),
+                "budget": _budget_text(by_budget),
                 "execution_entry": run.get("execution_entry"),
                 "link_flags": flags, "start_counts": run.get("start_counts"),
                 "tool_calls_before_entry": sum(t < entry for t in calls) if known else None,
                 "tool_calls_after_entry": sum(t >= entry for t in calls) if known else None,
-                "cost_usd": sum(_cost(r) for r in cost_rows) if own else None,
-                "cost_by_budget": by_budget, "planning_claimed_usd": claimed_usd,
+                "cost_usd": sum(f["usd"] for f in by_budget.values()) if own else None,
+                "cost_by_budget": by_budget,
+                "planning_claimed_usd": sum(claimed.get(r["_id"], 0.0) for r in own),
                 "cost_before_entry_usd": before, "cost_after_entry_usd": after,
                 "cost_split": "prorated_by_time",
                 "later_dispatches": sum(1 for r in runs if r.get("resumed_child") == child),
             })
     return children, kept
 
+
+# --- the planning rows ------------------------------------------------------------------------
 
 def _history_second(state: dict, position):
     history = state.get("history") or ()
@@ -258,9 +361,29 @@ def _history_second(state: dict, position):
     return None
 
 
-def _review_hashes(record: dict) -> set:
-    return {r["plan_sha256"] for r in record.get("reviews") or ()
-            if isinstance(r, dict) and r.get("plan_sha256")}
+def _own_events(history, lo: int, hi: int):
+    """The events of `history[lo:hi]` outside every frame pushed and popped inside that span (a
+    nested frame's plan is another record's)."""
+    depth = 0
+    for event in list(history)[lo:hi]:
+        kind = event.get("event") if isinstance(event, dict) else None
+        if kind == "push_subplan":
+            depth += 1
+        elif kind == "pop_subplan":
+            depth = max(0, depth - 1)
+        elif depth == 0 and isinstance(event, dict):
+            yield event
+
+
+def _versions(events, extra_files=()) -> set:
+    """The plan versions the history names for the sub-plan's file(s): the digests `submit_plan`,
+    `replan` and the reviews recorded, the file(s) being those the submissions and replans name."""
+    events = list(events)
+    files = {e["plan"] for e in events if e.get("event") in ("submit_plan", "replan")
+             and isinstance(e.get("plan"), str)} | set(extra_files)
+    return {e["plan_sha256"] for e in events
+            if e.get("event") in PLAN_FILE_EVENTS and e.get(PLAN_FILE_EVENTS[e["event"]]) in files
+            and isinstance(e.get("plan_sha256"), str)}
 
 
 def _level_of(key: str):
@@ -268,59 +391,116 @@ def _level_of(key: str):
     return int(head) if sep and head.isdigit() else None
 
 
-def planning_rows(states: list[dict], spawn: list[dict], only: str | None) -> tuple[list, set]:
-    """The planning rows and the ids of the spawn rows they count."""
-    out, claimed = [], set()
-    by_session = {s["session_id"]: s for s in states}
+def _records(states: list[dict], only: str | None):
     for state in sorted(states, key=lambda s: s["session_id"]):
-        holder = state["session_id"]
         link = state.get("parent_link") if isinstance(state.get("parent_link"), dict) else {}
-        if only and only not in (holder, link.get("parent_session")):
+        if only and only not in (state["session_id"], link.get("parent_session")):
             continue
         records = state.get("sub_plan_records") or {}
         for key in sorted(records, key=str):
             record = records[key]
-            if (not isinstance(record, dict) or record.get("stage") is None
-                    or str(key).startswith(RECONSTRUCTION_PREFIX)):
-                continue
-            place = record.get("building_place") if isinstance(record.get("building_place"), dict) else {}
-            session = place.get("session") or None
-            hashes = _review_hashes(record)
-            reviewers = {holder, session}
-            reviews = [r for r in spawn if r.get("plan_sha256") in hashes
-                       and r.get("spawner_session") in reviewers and r["_id"] not in claimed] if hashes else []
-            if "pushed" in place and "popped" in place:
-                built_in = by_session.get(session) or state
-                start, end = _history_second(built_in, place["pushed"]), _history_second(built_in, place["popped"])
-                building = [r for r in spawn if r.get("spawner_session") == session
-                            and not r.get("plan_sha256") and r["_id"] not in claimed
-                            and start is not None and end is not None and start <= r["_end"] <= end]
-            else:
-                cut = _seconds(execution_entry((by_session.get(session) or {}).get("history")))
-                building = [r for r in spawn if r.get("child_session_id") == session
-                            and r["_id"] not in claimed
-                            and (cut is None or r["_end"] <= cut)] if session else []
-            claimed.update(r["_id"] for r in reviews + building)
-            out.append({
-                "session": holder, "record_key": str(key), "level": _level_of(str(key)),
-                "stage_index": record["stage"],
-                "parent_session": link.get("parent_session"), "parent_stage": link.get("stage_index"),
-                "budget": BUDGET_STAGE if "pushed" in place else BUDGET_PLANNING,
-                "building_session": session,
-                "building_usd": sum(_cost(r) for r in building), "building_spawns": len(building),
-                "review_usd": sum(_cost(r) for r in reviews), "review_spawns": len(reviews),
-            })
+            if (isinstance(record, dict) and record.get("stage") is not None
+                    and not str(key).startswith(RECONSTRUCTION_PREFIX)):
+                yield state, link, str(key), record
+
+
+def _built(by_session: dict, record: dict, state: dict) -> dict:
+    """Where the record was built: the building session, its history, and the span of that history
+    the sub-plan was built in, with the plan versions and the files that span names."""
+    place = record.get("building_place") if isinstance(record.get("building_place"), dict) else {}
+    session = place.get("session") or None
+    built_in = by_session.get(session) or (state if session == state["session_id"] else {})
+    history = built_in.get("history") or []
+    pushed, popped = place.get("pushed"), place.get("popped")
+    if pushed is not None:
+        end = popped if popped is not None else len(history)
+        events = list(_own_events(history, pushed + 1, end))
+        push = history[pushed] if 0 <= pushed < len(history) and isinstance(history[pushed], dict) else {}
+        extra = [push["child_plan"]] if isinstance(push.get("child_plan"), str) else []
+        window = (_history_second(built_in, pushed),
+                  _history_second(built_in, popped) if popped is not None else None)
+        return {"session": session, "frame": True, "window": window, "history": history,
+                "versions": _versions(events, extra)}
+    entry = entry_position(history)
+    events = list(_own_events(history, 0, entry if entry is not None else len(history)))
+    return {"session": session, "frame": False, "window": None, "history": history,
+            "versions": _versions(events), "entry": _seconds(execution_entry(history))}
+
+
+def planning_rows(states: list[dict], spawn: list[dict], only: str | None) -> tuple[list, dict]:
+    """The planning rows and what they claimed (spawn row id -> USD). Reviews are claimed for
+    every record first (each row by the first record in key order), then building rows, the frame
+    pushed latest first so a nested frame's rows are not taken by the frame around it."""
+    by_session = {s["session_id"]: s for s in states}
+    claimed: dict[int, float] = {}
+    entries = []
+    for state, link, key, record in _records(states, only):
+        built = _built(by_session, record, state)
+        digests = built["versions"] | {r["plan_sha256"] for r in record.get("reviews") or ()
+                                       if isinstance(r, dict) and isinstance(r.get("plan_sha256"), str)}
+        reviews = [r for r in spawn if _is_review_row(r) and r.get("plan_sha256") in digests
+                   and r["_id"] not in claimed] if digests else []
+        claimed.update({r["_id"]: _cost(r) for r in reviews})
+        entries.append((state, link, key, record, built, reviews))
+    buildings: dict[int, list] = {}
+    innermost_first = sorted(
+        range(len(entries)),
+        key=lambda i: -(entries[i][4]["window"][0] or 0.0) if entries[i][4]["frame"] else 0.0)
+    for index in innermost_first:
+        built = entries[index][4]
+        session = built["session"]
+        if built["frame"]:
+            start, end = built["window"]
+            building = [(r, _cost(r)) for r in spawn
+                        if session and r.get("spawner_session") == session and not _is_review_row(r)
+                        and r["_id"] not in claimed and start is not None
+                        and start <= r["_end"] < (end + 1.0 if end is not None else float("inf"))]
+        else:
+            building = [(r, _cost(r) * _fraction_before(r, built["entry"])) for r in spawn
+                        if session and r.get("child_session_id") == session and not _is_review_row(r)
+                        and r["_id"] not in claimed and _fraction_before(r, built["entry"]) > 0.0]
+        claimed.update({r["_id"]: usd for r, usd in building})
+        buildings[index] = building
+    out = []
+    for index, (state, link, key, record, built, reviews) in enumerate(entries):
+        session = built["session"]
+        building = buildings[index]
+        rows = [r for r, _ in building]
+        out.append({
+            "session": state["session_id"], "record_key": key, "level": _level_of(key),
+            "stage_index": record["stage"],
+            "parent_session": link.get("parent_session"), "parent_stage": link.get("stage_index"),
+            "budget": _budget_text(r["_budget"] for r in rows + reviews),
+            "cost_by_budget": _planning_by_budget(building, reviews),
+            "building_session": session,
+            "building_usd": sum(usd for _, usd in building), "building_spawns": len(building),
+            "review_usd": sum(_cost(r) for r in reviews), "review_spawns": len(reviews),
+        })
     return out, claimed
+
+
+def _planning_by_budget(building, reviews) -> dict:
+    out: dict[str, dict] = {}
+    for label_rows, field in (([(r, usd) for r, usd in building], "building_usd"),
+                              ([(r, _cost(r)) for r in reviews], "review_usd")):
+        for row, usd in label_rows:
+            figures = out.setdefault(row["_budget"], {"building_usd": 0.0, "review_usd": 0.0})
+            figures[field] += usd
+    return dict(sorted(out.items()))
 
 
 def build_payload(cost_log: Path, only: str | None = None) -> dict:
     states, spawn = _load_states(), _spawn_rows(cost_log)
+    bookings = Bookings(states)
+    for row in spawn:
+        row["_budget"] = bookings.label(row)
     planning, claimed = planning_rows(states, spawn, only)
     children, kept = child_rows(states, spawn, only, claimed)
-    return {"budgets": {"child": f"{BUDGET_STAGE} (a dispatch that only plans: {BUDGET_PLANNING})",
-                        "planning": f"{BUDGET_PLANNING} (a record built in a pushed frame: {BUDGET_STAGE})"},
+    rule = ("the budget and its source of the segment the engine booked the spawn row to "
+            f"(`{BUDGET_NOT_BOOKED}` where no ledger took it in)")
+    return {"budgets": {"child": rule, "planning": rule},
             "children": children, "unlinked_dispatches": kept, "planning": planning,
-            "notes": [NOTE_CLAIMED, NOTE_ONE_RUN, NOTE_CUTS]}
+            "notes": [NOTE_CLAIMED, NOTE_SPLIT, NOTE_CUTS]}
 
 
 def _usd(value) -> str:
@@ -357,11 +537,14 @@ def render_text(payload: dict) -> str:
     lines.append(f"Planning cost per sub-plan record (budget: {payload['budgets']['planning']})")
     for p in payload["planning"]:
         of = f" of {p['parent_session']} stage {p['parent_stage']}" if p["parent_session"] else ""
+        by_budget = "".join(
+            f"; {label}: building {_usd(f['building_usd'])}, review {_usd(f['review_usd'])}"
+            for label, f in p["cost_by_budget"].items())
         lines.append(
             f"  {p['session']} record {p['record_key']} (stage {p['stage_index']}{of}) [{p['budget']}]: "
             f"building {_usd(p['building_usd'])} "
             f"({p['building_spawns']} spawns, by {p['building_session'] or 'n/a'}), "
-            f"review {_usd(p['review_usd'])} ({p['review_spawns']} spawns)")
+            f"review {_usd(p['review_usd'])} ({p['review_spawns']} spawns){by_budget}")
     lines.append("Notes")
     lines.extend(f"  {note}" for note in payload["notes"])
     return "\n".join(lines)
