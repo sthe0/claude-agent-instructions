@@ -27,7 +27,7 @@ from pathlib import Path
 
 import pytest
 
-from agentctl import child_runs, child_start, cli, effort, effort_segments, state as state_mod
+from agentctl import child_runs, child_start, cli, cli_common, effort, effort_segments, state as state_mod
 from agentctl.dispatch import RunResult
 from agentctl.store import FileStateStore
 from lib import config_root
@@ -244,6 +244,125 @@ def test_the_kept_run_is_never_booked_as_a_linked_childs_effort(
     child_runs.close_dead_runs(runs, store.root, PARENT, alive=lambda pid: False)
     assert runs == parent.effort_child_runs, "BEHAVIOUR: closing dead runs touched a run"
     assert child_runs.gap_loss_min([], kept) == 0.0
+
+
+BASE = 1_800_000_000.0
+
+
+def _linked_at(start, end, child="c1"):
+    return {"child_session": child, "stage_index": 1, "started": BASE + start, "ended": BASE + end,
+            "dispatcher_pid": 1, "link_flags": {"linked": True}}
+
+
+def _kept_at(offset):
+    run = {"child_session": None, "stage_index": 1, "started": BASE + offset, "ended": BASE + offset,
+           "dispatcher_pid": 1, "link_flags": {"linked": False}}
+    child_start.kept_run(run)
+    return run
+
+
+def _ledgered(runs):
+    """A parent whose ledger holds one open arming; `_boundary` closes it and opens the next."""
+    state = state_mod.SessionState(session_id=PARENT, task_id="t", recursion_depth=0,
+                                   effort_child_runs=list(runs))
+    state.effort_segments["session_floor"] = BASE - 1000
+    effort_segments.open_arming(state.effort_segments, effort_segments.stage_segment("s1"), None,
+                                effort_segments.SOURCE_UNBUDGETED, BASE - 1000, "test")
+    return state
+
+
+def _boundary(state, at):
+    ledger = state.effort_segments
+    effort_segments.close_arming(ledger, ledger["armings"][-1]["arming_id"], "test", BASE + at, 5.0)
+    effort_segments.open_arming(ledger, effort_segments.stage_segment("s2"), None,
+                                effort_segments.SOURCE_UNBUDGETED, BASE + at, "test")
+
+
+def _arming_minutes(state):
+    return [a["booked"]["minutes"] for a in state.effort_segments["armings"]]
+
+
+def _book_route(kept=()):
+    """A booked linked run [0, 100], the kept runs, a prompt at 250 that books nothing, the
+    arming boundary at 250, a linked run [300, 400] in the new arming, its booking. Returns the
+    parent, the booked minutes per arming and the mark after each of the three bookings."""
+    state = _ledgered([_linked_at(0, 100)])
+    marks = []
+    effort.book_child_runs(state, BASE + 110)
+    marks.append(state.effort_segments["child_mark"])
+    state.effort_child_runs.extend(copy.deepcopy(list(kept)))
+    effort.book_child_runs(state, BASE + 250)
+    marks.append(state.effort_segments["child_mark"])
+    _boundary(state, 250)
+    state.effort_child_runs.append(_linked_at(300, 400, "c2"))
+    effort.book_child_runs(state, BASE + 410)
+    marks.append(state.effort_segments["child_mark"])
+    return state, _arming_minutes(state), marks
+
+
+def test_a_kept_run_between_two_linked_runs_moves_no_minute_across_the_arming_boundary():
+    _, alone, alone_marks = _book_route()
+    state, with_kept, marks = _book_route([_kept_at(200)])
+    assert alone == pytest.approx([100 / 60, 100 / 60]), f"BEHAVIOUR: the route books {alone!r}"
+    assert with_kept == pytest.approx(alone), (
+        f"BEHAVIOUR: a kept run at 200 moved booked minutes between armings ({with_kept!r} against {alone!r})")
+    assert marks == alone_marks, f"BEHAVIOUR: the booking mark moved with a kept run ({marks!r})"
+    assert state.effort_segments["child_minutes_booked"] == pytest.approx(200 / 60)
+
+
+def test_kept_runs_of_every_kind_leave_the_mark_and_both_armings_as_they_were():
+    _, alone, alone_marks = _book_route()
+    several = [_kept_at(150), _kept_at(200), _kept_at(240), _kept_at(260)]
+    for kept in ([_kept_at(260)], several):
+        _, booked, marks = _book_route(kept)
+        assert booked == pytest.approx(alone) and marks == alone_marks, (
+            f"BEHAVIOUR: kept runs at {[k['started'] - BASE for k in kept]} gave {booked!r}, marks {marks!r}")
+
+
+def _real_dispatch_kept_run(store, fixtures_dir, tmp_path, monkeypatch, route):
+    """The kept run a real dispatch leaves: a resumed child session, or a switched-off dispatch."""
+    _executing(store, PARENT, fixtures_dir)
+    if route == "resumed":
+        _never_entered_child(store)
+        _dispatch_returning(store)
+        _dispatch_returning(store)
+    else:
+        _linked_run(store, fixtures_dir, tmp_path, monkeypatch)
+        monkeypatch.setattr("agentctl.config.child_contour_linking_enabled", lambda *a, **k: False)
+        _dispatch_returning(store, child=None)
+    runs = store.load(PARENT).effort_child_runs
+    kept = [r for r in runs if child_start.is_kept_run(r)]
+    assert len(runs) == 2 and len(kept) == 1, f"BEHAVIOUR: {route} left runs {runs!r}"
+    return kept[0]
+
+
+@pytest.mark.parametrize("route", ["resumed", "switched-off"])
+def test_the_kept_run_a_real_dispatch_leaves_moves_no_minute_across_the_arming_boundary(
+        store, fixtures_dir, tmp_path, monkeypatch, route):
+    kept = _real_dispatch_kept_run(store, fixtures_dir, tmp_path, monkeypatch, route)
+    kept["started"] = kept["ended"] = BASE + 200
+    _, alone, _ = _book_route()
+    _, booked, _ = _book_route([kept])
+    assert booked == pytest.approx(alone), (
+        f"BEHAVIOUR: the kept run of a {route} dispatch moved booked minutes ({booked!r} against {alone!r})")
+
+
+def test_a_prompt_between_the_kept_run_and_the_next_linked_run_books_as_without_the_kept_run(
+        store, fixtures_dir, tmp_path, monkeypatch):
+    def world(kept):
+        state = _ledgered([_linked_at(0, 100)])
+        effort.book_child_runs(state, BASE + 110)
+        state.effort_child_runs.extend(copy.deepcopy(kept))
+        state.last_user_prompt_ts = BASE + 120
+        cli_common._stamp_loaded(state, store, PARENT, BASE + 250)
+        _boundary(state, 250)
+        state.effort_child_runs.append(_linked_at(300, 400, "c2"))
+        effort.book_child_runs(state, BASE + 410)
+        return state
+
+    alone, with_kept = world([]), world([_kept_at(200)])
+    assert _arming_minutes(with_kept) == pytest.approx(_arming_minutes(alone))
+    assert with_kept.effort_segments["child_mark"] == alone.effort_segments["child_mark"]
 
 
 # --- the report ---------------------------------------------------------------------------------

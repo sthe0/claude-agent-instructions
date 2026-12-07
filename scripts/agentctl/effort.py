@@ -141,6 +141,7 @@ from datetime import datetime
 
 from . import effort_segments
 from .child_runs import pid_alive
+from .child_start import is_kept_run
 from .config import Thresholds
 from .state import EFFORT_FIRE_FINISHED_WORK, SessionState, WeightClass, is_skipped
 
@@ -387,10 +388,13 @@ def child_run_intervals(runs, now: float | None = None) -> list[tuple[float, flo
     A closed run is `(started, max(started, ended))`. An open run is `(started, now)`;
     with `now=None` it is skipped. A run whose dispatcher died is closed by the caller
     first (`child_runs.close_dead_runs`); one it could not close yet (held open for a state
-    file that may be its child) has no known end and counts nothing, never growing to `now`."""
+    file that may be its child) has no known end and counts nothing, never growing to `now`.
+    A kept run (`child_start.kept_run`: a dispatch that left no linked child) is no interval: it
+    adds no minute, and a zero-length point must not pull the start of the stretch
+    `book_child_runs` books back to its own time."""
     intervals: list[tuple[float, float]] = []
     for run in runs or ():
-        if not isinstance(run, dict):
+        if not isinstance(run, dict) or is_kept_run(run):
             continue
         started = run.get("started")
         if not isinstance(started, (int, float)):
