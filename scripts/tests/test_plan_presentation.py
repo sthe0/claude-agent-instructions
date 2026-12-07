@@ -19,6 +19,7 @@ from agentctl.plan import grants_sha256, load_plan, plan_has_any_grants
 from agentctl.render import render_plan_grants
 from agentctl.state import (
     Node,
+    PLAN_PRESENTATION_ESSENCE_CAP_BYTES,
     PLAN_PRESENTATION_RENDERING_CAP_BYTES,
     PlanPresentation,
     SCHEMA_VERSION,
@@ -415,17 +416,22 @@ def test_present_plan_full_not_gated_by_plan_review(
 
 
 def test_present_plan_over_cap_rejected_not_truncated(store, fixtures_dir, tmp_path, gate_on):
+    """Stage-4 re-base: the caps are per-kind, so an oversized ESSENCE must
+    clear the measured essence cap to be refused for size, and the refusal
+    names THAT cap — the full-kind 64 KiB cap is separately pinned by
+    test_presentation_caps.test_full_rendering_in_band_refused_while_pointer_
+    essence_passes."""
     sid = "cap1"
     plan = str(fixtures_dir / "plan_two_stage.toml")
     _to_plan_ready(store, sid, plan)
-    rendering = _write_rendering(tmp_path, "x" * (PLAN_PRESENTATION_RENDERING_CAP_BYTES + 1))
+    rendering = _write_rendering(tmp_path, "x" * (PLAN_PRESENTATION_ESSENCE_CAP_BYTES + 1))
 
     d = cli.cmd_present_plan(
         ns(session=sid, kind="essence", rendering_file=rendering, emit_skeleton=False),
         store=store,
     )
     assert d.ok is False
-    assert str(PLAN_PRESENTATION_RENDERING_CAP_BYTES) in d.detail
+    assert str(PLAN_PRESENTATION_ESSENCE_CAP_BYTES) in d.detail
     assert store.load(sid).plan_presentations == []
 
 
