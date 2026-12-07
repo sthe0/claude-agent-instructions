@@ -21,9 +21,13 @@ test that fails on the copy for want of them would read as a kill:
 otherwise; a control that fails would make every kill meaningless. `--stage2`
 is the stage's single negative-control entry point: the control first, then
 every catalogued mutant; exits 0 only when the control is green AND all six
-mutants were killed (exit 3 each). `--list` prints the mutant names.
-`--root` names the tree holding `scripts/` (tests build a synthetic one).
-Stdlib only."""
+mutants were killed (exit 3 each). `--neg` runs the same check under the
+engine's negative-control exit convention (cli_results.py: a negative control
+must exit non-zero to count as discriminating): 3 when the control is green
+and every mutant was killed, 0 otherwise — a surviving mutant, a red control
+or a no-verdict all read as 0, never as a kill. `--list` prints the mutant
+names. `--root` names the tree holding `scripts/` (tests build a synthetic
+one). Stdlib only."""
 from __future__ import annotations
 
 import argparse
@@ -152,6 +156,7 @@ def main(argv=None) -> int:
     group.add_argument("--control", action="store_true")
     group.add_argument("--mutant")
     group.add_argument("--stage2", action="store_true")
+    group.add_argument("--neg", action="store_true")
     group.add_argument("--list", action="store_true")
     try:
         args = parser.parse_args(argv)
@@ -165,6 +170,8 @@ def main(argv=None) -> int:
             return run_control(args.root)
         if args.stage2:
             return run_stage2(args.root)
+        if args.neg:
+            return EXIT_KILLED if run_stage2(args.root) == EXIT_SURVIVED else EXIT_SURVIVED
         return run_mutant(args.root, args.mutant)
     except Exception as exc:
         print(f"harness crashed: {type(exc).__name__}: {exc}", file=sys.stderr)
