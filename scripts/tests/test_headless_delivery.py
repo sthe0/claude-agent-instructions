@@ -129,8 +129,25 @@ def present(store, tmp_path, kind: str, plan: str, text: str, sid=SID, target=No
         body += "\n\n" + render_plan_grants(load_plan(plan), fmt=fmt).strip()
     rendering = tmp_path / f"{kind}.md"
     rendering.write_text(body, encoding="utf-8")
-    return cli.cmd_present_plan(ns(session=sid, kind=kind, plan=target, rendering_file=str(rendering),
-                                   emit_skeleton=False), store=store)
+    # The pointer-form loop the coordinator runs: a rendering missing the
+    # pointer/floor lines is refused once with the lines handed back verbatim
+    # (content-derived, never hand-written); pasting them in and re-running
+    # stamps. Refusals carrying no such lines (the delivery/channel tests'
+    # own subjects) pass through untouched.
+    d = None
+    for _ in range(3):
+        d = cli.cmd_present_plan(ns(session=sid, kind=kind, plan=target, rendering_file=str(rendering),
+                                    emit_skeleton=False), store=store)
+        if d.ok:
+            return d
+        data = d.data or {}
+        lines = (list(data.get("pointer_lines") or []) + list(data.get("floor_lines") or [])
+                 + list(data.get("missing_delta_line") or []))
+        if not lines:
+            return d
+        rendering.write_text(rendering.read_text(encoding="utf-8").rstrip("\n") + "\n"
+                             + "\n".join(lines) + "\n", encoding="utf-8")
+    return d
 
 
 def approve(store, sid=SID):
