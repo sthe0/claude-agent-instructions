@@ -47,6 +47,7 @@ to be exactly that set.
 | `scripts/hook-state-gate.py`:`diagnosing_plan_write_ok` | not a plan | Reads the session state (JSON) to decide whether a plan write is allowed. |
 | `scripts/lib/telemetry/sync.py`:`_artifact_texts` | index-only | Copies the session's plan file text, as written, into the telemetry record next to the stored renderings; a record of what the file held, never parsed or compared. A field held in a referenced file is not copied. |
 | `scripts/plan-review-topological.py`:`Driver.launch` | index-only | Recomputes the root digest the reviewer attests: the sha256 of the index bytes. |
+| `scripts/spawn-specialist.py`:`plan_file_digest` | index-only | Hashes the index bytes of the plan a reviewer spawn names, to write that digest into the spawn's cost row; the same digest the engine's plan history records for a plan version. Read from the bytes so that a file that does not load as a plan cannot fail the spawn. |
 | `scripts/verify-agentctl.py`:`check_obligations` | index-only | Hashes the index bytes of a synthetic plan to attest a review in a self-check. |
 | `scripts/verify-agentctl.py`:`check_review_dispatch` | index-only | Same, for the review-dispatch self-check. |
 | `scripts/verify-ticket-plan-sync.py`:`plan_file_sha256` | index-only | Compares the sha256 of the index bytes with the digest posted to the ticket. |
@@ -162,6 +163,7 @@ enumerator finds and says why each one is routed or exempt. A test
 | `scripts/hook-plan-delivery-gate.py`:`_already_stamped` | not a binding | Compares a stamp's receipt digest with the receipt, both recorded. |
 | `scripts/plan-review-topological.py`:`Driver.launch` | not a binding | Recomputes the root digest the reviewer attests: the sha256 of the index bytes. A positive control of the enumerator. |
 | `scripts/spawn-specialist.py`:`load_review_doc` | not a binding | Computes the digest a `--review-topo` reviewer attests: the loader's index digest for a plan, the sha256 of the file's bytes for an order draft; it compares nothing. |
+| `scripts/spawn-specialist.py`:`plan_file_digest` | not a binding | Computes the digest a reviewer spawn writes into its cost row: the sha256 of the plan file's bytes; it compares nothing. |
 | `scripts/lib/agent_report/child_start.py`:`planning_rows` | audit only | Picks the cost-ledger rows of a stage's planning by the plan digests its sub-plan records recorded their reviews under, to price planning per stage in `agent-report.py child_start`; a miss leaves a row out of the report, never a gate. |
 | `scripts/plan-review-topological.py`:`select_cost_row` | audit only | Picks a cost-ledger row for a pair by the plan digest it was recorded under; a miss means no cost estimate. |
 | `scripts/verify-agentctl.py`:`check_obligations` | not a binding | Hashes a synthetic plan to attest a review in a self-check fixture. |
