@@ -51,23 +51,27 @@ def parse_ts_or_none(s: str | None) -> dt.datetime | None:
 
 
 def read_jsonl_rows(path: Path, warn: bool = True) -> list[dict]:
-    """Every well-formed JSON line of a ledger; a missing file yields no rows.
+    """Every well-formed JSON-object line of a ledger; a missing file yields no rows.
 
-    A malformed line is skipped, with a stderr warning unless `warn` is false.
+    A line that is not a JSON object, or is malformed (a row cut mid-character included), is
+    skipped, with a stderr warning unless `warn` is false.
     """
     if not path.exists():
         return []
     rows: list[dict] = []
-    with path.open(encoding="utf-8") as f:
+    with path.open(encoding="utf-8", errors="replace") as f:
         for line in f:
             line = line.strip()
             if not line:
                 continue
             try:
-                rows.append(json.loads(line))
+                row = json.loads(line)
             except json.JSONDecodeError:
-                if warn:
-                    print(f"warning: skipping malformed jsonl line: {line[:120]}", file=sys.stderr)
+                row = None
+            if isinstance(row, dict):
+                rows.append(row)
+            elif warn:
+                print(f"warning: skipping malformed jsonl line: {line[:120]}", file=sys.stderr)
     return rows
 
 

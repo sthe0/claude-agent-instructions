@@ -391,6 +391,23 @@ def _nearest_arming(ledger: dict, ts: float) -> dict:
                key=lambda c: c[:2])[2]
 
 
+def booking_owner(ledger: dict, written_ts: float) -> tuple[dict | None, bool]:
+    """`(arming, covered)`: the arming `book` adds a write time to, without booking. `arming` is
+    None for a time before the ledger's session_floor, and for a ledger with no arming to take an
+    uncovered time; `covered` is False when no span covers the time and `arming` is the nearest
+    one (the case `book` logs a warning for). The read-only form for a reader that must name the
+    budget a booking landed in."""
+    floor = ledger.get("session_floor")
+    if floor is not None and written_ts < floor:
+        return None, False
+    arming = _owner_at(ledger, written_ts)
+    if arming is not None:
+        return arming, True
+    if floor is None or not ledger.get("armings"):
+        return None, False
+    return _nearest_arming(ledger, written_ts), False
+
+
 def book(ledger: dict, written_ts: float, usd: float, minutes: float, origin: str) -> dict | None:
     """Add a booking to the arming whose span covers its write time and return that arming, a
     closed one included: a row written while it was current and ingested later still belongs to
@@ -406,16 +423,12 @@ def book(ledger: dict, written_ts: float, usd: float, minutes: float, origin: st
     One engine path that can leave such a gap: a settling act whose stage held the interval
     while no stage is ready yet and some are unsettled (a pending stage waiting on a supplier
     still running); the interval stays uncovered until the next stage is armed."""
-    floor = ledger.get("session_floor")
-    if floor is not None and written_ts < floor:
-        return None
-    arming = _owner_at(ledger, written_ts)
+    arming, covered = booking_owner(ledger, written_ts)
     if arming is None:
-        if floor is None or not ledger.get("armings"):
-            return None
-        arming = _nearest_arming(ledger, written_ts)
+        return None
+    if not covered:
         LOG.warning("write time %s at or after session_floor %s is covered by no span; booked to "
-                    "the nearest arming %s", written_ts, floor, arming["arming_id"])
+                    "the nearest arming %s", written_ts, ledger.get("session_floor"), arming["arming_id"])
     arming["booked"][SCALE_USD] += float(usd)
     arming["booked"][SCALE_MINUTES] += float(minutes)
     origins = arming.setdefault("origins", {})

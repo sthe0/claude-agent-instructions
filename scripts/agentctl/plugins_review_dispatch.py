@@ -163,8 +163,9 @@ def _obs_submit_plan(state, bag) -> list[PluginDirective]:
         plugin="review_dispatch",
         action="spawn_thinker_review",
         detail=(
-            f"spawn the `{specialist}` specialization with --workdir {venue} (never "
-            f"--session -- a review spawn is not the plan's executor); feed it "
+            f"spawn the `{specialist}` specialization with --workdir {venue} --plan "
+            f"{target_plan} --plan-review (never --session -- a review spawn is not the plan's "
+            f"executor; --plan-review marks the cost row as a review of that plan); feed it "
             f"`{delta['render_command']}` and `agentctl question-list "
             f"--session {state.session_id} --format md`; on this inline route the "
             f"reviewer must compute the sha256 of {target_plan} from its OWN read and "

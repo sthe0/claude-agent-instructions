@@ -44,6 +44,18 @@ def test_read_jsonl_rows_skips_blank_and_malformed_lines(tmp_path, capsys):
     assert common.read_jsonl_rows(tmp_path / "absent.jsonl") == []
 
 
+def test_read_jsonl_rows_survives_a_row_cut_mid_character_and_a_row_that_is_no_object(tmp_path, capsys):
+    path = tmp_path / "ledger.jsonl"
+    cut = '{"kind": "дев'.encode("utf-8")[:-1]
+    path.write_bytes(b'{"n": 1}\n' + cut + b'\n[1, 2]\n"text"\n42\n{"n": 2}\n')
+
+    assert common.read_jsonl_rows(path) == [{"n": 1}, {"n": 2}], (
+        "BEHAVIOUR: a row cut mid-character or one that is not an object stopped the read or was returned")
+    assert capsys.readouterr().err.count("malformed") == 4
+    assert common.read_jsonl_rows(path, warn=False) == [{"n": 1}, {"n": 2}]
+    assert capsys.readouterr().err == ""
+
+
 def test_parse_ts_utc_assumes_utc_for_a_naive_timestamp():
     assert common.parse_ts_utc("2026-07-01T00:00:00").tzinfo == dt.timezone.utc
 

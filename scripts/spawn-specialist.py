@@ -850,8 +850,74 @@ def composed_system_prompt_file(skill: Path) -> Path:
 
 def log_cost_entry(entry: dict) -> None:
     COST_LOG.parent.mkdir(parents=True, exist_ok=True)
-    with COST_LOG.open("a", encoding="utf-8") as f:
-        f.write(json.dumps(entry, ensure_ascii=False) + "\n")
+    line = json.dumps(entry, ensure_ascii=False) + "\n"
+    with COST_LOG.open("a+b") as f:
+        size = f.seek(0, 2)
+        if size:
+            f.seek(size - 1)
+            if f.read(1) != b"\n":
+                line = "\n" + line  # a row an interrupted write cut short must not swallow this one
+        f.write(line.encode("utf-8"))
+
+
+def plan_file_digest(path) -> "str | None":
+    """sha256 of the plan file's bytes: the digest the engine's plan history records for a plan
+    version (`load_plan_with_digest`, `cli_common._plan_file_sha256`). Read from the bytes, so
+    it never raises a `PlanError` (a markdown plan loads as no plan) and a spawn never fails on
+    it; None when the file cannot be read."""
+    try:
+        return hashlib.sha256(Path(path).read_bytes()).hexdigest()
+    except OSError:
+        return None
+
+
+def spawn_cost_entry(
+    args: argparse.Namespace, *, ts: str, cap, depth: int, cost_usd, duration_ms, marker,
+    marker_source, exit_code: int, malformed: bool, extraction, outcome_class, child_session_id,
+    transcript_path, topo_pair, topo_plan_sha256, resume=None, resume_marker=None,
+    child_project_override=None,
+) -> dict:
+    """The row a finished spawn appends to the cost log. `plan_review` is set for a thinker
+    spawned with `--plan-review` or `--review-topo`: a spawn that reviews the plan `--plan` names,
+    with that file's digest. `review_pair` stays what `--review-topo` names, so a whole-plan or
+    stage-scoped review adds no pair row for the pair-cost consumers."""
+    reviews_plan = bool(getattr(args, "plan_review", False)) or topo_pair is not None
+    plan_sha256 = topo_plan_sha256 if topo_plan_sha256 is not None else (
+        plan_file_digest(args.plan) if reviews_plan else None)
+    return {
+        "ts": ts,
+        "event": "spawn",
+        "kind": args.kind,
+        "budget_tier": args.budget,
+        "budget_usd_cap": cap,
+        "effort": args.effort,
+        "depth": depth,
+        "cost_usd": cost_usd,
+        "duration_ms": duration_ms,
+        "return_marker": marker,
+        "return_marker_source": marker_source,
+        "exit_code": exit_code,
+        "malformed": malformed,
+        "stage_index": args.stage_index,
+        "plan_path": str(args.plan),
+        "extractor_invoked": extraction is not None,
+        "extractor_model": marker_extract.model() if extraction is not None else None,
+        "extractor_degraded": extraction.degraded if extraction is not None else None,
+        "extraction_reason": extraction.reason if extraction is not None else None,
+        "outcome_class": outcome_class,
+        "child_session_id": child_session_id,
+        "transcript_path": str(transcript_path) if transcript_path is not None else None,
+        "review_pair": topo_pair,
+        "plan_sha256": plan_sha256,
+        **({"plan_review": True} if reviews_plan else {}),
+        **({"resume": {
+            "cost_usd": resume.cost_usd, "duration_ms": resume.duration_ms,
+            "exit_code": resume.returncode, "marker": resume_marker,
+        }} if resume is not None else {}),
+        **_spawner_session_field(args.session),
+        **_spawn_tags(),
+        **({"child_outside_project_override": child_project_override} if child_project_override else {}),
+    }
 
 
 EXIT_NORM_LOOP = 3
@@ -1201,6 +1267,15 @@ def build_parser() -> argparse.ArgumentParser:
         help="accepted for compatibility and ignored: a prompt never inlines the whole "
         "plan -- --stage-index projects that stage's brief, anything else gets the "
         "plan's summary, and the rest is read from the view directory the prompt names",
+    )
+    p.add_argument(
+        "--plan-review",
+        action="store_true",
+        help="this thinker spawn reviews the plan named by --plan (a whole-plan or a stage-scoped "
+        "review; --review-topo already says so). The cost row then carries `plan_review` and the "
+        "sha256 of the plan file, which is how the child-start report ties the spawn's cost to the "
+        "sub-plan version it reviewed; without it a thinker given --plan is no review in the cost "
+        "log. Valid with --kind thinker only",
     )
     p.add_argument(
         "--view-root",
@@ -3679,6 +3754,10 @@ def _main(argv: list[str] | None, prompt_only: bool) -> "int | str":
         print("error: --agreed-understanding is only valid with --review-topo.", file=sys.stderr)
         log_refused("agreed-understanding-without-review-topo", {"kind": args.kind})
         return 2
+    if args.plan_review and args.kind != "thinker":
+        print("error: --plan-review is only valid with --kind thinker.", file=sys.stderr)
+        log_refused("plan-review-wrong-kind", {"kind": args.kind})
+        return 2
     if args.review_topo is not None:
         if args.kind != "thinker":
             print(
@@ -4315,39 +4394,14 @@ def _main(argv: list[str] | None, prompt_only: bool) -> "int | str":
     if child_outcome != CHILD_ANSWERED:
         outcome_class = child_outcome
 
-    log_cost_entry({
-        "ts": dt.datetime.now(dt.timezone.utc).isoformat(timespec="seconds"),
-        "event": "spawn",
-        "kind": args.kind,
-        "budget_tier": args.budget,
-        "budget_usd_cap": cap,
-        "effort": args.effort,
-        "depth": depth_next,
-        "cost_usd": cost_usd,
-        "duration_ms": duration_ms,
-        "return_marker": routed_marker,
-        "return_marker_source": marker_source,
-        "exit_code": completed.returncode,
-        "malformed": not ok,
-        "stage_index": args.stage_index,
-        "plan_path": str(args.plan),
-        "extractor_invoked": extraction is not None,
-        "extractor_model": marker_extract.model() if extraction is not None else None,
-        "extractor_degraded": extraction.degraded if extraction is not None else None,
-        "extraction_reason": extraction.reason if extraction is not None else None,
-        "outcome_class": outcome_class,
-        "child_session_id": child_session_id,
-        "transcript_path": str(transcript_path) if transcript_path is not None else None,
-        "review_pair": topo_pair,
-        "plan_sha256": topo_plan_sha256,
-        **({"resume": {
-            "cost_usd": resume.cost_usd, "duration_ms": resume.duration_ms,
-            "exit_code": resume.returncode, "marker": parsed_marker if ok else None,
-        }} if resume is not None else {}),
-        **_spawner_session_field(args.session),
-        **_spawn_tags(),
-        **({"child_outside_project_override": child_project_override} if child_project_override else {}),
-    })
+    log_cost_entry(spawn_cost_entry(
+        args, ts=dt.datetime.now(dt.timezone.utc).isoformat(timespec="seconds"), cap=cap,
+        depth=depth_next, cost_usd=cost_usd, duration_ms=duration_ms, marker=routed_marker,
+        marker_source=marker_source, exit_code=completed.returncode, malformed=not ok,
+        extraction=extraction, outcome_class=outcome_class, child_session_id=child_session_id,
+        transcript_path=transcript_path, topo_pair=topo_pair, topo_plan_sha256=topo_plan_sha256,
+        resume=resume, resume_marker=parsed_marker if ok else None,
+        child_project_override=child_project_override))
     try:
         live.emit_event(
             args.session or os.environ.get(OWN_SESSION_ENV) or os.environ.get("CLAUDE_CODE_SESSION_ID"),

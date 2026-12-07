@@ -190,6 +190,28 @@ def test_book_accepts_a_late_row_on_a_closed_arming():
     assert b["booked"]["usd"] == 0.0
 
 
+def test_booking_owner_names_the_arming_book_adds_to_without_booking():
+    ledger, a, b = ledger_of_two()
+    for at in (99.0, 150.0, 199.0, 250.0, 1e9):
+        owner, covered = seg.booking_owner(ledger, at)
+        before = (a["booked"]["usd"], b["booked"]["usd"])
+        assert (a["booked"]["usd"], b["booked"]["usd"]) == before, "booking_owner booked"
+        assert seg.book(ledger, at, 0.5, 0.0, "row") is owner, (
+            f"BEHAVIOUR: booking_owner and book disagree at {at}")
+    assert seg.booking_owner(ledger, 99.0) == (None, False)
+    assert seg.booking_owner(ledger, 150.0) == (a, True)
+    assert seg.booking_owner(ledger, 250.0) == (b, True)
+    assert seg.booking_owner({}, 5.0) == (None, False)
+
+    gapped = {"session_floor": 100.0}
+    first = seg.open_arming(gapped, seg.stage_segment("g1"), None, seg.SOURCE_UNBUDGETED, 100.0, "t")
+    seg.close_arming(gapped, first["arming_id"], "t", 200.0, 5.0)
+    second = seg.open_arming(gapped, seg.stage_segment("g2"), None, seg.SOURCE_UNBUDGETED, 300.0, "t")
+    assert seg.booking_owner(gapped, 210.0) == (first, False), "in a gap: the nearest arming, not covered"
+    assert seg.booking_owner(gapped, 290.0) == (second, False), "in a gap: the nearest arming, not covered"
+    assert seg.booking_owner(gapped, 350.0) == (second, True)
+
+
 def test_booking_older_than_the_earliest_arming_is_not_booked():
     ledger, _, _ = ledger_of_two()
     assert seg.book(ledger, 99.0, 7.0, 0.0, "row") is None
