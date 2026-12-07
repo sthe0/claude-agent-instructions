@@ -5,9 +5,10 @@ because an environment variable alone would hand a child user settings and an en
 nothing guards. A home is admitted here only when both hold:
 
 * the user declared it: the declaration is the file `<login agent root>/agentctl/<DECLARATION_NAME>`,
-  one line naming the home. It sits under agentctl's state directory, where the permission-surface
-  guard (G1-state) refuses a session's own Edit, Write and Bash writes; that guard matches
-  lexically, so a script file or an interpreter's own write goes unseen, as for settings.json;
+  one line naming the home. The permission-surface guard (G1-state) refuses a session's own Edit,
+  Write and Bash writes of it by its spelling (`is_declaration_path`), whatever agent home the
+  session runs under, as `is_live_settings` does for settings.json; the guard matches lexically,
+  so a script file or an interpreter's own write goes unseen, for both;
 * the login root's guards hold in it: its settings.json `hooks` block equals the login root's, and
   for an OpenCode spawn the installed gate shim is byte-equal to the login root's.
 
@@ -22,6 +23,7 @@ from pathlib import Path
 from typing import Sequence
 
 DECLARATION_NAME = "acceptance-home-declaration"
+AGENT_ROOT_NAMES = frozenset({".claude-agent", ".claude"})
 SHIM_RELATIVE = Path("opencode") / "agent-gates" / "agent-gates.ts"
 
 
@@ -76,21 +78,21 @@ def guards_problem(home: str, login_home: str, root_names: Sequence[str], openco
     return None
 
 
-def login_guards_hold(home: str, login_home: str, root_names: Sequence[str], opencode: bool) -> bool:
-    return guards_problem(home, login_home, root_names, opencode) is None
-
-
-def declared_home_admission(home: str, login_home: str, root_names: Sequence[str], opencode: bool) -> bool:
-    """Whether the spawn guard admits `home` as an agent home: declared by the user, and carrying
-    the login root's guards."""
+def declared_home_admission(
+    home: str, login_home: str, root_names: Sequence[str], opencode: bool,
+) -> "tuple[bool, str | None]":
+    """`(admitted, refusal)` for `home` as an agent home. Admitted when the user declared it and it
+    carries the login root's guards; `refusal` names the missing guard of a declared home, and is
+    None for an undeclared one, where the ordinary refusal applies."""
     declared = home_is_declared(home, login_home, root_names)
-    guards = login_guards_hold(home, login_home, root_names, opencode)
-    return declared and guards
+    if not declared:
+        return False, None
+    problem = guards_problem(home, login_home, root_names, opencode)
+    return problem is None, problem
 
 
-def declared_refusal(home: str, login_home: str, root_names: Sequence[str], opencode: bool) -> str | None:
-    """Why a declared `home` is refused (it lacks a guard), or None when it is undeclared (the
-    ordinary refusal applies) or admitted."""
-    if not home_is_declared(home, login_home, root_names):
-        return None
-    return guards_problem(home, login_home, root_names, opencode)
+def is_declaration_path(path: str) -> bool:
+    """Whether `path` is the declaration file of some agent root, matched on its spelling alone so
+    that no environment variable moves it out of reach of the permission-surface guard."""
+    parts = [part.casefold() for part in os.path.normpath(path).split(os.sep)]
+    return len(parts) >= 3 and parts[-1] == DECLARATION_NAME and parts[-2] == "agentctl" and parts[-3] in AGENT_ROOT_NAMES

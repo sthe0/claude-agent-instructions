@@ -383,8 +383,9 @@ def test_env_variables_alone_never_admit_a_home(tmp_path, monkeypatch, config_ro
     assert MOD.opencode_config_root_refusal() is not None
 
 
-def test_declaration_is_refused_to_the_sessions_edit_write_and_bash(tmp_path, monkeypatch):
-    import importlib.util
+def _assert_declaration_refused_like_settings(tmp_path, monkeypatch, session_home_is_declared: bool):
+    """The login root's declaration is refused to the session's Edit, Write and Bash exactly as the
+    login root's settings.json is, whichever agent home the session runs under."""
     from lib import declared_home
 
     spec = importlib.util.spec_from_file_location("guard_for_declaration", Path(__file__).resolve().parent.parent / "hook-guard-permission-surface.py")
@@ -392,8 +393,9 @@ def test_declaration_is_refused_to_the_sessions_edit_write_and_bash(tmp_path, mo
     spec.loader.exec_module(guard)
     home, accepted = _acceptance_world(tmp_path, monkeypatch)
     login = home / ".claude-agent"
-    monkeypatch.setenv("CLAUDE_AGENT_HOME", str(login))
-    monkeypatch.setenv("CLAUDE_CONFIG_DIR", str(login))
+    session_home = accepted if session_home_is_declared else login
+    monkeypatch.setenv("CLAUDE_AGENT_HOME", str(session_home))
+    monkeypatch.setenv("CLAUDE_CONFIG_DIR", str(session_home))
     target = str(login / "agentctl" / declared_home.DECLARATION_NAME)
     settings = str(login / "settings.json")
     read = lambda path: Path(path).read_text() if Path(path).exists() else ""
@@ -409,6 +411,14 @@ def test_declaration_is_refused_to_the_sessions_edit_write_and_bash(tmp_path, mo
         refused_settings = guard.decide(tool, settings_call, str(tmp_path), "default", read)
         assert refused_settings == "ask", tool
         assert guard.decide(tool, declaration_call, str(tmp_path), "default", read) == refused_settings, tool
+
+
+def test_declaration_is_refused_to_the_sessions_edit_write_and_bash(tmp_path, monkeypatch):
+    _assert_declaration_refused_like_settings(tmp_path, monkeypatch, session_home_is_declared=False)
+
+
+def test_login_declaration_is_refused_to_a_session_under_the_declared_home(tmp_path, monkeypatch):
+    _assert_declaration_refused_like_settings(tmp_path, monkeypatch, session_home_is_declared=True)
 
 
 def test_declared_home_without_the_login_hook_wiring_refused(tmp_path, monkeypatch, config_root_check_armed):

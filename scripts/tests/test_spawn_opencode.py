@@ -1517,4 +1517,3 @@ def test_undeclared_home_with_the_login_shim_stays_refused_on_opencode(tmp_path,
     world, spawner = declared_world(tmp_path, monkeypatch, declared=False)
     assert "is none of the login home's config roots" in spawner.opencode_config_root_refusal()
 
-
