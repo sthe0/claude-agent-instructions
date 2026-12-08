@@ -998,13 +998,15 @@ def opencode_config_root_refusal() -> "str | None":
 
 def starts_in_parent_project(workdir: str, session: "str | None") -> bool:
     """True when `workdir` is, by realpath, the project root the parent session runs in,
-    resolved from its transcript under the login home's config roots (never from
-    `$CLAUDE_PROJECT_DIR`, which an env prefix sets), and that root is outside scratch.
-    The parent already loads that place's project settings, so the child gains nothing
-    the parent lacks."""
+    resolved from its transcript under the login home's config roots or an admitted declared
+    home (never from `$CLAUDE_PROJECT_DIR`, which an env prefix sets), and that root is
+    outside scratch. The parent already loads that place's project settings, so the child
+    gains nothing the parent lacks."""
     if not session:
         return False
-    root = _transcript_root(session, _parent_transcripts(session))
+    login_roots = {os.path.realpath(os.path.join(_login_home(), name)) for name in CONFIG_ROOT_NAMES}
+    declared, _ = _declared_home(login_roots, opencode=False)
+    root = _transcript_root(session, _parent_transcripts(session, [declared] if declared else []))
     return root is not None and os.path.realpath(workdir) == os.path.realpath(root) and not _under_scratch(root)
 
 

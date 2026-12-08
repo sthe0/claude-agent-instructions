@@ -52,6 +52,7 @@ from . import delivery
 from . import effort
 from . import effort_segments
 from . import resources as _resources
+from . import runtime_host
 from .config import Thresholds
 from .plan import (
     PlanError,
@@ -2933,10 +2934,11 @@ ANSWER_HOOK_BASENAME = "hook-ask-answer-record.py"
 
 
 def answer_hook_registered() -> bool:
-    """Whether the answer-record hook is wired where this session loads its settings. Only a
-    definite WIRED counts: an UNKNOWN probe cannot promise that agreement evidence will exist."""
+    """Whether the answer-record hook is wired for this session: in the settings chain it loads
+    on claude, as a parity-table row behind the gate bridge on opencode. Only a definite yes
+    counts: an UNKNOWN probe cannot promise that agreement evidence will exist."""
     try:
-        return getattr(hook_wiring.probe(ANSWER_HOOK_BASENAME), "status", None) == hook_wiring.WIRED
+        return runtime_host.hook_wired(ANSWER_HOOK_BASENAME, "PostToolUse", "AskUserQuestion")
     except Exception:
         return False
 

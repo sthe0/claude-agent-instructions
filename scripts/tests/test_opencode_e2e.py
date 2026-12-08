@@ -569,6 +569,7 @@ def spine_env(tmp_path):
     return {**base, "HOME": str(tmp_path), "CLAUDE_CONFIG_DIR": str(config),
             "AGENTCTL_HARNESS_SESSION_ID": SESSION, "AGENTCTL_RUNTIME_HOST": "opencode",
             "AGENT_OPENCODE_HOME": str(tmp_path / "integration"),
+            "AGENT_GATE_BRIDGE": str(SCRIPTS / "opencode-gate-bridge.py"),
             "AGENTCTL_LIVE_JUDGES": "0", **e2e.GATES_OFF}
 
 
@@ -738,6 +739,7 @@ def test_scripted_spine_reaches_resolved_on_a_scratch_engine(spine_run):
     env, layout, log = spine_run
     path, state = e2e.read_engine_state(env, SESSION)
     assert engine_node(env)["node"] == "RESOLVED"
+    assert state["order_agreement_armed"] is True and state["order_agreement_exemption"] == ""
     assert spine(state) == []
     assert [tag for tag, code, _ in log if code != 0] == []
     assert e2e.answer_ledger_problems(answer_ledger.answers(path), posted_of(layout)) == []
