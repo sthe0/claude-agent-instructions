@@ -267,3 +267,11 @@ number = 13
 fingerprint = "State a claim at the scope you actually tested, not a scope you generalized to"
 status = "perception"
 reason = "Needs knowledge of what was actually tested."
+
+[[rule]]
+id = "how-14"
+section = "how"
+number = 14
+fingerprint = "An interactive block renders only when its venue's tag syntax is satisfied — give YFM cut/note blocks their blank lines"
+status = "judge"
+literals = ["{% cut", "{% note"]
