@@ -709,6 +709,32 @@ def test_no_bridge_path_opens_the_file_a_tool_names(tmp_path, monkeypatch):
     assert "FILE-CONTENT-SENTINEL" not in text and "tool_use" in text
 
 
+def _said_then_turn_end(tmp_path, rows):
+    from lib import transcript_turns
+
+    transcript = oe.shadow_transcript_path(tmp_path / "oc", "ses_t")
+    said = {"sessionID": "ses_t", "text": "the understanding", "assistantMessageID": "m1", "ordinal": 0}
+    for name, data in (("session.prompt", {"sessionID": "ses_t", "prompt": {"text": "go"}}),
+                       (oe.TEXT_EVENT, said)):
+        assert _event(tmp_path, name, data, rows).returncode == 0
+    assert transcript_turns.delivered_final_texts(transcript) == [], "the turn is still open"
+    verdict = json.loads(_event(tmp_path, "experimental.idle", {"sessionID": "ses_t", "background": []}, rows).stdout)
+    return verdict, [text for text, _ in transcript_turns.delivered_final_texts(transcript)]
+
+
+def test_a_turn_that_ended_makes_its_last_text_a_delivered_one(tmp_path):
+    """OpenCode continues a session after a background shell without a prompt: the turn end itself is the
+    boundary that lets the plan-delivery gate read the text before it as delivered."""
+    verdict, delivered = _said_then_turn_end(tmp_path, [])
+    assert verdict["decision"] == "allow" and delivered == ["the understanding"]
+
+
+def test_a_turn_a_stop_row_holds_stays_open(tmp_path):
+    denier = _script(tmp_path, "deny_row.py", DENIER)
+    verdict, delivered = _said_then_turn_end(tmp_path, [{"event": "Stop", "script": str(denier), "timeout_s": 20}])
+    assert verdict["decision"] == "deny" and delivered == []
+
+
 def test_a_call_the_rows_were_not_shown_leaves_nothing_in_the_transcript(tmp_path):
     transcript = oe.shadow_transcript_path(tmp_path / "oc", "ses_t")
     data = _call(tmp_path, "patch", {"patchText": "*** Update File: f\n@@\n-x\n+y"})

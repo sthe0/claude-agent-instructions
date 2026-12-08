@@ -77,6 +77,9 @@ def _decide_call(event: str, data: dict, rows: list[oe.Row], plugin: frozenset[s
     decision = oe.run_rows(oe.rows_for(rows, payload["hook_event_name"], payload.get("tool_name")), payload)
     if decision.deny and event == "tool.execute.before" and transcript is not None:
         oe.redact_transcript_call(transcript, data.get("id"))
+    if event == "experimental.idle" and not decision.deny and transcript is not None:
+        # after the rows: a Stop row reads the turn it ends as the open one, as on Claude Code
+        oe.append_transcript(transcript, [oe.turn_end_record(payload["session_id"], directory)])
     return decision
 
 

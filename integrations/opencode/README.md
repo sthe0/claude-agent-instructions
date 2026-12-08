@@ -146,7 +146,9 @@ that mechanism was seen to refuse.
   refusals below are forwarded one after another per session, in the order they arrived, and the hooks that
   decide (`tool.execute.before`, `session.prompt`, `experimental.idle`) wait for that chain first, so a gate
   that reads the transcript (plan delivery, turn end) finds what was said before the call or turn end it
-  decides. A call the shim refuses itself (setup, project config, denied tool, unknown directory, grep path),
+  decides. A turn end no `Stop` row holds appends a turn boundary after the rows ran: OpenCode continues a
+  session after a background shell or an answered form without a prompt, and a gate counts a text as delivered
+  only when it closes a finished turn. A call the shim refuses itself (setup, project config, denied tool, unknown directory, grep path),
   or whose verdict failed, is sent to the bridge as `tool.refused`, which makes sure the transcript holds that
   call with an empty input: a text before a refused call is then not the text a turn ended with. A refused
   call carries `refused: true`, so the turn-end guardians do not count a refused question as an ask. Case A7
