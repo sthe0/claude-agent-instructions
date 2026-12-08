@@ -1233,3 +1233,106 @@ def test_run_small_tasks_reads_the_instructions_under_the_root(ev, tmp_path):
 
     assert code == 0 and "Fixture instructions" in prompts[0]
     assert json.loads(out.read_text(encoding="utf-8"))["results"][0]["reported"] == ["small"]
+
+
+# --- sets kept as JSON lines (the confirmed orders and stage-briefs sets) ---------------------------
+
+LINE_ROWS = [
+    {"id": "L-1", "source": "s", "text": "Use a queue with two workers.", "label": "method", "reason": "r"},
+    {"id": "L-2", "source": "s", "text": "The report is a Python module.", "label": "how-built", "reason": "r"},
+    {"id": "L-3", "source": "s", "text": "The owner wants the report weekly.", "label": "neither", "reason": "r"},
+]
+LINE_RUN = ("--runs", "3", "--commit", "abc1234")
+
+
+def _line_set(tmp_path, rows=LINE_ROWS, name="orders.jsonl") -> Path:
+    path = tmp_path / name
+    path.write_text("".join(json.dumps(row) + "\n" for row in rows), encoding="utf-8")
+    return path
+
+
+def _line_verdict(place, text):
+    if "queue" in text:
+        return M.METHOD
+    return M.HOW_BUILT if "Python module" in text else M.NEITHER
+
+
+@pytest.mark.parametrize("kind,place", [("orders", M.CUSTOMER_SIDE), ("stage-briefs", M.BRIEF)])
+def test_run_reads_a_json_lines_set_and_check_judges_it_by_its_labels(ev, tmp_path, kind, place):
+    lines = _line_set(tmp_path, name=f"{kind}.jsonl")
+    digests = tmp_path / "sets.sha256"
+    digests.write_text(f"{ev.sha256_file(lines)}  {lines.name}\n", encoding="utf-8")
+    out = tmp_path / "result.json"
+    judge = Judge(_line_verdict)
+
+    code = ev.main(["run", "--kind", kind, "--set", str(lines), "--out", str(out), *LINE_RUN],
+                   runner=judge, out=_Sink())
+
+    data = json.loads(out.read_text(encoding="utf-8"))
+    assert code == 0 and len(judge.calls) == 3 * 3 and judge.places == {place}
+    assert [(row["id"], row["label"]) for row in data["results"]] == [
+        ("L-1", M.METHOD), ("L-2", M.HOW_BUILT), ("L-3", M.NEITHER)]
+    assert _check(ev, kind, str(out), *ORDERS_ARGS, "--set", str(lines), "--set-digest-file", str(digests),
+                  "--commit", "abc1234") == 0
+
+
+def test_check_of_a_json_lines_set_fails_when_its_how_built_items_are_not_found(ev, tmp_path):
+    lines = _line_set(tmp_path)
+    out = tmp_path / "result.json"
+
+    code = ev.main(["run", "--kind", "orders", "--set", str(lines), "--out", str(out), *LINE_RUN],
+                   runner=Judge(answering(M.METHOD, containing="queue")), out=_Sink())
+
+    assert code == 0
+    assert _check(ev, "orders", str(out), *ORDERS_ARGS, "--set", str(lines)) == 1
+
+
+def test_check_refuses_a_result_relabelled_against_its_json_lines_set(ev, tmp_path):
+    lines = _line_set(tmp_path)
+    out = tmp_path / "result.json"
+    assert ev.main(["run", "--kind", "orders", "--set", str(lines), "--out", str(out), *LINE_RUN],
+                   runner=Judge(_line_verdict), out=_Sink()) == 0
+    data = json.loads(out.read_text(encoding="utf-8"))
+    data["results"][1].update(label=M.NEITHER, reported=[M.NEITHER] * 3)
+    data["results"][2].update(label=M.HOW_BUILT, reported=[M.HOW_BUILT] * 3)
+    out.write_text(json.dumps(data), encoding="utf-8")
+
+    assert _check(ev, "orders", str(out), *ORDERS_ARGS) == 0
+    assert _check(ev, "orders", str(out), *ORDERS_ARGS, "--set", str(lines)) == 1
+
+
+@pytest.mark.parametrize("change", [
+    lambda row: row.update(label="method-blocking"),
+    lambda row: row.pop("label"),
+    lambda row: row.pop("text"),
+    lambda row: row.pop("id"),
+])
+def test_run_refuses_a_json_lines_row_it_cannot_judge(ev, tmp_path, change):
+    rows = [dict(row) for row in LINE_ROWS]
+    change(rows[2])
+    judge = Judge()
+
+    code = ev.main(["run", "--kind", "orders", "--set", str(_line_set(tmp_path, rows)), "--out",
+                    str(tmp_path / "result.json"), *LINE_RUN], runner=judge, out=_Sink())
+
+    assert code == 2 and judge.calls == [] and not (tmp_path / "result.json").exists()
+
+
+def test_run_refuses_a_set_that_is_neither_an_items_object_nor_json_lines(ev, tmp_path):
+    lines = _line_set(tmp_path)
+    lines.write_text(lines.read_text(encoding="utf-8") + "not json\n", encoding="utf-8")
+    judge = Judge()
+
+    code = ev.main(["run", "--kind", "orders", "--set", str(lines), "--out", str(tmp_path / "result.json"),
+                    *LINE_RUN], runner=judge, out=_Sink())
+
+    assert code == 2 and judge.calls == []
+
+
+def test_a_json_lines_set_is_read_for_orders_and_stage_briefs_only(ev, tmp_path):
+    judge = Judge()
+
+    code = ev.main(["run", "--kind", "plan-reviews", "--set", str(_line_set(tmp_path)), "--out",
+                    str(tmp_path / "result.json"), *LINE_RUN], runner=judge, out=_Sink())
+
+    assert code == 2 and judge.calls == []

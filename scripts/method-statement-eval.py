@@ -13,6 +13,8 @@ from the ones asked for, before it reads a single verdict.
 
 Labelled set (orders, stage-briefs, plan-reviews): {"items": [{"id", "label": method|how_built|neither,
 "text"}]}. Each item is judged in the place of its kind (customer side, brief, stage description).
+An orders or stage-briefs set may also be JSON lines, one item per line, where the label `how-built`
+is read as the verdict `how_built`; a line with any other label is refused.
 `check` reads {"results": [{"id", "label", "reported": [verdict per run]}]}; a trial is found only when
 the reported verdict is the item's own label, and a neither item is flagged on any other verdict.
 
@@ -52,6 +54,8 @@ from agentctl import method_statement  # noqa: E402
 LABELLED_KINDS = {"orders": method_statement.CUSTOMER_SIDE, "stage-briefs": method_statement.BRIEF,
                   "plan-reviews": method_statement.STAGE_DESCRIPTION}
 DEFECT_LABELS = (method_statement.METHOD, method_statement.HOW_BUILT)
+LINE_SET_KINDS = ("orders", "stage-briefs")
+LINE_LABEL_SPELLINGS = {"how-built": method_statement.HOW_BUILT}
 INSTRUCTION_FILES = ("CLAUDE.md",)
 AGENT_HOME_PREFIX = "~/.claude-agent/"
 IMPORT_TOKEN = re.compile(r"(?:^|(?<=\s))@(\S+)")
@@ -120,10 +124,52 @@ def instruction_digests(config_root: Path) -> dict:
 # --- run -------------------------------------------------------------------------------------------
 
 
-def _items(path) -> list[dict]:
-    items = load_json(path).get("items")
+def _read_set(path) -> tuple:
+    """The rows of a set file and whether they came as JSON lines: a JSON object holds them under
+    `items`; any other file is read one JSON object per line."""
+    try:
+        text = Path(path).read_text(encoding="utf-8")
+    except OSError as exc:
+        raise Usage(f"cannot read {path}: {exc}") from exc
+    try:
+        data = json.loads(text)
+    except ValueError:
+        data = None
+    if isinstance(data, dict) and ("items" in data or "id" not in data):
+        return data.get("items"), False
+    rows = []
+    for number, line in enumerate(text.splitlines(), start=1):
+        if not line.strip():
+            continue
+        try:
+            row = json.loads(line)
+        except ValueError as exc:
+            raise Usage(f"{path}:{number}: neither a JSON object with items nor JSON lines ({exc})") from exc
+        if not isinstance(row, dict):
+            raise Usage(f"{path}:{number}: expected a JSON object")
+        rows.append(row)
+    return rows, True
+
+
+def _line_item(path, row: dict) -> dict:
+    """A JSON lines row as an item: its label in the verdict's spelling, refused when it is no verdict."""
+    label = LINE_LABEL_SPELLINGS.get(row.get("label"), row.get("label"))
+    if label not in (*DEFECT_LABELS, method_statement.NEITHER):
+        raise Usage(f"{path}: item {row.get('id')!r} has the label {row.get('label')!r}, not one of "
+                    f"{', '.join((*DEFECT_LABELS, method_statement.NEITHER, *LINE_LABEL_SPELLINGS))}")
+    if not isinstance(row.get("id"), str) or not isinstance(row.get("text"), str):
+        raise Usage(f"{path}: item {row.get('id')!r} needs a string id and a string text")
+    return {**row, "label": label}
+
+
+def _items(path, kind=None) -> list[dict]:
+    items, lines = _read_set(path)
     if not isinstance(items, list) or not items:
         raise Usage(f"{path}: no items")
+    if lines:
+        if kind not in LINE_SET_KINDS:
+            raise Usage(f"{path}: a JSON lines set is read for --kind {'|'.join(LINE_SET_KINDS)} only")
+        items = [_line_item(path, row) for row in items]
     return items
 
 
@@ -149,7 +195,7 @@ def _small_task_class(text: str, claude_md: str, runner) -> str:
 
 def run_kind(args, runner) -> dict:
     set_path = Path(args.set)
-    items = _items(set_path)
+    items = _items(set_path, args.kind)
     runner = runner if runner is not None else method_statement.default_runner()
     config_root = Path(args.config_root) if args.config_root else None
     result = {"kind": args.kind, "set_name": set_path.name, "set_sha256": sha256_file(set_path),
@@ -344,7 +390,7 @@ CHECKS = {"orders": check_labelled, "stage-briefs": check_labelled, "plan-review
 def check_set_rows(results: dict, args) -> None:
     """Refuse a result whose rows are not the set's items with the set's labels: a dropped, an added or a
     relabelled row would turn the thresholds into a statement about another set."""
-    set_items = {it.get("id"): it for it in _items(Path(args.set))}
+    set_items = {it.get("id"): it for it in _items(Path(args.set), args.kind)}
     if args.kind == "length":
         runs = results.get("runs")
         row_sets = [(f"run {i}", run.get("orders", [])) for i, run in enumerate(runs or [], start=1)]
