@@ -12,7 +12,7 @@ The whole system rests on four ideas. Everything else — every rule, skill, hoo
 
 1. **Difficulty** — the foundational object: *a divergence between a desired state and the actual state.* The agent's universal job is to remove difficulties; every rule and component has a **functional ground**, the specific difficulty it removes. Full concept: [docs/concepts/difficulty.md](docs/concepts/difficulty.md).
 2. **Task** — the form every action takes. Removing a difficulty is framed as a task, classified by weight — **chat**, **small change**, **substantive** — with routing following from the class. Full concept: [docs/concepts/task.md](docs/concepts/task.md).
-3. **Universal manager-actor** — the single executor. The main Claude Code dialog *is* the manager; it resolves a task itself when small, or coordinates specialists when large. One disciplined actor wearing different hats, not a swarm. Full concept: [docs/concepts/manager-actor.md](docs/concepts/manager-actor.md).
+3. **Universal manager-actor** — the single executor. The main dialog *is* the manager; it resolves a task itself when small, or coordinates specialists when large. One disciplined actor wearing different hats, not a swarm. Full concept: [docs/concepts/manager-actor.md](docs/concepts/manager-actor.md).
 4. **Memory** — the means of **accumulating experience in overcoming difficulties.** It closes the learning loop *difficulty → overcame it → recorded how → reused it next time.* Full concept: [docs/concepts/memory-model.md](docs/concepts/memory-model.md).
 
 ### Root + projects
@@ -52,16 +52,16 @@ onboard   # setup-symlinks + readiness check + any machine-local onboard.d/*.sh 
 
 Core already cloned: just `onboard`. On a machine with org-specific workspace storage, a machine-local `onboard.d/` hook mounts storage and wires project configs automatically (see [Multi-project workspaces](docs/operations/setup.md#multi-project-workspaces-optional)). After setup, `claude-task` self-initializes: it probes `onboard.d/` hooks with `--needs-init` and runs `onboard` when initialization is needed (e.g. after a reboot dropped a storage mount).
 
-### Or — let Claude bootstrap itself
+### Or — let the agent bootstrap itself
 
 Nothing to copy. Open Claude Code anywhere and send it the repo URL:
 
 > Look at https://github.com/sthe0/claude-agent-instructions and initialize yourself per the README.
 
-A stock Claude fetches this README, **checks the Requirements above first**, runs the Setup steps (clone, `setup-symlinks.sh`, `doctor.sh`), and reports when it is green — showing what it will run before changing anything, calling out the user↔Core switch explicitly, and finishing by telling you how to start your first task (below). Works in any language you write in.
+A stock agent fetches this README, **checks the Requirements above first**, runs the Setup steps (clone, `setup-symlinks.sh`, `doctor.sh`), and reports when it is green — showing what it will run before changing anything, calling out the user↔Core switch explicitly, and finishing by telling you how to start your first task (below). Works in any language you write in.
 
 <!-- reaper-timer-question -->
-Setup also offers the disk-guard timer (a systemd user timer that runs the pressure reaper every minute). When Claude runs setup without a terminal, nothing is installed silently: Claude puts the question "Install the disk-guard timer? [Y/n]" to the user, with installing as the default, and on a yes runs `install-reaper-timer.sh --tmpdir "$TMPDIR"` from the canonical checkout so the units run landed code (or reruns setup with `--reaper-timer=yes`; `--reaper-timer=no` records a decline). The question installs only the timer.
+Setup also offers the disk-guard timer (a systemd user timer that runs the pressure reaper every minute). When the agent runs setup without a terminal, nothing is installed silently: the agent puts the question "Install the disk-guard timer? [Y/n]" to the user, with installing as the default, and on a yes runs `install-reaper-timer.sh --tmpdir "$TMPDIR"` from the canonical checkout so the units run landed code (or reruns setup with `--reaper-timer=yes`; `--reaper-timer=no` records a decline). The question installs only the timer.
 <!-- /reaper-timer-question -->
 
 ### Equivalent steps
@@ -78,7 +78,7 @@ Core is org-neutral by default — **internal-only** facilities (a company monor
 ~/claude-agent-instructions/scripts/doctor.sh           # expect all [ OK ]
 ```
 
-Git itself needs no special setup — Claude uses `git`/`gh` natively. Org-specific runbooks go in each project's `<project>/.claude/`, never in Core. The opt-in surface and what stays vendor-flavored (and why it's harmless) are in [docs/operations/org-portability.md](docs/operations/org-portability.md).
+Git itself needs no special setup — The agent uses `git`/`gh` natively. Org-specific runbooks go in each project's `<project>/.claude/`, never in Core. The opt-in surface and what stays vendor-flavored (and why it's harmless) are in [docs/operations/org-portability.md](docs/operations/org-portability.md).
 
 ## Getting started — your first task
 

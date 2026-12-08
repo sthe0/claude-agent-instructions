@@ -54,7 +54,7 @@ The token then lives in your OS keychain (encrypted). `setup-symlinks.sh` and `d
 
 ### MCP servers
 
-`apply-mcp-local.sh` registers every server defined in `mcp-local/*.json` (and in an org layer's `mcp-plugins/*.json`) into `$CLAUDE_AGENT_HOME/.claude.json`, the file Claude Code reads user-scope servers from. `setup-symlinks.sh` runs it; re-run it after the one-time login above, since login can rewrite `.claude.json`. `doctor.sh` runs `apply-mcp-local.sh --check` and warns by name about any defined-but-unregistered server.
+`apply-mcp-local.sh` registers every server defined in `mcp-local/*.json` (and in an org layer's `mcp-plugins/*.json`) into `$CLAUDE_AGENT_HOME/.claude.json`, the file the harness reads user-scope servers from. `setup-symlinks.sh` runs it; re-run it after the one-time login above, since login can rewrite `.claude.json`. `doctor.sh` runs `apply-mcp-local.sh --check` and warns by name about any defined-but-unregistered server.
 
 ### Migrating an older in-place install
 

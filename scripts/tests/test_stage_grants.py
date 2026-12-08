@@ -1166,6 +1166,7 @@ SETTINGS_REFERENCE_CLASSIFICATION: dict[str, str] = {
     "install-reminder-hooks.sh": "writer",
     "instruction-sandbox-live.py": "writer",
     "lib/config_root.py": "mention",
+    "lib/declared_home.py": "reader",
     "lib/hook_fragments.py": "reader",
     "lib/hook_parity.py": "reader",
     "lib/hook_wiring.py": "writer",

@@ -83,6 +83,7 @@ from agentctl import tool_contracts  # the one parser of an interpreter call's s
 from lib import shell_tokens
 from lib import project_root
 from lib import opencode_cost  # tokens, cost and models of an OpenCode session, unknown when its store does not give them
+from lib.declared_home import declared_home_admission, declared_refusal  # a user-declared acceptance home
 from lib import host_llm, opencode_spawn  # the host a session is bound to; the OpenCode host's preflight, permission mapping, argv and event stream
 from lib.runtime_models import HOST_CLAUDE, HOST_OPENCODE
 from agentctl import exempt_paths
@@ -923,14 +924,29 @@ def _login_home() -> str:
 CONFIG_ROOT_NAMES = (".claude-agent", ".claude")
 
 
-def _parent_transcripts(session: str) -> "list[Path]":
-    """`session`'s transcripts under the config roots of `_login_home()` — never under
-    a root an env variable names, which the caller may have set."""
+def _parent_transcripts(session: str, extra_roots: "Sequence[str]" = ()) -> "list[Path]":
+    """`session`'s transcripts under the config roots of `_login_home()` and under `extra_roots`
+    (an admitted declared home) — never under a root an env variable names, which the caller
+    may have set."""
     home = _login_home()
+    roots = [Path(home, name) for name in CONFIG_ROOT_NAMES] + [Path(root) for root in extra_roots]
     found: "list[Path]" = []
-    for name in CONFIG_ROOT_NAMES:
-        found.extend(Path(home, name, "projects").glob(f"*/{glob.escape(session)}.jsonl"))
+    for root in roots:
+        found.extend(root.joinpath("projects").glob(f"*/{glob.escape(session)}.jsonl"))
     return found
+
+
+def _declared_home(login_roots: "set[str]", opencode: bool) -> "tuple[str | None, str | None]":
+    """`(home, refusal)` of the declared acceptance home the agent home names: `home` when the
+    spawn guard admits it, `refusal` when the user declared it but it lacks a guard of the
+    login root; both None when the agent home is a login root or is not declared."""
+    home = os.path.realpath(agent_home())
+    if home in login_roots:
+        return None, None
+    login = _login_home()
+    if declared_home_admission(home, login, CONFIG_ROOT_NAMES, opencode):
+        return home, None
+    return None, declared_refusal(home, login, CONFIG_ROOT_NAMES, opencode)
 
 
 def _store_and_home_refusal(login_roots: "set[str]") -> "str | None":
@@ -952,9 +968,13 @@ def config_root_refusal() -> "str | None":
     and the engine a store, that nothing guards. The root check is unconditional; a
     found transcript adds the check that the harness root is the one holding it."""
     session = os.environ.get("CLAUDE_CODE_SESSION_ID", "").strip()
-    transcripts = _parent_transcripts(session) if session else []
-    holders = {os.path.realpath(t.parent.parent.parent) for t in transcripts}
     login_roots = {os.path.realpath(os.path.join(_login_home(), name)) for name in CONFIG_ROOT_NAMES}
+    declared, refusal = _declared_home(login_roots, opencode=False)
+    if refusal:
+        return refusal
+    transcripts = _parent_transcripts(session, [declared] if declared else []) if session else []
+    holders = {os.path.realpath(t.parent.parent.parent) for t in transcripts}
+    login_roots = login_roots | {declared} if declared else login_roots
     harness = os.path.realpath(harness_config_root())
     if harness not in login_roots:
         return f"the child's config root {harness} is none of the login home's config roots ({', '.join(sorted(login_roots))})"
@@ -969,7 +989,11 @@ def opencode_config_root_refusal() -> "str | None":
     home is a scratch directory by construction."""
     if opencode_spawn.in_harness_root():
         return None
-    return _store_and_home_refusal({os.path.realpath(os.path.join(_login_home(), name)) for name in CONFIG_ROOT_NAMES})
+    login_roots = {os.path.realpath(os.path.join(_login_home(), name)) for name in CONFIG_ROOT_NAMES}
+    declared, refusal = _declared_home(login_roots, opencode=True)
+    if refusal:
+        return refusal
+    return _store_and_home_refusal(login_roots | {declared} if declared else login_roots)
 
 
 def starts_in_parent_project(workdir: str, session: "str | None") -> bool:

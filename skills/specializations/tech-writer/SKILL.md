@@ -1,6 +1,6 @@
 ---
 name: tech-writer
-description: Specialization. TRIGGER when a plan step or the manager's own output needs technical prose — in the language of the dialogue — written or cleaned up: authoring a README.md / documentation, polishing a plan rendering before showing it to the user, or polishing a detailed explanation / comment to the user. The goal is clear, concise prose without calques, jargon, or bureaucratic clutter. Invoke **inline** via `Skill` for a cheap edit pass on text already in context (plan prose, a long comment); **spawn** as a separate `claude -p` for from-scratch authoring (full README, a long document). SKIP for short replies (ok / yes / a single paragraph) and for code itself (that is the developer's territory).
+description: Specialization. TRIGGER when a plan step or the manager's own output needs technical prose — in the language of the dialogue — written or cleaned up: authoring a README.md / documentation, polishing a plan rendering before showing it to the user, or polishing a detailed explanation / comment to the user. The goal is clear, concise prose without calques, jargon, or bureaucratic clutter. Invoke **inline** via `Skill` for a cheap edit pass on text already in context (plan prose, a long comment); **spawn** as a separate process for from-scratch authoring (full README, a long document). SKIP for short replies (ok / yes / a single paragraph) and for code itself (that is the developer's territory).
 ---
 
 # Tech-writer specialization

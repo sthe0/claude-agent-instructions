@@ -137,7 +137,7 @@ Use this when working through declaration → investigation → critique in the 
 
 Mechanism: spawn a **fresh manager** through `scripts/spawn-specialist.py --kind manager` — the **empty specialization**: a depth n+1 manager with no role `SKILL.md` and no appended marker protocol. That keeps the full Claude Code built-in system prompt, the same `CLAUDE.md`, the same memory, the same skills, the same subagent infrastructure; only the conversation history is empty. The wrapper also supplies the depth cap, budget ceiling and telemetry that a hand-written `claude -p` would lack.
 
-The escape is **always the empty specialization**, never a role-preloaded process — even when the difficulty arose inside a specialist (e.g. inside a developer `claude -p` process). The whole point of the escape is a fresh perspective without anchors. If the fresh manager determines it needs a specific specialist to resolve the sub-difficulty, it will spawn one itself via the standard spawn template (per its own freshly-built plan).
+The escape is **always the empty specialization**, never a role-preloaded process — even when the difficulty arose inside a specialist (e.g. inside a spawned developer process). The whole point of the escape is a fresh perspective without anchors. If the fresh manager determines it needs a specific specialist to resolve the sub-difficulty, it will spawn one itself via the standard spawn template (per its own freshly-built plan).
 
 Each spawn can itself spawn another (overcome-difficulty escape can recurse) up to the depth cap defined below.
 

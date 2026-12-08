@@ -8,7 +8,7 @@ Before spawning, verify the would-be `AGENT_RECURSION_DEPTH` does not exceed `ma
 
 Choose the budget tier per `~/.claude-agent/config.md` — `budget-medium-usd` is the default for overcome-difficulty escapes; use `budget-large-usd` only when the difficulty likely needs deep exploration.
 
-The escape is the **`manager` kind** of `scripts/spawn-specialist.py`: the empty specialization — a depth n+1 manager with no role `SKILL.md` and no appended marker protocol, so it is a vanilla Claude Code root with your `CLAUDE.md`, memory and skills. Write the brief below to a file (any readable file; `--plan` inlines its text into the child's prompt), then:
+The escape is the **`manager` kind** of `scripts/spawn-specialist.py`: the empty specialization — a depth n+1 manager with no role `SKILL.md` and no appended marker protocol, so it is a vanilla root-manager process with your `CLAUDE.md`, memory and skills. Write the brief below to a file (any readable file; `--plan` inlines its text into the child's prompt), then:
 
 ```bash
 python3 scripts/spawn-specialist.py --kind manager \
