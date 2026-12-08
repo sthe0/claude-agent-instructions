@@ -16,7 +16,7 @@ from __future__ import annotations
 import datetime as dt
 import os
 
-from lib import host_llm, host_stamp
+from lib import hook_wiring, host_llm, host_stamp
 from lib.runtime_models import HOST_CLAUDE, HOST_CURSOR, HOST_OPENCODE, HOSTS
 
 __all__ = [
@@ -86,6 +86,17 @@ def _is_takeover(state, root_session_id: "str | None") -> bool:
     root and keeps the sticky refusal."""
     recorded = [bind.get("root_session_id") for bind in state.host_binds if bind.get("root_session_id")]
     return bool(root_session_id) and bool(recorded) and root_session_id not in recorded and not _is_spawned_child()
+
+
+def hook_wired(basename: str, event: str, tool_name: str) -> bool:
+    """Whether the Core hook `basename` runs for `event` on `tool_name` on the detected host: in
+    the settings chain the session loads, or on OpenCode as the parity-table row the gate bridge
+    runs. Only a definite yes counts; an UNKNOWN settings probe is a no."""
+    if detect_host() == HOST_OPENCODE:
+        from lib import opencode_events
+
+        return opencode_events.core_hook_row_wired(basename, event, tool_name)
+    return getattr(hook_wiring.probe(basename), "status", None) == hook_wiring.WIRED
 
 
 def resolve_host(explicit: "str | None" = None) -> str:

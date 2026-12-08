@@ -419,6 +419,15 @@ def test_empty_parity_table_is_an_error_not_allow_all(tmp_path, monkeypatch, cap
     oe.require_pretool_rows([oe.Row("PreToolUse", None, "s.py", "", 5, "core")])
 
 
+def test_core_hook_row_wired_needs_the_bridge_and_a_parity_row():
+    bridged = {oe.GATE_BRIDGE_ENV: "/opt/opencode-gate-bridge.py"}
+    answer = ("hook-ask-answer-record.py", "PostToolUse", "AskUserQuestion")
+
+    assert oe.core_hook_row_wired(*answer, environ=bridged) is True
+    assert oe.core_hook_row_wired(*answer, environ={}) is False
+    assert oe.core_hook_row_wired("hook-no-such-gate.py", "PostToolUse", "AskUserQuestion", environ=bridged) is False
+
+
 def test_hook_timeout_or_foreign_exit_code_allows_the_call(tmp_path):
     """Deliberate parity with Claude Code's hook protocol: only exit 2 (or a JSON deny) blocks a tool call;
     a hook that times out, or exits with any other non-zero code, is a non-blocking error and the call runs."""

@@ -930,6 +930,16 @@ def rows_for(rows: list[Row], event: str, tool_name: str | None) -> list[Row]:
     return [r for r in rows if r.event == event and r.matches(tool_name)]
 
 
+def core_hook_row_wired(basename: str, event: str, tool_name: str, environ=None) -> bool:
+    """Whether a Core hook runs for ``event`` on ``tool_name`` in this OpenCode session. On the OpenCode
+    host a hook is not in a settings chain, it is a row of the Core parity table the gate bridge runs:
+    the gate shim must point at a bridge, and the table must hold a row for the script."""
+    env = os.environ if environ is None else environ
+    if not env.get(GATE_BRIDGE_ENV):
+        return False
+    return any(os.path.basename(r.script) == basename for r in rows_for(_core_rows(), event, tool_name))
+
+
 class EmptyParityTable(Exception):
     """The Core parity table yields no PreToolUse row for the OpenCode host: an empty table is a broken
     install, and a tool call that no row sees must not pass as allowed."""

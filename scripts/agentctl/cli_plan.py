@@ -467,8 +467,8 @@ def _headless_channel() -> bool:
 def _order_agreement_exemption(state: SessionState) -> str:
     """Why a substantive session is left unarmed for the order-agreement gate, or "" when it
     is armed: the gate needs a user answer the engine can observe, which only an interactive
-    claude host with the answer hook registered, driven by a root session, can supply."""
-    if _arming_host() != runtime_host.HOST_CLAUDE:
+    claude or opencode host with the answer hook wired, driven by a root session, can supply."""
+    if _arming_host() not in (runtime_host.HOST_CLAUDE, runtime_host.HOST_OPENCODE):
         return ORDER_EXEMPT_HOST
     if not gates.answer_hook_registered():
         return ORDER_EXEMPT_HOOK
