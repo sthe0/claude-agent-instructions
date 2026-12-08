@@ -17,6 +17,7 @@ Record only if **all four** apply:
 
 Cite the source where possible (`> verified by: <commit>/<URL>/<conversation>`).
 
+- [YT access granted on whole catalogs only](yt-access-granted-on-catalogs-only.md) — difficulty: a public (scrubbed) artifact written next to raw restricted output can never get its own access grant, since YT access is issued on whole catalogs only. Fact: no per-file grants exist in the access-issuing flow; the public artifact set must occupy its own catalog, disjoint from restricted data, decided at plan time.
 - [Claude Code render-drop (historical, fixed 2026-07-21)](claude-code-drops-pre-tool-call-text.md) — difficulty (now resolved): a deliverable written before a same-turn tool call could be silently dropped from render/transcript on clients up to ~v2.1.211, so the user reacted as if it was never written. Re-measured false on client 2.1.216 (2026-07-21); the render-workaround hooks were retired. Kept as forensic record.
 - [Harness built-in Read dedup](harness-read-dedup.md) — difficulty: tempted to build a re-Read dedup hook / burning tokens on re-Reads. Fact: the harness already returns a "Wasted call" stub for re-Read of an unchanged file (Read or system-reminder), so no hook is needed.
 - [DeepSeek v4 API specifics](deepseek-v4-api.md) — difficulty: need to call DeepSeek v4 without knowing the knobs. Fact: model names (`deepseek-v4-pro`/`deepseek-v4-flash`), thinking-mode via `extra_body`, `reasoning_effort` levels, `openai-agents` SDK pattern.
