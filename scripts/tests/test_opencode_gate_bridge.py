@@ -1678,7 +1678,8 @@ def test_a_call_refused_outside_the_bridge_still_stands_in_the_transcript_after_
         broken = tmp_path / "broken-rows.toml"
         broken.write_text("[[row\n", encoding="utf-8")
         records = _refused_then_text_transcript(tmp_path, "refused: gate-setup", AGENT_GATE_EXTRA_ROWS=str(broken))
-    blocks = [part for record in records for part in record["message"]["content"]]
+    said = [record for record in records if record["type"] != "attachment"]  # the turn end adds its boundary
+    blocks = [part for record in said for part in record["message"]["content"]]
     assert [b["type"] for b in blocks] == ["text", "tool_use"]
     assert blocks[1]["id"] == "c9" and blocks[1]["input"] == {} and blocks[1]["refused"] is True
     assert "VALUE" not in json.dumps(records)
