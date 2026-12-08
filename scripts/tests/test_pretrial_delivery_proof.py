@@ -69,6 +69,14 @@ def _env(tmp_path: Path, cfg: Path, harness: str | None, *, writer_gate: bool) -
         "HOME": str(tmp_path / "fakehome"),
         "CLAUDE_CONFIG_DIR": str(cfg),
         "CLAUDE_AGENT_HOME": str(cfg),
+        # the fresh dict below drops the conftest's process-env isolation
+        # override; an explicit root also skips the scratch check, so the
+        # CLI behaves identically in the hermetic gate's sandbox and ambient.
+        # A sibling of tmp_path (like the conftest's own mktemp root), never
+        # a path under cfg: grants.py refuses every add_dir under the
+        # CLAUDE_AGENT_HOME state root, so the presentations dir must not
+        # resolve there.
+        "AGENTCTL_EVIDENCE_ROOT": str(tmp_path.parent / f"{tmp_path.name}-evidence"),
         "PATH": path_with_arc_stub(str(bin_dir)),
         "AGENTCTL_PLAN_PRESENTATION": "1",
         "AGENTCTL_PLAN_REVIEW": "0",

@@ -16,7 +16,6 @@ import sqlite3
 import subprocess
 import sys
 import tomllib
-import uuid
 from pathlib import Path
 
 import pytest
@@ -562,35 +561,23 @@ def test_p6_state_reads_the_same_record_as_the_e4_lookup(tmp_path, monkeypatch):
 HOOK = SCRIPTS / "hook-ask-answer-record.py"
 SESSION = "e2e-spine"
 
-_SPINE_STATE_HOMES: list[Path] = []
-
-
-@pytest.fixture(scope="module", autouse=True)
-def _spine_state_home_cleanup():
-    """Removes the durable per-run state homes `spine_env` points the engine's
-    evidence at: the durability guard refuses every scratch root and the spine
-    runs under one, so the presentation manifests land under the real home and
-    must not outlive this module's runs."""
-    yield
-    for path in _SPINE_STATE_HOMES:
-        shutil.rmtree(path, ignore_errors=True)
-
-
 def spine_env(tmp_path):
     base = {k: v for k, v in os.environ.items() if not k.startswith(("CLAUDE", "AGENT", "OPENCODE"))}
     config = tmp_path / "config"
     config.mkdir()
-    # $HOME is a scratch tmp_path, so the engine's default evidence root would
-    # resolve under it and be refused by the durability guard. The launcher-
-    # recorded state home is that guard's printed escape for this shape — and
-    # deliberately not $AGENTCTL_EVIDENCE_ROOT, which spine_problems refuses in
-    # a spine run's environment.
-    state_home = Path.home() / ".local" / "state" / f"agentctl-evidence-spine-{uuid.uuid4().hex}"
-    _SPINE_STATE_HOMES.append(state_home)
+    # The scratch override REPLACES the OS-default scratch roots, so the run
+    # behaves identically in the hermetic gate's sandbox (faked $HOME, pytest
+    # basetemp under /tmp) and ambient: every root the engine may derive lives
+    # under tmp_path, which pytest cleans, so no state outlives the module.
+    # The launcher-recorded state home stays a sibling outside the pinned root,
+    # and is still deliberately not $AGENTCTL_EVIDENCE_ROOT, which
+    # spine_problems refuses in a spine run's environment.
+    state_home = tmp_path / "state-home"
     return {**base, "HOME": str(tmp_path), "CLAUDE_CONFIG_DIR": str(config),
             "AGENTCTL_HARNESS_SESSION_ID": SESSION, "AGENTCTL_RUNTIME_HOST": "opencode",
             "AGENT_OPENCODE_HOME": str(tmp_path / "integration"),
             "AGENTCTL_LIVE_JUDGES": "0", **e2e.GATES_OFF,
+            "AGENTCTL_SCRATCH_ROOTS": str(tmp_path / "engine-scratch"),
             "AGENTCTL_LAUNCH_STATE_HOME": str(state_home)}
 
 
