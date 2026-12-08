@@ -8,7 +8,7 @@ grounded_in: [regularity:incremental-repair-review-has-a-nonzero-finding-floor, 
 domain: coordination
 created: 2026-08-25
 last_verified: 2026-08-25
-grounding_judged: 0fe454708e8a5fc7d2e02a539bec1ec8ca47a9e4f19faee8c4fc2685ba20aa7b
+grounding_unjudged: 2026-12-08 judge unavailable
 ---
 
 # A review loop with a non-zero finding floor does not terminate by construction

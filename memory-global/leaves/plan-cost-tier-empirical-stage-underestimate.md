@@ -8,7 +8,7 @@ grounded_in: [regularity:a-stage-bundling-several-independent-units-of-work-cost
 created: 2026-08-25
 last_verified: 2026-11-12
 grounding_override: "The judge cannot verify the given regularities effort-divergence-trigger and agentctl-acceptance-judge-gate, which are system facts read from code; the rule rests on them, so they stay as grounds."
-grounding_judged: cb3c63052c521e2d7b0d24781346674d4327d2baab227dd483a4ec025bcd3977
+grounding_judged: 038b6fc84ac5a59f1bf799c6c4e7083c941fdb66f7bf2fc9ede5fb77fa8b0a7d
 ---
 
 # Plan cost_tier underestimates a multi-slice stage

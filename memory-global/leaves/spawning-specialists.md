@@ -26,9 +26,9 @@ The parent also sees what such a child costs and how its escalation ends ([ADR-0
 
 **What the dispatch Directive tells the parent about a returned run's escalations.** Whatever marker the child returned, the Directive names the escalation records the child filed during the run that dispatch opened (`data.child_escalations_filed`, and a sentence in the detail), each marked adopted or not adopted by the parent session. The list only names; it refuses nothing.
 
-- A record routed against the stage's current norm that the parent has not adopted is **unadopted**. A replan that changes the stage norm (the fields `stage_norm_digest` covers; an estimate-only change does not count) retires an unadopted record, so the root adopts it first when it means to keep it. A replan that leaves those fields unchanged leaves it an orphan, and an orphan blocks `verify-final` until `adopt-escalation --child <sid>` adopts it.
+- A record routed against the stage's current norm that the parent has not adopted is **unadopted**, and it blocks `verify-final` until `adopt-escalation --child <sid>` adopts it, with or without a replan in between. A replan that changes the stage norm (the fields `stage_norm_digest` covers; an estimate-only change does not count) retires an unadopted record, so the root adopts it first when it means to keep it.
 - A record routed against another norm is shown for information only: `adopt-escalation` refuses it and it blocks nothing. (The engine's own text for it is "not adopted by this session"; "for information only" is this leaf's description of that state.)
-- The escalation a dispatch verifies as a norm mismatch is adopted by that dispatch itself (the `norm_mismatch` route) and does not hold the replan. The one refusal is `verify-final`'s, it concerns only named escalations left unadopted, and `adopt-escalation` clears it.
+- The escalation a dispatch verifies as a norm mismatch is adopted by that dispatch itself (the `norm_mismatch` route) and does not hold the replan. The one refusal is `verify-final`'s: every record routed against the stage's current norm and not adopted blocks it, whether or not a returning dispatch named it, and `adopt-escalation` clears it.
 
 ## Handing understanding or planning, and the size of a spawn
 
