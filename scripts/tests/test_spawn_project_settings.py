@@ -366,6 +366,27 @@ def test_declared_home_holding_the_parents_transcript_refuses_another_config_roo
     assert refusal is not None and "holds the parent session's transcript" in refusal and str(accepted) in refusal
 
 
+def _parent_under_prepared_home(tmp_path: Path, monkeypatch, accepted: Path) -> Path:
+    project = _checkout(tmp_path / "proj")
+    folder = accepted / "projects" / MOD._project_dir_name(str(project))
+    folder.mkdir(parents=True)
+    (folder / f"{PARENT_SESSION}.jsonl").write_text(json.dumps({"type": "user", "cwd": str(project)}) + "\n")
+    monkeypatch.setattr(MOD.exempt_paths, "builtin_scratch_roots", lambda: [])
+    return project
+
+
+def test_child_of_a_parent_under_a_declared_home_loads_project_sources(tmp_path, monkeypatch):
+    _, accepted = _acceptance_world(tmp_path, monkeypatch)
+    project = _parent_under_prepared_home(tmp_path, monkeypatch, accepted)
+    assert MOD.user_only_reason(str(project), "not the delivery venue", PARENT_SESSION) is None
+
+
+def test_child_of_a_parent_under_an_undeclared_home_loads_user_settings_only(tmp_path, monkeypatch):
+    _, accepted = _acceptance_world(tmp_path, monkeypatch, declared=False)
+    project = _parent_under_prepared_home(tmp_path, monkeypatch, accepted)
+    assert MOD.user_only_reason(str(project), "not the delivery venue", PARENT_SESSION) == "not the delivery venue"
+
+
 def test_config_root_refusal_refuses_an_undeclared_home_with_the_present_reason(tmp_path, monkeypatch, config_root_check_armed):
     home, accepted = _acceptance_world(tmp_path, monkeypatch, declared=False)
     login_roots = sorted(os.path.realpath(home / name) for name in MOD.CONFIG_ROOT_NAMES)
