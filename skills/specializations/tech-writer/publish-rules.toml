@@ -71,6 +71,11 @@ section = "say"
 number = 7
 fingerprint = "Ground every checkable claim so the reader can verify it themselves"
 status = "judge"
+# Long bodies also reach the judge through the grounding form picker
+# (writer_rules._grounding_candidates): it nominates say-7 when many
+# figure-bearing prose lines sit farther than GROUNDING_WINDOW_LINES from any
+# link or command block -- the shape of a report whose numbers cannot be
+# checked where they are stated. The literals below stay the lexical route.
 literals = ["/home/", "~/"]
 [[rule.patterns]]
 source = '(?<![\w.])/Users/\w'
