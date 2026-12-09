@@ -301,6 +301,34 @@ def test_items_mix_agreed_with_disagreements(ev, work):
     assert code == 1 and "site set" in text
 
 
+def test_items_agreed_draw_and_order_follow_the_seed(ev, work):
+    p = _part(ev, work, 1, "method=2", "how-built=2", "neither=3", judge=Judge(), agreed=3)
+    disagreed = {r["id"] for r in _lines(p["sample"]) if r["label"] == "method"}
+    agreed_draws, disagreements_lead = set(), []
+    for seed in range(1, 7):
+        out = work / f"items-seed-{seed}.json"
+        assert _main(ev, ["items", "--kind", "orders", "--sample", p["sample"], "--runs", p["runs"], "--site-set",
+                          work / "set.jsonl", "--agreed", 3, "--seed", seed, "--out", out])[0] == 0
+        ids = [t["id"] for t in json.loads(out.read_text(encoding="utf-8"))["tasks"]]
+        assert disagreed <= set(ids) and len(ids) == 5
+        agreed_draws.add(frozenset(ids) - disagreed)
+        disagreements_lead.append(set(ids[:2]) == disagreed)
+
+    assert len(agreed_draws) > 1  # which agreed statements are read depends on the seed
+    assert not all(disagreements_lead)  # the order does not put the disagreements first
+
+
+def test_sample_spreads_a_label_over_sources(ev, work):
+    rows = [{"id": f"S-{i}", "source": "b" if i == 6 else "a", "text": f"{WORD['method']} {i}", "label": "method",
+             "reason": "r", "side": "customer", "field": "product"} for i in range(1, 7)]
+    for seed in range(1, 6):
+        d = work / f"skewed-{seed}"
+        d.mkdir()
+        _write_lines(d / "set.jsonl", rows)
+        assert _sample(ev, d, 1, "method=2", seed=seed)[0] == 0
+        assert {r["source"] for r in _lines(d / "sample-1.jsonl")} == {"a", "b"}
+
+
 # --- adjudicate --------------------------------------------------------------------------------------
 
 
