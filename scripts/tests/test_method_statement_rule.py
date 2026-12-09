@@ -865,6 +865,99 @@ def test_a_changed_judge_model_does_not_read_an_old_verdict(tmp_path, monkeypatc
     assert M.judge("use a queue", M.QUESTION, runner=Judge(fail=True), cache=cache)["verdict"] == M.COULD_NOT_READ
 
 
+# --- the site text ---------------------------------------------------------------------------------
+
+PROMPT_OF_149D1E3F = (
+    "You judge one statement of the work against a rule. Answer with one JSON object "
+    '{{"verdict": "method" | "how_built" | "neither" | "could_not_read", "reason": "<one sentence>"}} '
+    "and nothing else.\n\n{rule}\n\nThe statement stands in the place `{place}`.\n\n"
+    "Statement:\n{text}\n"
+)
+
+
+def _prompt_recorder(prompts: list):
+    def runner(argv, timeout=None, stdin=None):
+        prompts.append(stdin)
+        return SimpleNamespace(returncode=0, stdout='{"verdict": "neither", "reason": "stub"}', stderr="",
+                               timed_out=False)
+    return runner
+
+
+def _site_of(prompt: str) -> str | None:
+    found = re.search(r"<<<\n(.*)\n>>>\n", prompt, re.S)
+    return found.group(1) if found else None
+
+
+def test_judge_site_text_in_prompt_block():
+    prompts: list = []
+    long_site = "a" * M.SITE_MAX_CHARS + "TAIL"
+
+    M.judge("keep the weekly report", M.BRIEF, site="the owner reads it on Mondays", runner=_prompt_recorder(prompts))
+    M.judge("keep the weekly report", M.BRIEF, site=long_site, runner=_prompt_recorder(prompts))
+
+    first, cut = prompts
+    head, statement = first.split("Statement:\n", 1)
+    assert _site_of(head) == "the owner reads it on Mondays" and "not to be judged" in head
+    assert statement == "keep the weekly report\n"
+    assert _site_of(cut) == "a" * M.SITE_MAX_CHARS and "TAIL" not in cut
+
+
+def test_judge_without_site_text_prompt_and_key_unchanged():
+    prompts: list = []
+    text, place = "keep the weekly report", M.BRIEF
+
+    M.judge(text, place, runner=_prompt_recorder(prompts))
+    M.judge(text, place, site="  \n", runner=_prompt_recorder(prompts))
+
+    expected = PROMPT_OF_149D1E3F.format(rule=M.RULE_TEXT, place=place, text=text)
+    assert prompts == [expected, expected]
+    assert M.inputs_text(text, place) == json.dumps(
+        {"row": M.defect_row(place), "text": text, "rule": M.RULE_TEXT, "prompt": PROMPT_OF_149D1E3F,
+         "model": M.GJ._JUDGE_MODEL}, sort_keys=True)
+
+
+def test_judge_cache_key_includes_site_text(tmp_path):
+    cache = tmp_path / "cache"
+    M.judge("use a queue", M.QUESTION, site="beside A", runner=Judge(answering(M.METHOD)), cache=cache)
+
+    served = M.judge("use a queue", M.QUESTION, site="beside A", runner=Judge(fail=True), cache=cache)
+    other_site = M.judge("use a queue", M.QUESTION, site="beside B", runner=Judge(fail=True), cache=cache)
+    no_site = M.judge("use a queue", M.QUESTION, runner=Judge(fail=True), cache=cache)
+
+    assert served["verdict"] == M.METHOD
+    assert other_site["verdict"] == no_site["verdict"] == M.COULD_NOT_READ
+
+
+def test_findings_site_is_same_place_and_stage():
+    prompts: list = []
+    statements = [
+        M.Statement("stage 1 material", M.STAGE_DESCRIPTION, "S1 material"),
+        M.Statement("stage 1 done_criterion", M.STAGE_DESCRIPTION, "S1 done"),
+        M.Statement("stage 2 material", M.STAGE_DESCRIPTION, "S2 material"),
+        M.Statement("stage 1 means", M.SUB_PLAN, "S1 means"),
+        M.Statement("customer side step", M.CUSTOMER_SIDE, "C step"),
+        M.Statement("customer side product", M.CUSTOMER_SIDE, "C product"),
+        M.Statement("executor side specifics", M.EXECUTOR_SIDE, "E specifics"),
+    ]
+
+    M.findings(statements, runner=_prompt_recorder(prompts))
+
+    sites = {p.split("Statement:\n", 1)[1].strip(): _site_of(p) for p in prompts}
+    assert sites == {"S1 material": "S1 done", "S1 done": "S1 material", "S2 material": None,
+                     "C step": "C product", "C product": "C step", "E specifics": None}
+
+
+def test_rule_text_names_three_cases():
+    for case in (
+        "A part named as the object the work is to change, or as the material the work is given, is on "
+        "the product's side and is not a way of working",
+        "A restriction the work must respect (what must stay unchanged, what must not be used) is a binding "
+        "condition, not a METHOD",
+        "A thing the task itself is to build is told apart from an existing part the order refers to",
+    ):
+        assert case in M.RULE_TEXT, case
+
+
 # --- a whole-plan pass -----------------------------------------------------------------------------
 
 

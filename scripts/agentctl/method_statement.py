@@ -25,6 +25,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import re
 from dataclasses import dataclass
 
 from . import gates
@@ -73,8 +74,14 @@ RULE_TEXT = (
     "the product as the result the parent needs; what the parent requires of the build is set as a "
     "binding condition beside the text, which is not read as method); on the executor side of an order a "
     "method is a defect and a how-built statement is in place; in a sub-plan (means, method, procedure) "
-    "both are in place, the method there being the executor's own. A statement you cannot read is "
-    "reported as could-not-read, never passed."
+    "both are in place, the method there being the executor's own. Three cases are read the same way "
+    "in every place. A part named as the object the work is to change, or as the material the work is "
+    "given, is on the product's side and is not a way of working: naming it is not a METHOD. A "
+    "restriction the work must respect (what must stay unchanged, what must not be used) is a binding "
+    "condition, not a METHOD. A thing the task itself is to build is told apart from an existing part "
+    "the order refers to: how the new thing is to be made is a HOW-BUILT statement, while naming an "
+    "existing part the work concerns is not. A statement you cannot read is reported as "
+    "could-not-read, never passed."
 )
 
 TYPE_ENTRY_READING = (
@@ -91,6 +98,14 @@ _PROMPT = (
     "and nothing else.\n\n{rule}\n\nThe statement stands in the place `{place}`.\n\n"
     "Statement:\n{text}\n"
 )
+
+# The largest site of the confirmed sets is about 18300 characters; a longer one is cut at its end.
+SITE_MAX_CHARS = 20000
+_SITE_BLOCK = (
+    "The text around the statement where it stands, given only as its context and not to be judged:\n"
+    "<<<\n{site}\n>>>\n\n"
+)
+_STAGE_LABEL = re.compile(r"^stage (\d+) ")
 
 
 @dataclass(frozen=True)
@@ -135,24 +150,37 @@ def defect_row(place: str) -> list[str]:
     return sorted(DEFECT_VERDICTS.get(place, frozenset()))
 
 
-def inputs_text(text: str, place: str) -> str:
+def inputs_text(text: str, place: str, site: str = "") -> str:
     """Everything a stored verdict rests on: the statement, what a verdict means where it stands (the
-    defect row, not the place's name), the rule, the prompt wrapper and the judge model."""
-    return json.dumps({"row": defect_row(place), "text": text, "rule": RULE_TEXT, "prompt": _PROMPT,
-                       "model": GJ._JUDGE_MODEL}, sort_keys=True)
+    defect row, not the place's name), the rule, the prompt wrapper, the judge model and, when there is
+    one, the site text with its block. Without a site the inputs are those of a judge that reads none."""
+    inputs = {"row": defect_row(place), "text": text, "rule": RULE_TEXT, "prompt": _PROMPT,
+              "model": GJ._JUDGE_MODEL}
+    if site:
+        inputs.update(site=site, site_block=_SITE_BLOCK)
+    return json.dumps(inputs, sort_keys=True)
 
 
-def judge(text: str, place: str, *, runner=None, cache=None) -> dict:
-    """`{"verdict", "reason"}` for one statement in one place. A judge that cannot read yields
-    `could_not_read`, a defect, and is not cached."""
-    inputs = inputs_text(text, place)
+def _prompt(text: str, place: str, site: str) -> str:
+    if not site:
+        return _PROMPT.format(rule=RULE_TEXT, place=place, text=text)
+    head, statement, tail = _PROMPT.rpartition("Statement:\n")
+    return (head + _SITE_BLOCK + statement + tail).format(rule=RULE_TEXT, place=place, text=text, site=site)
+
+
+def judge(text: str, place: str, *, site: str = "", runner=None, cache=None) -> dict:
+    """`{"verdict", "reason"}` for one statement in one place, read beside `site`, the text around it
+    (cut at `SITE_MAX_CHARS`). A judge that cannot read yields `could_not_read`, a defect, and is not
+    cached."""
+    site = site[:SITE_MAX_CHARS] if (site or "").strip() else ""
+    inputs = inputs_text(text, place, site)
     digest = hashlib.sha256(inputs.encode("utf-8")).hexdigest()
     cached = GJ._cache_read(cache, digest, inputs)
     if cached is not None:
         return {"verdict": cached["verdict"], "reason": cached.get("reason", "")}
     run = runner if runner is not None else default_runner()
     try:
-        reply = GJ._ask(JUDGE_NAME, _PROMPT.format(rule=RULE_TEXT, place=place, text=text), run, parse_reply)
+        reply = GJ._ask(JUDGE_NAME, _prompt(text, place, site), run, parse_reply)
     except GJ.JudgeUnavailable as exc:
         return {"verdict": COULD_NOT_READ, "reason": str(exc)}
     if reply["verdict"] != COULD_NOT_READ:
@@ -166,15 +194,21 @@ def is_defect(verdict: str, place: str) -> bool:
     return verdict in DEFECT_VERDICTS.get(place, frozenset())
 
 
+def _site_key(statement: Statement) -> tuple:
+    stage = _STAGE_LABEL.match(statement.label)
+    return statement.place, stage.group(1) if stage else None
+
+
 def findings(statements, *, runner=None, cache=None, stop_on_unread=False) -> list[Finding]:
-    """The verdict on every statement that is judged (a blank one and a sub-plan one are not). With
-    `stop_on_unread` the list ends at the first statement the judge could not read: a judge that did not
-    answer once is not asked again."""
+    """The verdict on every statement that is judged (a blank one and a sub-plan one are not), each read
+    beside the other judged statements of its place and, where its label names a stage, of its stage.
+    With `stop_on_unread` the list ends at the first statement the judge could not read: a judge that
+    did not answer once is not asked again."""
+    judged = [s for s in statements if (s.text or "").strip() and s.place != SUB_PLAN]
     out = []
-    for s in statements:
-        if not (s.text or "").strip() or s.place == SUB_PLAN:
-            continue
-        reply = judge(s.text, s.place, runner=runner, cache=cache)
+    for i, s in enumerate(judged):
+        site = "\n\n".join(o.text for j, o in enumerate(judged) if j != i and _site_key(o) == _site_key(s))
+        reply = judge(s.text, s.place, site=site, runner=runner, cache=cache)
         out.append(Finding(s.label, s.place, reply["verdict"], reply["reason"]))
         if stop_on_unread and reply["verdict"] == COULD_NOT_READ:
             break
