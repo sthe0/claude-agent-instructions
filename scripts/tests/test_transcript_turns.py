@@ -13,10 +13,17 @@ provenance. Provenance is cited at each fixture's definition.
 from __future__ import annotations
 
 import json
+import subprocess
+import sys
 from datetime import datetime, timezone
 from pathlib import Path
 
-from lib.transcript_turns import delivered_final_texts, iso_to_epoch, latest_turn_start
+from lib.transcript_turns import (
+    ask_user_question_calls,
+    delivered_final_texts,
+    iso_to_epoch,
+    latest_turn_start,
+)
 
 
 def iso(epoch: float) -> str:
@@ -249,3 +256,94 @@ def test_iso_to_epoch_round_trips():
 
 def test_iso_to_epoch_unparsable_returns_none():
     assert iso_to_epoch("not-a-timestamp") is None
+
+
+# --- streaming (2026-12-09 port) -----------------------------------------------
+#
+# Every transcript scan in this module and in lib/ask_evidence.py streams
+# line-by-line: materializing read_text().splitlines() peaked 6.2 GiB RSS on a
+# 1.1 GiB transcript (measured 2026-12-09) and got resolve killed by the dev-VM
+# cgroup/earlyoom three times. The contract tests above pin the semantics; these
+# pin the two properties only the streaming walk gives: blank/whitespace lines do
+# not break it, and RSS stays bounded on a file far larger than one read block.
+
+
+def test_blank_and_whitespace_lines_do_not_break_the_scans(tmp_path):
+    t = tmp_path / "t.jsonl"
+    t.write_text("\n".join([
+        json.dumps(user_prompt_entry(100.0)),
+        "",
+        "   ",
+        json.dumps(text_only_entry(105.0)),
+        json.dumps(user_prompt_entry(110.0)),
+    ]) + "\n", encoding="utf-8")
+    assert delivered_final_texts(t) == [(REAL_TEXT_ONLY, 105.0)]
+    assert latest_turn_start(t) == 110.0
+    assert ask_user_question_calls(t) == []
+
+
+def test_scans_stay_bounded_on_a_many_block_transcript(tmp_path):
+    """A child process runs the three scans over a ~95 MB transcript and reports
+    its own VmHWM — the peak RSS of its own mm, reset by exec. Not ru_maxrss: that
+    one is task accounting and was measured carrying the pytest worker's own
+    multi-hundred-MiB fixture-build RSS into the fresh child, so it measures the
+    parent, not the scan. Segment shapes: a terminal text closed by a user
+    prompt; an AskUserQuestion turn closed by a queued_command; a trailing open
+    segment that must stay excluded. The fixture is written line-by-line so the
+    worker's own RSS stays flat too."""
+    t = tmp_path / "t.jsonl"
+    with t.open("w", encoding="utf-8") as fh:
+        for entry in (user_prompt_entry(100.0), text_only_entry(105.0)):
+            fh.write(json.dumps(entry) + "\n")
+        for i in range(90_000):
+            fh.write(json.dumps({
+                "type": "user",
+                "message": {"role": "user", "content": [
+                    {"type": "tool_result", "tool_use_id": f"x{i}",
+                     "content": "z" * 900}]},
+                "timestamp": iso(100.0),
+            }) + "\n")
+        for entry in (
+            user_prompt_entry(200.0),
+            {"type": "assistant",
+             "message": {"role": "assistant", "content": [
+                 {"type": "tool_use", "id": "toolu_a", "name": "AskUserQuestion",
+                  "input": {"questions": [
+                      {"question": "q", "options": [{"label": "y"}]}]}}]},
+             "timestamp": iso(205.0)},
+            {"type": "user",
+             "message": {"role": "user", "content": [
+                 {"type": "tool_result", "tool_use_id": "toolu_a",
+                  "content": "ok"}]},
+             "timestamp": iso(206.0)},
+            queued_command_entry(300.0),
+            text_only_entry(310.0, "never delivered (open turn)"),
+        ):
+            fh.write(json.dumps(entry) + "\n")
+    child = "\n".join([
+        "import json, sys",
+        "from pathlib import Path",
+        "sys.path.insert(0, sys.argv[2])",
+        "from lib import transcript_turns as tt",
+        "path = Path(sys.argv[1])",
+        "delivered = tt.delivered_final_texts(path)",
+        "latest = tt.latest_turn_start(path)",
+        "calls = tt.ask_user_question_calls(path)",
+        "hwm_kib = int([l for l in open('/proc/self/status')",
+        "                if l.startswith('VmHWM')][0].split()[1])",
+        "print(json.dumps({",
+        "    'vm_hwm_kib': hwm_kib,",
+        "    'delivered': delivered,",
+        "    'latest': latest,",
+        "    'calls': calls,",
+        "}))",
+    ])
+    out = subprocess.run(
+        [sys.executable, "-c", child, str(t), str(Path(__file__).resolve().parents[1])],
+        capture_output=True, text=True, check=True)
+    payload = json.loads(out.stdout)
+    assert payload["delivered"] == [[REAL_TEXT_ONLY, 105.0]]
+    assert payload["latest"] == 300.0
+    assert payload["calls"] == [
+        [{"questions": [{"question": "q", "options": [{"label": "y"}]}]}, 205.0, True]]
+    assert payload["vm_hwm_kib"] < 96 * 1024
