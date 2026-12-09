@@ -548,10 +548,33 @@ def agentctl_command_keys() -> frozenset:
     return frozenset(live.act_key(verb) for verb in subparsers.choices)
 
 
-def _engine_acts(task_sessions: list, command_keys: "frozenset | None" = None) -> list:
+def _drive_windows(conn, session: str, drive_keys: "frozenset | None" = None) -> list:
+    """The [start, end] ms windows of the session's live drive rows: a drive row spans the whole
+    command that wrote it, its time ending the window and its duration_s, read with the pool's
+    convention (0.0 when absent or non-numeric), opening it."""
+    if conn is None:
+        return []
+    drive_keys = frozenset({live.act_key("drive")}) if drive_keys is None else drive_keys
+    windows = []
+    for source_key, moment, raw in conn.execute(
+            "SELECT source_key, time, fields FROM events WHERE session_id = ? AND provenance = 'live'", (session,)):
+        if live.normalized_source_key(source_key) not in drive_keys:
+            continue
+        end = phases._ms(moment)
+        duration = _fields(raw).get("duration_s")
+        if end is None:
+            continue
+        windows.append([end - (duration if isinstance(duration, (int, float)) else 0.0) * 1000.0, end])
+    return windows
+
+
+def _engine_acts(task_sessions: list, command_keys: "frozenset | None" = None, *,
+                 conn=None, drive_keys: "frozenset | None" = None) -> list:
     """(session, act, ms) of every engine-history command and gate evaluation of the sessions. A
     history entry is a command act when its event names an agentctl verb; the entries a verb logs
-    about its own steps (an attempt, a verdict, a carried review) are not separate acts."""
+    about its own steps (an attempt, a verdict, a carried review) are not separate acts, and a
+    command act whose ts falls inside a live drive row's window (_drive_windows) is a step that
+    drive already performed, not an act of its own. The gate evaluations are always acts."""
     command_keys = agentctl_command_keys() if command_keys is None else command_keys
     acts = []
     for session in task_sessions:
@@ -560,9 +583,13 @@ def _engine_acts(task_sessions: list, command_keys: "frozenset | None" = None) -
         except (OSError, ValueError):
             data = {}
         history = data.get("history") if isinstance(data, dict) else None
+        windows = _drive_windows(conn, session, drive_keys)
         for entry in history if isinstance(history, list) else ():
             if isinstance(entry, dict) and entry.get("event") and live.act_key(entry["event"]) in command_keys:
-                acts.append((session, live.act_key(entry["event"]), phases._ms(entry.get("ts"))))
+                ms = phases._ms(entry.get("ts"))
+                if any(ms is not None and w[0] <= ms <= w[1] for w in windows):
+                    continue
+                acts.append((session, live.act_key(entry["event"]), ms))
     for row in _read_jsonl(config_root.agentctl_gate_log()):
         if row.get("session") in task_sessions and row.get("gate"):
             acts.append((row["session"], f"gate:{row['gate']}", phases._ms(row.get("ts"))))
@@ -638,7 +665,7 @@ def check_events(conn, task_id: str, window: "dict | None" = None, command_keys:
     slack = EVENT_MATCH_SLACK_S * 1000.0
     missing, excused, lost, before_emitter, known, matched = [], [], [], [], [], 0
     acts = [(session, live.normalized_source_key(source_key), ms) for session, source_key, ms
-            in sorted(_engine_acts(task_sessions, command_keys), key=lambda a: a[2] or 0)]
+            in sorted(_engine_acts(task_sessions, command_keys, conn=conn), key=lambda a: a[2] or 0)]
     unused = list(known_losses or ())
     for loss in unused:
         if not any(_known_loss_for([loss], *act) for act in acts):

@@ -211,6 +211,22 @@ def test_stored_rows_of_either_spelling_read_without_rebuild(world):
     assert {r[0] for r in query("SELECT source_key FROM events WHERE kind = 'command'")} == before
 
 
+# --- a live drive row covers the step acts of its window ------------------------------------------
+
+def test_check_events_skips_acts_covered_by_a_drive_row(world):
+    acts_task(world,
+              [{"event": "partition", "ts": at(10)},
+               {"event": "partition", "ts": at(11.5)}],
+              [(12.0, "cli:drive")])
+    conn = open_test_record()
+    try:
+        result = report.check_events(conn, "t1", command_keys=frozenset({"cli:partition"}))
+    finally:
+        conn.close()
+    assert [a["time_ms"] for a in result["missing"]] == [(EPOCH_2026 + 10) * 1000], \
+        "the act inside the drive row's window is that drive's step, not a separate act; the act outside every window remains one"
+
+
 # --- judge usage ---------------------------------------------------------------------------------
 
 ENVELOPE = {"type": "result", "result": "VERDICT: pass", "total_cost_usd": 0.01,
