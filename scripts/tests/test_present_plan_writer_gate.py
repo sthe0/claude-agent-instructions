@@ -82,7 +82,8 @@ def _transcript(roots: Path, sid: str, *lines: str) -> Path:
 
 def _present(store, sid, rendering, kind="essence", **extra):
     return cli.cmd_present_plan(
-        ns(session=sid, kind=kind, rendering_file=rendering, emit_skeleton=False, **extra),
+        ns(session=sid, kind=kind, rendering_file=rendering, emit_skeleton=False,
+           blocks="verbatim", **extra),
         store=store,
     )
 

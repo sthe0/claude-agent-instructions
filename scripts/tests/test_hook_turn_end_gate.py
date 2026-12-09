@@ -762,6 +762,27 @@ def test_resolution_silent_when_ask_emitted_this_turn(tmp_path, isolated_state, 
     assert _mod.decide({"transcript_path": str(t), "stop_hook_active": False, "session_id": "s1"}) is None
 
 
+def _refused_ask_line() -> dict:
+    line = _assistant_tool_use_line("AskUserQuestion", {})
+    line["message"]["content"][0]["refused"] = True
+    return line
+
+
+def test_resolution_fires_when_the_only_ask_was_refused(tmp_path, isolated_state, monkeypatch):
+    _patch_state(monkeypatch, _FakeState())
+    t = _write_transcript(tmp_path, [
+        _user_line("add a parser for the config file"),
+        _refused_ask_line(),
+    ])
+    out = _mod.decide({"transcript_path": str(t), "stop_hook_active": False, "session_id": "s1"})
+    assert out is not None and out["decision"] == "block" and "resolution gate" in out["reason"]
+
+
+def test_invocations_skip_a_refused_call_and_keep_an_ordinary_one():
+    assert _mod._invocations_in(_refused_ask_line()["message"]) == set()
+    assert _mod._invocations_in(_assistant_tool_use_line("AskUserQuestion", {})["message"]) == {"AskUserQuestion"}
+
+
 def test_resolution_silent_when_backgrounded_sleep_armed(tmp_path, isolated_state, monkeypatch):
     # C2 regression pin: a backgrounded `sleep` is the delivery-split timer, so the
     # turn IS seeking closure on the next turn — the guardian must stay silent.

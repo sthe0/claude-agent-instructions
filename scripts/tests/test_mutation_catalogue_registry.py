@@ -80,6 +80,7 @@ EXEMPT = {
     "telemetry_mutation_control.py": "runs its own mutants and does not report rewritten files or killing tests",
     "claude_recover_mutants.py": "a mutant list read by its test, not a catalogue module with a control",
     "order_agreement_mutants.py": "a mutant list read by its test, not a catalogue module with a control",
+    "presentation_mutants.py": "a mutant list read by its control module (presentation_mutation_control.py), not a catalogue module with a control",
     "plan_dashboard_mutations.py": "a mutant list read by its test, not a catalogue module with a control",
     "time_profile_mutants.py": "a mutant list read by its test, not a catalogue module with a control",
     "test_claude_recover_mutants.py": "an in-suite test file",

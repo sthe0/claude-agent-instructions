@@ -1,6 +1,6 @@
 # Versioned settings base
 
-`base.json` is the **machine-independent, policy-grade** slice of Claude Code's
+`base.json` is the **machine-independent, policy-grade** slice of the harness's
 `~/.claude-agent/settings.json`: the read-only `permissions.allow` allowlist (the
 mechanical form of `CLAUDE.md` § Acting without asking carve-out #1), the
 default permission mode (`permissions.defaultMode`), plus the universal `env`

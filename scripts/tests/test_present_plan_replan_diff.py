@@ -230,7 +230,7 @@ def test_essence_and_replan_diff_receipts_coexist_independently(
         tmp_path, "Essence.\n" + _grants_block(plan), name="essence.txt")
     d_essence = cli.cmd_present_plan(
         ns(session=sid, kind="essence", plan=None, rendering_file=essence_rendering,
-           emit_skeleton=False),
+           emit_skeleton=False, blocks="verbatim"),
         store=store,
     )
     assert d_essence.ok is True, d_essence.detail
@@ -260,7 +260,7 @@ def test_confirm_delivery_replan_diff_not_satisfied_by_essence_receipt(
     rendering = _write_rendering(tmp_path, "Essence.\n" + _grants_block(plan))
     d_present = cli.cmd_present_plan(
         ns(session=sid, kind="essence", plan=None, rendering_file=rendering,
-           emit_skeleton=False),
+           emit_skeleton=False, blocks="verbatim"),
         store=store,
     )
     assert d_present.ok is True, d_present.detail

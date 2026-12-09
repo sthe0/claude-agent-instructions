@@ -4198,6 +4198,67 @@ def _branch_hash_part(by_stage: dict) -> str:
     return repr(part) if part else ""
 
 
+def replan_changed_stages(old: "PlanDoc", new: "PlanDoc") -> tuple[set, set]:
+    """`(changed, grown)` stage-index sets for a replan of `new` against `old` —
+    the delta presentation's changed-set. A stage counts as CHANGED when its
+    `_structural_signature` tuple differs, when it is new (no index on the old
+    side), or when its effective grant set grew — the per-stage form of
+    `_grants_grew`, so a stage whose signature is byte-identical but whose
+    DERIVED grants widened (a rewritten verify_command, an added
+    output_artifact) is never folded into 'unchanged'. `grown` is the
+    grants-grown subset of `changed`, surfaced at pointer granularity in the
+    delta's grants manifest. Both maps are derived against `new`'s OWN venue,
+    for the same reason `_grants_grew` states: DR-E bakes the venue into its
+    rule literal, so per-venue derivation would read a relocation as growth."""
+    old_sig = _structural_signature(old)["stages"]
+    new_sig = _structural_signature(new)["stages"]
+    shared_venue = _venue_for(new)
+    head = _remote_head_for(old, new, venue=shared_venue)
+    old_eff = _effective_by_stage(old, venue=shared_venue, head=head)
+    new_eff = _effective_by_stage(new, venue=shared_venue, head=head)
+    changed: set = set()
+    grown: set = set()
+    for s in new.stages:
+        idx = s.index
+        if idx not in old_sig or old_sig[idx] != new_sig[idx]:
+            changed.add(idx)
+            continue
+        old_g = old_eff.get(idx, StageGrants())
+        new_g = new_eff[idx]
+        if new_g.effective_resources() - old_g.effective_resources():
+            changed.add(idx)
+            grown.add(idx)
+            continue
+        new_rules, new_dirs = new_g.effective_tuple()
+        old_rules, old_dirs = old_g.effective_tuple()
+        if (new_rules - old_rules) or (new_dirs - old_dirs):
+            changed.add(idx)
+            grown.add(idx)
+    return changed, grown
+
+
+def grants_delta_entries(old: "PlanDoc", new: "PlanDoc", grown: set) -> dict:
+    """`{stages: [{index, title, allow, dirs}]}` — the ADDED rules and add_dirs of
+    each grants-grown stage, the pointer-granularity payload the delta's grants
+    manifest carries in its grants-delta section. Entries are sorted for byte
+    determinism; a grown stage with no textual addition (a resources-only growth)
+    renders an empty `allow`/`dirs` pair and is still named by its stage line."""
+    shared_venue = _venue_for(new)
+    head = _remote_head_for(old, new, venue=shared_venue)
+    old_eff = _effective_by_stage(old, venue=shared_venue, head=head)
+    new_eff = _effective_by_stage(new, venue=shared_venue, head=head)
+    titles = {s.index: s.title for s in new.stages}
+    stages = []
+    for idx in sorted(grown):
+        old_g = old_eff.get(idx, StageGrants())
+        new_rules, new_dirs = new_eff[idx].effective_tuple()
+        old_rules, old_dirs = old_g.effective_tuple()
+        stages.append({"index": idx, "title": titles.get(idx, ""),
+                       "allow": sorted(new_rules - old_rules),
+                       "dirs": sorted(new_dirs - old_dirs)})
+    return {"stages": stages}
+
+
 def _grants_grew(old: PlanDoc, new: PlanDoc, *, relax_verify_identity: bool = False) -> bool:
     """Whether any stage's EFFECTIVE (declared+derived) grant set grew from `old` to
     `new` — a strictly wider Bash/Edit rule set, or a strictly wider set of add_dirs.

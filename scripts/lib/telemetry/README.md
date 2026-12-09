@@ -109,11 +109,15 @@ connection sets `PRAGMA wal_autocheckpoint` to `store.WAL_AUTOCHECKPOINT_PAGES` 
 in-COMMIT pass is off, and the pragma carries the constant, so no connection falls back to
 SQLite's default), and the checkpoint runner (`store.CheckpointRunner`, started by every
 sync and retry) runs `PRAGMA wal_checkpoint(PASSIVE)` on a connection of its own, outside
-every write transaction, at least once per `store.CHECKPOINT_PERIOD_S` (1 s) while a sync
-runs and once more when it stops — so a pass cannot stretch a hold at all, and the WAL is
-still bounded: the backlog a sync's writes leave is copied into the record within the
-period after they end. Each `sync.end` carries `checkpoint_passes`, the passes the runner
-made (at least one on a healthy record).
+every write transaction, at least once per `store.CHECKPOINT_PERIOD_S` (10 s since PR 13)
+while a sync runs and once more when it stops — so a pass cannot stretch a hold at the lock
+level, and the WAL is still bounded: the backlog a sync's writes leave is copied into the
+record within the period after they end. PR 13 paces the runner because a pass shares the
+disk with the sync writing concurrently: at the lock level a pass never takes the write
+lock, but its page I/O and the sync's COMMIT fsyncs serialize on the disk — the disk-I/O
+coupling the pacing bounds (no multi-second pass I/O inside a sync's write phase). Each
+`sync.end` carries `checkpoint_passes`, the passes the runner made (at least one on a
+healthy record).
 
 **Export, merge and round trip** (`portability.py`). `telemetry.py export --out F [--with-text]`
 writes a gzip JSON-lines file, created 0600, from the record opened read-only: a header (origin,

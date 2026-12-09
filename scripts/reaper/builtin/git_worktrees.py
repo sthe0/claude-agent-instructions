@@ -21,6 +21,33 @@ the first (the main checkout). Two kinds of removal candidate:
             `<iso-time> <branch> <sha> <path>` is appended to
             <dead-letter dir>/reaped-branches.log, then the worktree goes, and only
             then `git branch -D` runs.
+  unlanded  the opt-in kind (`git-worktrees-unlanded = true` in the machine's
+            opt-in.toml, off by default; `[params.git-worktrees-unlanded]
+            floor_days`, default 60): a branch worktree with commits origin lacks
+            is removed only when it is unowned and unheld, its whole tree is idle
+            past the floor by the newest mtime outside `.git` and the regenerable
+            caches, it holds no uncommitted and no untracked file, its ignored
+            files are only those caches, no mount point and no nested git entry
+            sits inside it, and no probe errored. Its local branch is preserved:
+            this kind never runs `git branch -D`, so the branch still points at
+            the same commit after the worktree is gone. Any probe error keeps it.
+
+The unlanded kind consults `<agent home>/reaper/worktree-overrides.toml` (resolved
+through ``lib/config_root.py``) before the rule: an `[[override]]` row with ``keep``
+is honoured from then on, ``allow_below_floor`` and ``allow_ignored`` widen exactly
+the named checks for that path, and ``allow_publish`` enables the publication
+option; the file's top-level ``secrets_check_command`` is the machine seam for the
+committed-secrets gate of ``publish()``.
+
+``publish(worktree, ctx)`` is the supervised pass's publication step, never called
+by a throttled pass: it commits the uncommitted edits (modified and untracked
+files, never ignored), runs the pre-push gates over the outgoing range (org
+neutrality always, the secrets seam when configured — unset or failing refuses),
+pushes ``refs/heads/<branch>:refs/heads/backup/<branch>`` and reads the ref back;
+it returns the row fields only when the remote ref equals the local head.
+``worktree_detail(path, ctx)`` and ``apply_answer(path, answer, ctx)`` carry the
+same rule set to ``scripts/worktree-pass.py``, the thin supervised CLI; no timer is
+added anywhere.
 
 Removal is never forced: git itself refuses a worktree that turned dirty since the
 scan, and the runner keeps it.
@@ -45,17 +72,21 @@ successful push updates `refs/remotes/origin/<b>`, which is what makes a rerun a
 from __future__ import annotations
 
 import dataclasses
+import fnmatch
 import json
 import os
+import shlex
 import signal
 import subprocess
 import sys
+import tomllib
 from dataclasses import dataclass
 from datetime import datetime, timezone
 from pathlib import Path
 
 from lib import config_root
-from reaper.contract import KEEP, REMOVE, ReapContext, Verdict
+from reaper import liveness, opt_in
+from reaper.contract import KEEP, REMOVE, ReapContext, RemovalRefused, Verdict
 
 NAME = "git-worktrees"
 THROTTLE_HOURS = 24.0
@@ -64,6 +95,7 @@ REPORT_AGE_HOURS = 7 * 24.0
 GIT_TIMEOUT_S = 10
 PUSH_TIMEOUT_S = 60
 CHECK_TIMEOUT_S = 30
+DU_TIMEOUT_S = 30
 SSH_CONNECT_TIMEOUT_S = 10
 TRUNK_REF = "origin/main"
 MAIN_BRANCH_REF = "refs/heads/main"
@@ -71,6 +103,16 @@ REAPED_BRANCHES_LOG = "reaped-branches.log"
 BACKUP_LOG = "branch-backup.jsonl"
 CHECKER_RELPATH = "scripts/check-org-neutral.py"
 UNBACKED_TAG = "unbacked"
+
+UNLANDED_OPT_IN = "git-worktrees-unlanded"
+UNLANDED_FLOOR_DAYS = 60
+FLOOR_KEY = "floor_days"
+OVERRIDES_NAME = "worktree-overrides.toml"
+SECRETS_KEY = "secrets_check_command"
+BACKUP_REF_PREFIX = "refs/heads/backup/"
+CACHE_DIR_NAMES = frozenset({"__pycache__", ".pytest_cache"})
+CACHE_FILE_GLOBS = ("*.pyc",)
+PUBLISH_COMMIT_MESSAGE = "worktree-pass: publication commit before the backup push"
 
 REPO_ROOT = str(Path(__file__).resolve().parents[3])
 _RUNNER_CHECKOUT = REPO_ROOT
@@ -199,15 +241,260 @@ def _holds_current_process(path: str) -> bool:
     )
 
 
+# ── the unlanded kind (opt-in) ─────────────────────────────────────────────
+
+def unlanded_enabled() -> bool:
+    """The machine opt-in for the unlanded kind (the boolean key, nothing else, means on)."""
+    return opt_in.enabled(UNLANDED_OPT_IN)
+
+
+def unlanded_floor_days() -> int:
+    """The idle floor in days: ``[params.git-worktrees-unlanded] floor_days``, default 60."""
+    value = opt_in.params(UNLANDED_OPT_IN).get(FLOOR_KEY)
+    if isinstance(value, bool) or not isinstance(value, int) or value < 1:
+        return UNLANDED_FLOOR_DAYS
+    return value
+
+
+def overrides_path() -> Path:
+    return config_root.agent_home() / "reaper" / OVERRIDES_NAME
+
+
+@dataclass(frozen=True)
+class Override:
+    path: str
+    keep: bool = False
+    keep_reason: str = ""
+    allow_publish: bool = False
+    allow_below_floor: bool = False
+    allow_ignored: bool = False
+
+
+def load_overrides() -> "dict[str, Override]":
+    """``[[override]]`` rows of worktree-overrides.toml keyed by normalized absolute path;
+    a missing or malformed file, and a row without an absolute ``path``, are skipped."""
+    try:
+        with open(overrides_path(), "rb") as handle:
+            doc = tomllib.load(handle)
+    except (OSError, ValueError):
+        return {}
+    out: "dict[str, Override]" = {}
+    for row in doc.get("override", []) or []:
+        if not isinstance(row, dict):
+            continue
+        path = row.get("path")
+        if not isinstance(path, str) or not os.path.isabs(path):
+            continue
+        reason = row.get("keep_reason")
+        out[os.path.normpath(path)] = Override(
+            path=os.path.normpath(path),
+            keep=row.get("keep") is True,
+            keep_reason=reason if isinstance(reason, str) else "",
+            allow_publish=row.get("allow_publish") is True,
+            allow_below_floor=row.get("allow_below_floor") is True,
+            allow_ignored=row.get("allow_ignored") is True,
+        )
+    return out
+
+
+def _override_for(path: str) -> "Override | None":
+    """The override row for ``path``, tried by its normalized spelling and its real one."""
+    try:
+        overrides = load_overrides()
+    except Exception:
+        return None
+    real = os.path.realpath(path)
+    for key in (os.path.normpath(path), real, os.path.normpath(real)):
+        if key in overrides:
+            return overrides[key]
+    return None
+
+
+def secrets_check_command() -> "str | None":
+    """The machine seam for the committed-secrets gate (the overrides file's top-level
+    key); None when the file or the key is absent or empty."""
+    try:
+        with open(overrides_path(), "rb") as handle:
+            doc = tomllib.load(handle)
+    except (OSError, ValueError):
+        return None
+    command = doc.get(SECRETS_KEY)
+    return command if isinstance(command, str) and command.strip() else None
+
+
+@dataclass
+class StatusInventory:
+    uncommitted: "list[str]"
+    untracked: "list[str]"
+    ignored: "list[str]"  # the non-regenerable ignored entries only
+
+
+def _is_cache_file(name: str) -> bool:
+    return any(fnmatch.fnmatch(name, pattern) for pattern in CACHE_FILE_GLOBS)
+
+
+def _is_regenerable(relative: str) -> bool:
+    """An ignored path is regenerable when its basename matches a cache glob or it sits
+    inside a cache directory (fnmatch, no regex)."""
+    parts = relative.split("/")
+    if any(part in CACHE_DIR_NAMES for part in parts):
+        return True
+    return _is_cache_file(parts[-1])
+
+
+def status_inventory(path: str) -> "StatusInventory | None":
+    """Uncommitted, untracked and non-cache ignored entries of one worktree; None when git
+    cannot answer. Untracked files count (``--untracked-files=all``), ignored entries are
+    listed with ``--ignored=matching`` and only the non-regenerable ones are kept."""
+    out = _git(path, "status", "--porcelain", "-z", "--untracked-files=all",
+               "--ignored=matching")
+    if out.returncode != 0:
+        return None
+    uncommitted: "list[str]" = []
+    untracked: "list[str]" = []
+    ignored: "list[str]" = []
+    for record in out.stdout.split("\x00"):
+        if len(record) < 4:
+            continue
+        code, name = record[:2], record[3:]
+        if code == "!!":
+            if not _is_regenerable(name):
+                ignored.append(name)
+        elif code == "??":
+            untracked.append(name)
+        else:
+            uncommitted.append(name)
+    return StatusInventory(uncommitted, untracked, ignored)
+
+
+@dataclass
+class TreeFacts:
+    newest_mtime: float
+    mount_inside: "str | None"
+    nested_git: "str | None"
+
+
+def _st_dev(path: str) -> "int | None":
+    """The device of one path (lstat); the seam a test plants a differing value through,
+    so the mount clause is provable without a real mount."""
+    try:
+        return os.lstat(path).st_dev
+    except OSError:
+        return None
+
+
+def walk_facts(root: str) -> TreeFacts:
+    """The unlanded kind's idle clock and its mount/nested-git findings for one tree.
+
+    ``newest_mtime`` is the newest mtime among the worktree's own entries outside ``.git``
+    (its own pointer at the root) and the regenerable caches — a cache directory is still
+    walked (a mount or nested git inside it is found) but its entries never tick the clock.
+    ``mount_inside`` is the first entry on another device than the root (a mount, never
+    entered); ``nested_git`` the first ``.git`` entry below the root. lstat only, one
+    filesystem, no symlink followed. Raises OSError when the tree cannot be read in full.
+    """
+    root_dev = _st_dev(root)
+    newest = os.lstat(root).st_mtime
+    mount: "str | None" = None
+    nested: "str | None" = None
+    stack: "list[tuple[str, bool]]" = [(root, True)]
+    while stack:
+        current, counts = stack.pop()
+        with os.scandir(current) as entries:
+            for entry in entries:
+                full = os.path.join(current, entry.name)
+                st = entry.stat(follow_symlinks=False)
+                dev = _st_dev(full)
+                if root_dev is not None and dev is not None and dev != root_dev:
+                    mount = mount or full
+                    continue  # never enter a mount
+                if entry.name == ".git" and current == root:
+                    continue  # the worktree's own pointer
+                if entry.is_dir(follow_symlinks=False):
+                    if entry.name == ".git":
+                        nested = nested or full  # a nested repository's store
+                        continue
+                    stack.append((full, counts and entry.name not in CACHE_DIR_NAMES))
+                    continue
+                if entry.name == ".git":
+                    nested = nested or full  # a nested worktree's pointer file
+                    continue
+                if counts and not _is_cache_file(entry.name):
+                    newest = max(newest, st.st_mtime)
+    return TreeFacts(newest, mount, nested)
+
+
+def _clip(names: "list[str]", limit: int = 5) -> str:
+    shown = ", ".join(names[:limit])
+    return shown + (f" (+{len(names) - limit} more)" if len(names) > limit else "")
+
+
+def _judge_unlanded(
+    wt: WorktreeInfo, ctx: ReapContext, repo: str, ahead: int, stale_for_report: bool,
+) -> Verdict:
+    """The opt-in unlanded kind: REMOVE only when every clause holds, else a keep that
+    names what failed. The overrides file is consulted before the rule."""
+    override = _override_for(wt.path)
+    if override is not None and override.keep:
+        return Verdict(wt.path, KEEP, override.keep_reason or "kept by override",
+                       report=stale_for_report)
+    answers = liveness.path_holders([wt.path], ctx)
+    answer = answers.get(wt.path)
+    if answer is None or answer.status != liveness.FREE_STATUS:
+        detail = answer.detail if answer is not None else "holder unknown"
+        return Verdict(wt.path, KEEP, f"unlanded {ahead}, held ({detail})", report=stale_for_report)
+    try:
+        facts = walk_facts(wt.path)
+    except OSError as exc:
+        return Verdict(wt.path, KEEP, f"unlanded {ahead}, error: {exc}", report=stale_for_report)
+    idle_days = max(0.0, (ctx.now - facts.newest_mtime) / 86400.0)
+    floor = unlanded_floor_days()
+    if idle_days < floor and not (override is not None and override.allow_below_floor):
+        return Verdict(
+            wt.path, KEEP,
+            f"unlanded {ahead}, idle {idle_days:.1f}d under the {floor}d floor",
+            report=stale_for_report)
+    inventory = status_inventory(wt.path)
+    if inventory is None:
+        return Verdict(wt.path, KEEP, f"unlanded {ahead}, error: git status unreadable",
+                       report=stale_for_report)
+    if inventory.uncommitted or inventory.untracked:
+        return Verdict(
+            wt.path, KEEP,
+            f"unlanded {ahead}, dirty: uncommitted [{_clip(inventory.uncommitted)}], "
+            f"untracked [{_clip(inventory.untracked)}]",
+            report=stale_for_report)
+    if inventory.ignored and not (override is not None and override.allow_ignored):
+        return Verdict(wt.path, KEEP,
+                       f"unlanded {ahead}, ignored non-cache [{_clip(inventory.ignored)}]",
+                       report=stale_for_report)
+    if facts.mount_inside is not None:
+        return Verdict(wt.path, KEEP,
+                       f"unlanded {ahead}, mount inside: {facts.mount_inside} (never sized)",
+                       report=stale_for_report)
+    if facts.nested_git is not None:
+        return Verdict(wt.path, KEEP,
+                       f"unlanded {ahead}, nested git: {facts.nested_git}",
+                       report=stale_for_report)
+    return Verdict(
+        wt.path, REMOVE,
+        f"unlanded {ahead}, clean, idle {idle_days:.0f}d past floor, unowned; branch preserved")
+
+
 def _evaluate_branch(wt: WorktreeInfo, ctx: ReapContext, repo: str, age_h: float) -> Verdict:
     if age_h < MIN_AGE_HOURS:
         return Verdict(wt.path, KEEP, f"fresh ({age_h:.1f}h < {MIN_AGE_HOURS:.0f}h floor)")
+    override = _override_for(wt.path)
+    if override is not None and override.keep:
+        return Verdict(wt.path, KEEP, override.keep_reason or "kept by override")
     if ctx.owned_path(wt.path):
         return Verdict(wt.path, KEEP, "owned by a live/heartbeated session")
     stale_for_report = age_h >= REPORT_AGE_HOURS
+    ahead = unlanded_count(repo, wt.branch)
+    if ahead and unlanded_enabled():
+        return _judge_unlanded(wt, ctx, repo, ahead, stale_for_report)
     if is_dirty(wt.path):
         return Verdict(wt.path, KEEP, "dirty", report=stale_for_report)
-    ahead = unlanded_count(repo, wt.branch)
     if ahead:
         return Verdict(wt.path, KEEP, f"unlanded {ahead}", report=stale_for_report)
     return Verdict(wt.path, REMOVE, "landed branch worktree, stale, unowned, clean")
@@ -301,10 +588,15 @@ def _record_reaped_branch(ctx: ReapContext, branch: str, sha: str, path: str) ->
         handle.write(f"{stamp} {branch} {sha} {path}\n")
 
 
+def _find_entry(path: str, entries: "list[WorktreeInfo]") -> "WorktreeInfo | None":
+    """The linked-worktree entry of ``path`` (realpath on both sides), else None."""
+    real = os.path.realpath(path)
+    return next((e for e in entries[1:] if os.path.realpath(e.path) == real), None)
+
+
 def remove(path: str, ctx: ReapContext) -> None:
     entries = list_worktrees()
-    real = os.path.realpath(path)
-    entry = next((e for e in entries[1:] if os.path.realpath(e.path) == real), None)
+    entry = _find_entry(path, entries)
     if entry is None:
         raise RuntimeError(f"{path} is not a linked worktree")
     if entry.branch == MAIN_BRANCH_REF:
@@ -312,11 +604,29 @@ def remove(path: str, ctx: ReapContext) -> None:
     repo = entries[0].path
     branch = _short(entry.branch) if entry.branch else None
     if branch:
+        ahead = unlanded_count(repo, entry.branch)
+        if ahead:
+            _remove_unlanded(entry, ctx, repo, branch, ahead)
+            return
         _record_reaped_branch(ctx, branch, entry.head, entry.path)
     # Unforced on purpose: git itself refuses a worktree that turned dirty since the scan.
     _git_checked(repo, "worktree", "remove", entry.path)
     if branch:
         _git_checked(repo, "branch", "-D", branch)
+
+
+def _remove_unlanded(
+    entry: WorktreeInfo, ctx: ReapContext, repo: str, branch: str, ahead: int,
+) -> None:
+    """The unlanded kind: re-judged under the machine opt-in, removed unforced, the local
+    branch preserved — ``git branch -D`` never runs on this path, so the branch still
+    points at the same commit after the worktree is gone."""
+    if not unlanded_enabled():
+        raise RemovalRefused(f"opt-in `{UNLANDED_OPT_IN}` is off; branch preserved")
+    verdict = _judge_unlanded(entry, ctx, repo, ahead, True)
+    if verdict.action != REMOVE:
+        raise RemovalRefused(verdict.reason)
+    _git_checked(repo, "worktree", "remove", entry.path)
 
 
 @dataclass
@@ -507,6 +817,279 @@ def backup_push(
             _append_backup_log(log_path, ctx, item, outcome, detail)
         lines.append(_report_line(outcome, item, detail))
     return lines
+
+
+# ── the supervised pass: publication, detail listing, recorded answers ─────
+
+def _push_refspec(repo: str, refspec: str) -> "tuple[str, str]":
+    """A plain (never forced) push of ``refspec`` to origin; bounded and non-interactive."""
+    try:
+        out = _run_bounded(["git", "-C", repo, "push", "origin", refspec],
+                           push_env(repo), PUSH_TIMEOUT_S)
+    except subprocess.TimeoutExpired:
+        return "timeout", f"push exceeded {PUSH_TIMEOUT_S}s"
+    if out.returncode == 0:
+        return "pushed", ""
+    lines = [line.strip() for line in (out.stderr or "").splitlines() if line.strip()]
+    refusal = next((line for line in lines if "rejected" in line), None)
+    detail = (refusal or (lines[-1] if lines else f"git push exited {out.returncode}"))[:300]
+    return ("rejected" if refusal else "error"), detail
+
+
+def _ls_remote(repo: str, ref: str) -> str:
+    """The sha origin names for ``ref``; '' when absent or unreadable."""
+    out = _git(repo, "ls-remote", "origin", ref)
+    if out.returncode != 0:
+        return ""
+    for line in out.stdout.splitlines():
+        parts = line.split(None, 1)
+        if len(parts) == 2 and parts[1].strip() == ref:
+            return parts[0].strip()
+    return ""
+
+
+def _outgoing_patch(repo: str, branch: str) -> "bytes | None":
+    """``git log -p`` of the commits origin lacks; None on any failure."""
+    try:
+        out = subprocess.run(
+            ["git", "-C", repo, "log", "-p", "--no-color", "--no-ext-diff",
+             f"{TRUNK_REF}..refs/heads/{branch}"],
+            capture_output=True, timeout=CHECK_TIMEOUT_S,
+        )
+    except Exception:
+        return None
+    return out.stdout if out.returncode == 0 else None
+
+
+def _run_gate(command: "list[str]", patch: bytes, cwd: str, timeout: float) -> "tuple[int, str]":
+    """One pre-push gate over the outgoing patch: its exit code and a short error head."""
+    try:
+        out = subprocess.run(command, input=patch, capture_output=True, cwd=cwd, timeout=timeout)
+    except subprocess.TimeoutExpired:
+        return 124, f"timeout after {timeout:.0f}s"
+    except OSError as exc:
+        return 127, f"{type(exc).__name__}: {exc}"
+    return out.returncode, (out.stderr or b"").decode("utf-8", "replace")[:300]
+
+
+def publish(path: str, ctx: ReapContext) -> "dict[str, object]":
+    """The supervised pass's publication of one worktree — never called by a throttled
+    pass. Commits the uncommitted edits (modified and untracked files, never ignored),
+    runs the pre-push gates over the outgoing range (org neutrality always; the machine's
+    secrets seam when configured — unset or failing refuses), pushes
+    ``refs/heads/<branch>:refs/heads/backup/<branch>`` to origin and reads the ref back.
+    Returns the outcome-row fields only when the remote ref equals the local head;
+    raises ``RemovalRefused`` with the reason on every refusal."""
+    entries = list_worktrees()
+    entry = _find_entry(path, entries)
+    if entry is None or not entry.branch:
+        raise RemovalRefused(f"{path} is not a linked branch worktree")
+    repo = entries[0].path
+    branch = _short(entry.branch)
+    override = _override_for(entry.path)
+    if override is None or not override.allow_publish:
+        raise RemovalRefused("publication not allowed for this path")
+    seam = secrets_check_command()
+    if seam is None:
+        raise RemovalRefused("secrets check not configured for this machine")
+    inventory = status_inventory(entry.path)
+    if inventory is None:
+        raise RemovalRefused("git status unreadable")
+    if inventory.uncommitted or inventory.untracked:
+        _git_checked(entry.path, "add", "-A")
+        _git_checked(entry.path, "commit", "-m", PUBLISH_COMMIT_MESSAGE)
+    head = _git_checked(entry.path, "rev-parse", "HEAD").strip()
+    patch = _outgoing_patch(entry.path, branch)
+    if patch is None:
+        raise RemovalRefused("the outgoing range could not be read")
+    checker = os.path.join(REPO_ROOT, CHECKER_RELPATH)
+    code, detail = _run_gate([sys.executable or "python3", checker, "-"],
+                             patch, entry.path, CHECK_TIMEOUT_S)
+    if code != 0:
+        raise RemovalRefused("org-neutral gate failed" if code == 1 else f"checker error: {detail}")
+    code, detail = _run_gate(shlex.split(seam), patch, entry.path, CHECK_TIMEOUT_S)
+    if code != 0:
+        raise RemovalRefused(f"secrets gate failed ({code}): {detail or 'no output'}")
+    outcome, push_detail = _push_refspec(
+        entry.path, f"refs/heads/{branch}:{BACKUP_REF_PREFIX}{branch}")
+    if outcome != "pushed":
+        raise RemovalRefused(f"backup push {outcome}: {push_detail}")
+    read_back = _ls_remote(entry.path, f"{BACKUP_REF_PREFIX}{branch}")
+    if read_back != head:
+        raise RemovalRefused(f"read-back {read_back or 'absent'} != local head {head}")
+    return {"checks": ["org-neutral", "secrets"], "push_sha": head, "read_back_sha": read_back}
+
+
+def _du_size(path: str) -> "int | None":
+    """``du -sx -B1`` of the worktree: one filesystem, allocated bytes; None on failure."""
+    try:
+        out = subprocess.run(["du", "-sx", "-B1", path], capture_output=True, text=True,
+                             timeout=DU_TIMEOUT_S)
+    except (OSError, subprocess.SubprocessError):
+        return None
+    if out.returncode != 0:
+        return None
+    first = out.stdout.split("\t", 1)[0].strip()
+    return int(first) if first.isdigit() else None
+
+
+def _unlanded_commits(path: str) -> "list[dict[str, str]]":
+    """The commits origin lacks, with their messages; [] when git cannot answer."""
+    out = _git(path, "log", "--pretty=format:%H%x00%s", f"{TRUNK_REF}..HEAD")
+    if out.returncode != 0:
+        return []
+    commits: "list[dict[str, str]]" = []
+    for line in out.stdout.splitlines():
+        if "\x00" not in line:
+            continue
+        sha, message = line.split("\x00", 1)
+        commits.append({"sha": sha, "message": message})
+    return commits
+
+
+def _branch_still_points(repo: str, branch: "str | None", head: "str | None") -> bool:
+    """True when refs/heads/<branch> exists and names ``head``; False when it cannot be
+    proven (no branch, no head, an unreadable ref or a moved one)."""
+    if not branch or not head:
+        return False
+    try:
+        return _git_checked(repo, "rev-parse", "--verify",
+                            f"refs/heads/{branch}").strip() == head
+    except Exception:
+        return False
+
+
+def _already_gone_row(path: str, entries: "list[WorktreeInfo]",
+                      entry: "WorktreeInfo | None") -> "dict[str, object]":
+    branch = _short(entry.branch) if (entry is not None and entry.branch) else None
+    head = entry.head if entry is not None else None
+    return {
+        "path": path, "present": False, "verdict": "already-gone",
+        "reason": "already gone", "size_bytes": None,
+        "branch": branch, "head": head,
+        "branch_still_points": _branch_still_points(entries[0].path, branch, head)
+        if entries else False,
+        "unlanded": [], "uncommitted": [], "untracked": [], "ignored": [],
+    }
+
+
+def worktree_detail(path: str, ctx: ReapContext) -> "dict[str, object]":
+    """One detail row of the supervised listing. A present worktree carries the module's
+    verdict and reason, its size (``du -sx -B1``, never taken inside a mount), branch,
+    head sha, the unlanded commits with their messages and the three inventories. A path
+    absent from the filesystem is an already-gone row with its branch, head sha and
+    whether refs/heads/<branch> still points there — never an error."""
+    entries = list_worktrees()
+    entry = _find_entry(path, entries)
+    if entry is None or not os.path.isdir(entry.path):
+        return _already_gone_row(path, entries, entry)
+    repo = entries[0].path
+    roots = temp_roots()
+    try:
+        verdict = _evaluate(entry, ctx, roots, repo)
+    except Exception as exc:
+        verdict = Verdict(entry.path, KEEP, f"error: {type(exc).__name__}: {exc}")
+    inventory = status_inventory(entry.path)
+    facts: "TreeFacts | None" = None
+    try:
+        facts = walk_facts(entry.path)
+    except OSError:
+        facts = None
+    size = _du_size(entry.path) if (facts is not None and facts.mount_inside is None) else None
+    branch = _short(entry.branch) if entry.branch else None
+    return {
+        "path": path, "present": True, "verdict": verdict.action, "reason": verdict.reason,
+        "size_bytes": size, "branch": branch, "head": entry.head,
+        "unlanded": _unlanded_commits(entry.path) if branch else [],
+        "uncommitted": inventory.uncommitted if inventory else [],
+        "untracked": inventory.untracked if inventory else [],
+        "ignored": inventory.ignored if inventory else [],
+    }
+
+
+def _landed_answer(
+    entry: WorktreeInfo, ctx: ReapContext, repo: str, branch: str,
+) -> None:
+    """The landed kind under supervision: the same rule as the unattended pass —
+    the branch is recorded, then the worktree goes unforced, then ``git branch -D``."""
+    _record_reaped_branch(ctx, branch, entry.head, entry.path)
+    _git_checked(repo, "worktree", "remove", entry.path)
+    _git_checked(repo, "branch", "-D", branch)
+
+
+def apply_answer(
+    path: str, answer: "dict[str, object] | None", ctx: ReapContext,
+) -> "dict[str, object]":
+    """One recorded answer drives one outcome row (the supervised pass; a recorded answer
+    replaces the throttle as the trigger, the clause set is the same and the overrides
+    file carries the recorded allowances). ``keep`` records the refusal reason,
+    ``remove``/``remove-publish`` re-judge before anything is pushed or removed, and a
+    path that is already gone is a branch-intact outcome, never an error."""
+    row: "dict[str, object]" = {
+        "path": path, "action": "keep", "verdict": KEEP, "refusal": None,
+        "checks": [], "push_sha": None, "read_back_sha": None,
+        "branch": None, "head": None, "branch_intact": None,
+    }
+    entries = list_worktrees()
+    entry = _find_entry(path, entries)
+    if entry is None:
+        return {**row, "refusal": "not a registered worktree"}
+    if entry.branch == MAIN_BRANCH_REF:
+        return {**row, "refusal": "on branch main"}
+    if not os.path.isdir(entry.path):
+        gone = _already_gone_row(path, entries, entry)
+        return {**row, "action": "already-gone", "verdict": "already-gone",
+                "refusal": None, "branch": gone["branch"], "head": gone["head"],
+                "branch_intact": gone["branch_still_points"]}
+    if answer is None:
+        return {**row, "refusal": "no recorded answer"}
+    action = answer.get("action")
+    if action not in ("keep", "remove", "remove-publish"):
+        return {**row, "refusal": f"unknown action {action!r}"}
+    if action == "keep":
+        reason = answer.get("reason")
+        return {**row, "action": "keep",
+                "refusal": reason if isinstance(reason, str) and reason else "kept by recorded answer"}
+    repo = entries[0].path
+    branch = _short(entry.branch) if entry.branch else None
+    try:
+        ahead = unlanded_count(repo, entry.branch) if entry.branch else 0
+    except Exception as exc:  # noqa: BLE001 — an unreadable range is a refusal row
+        return {**row, "refusal": f"unlanded count failed: {type(exc).__name__}: {exc}"}
+    verdict = None
+    if branch and ahead:
+        verdict = _judge_unlanded(entry, ctx, repo, ahead, True)
+        if verdict.action != REMOVE:
+            return {**row, "refusal": verdict.reason}
+    published: "dict[str, object]" = {}
+    if action == "remove-publish":
+        try:
+            published = publish(entry.path, ctx)
+        except RemovalRefused as exc:
+            return {**row, "refusal": str(exc)}
+        except Exception as exc:  # noqa: BLE001 — a failed gate is a refusal row, never a crash
+            return {**row, "refusal": f"publication failed: {type(exc).__name__}: {exc}"}
+    head = entry.head
+    try:
+        if branch:
+            head = _git_checked(repo, "rev-parse", f"refs/heads/{branch}").strip()
+        if branch and ahead == 0:
+            _landed_answer(entry, ctx, repo, branch)
+        else:
+            _git_checked(repo, "worktree", "remove", entry.path)
+    except Exception as exc:  # noqa: BLE001 — ditto: the removal itself
+        return {**row, "refusal": f"removal failed: {type(exc).__name__}: {exc}"}
+    intact = _branch_still_points(repo, branch, head) if branch else None
+    row = {
+        **row,
+        "action": "removed-published" if action == "remove-publish" else "removed",
+        "verdict": verdict.action if verdict is not None else REMOVE,
+        "checks": published.get("checks", []),
+        "push_sha": published.get("push_sha"),
+        "read_back_sha": published.get("read_back_sha"),
+        "branch": branch, "head": head, "branch_intact": intact,
+    }
+    return row
 
 
 def upkeep(ctx: ReapContext) -> "list[str]":

@@ -44,7 +44,8 @@ import shlex
 import subprocess
 from dataclasses import dataclass
 from pathlib import Path
-from lib import ask_evidence, host_stamp, transcript_turns
+from lib import ask_evidence, host_stamp, opencode_cost, transcript_turns
+from lib.runtime_models import HOST_OPENCODE
 from .cli_common import (
     REPO_ROOT,
     _VALID_QUALITY_RATINGS,
@@ -182,6 +183,18 @@ def _host_stamp_fields(state) -> dict:
     )
     fields["hosts"] = [b.get("host") for b in binds]
     return fields
+
+
+def opencode_usage_fields(state) -> dict:
+    """The root's own cost, tokens and ordered models of an OpenCode root task, read from the
+    integration's OpenCode store by `lib/opencode_cost`. The root's cost goes under its own key,
+    `root_cost_usd` (unknown when the store does not give it); `total_cost_usd` keeps the meaning
+    every host's row gives it, the priced spawns. Empty for any other host: those rows keep what
+    their own reader gave them."""
+    if state.runtime_host != HOST_OPENCODE:
+        return {}
+    usage = opencode_cost.root_usage(state.session_id, state.host_binds)
+    return {"root_cost_usd": usage.cost, "tokens": usage.tokens, "models": usage.models}
 
 
 def _write_quality_row(row: dict) -> None:
@@ -1034,6 +1047,7 @@ def cmd_resolve(args, *, store: StateStore, runner: Runner | None = None) -> Dir
         "resolution_ask_unverifiable": resolution_ask["unverifiable"],
         "n_review_rounds": max(state.plan_review_rounds, state.review_rounds),
         **_host_stamp_fields(state),
+        **opencode_usage_fields(state),
     }
     _write_quality_row(quality_row)
     # Whether to stamp is fully decidable from observed state (resolved + a known

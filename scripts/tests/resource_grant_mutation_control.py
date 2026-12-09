@@ -968,20 +968,20 @@ CATALOGUE: "dict[str, Mutant]" = {
     ),
     "spawn-hook-unregistered": Mutant(
         SPAWN,
-        "    if child_linked and resource_grant_hook_enabled(constants=constants):\n",
-        "    if False:\n",
+        "    resource_grant_hook = child_linked and resource_grant_hook_enabled(constants=constants)\n",
+        "    resource_grant_hook = False\n",
         "a linked child's --settings carries no resource-grant hook",
     ),
     "spawn-hook-registered-for-unlinked": Mutant(
         SPAWN,
-        "    if child_linked and resource_grant_hook_enabled(constants=constants):\n",
-        "    if resource_grant_hook_enabled(constants=constants):\n",
+        "    resource_grant_hook = child_linked and resource_grant_hook_enabled(constants=constants)\n",
+        "    resource_grant_hook = resource_grant_hook_enabled(constants=constants)\n",
         "an unlinked child, which has no record to check against, is given the hook",
     ),
     "spawn-hook-ignores-kill-switch": Mutant(
         SPAWN,
-        "    if child_linked and resource_grant_hook_enabled(constants=constants):\n",
-        "    if child_linked:\n",
+        "    resource_grant_hook = child_linked and resource_grant_hook_enabled(constants=constants)\n",
+        "    resource_grant_hook = child_linked\n",
         "the hook is registered although the kill switch is off",
     ),
     "spawn-hook-timeout-hardcoded": Mutant(

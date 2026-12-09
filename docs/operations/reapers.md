@@ -153,6 +153,30 @@ Every `--upkeep-only` run pushes each worktree branch of this repository (the ma
 
 Residuals, named rather than hidden: the checker runs before the push, so a branch that moves in between is pushed unchecked for its newest commits; `branch-backup.jsonl` and `upkeep.log` gain one line per unresolved `blocked` or `diverged` branch per run, with no deduplication or rotation; only this repository is covered; a machine without push rights logs an `error` per branch per run; the session-start count covers linked worktrees while the backup also covers the main checkout's branch.
 
+### The unlanded kind (opt-in) and the supervised pass
+
+A branch worktree that holds commits `origin/main` lacks is the only copy of work somebody may still want, so the plain pass only keeps it and reports (`unlanded <N>`). A machine whose owner has decided those worktrees are reappable may arm the **unlanded kind** with the opt-in key `git-worktrees-unlanded = true` in the reaper opt-in file (see [opt-in](#the-reaper-contract) — the same `<config root>/reaper/opt-in.toml` every deletion reaper reads); it is **off by default**, and `[params.git-worktrees-unlanded] floor_days` sets its idle floor (default 60).
+
+Under the opt-in, such a worktree is a removal candidate only when **all** of these hold, and any failure of a probe resolves to a keep:
+
+- unowned and held by no live process (the same ownership and holder queries as every other kind);
+- its whole tree **idle** past the floor — the newest mtime among the worktree's own files outside `.git` and the regenerable caches (`__pycache__`, `.pytest_cache`, `*.pyc`; the caches are still walked, so a mount or a nested repository inside them is still found, but their entries never tick the clock);
+- no uncommitted and no untracked file; ignored files are allowed only when they are exactly those regenerable caches;
+- no mount point inside the tree: any entry whose device differs from the tree root's is never entered, so nothing inside a mount is read or sized;
+- no git repository or worktree nested inside it.
+
+The removal runs plain `git worktree remove` and **never** `git branch -D`: the local branch is preserved and still points at the same commit, so removing the worktree loses nothing that a new `git worktree add` cannot restore. A dirty, held, fresh or errored candidate is kept with its reason (its uncommitted, untracked and non-cache ignored files are listed in it, capped at five names each).
+
+**Overrides** (`<config root>/reaper/worktree-overrides.toml`) are consulted before the rule, per absolute path: `[[override]]` rows with `keep = true, keep_reason = "..."` hold a worktree from then on; `allow_below_floor` and `allow_ignored` widen exactly those two checks for that path; `allow_publish` enables the publication option below. A top-level `secrets_check_command` key (absent by default) names this machine's committed-secrets gate for publication; it is the machine's seam, never a Core value.
+
+**The supervised pass** (`scripts/worktree-pass.py`) drives the same rule set by recorded answers instead of the throttle, and holds no removal logic of its own — every verdict, check, push and removal comes from the reaper module:
+
+- `list --paths-file F --out JSON` writes one detail row per path: the module's verdict and reason, the size (`du -sx -B1`, never taken when a mount sits inside), branch, head sha, the unlanded commits with their messages, and the uncommitted/untracked/ignored inventories. A path absent from the filesystem is an **already-gone** row — its branch, its head sha and whether `refs/heads/<branch>` still points there — never an error.
+- `record-keep --path P --reason R` and `record-allow --path P [--publish] [--below-floor] [--ignored]` append the user's answers to the overrides file.
+- `apply --paths-file F --answers-file A --out JSON` drives one outcome row per path from the recorded `{path, action}` answers (`keep`, `remove`, `remove-publish`): the action taken, the module's verdict, the pre-push checks run, the push and read-back shas, the refusal reason where the item resolved to keep, and the branch-intact outcome.
+
+**Publication** (`remove-publish`, and the module's `publish()` behind it) runs only under supervision, never from a throttled pass: it commits the uncommitted edits (modified and untracked files, never ignored ones), runs the pre-push gates over `origin/main..HEAD` — the org-neutral checker always, plus the configured `secrets_check_command` (unset or failing: refused) — pushes `refs/heads/<branch>:refs/heads/backup/<branch>` to origin, and reads the ref back with `ls-remote`; the removal proceeds only when the remote ref equals the local head sha. Every refusal is a keep with its reason.
+
 ## The `agentctl-state` reaper
 
 Source: `scripts/reaper/builtin/agentctl_state.py`. agentctl writes `<config root>/agentctl/state/<session>.json` for every session it classifies and never deletes it; almost all of these files belong to sessions that stopped at the first node, `CLASSIFIED` (a chat, a small change), and nothing reads them again.

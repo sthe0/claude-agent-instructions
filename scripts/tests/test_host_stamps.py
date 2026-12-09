@@ -114,9 +114,12 @@ def test_bind_appends_host_binds_per_root_session(tmp_path, monkeypatch):
     state = _engine_state(tmp_path, "eng-1")
     assert [b["root_session_id"] for b in state.host_binds] == ["ses_one", "ses_two"]
     assert [b["host"] for b in state.host_binds] == ["cursor", "cursor"]
+    runtime_host.bind_runtime_host(state, "claude", root_session_id="ses_three")
+    assert state.runtime_host == "claude"
+    assert [b["host"] for b in state.host_binds] == ["cursor", "cursor", "claude"]
     with pytest.raises(runtime_host.HostConflictError):
-        runtime_host.bind_runtime_host(state, "claude", root_session_id="ses_three")
-    assert state.runtime_host == "cursor" and len(state.host_binds) == 2
+        runtime_host.bind_runtime_host(state, "cursor", root_session_id="ses_three")
+    assert state.runtime_host == "claude" and len(state.host_binds) == 3
 
 
 def test_harness_session_id_writes_binding_without_claude_env(tmp_path, monkeypatch):

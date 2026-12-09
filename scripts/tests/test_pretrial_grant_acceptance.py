@@ -23,6 +23,7 @@ from agentctl.plan import load_plan
 from agentctl.render import render_plan_grants
 from agentctl.state import Node
 from conftest import path_with_arc_stub
+from test_manifest_presentation import _present as _present_pointer_form
 from test_plan_presentation import (
     _declared_venue_plan,
     _to_plan_ready,
@@ -87,10 +88,7 @@ def _reach_plan_ready_delivered(home_store, fixtures_dir, tmp_path, sid: str, ru
     )
     assert review.ok, f"setup: plan-review failed: {review.detail}"
     rendering = _write_rendering(tmp_path, "essence text", plan_path=plan)
-    presented = cli.cmd_present_plan(
-        ns(session=sid, kind="essence", rendering_file=rendering, emit_skeleton=False),
-        store=home_store,
-    )
+    presented = _present_pointer_form(home_store, sid, rendering)
     assert presented.ok, f"setup: present-plan failed: {presented.detail}"
     from agentctl import delivery
     confirmed = cli.cmd_confirm_delivery(

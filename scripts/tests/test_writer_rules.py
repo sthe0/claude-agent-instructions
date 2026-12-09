@@ -15,7 +15,7 @@ import pytest
 import form_fixtures as ff
 import form_picker_control as control
 
-PINNED_IDS = {f"say-{n}" for n in range(1, 16)} | {f"how-{n}" for n in range(1, 14)}
+PINNED_IDS = {f"say-{n}" for n in range(1, 16)} | {f"how-{n}" for n in range(1, 15)}
 REGISTRY_KEYS = {"id", "section", "number", "fingerprint", "status", "literals", "patterns", "reason"}
 
 
@@ -148,11 +148,11 @@ def test_sync_detects_renumbered_skill(skill_copy):
 
 def test_sync_detects_unclassified_new_rule(skill_copy):
     tmp, src = skill_copy
-    added = src.replace("\n## Calque and jargon table", "\n14. **A brand new rule.** Text.\n\n## Calque and jargon table")
+    added = src.replace("\n## Calque and jargon table", "\n15. **A brand new rule.** Text.\n\n## Calque and jargon table")
     assert added != src
     path = tmp / "SKILL.md"
     path.write_text(added, encoding="utf-8")
-    assert "how-14: numbered rule in SKILL.md is not classified" in wr().sync_problems(skill_path=path)
+    assert "how-15: numbered rule in SKILL.md is not classified" in wr().sync_problems(skill_path=path)
 
 
 def test_sync_detects_missing_literal(skill_copy):

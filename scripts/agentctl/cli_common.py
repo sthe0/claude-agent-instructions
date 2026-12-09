@@ -1626,7 +1626,8 @@ def _open_difficulty(state: SessionState, origin: str | None = None, *,
     if push:
         state.difficulty_stack.append(cur)
     state.difficulty = Difficulty(
-        declaration=declaration, level=level, parent_uid=parent_uid, origin=origin)
+        declaration=declaration, level=level, parent_uid=parent_uid, origin=origin,
+        host=state.runtime_host)
     return state.difficulty
 
 
@@ -2069,9 +2070,9 @@ def _grounding_inputs(doc) -> dict:
     }
 
 
-def _generalizations_block(doc) -> str:
+def _generalizations_block(doc, locale: str = "en") -> str:
     corpus = grounding.load_ground_corpus(**_grounding_inputs(doc))
-    return render_plan_generalizations(doc, corpus)
+    return render_plan_generalizations(doc, corpus, locale)
 
 
 def _generalizations_missing(doc, text: str) -> str | None:
@@ -3272,6 +3273,9 @@ def _open_norm_mismatch(
 
 
 EVIDENCE_ROOT_ENV = "AGENTCTL_EVIDENCE_ROOT"
+# The state home an OpenCode session's launcher recorded before it moved XDG_STATE_HOME into the integration
+# directory (lib.opencode_events.LAUNCH_STATE_HOME_ENV is the same name).
+LAUNCH_STATE_HOME_ENV = "AGENTCTL_LAUNCH_STATE_HOME"
 
 
 class EvidenceDirError(Exception):
@@ -3289,17 +3293,15 @@ def _evidence_session_dir(session_id: str, leaf: str) -> Path:
         root = Path(override)
         skip_scratch_check = True
     else:
-        xdg = os.environ.get("XDG_STATE_HOME")
-        if xdg and Path(xdg).is_absolute():
-            root = Path(xdg) / "agentctl-evidence"
-        else:
-            root = Path.home() / ".local" / "state" / "agentctl-evidence"
+        state_home = next((value for value in (os.environ.get(LAUNCH_STATE_HOME_ENV), os.environ.get("XDG_STATE_HOME"))
+                           if value and Path(value).is_absolute()), None)
+        root = (Path(state_home) if state_home else Path.home() / ".local" / "state") / "agentctl-evidence"
         skip_scratch_check = False
     path = root / _safe_session_id(session_id) / leaf
     if not skip_scratch_check and exempt_paths.under_scratch_root(str(path)):
         raise EvidenceDirError(
             f"evidence directory {path} resolves under an OS-temp scratch root — "
-            f"set ${EVIDENCE_ROOT_ENV} or $XDG_STATE_HOME to a durable location"
+            f"set ${EVIDENCE_ROOT_ENV}, ${LAUNCH_STATE_HOME_ENV} or $XDG_STATE_HOME to a durable location"
         )
     try:
         _grants.validate_add_dir(str(path), "write")
@@ -3722,6 +3724,9 @@ _DO_NOT_WRAP_ROWS: tuple[tuple[str, tuple[str, ...], str], ...] = (
      "comma-separated stage indices the launcher narrowed the pass to"),
     ("new", ("check-coverage",), "corrected plan file path — the object under a coverage pre-check, not narrative"),
     ("rendering_file", ("present-plan",), "path to the rendered presentation"),
+    ("locale", ("present-plan",),
+     "dialogue locale the rendering was made for — a fixed token like 'en'/'ru', "
+     "not narrative and not a file path"),
     ("mandate_id", ("mandate-grant", "mandate-limits", "mandate-extend", "mandate-resume", "mandate-retry",
                     "mandate-stop", "mandate-status"),
      "mandate slug the state directory is keyed by"),
@@ -3862,7 +3867,8 @@ class _BindingStore(FileStateStore):
 
     def save(self, state) -> None:
         if _safe_session_id(state.session_id) == self._session:
-            runtime_host.record_root_bind(state, self._harness)
+            if state.runtime_host is not None:
+                runtime_host.bind_runtime_host(state, None, root_session_id=self._harness)
         super().save(state)
         if _safe_session_id(state.session_id) != self._session:
             return

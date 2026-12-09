@@ -142,8 +142,22 @@ def _task_cost(rows: list[dict], spawns: list[dict]) -> "float | None":
     two priced spawn rows, so only an unpriced spawn row or an unpriced cycle makes it unknown.
     A quality row's `unpriced_spawns` counts the spawn rows its total left out; any above zero
     makes the cycle's total a partial sum and so unknown. A row without the field (written
-    before it existed) reads as none unpriced."""
-    totals = [_number(r.get("total_cost_usd")) for r in rows]
+    before it existed) reads as none unpriced.
+
+    A row that carries `root_cost_usd` (an OpenCode root, whose own usage the store gives) adds it as
+    a second part: the task's cost is the spawns' total plus the root's, and unknown when either is.
+    Such a row with no spawns has a spawn part of zero (it did not spawn); a Claude row has no root
+    part, and one with no priced spawn stays unknown."""
+    totals = []
+    for row in rows:
+        spawn_part = _number(row.get("total_cost_usd"))
+        if "root_cost_usd" in row:
+            root_part = _number(row.get("root_cost_usd"))
+            if spawn_part is None and not row.get("spawn_count"):
+                spawn_part = 0.0
+            totals.append(None if root_part is None or spawn_part is None else root_part + spawn_part)
+        else:
+            totals.append(spawn_part)
     if not totals or any(t is None for t in totals):
         return None
     if any((_number(r.get("unpriced_spawns")) or 0) > 0 for r in rows):

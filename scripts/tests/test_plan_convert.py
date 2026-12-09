@@ -415,12 +415,16 @@ def _isolated_env(base: Path, seed: str = "0") -> dict[str, str]:
 
 
 def _seed_world(base: Path) -> None:
-    """Files a stray write would disturb: a state file, a snapshot, an object, a plan."""
+    """Files a stray write would disturb: a state file, a snapshot, an object, a plan;
+    plus a minimal specialization SKILL.md so the in-process plan-fit-report leg resolves
+    the specialization inside the world, never the machine's agent home."""
     for rel, content in {
         "agent-home/agentctl/state/old.json": '{"session_id": "old"}',
         "agent-home/plans/objects/ab/ab" + "0" * 62: "an object",
         "agent-home/plans/snapshot.toml": "[meta]\n",
         "config/settings.json": "{}",
+        "config/skills/developer/SKILL.md": "# developer specialization\n\nFixture SKILL.md: the in-process prompt assembly must resolve this\ninside the throwaway world.\n",
+        "config/skills/thinker/SKILL.md": "# thinker specialization\n\nFixture SKILL.md: the in-process whole-plan review prompt must\nresolve this inside the throwaway world.\n",
         "home/.keep": "",
         "tmp/scratch": "x",
     }.items():
@@ -440,10 +444,17 @@ def _world_listing(base: Path) -> dict[str, dict[str, str]]:
 
 
 @pytest.fixture
-def world(tmp_path):
+def world(tmp_path, monkeypatch):
     base = tmp_path / "world"
     base.mkdir()
     env = _isolated_env(base)
+    # The world owns its agent home in-process too: config_root.agent_home()
+    # resolves the CLAUDE_CONFIG_DIR/CLAUDE_AGENT_HOME overrides before HOME,
+    # so without these pins the in-process plan-fit-report leg (which imports
+    # spawn-specialist, resolving SKILLS_DIR at import time) reads the ambient
+    # agent home instead of the world.
+    monkeypatch.setenv("CLAUDE_CONFIG_DIR", env["CLAUDE_CONFIG_DIR"])
+    monkeypatch.setenv("CLAUDE_AGENT_HOME", env["CLAUDE_AGENT_HOME"])
     _seed_world(base)
     plan_file = tmp_path / "source" / "demo.toml"
     plan_file.parent.mkdir()
@@ -550,6 +561,16 @@ def test_the_converted_tree_feeds_the_plan_readers(world, tmp_path):
 
     assert digest["ok"] and render["ok"] and grants["ok"]
     assert report["node_chars"]
+
+
+def test_world_fixture_pins_the_agent_home_in_process(world):
+    # Red on any machine if the pins are removed: agent_home() would then resolve the
+    # ambient overrides (or the on-disk agent home), never the fixture world.
+    from lib import config_root
+
+    base, env, plan_file, out = world
+    assert config_root.agent_home() == base / "config"
+    assert config_root.skills_dir() == base / "config" / "skills"
 
 
 def test_the_flat_and_the_converted_plan_render_the_same_text(world, tmp_path):

@@ -32,7 +32,8 @@ import time
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
-from lib import config_root
+from lib import config_root, opencode_cost
+from lib.runtime_models import HOST_OPENCODE
 from lib.telemetry import cause, emit, live, store, tables
 
 LATENCY_S = 600.0
@@ -389,6 +390,19 @@ def _session_host(session: str) -> "str | None":
         return None
     hosts = {b.get("host") if isinstance(b, dict) else None for b in binds}
     return next(iter(hosts)) if len(hosts) == 1 and None not in hosts else None
+
+
+def _session_opencode_usage(session: str, host: "str | None") -> "opencode_cost.Usage | None":
+    """The cost, tokens and ordered models of an OpenCode root session, read from the OpenCode store
+    by `lib/opencode_cost`; None for a session of any other host, whose row keeps these columns NULL."""
+    if host != HOST_OPENCODE:
+        return None
+    path = config_root.resolve_agentctl_state_file(session)
+    try:
+        binds = json.loads(path.read_text(encoding="utf-8")).get("host_binds") if path else None
+    except (OSError, ValueError, AttributeError):
+        binds = None
+    return opencode_cost.root_usage(session, binds if isinstance(binds, list) else [])
 
 
 def subagent_contours(session: str) -> "list[str]":
@@ -802,6 +816,7 @@ def materialize(sessions: "list[str]") -> dict:
     head, dirty = _canon_state() if needing_head else (None, None)
     versions = {s: _harness_version(s) for s in needing_head} if head else {}
     hosts = {s: _session_host(s) for s in targets}
+    usages = {s: _session_opencode_usage(s, hosts[s]) for s in targets}
     extras = {s: (subagent_contours(s), _artifact_texts(s)) for s in targets}
 
     def advance(conn):
@@ -828,6 +843,13 @@ def materialize(sessions: "list[str]") -> dict:
         if hosts.get(session):
             conn.execute("UPDATE sessions SET host = COALESCE(host, ?) WHERE session_id = ?",
                          (hosts[session], session))
+        usage = usages[session]
+        if usage is not None:
+            conn.execute(
+                "UPDATE sessions SET cost_usd = COALESCE(?, cost_usd), tokens = COALESCE(?, tokens), "
+                "models = COALESCE(?, models) WHERE session_id = ?",
+                (usage.cost, None if usage.tokens is None else json.dumps(usage.tokens, sort_keys=True),
+                 None if usage.models is None else json.dumps(usage.models), session))
         if head:
             conn.execute(
                 "UPDATE sessions SET core_head = ?, dirty = ?, harness_version = COALESCE(harness_version, ?) "
@@ -976,8 +998,13 @@ def _write_sync_end(begun: datetime, kind: str, **counts) -> None:
     pass is no longer part of it — the in-COMMIT pass is off (store.WAL_AUTOCHECKPOINT_PAGES = 0)
     and the checkpoint runner runs PRAGMA wal_checkpoint(PASSIVE) outside every transaction, at
     least once per store.CHECKPOINT_PERIOD_S while a sync runs and once at its stop — so a pass
-    cannot stretch a hold at all. The row also carries `checkpoint_passes`, the passes the runner
-    made during this sync (at least one on a healthy record: stop() always runs one final pass)."""
+    cannot stretch a hold at the lock level. PR 13 paces the runner (CHECKPOINT_PERIOD_S = 10 s,
+    the candidate stage 35 measured) because a pass still shares the disk with the sync writing
+    concurrently: at the lock level a pass cannot take the write lock, but its page I/O and the
+    sync's COMMIT fsyncs serialize on the disk, and that disk-I/O coupling is what the pacing
+    bounds — no multi-second pass I/O inside a sync's write phase. The row also carries
+    `checkpoint_passes`, the passes the runner made during this sync (at least one on a healthy
+    record: stop() always runs one final pass)."""
     fields = {"kind": kind, "trigger_start": _iso(begun), "max_lock_hold_ms": store.max_lock_hold_ms(), **counts}
     _write_own(SYNC_END, fields)
 

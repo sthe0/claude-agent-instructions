@@ -176,7 +176,14 @@ def reset_lock_hold() -> None:
 # file within the runner's period after a sync's own writes end, not left to a connection close.
 
 # The runner's period, in seconds: one PASSIVE pass at least this often while a sync is running.
-CHECKPOINT_PERIOD_S = 1.0
+# PR 13 paces the runner (stage 35 measured the candidates on a live-shape copy, WAL ~5000
+# pages): at 1 s the runner's PASSIVE passes and the sync's COMMIT fsyncs serialized on the
+# disk — median night hold 6387 ms, tails to 78 s — because a pass shares the disk's I/O
+# bandwidth with every COMMIT's fsync even though it never takes the write lock (the lock-level
+# claim of PR 12 holds; the coupling it missed is disk-level). At 10 s a sync's writes end
+# between passes, so no pass runs multi-second I/O while a sync writes: measured max hold
+# 29.208 ms against the 1 s control's 7396.959 ms on the same shape.
+CHECKPOINT_PERIOD_S = 10.0
 # The runner's connection busy timeout and stop()'s join budget, in seconds. A pass waits on
 # no writer (PASSIVE returns immediately when the write lock is held), so the busy timeout only
 # guards the connect on a busy record.
@@ -192,7 +199,11 @@ class CheckpointRunner(threading.Thread):
     close (only the sync.end row, written after stop() returns, rides in the WAL to the next
     sync's runner — one row's pages, so the WAL stays bounded). PASSIVE never blocks writers —
     it copies what it can without the write lock and returns — so a pass cannot add to
-    max_lock_hold_ms.
+    max_lock_hold_ms at the lock level; what it can still do, before the PR 13 pacing, is
+    serialize on the disk with a concurrently writing sync (a pass's page I/O and the sync's
+    COMMIT fsyncs share the disk's bandwidth — the disk-I/O coupling the pacing removes:
+    while a sync writes, passes stay at most one per CHECKPOINT_PERIOD_S apart, so no pass
+    runs its multi-second I/O inside a sync's write phase).
 
     The connection's whole lifecycle (create, use, close) stays inside run()'s thread: a
     connection created in another thread raises ProgrammingError on every execute, and on

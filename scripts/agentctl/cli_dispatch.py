@@ -1121,9 +1121,11 @@ def evidence_dir_for(session_id: str, stage_index: int) -> Path:
 
     `<evidence root>` is $AGENTCTL_EVIDENCE_ROOT when set (a TEST-ONLY override:
     it skips only the scratch-root refusal below, grants.validate_add_dir still
-    applies to whatever it names), else `$XDG_STATE_HOME/agentctl-evidence` when
-    $XDG_STATE_HOME is set to an absolute path, else `~/.local/state/agentctl-
-    evidence` — deliberately NOT under `config_root.agentctl_state_dir()`
+    applies to whatever it names), else `<state home>/agentctl-evidence`, the state
+    home being $AGENTCTL_LAUNCH_STATE_HOME (what an OpenCode session's launcher
+    recorded before it moved $XDG_STATE_HOME into the integration directory) when
+    set to an absolute path, else $XDG_STATE_HOME when set to an absolute path,
+    else `~/.local/state` — deliberately NOT under `config_root.agentctl_state_dir()`
     (`~/.claude[-agent]/agentctl/state`), which `widening_targets.
     add_dir_under_protected_root` refuses outright, so a write add_dir onto the
     evidence dir (see spawn-specialist.py's load_or_create_evidence_dir) would

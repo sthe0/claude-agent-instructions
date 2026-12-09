@@ -30,7 +30,7 @@ Run `scripts/verify-readme.py --fix` to reconcile the skills/specializations row
 git push
 ```
 
-`push` to the remote happens **only after explicit user confirmation** — this applies to both the main Claude dialog and any specialist. The push is skipped gracefully when you lack push rights (your commit stays local). Full rule: [skills/self-improvement/policy.md](../../skills/self-improvement/policy.md) § Git sync.
+`push` to the remote happens **only after explicit user confirmation** — this applies to both the main dialog and any specialist. The push is skipped gracefully when you lack push rights (your commit stays local). Full rule: [skills/self-improvement/policy.md](../../skills/self-improvement/policy.md) § Git sync.
 
 ## See also
 

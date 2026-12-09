@@ -485,6 +485,7 @@ def test_a_pressure_pass_removes_the_removable_entries_and_nothing_else(world, m
 
 IN_SESSION_READERS = {
     "agentctl/cli.py", "agentctl/cli_common.py", "agentctl/cli_dispatch.py", "agentctl/cli_session.py",
+    "agentctl/presentation_manifests.py", "canon_writers.toml",
     "spawn-specialist.py", "reaper/builtin/core_session_state.py",
 }
 EVIDENCE_NAMES = (

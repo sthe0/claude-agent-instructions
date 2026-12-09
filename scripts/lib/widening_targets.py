@@ -21,7 +21,7 @@ import os
 import re
 from pathlib import Path, PurePosixPath
 
-from . import bash_write_targets, config_root
+from . import bash_write_targets, config_root, declared_home
 
 # --- settings documents -----------------------------------------------------
 
@@ -126,6 +126,8 @@ def is_agentctl_state_path(path: str) -> bool:
     could Edit/write there could forge a stage outcome or gate record."""
     if not isinstance(path, str) or not path.strip():
         return False
+    if declared_home.is_declaration_path(path):
+        return True
     norm = _norm(path)
     state_dir = _norm(str(config_root.agentctl_state_dir()))
     agentctl_dir = _norm(str(config_root.agentctl_dir()))
