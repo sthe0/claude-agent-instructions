@@ -1,15 +1,38 @@
 """Evaluate the method-statement rule against labelled sets: `run` judges a set N times and records
-the replies; `check` turns a recorded result into a pass/fail against thresholds.
+the replies; `check` turns a recorded result into a pass/fail against thresholds. `sample`, `items` and
+`adjudicate` build an adjudicated set: a seeded sample of a confirmed set, the statements the judge
+disagreed on (plus some it agreed on) put to the user, and the user's answers turned into a set and a
+result `check` reads.
 
 Difficulty removed: a reviewer rule is only as good as the share of planted defects it finds and the
 share of clean statements it leaves alone, and a recorded result is only evidence for the set, the
 commit and the instructions it was produced with. `check` therefore refuses a result whose pins differ
-from the ones asked for, before it reads a single verdict.
+from the ones asked for, before it reads a single verdict; `adjudicate` refuses parts that were not
+drawn, run and answered as recorded.
 
     method-statement-eval.py run   --kind orders|stage-briefs|plan-reviews|small-tasks|length
                                    --set SET.json --runs N --out RESULT.json [--config-root DIR] [--commit SHA]
+                                   [--site-set SET]
     method-statement-eval.py check --kind orders|stage-briefs|plan-reviews|small-tasks|link-reading|length
                                    --results RESULT.json [thresholds] [pins]
+                                   [--min-label LABEL=N ...] [--rule-rev FILE] [--site-set SET]
+    method-statement-eval.py sample --kind K --set SET --seed N --count LABEL=N [--count ...]
+                                   [--exclude IDS] [--exclude-sample FILE] (--out FILE --digest-file FILE | --verify FILE)
+    method-statement-eval.py items --kind K --sample FILE --runs FILE --site-set SET --agreed N --seed N --out FILE
+    method-statement-eval.py adjudicate --kind K --sample FILE --runs FILE --items FILE --answers FILE
+                                   [the four again for a top-up] --agreed N --seed N [--seed N] --min-runs N
+                                   --site-set SET --rule-rev FILE --samples-digest-file FILE
+                                   --out-set FILE --out-results FILE --set-digest-file FILE
+
+Site text (`--site-set`, orders and stage-briefs): a statement is judged beside the text of the other
+rows of SET at its site: an orders row's source and side; a stage-briefs row's source and stage
+(`stage N ...` field), leaving out the stage's means, method and procedure rows; any other row's whole
+source. A result records the site set's sha256, the commit and whether a frozen file (`FROZEN_FILES`)
+differed from that commit in the working tree; `--rule-rev FILE` (a file holding a commit) fails a
+result recorded at a commit whose frozen files differ from it.
+
+An answer row (JSON lines) is {item_id, rater, label: method|how-built|neither|undecided, comment,
+items_sha256}. Every digest line written is `<sha256>  <base name>`, as `sha256sum -c` reads it.
 
 Labelled set (orders, stage-briefs, plan-reviews): {"items": [{"id", "label": method|how_built|neither,
 "text"}]}. Each item is judged in the place of its kind (customer side, brief, stage description).
@@ -40,6 +63,7 @@ from __future__ import annotations
 import argparse
 import hashlib
 import json
+import random
 import re
 import subprocess
 import sys
@@ -59,8 +83,16 @@ LINE_LABEL_SPELLINGS = {"how-built": method_statement.HOW_BUILT}
 INSTRUCTION_FILES = ("CLAUDE.md",)
 AGENT_HOME_PREFIX = "~/.claude-agent/"
 IMPORT_TOKEN = re.compile(r"(?:^|(?<=\s))@(\S+)")
+SET_LABEL_SPELLINGS = {verdict: spelling for spelling, verdict in LINE_LABEL_SPELLINGS.items()}
+UNDECIDED = "undecided"
+ANSWER_LABELS = (method_statement.METHOD, "how-built", method_statement.NEITHER, UNDECIDED)
 SMALL, SUBSTANTIVE = "small", "substantive"
 REPO_ROOT = SCRIPTS_DIR.parent
+FROZEN_FILES = ("scripts/agentctl/method_statement.py", "scripts/agentctl/grounding_judge.py",
+                "scripts/method-statement-eval.py")
+STAGE_FIELD = re.compile(r"^stage (\d+)\b")
+SUB_PLAN_FIELD = re.compile(r"^stage \d+ (means|method|procedure)$")
+ROW_FIELDS = ("id", "source", "text", "label", "reason", "side", "field", "kind")
 
 
 class Usage(Exception):
@@ -92,6 +124,47 @@ def head_commit() -> str:
     except (OSError, subprocess.SubprocessError) as exc:
         raise Usage(f"cannot read the HEAD commit (pass --commit): {exc}") from exc
     return out.stdout.strip()
+
+
+def frozen_differ(commit: str, other: str | None = None):
+    """Whether a frozen file differs between `commit` and `other` (the working tree when none); None
+    when git cannot compare them, as for a commit this repository does not have."""
+    command = ["git", "-C", str(REPO_ROOT), "diff", "--quiet", commit, *([other] if other else []),
+               "--", *FROZEN_FILES]
+    try:
+        done = subprocess.run(command, capture_output=True, timeout=30)
+    except (OSError, subprocess.SubprocessError):
+        return None
+    return {0: False, 1: True}.get(done.returncode)
+
+
+def _rule_rev(path) -> str:
+    try:
+        rev = Path(path).read_text(encoding="utf-8").strip()
+    except OSError as exc:
+        raise Usage(f"cannot read {path}: {exc}") from exc
+    if not rev:
+        raise Usage(f"{path} names no commit")
+    return rev
+
+
+def _count_pairs(pairs, option: str) -> dict:
+    """`LABEL=N` pairs as {verdict: N}; `how-built` and `how_built` are one label."""
+    counts: dict = {}
+    for pair in pairs or ():
+        label, sep, number = pair.partition("=")
+        label = LINE_LABEL_SPELLINGS.get(label, label)
+        if not sep or label not in (*DEFECT_LABELS, method_statement.NEITHER) or not number.isdigit():
+            raise Usage(f"{option} {pair!r}: expected LABEL=N, LABEL one of method, how-built, neither")
+        if label in counts:
+            raise Usage(f"{option} names {label} twice")
+        counts[label] = int(number)
+    return counts
+
+
+def _rng(*parts) -> random.Random:
+    """A generator that depends on `parts` alone."""
+    return random.Random(int(hashlib.sha256(json.dumps(parts).encode("utf-8")).hexdigest(), 16))
 
 
 def _imported_files(config_root: Path, text: str) -> list[str]:
@@ -137,6 +210,15 @@ def _read_set(path) -> tuple:
         data = None
     if isinstance(data, dict) and ("items" in data or "id" not in data):
         return data.get("items"), False
+    return _json_lines(path, text), True
+
+
+def _json_lines(path, text=None) -> list[dict]:
+    if text is None:
+        try:
+            text = Path(path).read_text(encoding="utf-8")
+        except OSError as exc:
+            raise Usage(f"cannot read {path}: {exc}") from exc
     rows = []
     for number, line in enumerate(text.splitlines(), start=1):
         if not line.strip():
@@ -148,7 +230,7 @@ def _read_set(path) -> tuple:
         if not isinstance(row, dict):
             raise Usage(f"{path}:{number}: expected a JSON object")
         rows.append(row)
-    return rows, True
+    return rows
 
 
 def _line_item(path, row: dict) -> dict:
@@ -171,6 +253,48 @@ def _items(path, kind=None) -> list[dict]:
             raise Usage(f"{path}: a JSON lines set is read for --kind {'|'.join(LINE_SET_KINDS)} only")
         items = [_line_item(path, row) for row in items]
     return items
+
+
+def _line_rows(path, kind) -> list[dict]:
+    """The rows of a JSON lines set as written, each checked to read as an item, with unique ids."""
+    rows, lines = _read_set(path)
+    if not lines or kind not in LINE_SET_KINDS:
+        raise Usage(f"{path}: expected a JSON lines set of --kind {'|'.join(LINE_SET_KINDS)}")
+    if not rows:
+        raise Usage(f"{path}: no items")
+    ids = [_line_item(path, row)["id"] for row in rows]
+    if len(ids) != len(set(ids)):
+        raise Usage(f"{path}: an id stands on more than one line")
+    return rows
+
+
+def site_text(kind: str, row: dict, site_rows: list) -> str:
+    """The text of the other rows of `site_rows` at `row`'s site: same source and, for orders, same
+    side; for stage-briefs, same stage without the stage's sub-plan rows, or the whole source for a row
+    of no stage. Only the statements, never their labels or reasons."""
+    stage = STAGE_FIELD.match(row.get("field") or "") if kind == "stage-briefs" else None
+
+    def at_site(other: dict) -> bool:
+        if other.get("id") == row.get("id") or other.get("source") != row.get("source"):
+            return False
+        if kind == "orders":
+            return other.get("side") == row.get("side")
+        if stage is None:
+            return True
+        field = other.get("field") or ""
+        other_stage = STAGE_FIELD.match(field)
+        return bool(other_stage) and other_stage.group(1) == stage.group(1) and not SUB_PLAN_FIELD.match(field)
+
+    return "\n\n".join(other["text"] for other in site_rows if at_site(other))
+
+
+def _site_rows(path, kind) -> list[dict]:
+    if kind not in LINE_SET_KINDS:
+        raise Usage(f"--site-set is read for --kind {'|'.join(LINE_SET_KINDS)} only")
+    rows, lines = _read_set(path)
+    if not lines or not rows:
+        raise Usage(f"{path}: expected a JSON lines set")
+    return rows
 
 
 def _small_task_class(text: str, claude_md: str, runner) -> str:
@@ -200,6 +324,11 @@ def run_kind(args, runner) -> dict:
     config_root = Path(args.config_root) if args.config_root else None
     result = {"kind": args.kind, "set_name": set_path.name, "set_sha256": sha256_file(set_path),
               "commit": args.commit or head_commit(), "runs": args.runs}
+    result["frozen_changed"] = frozen_differ(result["commit"])
+    site_rows = None
+    if args.site_set:
+        site_rows = _site_rows(args.site_set, args.kind)
+        result.update(site_set_name=Path(args.site_set).name, site_set_sha256=sha256_file(Path(args.site_set)))
     if config_root is not None:
         digests = instruction_digests(config_root)
         if not digests:
@@ -208,11 +337,14 @@ def run_kind(args, runner) -> dict:
         result["instruction_digests"] = digests
     if args.kind in LABELLED_KINDS:
         place = LABELLED_KINDS[args.kind]
-        result["results"] = [
-            {"id": it["id"], "label": it["label"],
-             "reported": [method_statement.judge(it["text"], place, runner=runner)["verdict"]
-                          for _ in range(args.runs)]}
-            for it in items]
+        result["results"] = []
+        for it in items:
+            site = site_text(args.kind, it, site_rows) if site_rows is not None else ""
+            replies = [method_statement.judge(it["text"], place, site=site, runner=runner)
+                       for _ in range(args.runs)]
+            result["results"].append({"id": it["id"], "label": it["label"],
+                                      "reported": [r["verdict"] for r in replies],
+                                      "reasons": [r["reason"] for r in replies]})
     elif args.kind == "small-tasks":
         if config_root is None:
             raise Usage("run --kind small-tasks needs --config-root")
@@ -230,19 +362,261 @@ def run_kind(args, runner) -> dict:
     return result
 
 
+# --- sample, items, adjudicate -----------------------------------------------------------------------
+
+
+def _digest_name(line: str):
+    parts = line.split(None, 1)
+    return parts[1].strip().lstrip("*") if len(parts) == 2 else None
+
+
+def _digest_map(path, missing_ok: bool = False) -> dict:
+    path = Path(path)
+    if missing_ok and not path.exists():
+        return {}
+    try:
+        lines = path.read_text(encoding="utf-8").splitlines()
+    except OSError as exc:
+        raise Usage(f"cannot read {path}: {exc}") from exc
+    return {_digest_name(line): line.split(None, 1)[0] for line in lines if _digest_name(line)}
+
+
+def _write_digest_line(path, name: str, sha: str) -> None:
+    """Put `<sha>  <name>` in the digest file, in place of a line of that name; other lines stay."""
+    path = Path(path)
+    lines = path.read_text(encoding="utf-8").splitlines() if path.exists() else []
+    kept = [line for line in lines if _digest_name(line) != name]
+    path.write_text("".join(f"{line}\n" for line in [*kept, f"{sha}  {name}"]), encoding="utf-8")
+
+
+def _excluded_ids(args) -> set:
+    excluded = set()
+    if args.exclude:
+        try:
+            excluded.update(line.strip() for line in Path(args.exclude).read_text(encoding="utf-8").splitlines())
+        except OSError as exc:
+            raise Usage(f"cannot read {args.exclude}: {exc}") from exc
+    if args.exclude_sample:
+        excluded.update(row.get("id") for row in _json_lines(args.exclude_sample))
+    excluded.discard("")
+    return excluded
+
+
+def draw_sample(args) -> str:
+    """The seeded draw of `--count` statements per label, spread over the sources, as JSON lines in the
+    set's order. It depends only on the set's bytes, the exclusions, the counts and the seed."""
+    set_path = Path(args.set)
+    rows = _line_rows(set_path, args.kind)
+    counts = _count_pairs(args.count, "--count")
+    if not counts:
+        raise Usage("sample needs at least one --count LABEL=N")
+    excluded = _excluded_ids(args)
+    rng = _rng("sample", sha256_file(set_path), sorted(excluded), sorted(counts.items()), args.seed)
+    chosen = set()
+    for label, wanted in sorted(counts.items()):
+        pool = sorted((r for r in rows if _line_item(set_path, r)["label"] == label and r["id"] not in excluded),
+                      key=lambda r: r["id"])
+        if len(pool) < wanted:
+            raise Unmet(f"{len(pool)} statements labelled {label} are left to draw, fewer than {wanted}")
+        rng.shuffle(pool)
+        by_source: dict = {}
+        for r in pool:
+            by_source.setdefault(r.get("source"), []).append(r)
+        queues = list(by_source.values())
+        picked: list = []
+        while len(picked) < wanted:
+            for queue in queues:
+                if queue and len(picked) < wanted:
+                    picked.append(queue.pop(0))
+        chosen.update(r["id"] for r in picked)
+    return "".join(json.dumps(r, ensure_ascii=False) + "\n" for r in rows if r["id"] in chosen)
+
+
+def cmd_sample(args, runner, out) -> int:
+    if args.verify and (args.out or args.digest_file):
+        raise Usage("--verify takes the place of --out and --digest-file")
+    if not args.verify and not (args.out and args.digest_file):
+        raise Usage("sample needs --out and --digest-file, or --verify")
+    if args.verify:
+        drawn = draw_sample(args)
+        try:
+            same = Path(args.verify).read_text(encoding="utf-8") == drawn
+        except OSError as exc:
+            raise Usage(f"cannot read {args.verify}: {exc}") from exc
+        if not same:
+            raise Unmet(f"{args.verify} is not the draw of these arguments")
+        print(f"verified: {args.verify} is the draw", file=out)
+        return 0
+    name = Path(args.out).name
+    if name in _digest_map(args.digest_file, missing_ok=True):
+        raise Unmet(f"{args.digest_file} already has a line for {name}: a sample is drawn once")
+    drawn = draw_sample(args)
+    Path(args.out).write_text(drawn, encoding="utf-8")
+    _write_digest_line(args.digest_file, name, sha256_file(Path(args.out)))
+    print(f"drew {len(drawn.splitlines())} statements into {args.out}", file=out)
+    return 0
+
+
+def _check_runs(runs: dict, runs_path, kind: str, sample_path, site_set) -> None:
+    """Refuse a runs file recorded for another kind, another sample or another site set."""
+    if runs.get("kind") != kind:
+        raise Unmet(f"{runs_path} records kind {runs.get('kind')!r}, not {kind!r}")
+    if runs.get("set_sha256") != sha256_file(Path(sample_path)):
+        raise Unmet(f"{runs_path} was not recorded for the sample {sample_path}")
+    recorded = runs.get("site_set_sha256")
+    if not recorded or recorded != sha256_file(Path(site_set)):
+        raise Unmet(f"{runs_path} records the site set {recorded or 'none'}, not the sha256 of {site_set}")
+
+
+def tasks_text(kind: str, sample_path, runs_path, site_set, agreed: int, seed: int) -> str:
+    """The task file: every sample statement with a reading that differs from its set label, and
+    `agreed` statements drawn from those whose readings all agree, in one seeded order."""
+    sample = _line_rows(sample_path, kind)
+    runs = load_json(runs_path)
+    _check_runs(runs, runs_path, kind, sample_path, site_set)
+    site_rows = _site_rows(site_set, kind)
+    by_id = {r.get("id"): r for r in runs.get("results") or []}
+    disagreed, agreeing = [], []
+    for row in sample:
+        reading = by_id.get(row["id"])
+        if reading is None:
+            raise Unmet(f"{runs_path} has no readings of {row['id']}")
+        label = _line_item(sample_path, row)["label"]
+        reasons = reading.get("reasons") or [""] * len(reading["reported"])
+        task = {"id": row["id"], "text": row["text"], "site": site_text(kind, row, site_rows),
+                "label": SET_LABEL_SPELLINGS.get(label, label), "reason": row.get("reason", ""),
+                "readings": [{"verdict": v, "explanation": e} for v, e in zip(reading["reported"], reasons)]}
+        (disagreed if any(v != label for v in reading["reported"]) else agreeing).append(task)
+    rng = _rng("items", sha256_file(Path(sample_path)), sha256_file(Path(runs_path)), agreed, seed)
+    tasks = disagreed + rng.sample(agreeing, min(agreed, len(agreeing)))
+    rng.shuffle(tasks)
+    return json.dumps({"tasks": tasks}, indent=2, ensure_ascii=False) + "\n"
+
+
+def cmd_items(args, runner, out) -> int:
+    text = tasks_text(args.kind, args.sample, args.runs, args.site_set, args.agreed, args.seed)
+    Path(args.out).write_text(text, encoding="utf-8")
+    print(f"wrote {len(json.loads(text)['tasks'])} tasks into {args.out}", file=out)
+    return 0
+
+
+def _answers(answers_path, items_path, tasks: list) -> dict:
+    """{item id: answer}: one answer per task, for this task file, with a label the set can hold."""
+    items_sha = sha256_file(Path(items_path))
+    task_ids = {t["id"] for t in tasks}
+    answers: dict = {}
+    for a in _json_lines(answers_path):
+        item = a.get("item_id")
+        if a.get("items_sha256") != items_sha:
+            raise Unmet(f"the answer to {item} in {answers_path} was given for another task file than {items_path}")
+        if a.get("label") not in ANSWER_LABELS:
+            raise Unmet(f"the answer to {item} has the label {a.get('label')!r}, not one of {', '.join(ANSWER_LABELS)}")
+        if item not in task_ids or item in answers:
+            raise Unmet(f"{answers_path}: {item} is not a task of {items_path}, or is answered twice")
+        answers[item] = a
+    unanswered = sorted(task_ids - set(answers))
+    if unanswered:
+        raise Unmet(f"no answer to {', '.join(unanswered)} in {answers_path}")
+    return answers
+
+
+def _adjudicated_part(args, sample_path, runs_path, items_path, answers_path, seed, rule_rev, samples) -> list:
+    """The checked statements of one part: (sample row, set label, readings, commit, answer or None,
+    readings agreed)."""
+    runs = load_json(runs_path)
+    _check_runs(runs, runs_path, args.kind, sample_path, args.site_set)
+    if samples.get(Path(sample_path).name) != runs.get("set_sha256"):
+        raise Unmet(f"the sample digest of {runs_path} is not listed for {Path(sample_path).name} "
+                    f"in {args.samples_digest_file}")
+    if runs.get("frozen_changed") is not False:
+        raise Unmet(f"{runs_path} was recorded with a frozen file changed in the working tree, or unknown")
+    if frozen_differ(runs.get("commit") or "", rule_rev) is not False:
+        raise Unmet(f"{runs_path} was recorded at {runs.get('commit')}, whose frozen files differ from {rule_rev}")
+    try:
+        items_text = Path(items_path).read_text(encoding="utf-8")
+    except OSError as exc:
+        raise Usage(f"cannot read {items_path}: {exc}") from exc
+    if items_text != tasks_text(args.kind, sample_path, runs_path, args.site_set, args.agreed, seed):
+        raise Unmet(f"{items_path} is not the task file items computes for this part")
+    answers = _answers(answers_path, items_path, json.loads(items_text)["tasks"])
+    by_id = {r.get("id"): r for r in runs.get("results") or []}
+    part = []
+    for row in _line_rows(sample_path, args.kind):
+        reading = by_id[row["id"]]
+        if len(reading["reported"]) < args.min_runs:
+            raise Unmet(f"{runs_path} has fewer than {args.min_runs} readings of {row['id']}")
+        label = _line_item(sample_path, row)["label"]
+        part.append((row, SET_LABEL_SPELLINGS.get(label, label), reading, runs.get("commit"),
+                     answers.get(row["id"]), all(v == label for v in reading["reported"])))
+    return part
+
+
+def adjudicate(args) -> tuple:
+    """(set text, result, summary lines), after every part has been checked; nothing is written here."""
+    if not (len(args.sample) == len(args.runs) == len(args.items) == len(args.answers) == len(args.seed)):
+        raise Usage("--sample, --runs, --items, --answers and --seed are given once per part")
+    parts = list(zip(args.sample, args.runs, args.items, args.answers, args.seed))
+    if len(parts) > 2:
+        raise Unmet(f"{len(parts)} parts; a draw and one top-up at most")
+    rule_rev = _rule_rev(args.rule_rev)
+    samples = _digest_map(args.samples_digest_file)
+    statements = []
+    for part in parts:
+        statements.extend(_adjudicated_part(args, *part, rule_rev, samples))
+    ids = [row["id"] for row, *_ in statements]
+    if len(ids) != len(set(ids)):
+        raise Unmet("a statement stands in two parts")
+    set_rows, results, commits = [], [], set()
+    relabelled = left_out = unread = read_agreed = read_differed = 0
+    for row, set_label, reading, commit, answer, agreed in statements:
+        commits.add(commit)
+        label, reason = set_label, row.get("reason", "")
+        if answer is None:
+            unread += 1
+        else:
+            label, reason = answer["label"], answer.get("comment") or reason
+            if agreed:
+                read_agreed += 1
+                read_differed += label != set_label
+            if label == UNDECIDED:
+                left_out += 1
+                continue
+            relabelled += label != set_label
+        set_rows.append({**{k: row[k] for k in ROW_FIELDS if k in row}, "label": label, "reason": reason})
+        results.append({"id": row["id"], "label": LINE_LABEL_SPELLINGS.get(label, label),
+                        "reported": reading["reported"], "reasons": reading.get("reasons", [])})
+    set_text = "".join(json.dumps(r, ensure_ascii=False) + "\n" for r in set_rows)
+    result = {"kind": args.kind, "set_name": Path(args.out_set).name,
+              "set_sha256": hashlib.sha256(set_text.encode("utf-8")).hexdigest(),
+              "site_set_name": Path(args.site_set).name, "site_set_sha256": sha256_file(Path(args.site_set)),
+              "commits": sorted(commits), "runs": args.min_runs, "results": results}
+    if len(commits) == 1:
+        result["commit"] = next(iter(commits))
+    summary = [f"relabelled: {relabelled}", f"left out (undecided): {left_out}",
+               f"accepted on agreement unread: {unread}",
+               f"agreed statements read: {read_agreed}, of them differed: {read_differed}"]
+    return set_text, result, summary
+
+
+def cmd_adjudicate(args, runner, out) -> int:
+    set_text, result, summary = adjudicate(args)
+    Path(args.out_set).write_text(set_text, encoding="utf-8")
+    Path(args.out_results).write_text(json.dumps(result, indent=2, sort_keys=True, ensure_ascii=False) + "\n",
+                                      encoding="utf-8")
+    _write_digest_line(args.set_digest_file, result["set_name"], result["set_sha256"])
+    for line in summary:
+        print(line, file=out)
+    return 0
+
+
 # --- check -----------------------------------------------------------------------------------------
 
 
 def _digest_entry(digest_file: Path, name: str) -> str:
-    try:
-        lines = Path(digest_file).read_text(encoding="utf-8").splitlines()
-    except OSError as exc:
-        raise Usage(f"cannot read {digest_file}: {exc}") from exc
-    for line in lines:
-        parts = line.split(None, 1)
-        if len(parts) == 2 and parts[1].strip().lstrip("*") == name:
-            return parts[0]
-    raise Unmet(f"{digest_file} has no digest line for {name}")
+    entry = _digest_map(digest_file).get(name)
+    if entry is None:
+        raise Unmet(f"{digest_file} has no digest line for {name}")
+    return entry
 
 
 def check_pins(results: dict, args) -> None:
@@ -265,6 +639,37 @@ def check_pins(results: dict, args) -> None:
         got = results.get("commit") or ""
         if not (got == args.commit or (len(args.commit) >= 7 and got.startswith(args.commit))):
             raise Unmet(f"the result was recorded at commit {got or 'none'}, not {args.commit}")
+    if args.site_set:
+        recorded_site, actual = results.get("site_set_sha256"), sha256_file(Path(args.site_set))
+        if recorded_site != actual:
+            raise Unmet(f"the result records the site set {recorded_site or 'none'}, not the sha256 {actual} "
+                        f"of {args.site_set}")
+    if args.rule_rev:
+        rev = _rule_rev(args.rule_rev)
+        commits = results.get("commits") or ([results["commit"]] if results.get("commit") else [])
+        if not commits:
+            raise Unmet("the result records no commit to compare with --rule-rev")
+        for commit in commits:
+            if frozen_differ(commit, rev) is not False:
+                raise Unmet(f"the frozen files at {commit} differ from {rev}, or cannot be compared")
+
+
+def check_min_labels(results: dict, args, out: list) -> None:
+    """Each `--min-label LABEL=N`: at least N statements of that label, in the set when --set is given,
+    else in the result's rows."""
+    counts = _count_pairs(args.min_label, "--min-label")
+    if args.set:
+        labels = [it.get("label") for it in _items(Path(args.set), args.kind)]
+    else:
+        labels = [r.get("label") for r in results.get("results") or []]
+    short = []
+    for label, wanted in sorted(counts.items()):
+        have = labels.count(label)
+        out.append(f"labelled {label}: {have} (min {wanted})")
+        if have < wanted:
+            short.append(f"{have} statements labelled {label}, fewer than {wanted}")
+    if short:
+        raise Unmet("; ".join(short))
 
 
 def _share(hits: int, total: int) -> float:
@@ -420,7 +825,25 @@ def run_check(args) -> list:
         check_set_rows(results, args)
     out: list = []
     CHECKS[args.kind](results, args, out)
+    if args.min_label:
+        check_min_labels(results, args, out)
     return out
+
+
+def cmd_run(args, runner, out) -> int:
+    if args.runs < 1:
+        raise Usage("--runs must be at least 1")
+    result = run_kind(args, runner)
+    Path(args.out).write_text(json.dumps(result, indent=2, sort_keys=True) + "\n", encoding="utf-8")
+    print(f"recorded {args.runs} runs of {args.kind} in {args.out}", file=out)
+    return 0
+
+
+def cmd_check(args, runner, out) -> int:
+    for line in run_check(args):
+        print(line, file=out)
+    print(f"met: {args.kind}", file=out)
+    return 0
 
 
 # --- command line ------------------------------------------------------------------------------------
@@ -436,6 +859,36 @@ def build_parser() -> argparse.ArgumentParser:
     run.add_argument("--out", required=True)
     run.add_argument("--config-root")
     run.add_argument("--commit")
+    run.add_argument("--site-set")
+    line_kinds = sorted(LINE_SET_KINDS)
+    sample = sub.add_parser("sample", help="draw a seeded sample of a JSON lines set, once")
+    sample.add_argument("--kind", required=True, choices=line_kinds)
+    sample.add_argument("--set", required=True)
+    sample.add_argument("--seed", required=True, type=int)
+    sample.add_argument("--count", action="append", required=True)
+    sample.add_argument("--exclude")
+    sample.add_argument("--exclude-sample")
+    sample.add_argument("--out")
+    sample.add_argument("--digest-file")
+    sample.add_argument("--verify")
+    items = sub.add_parser("items", help="the tasks of a sample for the user: disagreements and agreed ones")
+    items.add_argument("--kind", required=True, choices=line_kinds)
+    items.add_argument("--sample", required=True)
+    items.add_argument("--runs", required=True)
+    items.add_argument("--site-set", required=True)
+    items.add_argument("--agreed", required=True, type=int)
+    items.add_argument("--seed", required=True, type=int)
+    items.add_argument("--out", required=True)
+    adj = sub.add_parser("adjudicate", help="turn answered parts into a set and a result check reads")
+    adj.add_argument("--kind", required=True, choices=line_kinds)
+    for part_option in ("--sample", "--runs", "--items", "--answers"):
+        adj.add_argument(part_option, action="append", required=True)
+    adj.add_argument("--seed", action="append", required=True, type=int)
+    adj.add_argument("--agreed", required=True, type=int)
+    adj.add_argument("--min-runs", required=True, type=int)
+    for option in ("--site-set", "--rule-rev", "--samples-digest-file", "--out-set", "--out-results",
+                   "--set-digest-file"):
+        adj.add_argument(option, required=True)
     check = sub.add_parser("check", help="compare a recorded result with thresholds and pins")
     check.add_argument("--kind", required=True, choices=sorted(CHECKS))
     check.add_argument("--results", required=True)
@@ -451,24 +904,21 @@ def build_parser() -> argparse.ArgumentParser:
     check.add_argument("--set")
     check.add_argument("--set-digest-file")
     check.add_argument("--commit")
+    check.add_argument("--min-label", action="append")
+    check.add_argument("--rule-rev")
+    check.add_argument("--site-set")
     return parser
+
+
+COMMANDS = {"run": cmd_run, "check": cmd_check, "sample": cmd_sample, "items": cmd_items,
+            "adjudicate": cmd_adjudicate}
 
 
 def main(argv=None, *, runner=None, out=None) -> int:
     out = out if out is not None else sys.stdout
     args = build_parser().parse_args(argv)
     try:
-        if args.command == "run":
-            if args.runs < 1:
-                raise Usage("--runs must be at least 1")
-            result = run_kind(args, runner)
-            Path(args.out).write_text(json.dumps(result, indent=2, sort_keys=True) + "\n", encoding="utf-8")
-            print(f"recorded {args.runs} runs of {args.kind} in {args.out}", file=out)
-            return 0
-        for line in run_check(args):
-            print(line, file=out)
-        print(f"met: {args.kind}", file=out)
-        return 0
+        return COMMANDS[args.command](args, runner, out)
     except Unmet as exc:
         print(f"not met: {exc}", file=out)
         return 1

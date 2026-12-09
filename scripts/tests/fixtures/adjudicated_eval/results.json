@@ -1,0 +1,11 @@
+{
+  "kind": "orders",
+  "set_name": "set.jsonl",
+  "set_sha256": "4d917ab169a6f3cf10994272608c6631cfb83029304965b1064d0bd94a3589fe",
+  "runs": 1,
+  "results": [
+    {"id": "F-1", "label": "method", "reported": ["method"]},
+    {"id": "F-2", "label": "how_built", "reported": ["how_built"]},
+    {"id": "F-3", "label": "neither", "reported": ["neither"]}
+  ]
+}

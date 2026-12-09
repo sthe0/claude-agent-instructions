@@ -1,0 +1,3 @@
+{"id": "F-1", "source": "fixture-a", "text": "Pick the approach that splits the import into two passes.", "label": "method", "reason": "an invented way of working", "side": "customer", "field": "product"}
+{"id": "F-2", "source": "fixture-a", "text": "The report is assembled from three generated tables.", "label": "how-built", "reason": "an invented statement of the build", "side": "customer", "field": "product"}
+{"id": "F-3", "source": "fixture-b", "text": "The owner reads the weekly totals before the Monday meeting.", "label": "neither", "reason": "an invented result in the owner's terms", "side": "customer", "field": "missing"}
