@@ -1058,7 +1058,7 @@ def child_world(tmp_path, *, link=True, transcript_for=CHILD_ENGINE, gate_refusa
                                          workdir=str(layout.work))
     home = tmp_path / "child-home"
     denied = e2e.call_id(e2e.TIER_MODEL[e2e.SPAWN_TIER], e2e.CHILD_DENIED_TURN)
-    (home / "spawns" / "s1").mkdir(parents=True)
+    (home / "spawns" / "s1" / "data").mkdir(parents=True)
     if gate_refusal:
         entry = {"at": "refusal", "id": denied, "tool": "edit", "detail": DENY_DETAIL}
         (home / "spawns" / "s1" / "gates.log").write_text(json.dumps(entry) + "\n", encoding="utf-8")
@@ -1084,7 +1084,7 @@ def test_deny_child_reads_the_childs_own_records(tmp_path):
     step = e2e._deny_child(layout, env, "root-session", home, rows)
     assert step["status"] == record.PASS, step
     assert step["evidence"]["child_engine_session"] == CHILD_ENGINE
-    assert seen_data.read_text(encoding="utf-8").strip() == str(home / "data")
+    assert seen_data.read_text(encoding="utf-8").strip() == str(home / "spawns" / "s1" / "data")
 
 
 def test_deny_child_needs_the_shadow_transcript_under_the_childs_engine_id(tmp_path):

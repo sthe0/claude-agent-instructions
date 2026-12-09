@@ -1376,22 +1376,24 @@ def part_error(part: dict) -> str | None:
 
 def child_tool_error(env: dict, home: Path, sessions, wanted_call: str, timeout: int = 60) -> str | None:
     """The error the child's own OpenCode session holds on the tool part of ``wanted_call``, read by
-    ``opencode session export`` against the child's data dir (``<integration>/data``) — the child's record, not
-    the gate log. None when no export of any of ``sessions`` names the call."""
-    child_env = {**env, "XDG_DATA_HOME": str(Path(home) / "data")}
-    for session in sessions:
-        for spelling in (("session", "export", "--standalone", session), ("session", "--standalone", "export", session)):
-            done = subprocess.run([env["AGENT_OPENCODE_BIN"], *spelling], env=child_env, cwd=env["HOME"],
-                                  capture_output=True, text=True, timeout=timeout)
-            if done.returncode != 0 or not done.stdout.strip():
-                continue
-            try:
-                data = json.loads(done.stdout)
-            except ValueError:
-                continue
-            for part in _parts(data):
-                if wanted_call in (part.get("id"), part.get("callID")):
-                    return part_error(part)
+    ``opencode session export`` against each spawn's own data dir (``<integration>/spawns/<id>/data`` —
+    a spawn no longer shares its session store with the integration's root launch or its siblings) — the
+    child's record, not the gate log. None when no export of any of ``sessions`` names the call."""
+    for data_home in sorted(Path(home).glob("spawns/*/data")):
+        child_env = {**env, "XDG_DATA_HOME": str(data_home)}
+        for session in sessions:
+            for spelling in (("session", "export", "--standalone", session), ("session", "--standalone", "export", session)):
+                done = subprocess.run([env["AGENT_OPENCODE_BIN"], *spelling], env=child_env, cwd=env["HOME"],
+                                      capture_output=True, text=True, timeout=timeout)
+                if done.returncode != 0 or not done.stdout.strip():
+                    continue
+                try:
+                    data = json.loads(done.stdout)
+                except ValueError:
+                    continue
+                for part in _parts(data):
+                    if wanted_call in (part.get("id"), part.get("callID")):
+                        return part_error(part)
     return None
 
 
