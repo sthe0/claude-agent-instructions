@@ -419,6 +419,15 @@ def test_empty_parity_table_is_an_error_not_allow_all(tmp_path, monkeypatch, cap
     oe.require_pretool_rows([oe.Row("PreToolUse", None, "s.py", "", 5, "core")])
 
 
+def test_core_hook_row_wired_needs_the_bridge_and_a_parity_row():
+    bridged = {oe.GATE_BRIDGE_ENV: "/opt/opencode-gate-bridge.py"}
+    answer = ("hook-ask-answer-record.py", "PostToolUse", "AskUserQuestion")
+
+    assert oe.core_hook_row_wired(*answer, environ=bridged) is True
+    assert oe.core_hook_row_wired(*answer, environ={}) is False
+    assert oe.core_hook_row_wired("hook-no-such-gate.py", "PostToolUse", "AskUserQuestion", environ=bridged) is False
+
+
 def test_hook_timeout_or_foreign_exit_code_allows_the_call(tmp_path):
     """Deliberate parity with Claude Code's hook protocol: only exit 2 (or a JSON deny) blocks a tool call;
     a hook that times out, or exits with any other non-zero code, is a non-blocking error and the call runs."""
@@ -698,6 +707,32 @@ def test_no_bridge_path_opens_the_file_a_tool_names(tmp_path, monkeypatch):
     assert str(secret) in opened, "an edit is the one call whose file the bridge opens, to see oldString occurs in it"
     text = transcript.read_text(encoding="utf-8")
     assert "FILE-CONTENT-SENTINEL" not in text and "tool_use" in text
+
+
+def _said_then_turn_end(tmp_path, rows):
+    from lib import transcript_turns
+
+    transcript = oe.shadow_transcript_path(tmp_path / "oc", "ses_t")
+    said = {"sessionID": "ses_t", "text": "the understanding", "assistantMessageID": "m1", "ordinal": 0}
+    for name, data in (("session.prompt", {"sessionID": "ses_t", "prompt": {"text": "go"}}),
+                       (oe.TEXT_EVENT, said)):
+        assert _event(tmp_path, name, data, rows).returncode == 0
+    assert transcript_turns.delivered_final_texts(transcript) == [], "the turn is still open"
+    verdict = json.loads(_event(tmp_path, "experimental.idle", {"sessionID": "ses_t", "background": []}, rows).stdout)
+    return verdict, [text for text, _ in transcript_turns.delivered_final_texts(transcript)]
+
+
+def test_a_turn_that_ended_makes_its_last_text_a_delivered_one(tmp_path):
+    """OpenCode continues a session after a background shell without a prompt: the turn end itself is the
+    boundary that lets the plan-delivery gate read the text before it as delivered."""
+    verdict, delivered = _said_then_turn_end(tmp_path, [])
+    assert verdict["decision"] == "allow" and delivered == ["the understanding"]
+
+
+def test_a_turn_a_stop_row_holds_stays_open(tmp_path):
+    denier = _script(tmp_path, "deny_row.py", DENIER)
+    verdict, delivered = _said_then_turn_end(tmp_path, [{"event": "Stop", "script": str(denier), "timeout_s": 20}])
+    assert verdict["decision"] == "deny" and delivered == []
 
 
 def test_a_call_the_rows_were_not_shown_leaves_nothing_in_the_transcript(tmp_path):
@@ -1643,7 +1678,8 @@ def test_a_call_refused_outside_the_bridge_still_stands_in_the_transcript_after_
         broken = tmp_path / "broken-rows.toml"
         broken.write_text("[[row\n", encoding="utf-8")
         records = _refused_then_text_transcript(tmp_path, "refused: gate-setup", AGENT_GATE_EXTRA_ROWS=str(broken))
-    blocks = [part for record in records for part in record["message"]["content"]]
+    said = [record for record in records if record["type"] != "attachment"]  # the turn end adds its boundary
+    blocks = [part for record in said for part in record["message"]["content"]]
     assert [b["type"] for b in blocks] == ["text", "tool_use"]
     assert blocks[1]["id"] == "c9" and blocks[1]["input"] == {} and blocks[1]["refused"] is True
     assert "VALUE" not in json.dumps(records)

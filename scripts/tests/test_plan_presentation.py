@@ -19,6 +19,7 @@ from agentctl.plan import grants_sha256, load_plan, plan_has_any_grants
 from agentctl.render import render_plan_grants
 from agentctl.state import (
     Node,
+    PLAN_PRESENTATION_ESSENCE_CAP_BYTES,
     PLAN_PRESENTATION_RENDERING_CAP_BYTES,
     PlanPresentation,
     SCHEMA_VERSION,
@@ -116,6 +117,29 @@ def _sha256_file(p) -> str:
     return hashlib.sha256(Path(p).read_bytes()).hexdigest()
 
 
+def _present_essence(store, sid, rendering, *, max_rounds=3):
+    """Present an essence the way the coordinator does under the pointer form:
+    a rendering missing the pointer/floor lines is refused once with those lines
+    handed back verbatim; pasting them into the rendering and re-running
+    stamps. Returns the last Directive (ok or refusal)."""
+    d = None
+    for _ in range(max_rounds):
+        d = cli.cmd_present_plan(
+            ns(session=sid, kind="essence", rendering_file=rendering, emit_skeleton=False),
+            store=store,
+        )
+        if d.ok:
+            return d
+        data = d.data or {}
+        lines = list(data.get("pointer_lines") or []) + list(data.get("floor_lines") or [])
+        if not lines:
+            return d
+        p = Path(rendering)
+        p.write_text(p.read_text(encoding="utf-8").rstrip("\n") + "\n"
+                     + "\n".join(lines) + "\n", encoding="utf-8")
+    return d
+
+
 # --- state round trip ----------------------------------------------------------
 
 def test_state_round_trip_plan_presentation():
@@ -152,10 +176,7 @@ def test_present_plan_essence_stamps_receipt(store, fixtures_dir, tmp_path, gate
     _to_plan_ready(store, sid, plan)
     rendering = _write_rendering(tmp_path, "Summary of the plan.")
 
-    d = cli.cmd_present_plan(
-        ns(session=sid, kind="essence", rendering_file=rendering, emit_skeleton=False),
-        store=store,
-    )
+    d = _present_essence(store, sid, rendering)
     assert d.ok is True
     s = store.load(sid)
     assert len(s.plan_presentations) == 1
@@ -211,10 +232,7 @@ def test_emitted_essence_marker_satisfies_hook(store, fixtures_dir, tmp_path, ga
     _to_plan_ready(store, sid, plan)
     rendering = _write_rendering(tmp_path, "Summary of the plan.")
 
-    d = cli.cmd_present_plan(
-        ns(session=sid, kind="essence", rendering_file=rendering, emit_skeleton=False),
-        store=store,
-    )
+    d = _present_essence(store, sid, rendering)
     assert d.ok is True
     marker = d.data["show_full_plan_marker"]
 
@@ -313,12 +331,13 @@ def test_supersede_essence_leaves_one_receipt_the_newest(store, fixtures_dir, tm
     r1 = _write_rendering(tmp_path, "first", "r1.txt")
     r2 = _write_rendering(tmp_path, "second", "r2.txt")
 
-    cli.cmd_present_plan(ns(session=sid, kind="essence", rendering_file=r1, emit_skeleton=False), store=store)
-    cli.cmd_present_plan(ns(session=sid, kind="essence", rendering_file=r2, emit_skeleton=False), store=store)
+    _present_essence(store, sid, r1)
+    _present_essence(store, sid, r2)
 
     essence = [p for p in store.load(sid).plan_presentations if p.kind == "essence"]
     assert len(essence) == 1
-    assert essence[0].rendering_text == "second\n\n" + _grants_blocks()
+    # the superseding receipt binds the FINAL r2 bytes (pointer lines pasted in)
+    assert essence[0].rendering_text == Path(r2).read_text(encoding="utf-8")
 
 
 def test_essence_and_full_presentations_leave_two_receipts(store, fixtures_dir, tmp_path, gate_on):
@@ -330,7 +349,7 @@ def test_essence_and_full_presentations_leave_two_receipts(store, fixtures_dir, 
         tmp_path, "[stage 1] Scaffold module\nb1\n[stage 2] Add tests\nb2\n", "f.txt"
     )
 
-    cli.cmd_present_plan(ns(session=sid, kind="essence", rendering_file=r1, emit_skeleton=False), store=store)
+    _present_essence(store, sid, r1)
     cli.cmd_present_plan(ns(session=sid, kind="full", rendering_file=r2, emit_skeleton=False), store=store)
 
     assert sorted(p.kind for p in store.load(sid).plan_presentations) == ["essence", "full"]
@@ -373,10 +392,7 @@ def test_present_plan_essence_allowed_after_passing_review(
     )
     rendering = _write_rendering(tmp_path, "Summary of the plan.")
 
-    d = cli.cmd_present_plan(
-        ns(session=sid, kind="essence", rendering_file=rendering, emit_skeleton=False),
-        store=store,
-    )
+    d = _present_essence(store, sid, rendering)
     assert d.ok is True
     assert [p.kind for p in store.load(sid).plan_presentations] == ["essence"]
 
@@ -400,17 +416,22 @@ def test_present_plan_full_not_gated_by_plan_review(
 
 
 def test_present_plan_over_cap_rejected_not_truncated(store, fixtures_dir, tmp_path, gate_on):
+    """Stage-4 re-base: the caps are per-kind, so an oversized ESSENCE must
+    clear the measured essence cap to be refused for size, and the refusal
+    names THAT cap — the full-kind 64 KiB cap is separately pinned by
+    test_presentation_caps.test_full_rendering_in_band_refused_while_pointer_
+    essence_passes."""
     sid = "cap1"
     plan = str(fixtures_dir / "plan_two_stage.toml")
     _to_plan_ready(store, sid, plan)
-    rendering = _write_rendering(tmp_path, "x" * (PLAN_PRESENTATION_RENDERING_CAP_BYTES + 1))
+    rendering = _write_rendering(tmp_path, "x" * (PLAN_PRESENTATION_ESSENCE_CAP_BYTES + 1))
 
     d = cli.cmd_present_plan(
         ns(session=sid, kind="essence", rendering_file=rendering, emit_skeleton=False),
         store=store,
     )
     assert d.ok is False
-    assert str(PLAN_PRESENTATION_RENDERING_CAP_BYTES) in d.detail
+    assert str(PLAN_PRESENTATION_ESSENCE_CAP_BYTES) in d.detail
     assert store.load(sid).plan_presentations == []
 
 
@@ -418,11 +439,12 @@ def test_present_plan_essence_missing_grants_block_rejected_nothing_stamped(
     store, fixtures_dir, tmp_path, gate_on
 ):
     """`plan_two_stage.toml` derives a grant on both stages (DR-O from each
-    stage's `output_artifacts`), so `plan_has_any_grants` is True and the
-    essence rendering must contain the COMPACT grants projection verbatim —
-    an essence written without it (unlike every other test in this file,
-    which goes through `_write_rendering`/`_grants_blocks`) is refused and
-    stamps nothing."""
+    stage's `output_artifacts`), so `plan_has_any_grants` is True and the plan
+    composes a grants manifest: an essence written without the pointer lines
+    (unlike every other test in this file, which goes through
+    `_present_essence`'s paste-and-retry loop) is refused and stamps nothing.
+    Subject updated in place for the pointer form: the refusal names the
+    manifest pointer/floor lines, not the inline grants block."""
     sid = "pp5"
     plan = _declared_venue_plan(fixtures_dir, tmp_path)
     _to_plan_ready(store, sid, plan)
@@ -434,8 +456,8 @@ def test_present_plan_essence_missing_grants_block_rejected_nothing_stamped(
         store=store,
     )
     assert d.ok is False
-    assert "omits the grants block" in d.detail
-    assert "grants_block" in d.data
+    assert "pointer lines" in d.detail
+    assert d.data["pointer_lines"] and d.data["floor_lines"]
     assert store.load(sid).plan_presentations == []
 
 
@@ -999,10 +1021,7 @@ def test_approve_proceeds_with_receipt_and_matching_delivery_stamp(
         store=home_store,
     )
     rendering = _write_rendering(tmp_path, "essence text", plan_path=plan)
-    cli.cmd_present_plan(
-        ns(session=sid, kind="essence", rendering_file=rendering, emit_skeleton=False),
-        store=home_store,
-    )
+    _present_essence(home_store, sid, rendering)
     cli.cmd_confirm_delivery(
         ns(session=sid, by="fedor", note="hook not installed in test",
            escape_reason=delivery.ESCAPE_HOOK_NOT_INSTALLED), store=home_store,
@@ -1028,10 +1047,7 @@ def test_essence_receipt_without_delivery_stamp_still_blocks_approve(
         store=home_store,
     )
     rendering = _write_rendering(tmp_path, "essence text", plan_path=plan)
-    d_present = cli.cmd_present_plan(
-        ns(session=sid, kind="essence", rendering_file=rendering, emit_skeleton=False),
-        store=home_store,
-    )
+    d_present = _present_essence(home_store, sid, rendering)
     assert d_present.ok is True  # presentation itself succeeds...
 
     d = cli.cmd_approve(ns(session=sid, by="user"), store=home_store)

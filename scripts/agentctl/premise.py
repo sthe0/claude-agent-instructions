@@ -565,6 +565,7 @@ def render_coverage_block(
     elements: list[OrderElement],
     stage_count: int,
     accepted_risks: "list[tuple[str, str, str, str, str, str, bool]] | None" = None,
+    locale: str = "en",
 ) -> str:
     """The scope-coverage block: the plan's size and what it does with each element
     of the order, plus (schema 28) every LIVE risk acceptance discharging a `revise`
@@ -593,16 +594,32 @@ def render_coverage_block(
     cut = sorted((e for e in elements if e.disposition == "cut"), key=lambda e: e.id)
     accepted = sorted(accepted_risks or [], key=lambda t: (t[0], t[1]))
 
-    lines = [
-        f"[scope] plan has {stage_count} stage(s); order: {len(elements)} element(s) "
-        f"— {len(covered)} covered, {len(cut)} cut"
-    ]
-    lines += [f"- covered: {e.element} -> stage {e.stage}" for e in covered]
-    lines += [f"- cut: {e.element} — {e.reason}" for e in cut]
+    # `locale` selects the label vocabulary only (state.PRESENTATION_LOCALES;
+    # unknown values collapse to "en", en byte-identical to the pre-locale
+    # output): element texts, reasons, scopes, concern ids and stage indexes
+    # are machine tokens and never vary by locale.
+    from .state import resolve_locale
+    labels = {
+        "en": {"scope": "[scope] plan has {n} stage(s); order: {m} element(s) "
+                        "— {c} covered, {k} cut",
+               "covered": "- covered: {e} -> stage {s}",
+               "cut": "- cut: {e} — {r}",
+               "risk": "- accepted risk: scope {scope!r} concern {cid!r} ({ct!r}) "
+                       "— accepted by {a}: basis {b!r}, risk {rk!r}"},
+        "ru": {"scope": "[scope] план из {n} шаг(ов); заказ: {m} элемент(ов) "
+                        "— {c} покрыто, {k} срезано",
+               "covered": "- покрыто: {e} -> шаг {s}",
+               "cut": "- срезано: {e} — {r}",
+               "risk": "- принятый риск: область {scope!r} замечание {cid!r} ({ct!r}) "
+                       "— принято {a}: основание {b!r}, риск {rk!r}"},
+    }[resolve_locale(locale)]
+    lines = [labels["scope"].format(n=stage_count, m=len(elements),
+                                    c=len(covered), k=len(cut))]
+    lines += [labels["covered"].format(e=e.element, s=e.stage) for e in covered]
+    lines += [labels["cut"].format(e=e.element, r=e.reason) for e in cut]
     lines += [
-        f"- accepted risk: scope {scope!r} concern {concern_id!r} "
-        f"({_collapse_whitespace(concern_text)!r}) — accepted by {author}: "
-        f"basis {_collapse_whitespace(basis)!r}, risk {_collapse_whitespace(risk)!r}"
+        labels["risk"].format(scope=scope, cid=concern_id, ct=_collapse_whitespace(concern_text),
+                              a=author, b=_collapse_whitespace(basis), rk=_collapse_whitespace(risk))
         + (" — SUPERSEDED: concern text changed at this id, no longer discharges"
            if superseded else "")
         for scope, concern_id, concern_text, basis, risk, author, superseded in accepted

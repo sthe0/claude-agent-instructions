@@ -181,6 +181,8 @@ TEXT_KEY = "textKey"
 # sessionID, id, tool). No row runs for it: the bridge only makes sure the shadow transcript holds the call, with
 # an empty input, so a text before it is not read as the text a turn ended with.
 REFUSED_EVENT = "tool.refused"
+# The origin a turn-end boundary line of the shadow transcript names (see turn_end_record).
+TURN_END_ORIGIN = "opencode-turn-end"
 # The events whose verdict can refuse something: a tool call, a prompt, the end of a turn.
 DECIDING_EVENTS = frozenset({"tool.execute.before", "session.prompt", "experimental.idle"})
 
@@ -930,6 +932,16 @@ def rows_for(rows: list[Row], event: str, tool_name: str | None) -> list[Row]:
     return [r for r in rows if r.event == event and r.matches(tool_name)]
 
 
+def core_hook_row_wired(basename: str, event: str, tool_name: str, environ=None) -> bool:
+    """Whether a Core hook runs for ``event`` on ``tool_name`` in this OpenCode session. On the OpenCode
+    host a hook is not in a settings chain, it is a row of the Core parity table the gate bridge runs:
+    the gate shim must point at a bridge, and the table must hold a row for the script."""
+    env = os.environ if environ is None else environ
+    if not env.get(GATE_BRIDGE_ENV):
+        return False
+    return any(os.path.basename(r.script) == basename for r in rows_for(_core_rows(), event, tool_name))
+
+
 class EmptyParityTable(Exception):
     """The Core parity table yields no PreToolUse row for the OpenCode host: an empty table is a broken
     install, and a tool call that no row sees must not pass as allowed."""
@@ -1123,6 +1135,16 @@ def transcript_records(event: str, data: dict, session: str, *, plugin: frozense
                  "message": {"role": "user", "content": [
                      {"type": "tool_result", "tool_use_id": data.get("id"), "content": text}]}}]
     return []
+
+
+def turn_end_record(session: str, cwd: str) -> dict:
+    """The transcript line a turn that ended leaves: a turn boundary, in the shape Claude Code writes when a
+    queued prompt opens the next turn. OpenCode continues a session after a background shell finished, or after
+    a form was answered, without a prompt, so without this line a text the turn ended with would stay in an open
+    turn for good and no gate could read it as delivered."""
+    return {"sessionId": session, "timestamp": now(), "cwd": cwd, "type": "attachment",
+            "uuid": str(uuid.uuid4()), "isMeta": True,
+            "attachment": {"type": "queued_command", "origin": {"kind": TURN_END_ORIGIN}, "prompt": ""}}
 
 
 def credential_paths(integration: Path, agent_home: Path, credential_file: str | None) -> tuple[Path, ...]:

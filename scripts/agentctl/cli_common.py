@@ -2070,9 +2070,9 @@ def _grounding_inputs(doc) -> dict:
     }
 
 
-def _generalizations_block(doc) -> str:
+def _generalizations_block(doc, locale: str = "en") -> str:
     corpus = grounding.load_ground_corpus(**_grounding_inputs(doc))
-    return render_plan_generalizations(doc, corpus)
+    return render_plan_generalizations(doc, corpus, locale)
 
 
 def _generalizations_missing(doc, text: str) -> str | None:
@@ -3724,6 +3724,9 @@ _DO_NOT_WRAP_ROWS: tuple[tuple[str, tuple[str, ...], str], ...] = (
      "comma-separated stage indices the launcher narrowed the pass to"),
     ("new", ("check-coverage",), "corrected plan file path — the object under a coverage pre-check, not narrative"),
     ("rendering_file", ("present-plan",), "path to the rendered presentation"),
+    ("locale", ("present-plan",),
+     "dialogue locale the rendering was made for — a fixed token like 'en'/'ru', "
+     "not narrative and not a file path"),
     ("mandate_id", ("mandate-grant", "mandate-limits", "mandate-extend", "mandate-resume", "mandate-retry",
                     "mandate-stop", "mandate-status"),
      "mandate slug the state directory is keyed by"),

@@ -561,15 +561,25 @@ def test_p6_state_reads_the_same_record_as_the_e4_lookup(tmp_path, monkeypatch):
 HOOK = SCRIPTS / "hook-ask-answer-record.py"
 SESSION = "e2e-spine"
 
-
 def spine_env(tmp_path):
     base = {k: v for k, v in os.environ.items() if not k.startswith(("CLAUDE", "AGENT", "OPENCODE"))}
     config = tmp_path / "config"
     config.mkdir()
+    # The scratch override REPLACES the OS-default scratch roots, so the run
+    # behaves identically in the hermetic gate's sandbox (faked $HOME, pytest
+    # basetemp under /tmp) and ambient: every root the engine may derive lives
+    # under tmp_path, which pytest cleans, so no state outlives the module.
+    # The launcher-recorded state home stays a sibling outside the pinned root,
+    # and is still deliberately not $AGENTCTL_EVIDENCE_ROOT, which
+    # spine_problems refuses in a spine run's environment.
+    state_home = tmp_path / "state-home"
     return {**base, "HOME": str(tmp_path), "CLAUDE_CONFIG_DIR": str(config),
             "AGENTCTL_HARNESS_SESSION_ID": SESSION, "AGENTCTL_RUNTIME_HOST": "opencode",
             "AGENT_OPENCODE_HOME": str(tmp_path / "integration"),
-            "AGENTCTL_LIVE_JUDGES": "0", **e2e.GATES_OFF}
+            "AGENT_GATE_BRIDGE": str(SCRIPTS / "opencode-gate-bridge.py"),
+            "AGENTCTL_LIVE_JUDGES": "0", **e2e.GATES_OFF,
+            "AGENTCTL_SCRATCH_ROOTS": str(tmp_path / "engine-scratch"),
+            "AGENTCTL_LAUNCH_STATE_HOME": str(state_home)}
 
 
 def shadow_path(env):
@@ -680,6 +690,36 @@ def said(stdout):
     return "\n".join([str(directive.get("detail"))[:200]] + [str(n)[:260] for n in named] + blocks)
 
 
+def _paste_pointer_lines(env, tmp_path, command, proc, tag, pasted):
+    """The pointer-form present-plan refusal, answered the way a coordinator answers it: the directive JSON hands
+    the manifest-pointer and stage-floor lines back verbatim, so they are pasted into the rendering — with the
+    ``write`` recorded in the shadow transcript, the witness the writer gate binds the bytes to — and the command
+    re-run. ``pasted`` maps the rendering's pre-refusal content to its stamped content, so the turn that delivers
+    the essence carries the bytes actually presented."""
+    rendering = Path(command.split("--rendering-file", 1)[1].split()[0])
+    stale = rendering.read_text(encoding="utf-8")
+    for _ in range(3):
+        try:
+            data = (json.loads(proc.stdout) or {}).get("data") or {}
+        except ValueError:
+            return proc
+        lines = list(data.get("pointer_lines") or []) + list(data.get("floor_lines") or [])
+        if not lines:
+            return proc
+        stamped = stale.rstrip("\n") + "\n" + "\n".join(lines) + "\n"
+        rendering.write_text(stamped, encoding="utf-8")
+        run_recorded_tool(env, {"name": "write",
+                                "arguments": {"path": str(rendering), "content": stamped}},
+                          f"{tag}-paste")
+        proc = subprocess.run(["bash", "-c", command], env=env, cwd=tmp_path, capture_output=True,
+                              text=True, timeout=120)
+        if proc.returncode == 0:
+            pasted[stale] = stamped
+            return proc
+        stale = stamped
+    return proc
+
+
 def run_spine(tmp_path, steps=None):
     """The root's scripted shell calls against the real engine in a state dir under ``tmp_path``: the engine
     commands run for real, the text turns and the question turns land in the shadow transcript as the bridge writes
@@ -691,6 +731,7 @@ def run_spine(tmp_path, steps=None):
     e2e.plant_files(layout)
     layout.marker = e2e.order_agree_marker(layout.draft)
     asked, texts, log = 0, 0, []
+    pasted = {}
     append_shadow(env, shadow_prompt("the task"))
     for tag, turn in (e2e.root_steps(layout) if steps is None else steps(layout)):
         if e2e.question_of(turn):
@@ -698,7 +739,10 @@ def run_spine(tmp_path, steps=None):
             asked += 1
             continue
         if turn.get("text") and not turn.get("tool_calls"):
-            deliver_text(env, turn["text"], texts)
+            text = turn["text"]
+            for stale, stamped in pasted.items():
+                text = text.replace(stale, stamped)
+            deliver_text(env, text, texts)
             texts += 1
             continue
         for call in turn.get("tool_calls") or []:
@@ -712,6 +756,9 @@ def run_spine(tmp_path, steps=None):
                     continue
                 proc = subprocess.run(["bash", "-c", command], env=env, cwd=tmp_path, capture_output=True,
                                       text=True, timeout=120)
+                if (proc.returncode != 0 and "present-plan" in command
+                        and "--rendering-file" in command):
+                    proc = _paste_pointer_lines(env, tmp_path, command, proc, tag, pasted)
                 log.append((tag, proc.returncode, proc.stdout[-500:]))
                 assert proc.returncode == 0, f"{tag}\n{said(proc.stdout)}\n{proc.stderr[-300:]}"
     return env, layout, log
@@ -738,6 +785,7 @@ def test_scripted_spine_reaches_resolved_on_a_scratch_engine(spine_run):
     env, layout, log = spine_run
     path, state = e2e.read_engine_state(env, SESSION)
     assert engine_node(env)["node"] == "RESOLVED"
+    assert state["order_agreement_armed"] is True and state["order_agreement_exemption"] == ""
     assert spine(state) == []
     assert [tag for tag, code, _ in log if code != 0] == []
     assert e2e.answer_ledger_problems(answer_ledger.answers(path), posted_of(layout)) == []

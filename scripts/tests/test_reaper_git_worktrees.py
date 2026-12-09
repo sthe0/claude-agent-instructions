@@ -1,9 +1,9 @@
 """Tests for the `git-worktrees` reaper (scripts/reaper/builtin/git_worktrees.py).
 
 Hermetic: every scenario runs against throw-away git repositories under tmp_path (a bare
-origin, a main checkout, linked worktrees), with the git config, identity, TMPDIR and the
-reaper's own repository redirected there. Nothing touches the real repository, the real
-scope registry or ~/.claude-agent.
+origin, a main checkout, linked worktrees), with the git config, identity, TMPDIR, the
+agent home and the reaper's own repository redirected there. Nothing touches the real
+repository, the real scope registry or ~/.claude-agent.
 """
 from __future__ import annotations
 
@@ -19,6 +19,7 @@ import pytest
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
+from lib import config_root  # noqa: E402
 from reaper import liveness  # noqa: E402
 from reaper.builtin import git_worktrees as gw  # noqa: E402
 from reaper.contract import (  # noqa: E402
@@ -87,6 +88,13 @@ def repo(tmp_path, monkeypatch) -> Repo:
         monkeypatch.setenv(f"GIT_{who}_EMAIL", "reaper-test@example.invalid")
     monkeypatch.setenv("TMPDIR", str(root / "tmp"))
     monkeypatch.setenv("HOME", str(root / "home"))
+    # Pin the agent home into the throw-away world: agent_home() resolves the
+    # CLAUDE_CONFIG_DIR/CLAUDE_AGENT_HOME overrides before HOME, so a HOME-only
+    # patch isolates nothing on a machine whose launcher exports them.
+    agent_home = root / "agent-home"
+    agent_home.mkdir()
+    monkeypatch.setenv("CLAUDE_CONFIG_DIR", str(agent_home))
+    monkeypatch.setenv("CLAUDE_AGENT_HOME", str(agent_home))
     made = Repo(root)
     monkeypatch.setattr(gw, "REPO_ROOT", str(made.main))
     monkeypatch.setattr(gw, "_RUNNER_CHECKOUT", str(made.main))
@@ -936,6 +944,15 @@ def test_opt_in_absent_unlanded_worktree_is_kept_and_remove_refuses(repo, monkey
         gw.remove(str(wt), ctx)
     assert wt.exists()
     assert branch_exists(repo, "feat-dark")
+
+
+def test_base_fixture_pins_the_agent_home_into_the_throwaway_world(repo):
+    # The base world must own its agent home: agent_home() resolves the env
+    # overrides before HOME, so a HOME-only patch isolates nothing on a machine
+    # whose launcher exports them — with the pins present this is green on any
+    # machine, and removing them turns it red on any machine (the live agent
+    # home, or the on-disk default root — neither is under the fixture world).
+    assert config_root.agent_home() == repo.root / "agent-home"
 
 
 def test_opt_in_on_all_conditions_met_unlanded_worktree_is_removed_with_branch_intact(unlanded_repo):

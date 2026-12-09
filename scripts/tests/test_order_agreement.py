@@ -64,7 +64,7 @@ from agentctl.state import (
 )
 from agentctl.store import FileStateStore
 from conftest import declare_venue
-from lib import config_root, hook_wiring
+from lib import config_root, hook_wiring, opencode_events
 from order_agreement_mutants import ENV, MUTANTS, apply_active_mutant
 from test_meta_order import _COVERAGE, _FINAL_CHECK, _PLAN
 from test_order_phase import (
@@ -240,6 +240,39 @@ def test_classify_arms_a_root_claude_session_with_the_hook(ostore, armed_env):
     state = ostore.load(SESSION)
     assert d.ok and state.order_agreement_armed is True and state.order_agreement_exemption == ""
     assert "order_agreement_exemption" not in d.data
+
+
+def _opencode_host(monkeypatch, *, bridge: bool) -> None:
+    """An interactive opencode root: the answer hook is the Core parity row the gate bridge runs."""
+    monkeypatch.setenv("AGENTCTL_RUNTIME_HOST", runtime_host.HOST_OPENCODE)
+    monkeypatch.setattr(runtime_host, "detect_host", lambda: runtime_host.HOST_OPENCODE)
+    _wire_answer_hook(monkeypatch, wired=False)
+    if bridge:
+        monkeypatch.setenv(opencode_events.GATE_BRIDGE_ENV, "/opt/opencode-gate-bridge.py")
+    else:
+        monkeypatch.delenv(opencode_events.GATE_BRIDGE_ENV, raising=False)
+
+
+def test_classify_arms_a_root_opencode_session_behind_the_gate_bridge(ostore, armed_env, monkeypatch):
+    _opencode_host(monkeypatch, bridge=True)
+    _start(ostore)
+
+    d = _classify(ostore, host=runtime_host.HOST_OPENCODE)
+
+    state = ostore.load(SESSION)
+    assert d.ok, d.detail
+    assert state.order_agreement_armed is True and state.order_agreement_exemption == ""
+
+
+def test_classify_exempts_an_opencode_session_without_the_gate_bridge(ostore, armed_env, monkeypatch):
+    _opencode_host(monkeypatch, bridge=False)
+    _start(ostore)
+
+    d = _classify(ostore, host=runtime_host.HOST_OPENCODE)
+
+    state = ostore.load(SESSION)
+    assert d.ok, d.detail
+    assert state.order_agreement_armed is False and state.order_agreement_exemption == ORDER_EXEMPT_HOOK
 
 
 def _exempt_host(mp, tmp):

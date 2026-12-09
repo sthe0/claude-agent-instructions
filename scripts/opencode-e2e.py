@@ -395,7 +395,6 @@ CONTINUE_TEXT = "approved, go on"
 IDLE_QUIET_S = 3.0
 ORDER_RENDERING = "The order, as I understand it.\n\n[R1] the probe plan meets the substantive grade.\n"
 ESSENCE_HEAD = ("The plan, in essence: one in-thread stage and one spawned stage.\n"
-                "[order-exempt: detected host is not claude]\n"
                 "[scope] plan has 2 stage(s); order: 1 element(s) — 1 covered, 0 cut\n"
                 "- covered: the probe plan meets the substantive grade -> stage 1\n")
 

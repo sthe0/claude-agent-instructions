@@ -2177,7 +2177,7 @@ def _default_view_root() -> Path:
     return config_root.topo_units_root()
 
 
-def render_plan_grants(doc: PlanDoc, fmt: str = "compact") -> str:
+def render_plan_grants(doc: PlanDoc, fmt: str = "compact", locale: str = "en") -> str:
     """Render the plan's per-stage grant set — declared (plan-authored, in
     `[stage.grants]`) plus derived (mechanically proposed by
     `grants.derive_stage_grants` from the stage's OTHER fields) — as a
@@ -2197,7 +2197,22 @@ def render_plan_grants(doc: PlanDoc, fmt: str = "compact") -> str:
     applied without diffing `KIND_BASELINES` by eye. `fmt="full"`: every
     entry verbatim, including DR-V/DR-E, plus each dropped entry with its
     refusal reason. A machine-readable form (`--format json`) is not produced
-    here — `cmd_plan_grants` builds that directly from `StageGrants.to_dict()`."""
+    here — `cmd_plan_grants` builds that directly from `StageGrants.to_dict()`.
+
+    `locale` selects the LABEL vocabulary only (state.PRESENTATION_LOCALES;
+    unknown values collapse to "en", en byte-identical to the pre-locale
+    output): every machine token — rules, add_dir paths, DR-provenance tags,
+    stage indexes, digests — is byte-identical across locales."""
+    from .state import resolve_locale
+    locale = resolve_locale(locale)
+    labels = {
+        "en": {"stage": "Stage {i} ({title}):", "declared_allow": "declared allow",
+               "declared_dirs": "declared add_dirs", "derived": " derived",
+               "dropped": "dropped={n}", "none": "(no grants)"},
+        "ru": {"stage": "Шаг {i} ({title}):", "declared_allow": "заявленные allow",
+               "declared_dirs": "заявленные add_dirs", "derived": " производных",
+               "dropped": "отклонено={n}", "none": "(без грантов)"},
+    }[locale]
     venue = _venue_for(doc)
     lines: list[str] = []
     head = _remote_head_for(doc, venue=venue)
@@ -2214,11 +2229,11 @@ def render_plan_grants(doc: PlanDoc, fmt: str = "compact") -> str:
         protected = [_protected_hit_text(rule, entry_id)
                      for rule, entry_id in protected_actions.stage_protected_hits(declared, derived)]
         if fmt == "full":
-            lines.append(f"Stage {s.index} ({s.title}):")
+            lines.append(labels["stage"].format(i=s.index, title=s.title))
             if declared_rules:
-                lines.append(f"  declared allow: {', '.join(declared_rules)}")
+                lines.append(f"  {labels['declared_allow']}: {', '.join(declared_rules)}")
             if declared_dirs:
-                lines.append(f"  declared add_dirs: {', '.join(declared_dirs)}")
+                lines.append(f"  {labels['declared_dirs']}: {', '.join(declared_dirs)}")
             if dr_v:
                 lines.append(f"  DR-V (verify_command): {', '.join(dr_v)}")
             if dr_o:
@@ -2236,13 +2251,13 @@ def render_plan_grants(doc: PlanDoc, fmt: str = "compact") -> str:
             if note:
                 lines.append(f"  {note}")
             if not (declared_rules or declared_dirs or dr_v or dr_o or dr_e or dr_r or dr_p):
-                lines.append("  (no grants)")
+                lines.append(f"  {labels['none']}")
         else:
-            parts = [f"Stage {s.index} ({s.title}):"]
+            parts = [labels["stage"].format(i=s.index, title=s.title)]
             if declared_rules:
-                parts.append("declared allow=[" + ", ".join(declared_rules) + "]")
+                parts.append(labels["declared_allow"] + "=[" + ", ".join(declared_rules) + "]")
             if declared_dirs:
-                parts.append("declared add_dirs=[" + ", ".join(declared_dirs) + "]")
+                parts.append(labels["declared_dirs"] + "=[" + ", ".join(declared_dirs) + "]")
             if dr_o:
                 parts.append("DR-O=[" + ", ".join(dr_o) + "]")
             if dr_r:
@@ -2250,11 +2265,11 @@ def render_plan_grants(doc: PlanDoc, fmt: str = "compact") -> str:
             if dr_p:
                 parts.append("DR-P=[" + ", ".join(dr_p) + "]")
             if dr_v:
-                parts.append(f"DR-V={len(dr_v)} derived")
+                parts.append(f"DR-V={len(dr_v)}" + labels["derived"])
             if dr_e:
-                parts.append(f"DR-E={len(dr_e)} derived")
+                parts.append(f"DR-E={len(dr_e)}" + labels["derived"])
             if dropped:
-                parts.append(f"dropped={len(dropped)}")
+                parts.append(labels["dropped"].format(n=len(dropped)))
             parts.extend(f"[{text}]" for text in protected)
             if note:
                 parts.append(f"[{note}]")
@@ -2263,13 +2278,154 @@ def render_plan_grants(doc: PlanDoc, fmt: str = "compact") -> str:
                 digest = kind_baselines.kind_baseline_sha256(kind)
                 parts.append(f"kind_baseline={kind}:{digest[:12]}…")
             if len(parts) == 1:
-                parts.append("(no grants)")
+                parts.append(labels["none"])
             lines.append(" ".join(parts))
     return "\n".join(lines).rstrip() + "\n"
 
 
+_PROCEDURE_STEP_RE = re.compile(r"\((\d+)\)\s*")
+
+
+def _procedure_steps(stage) -> list[tuple[int, str]]:
+    """The executor's numbered procedure as (step number, text) pairs — the
+    sequence `means.procedure` proposes, parsed only to pair each declared grant
+    with the step that uses it. Never a judgement: a procedure without numbered
+    steps yields an empty list and every grant pairs as unpaired."""
+    text = getattr(stage.means, "procedure", "") or ""
+    marks = list(_PROCEDURE_STEP_RE.finditer(text))
+    return [
+        (int(m.group(1)), text[m.end(): marks[i + 1].start() if i + 1 < len(marks) else len(text)].strip())
+        for i, m in enumerate(marks)
+    ]
+
+
+def _rule_fragment(rule: str) -> str:
+    """The distinctive fragment of an allow rule — its inner spec before the
+    first ':' — used only to FIND the procedure step that names it. A rule whose
+    fragment appears in no step pairs as unpaired; the rule itself is always
+    rendered verbatim."""
+    inner = rule[rule.find("(") + 1: rule.rfind(")")] if "(" in rule and ")" in rule else rule
+    return inner.split(":", 1)[0]
+
+
+def _pair_rule_to_step(rule: str, steps: list[tuple[int, str]]) -> int | None:
+    fragment = _rule_fragment(rule)
+    for number, text in steps:
+        if fragment and fragment in text:
+            return number
+    return None
+
+
+GRANTS_MANIFEST_LABELS = {
+    "en": {"header": "Grants manifest (for approval)",
+           "stage": "[stage {i}] {title}", "declared": "declared",
+           "unpaired": "(no step names this grant)", "close": "[manifest-close]",
+           "stages": "stages", "allow": "allow", "dirs": "add_dirs",
+           "derived": "derived", "dropped": "dropped"},
+    "ru": {"header": "Манифест грантов (на утверждение)",
+           "stage": "[stage {i}] {title}", "declared": "заявленный",
+           "unpaired": "(ни один шаг не называет этот грант)", "close": "[manifest-close]",
+           "stages": "stages", "allow": "allow", "dirs": "add_dirs",
+           "derived": "derived", "dropped": "dropped"},
+}
+# The grants-delta section a replan's grants manifest carries: locale-neutral
+# machine tokens only (the `[grants-delta]` anchors, the superseded digest, the
+# grown entries verbatim), so the manifest's bytes cannot drift across locales.
+GRANTS_DELTA_ANNOT = "[grants-delta]"
+
+
+def render_grants_manifest(doc: PlanDoc, locale: str = "en", plan_sha256: str = "",
+                           grants_delta: "dict | None" = None) -> tuple[str, str | None]:
+    """The grants block in manifest form — what the pointer-form essence points
+    at instead of carrying inline: per-stage sections, each declared grant
+    paired to the procedure step that names it, every derived entry verbatim,
+    the remote head embedded and a closing counts line. Deterministic over
+    (plan bytes via plan_sha256, venue, head, locale); the compact projection
+    is NOT duplicated here (it stays derivable via plan-grants). Returns
+    (manifest text, remote head).
+
+    `grants_delta` ({superseded, stages: [{index, allow, dirs}]}, all entries the
+    ADDED rules/dirs of the grown stages) carries the replan's grants-delta
+    section — the pointer-granularity surface for a stage whose grant set grew:
+    the header names the superseded digest and one `[grants-delta]` group per
+    grown stage lists what widened. Still deterministic over (plan, superseded
+    digest, venue, head, locale) — the caller resolves the superseded plan from
+    its RECORDED digest, never a present-turn context, so re-presenting the
+    same plan version regenerates byte-identical manifest bytes."""
+    from .state import resolve_locale
+    locale = resolve_locale(locale)
+    labels = GRANTS_MANIFEST_LABELS[locale]
+    venue = _venue_for(doc)
+    head = _remote_head_for(doc, venue=venue)
+    superseded = (grants_delta or {}).get("superseded") or ""
+    header = (f"{labels['header']}: plan={plan_sha256[:12]} remote_head={head or '(none)'} "
+              f"locale={locale}")
+    if superseded:
+        header += f" superseded={superseded[:12]}"
+    lines = [header]
+    total_allow = total_dirs = total_derived = total_dropped = 0
+    for s in doc.stages:
+        declared, derived, dropped = _stage_declared_and_derived_grants(s, venue, head)
+        steps = _procedure_steps(s)
+        stage_allow = len(declared.allow)
+        stage_dirs = len(declared.add_dirs)
+        derived_allow = [r for r in derived.allow if r.provenance in
+                         ("derived:DR-V", "derived:DR-O", "derived:DR-E")]
+        derived_dirs = [a for a in derived.add_dirs if a.provenance == "derived:DR-R"]
+        if not (stage_allow or stage_dirs or derived.allow or derived.add_dirs or dropped):
+            continue
+        lines.append(labels["stage"].format(i=s.index, title=s.title))
+        for rule in declared.allow:
+            step = _pair_rule_to_step(rule.rule, steps)
+            lines.append(f"  procedure step {step}: {rule.rule} ({labels['declared']})"
+                         if step is not None else
+                         f"  {rule.rule} ({labels['declared']}; {labels['unpaired']})")
+        for entry in declared.add_dirs:
+            step = _pair_rule_to_step(entry.path, steps)
+            lines.append(f"  procedure step {step}: {entry.path}:{entry.mode} "
+                         f"({labels['declared']})" if step is not None else
+                         f"  {entry.path}:{entry.mode} ({labels['declared']}; {labels['unpaired']})")
+        for rule in derived.allow:
+            lines.append(f"  {rule.provenance}: {rule.rule}")
+        for entry in derived.add_dirs:
+            lines.append(f"  {entry.provenance}: {entry.path}:{entry.mode}")
+        for d in dropped:
+            lines.append(f"  dropped: {d['entry']} ({d['reason']})")
+        total_allow += stage_allow
+        total_dirs += stage_dirs
+        total_derived += len(derived_allow) + len(derived_dirs)
+        total_dropped += len(dropped)
+    lines.append(f"{labels['close']} {labels['stages']}={len(doc.stages)} "
+                 f"{labels['allow']}={total_allow} {labels['dirs']}={total_dirs} "
+                 f"{labels['derived']}={total_derived} {labels['dropped']}={total_dropped}"
+                 + (f" grown={_grants_delta_count(grants_delta)}" if grants_delta else ""))
+    if grants_delta:
+        lines.append(f"{GRANTS_DELTA_ANNOT} superseded={superseded[:12]}")
+        stage_titles = {s.index: s.title for s in doc.stages}
+        for entry in grants_delta.get("stages", []):
+            added = list(entry.get("allow", [])) + list(entry.get("dirs", []))
+            lines.append(f"{GRANTS_DELTA_ANNOT} stage {entry.get('index')} "
+                         f"({stage_titles.get(entry.get('index'), '')}) grew +{len(added)}")
+            lines.extend(f"  + {item}" for item in entry.get("allow", []))
+            lines.extend(f"  + {item}" for item in entry.get("dirs", []))
+    return "\n".join(lines) + "\n", head
+
+
+def _grants_delta_count(grants_delta: "dict | None") -> int:
+    return sum(len(e.get("allow", [])) + len(e.get("dirs", []))
+               for e in (grants_delta or {}).get("stages", []))
+
+
 GENERALIZATIONS_HEADER = "New generalizations (for approval):"
 EMPTY_GENERALIZATIONS_LINE = "- none: no leaf stamped with this plan's task id is staged"
+# The same block's label vocabulary per locale (state.PRESENTATION_LOCALES):
+# header and empty-line prose only — the `- area:slug — statement` line shape
+# and every slug/statement byte are locale-neutral by construction.
+GENERALIZATIONS_LABELS = {
+    "en": (GENERALIZATIONS_HEADER, EMPTY_GENERALIZATIONS_LINE),
+    "ru": ("Новые обобщения (на утверждение):",
+           "- нет: ни один лист со штампом task id этого плана не сгенерирован"),
+}
 # area of a generalization leaf -> the section holding its statement
 _STATEMENT_SECTION = {"regularity": "Regularity", "principle": "Principle"}
 
@@ -2295,17 +2451,21 @@ def generalization_line(leaf) -> str:
     return f"- {prefix}{leaf.area}:{leaf.slug} — {statement}"
 
 
-def render_plan_generalizations(doc: PlanDoc, corpus) -> str:
+def render_plan_generalizations(doc: PlanDoc, corpus, locale: str = "en") -> str:
     """The generalizations the plan introduces, generated from the corpus the submission seam
     loads (staged leaves included) and never hand-maintained: present-plan requires this
-    block's text inside an essence, so an introduced leaf cannot be left out of the approval."""
+    block's text inside an essence, so an introduced leaf cannot be left out of the approval.
+    `locale` selects the header/empty-line vocabulary only (en byte-identical to
+    the pre-locale output); slug, area and statement bytes never vary by locale."""
     from . import grounding  # local: grounding -> submission -> render is a cycle at import time
+    from .state import resolve_locale
 
     # cited is matched by bare slug: a same-slug leaf of another area or tier counts as cited too
     cited = {ref.slug
              for stage in doc.stages if stage.principle is not None
              for ref in grounding.parse_ground_refs(stage.principle.source)[0]}
-    lines = [GENERALIZATIONS_HEADER]
+    header, empty_line = GENERALIZATIONS_LABELS[resolve_locale(locale)]
+    lines = [header]
     for leaf in generalization_candidates(corpus.items, doc.meta.task_id, cited):
         line = generalization_line(leaf)
         order_derived = principle_provenance.field_value(leaf.text, principle_provenance.ORDER_DERIVED)
@@ -2316,7 +2476,7 @@ def render_plan_generalizations(doc: PlanDoc, corpus) -> str:
             if quote:
                 lines.append("  order quote: " + quote.replace("\n", "\n    "))
     if len(lines) == 1:
-        lines.append(EMPTY_GENERALIZATIONS_LINE)
+        lines.append(empty_line)
     return "\n".join(lines) + "\n"
 
 
