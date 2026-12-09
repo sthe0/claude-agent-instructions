@@ -47,6 +47,40 @@ def lineage_entry(parent_session: str, stage_index: int, norm: StageNorm) -> dic
     }
 
 
+def norm_engine_texts(norm: StageNorm) -> list[str]:
+    """The stage norm's engine-executed fixed texts a child contour must copy
+    byte-identical: the verify command and each negative control (the tagged
+    `verify_reads` contribution is not one), empty texts skipped.
+
+    Difficulty removed: the record stated these texts in `norm` only, so
+    `gates.parent_norm_boundary` — which covers an engine-executed fixed text only
+    through the handoff's grant identities or full segment coverage — refused the
+    child's byte-identical copies: segment coverage is structurally impossible for
+    a text with `$`-expansion or a redirect (`grants._is_unresolvable_segment`), so
+    no wildcard rule set can carry the literal text. Emitting them as grant entries
+    lets the gate's identical-identity path (`plan_resources.resolve_rule_grant` ->
+    `resolve_text`) see what the record already states in `norm`.
+
+    A text the contract table CAN resolve contributes its effects as the child's held
+    resources instead (a `pytest` verify holds its venue write) -- no wider than the
+    parent's own approved plan, whose boundary view charged the same effects for the same
+    command, and the child executes the byte-copy engine-side regardless."""
+    texts: list[str] = []
+    verify = (norm.verify_command or "").strip()
+    if verify:
+        texts.append(verify)
+    for entry in norm.negative_control_place or ():
+        if not entry:
+            continue
+        head = entry[0]
+        if head == "verify_reads":  # the tagged contribution, never a control text
+            continue
+        text = (head or "").strip() if isinstance(head, str) else ""
+        if text:
+            texts.append(text)
+    return texts
+
+
 def build_record(
     *,
     parent_session: str,
@@ -76,7 +110,17 @@ def build_record(
     directories the child was started with (`--add-dir`), which the harness treats as working directories.
     Both keys are written only when given: a record without them says "unknown", which the hook reads
     as "never deny", not as "empty". `launch_dir` is the directory the child was started in, where the
-    harness reads the project's settings from however far the child later `cd`s."""
+    harness reads the project's settings from however far the child later `cd`s.
+
+    The stage norm's engine-executed texts (verify command, negative controls) also ride
+    `grants` as `Bash(<text>)` entries with provenance `norm-text` — see `norm_engine_texts`."""
+    grants = list(grants or [])
+    have = {g.get("rule") for g in grants if isinstance(g, dict)}
+    for text in norm_engine_texts(norm):
+        rule = f"Bash({text})"
+        if rule not in have:
+            grants.append({"provenance": "norm-text", "rule": rule})
+            have.add(rule)
     record = {
         "schema": HANDOFF_SCHEMA,
         "parent_session": parent_session,
@@ -84,7 +128,7 @@ def build_record(
         "kind": kind,
         "norm": norm.to_dict(),
         "norm_digest": norm.norm_digest(),
-        "grants": list(grants or []),
+        "grants": grants,
         "resources": list(resources or []),
         "rule_patterns": list(rule_patterns or []),
         "depth": depth,

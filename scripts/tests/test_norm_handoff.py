@@ -13,6 +13,7 @@ every new attribute through `getattr` with a default, so on base they fail on th
 `BEHAVIOUR:` assertion rather than at collection or setup."""
 from __future__ import annotations
 
+import dataclasses
 import hashlib
 import importlib.util
 import json
@@ -22,6 +23,7 @@ from pathlib import Path
 import pytest
 
 from agentctl import cli
+from agentctl import norm_handoff
 from conftest import spawn_handoff
 from agentctl import state as state_module
 from agentctl.plan import load_plan
@@ -230,6 +232,40 @@ def test_record_carries_exactly_the_documented_fields(store, venued_fixtures_dir
     assert record["grants"] == []
     assert [e["session"] for e in record["norm_lineage"]] == ["w2"]
     assert record["norm_lineage"][-1]["norm_digest"] == record["norm_digest"]
+
+
+def test_record_carries_the_norm_engine_texts_as_grant_entries(venued_fixtures_dir):
+    """The stage norm's engine-executed texts ride the record as grant entries, so
+    gates.parent_norm_boundary can cover the byte-identical copies a child contour
+    must make: segment coverage is structurally impossible for a text with
+    $-expansion or a redirect, so without these entries the gate refuses the
+    parent's own norm texts (reverting the emission reddens this test)."""
+    norm = dataclasses.replace(
+        _plan_stage_norm(venued_fixtures_dir, 1),
+        verify_command="mkdir -p /tmp/d && ./ya make -tt pkg --test-filter '*T*' > /tmp/d/s.log 2>&1",
+        negative_control_place=(
+            ("./ya make -tt pkg --test-filter '*Nope*' > /tmp/d/nc.log 2>&1", None),
+        ),
+    )
+    declared = [{"provenance": "declared", "rule": "Bash(./ya make:*)"}]
+    record = norm_handoff.build_record(
+        parent_session="p-texts", stage_index=1, kind="developer", norm=norm,
+        grants=list(declared), depth=2, parent_lineage=None)
+    assert record["grants"][:1] == declared, "the caller's own grants come first, unchanged"
+    assert {"provenance": "norm-text", "rule": f"Bash({norm.verify_command})"} in record["grants"]
+    assert {"provenance": "norm-text",
+            "rule": f"Bash({norm.negative_control_place[0][0]})"} in record["grants"]
+    assert len(record["grants"]) == 3
+    again = norm_handoff.build_record(
+        parent_session="p-texts", stage_index=1, kind="developer", norm=norm,
+        grants=list(record["grants"]), depth=2, parent_lineage=None)
+    assert again["grants"] == record["grants"], "an entry the caller already carries is not duplicated"
+    tagged = dataclasses.replace(norm, negative_control_place=(("verify_reads", ("r1",)),))
+    readings = norm_handoff.build_record(
+        parent_session="p-texts", stage_index=1, kind="developer", norm=tagged,
+        grants=[], depth=2, parent_lineage=None)
+    assert readings["grants"] == [{"provenance": "norm-text", "rule": f"Bash({norm.verify_command})"}], \
+        "the tagged verify_reads contribution is not a control text"
 
 
 def test_record_lineage_extends_the_parents_own_link(store, venued_fixtures_dir, tmp_path, monkeypatch):

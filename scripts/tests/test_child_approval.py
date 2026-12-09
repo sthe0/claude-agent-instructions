@@ -247,7 +247,16 @@ def test_parent_check_with_other_expected_exit_is_named(child):
 
 
 def test_uncovered_resource_is_named(child, tmp_path):
-    plan = child.write(_spliced(parent_norm=child.digest, final_checks=((PARENT_CHECK, 0),)))
+    # The norm's verify avoids a file-writing contract (PARENT_CHECK is pytest, which the
+    # contract table resolves to a write on the whole venue): the record now carries the
+    # norm's engine texts as grant entries, and a resolvable one contributes its effects
+    # as held resources, so a pytest verify would cover every artifact under the venue and
+    # leave this test nothing to uncover. `python3 -c 'import mod'` resolves to nothing --
+    # the narrowed grant below must leave a resource genuinely outside the handed boundary.
+    norm = _parent_norm(tmp_path, verify="python3 -c 'import mod'")
+    child.norm, child.digest = norm, norm.norm_digest()
+    check = norm.verify_command
+    plan = child.write(_spliced(parent_norm=child.digest, final_checks=((check, 0),)))
     narrowed = _covering_grants(plan, without="/tests/test_mod.py")
     assert narrowed and len(narrowed) < len(_covering_grants(plan)), "grants were not narrowed: setup defect"
     child.link(grants=narrowed)
