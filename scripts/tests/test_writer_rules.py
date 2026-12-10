@@ -211,6 +211,26 @@ def test_form_estimate_picker_nominates_buried_estimate():
     assert m._tail_candidates(body) == [] and m._header_candidates(body) == []
 
 
+def test_form_grounding_picker_nominates_ungrounded_report():
+    m = wr()
+    body = ff.GROUNDING_BODY
+    ungrounded = m._ungrounded_figures(body)
+    assert len(ungrounded) >= m.GROUNDING_MIN_UNGROUNDED
+    assert ungrounded == sorted(ungrounded)
+    found = m._grounding_candidates(body)
+    assert _ids(found) == {"say-7"}
+    hits = found[0][1]
+    assert hits and len(hits) <= m._MAX_HIT_LINES
+    for hit in hits:
+        assert hit in body
+        assert re.search(m._NUMBER, hit)
+    assert (m._tail_candidates(body) == [] and m._header_candidates(body) == []
+            and m._estimate_candidates(body) == [])
+    # the fixed twin: a check line with a link follows every block of figures
+    assert m._ungrounded_figures(ff.GROUNDED_BODY) == []
+    assert m._grounding_candidates(ff.GROUNDED_BODY) == []
+
+
 def _long_with(extra: str) -> str:
     return ff.PROSE_BODY + extra
 
@@ -248,6 +268,7 @@ NEGATIVES = {
     "no-table": lambda: ff.PROSE_BODY + "\nplain closing line\n",
     "estimate-lead-table": _estimate_with_table_lead,
     "estimate-below-count": _estimate_below_count,
+    "grounded-report": lambda: ff.GROUNDED_BODY,
 }
 
 
@@ -287,6 +308,16 @@ def test_form_threshold_boundaries(monkeypatch):
     assert m._estimate_candidates(ff.ESTIMATE_BODY) == []
     monkeypatch.setattr(m, "ESTIMATE_MIN_UNIT_NUMBERS", count)
     assert m._estimate_candidates(ff.ESTIMATE_BODY) != []
+    # ungrounded figure lines: one below / at GROUNDING_MIN_UNGROUNDED
+    count = len(m._ungrounded_figures(ff.GROUNDING_BODY))
+    monkeypatch.setattr(m, "GROUNDING_MIN_UNGROUNDED", count + 1)
+    assert m._grounding_candidates(ff.GROUNDING_BODY) == []
+    monkeypatch.setattr(m, "GROUNDING_MIN_UNGROUNDED", count)
+    assert m._grounding_candidates(ff.GROUNDING_BODY) != []
+    # window: the sources grounds pulled within reach of every figure ground them all
+    monkeypatch.setattr(m, "GROUNDING_WINDOW_LINES", 10**6)
+    assert m._ungrounded_figures(ff.GROUNDING_BODY) == []
+    assert m._grounding_candidates(ff.GROUNDING_BODY) == []
 
 
 def test_form_offset_counts_characters_not_lines():
@@ -319,7 +350,8 @@ def test_form_pickers_never_raise(case, gate_off, monkeypatch):
 
 def test_form_fixtures_lexically_silent():
     m = wr()
-    for body in (ff.TELEGRAPHIC_BODY, ff.ESTIMATE_BODY, ff.PROSE_BODY):
+    for body in (ff.TELEGRAPHIC_BODY, ff.ESTIMATE_BODY, ff.PROSE_BODY,
+                 ff.GROUNDING_BODY, ff.GROUNDED_BODY):
         assert m.find_candidates(body) == []
         assert len(body) >= m.FORM_MIN_BODY_CHARS
 
@@ -328,6 +360,8 @@ def test_form_fixture_nominations():
     m = wr()
     assert _ids(m.find_all_candidates(ff.TELEGRAPHIC_BODY)) == {"how-3", "say-4"}
     assert _ids(m.find_all_candidates(ff.ESTIMATE_BODY)) == {"say-15"}
+    assert _ids(m.find_all_candidates(ff.GROUNDING_BODY)) == {"say-7"}
+    assert m.find_all_candidates(ff.GROUNDED_BODY) == []
     assert m.find_all_candidates(ff.PROSE_BODY) == []
 
 
@@ -422,12 +456,14 @@ def test_form_calibration_on_repo_prose(capsys):
     assert len(bodies) >= 20
     rates = {}
     for label, picker in (("tail", m._tail_candidates), ("header", m._header_candidates),
-                          ("estimate", m._estimate_candidates)):
+                          ("estimate", m._estimate_candidates), ("grounding", m._grounding_candidates)):
         fired = sum(1 for body in bodies if picker(body))
         rates[label] = fired / len(bodies)
         assert rates[label] <= 0.5, (label, rates[label])
     with capsys.disabled():
         print(f"\nCalibration: tail {rates['tail']:.0%}, header {rates['header']:.0%}, "
-              f"estimate {rates['estimate']:.0%} of {len(bodies)} repo prose bodies")
+              f"estimate {rates['estimate']:.0%}, grounding {rates['grounding']:.0%} "
+              f"of {len(bodies)} repo prose bodies")
     doc = m.find_form_candidates.__doc__
-    assert re.search(r"^\s*Calibration: tail \d+%, header \d+%, estimate \d+% of \d+ repo prose bodies", doc, re.M)
+    assert re.search(r"^\s*Calibration: tail \d+%, header \d+%, estimate \d+%, "
+                     r"grounding \d+% of \d+ repo prose bodies", doc, re.M)

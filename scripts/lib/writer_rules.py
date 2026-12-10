@@ -14,9 +14,10 @@ model judge's time and never decides that a rule was violated.
 shape of a long body rather than of its words (status ``judge-form``). The code
 decides only countable facts -- body length, the share of table-row and list-item
 lines in the tail, whether a numeric table column has a header that names a unit,
-how many unit-bearing numbers a body holds and whether the lead holds a table row.
-Whether the text is in fact telegraphic, unit-less or a buried estimate is the
-judge's verdict, never the picker's.
+how many unit-bearing numbers a body holds and whether the lead holds a table row,
+how many figure-bearing lines sit farther than a window from any link or command
+block. Whether the text is in fact telegraphic, unit-less, a buried estimate or an
+ungrounded claim is the judge's verdict, never the picker's.
 """
 from __future__ import annotations
 
@@ -44,6 +45,8 @@ FORM_MIN_BODY_CHARS = 6000
 FORM_TAIL_START = 0.25
 FORM_TAIL_SHARE = 0.5
 ESTIMATE_MIN_UNIT_NUMBERS = 10
+GROUNDING_WINDOW_LINES = 5
+GROUNDING_MIN_UNGROUNDED = 21
 
 # General Russian and English count, money, time and size words. They only nominate:
 # a missing word costs at most one spurious judge call.
@@ -58,6 +61,7 @@ UNIT_WORDS = (
 _NUMBER = r"[<>≤≥~≈+\-−]?\d+(?:[ .,]\d+)*"
 _LIST_ITEM_RE = re.compile(r"^\s*(?:[-*+]|\d+[.)])\s")
 _NUMERIC_CELL_RE = re.compile(r"\s*" + _NUMBER + r"\s*%?\s*")
+_LINK_RE = re.compile(r"\]\([^)\s]+\)")
 
 
 @dataclass(frozen=True)
@@ -346,16 +350,64 @@ def _estimate_candidates(body: str) -> list[tuple[str, list[str]]]:
     return [("say-15", hits[:_MAX_HIT_LINES])] if hits else []
 
 
-def find_form_candidates(body: str) -> list[tuple[str, list[str]]]:
-    """``judge-form`` rules whose structural handle occurs in a long ``body``.
+def _ungrounded_figures(body: str) -> list[int]:
+    """Indices of prose figure lines with no link or fence within ``GROUNDING_WINDOW_LINES``.
 
-    Header hits come first, then tail, then estimate. Candidate generation only, like
-    ``find_candidates``: every hit is a verbatim line of ``body`` and says a rule is
-    worth asking a judge about, never that it was violated.
-
-    Calibration: tail 36%, header 7%, estimate 5% of 137 repo prose bodies (measured at 77612698 plus this change).
+    A figure line is a line outside fenced blocks that bears a number; a ground
+    line is a line with a markdown link or a fence marker. Grounds packed into a
+    distant fold leave the figures ungrounded; grounds interleaved with the
+    claims leave few.
     """
-    return _header_candidates(body) + _tail_candidates(body) + _estimate_candidates(body)
+    lines = body.splitlines()
+    is_ground: list[bool] = []
+    is_figure: list[bool] = []
+    in_fence = False
+    for ln in lines:
+        fence = ln.strip().startswith("```")
+        if fence:
+            in_fence = not in_fence
+        is_ground.append(fence or _LINK_RE.search(ln) is not None)
+        is_figure.append(not fence and not in_fence and re.search(_NUMBER, ln) is not None)
+    out: list[int] = []
+    for i, fig in enumerate(is_figure):
+        if not fig:
+            continue
+        lo, hi = max(0, i - GROUNDING_WINDOW_LINES), min(len(lines), i + GROUNDING_WINDOW_LINES + 1)
+        if not any(is_ground[j] for j in range(lo, hi)):
+            out.append(i)
+    return out
+
+
+def _grounding_candidates(body: str) -> list[tuple[str, list[str]]]:
+    """say-7 form nomination for a long body whose figures sit far from any ground.
+
+    The rule's lexical route (a local path spelled in the body) stays in
+    ``find_candidates``; this picker adds the shape the literals miss -- many
+    figures with no link or command block near them.
+    """
+    if not _form_gate(body):
+        return []
+    ungrounded = _ungrounded_figures(body)
+    if len(ungrounded) < GROUNDING_MIN_UNGROUNDED:
+        return []
+    lines = body.splitlines()
+    hits = [_hit(lines[i]) for i in _spread(ungrounded, _MAX_HIT_LINES)]
+    return [("say-7", hits)] if hits else []
+
+
+def find_form_candidates(body: str) -> list[tuple[str, list[str]]]:
+    """Rules nominated by the shape of a long ``body`` rather than by its words.
+
+    Header hits come first, then tail, then estimate, then grounding. The first
+    three nominate ``judge-form`` rules; the grounding picker adds a form route
+    to the ``judge`` rule say-7 alongside its lexical one. Candidate generation
+    only, like ``find_candidates``: every hit is a verbatim line of ``body`` and
+    says a rule is worth asking a judge about, never that it was violated.
+
+    Calibration: tail 32%, header 7%, estimate 7%, grounding 38% of 165 repo prose bodies (measured at d7b0265b plus this change).
+    """
+    return (_header_candidates(body) + _tail_candidates(body) + _estimate_candidates(body)
+            + _grounding_candidates(body))
 
 
 def find_all_candidates(body: str) -> list[tuple[str, list[str]]]:
