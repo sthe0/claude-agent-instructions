@@ -102,6 +102,24 @@ to opt out (e.g. a release branch cut from the landed tip must outlive it).
       already succeeded, and the leftover branch is visible to the resolution-
       reminder probe (hook-resolution-reminder.py), which will nudge its
       deletion at the next gate.
+
+      --supervise runs the whole landing detached from this process tree. A
+      landing behind a saturated machine-wide test-slot queue needs hours of
+      patience, and a foreground or harness-tracked process does not have them:
+      session compaction, session end and any harness background-task runtime
+      cap all cut it short mid-queue. With --supervise the process double-forks
+      into its own session, and the detached supervisor retries the landing
+      (--supervise-attempts times, sleeping --supervise-retry-sleep seconds
+      between) while ONLY transient refusals repeat — a slot-queue expiry or an
+      UNAVAILABLE gate record, the outcomes a saturated machine produces for
+      hours. A structural refusal (exit 2, e.g. a moved tip) stops the
+      supervisor at once for a human-judged rebase, never auto-retried. Progress
+      and terminal status (LANDED / FAILED / GAVE_UP) land in
+      /tmp/land-<branch>.state, one line with the supervisor pid; each
+      attempt's full output appends to /tmp/land-<branch>.log. The foreground
+      process prints both paths and exits 0 immediately; a waiter on the
+      supervisor pid (scripts/wait-for-pid.sh) reports the terminal state.
+      Exit 2 when --supervise is combined with --check.
 """
 from __future__ import annotations
 
@@ -610,6 +628,144 @@ def _do_land(repo_root, assessment: Assessment, smoke_timeout=gate.DEFAULT_TIMEO
     return 3
 
 
+# ── --supervise: detached landing with retry-on-transient ───────────────────
+#
+# A landing behind a saturated machine-wide test-slot queue waits for hours,
+# which no foreground or harness-tracked process survives (session end,
+# compaction, background-task runtime caps). The supervisor below runs the
+# SAME script as a child, detached from this process tree via a double fork,
+# and retries the child only while its refusal is transient — the refusals a
+# saturated machine produces for hours (slot-queue expiry, an UNAVAILABLE gate
+# record). Any other failure (exit 2 structural refusal, git failure) stops
+# the supervisor at once for a human to judge; auto-retrying those would hide
+# a moved tip behind hours of pointless queue waiting.
+
+TRANSIENT_REFUSALS = (
+    "no test slots came free",  # test_slots.SlotWaitExpired
+    "UNAVAILABLE",              # smoke/suite gate records on external conditions
+)
+
+
+def _is_transient_refusal(output: str) -> bool:
+    return any(marker in output for marker in TRANSIENT_REFUSALS)
+
+
+def _supervise_paths(args) -> tuple[Path, Path, str]:
+    """State/log paths and the branch slug they are keyed on."""
+    branch = args.branch
+    if branch is None:
+        proc = _git(["rev-parse", "--abbrev-ref", "HEAD"], args.repo_dir)
+        branch = proc.stdout.strip() if proc.returncode == 0 and proc.stdout.strip() else "current"
+    slug = "".join(c if c.isalnum() or c in "._-" else "-" for c in branch)
+    return Path(f"/tmp/land-{slug}.state"), Path(f"/tmp/land-{slug}.log"), branch
+
+
+def _landing_argv(args) -> list[str]:
+    """Child argv for the landing itself — everything except the supervise flags."""
+    argv = ["-C", args.repo_dir, "--trunk", args.trunk, "--remote", args.remote]
+    if args.branch is not None:
+        argv += ["--branch", args.branch]
+    if args.remote_only:
+        argv.append("--remote-only")
+    if args.keep_branch:
+        argv.append("--keep-branch")
+    if args.smoke_waiver is not None:
+        argv += ["--smoke-waiver", args.smoke_waiver]
+    if args.smoke_model is not None:
+        argv += ["--smoke-model", args.smoke_model]
+    if args.suite_waiver is not None:
+        argv += ["--suite-waiver", args.suite_waiver]
+    if args.suite_timeout is not None:
+        argv += ["--suite-timeout", str(args.suite_timeout)]
+    if args.session is not None:
+        argv += ["--session", args.session]
+        argv += [f"--stage={s}" for s in args.stage]
+    # The child re-runs the smoke with the same explicit timeout the caller
+    # chose, never the (possibly longer-waiting) default.
+    argv += ["--smoke-timeout", str(args.smoke_timeout)]
+    return argv
+
+
+def _spawn_landing(argv, log_file) -> tuple[int, str]:
+    """Run one landing attempt, capturing its combined output into log_file."""
+    proc = subprocess.run(
+        [sys.executable, str(Path(__file__).resolve()), *argv],
+        stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True,
+    )
+    output = proc.stdout or ""
+    with open(log_file, "a", encoding="utf-8") as fh:
+        fh.write(output)
+    return proc.returncode, output
+
+
+def _run_supervised(argv, state_path, log_path, attempts, retry_sleep_s, *,
+                    spawn=_spawn_landing, sleep=time.sleep) -> int:
+    """The supervisor loop. Test seams: spawn and sleep are injectable."""
+    def state(status: str) -> None:
+        state_path.write_text(
+            f"status={status} supervisor_pid={os.getpid()} {time.strftime('%Y-%m-%dT%H:%M:%S%z')}\n"
+        )
+
+    state("STARTING")
+    for attempt in range(1, attempts + 1):
+        with open(log_path, "a", encoding="utf-8") as fh:
+            fh.write(f"\n=== attempt {attempt} start {time.strftime('%Y-%m-%dT%H:%M:%S%z')} ===\n")
+        rc, output = spawn(argv, log_path)
+        with open(log_path, "a", encoding="utf-8") as fh:
+            fh.write(f"\n=== attempt {attempt} exit {rc} {time.strftime('%Y-%m-%dT%H:%M:%S%z')} ===\n")
+        if rc == 0:
+            state("LANDED")
+            return 0
+        if not _is_transient_refusal(output):
+            state("FAILED")
+            return 1
+        if attempt < attempts:
+            state("RETRYING")
+            sleep(retry_sleep_s)
+    state("GAVE_UP")
+    return 2
+
+
+def _supervise_main(args) -> int:
+    """Double-fork into a detached supervisor; the foreground returns at once."""
+    state_path, log_path, branch = _supervise_paths(args)
+    argv = _landing_argv(args)
+    attempts = max(1, args.supervise_attempts)
+    retry_sleep_s = max(0, args.supervise_retry_sleep)
+    log_path.touch()
+
+    pid = os.fork()
+    if pid == 0:  # intermediate child: one session, then fork again and exit
+        try:
+            os.setsid()
+            pid2 = os.fork()
+            if pid2 > 0:
+                os._exit(0)
+            # grandchild: the detached supervisor
+            os.umask(0o077)
+            log_fd = os.open(log_path, os.O_WRONLY | os.O_APPEND)
+            os.dup2(log_fd, 1)
+            os.dup2(log_fd, 2)
+            if log_fd > 2:
+                os.close(log_fd)
+            devnull = os.open(os.devnull, os.O_RDONLY)
+            os.dup2(devnull, 0)
+            try:
+                rc = _run_supervised(argv, state_path, log_path, attempts, retry_sleep_s)
+            except BaseException:
+                rc = 1
+            os._exit(rc)
+        except BaseException:
+            os._exit(1)
+    # parent (and the intermediate child, which exits immediately after its
+    # own fork): reap the intermediate child, print the handles, return.
+    os.waitpid(pid, 0)
+    print(f"[land-branch] detached supervisor for {branch}: state {state_path}, log {log_path}")
+    print(f"[land-branch] wait with: bash scripts/wait-for-pid.sh $(sed -n "
+          f"'s/.*supervisor_pid=\\([0-9]*\\).*/\\1/p' {state_path} | head -1)")
+    return 0
+
+
 def main(argv=None, *, runner=None, suite_runner=None) -> int:
     parser = argparse.ArgumentParser(description=__doc__.split("\n\n", 1)[0])
     parser.add_argument("-C", dest="repo_dir", default=".", help="run as if started in DIR")
@@ -660,11 +816,31 @@ def main(argv=None, *, runner=None, suite_runner=None) -> int:
         "--stage", type=int, action="append", default=[],
         help="delivered_stage to record the landing for (repeatable; needs --session)",
     )
+    parser.add_argument(
+        "--supervise", action="store_true",
+        help="run the landing detached from this process tree, retrying only "
+             "transient refusals (slot-queue expiry, UNAVAILABLE records); "
+             "status in /tmp/land-<branch>.state, output in /tmp/land-<branch>.log",
+    )
+    parser.add_argument(
+        "--supervise-attempts", type=int, default=3, metavar="N",
+        help="attempts a --supervise landing makes before GAVE_UP (default: 3)",
+    )
+    parser.add_argument(
+        "--supervise-retry-sleep", type=int, default=300, metavar="SECONDS",
+        help="seconds a --supervise landing sleeps between attempts (default: 300)",
+    )
     args = parser.parse_args(argv)
     if (args.session is None) != (not args.stage):
         print("[land-branch] --session and --stage go together: give both or neither",
               file=sys.stderr)
         return 2
+    if args.supervise:
+        if args.check:
+            print("[land-branch] --supervise runs a landing; --check only reports one",
+                  file=sys.stderr)
+            return 2
+        return _supervise_main(args)
 
     root_proc = _git(["rev-parse", "--show-toplevel"], args.repo_dir)
     if root_proc.returncode != 0:
