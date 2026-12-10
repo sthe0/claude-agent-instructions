@@ -221,11 +221,15 @@ MUTANTS = [
     {"name": "known_loss_entry_excuses_many", "file": _REPORT,
      "anchor": "            unused.remove(loss)\n", "replacement": "            pass\n",
      "tests": [_T + "test_known_loss_entry_excuses_one_act"]},
-    # check-events: a live drive row covers the step acts of its window
+    # check-events: a live command row covers the step acts of its window
     {"name": "engine_acts_counting_drive_steps", "file": _REPORT,
-     "anchor": "                if any(ms is not None and w[0] <= ms <= w[1] for w in windows):\n                    continue\n",
-     "replacement": "                pass\n",
+     "anchor": "            covered.append(act)\n",
+     "replacement": "            missing.append(act)\n",
      "tests": [_T + "test_check_events_skips_acts_covered_by_a_drive_row"]},
+    {"name": "covering_windows_drive_only", "file": _REPORT,
+     "anchor": "    covering_keys = agentctl_command_keys() if covering_keys is None else covering_keys\n",
+     "replacement": "    covering_keys = frozenset({live.act_key(\"drive\")})\n",
+     "tests": [_T + "test_check_events_covers_an_act_inside_a_containing_command_row"]},
     # check-reconcile: a scratch import of a snapshot against the live record
     {"name": "check_reconcile_passes_missing_row", "file": _RECONCILE,
      "anchor": "    failed = unchecked or any(kind.missing for kind in kinds.values())\n",
