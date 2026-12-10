@@ -3415,9 +3415,38 @@ reviewed_by = "developer"
 
 [sites."scripts/method-statement-eval.py::<module>::re.compile"]
 class = "structural"
-ground = "Compiles IMPORT_TOKEN, the '@<path>' import syntax of an instruction file; the token is then kept only if it names a file under the config root, so no free-text meaning is decided."
+ground = "Compiles IMPORT_TOKEN, the '@<path>' import syntax of an instruction file (the token is then kept only if it names a file under the config root), and STAGE_FIELD and SUB_PLAN_FIELD, the fixed 'stage N <field>' spelling of a labelled row's field name; no free-text meaning is decided."
+hits = 3
+hit_classes = ["structural", "structural", "structural"]
+reviewed_by = "coordinator"
+
+[sites."scripts/method-statement-eval.py::site_text::pattern.match"]
+class = "structural"
+ground = "STAGE_FIELD.match reads the stage number out of a row's field name 'stage N <field>', written by the program that builds the set; fixed field-name syntax, the statement's text is not read."
 hits = 1
-reviewed_by = "developer"
+hit_classes = ["structural"]
+reviewed_by = "coordinator"
+
+[sites."scripts/method-statement-eval.py::site_text.at_site::pattern.match"]
+class = "structural"
+ground = "STAGE_FIELD.match and SUB_PLAN_FIELD.match compare another row's field name with the statement's stage number and tell the means, method and procedure fields by name; fixed field-name syntax, the statement's text is not read."
+hits = 2
+hit_classes = ["structural", "structural"]
+reviewed_by = "coordinator"
+
+[sites."scripts/agentctl/method_statement.py::<module>::re.compile"]
+class = "structural"
+ground = "Compiles _STAGE_LABEL, the fixed 'stage N <field>' spelling of the label stage_statements gives a statement; no free-text meaning is decided."
+hits = 1
+hit_classes = ["structural"]
+reviewed_by = "coordinator"
+
+[sites."scripts/agentctl/method_statement.py::_site_key::pattern.match"]
+class = "structural"
+ground = "_STAGE_LABEL.match reads the stage number out of a statement's label, which the engine itself writes as 'stage N <field>'; fixed label syntax, the statement's text is not read."
+hits = 1
+hit_classes = ["structural"]
+reviewed_by = "coordinator"
 
 [sites."scripts/method-statement-eval.py::_imported_files::pattern.findall"]
 class = "structural"
