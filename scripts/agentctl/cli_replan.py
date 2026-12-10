@@ -1903,12 +1903,6 @@ def cmd_fire_acknowledge(args, *, store: StateStore, runner: Runner | None = Non
     if not state.effort_fires:
         return Directive(False, state.node, "noop", "no effort-divergence fire recorded")
     last = gates.open_fire_record(state) or state.effort_fires[-1]
-    if last.get("ack") is not None:
-        return Directive(True, state.node, "noop", "fire already acknowledged", data={"fire": last})
-    if last.get("disposition") == EFFORT_FIRE_FINISHED_WORK:
-        return Directive(True, state.node, "noop",
-                         "the last fire is a finished-work retier record: it opened no difficulty "
-                         "and owes no acknowledgement", data={"fire": last})
     decision = args.decision
     if decision not in ("continue", "abandon", "revise"):
         return Directive(False, state.node, "noop", f"invalid --decision {decision!r}: "
@@ -1916,6 +1910,46 @@ def cmd_fire_acknowledge(args, *, store: StateStore, runner: Runner | None = Non
     if not args.by or not args.by.strip():
         return Directive(False, state.node, "noop", "empty --by: must name who decided")
     by_agent = args.by.strip().casefold() == AGENT_ACTOR
+    if last.get("ack") is not None:
+        ack_by_agent = (last["ack"].get("by") or "").strip().casefold() == AGENT_ACTOR
+        if by_agent or not ack_by_agent:
+            return Directive(True, state.node, "noop", "fire already acknowledged", data={"fire": last})
+        if last.get("customer_ack") is not None:
+            return Directive(True, state.node, "noop",
+                             "fire already customer-acknowledged", data={"fire": last})
+        # A customer decision supersedes the agent's own acknowledgement. The agent's
+        # ack stays (append-only trail); the co-ack is recorded beside it, and the
+        # difficulty the agent's ack governed stops being agent-governed, so the
+        # closing replan's waiver gates answer to the customer's decision. Closes the
+        # first-ack-wins gap: without it an agent-acknowledged fire could never be
+        # acknowledged by the user it belonged to. The agent path only ever acks a
+        # replans-scale fire (no arming), so no arming bookkeeping here.
+        last["customer_ack"] = {"by": args.by, "decision": decision, "ts": _utcnow(),
+                                "note": getattr(args, "note", None)}
+        did = _difficulty_id(state.difficulty)
+        if did is not None and did in state.agent_ack_difficulty_ids:
+            state.agent_ack_difficulty_ids.remove(did)
+        state.log("fire_customer_coack", by=args.by, decision=decision, difficulty_id=did)
+        _clear_since_user_decision(state, args.by)
+        _clear_open_fires_if_customer(state, args.by)
+        if decision == "abandon":
+            _park_node(state)
+            state.log("block", reason="user-abandoned-after-fire")
+            store.save(state)
+            return Directive(True, state.node, "unblock",
+                             "session abandoned by the customer decision over the agent's "
+                             "acknowledgement; unblock to resume",
+                             marker="ESCALATE",
+                             data={"fire": last})
+        store.save(state)
+        next_action = "declare" if state.difficulty is not None else "next_stage"
+        return Directive(True, state.node, next_action,
+                         "customer decision recorded over the agent's fire acknowledgement; resuming",
+                         data={"fire": last})
+    if last.get("disposition") == EFFORT_FIRE_FINISHED_WORK:
+        return Directive(True, state.node, "noop",
+                         "the last fire is a finished-work retier record: it opened no difficulty "
+                         "and owes no acknowledgement", data={"fire": last})
     crossing = None
     if by_agent:
         refusal, crossing = _agent_fire_ack_refusal(state, last, decision)
