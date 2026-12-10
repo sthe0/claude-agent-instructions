@@ -3135,9 +3135,21 @@ reviewed_by = "coordinator"
 
 [sites."scripts/lib/writer_rules.py::<module>::re.compile"]
 class = "structural"
-ground = "_ITEM_RE, _LIST_ITEM_RE and _NUMERIC_CELL_RE compile markdown shapes: the '<n>. **title**' numbered-bold item of SKILL.md rules, a bullet or ordinal list-item prefix, and a numeric table cell."
-hits = 3
-hit_classes = ["structural", "structural", "structural"]
+ground = "_ITEM_RE, _LIST_ITEM_RE, _NUMERIC_CELL_RE and _LINK_RE compile markdown shapes: the '<n>. **title**' numbered-bold item of SKILL.md rules, a bullet or ordinal list-item prefix, a numeric table cell, and an inline link ']()'."
+hits = 4
+hit_classes = ["structural", "structural", "structural", "structural"]
+reviewed_by = "coordinator"
+
+[sites."scripts/lib/writer_rules.py::_ungrounded_figures::pattern.search"]
+class = "structural"
+ground = "_LINK_RE.search tells whether a body line bears a markdown inline link, a fixed character shape; a line so marked counts as a ground, and the share of figure lines far from any ground only nominates say-7 for judge_published_text_rules."
+hits = 1
+reviewed_by = "coordinator"
+
+[sites."scripts/lib/writer_rules.py::_ungrounded_figures::re.search"]
+class = "structural"
+ground = "re.search over _NUMBER tells whether a line outside a fence bears a number, the figure-line test; the count of figure lines far from any ground only nominates say-7 for judge_published_text_rules, which decides fail-open."
+hits = 1
 reviewed_by = "coordinator"
 
 [sites."scripts/lib/writer_rules.py::_is_list_item::pattern.match"]
