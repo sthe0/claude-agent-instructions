@@ -295,14 +295,19 @@ def _resolve_land_branch(argv: list[str], venue_real: str):
 
     Landing fetches the tracking ref and records both gates in the git common dir,
     including with `--remote-only`. The instruction smoke uses a local fixture
-    in an isolated network namespace."""
+    in an isolated network namespace.
+
+    `--supervise` re-runs this same landing as a detached child (retrying only
+    transient refusals), so it carries the very same resources as the landing
+    it forwards to — the `--keep-branch` rule included; `--supervise --check`
+    exits before any effect and resolves to nothing."""
     from .tool_contracts import Resolution  # deferred: see module docstring
 
     parsed = _parse_flags(
         argv,
-        {"--check", "--remote-only", "--keep-branch"},
+        {"--check", "--remote-only", "--keep-branch", "--supervise"},
         {"-C", "--branch", "--trunk", "--remote", "--smoke-waiver", "--smoke-timeout", "--smoke-model",
-         "--suite-waiver", "--suite-timeout"},
+         "--suite-waiver", "--suite-timeout", "--supervise-attempts", "--supervise-retry-sleep"},
         "land-branch.py",
     )
     if isinstance(parsed, Resolution):
