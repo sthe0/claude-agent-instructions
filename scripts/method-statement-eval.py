@@ -555,6 +555,43 @@ def cmd_whole_run(args, runner, out) -> int:
     return 0
 
 
+# --- whole texts: items ------------------------------------------------------------------------------
+
+
+def whole_items(args) -> list[dict]:
+    """Every real text stopped in any reading, plus a seeded sample of the never-stopped real texts and of
+    the planted texts, each item carrying the whole text a human reads to label it."""
+    candidates = {row["id"]: row for row in _json_lines(args.set)}
+    results = load_json(args.results)
+    stopped_ids = {reading["id"] for reading in results.get("readings", []) if any(reading.get("stops", []))}
+    reals = sorted((row for row in candidates.values() if row.get("kind", WHOLE_REAL_LABEL) == WHOLE_REAL_LABEL),
+                   key=lambda row: row["id"])
+    planted = sorted((row for row in candidates.values() if row.get("kind", WHOLE_REAL_LABEL) != WHOLE_REAL_LABEL),
+                     key=lambda row: row["id"])
+    never_stopped = [row for row in reals if row["id"] not in stopped_ids]
+    if len(never_stopped) < args.passed:
+        raise Unmet(f"{len(never_stopped)} never-stopped real candidates, fewer than --passed {args.passed}")
+    if len(planted) < args.planted:
+        raise Unmet(f"{len(planted)} planted candidates, fewer than --planted {args.planted}")
+    rng = _rng("whole-items-draw", sorted(candidates), args.passed, args.planted, args.seed)
+    drawn_passed = rng.sample(never_stopped, args.passed) if args.passed else []
+    drawn_planted = rng.sample(planted, args.planted) if args.planted else []
+    stopped_real = [row for row in reals if row["id"] in stopped_ids]
+    chosen = {row["id"]: row for row in (*stopped_real, *drawn_passed, *drawn_planted)}
+    items = [{"id": row["id"], "task": row.get("task", row["id"]), "kind": row.get("kind", WHOLE_REAL_LABEL),
+              "stopped": row["id"] in stopped_ids, "text": _whole_text(args.kind, row)}
+             for row in chosen.values()]
+    return sorted(items, key=lambda item: item["id"])
+
+
+def cmd_whole_items(args, runner, out) -> int:
+    items = whole_items(args)
+    text = "".join(json.dumps(item, ensure_ascii=False, sort_keys=True) + "\n" for item in items)
+    Path(args.out).write_text(text, encoding="utf-8")
+    print(f"drew {len(items)} items into {args.out}", file=out)
+    return 0
+
+
 # --- run -------------------------------------------------------------------------------------------
 
 
@@ -1275,6 +1312,14 @@ def build_parser() -> argparse.ArgumentParser:
     whole_run_p.add_argument("--max-calls", required=True, type=int)
     whole_run_p.add_argument("--out", required=True)
     whole_run_p.add_argument("--commit")
+    whole_items_p = sub.add_parser("whole-items", help="every stopped real text, plus a seeded sample to read")
+    whole_items_p.add_argument("--kind", required=True, choices=WHOLE_KINDS)
+    whole_items_p.add_argument("--set", required=True)
+    whole_items_p.add_argument("--results", required=True)
+    whole_items_p.add_argument("--passed", required=True, type=int)
+    whole_items_p.add_argument("--planted", required=True, type=int)
+    whole_items_p.add_argument("--seed", required=True, type=int)
+    whole_items_p.add_argument("--out", required=True)
     check = sub.add_parser("check", help="compare a recorded result with thresholds and pins")
     check.add_argument("--kind", required=True, choices=sorted(CHECKS))
     check.add_argument("--results", required=True)
@@ -1298,7 +1343,7 @@ def build_parser() -> argparse.ArgumentParser:
 
 COMMANDS = {"run": cmd_run, "check": cmd_check, "sample": cmd_sample, "items": cmd_items,
             "adjudicate": cmd_adjudicate, "whole-collect": cmd_whole_collect, "whole-build": cmd_whole_build,
-            "whole-run": cmd_whole_run}
+            "whole-run": cmd_whole_run, "whole-items": cmd_whole_items}
 
 
 def main(argv=None, *, runner=None, out=None) -> int:

@@ -395,3 +395,31 @@ def test_whole_run_repeats_count_against_max_calls(ev, tmp_path):
     assert first["stops"] == [True]
     assert second["unread"] == [True]
     assert second["stops"] == [True]
+
+
+def test_whole_items_holds_every_stopped_real_text(ev, tmp_path):
+    candidates = _candidates_file(tmp_path, 4)
+    rows = _lines(candidates)
+    results = {
+        "kind": "orders",
+        "readings": [
+            {"id": rows[0]["id"], "stops": [True]},
+            {"id": rows[1]["id"], "stops": [False, True]},
+            {"id": rows[2]["id"], "stops": [False]},
+            {"id": rows[3]["id"], "stops": [False]},
+        ],
+    }
+    results_path = tmp_path / "results.json"
+    results_path.write_text(json.dumps(results), encoding="utf-8")
+    out = tmp_path / "items.jsonl"
+    code, text = _main(ev, ["whole-items", "--kind", "orders", "--set", candidates, "--results", results_path,
+                            "--passed", "1", "--planted", "0", "--seed", "5", "--out", out])
+    assert code == 0, text
+    items = _lines(out)
+    ids = {item["id"] for item in items}
+    assert {rows[0]["id"], rows[1]["id"]} <= ids
+    assert len(items) == 3  # 2 stopped + 1 never-stopped drawn
+    stopped_flags = {item["id"]: item["stopped"] for item in items}
+    assert stopped_flags[rows[0]["id"]] is True
+    assert stopped_flags[rows[1]["id"]] is True
+    assert all(item["text"] for item in items)
