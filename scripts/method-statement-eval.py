@@ -221,13 +221,11 @@ def _old_form_order_conditions(order_obj) -> str:
 
 
 def _new_form_order_fields(order_obj) -> dict:
-    return {s.label: s.text for s in method_statement.order_statements(order_obj, ())
-            if s.place == method_statement.CUSTOMER_SIDE}
+    return {s.label: s.text for s in method_statement.customer_side_whole_statements(order_obj, ())}
 
 
 def _new_form_order_conditions(order_obj) -> str:
-    parts = [f"{b.text}\n{b.objection_text}".strip() for b in order_obj.binding_conditions]
-    return "\n\n".join(p for p in parts if p)
+    return method_statement.order_conditions_text(order_obj, ())
 
 
 def _collect_order_candidate(raw_meta: dict) -> dict | None:
@@ -235,8 +233,17 @@ def _collect_order_candidate(raw_meta: dict) -> dict | None:
     if order_obj is None:
         order_obj = plan_mod.Order()  # a plan with no order table: an empty old form
     if plan_mod.is_two_sided(order_obj):
-        return {"fields": _new_form_order_fields(order_obj), "conditions": _new_form_order_conditions(order_obj)}
-    return {"fields": _old_form_order_fields(order_obj, raw_meta), "conditions": _old_form_order_conditions(order_obj)}
+        return _ordered({"fields": _new_form_order_fields(order_obj),
+                         "conditions": _new_form_order_conditions(order_obj)})
+    return _ordered({"fields": _old_form_order_fields(order_obj, raw_meta),
+                     "conditions": _old_form_order_conditions(order_obj)})
+
+
+def _ordered(row: dict) -> dict:
+    """`row` with the order of its fields written down. The set files are stored with sorted keys, so
+    a row read back would otherwise join its fields alphabetically, and the measure would judge a text
+    the engine never sends."""
+    return {**row, "field_order": list(row["fields"])}
 
 
 def _stage_description_fields(stage_raw: dict, index) -> dict:
@@ -259,7 +266,10 @@ def _collect_stage_candidate(raw: dict, task: str) -> dict | None:
     if not by_index:
         return None
     chosen = _rng("whole-collect-stage", task, sorted(by_index)).choice(sorted(by_index))
-    return {"fields": _stage_description_fields(by_index[chosen], chosen), "conditions": ""}
+    bound = by_index[chosen].get("binding_conditions")
+    conditions = method_statement.conditions_text(
+        str(b.get("text", "")) for b in (bound if isinstance(bound, list) else []) if isinstance(b, dict))
+    return _ordered({"fields": _stage_description_fields(by_index[chosen], chosen), "conditions": conditions})
 
 
 def _collect_candidate(kind: str, raw: dict, task: str) -> dict | None:
@@ -361,7 +371,7 @@ def _from_set_order_rows(rows: list[dict]) -> list[dict]:
     out = []
     for source in sorted(by_source):
         fields = {(row.get("field") or row["id"]): row.get("text", "") for row in by_source[source]}
-        out.append({"id": source, "task": source, "source": source, "fields": fields, "conditions": ""})
+        out.append(_ordered({"id": source, "task": source, "source": source, "fields": fields, "conditions": ""}))
     return out
 
 
@@ -380,7 +390,7 @@ def _from_set_stage_rows(rows: list[dict]) -> list[dict]:
         group = by_group[(source, stage_no)]
         fields = {row["field"]: row.get("text", "") for row in group}
         task = f"{source} stage {stage_no}"
-        out.append({"id": task, "task": task, "source": source, "fields": fields, "conditions": ""})
+        out.append(_ordered({"id": task, "task": task, "source": source, "fields": fields, "conditions": ""}))
     return out
 
 
@@ -498,7 +508,10 @@ def _whole_text(kind: str, row: dict) -> str:
     """One text for `judge_text`, the row's own fields joined the same way the engine joins a whole
     text's statements (`method_statement._join_statements_text`)."""
     place = WHOLE_PLACES[kind]
-    statements = [method_statement.Statement(field, place, text) for field, text in row["fields"].items()]
+    fields = row["fields"]
+    order = [f for f in row.get("field_order") or [] if f in fields]
+    order += [f for f in fields if f not in order]
+    statements = [method_statement.Statement(field, place, fields[field]) for field in order]
     return method_statement._join_statements_text(statements)
 
 

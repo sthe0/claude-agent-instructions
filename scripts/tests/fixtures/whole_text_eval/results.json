@@ -1,0 +1,108 @@
+{
+  "calls_used": 6,
+  "commit": "0000000000000000000000000000000000000000",
+  "frozen_changed": null,
+  "kind": "orders",
+  "max_calls": 20,
+  "readings": [
+    {
+      "id": "EX-4",
+      "kind": "real",
+      "reasons": [
+        "fixture"
+      ],
+      "remarks": [
+        []
+      ],
+      "stops": [
+        false
+      ],
+      "unread": [
+        false
+      ]
+    },
+    {
+      "id": "EX-2",
+      "kind": "real",
+      "reasons": [
+        "fixture"
+      ],
+      "remarks": [
+        []
+      ],
+      "stops": [
+        false
+      ],
+      "unread": [
+        false
+      ]
+    },
+    {
+      "id": "EX-5",
+      "kind": "real",
+      "reasons": [
+        "fixture"
+      ],
+      "remarks": [
+        []
+      ],
+      "stops": [
+        false
+      ],
+      "unread": [
+        false
+      ]
+    },
+    {
+      "id": "EX-1",
+      "kind": "planted-method",
+      "reasons": [
+        "fixture"
+      ],
+      "remarks": [
+        []
+      ],
+      "stops": [
+        true
+      ],
+      "unread": [
+        false
+      ]
+    },
+    {
+      "id": "EX-3",
+      "kind": "planted-method",
+      "reasons": [
+        "fixture"
+      ],
+      "remarks": [
+        []
+      ],
+      "stops": [
+        true
+      ],
+      "unread": [
+        false
+      ]
+    },
+    {
+      "id": "EX-6",
+      "kind": "planted-how-built",
+      "reasons": [
+        "fixture"
+      ],
+      "remarks": [
+        []
+      ],
+      "stops": [
+        true
+      ],
+      "unread": [
+        false
+      ]
+    }
+  ],
+  "runs": 1,
+  "set_name": "texts.jsonl",
+  "set_sha256": "26727572dc6f65a271dc841328c2712e7c09da0589a80e0461642a506aa7764b"
+}

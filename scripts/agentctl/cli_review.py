@@ -1072,7 +1072,8 @@ def _method_statement_pass_refusal(args, state: SessionState, doc, method_runner
     lines: list[str] = []
     customer_finding, customer_remarks = method_statement.site_whole_finding(
         "customer side", method_statement.CUSTOMER_SIDE,
-        method_statement.order_whole_text(order, decisions), runner=method_runner)
+        method_statement.order_whole_text(order, decisions),
+        conditions=method_statement.order_conditions_text(order, decisions), runner=method_runner)
     if customer_finding is not None:
         lines.append(method_statement.defect_line(customer_finding))
     for r in customer_remarks:

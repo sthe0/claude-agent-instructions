@@ -3434,6 +3434,13 @@ hits = 2
 hit_classes = ["structural", "structural"]
 reviewed_by = "coordinator"
 
+[sites."scripts/method-statement-eval.py::_from_set_stage_rows::pattern.match"]
+class = "structural"
+ground = "SUB_PLAN_FIELD.match leaves out the means, method and procedure rows by field name, and STAGE_FIELD.match reads the stage number out of a row's field name 'stage N <field>' to group a labelled set's rows into one text per stage; fixed field-name syntax, the statement's text is not read."
+hits = 2
+hit_classes = ["structural", "structural"]
+reviewed_by = "coordinator"
+
 [sites."scripts/agentctl/method_statement.py::<module>::re.compile"]
 class = "structural"
 ground = "Compiles _STAGE_LABEL, the fixed 'stage N <field>' spelling of the label stage_statements gives a statement; no free-text meaning is decided."

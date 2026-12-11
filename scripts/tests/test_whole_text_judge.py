@@ -13,16 +13,25 @@ Every test here stubs the judge's runner; no paid model call is made.
 """
 from __future__ import annotations
 
+import importlib.util
 import json
 import re
+from pathlib import Path
 from types import SimpleNamespace
 
 from agentctl import grounding_judge as GJ
 from agentctl import method_statement as M
+from agentctl import render
+from agentctl.plan import load_plan
+from lib import runtime_models
+from test_order_phase import home, ostore  # noqa: F401  (fixtures)
+
+SCRIPTS = Path(__file__).resolve().parents[1]
 
 CUSTOMER_TEXT = "the release ships a tagged artifact that the customer can install"
 HOW_BUILT_QUOTE = "the release command is a shell script"
 NO_RESULT_TEXT = "tags releases automatically from a cron job on the build host"
+BINDING_TEXT = "no change to the release branch"
 
 
 class WholeJudge:
@@ -50,28 +59,72 @@ class WholeJudge:
         return SimpleNamespace(returncode=0, stdout=json.dumps(reply), stderr="", timed_out=False)
 
 
-def test_judge_text_prompt_holds_text_place_and_rule():
+def test_judge_text_prompt_holds_text_conditions_and_rule():
     judge = WholeJudge()
 
-    M.judge_text(CUSTOMER_TEXT, M.CUSTOMER_SIDE, runner=judge)
+    M.judge_text(CUSTOMER_TEXT, M.CUSTOMER_SIDE, conditions=BINDING_TEXT, runner=judge)
 
     [(place, text)] = judge.calls
+    prompt = judge.prompts[0]
     assert place == M.CUSTOMER_SIDE
     assert text == CUSTOMER_TEXT
-    assert M.RULE_TEXT in judge.prompts[0]
+    assert BINDING_TEXT in prompt
+    assert prompt.index(BINDING_TEXT) < prompt.index("Text:\n")
+    assert M.WHOLE_RULE_TEXT in prompt
+    assert M.RULE_TEXT not in prompt, "the whole-text judge reads its own rule, not the statement rule"
 
 
-def test_judge_text_conditions_are_context_not_judged():
+def _order(**side):
+    """A new-form order with one binding condition, its customer side being `side` over a default."""
+    from agentctl import plan as plan_mod
+
+    fields = {"step": "cutting a release", "missing": "a command that tags it",
+              "product": "the release command", "criterion_type": "measurable",
+              "checks": [{"id": "A1", "kind": "direct", "text": "the command tags a release"},
+                         {"id": "A2", "kind": "mediated", "text": "the tag shows in the release list",
+                          "reason": "the list is what the customer reads"}]}
+    return plan_mod._parse_order({
+        "customer_id": "c1", "customer": "a customer", "customer_side": {**fields, **side},
+        "binding_conditions": [{"id": "B1", "text": BINDING_TEXT, "set_by": "user",
+                                "objection": {"text": "an objection to it", "by": "agent"}}]})
+
+
+def test_binding_conditions_never_in_judged_text(monkeypatch, tmp_path):
+    """The binding conditions are handed to the judge beside the text and are never part of it: in
+    the three text functions, and in what the engine sends at a stage description."""
+    from test_stage_order_subplan import _described_doc
+
+    order = _order()
+    assert BINDING_TEXT not in M.order_whole_text(order)
+    assert BINDING_TEXT in M.order_conditions_text(order)
+    assert "an objection to it" in M.order_conditions_text(order)
+
+    condition = {"id": "BCZETA9", "text": "the build host runs Linux", "set_by": "user"}
+    doc = _described_doc(binding_conditions=[condition])
+    assert condition["text"] not in M.description_whole_text(doc, 1)
+    assert condition["text"] not in M.brief_whole_text(doc, 1)
+    assert M.stage_conditions_text(doc, 1) == condition["text"]
+
+    monkeypatch.setattr(M, "cache_dir", lambda: tmp_path / "cache")
     judge = WholeJudge()
-
-    M.judge_text(CUSTOMER_TEXT, M.CUSTOMER_SIDE, conditions="no change to the release branch", runner=judge)
-
-    prompt = judge.prompts[0]
-    assert "no change to the release branch" in prompt
-    # the judged text itself (parsed the same way judge_text's own test helper reads it) excludes
-    # the conditions block, so the condition text is context around it, not part of it
+    render.stage_description_site_findings(doc, 1, runner=judge)
     [(_, text)] = judge.calls
-    assert "no change to the release branch" not in text
+    assert condition["text"] not in text
+    assert condition["text"] in judge.prompts[0], "the judge is given the conditions beside the text"
+
+
+def test_customer_side_text_holds_acceptance_checks():
+    """How the product is accepted is part of whether the result can be checked: the text the judge
+    reads for the customer side holds the criterion type and each check's kind, text and reason."""
+    text = M.order_whole_text(_order(criterion_type="acceptance-review"))
+
+    assert "customer side criterion type: acceptance-review" in text
+    for part in ("acceptance check A1", "kind: direct", "text: the command tags a release",
+                 "acceptance check A2", "kind: mediated", "text: the tag shows in the release list",
+                 "reason: the list is what the customer reads"):
+        assert part in text, part
+    for part in ("cutting a release", "a command that tags it", "the release command"):
+        assert part in text, part
 
 
 def test_judge_text_site_is_context_not_judged():
@@ -96,12 +149,25 @@ def test_judge_text_reports_remark_without_stopping():
     assert reply["remarks"] == [{"quote": HOW_BUILT_QUOTE, "verdict": M.HOW_BUILT, "reason": "stub"}]
 
 
-def test_judge_text_stops_on_no_result():
-    judge = WholeJudge(M.NO_RESULT)
+def test_judge_text_stop_only_without_result():
+    """A text that names its result is not stopped whatever places the judge reports in it; a text
+    whose result is not named is stopped."""
+    text = f"stage 1 ships a tagged release; {HOW_BUILT_QUOTE}"
+    named = WholeJudge(M.RESULT_NAMED, remarks=[
+        {"quote": HOW_BUILT_QUOTE, "verdict": M.HOW_BUILT, "reason": "stub"},
+        {"quote": "ships a tagged release", "verdict": M.METHOD, "reason": "stub"}])
 
-    reply = M.judge_text(NO_RESULT_TEXT, M.CUSTOMER_SIDE, runner=judge)
+    finding, remarks = M.whole_site_finding("the brief", M.BRIEF, text, runner=named)
 
-    assert reply["verdict"] == M.NO_RESULT
+    assert finding is None
+    assert [(r.verdict, r.quote) for r in remarks] == [(M.HOW_BUILT, HOW_BUILT_QUOTE),
+                                                       (M.METHOD, "ships a tagged release")]
+
+    finding, remarks = M.whole_site_finding("the brief", M.BRIEF, NO_RESULT_TEXT, runner=WholeJudge(M.NO_RESULT))
+
+    assert finding is not None and finding.verdict == M.NO_RESULT and remarks == []
+    assert M.is_defect(finding.verdict, finding.place)
+    assert M.judge_text(NO_RESULT_TEXT, M.CUSTOMER_SIDE, runner=WholeJudge(M.NO_RESULT))["verdict"] == M.NO_RESULT
 
 
 def test_judge_text_unread_stops_and_is_not_cached(tmp_path):
@@ -114,12 +180,17 @@ def test_judge_text_unread_stops_and_is_not_cached(tmp_path):
 
 
 def test_judge_text_drops_quote_not_in_text():
+    """A quote the text does not hold is dropped and counted; one that differs from the text only in
+    whitespace is kept."""
+    text = "stage 1 ships a tagged release;\n  the release   command is a shell script"
     judge = WholeJudge(M.RESULT_NAMED, remarks=[
-        {"quote": "a quote never written in the text", "verdict": M.HOW_BUILT, "reason": "stub"}])
+        {"quote": "a quote never written in the text", "verdict": M.HOW_BUILT, "reason": "stub"},
+        {"quote": HOW_BUILT_QUOTE, "verdict": M.HOW_BUILT, "reason": "stub"}])
 
-    reply = M.judge_text(CUSTOMER_TEXT, M.CUSTOMER_SIDE, runner=judge)
+    reply = M.judge_text(text, M.CUSTOMER_SIDE, runner=judge)
 
-    assert reply["remarks"] == []
+    assert [r["quote"] for r in reply["remarks"]] == [HOW_BUILT_QUOTE]
+    assert reply["unverified"] == 1
 
 
 def test_judge_text_keeps_quote_present_in_text():
@@ -144,16 +215,27 @@ def test_judge_text_caches_by_digest_of_inputs(tmp_path):
     assert second.calls == []
 
 
-def test_judge_text_cache_key_changes_with_conditions(tmp_path):
+def test_judge_text_cache_key_holds_conditions_and_model(monkeypatch, tmp_path):
     first = WholeJudge(M.RESULT_NAMED)
     M.judge_text(CUSTOMER_TEXT, M.CUSTOMER_SIDE, conditions="a binding condition", runner=first,
                  cache=tmp_path)
 
-    second = WholeJudge(M.NO_RESULT)
+    other_conditions = WholeJudge(M.NO_RESULT)
     reply = M.judge_text(CUSTOMER_TEXT, M.CUSTOMER_SIDE, conditions="a different binding condition",
-                         runner=second, cache=tmp_path)
+                         runner=other_conditions, cache=tmp_path)
+    assert other_conditions.calls  # the differing conditions forced a fresh call, not a cache hit
+    assert reply["verdict"] == M.NO_RESULT
 
-    assert second.calls  # the differing conditions text forced a fresh call, not a cache hit
+    same = WholeJudge(fail=True)
+    assert M.judge_text(CUSTOMER_TEXT, M.CUSTOMER_SIDE, conditions="a binding condition", runner=same,
+                        cache=tmp_path)["verdict"] == M.RESULT_NAMED
+    assert same.calls == []
+
+    monkeypatch.setattr(GJ, "_WHOLE_JUDGE_MODEL", "another-model")
+    other_model = WholeJudge(M.NO_RESULT)
+    reply = M.judge_text(CUSTOMER_TEXT, M.CUSTOMER_SIDE, conditions="a binding condition",
+                         runner=other_model, cache=tmp_path)
+    assert other_model.calls  # a verdict read by one model is not served for another
     assert reply["verdict"] == M.NO_RESULT
 
 
@@ -175,7 +257,7 @@ def test_judge_text_unknown_remark_verdict_is_could_not_read():
     assert reply["verdict"] == M.COULD_NOT_READ
 
 
-def test_judge_text_uses_a_tier_stronger_than_the_statement_judge(monkeypatch):
+def test_judge_text_uses_strongest_tier_of_model_table(monkeypatch):
     seen = {}
 
     def fake_build_launch_argv(host, model, *, workspace=None, lean=False, structured_output=False):
@@ -187,7 +269,10 @@ def test_judge_text_uses_a_tier_stronger_than_the_statement_judge(monkeypatch):
 
     M.judge_text(CUSTOMER_TEXT, M.CUSTOMER_SIDE, runner=judge)
 
-    assert seen["model"] == GJ._WHOLE_JUDGE_MODEL
+    table = runtime_models.COMPLEXITY_MODEL_BY_HOST[runtime_models.HOST_CLAUDE]
+    strongest = list(table)[-1]
+    assert strongest == "high", "the model table lists its tiers from the weakest to the strongest"
+    assert seen["model"] == table[strongest]
     assert seen["model"] != GJ._JUDGE_MODEL
 
 
@@ -201,8 +286,6 @@ def test_statement_judge_keeps_its_model_tier(monkeypatch):
         return ["echo"]
 
     monkeypatch.setattr(GJ.host_llm, "build_launch_argv", fake_build_launch_argv)
-    judge = WholeJudge(M.RESULT_NAMED)  # the per-statement prompt's "Statement:\n" marker is absent,
-    # but this stub never needs to parse the stdin for this test, only answer it
 
     def runner(argv, timeout=None, stdin=None):
         return SimpleNamespace(returncode=0, stdout=json.dumps({"verdict": M.NEITHER, "reason": "stub"}),
@@ -211,3 +294,221 @@ def test_statement_judge_keeps_its_model_tier(monkeypatch):
     M.judge(CUSTOMER_TEXT, M.CUSTOMER_SIDE, runner=runner)
 
     assert seen["model"] == GJ._JUDGE_MODEL
+
+
+# --- the engine sites --------------------------------------------------------------------------------
+
+
+def _fresh_cache(monkeypatch, tmp_path, name):
+    """Point the engine sites' judge cache at an empty directory, so a red and a green case over one
+    text each ask their own judge."""
+    monkeypatch.setattr(M, "cache_dir", lambda: tmp_path / name)
+
+
+def test_customer_side_stops_without_result_and_reports_places(ostore, tmp_path, monkeypatch):  # noqa: F811
+    """The order review's `pass`: refused when the customer side does not name its result; passed,
+    with the places logged, when it does."""
+    from test_method_statement_rule import SESSION, CombinedJudge, _review, _submitted, whole_answering
+
+    _submitted(ostore, tmp_path)
+    _fresh_cache(monkeypatch, tmp_path, "red")
+    red = CombinedJudge(whole_verdict_for=whole_answering(M.NO_RESULT, place=M.CUSTOMER_SIDE))
+
+    refused = _review(ostore, red)
+
+    assert not refused.ok
+    assert "customer side" in refused.detail and "never names the result" in refused.detail
+    [customer_text] = [text for place, text in red.calls if place == M.CUSTOMER_SIDE]
+    assert "acceptance check A1" in customer_text, "the judge read the acceptance checks with the side"
+
+    _fresh_cache(monkeypatch, tmp_path, "green")
+    quote = "cutting a release"
+    green = CombinedJudge(whole_verdict_for=whole_answering(
+        M.RESULT_NAMED, place=M.CUSTOMER_SIDE, remarks=[{"quote": quote, "verdict": M.METHOD, "reason": "stub"}]))
+
+    assert _review(ostore, green).ok
+    remarks = [h for h in ostore.load(SESSION).history if h["event"] == "method_statement_remark"]
+    assert [(r["place"], r["verdict"], r["quote"]) for r in remarks] == [(M.CUSTOMER_SIDE, M.METHOD, quote)]
+
+
+def test_brief_stops_without_result_and_reports_places(tmp_path, monkeypatch):
+    from test_method_statement_rule import _plan_file
+
+    doc = load_plan(_plan_file(tmp_path))
+    text = M.brief_whole_text(doc, 1)
+    quote = text.split(": ", 1)[1].splitlines()[0]
+    assert quote
+
+    _fresh_cache(monkeypatch, tmp_path, "red")
+    red = WholeJudge(M.NO_RESULT)
+    defects = render.brief_site_defects(doc, 1, runner=red)
+    assert len(defects) == 1 and "stage 1 brief" in defects[0] and "never names the result" in defects[0]
+    assert render.brief_site_remarks(doc, 1, runner=red) == []
+    assert {place for place, _ in red.calls} == {M.BRIEF} and red.calls[0][1] == text
+
+    _fresh_cache(monkeypatch, tmp_path, "green")
+    green = WholeJudge(M.RESULT_NAMED, remarks=[{"quote": quote, "verdict": M.HOW_BUILT, "reason": "stub"}])
+    assert render.brief_site_defects(doc, 1, runner=green) == []
+    [line] = render.brief_site_remarks(doc, 1, runner=green)
+    assert "stage 1 brief" in line and quote in line and "states how the product is built" in line
+
+
+def test_description_stops_without_result_and_reports_places(tmp_path, monkeypatch):
+    from test_stage_order_subplan import HOW_BUILT_TEXT, _described_doc
+
+    doc = _described_doc(expected_result_image=HOW_BUILT_TEXT)
+    text = M.description_whole_text(doc, 1)
+
+    _fresh_cache(monkeypatch, tmp_path, "red")
+    red = WholeJudge(M.NO_RESULT)
+    defects = render.stage_description_site_defects(doc, 1, runner=red)
+    assert len(defects) == 1 and "stage 1 description" in defects[0]
+    assert "never names the result" in defects[0]
+    assert render.stage_description_site_remarks(doc, 1, runner=red) == []
+    assert {place for place, _ in red.calls} == {M.STAGE_DESCRIPTION} and red.calls[0][1] == text
+
+    _fresh_cache(monkeypatch, tmp_path, "green")
+    green = WholeJudge(M.RESULT_NAMED,
+                       remarks=[{"quote": HOW_BUILT_TEXT, "verdict": M.HOW_BUILT, "reason": "stub"}])
+    assert render.stage_description_site_defects(doc, 1, runner=green) == []
+    [line] = render.stage_description_site_remarks(doc, 1, runner=green)
+    assert "stage 1 description" in line and HOW_BUILT_TEXT in line
+
+
+def test_executor_side_and_question_keep_statement_judge(ostore, tmp_path, monkeypatch):  # noqa: F811
+    """The executor's side of an order and a question to the user are read statement by statement, by
+    the statement judge's own prompt, rule and model, and a method there stops as before."""
+    from test_method_statement_rule import (
+        CombinedJudge, Judge, _premise_session, _raise_question, _review, answering,
+    )
+
+    _fresh_cache(monkeypatch, tmp_path, "cache")
+    models = []
+    real = GJ.host_llm.build_launch_argv
+
+    def recording(host, model, **kw):
+        models.append(model)
+        return real(host, model, **kw)
+
+    monkeypatch.setattr(GJ.host_llm, "build_launch_argv", recording)
+    prompts = []
+
+    class Recording:
+        def __init__(self, inner):
+            self.inner = inner
+
+        def __call__(self, argv, timeout=None, stdin=None):
+            prompts.append(stdin)
+            return self.inner(argv, timeout=timeout, stdin=stdin)
+
+    _premise_session(ostore, tmp_path)
+
+    refused = _review(ostore, Recording(CombinedJudge(answering(M.METHOD, place=M.EXECUTOR_SIDE))))
+
+    assert not refused.ok and "states a method" in refused.detail
+    executor = [p for p in prompts if f"place `{M.EXECUTOR_SIDE}`" in p]
+    assert executor and all("Statement:\n" in p and "Text:\n" not in p for p in executor)
+    assert all(M.RULE_TEXT in p and M.WHOLE_RULE_TEXT not in p for p in executor)
+
+    prompts.clear()
+    models.clear()
+    refused = _raise_question(ostore, Recording(Judge(answering(M.METHOD, place=M.QUESTION))),
+                              question="Should we use a queue with two workers?")
+
+    assert not refused.ok and "question refused before it reaches the user" in refused.detail
+    assert prompts and all("Statement:\n" in p and M.RULE_TEXT in p for p in prompts)
+    assert models and set(models) == {GJ._JUDGE_MODEL}
+
+
+def test_old_form_order_stays_unjudged(ostore, tmp_path, monkeypatch):  # noqa: F811
+    """An order in the old form, and a plan on one, give the judge no text: nothing is asked."""
+    from agentctl.state import Order
+    from test_method_statement_rule import CombinedJudge, _draft, _plan_file, _review, _start
+
+    _fresh_cache(monkeypatch, tmp_path, "cache")
+    judge = CombinedJudge(whole_verdict_for=lambda place, text: (M.NO_RESULT, []))
+    assert M.order_whole_text(Order()) == "" and M.order_conditions_text(Order()) == ""
+    assert M.whole_site_finding("customer side", M.CUSTOMER_SIDE, "", runner=judge) == (None, [])
+
+    _start(ostore)
+    assert _review(ostore, judge, target=str(_draft(tmp_path, omit=("customer_side",)))).ok
+
+    doc = load_plan(_plan_file(tmp_path, two_sided=False))
+    assert M.brief_whole_text(doc, 1) == "" and M.description_whole_text(doc, 1) == ""
+    assert render.brief_site_defects(doc, 1, runner=judge) == []
+    assert render.stage_description_site_defects(doc, 1, runner=judge) == []
+    assert judge.calls == []
+
+
+NEW_FORM_PLAN = """\
+[meta]
+task_id = "T-1"
+goal = ""
+done_criterion = ""
+
+[meta.order]
+customer_id = "c1"
+customer = "a customer"
+
+[meta.order.customer_side]
+step = "cutting a release"
+missing = "a command that tags it"
+product = "the release command"
+criterion_type = "measurable"
+
+[[meta.order.customer_side.checks]]
+id = "A1"
+kind = "mediated"
+text = "the tag shows in the release list"
+reason = "the list is what the customer reads"
+
+[[meta.order.binding_conditions]]
+id = "B1"
+text = "no change to the release branch"
+
+[[stage]]
+index = 1
+title = "the release command"
+executor = "in_thread"
+place = "the release engine"
+expected_result_image = "a release is tagged"
+done_criterion = "the tag exists"
+
+[[stage.binding_conditions]]
+id = "C1"
+text = "the build host runs Linux"
+"""
+
+
+def test_engine_and_measure_read_the_same_text(tmp_path):
+    """The measure collects, for an order and for a stage description, the very text and conditions
+    the engine hands the judge."""
+    import tomllib
+
+    from agentctl import plan as plan_mod
+
+    spec = importlib.util.spec_from_file_location("method_statement_eval", SCRIPTS / "method-statement-eval.py")
+    ev = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(ev)
+    archive = tmp_path / "archive"
+    archive.mkdir()
+    (archive / "a.toml").write_text(NEW_FORM_PLAN, encoding="utf-8")
+    doc = plan_mod.parse_plan(tomllib.loads(NEW_FORM_PLAN))
+
+    class Sink:
+        def write(self, text):
+            pass
+
+    rows = {}
+    for kind in ("orders", "stage-descriptions"):
+        out = tmp_path / f"{kind}.jsonl"
+        code = ev.main(["whole-collect", "--kind", kind, "--archive", str(archive), "--out", str(out),
+                        "--digest-file", str(tmp_path / f"{kind}.sha256")], out=Sink())
+        assert code == 0
+        [rows[kind]] = [json.loads(line) for line in out.read_text(encoding="utf-8").splitlines() if line]
+
+    assert ev._whole_text("orders", rows["orders"]) == M.order_whole_text(doc.meta.order)
+    assert "kind: mediated" in ev._whole_text("orders", rows["orders"])
+    assert rows["orders"]["conditions"] == M.order_conditions_text(doc.meta.order) != ""
+    assert ev._whole_text("stage-descriptions", rows["stage-descriptions"]) == M.description_whole_text(doc, 1)
+    assert rows["stage-descriptions"]["conditions"] == M.stage_conditions_text(doc, 1) != ""

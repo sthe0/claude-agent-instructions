@@ -1,0 +1,6 @@
+{"comment": "", "id": "EX-1", "kind": "planted-method", "label": "fit", "rater": "r1", "stopped": true}
+{"comment": "", "id": "EX-2", "kind": "real", "label": "fit", "rater": "r1", "stopped": false}
+{"comment": "", "id": "EX-3", "kind": "planted-method", "label": "fit", "rater": "r1", "stopped": true}
+{"comment": "", "id": "EX-4", "kind": "real", "label": "fit", "rater": "r1", "stopped": false}
+{"comment": "", "id": "EX-5", "kind": "real", "label": "fit", "rater": "r1", "stopped": false}
+{"comment": "", "id": "EX-6", "kind": "planted-how-built", "label": "fit", "rater": "r1", "stopped": true}

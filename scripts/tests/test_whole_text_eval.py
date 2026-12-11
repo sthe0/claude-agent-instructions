@@ -183,8 +183,9 @@ def test_whole_collect_new_form_order_equals_engine_text(ev, tmp_path):
 
     raw = ev.tomllib.loads((archive / "a.toml").read_text(encoding="utf-8"))
     order = plan_mod._parse_order(raw["meta"]["order"])
-    expected = {s.label: s.text for s in M.order_statements(order, ()) if s.place == M.CUSTOMER_SIDE}
+    expected = {s.label: s.text for s in M.customer_side_whole_statements(order, ())}
     assert rows[0]["fields"] == expected
+    assert rows[0]["conditions"] == M.order_conditions_text(order, ())
 
 
 def _write_lines(path: Path, rows: list[dict]) -> Path:

@@ -1433,7 +1433,8 @@ def brief_site_findings(doc: PlanDoc, stage_index: int, *, runner=None) -> list:
 
     finding, _ = method_statement.site_whole_finding(
         f"stage {stage_index} brief", method_statement.BRIEF,
-        method_statement.brief_whole_text(doc, stage_index), runner=runner)
+        method_statement.brief_whole_text(doc, stage_index),
+        conditions=method_statement.stage_conditions_text(doc, stage_index), runner=runner)
     return [finding] if finding is not None else []
 
 
@@ -1452,7 +1453,8 @@ def brief_site_remarks(doc: PlanDoc, stage_index: int, *, runner=None) -> list[s
 
     _, remarks = method_statement.site_whole_finding(
         f"stage {stage_index} brief", method_statement.BRIEF,
-        method_statement.brief_whole_text(doc, stage_index), runner=runner)
+        method_statement.brief_whole_text(doc, stage_index),
+        conditions=method_statement.stage_conditions_text(doc, stage_index), runner=runner)
     return [method_statement.remark_line(r) for r in remarks]
 
 
@@ -1466,7 +1468,8 @@ def stage_description_site_findings(doc: PlanDoc, stage_index: int, *, runner=No
 
     finding, _ = method_statement.site_whole_finding(
         f"stage {stage_index} description", method_statement.STAGE_DESCRIPTION,
-        method_statement.description_whole_text(doc, stage_index), runner=runner)
+        method_statement.description_whole_text(doc, stage_index),
+        conditions=method_statement.stage_conditions_text(doc, stage_index), runner=runner)
     return [finding] if finding is not None else []
 
 
@@ -1485,7 +1488,8 @@ def stage_description_site_remarks(doc: PlanDoc, stage_index: int, *, runner=Non
 
     _, remarks = method_statement.site_whole_finding(
         f"stage {stage_index} description", method_statement.STAGE_DESCRIPTION,
-        method_statement.description_whole_text(doc, stage_index), runner=runner)
+        method_statement.description_whole_text(doc, stage_index),
+        conditions=method_statement.stage_conditions_text(doc, stage_index), runner=runner)
     return [method_statement.remark_line(r) for r in remarks]
 
 

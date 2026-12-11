@@ -91,6 +91,19 @@ RULE_TEXT = (
     "could-not-read, never passed."
 )
 
+# The rule the whole-text judge (judge_text) reads. A first wording in the general terms the
+# instructions use; the measure on real texts tunes this text and nothing else.
+WHOLE_RULE_TEXT = (
+    "Whole-text rule. The result is named when the text says what must hold in the customer's own "
+    "activity so that it can be checked without knowing how it is made. A text that describes only a "
+    "way of working or the product's inner build in the place of the result does not name it. A place "
+    "is a passage that prescribes to the executor a method (how to act: which approach, which steps, "
+    "which instrument) or the product's build (how it is made or what it is made of) otherwise than as "
+    "a binding condition; each place is reported as a remark with its quote. A prohibition the work "
+    "must respect, a description of what already exists and the work is given, and an acceptance check "
+    "with its reason are not places."
+)
+
 TYPE_ENTRY_READING = (
     "Type-entry reading (order review): read the order's type entry against its recorded search. A "
     "listed result that should have counted as the type is a concern; so is a named resolving record "
@@ -226,8 +239,8 @@ def judge(text: str, place: str, *, site: str = "", runner=None, cache=None) -> 
 def _whole_inputs_text(text: str, place: str, conditions: str, site: str = "") -> str:
     """Everything a stored whole-text verdict rests on: the judged text, where it stands, the
     conditions read beside it, the rule, the prompt wrapper and the stronger model tier."""
-    inputs = {"whole": True, "text": text, "place": place, "conditions": conditions, "rule": RULE_TEXT,
-              "prompt": _WHOLE_PROMPT, "model": GJ._WHOLE_JUDGE_MODEL}
+    inputs = {"whole": True, "text": text, "place": place, "conditions": conditions,
+              "rule": WHOLE_RULE_TEXT, "prompt": _WHOLE_PROMPT, "model": GJ._WHOLE_JUDGE_MODEL}
     if site:
         inputs.update(site=site, site_block=_SITE_BLOCK)
     return json.dumps(inputs, sort_keys=True)
@@ -235,7 +248,7 @@ def _whole_inputs_text(text: str, place: str, conditions: str, site: str = "") -
 
 def _whole_prompt(text: str, place: str, conditions: str, site: str) -> str:
     return _WHOLE_PROMPT.format(
-        rule=RULE_TEXT, place=place, text=text,
+        rule=WHOLE_RULE_TEXT, place=place, text=text,
         conditions_block=_CONDITIONS_BLOCK.format(conditions=conditions) if conditions else "",
         site_block=_SITE_BLOCK.format(site=site) if site else "")
 
@@ -261,9 +274,10 @@ def _parse_whole_reply(text: str) -> dict:
 
 
 def _verified_remarks(remarks: list, text: str) -> list:
-    """Only the remarks whose quote is actually in the judged text: a claimed quote that is not there
-    is dropped, never trusted."""
-    return [r for r in remarks if r.get("quote") and r["quote"] in text]
+    """Only the remarks whose quote is actually in the judged text, compared after collapsing
+    whitespace: a claimed quote that is not there is dropped, never trusted."""
+    flat = " ".join(text.split())
+    return [r for r in remarks if (r.get("quote") or "").strip() and " ".join(r["quote"].split()) in flat]
 
 
 def judge_text(text: str, place: str, *, conditions: str = "", site: str = "", runner=None,
@@ -282,14 +296,15 @@ def judge_text(text: str, place: str, *, conditions: str = "", site: str = "", r
     cached = GJ._cache_read(cache, digest, inputs)
     if cached is not None:
         return {"verdict": cached["verdict"], "reason": cached.get("reason", ""),
-                "remarks": cached.get("remarks", [])}
+                "remarks": cached.get("remarks", []), "unverified": cached.get("unverified", 0)}
     run = runner if runner is not None else default_runner()
     try:
         reply = GJ._ask(JUDGE_NAME, _whole_prompt(text, place, conditions, site), run, _parse_whole_reply,
                         model=GJ._WHOLE_JUDGE_MODEL)
     except GJ.JudgeUnavailable as exc:
-        return {"verdict": COULD_NOT_READ, "reason": str(exc), "remarks": []}
-    reply = {**reply, "remarks": _verified_remarks(reply["remarks"], text)}
+        return {"verdict": COULD_NOT_READ, "reason": str(exc), "remarks": [], "unverified": 0}
+    kept = _verified_remarks(reply["remarks"], text)
+    reply = {**reply, "remarks": kept, "unverified": len(reply["remarks"]) - len(kept)}
     if reply["verdict"] != COULD_NOT_READ:
         GJ._cache_write(cache, digest, {"status": "ok", "digest": digest, "inputs": inputs, **reply})
     return reply
@@ -509,11 +524,50 @@ def _join_statements_text(statements: list[Statement]) -> str:
     return "\n\n".join(parts)
 
 
+def customer_side_whole_statements(order, condition_decisions=()) -> list[Statement]:
+    """The fields of the text judge_text reads for the customer side of a new-form order: its step,
+    what is missing and its product, then its criterion type and every acceptance check with its kind,
+    text and reason — how the product is accepted is part of whether the result can be checked. The
+    binding conditions are not among them (`order_conditions_text` hands them over beside the text)
+    unless `binding_exempt` is lifted. An old-form order has none."""
+    if not plan_mod.is_two_sided(order):
+        return []
+    out = [s for s in order_statements(order, condition_decisions) if s.place == CUSTOMER_SIDE]
+    side = order.customer_side
+    out.append(Statement("customer side criterion type", CUSTOMER_SIDE, side.criterion_type))
+    for check in side.checks:
+        lines = [f"kind: {check.kind}", f"text: {check.text}"]
+        if (check.reason or "").strip():
+            lines.append(f"reason: {check.reason}")
+        out.append(Statement(f"acceptance check {check.id}", CUSTOMER_SIDE, "\n".join(lines)))
+    return out
+
+
 def order_whole_text(order, condition_decisions=()) -> str:
     """The customer side of a new-form order, joined into one whole text for judge_text. An old-form
     order has none."""
-    return _join_statements_text(
-        [s for s in order_statements(order, condition_decisions) if s.place == CUSTOMER_SIDE])
+    return _join_statements_text(customer_side_whole_statements(order, condition_decisions))
+
+
+def conditions_text(texts) -> str:
+    """Binding conditions as judge_text reads them beside a text: one block, blank ones left out."""
+    return "\n\n".join(t.strip() for t in texts if (t or "").strip())
+
+
+def order_conditions_text(order, condition_decisions=()) -> str:
+    """The binding conditions of a new-form order, each as the root level's `condition_decisions`
+    leave it and with its objection: what judge_text is given beside the customer side, never in it."""
+    if not plan_mod.is_two_sided(order):
+        return ""
+    return conditions_text(
+        f"{gates.current_condition_text({'id': b.id, 'text': b.text}, condition_decisions)[0]}\n"
+        f"{b.objection_text}" for b in order.binding_conditions)
+
+
+def stage_conditions_text(doc, stage_index: int) -> str:
+    """The binding conditions the stage `stage_index` carries beside its description and its brief."""
+    stage = next((s for s in doc.stages if s.index == stage_index), None)
+    return "" if stage is None else conditions_text(b.get("text", "") for b in stage.binding_conditions)
 
 
 def _stage_whole_text(doc, stage_index: int, place: str) -> str:
