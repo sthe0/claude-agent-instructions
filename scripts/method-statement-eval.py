@@ -491,6 +491,70 @@ def cmd_whole_build(args, runner, out) -> int:
     return 0
 
 
+# --- whole texts: run ---------------------------------------------------------------------------------
+
+
+def _whole_text(kind: str, row: dict) -> str:
+    """One text for `judge_text`, the row's own fields joined the same way the engine joins a whole
+    text's statements (`method_statement._join_statements_text`)."""
+    place = WHOLE_PLACES[kind]
+    statements = [method_statement.Statement(field, place, text) for field, text in row["fields"].items()]
+    return method_statement._join_statements_text(statements)
+
+
+def whole_run(args, runner) -> dict:
+    set_path = Path(args.set)
+    candidates = _json_lines(set_path)
+    place = WHOLE_PLACES[args.kind]
+    runner = runner if runner is not None else method_statement.default_runner()
+    total_first_asks = len(candidates) * args.runs
+    if total_first_asks > args.max_calls:
+        raise Unmet(f"{len(candidates)} items x {args.runs} runs = {total_first_asks} calls, "
+                    f"over --max-calls {args.max_calls}")
+    commit = args.commit or head_commit()
+    result = {"kind": args.kind, "set_name": set_path.name, "set_sha256": sha256_file(set_path),
+              "commit": commit, "runs": args.runs, "max_calls": args.max_calls,
+              "frozen_changed": frozen_differ(commit)}
+    calls = 0
+    readings = []
+    for row in candidates:
+        text = _whole_text(args.kind, row)
+        reading = {"id": row["id"], "kind": row.get("kind", WHOLE_REAL_LABEL), "stops": [], "unread": [],
+                   "reasons": [], "remarks": []}
+        for _ in range(args.runs):
+            if calls >= args.max_calls:
+                reading["stops"].append(True)
+                reading["unread"].append(True)
+                reading["reasons"].append("")
+                reading["remarks"].append([])
+                continue
+            reply = method_statement.judge_text(text, place, conditions=row.get("conditions", ""),
+                                                runner=runner, cache=None)
+            calls += 1
+            if reply["verdict"] == method_statement.COULD_NOT_READ and calls < args.max_calls:
+                reply = method_statement.judge_text(text, place, conditions=row.get("conditions", ""),
+                                                    runner=runner, cache=None)
+                calls += 1
+            reading["stops"].append(reply["verdict"] != method_statement.RESULT_NAMED)
+            reading["unread"].append(reply["verdict"] == method_statement.COULD_NOT_READ)
+            reading["reasons"].append(reply.get("reason", ""))
+            reading["remarks"].append(reply.get("remarks", []))
+        readings.append(reading)
+    result["calls_used"] = calls
+    result["readings"] = readings
+    return result
+
+
+def cmd_whole_run(args, runner, out) -> int:
+    if args.runs < 1:
+        raise Usage("--runs must be at least 1")
+    result = whole_run(args, runner)
+    Path(args.out).write_text(json.dumps(result, indent=2, sort_keys=True) + "\n", encoding="utf-8")
+    print(f"ran {len(result['readings'])} items x {args.runs} runs ({result['calls_used']} calls) into "
+          f"{args.out}", file=out)
+    return 0
+
+
 # --- run -------------------------------------------------------------------------------------------
 
 
@@ -1204,6 +1268,13 @@ def build_parser() -> argparse.ArgumentParser:
     collect.add_argument("--exclude-tasks")
     collect.add_argument("--out", required=True)
     collect.add_argument("--digest-file", required=True)
+    whole_run_p = sub.add_parser("whole-run", help="judge_text every candidate N times, under a call budget")
+    whole_run_p.add_argument("--kind", required=True, choices=WHOLE_KINDS)
+    whole_run_p.add_argument("--set", required=True)
+    whole_run_p.add_argument("--runs", required=True, type=int)
+    whole_run_p.add_argument("--max-calls", required=True, type=int)
+    whole_run_p.add_argument("--out", required=True)
+    whole_run_p.add_argument("--commit")
     check = sub.add_parser("check", help="compare a recorded result with thresholds and pins")
     check.add_argument("--kind", required=True, choices=sorted(CHECKS))
     check.add_argument("--results", required=True)
@@ -1226,7 +1297,8 @@ def build_parser() -> argparse.ArgumentParser:
 
 
 COMMANDS = {"run": cmd_run, "check": cmd_check, "sample": cmd_sample, "items": cmd_items,
-            "adjudicate": cmd_adjudicate, "whole-collect": cmd_whole_collect, "whole-build": cmd_whole_build}
+            "adjudicate": cmd_adjudicate, "whole-collect": cmd_whole_collect, "whole-build": cmd_whole_build,
+            "whole-run": cmd_whole_run}
 
 
 def main(argv=None, *, runner=None, out=None) -> int:

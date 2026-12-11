@@ -9,6 +9,7 @@ from __future__ import annotations
 import importlib.util
 import json
 from pathlib import Path
+from types import SimpleNamespace
 
 import pytest
 
@@ -314,3 +315,83 @@ def test_whole_build_refusals(ev, tmp_path):
                             "--planted", "1", "--pool", pool_method, "--pool", pool_how, "--seed", "2",
                             "--out", out2, "--digest-file", digest])
     assert code == 1, text
+
+
+class QueueRunner:
+    """A stand-in for the host-model runner behind `judge_text`: answers each call with the next queued
+    reply (a verdict dict), or the sentinel "fail" for a non-zero exit (-> could_not_read)."""
+
+    def __init__(self, replies: list):
+        self.replies = list(replies)
+        self.calls = 0
+
+    def __call__(self, argv, timeout=None, stdin=None):
+        self.calls += 1
+        reply = self.replies.pop(0)
+        if reply == "fail":
+            return SimpleNamespace(returncode=1, stdout="", stderr="unavailable", timed_out=False)
+        return SimpleNamespace(returncode=0, stdout=json.dumps(reply), stderr="", timed_out=False)
+
+
+def _named(remarks=None) -> dict:
+    return {"verdict": "result_named", "reason": "named", "remarks": remarks or []}
+
+
+def test_whole_run_records_readings_commit_and_set(ev, tmp_path):
+    candidates = _candidates_file(tmp_path, 2)
+    runner = QueueRunner([_named(), _named()])
+    out = tmp_path / "results.json"
+    code, text = _main(ev, ["whole-run", "--kind", "orders", "--set", candidates, "--runs", "1",
+                            "--max-calls", "10", "--out", out, "--commit", "abc1234"], runner=runner)
+    assert code == 0, text
+    result = json.loads(out.read_text(encoding="utf-8"))
+    assert result["kind"] == "orders"
+    assert result["commit"] == "abc1234"
+    assert result["set_name"] == candidates.name
+    assert result["set_sha256"] == ev.sha256_file(candidates)
+    assert len(result["readings"]) == 2
+    assert result["calls_used"] == 2
+    assert all(r["stops"] == [False] for r in result["readings"])
+
+
+def test_whole_run_refuses_over_max_calls(ev, tmp_path):
+    candidates = _candidates_file(tmp_path, 3)
+    runner = QueueRunner([_named()] * 6)
+    out = tmp_path / "results.json"
+    code, text = _main(ev, ["whole-run", "--kind", "orders", "--set", candidates, "--runs", "2",
+                            "--max-calls", "5", "--out", out, "--commit", "abc1234"], runner=runner)
+    assert code == 1, text
+    assert not out.exists()
+    assert runner.calls == 0
+
+
+def test_whole_run_asks_again_once_for_unread(ev, tmp_path):
+    candidates = _candidates_file(tmp_path, 1)
+    runner = QueueRunner(["fail", _named()])
+    out = tmp_path / "results.json"
+    code, text = _main(ev, ["whole-run", "--kind", "orders", "--set", candidates, "--runs", "1",
+                            "--max-calls", "5", "--out", out, "--commit", "abc1234"], runner=runner)
+    assert code == 0, text
+    result = json.loads(out.read_text(encoding="utf-8"))
+    assert result["calls_used"] == 2
+    assert runner.calls == 2
+    reading = result["readings"][0]
+    assert reading["unread"] == [False]
+    assert reading["stops"] == [False]
+
+
+def test_whole_run_repeats_count_against_max_calls(ev, tmp_path):
+    candidates = _candidates_file(tmp_path, 2)
+    runner = QueueRunner(["fail", "fail"])
+    out = tmp_path / "results.json"
+    code, text = _main(ev, ["whole-run", "--kind", "orders", "--set", candidates, "--runs", "1",
+                            "--max-calls", "2", "--out", out, "--commit", "abc1234"], runner=runner)
+    assert code == 0, text
+    result = json.loads(out.read_text(encoding="utf-8"))
+    assert result["calls_used"] == 2
+    assert runner.calls == 2
+    first, second = result["readings"]
+    assert first["unread"] == [True]
+    assert first["stops"] == [True]
+    assert second["unread"] == [True]
+    assert second["stops"] == [True]
