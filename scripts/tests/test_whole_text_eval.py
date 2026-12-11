@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import importlib.util
 import json
+import subprocess
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -589,3 +590,86 @@ def test_check_whole_rule_rev_red_and_green(ev, tmp_path):
     rev_fake.write_text("0" * 40, encoding="utf-8")
     code, text = _main(ev, [*base_argv, "--rule-rev", rev_fake])
     assert code == 1, text
+
+
+def test_whole_fresh_orders_without_planted(ev, tmp_path):
+    archive = tmp_path / "archive"
+    archive.mkdir()
+    for i in range(1, 4):
+        _write(archive / f"a{i}.toml", OLD_FORM_PLAN.format(task_id=f"T-{i}", goal=f"goal {i}",
+                                                              done_criterion=f"criterion {i}"))
+    texts, texts_digest = tmp_path / "texts.jsonl", tmp_path / "sets.sha256"
+    code, text = _main(ev, ["whole-collect", "--kind", "orders", "--archive", archive, "--out", texts,
+                            "--digest-file", texts_digest])
+    assert code == 0, text
+
+    built, built_digest = tmp_path / "set.jsonl", tmp_path / "sets2.sha256"
+    code, text = _main(ev, ["whole-build", "--kind", "orders", "--candidates", texts, "--real", "3",
+                            "--planted", "0", "--seed", "1", "--out", built, "--digest-file", built_digest])
+    assert code == 0, text
+    built_rows = _lines(built)
+    assert len(built_rows) == 3
+    assert {r["kind"] for r in built_rows} == {"real"}
+
+    runner = QueueRunner([_named(), _named(), _named()])
+    results = tmp_path / "results.json"
+    code, text = _main(ev, ["whole-run", "--kind", "orders", "--set", built, "--runs", "1", "--max-calls", "10",
+                            "--out", results, "--commit", "abc1234"], runner=runner)
+    assert code == 0, text
+
+    items_out = tmp_path / "items.jsonl"
+    code, text = _main(ev, ["whole-items", "--kind", "orders", "--set", built, "--results", results,
+                            "--passed", "2", "--planted", "0", "--seed", "1", "--out", items_out])
+    assert code == 0, text
+    items = _lines(items_out)
+    assert len(items) == 2
+    assert {it["kind"] for it in items} == {"real"}
+
+
+def test_whole_pipeline_in_stage_14_spellings(ev, tmp_path, monkeypatch):
+    """whole-collect, whole-build, whole-run, whole-items, whole-reading and check --kind whole-orders,
+    run from the working directory with relative names, a stubbed judge, and the real commit for
+    --rule-rev; the digest files from whole-collect/whole-build and from whole-reading both pass
+    `sha256sum -c`."""
+    monkeypatch.chdir(tmp_path)
+    archive = Path("archive")
+    archive.mkdir()
+    for i in range(1, 4):
+        _write(archive / f"a{i}.toml", OLD_FORM_PLAN.format(task_id=f"T-{i}", goal=f"goal {i}",
+                                                              done_criterion=f"criterion {i}"))
+    assert ev.main(["whole-collect", "--kind", "orders", "--archive", "archive", "--out", "texts.jsonl",
+                    "--digest-file", "sets.sha256"], out=Sink()) == 0
+
+    pool_method = _pool_file(tmp_path, "pool_method.jsonl", "method", ["inserted method text"])
+    pool_how = _pool_file(tmp_path, "pool_how.jsonl", "how-built", ["inserted how-built text"])
+    assert ev.main(["whole-build", "--kind", "orders", "--candidates", "texts.jsonl", "--real", "2",
+                    "--planted", "1", "--pool", str(pool_method), "--pool", str(pool_how), "--seed", "1",
+                    "--out", "set.jsonl", "--digest-file", "sets.sha256"], out=Sink()) == 0
+
+    commit = ev.head_commit()
+    runner = QueueRunner([_named(), _named(), _named()])
+    assert ev.main(["whole-run", "--kind", "orders", "--set", "set.jsonl", "--runs", "1", "--max-calls", "10",
+                    "--out", "results.json", "--commit", commit], runner=runner, out=Sink()) == 0
+
+    assert ev.main(["whole-items", "--kind", "orders", "--set", "set.jsonl", "--results", "results.json",
+                    "--passed", "2", "--planted", "1", "--seed", "1", "--out", "items.jsonl"], out=Sink()) == 0
+
+    items_sha = ev.sha256_file(Path("items.jsonl"))
+    answers = [{"item_id": row["id"], "rater": "r1", "label": "fit", "comment": "", "items_sha256": items_sha}
+               for row in _lines(Path("items.jsonl"))]
+    _write_lines(Path("answers.jsonl"), answers)
+    assert ev.main(["whole-reading", "--kind", "orders", "--items", "items.jsonl", "--answers", "answers.jsonl",
+                    "--out", "reading.jsonl", "--digest-file", "reading.sha256"], out=Sink()) == 0
+
+    rule_rev = Path("rule-rev.txt")
+    rule_rev.write_text(commit, encoding="utf-8")
+    sink = Sink()
+    code = ev.main(["check", "--kind", "whole-orders", "--results", "results.json", "--set", "set.jsonl",
+                    "--set-digest-file", "sets.sha256", "--min-found", "0", "--max-flagged", "1",
+                    "--min-real", "2", "--min-planted", "1", "--min-runs", "1", "--reading", "reading.jsonl",
+                    "--rule-rev", "rule-rev.txt"], out=sink)
+    assert code == 0, sink.text
+
+    for digest_file in ("sets.sha256", "reading.sha256"):
+        done = subprocess.run(["sha256sum", "-c", digest_file], cwd=tmp_path, capture_output=True, text=True)
+        assert done.returncode == 0, done.stdout + done.stderr
