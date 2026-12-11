@@ -128,6 +128,36 @@ def test_whole_collect_one_text_per_task_latest_file(ev, tmp_path):
     assert rows[0]["fields"]["goal"] == "late goal"
 
 
+REFERENCED_GOAL_PLAN = """\
+[meta]
+task_id = "{task_id}"
+goal = {{ ref = "{ref}", sha256 = "{sha256}" }}
+done_criterion = "done"
+"""
+
+
+def test_whole_collect_reads_a_field_held_in_a_referenced_file(ev, tmp_path):
+    import hashlib
+    archive = tmp_path / "archive"
+    (archive / "fields").mkdir(parents=True)
+    held = "a goal kept in its own file"
+    (archive / "fields" / "goal.md").write_bytes(held.encode("utf-8"))
+    good = hashlib.sha256(held.encode("utf-8")).hexdigest()
+    _write(archive / "a-r1.toml", REFERENCED_GOAL_PLAN.format(task_id="T-1", ref="fields/goal.md", sha256=good),
+           mtime=100)
+    # The later version of T-2 names bytes its file no longer holds: it is skipped, the earlier one read.
+    _write(archive / "b-r1.toml", OLD_FORM_PLAN.format(task_id="T-2", goal="inline goal", done_criterion="d"),
+           mtime=100)
+    _write(archive / "b-r2.toml", REFERENCED_GOAL_PLAN.format(task_id="T-2", ref="fields/goal.md", sha256="0" * 64),
+           mtime=200)
+    out, digest = tmp_path / "texts.jsonl", tmp_path / "sets.sha256"
+    code, text = _main(ev, ["whole-collect", "--kind", "orders", "--archive", archive, "--out", out,
+                            "--digest-file", digest])
+    assert code == 0, text
+    goals = {row["task"]: row["fields"]["goal"] for row in _lines(out)}
+    assert goals == {"T-1": held, "T-2": "inline goal"}
+
+
 def test_whole_collect_leaves_out_excluded_tasks_and_long_texts(ev, tmp_path, monkeypatch):
     monkeypatch.setattr(ev, "WHOLE_MAX_CANDIDATE_CHARS", 20)
     archive = tmp_path / "archive"

@@ -76,6 +76,7 @@ if str(SCRIPTS_DIR) not in sys.path:
 
 from agentctl import method_statement  # noqa: E402
 from agentctl import plan as plan_mod  # noqa: E402
+from agentctl import plan_refs  # noqa: E402
 
 LABELLED_KINDS = {"orders": method_statement.CUSTOMER_SIDE, "stage-briefs": method_statement.BRIEF,
                   "plan-reviews": method_statement.STAGE_DESCRIPTION}
@@ -283,14 +284,17 @@ def _collect_candidate(kind: str, raw: dict, task: str) -> dict | None:
 
 def _archive_plans(archive_dir: Path) -> tuple[dict, int]:
     """{task id: (mtime, path, raw)} of the file modified last per task id (ties by name), among the
-    `*.toml` files standing directly in `archive_dir` that parse and carry a task id; a skipped count
-    of the rest."""
+    `*.toml` files standing directly in `archive_dir` that parse, resolve and carry a task id; a
+    skipped count of the rest. A field a plan keeps in a referenced file is read from that file, as
+    the engine reads it; a plan whose reference no longer resolves is skipped, not judged on the
+    reference's own spelling."""
     per_task: dict = {}
     skipped = 0
     for path in sorted(Path(archive_dir).glob("*.toml")):
         try:
             raw = tomllib.loads(path.read_text(encoding="utf-8"))
-        except (OSError, tomllib.TOMLDecodeError):
+            raw = plan_refs.resolve_refs(raw, path.parent, None, index_path=path)[0]
+        except (OSError, tomllib.TOMLDecodeError, plan_mod.PlanError):
             skipped += 1
             continue
         meta = raw.get("meta")
