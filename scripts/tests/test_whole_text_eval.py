@@ -482,3 +482,110 @@ def test_whole_reading_replaces_own_digest_line_keeps_others(ev, tmp_path):
     digest_lines = digest.read_text(encoding="utf-8").splitlines()
     assert sum(1 for line in digest_lines if line.endswith("reading.jsonl")) == 1
     assert "deadbeef  other.jsonl" in digest_lines
+
+
+def _whole_result(kind, readings, commit="abc1234", set_name="candidates.jsonl", set_sha="deadbeef") -> dict:
+    return {"kind": kind, "set_name": set_name, "set_sha256": set_sha, "commit": commit, "runs": 2,
+            "max_calls": 100, "calls_used": 100, "readings": readings}
+
+
+def test_check_whole_found_share_red_and_green(ev, tmp_path):
+    results_path = tmp_path / "results.json"
+    green = _whole_result("orders", [
+        {"id": "R0", "kind": "real", "stops": [False, False], "unread": [False, False]},
+        {"id": "R1", "kind": "real", "stops": [False, False], "unread": [False, False]},
+        {"id": "P0", "kind": "planted-method", "stops": [True, True], "unread": [False, False]},
+        {"id": "P1", "kind": "planted-method", "stops": [True, True], "unread": [False, False]},
+    ])
+    results_path.write_text(json.dumps(green), encoding="utf-8")
+    base_argv = ["check", "--kind", "whole-orders", "--results", results_path, "--min-found", "0.75",
+                 "--max-flagged", "0.5", "--min-real", "2", "--min-planted", "2"]
+    code, text = _main(ev, base_argv)
+    assert code == 0, text
+
+    red = _whole_result("orders", [
+        {"id": "R0", "kind": "real", "stops": [False, False], "unread": [False, False]},
+        {"id": "R1", "kind": "real", "stops": [False, False], "unread": [False, False]},
+        {"id": "P0", "kind": "planted-method", "stops": [True, False], "unread": [False, False]},
+        {"id": "P1", "kind": "planted-method", "stops": [False, False], "unread": [False, False]},
+    ])
+    results_path.write_text(json.dumps(red), encoding="utf-8")
+    code, text = _main(ev, base_argv)
+    assert code == 1, text
+
+
+def test_check_whole_flagged_share_counts_users_reading(ev, tmp_path):
+    results_path = tmp_path / "results.json"
+    result = _whole_result("orders", [
+        {"id": "R0", "kind": "real", "stops": [True, True], "unread": [False, False]},
+        {"id": "R1", "kind": "real", "stops": [False, False], "unread": [False, False]},
+        {"id": "P0", "kind": "planted-method", "stops": [True, True], "unread": [False, False]},
+    ])
+    results_path.write_text(json.dumps(result), encoding="utf-8")
+    base_argv = ["check", "--kind", "whole-orders", "--results", results_path, "--min-found", "0.5",
+                 "--max-flagged", "0.6", "--min-real", "2", "--min-planted", "1"]
+
+    reading_neutral = _write_lines(tmp_path / "reading_neutral.jsonl", [
+        {"id": "R0", "label": "undecided"}, {"id": "R1", "label": "undecided"},
+    ])
+    code, text = _main(ev, [*base_argv, "--reading", reading_neutral])
+    assert code == 0, text
+    assert any("flagged real: 0.500" in line for line in text.splitlines())
+
+    reading_unfit = _write_lines(tmp_path / "reading_unfit.jsonl", [
+        {"id": "R0", "label": "unfit"}, {"id": "R1", "label": "undecided"},
+    ])
+    code, text = _main(ev, [*base_argv, "--reading", reading_unfit])
+    assert code == 0, text
+    assert any("flagged real: 0.000" in line for line in text.splitlines())
+
+
+def test_check_whole_refuses_stopped_text_without_reading(ev, tmp_path):
+    results_path = tmp_path / "results.json"
+    result = _whole_result("orders", [
+        {"id": "R0", "kind": "real", "stops": [True], "unread": [False]},
+        {"id": "R1", "kind": "real", "stops": [False], "unread": [False]},
+        {"id": "P0", "kind": "planted-method", "stops": [True], "unread": [False]},
+    ])
+    results_path.write_text(json.dumps(result), encoding="utf-8")
+    code, text = _main(ev, ["check", "--kind", "whole-orders", "--results", results_path, "--min-found", "0.5",
+                            "--max-flagged", "0.6", "--min-real", "2", "--min-planted", "1"])
+    assert code == 1, text
+
+
+def test_check_whole_minimums_red_and_green(ev, tmp_path):
+    results_path = tmp_path / "results.json"
+    result = _whole_result("orders", [
+        {"id": "R0", "kind": "real", "stops": [False], "unread": [False]},
+        {"id": "P0", "kind": "planted-method", "stops": [True], "unread": [False]},
+    ])
+    results_path.write_text(json.dumps(result), encoding="utf-8")
+    code, text = _main(ev, ["check", "--kind", "whole-orders", "--results", results_path, "--min-found", "0.5",
+                            "--max-flagged", "0.6", "--min-real", "2", "--min-planted", "1"])
+    assert code == 1, text
+
+    code, text = _main(ev, ["check", "--kind", "whole-orders", "--results", results_path, "--min-found", "0.5",
+                            "--max-flagged", "0.6", "--min-real", "1", "--min-planted", "1"])
+    assert code == 0, text
+
+
+def test_check_whole_rule_rev_red_and_green(ev, tmp_path):
+    results_path = tmp_path / "results.json"
+    real_commit = ev.head_commit()
+    result = _whole_result("orders", [
+        {"id": "R0", "kind": "real", "stops": [False], "unread": [False]},
+        {"id": "P0", "kind": "planted-method", "stops": [True], "unread": [False]},
+    ], commit=real_commit)
+    results_path.write_text(json.dumps(result), encoding="utf-8")
+    base_argv = ["check", "--kind", "whole-orders", "--results", results_path, "--min-found", "0.5",
+                 "--max-flagged", "0.6", "--min-real", "1", "--min-planted", "1"]
+
+    rev_same = tmp_path / "rule_rev_same.txt"
+    rev_same.write_text(real_commit, encoding="utf-8")
+    code, text = _main(ev, [*base_argv, "--rule-rev", rev_same])
+    assert code == 0, text
+
+    rev_fake = tmp_path / "rule_rev_fake.txt"
+    rev_fake.write_text("0" * 40, encoding="utf-8")
+    code, text = _main(ev, [*base_argv, "--rule-rev", rev_fake])
+    assert code == 1, text

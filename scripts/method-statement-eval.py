@@ -1217,8 +1217,65 @@ def check_length(results: dict, args, out: list) -> None:
         raise Unmet("; ".join(problems))
 
 
+WHOLE_CHECK_KINDS = {"whole-orders": "orders", "whole-stage-descriptions": "stage-descriptions"}
+
+
+def _whole_runs_floor(readings: list, min_runs: int) -> None:
+    short = [r["id"] for r in readings if len(r.get("stops", [])) < min_runs]
+    if short:
+        raise Unmet(f"fewer than {min_runs} runs for: {', '.join(map(str, short))}")
+
+
+def check_whole(results: dict, args, out: list) -> None:
+    """Found share per planted kind (stopped-and-not-unread / all-planted-trials, only when that kind's
+    planted texts exist) and flagged share (stopped-real-trials / all-real-trials, after a user-read-unfit
+    real text's trials are excluded from both sides)."""
+    if args.min_found is None or args.max_flagged is None:
+        raise Usage("a whole check needs --min-found and --max-flagged")
+    if args.min_real is None or args.min_planted is None:
+        raise Usage("a whole check needs --min-real and --min-planted")
+    readings = results.get("readings")
+    if not isinstance(readings, list) or not readings:
+        raise Usage("the result holds no readings")
+    _whole_runs_floor(readings, args.min_runs)
+    reading_labels = {row["id"]: row["label"] for row in _json_lines(args.reading)} if args.reading else {}
+    by_id = {r["id"]: r for r in readings}
+    kinds = {r["id"]: r.get("kind", WHOLE_REAL_LABEL) for r in readings}
+    real_ids = sorted(i for i, k in kinds.items() if k == WHOLE_REAL_LABEL)
+    planted_ids = sorted(i for i, k in kinds.items() if k != WHOLE_REAL_LABEL)
+    if len(real_ids) < args.min_real:
+        raise Unmet(f"{len(real_ids)} real texts, fewer than --min-real {args.min_real}")
+    if len(planted_ids) < args.min_planted:
+        raise Unmet(f"{len(planted_ids)} planted texts, fewer than --min-planted {args.min_planted}")
+    unread_real = sorted(i for i in real_ids if any(by_id[i]["stops"]) and i not in reading_labels)
+    if unread_real:
+        raise Unmet(f"stopped real text(s) with no reading: {', '.join(unread_real)}")
+    problems = []
+    for label in WHOLE_PLANT_LABELS:
+        ids = [i for i in planted_ids if kinds[i] == label]
+        if not ids:
+            continue
+        trials = [(stop, unread) for i in ids for stop, unread in zip(by_id[i]["stops"], by_id[i]["unread"])]
+        share = _share(sum(1 for stop, unread in trials if stop and not unread), len(trials))
+        out.append(f"found {label}: {share:.3f} of {len(trials)} trials (min {args.min_found})")
+        if share < args.min_found:
+            problems.append(f"found share of {label} {share:.3f} is below {args.min_found}")
+    excluded = {i for i in real_ids if reading_labels.get(i) == "unfit"}
+    real_trials = [stop for i in real_ids if i not in excluded for stop in by_id[i]["stops"]]
+    if not real_trials:
+        problems.append("no real trials left to compute a flagged share")
+    else:
+        share = _share(sum(real_trials), len(real_trials))
+        out.append(f"flagged real: {share:.3f} of {len(real_trials)} trials (max {args.max_flagged})")
+        if share > args.max_flagged:
+            problems.append(f"flagged share {share:.3f} is above {args.max_flagged}")
+    if problems:
+        raise Unmet("; ".join(problems))
+
+
 CHECKS = {"orders": check_labelled, "stage-briefs": check_labelled, "plan-reviews": check_labelled,
-          "small-tasks": check_small_tasks, "link-reading": check_link_reading, "length": check_length}
+          "small-tasks": check_small_tasks, "link-reading": check_link_reading, "length": check_length,
+          "whole-orders": check_whole, "whole-stage-descriptions": check_whole}
 
 
 def check_set_rows(results: dict, args) -> None:
@@ -1247,10 +1304,11 @@ def check_set_rows(results: dict, args) -> None:
 
 def run_check(args) -> list:
     results = load_json(args.results)
-    if results.get("kind") != args.kind:
-        raise Unmet(f"the result records kind {results.get('kind')!r}, not {args.kind!r}")
+    expected_kind = WHOLE_CHECK_KINDS.get(args.kind, args.kind)
+    if results.get("kind") != expected_kind:
+        raise Unmet(f"the result records kind {results.get('kind')!r}, not {expected_kind!r}")
     check_pins(results, args)
-    if args.set:
+    if args.set and args.kind not in WHOLE_CHECK_KINDS:
         check_set_rows(results, args)
     out: list = []
     CHECKS[args.kind](results, args, out)
@@ -1375,6 +1433,9 @@ def build_parser() -> argparse.ArgumentParser:
     check.add_argument("--min-label", action="append")
     check.add_argument("--rule-rev")
     check.add_argument("--site-set")
+    check.add_argument("--reading")
+    check.add_argument("--min-planted", type=int)
+    check.add_argument("--min-real", type=int)
     return parser
 
 
