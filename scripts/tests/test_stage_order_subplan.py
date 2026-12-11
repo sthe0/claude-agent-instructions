@@ -1359,6 +1359,7 @@ from agentctl.plan import load_plan  # noqa: E402
 from test_method_statement_rule import (  # noqa: E402
     Judge, _dispatch_on_new_form_plan, _plan_file, answering,
 )
+from test_whole_text_judge import WholeJudge  # noqa: E402
 
 PLACE_TEXT = "the release engine, relied on by stage 2"
 HOW_BUILT_TEXT = "the release command is a shell script"
@@ -1391,16 +1392,16 @@ _SUB_PLAN_FIELDS = [
 
 @pytest.mark.parametrize("field, extra", _SUB_PLAN_FIELDS, ids=[f for f, _ in _SUB_PLAN_FIELDS])
 def test_description_method_field_refused(field, extra, monkeypatch):
-    judge = Judge(answering(M.METHOD))
+    judge = WholeJudge(M.RESULT_NAMED)
     doc = _described_doc(**extra)
 
     problems = submission._stage_order_violations(doc, _ctx())
     assert [p for p in problems if f"carries no {field}" in p or f", {field}" in p], problems
 
     _plan_pass(doc, judge, monkeypatch)
-    assert judge.places == {M.STAGE_DESCRIPTION}, "the judge read the description"
+    assert {p for p, _ in judge.calls} == {M.STAGE_DESCRIPTION}, "the judge read the description"
     (text,) = extra.values()
-    assert not any(text in judged for judged in judge.texts)
+    assert not any(text in judged for _, judged in judge.calls)
 
 
 def _fresh_judge_cache(monkeypatch, tmp_path, name):
@@ -1411,30 +1412,35 @@ def test_description_binding_conditions_not_judged(monkeypatch, tmp_path):
     """What the judge is sent is the same with and without the binding conditions, and no field
     of a condition (its id, its text, who set it) is in anything it was sent."""
     condition = {"id": "BCZETA9", "text": "the build host runs Linux", "set_by": "user-qx"}
-    judge = Judge(answering(M.METHOD))
-    bare = Judge(answering(M.METHOD))
+    judge = WholeJudge(M.RESULT_NAMED)
+    bare = WholeJudge(M.RESULT_NAMED)
 
     _fresh_judge_cache(monkeypatch, tmp_path, "with")
     _plan_pass(_described_doc(binding_conditions=[condition]), judge, monkeypatch)
     _fresh_judge_cache(monkeypatch, tmp_path, "without")
     _plan_pass(_described_doc(binding_conditions=[]), bare, monkeypatch)
 
-    assert judge.calls and judge.places == {M.STAGE_DESCRIPTION}
+    assert judge.calls and {p for p, _ in judge.calls} == {M.STAGE_DESCRIPTION}
     assert judge.calls == bare.calls
     for value in condition.values():
-        assert not any(value in text for text in judge.texts), value
+        assert not any(value in text for _, text in judge.calls), value
 
 
 def test_description_how_built_is_defect(monkeypatch):
+    """A how-built statement inside the stage description is a remark beside the verdict — logged,
+    never a stop — while the description's whole text still names its result."""
     doc = _described_doc(expected_result_image=HOW_BUILT_TEXT)
-    judge = Judge(answering(M.HOW_BUILT, place=M.STAGE_DESCRIPTION, containing=HOW_BUILT_TEXT))
+    judge = WholeJudge(M.RESULT_NAMED,
+                      remarks=[{"quote": HOW_BUILT_TEXT, "verdict": M.HOW_BUILT, "reason": "stub"}])
+    state = _session("s", plan_path="plan.toml")
 
-    refusal = _plan_pass(doc, judge, monkeypatch)
+    refusal = _plan_pass(doc, judge, monkeypatch, state=state)
 
-    assert refusal is not None and refusal.action == "fix_plan"
-    (line,) = refusal.data["problems"]
-    assert "stage 1 result (stage description)" in line
-    assert "states how the product is built" in line
+    assert refusal is None
+    remarks = [h for h in state.history if h["event"] == "method_statement_remark"]
+    (entry,) = remarks
+    assert "stage 1 description (stage description)" in entry["line"]
+    assert "states how the product is built" in entry["line"]
 
 
 _EXTRA_FIELDS = ("place", "invariants", "knowledge", "material", "preconditions")
@@ -1442,20 +1448,25 @@ _EXTRA_FIELDS = ("place", "invariants", "knowledge", "material", "preconditions"
 
 @pytest.mark.parametrize("field", _EXTRA_FIELDS)
 def test_description_extra_field_how_built_reported(field, monkeypatch, tmp_path):
+    """A how-built statement found in any prose field is reported at the site's whole-description
+    label, not a per-field one — the description is judged and remarked on as one text."""
     doc = _described_doc(**{field: HOW_BUILT_TEXT})
-    judge = Judge(answering(M.HOW_BUILT, place=M.STAGE_DESCRIPTION, containing=HOW_BUILT_TEXT))
+    judge = WholeJudge(M.RESULT_NAMED,
+                      remarks=[{"quote": HOW_BUILT_TEXT, "verdict": M.HOW_BUILT, "reason": "stub"}])
+    state = _session("s", plan_path="plan.toml")
 
-    refusal = _plan_pass(doc, judge, monkeypatch)
+    refusal = _plan_pass(doc, judge, monkeypatch, state=state)
 
-    assert refusal is not None, field
-    (line,) = refusal.data["problems"]
-    assert f"stage 1 {field} (stage description)" in line, line
-    assert "states how the product is built" in line
+    assert refusal is None, field
+    remarks = [h for h in state.history if h["event"] == "method_statement_remark"]
+    (entry,) = remarks
+    assert "stage 1 description (stage description)" in entry["line"], entry
+    assert "states how the product is built" in entry["line"]
 
     _fresh_judge_cache(monkeypatch, tmp_path, "neither")
-    clean = Judge()
+    clean = WholeJudge(M.RESULT_NAMED)
     assert _plan_pass(doc, clean, monkeypatch) is None, field
-    assert (M.STAGE_DESCRIPTION, HOW_BUILT_TEXT) in clean.calls, f"{field} was not shown to the judge"
+    assert any(HOW_BUILT_TEXT in text for _, text in clean.calls), f"{field} was not shown to the judge"
 
 
 def test_description_old_form_not_judged(monkeypatch):
@@ -1471,14 +1482,14 @@ def test_description_old_form_not_judged(monkeypatch):
 
 def test_description_could_not_read_is_defect(monkeypatch):
     doc = _described_doc()
-    judge = Judge(fail=True)
+    judge = WholeJudge(fail=True)
 
     findings = render.stage_description_site_findings(doc, 1, runner=judge)
     assert len(findings) == 1 and findings[0].verdict == M.COULD_NOT_READ
     assert len(judge.calls) == 1
     assert "the judge did not answer" in M.defect_line(findings[0])
 
-    refusal = _plan_pass(doc, Judge(fail=True), monkeypatch)
+    refusal = _plan_pass(doc, WholeJudge(fail=True), monkeypatch)
     assert refusal is not None and refusal.action == "fix_plan"
     assert "did not answer" in " ".join(refusal.data["problems"])
 
@@ -1494,13 +1505,13 @@ def test_means_condition_not_judged(monkeypatch):
 
     stage = doc.stages[0]
     stage.conditions, stage.means.method = marked, "use the shell script"
-    judge = Judge(answering(M.METHOD))
+    judge = WholeJudge(M.RESULT_NAMED)
     _plan_pass(doc, judge, monkeypatch)
 
     assert judge.calls
     for text in ("the host is slow", "unverified host speed", "use the shell script",
                  "split the module"):
-        assert not any(text in judged for judged in judge.texts), text
+        assert not any(text in judged for _, judged in judge.calls), text
 
 
 def test_place_is_one_of_the_statements_of_the_description():
@@ -1551,15 +1562,15 @@ def test_description_child_contour_is_judged_on_its_description_only(monkeypatch
     and only its description — the executor's record (means, method, procedure, conditions) never.
     A plan on an old-form order is not judged in a contour either."""
     state = _session("c", plan_path="plan.toml", parent_link=_CONTOUR)
-    judge = Judge(answering(M.METHOD))
+    judge = WholeJudge(M.NO_RESULT)
 
     refusal = _plan_pass(_described_doc(**_SUB_PLAN_TEXT), judge, monkeypatch, state=state)
 
-    assert refusal is not None and judge.places == {M.STAGE_DESCRIPTION}
+    assert refusal is not None and {p for p, _ in judge.calls} == {M.STAGE_DESCRIPTION}
     for text in _SUB_PLAN_TEXT.values():
-        assert not any(text in judged for judged in judge.texts), text
+        assert not any(text in judged for _, judged in judge.calls), text
 
-    old_form = Judge(answering(M.METHOD))
+    old_form = WholeJudge(M.NO_RESULT)
     assert _plan_pass(_described_doc(order=AGREED_OLD_FORM_ORDER, **_SUB_PLAN_TEXT),
                       old_form, monkeypatch, state=state) is None
     assert old_form.calls == []
@@ -1654,22 +1665,28 @@ def test_the_plan_review_pass_refuses_a_described_stage_the_judge_cannot_read(tm
     path = _plan_file(tmp_path)
     state = _session("s", plan_path=str(path))
     refused = cli_review._method_statement_plan_pass_refusal(
-        _plan_review_args(path), state, Judge(fail=True))
+        _plan_review_args(path), state, WholeJudge(fail=True))
     assert refused is not None and refused.action == "fix_plan"
     assert "did not answer" in " ".join(refused.data["problems"])
 
-    clean = cli_review._method_statement_plan_pass_refusal(_plan_review_args(path), state, Judge())
+    clean = cli_review._method_statement_plan_pass_refusal(
+        _plan_review_args(path), state, WholeJudge(M.RESULT_NAMED))
     assert clean is None
 
 
-def test_stage_order_verb_sequence_to_review(store, tmp_path):
+def test_stage_order_verb_sequence_to_review(store, tmp_path, monkeypatch):
+    """A how-built remark inside a reviewed description reaches the review as a logged remark — the
+    `pass` itself still goes through, since the description's whole text still names its result."""
     accepted = _walk_to_submit(store, tmp_path, _RECORD_HEAD + _HOW_KEPT)
     assert accepted.ok, accepted.data.get("problems")
     state = store.load("w")
+    _fresh_judge_cache(monkeypatch, tmp_path, "verb-sequence")
     two_sided = _plan_file(tmp_path, name="two-sided")
-    judge = Judge(answering(M.HOW_BUILT, place=M.STAGE_DESCRIPTION))
+    judge = WholeJudge(M.RESULT_NAMED,
+                      remarks=[{"quote": "the stage under test", "verdict": M.HOW_BUILT, "reason": "stub"}])
     refusal = cli_review._method_statement_plan_pass_refusal(
         _plan_review_args(two_sided), state, judge)
-    assert judge.places == {M.STAGE_DESCRIPTION}
-    assert refusal is not None and refusal.action == "fix_plan"
-    assert "states how the product is built" in " ".join(refusal.data["problems"])
+    assert {p for p, _ in judge.calls} == {M.STAGE_DESCRIPTION}
+    assert refusal is None
+    remarks = [h for h in state.history if h["event"] == "method_statement_remark"]
+    assert any("states how the product is built" in r["line"] for r in remarks)

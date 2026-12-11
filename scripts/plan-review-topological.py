@@ -64,7 +64,9 @@ if str(SCRIPTS_DIR) not in sys.path:
 from agentctl import method_statement, plan  # noqa: E402 - protocol tokens are read as plan.X at call time
 from agentctl.config import Thresholds, parse_config_md  # noqa: E402
 from agentctl.own_contour import OWN_SESSION_ENV  # noqa: E402
-from agentctl.render import build_site_prompt, topo_unit_refusal  # noqa: E402
+from agentctl.render import (  # noqa: E402
+    build_site_prompt, stage_description_site_findings, stage_description_site_remarks, topo_unit_refusal,
+)
 from lib import config_root, review_block  # noqa: E402
 
 SPAWNER = SCRIPTS_DIR / "spawn-specialist.py"
@@ -244,9 +246,10 @@ def record_argv(sid: "str | None", plan_path: str, pair: str, verdict: str, dige
 
 
 def field_place_concerns(plan_path: str, pair: str, *, runner=None) -> list[str]:
-    """The method-statement defects in the stage descriptions of `pair` (a pair id or `unit:<n>`) as
-    `blocking: stage:<n> ...` concerns. The place of each statement is fixed by its field: the prose
-    of a stage description is judged, its sub-plan (means, method, procedure) is not. A plan on an
+    """The method-statement reading of the stage descriptions of `pair` (a pair id or `unit:<n>`): each
+    description is read as one whole text, a stage that never names its result or that the judge could
+    not read becomes a `blocking: stage:<n> ...` concern, and a method or how-built remark beside a
+    result still named becomes a `note: stage:<n> ...` concern instead, never a block. A plan on an
     order in the old form is not judged and yields none, nor does a file that does not load as a plan
     (the engine refuses its record)."""
     try:
@@ -257,11 +260,14 @@ def field_place_concerns(plan_path: str, pair: str, *, runner=None) -> list[str]
         return []
     nodes = [plan.parse_unit(doc, pair)] if plan.is_unit_id(pair) else list(plan.parse_pair(doc, pair))
     stages = {int(n) for n in nodes if n != plan.PAIR_BASE_NODE}
-    return [
-        plan.format_concern(plan.SEVERITY_BLOCKING, "",
-                            f"stage:{finding.label.split()[1]} {method_statement.defect_line(finding)}")
-        for finding in method_statement.site_defects(method_statement.plan_statements(doc, stages), runner=runner)
-    ]
+    out: list[str] = []
+    for stage_index in sorted(stages):
+        for finding in stage_description_site_findings(doc, stage_index, runner=runner):
+            out.append(plan.format_concern(
+                plan.SEVERITY_BLOCKING, "", f"stage:{stage_index} {method_statement.defect_line(finding)}"))
+        for line in stage_description_site_remarks(doc, stage_index, runner=runner):
+            out.append(plan.format_concern(plan.SEVERITY_NOTE, "", f"stage:{stage_index} {line}"))
+    return out
 
 
 # --- parsing the spawner's output ----------------------------------------------

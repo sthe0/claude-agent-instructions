@@ -1060,24 +1060,36 @@ def _order_review_criterion_type(state: SessionState, doc) -> str:
 
 
 def _method_statement_pass_refusal(args, state: SessionState, doc, method_runner) -> Directive | None:
-    """A refusal of an order-review `pass` while a statement of the order's own text says how the
-    work is done in a place that may not (the method-statement rule): the judge reads the order's text
-    only, never the records kept beside it, and a statement it could not read is a defect. An order in
-    the old form is not judged."""
+    """A refusal of an order-review `pass` while the order's own text says how the work is done in a
+    place that may not (the method-statement rule): the customer side is read as one whole text
+    (`judge_text`) — a how-built or method remark inside it beside a result still named is reported,
+    never a stop, and logged rather than refused; the executor side keeps the per-statement judge
+    unchanged. A text the judge could not read is a defect. An order in the old form is not judged."""
     if args.verdict != gates._PLAN_REVIEW_PASS:
         return None
-    found = method_statement.site_defects(
-        method_statement.order_statements(
-            doc.meta.order, state.root_conditions.get("decisions") or ()),
+    order = doc.meta.order
+    decisions = state.root_conditions.get("decisions") or ()
+    lines: list[str] = []
+    customer_finding, customer_remarks = method_statement.site_whole_finding(
+        "customer side", method_statement.CUSTOMER_SIDE,
+        method_statement.order_whole_text(order, decisions), runner=method_runner)
+    if customer_finding is not None:
+        lines.append(method_statement.defect_line(customer_finding))
+    for r in customer_remarks:
+        state.log("method_statement_remark", label=r.label, place=r.place, verdict=r.verdict,
+                  quote=r.quote, reason=r.reason)
+    executor_found = method_statement.site_defects(
+        [s for s in method_statement.order_statements(order, decisions)
+         if s.place != method_statement.CUSTOMER_SIDE],
         runner=method_runner)
-    if not found:
+    lines.extend(method_statement.defect_line(f) for f in executor_found)
+    if not lines:
         return None
     return Directive(
         False, state.node, "fix_order",
         "order review refuses pass: the method-statement rule finds a statement in the order that "
-        "says how the work is done where only the result may stand: "
-        + "; ".join(method_statement.defect_line(f) for f in found),
-        data={"problems": [method_statement.defect_line(f) for f in found]},
+        "says how the work is done where only the result may stand: " + "; ".join(lines),
+        data={"problems": lines},
     )
 
 
@@ -1200,9 +1212,10 @@ def _grounding_pass_refusal(args, state: SessionState, store: StateStore, runner
 
 def _method_statement_plan_pass_refusal(args, state: SessionState, method_runner) -> Directive | None:
     """A refusal of a whole-plan or stage-scoped `pass` on a plan of a new-form order while a stage
-    description says how the work is done or how the product is built (the reading a pair or unit review
-    gets from `field_place_concerns`); a description the judge could not read is a defect. A plan on an
-    order in the old form is not judged."""
+    description, read as one whole text, says how the work is done or how the product is built (the
+    reading a pair or unit review gets from `field_place_concerns`); a method or how-built remark beside
+    a result still named is reported, never a stop, and logged. A description the judge could not read
+    is a defect. A plan on an order in the old form is not judged."""
     if args.verdict != gates._PLAN_REVIEW_PASS:
         return None
     scope = (getattr(args, "scope", None) or "").strip()
@@ -1220,8 +1233,11 @@ def _method_statement_plan_pass_refusal(args, state: SessionState, method_runner
     for stage in doc.stages:
         if stage_index is not None and stage.index != stage_index:
             continue
-        found.extend(render.stage_description_site_findings(doc, stage.index, runner=method_runner))
-        if any(f.verdict == method_statement.COULD_NOT_READ for f in found):
+        stage_found = render.stage_description_site_findings(doc, stage.index, runner=method_runner)
+        found.extend(stage_found)
+        for line in render.stage_description_site_remarks(doc, stage.index, runner=method_runner):
+            state.log("method_statement_remark", stage=stage.index, line=line)
+        if any(f.verdict == method_statement.COULD_NOT_READ for f in stage_found):
             break
     if not found:
         return None

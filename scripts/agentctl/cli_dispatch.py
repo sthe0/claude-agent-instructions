@@ -1413,6 +1413,8 @@ def _brief_method_refusal(state, stage, method_runner, unread_by: str = "") -> D
     except (OSError, PlanError):
         return None
     found = render.brief_site_findings(doc, stage.index, runner=method_runner)
+    for line in render.brief_site_remarks(doc, stage.index, runner=method_runner):
+        state.log("method_statement_remark", stage=stage.index, line=line)
     lines = [method_statement.defect_line(f) for f in found if f.verdict != method_statement.COULD_NOT_READ]
     if lines:
         return Directive(

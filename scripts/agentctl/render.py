@@ -1424,14 +1424,17 @@ def _method_rule_section(doc: PlanDoc, *, order_node: bool) -> list[str]:
 
 
 def brief_site_findings(doc: PlanDoc, stage_index: int, *, runner=None) -> list:
-    """The method-statement defects in the brief of `stage_index`: the brief's own text judged at the
-    place brief, without the binding-condition records it carries beside it. The list ends at the first
-    statement the judge could not read. Empty for a stage of a plan on an old-form order, which is never
-    judged."""
+    """The method-statement stop on the brief of `stage_index`: the brief's whole text — every prose
+    field joined into one, without the binding-condition records it carries beside it — read as a whole
+    and judged at the place brief. At most one finding: the only two ways a whole text stops are never
+    naming its result or the judge could not read it. Empty for a stage of a plan on an old-form order,
+    which is never judged, and for a brief with no prose to judge."""
     from . import method_statement
 
-    return method_statement.site_defects(
-        method_statement.brief_statements(doc, stage_index), runner=runner, stop_on_unread=True)
+    finding, _ = method_statement.site_whole_finding(
+        f"stage {stage_index} brief", method_statement.BRIEF,
+        method_statement.brief_whole_text(doc, stage_index), runner=runner)
+    return [finding] if finding is not None else []
 
 
 def brief_site_defects(doc: PlanDoc, stage_index: int, *, runner=None) -> list[str]:
@@ -1441,16 +1444,30 @@ def brief_site_defects(doc: PlanDoc, stage_index: int, *, runner=None) -> list[s
     return [method_statement.defect_line(f) for f in brief_site_findings(doc, stage_index, runner=runner)]
 
 
-def stage_description_site_findings(doc: PlanDoc, stage_index: int, *, runner=None) -> list:
-    """The method-statement defects in the stage description of `stage_index`: every prose field of
-    the description judged at the place stage_description, never its binding conditions and never the
-    sub-plan (means, method, procedure, conditions on means), which is the executor's own record.
-    The list ends at the first statement the judge could not read (a blocker). Empty for a plan on
-    an order in the old form, which is never judged, so no judge is called for it."""
+def brief_site_remarks(doc: PlanDoc, stage_index: int, *, runner=None) -> list[str]:
+    """Every method/how-built statement the judge found inside the brief of `stage_index` while its
+    whole text still named the result: a report beside the verdict, never a stop. Empty alongside a
+    stop (`brief_site_findings`) and for a brief the judge never reads."""
     from . import method_statement
 
-    return method_statement.site_defects(
-        method_statement.description_statements(doc, stage_index), runner=runner, stop_on_unread=True)
+    _, remarks = method_statement.site_whole_finding(
+        f"stage {stage_index} brief", method_statement.BRIEF,
+        method_statement.brief_whole_text(doc, stage_index), runner=runner)
+    return [method_statement.remark_line(r) for r in remarks]
+
+
+def stage_description_site_findings(doc: PlanDoc, stage_index: int, *, runner=None) -> list:
+    """The method-statement stop on the stage description of `stage_index`: every prose field of the
+    description — never its binding conditions and never the sub-plan (means, method, procedure,
+    conditions on means), which is the executor's own record — joined into one whole text and judged at
+    the place stage_description. At most one finding. Empty for a plan on an order in the old form,
+    which is never judged, so no judge is called for it."""
+    from . import method_statement
+
+    finding, _ = method_statement.site_whole_finding(
+        f"stage {stage_index} description", method_statement.STAGE_DESCRIPTION,
+        method_statement.description_whole_text(doc, stage_index), runner=runner)
+    return [finding] if finding is not None else []
 
 
 def stage_description_site_defects(doc: PlanDoc, stage_index: int, *, runner=None) -> list[str]:
@@ -1459,6 +1476,17 @@ def stage_description_site_defects(doc: PlanDoc, stage_index: int, *, runner=Non
 
     return [method_statement.defect_line(f)
             for f in stage_description_site_findings(doc, stage_index, runner=runner)]
+
+
+def stage_description_site_remarks(doc: PlanDoc, stage_index: int, *, runner=None) -> list[str]:
+    """Every method/how-built statement the judge found inside the stage description of `stage_index`
+    while its whole text still named the result: a report beside the verdict, never a stop."""
+    from . import method_statement
+
+    _, remarks = method_statement.site_whole_finding(
+        f"stage {stage_index} description", method_statement.STAGE_DESCRIPTION,
+        method_statement.description_whole_text(doc, stage_index), runner=runner)
+    return [method_statement.remark_line(r) for r in remarks]
 
 
 def render_unit_review_bundle(

@@ -567,14 +567,18 @@ def _live_judges_off_by_default(monkeypatch):
 
 
 class _NeitherRunner:
-    """Stand-in for the live host-model runner of the method-statement judge: every statement is
-    `neither`, so no test reaches a model and none meets a defect it did not plant."""
+    """Stand-in for the live host-model runner of the method-statement judge: every per-statement
+    read is `neither` and every whole-text read names its result, so no test reaches a model and
+    none meets a defect it did not plant."""
 
     def __call__(self, argv, timeout=None, stdin=None):
         import types
 
-        return types.SimpleNamespace(returncode=0, stdout='{"verdict": "neither", "reason": ""}',
-                                     stderr="", timed_out=False)
+        if stdin and "Text:\n" in stdin:
+            stdout = '{"verdict": "result_named", "reason": "", "remarks": []}'
+        else:
+            stdout = '{"verdict": "neither", "reason": ""}'
+        return types.SimpleNamespace(returncode=0, stdout=stdout, stderr="", timed_out=False)
 
 
 @pytest.fixture(autouse=True)
