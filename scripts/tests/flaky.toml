@@ -4,7 +4,13 @@
 # A listed test is treated like any other by the gate; each entry is a task to fix the test at its cause.
 
 [flaky]
+"scripts/tests/test_agentctl_mandate_basis.py::test_a_linked_child_plan_carrying_the_item_check_self_approves_on_parent_norm" = { count = 1, first_seen = "2026-12-11T03:08:55Z", last_seen = "2026-12-11T03:08:55Z" }
+"scripts/tests/test_child_contour_e2e.py::test_linked_child_reaches_executing_without_root_writes" = { count = 1, first_seen = "2026-12-11T03:08:55Z", last_seen = "2026-12-11T03:08:55Z" }
+"scripts/tests/test_crutch_inventory.py::test_repo_test_tree_is_outside_the_enumeration_domain[tracked]" = { count = 1, first_seen = "2026-12-11T03:08:55Z", last_seen = "2026-12-11T03:08:55Z" }
 "scripts/tests/test_dep_tracer.py::test_a_tracer_failure_is_a_rerun_record_not_an_internal_error" = { count = 4, first_seen = "2026-11-15T13:08:33Z", last_seen = "2026-11-15T23:39:44Z" }
+"scripts/tests/test_effort_armings_approvals.py::test_agent_acknowledgment_leaves_the_arming_open" = { count = 1, first_seen = "2026-12-11T03:08:55Z", last_seen = "2026-12-11T03:08:55Z" }
+"scripts/tests/test_effort_armings_approvals.py::test_user_approved_replan_opens_a_new_arming_at_the_approved_tier" = { count = 1, first_seen = "2026-12-11T03:08:55Z", last_seen = "2026-12-11T03:08:55Z" }
+"scripts/tests/test_effort_armings_approvals.py::test_user_approved_skip_of_an_overspending_stage_settles_with_a_retier_record" = { count = 1, first_seen = "2026-12-11T03:08:55Z", last_seen = "2026-12-11T03:08:55Z" }
 "scripts/tests/test_gate_speedup_control.py::test_the_selftest_fails_without_the_limiter" = { count = 1, first_seen = "2026-11-20T07:16:10Z", last_seen = "2026-11-20T07:16:10Z" }
 "scripts/tests/test_hook_telemetry_coverage.py::test_a_registered_hook_leaves_one_valid_row[SessionStart-hook-reaper.py]" = { count = 3, first_seen = "2026-11-13T01:31:15Z", last_seen = "2026-11-18T09:52:07Z" }
 "scripts/tests/test_mandate_mutation_catalogue.py::test_mutant_is_killed[file-notifier-excluded]" = { count = 1, first_seen = "2026-11-15T23:39:44Z", last_seen = "2026-11-15T23:39:44Z" }
@@ -12,6 +18,7 @@
 "scripts/tests/test_mandate_mutation_catalogue.py::test_mutant_is_killed[inline-binary-failsafe]" = { count = 1, first_seen = "2026-11-15T23:39:44Z", last_seen = "2026-11-15T23:39:44Z" }
 "scripts/tests/test_mandate_mutation_catalogue.py::test_mutant_is_killed[inline-bound-comparison]" = { count = 1, first_seen = "2026-11-15T23:39:44Z", last_seen = "2026-11-15T23:39:44Z" }
 "scripts/tests/test_mandate_mutation_catalogue.py::test_mutant_is_killed[spawned-task-id]" = { count = 1, first_seen = "2026-11-19T07:27:50Z", last_seen = "2026-11-19T07:27:50Z" }
+"scripts/tests/test_order_agreement.py::test_notes_and_advisory_understanding_concerns_open_nothing" = { count = 1, first_seen = "2026-12-11T03:08:55Z", last_seen = "2026-12-11T03:08:55Z" }
 "scripts/tests/test_order_agreement_e2e.py::test_a_linked_child_is_exempt_and_takes_a_plan_without_agreement" = { count = 1, first_seen = "2026-11-15T23:39:44Z", last_seen = "2026-11-15T23:39:44Z" }
 "scripts/tests/test_order_agreement_e2e.py::test_a_sub_plan_is_not_held_to_the_parents_agreement" = { count = 1, first_seen = "2026-11-15T23:39:44Z", last_seen = "2026-11-15T23:39:44Z" }
 "scripts/tests/test_order_base_review.py::test_agreement_mutant_is_killed[adopted_proposal_unfiltered]" = { count = 1, first_seen = "2026-11-15T23:39:44Z", last_seen = "2026-11-15T23:39:44Z" }
@@ -26,7 +33,7 @@
 "scripts/tests/test_order_base_review.py::test_agreement_mutant_is_killed[pair_proposal_clause_omitted]" = { count = 1, first_seen = "2026-11-15T23:39:44Z", last_seen = "2026-11-15T23:39:44Z" }
 "scripts/tests/test_order_base_review.py::test_agreement_mutant_is_killed[rejected_proposal_filtered]" = { count = 1, first_seen = "2026-11-15T23:39:44Z", last_seen = "2026-11-15T23:39:44Z" }
 "scripts/tests/test_order_base_review.py::test_agreement_mutant_is_killed[spawner_digest_dropped]" = { count = 1, first_seen = "2026-11-15T23:39:44Z", last_seen = "2026-11-15T23:39:44Z" }
-"scripts/tests/test_order_base_review.py::test_agreement_mutant_is_killed[spawner_refuses_draft]" = { count = 1, first_seen = "2026-11-15T23:39:44Z", last_seen = "2026-11-15T23:39:44Z" }
+"scripts/tests/test_order_base_review.py::test_agreement_mutant_is_killed[spawner_refuses_draft]" = { count = 2, first_seen = "2026-11-15T23:39:44Z", last_seen = "2026-12-11T03:08:55Z" }
 "scripts/tests/test_order_base_review.py::test_driver_dry_run_of_an_order_draft_lists_unit_base_and_refuses_nothing" = { count = 1, first_seen = "2026-11-15T23:39:44Z", last_seen = "2026-11-15T23:39:44Z" }
 "scripts/tests/test_order_base_review.py::test_driver_run_hands_the_status_digest_to_unit_base_and_every_base_pair" = { count = 1, first_seen = "2026-11-15T23:39:44Z", last_seen = "2026-11-15T23:39:44Z" }
 "scripts/tests/test_order_base_review.py::test_spawner_refuses_agreed_understanding_without_review_topo" = { count = 1, first_seen = "2026-11-15T23:39:44Z", last_seen = "2026-11-15T23:39:44Z" }
@@ -80,6 +87,9 @@
 "scripts/tests/test_reaper_git_worktrees.py::test_unreachable_remote_is_logged_as_an_error" = { count = 1, first_seen = "2026-11-15T23:39:44Z", last_seen = "2026-11-15T23:39:44Z" }
 "scripts/tests/test_reaper_liveness.py::test_a_process_with_a_mapped_file_inside_the_tree_is_found_under_the_maps_kind" = { count = 1, first_seen = "2026-11-15T23:39:44Z", last_seen = "2026-11-15T23:39:44Z" }
 "scripts/tests/test_reaper_liveness.py::test_a_process_with_an_open_file_inside_the_tree_is_found" = { count = 1, first_seen = "2026-11-15T23:39:44Z", last_seen = "2026-11-15T23:39:44Z" }
+"scripts/tests/test_review_exhaustion_reflection.py::test_backstop_refusal_outside_the_boundary_names_the_boundary_reasons" = { count = 1, first_seen = "2026-12-11T03:08:55Z", last_seen = "2026-12-11T03:08:55Z" }
+"scripts/tests/test_review_exhaustion_reflection.py::test_resolve_keeps_a_crossing_recorded_after_the_disclosure_snapshot" = { count = 1, first_seen = "2026-12-11T03:08:55Z", last_seen = "2026-12-11T03:08:55Z" }
+"scripts/tests/test_review_exhaustion_reflection.py::test_resolve_survives_a_fault_clearing_the_crossing_record" = { count = 1, first_seen = "2026-12-11T03:08:55Z", last_seen = "2026-12-11T03:08:55Z" }
 "scripts/tests/test_substrate_adequacy.py::test_two_tasks_of_one_session_each_count_their_difficulty" = { count = 2, first_seen = "2026-11-19T19:17:36Z", last_seen = "2026-11-19T19:19:35Z" }
 "scripts/tests/test_substrate_adequacy.py::test_unaligned_imported_rows_each_count" = { count = 1, first_seen = "2026-11-19T19:19:35Z", last_seen = "2026-11-19T19:19:35Z" }
 "scripts/tests/test_substrate_adequacy.py::test_unknown_mechanism_count_shown" = { count = 1, first_seen = "2026-11-19T10:17:03Z", last_seen = "2026-11-19T10:17:03Z" }
