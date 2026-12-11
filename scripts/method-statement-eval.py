@@ -67,6 +67,7 @@ import random
 import re
 import subprocess
 import sys
+import tomllib
 from pathlib import Path
 
 SCRIPTS_DIR = Path(__file__).resolve().parent
@@ -74,6 +75,7 @@ if str(SCRIPTS_DIR) not in sys.path:
     sys.path.insert(0, str(SCRIPTS_DIR))
 
 from agentctl import method_statement  # noqa: E402
+from agentctl import plan as plan_mod  # noqa: E402
 
 LABELLED_KINDS = {"orders": method_statement.CUSTOMER_SIDE, "stage-briefs": method_statement.BRIEF,
                   "plan-reviews": method_statement.STAGE_DESCRIPTION}
@@ -93,6 +95,16 @@ FROZEN_FILES = ("scripts/agentctl/method_statement.py", "scripts/agentctl/ground
 STAGE_FIELD = re.compile(r"^stage (\d+)\b")
 SUB_PLAN_FIELD = re.compile(r"^stage \d+ (means|method|procedure)$")
 ROW_FIELDS = ("id", "source", "text", "label", "reason", "side", "field", "kind")
+
+WHOLE_KINDS = ("orders", "stage-descriptions")
+WHOLE_PLACES = {"orders": method_statement.CUSTOMER_SIDE, "stage-descriptions": method_statement.STAGE_DESCRIPTION}
+WHOLE_CHECK_KINDS = {"whole-orders": "orders", "whole-stage-descriptions": "stage-descriptions"}
+WHOLE_READING_LABELS = ("fit", "unfit", "undecided")
+WHOLE_MAX_CANDIDATE_CHARS = 40000
+_STAGE_DESCRIPTION_FIELDS = (("title", "title"), ("place", "place"), ("result", "expected_result_image"),
+                             ("material", "material"), ("invariants", "invariants"),
+                             ("knowledge", "knowledge"), ("preconditions", "preconditions"),
+                             ("done criterion", "done_criterion"), ("observation", "observation"))
 
 
 class Usage(Exception):
@@ -192,6 +204,142 @@ def instruction_digests(config_root: Path) -> dict:
         text = (config_root / name).read_text(encoding="utf-8", errors="replace")
         pending.extend(_imported_files(config_root, text))
     return dict(sorted(digests.items()))
+
+
+# --- whole texts: collect ----------------------------------------------------------------------------
+
+
+def _old_form_order_fields(order_obj, meta: dict) -> dict:
+    fields = {"goal": str(meta.get("goal", "")), "done_criterion": str(meta.get("done_criterion", ""))}
+    for i, r in enumerate(order_obj.requirements, start=1):
+        fields[f"requirement_{i}"] = f"{r.text}\n{r.derivation}".strip()
+    return fields
+
+
+def _old_form_order_conditions(order_obj) -> str:
+    return "\n\n".join(c.text for c in order_obj.constraints if (c.text or "").strip())
+
+
+def _new_form_order_fields(order_obj) -> dict:
+    return {s.label: s.text for s in method_statement.order_statements(order_obj, ())
+            if s.place == method_statement.CUSTOMER_SIDE}
+
+
+def _new_form_order_conditions(order_obj) -> str:
+    parts = [f"{b.text}\n{b.objection_text}".strip() for b in order_obj.binding_conditions]
+    return "\n\n".join(p for p in parts if p)
+
+
+def _collect_order_candidate(raw_meta: dict) -> dict | None:
+    order_obj = plan_mod._parse_order(raw_meta.get("order"))
+    if order_obj is None:
+        order_obj = plan_mod.Order()  # a plan with no order table: an empty old form
+    if plan_mod.is_two_sided(order_obj):
+        return {"fields": _new_form_order_fields(order_obj), "conditions": _new_form_order_conditions(order_obj)}
+    return {"fields": _old_form_order_fields(order_obj, raw_meta), "conditions": _old_form_order_conditions(order_obj)}
+
+
+def _stage_description_fields(stage_raw: dict, index) -> dict:
+    return {f"stage {index} {name}": str(stage_raw.get(key) or "") for name, key in _STAGE_DESCRIPTION_FIELDS}
+
+
+def _collect_stage_candidate(raw: dict, task: str) -> dict | None:
+    stages = raw.get("stage")
+    if not isinstance(stages, list) or not stages:
+        return None
+    by_index: dict = {}
+    for i, s in enumerate(stages):
+        if not isinstance(s, dict):
+            continue
+        try:
+            idx = int(s.get("index", i + 1))
+        except (TypeError, ValueError):
+            continue
+        by_index[idx] = s
+    if not by_index:
+        return None
+    chosen = _rng("whole-collect-stage", task, sorted(by_index)).choice(sorted(by_index))
+    return {"fields": _stage_description_fields(by_index[chosen], chosen), "conditions": ""}
+
+
+def _collect_candidate(kind: str, raw: dict, task: str) -> dict | None:
+    meta = raw.get("meta")
+    if not isinstance(meta, dict):
+        return None
+    if kind == "orders":
+        return _collect_order_candidate(meta)
+    return _collect_stage_candidate(raw, task)
+
+
+def _archive_plans(archive_dir: Path) -> tuple[dict, int]:
+    """{task id: (mtime, path, raw)} of the file modified last per task id (ties by name), among the
+    `*.toml` files standing directly in `archive_dir` that parse and carry a task id; a skipped count
+    of the rest."""
+    per_task: dict = {}
+    skipped = 0
+    for path in sorted(Path(archive_dir).glob("*.toml")):
+        try:
+            raw = tomllib.loads(path.read_text(encoding="utf-8"))
+        except (OSError, tomllib.TOMLDecodeError):
+            skipped += 1
+            continue
+        meta = raw.get("meta")
+        task = meta.get("task_id") if isinstance(meta, dict) else None
+        if not isinstance(task, str) or not task:
+            skipped += 1
+            continue
+        key = (path.stat().st_mtime, path.name)
+        prev = per_task.get(task)
+        if prev is None or key >= (prev[0], prev[1].name):
+            per_task[task] = (key[0], path, raw)
+    return per_task, skipped
+
+
+def whole_collect(kind: str, archive_dir, exclude_tasks=None, max_chars: int | None = None) -> tuple[list, dict]:
+    max_chars = WHOLE_MAX_CANDIDATE_CHARS if max_chars is None else max_chars
+    excluded = set()
+    if exclude_tasks:
+        try:
+            excluded.update(line.strip() for line in Path(exclude_tasks).read_text(encoding="utf-8").splitlines())
+        except OSError as exc:
+            raise Usage(f"cannot read {exclude_tasks}: {exc}") from exc
+    excluded.discard("")
+    per_task, skipped = _archive_plans(archive_dir)
+    rows, excluded_count, long_count = [], 0, 0
+    for task in sorted(per_task):
+        if task in excluded:
+            excluded_count += 1
+            continue
+        _, path, raw = per_task[task]
+        try:
+            candidate = _collect_candidate(kind, raw, task)
+        except Exception:
+            candidate = None
+        if candidate is None:
+            skipped += 1
+            continue
+        total_chars = sum(len(t) for t in candidate["fields"].values()) + len(candidate["conditions"])
+        if total_chars > max_chars:
+            long_count += 1
+            continue
+        rows.append({"task": task, "source": task, **candidate})
+    counts = {"collected": len(rows), "skipped": skipped, "excluded": excluded_count, "too_long": long_count}
+    return rows, counts
+
+
+def cmd_whole_collect(args, runner, out) -> int:
+    rows, counts = whole_collect(args.kind, args.archive, args.exclude_tasks)
+    if not rows:
+        raise Unmet(f"{args.archive}: no candidate texts collected ({counts})")
+    name = Path(args.out).name
+    if name in _digest_map(args.digest_file, missing_ok=True):
+        raise Unmet(f"{args.digest_file} already has a line for {name}: a collection is made once")
+    text = "".join(json.dumps(r, ensure_ascii=False, sort_keys=True) + "\n" for r in rows)
+    Path(args.out).write_text(text, encoding="utf-8")
+    _write_digest_line(args.digest_file, name, sha256_file(Path(args.out)))
+    print(f"collected {len(rows)} into {args.out} (skipped {counts['skipped']}, excluded {counts['excluded']}, "
+          f"too long {counts['too_long']})", file=out)
+    return 0
 
 
 # --- run -------------------------------------------------------------------------------------------
@@ -889,6 +1037,12 @@ def build_parser() -> argparse.ArgumentParser:
     for option in ("--site-set", "--rule-rev", "--samples-digest-file", "--out-set", "--out-results",
                    "--set-digest-file"):
         adj.add_argument(option, required=True)
+    collect = sub.add_parser("whole-collect", help="one candidate whole text per task, from an archive")
+    collect.add_argument("--kind", required=True, choices=WHOLE_KINDS)
+    collect.add_argument("--archive", required=True)
+    collect.add_argument("--exclude-tasks")
+    collect.add_argument("--out", required=True)
+    collect.add_argument("--digest-file", required=True)
     check = sub.add_parser("check", help="compare a recorded result with thresholds and pins")
     check.add_argument("--kind", required=True, choices=sorted(CHECKS))
     check.add_argument("--results", required=True)
@@ -911,7 +1065,7 @@ def build_parser() -> argparse.ArgumentParser:
 
 
 COMMANDS = {"run": cmd_run, "check": cmd_check, "sample": cmd_sample, "items": cmd_items,
-            "adjudicate": cmd_adjudicate}
+            "adjudicate": cmd_adjudicate, "whole-collect": cmd_whole_collect}
 
 
 def main(argv=None, *, runner=None, out=None) -> int:
