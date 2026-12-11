@@ -592,6 +592,37 @@ def cmd_whole_items(args, runner, out) -> int:
     return 0
 
 
+WHOLE_READING_LABELS = ("fit", "unfit", "undecided")
+
+
+def whole_reading(args) -> list[dict]:
+    """A human's fit/unfit/undecided label per item, pinned to the exact items file it was read from."""
+    items = {row["id"]: row for row in _json_lines(args.items)}
+    items_sha = sha256_file(Path(args.items))
+    answers = {row.get("item_id"): row for row in _json_lines(args.answers)}
+    for item_id, answer in answers.items():
+        if answer.get("items_sha256") != items_sha:
+            raise Unmet(f"{item_id}: answer's items_sha256 does not match {args.items}")
+        if answer.get("label") not in WHOLE_READING_LABELS:
+            raise Unmet(f"{item_id}: label {answer.get('label')!r} is not one of {WHOLE_READING_LABELS}")
+    missing = sorted(item_id for item_id in items if item_id not in answers)
+    if missing:
+        raise Unmet(f"{len(missing)} item(s) with no answer: {', '.join(missing[:5])}")
+    rows = [{"id": item_id, "kind": item.get("kind", WHOLE_REAL_LABEL), "stopped": item.get("stopped"),
+             "label": answers[item_id]["label"], "rater": answers[item_id].get("rater", ""),
+             "comment": answers[item_id].get("comment", "")} for item_id, item in items.items()]
+    return sorted(rows, key=lambda row: row["id"])
+
+
+def cmd_whole_reading(args, runner, out) -> int:
+    rows = whole_reading(args)
+    text = "".join(json.dumps(row, ensure_ascii=False, sort_keys=True) + "\n" for row in rows)
+    Path(args.out).write_text(text, encoding="utf-8")
+    _write_digest_line(args.digest_file, Path(args.out).name, sha256_file(Path(args.out)))
+    print(f"recorded {len(rows)} readings into {args.out}", file=out)
+    return 0
+
+
 # --- run -------------------------------------------------------------------------------------------
 
 
@@ -1320,6 +1351,12 @@ def build_parser() -> argparse.ArgumentParser:
     whole_items_p.add_argument("--planted", required=True, type=int)
     whole_items_p.add_argument("--seed", required=True, type=int)
     whole_items_p.add_argument("--out", required=True)
+    whole_reading_p = sub.add_parser("whole-reading", help="a human's fit/unfit/undecided label per item")
+    whole_reading_p.add_argument("--kind", required=True, choices=WHOLE_KINDS)
+    whole_reading_p.add_argument("--items", required=True)
+    whole_reading_p.add_argument("--answers", required=True)
+    whole_reading_p.add_argument("--out", required=True)
+    whole_reading_p.add_argument("--digest-file", required=True)
     check = sub.add_parser("check", help="compare a recorded result with thresholds and pins")
     check.add_argument("--kind", required=True, choices=sorted(CHECKS))
     check.add_argument("--results", required=True)
@@ -1343,7 +1380,7 @@ def build_parser() -> argparse.ArgumentParser:
 
 COMMANDS = {"run": cmd_run, "check": cmd_check, "sample": cmd_sample, "items": cmd_items,
             "adjudicate": cmd_adjudicate, "whole-collect": cmd_whole_collect, "whole-build": cmd_whole_build,
-            "whole-run": cmd_whole_run, "whole-items": cmd_whole_items}
+            "whole-run": cmd_whole_run, "whole-items": cmd_whole_items, "whole-reading": cmd_whole_reading}
 
 
 def main(argv=None, *, runner=None, out=None) -> int:

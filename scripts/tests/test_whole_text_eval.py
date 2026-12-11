@@ -423,3 +423,62 @@ def test_whole_items_holds_every_stopped_real_text(ev, tmp_path):
     assert stopped_flags[rows[0]["id"]] is True
     assert stopped_flags[rows[1]["id"]] is True
     assert all(item["text"] for item in items)
+
+
+def _items_file(tmp_path: Path, n: int, name: str = "items.jsonl") -> Path:
+    rows = [{"id": f"T{i}", "task": f"T{i}", "kind": "real", "stopped": i == 0, "text": f"text {i}"}
+            for i in range(n)]
+    return _write_lines(tmp_path / name, rows)
+
+
+def test_whole_reading_refusals(ev, tmp_path):
+    items = _items_file(tmp_path, 2)
+    items_sha = ev.sha256_file(items)
+    out, digest = tmp_path / "reading.jsonl", tmp_path / "reading.sha256"
+    base_argv = ["whole-reading", "--kind", "orders", "--items", items, "--out", out, "--digest-file", digest]
+
+    wrong_sha = _write_lines(tmp_path / "answers_wrong_sha.jsonl", [
+        {"item_id": "T0", "rater": "r1", "label": "fit", "comment": "", "items_sha256": "deadbeef"},
+        {"item_id": "T1", "rater": "r1", "label": "fit", "comment": "", "items_sha256": items_sha},
+    ])
+    code, text = _main(ev, [*base_argv, "--answers", wrong_sha])
+    assert code == 1, text
+
+    bad_label = _write_lines(tmp_path / "answers_bad_label.jsonl", [
+        {"item_id": "T0", "rater": "r1", "label": "maybe", "comment": "", "items_sha256": items_sha},
+        {"item_id": "T1", "rater": "r1", "label": "fit", "comment": "", "items_sha256": items_sha},
+    ])
+    code, text = _main(ev, [*base_argv, "--answers", bad_label])
+    assert code == 1, text
+
+    missing = _write_lines(tmp_path / "answers_missing.jsonl", [
+        {"item_id": "T0", "rater": "r1", "label": "fit", "comment": "", "items_sha256": items_sha},
+    ])
+    code, text = _main(ev, [*base_argv, "--answers", missing])
+    assert code == 1, text
+    assert not out.exists()
+
+
+def test_whole_reading_replaces_own_digest_line_keeps_others(ev, tmp_path):
+    items = _items_file(tmp_path, 1)
+    items_sha = ev.sha256_file(items)
+    answers = _write_lines(tmp_path / "answers.jsonl", [
+        {"item_id": "T0", "rater": "r1", "label": "fit", "comment": "good", "items_sha256": items_sha},
+    ])
+    out, digest = tmp_path / "reading.jsonl", tmp_path / "reading.sha256"
+    digest.write_text("deadbeef  other.jsonl\n", encoding="utf-8")
+    base_argv = ["whole-reading", "--kind", "orders", "--items", items, "--answers", answers, "--out", out,
+                 "--digest-file", digest]
+    code, text = _main(ev, base_argv)
+    assert code == 0, text
+    rows = _lines(out)
+    assert rows == [{"id": "T0", "kind": "real", "stopped": True, "label": "fit", "rater": "r1", "comment": "good"}]
+    digest_lines = digest.read_text(encoding="utf-8").splitlines()
+    assert "deadbeef  other.jsonl" in digest_lines
+    assert any(line.endswith("reading.jsonl") and not line.startswith("deadbeef") for line in digest_lines)
+
+    code, text = _main(ev, base_argv)
+    assert code == 0, text
+    digest_lines = digest.read_text(encoding="utf-8").splitlines()
+    assert sum(1 for line in digest_lines if line.endswith("reading.jsonl")) == 1
+    assert "deadbeef  other.jsonl" in digest_lines
