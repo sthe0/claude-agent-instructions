@@ -31,6 +31,7 @@ from test_order_phase import (  # noqa: F401  (home and ostore are fixtures)
 )
 from test_dispatch_host import _capture_runner, _to_executing
 from test_order_two_sides import BESIDE, _agree_two_sided, _replacing, _sides
+from test_whole_text_judge import WholeJudge
 
 SCRIPTS = Path(__file__).resolve().parents[1]
 FIXTURES = Path(__file__).resolve().parent / "fixtures" / "method_statement"
@@ -70,9 +71,55 @@ class Judge:
         return [text for _, text in self.calls]
 
 
+class CombinedJudge:
+    """A stand-in for the host-model runner behind a call that reaches both the per-statement judge
+    (`judge`, prompt carries `Statement:\\n`) and the whole-text judge (`judge_text`, prompt carries
+    `Text:\\n`) through one runner — the shape `_method_statement_pass_refusal` asks of `method_runner`
+    since it judges the customer side as a whole text and the executor side statement by statement.
+    `verdict_for(place, text)` answers a per-statement prompt (`neither` by default);
+    `whole_verdict_for(place, text)` answers a whole-text prompt with `(verdict, remarks)`
+    (`(result_named, [])` by default)."""
+
+    def __init__(self, verdict_for=None, whole_verdict_for=None, *, fail=False):
+        self.verdict_for = verdict_for or (lambda place, text: M.NEITHER)
+        self.whole_verdict_for = whole_verdict_for or (lambda place, text: (M.RESULT_NAMED, []))
+        self.fail = fail
+        self.calls: list[tuple[str, str]] = []
+
+    def __call__(self, argv, timeout=None, stdin=None):
+        place = re.search(r"stands in the place `(\w+)`", stdin).group(1)
+        if self.fail:
+            return SimpleNamespace(returncode=1, stdout="", stderr="unavailable", timed_out=False)
+        if "Text:\n" in stdin:
+            text = stdin.split("Text:\n", 1)[1].rstrip("\n")
+            self.calls.append((place, text))
+            verdict, remarks = self.whole_verdict_for(place, text)
+            reply = {"verdict": verdict, "reason": "stub", "remarks": remarks}
+        else:
+            text = stdin.split("Statement:\n", 1)[1].rstrip("\n")
+            self.calls.append((place, text))
+            reply = {"verdict": self.verdict_for(place, text), "reason": "stub"}
+        return SimpleNamespace(returncode=0, stdout=json.dumps(reply), stderr="", timed_out=False)
+
+    @property
+    def places(self) -> set[str]:
+        return {place for place, _ in self.calls}
+
+    @property
+    def texts(self) -> list[str]:
+        return [text for _, text in self.calls]
+
+
 def answering(verdict, *, place=None, containing=""):
     """A verdict function: `verdict` for a statement in `place` (any when None) containing `containing`."""
     return lambda p, text: verdict if (place is None or p == place) and containing in text else M.NEITHER
+
+
+def whole_answering(verdict, *, place=None, containing="", remarks=None):
+    """A whole-text verdict function for `CombinedJudge.whole_verdict_for`: `(verdict, remarks)` for a
+    text in `place` (any when None) containing `containing`, else `(result_named, [])`."""
+    return lambda p, text: ((verdict, remarks or []) if (place is None or p == place) and containing in text
+                            else (M.RESULT_NAMED, []))
 
 
 def ns(**kw) -> Namespace:
@@ -140,32 +187,54 @@ def test_executor_side_method_defect_how_built_in_place(ostore, tmp_path):
     assert not refused.ok and "proposal P1" in refused.detail and "states a method" in refused.detail
 
 
-def test_how_built_on_customer_side_reported(ostore, tmp_path):
-    _submitted(ostore, tmp_path)
-    judge = Judge(answering(M.HOW_BUILT, place=M.CUSTOMER_SIDE, containing="the release command"))
+def test_how_built_on_customer_side_reported():
+    """A customer-side text that still names its result is not stopped by a how-built remark inside
+    it: judge_text reports the remark beside the verdict, rather than refusing the text outright the
+    way the old per-statement judge would have."""
+    quote = "the release command"
+    text = f"the release ships a tagged artifact the customer can install; {quote} does the tagging"
+    judge = WholeJudge(M.RESULT_NAMED, remarks=[{"quote": quote, "verdict": M.HOW_BUILT, "reason": "stub"}])
 
-    refused = _review(ostore, judge)
+    reply = M.judge_text(text, M.CUSTOMER_SIDE, runner=judge)
 
-    assert not refused.ok and "customer side product" in refused.detail
-    assert "states how the product is built" in refused.detail
+    assert reply["verdict"] == M.RESULT_NAMED
+    assert reply["remarks"] and reply["remarks"][0]["verdict"] == M.HOW_BUILT
+
+
+def test_how_built_on_customer_side_stops_without_result():
+    """The sibling stop case: a customer-side text that never names a result is stopped (no_result),
+    unlike a text that still names one alongside a how-built remark."""
+    judge = WholeJudge(M.NO_RESULT)
+
+    reply = M.judge_text("tags releases automatically from a cron job on the build host",
+                         M.CUSTOMER_SIDE, runner=judge)
+
+    assert reply["verdict"] == M.NO_RESULT
 
 
 def test_how_built_on_executor_side_in_place(ostore, tmp_path):
     _submitted(ostore, tmp_path)
-    judge = Judge(answering(M.HOW_BUILT, place=M.EXECUTOR_SIDE))
+    judge = CombinedJudge(answering(M.HOW_BUILT, place=M.EXECUTOR_SIDE))
 
     assert _review(ostore, judge).ok
     assert M.EXECUTOR_SIDE in judge.places
 
 
 def test_past_order_how_built_is_customer_side(ostore, ev, tmp_path):
+    """A how-built statement found inside the customer side (its `step` field, in a past order's
+    style) is read at the customer-side place; the whole side still names the result, so judge_text
+    reports it as a remark rather than stopping the review."""
     _submitted(ostore, tmp_path)
-    judge = Judge(answering(M.HOW_BUILT, containing="cutting a release"))
+    judge = CombinedJudge(whole_verdict_for=whole_answering(
+        M.RESULT_NAMED, containing="cutting a release",
+        remarks=[{"quote": "cutting a release", "verdict": M.HOW_BUILT, "reason": "stub"}]))
 
-    refused = _review(ostore, judge)
+    passed = _review(ostore, judge)
 
-    assert not refused.ok and "customer side step" in refused.detail
-    assert (M.CUSTOMER_SIDE, "cutting a release") in judge.calls
+    assert passed.ok
+    assert any(place == M.CUSTOMER_SIDE and "cutting a release" in text for place, text in judge.calls)
+    remarks = [h for h in ostore.load(SESSION).history if h["event"] == "method_statement_remark"]
+    assert any(r["quote"] == "cutting a release" for r in remarks)
 
     def past_order_judge(how_built_place):
         def verdict(place, text):
@@ -196,23 +265,29 @@ def test_past_order_how_built_is_customer_side(ostore, ev, tmp_path):
 
 
 def test_order_review_site_reports_method(ostore, tmp_path):
+    """A method statement inside the customer side is a remark, not a stop, while the side as a whole
+    still names the result: the review passes and the remark is logged."""
     _submitted(ostore, tmp_path)
-    judge = Judge(answering(M.METHOD, place=M.CUSTOMER_SIDE, containing="a command that tags"))
+    judge = CombinedJudge(whole_verdict_for=whole_answering(
+        M.RESULT_NAMED, containing="a command that tags",
+        remarks=[{"quote": "a command that tags the release", "verdict": M.METHOD, "reason": "stub"}]))
 
-    refused = _review(ostore, judge)
+    passed = _review(ostore, judge)
 
-    assert not refused.ok and refused.action == "fix_order"
-    assert "customer side missing" in refused.detail and "method-statement rule" in refused.detail
+    assert passed.ok
     assert len(judge.calls) >= 1
-    assert ostore.load(SESSION).order_reviews == []
+    remarks = [h for h in ostore.load(SESSION).history if h["event"] == "method_statement_remark"]
+    assert any(r["verdict"] == M.METHOD and "tags the release" in r["quote"] for r in remarks)
 
 
 def test_customer_side_method_blocks(ostore, tmp_path):
+    """A customer side whose whole text never names a result, judged only as how it is done, stops
+    the review."""
     _submitted(ostore, tmp_path)
 
-    refused = _review(ostore, Judge(answering(M.METHOD, place=M.CUSTOMER_SIDE)))
+    refused = _review(ostore, CombinedJudge(whole_verdict_for=lambda place, text: (M.NO_RESULT, [])))
 
-    assert not refused.ok and "customer side step" in refused.detail
+    assert not refused.ok and "customer side" in refused.detail
 
 
 def test_could_not_read_blocks(ostore, tmp_path):
@@ -226,7 +301,7 @@ def test_could_not_read_blocks(ostore, tmp_path):
 def test_executor_side_how_built_passes(ostore, tmp_path):
     _submitted(ostore, tmp_path)
 
-    review = _review(ostore, Judge(answering(M.HOW_BUILT, place=M.EXECUTOR_SIDE)))
+    review = _review(ostore, CombinedJudge(answering(M.HOW_BUILT, place=M.EXECUTOR_SIDE)))
 
     assert review.ok
     assert ostore.load(SESSION).order_reviews[-1].verdict == "pass"
@@ -240,7 +315,7 @@ def test_neither_stub_default_passes(ostore, tmp_path):
 
 def test_method_idea_verdict_refused_at_order_review(ostore, tmp_path):
     _submitted(ostore, tmp_path, sides=SIDES + BESIDE)
-    judge = Judge(answering(M.METHOD, place=M.EXECUTOR_SIDE, containing=METHOD_TEXT))
+    judge = CombinedJudge(answering(M.METHOD, place=M.EXECUTOR_SIDE, containing=METHOD_TEXT))
 
     refused = _review(ostore, judge)
 
@@ -250,7 +325,7 @@ def test_method_idea_verdict_refused_at_order_review(ostore, tmp_path):
 
 def test_order_review_judges_text_only(ostore, tmp_path):
     _submitted(ostore, tmp_path, sides=SIDES + BESIDE)
-    judge = Judge()
+    judge = CombinedJudge()
 
     assert _review(ostore, judge).ok
 
@@ -399,7 +474,7 @@ def test_method_judge_has_its_own_runner(ostore, tmp_path):
         other.append(stdin)
         return SimpleNamespace(returncode=1, stdout="", stderr="unavailable", timed_out=False)
 
-    method_judge = Judge()
+    method_judge = CombinedJudge()
     raised = cli.cmd_question_raise(
         ns(session=SESSION, id="Q1", target="goal", question="Who cuts the release today?", kind=None),
         store=ostore, runner=other_judge, method_runner=method_judge)
@@ -454,59 +529,41 @@ def _dispatch_on_new_form_plan(store, venued_fixtures_dir, tmp_path, method_runn
     return directive, spawned
 
 
-def test_dispatch_refuses_a_brief_that_states_a_method(store, venued_fixtures_dir, tmp_path):
-    judge = Judge(answering(M.METHOD, place=M.BRIEF))
+def test_dispatch_refuses_a_brief_that_never_names_a_result(store, venued_fixtures_dir, tmp_path):
+    judge = WholeJudge(M.NO_RESULT)
 
     refused, spawned = _dispatch_on_new_form_plan(store, venued_fixtures_dir, tmp_path, judge)
 
     assert not refused.ok and refused.action == "fix_brief" and spawned == []
-    assert "stage 1" in refused.detail and "states a method" in refused.detail
-    assert refused.data["problems"] and judge.places == {M.BRIEF}
+    assert "stage 1" in refused.detail and "never names the result" in refused.detail
+    assert refused.data["problems"] and {p for p, _ in judge.calls} == {M.BRIEF}
     assert "through a replan" in refused.detail
 
 
 def test_dispatch_spawns_a_brief_that_states_the_result(store, venued_fixtures_dir, tmp_path):
-    judge = Judge()
+    judge = WholeJudge(M.RESULT_NAMED)
 
     directive, spawned = _dispatch_on_new_form_plan(store, venued_fixtures_dir, tmp_path, judge)
 
-    assert directive.ok and len(spawned) == 1 and judge.places == {M.BRIEF}
+    assert directive.ok and len(spawned) == 1 and {p for p, _ in judge.calls} == {M.BRIEF}
 
 
 def test_dispatch_where_the_judge_does_not_answer_is_its_own_refusal(store, venued_fixtures_dir, tmp_path):
-    judge = Judge(fail=True)
+    judge = WholeJudge(fail=True)
 
     refused, spawned = _dispatch_on_new_form_plan(store, venued_fixtures_dir, tmp_path, judge)
 
     assert not refused.ok and refused.action == "judge_unavailable" and spawned == []
     assert "Nothing in the brief needs fixing: repeat the dispatch" in refused.detail
     assert "replan" not in refused.detail and refused.data["problems"]
-    assert len(judge.calls) == 1
-
-
-def test_dispatch_stops_asking_after_a_defect_is_found_and_the_judge_goes_quiet(
-        store, venued_fixtures_dir, tmp_path):
-    answers = iter([M.METHOD])
-    calls = []
-
-    def runner(argv, timeout=None, stdin=None):
-        calls.append(stdin)
-        verdict = next(answers, None)
-        if verdict is None:
-            return SimpleNamespace(returncode=1, stdout="", stderr="unavailable", timed_out=False)
-        return SimpleNamespace(returncode=0, stdout=json.dumps({"verdict": verdict, "reason": "stub"}),
-                               stderr="", timed_out=False)
-
-    refused, spawned = _dispatch_on_new_form_plan(store, venued_fixtures_dir, tmp_path, runner)
-
-    assert refused.action == "fix_brief" and spawned == [] and len(calls) == 2
-    assert all("could not read" not in line for line in refused.data["problems"])
+    # an unanswered read is never cached, so the brief's findings and its remarks each re-ask the judge
+    assert len(judge.calls) == 2
 
 
 @pytest.mark.parametrize("by, outcome", [("user", "spawns"), ("agent", "refused"), ("Agent", "refused"),
                                          ("alice", "refused")])
 def test_only_the_user_lets_an_unread_brief_through(store, venued_fixtures_dir, tmp_path, by, outcome):
-    judge = Judge(fail=True)
+    judge = WholeJudge(fail=True)
 
     directive, spawned = _dispatch_on_new_form_plan(
         store, venued_fixtures_dir, tmp_path, judge, unread_brief_by=by)
@@ -535,7 +592,7 @@ def test_unread_brief_override_is_the_customers_and_never_the_agents(by, custome
 
 
 def test_a_user_cannot_let_a_defective_brief_through(store, venued_fixtures_dir, tmp_path):
-    judge = Judge(answering(M.METHOD, place=M.BRIEF))
+    judge = WholeJudge(M.NO_RESULT)
 
     refused, spawned = _dispatch_on_new_form_plan(
         store, venued_fixtures_dir, tmp_path, judge, unread_brief_by="user")
@@ -543,30 +600,18 @@ def test_a_user_cannot_let_a_defective_brief_through(store, venued_fixtures_dir,
     assert refused.action == "fix_brief" and spawned == []
 
 
-def test_dispatch_serves_a_reading_the_plan_review_made(store, venued_fixtures_dir, tmp_path):
+def test_dispatch_does_not_reuse_a_plan_reviews_statement_reading(store, venued_fixtures_dir, tmp_path):
+    """The brief's whole-text cache is its own row: a plan review's per-statement read of the stage
+    description (a different judge, a different prompt) never spares the dispatch's own judge_text call."""
     def read_at_plan_review(plan_path):
         M.site_defects(M.plan_statements(load_plan(plan_path)), runner=Judge())
 
-    judge = Judge(answering(M.METHOD))
+    judge = WholeJudge(M.RESULT_NAMED)
 
     directive, spawned = _dispatch_on_new_form_plan(
         store, venued_fixtures_dir, tmp_path, judge, before=read_at_plan_review)
 
-    assert directive.ok and len(spawned) == 1 and judge.calls == []
-
-
-def test_dispatch_refuses_on_a_defect_the_plan_review_read(store, venued_fixtures_dir, tmp_path):
-    def read_at_plan_review(plan_path):
-        M.site_defects(M.plan_statements(load_plan(plan_path)),
-                       runner=Judge(answering(M.HOW_BUILT, place=M.STAGE_DESCRIPTION)))
-
-    judge = Judge()
-
-    refused, spawned = _dispatch_on_new_form_plan(
-        store, venued_fixtures_dir, tmp_path, judge, before=read_at_plan_review)
-
-    assert refused.action == "fix_brief" and spawned == [] and judge.calls == []
-    assert "through a replan" in refused.detail
+    assert directive.ok and len(spawned) == 1 and len(judge.calls) == 1
 
 
 def test_dispatch_on_an_old_form_plan_makes_no_judge_call(store, venued_fixtures_dir, tmp_path):
@@ -588,50 +633,59 @@ def test_dispatch_dry_run_makes_no_judge_call_and_writes_no_cache(store, venued_
 
 
 def test_brief_site_reports_method(tmp_path):
+    """A method statement inside a brief is a remark, not a stop, while the brief's whole text still
+    names the result."""
     doc = load_plan(_plan_file(tmp_path))
-    judge = Judge(answering(M.METHOD, place=M.BRIEF))
+    quote = "the loader stays lenient"
+    judge = WholeJudge(M.RESULT_NAMED, remarks=[{"quote": quote, "verdict": M.METHOD, "reason": "stub"}])
 
-    lines = render.brief_site_defects(doc, 1, runner=judge)
+    defects = render.brief_site_defects(doc, 1, runner=judge)
+    remarks = render.brief_site_remarks(doc, 1, runner=judge)
 
-    assert lines and judge.places == {M.BRIEF}
-    assert any("stage 1 title (brief)" in line and "states a method" in line for line in lines)
-    assert len(judge.calls) >= 1
+    assert defects == []
+    assert any("stage 1 brief" in line and "states a method" in line and quote in line for line in remarks)
+    assert judge.calls
 
 
-def test_how_built_in_brief_is_defect(tmp_path):
+def test_how_built_in_brief_is_defect():
+    """A brief text that still names its stage's result is not stopped by a how-built remark inside
+    it either: judge_text reports the remark, the same way it does on the customer side."""
     requirement = "the release command is a shell script"
-    doc = load_plan(_plan_file(tmp_path))
-    doc.stages[0].title = requirement
-    judge = Judge(answering(M.HOW_BUILT, place=M.BRIEF, containing=requirement))
+    text = f"stage 1 ships a tagged release; {requirement}"
+    judge = WholeJudge(M.RESULT_NAMED, remarks=[{"quote": requirement, "verdict": M.HOW_BUILT, "reason": "stub"}])
 
-    lines = render.brief_site_defects(doc, 1, runner=judge)
+    reply = M.judge_text(text, M.BRIEF, runner=judge)
 
-    assert len(lines) == 1 and "stage 1 title (brief)" in lines[0] and "states how the product is built" in lines[0]
-    assert judge.texts.count(requirement) == 1
+    assert reply["verdict"] == M.RESULT_NAMED
+    assert reply["remarks"][0]["quote"] == requirement
 
-    carried = load_plan(_plan_file(tmp_path, name="carried"))
-    carried.stages[0].binding_conditions = [{"id": "B1", "text": requirement, "set_by": "user"}]
-    beside = Judge(answering(M.HOW_BUILT, place=M.BRIEF, containing=requirement))
 
-    assert render.brief_site_defects(carried, 1, runner=beside) == []
-    assert requirement not in beside.texts
+def test_how_built_in_brief_stops_without_result():
+    """The sibling stop case for the brief place."""
+    judge = WholeJudge(M.NO_RESULT)
+
+    reply = M.judge_text("the release command is a shell script that runs on the build host",
+                         M.BRIEF, runner=judge)
+
+    assert reply["verdict"] == M.NO_RESULT
 
 
 def test_brief_binding_conditions_not_judged(tmp_path):
     doc = load_plan(_plan_file(tmp_path))
     doc.stages[0].binding_conditions = [
         {"id": "B1", "text": "the build host runs Linux", "set_by": "user"}]
-    judge = Judge(answering(M.METHOD))
+    judge = WholeJudge(M.RESULT_NAMED)
 
     render.brief_site_defects(doc, 1, runner=judge)
 
-    assert judge.calls and not any("build host runs Linux" in text for text in judge.texts)
+    assert judge.calls
+    assert not any("build host runs Linux" in text for _, text in judge.calls)
 
 
 def test_sub_plan_fields_are_not_judged(tmp_path):
     path = _plan_file(tmp_path)
     doc = load_plan(path)
-    judge = Judge(answering(M.METHOD))
+    judge = WholeJudge(M.RESULT_NAMED)
 
     render.brief_site_defects(doc, 1, runner=judge)
     _topo().field_place_concerns(str(path), "unit:1", runner=judge)
@@ -640,7 +694,7 @@ def test_sub_plan_fields_are_not_judged(tmp_path):
     sub_plan = [text for text in (means.method, means.procedure) if isinstance(text, str) and text.strip()]
     assert sub_plan and judge.calls
     for text in sub_plan:
-        assert not any(text in judged for judged in judge.texts)
+        assert not any(text in judged for _, judged in judge.calls)
 
 
 def test_plan_review_prompt_carries_rule(tmp_path):
@@ -656,33 +710,36 @@ def test_plan_review_prompt_carries_rule(tmp_path):
     assert M.RULE_TEXT in stage and M.TYPE_ENTRY_READING not in stage
     assert M.RULE_TEXT not in old_base
 
-    judge = Judge(answering(M.METHOD, place=M.STAGE_DESCRIPTION))
+    judge = WholeJudge(M.NO_RESULT)
     concerns = _topo().field_place_concerns(str(path), "unit:1", runner=judge)
 
-    assert judge.calls and judge.places == {M.STAGE_DESCRIPTION}
+    assert judge.calls and {p for p, _ in judge.calls} == {M.STAGE_DESCRIPTION}
     assert concerns and all(c.startswith("blocking: stage:1 ") for c in concerns)
 
 
 def test_how_built_in_a_result_reaches_the_recorded_review(tmp_path):
+    """A how-built remark inside a stage description's whole text, while the text still names a
+    result, reaches the plan review as a `note` concern (never a block) with its own wording."""
     topo = _topo()
     result_line = 'expected_result_image = "The seam requires a typed order of a substantive plan."'
-    method_line = 'method = "run"'
     path = _plan_file(tmp_path)
     text = path.read_text(encoding="utf-8")
-    assert result_line in text and method_line in text
-    path.write_text(text.replace(result_line, 'expected_result_image = "the release command is a shell script"')
-                    .replace(method_line, 'method = "write the release command as a shell script"'), encoding="utf-8")
-    judge = Judge(answering(M.HOW_BUILT, place=M.STAGE_DESCRIPTION, containing="shell script"))
+    assert result_line in text
+    path.write_text(text.replace(
+        result_line,
+        'expected_result_image = "the release ships a tagged artifact; the release command is a shell script"'),
+        encoding="utf-8")
+    quote = "the release command is a shell script"
+    judge = WholeJudge(M.RESULT_NAMED, remarks=[{"quote": quote, "verdict": M.HOW_BUILT, "reason": "stub"}])
 
     concerns = topo.field_place_concerns(str(path), "unit:1", runner=judge)
 
-    assert len(concerns) == 1 and concerns[0].startswith("blocking: stage:1 stage 1 result (stage description)")
+    assert len(concerns) == 1 and concerns[0].startswith("note: stage:1 stage 1 description (stage description)")
     assert "states how the product is built" in concerns[0]
-    assert not any("write the release command" in judged for judged in judge.texts)
     argv = topo.record_argv(None, str(path), "unit:1", "revise", "0" * 64, concerns)
     recorded = [argv[i + 1] for i, token in enumerate(argv) if token == "--concern"]
     parsed, refusal = cli_review._parse_review_concerns(SimpleNamespace(concern_ledger={}), recorded, "revise")
-    assert refusal == "" and [p.severity for p in parsed] == ["blocking"]
+    assert refusal == "" and [p.severity for p in parsed] == ["note"]
 
 
 def test_binding_conditions_a_stage_carries_raise_no_plan_review_concern(tmp_path, monkeypatch):
@@ -691,10 +748,10 @@ def test_binding_conditions_a_stage_carries_raise_no_plan_review_concern(tmp_pat
     doc.stages[0].binding_conditions = [{"id": "B1", "text": BINDING_TEXT, "set_by": "user"}]
     topo = _topo()
     monkeypatch.setattr(topo.plan, "load_plan", lambda _path: doc)
-    judge = Judge(answering(M.METHOD, containing=BINDING_TEXT))
+    judge = WholeJudge(M.RESULT_NAMED)
 
     assert topo.field_place_concerns(str(path), "unit:1", runner=judge) == []
-    assert judge.calls and not any(BINDING_TEXT in text for text in judge.texts)
+    assert judge.calls and not any(BINDING_TEXT in text for _, text in judge.calls)
 
 
 def test_whole_plan_review_prompt_carries_rule(tmp_path):
@@ -973,21 +1030,21 @@ def test_a_pass_on_a_new_form_plan_is_refused_on_a_defect(ostore, tmp_path, scop
     _start(ostore)
     path = _plan_file(tmp_path)
 
-    unread = _whole_plan_pass(ostore, path, Judge(fail=True), scope=scope)
-    method = _whole_plan_pass(ostore, path, Judge(answering(M.METHOD, place=M.STAGE_DESCRIPTION)), scope=scope)
+    unread = _whole_plan_pass(ostore, path, WholeJudge(fail=True), scope=scope)
+    method = _whole_plan_pass(ostore, path, WholeJudge(M.NO_RESULT), scope=scope)
 
-    assert not method.ok and method.action == "fix_plan" and "states a method" in method.detail
+    assert not method.ok and method.action == "fix_plan" and "never names the result" in method.detail
     assert "stage 1" in method.detail and not unread.ok and unread.action == "fix_plan"
     assert "could not read" in unread.detail
 
 
 def test_a_pass_on_a_new_form_plan_reads_the_stage_descriptions(ostore, tmp_path):
     _start(ostore)
-    judge = Judge()
+    judge = WholeJudge(M.RESULT_NAMED)
 
     passed = _whole_plan_pass(ostore, _plan_file(tmp_path), judge)
 
-    assert passed.action != "fix_plan" and judge.places == {M.STAGE_DESCRIPTION}
+    assert passed.action != "fix_plan" and {p for p, _ in judge.calls} == {M.STAGE_DESCRIPTION}
 
 
 def test_a_pass_on_an_old_form_plan_is_not_judged(ostore, tmp_path):

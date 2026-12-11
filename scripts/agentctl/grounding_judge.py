@@ -56,6 +56,11 @@ _JUDGE_COMPLEXITY = "medium"
 _JUDGE_MODEL = model_for(HOST_CLAUDE, _JUDGE_COMPLEXITY)
 _JUDGE_TIMEOUT_S = 185
 
+# A tier stronger than the statement judge's own, for a judge that reads a whole text at once
+# (method_statement.judge_text) rather than one statement in isolation.
+_WHOLE_JUDGE_COMPLEXITY = "high"
+_WHOLE_JUDGE_MODEL = model_for(HOST_CLAUDE, _WHOLE_JUDGE_COMPLEXITY)
+
 _PROMPT_HEAD = (
     "You judge one link between a prescription and the knowledge it rests on. Answer with one JSON "
     'object and nothing else: {{"defects": [<names>], "reason": "<one sentence>"}}. "defects" is [] '
@@ -396,8 +401,9 @@ def _record_call(name, *, verdict, reason, timed_out=False, malformed=False, dur
     )
 
 
-def _ask(name, prompt, runner, parse):
-    """One model call, parsed with `parse`; JudgeUnavailable on every path that yields no readable answer."""
+def _ask(name, prompt, runner, parse, *, model=None):
+    """One model call, parsed with `parse`; JudgeUnavailable on every path that yields no readable answer.
+    `model` names the tier to launch; the default is unchanged (the statement judge's own tier)."""
     if runner is None:
         judge_ledger.decided(name, stage="no_runner", verdict=False, reason="judge given no runner (fail-open)",
                              threshold=_JUDGE_TIMEOUT_S)
@@ -405,7 +411,7 @@ def _ask(name, prompt, runner, parse):
     judge_ledger.set_current_judge(name)
     start = time.monotonic()
     try:
-        argv = host_llm.build_launch_argv(HOST_CLAUDE, _JUDGE_MODEL, lean=False, structured_output=True)
+        argv = host_llm.build_launch_argv(HOST_CLAUDE, model or _JUDGE_MODEL, lean=False, structured_output=True)
         result = runner(argv, timeout=_JUDGE_TIMEOUT_S, stdin=prompt)
     except Exception as exc:
         _record_call(name, verdict=False, reason="judge raised (fail-open)",

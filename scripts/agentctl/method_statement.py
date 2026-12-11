@@ -40,6 +40,13 @@ NEITHER = "neither"
 COULD_NOT_READ = "could_not_read"
 VERDICTS = (METHOD, HOW_BUILT, NEITHER, COULD_NOT_READ)
 
+# The whole-text judge (judge_text) reads one text all at once rather than statement by statement: it
+# stops only on a text that never names its result, or one it could not read, and reports every
+# method/how-built remark inside a text that still names its result instead of stopping on it.
+RESULT_NAMED = "result_named"
+NO_RESULT = "no_result"
+WHOLE_VERDICTS = (RESULT_NAMED, NO_RESULT, COULD_NOT_READ)
+
 CUSTOMER_SIDE = "customer_side"
 EXECUTOR_SIDE = "executor_side"
 QUESTION = "question"
@@ -107,6 +114,22 @@ _SITE_BLOCK = (
 )
 _STAGE_LABEL = re.compile(r"^stage (\d+) ")
 
+_WHOLE_PROMPT = (
+    "You judge one whole text of the work against a rule, reading it all at once rather than statement "
+    'by statement. Answer with one JSON object {{"verdict": "result_named" | "no_result" | '
+    '"could_not_read", "reason": "<one sentence>", "remarks": [{{"quote": "<a short quote copied '
+    'verbatim from the text>", "verdict": "method" | "how_built", "reason": "<one sentence>"}}]}} and '
+    "nothing else. `no_result` is for a text that, taken as a whole, never names the result it wants; a "
+    "text that still names its result even while part of it also reads as a method or a how-built "
+    "statement is `result_named`, and that part is a remark instead, never a stop by itself. "
+    "`could_not_read` is for a text you cannot read at all.\n\n{rule}\n\nThe text stands in the place "
+    "`{place}`.\n\n{conditions_block}{site_block}Text:\n{text}\n"
+)
+_CONDITIONS_BLOCK = (
+    "Conditions kept beside the text, given only as context and never judged as part of it:\n"
+    "<<<\n{conditions}\n>>>\n\n"
+)
+
 
 @dataclass(frozen=True)
 class Statement:
@@ -120,6 +143,18 @@ class Finding:
     label: str
     place: str
     verdict: str
+    reason: str
+
+
+@dataclass(frozen=True)
+class Remark:
+    """A method or how-built statement judge_text found inside a whole text that still names its
+    result: a report beside the verdict, never a stop (`is_defect`/`defect_line` are for a `Finding`,
+    never a `Remark` — a remark is never a defect)."""
+    label: str
+    place: str
+    verdict: str
+    quote: str
     reason: str
 
 
@@ -188,9 +223,83 @@ def judge(text: str, place: str, *, site: str = "", runner=None, cache=None) -> 
     return reply
 
 
+def _whole_inputs_text(text: str, place: str, conditions: str, site: str = "") -> str:
+    """Everything a stored whole-text verdict rests on: the judged text, where it stands, the
+    conditions read beside it, the rule, the prompt wrapper and the stronger model tier."""
+    inputs = {"whole": True, "text": text, "place": place, "conditions": conditions, "rule": RULE_TEXT,
+              "prompt": _WHOLE_PROMPT, "model": GJ._WHOLE_JUDGE_MODEL}
+    if site:
+        inputs.update(site=site, site_block=_SITE_BLOCK)
+    return json.dumps(inputs, sort_keys=True)
+
+
+def _whole_prompt(text: str, place: str, conditions: str, site: str) -> str:
+    return _WHOLE_PROMPT.format(
+        rule=RULE_TEXT, place=place, text=text,
+        conditions_block=_CONDITIONS_BLOCK.format(conditions=conditions) if conditions else "",
+        site_block=_SITE_BLOCK.format(site=site) if site else "")
+
+
+def _parse_whole_reply(text: str) -> dict:
+    obj = GJ._reply_object(text)
+    verdict = obj.get("verdict")
+    if verdict not in WHOLE_VERDICTS:
+        raise ValueError(f"verdict {verdict!r} is not one of {', '.join(WHOLE_VERDICTS)}")
+    remarks_in = obj.get("remarks") if obj.get("remarks") is not None else []
+    if not isinstance(remarks_in, list):
+        raise ValueError(f"remarks {remarks_in!r} is not a list")
+    remarks = []
+    for r in remarks_in:
+        if not isinstance(r, dict):
+            raise ValueError(f"remark {r!r} is not an object")
+        rverdict = r.get("verdict")
+        if rverdict not in (METHOD, HOW_BUILT):
+            raise ValueError(f"remark verdict {rverdict!r} is not one of {METHOD}, {HOW_BUILT}")
+        remarks.append({"quote": str(r.get("quote", "")), "verdict": rverdict,
+                         "reason": str(r.get("reason", ""))})
+    return {"verdict": verdict, "reason": str(obj.get("reason", "")), "remarks": remarks}
+
+
+def _verified_remarks(remarks: list, text: str) -> list:
+    """Only the remarks whose quote is actually in the judged text: a claimed quote that is not there
+    is dropped, never trusted."""
+    return [r for r in remarks if r.get("quote") and r["quote"] in text]
+
+
+def judge_text(text: str, place: str, *, conditions: str = "", site: str = "", runner=None,
+               cache=None) -> dict:
+    """The verdict on a whole text, read all at once rather than statement by statement:
+    `{"verdict", "reason", "remarks"}`. `verdict` is `result_named` unless the text, taken as a whole,
+    never names its result (`no_result`) or the judge could not read it (`could_not_read`, a defect
+    wherever a statement is judged and never cached). `remarks` holds every method/how-built statement
+    found inside a text that still names its result: a report beside the verdict, not a second stop.
+    `conditions` is read beside the text as context and never judged as part of it, the same as `site`.
+    A remark whose quote is not actually in the text is dropped. Read on a tier stronger than the
+    per-statement judge (`judge`), and cached by the digest of every input the verdict rests on."""
+    site = site[:SITE_MAX_CHARS] if (site or "").strip() else ""
+    inputs = _whole_inputs_text(text, place, conditions, site)
+    digest = hashlib.sha256(inputs.encode("utf-8")).hexdigest()
+    cached = GJ._cache_read(cache, digest, inputs)
+    if cached is not None:
+        return {"verdict": cached["verdict"], "reason": cached.get("reason", ""),
+                "remarks": cached.get("remarks", [])}
+    run = runner if runner is not None else default_runner()
+    try:
+        reply = GJ._ask(JUDGE_NAME, _whole_prompt(text, place, conditions, site), run, _parse_whole_reply,
+                        model=GJ._WHOLE_JUDGE_MODEL)
+    except GJ.JudgeUnavailable as exc:
+        return {"verdict": COULD_NOT_READ, "reason": str(exc), "remarks": []}
+    reply = {**reply, "remarks": _verified_remarks(reply["remarks"], text)}
+    if reply["verdict"] != COULD_NOT_READ:
+        GJ._cache_write(cache, digest, {"status": "ok", "digest": digest, "inputs": inputs, **reply})
+    return reply
+
+
 def is_defect(verdict: str, place: str) -> bool:
     if verdict == COULD_NOT_READ:
         return place != SUB_PLAN
+    if verdict == NO_RESULT:
+        return True
     return verdict in DEFECT_VERDICTS.get(place, frozenset())
 
 
@@ -232,6 +341,26 @@ def site_defects(statements, *, runner=None, stop_on_unread=False) -> list[Findi
     return defects(statements, runner=runner, cache=cache_dir(), stop_on_unread=stop_on_unread)
 
 
+def whole_site_finding(label: str, place: str, text: str, *, conditions: str = "", runner=None,
+                       cache=None) -> tuple[Finding | None, list[Remark]]:
+    """judge_text on `text` at `place`: `(finding, remarks)`. `finding` is None unless the text, read
+    as a whole, never names its result or could not be read — the only two ways a whole text stops;
+    `remarks` reports every method/how-built statement found inside a text that does name its result,
+    a report beside the verdict and never a second stop. Empty `text` is not judged."""
+    if not (text or "").strip():
+        return None, []
+    reply = judge_text(text, place, conditions=conditions, runner=runner, cache=cache)
+    if reply["verdict"] != RESULT_NAMED:
+        return Finding(label, place, reply["verdict"], reply["reason"]), []
+    return None, [Remark(label, place, r["verdict"], r["quote"], r["reason"]) for r in reply["remarks"]]
+
+
+def site_whole_finding(label: str, place: str, text: str, *, conditions: str = "",
+                       runner=None) -> tuple[Finding | None, list[Remark]]:
+    """`whole_site_finding`, as every production site asks for it: judged through the digest cache."""
+    return whole_site_finding(label, place, text, conditions=conditions, runner=runner, cache=cache_dir())
+
+
 _UNREAD_ADVICE = {
     CUSTOMER_SIDE: "repeat the order review",
     EXECUTOR_SIDE: "repeat the order review or the executor revision",
@@ -260,6 +389,8 @@ def _advice(finding: Finding) -> str:
 def defect_line(finding: Finding) -> str:
     if finding.verdict == COULD_NOT_READ:
         what = "the method-statement judge could not read it"
+    elif finding.verdict == NO_RESULT:
+        what = "it never names the result"
     elif finding.verdict == METHOD:
         what = "it states a method"
     else:
@@ -267,6 +398,16 @@ def defect_line(finding: Finding) -> str:
     where = finding.place.replace("_", " ")
     return (f"{finding.label} ({where}): {what}" + (f" — {finding.reason}" if finding.reason else "")
             + f"; {_advice(finding)}")
+
+
+def remark_line(remark: Remark) -> str:
+    """One line reporting a `Remark`: a method or how-built statement judge_text found inside a text
+    that still names its result, beside the verdict rather than a stop."""
+    what = "it states a method" if remark.verdict == METHOD else "it states how the product is built"
+    where = remark.place.replace("_", " ")
+    quote = f' — "{remark.quote}"' if remark.quote else ""
+    reason = f" — {remark.reason}" if remark.reason else ""
+    return f"{remark.label} ({where}): {what}{quote}{reason}"
 
 
 # --- the statements of each place ------------------------------------------------------------------
@@ -356,3 +497,37 @@ def plan_statements(doc, stages=None) -> list[Statement]:
         if stages is None or stage.index in stages:
             out.extend(description_statements(doc, stage.index))
     return out
+
+
+# --- the whole text of each place, for judge_text ---------------------------------------------------
+
+
+def _join_statements_text(statements: list[Statement]) -> str:
+    """One whole text for judge_text, joined from statements' own text, each labelled by its field so
+    the judge can place what it finds; a blank statement contributes nothing."""
+    parts = [f"{s.label}: {s.text}" for s in statements if (s.text or "").strip()]
+    return "\n\n".join(parts)
+
+
+def order_whole_text(order, condition_decisions=()) -> str:
+    """The customer side of a new-form order, joined into one whole text for judge_text. An old-form
+    order has none."""
+    return _join_statements_text(
+        [s for s in order_statements(order, condition_decisions) if s.place == CUSTOMER_SIDE])
+
+
+def _stage_whole_text(doc, stage_index: int, place: str) -> str:
+    """A stage's prose fields at `place` (brief or stage_description), joined into one whole text for
+    judge_text. Empty for a missing stage or a plan on an order in the old form, which is not judged."""
+    if not plan_mod.is_two_sided(doc.meta.order):
+        return ""
+    stage = next((s for s in doc.stages if s.index == stage_index), None)
+    return "" if stage is None else _join_statements_text(stage_statements(stage, place))
+
+
+def description_whole_text(doc, stage_index: int) -> str:
+    return _stage_whole_text(doc, stage_index, STAGE_DESCRIPTION)
+
+
+def brief_whole_text(doc, stage_index: int) -> str:
+    return _stage_whole_text(doc, stage_index, BRIEF)
