@@ -322,7 +322,7 @@ def whole_collect(kind: str, archive_dir, exclude_tasks=None, max_chars: int | N
         if total_chars > max_chars:
             long_count += 1
             continue
-        rows.append({"task": task, "source": task, **candidate})
+        rows.append({"id": task, "task": task, "source": task, **candidate})
     counts = {"collected": len(rows), "skipped": skipped, "excluded": excluded_count, "too_long": long_count}
     return rows, counts
 
@@ -339,6 +339,155 @@ def cmd_whole_collect(args, runner, out) -> int:
     _write_digest_line(args.digest_file, name, sha256_file(Path(args.out)))
     print(f"collected {len(rows)} into {args.out} (skipped {counts['skipped']}, excluded {counts['excluded']}, "
           f"too long {counts['too_long']})", file=out)
+    return 0
+
+
+# --- whole texts: build ------------------------------------------------------------------------------
+
+
+WHOLE_LINE_KIND = {"orders": "orders", "stage-descriptions": "stage-briefs"}
+WHOLE_PLANT_LABELS = ("planted-method", "planted-how-built")
+WHOLE_REAL_LABEL = "real"
+_OLD_ORDER_PLANTABLE = ("goal", "done_criterion")
+_STAGE_PLANTABLE_SUFFIXES = (" title", " result", " done criterion", " observation")
+
+
+def _from_set_order_rows(rows: list[dict]) -> list[dict]:
+    by_source: dict = {}
+    for row in rows:
+        if row.get("side") != "customer":
+            continue
+        by_source.setdefault(row.get("source"), []).append(row)
+    out = []
+    for source in sorted(by_source):
+        fields = {(row.get("field") or row["id"]): row.get("text", "") for row in by_source[source]}
+        out.append({"id": source, "task": source, "source": source, "fields": fields, "conditions": ""})
+    return out
+
+
+def _from_set_stage_rows(rows: list[dict]) -> list[dict]:
+    by_group: dict = {}
+    for row in rows:
+        field = row.get("field") or ""
+        if SUB_PLAN_FIELD.match(field):
+            continue
+        m = STAGE_FIELD.match(field)
+        if not m:
+            continue
+        by_group.setdefault((row.get("source"), m.group(1)), []).append(row)
+    out = []
+    for source, stage_no in sorted(by_group):
+        group = by_group[(source, stage_no)]
+        fields = {row["field"]: row.get("text", "") for row in group}
+        task = f"{source} stage {stage_no}"
+        out.append({"id": task, "task": task, "source": source, "fields": fields, "conditions": ""})
+    return out
+
+
+def whole_build_from_set(kind: str, set_path) -> list[dict]:
+    """A candidate per site (an orders row's source among its customer-side rows; a stage-briefs row's
+    source and stage, its sub-plan rows left out), joining that site's rows' texts into one `fields`
+    dict keyed by their own field name — the same site key `site_text` reads a statement beside."""
+    rows = _line_rows(set_path, WHOLE_LINE_KIND[kind])
+    return _from_set_order_rows(rows) if kind == "orders" else _from_set_stage_rows(rows)
+
+
+def _plantable_fields(kind: str, fields: dict) -> list[str]:
+    if kind == "stage-descriptions":
+        return sorted(f for f in fields if f.endswith(_STAGE_PLANTABLE_SUFFIXES))
+    old_form = [k for k in fields if k in _OLD_ORDER_PLANTABLE or k.startswith("requirement_")]
+    return sorted(old_form) if old_form else sorted(fields)
+
+
+def _pool_rows(kind: str, pool_paths, pool_exclude) -> dict:
+    excluded = set()
+    if pool_exclude:
+        excluded.update(line.strip() for line in Path(pool_exclude).read_text(encoding="utf-8").splitlines())
+    excluded.discard("")
+    pools: dict = {method_statement.METHOD: [], method_statement.HOW_BUILT: []}
+    for path in pool_paths or ():
+        for row in _line_rows(path, WHOLE_LINE_KIND[kind]):
+            item = _line_item(path, row)
+            if item["id"] in excluded:
+                continue
+            if item["label"] in pools:
+                pools[item["label"]].append(item["text"])
+    return pools
+
+
+_PLANT_KIND_LABEL = {"planted-method": method_statement.METHOD, "planted-how-built": method_statement.HOW_BUILT}
+
+
+def _draw_whole_build(kind: str, candidates: list[dict], real_n: int, planted_n: int,
+                       pools: dict, seed: int) -> list[dict]:
+    if len(candidates) < real_n + planted_n:
+        raise Unmet(f"{len(candidates)} candidates, fewer than {real_n} real + {planted_n} planted")
+    rng = _rng("whole-build-draw", [c["id"] for c in candidates], real_n, planted_n, seed)
+    order = list(range(len(candidates)))
+    rng.shuffle(order)
+    real_idx, planted_idx = order[:real_n], order[real_n:real_n + planted_n]
+    half = (planted_n + 1) // 2
+    plant_labels = [WHOLE_PLANT_LABELS[0]] * half + [WHOLE_PLANT_LABELS[1]] * (planted_n - half)
+    out = [{**candidates[i], "kind": WHOLE_REAL_LABEL} for i in real_idx]
+    for i, label in zip(planted_idx, plant_labels):
+        row = candidates[i]
+        eligible = _plantable_fields(kind, row["fields"])
+        if not eligible:
+            raise Unmet(f"{row['id']}: no plantable field for --kind {kind}")
+        pool = pools.get(_PLANT_KIND_LABEL[label]) or []
+        if not pool:
+            raise Unmet(f"no pool text labelled {_PLANT_KIND_LABEL[label]} to plant")
+        fields = dict(row["fields"])
+        fields[rng.choice(eligible)] = rng.choice(pool)
+        out.append({**row, "fields": fields, "kind": label})
+    return out
+
+
+def cmd_whole_build(args, runner, out) -> int:
+    if args.from_set:
+        if args.candidates or args.real is not None or args.planted is not None or args.verify:
+            raise Usage("--from-set does not take --candidates/--real/--planted/--verify")
+        if not (args.out and args.digest_file):
+            raise Usage("whole-build --from-set needs --out and --digest-file")
+        rows = whole_build_from_set(args.kind, args.from_set)
+        if not rows:
+            raise Unmet(f"{args.from_set}: no sites joined for --kind {args.kind}")
+        name = Path(args.out).name
+        if name in _digest_map(args.digest_file, missing_ok=True):
+            raise Unmet(f"{args.digest_file} already has a line for {name}: a join is made once")
+        text = "".join(json.dumps(r, ensure_ascii=False, sort_keys=True) + "\n" for r in rows)
+        Path(args.out).write_text(text, encoding="utf-8")
+        _write_digest_line(args.digest_file, name, sha256_file(Path(args.out)))
+        print(f"joined {len(rows)} sites from {args.from_set} into {args.out}", file=out)
+        return 0
+
+    if not args.candidates:
+        raise Usage("whole-build needs --from-set, or --candidates with --real/--planted/--seed")
+    if args.real is None or args.planted is None or args.seed is None:
+        raise Usage("whole-build --candidates needs --real, --planted and --seed")
+    if args.verify and (args.out or args.digest_file):
+        raise Usage("--verify takes the place of --out and --digest-file")
+    if not args.verify and not (args.out and args.digest_file):
+        raise Usage("whole-build --candidates needs --out and --digest-file, or --verify")
+    candidates = _json_lines(args.candidates)
+    pools = _pool_rows(args.kind, args.pool, args.pool_exclude)
+    built = _draw_whole_build(args.kind, candidates, args.real, args.planted, pools, args.seed)
+    text = "".join(json.dumps(r, ensure_ascii=False, sort_keys=True) + "\n" for r in built)
+    if args.verify:
+        try:
+            same = Path(args.verify).read_text(encoding="utf-8") == text
+        except OSError as exc:
+            raise Usage(f"cannot read {args.verify}: {exc}") from exc
+        if not same:
+            raise Unmet(f"{args.verify} is not the draw of these arguments")
+        print(f"verified: {args.verify} is the draw", file=out)
+        return 0
+    name = Path(args.out).name
+    if name in _digest_map(args.digest_file, missing_ok=True):
+        raise Unmet(f"{args.digest_file} already has a line for {name}: a set is built once")
+    Path(args.out).write_text(text, encoding="utf-8")
+    _write_digest_line(args.digest_file, name, sha256_file(Path(args.out)))
+    print(f"built {len(built)} ({args.real} real, {args.planted} planted) into {args.out}", file=out)
     return 0
 
 
@@ -1037,6 +1186,18 @@ def build_parser() -> argparse.ArgumentParser:
     for option in ("--site-set", "--rule-rev", "--samples-digest-file", "--out-set", "--out-results",
                    "--set-digest-file"):
         adj.add_argument(option, required=True)
+    build = sub.add_parser("whole-build", help="a candidates file from a site-key join, or a seeded planted set")
+    build.add_argument("--kind", required=True, choices=WHOLE_KINDS)
+    build.add_argument("--from-set")
+    build.add_argument("--candidates")
+    build.add_argument("--real", type=int)
+    build.add_argument("--planted", type=int)
+    build.add_argument("--pool", action="append")
+    build.add_argument("--pool-exclude")
+    build.add_argument("--seed", type=int)
+    build.add_argument("--out")
+    build.add_argument("--digest-file")
+    build.add_argument("--verify")
     collect = sub.add_parser("whole-collect", help="one candidate whole text per task, from an archive")
     collect.add_argument("--kind", required=True, choices=WHOLE_KINDS)
     collect.add_argument("--archive", required=True)
@@ -1065,7 +1226,7 @@ def build_parser() -> argparse.ArgumentParser:
 
 
 COMMANDS = {"run": cmd_run, "check": cmd_check, "sample": cmd_sample, "items": cmd_items,
-            "adjudicate": cmd_adjudicate, "whole-collect": cmd_whole_collect}
+            "adjudicate": cmd_adjudicate, "whole-collect": cmd_whole_collect, "whole-build": cmd_whole_build}
 
 
 def main(argv=None, *, runner=None, out=None) -> int:

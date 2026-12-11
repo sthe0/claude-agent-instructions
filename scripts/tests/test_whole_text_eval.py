@@ -183,3 +183,134 @@ def test_whole_collect_new_form_order_equals_engine_text(ev, tmp_path):
     order = plan_mod._parse_order(raw["meta"]["order"])
     expected = {s.label: s.text for s in M.order_statements(order, ()) if s.place == M.CUSTOMER_SIDE}
     assert rows[0]["fields"] == expected
+
+
+def _write_lines(path: Path, rows: list[dict]) -> Path:
+    path.write_text("".join(json.dumps(r, ensure_ascii=False) + "\n" for r in rows), encoding="utf-8")
+    return path
+
+
+def _order_line_rows() -> list[dict]:
+    return [
+        {"id": "o1", "source": "s1", "text": "the goal", "label": "neither", "reason": "", "side": "customer",
+         "field": "goal"},
+        {"id": "o2", "source": "s1", "text": "the criterion", "label": "neither", "reason": "", "side": "customer",
+         "field": "done_criterion"},
+        {"id": "o3", "source": "s1", "text": "executor only", "label": "neither", "reason": "", "side": "executor",
+         "field": "requirement_1"},
+        {"id": "o4", "source": "s2", "text": "other goal", "label": "neither", "reason": "", "side": "customer",
+         "field": "goal"},
+    ]
+
+
+def _stage_line_rows() -> list[dict]:
+    return [
+        {"id": "b1", "source": "s1", "text": "title two", "label": "neither", "reason": "",
+         "side": "stage_description", "field": "stage 2 title"},
+        {"id": "b2", "source": "s1", "text": "result two", "label": "neither", "reason": "",
+         "side": "stage_description", "field": "stage 2 result"},
+        {"id": "b3", "source": "s1", "text": "procedure two", "label": "method", "reason": "",
+         "side": "stage_description", "field": "stage 2 means"},
+        {"id": "b4", "source": "s1", "text": "title three", "label": "neither", "reason": "",
+         "side": "stage_description", "field": "stage 3 title"},
+    ]
+
+
+def test_whole_build_from_set_joins_by_site_key(ev, tmp_path):
+    set_path = _write_lines(tmp_path / "orders.jsonl", _order_line_rows())
+    out, digest = tmp_path / "cands.jsonl", tmp_path / "sets.sha256"
+    code, text = _main(ev, ["whole-build", "--kind", "orders", "--from-set", set_path, "--out", out,
+                            "--digest-file", digest])
+    assert code == 0, text
+    built_by_source = {r["source"]: r for r in _lines(out)}
+    assert set(built_by_source) == {"s1", "s2"}
+    assert built_by_source["s1"]["fields"] == {"goal": "the goal", "done_criterion": "the criterion"}
+    assert built_by_source["s2"]["fields"] == {"goal": "other goal"}
+
+    set_path2 = _write_lines(tmp_path / "stage.jsonl", _stage_line_rows())
+    out2, digest2 = tmp_path / "cands2.jsonl", tmp_path / "sets2.sha256"
+    code, text = _main(ev, ["whole-build", "--kind", "stage-descriptions", "--from-set", set_path2, "--out", out2,
+                            "--digest-file", digest2])
+    assert code == 0, text
+    built_by_task = {r["task"]: r for r in _lines(out2)}
+    assert set(built_by_task) == {"s1 stage 2", "s1 stage 3"}
+    assert built_by_task["s1 stage 2"]["fields"] == {"stage 2 title": "title two", "stage 2 result": "result two"}
+    assert built_by_task["s1 stage 3"]["fields"] == {"stage 3 title": "title three"}
+
+
+def _candidates_file(tmp_path: Path, n: int, name: str = "candidates.jsonl") -> Path:
+    rows = []
+    for i in range(n):
+        task = f"T{i}"
+        fields = {"goal": f"goal {i}", "done_criterion": f"criterion {i}", "requirement_1": f"req {i}"}
+        rows.append({"id": task, "task": task, "source": task, "fields": fields, "conditions": ""})
+    return _write_lines(tmp_path / name, rows)
+
+
+def _pool_file(tmp_path: Path, name: str, label: str, texts: list[str]) -> Path:
+    rows = [{"id": f"{name}-{i}", "source": "p", "text": t, "label": label, "reason": "", "side": "customer",
+             "field": "goal"} for i, t in enumerate(texts)]
+    return _write_lines(tmp_path / name, rows)
+
+
+def test_whole_build_is_deterministic_and_verifies(ev, tmp_path):
+    candidates = _candidates_file(tmp_path, 6)
+    pool_method = _pool_file(tmp_path, "pool_method.jsonl", "method", ["inserted method text"])
+    pool_how = _pool_file(tmp_path, "pool_how.jsonl", "how-built", ["inserted how-built text"])
+    out, digest = tmp_path / "set.jsonl", tmp_path / "sets.sha256"
+    base_argv = ["whole-build", "--kind", "orders", "--candidates", candidates, "--real", "2", "--planted", "2",
+                 "--pool", pool_method, "--pool", pool_how, "--seed", "7"]
+    code, text = _main(ev, [*base_argv, "--out", out, "--digest-file", digest])
+    assert code == 0, text
+
+    code, text = _main(ev, [*base_argv, "--verify", out])
+    assert code == 0, text
+
+    mismatch_argv = ["whole-build", "--kind", "orders", "--candidates", candidates, "--real", "2", "--planted", "2",
+                      "--pool", pool_method, "--pool", pool_how, "--seed", "8", "--verify", out]
+    code, text = _main(ev, mismatch_argv)
+    assert code == 1, text
+
+
+def test_whole_build_planted_replaces_result_fields_only(ev, tmp_path):
+    candidates = _candidates_file(tmp_path, 6)
+    original = {r["id"]: r for r in _lines(candidates)}
+    pool_method = _pool_file(tmp_path, "pool_method.jsonl", "method", ["inserted method text"])
+    pool_how = _pool_file(tmp_path, "pool_how.jsonl", "how-built", ["inserted how-built text"])
+    out, digest = tmp_path / "set.jsonl", tmp_path / "sets.sha256"
+    code, text = _main(ev, ["whole-build", "--kind", "orders", "--candidates", candidates, "--real", "2",
+                            "--planted", "2", "--pool", pool_method, "--pool", pool_how, "--seed", "3",
+                            "--out", out, "--digest-file", digest])
+    assert code == 0, text
+    built = _lines(out)
+    planted = [r for r in built if r["kind"] != "real"]
+    assert len(planted) == 2
+    assert {r["kind"] for r in planted} == set(ev.WHOLE_PLANT_LABELS)
+    for row in planted:
+        orig = original[row["id"]]
+        assert set(row["fields"]) == set(orig["fields"])
+        changed = [k for k in row["fields"] if row["fields"][k] != orig["fields"][k]]
+        assert changed, row
+        assert len(changed) == 1
+        assert row["conditions"] == orig["conditions"]
+
+
+def test_whole_build_refusals(ev, tmp_path):
+    candidates = _candidates_file(tmp_path, 3)
+    pool_method = _pool_file(tmp_path, "pool_method.jsonl", "method", ["x"])
+    pool_how = _pool_file(tmp_path, "pool_how.jsonl", "how-built", ["y"])
+    out, digest = tmp_path / "set.jsonl", tmp_path / "sets.sha256"
+    code, text = _main(ev, ["whole-build", "--kind", "orders", "--candidates", candidates, "--real", "2",
+                            "--planted", "2", "--pool", pool_method, "--pool", pool_how, "--seed", "1",
+                            "--out", out, "--digest-file", digest])
+    assert code == 1, text
+
+    out2 = tmp_path / "set2.jsonl"
+    code, text = _main(ev, ["whole-build", "--kind", "orders", "--candidates", candidates, "--real", "1",
+                            "--planted", "1", "--pool", pool_method, "--pool", pool_how, "--seed", "1",
+                            "--out", out2, "--digest-file", digest])
+    assert code == 0, text
+    code, text = _main(ev, ["whole-build", "--kind", "orders", "--candidates", candidates, "--real", "1",
+                            "--planted", "1", "--pool", pool_method, "--pool", pool_how, "--seed", "2",
+                            "--out", out2, "--digest-file", digest])
+    assert code == 1, text
