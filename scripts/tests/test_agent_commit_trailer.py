@@ -91,7 +91,24 @@ def test_trailers_stamp_the_plan_task_id(monkeypatch, tmp_path):
         "Agent-Session: sess-plan", "Agent-Task: t", "Task: order-x",
     ]
     _write_state(tmp_path, "sess-empty", {"task_id": "t", "plan_task_id": ""})
-    assert trailer_mod.trailers(session_id="sess-empty") == ["Agent-Session: sess-empty", "Agent-Task: t"]
+    assert trailer_mod.trailers(session_id="sess-empty") == ["Agent-Session: " "sess-empty", "Agent-Task: t"]
+    # The plan-task line goes through the same org-neutral publish gate as
+    # Agent-Task: the neutralizer (_publish_task) is consulted for the Task
+    # trailer too. Spy on it rather than depending on the machine's rulesets
+    # (a bare tmp CLAUDE_CONFIG_DIR discovers no ruleset, so raw passthrough
+    # would also pass a naive value check).
+    seen: list[str] = []
+    orig_publish = trailer_mod._publish_task
+
+    def spy(task: str) -> str:
+        seen.append(task)
+        return orig_publish(task)
+
+    monkeypatch.setattr(trailer_mod, "_publish_task", spy)
+    _write_state(tmp_path, "sess-internal", {"task_id": "t", "plan_task_id": "plan-order-x"})
+    trailers = trailer_mod.trailers(session_id="sess-internal")
+    assert trailers == ["Agent-Session: sess-internal", "Agent-Task: t", "Task: plan-order-x"]
+    assert seen[-1] == "plan-order-x", "the Task trailer must pass through the neutralizer"
 
 
 def test_malformed_state_file_yields_no_trailers(monkeypatch, tmp_path):

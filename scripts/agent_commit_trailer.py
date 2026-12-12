@@ -94,7 +94,7 @@ def trailers(session_id: "str | None" = None) -> "list[str]":
         lines.append(f"Agent-Task: {_publish_task(task)}")
     plan_task = data.get("plan_task_id")
     if isinstance(plan_task, str) and plan_task:
-        lines.append(f"Task: {plan_task}")
+        lines.append(f"Task: {_publish_task(plan_task)}")
     return lines
 
 
