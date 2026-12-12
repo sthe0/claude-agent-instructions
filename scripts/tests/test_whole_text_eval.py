@@ -271,6 +271,47 @@ def test_whole_build_from_set_joins_by_site_key(ev, tmp_path):
     assert built_by_task["s1 stage 3"]["fields"] == {"stage 3 title": "title three"}
 
 
+def test_whole_build_from_set_keeps_every_statement_of_a_field_and_the_free_briefs(ev, tmp_path):
+    order_rows = [
+        {"id": "o1", "source": "s1", "text": "First sentence.", "label": "neither", "reason": "",
+         "side": "customer", "field": "goal"},
+        {"id": "o2", "source": "s1", "text": "The criterion.", "label": "neither", "reason": "",
+         "side": "customer", "field": "done_criterion"},
+        {"id": "o3", "source": "s1", "text": "Second sentence.", "label": "method", "reason": "",
+         "side": "customer", "field": "goal"},
+    ]
+    out, digest = tmp_path / "cands.jsonl", tmp_path / "sets.sha256"
+    code, text = _main(ev, ["whole-build", "--kind", "orders", "--from-set",
+                            _write_lines(tmp_path / "orders.jsonl", order_rows), "--out", out,
+                            "--digest-file", digest])
+    assert code == 0, text
+    (built,) = _lines(out)
+    assert built["fields"] == {"goal": "First sentence. Second sentence.", "done_criterion": "The criterion."}
+    assert built["field_order"] == ["goal", "done_criterion"]
+
+    stage_rows = [
+        {"id": "b1", "source": "s1", "text": "Result one.", "label": "neither", "reason": "", "side": "parent",
+         "field": "stage 1 result", "kind": "plan"},
+        {"id": "b2", "source": "s1", "text": "Result two.", "label": "how-built", "reason": "", "side": "parent",
+         "field": "stage 1 result", "kind": "plan"},
+        {"id": "b3", "source": "s2.brief", "text": "Brief one.", "label": "neither", "reason": "",
+         "side": "parent", "field": "brief", "kind": "brief"},
+        {"id": "b4", "source": "s2.brief", "text": "Brief two.", "label": "method", "reason": "",
+         "side": "parent", "field": "brief", "kind": "brief"},
+        {"id": "b5", "source": "s3", "text": "No stage, no brief.", "label": "neither", "reason": "",
+         "side": "parent", "field": "note", "kind": "plan"},
+    ]
+    out2, digest2 = tmp_path / "cands2.jsonl", tmp_path / "sets2.sha256"
+    code, text = _main(ev, ["whole-build", "--kind", "stage-descriptions", "--from-set",
+                            _write_lines(tmp_path / "stage.jsonl", stage_rows), "--out", out2,
+                            "--digest-file", digest2])
+    assert code == 0, text
+    built_by_task = {r["task"]: r for r in _lines(out2)}
+    assert set(built_by_task) == {"s1 stage 1", "s2.brief"}
+    assert built_by_task["s1 stage 1"]["fields"] == {"stage 1 result": "Result one. Result two."}
+    assert built_by_task["s2.brief"]["fields"] == {"brief": "Brief one. Brief two."}
+
+
 def _candidates_file(tmp_path: Path, n: int, name: str = "candidates.jsonl") -> Path:
     rows = []
     for i in range(n):

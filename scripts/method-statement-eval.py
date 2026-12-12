@@ -366,6 +366,15 @@ _OLD_ORDER_PLANTABLE = ("goal", "done_criterion")
 _STAGE_PLANTABLE_SUFFIXES = (" title", " result", " done criterion", " observation")
 
 
+def _joined_fields(rows: list[dict]) -> dict:
+    """The rows' texts by field, in the rows' order. A set holds a field as several rows, one per
+    statement, so the statements of one field are joined and none replaces another."""
+    parts: dict = {}
+    for row in rows:
+        parts.setdefault(row.get("field") or row["id"], []).append(row.get("text", ""))
+    return {field: " ".join(texts) for field, texts in parts.items()}
+
+
 def _from_set_order_rows(rows: list[dict]) -> list[dict]:
     by_source: dict = {}
     for row in rows:
@@ -374,7 +383,7 @@ def _from_set_order_rows(rows: list[dict]) -> list[dict]:
         by_source.setdefault(row.get("source"), []).append(row)
     out = []
     for source in sorted(by_source):
-        fields = {(row.get("field") or row["id"]): row.get("text", "") for row in by_source[source]}
+        fields = _joined_fields(by_source[source])
         out.append(_ordered({"id": source, "task": source, "source": source, "fields": fields, "conditions": ""}))
     return out
 
@@ -386,22 +395,26 @@ def _from_set_stage_rows(rows: list[dict]) -> list[dict]:
         if SUB_PLAN_FIELD.match(field):
             continue
         m = STAGE_FIELD.match(field)
-        if not m:
+        if m:
+            key = (row.get("source"), f"{row.get('source')} stage {m.group(1)}")
+        elif row.get("kind") == "brief":
+            key = (row.get("source"), row.get("source"))
+        else:
             continue
-        by_group.setdefault((row.get("source"), m.group(1)), []).append(row)
+        by_group.setdefault(key, []).append(row)
     out = []
-    for source, stage_no in sorted(by_group):
-        group = by_group[(source, stage_no)]
-        fields = {row["field"]: row.get("text", "") for row in group}
-        task = f"{source} stage {stage_no}"
+    for source, task in sorted(by_group):
+        fields = _joined_fields(by_group[(source, task)])
         out.append(_ordered({"id": task, "task": task, "source": source, "fields": fields, "conditions": ""}))
     return out
 
 
 def whole_build_from_set(kind: str, set_path) -> list[dict]:
     """A candidate per site (an orders row's source among its customer-side rows; a stage-briefs row's
-    source and stage, its sub-plan rows left out), joining that site's rows' texts into one `fields`
-    dict keyed by their own field name — the same site key `site_text` reads a statement beside."""
+    source and stage, its sub-plan rows left out; a free brief's source, read at the place of a stage
+    description), joining that site's rows' texts into one `fields` dict keyed by their own field name,
+    the statements of one field in the set's order — the same site key `site_text` reads a statement
+    beside."""
     rows = _line_rows(set_path, WHOLE_LINE_KIND[kind])
     return _from_set_order_rows(rows) if kind == "orders" else _from_set_stage_rows(rows)
 
