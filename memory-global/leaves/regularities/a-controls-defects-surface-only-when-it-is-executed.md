@@ -6,7 +6,7 @@ schema: regularity/v1
 generality: 2
 induced_from: [2026-07-09-gate-must-execute-what-it-attests, 2026-06-29-agentctl-verify-venue-worktree-needs-substantive-replan, 2026-07-20-stage-verify-command-narrower-than-final-check, 2026-07-01-monitor-self-defeats-verify-its-own-run, 2026-09-03-hygiene-sweep-ownership-check-argument-order-bug, 2026-10-12-stage-control-authoring-interface-mismatch]
 created: 2026-10-27
-last_verified: 2026-10-27
+last_verified: 2026-12-12
 ---
 # A control (verify_command, final_check, CI job, lint rule) is code
 
@@ -31,3 +31,12 @@ A run of controls that were reviewed but not executed before use and whose first
   defect that one read-only execution before `submit_plan` would have surfaced.
 - [[2026-07-20-stage-verify-command-narrower-than-final-check]] — a control whose text looked right
   and whose executed scope was narrower than the final check it was supposed to anticipate.
+- 2026-12-12, the child contour of an internal review-fixes ticket (induced_from entry pending the
+  resolution-batch experience leaf): a `negative_control` frozen as the bare `ya make -tt --test-filter
+  '<nonexistent>'` command — ya make prints an empty counters world with exit 0 on a filter
+  matching no test, so the control was vacuously green and the record-result gate refused it as
+  `control_not_discriminating` only after the stage's work was done. One live probe of the
+  control's exit code before freezing would have surfaced it; the discriminating form pipes the
+  run to a log and greps for the exactly-one-green counters line, whose non-zero exit IS the
+  control's verdict. A flag appended to a script that parses no arguments is the same defect one
+  interface over.
