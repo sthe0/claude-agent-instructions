@@ -427,6 +427,25 @@ def test_whole_run_repeats_count_against_max_calls(ev, tmp_path):
     assert first["stops"] == [True]
     assert second["unread"] == [True]
     assert second["stops"] == [True]
+    # The second item was never asked: the result says so, and a check of it is refused.
+    assert result["unasked"] == 1
+    code, text = _main(ev, ["check", "--kind", "whole-orders", "--results", out, "--min-found", "0",
+                            "--max-flagged", "1", "--min-real", "1", "--min-planted", "0"])
+    assert code == 1, text
+    assert "never asked" in text
+
+
+def test_check_whole_shows_unread_trials_beside_the_shares(ev, tmp_path):
+    results_path = tmp_path / "results.json"
+    results_path.write_text(json.dumps(_whole_result("orders", [
+        {"id": "R0", "kind": "real", "stops": [False, False], "unread": [False, False]},
+        {"id": "P0", "kind": "planted-method", "stops": [True, True], "unread": [False, True]},
+    ])), encoding="utf-8")
+    code, text = _main(ev, ["check", "--kind", "whole-orders", "--results", results_path, "--min-found", "0.5",
+                            "--max-flagged", "0.5", "--min-real", "1", "--min-planted", "1"])
+    assert code == 0, text
+    assert "unread real: 0 of 2 trials" in text
+    assert "unread planted: 1 of 2 trials" in text
 
 
 def test_whole_items_holds_every_stopped_real_text(ev, tmp_path):

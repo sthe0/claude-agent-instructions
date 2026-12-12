@@ -533,6 +533,7 @@ def whole_run(args, runner) -> dict:
               "commit": commit, "runs": args.runs, "max_calls": args.max_calls,
               "frozen_changed": frozen_differ(commit)}
     calls = 0
+    unasked = 0
     readings = []
     for row in candidates:
         text = _whole_text(args.kind, row)
@@ -540,6 +541,7 @@ def whole_run(args, runner) -> dict:
                    "reasons": [], "remarks": []}
         for _ in range(args.runs):
             if calls >= args.max_calls:
+                unasked += 1
                 reading["stops"].append(True)
                 reading["unread"].append(True)
                 reading["reasons"].append("")
@@ -558,6 +560,7 @@ def whole_run(args, runner) -> dict:
             reading["remarks"].append(reply.get("remarks", []))
         readings.append(reading)
     result["calls_used"] = calls
+    result["unasked"] = unasked  # trials the repeat asks left no call for: written as unread, never judged
     result["readings"] = readings
     return result
 
@@ -1255,6 +1258,10 @@ def check_whole(results: dict, args, out: list) -> None:
     if not isinstance(readings, list) or not readings:
         raise Usage("the result holds no readings")
     _whole_runs_floor(readings, args.min_runs)
+    unasked = results.get("unasked", 0)
+    if unasked:
+        raise Unmet(f"{unasked} trial(s) were never asked: the repeat asks used up --max-calls; "
+                    f"run again with room for them")
     reading_labels = {row["id"]: row["label"] for row in _json_lines(args.reading)} if args.reading else {}
     by_id = {r["id"]: r for r in readings}
     kinds = {r["id"]: r.get("kind", WHOLE_REAL_LABEL) for r in readings}
@@ -1277,6 +1284,10 @@ def check_whole(results: dict, args, out: list) -> None:
         out.append(f"found {label}: {share:.3f} of {len(trials)} trials (min {args.min_found})")
         if share < args.min_found:
             problems.append(f"found share of {label} {share:.3f} is below {args.min_found}")
+    for name, ids in (("real", real_ids), ("planted", planted_ids)):
+        marks = [u for i in ids for u in by_id[i].get("unread", [])]
+        out.append(f"unread {name}: {sum(1 for u in marks if u)} of {len(marks)} trials "
+                   f"(counted as stopped for real, as not found for planted)")
     excluded = {i for i in real_ids if reading_labels.get(i) == "unfit"}
     real_trials = [stop for i in real_ids if i not in excluded for stop in by_id[i]["stops"]]
     if not real_trials:
