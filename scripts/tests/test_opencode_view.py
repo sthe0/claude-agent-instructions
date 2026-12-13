@@ -170,3 +170,17 @@ def test_build_refuses_a_directory_that_is_not_a_view(tmp_path):
     with pytest.raises(ValueError):
         module.build(victim, [world.agent_home])
     assert (victim / "keep.txt").is_file()
+
+
+def test_skill_files_finds_a_skill_reached_only_through_a_symlink(tmp_path):
+    spec = importlib.util.spec_from_file_location("opencode_view", ow.VIEW)
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    root = tmp_path / "layer"
+    outside = tmp_path / "outside-skill"
+    (outside).mkdir(parents=True)
+    (outside / "SKILL.md").write_text("SKILL-LINKED\n", encoding="utf-8")
+    (root / "skills").mkdir(parents=True)
+    (root / "skills" / "linked-skill").symlink_to(outside, target_is_directory=True)
+    found = module.skill_files(root)
+    assert found["linked-skill"]["SKILL.md"] == b"SKILL-LINKED\n"

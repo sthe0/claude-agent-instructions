@@ -96,6 +96,25 @@ def entry_text(layer: Path) -> str:
     return "\n".join(parts)
 
 
+def _walk(root: Path, _seen: set[Path] | None = None):
+    """Every path below `root`, including through a symlinked directory: `Path.rglob` does not recurse into
+    one before the `recurse_symlinks` keyword (Python 3.13), and a skill or support file reached only via a
+    symlink (a shared skill vendored into a layer by link, say) must still reach the view. `_seen` guards a
+    symlink cycle by each directory's resolved real path."""
+    seen = _seen if _seen is not None else set()
+    try:
+        resolved = root.resolve()
+    except OSError:
+        return
+    if resolved in seen:
+        return
+    seen.add(resolved)
+    for child in sorted(root.iterdir()):
+        yield child
+        if child.is_dir():
+            yield from _walk(child, seen)
+
+
 def skill_files(layer: Path) -> dict[str, dict[str, bytes]]:
     """Per skill, the bytes of every regular file below it, keyed by the path in the skill. A skill is a
     directory that holds a `SKILL.md`, at any depth below `skills/` (`skills/specializations/<role>` is one),
@@ -105,12 +124,12 @@ def skill_files(layer: Path) -> dict[str, dict[str, bytes]]:
     root = layer / "skills"
     if not root.is_dir():
         return found
-    for marker in sorted(root.rglob("SKILL.md")):
+    for marker in sorted(p for p in _walk(root) if p.name == "SKILL.md"):
         skill = marker.parent
         if SKIPPED_DIRS & set(skill.relative_to(root).parts):
             continue
         files = {}
-        for path in sorted(skill.rglob("*")):
+        for path in sorted(_walk(skill)):
             relative = path.relative_to(skill)
             if (not path.is_file() or SKIPPED_DIRS & set(relative.parts)
                     or path.name.endswith(SKIPPED_SUFFIXES)):
@@ -128,9 +147,9 @@ def support_files(layer: Path) -> dict[str, bytes]:
     root = layer / "skills"
     if not root.is_dir():
         return {}
-    skill_dirs = {marker.parent for marker in root.rglob("SKILL.md")}
+    skill_dirs = {p.parent for p in _walk(root) if p.name == "SKILL.md"}
     found = {}
-    for path in sorted(root.rglob("*")):
+    for path in sorted(_walk(root)):
         relative = path.relative_to(root)
         if (not path.is_file() or SKIPPED_DIRS & set(relative.parts) or path.name.endswith(SKIPPED_SUFFIXES)
                 or skill_dirs & set(path.parents)):
