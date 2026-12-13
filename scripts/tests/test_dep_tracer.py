@@ -928,6 +928,35 @@ def test_load_records_rejects_an_unknown_line_kind(tmp_path):
         dep_tracer.load_records(tmp_path)
 
 
+def test_load_records_want_keeps_only_the_named_tests_and_matches_a_whole_load(tmp_path):
+    (tmp_path / "main.jsonl").write_text(
+        '{"kind": "file", "id": 0, "path": "a.py", "digest": "sha256:aa"}\n'
+        '{"kind": "file", "id": 1, "path": "b.py", "digest": "sha256:bb"}\n'
+        '{"kind": "test", "id": "t::one", "files": [0], "listings": {}, "probes": {}, "always_rerun": []}\n'
+        '{"kind": "test", "id": "t::two", "files": [1], "listings": {}, "probes": {}, "always_rerun": []}\n')
+    whole = dep_tracer.load_records(tmp_path)
+    assert dep_tracer.load_records(tmp_path, want=["t::one"]) == {"t::one": whole["t::one"]}
+    assert dep_tracer.load_records(tmp_path, want=["t::missing"]) == {}
+
+
+def test_load_records_keeps_the_last_line_of_a_test_seen_twice_wanted_or_not(tmp_path):
+    (tmp_path / "main.jsonl").write_text(
+        '{"kind": "file", "id": 0, "path": "a.py", "digest": "sha256:aa"}\n'
+        '{"kind": "test", "id": "t::one", "files": [0], "listings": {}, "probes": {}, "always_rerun": []}\n'
+        '{"kind": "test", "id": "t::one", "files": [], "listings": {}, "probes": {}, "always_rerun": ["git-repo"]}\n')
+    last = {"files": {}, "listings": {}, "probes": {}, "always_rerun": ["git-repo"]}
+    assert dep_tracer.load_records(tmp_path)["t::one"] == last
+    assert dep_tracer.load_records(tmp_path, want=["t::one"])["t::one"] == last
+
+
+def test_load_records_rejects_an_unknown_line_kind_even_when_want_names_other_tests(tmp_path):
+    (tmp_path / "main.jsonl").write_text(
+        '{"kind": "test", "id": "t::one", "files": [], "listings": {}, "probes": {}, "always_rerun": []}\n'
+        '{"kind": "bogus"}\n')
+    with pytest.raises(ValueError, match="unknown record kind"):
+        dep_tracer.load_records(tmp_path, want=["t::one"])
+
+
 SESSION_HOOK_GIT = (
     "import subprocess\n\n\n"
     "def pytest_collection_modifyitems(config, items):\n"

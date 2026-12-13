@@ -186,6 +186,17 @@ def test_rows_naming_the_same_files_share_their_paths_and_digests(store):
     assert max(len(blob) for (blob,) in store._db.execute("SELECT deps FROM result")) < 2000
 
 
+def test_stored_deps_reads_only_the_ids_its_row_names_and_a_missing_id_raises(store, tree):
+    """The coord and digest tables of a long-lived store hold every id ever interned; a row's
+    deps are read by point queries into those tables, never by loading them whole, and a row
+    naming an id the tables do not have is unusable rather than silently short."""
+    store.put(CAND, environment(), {T1: deps_in(tree)})
+    assert store.rows_of(T1)[0]["deps"] == sorted(deps_in(tree))
+    forged = zlib.compress(json.dumps([[10 ** 6, 10 ** 6]]).encode())
+    with pytest.raises(KeyError):
+        store.stored_deps(forged)
+
+
 def test_a_database_of_another_schema_version_is_opened_empty(store, tree):
     store.put(CAND, environment(), {T1: deps_in(tree)})
     store.set_meta("schema", str(rs.SCHEMA_VERSION - 1))

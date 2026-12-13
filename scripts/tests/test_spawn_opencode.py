@@ -509,8 +509,22 @@ def test_spawn_directory_kept_inside_the_harness_root(world):
     assert (directory / "config.json").is_file() and (directory / "extra-rows.toml").is_file()
 
 
+def test_spawn_data_home_is_the_spawns_own_not_the_integrations(tmp_path):
+    """A spawn's `XDG_DATA_HOME` must not be the integration-wide data dir: two spawns (or a spawn and the
+    root launch) opening the same OpenCode session store at once hit `database is locked`."""
+    from lib import opencode_spawn
+
+    integration = tmp_path / "integration"
+    layout = opencode_spawn.spawn_layout("sp-1", integration)
+    assert layout.xdg["XDG_DATA_HOME"] == str(layout.directory / "data")
+    assert layout.xdg["XDG_DATA_HOME"] != str(integration / "data")
+    other = opencode_spawn.spawn_layout("sp-2", integration)
+    assert other.xdg["XDG_DATA_HOME"] != layout.xdg["XDG_DATA_HOME"]
+
+
 def test_spawn_directory_config_deleted_outside_the_harness_root(tmp_path, monkeypatch):
-    """Outside it the per-spawn directory goes, config included: the config may hold a provider block."""
+    """Outside it the per-spawn directory goes, config and data (the session store) included: the config
+    may hold a provider block, and the data directory is this spawn's own, not shared."""
     from lib import opencode_spawn
 
     layout = opencode_spawn.spawn_layout("sp-1", tmp_path / "integration")
@@ -519,9 +533,11 @@ def test_spawn_directory_config_deleted_outside_the_harness_root(tmp_path, monke
     monkeypatch.setattr(opencode_spawn, "in_harness_root", lambda: True)
     opencode_spawn.remove_layout(layout)
     assert layout.config_file.is_file() and layout.gate_log.is_file()
+    assert Path(layout.xdg["XDG_DATA_HOME"]).is_dir()
     monkeypatch.setattr(opencode_spawn, "in_harness_root", lambda: False)
     opencode_spawn.remove_layout(layout)
     assert not layout.directory.exists() and not layout.config_file.exists()
+    assert not Path(layout.xdg["XDG_DATA_HOME"]).exists()
 
 
 def test_skill_text_counts_toward_the_prompt_ceiling(world, monkeypatch, capsys):

@@ -17,6 +17,7 @@ Loaded into every session via `@~/.claude-agent/memory-global/MEMORY.md` import 
 ## Tooling and mechanics
 
 - [Language-reminder hook coverage gap](leaves/language-reminder-hook-coverage-gap.md) — `hook-prompt-reminders.py` language check fires only on `UserPromptSubmit`; a pure tool-only/task-notification continuation turn gets no nudge — verify dialogue language yourself.
+- [Stop-gate turn delimitation blind spot after compaction](leaves/stop-gate-turn-delimitation-compaction-blind-spot.md) — `hook-turn-end-gate.py analyze()` counts compaction-injected synthetic user-text entries as turn openers, so a pre-compaction `Skill` call is invisible and the gate false-blocks once per session; do not re-run the skill — state in the reply that it already ran.
 - [Subagent resume and transcripts](leaves/subagent-resume-and-transcripts.md) — `SendMessage` resume mechanism (needs `CLAUDE_CODE_EXPERIMENTAL_AGENT_TEAMS=1`), transcript layout under `~/.claude/projects/.../subagents/`, subagent auto-compaction, cleanup.
 - [settings.json env precedence](leaves/claude-code-settings-env-precedence.md) — env in settings.json overrides shell env (`env -u` does not help); auth precedence ladder; what to do when an apiKeyHelper isn't enough.
 - [agent_home() env overrides defeat a HOME-only patch in tests](leaves/agent-home-env-overrides-defeat-home-patch-in-tests.md) — CLAUDE_CONFIG_DIR/CLAUDE_AGENT_HOME outrank HOME in config_root.agent_home(), so a test fixture patching only HOME reads the live machine opt-in; pin both env vars.

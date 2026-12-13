@@ -106,8 +106,10 @@ Record format
          "probes": {"scripts/data.txt": "sha256:<hex>", "gone.txt": "absent"}, "always_rerun": ["git-repo"]}
 
     A ``file`` line interns a (path, digest) pair once per worker; a ``test`` line refers to them
-    by id. A test seen twice (a rerun) keeps its last line. ``load_records`` reads a directory
-    back into ``{nodeid: {"files": {path: digest}, "listings": ..., "probes": ..., "always_rerun": [...]}}``.
+    by id. A test seen twice (a rerun) keeps its last line. ``iter_records`` streams the lines
+    (``want`` names the node ids to keep, the rest is parsed and dropped); ``load_records``
+    collects it into ``{nodeid: {"files": {path: digest}, "listings": ..., "probes": ...,
+    "always_rerun": [...]}}``, whole or limited by ``want``.
     To recompute whether a record still holds, apply ``file_digest`` to each ``files`` path,
     ``listing_digest`` to each ``listings`` path and ``probe_digest`` to each ``probes`` path
     (all take an absolute path) and compare with the stored value. Digest values: ``sha256:<hex>``
@@ -984,27 +986,45 @@ def import_closure(roots, search: tuple[str, ...] | None = None, extra=None):
 
 # --- records -----------------------------------------------------------------------------------
 
-def load_records(directory) -> dict[str, dict]:
-    """Read a record directory back: {nodeid: {files, listings, probes, always_rerun}}."""
-    records: dict[str, dict] = {}
+def iter_records(directory, want=None):
+    """Yield ``(nodeid, record)`` per ``test`` line, streaming one record file line by line.
+
+    ``want`` names the node ids the caller needs: a ``test`` line for an id outside it is parsed
+    but not yielded, so a caller needing a few tests never holds the records of the rest. The
+    record files of a full run reach gigabytes, so this is the only reading interface that stays
+    inside a small memory bound; a test seen twice keeps its last line (the caller's dict
+    overwrites, or the caller folds duplicates itself).
+    """
+    wanted = None if want is None else set(want)
     for path in sorted(Path(directory).glob("*.jsonl")):
         interned: dict[int, tuple[str, str]] = {}
-        for line in path.read_text().splitlines():
-            if not line.strip():
-                continue
-            entry = json.loads(line)
-            if entry["kind"] == "file":
-                interned[entry["id"]] = (entry["path"], entry["digest"])
-            elif entry["kind"] == "test":
-                records[entry["id"]] = {
-                    "files": dict(interned[i] for i in entry["files"]),
-                    "listings": entry["listings"],
-                    "probes": entry["probes"],
-                    "always_rerun": entry["always_rerun"],
-                }
-            else:
-                raise ValueError(f"{path}: unknown record kind {entry['kind']!r}")
-    return records
+        with open(path) as handle:
+            for line in handle:
+                if not line.strip():
+                    continue
+                entry = json.loads(line)
+                if entry["kind"] == "file":
+                    interned[entry["id"]] = (entry["path"], entry["digest"])
+                elif entry["kind"] == "test":
+                    if wanted is not None and entry["id"] not in wanted:
+                        continue
+                    yield entry["id"], {
+                        "files": dict(interned[i] for i in entry["files"]),
+                        "listings": entry["listings"],
+                        "probes": entry["probes"],
+                        "always_rerun": entry["always_rerun"],
+                    }
+                else:
+                    raise ValueError(f"{path}: unknown record kind {entry['kind']!r}")
+
+
+def load_records(directory, want=None) -> dict[str, dict]:
+    """Read a record directory back: {nodeid: {files, listings, probes, always_rerun}}.
+
+    ``want`` limits the result to those node ids, so only their records are held in memory;
+    ``None`` keeps every test. The files are streamed line by line either way.
+    """
+    return dict(iter_records(directory, want))
 
 
 class _Writer:

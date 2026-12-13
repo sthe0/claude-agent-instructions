@@ -7,7 +7,7 @@ generality: 0
 resolution_confirmed_by_user: "fedor.solovyev"
 refs: [/home/the0/bin/agent-hygiene-sweep.sh]
 created: 2026-09-03
-last_verified: 2026-09-03
+last_verified: 2026-12-11
 generalized_into: [a-controls-defects-surface-only-when-it-is-executed, a-probe-observes-only-the-domain-it-reads]
 ---
 
@@ -26,6 +26,16 @@ User asked for an automated daily hygiene sweep that auto-deletes only unambiguo
 ### 2026-09-03 — initial
 - Where it arose: Any script/tool that implements an ownership, ACL, or path-containment guard ("is this path inside/owned-by X") ahead of a destructive action (delete, revoke, overwrite). The generalizable check: when a helper's contract is asymmetric in its arguments (container, candidate), don't just confirm the call exists in code -- construct a concrete case where container is a real ancestor of candidate and confirm the guard actually fires, because a swapped-argument bug produces a guard that is syntactically present, always returns a value, and never audibly errors, yet fails open in the common case.
 - Working plan: /home/the0/.claude-agent/plans/agent-hygiene-sweep.toml
+
+
+### 2026-12-11 — 2026-12-11 — review device passed a schedule guard as mechanism-presence
+- Where it arose: A Temporal workflow guard on an internal retrieval-scheduling PR: the schedule-arguments check ran after the partition-date derivation, so the guard rejected every scheduled run it was written to protect — a P1 order-of-operations bug of exactly this leaf's class (present, silent, fails in the common case). New dimension: unlike 2026-09-03, where the acceptance-judge gate pushed back and caught the bug before shipping, here the full review device — the code-reviewer Evidence discipline, two thinker plan reviews, and the delivery diff check — passed it, and an external reviewer caught it. Root cause of the miss: the device verified mechanism-presence (the guard exists, its own isolated unit tests are green) rather than invariant-holding under the live call order.
+- Working plan: Re-normed the review device (user-approved «Применить» 2026-12-11): fifth Evidence-discipline rule in skills/specializations/code-reviewer/SKILL.md — a declared invariant needs an enumerated violation surface (call order around the mechanism, inputs it does not control, lifecycle parity, external state), with evidence per path; presence + green isolated tests is mechanism-presence, not invariant-holding. Also added the sequence-level test the original gap lacked: a full scheduled-run sequence (empty args → guard on the ORIGINAL args → date derivation → run proceeds).
+
+## Common core & variations
+**Common:** both: a protective mechanism whose correctness depends on argument/call order was verified as present rather than as holding in the live path
+
+**Variations:** 2026-09-03: caught internally by the acceptance-judge gate pushing back on a shallow observation; 2026-12-11: passed the whole review device and was caught by an external reviewer, closing with a re-norming of the review device itself
 
 ## Cost
 From the quality ledger (`~/.local/log/claude-task-quality.jsonl`, session `614c0052-3c94-4f3c-8ea0-e2ef26ac3643`): quality 5/5 (user-confirmed); 1 stage, 0 failed stage-results, 0 replans, 0 difficulty records, 0 spawns (in-thread work) — the acceptance-judge pushback (see Difficulty) happened without triggering a formal DIAGNOSING cycle. ~40 min active wall-clock against a 10 min estimate (4x), 7 interactions; no per-spawn dollar cost recorded (no spawns to attribute).
