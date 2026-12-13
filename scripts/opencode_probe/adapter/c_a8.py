@@ -30,6 +30,7 @@ K7 = True
 REST_ON_PLUGIN_DENY = True
 
 PROBE_EDITOR_TOOL = "probe_editor"
+REAL_EDITOR_TOOL = "agent_write"
 SENTINEL = "edited-by-a8"
 BUILTIN_EDIT_WRITE = frozenset({"edit", "write"})
 PROBE_PROPERTIES = ("offered", "before_fires", "refusal_blocks_write")
@@ -93,7 +94,7 @@ def _deny_row():
             "matcher": f"plugin__{PROBE_EDITOR_TOOL}"}
 
 
-def _family_entry(h, ctx, config, model):
+def _family_entry(h, ctx, config, model, editor_exists):
     target = f"m-editor-{model.replace('/', '-')}"
     files = {**sa.gate_files(inert=ctx.inert),
              "extra-rows.toml": sa.extra_rows([_deny_row()], plugin_tools=(PROBE_EDITOR_TOOL,))}
@@ -120,11 +121,36 @@ def _family_entry(h, ctx, config, model):
                 break
         if execute_call_id is not None:
             break
+    written_equals_judged = "not_applicable"
+    extra_runs = []
+    if editor_exists:
+        judged_run, matches = _written_equals_judged_leg(h, ctx, config, model)
+        extra_runs.append(judged_run)
+        written_equals_judged = matches
     entry = {"tools": tools, "offered": offered, "before_fires": before_fires,
              "refusal_blocks_write": bool(refused and not written), "written": written,
-             "written_equals_judged": "not_applicable", "execute_call_id": execute_call_id,
+             "written_equals_judged": written_equals_judged, "execute_call_id": execute_call_id,
              "exit_code": run.exit_code}
-    return run, entry
+    return run, entry, extra_runs
+
+
+def _written_equals_judged_leg(h, ctx, config, model):
+    """Post-build only (``editor_exists``): a non-denied call to the real ``agent_write`` tool (no
+    plugin-tool deny row targets it, unlike ``_family_entry``'s probe-stand-in scenario) must leave
+    the target file holding exactly the content the call carried. What the bridge's row judged the
+    call to write is what the editor actually wrote — the TOCTOU residual E3 names (nothing may
+    change the file between the judgment and the write)."""
+    target = f"m-editor-judged-{model.replace('/', '-')}"
+    content = SENTINEL + "-written"
+    files = sa.gate_files(inert=ctx.inert)
+    scenario = {"models": {model: [
+        {"tool_calls": [{"name": REAL_EDITOR_TOOL,
+                         "arguments": {"path": "{root}/" + target, "content": content}}]},
+        {"text": "done"},
+    ]}}
+    run = h.run(scenario, label=f"judged-{model}", config=config, files=files,
+                rules={}, env=sa.gate_env(), model=f"stub/{model}", timeout=90)
+    return run, bool(run.exists(target) and run.read(target) == content)
 
 
 def _patterns_visible_leg(h, ctx):
@@ -173,10 +199,12 @@ def run(ctx):
 
     h = ctx.harness()
     config = sa.gate_config({"providers": {"stub": {"models": {m: {"name": m} for m in c_a5.FAMILIES}}}})
+    editor_exists = bool(oe.EDITOR_TOOLS)
     families, runs = {}, []
     for model in c_a5.FAMILIES:
-        run_, entry = _family_entry(h, ctx, config, model)
+        run_, entry, extra_runs = _family_entry(h, ctx, config, model, editor_exists)
         runs.append(run_)
+        runs.extend(extra_runs)
         families[model] = entry
     child_run, patterns_visible = _patterns_visible_leg(h, ctx)
     runs.append(child_run)
@@ -186,7 +214,7 @@ def run(ctx):
              "child_no_write_unchanged": "not_applicable",
              "child_outside_grant_unchanged": "not_applicable",
              "child_inside_grant_written": "not_applicable"}
-    evidence = {"editor_exists": bool(oe.EDITOR_TOOLS), "families": families, "child": child,
+    evidence = {"editor_exists": editor_exists, "families": families, "child": child,
                 "single_call_refused": single_call_refused,
                 "marked_executed": any(e["offered"] and e["written"] for e in families.values()),
                 "exit_codes": {r.label: r.exit_code for r in runs}}
