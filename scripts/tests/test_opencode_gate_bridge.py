@@ -54,8 +54,25 @@ const register = (kind, name, fn) => {
   if (failing.has(kind + "." + name)) throw new Error("registration refused: " + kind + "." + name);
   hooks[kind + "." + name] = fn;
 };
+// Mirrors the live-grounded shape of OpenCode 2.3.2's own tool.transform registry (probe A8,
+// transform-tools-shape): {list, get, namespace, add, update, remove}, not an array.
+const registeredTools = [];
+const toolRegistry = {
+  list: () => registeredTools.map((t) => t.name),
+  get: (name) => registeredTools.find((t) => t.name === name),
+  namespace: () => toolRegistry,
+  add: (def) => { registeredTools.push(def); },
+  update: (def) => { const i = registeredTools.findIndex((t) => t.name === def.name); if (i >= 0) registeredTools[i] = def; },
+  remove: (name) => { const i = registeredTools.findIndex((t) => t.name === name); if (i >= 0) registeredTools.splice(i, 1); },
+};
 const ctx = {
-  tool: { hook: (name, fn) => register("tool", name, fn) },
+  tool: {
+    hook: (name, fn) => register("tool", name, fn),
+    transform: (fn) => {
+      if (failing.has("tool.transform")) throw new Error("registration refused: tool.transform");
+      fn(toolRegistry);
+    },
+  },
   session: {
     hook: (name, fn) => register("session", name, fn),
     synthetic: async (arg) => { synthetic.push(arg); },
@@ -97,7 +114,8 @@ for (const step of scenario.steps) {
   results.push({ threw, input: step.input });
 }
 await Promise.all(unawaited);
-console.log(JSON.stringify({ results, synthetic, sessionGets, hooks: Object.keys(hooks), setupThrew, pulls }));
+console.log(JSON.stringify({ results, synthetic, sessionGets, hooks: Object.keys(hooks), setupThrew, pulls,
+                             tools: registeredTools.map((t) => t.name) }));
 """
 
 

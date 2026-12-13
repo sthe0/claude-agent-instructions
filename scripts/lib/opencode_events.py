@@ -22,6 +22,7 @@ import shlex
 import stat
 import subprocess
 import sys
+import tempfile
 import tomllib
 import unicodedata
 import uuid
@@ -67,8 +68,12 @@ BUILTIN_TOOLS = {
     "skill": "Skill", "execute": "Bash",
 }
 # Plugin-defined editor tool ids -> the Claude tool name each is judged as, same value shape as
-# BUILTIN_TOOLS. Populated once the gated editor tool exists (probe A8 build_gate/verdict).
-EDITOR_TOOLS: dict[str, str] = {}
+# BUILTIN_TOOLS: the gated editor the agent-gates shim offers every family (withheld only where a family
+# already has both built-in edit and write), lifting the "Patch." limit (stage 17; probe A8 build_gate/
+# verdict). Each id's own OpenCode-visible input schema uses edit/write's own property names (path,
+# oldString, newString, replaceAll / path, content), so it is judged through edit/write's own
+# ARGUMENT_CLASSES/REQUIRED_ARGUMENTS entry (``_argument_class_key``) rather than a duplicate one.
+EDITOR_TOOLS: dict[str, str] = {"agent_edit": "Edit", "agent_write": "Write"}
 DENIED_BY_NAME = frozenset({"opencode_worktree_create", "opencode_worktree_remove", "opencode_session_move"})
 
 # Probe path id -> the tool name the hooks see for it (stage 1's P1 record). A path whose tool is
@@ -91,7 +96,8 @@ PLUGIN_TOOLS_OF_PATHS = ("probe_tool",)
 # whose edit and write calls the rows do see.
 REFUSED_TOOLS: dict[str, str] = {
     "patch": "the file editor OpenCode offers the gpt family applies a multi-file patch over its own in-memory "
-             "view of the files, so no gate can be shown the change it will make",
+             "view of the files, so no gate can be shown the change it will make; use the gated agent_edit or "
+             "agent_write tool instead, offered to every model family",
 }
 REFUSED_PATHS: dict[str, str] = {
     path_id: REFUSED_TOOLS[tool] for path_id, tool in FAMILY_TOOL_PATHS.items() if tool in REFUSED_TOOLS}
@@ -99,8 +105,6 @@ REFUSED_PATHS: dict[str, str] = {
 # What the adapter cannot do and says so, by id; ``integrations/opencode/README.md`` § Open limits carries
 # each id with its consequence for the user.
 OPEN_LIMITS: dict[str, str] = {
-    "patch-refused": "every call of the gpt family's multi-file patch editor is refused: its effect cannot be "
-                     "shown to the rows, and it cannot be switched off without also removing edit and write",
     "project-routes-unobserved": "a route by which a project brings code into OpenCode that probe A6 never saw "
                                  "load in its control run cannot be shown switched off; the variable "
                                  "OPENCODE_DISABLE_PROJECT_CONFIG is set for the session regardless",
@@ -388,7 +392,8 @@ def declared_plugin_tools(extra_rows_file: str | None = None) -> frozenset[str]:
 
 # A server of this name would take the ids OpenCode's own tools carry (``opencode_worktree_create``) or a
 # built-in's, so its tools cannot be told from them.
-RESERVED_SERVER_NAMES = frozenset({"opencode"}) | frozenset(BUILTIN_TOOLS) | frozenset(REFUSED_TOOLS)
+RESERVED_SERVER_NAMES = (frozenset({"opencode"}) | frozenset(BUILTIN_TOOLS) | frozenset(REFUSED_TOOLS) |
+                         frozenset(EDITOR_TOOLS))
 
 
 class UnshowableCall(ValueError):
@@ -556,13 +561,16 @@ def classify_tool(name: str, plugin: frozenset[str] = frozenset(),
                   servers: frozenset[str] = frozenset()) -> str:
     """The Claude tool name for an OpenCode tool id, by declared names only.
 
-    A built-in (``BUILTIN_TOOLS``) maps by its table; a tool in ``REFUSED_TOOLS`` or denied by name is refused;
-    otherwise the prefix before ``_`` is an MCP server declared in the session's config (the longest wins),
-    giving ``mcp__<server>__<tool>``; otherwise the id is a declared plugin tool, giving ``plugin__<id>``. An id
-    that fits both an MCP server and a plugin id is ambiguous, and one that fits neither is not known: both are
+    A built-in (``BUILTIN_TOOLS``) maps by its table; so does the gated editor (``EDITOR_TOOLS``), judged
+    exactly as the built-in it names; a tool in ``REFUSED_TOOLS`` or denied by name is refused; otherwise the
+    prefix before ``_`` is an MCP server declared in the session's config (the longest wins), giving
+    ``mcp__<server>__<tool>``; otherwise the id is a declared plugin tool, giving ``plugin__<id>``. An id that
+    fits both an MCP server and a plugin id is ambiguous, and one that fits neither is not known: both are
     refused, as is any id under a reserved server name."""
     if name in BUILTIN_TOOLS:
         return BUILTIN_TOOLS[name]
+    if name in EDITOR_TOOLS:
+        return EDITOR_TOOLS[name]
     if name in REFUSED_TOOLS or denied_by_name(name):
         raise RefusedTool(f"{name} is not a tool the gates can be shown: "
                           f"{REFUSED_TOOLS.get(name, 'OpenCode manages worktrees and sessions itself')}")
@@ -660,6 +668,14 @@ def _type_problem(name: str, value) -> str | None:
     return None
 
 
+def _argument_class_key(tool: str) -> str:
+    """The key ``ARGUMENT_CLASSES``/``REQUIRED_ARGUMENTS`` hold a gated editor tool's own entry under: the
+    built-in it is judged as (``EDITOR_TOOLS``), lowered to the raw spelling those tables already key their
+    ``edit``/``write`` entry by. One alias, not a duplicate entry per editor id (E1)."""
+    editor_claude = EDITOR_TOOLS.get(tool)
+    return editor_claude.lower() if editor_claude else tool
+
+
 def claude_input(tool: str, args: dict, directory: str = "", *, strict: bool = True) -> dict:
     """The Claude tool input of an OpenCode tool input, by ``ARGUMENT_CLASSES``. A path is resolved by
     ``resolve_path`` (refused when it cannot be; with ``strict`` false it is kept as written, and an unlisted
@@ -668,6 +684,7 @@ def claude_input(tool: str, args: dict, directory: str = "", *, strict: bool = T
     ``undefined`` or ``null`` is no path, as OpenCode takes it. A tool the table does not list (plugin and MCP
     tools) passes its input as it is."""
     args = args if isinstance(args, dict) else {}
+    tool = _argument_class_key(tool)
     classes = ARGUMENT_CLASSES.get(tool)
     if classes is None:
         return dict(args)
@@ -740,6 +757,66 @@ def require_exact_edit(file_path: str, old_string: str, replace_all: bool = Fals
                                    f"rows see")
 
 
+def _atomic_write(file_path: str, data: bytes) -> None:
+    """Write ``data`` to ``file_path`` with a single visible change: a sibling temp file, then ``os.replace``."""
+    directory = os.path.dirname(file_path) or "."
+    fd, tmp_path = tempfile.mkstemp(dir=directory, prefix=".agent-editor-")
+    try:
+        with os.fdopen(fd, "wb") as handle:
+            handle.write(data)
+        os.replace(tmp_path, file_path)
+    except BaseException:
+        try:
+            os.unlink(tmp_path)
+        except OSError:
+            pass
+        raise
+
+
+def _apply_edit(file_path: str, old_string: str, new_string: str, replace_all: bool = False) -> None:
+    """Apply a judged ``Edit``: re-checked by ``require_exact_edit`` immediately before the read it applies to,
+    minimizing (not eliminating) the gap between judgment and write — the same gap OpenCode's own built-in edit
+    carries (E3). An empty ``old_string`` writes ``new_string`` as the whole file, as ``require_exact_edit``
+    documents OpenCode itself takes it."""
+    require_exact_edit(file_path, old_string, replace_all)
+    if not old_string:
+        _atomic_write(file_path, new_string.encode("utf-8"))
+        return
+    fd = os.open(file_path, os.O_RDONLY | os.O_NONBLOCK | os.O_NOFOLLOW)
+    try:
+        with os.fdopen(fd, "rb") as handle:
+            data = handle.read(EDIT_FILE_MAX_BYTES + 1)
+    finally:
+        os.close(fd)
+    needle, replacement = old_string.encode("utf-8"), new_string.encode("utf-8")
+    _atomic_write(file_path, data.replace(needle, replacement, -1 if replace_all else 1))
+
+
+def _apply_write(file_path: str, content: str) -> None:
+    os.makedirs(os.path.dirname(file_path) or ".", exist_ok=True)
+    _atomic_write(file_path, content.encode("utf-8"))
+
+
+def editor_write(tool: str, args: dict, directory: str, environ=None, *, plugin_paths=(), extra=()) -> dict:
+    """Perform a gated editor call's write (the bridge's ``editor-write`` subcommand): re-derive the Claude-shaped
+    input and re-run the same checks the before-hook already ran on it — ``claude_input`` strict, then
+    ``require_no_config_dir_write`` — reusing them rather than the before-hook's own verdict or its call id (E1,
+    E4), then apply the write atomically (``_apply_edit``/``_apply_write``, which re-run ``require_exact_edit``
+    themselves, E3). ``tool`` is the raw OpenCode id of an ``EDITOR_TOOLS`` entry; any other id is refused."""
+    claude_name = EDITOR_TOOLS.get(tool)
+    if claude_name is None:
+        raise UnclassifiedTool(f"{tool} is not a gated editor tool")
+    tool_input = claude_input(tool, args, directory, strict=True)
+    require_no_config_dir_write(claude_name, tool_input, directory, environ, directory=directory,
+                                plugin_paths=plugin_paths, extra=extra)
+    if claude_name == "Edit":
+        _apply_edit(tool_input["file_path"], tool_input["old_string"], tool_input["new_string"],
+                    tool_input.get("replace_all") is True)
+    else:
+        _apply_write(tool_input["file_path"], tool_input["content"])
+    return {"filePath": tool_input["file_path"]}
+
+
 def _schema_type(spec) -> str:
     kind = spec.get("type") if isinstance(spec, dict) else None
     return "number" if kind == "integer" else str(kind)
@@ -764,7 +841,8 @@ def unclassified_arguments(schema: dict[str, dict], plugin: frozenset[str] = fro
     problems = []
     for tool, spec in sorted(schema.items()):
         properties = spec.get("properties") or {} if isinstance(spec, dict) else {}
-        classes = ARGUMENT_CLASSES.get(tool)
+        canonical = _argument_class_key(tool)
+        classes = ARGUMENT_CLASSES.get(canonical)
         if classes is None:
             if tool not in REFUSED_TOOLS and claude_tool(tool, plugin, servers) is None:
                 problems.append(tool)
@@ -773,7 +851,7 @@ def unclassified_arguments(schema: dict[str, dict], plugin: frozenset[str] = fro
         problems += [f"{tool}.{n} (stale)" for n in classes if n not in properties]
         problems += [f"{tool}.{n} (type)" for n, sub in properties.items()
                      if n in classes and _expected_type(n) not in (None, _schema_type(sub))]
-        if set(spec.get("required") or []) != REQUIRED_ARGUMENTS.get(tool, set()):
+        if set(spec.get("required") or []) != REQUIRED_ARGUMENTS.get(canonical, set()):
             problems.append(f"{tool} (required)")
     return problems
 
@@ -795,6 +873,7 @@ def answers_of(args: dict, output) -> dict:
 
 def claude_response(tool: str, args: dict, result: dict) -> object:
     result = result if isinstance(result, dict) else {}
+    tool = _argument_class_key(tool)
     text = "\n".join(p.get("text", "") for p in result.get("content") or []
                      if isinstance(p, dict) and p.get("type") == "text")
     if tool == "question":

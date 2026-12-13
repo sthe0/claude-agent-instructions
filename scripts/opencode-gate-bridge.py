@@ -4,6 +4,9 @@
     opencode-gate-bridge.py replay --event E --payload FILE [--layer-root DIR]...
     opencode-gate-bridge.py credential-paths      the credential path list, as one JSON list
     opencode-gate-bridge.py idle-cap              the cap on idle continues of one session
+    opencode-gate-bridge.py editor-write          a gated editor call (JSON {tool, input, cwd} on stdin) performs
+                                                   its write, re-checked exactly as the before-hook checked it;
+                                                   prints {"filePath": ...} on stdout
 
 ``event`` answers ``{"decision": "allow"|"deny", "reason": ..., "script": ..., "context": [...], "digest": ...}``
 and exits 0; it exits 2 with ``missing-script: <path>`` or the error text when it cannot decide, and the shim
@@ -164,6 +167,17 @@ def cmd_replay(args) -> int:
     return 0
 
 
+def cmd_editor_write(args) -> int:
+    data = _read_json(sys.stdin)
+    directory = data.get("cwd") or ""
+    environ = os.environ
+    plugin_paths = oe.declared_config(environ)["plugin_paths"]
+    result = oe.editor_write(data.get("tool") or "", data.get("input") or {}, directory, environ,
+                             plugin_paths=plugin_paths)
+    print(json.dumps(result))
+    return 0
+
+
 def cmd_credential_paths(args) -> int:
     home = config_root.agent_home()
     paths = oe.credential_paths(oe.integration_dir(), home, oe.configured_credential_file(home))
@@ -190,6 +204,7 @@ def main(argv: list[str] | None = None) -> int:
     replay.set_defaults(func=cmd_replay)
     sub.add_parser("credential-paths").set_defaults(func=cmd_credential_paths)
     sub.add_parser("idle-cap").set_defaults(func=cmd_idle_cap)
+    sub.add_parser("editor-write").set_defaults(func=cmd_editor_write)
     args = parser.parse_args(argv)
     try:
         return args.func(args)

@@ -129,17 +129,17 @@ that mechanism was seen to refuse.
   names no directory for the same reason, and no hook runs in the bridge's own cwd. A shell call's `workdir`
   is resolved with the same resolver and handed to the hooks as Claude's payload `cwd`. Setup without an
   absolute `ctx.location.directory` fails the marker.
-- **Patch.** The `patch` tool (the only file editor the gpt model family is offered) cannot be switched
-  off alone: probe A5 `switch_off` records that the permission actions `patch` and `apply_patch`, a
-  legacy `permission` key and an agent's `tools: {patch: false}` remove nothing, while the action `edit`
-  and a top-level `tools: {patch: false}` remove `edit`, `write` and `patch` together for every family. The
-  bridge does not imitate how OpenCode applies a patch (the earlier reader and applier differed from it in
-  details); it refuses every `patch` call before any row runs (`REFUSED_TOOLS`, A1 `root:patch`). Documented
-  limit: a gpt-family model is offered `patch` and nothing else for editing, so it cannot edit files through
-  the editor under the adapter; other families keep `edit` and `write`, which are mapped. Neither outcome is
-  a gap the gates leave open. For `edit`, the bridge reads the target file to check that `oldString` matches.
-  It does not copy the file contents it read into the shadow transcript; the edit arguments supplied by the
-  model are still part of the call.
+- **Patch.** The `patch` tool cannot be switched off alone: probe A5 `switch_off` records that the
+  permission actions `patch` and `apply_patch`, a legacy `permission` key and an agent's
+  `tools: {patch: false}` remove nothing, while the action `edit` and a top-level `tools: {patch: false}`
+  remove `edit`, `write` and `patch` together for every family. The bridge does not imitate how OpenCode
+  applies a patch (the earlier reader and applier differed from it in details); it refuses every `patch`
+  call before any row runs (`REFUSED_TOOLS`, A1 `root:patch`), permanently — the gpt family is not offered
+  `patch` as its only editor instead, the plugin offers every family a gated `agent_edit`/`agent_write`
+  tool pair (`EDITOR_TOOLS`) through `tool.transform`, judged by the same rows as the built-in `edit`/`write`
+  calls they are mapped to. `patch` stays refused regardless. For `edit` and `agent_edit` alike, the bridge
+  reads the target file to check that `oldString` matches. It does not copy the file contents it read into
+  the shadow transcript; the edit arguments supplied by the model are still part of the call.
 - **Assistant text.** The shim forwards the text an assistant message ended with (`session.text.ended`) to the
   bridge, which only appends it to the shadow transcript as an assistant text record (once for a message id and
   part ordinal); no row runs for it. The text, the session's `session.created` / `session.deleted` and the

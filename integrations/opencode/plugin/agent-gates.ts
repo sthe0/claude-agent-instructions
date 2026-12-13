@@ -55,6 +55,21 @@ const PYTHON_FLAGS = ["-I"];
 const LOG = process.env.AGENT_GATE_LOG || "/dev/null";
 const MARKER = process.env.AGENT_GATE_SETUP_MARKER || "";
 const DENIED_TOOLS = new Set(["opencode_worktree_create", "opencode_worktree_remove", "opencode_session_move"]);
+// Mirrors scripts/lib/opencode_events.py's EDITOR_TOOLS: the raw ids this shim offers as tools, and the
+// Claude tool name the bridge judges each one as (classify_tool, ARGUMENT_CLASSES). Property names are
+// OpenCode's own camelCase, not Claude's, so claude_input's strict mapping (and so resolve_path) applies.
+const EDITOR_SCHEMAS = {
+  agent_edit: {
+    description: "Replace an exact, uniquely-matching occurrence of a string in an existing file (every occurrence, with replaceAll). Judged exactly as the built-in edit tool.",
+    properties: { path: { type: "string" }, oldString: { type: "string" }, newString: { type: "string" }, replaceAll: { type: "boolean" } },
+    required: ["path", "oldString", "newString"],
+  },
+  agent_write: {
+    description: "Write content to a file, creating it if needed and overwriting it if it already exists. Judged exactly as the built-in write tool.",
+    properties: { path: { type: "string" }, content: { type: "string" } },
+    required: ["path", "content"],
+  },
+};
 const WITHHELD = "[search output withheld: it could not be checked against the credential paths]";
 const TEXT_EVENT = "session.text.ended"; // the bridge's name for the text an assistant message ended with (opencode_events.TEXT_EVENT)
 const REFUSED_EVENT = "tool.refused"; // the bridge's name for a call refused outside it (opencode_events.REFUSED_EVENT)
@@ -262,6 +277,39 @@ function sanitizeGrepResult(input, refused, risky) {
   return removed;
 }
 
+// Offers every EDITOR_SCHEMAS id as a tool, each judged by the same before/after hooks as a built-in call
+// (execute.before classifies it by EDITOR_TOOLS and asks the bridge, same as "edit"/"write"); execute() only
+// runs once that verdict already allowed the call, and performs the write by asking the bridge's own
+// editor-write subcommand to re-derive and re-check the call rather than trust this process's own judgment
+// of it (E4: no cross-call state). No withholding predicate: A8's probe-only run showed every id already
+// offered builtin edit/write alongside gpt's patch-only families with no run breaking (see the stage report);
+// one is added here only if a later live run shows offering breaks a family.
+function registerEditorTools(ctx, directory) {
+  ctx.tool.transform((tools) => {
+    for (const [name, schema] of Object.entries(EDITOR_SCHEMAS)) {
+      tools.add({
+        name,
+        options: { codemode: false },
+        description: schema.description,
+        input: { type: "object", properties: schema.properties, required: schema.required },
+        output: { type: "string" },
+        execute: async (args, execCtx) => {
+          const cwd = await directory({ sessionID: execCtx && execCtx.sessionID });
+          if (!cwd) refuse(refused("directory", `${name} refused: the directory its session runs in is unknown`));
+          const result = await runBridge(["editor-write"], { tool: name, input: args, cwd });
+          if (result.code !== 0) refuse(refused("gate-setup", (result.err || `${name} failed`).trim().slice(0, 300)));
+          try {
+            const parsed = JSON.parse(result.out);
+            return { output: `wrote ${parsed.filePath}` };
+          } catch (error) {
+            refuse(refused("gate-setup", `${name} answered no JSON`));
+          }
+        },
+      });
+    }
+  });
+}
+
 function install(ctx, failures) {
   const located = ctx.location && typeof ctx.location.directory === "string" && isAbsolute(ctx.location.directory) ? ctx.location.directory : "";
   if (!located) failures.push("ctx.location.directory is absent at setup");
@@ -452,6 +500,13 @@ function install(ctx, failures) {
     shellBound = false;
     failures.push(`shell.create.before: ${String(error)}`);
     log({ at: "register", hook: "shell.create.before", ok: false, error: String(error) });
+  }
+
+  try {
+    registerEditorTools(ctx, directory);
+  } catch (error) {
+    failures.push(`tool.transform: ${String(error)}`);
+    log({ at: "register", hook: "tool.transform", ok: false, error: String(error) });
   }
 
   const forwardText = (event) => {
