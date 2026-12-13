@@ -7,6 +7,7 @@ from __future__ import annotations
 
 import hashlib
 import os
+import re
 from argparse import Namespace
 from pathlib import Path
 
@@ -229,13 +230,18 @@ def test_receipt_records_presenting_locale_default_en(store, fixtures_dir, tmp_p
     assert receipt_xx.locale == "en"
 
 
+def _floor_fingerprint(s) -> str:
+    kind = "verify_command" if s.criterion.verify_command else "done_criterion"
+    check = " ".join((s.criterion.verify_command or s.criterion.done_criterion).split())
+    return (f"[stage-floor] stage={s.index} kind={kind} len={len(check)} "
+            f"sha256={hashlib.sha256(check.encode('utf-8')).hexdigest()[:12]}")
+
+
 def test_essence_floor_survives_pointer_granularity(store, fixtures_dir, tmp_path, gate_on):
     plan, rendering, receipt = _presented(store, fixtures_dir, tmp_path, "mp8")
     doc = load_plan(plan)
     for s in doc.stages:
-        check = s.criterion.verify_command or " ".join(s.criterion.done_criterion.split())
-        line = f"[stage-floor] stage={s.index} check={check}"
-        assert line in receipt.rendering_text
+        assert _floor_fingerprint(s) in receipt.rendering_text
     # an essence with the pointer lines but WITHOUT the floor lines is refused
     plan2 = _declared_venue_plan(fixtures_dir, tmp_path)
     _to_plan_ready(store, "mp8b", plan2)
@@ -256,6 +262,76 @@ def test_essence_floor_survives_pointer_granularity(store, fixtures_dir, tmp_pat
     assert d.ok is False
     assert d.data["missing_floor_lines"] and not d.data["missing_pointer_lines"]
     assert store.load("mp8b").plan_presentations == []
+
+
+_FLOOR_FINGERPRINT_RE = re.compile(
+    r"^\[stage-floor\] stage=\d+ kind=(verify_command|done_criterion) "
+    r"len=\d+ sha256=[0-9a-f]{12}$")
+
+
+def test_floor_lines_are_fingerprints_not_quotations(store, fixtures_dir, tmp_path, gate_on):
+    """The floor line names the stage's check by kind/len/digest, never by
+    quotation: every line matches the fingerprint format, carries no raw
+    command bytes and stays bounded no matter how long the check is."""
+    plan, rendering, receipt = _presented(store, fixtures_dir, tmp_path, "mp10")
+    doc = load_plan(plan)
+    lines = [line for line in receipt.rendering_text.splitlines()
+             if line.startswith("[stage-floor]")]
+    assert len(lines) == len(doc.stages)
+    for s, line in zip(doc.stages, lines):
+        assert _FLOOR_FINGERPRINT_RE.match(line)
+        assert line == _floor_fingerprint(s)
+        check = s.criterion.verify_command or s.criterion.done_criterion
+        assert " ".join(check.split()) not in line
+        assert len(line) < 120
+
+
+def test_legacy_full_text_floor_receipt_still_approves(fixtures_dir, tmp_path,
+                                                        gate_on, monkeypatch):
+    """R2 backwards direction: a receipt stamped while the floor lines still
+    carried the check's full text (the pre-fingerprint engine) still approves
+    byte-identically under the fingerprint engine — the approve path reads
+    manifests and pointer lines, never floor lines."""
+    # a home-rooted store (the confirm-delivery sidecar resolves through
+    # CLAUDE_AGENT_HOME, not the store's own root)
+    home = tmp_path / "agent-home"
+    monkeypatch.setenv("CLAUDE_AGENT_HOME", str(home))
+    monkeypatch.delenv("CLAUDE_CONFIG_DIR", raising=False)
+    from agentctl.store import FileStateStore
+    store = FileStateStore(home / "agentctl" / "state")
+
+    def _old_full_text_floor_lines(doc):
+        return [f"[stage-floor] stage={s.index} check="
+                + " ".join((s.criterion.verify_command or s.criterion.done_criterion).split())
+                for s in doc.stages]
+
+    original = presentation_manifests.stage_floor_lines
+    monkeypatch.setattr(presentation_manifests, "stage_floor_lines",
+                        _old_full_text_floor_lines)
+    plan = _declared_venue_plan(fixtures_dir, tmp_path)
+    _to_plan_ready(store, "mp13", plan)
+    cli.cmd_order_raise(ns(session="mp13", id="O1", element="the order this plan answers"),
+                        store=store)
+    cli.cmd_order_dispose(ns(session="mp13", id="O1", as_="covered", stage=1, reason=""),
+                          store=store)
+    rendering = _rendering(tmp_path, "Summary of the plan.", "mp13.txt")
+    d = _present(store, "mp13", rendering)
+    assert d.ok is True
+    receipt = _receipt(store, "mp13")
+    assert "check=" in receipt.rendering_text  # the old shape really was stamped
+    # restore through the same fixture (NOT monkeypatch.undo(), which would also
+    # roll back the suite's autouse live-judge kill-switches): the live
+    # generator is the fingerprint again
+    monkeypatch.setattr(presentation_manifests, "stage_floor_lines", original)
+    from agentctl import delivery
+    d_cd = cli.cmd_confirm_delivery(
+        ns(session="mp13", by="fedor", note="harness test: hook not installed",
+           escape_reason=delivery.ESCAPE_HOOK_NOT_INSTALLED),
+        store=store,
+    )
+    assert d_cd.ok is True, d_cd.detail
+    d = cli.cmd_approve(ns(session="mp13", by="user"), store=store)
+    assert d.ok is True, d.data.get("blockers")
 
 
 def test_verbatim_opt_out_renders_old_blocks(store, fixtures_dir, tmp_path, gate_on):

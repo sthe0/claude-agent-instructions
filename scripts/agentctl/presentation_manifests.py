@@ -53,13 +53,21 @@ def pointer_line(kind: str, path: str, sha256: str, count: int) -> str:
 def stage_floor_lines(doc) -> list[str]:
     """One floor line per stage — the floor the verbatim blocks used to give the
     reader for free, preserved at pointer granularity: every stage named, its
-    check named (`check` = the verify_command when the stage has one, else the
-    done criterion, whitespace-collapsed to one line)."""
+    check named by digest. The check is the stage's verify_command when it has
+    one, else its done criterion; `kind` names which, `len` is the character
+    length and `sha256` the first 12 hex of sha256 over the UTF-8 bytes of the
+    check's whitespace-collapsed text — the same 12-hex name form the manifest
+    filenames and the replan delta line use (the manifest pointer lines carry
+    the full 64-hex digest)."""
+    import hashlib
+
     lines = []
     for s in doc.stages:
-        check = s.criterion.verify_command or s.criterion.done_criterion
-        lines.append(STAGE_FLOOR_LINE_FMT.format(index=s.index,
-                                                 check=" ".join(check.split())))
+        kind = "verify_command" if s.criterion.verify_command else "done_criterion"
+        check = _collapse(s.criterion.verify_command or s.criterion.done_criterion)
+        lines.append(STAGE_FLOOR_LINE_FMT.format(
+            index=s.index, kind=kind, len=len(check),
+            digest=hashlib.sha256(check.encode("utf-8")).hexdigest()[:12]))
     return lines
 
 

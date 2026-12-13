@@ -1386,9 +1386,14 @@ def resolve_locale(value: str | None) -> str:
 
 # The per-stage essence floor line: the pointer-form essence must
 # carry one per stage, naming the stage's check — the floor the verbatim blocks
-# used to give the reader for free. `check` is the stage's verify_command when it
-# has one, else its done criterion, whitespace-collapsed to one line.
-STAGE_FLOOR_LINE_FMT = "[stage-floor] stage={index} check={check}"
+# used to give the reader for free. `kind` names which criterion the floor
+# derives from ("verify_command" when the stage declares one, else
+# "done_criterion"); `len` is the character length and `digest` the first 12
+# hex of sha256 over the UTF-8 bytes of that check's whitespace-collapsed text
+# — the same 12-hex name form the manifest filenames and the replan delta line
+# use (the manifest pointer lines carry the full 64-hex digest). Pure ASCII,
+# deterministic over plan bytes.
+STAGE_FLOOR_LINE_FMT = "[stage-floor] stage={index} kind={kind} len={len} sha256={digest}"
 
 # The delta line a replan's pointer-form essence must carry (the changed-set is
 # signature-difference OR grant growth; every stage not in it is unchanged): a
