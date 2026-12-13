@@ -1355,14 +1355,15 @@ PLAN_PRESENTATION_RENDERING_CAP_BYTES = 64 * 1024
 # pointer essence and a realistic delta essence (a three-stage changed-set plus
 # the widest plan's grants-delta) for the six widest real plans
 # (/home/the0/claude-agent-instructions-planview-redesign.inputs/cap-basis.json):
-# the largest essence measured max_bytes 291986, chosen_cap 585728 the smallest
+# the largest essence measured max_bytes 242798, chosen_cap 487424 the smallest
 # multiple of 4096 at or above 2 * max_bytes — the same measured-margin form as
 # memory-index-max-bytes. The constant equals cap-basis.json's chosen_cap exactly
 # and is pinned there by test_presentation_caps.test_essence_cap_equals_measured_basis
 # (import-and-compare, so the number can never drift from its basis). Essence
-# carries pointer lines and per-stage floor lines where the full kind carries
-# whole stages — the essence cap is the measured chosen_cap, not a hand-pick.
-PLAN_PRESENTATION_ESSENCE_CAP_BYTES = 585728
+# carries pointer lines and per-stage floor lines — each stage's check named by
+# its fingerprint (STAGE_FLOOR_LINE_FMT), not quoted — where the full kind carries
+# whole stages; the essence cap is the measured chosen_cap, not a hand-pick.
+PLAN_PRESENTATION_ESSENCE_CAP_BYTES = 487424
 
 # The pointer line an essence carries per engine-generated block in the pointer
 # form of presentation: a machine binding, deliberately locale-NEUTRAL
