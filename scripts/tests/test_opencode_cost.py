@@ -26,7 +26,7 @@ from pathlib import Path
 
 import pytest
 
-from lib import engine_session_binding, opencode_cost, opencode_env
+from lib import engine_session_binding, opencode_cost, opencode_env, opencode_spawn
 from lib.telemetry import store as telemetry_store, sync as telemetry_sync
 from opencode_probe import core
 from test_host_launch import ENGINE, REPLY, SITE_KEY, STAND_IN, Rig, drive_one, model_of
@@ -782,7 +782,12 @@ def test_spawn_row_carries_the_priced_usage_of_the_childs_session(tmp_path, monk
     monkeypatch.setattr(spawner, "opencode_config_root_refusal", lambda: None)
     monkeypatch.setattr(opencode_cost, "p6_missing", lambda state=None: frozenset())
     monkeypatch.setattr(opencode_cost, "spawn_session_ids", lambda own, spawner_session: [CHILD_ID])
-    build_store(world.integration / "data")
+    # The child's data home is its own spawn directory, not the integration-wide one (a second spawn or
+    # the root launch must never share its session store); pin the spawn id so the test can seed that
+    # exact store ahead of the run.
+    monkeypatch.setattr(opencode_spawn, "new_spawn_id", lambda: "spawn-1")
+    layout = opencode_spawn.spawn_layout("spawn-1", world.integration)
+    build_store(Path(layout.xdg["XDG_DATA_HOME"]))
 
     assert spawner.main(spawner_argv(world, "--session", "spawner-1")) == 0
     [row] = [r for r in world.ledger() if r.get("event") == "spawn"]

@@ -30,12 +30,13 @@ Plus **consistency** with the project's review norms (DRY, no cross-module priva
 
 ## Evidence discipline — what may justify an "ok"
 
-A claim about the change is **checked** only by evidence of the form the claim needs; anything less is itself a finding. Four rules, each grounded in a real miss (2026-12-06: an external reviewer caught a route-pinning gap our stage review had passed):
+A claim about the change is **checked** only by evidence of the form the claim needs; anything less is itself a finding. Five rules, each grounded in a real miss (2026-12-06: an external reviewer caught a route-pinning gap our stage review had passed; 2026-12-11: a P1 order-of-operations bug in a schedule guard passed as mechanism-presence):
 
 - **A dataflow claim carries a carrier-level trace.** To assert «X reaches Y», cite the field→field chain with `file:line` at every hop; a list of file names where the data *should* live is not evidence. (The pinned route was declared "reaching the model call" on four file citations while the chain broke in an input struct that had no route field.)
 - **One check item = one guarantee.** Split bundled claims before judging; an "ok" on the visible half of a bundle silently passes the hidden half. («Recorded in history» was true while «governs the call» was false, in one item.)
 - **A promise in a diff comment or PR description is a checkable claim.** Trace it to the point that enforces it before relying on it; intent narration is not mechanism. (A workflow comment promised "pre-gate runs keep the compiled-in route" — true by accident of one code path, unenforced.)
 - **A pinning guarantee needs a driven mismatch scenario.** Happy-path agreement between configuration and intent proves nothing; drive a worker/input that deviates and observe the pinned value win. (The live run's worker config coincided with the pinned route, so it could not distinguish pinning from configuration.)
+- **A declared invariant needs an enumerated violation surface.** To pass a guard/invariant claim, enumerate the execution paths that could violate it — call order around the mechanism, inputs it does not control, lifecycle parity, external state — and cite evidence per path; a present mechanism with green isolated unit tests is mechanism-presence, not invariant-holding. (2026-12-11: a schedule-arguments guard was passed as «exists, its own tests green» while the live call order derived the partition date before the check — the guard rejected every scheduled run; its tests exercised it in isolation from the sequence that mattered.)
 
 ## Use the mechanical scanners
 

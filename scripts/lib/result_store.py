@@ -293,16 +293,36 @@ class ResultStore:
             "ORDER BY stored_at DESC, id DESC LIMIT ?", (test_id, ROWS_PER_TEST)).fetchall()
 
     def stored_deps(self, blob: bytes) -> list[Dep]:
+        """The dependency list stored in one row: each ``[coord id, digest id]`` pair back to (kind, path, digest).
+
+        A missing id is read from its table on demand and only for the ids the row names — the
+        coord and digest tables of a long-lived store hold every path and content digest ever
+        interned, and loading either whole (the old lazy load) spiked the reading process by the
+        table's full size on the first row that named a new id.
+        """
         found = []
         for coord, digest in json.loads(zlib.decompress(blob)):
-            if coord not in self._pair_by_coord:
-                self._pair_by_coord.update(
-                    {row[0]: (row[1], row[2]) for row in self._db.execute("SELECT id, kind, path FROM coord")})
-            if digest not in self._value_by_digest:
-                self._value_by_digest.update(row for row in self._db.execute("SELECT id, value FROM digest"))
-            kind, path = self._pair_by_coord[coord]
-            found.append((kind, path, self._value_by_digest[digest]))
+            kind, path = self._coord_pair(coord)
+            found.append((kind, path, self._digest_value(digest)))
         return found
+
+    def _coord_pair(self, coord: int) -> tuple[str, str]:
+        hit = self._pair_by_coord.get(coord)
+        if hit is None:
+            row = self._db.execute("SELECT kind, path FROM coord WHERE id=?", (coord,)).fetchone()
+            if row is None:
+                raise KeyError(coord)
+            hit = self._pair_by_coord[coord] = (row[0], row[1])
+        return hit
+
+    def _digest_value(self, value: int) -> str:
+        hit = self._value_by_digest.get(value)
+        if hit is None:
+            row = self._db.execute("SELECT value FROM digest WHERE id=?", (value,)).fetchone()
+            if row is None:
+                raise KeyError(value)
+            hit = self._value_by_digest[value] = row[0]
+        return hit
 
     def lookup(self, test_ids: Iterable[str], environment: Environment,
                resolve: Callable[[str, str], str], registry: catalogue_key.Registry | None = None,

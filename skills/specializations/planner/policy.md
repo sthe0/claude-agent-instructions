@@ -6,7 +6,7 @@ Elaboration moved out of `SKILL.md` to keep that trigger surface lean. The skill
 
 If the task has concrete numbers, deadlines, TTLs, or limits **without** an explicit link to a field / config / document:
 
-1. **Do not guess** a match to a constant in code "by proximity".
+1. **Do not guess** a match to a constant in code "by proximity". A **calendar-derived offset is such a number whenever it encodes an availability belief** — "day-minus-one" reads as arithmetic but asserts "upstream data is ready by the next run": name the upstream's arrival latency from its docs or owner, or record the availability premise as a `conditions` row (`[risk: ...]`) that a stage control can redden (see SKILL.md § How to verify on the degenerate-empty input). *Difficulty removed:* the offset wore arithmetic clothes, so the one norm about unsourced numbers never fired on it — a green empty run was the first symptom (2026-12-10).
 2. **Find the source** — domain docs, wiki, project memory leaf, MCP query, semantic search, comments on the source artifact.
 3. If no source — return `ESCALATE:` with the specific question; do not commit a numeric value in the plan without basis.
 4. In "Problem and done criteria" record: **what each key number means** and **which system layer** it affects.
