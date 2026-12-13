@@ -924,6 +924,132 @@ def test_grep_of_a_credential_is_refused_by_the_gate_not_the_deny(credential_wor
     assert any(e["at"] == "grep-filter" for e in _gate_log(scratch.root))
 
 
+def _child_write_config(tmp_path, plan, name="child.json"):
+    """A `child_config`-shaped file carrying a real `permission_config` plan's agent entries, for a real
+    `editor-write` bridge call — the agent block's own key is irrelevant (`child_permission_entries` takes
+    the first one), so one fixed name is enough."""
+    config_path = tmp_path / name
+    config_path.write_text(json.dumps({"agents": {"a": {"permissions": plan.agent}}}), encoding="utf-8")
+    return config_path
+
+
+def test_child_without_write_grant_cannot_edit_through_editor(tmp_path):
+    """E6: a child config built with no edit grant at all (`permission_config`'s default, non-`acceptEdits`
+    mode, which opens reads only) refuses an `agent_edit` through the gated editor's own write-scope
+    re-check — the same evaluator `test_emitted_dry_run_config_refuses_an_ungranted_outside_path` checks at
+    the unit level, now exercised through a real `editor-write` bridge call."""
+    from lib import opencode_spawn
+    from test_opencode_gate_bridge import _editor_write
+
+    work = tmp_path / "work"
+    work.mkdir()
+    target = work / "f.txt"
+    target.write_text("old\n", encoding="utf-8")
+    plan = opencode_spawn.permission_config("default", str(work), [], [], [], [])
+    config_path = _child_write_config(tmp_path, plan)
+    result = _editor_write(tmp_path, "agent_edit", {"path": str(target), "oldString": "old", "newString": "new"},
+                           cwd=work, OPENCODE_CONFIG=str(config_path))
+    assert result.returncode != 0 and "ChildWriteRefused" in result.stderr, result.stderr
+    assert target.read_text(encoding="utf-8") == "old\n"
+
+
+def test_editor_refused_outside_write_grant_in_child(tmp_path):
+    """E6: a child granted `acceptEdits` over its own workdir only refuses an `agent_edit` of a path outside
+    it and outside every added directory — no grant reaches there to open it at all, so `evaluate_permission`
+    denies by default rather than matching any entry."""
+    from lib import opencode_spawn
+    from test_opencode_gate_bridge import _editor_write
+
+    work = tmp_path / "work"
+    work.mkdir()
+    other = tmp_path / "other"
+    other.mkdir()
+    target = other / "f.txt"
+    target.write_text("old\n", encoding="utf-8")
+    plan = opencode_spawn.permission_config("acceptEdits", str(work), [], [], [], [])
+    config_path = _child_write_config(tmp_path, plan)
+    result = _editor_write(tmp_path, "agent_edit", {"path": str(target), "oldString": "old", "newString": "new"},
+                           cwd=work, OPENCODE_CONFIG=str(config_path))
+    assert result.returncode != 0 and "ChildWriteRefused" in result.stderr, result.stderr
+    assert target.read_text(encoding="utf-8") == "old\n"
+
+
+def test_editor_refused_on_credential_path_in_child_inside_write_grant(tmp_path):
+    """E5/E6: a credential deny entry beats a directory grant that would otherwise open it — the same
+    verdict `test_credential_deny_beats_a_directory_grant` checks against the evaluator alone, now exercised
+    through the gated editor's own write-scope re-check and a real `editor-write` bridge call. A sibling file
+    under the very same granted directory is still writable, so the refusal is the credential deny's
+    ordering winning, not the directory having gone unopened."""
+    from lib import opencode_spawn
+    from test_opencode_gate_bridge import _editor_write
+
+    work = tmp_path / "work"
+    work.mkdir()
+    outside = tmp_path / "outside"
+    outside.mkdir()
+    secret = outside / "key.txt"
+    secret.write_text("old\n", encoding="utf-8")
+    sibling = outside / "other.txt"
+    sibling.write_text("old\n", encoding="utf-8")
+    plan = opencode_spawn.permission_config("acceptEdits", str(work), [str(outside)], [], [], [str(secret)])
+    config_path = _child_write_config(tmp_path, plan)
+    result = _editor_write(tmp_path, "agent_edit", {"path": str(secret), "oldString": "old", "newString": "new"},
+                           cwd=work, OPENCODE_CONFIG=str(config_path))
+    assert result.returncode != 0 and "ChildWriteRefused" in result.stderr, result.stderr
+    assert secret.read_text(encoding="utf-8") == "old\n"
+    result = _editor_write(tmp_path, "agent_edit", {"path": str(sibling), "oldString": "old", "newString": "new"},
+                           cwd=work, OPENCODE_CONFIG=str(config_path))
+    assert result.returncode == 0, result.stderr
+    assert sibling.read_text(encoding="utf-8") == "new\n"
+
+
+def test_editor_path_refusal_reveals_nothing_of_the_target(tmp_path, monkeypatch, capsys):
+    """E5: a child write-scope refusal (E6) is decided before any read of the target's content — pinned by
+    watching every `open`/`os.open` call across a real, in-process `editor-write` call whose target holds a
+    sentinel that must never surface in the refusal's own output."""
+    import builtins
+    import io
+
+    from lib import opencode_spawn
+    from test_opencode_gate_bridge import _bridge_module
+
+    work = tmp_path / "work"
+    work.mkdir()
+    other = tmp_path / "other"
+    other.mkdir()
+    target = other / "f.txt"
+    target.write_text("TARGET-CONTENT-SENTINEL", encoding="utf-8")
+    plan = opencode_spawn.permission_config("acceptEdits", str(work), [], [], [], [])
+    config_path = _child_write_config(tmp_path, plan)
+
+    opened = []
+    real_open = builtins.open
+    real_os_open = os.open
+
+    def watching_open(file, *args, **kwargs):
+        opened.append(str(file))
+        return real_open(file, *args, **kwargs)
+
+    def watching_os_open(path, *args, **kwargs):
+        opened.append(str(path))
+        return real_os_open(path, *args, **kwargs)
+
+    monkeypatch.setattr(builtins, "open", watching_open)
+    monkeypatch.setattr(os, "open", watching_os_open)
+    monkeypatch.setenv("AGENT_OPENCODE_HOME", str(tmp_path / "oc"))
+    monkeypatch.setenv("OPENCODE_CONFIG", str(config_path))
+    monkeypatch.delenv("OPENCODE_CONFIG_DIR", raising=False)
+    monkeypatch.setattr(sys, "stdin", io.StringIO(json.dumps(
+        {"tool": "agent_edit", "cwd": str(work),
+         "input": {"path": str(target), "oldString": "TARGET-CONTENT", "newString": "x"}})))
+    assert _bridge_module().main(["editor-write"]) == 2
+    err = capsys.readouterr().err
+    assert "ChildWriteRefused" in err
+    assert "TARGET-CONTENT-SENTINEL" not in err
+    assert str(target) not in opened and str(target.resolve()) not in opened
+    assert target.read_text(encoding="utf-8") == "TARGET-CONTENT-SENTINEL"
+
+
 def test_credential_shell_forms_denied(credential_world):
     """A shell command is matched against the deny patterns as OpenCode's wildcard does (`*` any run of
     characters, the whole command anchored), which `fnmatch` reproduces for these patterns; the probe's
