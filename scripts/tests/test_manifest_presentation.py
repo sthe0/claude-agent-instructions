@@ -19,7 +19,7 @@ from agentctl.premise import OrderElement, render_coverage_block
 from agentctl.render import render_plan_grants, render_grants_manifest
 from agentctl.grounding_gate import overrides_block
 from agentctl.state import PlanPresentation
-from conftest import venue_plan
+from conftest import declare_venue, venue_plan
 
 
 def ns(**kw) -> Namespace:
@@ -268,11 +268,49 @@ _FLOOR_FINGERPRINT_RE = re.compile(
     r"^\[stage-floor\] stage=\d+ kind=(verify_command|done_criterion) "
     r"len=\d+ sha256=[0-9a-f]{12}$")
 
+# The stage whose floor line must stay bounded: a verify_command far longer
+# than the bound the fingerprint buys.
+_LONG_VERIFY_COMMAND = (
+    "python3 -m pytest -q -p no:cacheprovider scripts/tests/test_manifest_presentation.py "
+    "scripts/tests/test_presentation_caps.py scripts/tests/test_plan_presentation.py "
+    "scripts/tests/test_order_coverage_essence.py scripts/tests/test_opencode_e2e.py "
+    "--verbose --tb=short --maxfail=1 --strict-markers --durations=20"
+)
+
+_VERIFY_COMMAND_FLOOR_PLAN = f"""
+[meta]
+weight_class = "small_change"
+task_id = "floor-fingerprint-fixture"
+goal = "Pin the fingerprint form of a verify_command-bearing floor line"
+done_criterion = "fingerprint asserted"
+criterion_type = "measurable"
+
+[[stage]]
+index = 1
+title = "Long verify_command stage"
+executor = "in_thread"
+expected_result_image = "battery green"
+criterion_type = "measurable"
+done_criterion = "battery green"
+verify_command = "{_LONG_VERIFY_COMMAND}"
+depends_on = []
+
+[[stage]]
+index = 2
+title = "Done-criterion-only stage"
+executor = "in_thread"
+expected_result_image = "pytest green"
+criterion_type = "measurable"
+done_criterion = "pytest green"
+depends_on = [1]
+"""
+
 
 def test_floor_lines_are_fingerprints_not_quotations(store, fixtures_dir, tmp_path, gate_on):
     """The floor line names the stage's check by kind/len/digest, never by
     quotation: every line matches the fingerprint format, carries no raw
-    command bytes and stays bounded no matter how long the check is."""
+    command bytes and stays bounded no matter how long the check is — a
+    verify_command far longer than the bound still renders one bounded line."""
     plan, rendering, receipt = _presented(store, fixtures_dir, tmp_path, "mp10")
     doc = load_plan(plan)
     lines = [line for line in receipt.rendering_text.splitlines()
@@ -284,6 +322,35 @@ def test_floor_lines_are_fingerprints_not_quotations(store, fixtures_dir, tmp_pa
         check = s.criterion.verify_command or s.criterion.done_criterion
         assert " ".join(check.split()) not in line
         assert len(line) < 120
+
+    # the kind=verify_command arm: a plan whose stage 1 declares a
+    # verify_command (far longer than 120 chars) and whose stage 2 has only a
+    # done criterion renders exactly one line per stage, both kinds present,
+    # and the long command's fingerprint stays bounded with no raw bytes
+    vplan = tmp_path / "floor_fingerprint_verify.toml"
+    vplan.write_text(declare_venue(_VERIFY_COMMAND_FLOOR_PLAN.strip(), tmp_path),
+                     encoding="utf-8")
+    _to_plan_ready(store, "mp10b", str(vplan))
+    d = _present(store, "mp10b",
+                 _rendering(tmp_path, "Long verify_command essence.", "mp10b.txt"))
+    assert d.ok is True
+    receipt_v = _receipt(store, "mp10b")
+    doc_v = load_plan(str(vplan))
+    floor_v = [line for line in receipt_v.rendering_text.splitlines()
+               if line.startswith("[stage-floor]")]
+    assert len(floor_v) == len(doc_v.stages)
+    for line in floor_v:
+        assert _FLOOR_FINGERPRINT_RE.match(line)
+    kinds = {_FLOOR_FINGERPRINT_RE.match(line).group(1) for line in floor_v}
+    assert kinds == {"verify_command", "done_criterion"}
+    long_stage = next(s for s in doc_v.stages if s.criterion.verify_command)
+    collapsed = " ".join(long_stage.criterion.verify_command.split())
+    assert len(collapsed) >= 120  # the bound is doing real work here
+    long_line = next(line for line in floor_v
+                     if line.startswith(f"[stage-floor] stage={long_stage.index} "))
+    assert long_line == _floor_fingerprint(long_stage)
+    assert collapsed not in long_line
+    assert len(long_line) < 120
 
 
 def test_legacy_full_text_floor_receipt_still_approves(fixtures_dir, tmp_path,
