@@ -400,6 +400,25 @@ def test_toolless_agent_defined_in_generated_config(rig):
     assert agent["permissions"] == [{"action": "*", "resource": "*", "effect": "deny"}]
 
 
+def test_single_call_env_loads_no_integration_shim(rig):
+    """`opencode_env.run_kwargs` — what every single-call site (`host_llm.launch_single_call`) builds its
+    env from — sets only its own declared isolation keys (`ISOLATION_ENV_KEYS`) over the base environment,
+    never the gate shim's own variables (`session_env` wires `oe.INTEGRATION_ENV`, `oe.GATE_BRIDGE_ENV`,
+    `oe.GATE_PYTHON_ENV` and the gate log/setup-marker names into an integration-bound session, but a
+    single call is not one). A judge or extractor call never loads the shim that gates
+    ``agent_edit``/``agent_write`` and refuses ``patch``."""
+    from lib import opencode_env
+    from lib import opencode_events as oe
+
+    base = dict(os.environ)
+    result = opencode_env.run_kwargs(base)
+    changed = {name for name, value in result["env"].items() if base.get(name) != value}
+    assert changed <= set(opencode_env.ISOLATION_ENV_KEYS), changed - set(opencode_env.ISOLATION_ENV_KEYS)
+    for name in (oe.INTEGRATION_ENV, oe.CHILD_INTEGRATION_ENV, oe.GATE_BRIDGE_ENV, oe.GATE_PYTHON_ENV,
+                 "AGENT_GATE_LOG", "AGENT_GATE_SETUP_MARKER"):
+        assert name not in changed
+
+
 def launch_opencode(prompt: str, *, trailing: bool) -> None:
     from lib import host_llm
     from lib.runtime_models import HOST_OPENCODE

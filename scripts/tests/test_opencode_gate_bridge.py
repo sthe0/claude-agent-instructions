@@ -477,6 +477,16 @@ def test_patch_calls_are_refused_by_the_bridge_whatever_the_rows_say(tmp_path):
     assert oe.claude_tool("patch") is None and "patch" not in oe.ARGUMENT_CLASSES
 
 
+def test_patch_refusal_reason_names_the_editor(tmp_path):
+    """The patch refusal names the gated editor by its own ids, not just "an editor" — a family reading the
+    refusal is told what to call instead of ``patch`` (E1)."""
+    data = _call(tmp_path, "patch", {"patchText": "*** Begin Patch\n*** Add File: x\n+x\n*** End Patch"})
+    verdict = json.loads(_event(tmp_path, "tool.execute.before", data, []).stdout)
+    assert verdict["decision"] == "deny"
+    for editor_id in oe.EDITOR_TOOLS:
+        assert editor_id in verdict["reason"], verdict["reason"]
+
+
 # What OpenCode 2.3.2 did with each written form of a path argument, as adapter probe A6 recorded it
 # (record ``path_forms``): ``(written form, session directory, home, what resolve_path must give)``.
 D, H = "/work/sub", "/home/u"
@@ -619,6 +629,18 @@ def test_editor_tools_map_to_edit_and_write():
         assert oe.claude_tool(editor_id) == claude_name
 
 
+def test_editor_ids_collide_with_nothing():
+    """E1/R12: the gated editor ids are declared in exactly one place and collide with no other reserved
+    name — the Negative control's own mutation target (``'EDITOR_TOOLS: dict[str, str] = {'``) occurs on
+    exactly one line."""
+    source = Path(oe.__file__).read_text(encoding="utf-8")
+    assert sum(1 for line in source.splitlines() if "EDITOR_TOOLS: dict[str, str] = {" in line) == 1
+    assert set(oe.EDITOR_TOOLS) & set(oe.BUILTIN_TOOLS) == set()
+    assert set(oe.EDITOR_TOOLS) & set(oe.REFUSED_TOOLS) == set()
+    assert set(oe.EDITOR_TOOLS) <= oe.RESERVED_SERVER_NAMES
+    assert len(set(oe.EDITOR_TOOLS)) == len(oe.EDITOR_TOOLS)
+
+
 def test_editor_call_runs_edit_rows_and_writes_only_judged_content(tmp_path):
     """E1: an ``agent_edit``/``agent_write`` call is judged by the same ``Edit``/``Write`` rows as the built-in,
     and the bytes ``editor-write`` later writes are exactly what the before-hook's row saw judged."""
@@ -677,6 +699,32 @@ def test_editor_bridge_error_writes_nothing(tmp_path):
                            OPENCODE_CONFIG=str(config_path))
     assert result.returncode != 0 and "ChildWriteRefused" in result.stderr, result.stderr
     assert target.read_text(encoding="utf-8") == "before\n"
+
+
+def test_editor_config_dir_and_credential_paths_refused(tmp_path):
+    """E5: a gated editor call at a protected path (``oe.protected_paths``: here the integration directory) or
+    a credential path (``oe.credential_paths``: here the configured credential file) is refused before any
+    write, for both ``agent_edit`` and ``agent_write`` — the same two checks ``prepare_editor_write`` runs
+    (``require_no_config_dir_write``, ``require_no_credential_write``), re-exercised through a real
+    ``editor-write`` bridge call."""
+    secrets = _credentials(tmp_path)
+    secret_target = secrets / "f.txt"
+    secret_target.write_text("old\n", encoding="utf-8")
+    result = _editor_write(tmp_path, "agent_write", {"path": str(secret_target), "content": "new"})
+    assert result.returncode != 0 and "CredentialWrite" in result.stderr, result.stderr
+    assert secret_target.read_text(encoding="utf-8") == "old\n"
+
+    protected_target = tmp_path / "oc" / "f.txt"
+    result = _editor_write(tmp_path, "agent_write", {"path": str(protected_target), "content": "new"})
+    assert result.returncode != 0 and "ConfigDirWrite" in result.stderr, result.stderr
+    assert not protected_target.exists()
+
+    edit_target = secrets / "g.txt"
+    edit_target.write_text("old\n", encoding="utf-8")
+    result = _editor_write(tmp_path, "agent_edit",
+                           {"path": str(edit_target), "oldString": "old", "newString": "new"})
+    assert result.returncode != 0 and "CredentialWrite" in result.stderr, result.stderr
+    assert edit_target.read_text(encoding="utf-8") == "old\n"
 
 
 def test_editor_refuses_when_file_changed_after_judgment(tmp_path, monkeypatch, capsys):
@@ -1098,6 +1146,13 @@ def test_shim_registers_named_mechanisms():
     result = _shim_registration()
     assert {"tool.execute.before", "tool.execute.after", "session.prompt", "session.experimental.idle",
             "shell.create.before", "event"} <= set(result)
+
+
+def test_shim_registers_exactly_editor_tools(tmp_path):
+    """E1: the shim's ``ctx.tool.transform`` offers exactly ``EDITOR_TOOLS``'s ids as tools — no more, no
+    fewer — so a family sees the gated editor and nothing beyond it."""
+    result = _shim(tmp_path, [])
+    assert set(result["tools"]) == set(oe.EDITOR_TOOLS)
 
 
 def _shim_registration():

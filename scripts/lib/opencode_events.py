@@ -460,6 +460,17 @@ class ChildWriteRefused(UnshowableCall):
     cls = "edit"
 
 
+class CredentialWrite(UnshowableCall):
+    """A gated editor call at an ``oe.credential_paths`` entry: OpenCode's own auth store, the shadow
+    transcripts, the rows snapshots, a spawned child's own directory, the per-machine settings file, or the
+    credential file it names. OpenCode's own native permission service denies these same paths for the
+    built-in ``edit``/``write``/``bash`` (``opencode_spawn.credential_denies`` in ``base``); a plugin tool
+    does not pass that service by itself, so the editor applies the same denial itself, for a root session
+    as much as a child (E5)."""
+
+    cls = "credential-path"
+
+
 SYSTEM_CONFIG_DIR = "/etc/opencode"
 
 
@@ -564,6 +575,21 @@ def require_no_config_dir_write(tool: str, tool_input: dict, cwd: str, environ=N
     if hits.unreadable:
         raise ConfigDirWrite(f"{tool} writes to {hits.unreadable[0]!r}, which cannot be shown to lie outside the "
                              f"directories that load code into the session or hold the gates' own state")
+
+
+def require_no_credential_write(file_path: str) -> None:
+    """A gated editor call's path must not be an ``oe.credential_paths`` entry (E5): the built-in
+    ``edit``/``write``/``bash`` are refused there by OpenCode's own native permission service
+    (``opencode_spawn.credential_denies`` in every session's ``base`` permissions), which a plugin tool does
+    not pass by itself, so the editor re-applies the same denial for a root session as much as a child."""
+    home = config_root.agent_home()
+    credential = credential_paths(integration_dir(), home, configured_credential_file(home))
+    real = os.path.realpath(str(file_path or ""))
+    hit = next((p for p in credential if _inside(real, str(p))), None)
+    if hit is not None:
+        raise CredentialWrite(f"{file_path} is a credential path ({hit}): OpenCode's own auth store, the shadow "
+                              f"transcripts or rows snapshots, a spawned child's own directory, the per-machine "
+                              f"settings file, or the credential file it names")
 
 
 def require_child_write_scope(file_path: str, cwd: str, environ=None) -> None:
@@ -845,15 +871,17 @@ class EditorFileChanged(Exception):
 def prepare_editor_write(tool: str, args: dict, directory: str, environ=None, *, plugin_paths=(), extra=()) -> dict:
     """The first phase of a gated editor call's write (the bridge's ``editor-write`` subcommand): re-derive the
     Claude-shaped input and re-run the same checks the before-hook already ran on it — ``claude_input`` strict,
-    ``require_no_config_dir_write``, ``require_child_write_scope`` — reusing them rather than the before-hook's
-    own verdict or its call id (E1, E4, E6), then take the judgment snapshot of the target (E3). ``tool`` is the
-    raw OpenCode id of an ``EDITOR_TOOLS`` entry; any other id is refused."""
+    ``require_no_config_dir_write``, ``require_no_credential_write``, ``require_child_write_scope`` — reusing
+    them rather than the before-hook's own verdict or its call id (E1, E4, E5, E6), then take the judgment
+    snapshot of the target (E3). ``tool`` is the raw OpenCode id of an ``EDITOR_TOOLS`` entry; any other id is
+    refused."""
     claude_name = EDITOR_TOOLS.get(tool)
     if claude_name is None:
         raise UnclassifiedTool(f"{tool} is not a gated editor tool")
     tool_input = claude_input(tool, args, directory, strict=True)
     require_no_config_dir_write(claude_name, tool_input, directory, environ, directory=directory,
                                 plugin_paths=plugin_paths, extra=extra)
+    require_no_credential_write(tool_input["file_path"])
     require_child_write_scope(tool_input["file_path"], directory, environ)
     snapshot = editor_snapshot(tool_input["file_path"])
     return {"claude_name": claude_name, "tool_input": tool_input, "snapshot": snapshot}
@@ -1220,6 +1248,7 @@ def build_payload(event: str, data: dict, *, transcript_path: Path, plugin: froz
             require_no_config_dir_write(payload["tool_name"], payload["tool_input"], payload["cwd"], environ,
                                         directory=directory, plugin_paths=plugin_paths, extra=tuple(row_scripts))
             if tool in EDITOR_TOOLS:
+                require_no_credential_write(payload["tool_input"]["file_path"])
                 require_child_write_scope(payload["tool_input"]["file_path"], payload["cwd"], environ)
         payload["tool_use_id"] = data.get("id")
         if event == "tool.execute.after":
