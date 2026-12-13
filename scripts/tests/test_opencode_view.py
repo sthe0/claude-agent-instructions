@@ -184,3 +184,49 @@ def test_skill_files_finds_a_skill_reached_only_through_a_symlink(tmp_path):
     (root / "skills" / "linked-skill").symlink_to(outside, target_is_directory=True)
     found = module.skill_files(root)
     assert found["linked-skill"]["SKILL.md"] == b"SKILL-LINKED\n"
+
+
+def test_view_includes_skills_behind_directory_symlinks(tmp_path):
+    """E9: a skill reached only through a symlinked directory (a shared skill vendored into a layer by link)
+    reaches the built view and the manifest, not only `skill_files`'s own return value."""
+    world = ow.LaunchWorld(tmp_path)
+    team = layer(tmp_path, "team")
+    outside = tmp_path / "outside-skill"
+    outside.mkdir(parents=True)
+    (outside / "SKILL.md").write_text("SKILL-LINKED\n", encoding="utf-8")
+    (outside / "refs").mkdir()
+    (outside / "refs" / "more.md").write_text("LINKED-REF\n", encoding="utf-8")
+    (team / "skills" / "linked-skill").symlink_to(outside, target_is_directory=True)
+    assert world.install("--layer-root", str(team)).returncode == 0
+    view = world.integration / "config-dir"
+    assert (view / "skills" / "linked-skill" / "SKILL.md").read_text(encoding="utf-8") == "SKILL-LINKED\n"
+    assert (view / "skills" / "linked-skill" / "refs" / "more.md").read_text(encoding="utf-8") == "LINKED-REF\n"
+    members = json.loads(view_cmd(world, "manifest", "--integration-dir", str(world.integration)).stdout)
+    assert any(m["kind"] == "skill" and m["name"] == "linked-skill" for m in members)
+    assert view_cmd(world, "check", "--integration-dir", str(world.integration)).returncode == 0
+
+
+def test_view_survives_symlink_cycle(tmp_path):
+    """E9: a symlink cycle below `skills/` does not hang the build and does not duplicate the skill it loops
+    through — the `_walk` cycle guard (resolved real path) is exercised at the view-build level."""
+    spec = importlib.util.spec_from_file_location("opencode_view", ow.VIEW)
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    root = tmp_path / "layer"
+    (root / "skills" / "cyclic-skill").mkdir(parents=True)
+    (root / "skills" / "cyclic-skill" / "SKILL.md").write_text("SKILL-CYCLIC\n", encoding="utf-8")
+    (root / "skills" / "cyclic-skill" / "loop").symlink_to(root / "skills", target_is_directory=True)
+    found = module.skill_files(root)
+    assert found.keys() == {"cyclic-skill"}
+    assert found["cyclic-skill"]["SKILL.md"] == b"SKILL-CYCLIC\n"
+
+    world = ow.LaunchWorld(tmp_path)
+    team = layer(tmp_path, "team-cycle")
+    (team / "skills" / "cyclic-skill").mkdir(parents=True)
+    (team / "skills" / "cyclic-skill" / "SKILL.md").write_text("SKILL-CYCLIC\n", encoding="utf-8")
+    (team / "skills" / "cyclic-skill" / "loop").symlink_to(team / "skills", target_is_directory=True)
+    done = world.install("--layer-root", str(team))
+    assert done.returncode == 0, done.stderr
+    members = json.loads(view_cmd(world, "manifest", "--integration-dir", str(world.integration)).stdout)
+    cyclic = [m for m in members if m["name"] == "cyclic-skill"]
+    assert len(cyclic) == 1
