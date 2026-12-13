@@ -315,7 +315,7 @@ def _cell(value) -> str:
 
 def render_text(report: dict) -> str:
     lines = ["# Host comparison", "", "## Tasks by host group and weight", "",
-             "| group | weight | tasks | resolved share | cost USD (mean) | cost tasks | quality | replans | "
+             "| group | weight | tasks | resolved share | cost USD (mean) | cost tasks | self-rating | replans | "
              "review rounds | difficulties | effort fires | active min since approval |",
              "|---|---|---|---|---|---|---|---|---|---|---|---|"]
     for group, data in report["groups"].items():
@@ -326,6 +326,10 @@ def render_text(report: dict) -> str:
                 f"{_cell(f['mean_replans'])} | {_cell(f['mean_review_rounds'])} | "
                 f"{_cell(f['mean_difficulties'])} | {_cell(f['mean_effort_fires'])} | "
                 f"{_cell(f['mean_active_minutes_since_approval'])} |")
+    lines += ["", "self-rating: the quality rating the agent proposed for itself and the user confirmed. "
+                  "It is the agent's own account of the task, not a measurement of the result, and it does "
+                  "not compare the hosts' output quality — for that, see docs/operations/host-comparison.md "
+                  "§ What the report does not settle."]
     lines += ["", "## Models seen by group", ""]
     lines += [f"- {group}: {', '.join(data['models']) or 'n/a'}" for group, data in report["groups"].items()]
     lines += ["", "## Spawns by group", "", "| group | spawns | cost known | total cost USD |", "|---|---|---|---|"]

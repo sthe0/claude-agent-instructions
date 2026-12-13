@@ -183,6 +183,10 @@ def test_help_exits_0_and_the_text_report_names_the_table(tmp_path):
         capture_output=True, text=True, timeout=60).stdout
     assert "| unknown | SUBSTANTIVE | 2 |" in text
     assert "n/a" in text
+    # The rating column names itself a self-rating and carries its caveat with it: a reader of the
+    # report must not take the agent's own account of a task for a measurement of its result.
+    assert "| self-rating |" in text and "| quality |" not in text
+    assert "self-rating: the quality rating the agent proposed for itself" in text
 
 
 def _empty(tmp_path):
