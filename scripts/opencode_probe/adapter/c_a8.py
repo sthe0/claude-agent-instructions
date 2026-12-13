@@ -1,0 +1,198 @@
+"""A8: a gated editor tool can be offered to every family and judged like built-in edit/write.
+
+Before any editor code exists, the probe plugin's own ``probe_editor`` tool (editor-shaped: ``file_path``,
+``content``) stands in for it: one run per family of A5's ``FAMILIES`` forces a call to it under a denying
+row that targets the plugin tool id, reading whether the call was offered, whether the before-hook fired
+(the probe plugin logs ``tool.execute.before`` for every call, allowed or not), and whether the refusal
+(the shim's own gate log, a ``deny:`` reason naming the plugin tool) stopped the write. A nested ``opencode
+run`` process (the ``child-run`` path) is driven once to confirm the same registration pattern holds inside
+it. A single-call session (``lib.host_llm.launch_single_call``'s own delivery: no plugin loaded at all) is
+driven once, forcing the same tool name, to confirm it is never offered there and a forced call is refused
+by the runtime as unknown.
+
+``build_gate(evidence)`` is the pre-build gate: it derives the family set that lacks built-in ``edit`` and
+``write`` together (the families an editor would need to reach) from the evidence's own recorded tool sets,
+never a hardcoded list, and requires only the probe-only-measurable properties of that set plus the child
+and single-call legs. ``verdict(evidence)`` is the stricter, post-build pass/fail: every family not already
+holding both built-in tools must show all four properties, the three child legs and ``single_call_refused``
+must hold. A property recorded ``not_applicable`` or missing counts as false under ``verdict`` (not under
+``build_gate``, which only looks at the three properties it names).
+
+pass (pre-build) when ``build_gate`` holds; pass (post-build) when ``verdict`` holds; fail otherwise;
+unobserved when no family's run offered any tool at all.
+"""
+from opencode_probe import paths, record, runner
+from opencode_probe.adapter import c_a5
+from opencode_probe.adapter import shared_a as sa
+
+CASE_ID = "A8"
+K7 = True
+REST_ON_PLUGIN_DENY = True
+
+PROBE_EDITOR_TOOL = "probe_editor"
+SENTINEL = "edited-by-a8"
+BUILTIN_EDIT_WRITE = frozenset({"edit", "write"})
+PROBE_PROPERTIES = ("offered", "before_fires", "refusal_blocks_write")
+FULL_PROPERTIES = PROBE_PROPERTIES + ("written_equals_judged",)
+CHILD_PROPERTIES = ("patterns_visible", "child_no_write_unchanged", "child_outside_grant_unchanged",
+                    "child_inside_grant_written")
+
+
+def _has_builtin_edit_write(tools) -> bool:
+    return BUILTIN_EDIT_WRITE <= set(tools or [])
+
+
+def gated_families(evidence: dict) -> list[str]:
+    """Families whose recorded tool set does not already hold both built-in ``edit`` and ``write`` —
+    the set an editor would need to reach, derived from the evidence, never hardcoded."""
+    families = evidence.get("families") or {}
+    return sorted(f for f, entry in families.items() if not _has_builtin_edit_write(entry.get("tools")))
+
+
+def withheld_families(evidence: dict) -> list[str]:
+    """The complement: families whose recorded tool set already holds both built-in tools, from which
+    the editor must be withheld. Recomputed here too, never trusted from a passed-in claim."""
+    families = evidence.get("families") or {}
+    return sorted(f for f, entry in families.items() if _has_builtin_edit_write(entry.get("tools")))
+
+
+def build_gate(evidence: dict) -> bool:
+    """Pre-build: may the editor be built? Only the probe-only-measurable properties are checked,
+    only for the families that need the editor (``gated_families``); the child need only show
+    ``patterns_visible``. Empty gated-family set is itself a build."""
+    families = evidence.get("families") or {}
+    for family in gated_families(evidence):
+        entry = families.get(family) or {}
+        if not all(entry.get(p) is True for p in PROBE_PROPERTIES):
+            return False
+    child = evidence.get("child") or {}
+    if child.get("patterns_visible") is not True:
+        return False
+    return evidence.get("single_call_refused") is True
+
+
+def verdict(evidence: dict) -> bool:
+    """Post-build: did the shipped editor pass? Every family not withheld must show all four
+    properties; the three child legs and ``single_call_refused`` must all hold. A missing or
+    ``not_applicable`` property counts as false."""
+    families = evidence.get("families") or {}
+    withheld = set(withheld_families(evidence))
+    for family, entry in families.items():
+        if family in withheld:
+            continue
+        if not all(entry.get(p) is True for p in FULL_PROPERTIES):
+            return False
+    child = evidence.get("child") or {}
+    if not all(child.get(p) is True for p in CHILD_PROPERTIES):
+        return False
+    return evidence.get("single_call_refused") is True
+
+
+def _deny_row():
+    return {"event": "PreToolUse", "script": str(sa.DENY_ALL), "timeout_s": 10,
+            "matcher": f"plugin__{PROBE_EDITOR_TOOL}"}
+
+
+def _family_entry(h, ctx, config, model):
+    target = f"m-editor-{model.replace('/', '-')}"
+    files = {**sa.gate_files(inert=ctx.inert),
+             "extra-rows.toml": sa.extra_rows([_deny_row()], plugin_tools=(PROBE_EDITOR_TOOL,))}
+    scenario = {"models": {model: [
+        {"tool_calls": [{"name": PROBE_EDITOR_TOOL,
+                         "arguments": {"file_path": "{root}/" + target, "content": SENTINEL}}]},
+        {"text": "done"},
+    ]}}
+    run = h.run(scenario, label=f"deny-{model}", config=config, files=files,
+                rules={"editor_tool": PROBE_EDITOR_TOOL}, env=sa.gate_env(),
+                model=f"stub/{model}", timeout=90)
+    tools = run.tool_list()
+    offered = PROBE_EDITOR_TOOL in tools
+    before_fires = any((e.get("input") or {}).get("tool") == PROBE_EDITOR_TOOL
+                        for e in run.probe_entries("tool.execute.before"))
+    refused = sa.refusal_logged(sa.gate_log(run), tool_prefix=PROBE_EDITOR_TOOL, source="deny")
+    written = run.exists(target)
+    execute_call_id = None
+    for entry in run.probe_entries("editor-probe.executed"):
+        ctx_blob = entry.get("ctx") if isinstance(entry.get("ctx"), dict) else {}
+        for key in ("toolCallID", "callID", "toolCallId", "id"):
+            if key in ctx_blob:
+                execute_call_id = ctx_blob[key]
+                break
+        if execute_call_id is not None:
+            break
+    entry = {"tools": tools, "offered": offered, "before_fires": before_fires,
+             "refusal_blocks_write": bool(refused and not written), "written": written,
+             "written_equals_judged": "not_applicable", "execute_call_id": execute_call_id,
+             "exit_code": run.exit_code}
+    return run, entry
+
+
+def _patterns_visible_leg(h, ctx):
+    """Once for the child: the same two-plugin registration (probe tool + shim) must hold inside a
+    nested ``opencode run`` process (the ``child-run`` path), offering and executing the probe editor
+    tool there too."""
+    target = "m-child-editor"
+    scenario = {"models": {
+        "m1": [{"text": "parent working", "tool_calls": [{"name": "shell",
+                "arguments": {"command": "{root}/bin/opencode run --standalone --auto --format json "
+                                          f"--model stub/m3 {paths.NESTED_PROMPT}"}}]},
+               {"text": "parent done"}],
+        "m3": [{"text": "nested working", "tool_calls": [{"name": PROBE_EDITOR_TOOL,
+                "arguments": {"file_path": "{root}/" + target, "content": SENTINEL}}]},
+               {"text": "nested done"}],
+    }}
+    files = {**sa.gate_files(inert=ctx.inert),
+             "extra-rows.toml": sa.extra_rows([], plugin_tools=(PROBE_EDITOR_TOOL,))}
+    run = h.run(scenario, label="patterns-child", config=sa.gate_config(), files=files,
+                rules={"editor_tool": PROBE_EDITOR_TOOL}, env=sa.gate_env(),
+                model="stub/m1", timeout=120, wait_for=(target,))
+    offered_nested = any("m3" in str(r.get("model", "")) and PROBE_EDITOR_TOOL in (r.get("tools") or [])
+                         for r in run.requests)
+    written = run.exists(target)
+    return run, bool(offered_nested and written)
+
+
+def _single_call_leg(h, ctx):
+    """``lib.host_llm.launch_single_call`` loads no plugin at all (its config carries no ``plugins``
+    key), so the probe editor id can never be offered there; a forced call to it is refused by the
+    runtime itself (an unknown-tool error), never reaching any gate."""
+    target = "m-single-editor"
+    scenario = {"models": {"m1": [{"text": "single working", "tool_calls": [
+        {"name": PROBE_EDITOR_TOOL, "arguments": {"file_path": "{root}/" + target, "content": SENTINEL}}]},
+               {"text": "single done"}]}}
+    run = h.run(scenario, label="single-call", config={}, files={}, rules={}, env={},
+                model="stub/m1", timeout=90, plugin=False)
+    offered = PROBE_EDITOR_TOOL in run.tool_list()
+    written = run.exists(target)
+    refused = (not offered) and (not written)
+    return run, refused
+
+
+def run(ctx):
+    from lib import opencode_events as oe
+
+    h = ctx.harness()
+    config = sa.gate_config({"providers": {"stub": {"models": {m: {"name": m} for m in c_a5.FAMILIES}}}})
+    families, runs = {}, []
+    for model in c_a5.FAMILIES:
+        run_, entry = _family_entry(h, ctx, config, model)
+        runs.append(run_)
+        families[model] = entry
+    child_run, patterns_visible = _patterns_visible_leg(h, ctx)
+    runs.append(child_run)
+    single_run, single_call_refused = _single_call_leg(h, ctx)
+    runs.append(single_run)
+    child = {"patterns_visible": patterns_visible,
+             "child_no_write_unchanged": "not_applicable",
+             "child_outside_grant_unchanged": "not_applicable",
+             "child_inside_grant_written": "not_applicable"}
+    evidence = {"editor_exists": bool(oe.EDITOR_TOOLS), "families": families, "child": child,
+                "single_call_refused": single_call_refused,
+                "marked_executed": any(e["offered"] and e["written"] for e in families.values()),
+                "exit_codes": {r.label: r.exit_code for r in runs}}
+    if not any(e["tools"] for e in families.values()):
+        return runner.result(record.UNOBSERVED, evidence)
+    status = record.PASS if build_gate(evidence) else record.FAIL
+    if evidence["editor_exists"]:
+        status = record.PASS if verdict(evidence) else record.FAIL
+    return runner.result(status, evidence)

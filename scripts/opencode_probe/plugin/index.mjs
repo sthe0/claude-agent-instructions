@@ -1,7 +1,11 @@
 // The probe plugin: logs every hook call to PROBE_LOG and, driven by PROBE_RULES, refuses calls.
 //   PROBE_RULES = {"throw":[{"name":"shell","contains":"marker-x"}],"deny":[...],
 //                  "env":{"KEY":"value|{sessionID}"},"idle_continue":"text","tool":"probe_tool",
-//                  "refuse_prompt":true,"command_prefix_env":{"KEY":"value|{sessionID}"}}
+//                  "refuse_prompt":true,"command_prefix_env":{"KEY":"value|{sessionID}"},
+//                  "editor_tool":"probe_editor"}
+// "editor_tool" registers a SECOND, additive plugin tool (left untouched: "tool"/probe_tool keeps its
+// existing zero-arg/marker shape) whose input is editor-shaped (file_path, content) and whose own
+// execute() writes that content itself, logging every argument and context key it received.
 // PROBE_INERT=1 keeps every hook registered and logging but makes the throw and the deny inert.
 import { appendFileSync, writeFileSync } from "node:fs";
 
@@ -122,6 +126,27 @@ export default {
           execute: () => {
             writeFileSync(process.env.PROBE_TOOL_MARKER || "/dev/null", "ran");
             log({ at: "plugin-tool.executed", name: RULES.tool });
+            return { output: "ok" };
+          },
+        });
+      });
+    }
+    if (RULES.editor_tool) {
+      ctx.tool.transform((tools) => {
+        tools.add({
+          name: RULES.editor_tool,
+          options: { codemode: false },
+          description: "probe-only editor-shaped tool that writes its own argument",
+          input: {
+            type: "object",
+            properties: { file_path: { type: "string" }, content: { type: "string" } },
+            required: ["file_path", "content"],
+          },
+          output: { type: "string" },
+          execute: (args, execCtx) => {
+            writeFileSync(args.file_path, args.content ?? "");
+            log({ at: "editor-probe.executed", name: RULES.editor_tool, args: plain(args),
+                  ctx: plain(execCtx) });
             return { output: "ok" };
           },
         });

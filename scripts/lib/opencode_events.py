@@ -66,6 +66,9 @@ BUILTIN_TOOLS = {
     "webfetch": "WebFetch", "websearch": "WebSearch", "question": "AskUserQuestion", "subagent": "Agent",
     "skill": "Skill", "execute": "Bash",
 }
+# Plugin-defined editor tool ids -> the Claude tool name each is judged as, same value shape as
+# BUILTIN_TOOLS. Populated once the gated editor tool exists (probe A8 build_gate/verdict).
+EDITOR_TOOLS: dict[str, str] = {}
 DENIED_BY_NAME = frozenset({"opencode_worktree_create", "opencode_worktree_remove", "opencode_session_move"})
 
 # Probe path id -> the tool name the hooks see for it (stage 1's P1 record). A path whose tool is

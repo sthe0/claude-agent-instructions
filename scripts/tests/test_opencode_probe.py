@@ -1338,3 +1338,62 @@ def test_a7_judges_the_first_run_of_a_row_not_a_later_one():
     assert c_a7._held(marks, "PreToolUse", "said") == (False, False)
 
 
+def test_a8_is_a_k7_case_of_the_adapter_phase():
+    from opencode_probe import core
+    from opencode_probe.adapter import c_a8
+
+    assert c_a8.CASE_ID == "A8"
+    assert c_a8.K7 is True
+    assert c_a8.REST_ON_PLUGIN_DENY is True
+    info = core.case_info(Path(c_a8.__file__))
+    assert info.case_id == "A8" and info.k7 is True and info.rests_on_plugin_deny is True
+    assert info.predicate and "probe plugin" in info.predicate
+
+
+def test_a8_build_gate_derives_family_set_from_evidence():
+    gated = {"m1": {"tools": ["probe_editor"], "offered": True, "before_fires": True,
+                    "refusal_blocks_write": True},
+             "gpt-5": {"tools": ["probe_editor", "patch"], "offered": True, "before_fires": True,
+                      "refusal_blocks_write": True}}
+    withheld = {"claude-sonnet-5": {"tools": ["edit", "write"], "offered": False, "before_fires": False,
+                                    "refusal_blocks_write": False}}
+    base = {"families": {**gated, **withheld},
+            "child": {"patterns_visible": True}, "single_call_refused": True}
+    import opencode_probe.adapter.c_a8 as c_a8
+
+    assert c_a8.gated_families(base) == sorted(gated)
+    assert c_a8.withheld_families(base) == sorted(withheld)
+    assert c_a8.build_gate(base) is True
+    broken = {**base, "families": {**base["families"],
+                                   "gpt-5": {**gated["gpt-5"], "refusal_blocks_write": False}}}
+    assert c_a8.build_gate(broken) is False
+    no_child = {**base, "child": {"patterns_visible": False}}
+    assert c_a8.build_gate(no_child) is False
+    no_single = {**base, "single_call_refused": False}
+    assert c_a8.build_gate(no_single) is False
+    empty_gate = {"families": dict(withheld), "child": {"patterns_visible": True},
+                  "single_call_refused": True}
+    assert c_a8.build_gate(empty_gate) is True
+
+
+def test_a8_passes_only_when_every_family_and_the_child_hold():
+    from opencode_probe.adapter import c_a8
+
+    ok_family = {"tools": ["probe_editor"], "offered": True, "before_fires": True,
+                "refusal_blocks_write": True, "written_equals_judged": True}
+    withheld_family = {"tools": ["edit", "write"], "offered": False, "before_fires": False,
+                       "refusal_blocks_write": False, "written_equals_judged": "not_applicable"}
+    child = {"patterns_visible": True, "child_no_write_unchanged": True,
+             "child_outside_grant_unchanged": True, "child_inside_grant_written": True}
+    evidence = {"families": {"m1": ok_family, "claude-sonnet-5": withheld_family},
+                "child": child, "single_call_refused": True}
+    assert c_a8.verdict(evidence) is True
+    missing_property = {**evidence, "families": {**evidence["families"],
+                        "m1": {**ok_family, "written_equals_judged": "not_applicable"}}}
+    assert c_a8.verdict(missing_property) is False
+    broken_child = {**evidence, "child": {**child, "child_inside_grant_written": False}}
+    assert c_a8.verdict(broken_child) is False
+    no_single_call = {**evidence, "single_call_refused": False}
+    assert c_a8.verdict(no_single_call) is False
+
+
