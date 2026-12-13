@@ -809,12 +809,8 @@ def _apply_edit(file_path: str, old_string: str, new_string: str, replace_all: b
     if not old_string:
         _atomic_write(file_path, new_string.encode("utf-8"))
         return
-    fd = os.open(file_path, os.O_RDONLY | os.O_NONBLOCK | os.O_NOFOLLOW)
-    try:
-        with os.fdopen(fd, "rb") as handle:
-            data = handle.read(EDIT_FILE_MAX_BYTES + 1)
-    finally:
-        os.close(fd)
+    with os.fdopen(os.open(file_path, os.O_RDONLY | os.O_NONBLOCK | os.O_NOFOLLOW), "rb") as handle:
+        data = handle.read(EDIT_FILE_MAX_BYTES + 1)
     needle, replacement = old_string.encode("utf-8"), new_string.encode("utf-8")
     _atomic_write(file_path, data.replace(needle, replacement, -1 if replace_all else 1))
 

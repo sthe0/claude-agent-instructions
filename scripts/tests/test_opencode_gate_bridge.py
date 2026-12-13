@@ -600,6 +600,165 @@ def test_an_edit_whose_old_string_occurs_more_than_once_needs_replace_all(tmp_pa
     assert _edit_verdict(tmp_path, target, "  foo", [row])["decision"] == "allow", "a text that occurs once passes"
 
 
+# --- gated editor tools (stage 17): agent_edit / agent_write lift the "Patch." limit for the host's other
+# model families, judged and re-checked exactly as the built-in ``Edit``/``Write`` they are judged as (E1-E9).
+
+def _editor_write(tmp_path, tool, args, cwd=None, **more):
+    payload = {"tool": tool, "input": args, "cwd": str(cwd if cwd is not None else tmp_path)}
+    return _bridge(tmp_path, ["editor-write"], json.dumps(payload), **more)
+
+
+def test_editor_tools_map_to_edit_and_write():
+    """E1: the gated editor ids are exactly the two built-ins the ``patch``-only families lack, reusing the
+    built-in's own ``ARGUMENT_CLASSES`` entry (``_argument_class_key``) rather than carrying one of their own."""
+    assert oe.EDITOR_TOOLS == {"agent_edit": "Edit", "agent_write": "Write"}
+    for editor_id, claude_name in oe.EDITOR_TOOLS.items():
+        assert editor_id not in oe.ARGUMENT_CLASSES
+        assert oe._argument_class_key(editor_id) == claude_name.lower()
+        assert oe.classify_tool(editor_id) == claude_name
+        assert oe.claude_tool(editor_id) == claude_name
+
+
+def test_editor_call_runs_edit_rows_and_writes_only_judged_content(tmp_path):
+    """E1: an ``agent_edit``/``agent_write`` call is judged by the same ``Edit``/``Write`` rows as the built-in,
+    and the bytes ``editor-write`` later writes are exactly what the before-hook's row saw judged."""
+    row, recorded = _record_rows(tmp_path, "PreToolUse")
+    target = tmp_path / "f.txt"
+    target.write_text("old\n", encoding="utf-8")
+    edit_args = {"path": str(target), "oldString": "old", "newString": "new"}
+    verdict = json.loads(_event(tmp_path, "tool.execute.before", _call(tmp_path, "agent_edit", edit_args),
+                                [row]).stdout)
+    assert verdict["decision"] == "allow", verdict
+    row_payload = _recorded(recorded)[-1]
+    assert row_payload["tool_name"] == "Edit"
+    assert row_payload["tool_input"]["old_string"] == "old" and row_payload["tool_input"]["new_string"] == "new"
+    write = _editor_write(tmp_path, "agent_edit", edit_args)
+    assert write.returncode == 0, write.stderr
+    assert target.read_text(encoding="utf-8") == "new\n"
+
+    write_args = {"path": str(target), "content": "overwritten"}
+    verdict = json.loads(_event(tmp_path, "tool.execute.before",
+                                _call(tmp_path, "agent_write", write_args, call="c2"), [row]).stdout)
+    assert verdict["decision"] == "allow", verdict
+    assert _recorded(recorded)[-1]["tool_name"] == "Write"
+    write = _editor_write(tmp_path, "agent_write", write_args)
+    assert write.returncode == 0, write.stderr
+    assert target.read_text(encoding="utf-8") == "overwritten"
+
+
+def test_editor_call_runs_post_tool_use_rows_and_records_edit_or_write_in_shadow_transcript(tmp_path):
+    """E1: an ``agent_write`` call's after-hook row, and its shadow-transcript record, both see it as a plain
+    ``Write`` call — never the raw OpenCode id — so a row or transcript reader keyed on the built-in matches it."""
+    row, recorded = _record_rows(tmp_path, "PostToolUse")
+    target = tmp_path / "f.txt"
+    args = {"path": str(target), "content": "hi"}
+    data = _call(tmp_path, "agent_write", args, result={"content": [{"type": "text", "text": "hi"}]})
+    before = _event(tmp_path, "tool.execute.before", data, [])
+    assert json.loads(before.stdout)["decision"] == "allow", before.stdout
+    after = _event(tmp_path, "tool.execute.after", data, [row])
+    assert json.loads(after.stdout)["decision"] == "allow", after.stdout
+    assert _recorded(recorded)[-1]["tool_name"] == "Write"
+    transcript = oe.shadow_transcript_path(tmp_path / "oc", "ses_t")
+    records = [json.loads(line) for line in transcript.read_text(encoding="utf-8").splitlines() if line.strip()]
+    tool_use = next(r for r in records if r["message"]["content"][0].get("type") == "tool_use")
+    assert tool_use["message"]["content"][0]["name"] == "Write"
+
+
+def test_editor_bridge_error_writes_nothing(tmp_path):
+    """E2: any refusal ``editor-write`` meets on its own re-check (here E6's child write-scope check, denying a
+    child whose config carries no entries) leaves the target's bytes exactly as they were — the write is the
+    call's very last statement, past every check (``cmd_editor_write``, ``main``'s catch-all)."""
+    target = tmp_path / "f.txt"
+    target.write_text("before\n", encoding="utf-8")
+    config_path = tmp_path / "child.json"
+    config_path.write_text(json.dumps({"agents": {"a": {"permissions": []}}}), encoding="utf-8")
+    result = _editor_write(tmp_path, "agent_edit",
+                           {"path": str(target), "oldString": "before", "newString": "after"},
+                           OPENCODE_CONFIG=str(config_path))
+    assert result.returncode != 0 and "ChildWriteRefused" in result.stderr, result.stderr
+    assert target.read_text(encoding="utf-8") == "before\n"
+
+
+def test_editor_refuses_when_file_changed_after_judgment(tmp_path, monkeypatch, capsys):
+    """E3: a target that changed since ``prepare_editor_write`` judged it is not written — pinned by forcing the
+    bare ``editor_file_unchanged`` reference ``cmd_editor_write`` calls (E8 iii: its only call site in the
+    bridge) to say "changed", and confirming the call stops there rather than reach ``apply_editor_write``. The
+    real race this guards — the target changing for real between that judgment and the check — is confirmed
+    against the pure primitives, since a single ``editor-write`` call leaves no real window to race against."""
+    import io
+
+    target = tmp_path / "f.txt"
+    target.write_text("old\n", encoding="utf-8")
+    module = _bridge_module()
+    monkeypatch.setattr(module, "editor_file_unchanged", lambda *a, **k: False)
+    monkeypatch.setenv("AGENT_OPENCODE_HOME", str(tmp_path / "oc"))
+    monkeypatch.delenv("OPENCODE_CONFIG", raising=False)
+    monkeypatch.delenv("OPENCODE_CONFIG_DIR", raising=False)
+    monkeypatch.setattr(sys, "stdin", io.StringIO(json.dumps(
+        {"tool": "agent_edit", "cwd": str(tmp_path),
+         "input": {"path": str(target), "oldString": "old", "newString": "new"}})))
+    assert module.main(["editor-write"]) == 2
+    assert "EditorFileChanged" in capsys.readouterr().err
+    assert target.read_text(encoding="utf-8") == "old\n"
+
+    prepared = oe.prepare_editor_write("agent_edit", {"path": str(target), "oldString": "old", "newString": "n2"},
+                                       str(tmp_path))
+    target.write_text("changed-for-real\n", encoding="utf-8")
+    assert oe.editor_file_unchanged(str(target), prepared["snapshot"]) is False
+
+
+def test_editor_shared_call_id_writes_only_own_judged_content(tmp_path):
+    """E4: ``editor-write``'s own payload carries no call id at all (``{tool, input, cwd}``) — two calls that
+    happen to share a before-hook call id still each write exactly their own judged content, independently."""
+    row, recorded = _record_rows(tmp_path, "PreToolUse")
+    a, b = tmp_path / "a.txt", tmp_path / "b.txt"
+    a.write_text("one\n", encoding="utf-8")
+    b.write_text("two\n", encoding="utf-8")
+    for target, old, new in ((a, "one", "ONE"), (b, "two", "TWO")):
+        args = {"path": str(target), "oldString": old, "newString": new}
+        verdict = json.loads(_event(tmp_path, "tool.execute.before",
+                                    _call(tmp_path, "agent_edit", args, call="call_shared"), [row]).stdout)
+        assert verdict["decision"] == "allow", verdict
+        write = _editor_write(tmp_path, "agent_edit", args)
+        assert write.returncode == 0, write.stderr
+    assert a.read_text(encoding="utf-8") == "ONE\n"
+    assert b.read_text(encoding="utf-8") == "TWO\n"
+
+
+def test_editor_identical_arguments_later_denial_not_written_by_earlier_call(tmp_path):
+    """E4/E6: an ``editor-write`` call re-checks the child's current write grant from the config file itself,
+    every time — nothing an earlier call's own success could leave cached — so a later call with the same
+    arguments, once the grant has narrowed, is refused rather than reuse the earlier allow."""
+    target = tmp_path / "f.txt"
+    target.write_text("old\n", encoding="utf-8")
+    config_path = tmp_path / "child.json"
+    config_path.write_text(json.dumps({"agents": {"a": {"permissions": [
+        {"action": "edit", "resource": "*", "effect": "allow"}]}}}), encoding="utf-8")
+    args = {"path": str(target), "oldString": "old", "newString": "new"}
+    first = _editor_write(tmp_path, "agent_edit", args, OPENCODE_CONFIG=str(config_path))
+    assert first.returncode == 0, first.stderr
+    assert target.read_text(encoding="utf-8") == "new\n"
+
+    config_path.write_text(json.dumps({"agents": {"a": {"permissions": []}}}), encoding="utf-8")
+    again = _editor_write(tmp_path, "agent_edit", {"path": str(target), "oldString": "new", "newString": "again"},
+                         OPENCODE_CONFIG=str(config_path))
+    assert again.returncode != 0, again.stderr
+    assert target.read_text(encoding="utf-8") == "new\n"
+
+
+def test_editor_keeps_no_state_outside_protected_paths(tmp_path):
+    """E7: an ``editor-write`` call creates no file besides the target itself — the atomic write's own temp
+    sibling is renamed into it, never left behind — no new, forgeable state anywhere else (K8)."""
+    target = tmp_path / "work" / "f.txt"
+    target.parent.mkdir()
+    target.write_text("old\n", encoding="utf-8")
+    before = {p for p in tmp_path.rglob("*") if p.is_file()}
+    result = _editor_write(tmp_path, "agent_edit", {"path": str(target), "oldString": "old", "newString": "new"})
+    assert result.returncode == 0, result.stderr
+    after = {p for p in tmp_path.rglob("*") if p.is_file()}
+    assert after - before == set(), f"unexpected new files: {after - before}"
+
+
 def test_an_edit_of_a_file_the_bridge_cannot_read_exactly_is_refused(tmp_path):
     (tmp_path / "real.txt").write_text("a", encoding="utf-8")
     (tmp_path / "link.txt").symlink_to(tmp_path / "real.txt")
