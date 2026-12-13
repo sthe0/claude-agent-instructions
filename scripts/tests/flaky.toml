@@ -94,6 +94,7 @@
 "scripts/tests/test_substrate_adequacy.py::test_unaligned_imported_rows_each_count" = { count = 1, first_seen = "2026-11-19T19:19:35Z", last_seen = "2026-11-19T19:19:35Z" }
 "scripts/tests/test_substrate_adequacy.py::test_unknown_mechanism_count_shown" = { count = 1, first_seen = "2026-11-19T10:17:03Z", last_seen = "2026-11-19T10:17:03Z" }
 "scripts/tests/test_suite_gate.py::test_run_group_kills_the_whole_group_when_the_gate_gets_sigterm" = { count = 1, first_seen = "2026-12-04T01:01:54Z", last_seen = "2026-12-04T01:01:54Z" }
+"scripts/tests/test_sync_stash_pop_safety.py::test_conflicting_pop_restores_the_tree_and_reports_loudly" = { count = 1, first_seen = "2026-12-11T19:12:24Z", last_seen = "2026-12-11T19:12:24Z" }
 "scripts/tests/test_telemetry_fixture.py::test_migration_adds_the_fixture_cause_columns" = { count = 1, first_seen = "2026-11-18T09:52:07Z", last_seen = "2026-11-18T09:52:07Z" }
 "scripts/tests/test_telemetry_live_shape.py::test_command_row_written_when_interrupted_after_state_save" = { count = 3, first_seen = "2026-11-17T01:12:25Z", last_seen = "2026-11-22T20:40:03Z" }
 "scripts/tests/test_telemetry_live_shape.py::test_interrupt_before_state_save_writes_no_row" = { count = 1, first_seen = "2026-12-01T10:20:34Z", last_seen = "2026-12-01T10:20:34Z" }
@@ -103,3 +104,4 @@
 "scripts/tests/test_telemetry_shared_store.py::test_report_usage_under_task_without_epoch_event_goes_to_latest_task_session" = { count = 1, first_seen = "2026-11-20T05:15:13Z", last_seen = "2026-11-20T05:15:13Z" }
 "scripts/tests/test_telemetry_sync_scale.py::test_retry_after_budget_stops_when_another_sync_replayed" = { count = 1, first_seen = "2026-12-01T11:23:52Z", last_seen = "2026-12-01T11:23:52Z" }
 "scripts/tests/test_test_slots.py::test_a_nested_parallel_pytest_inside_a_holding_run_does_not_acquire" = { count = 1, first_seen = "2026-11-19T19:19:35Z", last_seen = "2026-11-19T19:19:35Z" }
+"scripts/tests/test_time_profile_mutants.py::test_the_owning_suite_fails_under_the_mutant[huge_float_accepted]" = { count = 1, first_seen = "2026-12-11T19:12:24Z", last_seen = "2026-12-11T19:12:24Z" }
