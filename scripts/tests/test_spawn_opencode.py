@@ -714,21 +714,12 @@ def test_working_directory_paths_take_opencode_resource_forms():
 
 
 def decide(entries: list[dict], action: str, path: str, workdir: str = "/w") -> str:
-    """OpenCode's verdict on `action` at an absolute `path`, as 2.3.2 evaluates it: last matching entry wins, `*`
-    matches any string (`/` included), a path inside the working directory is matched relative to it, and a
-    path outside it must first be allowed as `external_directory` of its directory."""
-    def verdict(act: str, resource: str) -> str:
-        found = "deny"
-        for entry in entries:
-            if entry["action"] in (act, "*") and fnmatch.fnmatchcase(resource, entry["resource"]):
-                found = entry["effect"]
-        return found
+    """OpenCode's verdict on `action` at an absolute `path`, as 2.3.2 evaluates it — delegates to the production
+    evaluator the gated editor itself uses (`opencode_spawn.evaluate_permission`), so these tests exercise that
+    evaluator, not a copy of it."""
+    from lib import opencode_spawn
 
-    if path == workdir or path.startswith(workdir + "/"):
-        return verdict(action, path[len(workdir) + 1:] or ".")
-    if verdict("external_directory", path.rsplit("/", 1)[0] + "/*") != "allow":
-        return "deny"
-    return verdict(action, path)
+    return opencode_spawn.evaluate_permission(entries, action, path, workdir)
 
 
 def test_single_outside_file_grant_is_unmapped_and_opens_nothing():

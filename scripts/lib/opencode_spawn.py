@@ -19,6 +19,7 @@ The integration directory is `opencode_events.integration_dir()`. The shim count
 """
 from __future__ import annotations
 
+import fnmatch
 import json
 import os
 import re
@@ -440,6 +441,48 @@ def child_config(kind: str, plan: PermissionPlan, shim_directory: Path) -> dict:
     body["permissions"] = plan.base
     body["agents"] = {agent_name(kind): {"permissions": plan.agent}}
     return body
+
+
+def evaluate_permission(entries: Sequence[Mapping], action: str, path: str, workdir: str) -> str:
+    """OpenCode 2.3.2's own verdict on ``action`` at an absolute ``path``, from a list of ``{action, resource,
+    effect}`` permission entries (``permission_config``'s shape): the last matching entry wins, ``*`` in a
+    resource matches any string (``/`` included), a path inside ``workdir`` is matched relative to it (as
+    ``child_config``'s entries carry both forms), and a path outside it must first be allowed as an
+    ``external_directory`` of its own directory. No match at all denies. The single evaluator the gated editor
+    uses for a child's write scope (E6) and the permission tests exercise, not a copy."""
+    def verdict(act: str, resource: str) -> str:
+        found = "deny"
+        for entry in entries:
+            if entry.get("action") in (act, "*") and fnmatch.fnmatchcase(resource, str(entry.get("resource", ""))):
+                found = entry.get("effect", "deny")
+        return found
+
+    if path == workdir or path.startswith(workdir + "/"):
+        return verdict(action, path[len(workdir) + 1:] or ".")
+    if verdict("external_directory", path.rsplit("/", 1)[0] + "/*") != "allow":
+        return "deny"
+    return verdict(action, path)
+
+
+def child_permission_entries(environ: Mapping[str, str]) -> list[dict] | None:
+    """The requesting child's own permission entries (``child_config``'s single ``agents`` block), from the
+    file ``OPENCODE_CONFIG`` names in ``environ``; None when the variable is unset, which is a root session,
+    bounded by the rows only. An unreadable or malformed config, or an agent with no entries, is an empty list,
+    which ``evaluate_permission`` denies every path: an unreadable config or an empty entry list refuses (E6),
+    there being no fallback confinement."""
+    config_path = environ.get(oe.OPENCODE_CONFIG_ENV)
+    if not config_path:
+        return None
+    try:
+        config = json.loads(Path(config_path).read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return []
+    agents = config.get("agents") if isinstance(config, dict) else None
+    if not isinstance(agents, dict) or not agents:
+        return []
+    block = next(iter(agents.values()))
+    entries = block.get("permissions") if isinstance(block, dict) else None
+    return entries if isinstance(entries, list) else []
 
 
 def extra_rows_text(rows: Sequence[Mapping]) -> str:

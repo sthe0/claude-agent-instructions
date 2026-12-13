@@ -14,7 +14,8 @@ then refuses a tool call rather than let it pass. A hook's deny reads ``deny: <s
 bridge makes itself reads ``refused: <class> <detail>`` (``oe.REFUSAL_CLASSES``): a tool nobody classified, an
 argument nobody classified, ``patch``, a path in a form OpenCode's resolver was not recorded to handle, an unknown
 session directory, a session started without ``OPENCODE_DISABLE_PROJECT_CONFIG``, a write into the session's own
-config directory or the integration directory, a rows snapshot that is missing or changed.
+config directory or the integration directory, a rows snapshot that is missing or changed, or a gated editor call
+in a child session at a path its own ``edit`` permission entries do not allow.
 
 The event ``session.text.ended`` decides nothing: it appends the assistant text to the shadow transcript (once for
 a message id and part ordinal), runs no row and needs no rows snapshot. So does ``tool.refused``, which the shim
@@ -39,6 +40,7 @@ from pathlib import Path
 # the standard library and the installed packages win over a module of the same name in this directory.
 sys.path.append(str(Path(__file__).resolve().parent))
 from lib import config_root, opencode_events as oe  # noqa: E402
+from lib.opencode_events import editor_file_unchanged  # noqa: E402
 
 REFUSING_EVENTS = ("tool.execute.before", "session.prompt")
 
@@ -172,8 +174,11 @@ def cmd_editor_write(args) -> int:
     directory = data.get("cwd") or ""
     environ = os.environ
     plugin_paths = oe.declared_config(environ)["plugin_paths"]
-    result = oe.editor_write(data.get("tool") or "", data.get("input") or {}, directory, environ,
-                             plugin_paths=plugin_paths)
+    prepared = oe.prepare_editor_write(data.get("tool") or "", data.get("input") or {}, directory, environ,
+                                       plugin_paths=plugin_paths)
+    if not editor_file_unchanged(prepared["tool_input"]["file_path"], prepared["snapshot"]):
+        raise oe.EditorFileChanged(f"{prepared['tool_input']['file_path']} changed since it was judged")
+    result = oe.apply_editor_write(prepared)
     print(json.dumps(result))
     return 0
 

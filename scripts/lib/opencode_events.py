@@ -196,7 +196,7 @@ DECIDING_EVENTS = frozenset({"tool.execute.before", "session.prompt", "experimen
 ROW_TIMEOUT_DEFAULT_S = 10
 
 REFUSAL_CLASSES = ("unclassified", "argument", "refused-tool", "path-form", "directory", "project-config",
-                   "config-dir", "rows-snapshot", "gate-setup")
+                   "config-dir", "rows-snapshot", "gate-setup", "edit")
 
 
 def refusal_reason(cls: str, detail: str) -> str:
@@ -451,6 +451,15 @@ class ConfigDirWrite(UnshowableCall):
     cls = "config-dir"
 
 
+class ChildWriteRefused(UnshowableCall):
+    """A gated editor call in a child session at a path its own ``edit`` permission entries (the file
+    ``OPENCODE_CONFIG`` names) do not allow: a plugin tool does not pass OpenCode's permission service by
+    itself, so the editor applies those entries itself, the same way OpenCode 2.3.2 evaluates them for
+    ``edit`` (E6). A root session, with no such file, never raises this."""
+
+    cls = "edit"
+
+
 SYSTEM_CONFIG_DIR = "/etc/opencode"
 
 
@@ -555,6 +564,24 @@ def require_no_config_dir_write(tool: str, tool_input: dict, cwd: str, environ=N
     if hits.unreadable:
         raise ConfigDirWrite(f"{tool} writes to {hits.unreadable[0]!r}, which cannot be shown to lie outside the "
                              f"directories that load code into the session or hold the gates' own state")
+
+
+def require_child_write_scope(file_path: str, cwd: str, environ=None) -> None:
+    """A gated editor call's path must be within the requesting session's own ``edit`` permission entries
+    (E6): a root session, with no ``OPENCODE_CONFIG`` entries (``child_permission_entries`` returns None),
+    is bounded by the rows only; a child is refused outside what its own entries allow, evaluated exactly as
+    OpenCode 2.3.2 evaluates ``edit`` (``opencode_spawn.evaluate_permission``), including an unreadable
+    config or an empty entry list, which allow nothing."""
+    from lib import opencode_spawn
+
+    env = os.environ if environ is None else environ
+    entries = opencode_spawn.child_permission_entries(env)
+    if entries is None:
+        return
+    config_path = env.get(OPENCODE_CONFIG_ENV, "")
+    normal = os.path.normpath(str(file_path or ""))
+    if opencode_spawn.evaluate_permission(entries, "edit", normal, os.path.normpath(cwd or "")) != "allow":
+        raise ChildWriteRefused(f"edit of {normal} is outside the child's own edit entries ({config_path})")
 
 
 def classify_tool(name: str, plugin: frozenset[str] = frozenset(),
@@ -797,18 +824,50 @@ def _apply_write(file_path: str, content: str) -> None:
     _atomic_write(file_path, content.encode("utf-8"))
 
 
-def editor_write(tool: str, args: dict, directory: str, environ=None, *, plugin_paths=(), extra=()) -> dict:
-    """Perform a gated editor call's write (the bridge's ``editor-write`` subcommand): re-derive the Claude-shaped
-    input and re-run the same checks the before-hook already ran on it — ``claude_input`` strict, then
-    ``require_no_config_dir_write`` — reusing them rather than the before-hook's own verdict or its call id (E1,
-    E4), then apply the write atomically (``_apply_edit``/``_apply_write``, which re-run ``require_exact_edit``
-    themselves, E3). ``tool`` is the raw OpenCode id of an ``EDITOR_TOOLS`` entry; any other id is refused."""
+def editor_snapshot(file_path: str) -> tuple[bool, int, int, int]:
+    """The judged state of a gated editor call's target: whether it exists and, if so, its inode, size and
+    mtime (``os.lstat``, the symlink itself — not followed, as the exact-edit check and the atomic write do
+    not follow one either). A target judged absent is ``(False, 0, 0, 0)``."""
+    try:
+        info = os.lstat(file_path)
+    except OSError:
+        return (False, 0, 0, 0)
+    return (True, info.st_ino, info.st_size, info.st_mtime_ns)
+
+
+def editor_file_unchanged(file_path: str, snapshot: tuple[bool, int, int, int]) -> bool:
+    """Whether ``file_path`` still matches a prior ``editor_snapshot`` — unchanged since it was judged, and, if
+    judged absent, still absent (E3)."""
+    return editor_snapshot(file_path) == snapshot
+
+
+class EditorFileChanged(Exception):
+    """A gated editor call's target changed since ``prepare_editor_write`` judged it, or a target judged absent
+    has appeared: the write is refused and the target keeps its current bytes (E3)."""
+
+
+def prepare_editor_write(tool: str, args: dict, directory: str, environ=None, *, plugin_paths=(), extra=()) -> dict:
+    """The first phase of a gated editor call's write (the bridge's ``editor-write`` subcommand): re-derive the
+    Claude-shaped input and re-run the same checks the before-hook already ran on it — ``claude_input`` strict,
+    ``require_no_config_dir_write``, ``require_child_write_scope`` — reusing them rather than the before-hook's
+    own verdict or its call id (E1, E4, E6), then take the judgment snapshot of the target (E3). ``tool`` is the
+    raw OpenCode id of an ``EDITOR_TOOLS`` entry; any other id is refused."""
     claude_name = EDITOR_TOOLS.get(tool)
     if claude_name is None:
         raise UnclassifiedTool(f"{tool} is not a gated editor tool")
     tool_input = claude_input(tool, args, directory, strict=True)
     require_no_config_dir_write(claude_name, tool_input, directory, environ, directory=directory,
                                 plugin_paths=plugin_paths, extra=extra)
+    require_child_write_scope(tool_input["file_path"], directory, environ)
+    snapshot = editor_snapshot(tool_input["file_path"])
+    return {"claude_name": claude_name, "tool_input": tool_input, "snapshot": snapshot}
+
+
+def apply_editor_write(prepared: dict) -> dict:
+    """The second phase of a gated editor call's write: apply what ``prepare_editor_write`` judged
+    (``_apply_edit``/``_apply_write``, which re-run ``require_exact_edit`` themselves, minimizing the window
+    between the design's last check and the write, E3)."""
+    claude_name, tool_input = prepared["claude_name"], prepared["tool_input"]
     if claude_name == "Edit":
         _apply_edit(tool_input["file_path"], tool_input["old_string"], tool_input["new_string"],
                     tool_input.get("replace_all") is True)
@@ -1164,6 +1223,8 @@ def build_payload(event: str, data: dict, *, transcript_path: Path, plugin: froz
             plugin_paths = (declared if declared is not None else declared_config(environ))["plugin_paths"]
             require_no_config_dir_write(payload["tool_name"], payload["tool_input"], payload["cwd"], environ,
                                         directory=directory, plugin_paths=plugin_paths, extra=tuple(row_scripts))
+            if tool in EDITOR_TOOLS:
+                require_child_write_scope(payload["tool_input"]["file_path"], payload["cwd"], environ)
         payload["tool_use_id"] = data.get("id")
         if event == "tool.execute.after":
             payload["tool_response"] = claude_response(tool, args, data.get("result") or {})
