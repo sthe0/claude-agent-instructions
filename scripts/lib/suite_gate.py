@@ -1034,10 +1034,13 @@ def settle_reuse(plan: ReusePlan, sha: str, run: SuiteRun) -> SuiteRun:
     stored, always, note, warning, reasons = 0, 0, "", "", collections.Counter()
     if run.hermetic and not run.timed_out and run.pytest_exit in (0, 1) and run.sandbox_core_sha == sha and run.report_path:
         try:
-            records = _dep_tracer_records(plan.tracer_dir)
             lines = _test_report().read_lines(run.report_path)
             outcome = _test_report().outcomes(lines)
-            ran = [i for i in _test_report().collected_ids(lines) if i in records]
+            collected = _test_report().collected_ids(lines)
+            # The tracer records of a full run reach gigabytes; the run's own report names the
+            # tests it collected, so only their records are loaded.
+            records = _dep_tracer_records(plan.tracer_dir, want=collected)
+            ran = [i for i in collected if i in records]
             always_ids = {i for i in ran if records[i]["always_rerun"] and plan.registry.find(i) is None}
             always = len(always_ids)
             for i in always_ids:
@@ -1120,8 +1123,8 @@ def junit_durations(junit_path: str, ids: Iterable[str]) -> dict[str, float]:
     return found
 
 
-def _dep_tracer_records(directory: Path) -> dict[str, dict]:
-    return result_store._tracer().load_records(directory)
+def _dep_tracer_records(directory: Path, want=None) -> dict[str, dict]:
+    return result_store._tracer().load_records(directory, want)
 
 
 def ran_ids(run: SuiteRun) -> tuple[str, ...]:

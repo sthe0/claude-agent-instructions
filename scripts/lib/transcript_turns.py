@@ -62,24 +62,55 @@ def latest_turn_start(transcript_path: Path) -> float | None:
     """Epoch timestamp of the most recent turn-boundary entry (see
     _is_real_user_prompt), or None when the observable is unavailable: unreadable
     file, no boundary found, or the boundary entry's own timestamp is missing/
-    unparsable."""
+    unparsable.
+
+    Streams forward keeping only the last boundary seen: the answer is one float,
+    while materializing read_text().splitlines() peaked 6.2 GiB RSS on a 1.1 GiB
+    transcript (measured 2026-12-09) and got the phase gates killed."""
+    last_boundary: dict | None = None
     try:
-        lines = transcript_path.read_text(encoding="utf-8", errors="replace").splitlines()
+        with transcript_path.open(encoding="utf-8", errors="replace") as fh:
+            for line in fh:
+                try:
+                    entry = json.loads(line)
+                except Exception:
+                    continue
+                if not isinstance(entry, dict):
+                    continue
+                if _is_real_user_prompt(entry):
+                    last_boundary = entry
     except Exception:
         return None
-    for line in reversed(lines):
-        try:
-            entry = json.loads(line)
-        except Exception:
-            continue
-        if not isinstance(entry, dict):
-            continue
-        if _is_real_user_prompt(entry):
-            ts = entry.get("timestamp")
-            if not isinstance(ts, str):
-                return None
-            return iso_to_epoch(ts)
-    return None
+    if last_boundary is None:
+        return None
+    ts = last_boundary.get("timestamp")
+    if not isinstance(ts, str):
+        return None
+    return iso_to_epoch(ts)
+
+
+def _final_text(entry: dict) -> tuple[str, float | None] | None:
+    """The (text, epoch) a COMPLETED turn's terminal assistant entry proves was
+    delivered — the qualifying shape delivered_final_texts appends — or None when
+    the entry does not qualify (message not a dict, no content blocks, any
+    tool_use block present, or the last block not text)."""
+    message = entry.get("message")
+    if not isinstance(message, dict):
+        return None
+    blocks = _content_items(message)
+    if not blocks:
+        return None
+    if any(isinstance(b, dict) and b.get("type") == "tool_use" for b in blocks):
+        return None
+    last_block = blocks[-1]
+    if not (isinstance(last_block, dict) and last_block.get("type") == "text"):
+        return None
+    text = "".join(
+        b.get("text", "") for b in blocks
+        if isinstance(b, dict) and b.get("type") == "text"
+    )
+    ts = entry.get("timestamp")
+    return text, (iso_to_epoch(ts) if isinstance(ts, str) else None)
 
 
 def delivered_final_texts(transcript_path: Path) -> list[tuple[str, float | None]] | None:
@@ -120,59 +151,43 @@ def delivered_final_texts(transcript_path: Path) -> list[tuple[str, float | None
     treats a None ts as a weaker observable and may degrade to a plain byte
     check rather than the stricter post-dating comparison; dropping the entry
     outright would silently discard a real delivery.
+
+    Streams line-by-line keeping only the current segment's last assistant entry:
+    materializing read_text().splitlines() (and every parsed entry) peaked 6.2
+    GiB RSS on a 1.1 GiB transcript (measured 2026-12-09) and got the phase gates
+    killed.
     """
     try:
-        lines = transcript_path.read_text(encoding="utf-8", errors="replace").splitlines()
+        with transcript_path.open(encoding="utf-8", errors="replace") as fh:
+            results: list[tuple[str, float | None]] = []
+            last_assistant: dict | None = None
+            in_segment = False
+            for line in fh:
+                line = line.strip()
+                if not line:
+                    continue
+                try:
+                    entry = json.loads(line)
+                except Exception:
+                    continue
+                if not isinstance(entry, dict):
+                    continue
+                if _is_real_user_prompt(entry):
+                    # A boundary closes the segment the previous boundary opened;
+                    # its terminal assistant text, if any, is now provable.
+                    if in_segment and last_assistant is not None:
+                        final = _final_text(last_assistant)
+                        if final is not None:
+                            results.append(final)
+                    last_assistant = None
+                    in_segment = True
+                elif entry.get("type") == "assistant":
+                    last_assistant = entry
+            # The trailing segment (last boundary -> EOF) is the CURRENT, still-open
+            # turn: its last_assistant is discarded by falling out of the loop.
+            return results
     except Exception:
         return None
-    entries: list[dict] = []
-    for line in lines:
-        line = line.strip()
-        if not line:
-            continue
-        try:
-            entry = json.loads(line)
-        except Exception:
-            continue
-        if isinstance(entry, dict):
-            entries.append(entry)
-
-    boundary_idx = [i for i, e in enumerate(entries) if _is_real_user_prompt(e)]
-    if not boundary_idx:
-        return []
-
-    results: list[tuple[str, float | None]] = []
-    # Completed segments only: [boundary_idx[i], boundary_idx[i+1]) for each
-    # consecutive pair. zip() stops before the final boundary, so the trailing
-    # (current, incomplete) segment is never iterated — it is excluded by
-    # construction, not by an extra check.
-    for start, end in zip(boundary_idx, boundary_idx[1:]):
-        segment = entries[start:end]
-        last_assistant = None
-        for entry in segment:
-            if entry.get("type") == "assistant":
-                last_assistant = entry
-        if last_assistant is None:
-            continue
-        message = last_assistant.get("message")
-        if not isinstance(message, dict):
-            continue
-        blocks = _content_items(message)
-        if not blocks:
-            continue
-        if any(isinstance(b, dict) and b.get("type") == "tool_use" for b in blocks):
-            continue
-        last_block = blocks[-1]
-        if not (isinstance(last_block, dict) and last_block.get("type") == "text"):
-            continue
-        text = "".join(
-            b.get("text", "") for b in blocks
-            if isinstance(b, dict) and b.get("type") == "text"
-        )
-        ts = last_assistant.get("timestamp")
-        epoch = iso_to_epoch(ts) if isinstance(ts, str) else None
-        results.append((text, epoch))
-    return results
 
 
 def has_marker_option(tool_input: dict, marker: str) -> bool:
@@ -235,46 +250,50 @@ def ask_user_question_calls(
 
     None iff the transcript could not be read at all — a MISSING OBSERVABLE; a
     readable transcript with no AskUserQuestion is [] — an OBSERVED NEGATIVE.
-    Callers must keep the two apart (see delivered_final_texts)."""
-    try:
-        lines = transcript_path.read_text(encoding="utf-8", errors="replace").splitlines()
-    except Exception:
-        return None
+    Callers must keep the two apart (see delivered_final_texts).
+
+    Streams line-by-line for the same memory reason as delivered_final_texts
+    above.
+    """
     asks: dict[str, list] = {}
     order: list[str] = []
     answered: set[str] = set()
-    for line in lines:
-        line = line.strip()
-        if not line:
-            continue
-        try:
-            entry = json.loads(line)
-        except Exception:
-            continue
-        if not isinstance(entry, dict):
-            continue
-        message = entry.get("message")
-        if not isinstance(message, dict):
-            continue
-        for block in _content_items(message):
-            if not isinstance(block, dict):
-                continue
-            btype = block.get("type")
-            if btype == "tool_use" and block.get("name") == "AskUserQuestion":
-                call_id = block.get("id")
-                tool_input = block.get("input")
-                if not isinstance(call_id, str) or not isinstance(tool_input, dict):
+    try:
+        with transcript_path.open(encoding="utf-8", errors="replace") as fh:
+            for line in fh:
+                line = line.strip()
+                if not line:
                     continue
-                ts = entry.get("timestamp")
-                epoch = iso_to_epoch(ts) if isinstance(ts, str) else None
-                seen = asks.get(call_id)
-                if seen is None:
-                    asks[call_id] = [tool_input, epoch]
-                    order.append(call_id)
-                elif seen[1] is None:
-                    seen[1] = epoch
-            elif btype == "tool_result" and not block.get("is_error"):
-                call_id = block.get("tool_use_id")
-                if isinstance(call_id, str) and call_id in asks:
-                    answered.add(call_id)
+                try:
+                    entry = json.loads(line)
+                except Exception:
+                    continue
+                if not isinstance(entry, dict):
+                    continue
+                message = entry.get("message")
+                if not isinstance(message, dict):
+                    continue
+                for block in _content_items(message):
+                    if not isinstance(block, dict):
+                        continue
+                    btype = block.get("type")
+                    if btype == "tool_use" and block.get("name") == "AskUserQuestion":
+                        call_id = block.get("id")
+                        tool_input = block.get("input")
+                        if not isinstance(call_id, str) or not isinstance(tool_input, dict):
+                            continue
+                        ts = entry.get("timestamp")
+                        epoch = iso_to_epoch(ts) if isinstance(ts, str) else None
+                        seen = asks.get(call_id)
+                        if seen is None:
+                            asks[call_id] = [tool_input, epoch]
+                            order.append(call_id)
+                        elif seen[1] is None:
+                            seen[1] = epoch
+                    elif btype == "tool_result" and not block.get("is_error"):
+                        call_id = block.get("tool_use_id")
+                        if isinstance(call_id, str) and call_id in asks:
+                            answered.add(call_id)
+    except Exception:
+        return None
     return [(asks[i][0], asks[i][1], i in answered) for i in order]

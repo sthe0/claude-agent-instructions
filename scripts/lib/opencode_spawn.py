@@ -466,13 +466,18 @@ class SpawnLayout(NamedTuple):
 
 
 def spawn_layout(spawn_id: str, integration: Path | None = None) -> SpawnLayout:
-    """The paths of one spawn under the integration directory. Names only; nothing is created."""
+    """The paths of one spawn under the integration directory. Names only; nothing is created.
+
+    Every XDG root, `XDG_DATA_HOME` included, lives under the spawn's own `directory`: a child's
+    session store must not be the one a concurrent root or sibling spawn has open, since OpenCode
+    keeps its sessions in a single SQLite file per data home and a second writer on the same file
+    hits `database is locked`."""
     home = Path(integration or oe.child_integration_dir())
     directory = home / "spawns" / spawn_id
     return SpawnLayout(
         directory, directory / "config.json", directory / "extra-rows.toml", directory / "gates.log",
         directory / "setup.marker",
-        {"XDG_CONFIG_HOME": str(directory / "config"), "XDG_DATA_HOME": str(home / "data"),
+        {"XDG_CONFIG_HOME": str(directory / "config"), "XDG_DATA_HOME": str(directory / "data"),
          "XDG_STATE_HOME": str(directory / "state"), "XDG_CACHE_HOME": str(directory / "cache"),
          "OPENCODE_CONFIG_DIR": str(directory / "config-dir")},
         home,
@@ -489,8 +494,10 @@ def write_layout(layout: SpawnLayout, config: Mapping, rows: Sequence[Mapping]) 
 
 
 def remove_layout(layout: SpawnLayout) -> None:
-    """Delete the spawn's own directory (config, extra rows, gate log, state and cache): the config may
-    hold a provider block taken from the user's own OpenCode config. The shared `data/` stays.
+    """Delete the spawn's own directory, config, extra rows, gate log, state, cache and data (session
+    store) alike: the config may hold a provider block taken from the user's own OpenCode config, and
+    the data directory is this spawn's own, not the integration-wide one. Any reader of the child's
+    usage (the spawn-cost ledger) must run before this, while the store still exists.
 
     Inside a probe harness run root the directory stays: it is scratch by construction, holds a stub
     provider only, and the live cases read its `gates.log` and `config.json` after the spawner exits."""
