@@ -950,6 +950,8 @@ def test_child_without_write_grant_cannot_edit_through_editor(tmp_path):
     result = _editor_write(tmp_path, "agent_edit", {"path": str(target), "oldString": "old", "newString": "new"},
                            cwd=work, OPENCODE_CONFIG=str(config_path))
     assert result.returncode != 0 and "ChildWriteRefused" in result.stderr, result.stderr
+    assert "outside the child's own edit entries" in result.stderr, result.stderr
+    assert str(target) in result.stderr, result.stderr
     assert target.read_text(encoding="utf-8") == "old\n"
 
 
@@ -971,6 +973,8 @@ def test_editor_refused_outside_write_grant_in_child(tmp_path):
     result = _editor_write(tmp_path, "agent_edit", {"path": str(target), "oldString": "old", "newString": "new"},
                            cwd=work, OPENCODE_CONFIG=str(config_path))
     assert result.returncode != 0 and "ChildWriteRefused" in result.stderr, result.stderr
+    assert "outside the child's own edit entries" in result.stderr, result.stderr
+    assert str(target) in result.stderr, result.stderr
     assert target.read_text(encoding="utf-8") == "old\n"
 
 
