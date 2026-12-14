@@ -96,7 +96,12 @@ RULE_TEXT = (
 WHOLE_RULE_TEXT = (
     "Whole-text rule. The result is named when the text says what must hold in the customer's own "
     "activity so that it can be checked without knowing how it is made. A text that describes only a "
-    "way of working or the product's inner build in the place of the result does not name it. A place "
+    "way of working or the product's inner build in the place of the result does not name it. Nor does "
+    "a text that only points at a command or a check to pass (such as `the verify command exits 0`) "
+    "without saying what must then be there: the result is named as the thing to obtain, described so "
+    "that a reader knows what is built or what will hold. An order most of whose requirements "
+    "prescribe a way of working or the product's build rather than what must come out does not name "
+    "its result either, even when a result is stated in another field of it. A place "
     "is a passage that prescribes to the executor a method (how to act: which approach, which steps, "
     "which instrument) or the product's build (how it is made or what it is made of) otherwise than as "
     "a binding condition; each place is reported as a remark with its quote. A prohibition the work "
