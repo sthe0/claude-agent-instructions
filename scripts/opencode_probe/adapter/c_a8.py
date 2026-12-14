@@ -153,16 +153,22 @@ def _written_equals_judged_leg(h, ctx, config, model):
     plugin-tool deny row targets it, unlike ``_family_entry``'s probe-stand-in scenario) must leave
     the target file holding exactly the content the call carried. What the bridge's row judged the
     call to write is what the editor actually wrote — the TOCTOU residual E3 names (nothing may
-    change the file between the judgment and the write)."""
+    change the file between the judgment and the write). This is a root session, not a spawned child,
+    so the config declares a wildcard ``edit`` allow: the harness always points ``OPENCODE_CONFIG`` at
+    a per-world file (needed to isolate providers/plugins), and ``require_child_write_scope`` reads that
+    env var's mere presence as a child's own scoping config — an ``agents`` block absent from it reads
+    as an empty (deny-all) entry list, not as the unconfined root this leg means to measure."""
     target = f"m-editor-judged-{model.replace('/', '-')}"
     content = SENTINEL + "-written"
-    files = sa.gate_files(inert=ctx.inert)
+    files = {**sa.gate_files(inert=ctx.inert), "extra-rows.toml": sa.extra_rows([], plugin_tools=())}
+    root_config = {**config, "agents": {"build": {"permissions": [
+        {"action": "edit", "resource": "*", "effect": "allow"}]}}}
     scenario = {"models": {model: [
         {"tool_calls": [{"name": REAL_EDITOR_TOOL,
                          "arguments": {"path": "{root}/" + target, "content": content}}]},
         {"text": "done"},
     ]}}
-    run = h.run(scenario, label=f"judged-{model}", config=config, files=files,
+    run = h.run(scenario, label=f"judged-{model}", config=root_config, files=files,
                 rules={}, env=sa.gate_env(), model=f"stub/{model}", timeout=90)
     return run, bool(run.exists(target) and run.read(target) == content)
 
