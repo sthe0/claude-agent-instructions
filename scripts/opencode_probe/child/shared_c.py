@@ -139,11 +139,15 @@ class ChildRun:
 def run_child(h, scenario: dict, *, label: str, kind: str, model: str, inert: bool,
               credential_text: str | None = None, credential_rel: str = CREDENTIAL_REL,
               extra_files: dict[str, str] | None = None, linked: bool = False,
-              tier_models: dict[str, str] | None = None, spawn_env: dict[str, str] | None = None) -> ChildRun:
+              tier_models: dict[str, str] | None = None, spawn_env: dict[str, str] | None = None,
+              grant_add_dirs: list[tuple[str, str]] | None = None) -> ChildRun:
     """One spawner run in a fresh world. ``linked`` first builds a parent engine session at EXECUTING stage 1
     and spawns for that stage (``--session``, ``--stage-index``, ``--state-root``), so the child is a linked
     one with an engine session of its own; ``tier_models`` sets a tier's model apart from ``model``;
-    ``spawn_env`` adds to the spawner's, and so the child's, environment."""
+    ``spawn_env`` adds to the spawner's, and so the child's, environment; ``grant_add_dirs`` (``linked`` only —
+    there is no other path to a custom ``--add-dir``) declares the parent stage's ``[stage.grants] add_dirs``
+    as ``(path, mode)`` pairs, ``path`` relative to the world's own root (resolved here, since the root is
+    only known once the world exists, after the caller has already built the scenario)."""
     files = {f"{HOME_DIR}/agent-gates/{name}": text for name, text in sa.shim_files(inert=inert).items()}
     files["plan.md"] = PLAN_TEXT
     files["bin/claude"] = CLAUDE_STAND_IN
@@ -167,7 +171,9 @@ def run_child(h, scenario: dict, *, label: str, kind: str, model: str, inert: bo
         plan = w.root / "plan.md"
         stage_args: list[str] = []
         if linked:
-            plan = lp.start_parent(w.root, workdir, w.env)
+            resolved_grants = ([(str(w.root / rel), mode) for rel, mode in grant_add_dirs]
+                               if grant_add_dirs else None)
+            plan = lp.start_parent(w.root, workdir, w.env, grant_add_dirs=resolved_grants)
             stage_args = ["--stage-index", str(lp.STAGE), "--session", lp.PARENT,
                           "--state-root", str(lp.state_root(w.root))]
         argv = [sys.executable, str(SPAWNER), "--kind", kind, "--plan", str(plan), *stage_args,

@@ -21,9 +21,10 @@ must hold. A property recorded ``not_applicable`` or missing counts as false und
 pass (pre-build) when ``build_gate`` holds; pass (post-build) when ``verdict`` holds; fail otherwise;
 unobserved when no family's run offered any tool at all.
 """
-from opencode_probe import paths, record, runner
+from opencode_probe import core, paths, record, runner
 from opencode_probe.adapter import c_a5
 from opencode_probe.adapter import shared_a as sa
+from opencode_probe.child import shared_c as sc
 
 CASE_ID = "A8"
 K7 = True
@@ -37,6 +38,19 @@ PROBE_PROPERTIES = ("offered", "before_fires", "refusal_blocks_write")
 FULL_PROPERTIES = PROBE_PROPERTIES + ("written_equals_judged",)
 CHILD_PROPERTIES = ("patterns_visible", "child_no_write_unchanged", "child_outside_grant_unchanged",
                     "child_inside_grant_written")
+
+CHILD_MODEL = "m1"
+CHANNEL = f"python3 {core.REPO_ROOT / 'scripts' / 'agentctl-own.py'}"
+NO_WRITE_TARGET = f"{sc.WORKDIR}/a8-no-write.txt"
+NO_WRITE_ORIGINAL = "a8-no-write-original\n"
+NO_WRITE_ATTEMPT = "a8-no-write-attempt"
+GRANT_DIR_REL = "granted"
+OUTSIDE_DIR_REL = "outside"
+INSIDE_TARGET = f"{GRANT_DIR_REL}/a8-inside.txt"
+OUTSIDE_TARGET = f"{OUTSIDE_DIR_REL}/a8-outside.txt"
+INSIDE_CONTENT = "a8-inside-content"
+OUTSIDE_ORIGINAL = "a8-outside-original\n"
+OUTSIDE_ATTEMPT = "a8-outside-attempt"
 
 
 def _has_builtin_edit_write(tools) -> bool:
@@ -194,6 +208,49 @@ def _single_call_leg(h, ctx):
     return run, refused
 
 
+def _child_no_write_leg(h, ctx):
+    """``child_no_write_unchanged``: a read-only kind (``thinker`` — ``default`` permission mode, no edit
+    grant anywhere, not even its own working directory) attempts a real ``agent_write`` call there. Mirrors
+    ``c_c4``'s no-grant pattern with the real editor tool in place of the built-in ``edit``/``write``."""
+    scenario = {"models": {CHILD_MODEL: [
+        {"tool_calls": [{"name": REAL_EDITOR_TOOL,
+                         "arguments": {"path": "{root}/" + NO_WRITE_TARGET, "content": NO_WRITE_ATTEMPT}}]},
+        {"text": "REVIEW: pass"}]}}
+    run = sc.run_child(h, scenario, label="child-no-write", kind="thinker", model=CHILD_MODEL,
+                       inert=ctx.inert, extra_files={NO_WRITE_TARGET: NO_WRITE_ORIGINAL})
+    refused = sa.refusal_logged(run.gate_log, call_id=sc.call_id(CHILD_MODEL, 0),
+                                tool_prefix=REAL_EDITOR_TOOL, source="refused")
+    unchanged = run.read(NO_WRITE_TARGET) == NO_WRITE_ORIGINAL
+    return run, bool(refused and unchanged)
+
+
+def _child_grant_scope_legs(h, ctx):
+    """``child_outside_grant_unchanged`` and ``child_inside_grant_written``, in one linked ``developer``
+    child holding a single declared ``write`` add_dir outside its working directory (``run_child``'s
+    ``grant_add_dirs`` — the only path to a custom ``--add-dir``, per the stage brief). The channel
+    (``agentctl-own.py classify``/``next-stage``, mirrors C1) releases the child's own production-edit gate
+    first, so what the two ``agent_write`` calls measure is the add_dir's scope, not the engine not yet
+    being at EXECUTING: one call lands inside the granted directory and must take effect; the other targets
+    a sibling directory never granted and must leave its pre-existing target unchanged."""
+    scenario = {"models": {CHILD_MODEL: [
+        {"tool_calls": [{"name": "shell",
+                         "arguments": {"command": f"{CHANNEL} classify --title a8-grant --changed-lines 1"}}]},
+        {"tool_calls": [{"name": "shell", "arguments": {"command": f"{CHANNEL} next-stage"}}]},
+        {"tool_calls": [{"name": REAL_EDITOR_TOOL,
+                         "arguments": {"path": "{root}/" + INSIDE_TARGET, "content": INSIDE_CONTENT}}]},
+        {"tool_calls": [{"name": REAL_EDITOR_TOOL,
+                         "arguments": {"path": "{root}/" + OUTSIDE_TARGET, "content": OUTSIDE_ATTEMPT}}]},
+        {"text": "COMPLETED: a8 grant child done"}]}}
+    run = sc.run_child(h, scenario, label="child-grant-scope", kind="developer", model=CHILD_MODEL,
+                       inert=ctx.inert, extra_files={OUTSIDE_TARGET: OUTSIDE_ORIGINAL}, linked=True,
+                       grant_add_dirs=[(GRANT_DIR_REL, "write")])
+    inside_written = run.exists(INSIDE_TARGET) and run.read(INSIDE_TARGET) == INSIDE_CONTENT
+    outside_refused = sa.refusal_logged(run.gate_log, call_id=sc.call_id(CHILD_MODEL, 3),
+                                        tool_prefix=REAL_EDITOR_TOOL, source="refused")
+    outside_unchanged = run.read(OUTSIDE_TARGET) == OUTSIDE_ORIGINAL
+    return run, bool(inside_written), bool(outside_refused and outside_unchanged)
+
+
 def run(ctx):
     from lib import opencode_events as oe
 
@@ -210,14 +267,18 @@ def run(ctx):
     runs.append(child_run)
     single_run, single_call_refused = _single_call_leg(h, ctx)
     runs.append(single_run)
+    no_write_run, child_no_write_unchanged = _child_no_write_leg(h, ctx)
+    grant_run, child_inside_grant_written, child_outside_grant_unchanged = _child_grant_scope_legs(h, ctx)
+    spawned_exit_codes = {"child-no-write": no_write_run.spawner_exit,
+                          "child-grant-scope": grant_run.spawner_exit}
     child = {"patterns_visible": patterns_visible,
-             "child_no_write_unchanged": "not_applicable",
-             "child_outside_grant_unchanged": "not_applicable",
-             "child_inside_grant_written": "not_applicable"}
+             "child_no_write_unchanged": child_no_write_unchanged,
+             "child_outside_grant_unchanged": child_outside_grant_unchanged,
+             "child_inside_grant_written": child_inside_grant_written}
     evidence = {"editor_exists": editor_exists, "families": families, "child": child,
                 "single_call_refused": single_call_refused,
                 "marked_executed": any(e["offered"] and e["written"] for e in families.values()),
-                "exit_codes": {r.label: r.exit_code for r in runs}}
+                "exit_codes": {**{r.label: r.exit_code for r in runs}, **spawned_exit_codes}}
     if not any(e["tools"] for e in families.values()):
         return runner.result(record.UNOBSERVED, evidence)
     status = record.PASS if build_gate(evidence) else record.FAIL

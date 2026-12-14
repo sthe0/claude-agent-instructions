@@ -7,6 +7,7 @@ child, not the parent's approval route. The plan is a literal here, so it does n
 """
 from __future__ import annotations
 
+import json
 import subprocess
 import sys
 from pathlib import Path
@@ -60,7 +61,7 @@ done_criterion = "the check passes"
 depends_on = []
 verify_command = "{check}"
 output_artifacts = ["{edit_file}"]
-
+{grants_block}
 [[stage]]
 index = 2
 title = "Add tests"
@@ -93,12 +94,24 @@ def _run(env: dict, root: Path, *argv: str) -> None:
         raise RuntimeError(f"agentctl-cli {argv[0]} exited {done.returncode}: {(done.stdout + done.stderr)[-400:]}")
 
 
-def start_parent(root: Path, venue: Path, env: dict) -> Path:
+def start_parent(root: Path, venue: Path, env: dict, *,
+                  grant_add_dirs: list[tuple[str, str]] | None = None) -> Path:
     """The parent session at EXECUTING stage 1 with the plan written at ``root/parent-plan.toml``;
-    returns that plan's path. ``env`` is the world's environment."""
+    returns that plan's path. ``env`` is the world's environment. ``grant_add_dirs`` declares stage 1's
+    ``[stage.grants] add_dirs`` as ``(path, mode)`` pairs of real, already-resolved absolute paths — the
+    only way a linked spawn gets a custom ``--add-dir`` beyond what it derives on its own (view dirs,
+    repo root, own-plan dir); omitted, stage 1 carries no grants, byte-identical to before this parameter
+    existed."""
     env = {**env, **GATES_OFF}
     plan = root / PLAN_REL
-    plan.write_text(PLAN.format(venue=venue, check=PARENT_CHECK, edit_file=EDIT_FILE), encoding="utf-8")
+    grants_block = ""
+    if grant_add_dirs:
+        entries = ", ".join(
+            "{ path = " + json.dumps(str(path)) + ", mode = " + json.dumps(mode) + " }"
+            for path, mode in grant_add_dirs)
+        grants_block = f"[stage.grants]\nadd_dirs = [{entries}]\n"
+    plan.write_text(PLAN.format(venue=venue, check=PARENT_CHECK, edit_file=EDIT_FILE, grants_block=grants_block),
+                     encoding="utf-8")
     state_root(root).mkdir(parents=True, exist_ok=True)
     session = ("--session", PARENT)
     _run(env, root, "start", *session, "--task", "parent", "--goal", "g", "--done-criterion", "dc")
