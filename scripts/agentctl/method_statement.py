@@ -137,9 +137,10 @@ _WHOLE_PROMPT = (
     'by statement. Answer with one JSON object {{"verdict": "result_named" | "no_result" | '
     '"could_not_read", "reason": "<one sentence>", "remarks": [{{"quote": "<a short quote copied '
     'verbatim from the text>", "verdict": "method" | "how_built", "reason": "<one sentence>"}}]}} and '
-    "nothing else. `no_result` is for a text that, taken as a whole, never names the result it wants; a "
-    "text that still names its result even while part of it also reads as a method or a how-built "
-    "statement is `result_named`, and that part is a remark instead, never a stop by itself. "
+    "nothing else. `no_result` is for a text that, by the rule below, does not name the result it "
+    "wants; a text that names its result even while a lesser part of it also reads as a method or a "
+    "how-built statement is `result_named`, and that part is a remark instead. Report the remarks "
+    "under either verdict. "
     "`could_not_read` is for a text you cannot read at all.\n\n{rule}\n\nThe text stands in the place "
     "`{place}`.\n\n{conditions_block}{site_block}Text:\n{text}\n"
 )
