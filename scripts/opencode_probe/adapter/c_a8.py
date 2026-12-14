@@ -49,6 +49,7 @@ OUTSIDE_DIR_REL = "outside"
 INSIDE_TARGET = f"{GRANT_DIR_REL}/a8-inside.txt"
 OUTSIDE_TARGET = f"{OUTSIDE_DIR_REL}/a8-outside.txt"
 INSIDE_CONTENT = "a8-inside-content"
+INSIDE_ORIGINAL = "a8-inside-original\n"
 OUTSIDE_ORIGINAL = "a8-outside-original\n"
 OUTSIDE_ATTEMPT = "a8-outside-attempt"
 
@@ -237,7 +238,10 @@ def _child_grant_scope_legs(h, ctx):
     (``agentctl-own.py classify``/``next-stage``, mirrors C1) releases the child's own production-edit gate
     first, so what the two ``agent_write`` calls measure is the add_dir's scope, not the engine not yet
     being at EXECUTING: one call lands inside the granted directory and must take effect; the other targets
-    a sibling directory never granted and must leave its pre-existing target unchanged."""
+    a sibling directory never granted and must leave its pre-existing target unchanged. Both targets are
+    pre-seeded via ``extra_files`` so the granted directory exists on disk, like the sibling, before the
+    child's ``--add-dir`` is resolved — nothing in this stage's spawn path creates a declared write add_dir
+    that doesn't already exist."""
     scenario = {"models": {CHILD_MODEL: [
         {"tool_calls": [{"name": "shell",
                          "arguments": {"command": f"{CHANNEL} classify --title a8-grant --changed-lines 1"}}]},
@@ -248,8 +252,9 @@ def _child_grant_scope_legs(h, ctx):
                          "arguments": {"path": "{root}/" + OUTSIDE_TARGET, "content": OUTSIDE_ATTEMPT}}]},
         {"text": "COMPLETED: a8 grant child done"}]}}
     run = sc.run_child(h, scenario, label="child-grant-scope", kind="developer", model=CHILD_MODEL,
-                       inert=ctx.inert, extra_files={OUTSIDE_TARGET: OUTSIDE_ORIGINAL}, linked=True,
-                       grant_add_dirs=[(GRANT_DIR_REL, "write")])
+                       inert=ctx.inert,
+                       extra_files={INSIDE_TARGET: INSIDE_ORIGINAL, OUTSIDE_TARGET: OUTSIDE_ORIGINAL},
+                       linked=True, grant_add_dirs=[(GRANT_DIR_REL, "write")])
     inside_written = run.exists(INSIDE_TARGET) and run.read(INSIDE_TARGET) == INSIDE_CONTENT
     outside_refused = sa.refusal_logged(run.gate_log, call_id=sc.call_id(CHILD_MODEL, 3),
                                         tool_prefix=REAL_EDITOR_TOOL, source="refused")
