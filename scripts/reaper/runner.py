@@ -58,7 +58,7 @@ running when another run still holds it. It exits 0 on every path except invalid
 ``--on-pressure`` is a third mode: a reaper that names filesystem paths in its optional
 ``pressure_paths(ctx)`` is due when the lowest free percentage among them is strictly below
 the config.md row ``reaper-pressure-free-percent`` and its cooldown
-(``PRESSURE_COOLDOWN_MIN``, stamp ``<NAME>.pressure.stamp``) has elapsed. Only the due
+(from completion, longer after empty passes, stamp ``<NAME>.pressure.stamp``) has elapsed. Only the due
 reapers can remove; every other reaper still scans and vetoes, so the pass removes nothing a
 forced pass would keep. It never writes the throttle stamp, runs under a no-wait lock on
 ``<stamp dir>/pressure.lock`` and appends one line per pass to ``<config root>/reaper/pressure.jsonl``.
@@ -109,6 +109,9 @@ PRESSURE_THRESHOLD_KEY = "reaper-pressure-free-percent"
 # Minimum minutes between two pressured passes of one reaper; the hook fires at every turn end,
 # and a pass that frees nothing must not repeat that often.
 PRESSURE_COOLDOWN_MIN = 10.0
+PRESSURE_DELAYS_MIN = (PRESSURE_COOLDOWN_MIN, 30.0, 60.0, 120.0)
+PRESSURE_DROP_POINTS = 1.0
+PRESSURE_CRITICAL_PERCENT = 2.0
 # The SessionStart payload is a few hundred bytes; a longer one, or one that does not arrive in time, is no payload.
 SESSION_PAYLOAD_MAX_BYTES = 65536
 SESSION_PAYLOAD_WAIT_S = 2.0
@@ -410,9 +413,39 @@ class PressureReading:
     name: str
     free: float
     status: str  # "due" | "ok" | "cooldown"
+    empty_passes: int = 0
 
     def line(self, threshold: float) -> str:
         return f"{self.name} free {self.free:.1f}% threshold {threshold:.1f}% -> {self.status}"
+
+
+def _empty_passes(stamps: Path, name: str, previous: float | None, free: float) -> int:
+    """Keep numeric stamps readable by older runners. Trust only a matching backoff record."""
+    if previous is None or free <= PRESSURE_CRITICAL_PERCENT:
+        return 0
+    try:
+        path = _stamp_path(stamps, f"{name}.pressure").with_suffix(".json")
+        state = json.loads(path.read_text(encoding="utf-8"))
+        count = state["empty_passes"]
+        if (state["finished"] == previous and type(count) is int and 0 < count < len(PRESSURE_DELAYS_MIN)
+                and 0 <= state["free"] <= 100 and state["free"] - free < PRESSURE_DROP_POINTS):
+            return count
+    except (OSError, KeyError, TypeError, ValueError):
+        pass
+    return 0
+
+
+def _finish_pressure(stamps: Path, reading: PressureReading, finished: float, empty: bool) -> None:
+    name = f"{reading.name}.pressure"
+    _write_stamp(stamps, name, finished)
+    if empty:
+        count = min(reading.empty_passes + 1, len(PRESSURE_DELAYS_MIN) - 1)
+        path = _stamp_path(stamps, name).with_suffix(".json")
+        state = {"finished": finished, "free": reading.free, "empty_passes": count}
+        try:
+            path.write_text(json.dumps(state), encoding="utf-8")
+        except OSError:
+            pass  # The numeric stamp alone still enforces the minimum delay.
 
 
 def pressure_readings(
@@ -440,13 +473,16 @@ def pressure_readings(
         if not frees or any(free is None for free in frees):
             continue
         free = min(frees)
+        empty_passes = 0
         if free >= threshold:
             status = "ok"
         else:
             prev = _read_stamp(stamps, f"{reaper.name}.pressure")
-            elapsed = ignore_cooldown or prev is None or (ctx.now - prev) >= PRESSURE_COOLDOWN_MIN * 60.0
+            empty_passes = _empty_passes(stamps, reaper.name, prev, free)
+            delay = PRESSURE_DELAYS_MIN[empty_passes] * 60.0
+            elapsed = ignore_cooldown or prev is None or (ctx.now - prev) >= delay
             status = "due" if elapsed else "cooldown"
-        readings.append(PressureReading(reaper.name, free, status))
+        readings.append(PressureReading(reaper.name, free, status, empty_passes))
     return readings
 
 
@@ -551,13 +587,13 @@ def execute_pass(
     refused_paths: "dict[str, str]" = {}
     removed_paths: "set[str]" = set()
     for real, entries in joined.items():
-        if blocker(real) is not None:
-            continue
+        # A KEEP-only pass can contain tens of thousands of paths. Compare
+        # against all keepers only when a due reaper proposes a removal.
         executor = next(
             ((r, v) for r, v in entries if v.action == REMOVE and r.name in due and only in (None, r.name)),
             None,
         )
-        if executor is None:
+        if executor is None or blocker(real) is not None:
             continue
         reaper, verdict = executor
         logged = False
@@ -634,6 +670,7 @@ def execute_pressure(
     threshold_source: str = "config",
     only: "str | None" = None,
     force: bool = False,
+    clock: Callable[[], float] = time.time,
 ) -> None:
     """One ``--on-pressure`` pass: read the free space of each reaper that names pressure paths,
     run the due ones through ``execute_pass`` and start their cooldown.
@@ -654,6 +691,9 @@ def execute_pressure(
         return
     last = frozenset(r.name for r in reapers if r.name in due and _last_resort(r))
     first = due - last
+    if observe is None:
+        observe = {"reapers_run": 0, "errors": 0}
+    errors_before = observe["errors"]
 
     def run(pressured: "frozenset[str]") -> int:
         return execute_pass(
@@ -689,9 +729,12 @@ def execute_pressure(
                 print(f"{name} last resort skipped: free {free_after[name]}% after the others", file=err)
         if run_last:
             removed += run(run_last)
+    finished = clock()
+    empty = removed == 0 and observe["errors"] == errors_before
+    by_name = {r.name: r for r in readings}
     if not force:
         for name in due - skipped:
-            _write_stamp(stamps, f"{name}.pressure", ctx.now)
+            _finish_pressure(stamps, by_name[name], finished, empty)
     record = {
         "ts": _iso(ctx.now), "threshold": threshold, "threshold_source": threshold_source,
         "free": {r.name: round(r.free, 2) for r in readings}, "due": sorted(due), "removed": removed,

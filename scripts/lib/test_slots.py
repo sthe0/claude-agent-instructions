@@ -40,8 +40,6 @@ TOTAL_KEY = "test-slots-total"
 PER_RUN_KEY = "test-slots-per-run"
 DIR_KEY = "test-slots-dir"
 MAX_WAIT_KEY = "test-slots-max-wait-s"
-DEFAULT_TOTAL = 12  # config.md: test-slots-total
-DEFAULT_PER_RUN = 12  # config.md: test-slots-per-run
 DEFAULT_DIR = "/tmp/core-test-slots-<uid>"  # config.md: test-slots-dir
 DEFAULT_MAX_WAIT_S = 14400  # config.md: test-slots-max-wait-s
 WAIT_REPORT_S = 60.0
@@ -82,8 +80,65 @@ def _positive(raw: str | None, default: int) -> int:
     return value if value > 0 else default
 
 
+def _cgroup_cpus(proc: Path = Path("/proc/self")) -> int | None:
+    """Tightest visible CPU quota, including parents of the process's v1 or v2 group."""
+    try:
+        groups = (proc / "cgroup").read_text(errors="replace").splitlines()
+        mounts = (proc / "mountinfo").read_text(errors="replace").splitlines()
+    except OSError:
+        return None
+    member = {}
+    for row in groups:
+        fields = row.split(":", 2)
+        if len(fields) != 3 or not fields[2].startswith("/") or ".." in Path(fields[2]).parts:
+            continue
+        if not fields[1]:
+            member["cgroup2"] = Path(fields[2])
+        elif "cpu" in fields[1].split(","):
+            member["cgroup"] = Path(fields[2])
+    quotas = []
+    for row in mounts:
+        left, _, right = row.partition(" - ")
+        fields, fs = left.split(), right.split()
+        if len(fields) < 5 or len(fs) < 3 or fs[0] not in member:
+            continue
+        if fs[0] == "cgroup" and "cpu" not in fs[2].split(","):
+            continue
+        root, mount = (Path(s.replace(r"\040", " ")) for s in fields[3:5])
+        group = member[fs[0]]
+        # A container can see '/' in /proc/self/cgroup with the host subdirectory
+        # recorded as the mount root. Never walk above that mount.
+        relative = group.relative_to(root) if group.is_relative_to(root) else group.relative_to("/")
+        directory = mount / relative
+        while True:
+            try:
+                if fs[0] == "cgroup2":
+                    quota, period = (directory / "cpu.max").read_text().split()
+                else:
+                    quota = (directory / "cpu.cfs_quota_us").read_text()
+                    period = (directory / "cpu.cfs_period_us").read_text()
+                if int(quota) > 0 and int(period) > 0:
+                    quotas.append(max(1, int(quota) // int(period)))
+            except (OSError, ValueError):
+                pass  # unlimited ("max"), absent controller or unreadable level
+            if directory == mount:
+                break
+            directory = directory.parent
+    return min(quotas, default=None)
+
+
+def available_cpus() -> int:
+    """Count CPUs usable by this run, rechecking affinity and the quota on every call."""
+    counts = [getattr(os, "process_cpu_count", os.cpu_count)(), _cgroup_cpus()]
+    try:
+        counts.append(len(os.sched_getaffinity(0)))
+    except (AttributeError, OSError):
+        pass
+    return min((count for count in counts if count and count > 0), default=1)
+
+
 def configured(config_path: str | Path | None = None, env: dict[str, str] | None = None) -> Limits:
-    """The limits from config.md (else the equal code constants); ``CORE_TEST_SLOTS_DIR`` overrides the dir."""
+    """Resolve auto or missing limits against this process's CPUs. Positive overrides still fit."""
     environ = os.environ if env is None else env
     scripts = str(Path(__file__).resolve().parents[1])
     if scripts not in sys.path:
@@ -95,9 +150,12 @@ def configured(config_path: str | Path | None = None, env: dict[str, str] | None
     except (ImportError, OSError):
         rows = {}
     raw_dir = environ.get(DIR_ENV) or rows.get(DIR_KEY) or DEFAULT_DIR
+    cpus = available_cpus()
+    total = min(cpus, _positive(rows.get(TOTAL_KEY), max(1, 2 * cpus // 3)))
+    per_run = min(total, _positive(rows.get(PER_RUN_KEY), max(1, cpus // 3)))
     return Limits(
-        total=_positive(rows.get(TOTAL_KEY), DEFAULT_TOTAL),
-        per_run=_positive(rows.get(PER_RUN_KEY), DEFAULT_PER_RUN),
+        total=total,
+        per_run=per_run,
         directory=Path(raw_dir.replace("<uid>", str(os.getuid()))),
         max_wait_s=_positive(rows.get(MAX_WAIT_KEY), DEFAULT_MAX_WAIT_S),
     )
@@ -383,7 +441,7 @@ def _cmd_held(args: argparse.Namespace) -> int:
     directory = Path(args.dir) if args.dir else limits.directory
     rows = held(directory)
     if args.json:
-        print(json.dumps({"dir": str(directory), "total": limits.total, "held": len(rows),
+        print(json.dumps({"dir": str(directory), "total": limits.total, "per_run": limits.per_run, "held": len(rows),
                           "holders": [{"slot": s, "pid": p} for s, p in rows]}))
         return 0
     print(f"{len(rows)} of {limits.total} slots held in {directory}")

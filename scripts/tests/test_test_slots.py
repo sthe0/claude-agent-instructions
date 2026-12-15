@@ -321,18 +321,87 @@ def test_the_slot_dir_must_be_a_directory_of_this_user(tmp_path, monkeypatch):
         test_slots.acquire(1, limits=limits(link))
 
 
-def test_the_config_rows_equal_the_code_defaults(monkeypatch):
+@pytest.mark.parametrize("cpus, total, per_run", [(1, 1, 1), (2, 1, 1), (4, 2, 1), (6, 4, 2),
+                                                 (8, 5, 2), (12, 8, 4), (24, 16, 8)])
+def test_auto_slots_follow_available_cpus(monkeypatch, tmp_path, cpus, total, per_run):
     monkeypatch.delenv(test_slots.DIR_ENV, raising=False)
+    monkeypatch.setattr(test_slots, "available_cpus", lambda: cpus)
     configured = test_slots.configured()
-    assert (configured.total, configured.per_run) == (test_slots.DEFAULT_TOTAL, test_slots.DEFAULT_PER_RUN) == (12, 12)
+    assert (configured.total, configured.per_run) == (total, per_run)
+    assert configured == test_slots.configured(tmp_path / "missing.md")
     assert configured.directory == Path(f"/tmp/core-test-slots-{os.getuid()}")
 
 
-def test_the_dir_override_and_bad_rows(tmp_path):
+def test_affinity_and_quota_are_checked_again_for_each_run(monkeypatch):
+    monkeypatch.setattr(os, "process_cpu_count", lambda: 24, raising=False)
+    monkeypatch.setattr(os, "sched_getaffinity", lambda pid: set(range(12)), raising=False)
+    monkeypatch.setattr(test_slots, "_cgroup_cpus", lambda: None)
+    assert test_slots.configured().per_run == 4
+    monkeypatch.setattr(test_slots, "_cgroup_cpus", lambda: 6)
+    assert test_slots.configured().per_run == 2
+    monkeypatch.setattr(os, "sched_getaffinity", lambda pid: {0}, raising=False)
+    assert test_slots.configured().total == 1
+
+
+def test_cgroup_v2_reads_the_tightest_ancestor_and_floors_fractional_cpus(tmp_path):
+    mount = tmp_path / "unified"
+    group = mount / "parent" / "leaf"
+    group.mkdir(parents=True)
+    (tmp_path / "cgroup").write_text("0::/parent/leaf\n")
+    (tmp_path / "mountinfo").write_text(f"1 0 0:1 / {mount} ro - cgroup2 cgroup rw\n")
+    (mount / "cpu.max").write_text("500000 100000")
+    (group.parent / "cpu.max").write_text("275000 100000")
+    (group / "cpu.max").write_text("max 100000")
+    assert test_slots._cgroup_cpus(tmp_path) == 2
+    (group / "cpu.max").write_text("50000 100000")
+    assert test_slots._cgroup_cpus(tmp_path) == 1
+    (group / "cpu.max").write_text("malformed")
+    (group.parent / "cpu.max").write_text("0 0")
+    assert test_slots._cgroup_cpus(tmp_path) == 5
+
+
+def test_cgroup_v1_respects_the_mounted_subtree_and_unlimited_quota(tmp_path):
+    mount = tmp_path / "cpu,cpuacct"
+    leaf = mount / "leaf"
+    leaf.mkdir(parents=True)
+    (tmp_path / "cgroup").write_text("8:cpu,cpuacct:/host/leaf\n0::/user.slice\n")
+    (tmp_path / "mountinfo").write_text(f"1 0 0:1 /host {mount} ro - cgroup cgroup rw,cpu,cpuacct\n")
+    (leaf / "cpu.cfs_quota_us").write_text("-1")
+    (leaf / "cpu.cfs_period_us").write_text("100000")
+    assert test_slots._cgroup_cpus(tmp_path) is None
+    (mount / "cpu.cfs_quota_us").write_text("600000")
+    (mount / "cpu.cfs_period_us").write_text("100000")
+    assert test_slots._cgroup_cpus(tmp_path) == 6
+    (tmp_path / "cgroup").write_text("8:cpu,cpuacct:/\n")
+    assert test_slots._cgroup_cpus(tmp_path) == 6
+
+
+def test_unknown_cpu_count_and_missing_proc_still_allow_one_worker(tmp_path, monkeypatch):
+    assert test_slots._cgroup_cpus(tmp_path) is None
+    monkeypatch.setattr(test_slots, "_cgroup_cpus", lambda: None)
+    monkeypatch.setattr(os, "cpu_count", lambda: None)
+    monkeypatch.delattr(os, "process_cpu_count", raising=False)
+    monkeypatch.delattr(os, "sched_getaffinity", raising=False)
+    assert test_slots.available_cpus() == 1
+
+
+def test_explicit_limits_are_bounded_by_available_cpus_and_total(tmp_path, monkeypatch):
+    config = tmp_path / "config.md"
+    config.write_text("| `test-slots-total` | `5` |\n| `test-slots-per-run` | `7` |\n")
+    monkeypatch.setattr(test_slots, "available_cpus", lambda: 12)
+    limits = test_slots.configured(config)
+    assert (limits.total, limits.per_run) == (5, 5)
+    monkeypatch.setattr(test_slots, "available_cpus", lambda: 2)
+    limits = test_slots.configured(config)
+    assert (limits.total, limits.per_run) == (2, 2)
+
+
+def test_the_dir_override_and_bad_rows(tmp_path, monkeypatch):
+    monkeypatch.setattr(test_slots, "available_cpus", lambda: 12)
     config = tmp_path / "config.md"
     config.write_text("| `test-slots-total` | `x` |\n| `test-slots-per-run` | `2` |\n"
                       "| `test-slots-dir` | `/tmp/s-<uid>` |\n", encoding="utf-8")
-    assert test_slots.configured(config, env={}) == test_slots.Limits(test_slots.DEFAULT_TOTAL, 2, Path(f"/tmp/s-{os.getuid()}"))
+    assert test_slots.configured(config, env={}) == test_slots.Limits(8, 2, Path(f"/tmp/s-{os.getuid()}"))
     assert test_slots.configured(config, env={test_slots.DIR_ENV: str(tmp_path)}).directory == tmp_path
 
 
@@ -357,7 +426,7 @@ class ExplicitConfig:
 
 def test_an_explicit_n_above_the_share_runs_with_the_per_run_share(slot_dir, monkeypatch):
     monkeypatch.delenv("PYTEST_XDIST_WORKER", raising=False)
-    share = test_slots.DEFAULT_PER_RUN
+    share = test_slots.configured().per_run
     config = ExplicitConfig(share + 4)
     _xdist_auto.pytest_configure(config)
     assert config.option.numprocesses == share and config.option.tx == ["popen"] * share
