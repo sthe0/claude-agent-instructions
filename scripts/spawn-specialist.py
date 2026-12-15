@@ -3306,6 +3306,25 @@ MARKER_SOURCE_RESUME = "resume"
 # (https://code.claude.com/docs/en/scheduled-tasks § Disable scheduled tasks).
 LOOP_TOOLS_DENIED = ("ScheduleWakeup", "CronCreate", "CronDelete", "CronList")
 
+
+def cli_grant_tools(rules: "Sequence[str]") -> "list[str]":
+    """Translate settings-form permission rules into the CLI --allowedTools/
+    --disallowedTools form the harness actually consults.
+
+    This build (claude 2.1.347) loads `--settings` permissions into the
+    'flagSettings' destination but never consults them at permission-check
+    time, and `--allowedTools` does not parse the settings colon form
+    'Tool(prefix:*)' either -- only bare tool names and the glob form
+    'Tool(prefix*)' reach the check (probes 2026-12-15: payload rule via
+    --settings denied, same rule via the venue project file
+    allowed, 'Bash(name:*)' via --allowedTools denied, 'Bash(name:*)' as a bare
+    tool and 'Bash(prefix*)' as a glob both allowed). The colon-to-glob
+    translation preserves the match set: settings files matched a plain string
+    prefix, and the glob matches the same prefix. Rules without the ':*)'
+    suffix (bare tool names, exact commands, Edit path globs) pass through
+    unchanged."""
+    return [rule[:-3] + "*)" if rule.endswith(":*)") else rule for rule in rules]
+
 # Signatures the `claude` CLI itself emits on its own stdout/stderr when a run
 # never reaches (or loses) the API, or is refused outright for size before it
 # can answer. These are STRUCTURAL strings a host CLI emits about its own
@@ -4054,6 +4073,17 @@ def _main(argv: list[str] | None, prompt_only: bool) -> "int | str":
     # memory-global leaf claude-code-settings-env-precedence.md).
     settings_args = ["--setting-sources", setting_sources, "--settings", json.dumps(child_settings)]
     permission_args = ["--permission-mode", permission_mode] if permission_mode is not None else []
+    # The --settings payload above still carries the grants for builds that
+    # consult it, but this build does not (see cli_grant_tools): deliver the
+    # same allow/deny rules through the CLI channel it does consult, so the
+    # stage's grants reach the child's permission checks on every build.
+    child_permissions = child_settings.get("permissions") or {}
+    cli_allow_args = (
+        ["--allowedTools", ",".join(cli_grant_tools(child_permissions.get("allow") or []))]
+        if child_permissions.get("allow")
+        else []
+    )
+    cli_deny_flag = ",".join(LOOP_TOOLS_DENIED + tuple(cli_grant_tools(child_permissions.get("deny") or [])))
     cmd = [
         "claude",
         "-p",
@@ -4063,8 +4093,9 @@ def _main(argv: list[str] | None, prompt_only: bool) -> "int | str":
         "--output-format",
         "json",
         *settings_args,
+        *cli_allow_args,
         "--disallowedTools",
-        ",".join(LOOP_TOOLS_DENIED),
+        cli_deny_flag,
     ]
     cmd.extend(add_dir_argv)
     if resumed_transcript is not None:
@@ -4078,7 +4109,7 @@ def _main(argv: list[str] | None, prompt_only: bool) -> "int | str":
     cmd.extend(["--effort", args.effort])
     # A marker-recovery resume (child-noanswer-recovery) runs under the same surface.
     resume_carried_args = [
-        *system_prompt_args, *settings_args, *add_dir_argv, *permission_args, "--effort", args.effort,
+        *system_prompt_args, *settings_args, *cli_allow_args, *add_dir_argv, *permission_args, "--effort", args.effort,
     ]
     # The prompt is NOT appended to argv: with the plan inlined it exceeds Linux
     # MAX_ARG_STRLEN (32 pages = 131072 bytes for a single argv string), which execve
