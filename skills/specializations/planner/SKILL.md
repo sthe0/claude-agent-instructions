@@ -54,6 +54,8 @@ Before decomposing anything, state explicitly for yourself and in the plan:
 
 For a substantive task the user agrees your understanding of the order before any stage exists: write the stage-less `[meta.order]` draft, `order-submit` it, review it (`plan-review --scope order` through the topological driver), `present-plan --kind order`, ask with the `[order-agree:<digest>]` marker, then `order-agree`; only then write stages. Fields, verdicts and exemptions: [policy.md](policy.md) § Order agreement.
 
+**When the order delivers a PR that another team merges** (`landing_waiver`), the order itself carries the round machinery: a standing review-round driver stage with the terminal "a full round returns no new findings", each reviewer wave entering that stage as a refinement receipt pair (the shown replan diff plus an `[authorize-replan]`-marked ask per receipt), and the review-fix radius declared upfront — see [policy.md](policy.md) § PR plans end at merge, rules 1–3.
+
 ### Numbers and deadlines without a source
 
 Concrete numbers / deadlines / TTLs / limits **without** an explicit source link: **do not guess** by proximity — find the source (domain docs, wiki, project memory, MCP, semantic search, source-artifact comments), else return `ESCALATE:`; never commit a numeric value without basis, and record what each key number means + which layer it affects. Detail: see [policy.md](policy.md) § Numbers and deadlines without a source.
