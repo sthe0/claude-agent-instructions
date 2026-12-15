@@ -1292,7 +1292,7 @@ def test_a_full_run_holds_its_slots_while_pytest_runs_and_tells_pytest_how_many(
     root = tmp_path / "root"
     root.mkdir()
     run = gate.default_runner(tmp_path, SHA_A, root, select=(), timeout_s=50)
-    want = min(os.cpu_count() or 1, test_slots.DEFAULT_PER_RUN)
+    want = test_slots.configured().per_run
     (during,) = seen
     assert len(during["held"]) == want and {pid for _, pid in during["held"]} == {os.getpid()}
     held_keys = sorted(test_slots._file_key(os.stat(_slot_dir() / slot)) for slot, _ in during["held"])
@@ -1312,7 +1312,7 @@ def test_the_timeout_starts_after_the_wait_for_slots(tmp_path, monkeypatch):
 
     limits = test_slots.configured()
     blockers = [test_slots.acquire(limits.per_run, limits=limits) for _ in range(limits.total // limits.per_run)]
-    assert len(test_slots.held(limits.directory)) == limits.total
+    assert 0 <= limits.total - len(test_slots.held(limits.directory)) < limits.per_run
     freed = []
 
     def free_later():

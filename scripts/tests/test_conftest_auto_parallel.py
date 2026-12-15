@@ -545,14 +545,21 @@ def _run_mini_suite(root, extra_env=None, extra_args=()):
 
 @needs_nonroot
 @needs_xdist
-def test_real_run_fans_out_to_exactly_the_requested_workers_under_the_controller(tmp_path):
+def test_real_run_fans_out_within_the_worker_budget_under_the_controller(tmp_path):
+    from lib import test_slots
+
+    workers = min(3, test_slots.configured().per_run)
     proc, controller, rows = _run_mini_suite(tmp_path)
     assert proc.returncode == 0, _describe(proc)
     assert len(rows) == 12, _describe(proc)
-    assert len({r[0] for r in rows}) == 3, _describe(proc)
+    if workers == 1:
+        assert {int(r[0]) for r in rows} == {controller}, _describe(proc)
+        assert "auto-parallel:" not in proc.stdout, _describe(proc)
+        return
+    assert len({r[0] for r in rows}) == workers, _describe(proc)
     assert {int(r[1]) for r in rows} == {controller}, _describe(proc)
-    assert {r[2].strip() for r in rows} == {"gw0", "gw1", "gw2"}, _describe(proc)
-    assert "auto-parallel: 3 workers" in proc.stdout, _describe(proc)
+    assert {r[2].strip() for r in rows} == {f"gw{i}" for i in range(workers)}, _describe(proc)
+    assert f"auto-parallel: {workers} workers" in proc.stdout, _describe(proc)
 
 
 @needs_nonroot
