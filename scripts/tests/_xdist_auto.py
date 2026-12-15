@@ -59,7 +59,9 @@ def _in_worker(config) -> bool:
 
 
 def _xdist_absent(config) -> bool:
-    return not config.pluginmanager.hasplugin("xdist")
+    # pytest uses the entry point name for autoload and the module name for
+    # explicit -p xdist.plugin (common with plugin autoload disabled).
+    return not any(config.pluginmanager.hasplugin(name) for name in ("xdist", "xdist.plugin"))
 
 
 def _explicit(config) -> bool:
@@ -119,7 +121,9 @@ def _explicit_workers(config) -> int:
     if _in_worker(config) or _xdist_absent(config):
         return 0
     n = config.getoption("numprocesses", None)
-    return n if isinstance(n, int) else 0
+    if not isinstance(n, int):
+        return 0
+    return min(n, config.getoption("maxprocesses", None) or n)
 
 
 def _say(line: str) -> None:
@@ -149,7 +153,8 @@ def _take_slots(config, want: int) -> int:
             holder.release()
 
         config.add_cleanup(release)
-    return min(want, holder.count)
+    # A nested run may have a narrower CPU affinity than its slot holder.
+    return min(test_slots.share(want, limits), holder.count)
 
 
 def pytest_configure(config, min_workers=2):

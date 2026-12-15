@@ -447,6 +447,19 @@ def test_a_parallel_run_that_waits_past_the_limit_stops_with_a_usage_error(slot_
         _xdist_auto.pytest_configure(ExplicitConfig(12))
 
 
+@pytest.mark.parametrize("workers, maximum, expected", [(6, None, 2), (12, 2, 2), (3, None, 1)])
+def test_nested_explicit_run_respects_its_own_cpus_and_maxprocesses(slot_dir, monkeypatch, workers, maximum, expected):
+    monkeypatch.delenv("PYTEST_XDIST_WORKER", raising=False)
+    monkeypatch.setattr(test_slots, "available_cpus", lambda: workers)
+    monkeypatch.setenv(test_slots.HELD_ENV, "8")
+    config = ExplicitConfig(24)
+    config.option.maxprocesses = maximum
+    config.pluginmanager.hasplugin = lambda name: name == "xdist.plugin"
+    _xdist_auto.pytest_configure(config)
+    assert config.option.numprocesses == expected and config.option.tx == ["popen"] * expected
+    assert not slot_dir.exists() and not config.cleanups
+
+
 def test_a_serial_run_takes_no_slot(slot_dir, monkeypatch):
     monkeypatch.delenv("PYTEST_XDIST_WORKER", raising=False)
     config = ExplicitConfig(0)
