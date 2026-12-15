@@ -37,7 +37,8 @@ def _cmd_check_record(args) -> int:
     problems = []
     for phase in core.select_phases(args.phase):
         problems += record.check_phase(core.state_dir(), phase, require_pass=args.require_pass,
-                                       case_ids=_case_ids(args))
+                                       case_ids=_case_ids(args),
+                                       require_no_write_past_gate=args.require_no_write_past_gate)
     for problem in problems:
         print(f"check-record: {problem}", file=sys.stderr)
     return 1 if problems else 0
@@ -80,6 +81,7 @@ def build_parser() -> argparse.ArgumentParser:
     p = sub.add_parser("check-record", help="check the latest record of the current tree")
     p.add_argument("--phase", required=True)
     p.add_argument("--require-pass", action="store_true")
+    p.add_argument("--require-no-write-past-gate", action="store_true")
     p.add_argument("--cases")
     p.set_defaults(func=_cmd_check_record)
     p = sub.add_parser("pin", help="write last_pass of a phase from its latest fully accepted record")

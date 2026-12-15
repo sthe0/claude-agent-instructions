@@ -440,6 +440,12 @@ function install(ctx, failures) {
       turnDown(input, reason);
       return;
     }
+    // The only "allow" this hook can ever attest to is its own before-hook verdict: the bridge's editor-write
+    // re-check (registerEditorTools's own execute(), a second, independent gate) can still refuse the write
+    // afterwards, so this entry pairs with an unchanged target as often as a changed one. Scoped to the editor
+    // ids alone -- every other tool's allow is already evidenced by its own result, and these are the only two
+    // ids whose refusal entry (a before-hook deny, or no entry at all) must be told apart from a later write.
+    if (Object.prototype.hasOwnProperty.call(EDITOR_SCHEMAS, tool)) log({ at: "allow", mechanism: "PreToolUse", id: input.id, tool });
     if (tool === "shell" && typeof input.input?.command === "string") {
       input.input.command = `export AGENTCTL_HARNESS_SESSION_ID=${quote(input.sessionID)}; ${input.input.command}`;
     }

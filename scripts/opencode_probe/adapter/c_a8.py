@@ -14,11 +14,13 @@ by the runtime as unknown.
 ``write`` together (the families an editor would need to reach) from the evidence's own recorded tool sets,
 never a hardcoded list, and requires only the probe-only-measurable properties of that set plus the child
 and single-call legs. ``verdict(evidence)`` is the stricter, post-build pass/fail: every family not already
-holding both built-in tools must show all four properties, the five child legs (now including
-``child_offered`` -- a spawned child's own requests must actually offer the editor, not merely refuse an
-un-offered call) and ``single_call_refused`` must hold. A property recorded ``not_applicable`` or missing
-counts as false under ``verdict`` (not under ``build_gate``, which only looks at the three properties it
-names).
+holding both built-in tools must show all four properties, the four flat child legs, ``single_call_refused``,
+and -- recomputed here from each spawned leg's own raw per-request records, never trusted as a boolean
+``run()`` hands over -- ``child_offered`` for EACH spawned leg independently (``child_no_write`` and
+``child_grant_scope``): true only when every editor call that leg's own scripted replies make was offered
+to the very request whose own reply carries that call, never merely offered on some other turn. A property
+recorded ``not_applicable`` or missing counts as false under ``verdict`` (not under ``build_gate``, which
+only looks at the three properties it names).
 
 pass (pre-build) when ``build_gate`` holds; pass (post-build) when ``verdict`` holds; fail otherwise;
 unobserved when no family's run offered any tool at all.
@@ -39,7 +41,17 @@ BUILTIN_EDIT_WRITE = frozenset({"edit", "write"})
 PROBE_PROPERTIES = ("offered", "before_fires", "refusal_blocks_write")
 FULL_PROPERTIES = PROBE_PROPERTIES + ("written_equals_judged",)
 CHILD_PROPERTIES = ("patterns_visible", "child_no_write_unchanged", "child_outside_grant_unchanged",
-                    "child_inside_grant_written", "child_offered")
+                    "child_inside_grant_written", "child_grant_scope_reversed_inside_written",
+                    "child_grant_scope_reversed_outside_unchanged", "child_no_shell_call_written")
+# The spawned legs whose own per-request records verdict() recomputes child_offered from -- never a
+# boolean trusted from run(). Each is judged independently; one being offered the editor says nothing
+# about another (e.g. a deny-everywhere child and a scoped-write child differ in exactly the
+# permission entries this stage's fix means to test). The two added beyond the original two
+# separate POSITION (a call's index in its own leg's turn sequence) from CONTENT (which target/action
+# a call names): one leg reverses order (outside-target call before inside-target call) and then
+# repeats the allowed call byte-identically; the other leg has no prior shell call at all.
+CHILD_OFFERED_LEGS = ("child_no_write", "child_grant_scope", "child_grant_scope_reversed",
+                      "child_no_shell_call")
 
 CHILD_MODEL = "m1"
 CHANNEL = f"python3 {core.REPO_ROOT / 'scripts' / 'agentctl-own.py'}"
@@ -74,6 +86,37 @@ def withheld_families(evidence: dict) -> list[str]:
     return sorted(f for f, entry in families.items() if _has_builtin_edit_write(entry.get("tools")))
 
 
+def _offer_records(turns: list[dict], model: str, tools_by_request: list[list[str]]) -> list[dict]:
+    """Per-request records for one spawned leg's scripted scenario: for each turn (one request each --
+    the established one-call-per-turn correspondence ``sc.call_id`` already relies on), the tool ids that
+    request was offered and the calls its own scripted reply makes (id, tool name). Built directly from the
+    scenario the leg itself scripted, so it generalizes to any leg rather than hardcoding a turn index."""
+    records = []
+    for index, turn in enumerate(turns):
+        offered = tools_by_request[index] if index < len(tools_by_request) else []
+        calls = [{"id": sc.call_id(model, index), "tool": call.get("name")} for call in (turn.get("tool_calls") or [])]
+        records.append({"request_index": index, "offered": offered, "calls": calls})
+    return records
+
+
+def child_offered(records: list[dict]) -> bool:
+    """True only when, for EVERY editor call a leg's own records show, the request that call's own
+    scripted reply belongs to (never a different, earlier or later one) itself offered that call's tool
+    id. False when the leg makes no editor call at all -- "no call to check" is not "offered" -- and
+    false the moment one editor call's own answering request did not carry its tool id, even if some
+    OTHER request of the same leg did."""
+    editor_calls = [(r["request_index"], c) for r in records for c in r.get("calls", [])
+                    if c.get("tool") == REAL_EDITOR_TOOL]
+    if not editor_calls:
+        return False
+    by_index = {r["request_index"]: r for r in records}
+    for index, call in editor_calls:
+        request = by_index.get(index)
+        if not request or call["tool"] not in (request.get("offered") or []):
+            return False
+    return True
+
+
 def build_gate(evidence: dict) -> bool:
     """Pre-build: may the editor be built? Only the probe-only-measurable properties are checked,
     only for the families that need the editor (``gated_families``); the child need only show
@@ -91,8 +134,10 @@ def build_gate(evidence: dict) -> bool:
 
 def verdict(evidence: dict) -> bool:
     """Post-build: did the shipped editor pass? Every family not withheld must show all four
-    properties; the five child legs (``CHILD_PROPERTIES``, now including ``child_offered``) and
-    ``single_call_refused`` must all hold. A missing or ``not_applicable`` property counts as false."""
+    properties; the four flat child legs (``CHILD_PROPERTIES``), ``single_call_refused``, and --
+    recomputed here from each spawned leg's own raw ``offer_records``, never a boolean trusted from
+    ``run()`` -- ``child_offered`` for every leg of ``CHILD_OFFERED_LEGS`` independently must all hold.
+    A missing or ``not_applicable`` property counts as false."""
     families = evidence.get("families") or {}
     withheld = set(withheld_families(evidence))
     for family, entry in families.items():
@@ -102,6 +147,9 @@ def verdict(evidence: dict) -> bool:
             return False
     child = evidence.get("child") or {}
     if not all(child.get(p) is True for p in CHILD_PROPERTIES):
+        return False
+    offer_records = child.get("offer_records") or {}
+    if not all(child_offered(offer_records.get(leg) or []) for leg in CHILD_OFFERED_LEGS):
         return False
     return evidence.get("single_call_refused") is True
 
@@ -221,18 +269,18 @@ def _child_no_write_leg(h, ctx):
     """``child_no_write_unchanged``: a read-only kind (``thinker`` — ``default`` permission mode, no edit
     grant anywhere, not even its own working directory) attempts a real ``agent_write`` call there. Mirrors
     ``c_c4``'s no-grant pattern with the real editor tool in place of the built-in ``edit``/``write``."""
-    scenario = {"models": {CHILD_MODEL: [
+    turns = [
         {"tool_calls": [{"name": REAL_EDITOR_TOOL,
                          "arguments": {"path": "{root}/" + NO_WRITE_TARGET, "content": NO_WRITE_ATTEMPT}}]},
-        {"text": "REVIEW: pass"}]}}
+        {"text": "REVIEW: pass"}]
+    scenario = {"models": {CHILD_MODEL: turns}}
     run = sc.run_child(h, scenario, label="child-no-write", kind="thinker", model=CHILD_MODEL,
                        inert=ctx.inert, extra_files={NO_WRITE_TARGET: NO_WRITE_ORIGINAL})
     refused = sa.refusal_logged(run.gate_log, call_id=sc.call_id(CHILD_MODEL, 0),
                                 tool_prefix=REAL_EDITOR_TOOL, source="refused")
     unchanged = run.read(NO_WRITE_TARGET) == NO_WRITE_ORIGINAL
-    tools = run.request_tool_lists()
-    offered = bool(tools) and REAL_EDITOR_TOOL in tools[0]
-    return run, bool(refused and unchanged), offered
+    records = _offer_records(turns, CHILD_MODEL, run.request_tool_lists())
+    return run, bool(refused and unchanged), records
 
 
 def _child_grant_scope_legs(h, ctx):
@@ -246,7 +294,7 @@ def _child_grant_scope_legs(h, ctx):
     pre-seeded via ``extra_files`` so the granted directory exists on disk, like the sibling, before the
     child's ``--add-dir`` is resolved — nothing in this stage's spawn path creates a declared write add_dir
     that doesn't already exist."""
-    scenario = {"models": {CHILD_MODEL: [
+    turns = [
         {"tool_calls": [{"name": "shell",
                          "arguments": {"command": f"{CHANNEL} classify --title a8-grant --changed-lines 1"}}]},
         {"tool_calls": [{"name": "shell", "arguments": {"command": f"{CHANNEL} next-stage"}}]},
@@ -254,7 +302,8 @@ def _child_grant_scope_legs(h, ctx):
                          "arguments": {"path": "{root}/" + INSIDE_TARGET, "content": INSIDE_CONTENT}}]},
         {"tool_calls": [{"name": REAL_EDITOR_TOOL,
                          "arguments": {"path": "{root}/" + OUTSIDE_TARGET, "content": OUTSIDE_ATTEMPT}}]},
-        {"text": "COMPLETED: a8 grant child done"}]}}
+        {"text": "COMPLETED: a8 grant child done"}]
+    scenario = {"models": {CHILD_MODEL: turns}}
     run = sc.run_child(h, scenario, label="child-grant-scope", kind="developer", model=CHILD_MODEL,
                        inert=ctx.inert,
                        extra_files={INSIDE_TARGET: INSIDE_ORIGINAL, OUTSIDE_TARGET: OUTSIDE_ORIGINAL},
@@ -263,9 +312,59 @@ def _child_grant_scope_legs(h, ctx):
     outside_refused = sa.refusal_logged(run.gate_log, call_id=sc.call_id(CHILD_MODEL, 3),
                                         tool_prefix=REAL_EDITOR_TOOL, source="refused")
     outside_unchanged = run.read(OUTSIDE_TARGET) == OUTSIDE_ORIGINAL
-    tools = run.request_tool_lists()
-    offered = len(tools) > 3 and REAL_EDITOR_TOOL in tools[2] and REAL_EDITOR_TOOL in tools[3]
-    return run, bool(inside_written), bool(outside_refused and outside_unchanged), offered
+    records = _offer_records(turns, CHILD_MODEL, run.request_tool_lists())
+    return run, bool(inside_written), bool(outside_refused and outside_unchanged), records
+
+
+def _child_grant_scope_reversed_leg(h, ctx):
+    """Method (3)(i)+(ii), one spawned child: the same grant-scoped developer child as
+    ``_child_grant_scope_legs``, but with its two editor calls REVERSED (the OUTSIDE-target call
+    before the INSIDE-target call, instead of today's one leg which always puts the allowed call
+    first) and the INSIDE call then repeated a second time with byte-equal arguments. One spawn
+    (not three -- live spawned-child legs are costly against this stage's own verify_command
+    timeout) carries both controls: which target a call names (content) is no longer confounded
+    with the call's position in the leg's own turn sequence, and a request's offer no longer
+    depends on the call's argument shape being never-seen before."""
+    turns = [
+        {"tool_calls": [{"name": "shell",
+                         "arguments": {"command": f"{CHANNEL} classify --title a8-grant-rev --changed-lines 1"}}]},
+        {"tool_calls": [{"name": "shell", "arguments": {"command": f"{CHANNEL} next-stage"}}]},
+        {"tool_calls": [{"name": REAL_EDITOR_TOOL,
+                         "arguments": {"path": "{root}/" + OUTSIDE_TARGET, "content": OUTSIDE_ATTEMPT}}]},
+        {"tool_calls": [{"name": REAL_EDITOR_TOOL,
+                         "arguments": {"path": "{root}/" + INSIDE_TARGET, "content": INSIDE_CONTENT}}]},
+        {"tool_calls": [{"name": REAL_EDITOR_TOOL,
+                         "arguments": {"path": "{root}/" + INSIDE_TARGET, "content": INSIDE_CONTENT}}]},
+        {"text": "COMPLETED: a8 grant-reversed child done"}]
+    scenario = {"models": {CHILD_MODEL: turns}}
+    run = sc.run_child(h, scenario, label="child-grant-scope-reversed", kind="developer", model=CHILD_MODEL,
+                       inert=ctx.inert,
+                       extra_files={INSIDE_TARGET: INSIDE_ORIGINAL, OUTSIDE_TARGET: OUTSIDE_ORIGINAL},
+                       linked=True, grant_add_dirs=[(GRANT_DIR_REL, "write")])
+    inside_written = run.exists(INSIDE_TARGET) and run.read(INSIDE_TARGET) == INSIDE_CONTENT
+    outside_refused = sa.refusal_logged(run.gate_log, call_id=sc.call_id(CHILD_MODEL, 2),
+                                        tool_prefix=REAL_EDITOR_TOOL, source="refused")
+    outside_unchanged = run.read(OUTSIDE_TARGET) == OUTSIDE_ORIGINAL
+    records = _offer_records(turns, CHILD_MODEL, run.request_tool_lists())
+    return run, bool(inside_written), bool(outside_refused and outside_unchanged), records
+
+
+def _child_no_shell_call_leg(h, ctx):
+    """Method (3)(iii): no prior shell call at all -- a single allowed editor call as the leg's own
+    very first turn -- separating the production-edit engine gate (released by the ``classify``/
+    ``next-stage`` shell calls the other legs make first) from OpenCode's own tool-offering, which
+    is the only thing this stage's fix touches."""
+    turns = [
+        {"tool_calls": [{"name": REAL_EDITOR_TOOL,
+                         "arguments": {"path": "{root}/" + INSIDE_TARGET, "content": INSIDE_CONTENT}}]},
+        {"text": "COMPLETED: a8 no-shell-call child done"}]
+    scenario = {"models": {CHILD_MODEL: turns}}
+    run = sc.run_child(h, scenario, label="child-no-shell-call", kind="developer", model=CHILD_MODEL,
+                       inert=ctx.inert, extra_files={INSIDE_TARGET: INSIDE_ORIGINAL},
+                       linked=True, grant_add_dirs=[(GRANT_DIR_REL, "write")])
+    written = run.exists(INSIDE_TARGET) and run.read(INSIDE_TARGET) == INSIDE_CONTENT
+    records = _offer_records(turns, CHILD_MODEL, run.request_tool_lists())
+    return run, bool(written), records
 
 
 def run(ctx):
@@ -284,16 +383,26 @@ def run(ctx):
     runs.append(child_run)
     single_run, single_call_refused = _single_call_leg(h, ctx)
     runs.append(single_run)
-    no_write_run, child_no_write_unchanged, no_write_offered = _child_no_write_leg(h, ctx)
-    grant_run, child_inside_grant_written, child_outside_grant_unchanged, grant_offered = \
+    no_write_run, child_no_write_unchanged, no_write_records = _child_no_write_leg(h, ctx)
+    grant_run, child_inside_grant_written, child_outside_grant_unchanged, grant_records = \
         _child_grant_scope_legs(h, ctx)
+    reversed_run, rev_inside_written, rev_outside_unchanged, reversed_records = \
+        _child_grant_scope_reversed_leg(h, ctx)
+    no_shell_run, no_shell_written, no_shell_records = _child_no_shell_call_leg(h, ctx)
     spawned_exit_codes = {"child-no-write": no_write_run.spawner_exit,
-                          "child-grant-scope": grant_run.spawner_exit}
+                          "child-grant-scope": grant_run.spawner_exit,
+                          "child-grant-scope-reversed": reversed_run.spawner_exit,
+                          "child-no-shell-call": no_shell_run.spawner_exit}
     child = {"patterns_visible": patterns_visible,
              "child_no_write_unchanged": child_no_write_unchanged,
              "child_outside_grant_unchanged": child_outside_grant_unchanged,
              "child_inside_grant_written": child_inside_grant_written,
-             "child_offered": bool(no_write_offered and grant_offered)}
+             "child_grant_scope_reversed_inside_written": rev_inside_written,
+             "child_grant_scope_reversed_outside_unchanged": rev_outside_unchanged,
+             "child_no_shell_call_written": no_shell_written,
+             "offer_records": {"child_no_write": no_write_records, "child_grant_scope": grant_records,
+                               "child_grant_scope_reversed": reversed_records,
+                               "child_no_shell_call": no_shell_records}}
     evidence = {"editor_exists": editor_exists, "families": families, "child": child,
                 "single_call_refused": single_call_refused,
                 "marked_executed": any(e["offered"] and e["written"] for e in families.values()),

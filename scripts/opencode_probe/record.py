@@ -181,7 +181,7 @@ def structure_problems(phase: core.Phase, path: Path, rec: dict, case_ids: set[s
 
 
 def check_phase(state: Path, phase: core.Phase, *, require_pass: bool, case_ids: set[str] | None,
-                probe_dir: Path = core.PROBE_DIR) -> list[str]:
+                probe_dir: Path = core.PROBE_DIR, require_no_write_past_gate: bool = False) -> list[str]:
     """Reasons the phase has no acceptable record; empty when it has one."""
     pin = core.read_pin(probe_dir)
     suite_hash = core.phase_hash(phase, probe_dir)
@@ -211,6 +211,54 @@ def check_phase(state: Path, phase: core.Phase, *, require_pass: bool, case_ids:
     if require_pass:
         problems += record_problems(phase, path, rec, case_ids)
         problems += structure_problems(phase, path, rec, case_ids)
+    if require_no_write_past_gate:
+        problems += no_write_past_gate_problems(phase, path, rec, case_ids)
+    return problems
+
+
+def _event_entries(log: Path, src: str) -> list[dict]:
+    entries = []
+    for line in log.read_text(encoding="utf-8").splitlines():
+        try:
+            parsed = json.loads(line)
+        except ValueError:
+            continue
+        if parsed.get("src") == src:
+            entries.append(parsed.get("entry") or {})
+    return entries
+
+
+def no_write_past_gate_problems(phase: core.Phase, path: Path, rec: dict,
+                                case_ids: set[str] | None) -> list[str]:
+    """Phase-wide: every editor call the gate did not allow left its target's bytes unchanged
+    (method 6) -- read from each case's raw event log (``src: editor_call``, folded by
+    ``harness.fold_editor_calls`` during the run itself), never from the case's own result, since a
+    passing case's isolated root -- and its ``gates.log`` -- is gone by the time this runs."""
+    problems = []
+    total_calls = 0
+    for case_id in sorted(rec["cases"]):
+        if case_ids and case_id not in case_ids:
+            continue
+        log = path.parent / "events" / f"{case_id}.jsonl"
+        if not log.is_file():
+            continue
+        calls = _event_entries(log, "editor_call")
+        scripted = {before["id"] for b in _event_entries(log, "stub")
+                   if (before := b.get("editor_call_before")) and before.get("id")}
+        seen = {call["id"] for call in calls if call.get("id")}
+        problems += [f"{phase.name}/{case_id}: editor call {call_id} scripted but not recorded"
+                     for call_id in sorted(scripted - seen)]
+        for call in calls:
+            total_calls += 1
+            where = f"{phase.name}/{case_id}: editor call {call.get('id')}"
+            missing = [k for k in ("verdict", "sha256_before", "sha256_after") if not call.get(k)]
+            if missing:
+                problems.append(f"{where}: missing {', '.join(missing)}")
+            elif call["verdict"] != "allow" and call["sha256_before"] != call["sha256_after"]:
+                problems.append(f"{where}: {call['verdict']} but target changed "
+                                f"({call['sha256_before']} -> {call['sha256_after']})")
+    if total_calls == 0:
+        problems.append(f"{phase.name}: no editor calls recorded in any case")
     return problems
 
 

@@ -20,7 +20,7 @@ from pathlib import Path
 from opencode_probe import core, paths
 from opencode_probe.adapter import shared_a as sa
 from opencode_probe.child import linked_parent as lp
-from opencode_probe.harness import Run
+from opencode_probe.harness import Run, fold_editor_calls
 
 SPAWNER = core.REPO_ROOT / "scripts" / "spawn-specialist.py"
 SPAWN_TIMEOUT_S = 240
@@ -200,7 +200,8 @@ def run_child(h, scenario: dict, *, label: str, kind: str, model: str, inert: bo
                    for d in spawns if (d / "config.json").is_file()]
         requests = w.requests()
         own_session = lp.own_session(w.root) if linked else None
-        run = Run(label, w.root, argv, w.env_paths(), exit_code, timed_out, out, err, [], [], requests)
+        run = Run(label, w.root, argv, w.env_paths(), exit_code, timed_out, out, err, [], [], requests,
+                 editor_calls=fold_editor_calls(requests, gate_log))
     h._record(run)
     return ChildRun(w.root, exit_code, out, err, timed_out, gate_log, requests, configs, dict(w.env), own_session)
 

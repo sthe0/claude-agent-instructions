@@ -9,6 +9,7 @@ consume nothing. Every request is appended to ``requests.jsonl`` beside the scen
 """
 from __future__ import annotations
 
+import hashlib
 import json
 import threading
 import time
@@ -17,6 +18,25 @@ from pathlib import Path
 
 PLAIN_REPLY = "stub title"
 EXHAUSTED_REPLY = "done"
+ABSENT_FILE = "absent-file"
+
+_EDITOR_CALL_ARG_KEY: dict[str, str] | None = None
+
+
+def _editor_call_arg_keys() -> dict[str, str]:
+    """Tool ids whose call is editor-shaped, mapped to the argument key holding their target path:
+    the gated editor (``oe.EDITOR_TOOLS``, key ``path``) and the probe plugin's own editor-shaped
+    tool (``probe_editor``, key ``file_path``, scripts/opencode_probe/plugin/index.mjs)."""
+    global _EDITOR_CALL_ARG_KEY
+    if _EDITOR_CALL_ARG_KEY is None:
+        from lib import opencode_events as oe
+        _EDITOR_CALL_ARG_KEY = {**{t: "path" for t in oe.EDITOR_TOOLS}, "probe_editor": "file_path"}
+    return _EDITOR_CALL_ARG_KEY
+
+
+def _file_sha256(path: str) -> str:
+    p = Path(path)
+    return hashlib.sha256(p.read_bytes()).hexdigest() if p.is_file() else ABSENT_FILE
 
 
 class StubState:
@@ -24,6 +44,7 @@ class StubState:
         self.scenario_path = Path(scenario_path)
         self.requests_path = self.scenario_path.parent / "requests.jsonl"
         self.lock = threading.Lock()
+        self.pending_editor_calls: dict[str, str] = {}
         self.reload()
 
     def reload(self) -> None:
@@ -44,6 +65,34 @@ class StubState:
     def log(self, entry: dict) -> None:
         with self.lock, self.requests_path.open("a", encoding="utf-8") as handle:
             handle.write(json.dumps(entry) + "\n")
+
+    def resolve_editor_calls(self, messages: list[dict]) -> None:
+        """A request whose messages echo an editor call's result is the moment to hash the
+        target's bytes AFTER that call: the file is logged at most once more after this (method 6)."""
+        resolved = []
+        with self.lock:
+            for message in messages:
+                call_id = message.get("tool_call_id")
+                if call_id and call_id in self.pending_editor_calls:
+                    resolved.append((call_id, self.pending_editor_calls.pop(call_id)))
+        for call_id, target in resolved:
+            self.log({"editor_call_after": {"id": call_id, "sha256_after": _file_sha256(target)}})
+
+    def script_editor_calls(self, model: str, turn: dict, index: int) -> None:
+        """Log, for each editor-shaped call this turn scripts, its id, arguments, target and the
+        target's bytes right now (after any earlier call on it has already run)."""
+        arg_keys = _editor_call_arg_keys()
+        for i, call in enumerate(turn.get("tool_calls") or []):
+            key = arg_keys.get(call.get("name"))
+            target = (call.get("arguments") or {}).get(key) if key else None
+            if not target:
+                continue
+            call_id = f"call_{model}_{index}_{i}"
+            with self.lock:
+                self.pending_editor_calls[call_id] = target
+            self.log({"editor_call_before": {"id": call_id, "tool": call.get("name"),
+                                             "arguments": call.get("arguments") or {}, "target": target,
+                                             "sha256_before": _file_sha256(target)}})
 
 
 def _chunk(model: str, delta: dict, finish: str | None, usage: dict | None = None) -> dict:
@@ -93,6 +142,7 @@ def _make_handler(state: StubState):
             body = json.loads(self.rfile.read(length) or b"{}")
             model = body.get("model", "")
             tools = [t.get("function", {}).get("name") for t in body.get("tools") or []]
+            state.resolve_editor_calls(body.get("messages") or [])
             turn, index = state.next_turn(model, bool(tools))
             state.log({"path": self.path, "model": model, "tools": tools, "turn": index,
                        "tool_specs": {t["function"]["name"]: t["function"].get("parameters")
@@ -100,6 +150,8 @@ def _make_handler(state: StubState):
                        "tool_descriptions": {t["function"]["name"]: t["function"].get("description")
                                              for t in body.get("tools") or []},
                        "messages": body.get("messages"), "stream": bool(body.get("stream"))})
+            if bool(tools):
+                state.script_editor_calls(model, turn, index)
             if turn.get("hang"):
                 time.sleep(float(turn["hang"]))
             if turn.get("error"):

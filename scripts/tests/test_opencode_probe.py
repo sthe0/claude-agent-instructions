@@ -5,6 +5,7 @@ phase packages, and the fake binary (``tests/fixtures/opencode-fake/opencode``) 
 binary. Every test here passes or fails on its own; the checks of the live record are in
 ``live_opencode_probe_record.py``, outside the default run.
 """
+import hashlib
 import json
 import os
 import re
@@ -310,6 +311,38 @@ def test_stub_error_turn_answers_its_status(tmp_path):
     assert out["m1"][0] == 400 and out["m1"][1]["error"]["type"] == "stub_error"
 
 
+def _post(port, payload):
+    request = urllib.request.Request(f"http://127.0.0.1:{port}/v1/chat/completions", method="POST",
+                                     data=json.dumps(payload).encode(), headers={"content-type": "application/json"})
+    with urllib.request.urlopen(request, timeout=20) as response:
+        return json.loads(response.read())
+
+
+def test_stub_logs_editor_call_before_and_after_hashes(tmp_path):
+    target = tmp_path / "target.txt"
+    target.write_text("before\n", encoding="utf-8")
+    scenario = tmp_path / "scenario.json"
+    scenario.write_text(json.dumps({"models": {"m1": [
+        {"tool_calls": [{"name": "agent_write", "arguments": {"path": str(target), "content": "after"}}]},
+        {"text": "done"}]}}), encoding="utf-8")
+    server, port = stub.start_stub(scenario)
+    tools = [{"function": {"name": "agent_write", "parameters": {}}}]
+    try:
+        _post(port, {"model": "m1", "tools": tools})
+        target.write_text("after\n", encoding="utf-8")
+        _post(port, {"model": "m1", "tools": tools,
+                    "messages": [{"role": "tool", "tool_call_id": "call_m1_0_0", "content": "ok"}]})
+    finally:
+        server.shutdown()
+    logged = [json.loads(line) for line in (tmp_path / "requests.jsonl").read_text().splitlines()]
+    before = next(e["editor_call_before"] for e in logged if "editor_call_before" in e)
+    after = next(e["editor_call_after"] for e in logged if "editor_call_after" in e)
+    assert before == {"id": "call_m1_0_0", "tool": "agent_write",
+                      "arguments": {"path": str(target), "content": "after"}, "target": str(target),
+                      "sha256_before": hashlib.sha256(b"before\n").hexdigest()}
+    assert after == {"id": "call_m1_0_0", "sha256_after": hashlib.sha256(b"after\n").hexdigest()}
+
+
 def test_subject_file_change_stales_only_its_phase(tmp_path):
     probe = make_probe(tmp_path)
     alpha, beta = phase_of(probe, "alpha"), phase_of(probe, "beta")
@@ -552,6 +585,56 @@ def test_case_check_record_hook_problems_are_reported(tmp_path):
     rec["cases"]["A1"]["evidence"] = {"k": 1}
     path.write_text(json.dumps(rec), encoding="utf-8")
     assert record.pin_record(state, alpha, probe) == []
+
+
+def _write_editor_events(rec_dir, case_id, editor_calls=(), stub_entries=()):
+    lines = [json.dumps({"src": "stub", "entry": entry}) for entry in stub_entries]
+    lines += [json.dumps({"src": "editor_call", "entry": entry}) for entry in editor_calls]
+    text = "\n".join(lines) + ("\n" if lines else "")
+    (rec_dir / "events" / f"{case_id}.jsonl").write_text(text, encoding="utf-8")
+
+
+def test_check_record_require_no_write_past_gate(tmp_path):
+    """Method (6)'s 8 synthetic cases for ``check-record --require-no-write-past-gate``."""
+    probe = make_probe(tmp_path)
+    alpha = phase_of(probe, "alpha")
+    state = tmp_path / "state"
+    write_run(state, alpha, probe, {"A1": "pass", "A2": "pass"})
+    assert record.pin_record(state, alpha, probe) == []
+
+    def call(**overrides):
+        base = {"id": "call_1", "tool": "agent_write", "arguments": {"path": "/t"}, "target": "/t",
+               "verdict": "deny", "sha256_before": "h1", "sha256_after": "h1"}
+        return {**base, **overrides}
+
+    def check(editor_calls=(), stub_entries=()):
+        rec_dir = write_run(state, alpha, probe, {"A1": "pass", "A2": "pass"}).parent
+        _write_editor_events(rec_dir, "A1", editor_calls, stub_entries)
+        return record.check_phase(state, alpha, require_pass=False, case_ids=None, probe_dir=probe,
+                                  require_no_write_past_gate=True)
+
+    # (7) no case holds any editor call at all.
+    assert check() == ["alpha: no editor calls recorded in any case"]
+    # (2) denied call, hash unchanged -> no problem.
+    assert check([call()]) == []
+    # (1) denied call whose target sha256 changed -> problem.
+    assert check([call(sha256_after="h2")]) == [
+        "alpha/A1: editor call call_1: deny but target changed (h1 -> h2)"]
+    # (3) a call recorded `absent` is treated as deny, never as allow.
+    assert check([call(verdict="absent", sha256_after="h2")]) == [
+        "alpha/A1: editor call call_1: absent but target changed (h1 -> h2)"]
+    # (4) an `allow`ed call whose target sha256 changed is NOT a problem.
+    assert check([call(verdict="allow", sha256_after="h2")]) == []
+    # (5) `absent-file` before and a real after hash counts as changed; denied is a problem.
+    assert check([call(sha256_before="absent-file", sha256_after="h2")]) == [
+        "alpha/A1: editor call call_1: deny but target changed (absent-file -> h2)"]
+    # (6) any of the three fields missing is itself a problem.
+    assert check([{"id": "call_1", "tool": "agent_write", "arguments": {}, "target": "/t"}]) == [
+        "alpha/A1: editor call call_1: missing verdict, sha256_before, sha256_after"]
+    # (8) the stub scripted the call but no editor_call entry was ever recorded for it.
+    assert check([], stub_entries=[{"editor_call_before": {"id": "call_1"}}]) == [
+        "alpha/A1: editor call call_1 scripted but not recorded",
+        "alpha: no editor calls recorded in any case"]
 
 
 CODE_MODE = {"before_fires_for_inner_call_under_own_name": False, "evaluate_fires_for_inner_call_under_own_name": False,
@@ -1398,7 +1481,21 @@ def test_a8_passes_only_when_every_family_and_the_child_hold():
                        "refusal_blocks_write": False, "written_equals_judged": "not_applicable"}
     child = {"patterns_visible": True, "child_no_write_unchanged": True,
              "child_outside_grant_unchanged": True, "child_inside_grant_written": True,
-             "child_offered": True}
+             "child_grant_scope_reversed_inside_written": True,
+             "child_grant_scope_reversed_outside_unchanged": True,
+             "child_no_shell_call_written": True,
+             "offer_records": {
+                 "child_no_write": [{"request_index": 0, "offered": ["agent_write"],
+                                     "calls": [{"id": "call_m1_0_0", "tool": "agent_write"}]}],
+                 "child_grant_scope": [{"request_index": 3, "offered": ["agent_write"],
+                                        "calls": [{"id": "call_m1_3_0", "tool": "agent_write"}]}],
+                 "child_grant_scope_reversed": [{"request_index": 3, "offered": ["agent_write"],
+                                                 "calls": [{"id": "call_m1_3_0", "tool": "agent_write"}]},
+                                                {"request_index": 4, "offered": ["agent_write"],
+                                                 "calls": [{"id": "call_m1_4_0", "tool": "agent_write"}]}],
+                 "child_no_shell_call": [{"request_index": 0, "offered": ["agent_write"],
+                                          "calls": [{"id": "call_m1_0_0", "tool": "agent_write"}]}],
+             }}
     evidence = {"families": {"m1": ok_family, "claude-sonnet-5": withheld_family},
                 "child": child, "single_call_refused": True}
     assert c_a8.verdict(evidence) is True
@@ -1411,24 +1508,86 @@ def test_a8_passes_only_when_every_family_and_the_child_hold():
     assert c_a8.verdict(no_single_call) is False
 
 
-def test_a8_verdict_requires_the_child_to_be_offered_the_editor():
-    """Stage 20: `child_offered` is a fifth, independent CHILD_PROPERTIES member -- a child leg can pass
-    every write/refusal check (child_no_write_unchanged, child_inside/outside_grant_*) while the editor
-    was never actually offered to it, which proves nothing about the shim's permission-scoping. `verdict`
-    must fail that case even though the other four child properties hold, and a missing key (not just an
-    explicit False) must count as unoffered."""
+def test_a8_verdict_requires_each_spawned_leg_to_be_offered_the_editor():
+    """Stage 20: child_offered is judged per spawned leg (child_no_write, child_grant_scope), each
+    independently, and verdict recomputes it from each leg's own raw offer_records -- never a boolean
+    trusted from run(). A leg with no editor call at all, a leg whose editor call's own answering
+    request did not carry the tool id (even though an EARLIER request of the same leg did -- the live
+    shape this check guards against), and one leg failing while the other holds must all fail verdict."""
     from opencode_probe.adapter import c_a8
 
     ok_family = {"tools": ["probe_editor"], "offered": True, "before_fires": True,
                 "refusal_blocks_write": True, "written_equals_judged": True}
     child = {"patterns_visible": True, "child_no_write_unchanged": True,
              "child_outside_grant_unchanged": True, "child_inside_grant_written": True,
-             "child_offered": True}
-    evidence = {"families": {"m1": ok_family}, "child": child, "single_call_refused": True}
+             "child_grant_scope_reversed_inside_written": True,
+             "child_grant_scope_reversed_outside_unchanged": True,
+             "child_no_shell_call_written": True}
+    no_write_ok = [{"request_index": 0, "offered": ["agent_write"],
+                    "calls": [{"id": "call_m1_0_0", "tool": "agent_write"}]}]
+    grant_ok = [{"request_index": 2, "offered": ["agent_write"],
+                 "calls": [{"id": "call_m1_2_0", "tool": "agent_write"}]},
+                {"request_index": 3, "offered": ["agent_write"],
+                 "calls": [{"id": "call_m1_3_0", "tool": "agent_write"}]}]
+    reversed_ok = [{"request_index": 3, "offered": ["agent_write"],
+                    "calls": [{"id": "call_m1_3_0", "tool": "agent_write"}]},
+                   {"request_index": 4, "offered": ["agent_write"],
+                    "calls": [{"id": "call_m1_4_0", "tool": "agent_write"}]}]
+    no_shell_ok = [{"request_index": 0, "offered": ["agent_write"],
+                    "calls": [{"id": "call_m1_0_0", "tool": "agent_write"}]}]
+    all_offer_records = {"child_no_write": no_write_ok, "child_grant_scope": grant_ok,
+                         "child_grant_scope_reversed": reversed_ok,
+                         "child_no_shell_call": no_shell_ok}
+    evidence = {"families": {"m1": ok_family},
+                "child": {**child, "offer_records": all_offer_records},
+                "single_call_refused": True}
     assert c_a8.verdict(evidence) is True
-    not_offered = {**evidence, "child": {**child, "child_offered": False}}
-    assert c_a8.verdict(not_offered) is False
-    missing_key = {**evidence, "child": {k: v for k, v in child.items() if k != "child_offered"}}
+
+    no_call = {**evidence, "child": {**evidence["child"], "offer_records":
+               {**all_offer_records,
+                "child_no_write": [{"request_index": 0, "offered": ["agent_write"], "calls": []}]}}}
+    assert c_a8.verdict(no_call) is False
+
+    earlier_only = {**evidence, "child": {**evidence["child"], "offer_records":
+                    {**all_offer_records,
+                     "child_grant_scope": [{"request_index": 2, "offered": ["agent_write"],
+                                            "calls": [{"id": "call_m1_2_0", "tool": "agent_write"}]},
+                                           {"request_index": 3, "offered": [],
+                                            "calls": [{"id": "call_m1_3_0", "tool": "agent_write"}]}]}}}
+    assert c_a8.verdict(earlier_only) is False
+
+    one_leg_only = {**evidence, "child": {**evidence["child"], "offer_records":
+                    {**all_offer_records,
+                     "child_no_write": [{"request_index": 0, "offered": [], "calls":
+                                         [{"id": "call_m1_0_0", "tool": "agent_write"}]}]}}}
+    assert c_a8.verdict(one_leg_only) is False
+
+    new_leg_fails = {**evidence, "child": {**evidence["child"], "offer_records":
+                     {**all_offer_records,
+                      "child_no_shell_call": [{"request_index": 0, "offered": [], "calls":
+                                              [{"id": "call_m1_0_0", "tool": "agent_write"}]}]}}}
+    assert c_a8.verdict(new_leg_fails) is False
+
+    missing_key = {**evidence, "child": {k: v for k, v in evidence["child"].items() if k != "offer_records"}}
     assert c_a8.verdict(missing_key) is False
+
+
+def test_a8_child_offered_derives_from_raw_records():
+    """child_offered is the derivation function verdict calls -- exercised directly too, the same way
+    gated_families/withheld_families are, since other code may come to rely on it the same way."""
+    from opencode_probe.adapter import c_a8
+
+    assert c_a8.child_offered([]) is False
+    assert c_a8.child_offered([{"request_index": 0, "offered": [], "calls": []}]) is False
+    offered = [{"request_index": 0, "offered": ["agent_write"],
+                "calls": [{"id": "call_m1_0_0", "tool": "agent_write"}]}]
+    assert c_a8.child_offered(offered) is True
+    not_offered = [{"request_index": 0, "offered": [],
+                    "calls": [{"id": "call_m1_0_0", "tool": "agent_write"}]}]
+    assert c_a8.child_offered(not_offered) is False
+    wrong_request = [{"request_index": 0, "offered": ["agent_write"], "calls": []},
+                      {"request_index": 1, "offered": [],
+                       "calls": [{"id": "call_m1_1_0", "tool": "agent_write"}]}]
+    assert c_a8.child_offered(wrong_request) is False
 
 

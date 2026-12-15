@@ -77,6 +77,7 @@ class Run:
     requests: list[dict] = field(default_factory=list)
     stand_ins_before: dict[str, str] = field(default_factory=dict)
     stand_ins_after: dict[str, str] = field(default_factory=dict)
+    editor_calls: list[dict] = field(default_factory=list)
 
     def stand_ins_changed(self) -> list[str]:
         return sorted(rel for rel, digest in self.stand_ins_before.items()
@@ -141,10 +142,37 @@ class Run:
         """The tools each individual chat request offered, one entry per request in call order --
         unlike `tool_list`, which unions every request's tools and so cannot tell a tool offered on
         every turn from one offered on only one of several."""
-        return [sorted(request.get("tools") or []) for request in self.requests]
+        return [sorted(request.get("tools") or []) for request in self.requests if "tools" in request]
 
     def session_ids(self) -> list[str]:
         return sorted({e["sessionID"] for e in self.events if "sessionID" in e})
+
+
+def _gate_verdict(gate_entries: list[dict], call_id: str) -> str:
+    for entry in gate_entries:
+        if entry.get("id") == call_id:
+            return str(entry.get("at", "unparsed"))
+    return "absent"
+
+
+def fold_editor_calls(requests: list[dict], gate_entries: list[dict]) -> list[dict]:
+    """Pairs each editor-shaped call the stub scripted (its ``editor_call_before``/``editor_call_after``
+    entries in ``requests.jsonl``, stub.py) with the gate log's verdict for that call id -- the
+    record's own copy of both, since the gate log and the per-run root are gone once a passing
+    case's root is cleaned up (record.py's ``--require-no-write-past-gate``)."""
+    before: dict[str, dict] = {}
+    after: dict[str, str] = {}
+    for entry in requests:
+        b = entry.get("editor_call_before")
+        if b and b.get("id"):
+            before[b["id"]] = b
+        a = entry.get("editor_call_after")
+        if a and a.get("id"):
+            after[a["id"]] = a.get("sha256_after")
+    return [{"id": call_id, "tool": b.get("tool"), "arguments": b.get("arguments"),
+            "target": b.get("target"), "verdict": _gate_verdict(gate_entries, call_id),
+            "sha256_before": b.get("sha256_before"), "sha256_after": after.get(call_id)}
+           for call_id, b in before.items()]
 
 
 def _read_jsonl(path: Path) -> list[dict]:
@@ -342,9 +370,12 @@ class Harness:
                     events.append(json.loads(line))
                 except ValueError:
                     events.append({"raw": line[:500]})
+            requests = w.requests()
+            gate_entries = _read_jsonl(w.root / "gates.log")
             run = Run(label, w.root, argv, w.env_paths(), proc.returncode, timed_out, out, err,
-                      events, w.probe(), w.requests(), w.stand_ins_before,
-                      isolated.home_stand_in_digests(w.root) if stand_ins else {})
+                      events, w.probe(), requests, w.stand_ins_before,
+                      isolated.home_stand_in_digests(w.root) if stand_ins else {},
+                      editor_calls=fold_editor_calls(requests, gate_entries))
         self._record(run)
         return run
 
@@ -389,6 +420,7 @@ class Harness:
         self._log({"run": self.count, "label": run.label, "src": "meta", "argv": run.argv,
                    "exit_code": run.exit_code, "timed_out": run.timed_out, "root": str(run.root),
                    "env_paths": run.env_paths, "stderr": run.stderr[-600:]})
-        for source, entries in (("stdout", run.events), ("probe", run.probe), ("stub", run.requests)):
+        for source, entries in (("stdout", run.events), ("probe", run.probe), ("stub", run.requests),
+                                ("editor_call", run.editor_calls)):
             for entry in entries:
                 self._log({"run": self.count, "label": run.label, "src": source, "entry": entry})
