@@ -1,4 +1,4 @@
-"""Tests for hook-session-due.py — the nine periodic SessionStart due checks.
+"""Tests for hook-session-due.py — the ten periodic SessionStart due checks.
 
 Hermetic: HOME, the findings store and the instructions repo are redirected into
 tmp_path; the producers (self-diagnose.py, rule-salience-report.py, ...) are tiny
@@ -193,6 +193,10 @@ def _setup_promote(env):
     fake_producer(env, "record-experience.py", json.dumps({"clusters": [_FLAGGED_CLUSTER], "stats": {}}))
 
 
+def _setup_prune(env):
+    fake_producer(env, "telemetry.py", json.dumps({"events_removed": 3, "removed_by_kind": {"gate": 3}}))
+
+
 CASES = [
     Case("sigma-sentinel", "check_sigma_sentinel", "claude-sigma-sentinel.stamp",
          _setup_sigma, "σ build-trigger sentinel due", True),
@@ -210,6 +214,8 @@ CASES = [
          _setup_self_diagnose, "self-diagnose: 1 self-friction item(s)", True),
     Case("promote-scan", "check_promote_scan", "claude-promote-scan.stamp",
          _setup_promote, "promote-scan: 1 regularity-induction candidate(s)", True),
+    Case("telemetry-prune", "check_telemetry_prune", "claude-telemetry-prune.stamp",
+         _setup_prune, "telemetry prune: the retention pass ran", False),
 ]
 CASE_PARAMS = [pytest.param(c, id=c.id) for c in CASES]
 
@@ -228,6 +234,7 @@ def test_due_intervals_are_the_base_values():
         "claude-sigma-sentinel.stamp": 30 * day,
         "claude-improvement-scan.stamp": 7 * day,
         "claude-judge-ceiling-drift.stamp": 7 * day,
+        "claude-telemetry-prune.stamp": day,
     }
 
 
@@ -360,7 +367,7 @@ def test_dry_run_ignores_a_recent_throttle(env, capsys, case):
 
 # ── the whole hook ───────────────────────────────────────────────────────────
 
-def test_main_runs_all_nine_checks_and_stamps_each(env, capsys):
+def test_main_runs_every_check_and_stamps_each(env, capsys):
     for case in CASES:
         case.setup(env)
     make_fake_repo(env, readme_lines=46)

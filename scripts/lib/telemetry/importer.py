@@ -1158,3 +1158,39 @@ def prune(days: "int | None" = None, now: "datetime | None" = None) -> dict:
             result["spools_removed"] += 1
     result["duration_s"] = round(_clock() - started, 3)
     return result
+
+
+# --- the scheduled prune's run record ---------------------------------------------------------------
+
+PRUNE_RUNS_ENV = "AGENTCTL_TELEMETRY_PRUNE_RUNS"
+PRUNE_RUNS_NAME = "telemetry-prune.runs.jsonl"
+
+
+def prune_runs_path() -> Path:
+    """The run record a scheduled prune appends to: ~/.local/state/telemetry-prune.runs.jsonl,
+    redirected to the whole path by $PRUNE_RUNS_ENV so a test's subprocess never appends
+    to the operator's record."""
+    override = os.environ.get(PRUNE_RUNS_ENV)
+    return Path(override) if override else Path.home() / ".local" / "state" / PRUNE_RUNS_NAME
+
+
+def record_prune_run(result: dict, now: "datetime | None" = None,
+                     path: "Path | None" = None) -> "str | None":
+    """Append the one JSON line a scheduled prune leaves behind — timestamp, the rows removed
+    per kind, the spools removed and how long the pass took. A record that cannot be written
+    returns None; the prune itself is not failed by that."""
+    line = json.dumps({
+        "timestamp": (now or datetime.now(timezone.utc)).isoformat(timespec="seconds"),
+        "events_removed": result.get("events_removed", 0),
+        "removed_by_kind": result.get("removed_by_kind", {}),
+        "spools_removed": result.get("spools_removed", 0),
+        "duration_s": result.get("duration_s"),
+    }, sort_keys=True)
+    try:
+        target = path or prune_runs_path()
+        target.parent.mkdir(parents=True, exist_ok=True)
+        with open(target, "a", encoding="utf-8") as handle:
+            handle.write(line + "\n")
+    except OSError:
+        return None
+    return line
