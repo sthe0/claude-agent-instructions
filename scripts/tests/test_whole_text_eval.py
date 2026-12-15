@@ -397,17 +397,21 @@ class QueueRunner:
     def __init__(self, replies: list):
         self.replies = list(replies)
         self.calls = 0
+        self.prompts: list[str] = []
 
     def __call__(self, argv, timeout=None, stdin=None):
         self.calls += 1
+        self.prompts.append(stdin)
         reply = self.replies.pop(0)
         if reply == "fail":
             return SimpleNamespace(returncode=1, stdout="", stderr="unavailable", timed_out=False)
         return SimpleNamespace(returncode=0, stdout=json.dumps(reply), stderr="", timed_out=False)
 
 
-def _named(remarks=None) -> dict:
-    return {"verdict": "result_named", "reason": "named", "remarks": remarks or []}
+def _named(remarks=None, *, verdict="result_named", free=True, quotes=()) -> dict:
+    """A whole-text reply, with the second answer an order's customer side is asked for."""
+    return {"verdict": verdict, "reason": "named", "remarks": remarks or [],
+            "customer_side": {"free": free, "quotes": list(quotes)}}
 
 
 def test_whole_run_records_readings_commit_and_set(ev, tmp_path):
@@ -764,3 +768,298 @@ def test_whole_pipeline_in_stage_14_spellings(ev, tmp_path, monkeypatch):
     for digest_file in ("sets.sha256", "reading.sha256"):
         done = subprocess.run(["sha256sum", "-c", digest_file], cwd=tmp_path, capture_output=True, text=True)
         assert done.returncode == 0, done.stdout + done.stderr
+
+
+# --- the second answer on an order's customer side ------------------------------------------------------
+
+
+def _new_form_order():
+    from agentctl import plan as plan_mod
+
+    return plan_mod._parse_order({
+        "customer_id": "c1", "customer": "a customer",
+        "customer_side": {"step": "cutting a release", "missing": "a command that tags it",
+                          "product": "the release command", "criterion_type": "measurable",
+                          "checks": [{"id": "A1", "kind": "direct", "text": "the command tags a release"}]},
+        "binding_conditions": [{"id": "B1", "text": "no change to the release branch", "set_by": "user"}]})
+
+
+def _new_form_candidates(ev, tmp_path: Path, n: int = 1, name: str = "new.jsonl") -> Path:
+    order = _new_form_order()
+    rows = [{"id": f"N{i}", "task": f"N{i}", "source": f"N{i}", "fields": ev._new_form_order_fields(order),
+             "conditions": ev._new_form_order_conditions(order)} for i in range(n)]
+    return _write_lines(tmp_path / name, rows)
+
+
+def _run(ev, tmp_path, candidates, replies, runs=1, name="results.json", extra=()):
+    runner = QueueRunner(replies)
+    out = tmp_path / name
+    code, text = _main(ev, ["whole-run", "--kind", "orders", "--set", candidates, "--runs", runs,
+                            "--max-calls", "20", "--out", out, "--commit", "abc1234", *extra], runner=runner)
+    assert code == 0, text
+    return json.loads(out.read_text(encoding="utf-8")), runner
+
+
+def test_whole_run_old_form_order_stopped_on_goal_quote_only(ev, tmp_path):
+    """An old-form order is asked the second answer on its goal and done criterion only: a quote of its
+    requirement does not stop it, a quote of its goal does."""
+    result, runner = _run(ev, tmp_path, _candidates_file(tmp_path, 1), [
+        _named(free=False, quotes=["req 0"]), _named(free=False, quotes=["goal 0"])], runs=2)
+
+    [reading] = result["readings"]
+    assert reading["stops"] == [False, True]
+    assert reading["answers"] == [[], ["customer_side"]]
+    assert reading["quotes"] == [[], [{"field": "goal", "quote": "goal 0"}]]
+    assert "`goal`, `done_criterion` of the text are the customer's side" in runner.prompts[0]
+    assert "`requirement_1`" not in runner.prompts[0]
+
+
+def test_whole_run_new_form_order_stopped_on_side_quote(ev, tmp_path):
+    """A new-form order stops on a quote of its step, missing or product, not on one of an acceptance
+    check."""
+    result, _ = _run(ev, tmp_path, _new_form_candidates(ev, tmp_path), [
+        _named(free=False, quotes=["the command tags a release"]),
+        _named(free=False, quotes=["a command that tags it"])], runs=2)
+
+    [reading] = result["readings"]
+    assert reading["stops"] == [False, True]
+    assert reading["answers"] == [[], ["customer_side"]]
+    assert reading["quotes"][1] == [{"field": "customer side missing", "quote": "a command that tags it"}]
+    assert reading["unconfirmed"] == [True, False]
+
+
+def test_stop_on_both_answers_counted_under_each(ev, tmp_path):
+    candidates = _candidates_file(tmp_path, 1)
+    result, _ = _run(ev, tmp_path, candidates, [_named(verdict="no_result", free=False, quotes=["goal 0"])])
+
+    assert result["readings"][0]["answers"] == [["verdict", "customer_side"]]
+    reading = _write_lines(tmp_path / "reading.jsonl", [{"id": "T0", "label": "fit"}])
+    code, text = _main(ev, ["check", "--kind", "whole-orders", "--results", tmp_path / "results.json",
+                            "--min-found", "0", "--max-flagged", "1", "--min-real", "1", "--min-planted", "0",
+                            "--reading", reading])
+    assert code == 0, text
+    assert "stops real: verdict 1, customer_side 1 of 1 trials" in text
+
+
+def test_check_whole_counts_stops_by_answer(ev, tmp_path):
+    results_path = tmp_path / "results.json"
+    results_path.write_text(json.dumps(_whole_result("orders", [
+        {"id": "R0", "kind": "real", "stops": [True, True], "unread": [False, False],
+         "answers": [["verdict"], ["customer_side"]], "unconfirmed": [False, False]},
+        {"id": "R1", "kind": "real", "stops": [False, False], "unread": [False, False],
+         "answers": [[], []], "unconfirmed": [True, False]},
+        {"id": "P0", "kind": "planted-method", "stops": [True, True], "unread": [False, False],
+         "answers": [["customer_side"], ["customer_side"]], "unconfirmed": [False, False]},
+    ])), encoding="utf-8")
+    reading = _write_lines(tmp_path / "reading.jsonl", [{"id": "R0", "label": "fit"}])
+
+    code, text = _main(ev, ["check", "--kind", "whole-orders", "--results", results_path, "--min-found", "0",
+                            "--max-flagged", "1", "--min-real", "1", "--min-planted", "1", "--reading", reading])
+
+    assert code == 0, text
+    assert "stops real: verdict 1, customer_side 1 of 4 trials" in text
+    assert "stops planted: verdict 0, customer_side 2 of 2 trials" in text
+    assert "unconfirmed customer side real: 1 of 4 trials" in text
+    assert "unconfirmed customer side planted: 0 of 2 trials" in text
+
+
+def _fit_result(tmp_path: Path) -> tuple[Path, Path]:
+    results_path = tmp_path / "results.json"
+    results_path.write_text(json.dumps(_whole_result("orders", [
+        {"id": "R0", "kind": "real", "stops": [True], "unread": [False]},
+        {"id": "R1", "kind": "real", "stops": [False], "unread": [False]},
+        {"id": "P0", "kind": "planted-method", "stops": [True], "unread": [False]},
+    ])), encoding="utf-8")
+    reading = _write_lines(tmp_path / "reading.jsonl", [{"id": "R0", "label": "unfit"}, {"id": "R1", "label": "fit"}])
+    return results_path, reading
+
+
+def _fit_argv(results_path, reading) -> list:
+    return ["check", "--kind", "whole-orders", "--results", results_path, "--min-found", "0", "--max-flagged", "1",
+            "--min-real", "1", "--min-planted", "1", "--reading", reading]
+
+
+def test_check_whole_min_fit_real_red_and_green(ev, tmp_path):
+    """The floor counts the real texts left once the user's unfit ones are set aside."""
+    results_path, reading = _fit_result(tmp_path)
+
+    code, text = _main(ev, [*_fit_argv(results_path, reading), "--min-fit-real", "1"])
+    assert code == 0, text
+    assert "fit real texts: 1 (min 1)" in text
+
+    code, text = _main(ev, [*_fit_argv(results_path, reading), "--min-fit-real", "2"])
+    assert code == 1, text
+    assert "1 real texts left after the unfit ones, fewer than --min-fit-real 2" in text
+
+
+def test_check_whole_without_floor_is_unchanged(ev, tmp_path):
+    """No floor is set unless given: the same result passes without one and prints no fit count."""
+    results_path, reading = _fit_result(tmp_path)
+
+    code, text = _main(ev, _fit_argv(results_path, reading))
+
+    assert code == 0, text
+    assert "fit real texts" not in text
+
+
+def test_planted_copy_replaces_customer_side_fields_only(ev, tmp_path):
+    """A planted copy replaces a goal or done criterion of an old-form order, never a requirement, and a
+    step, missing or product of a new-form order, never its criterion type or an acceptance check."""
+    pool_method = _pool_file(tmp_path, "pool_method.jsonl", "method", ["inserted method text"])
+    pool_how = _pool_file(tmp_path, "pool_how.jsonl", "how-built", ["inserted how-built text"])
+    allowed = {"old": {"goal", "done_criterion"},
+               "new": {"customer side step", "customer side missing", "customer side product"}}
+    for form, candidates in (("old", _candidates_file(tmp_path, 8)), ("new", _new_form_candidates(ev, tmp_path, 8))):
+        original = {r["id"]: r for r in _lines(candidates)}
+        out = tmp_path / f"{form}-set.jsonl"
+        code, text = _main(ev, ["whole-build", "--kind", "orders", "--candidates", candidates, "--real", "0",
+                                "--planted", "8", "--pool", pool_method, "--pool", pool_how, "--seed", "3",
+                                "--out", out, "--digest-file", tmp_path / f"{form}.sha256"])
+        assert code == 0, text
+        changed = set()
+        for row in _lines(out):
+            changed |= {k for k in row["fields"] if row["fields"][k] != original[row["id"]]["fields"][k]}
+        assert changed and changed <= allowed[form], (form, changed)
+
+
+def test_measure_and_review_name_the_same_side_labels(ev, tmp_path, monkeypatch):
+    """The measure asks the second answer about the same fields, under the same labels, as the order
+    review: the step, missing and product of a new-form order."""
+    from agentctl import method_statement as M
+
+    order = _new_form_order()
+    review_side = M.side_of(M.CUSTOMER_SIDE, {s.label: s.text for s in M.customer_side_whole_statements(order, ())})
+    review = QueueRunner([_named()])
+    monkeypatch.setattr(M, "cache_dir", lambda: tmp_path / "cache")
+    M.site_whole_findings("customer side", M.CUSTOMER_SIDE, M.order_whole_text(order),
+                          conditions=M.order_conditions_text(order), side=review_side, runner=review)
+    _, measure = _run(ev, tmp_path, _new_form_candidates(ev, tmp_path), [_named()])
+
+    assert list(review_side) == ["customer side step", "customer side missing", "customer side product"]
+    assert review.prompts == measure.prompts
+
+
+def test_whole_build_larger_real_keeps_earlier_draw(ev, tmp_path):
+    candidates = _candidates_file(tmp_path, 12)
+    pool_method = _pool_file(tmp_path, "pool_method.jsonl", "method", ["inserted method text", "another method"])
+    pool_how = _pool_file(tmp_path, "pool_how.jsonl", "how-built", ["inserted how-built text"])
+    built = {}
+    for real in (2, 5):
+        out = tmp_path / f"set-{real}.jsonl"
+        code, text = _main(ev, ["whole-build", "--kind", "orders", "--candidates", candidates, "--real", real,
+                                "--planted", "3", "--pool", pool_method, "--pool", pool_how, "--seed", "5",
+                                "--out", out, "--digest-file", tmp_path / f"sets-{real}.sha256"])
+        assert code == 0, text
+        built[real] = _lines(out)
+
+    larger = built[5]
+    assert all(row in larger for row in built[2])
+    assert sum(1 for r in larger if r["kind"] == "real") == 5
+
+
+def test_whole_run_carry_asks_only_added_rows(ev, tmp_path):
+    """A row equal to one of the carried set keeps its reading and is not asked; only the added rows
+    are, and --max-calls bounds them alone. A carried result of another set is refused."""
+    first_set = _candidates_file(tmp_path, 2, name="first.jsonl")
+    first, _ = _run(ev, tmp_path, first_set, [_named(), _named()], name="first.json")
+    first["unasked"] = 1
+    (tmp_path / "first.json").write_text(json.dumps(first), encoding="utf-8")
+
+    rows = _lines(first_set)
+    rows[1]["fields"]["goal"] = "a changed goal"
+    rows.append({**rows[0], "id": "T9", "task": "T9", "source": "T9"})
+    second_set = _write_lines(tmp_path / "second.jsonl", rows)
+    runner = QueueRunner([_named(free=False, quotes=["a changed goal"]), _named()])
+    out = tmp_path / "second.json"
+    code, text = _main(ev, ["whole-run", "--kind", "orders", "--set", second_set, "--runs", "1", "--max-calls", "2",
+                            "--out", out, "--commit", "def5678", "--carry-results", tmp_path / "first.json",
+                            "--carry-set", first_set], runner=runner)
+
+    assert code == 0, text
+    assert runner.calls == 2
+    second = json.loads(out.read_text(encoding="utf-8"))
+    assert second["readings"][0] == first["readings"][0]
+    assert second["readings"][1]["answers"] == [["customer_side"]]
+    assert (second["commit"], second["carried_commit"]) == ("def5678", "abc1234")
+    assert second["unasked"] == 1
+
+    code, text = _main(ev, ["whole-run", "--kind", "orders", "--set", second_set, "--runs", "1", "--max-calls", "2",
+                            "--out", tmp_path / "third.json", "--commit", "def5678",
+                            "--carry-results", tmp_path / "first.json", "--carry-set", second_set],
+                       runner=QueueRunner([]))
+    assert code == 1 and "set digest" in text, text
+
+
+def _reading_of(ev, tmp_path, items: Path, labels: dict, name: str) -> list[dict]:
+    items_sha = ev.sha256_file(items)
+    answers = _write_lines(tmp_path / f"{name}-answers.jsonl", [
+        {"item_id": row["id"], "rater": "r1", "label": labels.get(row["id"], "fit"), "comment": "",
+         "items_sha256": items_sha} for row in _lines(items)])
+    out = tmp_path / f"{name}-reading.jsonl"
+    code, text = _main(ev, ["whole-reading", "--kind", "orders", "--items", items, "--answers", answers,
+                            "--out", out, "--digest-file", tmp_path / f"{name}.sha256"])
+    assert code == 0, text
+    return out
+
+
+def test_whole_items_carry_keeps_earlier_tasks(ev, tmp_path):
+    """--carry-items keeps every earlier task as it was and adds a task only for a real text stopped in
+    a reading and not yet held, drawing no new sample; read again with the earlier answers confirmed,
+    the earlier tasks give the same unfit labels and the same count of fit real texts."""
+    candidates = _candidates_file(tmp_path, 6)
+    readings = [{"id": f"T{i}", "kind": "real", "stops": [i == 0], "unread": [False]} for i in range(6)]
+    first_results = tmp_path / "first.json"
+    first_results.write_text(json.dumps(_whole_result("orders", readings)), encoding="utf-8")
+    first_items = tmp_path / "first-items.jsonl"
+    code, text = _main(ev, ["whole-items", "--kind", "orders", "--set", candidates, "--results", first_results,
+                            "--passed", "1", "--planted", "0", "--seed", "1", "--out", first_items])
+    assert code == 0, text
+    earlier = _lines(first_items)
+    held = {item["id"] for item in earlier}
+    newly = next(r["id"] for r in readings if r["id"] not in held)
+    for r in readings:
+        r["stops"] = [r["id"] in ("T0", newly)]
+    second_results = tmp_path / "second.json"
+    second_results.write_text(json.dumps(_whole_result("orders", readings)), encoding="utf-8")
+
+    second_items = tmp_path / "second-items.jsonl"
+    code, text = _main(ev, ["whole-items", "--kind", "orders", "--set", candidates, "--results", second_results,
+                            "--carry-items", first_items, "--out", second_items])
+    assert code == 0, text
+    later = _lines(second_items)
+    assert [item for item in later if item["id"] in held] == earlier
+    assert {item["id"] for item in later} - held == {newly}
+
+    code, text = _main(ev, ["whole-items", "--kind", "orders", "--set", candidates, "--results", second_results,
+                            "--carry-items", first_items, "--passed", "1", "--out", tmp_path / "x.jsonl"])
+    assert code == 2, text
+
+    labels = {"T0": "unfit"}
+    first_reading = _lines(_reading_of(ev, tmp_path, first_items, labels, "first"))
+    second_reading = _reading_of(ev, tmp_path, second_items, labels, "second")
+    assert [r for r in _lines(second_reading) if r["id"] in held] == first_reading
+    first_text = _main(ev, [*_fit_argv(first_results, _reading_of(ev, tmp_path, first_items, labels, "again")),
+                            "--min-planted", "0", "--min-fit-real", "1"])[1]
+    second_text = _main(ev, [*_fit_argv(second_results, second_reading), "--min-planted", "0",
+                             "--min-fit-real", "1"])[1]
+    assert "fit real texts: 5 (min 1)" in first_text and "fit real texts: 5 (min 1)" in second_text
+
+
+def test_whole_items_shows_stop_answer_and_quotes(ev, tmp_path):
+    candidates = _candidates_file(tmp_path, 2)
+    results_path = tmp_path / "results.json"
+    results_path.write_text(json.dumps(_whole_result("orders", [
+        {"id": "T0", "kind": "real", "stops": [True, True], "unread": [False, False],
+         "answers": [["customer_side"], ["verdict", "customer_side"]],
+         "quotes": [[{"field": "goal", "quote": "goal 0"}], [{"field": "goal", "quote": "goal 0"}]]},
+        {"id": "T1", "kind": "real", "stops": [False, False], "unread": [False, False]},
+    ])), encoding="utf-8")
+    out = tmp_path / "items.jsonl"
+
+    code, text = _main(ev, ["whole-items", "--kind", "orders", "--set", candidates, "--results", results_path,
+                            "--passed", "0", "--planted", "0", "--seed", "1", "--out", out])
+
+    assert code == 0, text
+    [item] = _lines(out)
+    assert item["answers"] == ["customer_side", "verdict"]
+    assert item["quotes"] == [{"field": "goal", "quote": "goal 0"}]

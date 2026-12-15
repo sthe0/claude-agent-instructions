@@ -78,11 +78,13 @@ class CombinedJudge:
     since it judges the customer side as a whole text and the executor side statement by statement.
     `verdict_for(place, text)` answers a per-statement prompt (`neither` by default);
     `whole_verdict_for(place, text)` answers a whole-text prompt with `(verdict, remarks)`
-    (`(result_named, [])` by default)."""
+    (`(result_named, [])` by default); where the prompt asks the second answer on an order's customer
+    side, `side_for(text)` gives it as `(free, quotes)` (`(True, [])` by default)."""
 
-    def __init__(self, verdict_for=None, whole_verdict_for=None, *, fail=False):
+    def __init__(self, verdict_for=None, whole_verdict_for=None, *, side_for=None, fail=False):
         self.verdict_for = verdict_for or (lambda place, text: M.NEITHER)
         self.whole_verdict_for = whole_verdict_for or (lambda place, text: (M.RESULT_NAMED, []))
+        self.side_for = side_for or (lambda text: (True, []))
         self.fail = fail
         self.calls: list[tuple[str, str]] = []
 
@@ -95,6 +97,9 @@ class CombinedJudge:
             self.calls.append((place, text))
             verdict, remarks = self.whole_verdict_for(place, text)
             reply = {"verdict": verdict, "reason": "stub", "remarks": remarks}
+            if '"customer_side": {"free"' in stdin:
+                free, quotes = self.side_for(text)
+                reply["customer_side"] = {"free": free, "quotes": quotes}
         else:
             text = stdin.split("Statement:\n", 1)[1].rstrip("\n")
             self.calls.append((place, text))

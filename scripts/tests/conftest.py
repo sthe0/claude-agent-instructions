@@ -574,7 +574,10 @@ class _NeitherRunner:
     def __call__(self, argv, timeout=None, stdin=None):
         import types
 
-        if stdin and "Text:\n" in stdin:
+        if stdin and '"customer_side": {"free"' in stdin:
+            stdout = ('{"verdict": "result_named", "reason": "", "remarks": [], '
+                      '"customer_side": {"free": true, "quotes": []}}')
+        elif stdin and "Text:\n" in stdin:
             stdout = '{"verdict": "result_named", "reason": "", "remarks": []}'
         else:
             stdout = '{"verdict": "neither", "reason": ""}'

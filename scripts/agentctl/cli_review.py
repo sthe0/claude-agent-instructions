@@ -1062,20 +1062,24 @@ def _order_review_criterion_type(state: SessionState, doc) -> str:
 def _method_statement_pass_refusal(args, state: SessionState, doc, method_runner) -> Directive | None:
     """A refusal of an order-review `pass` while the order's own text says how the work is done in a
     place that may not (the method-statement rule): the customer side is read as one whole text
-    (`judge_text`) — a how-built or method remark inside it beside a result still named is reported,
-    never a stop, and logged rather than refused; the executor side keeps the per-statement judge
-    unchanged. A text the judge could not read is a defect. An order in the old form is not judged."""
+    (`judge_text`) with the separate answer on its step, missing and product (`side_of`). It stops
+    when the text names no result, and when that answer is not free with a quote code finds in one
+    of those fields; a remark beside a result still named, and a quote found only outside those
+    fields, is logged rather than refused. The executor side keeps the per-statement judge unchanged.
+    A text the judge could not read is a defect. An order in the old form is not judged."""
     if args.verdict != gates._PLAN_REVIEW_PASS:
         return None
     order = doc.meta.order
     decisions = state.root_conditions.get("decisions") or ()
-    lines: list[str] = []
-    customer_finding, customer_remarks = method_statement.site_whole_finding(
+    side_statements = method_statement.customer_side_whole_statements(order, decisions)
+    customer_found, customer_remarks = method_statement.site_whole_findings(
         "customer side", method_statement.CUSTOMER_SIDE,
         method_statement.order_whole_text(order, decisions),
-        conditions=method_statement.order_conditions_text(order, decisions), runner=method_runner)
-    if customer_finding is not None:
-        lines.append(method_statement.defect_line(customer_finding))
+        conditions=method_statement.order_conditions_text(order, decisions),
+        side=method_statement.side_of(method_statement.CUSTOMER_SIDE,
+                                      {s.label: s.text for s in side_statements}),
+        runner=method_runner)
+    lines: list[str] = [method_statement.defect_line(f) for f in customer_found]
     for r in customer_remarks:
         state.log("method_statement_remark", label=r.label, place=r.place, verdict=r.verdict,
                   quote=r.quote, reason=r.reason)

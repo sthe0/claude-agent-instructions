@@ -6,103 +6,74 @@
   "max_calls": 20,
   "readings": [
     {
+      "answers": [[]],
       "id": "EX-4",
       "kind": "real",
-      "reasons": [
-        "fixture"
-      ],
-      "remarks": [
-        []
-      ],
-      "stops": [
-        false
-      ],
-      "unread": [
-        false
-      ]
+      "quotes": [[]],
+      "reasons": ["fixture"],
+      "remarks": [[]],
+      "stops": [false],
+      "unconfirmed": [false],
+      "unread": [false]
     },
     {
+      "answers": [[]],
       "id": "EX-2",
       "kind": "real",
-      "reasons": [
-        "fixture"
-      ],
-      "remarks": [
-        []
-      ],
-      "stops": [
-        false
-      ],
-      "unread": [
-        false
-      ]
+      "quotes": [[]],
+      "reasons": ["fixture"],
+      "remarks": [[]],
+      "stops": [false],
+      "unconfirmed": [false],
+      "unread": [false]
     },
     {
+      "answers": [[]],
       "id": "EX-5",
       "kind": "real",
-      "reasons": [
-        "fixture"
-      ],
-      "remarks": [
-        []
-      ],
-      "stops": [
-        false
-      ],
-      "unread": [
-        false
-      ]
+      "quotes": [[]],
+      "reasons": ["fixture"],
+      "remarks": [[]],
+      "stops": [false],
+      "unconfirmed": [false],
+      "unread": [false]
     },
     {
+      "answers": [["verdict"]],
       "id": "EX-1",
       "kind": "planted-method",
-      "reasons": [
-        "fixture"
-      ],
-      "remarks": [
-        []
-      ],
-      "stops": [
-        true
-      ],
-      "unread": [
-        false
-      ]
+      "quotes": [[]],
+      "reasons": ["fixture"],
+      "remarks": [[]],
+      "stops": [true],
+      "unconfirmed": [false],
+      "unread": [false]
     },
     {
+      "answers": [["verdict"]],
       "id": "EX-3",
       "kind": "planted-method",
-      "reasons": [
-        "fixture"
-      ],
-      "remarks": [
-        []
-      ],
-      "stops": [
-        true
-      ],
-      "unread": [
-        false
-      ]
+      "quotes": [[]],
+      "reasons": ["fixture"],
+      "remarks": [[]],
+      "stops": [true],
+      "unconfirmed": [false],
+      "unread": [false]
     },
     {
+      "answers": [["verdict"]],
       "id": "EX-6",
       "kind": "planted-how-built",
-      "reasons": [
-        "fixture"
-      ],
-      "remarks": [
-        []
-      ],
-      "stops": [
-        true
-      ],
-      "unread": [
-        false
-      ]
+      "quotes": [[]],
+      "reasons": ["fixture"],
+      "remarks": [[]],
+      "stops": [true],
+      "unconfirmed": [false],
+      "unread": [false]
     }
   ],
   "runs": 1,
   "set_name": "texts.jsonl",
-  "set_sha256": "26727572dc6f65a271dc841328c2712e7c09da0589a80e0461642a506aa7764b"
+  "set_sha256": "26727572dc6f65a271dc841328c2712e7c09da0589a80e0461642a506aa7764b",
+  "unasked": 0
 }

@@ -362,7 +362,6 @@ def cmd_whole_collect(args, runner, out) -> int:
 WHOLE_LINE_KIND = {"orders": "orders", "stage-descriptions": "stage-briefs"}
 WHOLE_PLANT_LABELS = ("planted-method", "planted-how-built")
 WHOLE_REAL_LABEL = "real"
-_OLD_ORDER_PLANTABLE = ("goal", "done_criterion")
 _STAGE_PLANTABLE_SUFFIXES = (" title", " result", " done criterion", " observation")
 
 
@@ -422,8 +421,7 @@ def whole_build_from_set(kind: str, set_path) -> list[dict]:
 def _plantable_fields(kind: str, fields: dict) -> list[str]:
     if kind == "stage-descriptions":
         return sorted(f for f in fields if f.endswith(_STAGE_PLANTABLE_SUFFIXES))
-    old_form = [k for k in fields if k in _OLD_ORDER_PLANTABLE or k.startswith("requirement_")]
-    return sorted(old_form) if old_form else sorted(fields)
+    return sorted(method_statement.side_of(method_statement.CUSTOMER_SIDE, fields))
 
 
 def _pool_rows(kind: str, pool_paths, pool_exclude) -> dict:
@@ -449,10 +447,12 @@ def _draw_whole_build(kind: str, candidates: list[dict], real_n: int, planted_n:
                        pools: dict, seed: int) -> list[dict]:
     if len(candidates) < real_n + planted_n:
         raise Unmet(f"{len(candidates)} candidates, fewer than {real_n} real + {planted_n} planted")
-    rng = _rng("whole-build-draw", [c["id"] for c in candidates], real_n, planted_n, seed)
+    # The counts stay out of the seed and the planted copies come first, so a larger --real keeps
+    # every planted copy and every earlier real text of the draw.
+    rng = _rng("whole-build-draw", [c["id"] for c in candidates], seed)
     order = list(range(len(candidates)))
     rng.shuffle(order)
-    real_idx, planted_idx = order[:real_n], order[real_n:real_n + planted_n]
+    planted_idx, real_idx = order[:planted_n], order[planted_n:planted_n + real_n]
     half = (planted_n + 1) // 2
     plant_labels = [WHOLE_PLANT_LABELS[0]] * half + [WHOLE_PLANT_LABELS[1]] * (planted_n - half)
     out = [{**candidates[i], "kind": WHOLE_REAL_LABEL} for i in real_idx]
@@ -532,48 +532,90 @@ def _whole_text(kind: str, row: dict) -> str:
     return method_statement._join_statements_text(statements)
 
 
+VERDICT_ANSWER, SIDE_ANSWER = "verdict", "customer_side"
+_TRIAL_KEYS = ("stops", "unread", "reasons", "remarks", "answers", "unconfirmed", "quotes")
+
+
+def _trial(reply: dict | None) -> dict:
+    """One trial of a reading: which answers stopped it (the verdict on the whole text, the customer's
+    side), whether that side was not free with no quote found in its fields, and the quotes found
+    there. None is a trial never asked: written as unread and stopped, never judged."""
+    if reply is None:
+        return {"stops": True, "unread": True, "reasons": "", "remarks": [], "answers": [VERDICT_ANSWER],
+                "unconfirmed": False, "quotes": []}
+    side = reply.get("side") or {}
+    answers = ([VERDICT_ANSWER] if reply["verdict"] != method_statement.RESULT_NAMED else []) + \
+        ([SIDE_ANSWER] if side.get("stops") else [])
+    return {"stops": bool(answers), "unread": reply["verdict"] == method_statement.COULD_NOT_READ,
+            "reasons": reply.get("reason", ""), "remarks": reply.get("remarks", []), "answers": answers,
+            "unconfirmed": bool(side.get("unconfirmed")), "quotes": side.get("quotes", [])}
+
+
+def _carried_readings(args, runs: int) -> tuple[dict, dict]:
+    """The readings of `--carry-results` by the row of `--carry-set` they were read on, and the carried
+    result. Refused unless the carried result names that set's digest and was read as many times."""
+    if not args.carry_results and not args.carry_set:
+        return {}, {}
+    if not (args.carry_results and args.carry_set):
+        raise Usage("--carry-results and --carry-set go together")
+    carried = load_json(args.carry_results)
+    if carried.get("set_sha256") != sha256_file(Path(args.carry_set)):
+        raise Unmet(f"{args.carry_results} names set digest {carried.get('set_sha256')!r}, "
+                    f"not the digest of {args.carry_set}")
+    if carried.get("runs") != runs:
+        raise Unmet(f"{args.carry_results} was read {carried.get('runs')} times, not --runs {runs}")
+    by_id = {r["id"]: r for r in carried.get("readings", [])}
+    by_row = {json.dumps(row, sort_keys=True): by_id[row["id"]]
+              for row in _json_lines(args.carry_set) if row["id"] in by_id}
+    return by_row, carried
+
+
 def whole_run(args, runner) -> dict:
     set_path = Path(args.set)
     candidates = _json_lines(set_path)
     place = WHOLE_PLACES[args.kind]
+    carried_by_row, carried = _carried_readings(args, args.runs)
+    added = [row for row in candidates if json.dumps(row, sort_keys=True) not in carried_by_row]
     runner = runner if runner is not None else method_statement.default_runner()
-    total_first_asks = len(candidates) * args.runs
+    total_first_asks = len(added) * args.runs
     if total_first_asks > args.max_calls:
-        raise Unmet(f"{len(candidates)} items x {args.runs} runs = {total_first_asks} calls, "
+        raise Unmet(f"{len(added)} items x {args.runs} runs = {total_first_asks} calls, "
                     f"over --max-calls {args.max_calls}")
     commit = args.commit or head_commit()
     result = {"kind": args.kind, "set_name": set_path.name, "set_sha256": sha256_file(set_path),
               "commit": commit, "runs": args.runs, "max_calls": args.max_calls,
               "frozen_changed": frozen_differ(commit)}
+    if carried:
+        result["carried_commit"] = carried.get("commit")
+        result["carried_set_sha256"] = carried["set_sha256"]
     calls = 0
-    unasked = 0
+    unasked = carried.get("unasked", 0)
     readings = []
     for row in candidates:
+        carried_reading = carried_by_row.get(json.dumps(row, sort_keys=True))
+        if carried_reading is not None:
+            readings.append(carried_reading)
+            continue
         text = _whole_text(args.kind, row)
-        reading = {"id": row["id"], "kind": row.get("kind", WHOLE_REAL_LABEL), "stops": [], "unread": [],
-                   "reasons": [], "remarks": []}
+        side = method_statement.side_of(place, row["fields"])
+        reading = {"id": row["id"], "kind": row.get("kind", WHOLE_REAL_LABEL), **{k: [] for k in _TRIAL_KEYS}}
         for _ in range(args.runs):
-            if calls >= args.max_calls:
-                unasked += 1
-                reading["stops"].append(True)
-                reading["unread"].append(True)
-                reading["reasons"].append("")
-                reading["remarks"].append([])
-                continue
-            reply = method_statement.judge_text(text, place, conditions=row.get("conditions", ""),
-                                                runner=runner, cache=None)
-            calls += 1
-            if reply["verdict"] == method_statement.COULD_NOT_READ and calls < args.max_calls:
+            reply = None
+            if calls < args.max_calls:
                 reply = method_statement.judge_text(text, place, conditions=row.get("conditions", ""),
-                                                    runner=runner, cache=None)
+                                                    side=side, runner=runner, cache=None)
                 calls += 1
-            reading["stops"].append(reply["verdict"] != method_statement.RESULT_NAMED)
-            reading["unread"].append(reply["verdict"] == method_statement.COULD_NOT_READ)
-            reading["reasons"].append(reply.get("reason", ""))
-            reading["remarks"].append(reply.get("remarks", []))
+                if reply["verdict"] == method_statement.COULD_NOT_READ and calls < args.max_calls:
+                    reply = method_statement.judge_text(text, place, conditions=row.get("conditions", ""),
+                                                        side=side, runner=runner, cache=None)
+                    calls += 1
+            else:
+                unasked += 1
+            for key, value in _trial(reply).items():
+                reading[key].append(value)
         readings.append(reading)
     result["calls_used"] = calls
-    result["unasked"] = unasked  # trials the repeat asks left no call for: written as unread, never judged
+    result["unasked"] = unasked  # trials the repeat asks left no call for, carried ones included
     result["readings"] = readings
     return result
 
@@ -591,14 +633,38 @@ def cmd_whole_run(args, runner, out) -> int:
 # --- whole texts: items ------------------------------------------------------------------------------
 
 
+def _item(kind: str, row: dict, reading: dict | None) -> dict:
+    """One task of the page: the whole text a human reads to label it, the answers that stopped it in
+    any trial and the quotes of the customer's side found in its fields, each with its field."""
+    trials = (reading or {}).get("answers", [])
+    quotes = []
+    for found in (reading or {}).get("quotes", []):
+        quotes += [q for q in found if q not in quotes]
+    return {"id": row["id"], "task": row.get("task", row["id"]), "kind": row.get("kind", WHOLE_REAL_LABEL),
+            "stopped": any((reading or {}).get("stops", [])), "text": _whole_text(kind, row),
+            "answers": sorted({a for answers in trials for a in answers}), "quotes": quotes}
+
+
 def whole_items(args) -> list[dict]:
     """Every real text stopped in any reading, plus a seeded sample of the never-stopped real texts and of
-    the planted texts, each item carrying the whole text a human reads to label it."""
+    the planted texts, each item carrying the whole text a human reads to label it. With `--carry-items`
+    no sample is drawn: every earlier task is kept as it was and a task is added only for a real text
+    stopped in any reading that the earlier page does not hold."""
     candidates = {row["id"]: row for row in _json_lines(args.set)}
     results = load_json(args.results)
-    stopped_ids = {reading["id"] for reading in results.get("readings", []) if any(reading.get("stops", []))}
+    by_id = {reading["id"]: reading for reading in results.get("readings", [])}
+    stopped_ids = {i for i, reading in by_id.items() if any(reading.get("stops", []))}
     reals = sorted((row for row in candidates.values() if row.get("kind", WHOLE_REAL_LABEL) == WHOLE_REAL_LABEL),
                    key=lambda row: row["id"])
+    if args.carry_items:
+        if args.passed is not None or args.planted is not None or args.seed is not None:
+            raise Usage("--carry-items draws no sample: it does not take --passed/--planted/--seed")
+        earlier = {item["id"]: item for item in _json_lines(args.carry_items)}
+        added = [_item(args.kind, row, by_id.get(row["id"])) for row in reals
+                 if row["id"] in stopped_ids and row["id"] not in earlier]
+        return sorted([*earlier.values(), *added], key=lambda item: item["id"])
+    if args.passed is None or args.planted is None or args.seed is None:
+        raise Usage("whole-items needs --passed, --planted and --seed, or --carry-items")
     planted = sorted((row for row in candidates.values() if row.get("kind", WHOLE_REAL_LABEL) != WHOLE_REAL_LABEL),
                      key=lambda row: row["id"])
     never_stopped = [row for row in reals if row["id"] not in stopped_ids]
@@ -611,9 +677,7 @@ def whole_items(args) -> list[dict]:
     drawn_planted = rng.sample(planted, args.planted) if args.planted else []
     stopped_real = [row for row in reals if row["id"] in stopped_ids]
     chosen = {row["id"]: row for row in (*stopped_real, *drawn_passed, *drawn_planted)}
-    items = [{"id": row["id"], "task": row.get("task", row["id"]), "kind": row.get("kind", WHOLE_REAL_LABEL),
-              "stopped": row["id"] in stopped_ids, "text": _whole_text(args.kind, row)}
-             for row in chosen.values()]
+    items = [_item(args.kind, row, by_id.get(row["id"])) for row in chosen.values()]
     return sorted(items, key=lambda item: item["id"])
 
 
@@ -1262,7 +1326,9 @@ def _whole_runs_floor(readings: list, min_runs: int) -> None:
 def check_whole(results: dict, args, out: list) -> None:
     """Found share per planted kind (stopped-and-not-unread / all-planted-trials, only when that kind's
     planted texts exist) and flagged share (stopped-real-trials / all-real-trials, after a user-read-unfit
-    real text's trials are excluded from both sides)."""
+    real text's trials are excluded from both sides), beside the stops per answer (a trial stopped on
+    both is counted under each) and the customer's sides not free with no quote found in their fields.
+    With `--min-fit-real`, fewer real texts than that left after the unfit ones also fails."""
     if args.min_found is None or args.max_flagged is None:
         raise Usage("a whole check needs --min-found and --max-flagged")
     if args.min_real is None or args.min_planted is None:
@@ -1301,7 +1367,19 @@ def check_whole(results: dict, args, out: list) -> None:
         marks = [u for i in ids for u in by_id[i].get("unread", [])]
         out.append(f"unread {name}: {sum(1 for u in marks if u)} of {len(marks)} trials "
                    f"(counted as stopped for real, as not found for planted)")
+        answers = [a for i in ids for a in by_id[i].get("answers", [])]
+        out.append(f"stops {name}: " + ", ".join(
+            f"{answer} {sum(1 for a in answers if answer in a)}" for answer in (VERDICT_ANSWER, SIDE_ANSWER))
+            + f" of {len(marks)} trials")
+        unconfirmed = sum(1 for i in ids for u in by_id[i].get("unconfirmed", []) if u)
+        out.append(f"unconfirmed customer side {name}: {unconfirmed} of {len(marks)} trials")
     excluded = {i for i in real_ids if reading_labels.get(i) == "unfit"}
+    if args.min_fit_real is not None:
+        fit = len(real_ids) - len(excluded)
+        out.append(f"fit real texts: {fit} (min {args.min_fit_real})")
+        if fit < args.min_fit_real:
+            problems.append(f"{fit} real texts left after the unfit ones, fewer than --min-fit-real "
+                            f"{args.min_fit_real}")
     real_trials = [stop for i in real_ids if i not in excluded for stop in by_id[i]["stops"]]
     if not real_trials:
         problems.append("no real trials left to compute a flagged share")
@@ -1442,13 +1520,16 @@ def build_parser() -> argparse.ArgumentParser:
     whole_run_p.add_argument("--max-calls", required=True, type=int)
     whole_run_p.add_argument("--out", required=True)
     whole_run_p.add_argument("--commit")
-    whole_items_p = sub.add_parser("whole-items", help="every stopped real text, plus a seeded sample to read")
+    whole_run_p.add_argument("--carry-results")
+    whole_run_p.add_argument("--carry-set")
+    whole_items_p = sub.add_parser("whole-items", help="every stopped real text, plus a seeded sample or an earlier page, to read")
     whole_items_p.add_argument("--kind", required=True, choices=WHOLE_KINDS)
     whole_items_p.add_argument("--set", required=True)
     whole_items_p.add_argument("--results", required=True)
-    whole_items_p.add_argument("--passed", required=True, type=int)
-    whole_items_p.add_argument("--planted", required=True, type=int)
-    whole_items_p.add_argument("--seed", required=True, type=int)
+    whole_items_p.add_argument("--passed", type=int)
+    whole_items_p.add_argument("--planted", type=int)
+    whole_items_p.add_argument("--seed", type=int)
+    whole_items_p.add_argument("--carry-items")
     whole_items_p.add_argument("--out", required=True)
     whole_reading_p = sub.add_parser("whole-reading", help="a human's fit/unfit/undecided label per item")
     whole_reading_p.add_argument("--kind", required=True, choices=WHOLE_KINDS)
@@ -1477,6 +1558,7 @@ def build_parser() -> argparse.ArgumentParser:
     check.add_argument("--reading")
     check.add_argument("--min-planted", type=int)
     check.add_argument("--min-real", type=int)
+    check.add_argument("--min-fit-real", type=int)
     return parser
 
 

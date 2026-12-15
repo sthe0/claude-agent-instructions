@@ -7,7 +7,8 @@ two misnamed `..._reported`/`..._is_defect` tests in `test_method_statement_rule
 evidence (see `method_statement.py`'s stage-1 principle). `judge_text` fixes the unit of judgment at its
 source: it stops only on a text that never names its result at all, or one it could not read, and
 carries every method/how-built remark found inside a text that does name its result as a report beside
-the verdict, never a second stop.
+the verdict. On an order's customer side a second, separate answer is asked (`side_of`): it stops
+only where the judge says that side is not free and code finds a quote of it in one of its fields.
 
 Every test here stubs the judge's runner; no paid model call is made.
 """
@@ -36,13 +37,16 @@ BINDING_TEXT = "no change to the release branch"
 
 class WholeJudge:
     """A stand-in for the host-model runner behind `judge_text`: records every (place, text) it is
-    shown and always answers with `verdict` and `remarks`, or fails when `fail`."""
+    shown and always answers with `verdict` and `remarks`, or fails when `fail`. Where the prompt asks
+    the second answer on an order's customer side, it is `side` as `(free, quotes)`; `side=None`
+    leaves it out of the reply."""
 
-    def __init__(self, verdict=M.RESULT_NAMED, *, remarks=None, fail=False, stdout=None):
+    def __init__(self, verdict=M.RESULT_NAMED, *, remarks=None, fail=False, stdout=None, side=(True, ())):
         self.verdict = verdict
         self.remarks = remarks if remarks is not None else []
         self.fail = fail
         self.stdout = stdout
+        self.side = side
         self.calls: list[tuple[str, str]] = []
         self.prompts: list[str] = []
 
@@ -56,7 +60,12 @@ class WholeJudge:
         if self.stdout is not None:
             return SimpleNamespace(returncode=0, stdout=self.stdout, stderr="", timed_out=False)
         reply = {"verdict": self.verdict, "reason": "stub", "remarks": self.remarks}
+        if SIDE_ASKED in stdin and self.side is not None:
+            reply["customer_side"] = {"free": self.side[0], "quotes": list(self.side[1])}
         return SimpleNamespace(returncode=0, stdout=json.dumps(reply), stderr="", timed_out=False)
+
+
+SIDE_ASKED = '"customer_side": {"free"'
 
 
 def test_judge_text_prompt_holds_text_conditions_and_rule():
@@ -512,3 +521,126 @@ def test_engine_and_measure_read_the_same_text(tmp_path):
     assert rows["orders"]["conditions"] == M.order_conditions_text(doc.meta.order) != ""
     assert ev._whole_text("stage-descriptions", rows["stage-descriptions"]) == M.description_whole_text(doc, 1)
     assert rows["stage-descriptions"]["conditions"] == M.stage_conditions_text(doc, 1) != ""
+
+
+# --- the second answer on an order's customer side ------------------------------------------------------
+
+
+def _side(order) -> dict:
+    """The customer's-side fields of `order`, as the order review names them."""
+    return M.side_of(M.CUSTOMER_SIDE, {s.label: s.text for s in M.customer_side_whole_statements(order, ())})
+
+
+def _order_findings(order, judge, cache=None):
+    return M.whole_site_findings("customer side", M.CUSTOMER_SIDE, M.order_whole_text(order),
+                                 conditions=M.order_conditions_text(order), side=_side(order), runner=judge,
+                                 cache=cache)
+
+
+def test_side_quote_outside_named_fields_does_not_stop():
+    """A passage quoted against the customer's side that stands in an acceptance check, not in its step,
+    missing or product, is a remark, not a stop; the same answer quoting the product stops."""
+    order = _order()
+    elsewhere = WholeJudge(side=(False, ["the command tags a release"]))
+
+    found, remarks = _order_findings(order, elsewhere)
+
+    assert found == []
+    assert [(r.verdict, r.quote) for r in remarks] == [(M.SIDE_NOT_FREE, "the command tags a release")]
+
+    found, _ = _order_findings(order, WholeJudge(side=(False, ["the release command"])))
+    assert [(f.verdict, f.reason) for f in found] == [(M.SIDE_NOT_FREE, 'customer side product: "the release command"')]
+
+
+def test_order_review_refuses_pass_on_side_not_free(ostore, tmp_path, monkeypatch):  # noqa: F811
+    """The order review's `pass` is refused when the customer's side is not free and its step is quoted,
+    with its own line naming the way out; with that side free it passes."""
+    from test_method_statement_rule import CombinedJudge, _review, _submitted
+
+    _submitted(ostore, tmp_path)
+    _fresh_cache(monkeypatch, tmp_path, "red")
+    refused = _review(ostore, CombinedJudge(side_for=lambda text: (False, ["cutting a release"])))
+
+    assert not refused.ok
+    assert "customer side step" in refused.detail and "cutting a release" in refused.detail
+    assert "prescribes the executor's means" in refused.detail
+    assert "move the means, the way of working or the build into a named binding condition" in refused.detail
+
+    _fresh_cache(monkeypatch, tmp_path, "green")
+    assert _review(ostore, CombinedJudge()).ok
+
+
+def test_brief_and_description_get_no_second_answer(tmp_path, monkeypatch):
+    """A brief and a stage description are not asked about a customer's side, and a reply without that
+    answer is read there as before."""
+    from test_method_statement_rule import _plan_file
+    from test_stage_order_subplan import _described_doc
+
+    _fresh_cache(monkeypatch, tmp_path, "cache")
+    judge = WholeJudge(side=None)
+
+    assert render.brief_site_defects(load_plan(_plan_file(tmp_path)), 1, runner=judge) == []
+    assert render.stage_description_site_defects(_described_doc(), 1, runner=judge) == []
+
+    assert {place for place, _ in judge.calls} == {M.BRIEF, M.STAGE_DESCRIPTION}
+    assert not any(SIDE_ASKED in prompt for prompt in judge.prompts)
+    assert M.side_of(M.BRIEF, {"goal": "a goal"}) == {} and M.side_of(M.STAGE_DESCRIPTION, {"goal": "a goal"}) == {}
+
+
+def test_method_in_binding_condition_does_not_stop():
+    """A quote that stands only in a binding condition, which the judge reads beside the text, is in no
+    field of the text: it is dropped, and the answer not free is left unconfirmed."""
+    reply = M.judge_text(M.order_whole_text(_order()), M.CUSTOMER_SIDE,
+                         conditions=M.order_conditions_text(_order()), side=_side(_order()),
+                         runner=WholeJudge(side=(False, [BINDING_TEXT])))
+
+    assert reply["side"]["stops"] is False and reply["side"]["quotes"] == [] and reply["side"]["elsewhere"] == []
+    assert reply["side"]["unconfirmed"] is True
+    assert _order_findings(_order(), WholeJudge(side=(False, [BINDING_TEXT]))) == ([], [])
+
+
+def test_side_not_free_without_field_quote_is_unconfirmed():
+    reply = M.judge_text(M.order_whole_text(_order()), M.CUSTOMER_SIDE, side=_side(_order()),
+                         runner=WholeJudge(side=(False, [])))
+
+    assert reply["side"] == {"free": False, "stops": False, "unconfirmed": True, "quotes": [], "elsewhere": []}
+    assert _order_findings(_order(), WholeJudge(side=(False, []))) == ([], [])
+
+
+def test_order_reply_without_second_answer_is_unread():
+    """Where the second answer was asked, a reply that leaves it out is unreadable: a stop at the order."""
+    order = _order()
+
+    reply = M.judge_text(M.order_whole_text(order), M.CUSTOMER_SIDE, side=_side(order),
+                         runner=WholeJudge(side=None))
+
+    assert reply["verdict"] == M.COULD_NOT_READ
+    [finding], _ = _order_findings(order, WholeJudge(side=None))
+    assert finding.verdict == M.COULD_NOT_READ and M.is_defect(finding.verdict, finding.place)
+
+
+def test_other_named_fields_are_read_afresh(tmp_path):
+    """The stored verdict rests on the fields named as the customer's side: the same text with other
+    named fields is asked again, never served from the cache."""
+    order = _order()
+    text = M.order_whole_text(order)
+    M.judge_text(text, M.CUSTOMER_SIDE, side=_side(order), runner=WholeJudge(), cache=tmp_path)
+
+    other = {**_side(order), "customer side product": "another product"}
+    again = WholeJudge(side=(False, ["the release command"]))
+    reply = M.judge_text(text, M.CUSTOMER_SIDE, side=other, runner=again, cache=tmp_path)
+
+    assert again.calls, "other named fields forced a fresh call"
+    assert reply["side"]["free"] is False
+
+    same = WholeJudge(fail=True)
+    assert M.judge_text(text, M.CUSTOMER_SIDE, side=_side(order), runner=same, cache=tmp_path)["side"]["free"]
+    assert same.calls == []
+
+
+def test_side_quote_with_field_label_is_found():
+    """A quote copied with its field's label in front is looked for without the label."""
+    found, _ = _order_findings(_order(), WholeJudge(side=(False, ["customer side missing: a command that tags it"])))
+
+    assert [(f.verdict, f.reason) for f in found] == [
+        (M.SIDE_NOT_FREE, 'customer side missing: "customer side missing: a command that tags it"')]

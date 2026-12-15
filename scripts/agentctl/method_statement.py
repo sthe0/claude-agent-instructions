@@ -172,6 +172,8 @@ def side_of(place: str, fields: dict) -> dict:
         if named:
             return named
     return {}
+
+
 _CONDITIONS_BLOCK = (
     "Conditions kept beside the text, given only as context and never judged as part of it:\n"
     "<<<\n{conditions}\n>>>\n\n"
@@ -434,9 +436,9 @@ def site_defects(statements, *, runner=None, stop_on_unread=False) -> list[Findi
 def whole_site_finding(label: str, place: str, text: str, *, conditions: str = "", runner=None,
                        cache=None) -> tuple[Finding | None, list[Remark]]:
     """judge_text on `text` at `place`: `(finding, remarks)`. `finding` is None unless the text, read
-    as a whole, never names its result or could not be read — the only two ways a whole text stops;
-    `remarks` reports every method/how-built statement found inside a text that does name its result,
-    a report beside the verdict and never a second stop. Empty `text` is not judged."""
+    as a whole, never names its result or could not be read — the only two ways a text with no
+    customer's side (`side_of`) stops; `remarks` reports every method/how-built statement found inside
+    a text that does name its result, a report beside the verdict. Empty `text` is not judged."""
     found, remarks = whole_site_findings(label, place, text, conditions=conditions, runner=runner, cache=cache)
     return (found[0] if found else None), remarks
 
