@@ -16,6 +16,7 @@ Loaded into every session via `@~/.claude-agent/memory-global/MEMORY.md` import 
 
 ## Tooling and mechanics
 
+- [Spawned reviewer plan access](leaves/spawned-reviewer-plan-access.md) — a plan file outside ~/.claude-agent/plans is invisible to a spawned reviewer (the harness sha256sum admits only session working directories); route: byte-identical copy into the plans dir, coordinator-verified sha256 equality.
 - [Language-reminder hook coverage gap](leaves/language-reminder-hook-coverage-gap.md) — `hook-prompt-reminders.py` language check fires only on `UserPromptSubmit`; a pure tool-only/task-notification continuation turn gets no nudge — verify dialogue language yourself.
 - [Subagent resume and transcripts](leaves/subagent-resume-and-transcripts.md) — `SendMessage` resume mechanism (needs `CLAUDE_CODE_EXPERIMENTAL_AGENT_TEAMS=1`), transcript layout under `~/.claude/projects/.../subagents/`, subagent auto-compaction, cleanup.
 - [settings.json env precedence](leaves/claude-code-settings-env-precedence.md) — env in settings.json overrides shell env (`env -u` does not help); auth precedence ladder; what to do when an apiKeyHelper isn't enough.
