@@ -81,6 +81,8 @@ For ticket-driven work the **ticket is the single source of truth for the resolv
 
 Every publication that travels as a shell command is gated on a preceding tech-writer pass — see [published-text-writer-gate.md](../../memory-global/leaves/published-text-writer-gate.md) — so route reader-facing text through `tech-writer` before posting rather than typing it directly into a publish call. A bound body is also checked against the tech-writer rules (for example, no second-person address of the chat partner) by a fail-open judge; escape: `CLAUDE_PUBLISHED_TEXT_RULES_SEMANTIC=0`.
 
+**A reply that promises code behavior is re-verified against the code after the final edit, before the writer pass.** Replies to review findings promise behavior ("both paths publish", "the compaction runs"); a later fix edit moves the very code the reply describes, so a promise written against an earlier tree is prose, not behavior. After the last code edit, re-run each reply's promise against the current tree (its named test, its grepped counter) before routing the text through tech-writer — the writer pass polishes wording, it never re-derives a claim. *(Difficulty: two replies on the de614 PR (cids 24651506, 24651507, 2026-12-14) shipped promising seam-wide behavior the final tree did not keep — the wording passed the writer gate while the promise itself was stale — user correction 2026-12-15.)*
+
 In priority order:
 
 1. **MCP tracker tools** (MCP-first) for every operation the server supports — e.g. `mcp__tracker__GetIssue`, `mcp__tracker__*`. Reads always; writes only when the server is write-capable (the server is often **read-only**, which is not a write path — then fall to 2).
