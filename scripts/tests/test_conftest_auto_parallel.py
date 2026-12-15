@@ -505,6 +505,8 @@ def pytest_sessionstart(session):
     if not hasattr(session.config, "workerinput"):
         with open(os.path.join({results!r}, "controller.txt"), "w") as f:
             f.write(str(os.getpid()))
+        with open(os.path.join({results!r}, "slots.txt"), "w") as f:
+            f.write(os.environ.get("CORE_TEST_SLOTS_HELD", ""))
 """
 
 _MINI_TESTS = """\
@@ -530,6 +532,8 @@ def _run_mini_suite(root, extra_env=None, extra_args=()):
     )
     (suite / "test_mini.py").write_text(_MINI_TESTS.format(results=str(results)))
     env = _clean_env(PYTEST_XDIST_AUTO_NUM_WORKERS="3", **(extra_env or {}))
+    if env.get("PYTEST_DISABLE_PLUGIN_AUTOLOAD") and "no:xdist" not in extra_args:
+        extra_args = ("-p", "xdist.plugin", *extra_args)
     proc = _cap_run(
         150, 120, sys.executable, "-m", "pytest", str(suite), "-q", "-p", "no:cacheprovider",
         *extra_args, cwd=str(root), env=env, wait=150,
@@ -560,6 +564,22 @@ def test_real_run_fans_out_within_the_worker_budget_under_the_controller(tmp_pat
     assert {int(r[1]) for r in rows} == {controller}, _describe(proc)
     assert {r[2].strip() for r in rows} == {f"gw{i}" for i in range(workers)}, _describe(proc)
     assert f"auto-parallel: {workers} workers" in proc.stdout, _describe(proc)
+
+
+@needs_nonroot
+@needs_xdist
+def test_explicit_plugin_and_n_auto_honor_the_worker_limit(tmp_path):
+    from lib import test_slots
+
+    workers = min(2, test_slots.configured().per_run)
+    proc, controller, rows = _run_mini_suite(
+        tmp_path, extra_env={"PYTEST_DISABLE_PLUGIN_AUTOLOAD": "1"},
+        extra_args=("-n", "auto", "--maxprocesses", "2"),
+    )
+    assert proc.returncode == 0 and len(rows) == 12, _describe(proc)
+    assert (tmp_path / "results" / "slots.txt").read_text() == str(workers), _describe(proc)
+    assert {int(r[1]) for r in rows} == {controller}, _describe(proc)
+    assert {r[2].strip() for r in rows} == {f"gw{i}" for i in range(workers)}, _describe(proc)
 
 
 @needs_nonroot
