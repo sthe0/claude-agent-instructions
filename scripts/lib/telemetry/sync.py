@@ -8,7 +8,8 @@ replayed session, the rows the events imply (session, task, contour, artifacts) 
 work as events under the reserved source key `telemetry:sync`, through `store.insert_rows`, never
 into a visited spool: `trigger.start` when it begins, `sync.commit` per spool it replayed,
 `sync.deferred` past the retry budget, and `sync.end` as its last act (the trigger it answers and
-the longest write transaction it held). A spool still deferred is then retried by a detached
+the longest write transaction it held). Deferred spools wait for the next sync by default.
+With `AGENTCTL_TELEMETRY_AUTO_SYNC=on` each deferred spool is retried by a detached
 process of its own (`run_retry`) until it commits, another sync replays it, or RETRY_CEILING_S
 after the trigger, so it is not left to the next unrelated trigger. A row `insert_rows` could not place goes to the reserved
 spool `telemetry:sync.jsonl`, which the next sync replays first; none is lost.
@@ -953,7 +954,8 @@ def run(session: "str | None" = None, budget_s: "float | None" = None) -> dict:
         filed = _materialize_recording_failure([s for s in stems if s not in deferred])
         from lib.telemetry import tokens
         collected = tokens.collect([s for s in stems if s != SYNC_SESSION])
-        for stem in deferred:
+        to_retry = deferred if live.auto_sync_enabled() else ()
+        for stem in to_retry:
             _spawn_retry(stem, begun, session)
             retried.append(stem)
     finally:

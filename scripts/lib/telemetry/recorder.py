@@ -4,8 +4,9 @@ Difficulty removed: the engine's acts had to reach the record without per-handle
 and without slowing the command. `begin` and `finish` bracket one verb: a command event (verb,
 outcome, node before and after, duration, recorder time), a transition event when the node moved,
 the task identity events of a depth-0 start or reset, the check events of `verify-final`, then one
-replay of the session's spool under the store's single 250 ms deadline and, when other spools wait,
-one detached `telemetry.py sync --stale` under the sweep lock. No git, harness or transcript read
+replay of the session's spool under the store's single 250 ms deadline. With
+`AGENTCTL_TELEMETRY_AUTO_SYNC=on`, other waiting spools can also trigger a detached
+`telemetry.py sync --stale` under the sweep lock. No git, harness or transcript read
 happens here; the detached sync does those.
 
 Task identity: a task row opens only at depth 0, its epoch the id of the opening `task` event. The
@@ -282,6 +283,8 @@ def _spawn_sweep(lock_fd: int) -> None:
 def maybe_sweep(session: str) -> bool:
     """Start a detached stale sync when another spool is waiting and the last sweep is older than
     SWEEP_MIN_INTERVAL_S or older than that spool; never waits for it. True when one was started."""
+    if not live.auto_sync_enabled():
+        return False
     spools = _waiting_spools(emit.session_file_stem(session) or session)
     if not spools:
         return False

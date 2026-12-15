@@ -535,8 +535,27 @@ def test_sync_end_written_when_nothing_committed(live_env):
         "kind": "sweep", "committed": 0, "deferred": 0, "retries": 0}
 
 
+@pytest.mark.parametrize("recording_off", [False, True])
+def test_manual_sync_leaves_deferred_spool_for_next_run_by_default(live_env, monkeypatch, recording_off):
+    monkeypatch.delenv(live.AUTO_SYNC_ENV, raising=False)
+    _emit("s-held")
+    if recording_off:
+        # A manual run can still drain old spools, but the master off switch vetoes a child.
+        monkeypatch.setenv(live.SWITCH_ENV, "off")
+        monkeypatch.setenv(live.AUTO_SYNC_ENV, "on")
+    monkeypatch.setattr(store, "DEADLINE_S", 0.2)
+    with _held("s-held.lock"):
+        parent = sync.run("s-held", budget_s=0)
+    assert parent["deferred"] == ["s-held"]
+    assert parent["retried"] == []
+    assert sync.spawned_retries == []
+    assert _own(sync.SYNC_END)[-1]["fields"]["retries"] == 0
+    assert sync.run("s-held", budget_s=0)["committed"] == ["s-held"]
+
+
 def test_deferred_spool_retried_after_budget_until_commit(live_env, monkeypatch):
     """The parent's own session stem and another stem: each deferred, each retried to its A mark."""
+    monkeypatch.setenv(live.AUTO_SYNC_ENV, "on")
     for stem in ("s-own", "s-other"):
         _emit(stem)
     monkeypatch.setattr(store, "DEADLINE_S", 0.2)
