@@ -1,9 +1,10 @@
 #!/usr/bin/env python3
-"""SessionEnd hook: mark the session ended for the telemetry record and start its sync detached.
+"""SessionEnd hook: mark the session ended and optionally start a detached sync.
 
 Difficulty removed: a session's events sit in its spool until somebody replays them, and the
 session that wrote them is the one party that knows it is over. This hook writes the end marker
-`<spool dir>/<session>.end` (the sync's proof the session ended, and its time E) and starts
+`<spool dir>/<session>.end` (the sync's proof the session ended, and its time E).
+With `AGENTCTL_TELEMETRY_AUTO_SYNC=on` it also starts
 `telemetry.py sync --session <id>` in its own session, output discarded, then returns without
 waiting; a sync that wedges on a locked record must not hold the harness's exit. It spawns by
 subprocess and imports neither the record nor sqlite3: a hook never opens the record.
@@ -54,7 +55,8 @@ def main() -> int:
     except Exception:
         pass
     try:
-        _start_sync(session)
+        if live.auto_sync_enabled():
+            _start_sync(session)
     except Exception:
         pass
     return 0

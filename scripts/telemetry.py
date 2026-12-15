@@ -113,7 +113,8 @@ other spool with unreplayed bytes, files the rows the events imply and prints th
 JSON line. `--session` marks a sync a SessionEnd hook started; `--stale` a sweep the command path
 started; both may be absent for a manual run. It exits 0 on deferral or store failure (the spools
 keep the events). `--budget S` is how long it keeps retrying a deferred spool (default
-`sync.BUDGET_S`); a spool still deferred then is retried by a detached
+`sync.BUDGET_S`). Deferred spools wait for the next sync by default. Only
+`AGENTCTL_TELEMETRY_AUTO_SYNC=on` enables background syncs and detached retries via
 `sync --retry-deferred STEM --parent-begun T [--parent-session S]` (sync.run_retry), which answers
 the deferring sync's trigger T and gives up sync.RETRY_CEILING_S after it. `emit-precommit` writes the `precommit` event of one pre-commit run; `now` prints
 the epoch time the hook measures from; `path` prints the record's path.
