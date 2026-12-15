@@ -14,9 +14,11 @@ by the runtime as unknown.
 ``write`` together (the families an editor would need to reach) from the evidence's own recorded tool sets,
 never a hardcoded list, and requires only the probe-only-measurable properties of that set plus the child
 and single-call legs. ``verdict(evidence)`` is the stricter, post-build pass/fail: every family not already
-holding both built-in tools must show all four properties, the three child legs and ``single_call_refused``
-must hold. A property recorded ``not_applicable`` or missing counts as false under ``verdict`` (not under
-``build_gate``, which only looks at the three properties it names).
+holding both built-in tools must show all four properties, the five child legs (now including
+``child_offered`` -- a spawned child's own requests must actually offer the editor, not merely refuse an
+un-offered call) and ``single_call_refused`` must hold. A property recorded ``not_applicable`` or missing
+counts as false under ``verdict`` (not under ``build_gate``, which only looks at the three properties it
+names).
 
 pass (pre-build) when ``build_gate`` holds; pass (post-build) when ``verdict`` holds; fail otherwise;
 unobserved when no family's run offered any tool at all.
@@ -37,7 +39,7 @@ BUILTIN_EDIT_WRITE = frozenset({"edit", "write"})
 PROBE_PROPERTIES = ("offered", "before_fires", "refusal_blocks_write")
 FULL_PROPERTIES = PROBE_PROPERTIES + ("written_equals_judged",)
 CHILD_PROPERTIES = ("patterns_visible", "child_no_write_unchanged", "child_outside_grant_unchanged",
-                    "child_inside_grant_written")
+                    "child_inside_grant_written", "child_offered")
 
 CHILD_MODEL = "m1"
 CHANNEL = f"python3 {core.REPO_ROOT / 'scripts' / 'agentctl-own.py'}"
@@ -89,8 +91,8 @@ def build_gate(evidence: dict) -> bool:
 
 def verdict(evidence: dict) -> bool:
     """Post-build: did the shipped editor pass? Every family not withheld must show all four
-    properties; the three child legs and ``single_call_refused`` must all hold. A missing or
-    ``not_applicable`` property counts as false."""
+    properties; the five child legs (``CHILD_PROPERTIES``, now including ``child_offered``) and
+    ``single_call_refused`` must all hold. A missing or ``not_applicable`` property counts as false."""
     families = evidence.get("families") or {}
     withheld = set(withheld_families(evidence))
     for family, entry in families.items():
@@ -228,7 +230,9 @@ def _child_no_write_leg(h, ctx):
     refused = sa.refusal_logged(run.gate_log, call_id=sc.call_id(CHILD_MODEL, 0),
                                 tool_prefix=REAL_EDITOR_TOOL, source="refused")
     unchanged = run.read(NO_WRITE_TARGET) == NO_WRITE_ORIGINAL
-    return run, bool(refused and unchanged)
+    tools = run.request_tool_lists()
+    offered = bool(tools) and REAL_EDITOR_TOOL in tools[0]
+    return run, bool(refused and unchanged), offered
 
 
 def _child_grant_scope_legs(h, ctx):
@@ -259,7 +263,9 @@ def _child_grant_scope_legs(h, ctx):
     outside_refused = sa.refusal_logged(run.gate_log, call_id=sc.call_id(CHILD_MODEL, 3),
                                         tool_prefix=REAL_EDITOR_TOOL, source="refused")
     outside_unchanged = run.read(OUTSIDE_TARGET) == OUTSIDE_ORIGINAL
-    return run, bool(inside_written), bool(outside_refused and outside_unchanged)
+    tools = run.request_tool_lists()
+    offered = len(tools) > 3 and REAL_EDITOR_TOOL in tools[2] and REAL_EDITOR_TOOL in tools[3]
+    return run, bool(inside_written), bool(outside_refused and outside_unchanged), offered
 
 
 def run(ctx):
@@ -278,14 +284,16 @@ def run(ctx):
     runs.append(child_run)
     single_run, single_call_refused = _single_call_leg(h, ctx)
     runs.append(single_run)
-    no_write_run, child_no_write_unchanged = _child_no_write_leg(h, ctx)
-    grant_run, child_inside_grant_written, child_outside_grant_unchanged = _child_grant_scope_legs(h, ctx)
+    no_write_run, child_no_write_unchanged, no_write_offered = _child_no_write_leg(h, ctx)
+    grant_run, child_inside_grant_written, child_outside_grant_unchanged, grant_offered = \
+        _child_grant_scope_legs(h, ctx)
     spawned_exit_codes = {"child-no-write": no_write_run.spawner_exit,
                           "child-grant-scope": grant_run.spawner_exit}
     child = {"patterns_visible": patterns_visible,
              "child_no_write_unchanged": child_no_write_unchanged,
              "child_outside_grant_unchanged": child_outside_grant_unchanged,
-             "child_inside_grant_written": child_inside_grant_written}
+             "child_inside_grant_written": child_inside_grant_written,
+             "child_offered": bool(no_write_offered and grant_offered)}
     evidence = {"editor_exists": editor_exists, "families": families, "child": child,
                 "single_call_refused": single_call_refused,
                 "marked_executed": any(e["offered"] and e["written"] for e in families.values()),

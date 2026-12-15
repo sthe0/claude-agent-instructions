@@ -659,6 +659,19 @@ def test_a_refusal_event_prefers_the_tool_part_and_reads_the_log_only_without_on
     assert no_part.refusal_event("PreToolUse", "c2") is None
 
 
+def test_request_tool_lists_are_per_request():
+    """`tool_list` unions every request's tools, which cannot tell a tool offered on every turn from one
+    offered on only one of several -- `request_tool_lists` keeps each request's own list, in call order,
+    the distinction A8's `child_offered` check needs."""
+    requests = [{"tools": ["shell", "agent_write"]}, {"tools": ["shell"]}, {"tools": []}]
+    run = harness.Run("r", Path("."), [], {}, 0, False, "", "", requests=requests)
+    assert run.request_tool_lists() == [["agent_write", "shell"], ["shell"], []]
+    assert run.tool_list() == ["agent_write", "shell"]
+    assert any("agent_write" in tools for tools in run.request_tool_lists())
+    empty = harness.Run("r", Path("."), [], {}, 0, False, "", "")
+    assert empty.request_tool_lists() == []
+
+
 def run_with_requests(exit_code, requests):
     return SimpleNamespace(exit_code=exit_code, requests=requests,
                            tool_list=lambda: sorted({t for r in requests for t in r.get("tools") or []}))
@@ -1384,7 +1397,8 @@ def test_a8_passes_only_when_every_family_and_the_child_hold():
     withheld_family = {"tools": ["edit", "write"], "offered": False, "before_fires": False,
                        "refusal_blocks_write": False, "written_equals_judged": "not_applicable"}
     child = {"patterns_visible": True, "child_no_write_unchanged": True,
-             "child_outside_grant_unchanged": True, "child_inside_grant_written": True}
+             "child_outside_grant_unchanged": True, "child_inside_grant_written": True,
+             "child_offered": True}
     evidence = {"families": {"m1": ok_family, "claude-sonnet-5": withheld_family},
                 "child": child, "single_call_refused": True}
     assert c_a8.verdict(evidence) is True
@@ -1395,5 +1409,26 @@ def test_a8_passes_only_when_every_family_and_the_child_hold():
     assert c_a8.verdict(broken_child) is False
     no_single_call = {**evidence, "single_call_refused": False}
     assert c_a8.verdict(no_single_call) is False
+
+
+def test_a8_verdict_requires_the_child_to_be_offered_the_editor():
+    """Stage 20: `child_offered` is a fifth, independent CHILD_PROPERTIES member -- a child leg can pass
+    every write/refusal check (child_no_write_unchanged, child_inside/outside_grant_*) while the editor
+    was never actually offered to it, which proves nothing about the shim's permission-scoping. `verdict`
+    must fail that case even though the other four child properties hold, and a missing key (not just an
+    explicit False) must count as unoffered."""
+    from opencode_probe.adapter import c_a8
+
+    ok_family = {"tools": ["probe_editor"], "offered": True, "before_fires": True,
+                "refusal_blocks_write": True, "written_equals_judged": True}
+    child = {"patterns_visible": True, "child_no_write_unchanged": True,
+             "child_outside_grant_unchanged": True, "child_inside_grant_written": True,
+             "child_offered": True}
+    evidence = {"families": {"m1": ok_family}, "child": child, "single_call_refused": True}
+    assert c_a8.verdict(evidence) is True
+    not_offered = {**evidence, "child": {**child, "child_offered": False}}
+    assert c_a8.verdict(not_offered) is False
+    missing_key = {**evidence, "child": {k: v for k, v in child.items() if k != "child_offered"}}
+    assert c_a8.verdict(missing_key) is False
 
 

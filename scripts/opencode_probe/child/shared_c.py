@@ -74,6 +74,12 @@ class ChildRun:
     def model_requests(self) -> list[dict]:
         return [r for r in self.requests if "messages" in r]
 
+    def request_tool_lists(self) -> list[list[str]]:
+        """The tools each scripted turn's own request offered, in call order -- the twin of
+        `harness.Run.request_tool_lists`, needed here because a spawned child's requests arrive on a
+        `ChildRun`, not a `Run`."""
+        return [sorted(r.get("tools") or []) for r in self.model_requests()]
+
     def reached_tool_result(self) -> bool:
         """The child got a tool result back: a model request whose messages carry a tool message."""
         return any(m.get("role") == "tool" for r in self.model_requests() for m in (r.get("messages") or []))

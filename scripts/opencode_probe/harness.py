@@ -137,6 +137,12 @@ class Run:
             names.update(request.get("tools") or [])
         return sorted(names)
 
+    def request_tool_lists(self) -> list[list[str]]:
+        """The tools each individual chat request offered, one entry per request in call order --
+        unlike `tool_list`, which unions every request's tools and so cannot tell a tool offered on
+        every turn from one offered on only one of several."""
+        return [sorted(request.get("tools") or []) for request in self.requests]
+
     def session_ids(self) -> list[str]:
         return sorted({e["sessionID"] for e in self.events if "sessionID" in e})
 
