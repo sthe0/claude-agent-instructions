@@ -622,8 +622,10 @@ def test_grants_to_permissions_per_axis_both_directions(world):
     plans_read = [e["resource"] for e in allows(agent, "read") if e["resource"].endswith("/plans")]
     assert plans_denied and plans_read, "the plans directory is not read-only for the child"
     assert plans_denied[0] in {e["resource"] for e in allows(agent, "external_directory")} | set(plans_read)
-    outside = {e["action"] for e in agent if e["effect"] == "allow"} - {"read", "glob", "grep", "edit", "shell",
-                                                                        "external_directory"}
+    from lib import opencode_events as oe
+
+    outside = {e["action"] for e in agent if e["effect"] == "allow"} - (
+        {"read", "glob", "grep", "edit", "shell", "external_directory"} | set(oe.EDITOR_TOOLS))
     assert not outside, f"allowed beyond the granted axes: {outside}"
 
 
@@ -1052,6 +1054,63 @@ def test_editor_path_refusal_reveals_nothing_of_the_target(tmp_path, monkeypatch
     assert "TARGET-CONTENT-SENTINEL" not in err
     assert str(target) not in opened and str(target.resolve()) not in opened
     assert target.read_text(encoding="utf-8") == "TARGET-CONTENT-SENTINEL"
+
+
+def test_editor_entries_are_twins_of_the_edit_entries(tmp_path):
+    """Stage 20: every `edit` entry `permission_config` emits (base and agent, including credential denies)
+    has a matching entry for each `EDITOR_TOOLS` id with only the action renamed, and vice versa -- the
+    derived-equality bound `editor_twin_problems` checks. The write-scope-bound case: `require_child_write_scope`
+    (through a real `editor-write` bridge call) still decides on the twinned plan exactly as it does on the
+    `edit` entries alone -- the twin entries widen nothing a child may do."""
+    from lib import opencode_events as oe
+    from lib import opencode_spawn
+    from test_opencode_gate_bridge import _editor_write
+
+    work = tmp_path / "work"
+    work.mkdir()
+    outside = tmp_path / "outside"
+    outside.mkdir()
+    secret = outside / "key.txt"
+    secret.write_text("old\n", encoding="utf-8")
+    plan = opencode_spawn.permission_config("acceptEdits", str(work), [str(outside)], [], [], [str(secret)])
+    assert opencode_spawn.editor_twin_problems(plan.base) == []
+    assert opencode_spawn.editor_twin_problems(plan.agent) == []
+
+    missing_twin = [e for e in plan.agent if e["action"] != "agent_write"]
+    problems = opencode_spawn.editor_twin_problems(missing_twin)
+    assert any("agent_write" in p and "missing" in p for p in problems), problems
+    extra = plan.agent + [{"action": "agent_edit", "resource": "/elsewhere", "effect": "allow"}]
+    assert any("no edit twin" in p for p in opencode_spawn.editor_twin_problems(extra)), extra
+
+    config_path = _child_write_config(tmp_path, plan)
+    editor_args = {"agent_edit": lambda path: {"path": path, "oldString": "old", "newString": "new"},
+                   "agent_write": lambda path: {"path": path, "content": "new\n"}}
+    for tool in oe.EDITOR_TOOLS:
+        inside = work / "f.txt"
+        inside.write_text("old\n", encoding="utf-8")
+        result = _editor_write(tmp_path, tool, editor_args[tool](str(inside)),
+                               cwd=work, OPENCODE_CONFIG=str(config_path))
+        assert result.returncode == 0, (tool, result.stderr)
+        assert inside.read_text(encoding="utf-8") == "new\n"
+
+        result = _editor_write(tmp_path, tool, editor_args[tool](str(secret)),
+                               cwd=work, OPENCODE_CONFIG=str(config_path))
+        assert result.returncode != 0 and "ChildWriteRefused" in result.stderr, (tool, result.stderr)
+        assert secret.read_text(encoding="utf-8") == "old\n"
+
+
+def test_spawned_child_config_offers_the_editor(world):
+    """Stage 20: a spawned child's own agent permission block carries `agent_edit`/`agent_write` allow
+    entries mirroring every `edit` allow it holds -- the fix for A8's `child-grant-scope`/`child-no-write`
+    legs never seeing the editor tool offered at all."""
+    from lib import opencode_events as oe
+
+    agent = agent_entries(dry_config(world.spawn("developer", dry_run=True)))
+    edit_allowed = {e["resource"] for e in agent if e["action"] == "edit" and e["effect"] == "allow"}
+    assert edit_allowed, "fixture must grant at least one edit allow to be a meaningful check"
+    for tool in oe.EDITOR_TOOLS:
+        tool_allowed = {e["resource"] for e in agent if e["action"] == tool and e["effect"] == "allow"}
+        assert tool_allowed == edit_allowed, (tool, tool_allowed, edit_allowed)
 
 
 def test_credential_shell_forms_denied(credential_world):

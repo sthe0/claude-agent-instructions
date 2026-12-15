@@ -42,7 +42,7 @@ RUN_FLAGS = ("run", "--standalone", "--auto", "--format", "json")
 VERSION_TIMEOUT_S = 30
 XDG_ENV = ("XDG_CONFIG_HOME", "XDG_DATA_HOME", "XDG_STATE_HOME", "XDG_CACHE_HOME")
 READ_ACTIONS = ("read", "glob", "grep")
-FILE_ACTIONS = frozenset({*READ_ACTIONS, "edit"})
+FILE_ACTIONS = frozenset({*READ_ACTIONS, "edit", *oe.EDITOR_TOOLS})
 CREDENTIAL_PATH_ACTIONS = ("read", "edit", "glob", "grep", "webfetch")
 EDIT_TOOLS = frozenset({"Edit", "Write", "MultiEdit", "NotebookEdit"})
 _RULE = re.compile(r"^([A-Za-z_][\w]*)(?:\((.*)\))?$", re.S)
@@ -307,6 +307,32 @@ UNREACHED_TOOLS = ("WebFetch", "WebSearch", "Task", "Agent")
 UNREACHED_TOOL_PREFIXES = ("mcp__",)
 
 
+def _entry_key(entry: Mapping) -> tuple:
+    return (entry.get("resource"), entry.get("effect"))
+
+
+def editor_twin_problems(entries: Sequence[Mapping]) -> list[str]:
+    """Where a block (``child_config``'s base or agent permissions) breaks the editor-twin bound: every
+    ``edit`` entry (resource, effect) must have a matching entry of the same (resource, effect) for each
+    ``EDITOR_TOOLS`` id, and vice versa -- an editor entry is never invented free-hand, and an `edit` grant
+    or deny is never silently withheld from the gated editor. Order and duplicates don't matter."""
+    edit_keys = {_entry_key(e) for e in entries if e.get("action") == "edit"}
+    problems: list[str] = []
+    for tool in oe.EDITOR_TOOLS:
+        tool_keys = {_entry_key(e) for e in entries if e.get("action") == tool}
+        problems += [f"{tool} is missing the edit twin {k}" for k in sorted(edit_keys - tool_keys)]
+        problems += [f"{tool} has {k} with no edit twin" for k in sorted(tool_keys - edit_keys)]
+    return problems
+
+
+def _with_editor_twins(entries: list[dict]) -> list[dict]:
+    """``entries`` plus, for every ``edit`` entry, one twin per ``EDITOR_TOOLS`` id with only the action
+    renamed -- the derived-equality the gated editor needs to be offered and bounded exactly as ``edit``
+    already is (allow and deny, credential denies included), satisfying ``editor_twin_problems``."""
+    twins = [{**e, "action": tool} for e in entries if e.get("action") == "edit" for tool in oe.EDITOR_TOOLS]
+    return entries + twins
+
+
 def _denies_a_tool_no_allow_reaches(rule: str, allowed_actions: Collection[str]) -> bool:
     """Whether the base `*` deny already refuses everything this deny rule refuses, so dropping it loses
     nothing. A tool with a known OpenCode mapping is covered only when none of its actions is in an
@@ -374,7 +400,7 @@ def permission_config(
         agent += _scoped(READ_ACTIONS, patterns, workdir, "allow")
     if mode == "acceptEdits":
         for root in roots:
-            agent += _scoped(("edit",), directory_patterns(root), workdir, "allow")
+            agent += _with_editor_twins(_scoped(("edit",), directory_patterns(root), workdir, "allow"))
     grants = {rule: _file_grant(rule, workdir) for rule in allow}
     for grant in grants.values():
         for whole in _outside_openings(grant[1], workdir)[0] if grant else ():
@@ -394,8 +420,8 @@ def permission_config(
                              for parent in _outside_openings(grant[1], workdir)[1]):
                 unmapped.append(f"{effect}: {rule} ({SINGLE_FILE_REASON})")
                 continue
-            agent += mapped
-    denies = credential_denies(credentials, workdir)
+            agent += _with_editor_twins(mapped)
+    denies = _with_editor_twins(credential_denies(credentials, workdir))
     return PermissionPlan(base + denies, agent + denies, unmapped, opened, covered)
 
 
