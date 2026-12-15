@@ -52,8 +52,9 @@ copy unless the free bytes cover the copies plus twice the live record. `check-r
 the scratch record DB an import of DIR built with the live record, opened read-only, per source
 kind (lib/telemetry/reconcile.py), and exits 1 on a row the live record lacks below its importer
 offset or a kind with no checked row, 2 on unreadable input. `rebuild` moves a corrupt record aside and
-builds a new one with the same origin id from the spools and the sources; `prune` deletes the sync
-and decision rows older than `telemetry-prune-retention-days` (config.md) or `--retention-days`.
+builds a new one with the same origin id from the spools and the sources; `prune` deletes the
+rows of every kind older than its window — `telemetry-prune-kind-days` (config.md) per kind, else
+`telemetry-prune-retention-days` or `--retention-days` for the unlisted kinds.
 `check-profile-unchanged` recomputes the time-profile aggregate from stage 1's frozen inputs and
 compares it with the frozen reference (lib/telemetry/profile_check.py: exit 0 unchanged, 1 a figure
 differs, 2 a premise or the session set differs).
@@ -405,7 +406,7 @@ def main(argv=None) -> int:
     rec.add_argument("--sources", required=True, help="the snapshot-sources directory it imported")
     rebuild_cmd = sub.add_parser("rebuild", help="rebuild a corrupt record from the spools and the sources")
     rebuild_cmd.add_argument("--transcripts", action="store_true")
-    prune_cmd = sub.add_parser("prune", help="delete sync and decision rows past the retention window")
+    prune_cmd = sub.add_parser("prune", help="delete the retention-expired rows of every kind past its window")
     prune_cmd.add_argument("--retention-days", type=int, default=None)
     check = sub.add_parser("check-profile-unchanged", help="compare the time-profile aggregate with the frozen reference")
     check.add_argument("--reference", required=True)

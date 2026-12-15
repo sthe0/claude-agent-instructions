@@ -15,7 +15,8 @@ import pytest
 from lib import config_root, time_profile
 from lib.telemetry import emit, importer, live, phases, profile_check, store, sync
 from telemetry_import_support import (
-    BASE, DAY, Frozen, _gz_tar, at, bash_call, bash_result, line, prompt, reply, session_lines, world)  # noqa: F401
+    BASE, DAY, Frozen, _gz_tar, at, bash_call, bash_result, line, pin_prune_config, prompt, reply,
+    session_lines, world)  # noqa: F401
 from telemetry_live_support import query
 
 NOW = BASE + timedelta(days=200)
@@ -321,22 +322,28 @@ def test_prune_removes_old_trigger_and_commit_rows(world):
     rows = _latency_rows()
     result = importer.prune(70, NOW)
     gone = {"trigger_before", "commit_before", "commit_second", "s2_commit_early", "s2_commit_next"}
-    assert result["events_removed"] == len(gone)
+    # The S2 live-only note row is an unlisted kind past the default window and goes too.
+    assert result["events_removed"] == len(gone) + 1
     assert _remaining_sync() == _ids({k: v for k, v in rows.items() if k not in gone})
 
 
-def test_prune_twice_leaves_latency_marks_unchanged(world):
+def test_prune_settles_leaving_the_kept_latency_marks_stable(world):
     _latency_rows()
     marks = _marks()
     assert marks["S1"][2] is not None and marks["S2"][2] is not None
     importer.prune(70, NOW)
-    assert _marks() == marks
-    kept = _remaining_sync()
+    # S2's end anchor was its own live row, an unlisted kind past the default window, so the next
+    # run no longer sees a reason to keep s2_commit_first; S1's marks are carried by the
+    # protected sync rows and survive every run.
+    assert _marks()["S1"] == marks["S1"]
+    assert importer.prune(70, NOW)["events_removed"] == 1
+    stable = _remaining_sync()
     assert importer.prune(70, NOW)["events_removed"] == 0
-    assert _remaining_sync() == kept and _marks() == marks
+    assert _remaining_sync() == stable and _marks()["S1"] == marks["S1"]
 
 
-def test_prune_removes_old_decision_rows_keeps_task_aggregates(world):
+def test_prune_removes_old_decision_rows_keeps_task_aggregates(world, monkeypatch, tmp_path):
+    pin_prune_config(monkeypatch, tmp_path, "gate=14, decision=14")
     world.state("R", [start_entry(0), start_entry(10, "classify", weight_class="small")], task="T")
     world.add(world.decision, {"ts": at(5), "mechanism": "m", "session": "R", "event": "e", "decision": "allow"})
     world.add(world.gate, world.gate_line("R"))
@@ -344,9 +351,9 @@ def test_prune_removes_old_decision_rows_keeps_task_aggregates(world):
     aggregates = {t: world.count(t) for t in ("tasks", "sessions", "contours")}
     assert world.count("events", "kind = 'decision'") == 1 and all(aggregates.values())
     result = importer.prune(70, NOW)
-    assert result["events_removed"] == 1
+    assert result["removed_by_kind"]["decision"] == 1 and result["removed_by_kind"]["gate"] == 1
     assert world.count("events", "kind = 'decision'") == 0
-    assert world.count("events", "kind = 'gate'") == 1
+    assert world.count("events", "kind = 'gate'") == 0
     assert {t: world.count(t) for t in aggregates} == aggregates
 
 
