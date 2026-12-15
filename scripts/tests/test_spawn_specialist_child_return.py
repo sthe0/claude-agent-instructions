@@ -110,7 +110,10 @@ def test_launch_withholds_autonomous_loop(monkeypatch, tmp_path, capsys):
 
     cmd = captured["cmd"]
     denied = cmd[cmd.index("--disallowedTools") + 1].split(",")
-    assert denied == list(SS.LOOP_TOOLS_DENIED)
+    # The scheduling tools ride first; the child's stage deny rules may follow
+    # them (the CLI grant channel, cli_grant_tools, delivers deny rules through
+    # the same flag).
+    assert denied[: len(SS.LOOP_TOOLS_DENIED)] == list(SS.LOOP_TOOLS_DENIED)
     assert captured["env"]["CLAUDE_CODE_DISABLE_CRON"] == "1"
 
 
