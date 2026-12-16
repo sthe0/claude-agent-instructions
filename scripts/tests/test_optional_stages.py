@@ -812,6 +812,10 @@ ALLOWED_SINGLE_STAGE_SITES: "dict[tuple[str, str], str]" = {
         "reads one pytest test's outcome in the per-test report, not a plan stage's: only a "
         "test that passed is stored for reuse"
     ),
+    ("agentctl/shared_pytest.py", "_shadow"): (
+        "compares a predicted pytest pass with the actual outcome of the same test. "
+        "A skip or failure must invalidate the prediction"
+    ),
     ("agentctl/cli_approval.py", "_refresh_caches_from_plan_path"): (
         "asks whether THIS stage's earlier PASS survives an edit of its own definition; a "
         "SKIPPED stage has no pass to invalidate and is reset by _apply_refined_stage_fields"

@@ -1053,15 +1053,6 @@ def settle_reuse(plan: ReusePlan, sha: str, run: SuiteRun) -> SuiteRun:
             lines = _test_report().read_lines(run.report_path)
             outcome = _test_report().outcomes(lines)
             collected = _test_report().collected_ids(lines)
-            # The tracer records of a full run reach gigabytes; the run's own report names the
-            # tests it collected, so only their records are loaded.
-            records = _dep_tracer_records(plan.tracer_dir, want=collected)
-            ran = [i for i in collected if i in records]
-            declined = {i for i in ran if (s := plan.registry.find(i)) and not s.permits_trace(records[i])}
-            always_ids = declined | {i for i in ran if records[i]["always_rerun"] and plan.registry.find(i) is None}
-            always = len(always_ids)
-            for i in always_ids:
-                reasons.update(records[i]["always_rerun"])
             after = result_store.tree_resolver(plan.core)
             unchanged: dict[str, bool] = {}
 
@@ -1074,25 +1065,46 @@ def settle_reuse(plan: ReusePlan, sha: str, run: SuiteRun) -> SuiteRun:
                                                   for kind, path, value in catalogue_key.narrow(subject, after))
                 return unchanged[subject.name]
 
-            passing = {i: result_store.deps_of(records[i]) for i in ran
-                       if outcome.get(i) == "passed" and i not in run.failures and i not in always_ids
-                       and subject_held(i)}
-            with result_store.ResultStore(plan.store) as store:
-                if plan.selected:
-                    store.forget(set(collected) - set(passing))
-                elif declined:
-                    store.forget(declined)
-                stored = store.put(sha, plan.environment, passing, registry=plan.registry,
-                                   durations=junit_durations(run.junit_path, passing),
-                                   clean_tree=lambda kind, file: plan.digests[(kind, file)])
-                history = json.loads(store.get_meta(ALWAYS_RERUN_HISTORY_META) or "[]")
-                warning = reuse_share_warning(always, len(ran) + len(reused), history)
-                store.set_meta(ALWAYS_RERUN_HISTORY_META, json.dumps((history + [always])[-5:]))
-                tree = core_tree(plan.core)
-                set_tagged_meta(store, result_store.ALWAYS_RERUN_META, json.dumps(sorted(always_ids)), tree)
-                set_tagged_meta(store, result_store.FAILED_META, json.dumps(
-                    sorted(i for i in ran if outcome.get(i) != "passed" or i in run.failures)), tree)
-                store.trim()
+            # A full suite can produce several GiB of repeated probes. Stream it
+            # before opening the store. As in load_records, the final trace of an
+            # id supersedes earlier ones, including any previously eligible pass.
+            ran: set[str] = set()
+            declined: set[str] = set()
+            blocked: dict[str, list[str]] = {}
+            with result_store.staged_passes(plan.tracer_dir.parent) as passing:
+                for i, record in result_store._tracer().iter_records(plan.tracer_dir, want=collected):
+                    ran.add(i)
+                    passing.discard(i)
+                    declined.discard(i)
+                    blocked.pop(i, None)
+                    subject = plan.registry.find(i)
+                    if subject is not None and not subject.permits_trace(record):
+                        declined.add(i)
+                    if i in declined or (subject is None and record["always_rerun"]):
+                        blocked[i] = record["always_rerun"]
+                    elif outcome.get(i) == "passed" and i not in run.failures and subject_held(i):
+                        # put() computes the narrowed catalogue key from the clean tree.
+                        passing.add(i, () if subject is not None else result_store.deps_of(record))
+                always_ids = set(blocked)
+                always = len(always_ids)
+                for why in blocked.values():
+                    reasons.update(why)
+                with result_store.ResultStore(plan.store) as store:
+                    if plan.selected:
+                        store.forget(set(collected) - set(passing))
+                    elif declined:
+                        store.forget(declined)
+                    stored = store.put(sha, plan.environment, passing, registry=plan.registry,
+                                       durations=junit_durations(run.junit_path, passing),
+                                       clean_tree=lambda kind, file: plan.digests[(kind, file)])
+                    history = json.loads(store.get_meta(ALWAYS_RERUN_HISTORY_META) or "[]")
+                    warning = reuse_share_warning(always, len(ran) + len(reused), history)
+                    store.set_meta(ALWAYS_RERUN_HISTORY_META, json.dumps((history + [always])[-5:]))
+                    tree = core_tree(plan.core)
+                    set_tagged_meta(store, result_store.ALWAYS_RERUN_META, json.dumps(sorted(always_ids)), tree)
+                    set_tagged_meta(store, result_store.FAILED_META, json.dumps(
+                        sorted(i for i in ran if outcome.get(i) != "passed" or i in run.failures)), tree)
+                    store.trim()
         except Exception as exc:
             note = f"results of the run were not stored: {one_line(f'{type(exc).__name__}: {exc}', 200)}"
     elif not run.hermetic and not run.timed_out:
@@ -1142,10 +1154,6 @@ def junit_durations(junit_path: str, ids: Iterable[str]) -> dict[str, float]:
             if (classname, rest[-1]) in spent:
                 found[test_id] = spent[(classname, rest[-1])]
     return found
-
-
-def _dep_tracer_records(directory: Path, want=None) -> dict[str, dict]:
-    return result_store._tracer().load_records(directory, want)
 
 
 def ran_ids(run: SuiteRun) -> tuple[str, ...]:

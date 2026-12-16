@@ -10,8 +10,10 @@ from __future__ import annotations
 import ast
 import fnmatch
 import importlib
+import multiprocessing
 import sys
 import tomllib
+from concurrent.futures import ProcessPoolExecutor
 from functools import lru_cache
 from pathlib import Path
 
@@ -43,7 +45,11 @@ def defined_in(file: Path, name: str) -> bool:
 
 @pytest.fixture(scope="module")
 def registry():
-    return ck.load(REPO, {})
+    # The registry scans tens of thousands of paths. Run that scan in its own
+    # interpreter so the worker's later imports of catalogue_key do not inherit
+    # its filesystem probes. The tracer still follows the child for this test.
+    with ProcessPoolExecutor(max_workers=1, mp_context=multiprocessing.get_context("spawn")) as pool:
+        return pool.submit(ck.load, REPO, {}).result()
 
 
 def test_every_entry_is_resolved_by_the_gate(registry):

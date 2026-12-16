@@ -62,7 +62,10 @@ deps = tr._import_time[slow.__file__]
 assert slow.REGISTRY_PATH.relative_to(slow.REPO_ROOT).as_posix() in deps.files, deps.files
 assert path.relative_to(slow.REPO_ROOT).as_posix() not in deps.probes, deps.probes
 """
-    proc = subprocess.run([sys.executable, "-c", code], cwd=TESTS_DIR, capture_output=True, text=True)
+    # Collection runs before any test scope. An inherited child scope from
+    # sitecustomize would attribute the registry read to the running test.
+    env = {k: v for k, v in os.environ.items() if not k.startswith("CORE_DEP_TRACER")}
+    proc = subprocess.run([sys.executable, "-c", code], cwd=TESTS_DIR, env=env, capture_output=True, text=True)
     assert proc.returncode == 0, proc.stderr
 
 

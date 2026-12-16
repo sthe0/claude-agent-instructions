@@ -8,7 +8,8 @@ the loader's own code, and no stored result is ever reused.
 The check runs a child pytest on a copy of this repository's `scripts/` (the copy is made from the
 checkout this file sits in, so a base checkout is judged by its own code), with the real
 `scripts/tests/conftest.py` and the tracer switched on as the suite gate switches it on, over
-three tests: A and B are unrelated, C loads a module that imports by a computed name.
+the catalogue registry fixture and three tests. A and B are unrelated to the
+scan. C loads a module that imports by a computed name.
 """
 from __future__ import annotations
 
@@ -24,7 +25,7 @@ SENTINEL = "DEP-TRACE-WIDENED"
 SCRIPTS = Path(__file__).resolve().parents[1]
 
 DYN_MODULE = "import importlib\n\n\ndef load(name):\n    return importlib.import_module(name)\n"
-TEST_A = "def test_a():\n    assert 1 + 1 == 2\n"
+TEST_A = "from lib import catalogue_key\n\ndef test_a():\n    assert 1 + 1 == 2\n"
 TEST_B = "def test_b():\n    assert 'b'.upper() == 'B'\n"
 TEST_C = "import hygiene_dyn\n\n\ndef test_c():\n    assert hygiene_dyn.load('json').dumps([]) == '[]'\n"
 
@@ -54,17 +55,31 @@ def test_loaders_do_not_widen_unrelated_tests(tmp_path):
 
     shutil.copytree(SCRIPTS, scripts, ignore=ignore)
     tests = scripts / "tests"
+    # A missing import is a real dependency of the registry's source scan.
+    # Merely importing the scanner later must not add that probe to A.
+    registry = "test_mutation_catalogue_registry.py"
+    shutil.copyfile(SCRIPTS / "tests" / registry, tests / registry)
+    (tests / "mutation_catalogues.toml").write_text(
+        '[[catalogue]]\nname = "hygiene"\nmodule = "scripts/tests/hygiene_catalogue.py"\ntests = []\n')
+    (tests / "hygiene_catalogue.py").write_text(
+        "def rewritten_files(): return ['scripts/tests/hygiene_named.py']\n"
+        "def named_tests(): return ['scripts/tests/hygiene_named.py::test_marker']\n")
+    (tests / "hygiene_named.py").write_text("import registry_only_missing\ndef test_marker(): pass\n")
     (tests / "hygiene_dyn.py").write_text(DYN_MODULE)
     for name, body in (("test_hygiene_a.py", TEST_A), ("test_hygiene_b.py", TEST_B), ("test_hygiene_c.py", TEST_C)):
         (tests / name).write_text(body)
     trace_dir = tmp_path / "trace"
     proc = subprocess.run(
         [sys.executable, "-m", "pytest", "-p", "no:cacheprovider", "-p", "no:xdist", "-q",
+         f"tests/{registry}::test_every_entry_is_resolved_by_the_gate",
          "tests/test_hygiene_a.py", "tests/test_hygiene_b.py", "tests/test_hygiene_c.py"],
         cwd=scripts, env=_child_env(trace_dir, root), capture_output=True, text=True, timeout=600)
     assert proc.returncode == 0, f"the child pytest failed:\n{proc.stdout[-2000:]}\n{proc.stderr[-1000:]}"
 
     records = dep_tracer.load_records(trace_dir)
+    scan = _record_for(records, "test_every_entry_is_resolved_by_the_gate")
+    marker = "scripts/tests/registry_only_missing.py"
+    assert scan and scan["probes"].get(marker) == "absent"
     a, b, c = (_record_for(records, f"test_{n}") for n in "abc")
     assert a and b and c, f"no record for every test: {sorted(records)}"
     own = {"scripts/tests/test_hygiene_a.py", "scripts/tests/conftest.py", "scripts/tests/spawner_launcher.py"}
@@ -72,6 +87,7 @@ def test_loaders_do_not_widen_unrelated_tests(tmp_path):
     assert "dynamic-import" in c["always_rerun"], f"the record of C lacks its dynamic-import: {c['always_rerun']}"
 
     widened = {
+        "A inherits unrelated registry probes": [marker] if marker in a["probes"] else [],
         "A lists a module of B or C": sorted(set(a["files"]) & {
             "scripts/tests/test_hygiene_b.py", "scripts/tests/test_hygiene_c.py", "scripts/tests/hygiene_dyn.py"}),
         "A carries dynamic-import": [r for r in a["always_rerun"] if r == "dynamic-import"],

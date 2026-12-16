@@ -48,8 +48,10 @@ import shutil
 import sqlite3
 import subprocess
 import sys
+import tempfile
 import time
 import zlib
+from array import array
 from collections import OrderedDict
 from pathlib import Path
 from typing import Callable, Iterable, Mapping, Sequence
@@ -171,6 +173,50 @@ def deps_of(record: Mapping) -> list[Dep]:
     deps += [(LISTING, path, digest) for path, digest in record["listings"].items()]
     deps += [(PROBE, path, digest) for path, digest in record["probes"].items()]
     return sorted(deps)
+
+
+class _StagedPasses(Mapping[str, list[Dep]]):
+    """Keep each distinct dependency once and spool per-test references before taking the DB lock."""
+
+    def __init__(self, stream):
+        self._stream = stream
+        self._ids: dict[Dep, int] = {}
+        self._deps: list[Dep] = []
+        self._rows: dict[str, tuple[int, int]] = {}
+
+    def add(self, test_id: str, deps: Iterable[Dep]) -> None:
+        refs = array("I")
+        for dep in deps:
+            index = self._ids.setdefault(dep, len(self._deps))
+            if index == len(self._deps):
+                self._deps.append(dep)
+            refs.append(index)
+        offset = self._stream.seek(0, os.SEEK_END)
+        refs.tofile(self._stream)
+        self._rows[test_id] = (offset, len(refs))
+
+    def discard(self, test_id: str) -> None:
+        self._rows.pop(test_id, None)
+
+    def __getitem__(self, test_id: str) -> list[Dep]:
+        offset, count = self._rows[test_id]
+        self._stream.seek(offset)
+        refs = array("I")
+        refs.fromfile(self._stream, count)
+        return [self._deps[index] for index in refs]
+
+    def __iter__(self):
+        return iter(self._rows)
+
+    def __len__(self) -> int:
+        return len(self._rows)
+
+
+@contextlib.contextmanager
+def staged_passes(directory: Path, *, memory_bytes: int = 8 * 1024 * 1024):
+    """Spill large batches to a private scratch file, closed even on a broken trace."""
+    with tempfile.SpooledTemporaryFile(max_size=memory_bytes, dir=directory) as stream:
+        yield _StagedPasses(stream)
 
 
 def _tracer():
