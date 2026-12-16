@@ -11,7 +11,8 @@ The result key of a registered test is taken over the declared set, never over w
   - the catalogue module and its static import closure,
   - the in-suite test files and the files of the tests the module names (``named_tests()``), with their
     static import closure,
-  - the repository files any of those files names by a literal path (string constants of their syntax trees).
+  - the repository files any of those files names by a literal path (string constants of their syntax trees),
+  - for child pytest, discovery listings and package and virtual environment markers.
 
 ``narrow`` is the one function ``ResultStore.put`` and ``ResultStore.lookup`` both use: digests from the
 clean candidate tree at put, from the candidate's tree at lookup. A test the registry does not name, a catalogue
@@ -49,8 +50,12 @@ SEARCH_DIRS = ("scripts/tests", "scripts/lib", "scripts")
 
 FILE = "file"
 LISTING = "listing"
+PROBE = "probe"
 PYTEST_DIRS = frozenset({".", "scripts", "scripts/tests", "scripts/tests/dep_tracer_site"})
-PYTEST_CONFIGS = ("pytest.ini", ".pytest.ini", "pyproject.toml", "tox.ini", "setup.cfg", "conftest.py")
+PYTEST_CONFIGS = ("pytest.ini", ".pytest.ini", "pyproject.toml", "tox.ini", "setup.cfg", "setup.py",
+                  "conftest.py", "__init__.py")
+DISCOVERY_MARKERS = ("__init__.py", "pyvenv.cfg", "conda-meta/history")
+IGNORED_NAMES = ("__pycache__", ".pytest_cache")  # excluded from dep_tracer.listing_digest
 Dep = tuple[str, str, str]
 
 _RESOLVE_CODE = (
@@ -75,6 +80,28 @@ class Subject:
     named_closure: frozenset[str] = frozenset()
     literal: frozenset[str] = frozenset()
     listings: frozenset[str] = frozenset()
+    probes: frozenset[str] = frozenset()
+
+    def _covered(self, path: str, digest: str, probe: bool) -> bool:
+        if path in self.paths or path in self.probes or (digest == "dir" and path in self.listings):
+            return True
+        item = Path(path)
+        if any(part in IGNORED_NAMES for part in item.parts):
+            return False
+        parent = item.parent.as_posix()
+        if digest == "absent" and parent in self.listings:
+            return True
+        if probe:
+            # Pytest stats each name in the collected directories. Actual file reads
+            # still need individual keys. A new child directory adds its marker keys.
+            if parent in PYTEST_DIRS:
+                return True
+            if digest == "absent":
+                for marker in DISCOVERY_MARKERS:
+                    child = path.removesuffix("/" + marker)
+                    if child != path and Path(child).parent.as_posix() in self.listings:
+                        return True
+        return False
 
     def permits_trace(self, record: Mapping) -> bool:
         """Child pytest catalogues may narrow discovery, never an unexplained read or process."""
@@ -85,8 +112,8 @@ class Subject:
             allowed.add("dynamic-import")  # the plugin wraps each declared model target by name
         if set(record["always_rerun"]) - allowed or set(record["listings"]) - self.listings:
             return False
-        return all(digest == "absent" or path in self.paths or (digest == "dir" and path in self.listings)
-                   for path, digest in record["files"].items())
+        return (all(self._covered(path, digest, False) for path, digest in record["files"].items())
+                and all(self._covered(path, digest, True) for path, digest in record.get("probes", {}).items()))
 
     def uncovered(self, rewritten: Sequence[str]) -> list[str]:
         """The files of ``rewritten`` the set does not hold: an edit of one would not rerun the catalogue."""
@@ -109,7 +136,22 @@ class Registry:
 def narrow(subject: Subject, resolve: Callable[[str, str], str]) -> list[Dep]:
     """The dependencies a catalogue's key is taken over: its declared set at the digests ``resolve`` gives, sorted."""
     return ([(FILE, path, resolve(FILE, path)) for path in sorted(subject.paths)]
-            + [(LISTING, path, resolve(LISTING, path)) for path in sorted(subject.listings)])
+            + [(LISTING, path, resolve(LISTING, path)) for path in sorted(subject.listings)]
+            + [(PROBE, path, resolve(PROBE, path)) for path in sorted(subject.probes)])
+
+
+def _discovery(core: Path, paths: Iterable[str]) -> tuple[frozenset[str], frozenset[str]]:
+    """Track import search locations and markers inside their immediate subdirectories."""
+    listings = PYTEST_DIRS.union(Path(p).parent.as_posix() for p in paths if p.endswith(".py"))
+    probes = set()
+    for directory in listings:
+        root = core / directory
+        if not root.is_dir():
+            continue
+        for child in root.iterdir():
+            if child.name not in IGNORED_NAMES and child.is_dir():
+                probes.update((child.relative_to(core) / marker).as_posix() for marker in DISCOVERY_MARKERS)
+    return listings, frozenset(probes)
 
 
 def max_age_s(config_path: str | Path | None = None) -> float:
@@ -340,8 +382,12 @@ def load(core_root: str | Path, env: Mapping[str, str] | None = None,
             literal = literal.union((Path(d) / f).as_posix() for d in PYTEST_DIRS for f in PYTEST_CONFIGS
                                     if (core / d / f).is_file())
         paths = ({module, *rewritten} | module_closure | named_closure | literal) - {excluded}
+        try:
+            listings, probes = _discovery(core, paths) if inputs else (frozenset(), frozenset())
+        except OSError:
+            continue
         subjects.append(Subject(name, tests, frozenset(paths), tuple(sorted(named)),
                                 frozenset(rewritten) - {excluded}, module_closure - {excluded},
                                 named_closure - {excluded}, literal - {excluded},
-                                PYTEST_DIRS if inputs else frozenset()))
+                                listings, probes))
     return Registry(tuple(subjects), excluded)

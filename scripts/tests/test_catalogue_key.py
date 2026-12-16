@@ -104,6 +104,41 @@ def test_child_pytest_catalogue_holds_directory_names_and_refuses_unaccounted_re
     assert CAT not in store.lookup([CAT], environment(), resolve, registry)
 
 
+def test_missing_paths_in_child_pytest_need_a_guard_in_the_key(tree, store):
+    with (tree / ck.REGISTRY_PATH).open("a") as out:
+        out.write(f'inputs = ["{HELPER}"]\n')
+    (tree / "data").mkdir()
+    registry = ck.load(tree, {}, declared=lambda *_: DECLARED)
+    subject = registry.find(CAT)
+    report = dict(always_rerun=[], files={}, listings={}, probes={})
+    for kind in ("files", "probes"):
+        assert not subject.permits_trace({**report, kind: {"data/missing.json": "absent"}})
+        assert subject.permits_trace({**report, kind: {"scripts/lib/missing.py": "absent"}})
+    assert not subject.permits_trace(dict(report, probes={"data/flag": "sha256:x"}))
+    assert not subject.permits_trace(dict(report, files={"__pycache__": "absent"}))
+    resolve = rs.tree_resolver(tree)
+    store.put(CAND, environment(), {CAT: []}, registry=registry, clean_tree=resolve)
+    assert CAT in store.lookup([CAT], environment(), resolve, registry)
+    (tree / "scripts/lib/missing.py").touch()
+    assert CAT not in store.lookup([CAT], environment(), rs.tree_resolver(tree), registry)
+
+
+@pytest.mark.parametrize("marker", ["__init__.py", "pyvenv.cfg", "conda-meta/history"])
+def test_child_pytest_discovery_marker_changes_the_key(tree, store, marker):
+    with (tree / ck.REGISTRY_PATH).open("a") as out:
+        out.write(f'inputs = ["{HELPER}"]\n')
+    (tree / "data").mkdir()
+    registry = ck.load(tree, {}, declared=lambda *_: DECLARED)
+    rel = f"data/{marker}"
+    report = dict(always_rerun=[], files={}, listings={}, probes={rel: "absent"})
+    assert registry.find(CAT).permits_trace(report)
+    store.put(CAND, environment(), {CAT: []}, registry=registry, clean_tree=rs.tree_resolver(tree))
+    assert CAT in store.lookup([CAT], environment(), rs.tree_resolver(tree), registry)
+    (tree / rel).parent.mkdir(exist_ok=True)
+    (tree / rel).touch()
+    assert CAT not in store.lookup([CAT], environment(), rs.tree_resolver(tree), registry)
+
+
 @pytest.fixture
 def store(tmp_path):
     with rs.ResultStore(tmp_path / "s" / "results.sqlite") as opened:
