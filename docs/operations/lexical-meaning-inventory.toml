@@ -3413,6 +3413,12 @@ hits = 2
 hit_classes = ["structural", "structural"]
 reviewed_by = "coordinator"
 
+[sites."scripts/agentctl/check_cache.py::_data_rule::re.fullmatch"]
+class = "structural"
+ground = "Checks the directory prefix, path components and file extension of a documentation data file eligible for a cache probe."
+hits = 1
+reviewed_by = "developer"
+
 [sites."scripts/agentctl/check_cache.py::_glob_regex::re.compile"]
 class = "structural"
 ground = "Compiles a verify_reads path glob into a regex; glob syntax over repo-relative paths, no free-text meaning."
@@ -3482,6 +3488,25 @@ class = "structural"
 ground = "Detects the fixed 'Refusal: grant-widening' label line in a block the engine itself printed."
 hits = 1
 hit_classes = ["structural"]
+reviewed_by = "developer"
+
+[sites."scripts/agentctl/shared_pytest.py::<module>::re.compile"]
+class = "structural"
+ground = "Compiles the allowed syntax for a Python test file under scripts/tests and optional pytest node names."
+hits = 1
+reviewed_by = "developer"
+
+[sites."scripts/agentctl/shared_pytest.py::selection::pattern.fullmatch"]
+class = "structural"
+ground = "Matches a complete pytest selector and captures the path of its test file."
+hits = 1
+reviewed_by = "developer"
+
+[sites."scripts/agentctl/shared_pytest.py::selection::re.fullmatch"]
+class = "structural"
+ground = "Restricts the characters in the command before tokenization and in the argument passed to pytest -k."
+hits = 2
+hit_classes = ["structural", "structural"]
 reviewed_by = "developer"
 
 [sites."scripts/agentctl/segment_resolver.py::<module>::re.compile"]
