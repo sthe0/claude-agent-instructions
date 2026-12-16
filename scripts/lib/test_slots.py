@@ -23,6 +23,10 @@ A run waits at most ``test-slots-max-wait-s`` for its slots, then ``acquire`` ra
 
   test_slots.py held [--dir DIR] [--json]
       Print who holds which slot (from /proc/locks). Read-only; exit 0.
+
+  test_slots.py run --all [--dir DIR] [--max-wait S] -- <cmd...>
+      Run <cmd> holding every slot of the directory, so other runs queue behind it
+      instead of racing it. Exit 2 when the slots did not come free within S seconds.
 """
 from __future__ import annotations
 
@@ -30,7 +34,9 @@ import argparse
 import fcntl
 import json
 import os
+import signal
 import stat
+import subprocess
 import sys
 import time
 from dataclasses import dataclass, field
@@ -323,19 +329,22 @@ class _Wait:
 
 
 def acquire(want: int, *, limits: Limits | None = None, poll_s: float = POLL_S,
-            on_wait=None, report_s: float = WAIT_REPORT_S, clock=time.time) -> Holder:
+            on_wait=None, report_s: float = WAIT_REPORT_S, clock=time.time,
+            exclusive: bool = False) -> Holder:
     """Hold ``min(want, per_run, total)`` slots, waiting in the queue until they are free.
 
     A process that already runs under slots (``inherited``) gets a holder of that count that
     holds nothing. ``on_wait`` is called with the current holders when the run starts to wait
     and every ``report_s`` after; past ``limits.max_wait_s`` it raises ``SlotWaitExpired``.
+    With ``exclusive`` the run takes every slot of the directory — ``min(want, total)``
+    past the per-run share cap — so other runs queue behind it instead of racing it.
     """
     limits = limits or configured()
     queued_at = clock()
     already = inherited(limits.directory)
     if already is not None:
         return Holder(already, INHERITED, queued_at, queued_at)
-    want = share(want, limits)
+    want = max(1, min(want, limits.total)) if exclusive else share(want, limits)
     directory = _private_dir(limits.directory)
     queue_fd = _open_lock_file(directory / QUEUE_FILE)
     fds: list[int] = []
@@ -370,9 +379,11 @@ def acquire(want: int, *, limits: Limits | None = None, poll_s: float = POLL_S,
     return Holder(want, ACQUIRED, queued_at, clock(), tuple(names), fds)
 
 
-def describe_wait(want: int, limits: Limits, holders: list[tuple[str, int]]) -> str:
+def describe_wait(want: int, limits: Limits, holders: list[tuple[str, int]],
+                   exclusive: bool = False) -> str:
+    waiting = max(1, min(want, limits.total)) if exclusive else share(want, limits)
     pids = sorted({pid for _, pid in holders})
-    return (f"test slots: waiting for {share(want, limits)} of {limits.total} in {limits.directory} "
+    return (f"test slots: waiting for {waiting} of {limits.total} in {limits.directory} "
             f"({len(holders)} held by pid {', '.join(map(str, pids)) or '-'})")
 
 
@@ -392,6 +403,42 @@ def _cmd_held(args: argparse.Namespace) -> int:
     return 0
 
 
+def _cmd_run(args: argparse.Namespace) -> int:
+    """Run the command holding every slot of the directory; other runs queue behind it."""
+    limits = configured()
+    if args.dir is not None or args.max_wait is not None:
+        limits = Limits(limits.total, limits.per_run,
+                        Path(args.dir) if args.dir is not None else limits.directory,
+                        args.max_wait if args.max_wait is not None else limits.max_wait_s)
+
+    def on_wait(current):
+        print(describe_wait(limits.total, limits, current, exclusive=True),
+              file=sys.stderr, flush=True)
+
+    try:
+        holder = acquire(limits.total, limits=limits, exclusive=True, on_wait=on_wait)
+    except SlotWaitExpired as expired:
+        print(str(expired), file=sys.stderr)
+        return 2
+    env = dict(os.environ)
+    env[HELD_ENV] = str(holder.count)
+    child = subprocess.Popen(args.cmd, env=env, pass_fds=holder.fds)
+
+    def forward(signum, _frame):
+        try:
+            child.send_signal(signum)
+        except ProcessLookupError:
+            pass
+
+    previous = {sig: signal.signal(sig, forward) for sig in (signal.SIGTERM, signal.SIGINT)}
+    try:
+        return child.wait()
+    finally:
+        for sig, handler in previous.items():
+            signal.signal(sig, handler)
+        holder.release()
+
+
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(prog="test_slots.py", description=__doc__.split("\n")[0])
     sub = parser.add_subparsers(dest="command", required=True)
@@ -399,7 +446,22 @@ def main(argv: list[str] | None = None) -> int:
     show.add_argument("--dir", default=None, help="slot directory (default: config.md test-slots-dir)")
     show.add_argument("--json", action="store_true")
     show.set_defaults(func=_cmd_held)
+    run = sub.add_parser("run", help="run a command holding every slot of the directory")
+    run.add_argument("--all", action="store_true", required=True,
+                     help="take every slot of the directory for the duration of the command")
+    run.add_argument("--dir", default=None, help="slot directory (default: config.md test-slots-dir)")
+    run.add_argument("--max-wait", type=int, default=None,
+                     help="seconds to wait for the slots (default: config.md test-slots-max-wait-s)")
+    run.add_argument("cmd", nargs=argparse.REMAINDER, help="the command to run, after a bare --")
+    run.set_defaults(func=_cmd_run)
     args = parser.parse_args(argv)
+    if args.command == "run":
+        cmd = list(args.cmd)
+        if cmd and cmd[0] == "--":
+            cmd = cmd[1:]
+        if not cmd:
+            parser.error("run: a command is required after --")
+        args.cmd = cmd
     return args.func(args)
 
 

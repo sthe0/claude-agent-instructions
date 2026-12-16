@@ -405,3 +405,91 @@ def test_a_nested_parallel_pytest_inside_a_holding_run_does_not_acquire(slot_dir
             capture_output=True, text=True, env=env, cwd=project, timeout=90)
     assert proc.returncode == 0 and "2 passed" in proc.stdout, proc.stdout + proc.stderr
     assert "waiting" not in proc.stderr
+
+
+# ── the exclusive run wrapper ─────────────────────────────────────────────
+
+SQUATTER = textwrap.dedent("""
+    import sys, time
+    sys.path.insert(0, sys.argv[1])
+    from lib import test_slots
+    limits = test_slots.Limits(int(sys.argv[3]), int(sys.argv[4]), test_slots.Path(sys.argv[2]))
+    holder = test_slots.acquire(int(sys.argv[5]), limits=limits, poll_s=0.05,
+                                on_wait=lambda held: print("waiting", flush=True))
+    print(f"acquired {holder.count}", flush=True)
+    time.sleep(float(sys.argv[6]))
+""")
+
+
+def _start_squatter(holders, slot_dir, want, hold_s=60):
+    """A process that takes ``want`` slots of the directory and sleeps; the fixture reaps it."""
+    env = {k: v for k, v in os.environ.items() if k != test_slots.HELD_ENV}
+    proc = subprocess.Popen(
+        [sys.executable, "-c", SQUATTER, str(SCRIPTS_DIR), str(slot_dir),
+         str(want), str(want), str(want), str(hold_s)],
+        stdout=subprocess.PIPE, text=True, env=env)
+    holders.procs.append(proc)
+    return proc
+
+
+def test_an_exclusive_acquire_takes_the_whole_directory_past_the_per_run_share(slot_dir):
+    whole = limits(slot_dir, total=8, per_run=4)
+    with test_slots.acquire(8, limits=whole, exclusive=True) as holder:
+        assert holder.count == 8 and len(test_slots.held(slot_dir)) == 8
+    assert test_slots.held(slot_dir) == []
+    with test_slots.acquire(8, limits=whole) as holder:
+        assert holder.count == 4 and len(test_slots.held(slot_dir)) == 4
+
+
+def test_run_all_holds_every_slot_while_the_child_runs_and_returns_its_exit_code(slot_dir):
+    env = {k: v for k, v in os.environ.items() if k != test_slots.HELD_ENV}
+    total = test_slots.configured(env=env).total
+    child = (f"import os, sys\n"
+              f"assert os.environ[{test_slots.HELD_ENV!r}] == {str(total)!r}, os.environ[{test_slots.HELD_ENV!r}]\n"
+              f"sys.exit(7)\n")
+    proc = subprocess.run(
+        [sys.executable, str(SCRIPTS_DIR / "lib" / "test_slots.py"), "run", "--all",
+         "--dir", str(slot_dir), "--max-wait", "30", "--", sys.executable, "-c", child],
+        capture_output=True, text=True, env=env, timeout=90)
+    assert proc.returncode == 7, proc.stdout + proc.stderr
+    assert test_slots.held(slot_dir) == [], proc.stderr
+
+
+def test_run_all_waits_behind_a_squatter_and_runs_once_it_releases(holders, slot_dir, tmp_path):
+    env = {k: v for k, v in os.environ.items() if k != test_slots.HELD_ENV}
+    total = test_slots.configured(env=env).total
+    squatter = _start_squatter(holders, slot_dir, total)
+    assert _readline(squatter).strip() == f"acquired {total}"
+    marker = tmp_path / "ran"
+    run = subprocess.Popen(
+        [sys.executable, str(SCRIPTS_DIR / "lib" / "test_slots.py"), "run", "--all",
+         "--dir", str(slot_dir), "--max-wait", "60", "--",
+         sys.executable, "-c", f"open({str(marker)!r}, 'w').write('ran')"],
+        stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, env=env)
+    try:
+        time.sleep(1.0)
+        assert not marker.exists(), "the child ran while the directory was held"
+        os.kill(squatter.pid, signal.SIGKILL)
+        squatter.wait()
+        assert run.wait(timeout=60) == 0, "the run does not exit 0 after the squatter releases"
+        assert marker.exists(), "the child did not run after the wait"
+    finally:
+        if run.poll() is None:
+            run.kill()
+            run.wait()
+
+
+def test_run_all_expiry_returns_two_names_the_holder_and_runs_nothing(holders, slot_dir, tmp_path):
+    env = {k: v for k, v in os.environ.items() if k != test_slots.HELD_ENV}
+    total = test_slots.configured(env=env).total
+    squatter = _start_squatter(holders, slot_dir, total)
+    assert _readline(squatter).strip() == f"acquired {total}"
+    marker = tmp_path / "ran"
+    proc = subprocess.run(
+        [sys.executable, str(SCRIPTS_DIR / "lib" / "test_slots.py"), "run", "--all",
+         "--dir", str(slot_dir), "--max-wait", "1", "--",
+         sys.executable, "-c", f"open({str(marker)!r}, 'w').write('ran')"],
+        capture_output=True, text=True, env=env, timeout=60)
+    assert proc.returncode == 2, proc.stdout + proc.stderr
+    assert f"held by pid {squatter.pid}" in proc.stderr, proc.stderr
+    assert not marker.exists(), "the child ran although the wait expired"
