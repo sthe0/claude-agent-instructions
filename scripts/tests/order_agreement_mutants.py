@@ -424,3 +424,33 @@ def _usage_error(message: str):
     sys.stderr.write(f"order_agreement_mutants: {message}\n")
     sys.stderr.flush()
     os._exit(USAGE_ERROR)
+
+
+BASE_REVIEW_KILLERS = {
+    "driver_agreement_unread": "test_driver_run_hands_the_status_digest_to_unit_base_and_every_base_pair",
+    "rejected_proposal_filtered": "test_pair_section_lists_a_rejected_proposal_against_any_requirement",
+    "unit_base_omits_proposals": "test_unit_base_bundle_inlines_activity_difficulty_place_requirements_proposals_constraints",
+    "draft_walk_empty": "test_driver_walks_exactly_unit_base_for_a_draft",
+    "agreed_label_unconditional": "test_label_appears_only_when_the_passed_digest_equals_the_plans[unit]",
+    "agreed_digest_not_forwarded": "test_driver_forwards_the_agreement_digest_to_the_unit_base_spawn",
+    "pair_digest_not_forwarded": "test_driver_forwards_the_agreement_digest_to_every_base_pair_spawn",
+    "spawner_digest_dropped":
+        "test_spawner_prompt_for_a_draft_unit_base_carries_the_label_for_the_agreed_digest",
+    "spawner_refuses_draft": "test_spawner_loads_an_order_draft_and_a_plan",
+    "draft_recorded_as_topo": "test_driver_settle_of_a_draft_review_records_it_under_scope_order",
+    "draft_coverage_rendered": "test_unit_base_bundle_of_a_draft_says_coverage_does_not_apply",
+    "agreed_forwarded_on_draft":
+        "test_driver_run_of_a_draft_hands_no_digest_even_when_status_has_an_agreement",
+    "pair_proposal_clause_omitted": "test_pair_condition_three_asks_that_no_rejected_proposal_is_realized",
+    "adopted_proposal_unfiltered":
+        "test_pair_section_lists_the_proposals_of_its_own_edge_only",
+}
+
+
+def rewritten_files():
+    """Only the base review family is registered for reuse."""
+    return ("scripts/agentctl/render.py", "scripts/plan-review-topological.py", "scripts/spawn-specialist.py")
+
+
+def named_tests():
+    return [f"scripts/tests/test_order_base_review.py::{node}" for node in BASE_REVIEW_KILLERS.values()]

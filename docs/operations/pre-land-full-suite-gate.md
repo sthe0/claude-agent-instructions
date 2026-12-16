@@ -46,8 +46,19 @@ older, higher limit still count toward the current budget. To test an older
 checkout, change into it and run
 `python3 /path/to/main/scripts/lib/test_slots.py pytest -- -n auto scripts/tests`.
 The launcher uses the main checkout's budget and runs the older checkout's tests.
-The same launcher backs `scripts/tests/run-midtask-suite.sh`. A direct invocation
-in an old checkout still uses that checkout's hooks.
+The same launcher backs `scripts/tests/run-midtask-suite.sh`.
+
+For direct pytest in older linked worktrees, install the optional pytest11 plugin
+with `~/.venv/bin/python scripts/lib/install_worktree_limits.py` from the main
+checkout. It builds offline and binds to this Git common directory. It checks
+the worktree backlink and defers to the native hook in current checkouts.
+It only affects new pytest processes using that interpreter and plugin autoload.
+Dedicated clones, already running controllers and older gate launchers that
+reserve their own slots keep their original limits. Use the launcher above
+when plugin autoload is disabled. To disable the bridge for one process set
+`CORE_PYTEST_WORKTREE_LIMITS=off`. To uninstall it run
+`~/.venv/bin/python -m pip uninstall core-worktree-limits`.
+Installing or removing a distribution changes the suite environment fingerprint.
 
 ## Hermetic run
 

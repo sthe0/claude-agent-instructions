@@ -168,6 +168,7 @@ class World:
 
 
 def build_world(tmp_path, monkeypatch, with_gate=True):
+    monkeypatch.chdir(tmp_path)
     for name in ("GIT_DIR", "GIT_WORK_TREE", "GIT_INDEX_FILE", "GIT_COMMON_DIR"):
         monkeypatch.delenv(name, raising=False)
     monkeypatch.setenv("HOME", str(tmp_path))

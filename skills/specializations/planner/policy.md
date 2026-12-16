@@ -66,6 +66,23 @@ To achieve a PR task that the user can accept without a replan per review round:
 
 ## Verify-final check shape
 
+For a deterministic, targeted command, complete the `submit-plan` draft before approval.
+List the test files, implementation, imports, fixtures, configuration and data it reads.
+For example, a final check of the argv reader can use the following fields when its
+imports and fixtures read only these paths.
+
+```toml
+[[final_check]]
+command = "python3 -m pytest -q scripts/tests/test_argv_text.py"
+verify_reads = ["scripts/tests/test_argv_text.py", "scripts/tests/conftest.py", "scripts/tests/slow_tests.toml", "scripts/agentctl/**", "scripts/lib/**", "scripts/tests/*.py", "config.md"]
+cacheable = true
+```
+
+Use the same `verify_reads` field on a stage. Leave the declaration out when inputs are
+uncertain or depend on Git history, live services, credentials or time. Keep final checks
+that observe those resources uncached. Review any data files under `docs/` and
+`memory-global/` as well as Markdown.
+
 *Difficulty removed:* each whole-suite check re-runs at `verify-final` after any commit, so a plan with several of them multiplies the slowest step of the gate, and a docs-only commit still costs the full suite.
 
 - Declare `verify_reads` (`scripts/agentctl/README.md` § Check venue) only on a **targeted** check, one that runs named tests or a named script and reads neither git history nor any `docs/` or `memory-global/` Markdown beyond what it declares (the engine cannot see such a read, and a narrowed hit would then miss the change); `[]` is a valid declaration. The engine then serves it from an earlier green when the only changes since are `.md` files under `docs/` or `memory-global/` that the check neither declares nor names in its command.

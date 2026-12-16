@@ -48,6 +48,9 @@ VCS_DIR = ".git"
 SEARCH_DIRS = ("scripts/tests", "scripts/lib", "scripts")
 
 FILE = "file"
+LISTING = "listing"
+PYTEST_DIRS = frozenset({".", "scripts", "scripts/tests", "scripts/tests/dep_tracer_site"})
+PYTEST_CONFIGS = ("pytest.ini", ".pytest.ini", "pyproject.toml", "tox.ini", "setup.cfg", "conftest.py")
 Dep = tuple[str, str, str]
 
 _RESOLVE_CODE = (
@@ -71,6 +74,19 @@ class Subject:
     module_closure: frozenset[str] = frozenset()
     named_closure: frozenset[str] = frozenset()
     literal: frozenset[str] = frozenset()
+    listings: frozenset[str] = frozenset()
+
+    def permits_trace(self, record: Mapping) -> bool:
+        """Child pytest catalogues may narrow discovery, never an unexplained read or process."""
+        if not self.listings:
+            return True
+        allowed = {"repo-wide-listing"}
+        if self.name == "dashboard-model":
+            allowed.add("dynamic-import")  # the plugin wraps each declared model target by name
+        if set(record["always_rerun"]) - allowed or set(record["listings"]) - self.listings:
+            return False
+        return all(digest == "absent" or path in self.paths or (digest == "dir" and path in self.listings)
+                   for path, digest in record["files"].items())
 
     def uncovered(self, rewritten: Sequence[str]) -> list[str]:
         """The files of ``rewritten`` the set does not hold: an edit of one would not rerun the catalogue."""
@@ -92,7 +108,8 @@ class Registry:
 
 def narrow(subject: Subject, resolve: Callable[[str, str], str]) -> list[Dep]:
     """The dependencies a catalogue's key is taken over: its declared set at the digests ``resolve`` gives, sorted."""
-    return [(FILE, path, resolve(FILE, path)) for path in sorted(subject.paths)]
+    return ([(FILE, path, resolve(FILE, path)) for path in sorted(subject.paths)]
+            + [(LISTING, path, resolve(LISTING, path)) for path in sorted(subject.listings)])
 
 
 def max_age_s(config_path: str | Path | None = None) -> float:
@@ -299,15 +316,32 @@ def load(core_root: str | Path, env: Mapping[str, str] | None = None,
         if reported is None:
             continue
         rewritten, named = reported
+        inputs = entry.get("inputs", [])
+        if not isinstance(inputs, list) or not all(
+            isinstance(p, str) and p and not Path(p).is_absolute() and ".." not in Path(p).parts
+            and (core / p).is_file() and (not p.endswith(".py") or graph.source(p) is not None)
+            for p in inputs
+        ):
+            continue
         test_files = {t.partition("::")[0] for t in tests}
         named_files = {t.partition("::")[0] for t in named}
         if not named or not graph.named_scannable(named) or any(graph.source(f) is None for f in test_files):
             continue
         module_closure = graph.closure(module)
         named_closure = frozenset().union(*(graph.closure(f) for f in test_files | named_files))
-        literal = graph.literal_files(module_closure | named_closure)
+        if inputs:
+            # Child pytest plugins, scripts loaded by filename and their imports.
+            extra = {p for p in [*inputs, *rewritten] if p.endswith(".py")}
+            if any(graph.source(p) is None for p in extra):
+                continue
+            named_closure = named_closure.union(*(graph.closure(f) for f in extra))
+        literal = graph.literal_files(module_closure | named_closure).union(inputs)
+        if inputs:
+            literal = literal.union((Path(d) / f).as_posix() for d in PYTEST_DIRS for f in PYTEST_CONFIGS
+                                    if (core / d / f).is_file())
         paths = ({module, *rewritten} | module_closure | named_closure | literal) - {excluded}
         subjects.append(Subject(name, tests, frozenset(paths), tuple(sorted(named)),
                                 frozenset(rewritten) - {excluded}, module_closure - {excluded},
-                                named_closure - {excluded}, literal - {excluded}))
+                                named_closure - {excluded}, literal - {excluded},
+                                PYTEST_DIRS if inputs else frozenset()))
     return Registry(tuple(subjects), excluded)

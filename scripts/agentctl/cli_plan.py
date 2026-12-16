@@ -52,6 +52,7 @@ from .plan import (
     final_check_duplicate_warnings,
     verify_command_scope_warnings,
     whole_suite_warnings,
+    check_input_suggestions,
     dropped_grants_report,
 )
 from .render import (
@@ -823,6 +824,7 @@ def cmd_submit_plan(args, *, store: StateStore, runner: Runner | None = None) ->
         verify_command_scope_warnings(doc.stages, doc.meta.final_check)
     )
     d.data["advisories"].extend(whole_suite_warnings(doc.stages, doc.meta.final_check))
+    d.data["advisories"].extend(check_input_suggestions(doc.stages, doc.meta.final_check))
     # Duplicate final_check lint (issue #141) — warn when a final_check command
     # is byte-identical (whitespace-normalized) to a stage verify_command; that
     # pair makes verify-final run the command twice with no intervening state

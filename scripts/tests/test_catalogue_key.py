@@ -74,6 +74,36 @@ def test_source_summaries_are_shared_only_within_one_registry(tree, monkeypatch)
     assert calls.count(MODULE) == 2
 
 
+def test_extra_inputs_and_imports_are_mandatory_when_declared(tree):
+    with (tree / ck.REGISTRY_PATH).open("a") as out:
+        out.write('inputs = ["scripts/tests/conftest.py", "config.md"]\n')
+    load = lambda: ck.load(tree, {}, declared=lambda *_: DECLARED).find(CAT)
+    assert load() is None
+    (tree / "config.md").write_text("settings")
+    (tree / "scripts/tests/conftest.py").write_text("from lib import unrelated")
+    assert {"scripts/tests/conftest.py", "config.md", UNRELATED} <= load().paths
+    (tree / "scripts/tests/conftest.py").write_text("from )")
+    assert load() is None
+
+
+def test_child_pytest_catalogue_holds_directory_names_and_refuses_unaccounted_reads(tree, store):
+    with (tree / ck.REGISTRY_PATH).open("a") as out:
+        out.write(f'inputs = ["{HELPER}"]\n')
+    registry = ck.load(tree, {}, declared=lambda *_: DECLARED)
+    subject = registry.find(CAT)
+    report = dict(always_rerun=["repo-wide-listing"], files={HELPER: "sha256:d"}, listings={".": "digest"})
+    assert subject.permits_trace(report)
+    assert not subject.permits_trace(dict(report, files={"permissions/global.json": "sha256:1"}))
+    assert not subject.permits_trace(dict(report, listings={"unknown": "digest"}))
+    assert not subject.permits_trace(dict(report, always_rerun=["git-repo"]))
+    assert not subject.permits_trace(dict(report, always_rerun=["tracer-error"]))
+    resolve = rs.tree_resolver(tree)
+    store.put(CAND, environment(), {CAT: []}, registry=registry, clean_tree=resolve)
+    assert CAT in store.lookup([CAT], environment(), resolve, registry)
+    (tree / "pytest.ini").touch()
+    assert CAT not in store.lookup([CAT], environment(), resolve, registry)
+
+
 @pytest.fixture
 def store(tmp_path):
     with rs.ResultStore(tmp_path / "s" / "results.sqlite") as opened:

@@ -46,8 +46,8 @@ Exit code is NATURAL. It is zero iff all three of these hold:
 The plan's negative_control field supplies the `!` inversion; this
 script's own exit code is never inverted here.
 
-Wall-clock: one subject's pytest run measured at ~4.0 s on 2026-09-30, so
-the forty-four subjects take ~2.9 min.
+Prepare the case files once. Each subject still gets a fresh interpreter, both
+of its own sources, a fresh report and all forty-two case outcomes.
 """
 from __future__ import annotations
 
@@ -628,7 +628,7 @@ def _ordered(cases: Iterable[str]) -> list[str]:
     return sorted(cases, key=lambda case_id: (FAMILIES.index(_family(case_id)), int(case_id[2:])))
 
 
-def _build_tree(subject_dir: Path, module_source: str, sweep_source: Optional[str]) -> Path:
+def _prepare_cases(subject_dir: Path) -> Path:
     """Lays out a repo-shaped tree -- scripts/spawn-specialist.py plus every
     real scripts/tests/test_*.py, conftest.py and the sweep script -- and
     returns its tests directory. The whole tests directory is copied, not
@@ -636,14 +636,19 @@ def _build_tree(subject_dir: Path, module_source: str, sweep_source: Optional[st
     list against the tree it sits in."""
     tests_dir = subject_dir / "scripts" / "tests"
     tests_dir.mkdir(parents=True)
-    (subject_dir / MODULE_RELPATH).write_text(module_source)
     for source_file in [TESTS_DIR / "conftest.py", *TESTS_DIR.glob("test_*.py")]:
         shutil.copyfile(source_file, tests_dir / source_file.name)
-    if sweep_source is not None:
-        sweep = subject_dir / SWEEP_RELPATH
+    return tests_dir
+
+
+def _install_subject(subject_dir: Path, module_source: str, sweep_source: Optional[str]) -> None:
+    (subject_dir / MODULE_RELPATH).write_text(module_source)
+    sweep = subject_dir / SWEEP_RELPATH
+    if sweep_source is None:
+        sweep.unlink(missing_ok=True)
+    else:
         sweep.write_text(sweep_source)
         sweep.chmod(0o755)
-    return tests_dir
 
 
 def _run_subject(tests_dir: Path) -> dict[str, tuple[int, Optional[str]]]:
@@ -651,20 +656,26 @@ def _run_subject(tests_dir: Path) -> dict[str, tuple[int, Optional[str]]]:
     returns, per case id, (collection count, outcome) where outcome is
     "passed"/"failed"/"error"/"skipped"/None (never collected)."""
     report_path = tests_dir.parent.parent / "report.xml"
-    env = dict(os.environ)
+    report_path.unlink(missing_ok=True)
+    # No stale bytecode across same-size edits in a single clock tick.
+    env = dict(os.environ, PYTHONDONTWRITEBYTECODE="1", PYTEST_DISABLE_PLUGIN_AUTOLOAD="1")
+    env.pop("PYTEST_ADDOPTS", None)
     path_parts = [str(SCRIPTS_DIR), str(TESTS_DIR)]
     existing = env.get("PYTHONPATH")
     if existing:
         path_parts.append(existing)
     env["PYTHONPATH"] = os.pathsep.join(path_parts)
 
-    subprocess.run(
+    result = subprocess.run(
         [
-            sys.executable, "-m", "pytest", "-q", "--tb=no", "-k", " or ".join(CASE_FUNCS.values()),
+            sys.executable, "-m", "pytest", "-q", "--tb=no", "-p", "no:cacheprovider",
+            "-k", " or ".join(CASE_FUNCS.values()),
             f"--junitxml={report_path}", *(str(tests_dir / name) for name in CASE_FILES),
         ],
-        cwd=str(tests_dir.parent.parent), env=env, capture_output=True, text=True,
+        cwd=str(tests_dir.parent.parent), env=env, capture_output=True, text=True, timeout=300,
     )
+    if result.returncode not in (0, 1) or not report_path.is_file():
+        raise RuntimeError(f"subject failed to run (exit {result.returncode}): {result.stdout[-800:]} {result.stderr[-500:]}")
 
     func_to_case = {func: case_id for case_id, func in CASE_FUNCS.items()}
     counts: dict[str, int] = {}
@@ -685,6 +696,8 @@ def _run_subject(tests_dir: Path) -> dict[str, tuple[int, Optional[str]]]:
             else:
                 status[case_id] = "passed"
 
+    if result.returncode != int("failed" in status.values()):
+        raise RuntimeError("subject exit code does not agree with its case failures")
     return {cid: (counts.get(cid, 0), status.get(cid)) for cid in ALL_CASES}
 
 
@@ -707,6 +720,7 @@ def main() -> int:
     scratch_root = Path(tempfile.mkdtemp(prefix="gc-mutation-control-"))
     try:
         fixed = {"module": FIXED_MODULE.read_text(), "sweep": FIXED_SWEEP.read_text()}
+        tests_dir = _prepare_cases(scratch_root)
 
         for name, target, builder, required in SUBJECTS:
             union |= required
@@ -718,7 +732,7 @@ def main() -> int:
                 lines.append(f"{name} [FAIL]: {exc}")
                 continue
 
-            tests_dir = _build_tree(scratch_root / name, sources["module"], sources["sweep"])
+            _install_subject(scratch_root, sources["module"], sources["sweep"])
             outcomes = _run_subject(tests_dir)
 
             missing_red = [c for c in _ordered(required) if not _reddened(outcomes[c])]
@@ -729,7 +743,8 @@ def main() -> int:
             else:
                 outside_ok = not not_green
 
-            subject_ok = not missing_red and outside_ok
+            all_ran = all(_greened(outcome) or _reddened(outcome) for outcome in outcomes.values())
+            subject_ok = not missing_red and outside_ok and all_ran
             ok = ok and subject_ok
 
             detail = ", ".join(
@@ -738,6 +753,8 @@ def main() -> int:
             reddened = _ordered(c for c in ALL_CASES if _reddened(outcomes[c]))
             status_word = "OK" if subject_ok else "FAIL"
             extra = ""
+            if not all_ran:
+                extra += " incomplete_case_matrix"
             if missing_red:
                 extra += f" missing_red={missing_red}"
             if not outside_ok:

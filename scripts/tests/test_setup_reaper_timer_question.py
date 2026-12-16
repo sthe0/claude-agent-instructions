@@ -64,7 +64,7 @@ class Case:
             + ("reaper_timer_have_tty() { return 0; }\n" if tty else "")
             + f'offer_reaper_timer "{flag}"\necho "returned=$?"\n'
         )
-        return subprocess.run(["bash", "-c", script], input=reply, capture_output=True, text=True)
+        return subprocess.run(["bash", "-c", script], cwd=self.root, input=reply, capture_output=True, text=True)
 
     def install_calls(self) -> list[str]:
         if not self.calls.exists():

@@ -12,6 +12,7 @@ import fnmatch
 import importlib
 import sys
 import tomllib
+from functools import lru_cache
 from pathlib import Path
 
 import pytest
@@ -30,9 +31,14 @@ def module_of(entry: dict):
     return importlib.import_module(Path(entry["module"]).stem)
 
 
+@lru_cache(maxsize=128)
+def _definitions(source: str) -> frozenset[str]:
+    return frozenset(n.name for n in ast.walk(ast.parse(source))
+                     if isinstance(n, (ast.FunctionDef, ast.AsyncFunctionDef)))
+
+
 def defined_in(file: Path, name: str) -> bool:
-    return any(isinstance(n, (ast.FunctionDef, ast.AsyncFunctionDef)) and n.name == name
-               for n in ast.walk(ast.parse(file.read_text(encoding="utf-8"))))
+    return name in _definitions(file.read_text(encoding="utf-8"))
 
 
 @pytest.fixture(scope="module")
@@ -79,9 +85,7 @@ EXEMPT = {
     "resource_grant_mutation_control.py": "runs its own mutants and does not report rewritten files or killing tests",
     "telemetry_mutation_control.py": "runs its own mutants and does not report rewritten files or killing tests",
     "claude_recover_mutants.py": "a mutant list read by its test, not a catalogue module with a control",
-    "order_agreement_mutants.py": "a mutant list read by its test, not a catalogue module with a control",
     "presentation_mutants.py": "a mutant list read by its control module (presentation_mutation_control.py), not a catalogue module with a control",
-    "plan_dashboard_mutations.py": "a mutant list read by its test, not a catalogue module with a control",
     "time_profile_mutants.py": "a mutant list read by its test, not a catalogue module with a control",
     "test_claude_recover_mutants.py": "an in-suite test file",
     "test_shell_tokens_mutations.py": "an in-suite test file",
@@ -108,6 +112,7 @@ def test_the_set_is_the_declared_files_and_no_more(entry, registry):
     subject = next(s for s in registry.subjects if s.name == entry["name"])
     module = module_of(entry)
     assert subject.rewritten == set(module.rewritten_files())
+    assert set(entry.get("inputs", [])) <= subject.paths
     assert subject.paths == (subject.rewritten | subject.module_closure | subject.named_closure | subject.literal)
     assert {entry["module"], *(t.partition("::")[0] for t in entry["tests"]),
             *(t.partition("::")[0] for t in module.named_tests())} <= subject.paths

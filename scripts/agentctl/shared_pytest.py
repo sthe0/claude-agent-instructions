@@ -35,8 +35,8 @@ class Selection:
     files: tuple[str, ...]
 
 
-def selection(command: str) -> Selection | None:
-    """Reject wrappers, assignments, redirections, globbing and anything with side effects."""
+def selection(command: str, *, syntax_only: bool = False) -> Selection | None:
+    """Only use syntax_only to draft declarations, never to substitute an execution."""
     if not re.fullmatch(r"[a-zA-Z0-9_./: ='-]+", command):
         return None
     try:
@@ -44,13 +44,14 @@ def selection(command: str) -> Selection | None:
     except ValueError:
         return None
     if args[:1] == ["pytest"]:
-        if shutil.which("pytest") != str(Path(sys.executable).with_name("pytest")):
+        if not syntax_only and shutil.which("pytest") != str(Path(sys.executable).with_name("pytest")):
             return None
         args = args[1:]
     elif args[:1] in (["python"], ["python3"]) and args[1:3] == ["-m", "pytest"]:
-        python = shutil.which(args[0])
-        if not python or Path(python).parent != Path(sys.executable).parent or not os.path.samefile(python, sys.executable):
-            return None
+        if not syntax_only:
+            python = shutil.which(args[0])
+            if not python or Path(python).parent != Path(sys.executable).parent or not os.path.samefile(python, sys.executable):
+                return None
         args = args[3:]
     else:
         return None

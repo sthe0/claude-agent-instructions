@@ -32,23 +32,24 @@ def _no_cdpath(monkeypatch):
 
 
 @pytest.fixture(autouse=True)
-def _clean_user_git_config(monkeypatch):
+def _clean_user_git_config(monkeypatch, tmp_path):
     """The resolver reads the effective git config for a push; the tester's own `push.default` or
     `remote.<r>.push` must not decide a test."""
     monkeypatch.setenv("GIT_CONFIG_GLOBAL", os.devnull)
     monkeypatch.setenv("GIT_CONFIG_NOSYSTEM", "1")
+    monkeypatch.chdir(tmp_path)
 
 
 def _git(path, *args):
     subprocess.run(
-        ["git", "-C", str(path), "-c", "user.name=t", "-c", "user.email=t@example.invalid", *args],
-        check=True, capture_output=True,
+        ["git", "-c", "user.name=t", "-c", "user.email=t@example.invalid", *args],
+        cwd=path, check=True, capture_output=True,
     )
 
 
 def _init_repo(path: Path, branch: str) -> Path:
     path.mkdir(parents=True)
-    subprocess.run(["git", "init", "-q", "-b", branch, str(path)], check=True, capture_output=True)
+    subprocess.run(["git", "init", "-q", "-b", branch], cwd=path, check=True, capture_output=True)
     _git(path, "commit", "-q", "--allow-empty", "-m", "init")
     return path
 
@@ -79,7 +80,8 @@ def build_world(tmp: Path) -> dict:
 
 
 def _remote_refs(bare: Path) -> list[str]:
-    out = subprocess.run(["git", "-C", str(bare), "for-each-ref", "--format=%(refname)"], check=True, capture_output=True, text=True)
+    out = subprocess.run(["git", "for-each-ref", "--format=%(refname)"], cwd=bare,
+                         check=True, capture_output=True, text=True)
     return out.stdout.split()
 
 
@@ -88,7 +90,7 @@ def _push_repo(tmp_path: Path) -> tuple[Path, Path]:
     and a bare `origin` that already holds `refs/heads/main`; it is not the shared world, so a test may
     push, commit and rewrite its config freely."""
     bare = tmp_path / "origin.git"
-    subprocess.run(["git", "init", "-q", "--bare", str(bare)], check=True, capture_output=True)
+    subprocess.run(["git", "init", "-q", "--bare", str(bare)], cwd=tmp_path, check=True, capture_output=True)
     venue = _init_repo(tmp_path / "private", "feature")
     _git(venue, "remote", "add", "origin", str(bare))
     _git(venue, "push", "-q", "origin", "feature:refs/heads/main")

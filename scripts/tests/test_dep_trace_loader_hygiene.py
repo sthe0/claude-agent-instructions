@@ -45,7 +45,14 @@ def _record_for(records: dict[str, dict], name: str) -> dict | None:
 def test_loaders_do_not_widen_unrelated_tests(tmp_path):
     root = tmp_path / "core"
     scripts = root / "scripts"
-    shutil.copytree(SCRIPTS, scripts, ignore=shutil.ignore_patterns("__pycache__", "test_*.py", ".pytest_cache"))
+    def ignore(directory, names):
+        # lib/test_slots.py is a production import of the final-check scheduler.
+        omit = {"__pycache__", ".pytest_cache"}
+        if Path(directory) == SCRIPTS / "tests":
+            omit.update(n for n in names if n.startswith("test_") and n.endswith(".py"))
+        return omit
+
+    shutil.copytree(SCRIPTS, scripts, ignore=ignore)
     tests = scripts / "tests"
     (tests / "hygiene_dyn.py").write_text(DYN_MODULE)
     for name, body in (("test_hygiene_a.py", TEST_A), ("test_hygiene_b.py", TEST_B), ("test_hygiene_c.py", TEST_C)):

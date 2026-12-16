@@ -153,6 +153,11 @@ def configured(config_path: str | Path | None = None, env: dict[str, str] | None
         rows = parse_config_md(Path(config_path) if config_path else None)
     except (ImportError, OSError):
         rows = {}
+    return limits_from_rows(rows, environ)
+
+
+def limits_from_rows(rows: dict, environ: dict) -> Limits:
+    """Apply the CPU budget without loading any modules from a candidate checkout."""
     raw_dir = environ.get(DIR_ENV) or rows.get(DIR_KEY) or DEFAULT_DIR
     cpus = available_cpus()
     total = min(cpus, _positive(rows.get(TOTAL_KEY), max(1, 2 * cpus // 3)))

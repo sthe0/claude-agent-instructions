@@ -9,6 +9,7 @@ check whose venue tree cannot be identified is never cached or grouped.
 from __future__ import annotations
 
 import hashlib
+import json
 import math
 import os
 import re
@@ -57,6 +58,7 @@ class CheckSpec:
     reads: list[str] | None = None
     tree_sha: str | None = None
     outcome_base_tree: str | None = None
+    verified_data: frozenset[str] | None = None
 
     @property
     def key(self) -> str | None:
@@ -108,6 +110,8 @@ def _serves(entry: object, spec: CheckSpec) -> bool:
     declares the very `verify_reads` it was narrowed under."""
     if not isinstance(entry, dict) or not entry.get("derived"):
         return True
+    if "data_rule" in entry and entry["data_rule"] not in (spec.verified_data or ()):
+        return False
     return spec.reads is not None and entry.get("reads") == spec.reads
 
 
@@ -118,7 +122,7 @@ def definition_key(venue: str, command: str, expected_exit: int) -> str:
 def store_green(
     cache: dict, key: str, *, at: float, label: str,
     tree: str | None = None, definition: str | None = None, derived: bool = False,
-    reads: list[str] | None = None,
+    reads: list[str] | None = None, data_rule: str = "",
 ) -> None:
     held = cache.get(key)
     if derived and isinstance(held, dict) and not held.get("derived"):
@@ -130,6 +134,8 @@ def store_green(
     if derived:
         entry["derived"] = True
         entry["reads"] = list(reads) if reads is not None else None
+        if data_rule:
+            entry["data_rule"] = data_rule
     cache[key] = entry
     if len(cache) > CACHE_MAX_ENTRIES:
         oldest = sorted(cache, key=lambda k: cache[k].get("at", 0.0))
@@ -141,6 +147,42 @@ NARROWED = "narrowed"
 REFUSED = "narrow_refused:"
 ALLOWLIST_ROOTS = ("docs/", "memory-global/")
 ALLOWLIST_SUFFIX = ".md"
+DATA_ENV = "AGENTCTL_VERIFY_READS_DATA"
+DATA_SHADOW = REFUSED + "data_shadow:"
+DATA_HIT = NARROWED + ":data:"
+
+
+def verified_data_rules(history) -> frozenset[str] | None:
+    """Default to a real run. A failed prediction vetoes this extension for the session."""
+    mode = os.environ.get(DATA_ENV, "shadow")
+    if mode not in ("shadow", "verified"):
+        return None
+    passed = set()
+    for event in history:
+        if event.get("event") != "verify_final_check":
+            continue
+        reason = event.get("reason") or ""
+        if not isinstance(reason, str) or not reason.startswith(DATA_SHADOW):
+            continue
+        if event.get("exit") != 0:
+            return None
+        passed.add(reason[len(DATA_SHADOW):])
+    return frozenset(passed if mode == "verified" else ())
+
+
+def _data_rule(spec: CheckSpec, changed: list[str]) -> str:
+    """Probe only named test files with reviewed inputs, for the same set of documentation files."""
+    if spec.verified_data is None or not spec.reads or spec.expected_exit != 0:
+        return ""
+    if not all(allowlisted(p) or re.fullmatch(
+            r"(?:docs|memory-global)/(?:[A-Za-z0-9_-]+/)*[A-Za-z0-9_-][A-Za-z0-9_.-]*\.(?:json|jsonl|tsv|toml)", p)
+            for p in changed):
+        return ""
+    from .shared_pytest import selection
+    selected = selection(spec.command, syntax_only=True)
+    if not selected or not all(reads_match(f, spec.reads) for f in selected.files):
+        return ""
+    return hashlib.sha256(json.dumps([spec.definition, spec.reads, sorted(changed)]).encode()).hexdigest()
 
 
 def allowlisted(path: str) -> bool:
@@ -307,12 +349,19 @@ def narrow(spec: CheckSpec, cache: Mapping[str, dict], probe: TreeProbe) -> tupl
     changed = probe.changed_paths(base, spec.tree_sha)
     if changed is None:
         return False, REFUSED + "git_failed"
+    rule = ""
     if not all(allowlisted(p) for p in changed):
-        return False, REFUSED + "path_outside_allowlist"
+        rule = _data_rule(spec, changed)
+        if not rule:
+            return False, REFUSED + "path_outside_allowlist"
     if any(reads_match(p, spec.reads) for p in changed):
         return False, REFUSED + "path_in_verify_reads"
     if any(names_path(spec.command, p) for p in changed):
         return False, REFUSED + "path_named_in_command"
+    if rule:
+        if rule in spec.verified_data:
+            return True, DATA_HIT + rule
+        return False, DATA_SHADOW + rule
     return True, f"{NARROWED}: {len(changed)} docs path(s) changed since an earlier green"
 
 

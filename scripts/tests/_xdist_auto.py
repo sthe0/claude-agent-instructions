@@ -40,6 +40,7 @@ _MODE_FLAGS = (
 )
 
 _FANNED_OUT = "_xdist_auto_workers"
+ADAPTIVE_SLOTS = True  # the optional venv plugin can defer to this checkout
 
 
 def _is_dist_flag(arg: str) -> bool:

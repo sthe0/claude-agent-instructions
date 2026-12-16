@@ -983,8 +983,7 @@ def plan_reuse(repo: Path, root: Path, env: dict[str, str], scripts: Path, *,
             return digests[(kind, file)]
 
         for subject in registry.subjects:
-            for file in subject.paths:
-                recording(catalogue_key.FILE, file)
+            catalogue_key.narrow(subject, recording)
         with result_store.ResultStore(path) as store:
             ids = store.in_files(check_files) if check_files else store.test_ids()
             hits = store.lookup(ids, environment, recording, registry, catalogue_key.max_age_s())
@@ -1058,7 +1057,8 @@ def settle_reuse(plan: ReusePlan, sha: str, run: SuiteRun) -> SuiteRun:
             # tests it collected, so only their records are loaded.
             records = _dep_tracer_records(plan.tracer_dir, want=collected)
             ran = [i for i in collected if i in records]
-            always_ids = {i for i in ran if records[i]["always_rerun"] and plan.registry.find(i) is None}
+            declined = {i for i in ran if (s := plan.registry.find(i)) and not s.permits_trace(records[i])}
+            always_ids = declined | {i for i in ran if records[i]["always_rerun"] and plan.registry.find(i) is None}
             always = len(always_ids)
             for i in always_ids:
                 reasons.update(records[i]["always_rerun"])
@@ -1070,8 +1070,8 @@ def settle_reuse(plan: ReusePlan, sha: str, run: SuiteRun) -> SuiteRun:
                 if subject is None:
                     return True
                 if subject.name not in unchanged:
-                    unchanged[subject.name] = all(
-                        plan.digests.get((catalogue_key.FILE, p)) == after(catalogue_key.FILE, p) for p in subject.paths)
+                    unchanged[subject.name] = all(plan.digests.get((kind, path)) == value
+                                                  for kind, path, value in catalogue_key.narrow(subject, after))
                 return unchanged[subject.name]
 
             passing = {i: result_store.deps_of(records[i]) for i in ran
@@ -1080,6 +1080,8 @@ def settle_reuse(plan: ReusePlan, sha: str, run: SuiteRun) -> SuiteRun:
             with result_store.ResultStore(plan.store) as store:
                 if plan.selected:
                     store.forget(set(collected) - set(passing))
+                elif declined:
+                    store.forget(declined)
                 stored = store.put(sha, plan.environment, passing, registry=plan.registry,
                                    durations=junit_durations(run.junit_path, passing),
                                    clean_tree=lambda kind, file: plan.digests[(kind, file)])
