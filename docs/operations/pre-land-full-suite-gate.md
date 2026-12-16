@@ -57,6 +57,28 @@ The runner exits 125 when it itself fails (namespaces refused, a mount refused, 
 
 **Where the namespaces are unavailable the gate does not stop: it runs unhidden, and says so.** It prints `NOT HERMETIC: <reason>` on stderr when the run starts, writes `hermetic: false` and `hermetic_reason` into the record, and `suite-gate.py run` and `check` end the decision line with `[NOT HERMETIC: <reason>]` (`SUITE: ADMITTED (PASS) [NOT HERMETIC: …]`). Read such a PASS as the weaker, pre-isolation verdict: tests that read the live repository ran against it. `scripts/tests/gate_speedup_control.py hermetic-run` never accepts a non-hermetic run.
 
+## Selected pytest checks in agentctl
+
+For plain file checks in this repository, `record-result` and `verify-final`
+default to `AGENTCTL_SHARED_PYTEST=shadow`. A read-only lookup in the gate store
+predicts passes. The original command still runs. When pytest produces a report,
+`stage_pytest_reuse` and the `pytest_reuse` field of `verify_final_check` record
+counts for collected tests, predictions and discrepancies. A discrepancy creates
+`suite-gate/selected-reuse.blocked` under the common Git directory. Inspect the
+failure before removing that marker. Set the variable to `off` to skip this mechanism.
+
+Opting into `AGENTCTL_SHARED_PYTEST=isolated` runs eligible file checks on the
+clean commit in the gate sandbox with a restricted environment and all slow
+tests enabled. Each worker collects its own current selection, including `-k`
+and parameters. A genuinely empty selection retains exit 5. Only successful
+tests with complete traces can populate `suite-gate/results/checks`. This store
+is separate from the landing gate. Its key includes the execution environment
+and current dependency digests. The same selection on the same commit waits for
+its predecessor, then checks the checkout and store again. A killed holder
+releases the lock. Dirty trees, unavailable isolation, required output files,
+negative controls, compound shell commands and unsupported options take the
+ordinary command path. The gate's serial failure confirmations always run fresh.
+
 ## What is exempt
 
 A landing that changes only `.md` files under `memory-global/` or `docs/` is exempt (the memory/docs-only case): such files cannot fail a test. The decision reads git's own path list over the whole range, counts both sides of a rename and every deletion, and treats an empty change list as required. It cannot be requested. A repository without `scripts/suite-gate.py` in either the tip or the candidate tree is not gated at all.

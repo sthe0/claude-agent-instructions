@@ -128,6 +128,7 @@
 "scripts/agentctl/render.py" = { disposition = "not-canon", category = "not-canon", reason = "plan render directory in the agentctl state dir, built in a temp dir then swapped" }
 "scripts/agentctl/segment_resolver.py" = { disposition = "not-canon", category = "not-canon", reason = "parser that classifies the effect of a command string, naming git write subcommands as data; writes no file" }
 "scripts/agentctl/store.py" = { disposition = "not-canon", category = "not-canon", reason = "session state JSON in the agentctl state dir" }
+"scripts/agentctl/shared_pytest.py" = { disposition = "not-canon", category = "not-canon", reason = "keeps temporary reports in a scratch directory and writes the discrepancy marker and check locks under the git common dir" }
 "scripts/agentctl/task_accumulator.py" = { disposition = "not-canon", category = "not-canon", reason = "per-task accumulator files in the agentctl state dir" }
 "scripts/agentctl/workspace_cleanup.py" = { disposition = "not-canon", category = "not-canon", reason = "registry records in the agentctl state dir; removes only registered, clean, landed linked worktrees, mounts and scratch, never a protected root (the canonical checkout included)" }
 "scripts/cap-run.sh" = { disposition = "not-canon", category = "not-canon", reason = "runs a command under ulimit/timeout; its only `>` is a usage message to stderr" }

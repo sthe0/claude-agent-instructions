@@ -63,6 +63,36 @@ def test_pass_is_reused_while_nothing_it_depends_on_changed(store, tree):
     assert found[T1].candidate_sha == CAND
 
 
+def test_prepared_key_is_byte_compatible_with_old_rows(tree):
+    name = T1 + '["ü\\\\",試験]'
+    for deps in ([], deps_in(tree)[::-1], [(rs.FILE, 'a,"\\x', "test")]):
+        assert rs.compute_key(name, deps, environment()) == rs._sha(
+            ["result", name, sorted(deps), environment().digest])
+
+
+def test_equal_blobs_share_validation_and_never_share_a_verdict(store, tree, monkeypatch):
+    deps = deps_in(tree)
+    store.put(CAND, environment(), {T1: deps, T2: deps})
+    store._db.execute("UPDATE result SET key=? WHERE test_id=?", (rs.compute_key(T1, deps, environment()), T2))
+    inflate = zlib.decompress
+    decoded = []
+
+    def count(blob):
+        decoded.append(1)
+        return inflate(blob)
+
+    monkeypatch.setattr(rs.zlib, "decompress", count)
+    assert set(hits(store, tree, (T1, T2))) == {T1}
+    assert len(decoded) == 1
+    monkeypatch.setattr(rs, "LOOKUP_CACHE_BYTES", 0)
+    assert set(hits(store, tree, (T1, T2))) == {T1}
+    assert len(decoded) == 3
+    visited = []
+    assert store.lookup([T1, T2], environment(), lambda k, p: visited.append(p) or "changed") == {}
+    assert visited == ["lib/a.py"] and len(decoded) == 4
+    assert set(hits(store, tree, (T1, T2))) == {T1}
+
+
 def test_test_without_a_stored_pass_is_not_a_hit(store, tree):
     store.put(CAND, environment(), {T1: deps_in(tree)})
     assert T2 not in hits(store, tree, (T1, T2))

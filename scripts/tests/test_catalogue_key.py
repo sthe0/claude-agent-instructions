@@ -57,6 +57,23 @@ def registry(tree):
     return ck.load(tree, {}, declared=lambda core, module: DECLARED)
 
 
+def test_source_summaries_are_shared_only_within_one_registry(tree, monkeypatch):
+    calls = []
+    parse = ck._tree_of
+
+    def counted(core, rel):
+        calls.append(rel)
+        return parse(core, rel)
+
+    monkeypatch.setattr(ck, "_tree_of", counted)
+    declared = lambda *_: ([REWRITTEN], [NAMED, NAMED])
+    assert HELPER in ck.load(tree, declared=declared).find(CAT).paths
+    assert len(calls) == len(set(calls))
+    (tree / MODULE).write_text("from lib import target\n")
+    assert HELPER not in ck.load(tree, declared=declared).find(CAT).paths
+    assert calls.count(MODULE) == 2
+
+
 @pytest.fixture
 def store(tmp_path):
     with rs.ResultStore(tmp_path / "s" / "results.sqlite") as opened:

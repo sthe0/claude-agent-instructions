@@ -157,18 +157,7 @@ def _import_targets(core: Path, importer: str, tree: ast.AST) -> set[str]:
 
 def import_closure(core: str | Path, start: str) -> frozenset[str]:
     """``start`` and every repository file reachable from it by a static ``import`` (dynamic imports are not followed)."""
-    core = Path(core)
-    seen: set[str] = set()
-    queue = [start]
-    while queue:
-        rel = queue.pop()
-        if rel in seen:
-            continue
-        seen.add(rel)
-        tree = _tree_of(core, rel)
-        if tree is not None:
-            queue.extend(_import_targets(core, rel, tree) - seen)
-    return frozenset(seen)
+    return _SourceGraph(Path(core)).closure(start)
 
 
 def _declared(core: Path, module: str) -> tuple[list[str], list[str]] | None:
@@ -194,48 +183,99 @@ def _tree_of(core: Path, rel: str) -> ast.AST | None:
         return None
 
 
-def _defines(tree: ast.AST, name: str) -> bool:
-    return any(isinstance(n, (ast.FunctionDef, ast.AsyncFunctionDef)) and n.name == name for n in ast.walk(tree))
+@dataclasses.dataclass
+class _Source:
+    imports: set[str]
+    functions: set[str]
+    strings: set[str]
 
 
-def literal_files(core: Path, sources: Iterable[str]) -> frozenset[str]:
-    """Repository files that string constants in ``sources`` name: relative to the repository root or to the
-    source's own directory; regular files only (a directory is not a dependency), inside the repository.
-    A named ``.py`` file brings its import closure. Git's own files are not repository content: any git
-    command the run makes rewrites ``.git/index``, and a set holding it would never be stored."""
-    found: set[str] = set()
-    for rel in sources:
-        tree = _tree_of(core, rel)
-        if tree is None:
-            continue
-        for node in ast.walk(tree):
-            if not (isinstance(node, ast.Constant) and isinstance(node.value, str)):
-                continue
-            text = node.value.strip()
-            if not text or "\n" in text or len(text) > MAX_LITERAL_CHARS or text.startswith("/"):
-                continue
-            for base in ("", Path(rel).parent.as_posix()):
+class _SourceGraph:
+    """One immutable candidate per load. Keep small summaries, release each AST immediately."""
+
+    def __init__(self, core: Path):
+        self.core = core
+        self.sources: dict[str, _Source | None] = {}
+        self.closures: dict[str, frozenset[str]] = {}
+        self.literals: dict[str, set[str]] = {}
+        self.files: dict[str, bool] = {}
+
+    def source(self, rel: str) -> _Source | None:
+        if rel not in self.sources:
+            tree = _tree_of(self.core, rel)
+            facts = None
+            if tree is not None:
+                facts = _Source(_import_targets(self.core, rel, tree), set(), set())
+                for node in ast.walk(tree):
+                    if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
+                        facts.functions.add(node.name)
+                    elif isinstance(node, ast.Constant) and isinstance(node.value, str):
+                        text = node.value.strip()
+                        if text and "\n" not in text and len(text) <= MAX_LITERAL_CHARS and not text.startswith("/"):
+                            facts.strings.add(text)
+            self.sources[rel] = facts
+        return self.sources[rel]
+
+    def closure(self, start: str) -> frozenset[str]:
+        if start not in self.closures:
+            seen: set[str] = set()
+            queue = [start]
+            while queue:
+                rel = queue.pop()
+                if rel in seen:
+                    continue
+                if rel in self.closures:
+                    seen.update(self.closures[rel])
+                    continue
+                seen.add(rel)
+                facts = self.source(rel)
+                if facts is not None:
+                    queue.extend(facts.imports - seen)
+            self.closures[start] = frozenset(seen)
+        return self.closures[start]
+
+    def _literal_paths(self, rel: str) -> set[str]:
+        found: set[str] = set()
+        facts = self.source(rel)
+        if facts is None:
+            return found
+        bases = ("", Path(rel).parent.as_posix())
+        for text in facts.strings:
+            for base in bases:
                 candidate = os.path.normpath(os.path.join(base, text))
                 if candidate.startswith("..") or Path(candidate).parts[:1] == (VCS_DIR,):
                     continue
-                try:
-                    if (core / candidate).is_file():
-                        found.add(Path(candidate).as_posix())
-                except (OSError, ValueError):
-                    continue
-    for rel in [f for f in found if f.endswith(".py")]:
-        found |= import_closure(core, rel)
-    return frozenset(found)
+                if candidate not in self.files:
+                    try:
+                        self.files[candidate] = (self.core / candidate).is_file()
+                    except (OSError, ValueError):
+                        self.files[candidate] = False
+                if self.files[candidate]:
+                    found.add(Path(candidate).as_posix())
+        return found
+
+    def literal_files(self, sources: Iterable[str]) -> frozenset[str]:
+        found: set[str] = set()
+        for rel in sources:
+            if rel not in self.literals:
+                self.literals[rel] = self._literal_paths(rel)
+            found.update(self.literals[rel])
+        for rel in [f for f in found if f.endswith(".py")]:
+            found.update(self.closure(rel))
+        return frozenset(found)
+
+    def named_scannable(self, named: Sequence[str]) -> bool:
+        for test_id in named:
+            file, _, rest = test_id.partition("::")
+            facts = self.source(file)
+            if facts is None or not rest or rest.split("::")[-1].split("[")[0] not in facts.functions:
+                return False
+        return True
 
 
-def _named_scannable(core: Path, named: Sequence[str]) -> bool:
-    """Every named test is defined, by the last part of its id, in a test file that parses."""
-    for test_id in named:
-        file, _, rest = test_id.partition("::")
-        tree = _tree_of(core, file)
-        if tree is None or not rest or not _defines(tree, rest.split("::")[-1].split("[")[0]):
-            return False
-    return True
+def literal_files(core: Path, sources: Iterable[str]) -> frozenset[str]:
+    """Literal repository files relative to the source or root, plus Python import closures."""
+    return _SourceGraph(core).literal_files(sources)
 
 
 def load(core_root: str | Path, env: Mapping[str, str] | None = None,
@@ -248,6 +288,7 @@ def load(core_root: str | Path, env: Mapping[str, str] | None = None,
     except (OSError, tomllib.TOMLDecodeError):
         return Registry((), excluded)
     subjects = []
+    graph = _SourceGraph(core)
     for entry in entries:
         try:
             module, tests = str(entry["module"]), tuple(str(t) for t in entry["tests"])
@@ -260,11 +301,11 @@ def load(core_root: str | Path, env: Mapping[str, str] | None = None,
         rewritten, named = reported
         test_files = {t.partition("::")[0] for t in tests}
         named_files = {t.partition("::")[0] for t in named}
-        if not named or not _named_scannable(core, named) or any(_tree_of(core, f) is None for f in test_files):
+        if not named or not graph.named_scannable(named) or any(graph.source(f) is None for f in test_files):
             continue
-        module_closure = import_closure(core, module)
-        named_closure = frozenset().union(*(import_closure(core, f) for f in test_files | named_files))
-        literal = literal_files(core, module_closure | named_closure)
+        module_closure = graph.closure(module)
+        named_closure = frozenset().union(*(graph.closure(f) for f in test_files | named_files))
+        literal = graph.literal_files(module_closure | named_closure)
         paths = ({module, *rewritten} | module_closure | named_closure | literal) - {excluded}
         subjects.append(Subject(name, tests, frozenset(paths), tuple(sorted(named)),
                                 frozenset(rewritten) - {excluded}, module_closure - {excluded},

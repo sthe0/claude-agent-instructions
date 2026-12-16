@@ -42,7 +42,7 @@ import json
 import os
 import shlex
 import subprocess
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from pathlib import Path
 from lib import ask_evidence, host_stamp, opencode_cost, transcript_turns
 from lib.runtime_models import HOST_OPENCODE
@@ -351,6 +351,8 @@ class _FinalEntry:
     ok: bool = True
     error: str = ""
     log_note: str = ""
+    pytest_stats: dict = field(default_factory=dict)
+    has_control: bool = False
 
     def failure(self) -> str:
         if self.spec is None:
@@ -379,6 +381,7 @@ def _log_final_events(
         state.log(
             "verify_final_check", check=e.check_id, venue=e.venue, decision=e.decision,
             reason=e.reason, duration_s=round(e.duration_s, 3), exit=e.exit_code,
+            **({"pytest_reuse": e.pytest_stats} if e.pytest_stats else {}),
         )
     state.log(
         "verify_final_run", outcome=outcome, duration_s=round(time.monotonic() - started, 3),
@@ -482,6 +485,7 @@ def _evaluate_final_checks_in(
         entries.append(_FinalEntry(
             check_id, cwd or str(REPO_ROOT), f"stage {stage.index}", cwd=cwd,
             fail_tail=f"({crit.verify_command})",
+            has_control=bool(crit.negative_control),
             spec=check_cache.CheckSpec(
                 check_id, crit.verify_command, crit.expected_exit, cwd or str(REPO_ROOT), tree_id,
                 cacheable=True, outcome_hit=_cached_check_hit(stage, identity),
@@ -528,7 +532,9 @@ def _evaluate_final_checks_in(
 
     def run_one(e: _FinalEntry):
         t0 = time.monotonic()
-        ok, result = _run_check(e.spec.command, e.spec.expected_exit, runner, cwd=e.cwd)
+        eligible = e.spec.cacheable and e.spec.key is not None and not e.has_control
+        ok, result = _run_check(e.spec.command, e.spec.expected_exit, runner, cwd=e.cwd,
+                                pytest_stats=e.pytest_stats if eligible else None)
         return ok, result.returncode, time.monotonic() - t0, "", result.stdout, result.stderr
 
     def raised(exc: Exception):

@@ -776,6 +776,38 @@ def test_the_lock_serialises_concurrent_holders(tmp_path):
     assert got.is_set()
 
 
+def test_waiter_sees_green_published_under_candidate_lock(world, monkeypatch):
+    from concurrent.futures import ThreadPoolExecutor
+
+    cand = world.code_commit()
+    runner = FakeRunner({cand: ()})
+    entering = threading.Event()
+    publish = threading.Event()
+    writing = shared.write_record
+
+    def paused(*args, **kwargs):
+        entering.set()
+        assert publish.wait(10)
+        return writing(*args, **kwargs)
+
+    monkeypatch.setattr(shared, "write_record", paused)
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        first = pool.submit(world.run, runner, cand, reuse=True)
+        assert entering.wait(10)
+        second = pool.submit(world.run, runner, cand, reuse=True)
+        try:
+            import fcntl
+            lock = shared.record_path(world.common, gate.RECORD_DIR, cand).with_suffix(".lock")
+            with lock.open("a+") as stream, pytest.raises(BlockingIOError):
+                fcntl.flock(stream, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        finally:
+            publish.set()
+        assert first.result().record == second.result().record
+    assert runner.shas() == [cand]
+    world.run(runner, cand, reuse=False, reuse_results=False)
+    assert runner.shas() == [cand, cand]
+
+
 # ── admission: binding, status, waiver ────────────────────────────────────
 
 def test_a_pass_record_bound_to_candidate_and_tip_is_admitted():
