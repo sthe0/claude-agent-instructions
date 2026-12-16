@@ -11,6 +11,7 @@ The result key of a registered test is taken over the declared set, never over w
   - the catalogue module and its static import closure,
   - the in-suite test files and the files of the tests the module names (``named_tests()``), with their
     static import closure,
+  - pytest configuration and the static import closure of the shared conftest files,
   - the repository files any of those files names by a literal path (string constants of their syntax trees),
   - for child pytest, discovery listings and package and virtual environment markers.
 
@@ -348,6 +349,13 @@ def load(core_root: str | Path, env: Mapping[str, str] | None = None,
         return Registry((), excluded)
     subjects = []
     graph = _SourceGraph(core)
+    # Pytest loads these even when a test never imports them. Recompute the set
+    # per tree so adding or removing a configuration file also changes the key.
+    pytest_files = {(Path(d) / f).as_posix() for d in PYTEST_DIRS for f in PYTEST_CONFIGS
+                    if (core / d / f).is_file()}
+    fixtures = {p for p in pytest_files if Path(p).name == "conftest.py"}
+    if any(graph.source(p) is None for p in fixtures):
+        return Registry((), excluded)
     for entry in entries:
         try:
             module, tests = str(entry["module"]), tuple(str(t) for t in entry["tests"])
@@ -370,17 +378,14 @@ def load(core_root: str | Path, env: Mapping[str, str] | None = None,
         if not named or not graph.named_scannable(named) or any(graph.source(f) is None for f in test_files):
             continue
         module_closure = graph.closure(module)
-        named_closure = frozenset().union(*(graph.closure(f) for f in test_files | named_files))
+        named_closure = frozenset().union(*(graph.closure(f) for f in test_files | named_files | fixtures))
         if inputs:
             # Child pytest plugins, scripts loaded by filename and their imports.
             extra = {p for p in [*inputs, *rewritten] if p.endswith(".py")}
             if any(graph.source(p) is None for p in extra):
                 continue
             named_closure = named_closure.union(*(graph.closure(f) for f in extra))
-        literal = graph.literal_files(module_closure | named_closure).union(inputs)
-        if inputs:
-            literal = literal.union((Path(d) / f).as_posix() for d in PYTEST_DIRS for f in PYTEST_CONFIGS
-                                    if (core / d / f).is_file())
+        literal = graph.literal_files(module_closure | named_closure).union(inputs, pytest_files)
         paths = ({module, *rewritten} | module_closure | named_closure | literal) - {excluded}
         try:
             listings, probes = _discovery(core, paths) if inputs else (frozenset(), frozenset())

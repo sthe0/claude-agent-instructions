@@ -119,6 +119,7 @@ def test_the_set_is_the_declared_files_and_no_more(entry, registry):
     module = module_of(entry)
     assert subject.rewritten == set(module.rewritten_files())
     assert set(entry.get("inputs", [])) <= subject.paths
+    assert {"scripts/tests/conftest.py", "scripts/tests/_xdist_auto.py"} <= subject.paths
     assert subject.paths == (subject.rewritten | subject.module_closure | subject.named_closure | subject.literal)
     assert {entry["module"], *(t.partition("::")[0] for t in entry["tests"]),
             *(t.partition("::")[0] for t in module.named_tests())} <= subject.paths

@@ -166,6 +166,36 @@ def test_an_edit_outside_the_declared_set_keeps_the_catalogue_pass(store, tree, 
     assert CAT in lookup(store, tree, registry)
 
 
+@pytest.mark.parametrize("path", ["conftest.py", "scripts/conftest.py", "scripts/tests/conftest.py",
+                                  "pytest.ini", "scripts/tests/pyproject.toml"])
+def test_implicit_pytest_configuration_invalidates_a_catalogue_without_extra_inputs(store, tree, path):
+    def load():
+        return ck.load(tree, {}, declared=lambda *_: DECLARED)
+
+    config = tree / path
+    config.write_text("# first\n")
+    stored(store, tree, load())
+    assert CAT in lookup(store, tree, load())
+    config.write_text("# second\n")
+    assert CAT not in lookup(store, tree, load())
+    config.unlink()
+    assert CAT not in lookup(store, tree, load())
+
+
+def test_a_new_conftest_and_its_imports_change_the_catalogue_key(store, tree, registry):
+    stored(store, tree, registry)
+    fixture = tree / "scripts/tests/conftest.py"
+    fixture.write_text("from lib import unrelated\n")
+    current = ck.load(tree, {}, declared=lambda *_: DECLARED)
+    assert CAT not in lookup(store, tree, current)
+    stored(store, tree, current)
+    assert CAT in lookup(store, tree, current)
+    (tree / UNRELATED).write_text("U = 2\n")
+    assert CAT not in lookup(store, tree, current)
+    fixture.write_text("from )")
+    assert ck.load(tree, {}, declared=lambda *_: DECLARED).find(CAT) is None
+
+
 @pytest.mark.parametrize("edited", [REWRITTEN, MODULE, HELPER, NAMED_IMPORT, LITERAL, "scripts/tests/test_named.py",
                                     "scripts/tests/test_cat.py"])
 def test_an_edit_inside_the_declared_set_reruns_the_catalogue(store, tree, registry, edited):

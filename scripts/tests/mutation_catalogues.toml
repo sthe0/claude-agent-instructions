@@ -7,6 +7,7 @@
 #   - the catalogue module and its static import closure;
 #   - the in-suite test files and the files of the tests that must kill the mutants (module.named_tests()),
 #     with their static import closure;
+#   - pytest configuration, shared conftest files and their static imports.
 #   - the repository files any of those files names by a literal path.
 #   - optional explicit inputs, including the import closures of Python helpers.
 # An unregistered catalogue always runs, and a catalogue pass is reused for at most 24 hours.
