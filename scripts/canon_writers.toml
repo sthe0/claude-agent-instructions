@@ -95,6 +95,7 @@
 "scripts/lib/result_store.py" = { disposition = "not-canon", category = "not-canon", reason = "creates, trims and evicts the result store database under the git common dir (or the path CORE_RESULT_STORE names); no tracked file" }
 "scripts/lib/flake_list.py" = { disposition = "not-canon", category = "not-canon", reason = "appends to the flaky-test journal under the git common dir and writes the flaky.toml fold only as a git commit object on a ref the caller names; no working-tree file" }
 "scripts/lib/test_slots.py" = { disposition = "not-canon", category = "not-canon", reason = "creates and writes its pid into slot lock files under the per-user test-slots-dir in /tmp; no tracked file" }
+"scripts/lib/install_worktree_limits.py" = { disposition = "not-canon", category = "not-canon", reason = "builds the worker plugin in a temporary directory for the chosen wheel directory or virtual environment" }
 "scripts/lib/gate_retention.py" = { disposition = "not-canon", category = "not-canon", reason = "creates and removes gate sandboxes and their owner files under the temp dir, and writes, trims and evicts evidence and baselines under the git common dir; no tracked file" }
 "scripts/lib/landing_gate.py" = { disposition = "not-canon", category = "not-canon", reason = "writes gate records under the git common dir, temp file then rename; no tracked file" }
 "scripts/lib/engine_session_binding.py" = { disposition = "not-canon", category = "not-canon", reason = "harness-to-engine session binding records under the agentctl state dir, temp file then rename; no tracked file" }
@@ -128,6 +129,7 @@
 "scripts/agentctl/render.py" = { disposition = "not-canon", category = "not-canon", reason = "plan render directory in the agentctl state dir, built in a temp dir then swapped" }
 "scripts/agentctl/segment_resolver.py" = { disposition = "not-canon", category = "not-canon", reason = "parser that classifies the effect of a command string, naming git write subcommands as data; writes no file" }
 "scripts/agentctl/store.py" = { disposition = "not-canon", category = "not-canon", reason = "session state JSON in the agentctl state dir" }
+"scripts/agentctl/shared_pytest.py" = { disposition = "not-canon", category = "not-canon", reason = "keeps temporary reports in a scratch directory and writes the discrepancy marker and check locks under the git common dir" }
 "scripts/agentctl/task_accumulator.py" = { disposition = "not-canon", category = "not-canon", reason = "per-task accumulator files in the agentctl state dir" }
 "scripts/agentctl/workspace_cleanup.py" = { disposition = "not-canon", category = "not-canon", reason = "registry records in the agentctl state dir; removes only registered, clean, landed linked worktrees, mounts and scratch, never a protected root (the canonical checkout included)" }
 "scripts/cap-run.sh" = { disposition = "not-canon", category = "not-canon", reason = "runs a command under ulimit/timeout; its only `>` is a usage message to stderr" }

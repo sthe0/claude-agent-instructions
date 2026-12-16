@@ -249,6 +249,29 @@ def test_remove_proposed_only_by_a_reaper_that_is_not_due_is_not_executed(env):
     assert b.removed == []
 
 
+def test_only_actionable_removals_compare_against_keepers(env, monkeypatch):
+    keepers = [keep(env.tmp / f"held-{i}") for i in range(128)]
+    keepers.append(keep(env.item))
+    guard = Fake("guard", keepers)
+    idle = Fake("idle", [rm(env.tmp / "idle")])
+    env.stamp("guard", NOW - HOUR)
+    env.stamp("idle", NOW - HOUR)
+    free = env.tmp / "free"
+    due = Fake("due", [rm(env.item / "child"), rm(free)])
+    checked = []
+    nested = runner._nested
+
+    def count(real, held):
+        checked.append(real)
+        return nested(real, held)
+
+    monkeypatch.setattr(runner, "_nested", count)
+    env.run([guard, idle, due])
+    assert due.removed == [str(free)] and not idle.removed
+    assert set(checked) == {str(env.item / "child"), str(free)}
+    assert len(checked) <= 2 * len(keepers)
+
+
 def test_path_proposed_by_two_reapers_is_removed_once(env):
     a, b = Fake("a", [rm(env.item)]), Fake("b", [rm(env.item)])
     env.run([a, b])
@@ -1152,10 +1175,11 @@ def test_every_catalogue_mutant_is_killed_and_the_control_is_green():
     from concurrent.futures import ThreadPoolExecutor
 
     import reaper_mutation_control as control
+    from lib.test_slots import pool_workers
 
     names = list(control.CATALOGUE)
     workers = mutant_workers(os.environ, resource.getrlimit(resource.RLIMIT_NPROC)[0])
-    with ThreadPoolExecutor(max_workers=workers) as pool:
+    with pool_workers(workers) as count, ThreadPoolExecutor(max_workers=count) as pool:
         survivors = dict(zip(names, pool.map(control.run_mutant, names)))
     assert survivors == {name: control.KILLED for name in names}
     assert control.run_control() == 0

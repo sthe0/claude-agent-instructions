@@ -52,12 +52,12 @@ class PressureEnv:
             deadletter_dir=self.tmp / "deadletter", **kw,
         )
 
-    def run(self, fakes, *, dry_run=False, now=NOW, threshold=THRESHOLD):
+    def run(self, fakes, *, dry_run=False, now=NOW, threshold=THRESHOLD, duration=0):
         out, err = io.StringIO(), io.StringIO()
         runner.execute_pressure(
             [f.reaper for f in fakes], self.ctx(dry_run=dry_run, now=now),
             threshold=threshold, stamps=self.stamps, log_path=self.log,
-            pressure_log=self.pressure_log, out=out, err=err,
+            pressure_log=self.pressure_log, out=out, err=err, clock=lambda: now + duration,
         )
         return out.getvalue(), err.getvalue()
 
@@ -286,6 +286,7 @@ def test_a_failed_scan_cancels_a_pressured_removal(env):
     env.free[str(env.tmp)] = 3.0
     env.run([a, broken])
     assert a.removed == []
+    assert env.readings([a], now=NOW + 10 * MINUTE)[0].status == "due"
 
 
 def test_a_pressure_pass_writes_no_throttle_stamp(env):
@@ -311,11 +312,54 @@ def test_a_second_pass_inside_the_cooldown_does_not_run(env):
 
 
 def test_a_pass_after_the_cooldown_runs_again(env):
-    a = pressured_fake("a", [], env.tmp)
+    a = pressured_fake("a", [rm(env.item)], env.tmp)
     env.free[str(env.tmp)] = 3.0
     env.run([a], now=NOW)
     env.run([a], now=NOW + runner.PRESSURE_COOLDOWN_MIN * MINUTE)
     assert a.scans == 2
+
+
+def test_cooldown_starts_when_the_pass_finishes(env):
+    a = pressured_fake("a", [rm(env.item)], env.tmp)
+    env.free[str(env.tmp)] = 5.0
+    env.run([a], duration=25 * MINUTE)
+    assert env.readings([a], now=NOW + 34 * MINUTE)[0].status == "cooldown"
+    assert env.readings([a], now=NOW + 35 * MINUTE)[0].status == "due"
+
+
+def test_empty_passes_back_off_from_completion_then_a_removal_resets_the_delay(env):
+    env.free[str(env.tmp)] = 5.0
+    a = pressured_fake("a", [], env.tmp)
+    start = NOW
+    for delay in (30, 60, 120, 120):
+        env.run([a], now=start, duration=15 * MINUTE)
+        start += (15 + delay) * MINUTE
+        assert env.readings([a], now=start - 1)[0].status == "cooldown"
+        assert env.readings([a], now=start)[0].status == "due"
+    assert a.scans == 4
+    a = pressured_fake("a", [rm(env.item)], env.tmp)
+    env.run([a], now=start)
+    assert env.readings([a], now=start + 10 * MINUTE)[0].status == "due"
+
+
+@pytest.mark.parametrize("before,after", [(5.0, 4.0), (2.1, 2.0), (1.0, 1.0)])
+def test_a_drop_or_critical_free_space_restores_the_minimum_delay(env, before, after):
+    a = pressured_fake("a", [], env.tmp)
+    env.free[str(env.tmp)] = before
+    env.run([a])
+    env.free[str(env.tmp)] = after
+    assert env.readings([a], now=NOW + 9 * MINUTE)[0].status == "cooldown"
+    assert env.readings([a], now=NOW + 10 * MINUTE)[0].status == "due"
+
+
+@pytest.mark.parametrize("data", ["{", "null", "[]", '{"finished":0,"free":6,"empty_passes":3}'])
+def test_incomplete_or_stale_backoff_falls_back_to_the_numeric_cooldown(env, data):
+    a = pressured_fake("a", [], env.tmp)
+    env.free[str(env.tmp)] = 5.0
+    env.run([a])
+    (env.stamps / "a.pressure.json").write_text(data)
+    assert env.readings([a], now=NOW + 9 * MINUTE)[0].status == "cooldown"
+    assert env.readings([a], now=NOW + 10 * MINUTE)[0].status == "due"
 
 
 def test_an_ok_reading_runs_nothing_and_writes_nothing(env):

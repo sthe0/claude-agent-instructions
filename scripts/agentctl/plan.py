@@ -153,6 +153,7 @@ from __future__ import annotations
 import dataclasses
 import datetime
 import hashlib
+import json
 import os
 import re
 import shlex
@@ -1239,6 +1240,35 @@ def whole_suite_warnings(stages, final_check=None) -> list[str]:
                 f"check; verify_reads is meant for targeted checks, since a check that "
                 f"reads the whole repository is not narrowed by a path list."
             )
+    return warnings
+
+
+def check_input_suggestions(stages, final_check=None) -> list[str]:
+    """Draft reviewable TOML for simple targeted checks. Never change the signed plan."""
+    from .shared_pytest import selection
+
+    warnings = []
+    checks = [(f"stage {s.index}", c.verify_command, c.expected_exit, c.verify_reads, False)
+              for s in stages if (c := s.criterion).verify_kind != CheckKind.LANDED.value]
+    checks += [(f"final_check {i}", c.command, c.expected_exit, c.verify_reads, not c.cacheable)
+               for i, c in enumerate(final_check or (), 1) if c.kind != CheckKind.LANDED.value]
+    for where, command, expected, reads, suggest_cache in checks:
+        if not command or expected != 0 or (reads is not None and not suggest_cache):
+            continue
+        selected = selection(command, syntax_only=True)
+        if selected is None:
+            continue
+        draft = []
+        if reads is None:
+            inputs = [*selected.files, "scripts/tests/conftest.py", "scripts/tests/slow_tests.toml", "config.md"]
+            draft.append(f"verify_reads = {json.dumps(inputs)}")
+        if suggest_cache:
+            draft.append("cacheable = true")
+        warnings.append(
+            f"check inputs for {where} — only for a deterministic check independent of git history, "
+            "time, external state and services. Review imported code, helpers, fixtures and data, "
+            "add every missing input before using this draft.\n" + "\n".join(draft)
+        )
     return warnings
 
 

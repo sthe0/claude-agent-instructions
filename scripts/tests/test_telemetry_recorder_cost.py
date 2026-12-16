@@ -133,7 +133,22 @@ def _run_hook(monkeypatch, hook, payload) -> int:
     return hook.main()
 
 
+@pytest.mark.parametrize("setting", [None, "off", "typo"])
+def test_auto_sync_requires_opt_in_without_losing_end_markers(monkeypatch, setting):
+    if setting is None:
+        monkeypatch.delenv(live.AUTO_SYNC_ENV, raising=False)
+    else:
+        monkeypatch.setenv(live.AUTO_SYNC_ENV, setting)
+    hook = _load_hook()
+    started = []
+    monkeypatch.setattr(hook, "_start_sync", started.append)
+    assert _run_hook(monkeypatch, hook, {"session_id": "s-end"}) == 0
+    assert live.end_marker_path("s-end").is_file()
+    assert started == []
+
+
 def test_session_end_hook_writes_end_marker(monkeypatch, capsys):
+    monkeypatch.setenv(live.AUTO_SYNC_ENV, "on")
     hook = _load_hook()
     started = []
     monkeypatch.setattr(hook, "_start_sync", started.append)
@@ -154,6 +169,7 @@ def test_session_end_hook_writes_end_marker(monkeypatch, capsys):
 
 
 def test_session_end_hook_starts_detached_sync_and_returns(monkeypatch):
+    monkeypatch.setenv(live.AUTO_SYNC_ENV, "on")
     hook = _load_hook()
     launched = []
 
@@ -169,7 +185,8 @@ def test_session_end_hook_starts_detached_sync_and_returns(monkeypatch):
     assert kwargs["stdout"] == kwargs["stderr"] == kwargs["stdin"] == subprocess.DEVNULL
 
 
-def test_session_end_hook_process_returns_while_its_detached_sync_delivers():
+def test_session_end_hook_process_returns_while_its_detached_sync_delivers(monkeypatch):
+    monkeypatch.setenv(live.AUTO_SYNC_ENV, "on")
     live.emit_event("s-real", "note", "telemetry:test", {})
     # The detached sync is another process and keeps the production 250 ms: bootstrap the
     # record here, so its first write is not the cold create-and-migrate a loaded suite defers.
@@ -302,7 +319,21 @@ def test_killed_session_spool_replayed_at_next_session_end(monkeypatch):
     assert {c["fields"]["session"] for c in commits()} == {"killed", "next"}
 
 
+def test_default_command_replays_own_spool_without_scanning_others(tmp_path, monkeypatch):
+    monkeypatch.delenv(live.AUTO_SYNC_ENV, raising=False)
+    live.emit_event("old", "note", "telemetry:test", {})
+    monkeypatch.setattr(recorder, "maybe_sweep", REAL_MAYBE_SWEEP)
+    scanned = []
+    monkeypatch.setattr(recorder, "_waiting_spools", lambda own: scanned.append(own) or [])
+    start(tmp_path / "state", "s1")
+    assert events("s1", kind="command")
+    assert scanned == []
+    assert not (live.spool_dir() / recorder.SWEEP_LOCK).exists()
+    assert not (live.spool_dir() / recorder.SWEEP_STAMP).exists()
+
+
 def test_next_command_sweeps_stale_spools_of_ended_sessions(tmp_path, monkeypatch):
+    monkeypatch.setenv(live.AUTO_SYNC_ENV, "on")
     root = tmp_path / "state"
     started = []
     for _ in range(2):

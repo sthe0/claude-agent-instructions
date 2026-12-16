@@ -19,6 +19,8 @@ from __future__ import annotations
 import os
 from pathlib import Path
 
+import pytest
+
 IDS_ENV = "CORE_RESULT_REUSE_IDS"
 OUT_ENV = "CORE_RESULT_REUSE_OUT"
 
@@ -27,11 +29,17 @@ def reused_ids(path: str) -> frozenset[str]:
     return frozenset(line for line in Path(path).read_text(encoding="utf-8").splitlines() if line)
 
 
+@pytest.hookimpl(trylast=True)
 def pytest_collection_modifyitems(config, items):
     source, out = os.environ.get(IDS_ENV), os.environ.get(OUT_ENV)
     if not source or not out:
         return
     wanted = reused_ids(source)
+    if os.environ.get("CORE_RESULT_REUSE_SELECTED") == "1":
+        # A filter may select no tests. Only count ids remaining after actual
+        # pytest selection, and let pytest itself decide runtime marks.
+        wanted = {item.nodeid for item in items if item.nodeid in wanted
+                  and not any(m.name in {"skip", "skipif", "xfail"} for m in item.iter_markers())}
     left_out = [item for item in items if item.nodeid in wanted]
     items[:] = [item for item in items if item.nodeid not in wanted]
     if left_out:

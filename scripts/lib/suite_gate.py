@@ -29,6 +29,7 @@ import contextlib
 import dataclasses
 import fcntl
 import functools
+import hashlib
 import importlib.util
 import json
 import os
@@ -949,9 +950,11 @@ class ReusePlan:
     registry: catalogue_key.Registry = catalogue_key.Registry()
     core: Path = Path()
     digests: Mapping[tuple[str, str], str] = dataclasses.field(default_factory=dict)  # (kind, path) -> digest at the lookup
+    selected: bool = False
 
 
-def plan_reuse(repo: Path, root: Path, env: dict[str, str], scripts: Path) -> tuple[ReusePlan | None, str]:
+def plan_reuse(repo: Path, root: Path, env: dict[str, str], scripts: Path, *,
+               check_files: Sequence[str] = ()) -> tuple[ReusePlan | None, str]:
     """Switch the tracer on for a full run and look up its stored passes in the candidate's sandbox.
 
     (plan, note). A store that cannot be read costs the reuse, never the verdict: the run then runs every
@@ -959,21 +962,31 @@ def plan_reuse(repo: Path, root: Path, env: dict[str, str], scripts: Path) -> tu
     tracer_dir = root / TRACER_DIR_NAME
     out_prefix = root / REUSE_OUT_NAME
     try:
-        path = result_store.store_path(Path(_common_dir(repo)))
+        common = Path(_common_dir(repo))
+        path = result_store.check_store_path(common) if check_files else result_store.store_path(common)
         environment = result_store.current_environment(env=env)
-        registry = catalogue_key.load(root / "core")
+        if check_files:
+            # A selected run has a smaller, deterministic environment, no narrowed
+            # catalogue keys and its own schema tag. Never mix with full-suite rows.
+            scope = {k: v.replace(str(root), "<sandbox>") for k, v in env.items()}
+            scope["python"] = sys.executable
+            stamp = hashlib.sha256(json.dumps(scope, sort_keys=True).encode()).hexdigest()
+            environment = dataclasses.replace(
+                environment, distributions=(*environment.distributions, ("selected-pytest-v1", stamp)))
+        registry = catalogue_key.Registry() if check_files else catalogue_key.load(root / "core")
         resolver = result_store.tree_resolver(root / "core")
         digests: dict[tuple[str, str], str] = {}
 
         def recording(kind: str, file: str) -> str:
-            digests[(kind, file)] = resolver(kind, file)
+            if (kind, file) not in digests:
+                digests[(kind, file)] = resolver(kind, file)
             return digests[(kind, file)]
 
         for subject in registry.subjects:
-            for file in subject.paths:
-                recording(catalogue_key.FILE, file)
+            catalogue_key.narrow(subject, recording)
         with result_store.ResultStore(path) as store:
-            hits = store.lookup(store.test_ids(), environment, recording, registry, catalogue_key.max_age_s())
+            ids = store.in_files(check_files) if check_files else store.test_ids()
+            hits = store.lookup(ids, environment, recording, registry, catalogue_key.max_age_s())
     except Exception as exc:  # a corrupt or dangling row (zlib.error, KeyError) must cost the reuse, never the verdict
         return None, f"result store unavailable, every test runs: {one_line(f'{type(exc).__name__}: {exc}', 200)}"
     shutil.copyfile(scripts / "tests" / f"{REUSE_PLUGIN_MODULE}.py", root / "plugin" / f"{REUSE_PLUGIN_MODULE}.py")
@@ -982,7 +995,10 @@ def plan_reuse(repo: Path, root: Path, env: dict[str, str], scripts: Path) -> tu
     (root / REUSE_IDS_NAME).write_text("".join(f"{i}\n" for i in sorted(hits)), encoding="utf-8")
     env.update({TRACER_ENV: "1", TRACER_DIR_ENV: str(tracer_dir),
                 "CORE_RESULT_REUSE_IDS": str(root / REUSE_IDS_NAME), "CORE_RESULT_REUSE_OUT": str(out_prefix)})
-    return ReusePlan(path, environment, tracer_dir, out_prefix, hits, registry, root / "core", digests), ""
+    if check_files:
+        env["CORE_RESULT_REUSE_SELECTED"] = "1"
+    return ReusePlan(path, environment, tracer_dir, out_prefix, hits, registry, root / "core", digests,
+                     bool(check_files)), ""
 
 
 TREE_TAG_SUFFIX = ".tree"
@@ -1037,14 +1053,6 @@ def settle_reuse(plan: ReusePlan, sha: str, run: SuiteRun) -> SuiteRun:
             lines = _test_report().read_lines(run.report_path)
             outcome = _test_report().outcomes(lines)
             collected = _test_report().collected_ids(lines)
-            # The tracer records of a full run reach gigabytes; the run's own report names the
-            # tests it collected, so only their records are loaded.
-            records = _dep_tracer_records(plan.tracer_dir, want=collected)
-            ran = [i for i in collected if i in records]
-            always_ids = {i for i in ran if records[i]["always_rerun"] and plan.registry.find(i) is None}
-            always = len(always_ids)
-            for i in always_ids:
-                reasons.update(records[i]["always_rerun"])
             after = result_store.tree_resolver(plan.core)
             unchanged: dict[str, bool] = {}
 
@@ -1053,25 +1061,50 @@ def settle_reuse(plan: ReusePlan, sha: str, run: SuiteRun) -> SuiteRun:
                 if subject is None:
                     return True
                 if subject.name not in unchanged:
-                    unchanged[subject.name] = all(
-                        plan.digests.get((catalogue_key.FILE, p)) == after(catalogue_key.FILE, p) for p in subject.paths)
+                    unchanged[subject.name] = all(plan.digests.get((kind, path)) == value
+                                                  for kind, path, value in catalogue_key.narrow(subject, after))
                 return unchanged[subject.name]
 
-            passing = {i: result_store.deps_of(records[i]) for i in ran
-                       if outcome.get(i) == "passed" and i not in run.failures and i not in always_ids
-                       and subject_held(i)}
-            with result_store.ResultStore(plan.store) as store:
-                stored = store.put(sha, plan.environment, passing, registry=plan.registry,
-                                   durations=junit_durations(run.junit_path, passing),
-                                   clean_tree=lambda kind, file: plan.digests[(kind, file)])
-                history = json.loads(store.get_meta(ALWAYS_RERUN_HISTORY_META) or "[]")
-                warning = reuse_share_warning(always, len(ran) + len(reused), history)
-                store.set_meta(ALWAYS_RERUN_HISTORY_META, json.dumps((history + [always])[-5:]))
-                tree = core_tree(plan.core)
-                set_tagged_meta(store, result_store.ALWAYS_RERUN_META, json.dumps(sorted(always_ids)), tree)
-                set_tagged_meta(store, result_store.FAILED_META, json.dumps(
-                    sorted(i for i in ran if outcome.get(i) != "passed" or i in run.failures)), tree)
-                store.trim()
+            # A full suite can produce several GiB of repeated probes. Stream it
+            # before opening the store. As in load_records, the final trace of an
+            # id supersedes earlier ones, including any previously eligible pass.
+            ran: set[str] = set()
+            declined: set[str] = set()
+            blocked: dict[str, list[str]] = {}
+            with result_store.staged_passes(plan.tracer_dir.parent) as passing:
+                for i, record in result_store._tracer().iter_records(plan.tracer_dir, want=collected):
+                    ran.add(i)
+                    passing.discard(i)
+                    declined.discard(i)
+                    blocked.pop(i, None)
+                    subject = plan.registry.find(i)
+                    if subject is not None and not subject.permits_trace(record):
+                        declined.add(i)
+                    if i in declined or (subject is None and record["always_rerun"]):
+                        blocked[i] = record["always_rerun"]
+                    elif outcome.get(i) == "passed" and i not in run.failures and subject_held(i):
+                        # put() computes the narrowed catalogue key from the clean tree.
+                        passing.add(i, () if subject is not None else result_store.deps_of(record))
+                always_ids = set(blocked)
+                always = len(always_ids)
+                for why in blocked.values():
+                    reasons.update(why)
+                with result_store.ResultStore(plan.store) as store:
+                    if plan.selected:
+                        store.forget(set(collected) - set(passing))
+                    elif declined:
+                        store.forget(declined)
+                    stored = store.put(sha, plan.environment, passing, registry=plan.registry,
+                                       durations=junit_durations(run.junit_path, passing),
+                                       clean_tree=lambda kind, file: plan.digests[(kind, file)])
+                    history = json.loads(store.get_meta(ALWAYS_RERUN_HISTORY_META) or "[]")
+                    warning = reuse_share_warning(always, len(ran) + len(reused), history)
+                    store.set_meta(ALWAYS_RERUN_HISTORY_META, json.dumps((history + [always])[-5:]))
+                    tree = core_tree(plan.core)
+                    set_tagged_meta(store, result_store.ALWAYS_RERUN_META, json.dumps(sorted(always_ids)), tree)
+                    set_tagged_meta(store, result_store.FAILED_META, json.dumps(
+                        sorted(i for i in ran if outcome.get(i) != "passed" or i in run.failures)), tree)
+                    store.trim()
         except Exception as exc:
             note = f"results of the run were not stored: {one_line(f'{type(exc).__name__}: {exc}', 200)}"
     elif not run.hermetic and not run.timed_out:
@@ -1123,10 +1156,6 @@ def junit_durations(junit_path: str, ids: Iterable[str]) -> dict[str, float]:
     return found
 
 
-def _dep_tracer_records(directory: Path, want=None) -> dict[str, dict]:
-    return result_store._tracer().load_records(directory, want)
-
-
 def ran_ids(run: SuiteRun) -> tuple[str, ...]:
     """The ids the run's pytest collected (those it left out as reused are not among them)."""
     if not run.report_path:
@@ -1153,7 +1182,8 @@ def reuse_fields(run: SuiteRun) -> dict:
 
 def default_runner(repo: Path, sha: str, root: Path, *, select: Sequence[str], timeout_s: int,
                    hide: bool = True, extra_pytest_args: Sequence[str] = (),
-                   slots: int | None = None, reuse_results: bool = True) -> SuiteRun:
+                   slots: int | None = None, reuse_results: bool = True,
+                   check_files: Sequence[str] = ()) -> SuiteRun:
     """Build the sandbox of ``sha`` under ``root`` (once), then run pytest in it.
 
     ``extra_pytest_args`` end pytest's argv (the gate passes none); ``slots`` is the worker slots a
@@ -1176,6 +1206,8 @@ def default_runner(repo: Path, sha: str, root: Path, *, select: Sequence[str], t
     hermetic_reason = "" if hide else "hiding was switched off"
     if hide:
         hermetic_reason = hermetic_unavailable()
+    if check_files and (not select or hermetic_reason):
+        return SuiteRun(None, (), sha, build_ok=False, detail="selected reuse requires isolation and file selectors")
     proc = subprocess.run(
         ["git", "-C", str(root / "core"), "rev-parse", "HEAD"], capture_output=True, text=True,
         env=shared.clean_env(),
@@ -1195,19 +1227,29 @@ def default_runner(repo: Path, sha: str, root: Path, *, select: Sequence[str], t
     junit, report = root / JUNIT_NAME, root / REPORT_NAME
     for stale in (failures_file, junit, report):
         stale.unlink(missing_ok=True)
-    env = suite_env(root, userbase, failures_file, sandbox_scrub_names(scripts / SANDBOX_SCRIPT))
+    # Opt-in selected verification does not inherit user or session state. The
+    # environment of ordinary full runs and the gate's mandatory reruns is unchanged.
+    base = None
+    if check_files:
+        base = {k: v for k, v in os.environ.items() if k in {"PATH", "USER", "LOGNAME", "TZ", "LANG"}
+                or k.startswith("LC_")}
+    env = suite_env(root, userbase, failures_file, sandbox_scrub_names(scripts / SANDBOX_SCRIPT), base)
+    if check_files:
+        env["AGENTCTL_SLOW_TESTS"] = "all"
     env[REPORT_ENV] = str(report)
     plan, store_note = None, ""
-    if reuse_results and not select:
-        plan, store_note = plan_reuse(repo, root, env, scripts)
-        if plan is not None:
-            extra_pytest_args = (*extra_pytest_args, "-p", REUSE_PLUGIN_MODULE)
     try:
         holder, extra_tasks = _hold_slots(xdist_ok, select, slots)
     except test_slots.SlotWaitExpired as exc:
         return SuiteRun(None, (), core_sha, build_s=build_s, xdist_ok=xdist_ok, slots_unavailable=str(exc),
                         slot_wait_s=exc.waited_s)
     try:
+        # Resolve against the latest committed store after the slot queue, so
+        # waiters see the preceding run's passes and expiry is checked at start.
+        if reuse_results and (not select or check_files):
+            plan, store_note = plan_reuse(repo, root, env, scripts, check_files=check_files)
+            if plan is not None:
+                extra_pytest_args = (*extra_pytest_args, "-p", REUSE_PLUGIN_MODULE)
         argv = pytest_argv(root, select, timeout_s, extra_tasks, wrapper, extra_pytest_args)
         if holder is not None:
             env[XDIST_WORKERS_ENV] = env[test_slots.HELD_ENV] = str(holder.count)
@@ -1219,27 +1261,27 @@ def default_runner(repo: Path, sha: str, root: Path, *, select: Sequence[str], t
                                              pass_fds=holder.fds if holder else ())
         duration_s = time.monotonic() - ran
         cpu_s = _children_cpu_s() - cpu_before
+        finished = SuiteRun(
+            None if timed_out else code, read_failures(failures_file), core_sha, timed_out, True, xdist_ok,
+            log_tail="\n".join(out.splitlines()[-LOG_TAIL_LINES:]), build_s=build_s,
+            duration_s=duration_s, cpu_s=cpu_s, peak_disk_mb=disk.peak_mb,
+            slot_wait_s=holder.wait_s if holder else 0.0,
+            slots_held=holder.count if holder else 0,
+            slots_source=holder.source if holder else "",
+            queued_at=iso_instant(holder.queued_at) if holder else "",
+            slots_acquired_at=iso_instant(holder.acquired_at) if holder else "",
+            timeout_started_at=iso_instant(timeout_started),
+            pytest_argv=tuple(argv),
+            hermetic=not hermetic_reason,
+            hermetic_reason=hermetic_reason,
+            junit_path=str(junit) if junit.is_file() else "",
+            report_path=str(report) if report.is_file() else "",
+            store_note=store_note,
+        )
+        return settle_reuse(plan, sha, finished) if plan is not None else finished
     finally:
         if holder is not None:
             holder.release()
-    finished = SuiteRun(
-        None if timed_out else code, read_failures(failures_file), core_sha, timed_out, True, xdist_ok,
-        log_tail="\n".join(out.splitlines()[-LOG_TAIL_LINES:]), build_s=build_s,
-        duration_s=duration_s, cpu_s=cpu_s, peak_disk_mb=disk.peak_mb,
-        slot_wait_s=holder.wait_s if holder else 0.0,
-        slots_held=holder.count if holder else 0,
-        slots_source=holder.source if holder else "",
-        queued_at=iso_instant(holder.queued_at) if holder else "",
-        slots_acquired_at=iso_instant(holder.acquired_at) if holder else "",
-        timeout_started_at=iso_instant(timeout_started),
-        pytest_argv=tuple(argv),
-        hermetic=not hermetic_reason,
-        hermetic_reason=hermetic_reason,
-        junit_path=str(junit) if junit.is_file() else "",
-        report_path=str(report) if report.is_file() else "",
-        store_note=store_note,
-    )
-    return settle_reuse(plan, sha, finished) if plan is not None else finished
 
 
 def run_tree(repo: Path, sha: str, extra_pytest_args: Sequence[str], junit_path: Path, slots: int | None = None,
@@ -1560,14 +1602,16 @@ def run_suite(repo: str | Path, candidate_sha: str, tip: str, *, runner: Runner 
                 path = shared.record_path(common_dir, RECORD_DIR, candidate_sha)
                 return SuiteOutcome(stored, path, _record_decision(True, admission_summary(stored), path, stored))
         execution = _execute(repo, candidate_sha, tip, common_dir, run, limit, now, sandbox_parent, tip_reader)
-    verdict = _judge(execution)
-    if verdict.unconfirmed and not verdict.reason:
-        _journal_unconfirmed(common_dir, verdict.unconfirmed, candidate_sha, tip, now())
-    record = _build_record(execution, verdict, candidate_sha, tip, now,
-                           _write_log(common_dir, RECORD_DIR, candidate_sha, execution.candidate_run.log_tail))
-    if waiver is not None and record["status"] == UNAVAILABLE:
-        record["waiver"] = {"reason": shared.normalize_reason(waiver), "at": now()}
-    path = shared.write_record(common_dir, RECORD_DIR, candidate_sha, record)
+        # Publish while holding the same lock the next reader takes. Releasing
+        # after _execute alone leaves an empty-record window for a second run.
+        verdict = _judge(execution)
+        if verdict.unconfirmed and not verdict.reason:
+            _journal_unconfirmed(common_dir, verdict.unconfirmed, candidate_sha, tip, now())
+        record = _build_record(execution, verdict, candidate_sha, tip, now,
+                               _write_log(common_dir, RECORD_DIR, candidate_sha, execution.candidate_run.log_tail))
+        if waiver is not None and record["status"] == UNAVAILABLE:
+            record["waiver"] = {"reason": shared.normalize_reason(waiver), "at": now()}
+        path = shared.write_record(common_dir, RECORD_DIR, candidate_sha, record)
     _retain(common_dir, candidate_sha, tip)
     ok, why = record_admits(record, candidate_sha, tip)
     return SuiteOutcome(record, path, _record_decision(ok, why, path, record))

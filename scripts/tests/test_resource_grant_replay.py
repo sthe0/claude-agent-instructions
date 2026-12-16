@@ -61,6 +61,7 @@ PATIENT_CONSTANTS = {"resource-grant-hook": "on", "resource-grant-hook-timeout-s
 
 @pytest.fixture(autouse=True)
 def _clean_environment(monkeypatch, tmp_path):
+    monkeypatch.chdir(tmp_path)
     monkeypatch.delenv("CDPATH", raising=False)
     for name in ("PYTHONPATH", "PYTHONHOME", "PYTHONSAFEPATH", "AGENTCTL_RESOURCE_HOOK", "CLAUDE_CONFIG_DIR"):
         monkeypatch.delenv(name, raising=False)

@@ -469,7 +469,10 @@ def _record_result(args, *, store: StateStore, runner: Runner | None = None) -> 
             if cache_hit:
                 ok, result = True, None
             else:
-                ok, result = _verify_command_result(stage, runner, cwd=cwd)
+                stats = {} if identity is not None else None
+                ok, result = _verify_command_result(stage, runner, cwd=cwd, pytest_stats=stats)
+                if stats:
+                    state.log("stage_pytest_reuse", stage=stage.index, **stats)
             if not ok:
                 passed = False
                 note = (

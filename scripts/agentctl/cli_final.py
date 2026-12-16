@@ -42,7 +42,7 @@ import json
 import os
 import shlex
 import subprocess
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from pathlib import Path
 from lib import ask_evidence, host_stamp, opencode_cost, transcript_turns
 from lib.runtime_models import HOST_OPENCODE
@@ -351,6 +351,8 @@ class _FinalEntry:
     ok: bool = True
     error: str = ""
     log_note: str = ""
+    pytest_stats: dict = field(default_factory=dict)
+    has_control: bool = False
 
     def failure(self) -> str:
         if self.spec is None:
@@ -379,6 +381,7 @@ def _log_final_events(
         state.log(
             "verify_final_check", check=e.check_id, venue=e.venue, decision=e.decision,
             reason=e.reason, duration_s=round(e.duration_s, 3), exit=e.exit_code,
+            **({"pytest_reuse": e.pytest_stats} if e.pytest_stats else {}),
         )
     state.log(
         "verify_final_run", outcome=outcome, duration_s=round(time.monotonic() - started, 3),
@@ -415,6 +418,7 @@ def _evaluate_final_checks_in(
     started = time.monotonic()
     entries: list[_FinalEntry] = []
     tree_ids: dict[str, str | None] = {}
+    data_rules = check_cache.verified_data_rules(state.history)
 
     def tree_of(cwd: str | None) -> tuple[str | None, str | None]:
         """(tree identity, raw tree sha) of a venue, computed once per venue directory."""
@@ -482,10 +486,12 @@ def _evaluate_final_checks_in(
         entries.append(_FinalEntry(
             check_id, cwd or str(REPO_ROOT), f"stage {stage.index}", cwd=cwd,
             fail_tail=f"({crit.verify_command})",
+            has_control=bool(crit.negative_control),
             spec=check_cache.CheckSpec(
                 check_id, crit.verify_command, crit.expected_exit, cwd or str(REPO_ROOT), tree_id,
                 cacheable=True, outcome_hit=_cached_check_hit(stage, identity),
                 reads=crit.verify_reads, tree_sha=tree_sha, outcome_base_tree=outcome_base,
+                verified_data=None if crit.negative_control else data_rules,
             ),
         ))
     for number, fc in enumerate(state.final_check, 1):
@@ -511,6 +517,7 @@ def _evaluate_final_checks_in(
                 check_id, fc.command, fc.expected_exit, cwd or str(REPO_ROOT), tree_id,
                 cacheable=fc.cacheable or fc.command in stage_commands,
                 reads=fc.verify_reads, tree_sha=tree_sha,
+                verified_data=data_rules,
             ),
         ))
 
@@ -528,20 +535,23 @@ def _evaluate_final_checks_in(
 
     def run_one(e: _FinalEntry):
         t0 = time.monotonic()
-        ok, result = _run_check(e.spec.command, e.spec.expected_exit, runner, cwd=e.cwd)
+        eligible = (e.spec.cacheable and e.spec.key is not None and not e.has_control
+                    and not decided[e.spec.id].reason.startswith(check_cache.DATA_SHADOW))
+        ok, result = _run_check(e.spec.command, e.spec.expected_exit, runner, cwd=e.cwd,
+                                pytest_stats=e.pytest_stats if eligible else None)
         return ok, result.returncode, time.monotonic() - t0, "", result.stdout, result.stderr
 
     def raised(exc: Exception):
         return False, None, 0.0, f"{type(exc).__name__}: {exc}", "", ""
 
-    cap, budget, cpus = 1, 0, 1
+    cap, budget, cpus, suite_workers = 1, 0, 1, 1
     if runner is None and len(to_run) > 1:
         cap = check_cache.resolve_cap(Thresholds().verify_final_parallel_max())
         if cap > 1:
-            cpus, load1 = check_cache.system_probe()
-            budget = check_cache.resolve_budget(cpus, load1)
+            cpus, budget, suite_workers = check_cache.scheduling_limits()
     results, peak = check_cache.run_bounded(
-        [check_cache.Job(check_cache.pytest_weight(e.spec.command, cpus), (lambda e=e: run_one(e))) for e in to_run],
+        [check_cache.Job(check_cache.pytest_weight(e.spec.command, cpus, suite_workers=suite_workers),
+                         (lambda e=e: run_one(e))) for e in to_run],
         cap=cap, budget=budget, on_error=raised,
     )
     ran = {e.check_id: r for e, r in zip(to_run, results)}
@@ -555,7 +565,7 @@ def _evaluate_final_checks_in(
         e.decision, e.reason = d.decision, d.reason
         if d.decision == check_cache.MISS:
             e.ok, e.exit_code, e.duration_s, e.error, stdout, stderr = ran[e.check_id]
-            if e.error:
+            if e.error and not e.reason.startswith(check_cache.DATA_SHADOW):
                 e.reason = f"raised: {e.error}"
             elif not e.ok and (stdout or stderr):
                 e.log_note = _write_fail_log(state.session_id, e, stdout, stderr)
@@ -570,6 +580,7 @@ def _evaluate_final_checks_in(
                 state.check_cache, e.spec.key, at=now, label=e.label,
                 tree=e.spec.tree_sha, definition=e.spec.definition, derived=True,
                 reads=e.spec.reads,
+                data_rule=e.reason[len(check_cache.DATA_HIT):] if e.reason.startswith(check_cache.DATA_HIT) else "",
             )
         elif d.decision == check_cache.HIT:
             e.exit_code = None

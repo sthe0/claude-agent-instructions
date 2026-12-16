@@ -23,11 +23,15 @@ A run waits at most ``test-slots-max-wait-s`` for its slots, then ``acquire`` ra
 
   test_slots.py held [--dir DIR] [--json]
       Print who holds which slot (from /proc/locks). Read-only; exit 0.
+  test_slots.py pytest -- -n auto scripts/tests
+      Use this checkout's slot budget for pytest in the current directory, including old trees.
 """
 from __future__ import annotations
 
 import argparse
+import contextlib
 import fcntl
+import importlib.util
 import json
 import os
 import stat
@@ -40,8 +44,6 @@ TOTAL_KEY = "test-slots-total"
 PER_RUN_KEY = "test-slots-per-run"
 DIR_KEY = "test-slots-dir"
 MAX_WAIT_KEY = "test-slots-max-wait-s"
-DEFAULT_TOTAL = 12  # config.md: test-slots-total
-DEFAULT_PER_RUN = 12  # config.md: test-slots-per-run
 DEFAULT_DIR = "/tmp/core-test-slots-<uid>"  # config.md: test-slots-dir
 DEFAULT_MAX_WAIT_S = 14400  # config.md: test-slots-max-wait-s
 WAIT_REPORT_S = 60.0
@@ -82,8 +84,65 @@ def _positive(raw: str | None, default: int) -> int:
     return value if value > 0 else default
 
 
+def _cgroup_cpus(proc: Path = Path("/proc/self")) -> int | None:
+    """Tightest visible CPU quota, including parents of the process's v1 or v2 group."""
+    try:
+        groups = (proc / "cgroup").read_text(errors="replace").splitlines()
+        mounts = (proc / "mountinfo").read_text(errors="replace").splitlines()
+    except OSError:
+        return None
+    member = {}
+    for row in groups:
+        fields = row.split(":", 2)
+        if len(fields) != 3 or not fields[2].startswith("/") or ".." in Path(fields[2]).parts:
+            continue
+        if not fields[1]:
+            member["cgroup2"] = Path(fields[2])
+        elif "cpu" in fields[1].split(","):
+            member["cgroup"] = Path(fields[2])
+    quotas = []
+    for row in mounts:
+        left, _, right = row.partition(" - ")
+        fields, fs = left.split(), right.split()
+        if len(fields) < 5 or len(fs) < 3 or fs[0] not in member:
+            continue
+        if fs[0] == "cgroup" and "cpu" not in fs[2].split(","):
+            continue
+        root, mount = (Path(s.replace(r"\040", " ")) for s in fields[3:5])
+        group = member[fs[0]]
+        # A container can see '/' in /proc/self/cgroup with the host subdirectory
+        # recorded as the mount root. Never walk above that mount.
+        relative = group.relative_to(root) if group.is_relative_to(root) else group.relative_to("/")
+        directory = mount / relative
+        while True:
+            try:
+                if fs[0] == "cgroup2":
+                    quota, period = (directory / "cpu.max").read_text().split()
+                else:
+                    quota = (directory / "cpu.cfs_quota_us").read_text()
+                    period = (directory / "cpu.cfs_period_us").read_text()
+                if int(quota) > 0 and int(period) > 0:
+                    quotas.append(max(1, int(quota) // int(period)))
+            except (OSError, ValueError):
+                pass  # unlimited ("max"), absent controller or unreadable level
+            if directory == mount:
+                break
+            directory = directory.parent
+    return min(quotas, default=None)
+
+
+def available_cpus() -> int:
+    """Count CPUs usable by this run, rechecking affinity and the quota on every call."""
+    counts = [getattr(os, "process_cpu_count", os.cpu_count)(), _cgroup_cpus()]
+    try:
+        counts.append(len(os.sched_getaffinity(0)))
+    except (AttributeError, OSError):
+        pass
+    return min((count for count in counts if count and count > 0), default=1)
+
+
 def configured(config_path: str | Path | None = None, env: dict[str, str] | None = None) -> Limits:
-    """The limits from config.md (else the equal code constants); ``CORE_TEST_SLOTS_DIR`` overrides the dir."""
+    """Resolve auto or missing limits against this process's CPUs. Positive overrides still fit."""
     environ = os.environ if env is None else env
     scripts = str(Path(__file__).resolve().parents[1])
     if scripts not in sys.path:
@@ -94,10 +153,18 @@ def configured(config_path: str | Path | None = None, env: dict[str, str] | None
         rows = parse_config_md(Path(config_path) if config_path else None)
     except (ImportError, OSError):
         rows = {}
+    return limits_from_rows(rows, environ)
+
+
+def limits_from_rows(rows: dict, environ: dict) -> Limits:
+    """Apply the CPU budget without loading any modules from a candidate checkout."""
     raw_dir = environ.get(DIR_ENV) or rows.get(DIR_KEY) or DEFAULT_DIR
+    cpus = available_cpus()
+    total = min(cpus, _positive(rows.get(TOTAL_KEY), max(1, 2 * cpus // 3)))
+    per_run = min(total, _positive(rows.get(PER_RUN_KEY), max(1, cpus // 3)))
     return Limits(
-        total=_positive(rows.get(TOTAL_KEY), DEFAULT_TOTAL),
-        per_run=_positive(rows.get(PER_RUN_KEY), DEFAULT_PER_RUN),
+        total=total,
+        per_run=per_run,
         directory=Path(raw_dir.replace("<uid>", str(os.getuid()))),
         max_wait_s=_positive(rows.get(MAX_WAIT_KEY), DEFAULT_MAX_WAIT_S),
     )
@@ -266,6 +333,29 @@ def _try_lock(fd: int) -> bool:
     return True
 
 
+def _fits(directory: Path, total: int, want: int) -> bool:
+    """Include high-numbered slots held by a larger or older checkout.
+
+    Only the queue owner may start a new reservation. Probe by flock so this also
+    sees locks outside this process's PID namespace. A released slot can only add
+    capacity during the scan. Empty files from past runs count for nothing.
+    """
+    occupied = 0
+    with os.scandir(directory) as entries:
+        for entry in entries:
+            if not (entry.name.startswith(SLOT_PREFIX) and entry.name[len(SLOT_PREFIX):].isdigit()):
+                continue
+            fd = _open_lock_file(Path(entry.path))
+            try:
+                if not _try_lock(fd):
+                    occupied += 1
+                    if occupied + want > total:
+                        return False
+            finally:
+                os.close(fd)
+    return True
+
+
 @dataclass
 class Holder:
     """Slots held by this process until ``release`` (or the process's death)."""
@@ -300,6 +390,18 @@ class Holder:
 def share(want: int, limits: Limits) -> int:
     """The slots a run asking for ``want`` takes: at least one, at most its per-run share."""
     return max(1, min(want, limits.per_run, limits.total))
+
+
+@contextlib.contextmanager
+def pool_workers(want: int):
+    """Reserve workers for CPU-heavy test pools. An xdist worker owns just one slot."""
+    if want <= 1 or os.environ.get("PYTEST_XDIST_WORKER") or os.environ.get(HELD_ENV):
+        yield 1
+        return
+    limits = configured()
+    with acquire(want, limits=limits) as holder:
+        # A scrubbed subprocess may still have an ancestor sharing its reservation.
+        yield holder.count if holder.source == ACQUIRED else 1
 
 
 class _Wait:
@@ -344,6 +446,8 @@ def acquire(want: int, *, limits: Limits | None = None, poll_s: float = POLL_S,
     try:
         while not _try_lock(queue_fd):
             wait.tick()
+        while not _fits(directory, limits.total, want):
+            wait.tick()
         while True:
             for i in range(limits.total):
                 name = f"{SLOT_PREFIX}{i}"
@@ -383,13 +487,43 @@ def _cmd_held(args: argparse.Namespace) -> int:
     directory = Path(args.dir) if args.dir else limits.directory
     rows = held(directory)
     if args.json:
-        print(json.dumps({"dir": str(directory), "total": limits.total, "held": len(rows),
+        print(json.dumps({"dir": str(directory), "total": limits.total, "per_run": limits.per_run, "held": len(rows),
                           "holders": [{"slot": s, "pid": p} for s, p in rows]}))
         return 0
     print(f"{len(rows)} of {limits.total} slots held in {directory}")
     for slot, pid in rows:
         print(f"  {slot} pid {pid}")
     return 0
+
+
+def _cmd_pytest(args: argparse.Namespace) -> int:
+    """Exec in the caller's cwd. The kernel releases the reservation on pytest exit."""
+    argv = args.pytest_args
+    if argv[:1] == ["--"]:
+        argv = argv[1:]
+    limits = configured()
+    want = 1 if os.environ.get("PYTEST_XDIST_WORKER") else limits.per_run
+    for i, flag in enumerate(argv):
+        if flag in ("-n", "--numprocesses", "--maxprocesses"):
+            value = argv[i + 1] if i + 1 < len(argv) else ""
+        elif flag.startswith(("--maxprocesses=", "--numprocesses=")):
+            value = flag.partition("=")[2]
+        elif flag.startswith("-n"):
+            value = flag[2:]
+        else:
+            continue
+        if value.isascii() and value.isdigit():
+            want = min(want, max(1, int(value)))
+    with acquire(want, limits=limits, on_wait=lambda held: print(
+            describe_wait(want, limits, held), file=sys.stderr, flush=True)) as holder:
+        n = min(holder.count, want)
+        env = dict(os.environ, CORE_TEST_SLOTS_HELD=str(n), PYTEST_XDIST_AUTO_NUM_WORKERS=str(n))
+        if (importlib.util.find_spec("xdist") is not None and "no:xdist" not in argv
+                and (not env.get("PYTEST_DISABLE_PLUGIN_AUTOLOAD") or "xdist.plugin" in argv)):
+            argv = [*argv, "--maxprocesses", str(n)]
+        for fd in holder.fds:
+            os.set_inheritable(fd, True)
+        os.execve(sys.executable, [sys.executable, "-m", "pytest", *argv], env)
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -399,6 +533,9 @@ def main(argv: list[str] | None = None) -> int:
     show.add_argument("--dir", default=None, help="slot directory (default: config.md test-slots-dir)")
     show.add_argument("--json", action="store_true")
     show.set_defaults(func=_cmd_held)
+    run = sub.add_parser("pytest", help="run pytest here under this checkout's adaptive CPU budget")
+    run.add_argument("pytest_args", nargs=argparse.REMAINDER)
+    run.set_defaults(func=_cmd_pytest)
     args = parser.parse_args(argv)
     return args.func(args)
 

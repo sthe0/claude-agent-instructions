@@ -2616,7 +2616,8 @@ def _submission_problems(doc, runner: Runner | None, weight_class: str | None,
             + [f["message"] for f in plan_size_blocks(doc)])
 
 
-def _run_check(command: str, expected_exit: int, runner: Runner | None, cwd: str | None = None):
+def _run_check(command: str, expected_exit: int, runner: Runner | None, cwd: str | None = None, *,
+               pytest_stats: dict | None = None):
     """Run `command` via the injected runner; return (ok, result).
 
     When `cwd` is set, prefixes `cd <cwd> && ` so the Runner protocol
@@ -2624,12 +2625,21 @@ def _run_check(command: str, expected_exit: int, runner: Runner | None, cwd: str
     string is byte-identical to the pre-repo_root behaviour. A non-existent cwd
     makes `cd` fail and `&&` short-circuit, surfacing as a verify failure."""
     run = runner or subprocess_runner
-    cmd = f"cd {shlex.quote(cwd)} && {command}" if cwd else command
-    result = run(["bash", "-c", cmd])
+    prefix = f"cd {shlex.quote(cwd)} && " if cwd else ""
+
+    def execute(extra=""):
+        return run(["bash", "-c", prefix + extra + command])
+
+    result = None
+    if pytest_stats is not None and runner is None and expected_exit == 0 and "pytest" in command:
+        from . import shared_pytest
+        result = shared_pytest.try_check(command, cwd, pytest_stats, execute)
+    if result is None:
+        result = execute()
     return result.returncode == expected_exit, result
 
 
-def _verify_command_result(stage, runner: Runner | None, cwd: str | None = None):
+def _verify_command_result(stage, runner: Runner | None, cwd: str | None = None, *, pytest_stats=None):
     """Execute a measurable stage's `verify_command`, if it has one.
 
     Returns (ok, result). When the stage carries no command, or its criterion is
@@ -2639,7 +2649,8 @@ def _verify_command_result(stage, runner: Runner | None, cwd: str | None = None)
     crit = stage.criterion
     if not plan_resources.runs_verify_command(crit):
         return True, None
-    return _run_check(crit.verify_command, crit.expected_exit, runner, cwd)
+    return _run_check(crit.verify_command, crit.expected_exit, runner, cwd,
+                      pytest_stats=None if crit.negative_control else pytest_stats)
 
 
 _VENUE_IDENTITY_GIT_TIMEOUT_S = 30
@@ -2805,6 +2816,8 @@ def _check_definition_digest(crit) -> str:
     field existed) simply stops matching, so it degrades to a cache miss (one
     extra re-run) rather than a crash or a silent wrong hit."""
     digest = hashlib.sha256()
+    if "pytest" in (crit.verify_command or "") and os.environ.get("AGENTCTL_SHARED_PYTEST") == "isolated":
+        digest.update(b"isolated-pytest-v1\x00")
     for part in (
         crit.verify_command or "",
         str(crit.expected_exit),

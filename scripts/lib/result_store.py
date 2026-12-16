@@ -39,6 +39,7 @@ from __future__ import annotations
 
 import contextlib
 import dataclasses
+import functools
 import hashlib
 import importlib.util
 import json
@@ -47,8 +48,11 @@ import shutil
 import sqlite3
 import subprocess
 import sys
+import tempfile
 import time
 import zlib
+from array import array
+from collections import OrderedDict
 from pathlib import Path
 from typing import Callable, Iterable, Mapping, Sequence
 
@@ -60,6 +64,7 @@ RESULTS_DIR = f"{gate_retention.STORE_DIR}/results"
 STORE_ENTRY = "store"
 DB_NAME = "results.sqlite"
 ROWS_PER_TEST = 3
+LOOKUP_CACHE_BYTES = 4 * 1024 * 1024
 MAX_STORE_BYTES = 512 * 1024 * 1024
 SCHEMA_VERSION = 4
 BUSY_TIMEOUT_S = 60
@@ -110,7 +115,7 @@ class Environment:
     distributions: tuple[tuple[str, str], ...]
     git: str
 
-    @property
+    @functools.cached_property
     def digest(self) -> str:
         return _sha(["environment", self.interpreter, [list(d) for d in self.distributions], self.git])
 
@@ -147,7 +152,19 @@ def current_environment(fingerprint_: Mapping | None = None, env: Mapping[str, s
 
 def compute_key(test_id: str, deps: Iterable[Dep], environment: Environment) -> str:
     ordered = sorted((kind, path, digest) for kind, path, digest in deps)
-    return _sha(["result", test_id, ordered, environment.digest])
+    return _key_from_json(test_id, _encode(ordered), environment)
+
+
+def _encode(value) -> bytes:
+    return json.dumps(value, separators=(",", ":"), sort_keys=True).encode()
+
+
+def _key_from_json(test_id: str, ordered_json: bytes, environment: Environment) -> str:
+    """Same canonical JSON as _sha(["result", test_id, ordered, environment.digest])."""
+    digest = hashlib.sha256(b'["result",' + _encode(test_id) + b',')
+    digest.update(ordered_json)
+    digest.update(b',"' + environment.digest.encode("ascii") + b'"]')
+    return digest.hexdigest()
 
 
 def deps_of(record: Mapping) -> list[Dep]:
@@ -156,6 +173,50 @@ def deps_of(record: Mapping) -> list[Dep]:
     deps += [(LISTING, path, digest) for path, digest in record["listings"].items()]
     deps += [(PROBE, path, digest) for path, digest in record["probes"].items()]
     return sorted(deps)
+
+
+class _StagedPasses(Mapping[str, list[Dep]]):
+    """Keep each distinct dependency once and spool per-test references before taking the DB lock."""
+
+    def __init__(self, stream):
+        self._stream = stream
+        self._ids: dict[Dep, int] = {}
+        self._deps: list[Dep] = []
+        self._rows: dict[str, tuple[int, int]] = {}
+
+    def add(self, test_id: str, deps: Iterable[Dep]) -> None:
+        refs = array("I")
+        for dep in deps:
+            index = self._ids.setdefault(dep, len(self._deps))
+            if index == len(self._deps):
+                self._deps.append(dep)
+            refs.append(index)
+        offset = self._stream.seek(0, os.SEEK_END)
+        refs.tofile(self._stream)
+        self._rows[test_id] = (offset, len(refs))
+
+    def discard(self, test_id: str) -> None:
+        self._rows.pop(test_id, None)
+
+    def __getitem__(self, test_id: str) -> list[Dep]:
+        offset, count = self._rows[test_id]
+        self._stream.seek(offset)
+        refs = array("I")
+        refs.fromfile(self._stream, count)
+        return [self._deps[index] for index in refs]
+
+    def __iter__(self):
+        return iter(self._rows)
+
+    def __len__(self) -> int:
+        return len(self._rows)
+
+
+@contextlib.contextmanager
+def staged_passes(directory: Path, *, memory_bytes: int = 8 * 1024 * 1024):
+    """Spill large batches to a private scratch file, closed even on a broken trace."""
+    with tempfile.SpooledTemporaryFile(max_size=memory_bytes, dir=directory) as stream:
+        yield _StagedPasses(stream)
 
 
 def _tracer():
@@ -192,16 +253,34 @@ def store_path(common_dir: Path) -> Path:
     return Path(override) if override else results_dir(common_dir) / STORE_ENTRY / DB_NAME
 
 
+def check_store_path(common_dir: Path) -> Path:
+    """Selected checks share a separate store. They can never populate a landing gate."""
+    path = store_path(common_dir)
+    if os.environ.get(STORE_ENV):
+        return path.with_name(path.name + ".checks")
+    return results_dir(common_dir) / "checks" / DB_NAME
+
+
 class ResultStore:
-    def __init__(self, path: str | Path):
+    def __init__(self, path: str | Path, *, readonly: bool = False):
         self.path = Path(path)
-        self.path.parent.mkdir(parents=True, exist_ok=True)
-        self._db = sqlite3.connect(self.path, timeout=BUSY_TIMEOUT_S, isolation_level=None)
-        self._db.execute("PRAGMA journal_mode=WAL")
-        self._db.execute("PRAGMA synchronous=NORMAL")
-        self._drop_other_schema()
-        self._db.executescript(_SCHEMA)
-        self._db.execute("INSERT OR IGNORE INTO meta VALUES ('schema', ?)", (str(SCHEMA_VERSION),))
+        self.readonly = readonly
+        if readonly:
+            self._db = sqlite3.connect(self.path.absolute().as_uri() + "?mode=ro", uri=True, timeout=1)
+            try:
+                if self.get_meta("schema") != str(SCHEMA_VERSION):
+                    raise ValueError("unsupported result schema")
+            except BaseException:
+                self._db.close()
+                raise
+        else:
+            self.path.parent.mkdir(parents=True, exist_ok=True)
+            self._db = sqlite3.connect(self.path, timeout=BUSY_TIMEOUT_S, isolation_level=None)
+            self._db.execute("PRAGMA journal_mode=WAL")
+            self._db.execute("PRAGMA synchronous=NORMAL")
+            self._drop_other_schema()
+            self._db.executescript(_SCHEMA)
+            self._db.execute("INSERT OR IGNORE INTO meta VALUES ('schema', ?)", (str(SCHEMA_VERSION),))
         self._coord_by_pair: dict[tuple[str, str], int] = {}
         self._pair_by_coord: dict[int, tuple[str, str]] = {}
         self._digest_by_value: dict[str, int] = {}
@@ -287,10 +366,11 @@ class ResultStore:
             raise
         return written
 
-    def _rows(self, test_id: str) -> list[tuple[str, str, bytes, float, float, int]]:
+    def _rows(self, test_id: str, env: str | None = None) -> list[tuple[str, str, bytes, float, float, int]]:
         return self._db.execute(
             "SELECT key, candidate, deps, stored_at, duration_s, catalogue FROM result WHERE test_id=? "
-            "ORDER BY stored_at DESC, id DESC LIMIT ?", (test_id, ROWS_PER_TEST)).fetchall()
+            "AND (? IS NULL OR env=?) ORDER BY stored_at DESC, id DESC LIMIT ?",
+            (test_id, env, env, ROWS_PER_TEST)).fetchall()
 
     def stored_deps(self, blob: bytes) -> list[Dep]:
         """The dependency list stored in one row: each ``[coord id, digest id]`` pair back to (kind, path, digest).
@@ -335,29 +415,59 @@ class ResultStore:
         hits: dict[str, Hit] = {}
         current: dict[tuple[str, str], str] = {}
         asked = time.time() if now is None else now
+        # A common conftest yields thousands of byte-identical dependency lists.
+        # Share validation only within this lookup. Each row still proves its own key.
+        matched: OrderedDict[bytes, bytes] = OrderedDict()
+        rejected: set[bytes] = set()
+        cache_size = 0
+
         def cached(kind: str, path: str) -> str:
             if (kind, path) not in current:
                 current[(kind, path)] = resolve(kind, path)
             return current[(kind, path)]
 
+        def checked(blob: bytes) -> bytes | None:
+            nonlocal cache_size
+            fingerprint = hashlib.sha256(blob).digest()
+            if fingerprint in rejected:
+                return None
+            if fingerprint in matched:
+                matched.move_to_end(fingerprint)
+                return matched[fingerprint]
+            verified = []
+            for coord, value in json.loads(zlib.decompress(blob)):
+                kind, path = self._coord_pair(coord)
+                digest = cached(kind, path)
+                if digest != self._digest_value(value):
+                    rejected.add(fingerprint)
+                    return None
+                verified.append((kind, path, digest))
+            encoded = _encode(sorted(verified))
+            if len(encoded) <= LOOKUP_CACHE_BYTES:
+                while matched and cache_size + len(encoded) > LOOKUP_CACHE_BYTES:
+                    cache_size -= len(matched.popitem(last=False)[1])
+                matched[fingerprint] = encoded
+                cache_size += len(encoded)
+            return encoded
+
         for test_id in test_ids:
             subject = registry.find(test_id) if registry is not None else None
-            declared = catalogue_key.narrow(subject, cached) if subject is not None else None
-            for key, candidate, blob, stored_at, duration, catalogue in self._rows(test_id):
+            declared = compute_key(test_id, catalogue_key.narrow(subject, cached), environment) if subject else None
+            for key, candidate, blob, stored_at, duration, catalogue in self._rows(test_id, environment.digest):
                 if catalogue and max_catalogue_age_s is not None and asked - stored_at > max_catalogue_age_s:
                     continue
                 if declared is not None:
-                    if compute_key(test_id, declared, environment) == key:
+                    if declared == key:
                         hits[test_id] = Hit(candidate, key, duration)
                         break
                     continue
                 if catalogue:
                     continue
-                nowdeps = [(kind, path, cached(kind, path)) for kind, path, _old in self.stored_deps(blob)]
-                if compute_key(test_id, nowdeps, environment) == key:
+                nowdeps = checked(blob)
+                if nowdeps is not None and _key_from_json(test_id, nowdeps, environment) == key:
                     hits[test_id] = Hit(candidate, key, duration)
                     break
-        if hits:
+        if hits and not self.readonly:
             self._db.execute("BEGIN IMMEDIATE")
             self._db.executemany("UPDATE result SET last_used=? WHERE test_id=? AND key=?",
                                  [(time.time(), t, h.key) for t, h in hits.items()])
@@ -377,6 +487,15 @@ class ResultStore:
 
     def test_ids(self) -> list[str]:
         return [row[0] for row in self._db.execute("SELECT DISTINCT test_id FROM result ORDER BY test_id")]
+
+    def in_files(self, files: Iterable[str]) -> list[str]:
+        """Only candidate ids. The actual pytest selection determines which ones apply."""
+        ids = []
+        for path in sorted(set(files)):
+            ids.extend(row[0] for row in self._db.execute(
+                "SELECT DISTINCT test_id FROM result WHERE test_id>=? AND test_id<? ORDER BY test_id",
+                (path + "::", path + ":;")))
+        return ids
 
     def rows_of(self, test_id: str) -> list[dict]:
         return [{"key": key, "candidate": candidate, "deps": self.stored_deps(blob),

@@ -142,6 +142,15 @@ twice into a new record under D and exits 1 on a count mismatch, a row added by 
 or a text row; it refuses when D's disk has less than three times the record's size free, and
 writes nothing outside D. On a multi-GB record it takes about as much disk and time as two merges.
 
+**Background sync is off by default.** Each command can still replay its own spool, and
+`SessionEnd` still marks the session as ended. Run `python3 scripts/telemetry.py sync` to
+process pending events and refresh reports. Spools still deferred after the retry budget
+remain available for a later sync. Reports may lag until then.
+
+Set `AGENTCTL_TELEMETRY_AUTO_SYNC=on` to enable all three background launches
+(`SessionEnd`, stale spool sweeps and detached retries). `AGENTCTL_TELEMETRY=off`
+takes precedence and also disables live recording.
+
 **Run it.** `python3 scripts/telemetry.py sync --session <id> [--budget S]`,
 `python3 scripts/telemetry.py path`,
 `python3 scripts/telemetry.py check-tokens (--task <id> [--require-spawn] [--require-compaction] | --imported-coverage [--not-requested-until-landing F] [--not-requested-known K] [--json])`,

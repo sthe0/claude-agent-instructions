@@ -13,7 +13,7 @@ instrumentation. Two things are pinned here:
 
 Imports of the two touched-but-pre-existing modules (`lib.judge_ledger`,
 `agentctl.advisor`) and of the brand-new `field_inputs` module are all placed
-INSIDE each test function, not at module level, so these six tests FAIL
+INSIDE each test function, not at module level, so these tests FAIL
 individually against the pre-lever tree rather than making the whole file
 error at collection.
 """
@@ -23,8 +23,6 @@ import importlib.util
 import json
 import sys
 from pathlib import Path
-
-import pytest
 
 SCRIPTS_DIR = Path(__file__).resolve().parent.parent
 FIELD_INPUTS_DIR = SCRIPTS_DIR.parent / "samples" / "judge-latency"
@@ -42,19 +40,14 @@ def _load_hook(filename: str):
     return mod
 
 
-def _load_field_inputs():
-    """Load samples/judge-latency/field_inputs.py, reusing a prior load from
-    sys.modules -- this is the NEW file this stage adds, so on the pre-lever
-    tree this raises FileNotFoundError, a clean per-test failure rather than a
-    collection-time error (the spec/module objects are constructed fine; only
-    exec_module touches the missing file)."""
+def _load_field_inputs(tmp_path, monkeypatch):
+    """Import afresh because the sampler redirects the ledger and changes sys.path on load."""
+    monkeypatch.setenv("FIELD_INPUTS_SCRATCH_DIR", str(tmp_path / "field-inputs"))
+    monkeypatch.setattr(sys, "path", sys.path.copy())
     name = "field_inputs"
-    existing = sys.modules.get(name)
-    if existing is not None:
-        return existing
     spec = importlib.util.spec_from_file_location(name, FIELD_INPUTS_DIR / "field_inputs.py")
     mod = importlib.util.module_from_spec(spec)
-    sys.modules[name] = mod
+    monkeypatch.setitem(sys.modules, name, mod)
     spec.loader.exec_module(mod)
     return mod
 
@@ -93,10 +86,10 @@ def test_decided_row_records_prompt_chars():
     assert budget_stage["prompt_chars"] is None
 
 
-def test_field_sample_carries_no_input_text():
+def test_field_sample_carries_no_input_text(tmp_path, monkeypatch):
     import hashlib
 
-    field_inputs = _load_field_inputs()
+    field_inputs = _load_field_inputs(tmp_path, monkeypatch)
     marker = "the user privately said this session's secret prompt text 12345"
 
     row = field_inputs.build_row(
@@ -115,8 +108,8 @@ def test_field_sample_carries_no_input_text():
     assert row["timed_out"] is False
 
 
-def test_field_sampler_uses_hook_input_builders():
-    field_inputs = _load_field_inputs()
+def test_field_sampler_uses_hook_input_builders(tmp_path, monkeypatch):
+    field_inputs = _load_field_inputs(tmp_path, monkeypatch)
 
     import si_feedback_detect
     from agentctl import advisor
@@ -132,28 +125,21 @@ def test_field_sampler_uses_hook_input_builders():
     assert field_inputs.question_stems is ask_text.question_stems
 
     turn_end_mod = field_inputs._load_hook("hook-turn-end-gate.py")
-    assert field_inputs.assistant_text_of is turn_end_mod._assistant_text_of
+    assert field_inputs.assistant_text_message is turn_end_mod._user_text
 
     deferring_mod = field_inputs._load_hook("hook-deferring-disposition-gate.py")
     assert field_inputs.deferring_prefilter is deferring_mod._prefilter
 
 
-def test_field_sampler_redirects_judge_ledger():
+def test_field_sampler_redirects_judge_ledger(tmp_path, monkeypatch):
     import os
 
     from lib import judge_ledger as live_judge_ledger
 
     ledger_before = live_judge_ledger.ledger_path()
-    # Force a FRESH exec of field_inputs.py's module body, regardless of
-    # whether an earlier test in this file already cached it: the per-test
-    # _isolate_judge_ledger fixture resets AGENTCTL_JUDGE_LEDGER before every
-    # test, including this one, so only a real re-exec (not a cache hit)
-    # proves THIS test's redirect rather than reading a stale assertion that
-    # happened to pass only when this test ran first.
-    sys.modules.pop("field_inputs", None)
-    field_inputs = _load_field_inputs()
+    field_inputs = _load_field_inputs(tmp_path, monkeypatch)
 
-    redirected = str(field_inputs.SCRATCH / "field-inputs-judge-ledger.jsonl")
+    redirected = str(tmp_path / "field-inputs" / "field-inputs-judge-ledger.jsonl")
     assert os.environ["AGENTCTL_JUDGE_LEDGER"] == redirected
     assert str(live_judge_ledger.ledger_path()) == redirected
     assert str(ledger_before) != redirected
@@ -166,10 +152,28 @@ def test_field_sampler_redirects_judge_ledger():
     assert "field_inputs_redirect_probe" in live_judge_ledger.ledger_path().read_text()
 
 
-def test_field_sample_has_min_rows_and_censoring_shape():
+def test_binary_ask_sampler_reads_only_visible_assistant_questions(tmp_path, monkeypatch):
+    field_inputs = _load_field_inputs(tmp_path, monkeypatch)
+    entries = [
+        {"message": {"role": "user", "content": "User question?"}},
+        {"message": {"role": "user", "content": [{"type": "tool_result", "content": "Result?"}]}},
+        {"message": {"role": "assistant", "content": [
+            {"type": "thinking", "thinking": "Private?"},
+            {"type": "tool_use", "name": "Bash", "input": {"command": "echo hidden?"}},
+            {"type": "text", "text": "Ready."},
+            {"type": "text", "text": "Proceed?"},
+        ]}},
+        {"message": {"role": "assistant", "content": "Done."}},
+        {"message": {"role": "assistant", "content": "More?"}},
+    ]
+    monkeypatch.setattr(field_inputs, "_iter_recent_entries", lambda: iter(entries))
+    assert field_inputs.collect_binary_ask_inputs() == ["Ready.\nProceed?", "More?"]
+
+
+def test_field_sample_has_min_rows_and_censoring_shape(tmp_path, monkeypatch):
     from lib import judge_ledger
 
-    field_inputs = _load_field_inputs()
+    field_inputs = _load_field_inputs(tmp_path, monkeypatch)
 
     # -- censoring shape: a call that hits the uncensored ceiling is recorded
     # timed_out=True at exactly the ceiling duration, never silently dropped.

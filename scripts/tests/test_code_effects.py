@@ -53,7 +53,8 @@ def _no_python_path_env(monkeypatch):
 
 
 @pytest.fixture(autouse=True)
-def _clean_user_git_config(monkeypatch):
+def _clean_user_git_config(monkeypatch, tmp_path):
+    monkeypatch.chdir(tmp_path)
     monkeypatch.setenv("GIT_CONFIG_GLOBAL", os.devnull)
     monkeypatch.setenv("GIT_CONFIG_NOSYSTEM", "1")
 

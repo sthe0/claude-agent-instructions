@@ -11,7 +11,9 @@ The result key of a registered test is taken over the declared set, never over w
   - the catalogue module and its static import closure,
   - the in-suite test files and the files of the tests the module names (``named_tests()``), with their
     static import closure,
-  - the repository files any of those files names by a literal path (string constants of their syntax trees).
+  - pytest configuration and the static import closure of the shared conftest files,
+  - the repository files any of those files names by a literal path (string constants of their syntax trees),
+  - for child pytest, discovery listings and package and virtual environment markers.
 
 ``narrow`` is the one function ``ResultStore.put`` and ``ResultStore.lookup`` both use: digests from the
 clean candidate tree at put, from the candidate's tree at lookup. A test the registry does not name, a catalogue
@@ -48,6 +50,13 @@ VCS_DIR = ".git"
 SEARCH_DIRS = ("scripts/tests", "scripts/lib", "scripts")
 
 FILE = "file"
+LISTING = "listing"
+PROBE = "probe"
+PYTEST_DIRS = frozenset({".", "scripts", "scripts/tests", "scripts/tests/dep_tracer_site"})
+PYTEST_CONFIGS = ("pytest.ini", ".pytest.ini", "pyproject.toml", "tox.ini", "setup.cfg", "setup.py",
+                  "conftest.py", "__init__.py")
+DISCOVERY_MARKERS = ("__init__.py", "pyvenv.cfg", "conda-meta/history")
+IGNORED_NAMES = ("__pycache__", ".pytest_cache")  # excluded from dep_tracer.listing_digest
 Dep = tuple[str, str, str]
 
 _RESOLVE_CODE = (
@@ -71,6 +80,41 @@ class Subject:
     module_closure: frozenset[str] = frozenset()
     named_closure: frozenset[str] = frozenset()
     literal: frozenset[str] = frozenset()
+    listings: frozenset[str] = frozenset()
+    probes: frozenset[str] = frozenset()
+
+    def _covered(self, path: str, digest: str, probe: bool) -> bool:
+        if path in self.paths or path in self.probes or (digest == "dir" and path in self.listings):
+            return True
+        item = Path(path)
+        if any(part in IGNORED_NAMES for part in item.parts):
+            return False
+        parent = item.parent.as_posix()
+        if digest == "absent" and parent in self.listings:
+            return True
+        if probe:
+            # Pytest stats each name in the collected directories. Actual file reads
+            # still need individual keys. A new child directory adds its marker keys.
+            if parent in PYTEST_DIRS:
+                return True
+            if digest == "absent":
+                for marker in DISCOVERY_MARKERS:
+                    child = path.removesuffix("/" + marker)
+                    if child != path and Path(child).parent.as_posix() in self.listings:
+                        return True
+        return False
+
+    def permits_trace(self, record: Mapping) -> bool:
+        """Child pytest catalogues may narrow discovery, never an unexplained read or process."""
+        if not self.listings:
+            return True
+        allowed = {"repo-wide-listing"}
+        if self.name == "dashboard-model":
+            allowed.add("dynamic-import")  # the plugin wraps each declared model target by name
+        if set(record["always_rerun"]) - allowed or set(record["listings"]) - self.listings:
+            return False
+        return (all(self._covered(path, digest, False) for path, digest in record["files"].items())
+                and all(self._covered(path, digest, True) for path, digest in record.get("probes", {}).items()))
 
     def uncovered(self, rewritten: Sequence[str]) -> list[str]:
         """The files of ``rewritten`` the set does not hold: an edit of one would not rerun the catalogue."""
@@ -92,7 +136,23 @@ class Registry:
 
 def narrow(subject: Subject, resolve: Callable[[str, str], str]) -> list[Dep]:
     """The dependencies a catalogue's key is taken over: its declared set at the digests ``resolve`` gives, sorted."""
-    return [(FILE, path, resolve(FILE, path)) for path in sorted(subject.paths)]
+    return ([(FILE, path, resolve(FILE, path)) for path in sorted(subject.paths)]
+            + [(LISTING, path, resolve(LISTING, path)) for path in sorted(subject.listings)]
+            + [(PROBE, path, resolve(PROBE, path)) for path in sorted(subject.probes)])
+
+
+def _discovery(core: Path, paths: Iterable[str]) -> tuple[frozenset[str], frozenset[str]]:
+    """Track import search locations and markers inside their immediate subdirectories."""
+    listings = PYTEST_DIRS.union(Path(p).parent.as_posix() for p in paths if p.endswith(".py"))
+    probes = set()
+    for directory in listings:
+        root = core / directory
+        if not root.is_dir():
+            continue
+        for child in root.iterdir():
+            if child.name not in IGNORED_NAMES and child.is_dir():
+                probes.update((child.relative_to(core) / marker).as_posix() for marker in DISCOVERY_MARKERS)
+    return listings, frozenset(probes)
 
 
 def max_age_s(config_path: str | Path | None = None) -> float:
@@ -157,18 +217,7 @@ def _import_targets(core: Path, importer: str, tree: ast.AST) -> set[str]:
 
 def import_closure(core: str | Path, start: str) -> frozenset[str]:
     """``start`` and every repository file reachable from it by a static ``import`` (dynamic imports are not followed)."""
-    core = Path(core)
-    seen: set[str] = set()
-    queue = [start]
-    while queue:
-        rel = queue.pop()
-        if rel in seen:
-            continue
-        seen.add(rel)
-        tree = _tree_of(core, rel)
-        if tree is not None:
-            queue.extend(_import_targets(core, rel, tree) - seen)
-    return frozenset(seen)
+    return _SourceGraph(Path(core)).closure(start)
 
 
 def _declared(core: Path, module: str) -> tuple[list[str], list[str]] | None:
@@ -194,48 +243,99 @@ def _tree_of(core: Path, rel: str) -> ast.AST | None:
         return None
 
 
-def _defines(tree: ast.AST, name: str) -> bool:
-    return any(isinstance(n, (ast.FunctionDef, ast.AsyncFunctionDef)) and n.name == name for n in ast.walk(tree))
+@dataclasses.dataclass
+class _Source:
+    imports: set[str]
+    functions: set[str]
+    strings: set[str]
 
 
-def literal_files(core: Path, sources: Iterable[str]) -> frozenset[str]:
-    """Repository files that string constants in ``sources`` name: relative to the repository root or to the
-    source's own directory; regular files only (a directory is not a dependency), inside the repository.
-    A named ``.py`` file brings its import closure. Git's own files are not repository content: any git
-    command the run makes rewrites ``.git/index``, and a set holding it would never be stored."""
-    found: set[str] = set()
-    for rel in sources:
-        tree = _tree_of(core, rel)
-        if tree is None:
-            continue
-        for node in ast.walk(tree):
-            if not (isinstance(node, ast.Constant) and isinstance(node.value, str)):
-                continue
-            text = node.value.strip()
-            if not text or "\n" in text or len(text) > MAX_LITERAL_CHARS or text.startswith("/"):
-                continue
-            for base in ("", Path(rel).parent.as_posix()):
+class _SourceGraph:
+    """One immutable candidate per load. Keep small summaries, release each AST immediately."""
+
+    def __init__(self, core: Path):
+        self.core = core
+        self.sources: dict[str, _Source | None] = {}
+        self.closures: dict[str, frozenset[str]] = {}
+        self.literals: dict[str, set[str]] = {}
+        self.files: dict[str, bool] = {}
+
+    def source(self, rel: str) -> _Source | None:
+        if rel not in self.sources:
+            tree = _tree_of(self.core, rel)
+            facts = None
+            if tree is not None:
+                facts = _Source(_import_targets(self.core, rel, tree), set(), set())
+                for node in ast.walk(tree):
+                    if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
+                        facts.functions.add(node.name)
+                    elif isinstance(node, ast.Constant) and isinstance(node.value, str):
+                        text = node.value.strip()
+                        if text and "\n" not in text and len(text) <= MAX_LITERAL_CHARS and not text.startswith("/"):
+                            facts.strings.add(text)
+            self.sources[rel] = facts
+        return self.sources[rel]
+
+    def closure(self, start: str) -> frozenset[str]:
+        if start not in self.closures:
+            seen: set[str] = set()
+            queue = [start]
+            while queue:
+                rel = queue.pop()
+                if rel in seen:
+                    continue
+                if rel in self.closures:
+                    seen.update(self.closures[rel])
+                    continue
+                seen.add(rel)
+                facts = self.source(rel)
+                if facts is not None:
+                    queue.extend(facts.imports - seen)
+            self.closures[start] = frozenset(seen)
+        return self.closures[start]
+
+    def _literal_paths(self, rel: str) -> set[str]:
+        found: set[str] = set()
+        facts = self.source(rel)
+        if facts is None:
+            return found
+        bases = ("", Path(rel).parent.as_posix())
+        for text in facts.strings:
+            for base in bases:
                 candidate = os.path.normpath(os.path.join(base, text))
                 if candidate.startswith("..") or Path(candidate).parts[:1] == (VCS_DIR,):
                     continue
-                try:
-                    if (core / candidate).is_file():
-                        found.add(Path(candidate).as_posix())
-                except (OSError, ValueError):
-                    continue
-    for rel in [f for f in found if f.endswith(".py")]:
-        found |= import_closure(core, rel)
-    return frozenset(found)
+                if candidate not in self.files:
+                    try:
+                        self.files[candidate] = (self.core / candidate).is_file()
+                    except (OSError, ValueError):
+                        self.files[candidate] = False
+                if self.files[candidate]:
+                    found.add(Path(candidate).as_posix())
+        return found
+
+    def literal_files(self, sources: Iterable[str]) -> frozenset[str]:
+        found: set[str] = set()
+        for rel in sources:
+            if rel not in self.literals:
+                self.literals[rel] = self._literal_paths(rel)
+            found.update(self.literals[rel])
+        for rel in [f for f in found if f.endswith(".py")]:
+            found.update(self.closure(rel))
+        return frozenset(found)
+
+    def named_scannable(self, named: Sequence[str]) -> bool:
+        for test_id in named:
+            file, _, rest = test_id.partition("::")
+            facts = self.source(file)
+            if facts is None or not rest or rest.split("::")[-1].split("[")[0] not in facts.functions:
+                return False
+        return True
 
 
-def _named_scannable(core: Path, named: Sequence[str]) -> bool:
-    """Every named test is defined, by the last part of its id, in a test file that parses."""
-    for test_id in named:
-        file, _, rest = test_id.partition("::")
-        tree = _tree_of(core, file)
-        if tree is None or not rest or not _defines(tree, rest.split("::")[-1].split("[")[0]):
-            return False
-    return True
+def literal_files(core: Path, sources: Iterable[str]) -> frozenset[str]:
+    """Literal repository files relative to the source or root, plus Python import closures."""
+    return _SourceGraph(core).literal_files(sources)
 
 
 def load(core_root: str | Path, env: Mapping[str, str] | None = None,
@@ -248,6 +348,14 @@ def load(core_root: str | Path, env: Mapping[str, str] | None = None,
     except (OSError, tomllib.TOMLDecodeError):
         return Registry((), excluded)
     subjects = []
+    graph = _SourceGraph(core)
+    # Pytest loads these even when a test never imports them. Recompute the set
+    # per tree so adding or removing a configuration file also changes the key.
+    pytest_files = {(Path(d) / f).as_posix() for d in PYTEST_DIRS for f in PYTEST_CONFIGS
+                    if (core / d / f).is_file()}
+    fixtures = {p for p in pytest_files if Path(p).name == "conftest.py"}
+    if any(graph.source(p) is None for p in fixtures):
+        return Registry((), excluded)
     for entry in entries:
         try:
             module, tests = str(entry["module"]), tuple(str(t) for t in entry["tests"])
@@ -258,15 +366,33 @@ def load(core_root: str | Path, env: Mapping[str, str] | None = None,
         if reported is None:
             continue
         rewritten, named = reported
+        inputs = entry.get("inputs", [])
+        if not isinstance(inputs, list) or not all(
+            isinstance(p, str) and p and not Path(p).is_absolute() and ".." not in Path(p).parts
+            and (core / p).is_file() and (not p.endswith(".py") or graph.source(p) is not None)
+            for p in inputs
+        ):
+            continue
         test_files = {t.partition("::")[0] for t in tests}
         named_files = {t.partition("::")[0] for t in named}
-        if not named or not _named_scannable(core, named) or any(_tree_of(core, f) is None for f in test_files):
+        if not named or not graph.named_scannable(named) or any(graph.source(f) is None for f in test_files):
             continue
-        module_closure = import_closure(core, module)
-        named_closure = frozenset().union(*(import_closure(core, f) for f in test_files | named_files))
-        literal = literal_files(core, module_closure | named_closure)
+        module_closure = graph.closure(module)
+        named_closure = frozenset().union(*(graph.closure(f) for f in test_files | named_files | fixtures))
+        if inputs:
+            # Child pytest plugins, scripts loaded by filename and their imports.
+            extra = {p for p in [*inputs, *rewritten] if p.endswith(".py")}
+            if any(graph.source(p) is None for p in extra):
+                continue
+            named_closure = named_closure.union(*(graph.closure(f) for f in extra))
+        literal = graph.literal_files(module_closure | named_closure).union(inputs, pytest_files)
         paths = ({module, *rewritten} | module_closure | named_closure | literal) - {excluded}
+        try:
+            listings, probes = _discovery(core, paths) if inputs else (frozenset(), frozenset())
+        except OSError:
+            continue
         subjects.append(Subject(name, tests, frozenset(paths), tuple(sorted(named)),
                                 frozenset(rewritten) - {excluded}, module_closure - {excluded},
-                                named_closure - {excluded}, literal - {excluded}))
+                                named_closure - {excluded}, literal - {excluded},
+                                listings, probes))
     return Registry(tuple(subjects), excluded)

@@ -135,7 +135,7 @@ def main() -> int:
     if not path.is_file():
         return 0
     try:
-        unsurfaced = analyze(list(_iter_transcript(path)))
+        unsurfaced = analyze(_iter_transcript(path))
     except Exception:
         return 0
     if not unsurfaced:
