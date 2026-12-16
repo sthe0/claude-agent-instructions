@@ -23,11 +23,15 @@ A run waits at most ``test-slots-max-wait-s`` for its slots, then ``acquire`` ra
 
   test_slots.py held [--dir DIR] [--json]
       Print who holds which slot (from /proc/locks). Read-only; exit 0.
+  test_slots.py pytest -- -n auto scripts/tests
+      Use this checkout's slot budget for pytest in the current directory, including old trees.
 """
 from __future__ import annotations
 
 import argparse
+import contextlib
 import fcntl
+import importlib.util
 import json
 import os
 import stat
@@ -324,6 +328,29 @@ def _try_lock(fd: int) -> bool:
     return True
 
 
+def _fits(directory: Path, total: int, want: int) -> bool:
+    """Include high-numbered slots held by a larger or older checkout.
+
+    Only the queue owner may start a new reservation. Probe by flock so this also
+    sees locks outside this process's PID namespace. A released slot can only add
+    capacity during the scan. Empty files from past runs count for nothing.
+    """
+    occupied = 0
+    with os.scandir(directory) as entries:
+        for entry in entries:
+            if not (entry.name.startswith(SLOT_PREFIX) and entry.name[len(SLOT_PREFIX):].isdigit()):
+                continue
+            fd = _open_lock_file(Path(entry.path))
+            try:
+                if not _try_lock(fd):
+                    occupied += 1
+                    if occupied + want > total:
+                        return False
+            finally:
+                os.close(fd)
+    return True
+
+
 @dataclass
 class Holder:
     """Slots held by this process until ``release`` (or the process's death)."""
@@ -358,6 +385,18 @@ class Holder:
 def share(want: int, limits: Limits) -> int:
     """The slots a run asking for ``want`` takes: at least one, at most its per-run share."""
     return max(1, min(want, limits.per_run, limits.total))
+
+
+@contextlib.contextmanager
+def pool_workers(want: int):
+    """Reserve workers for CPU-heavy test pools. An xdist worker owns just one slot."""
+    if want <= 1 or os.environ.get("PYTEST_XDIST_WORKER") or os.environ.get(HELD_ENV):
+        yield 1
+        return
+    limits = configured()
+    with acquire(want, limits=limits) as holder:
+        # A scrubbed subprocess may still have an ancestor sharing its reservation.
+        yield holder.count if holder.source == ACQUIRED else 1
 
 
 class _Wait:
@@ -401,6 +440,8 @@ def acquire(want: int, *, limits: Limits | None = None, poll_s: float = POLL_S,
     wait = _Wait(directory, limits.max_wait_s, poll_s, on_wait, report_s)
     try:
         while not _try_lock(queue_fd):
+            wait.tick()
+        while not _fits(directory, limits.total, want):
             wait.tick()
         while True:
             for i in range(limits.total):
@@ -450,6 +491,36 @@ def _cmd_held(args: argparse.Namespace) -> int:
     return 0
 
 
+def _cmd_pytest(args: argparse.Namespace) -> int:
+    """Exec in the caller's cwd. The kernel releases the reservation on pytest exit."""
+    argv = args.pytest_args
+    if argv[:1] == ["--"]:
+        argv = argv[1:]
+    limits = configured()
+    want = 1 if os.environ.get("PYTEST_XDIST_WORKER") else limits.per_run
+    for i, flag in enumerate(argv):
+        if flag in ("-n", "--numprocesses", "--maxprocesses"):
+            value = argv[i + 1] if i + 1 < len(argv) else ""
+        elif flag.startswith(("--maxprocesses=", "--numprocesses=")):
+            value = flag.partition("=")[2]
+        elif flag.startswith("-n"):
+            value = flag[2:]
+        else:
+            continue
+        if value.isascii() and value.isdigit():
+            want = min(want, max(1, int(value)))
+    with acquire(want, limits=limits, on_wait=lambda held: print(
+            describe_wait(want, limits, held), file=sys.stderr, flush=True)) as holder:
+        n = min(holder.count, want)
+        env = dict(os.environ, CORE_TEST_SLOTS_HELD=str(n), PYTEST_XDIST_AUTO_NUM_WORKERS=str(n))
+        if (importlib.util.find_spec("xdist") is not None and "no:xdist" not in argv
+                and (not env.get("PYTEST_DISABLE_PLUGIN_AUTOLOAD") or "xdist.plugin" in argv)):
+            argv = [*argv, "--maxprocesses", str(n)]
+        for fd in holder.fds:
+            os.set_inheritable(fd, True)
+        os.execve(sys.executable, [sys.executable, "-m", "pytest", *argv], env)
+
+
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(prog="test_slots.py", description=__doc__.split("\n")[0])
     sub = parser.add_subparsers(dest="command", required=True)
@@ -457,6 +528,9 @@ def main(argv: list[str] | None = None) -> int:
     show.add_argument("--dir", default=None, help="slot directory (default: config.md test-slots-dir)")
     show.add_argument("--json", action="store_true")
     show.set_defaults(func=_cmd_held)
+    run = sub.add_parser("pytest", help="run pytest here under this checkout's adaptive CPU budget")
+    run.add_argument("pytest_args", nargs=argparse.REMAINDER)
+    run.set_defaults(func=_cmd_pytest)
     args = parser.parse_args(argv)
     return args.func(args)
 

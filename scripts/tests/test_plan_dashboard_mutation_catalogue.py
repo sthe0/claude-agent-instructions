@@ -20,6 +20,7 @@ from pathlib import Path
 import pytest
 
 import plan_dashboard_mutations as mutations
+from lib.test_slots import pool_workers
 from test_plan_dashboard_web_dom import find_node
 
 TESTS = Path(__file__).resolve().parent
@@ -55,7 +56,7 @@ def run_tests(test_file: Path, mutation: str) -> subprocess.CompletedProcess:
 
 def run_all(test_file: Path, names: list[str]) -> dict[str, subprocess.CompletedProcess]:
     names = ["", *names]
-    with ThreadPoolExecutor(max_workers=WORKERS) as pool:
+    with pool_workers(WORKERS) as count, ThreadPoolExecutor(max_workers=count) as pool:
         return dict(zip(names, pool.map(lambda name: run_tests(test_file, name), names)))
 
 

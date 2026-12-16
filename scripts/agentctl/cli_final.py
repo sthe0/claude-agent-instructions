@@ -534,14 +534,14 @@ def _evaluate_final_checks_in(
     def raised(exc: Exception):
         return False, None, 0.0, f"{type(exc).__name__}: {exc}", "", ""
 
-    cap, budget, cpus = 1, 0, 1
+    cap, budget, cpus, suite_workers = 1, 0, 1, 1
     if runner is None and len(to_run) > 1:
         cap = check_cache.resolve_cap(Thresholds().verify_final_parallel_max())
         if cap > 1:
-            cpus, load1 = check_cache.system_probe()
-            budget = check_cache.resolve_budget(cpus, load1)
+            cpus, budget, suite_workers = check_cache.scheduling_limits()
     results, peak = check_cache.run_bounded(
-        [check_cache.Job(check_cache.pytest_weight(e.spec.command, cpus), (lambda e=e: run_one(e))) for e in to_run],
+        [check_cache.Job(check_cache.pytest_weight(e.spec.command, cpus, suite_workers=suite_workers),
+                         (lambda e=e: run_one(e))) for e in to_run],
         cap=cap, budget=budget, on_error=raised,
     )
     ran = {e.check_id: r for e, r in zip(to_run, results)}

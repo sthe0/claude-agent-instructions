@@ -18,7 +18,9 @@ from concurrent.futures import FIRST_COMPLETED, ThreadPoolExecutor, wait
 from dataclasses import dataclass
 from typing import Callable, Mapping
 
-from .plan import pytest_segments
+from lib import test_slots
+
+from .plan import pytest_segments, runs_whole_suite
 
 PARALLEL_ENV = "AGENTCTL_VERIFY_FINAL_PARALLEL"
 CPU_BUDGET_ENV = "AGENTCTL_VERIFY_FINAL_CPU_BUDGET"
@@ -336,10 +338,11 @@ def narrow_misses(
     ]
 
 
-def pytest_weight(command: str, cpu_count: int) -> int:
-    """CPUs a check occupies: its pytest `-n` value (auto/logical = every CPU), else 1."""
+def pytest_weight(command: str, cpu_count: int, *, suite_workers: int = 1) -> int:
+    """Reserve explicit workers and account for implicit fan-out on a directory."""
     weight = 1
     for seg in pytest_segments(command):
+        explicit = False
         for i, tok in enumerate(seg):
             if tok == "-n" or tok == "--numprocesses":
                 value = seg[i + 1] if i + 1 < len(seg) else ""
@@ -349,10 +352,16 @@ def pytest_weight(command: str, cpu_count: int) -> int:
                 value = tok[2:]
             else:
                 continue
+            explicit = True
             if value in ("auto", "logical"):
                 weight = max(weight, cpu_count)
             elif value.isdigit():
                 weight = max(weight, int(value))
+        if (not explicit and suite_workers > 1
+                and not set(seg).intersection({"--collect-only", "--co", "-s", "no:xdist"})
+                and (runs_whole_suite(shlex.join(seg))
+                     or any(tok.rstrip("/").split("/")[-1] == "tests" for tok in seg))):
+            weight = max(weight, suite_workers)
     return max(weight, 1)
 
 
@@ -379,11 +388,21 @@ def resolve_budget(cpu_count: int, load1: float, env: Mapping[str, str] | None =
 
 def system_probe() -> tuple[int, float]:
     """(CPU count, 1-minute load average)."""
-    cpus = os.cpu_count() or 1
+    cpus = test_slots.available_cpus()
     try:
         return cpus, os.getloadavg()[0]
     except OSError:
         return cpus, 0.0
+
+
+def scheduling_limits() -> tuple[int, int, int]:
+    """CPU capacity, concurrent check budget and implicit pytest suite size."""
+    cpus, load = system_probe()
+    share = test_slots.configured().per_run
+    budget = resolve_budget(cpus, load)
+    if _env_int(CPU_BUDGET_ENV, os.environ, 0) is None:
+        budget = min(share, budget)
+    return cpus, min(budget, cpus), share
 
 
 @dataclass

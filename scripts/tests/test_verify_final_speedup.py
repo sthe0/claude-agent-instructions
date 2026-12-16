@@ -437,6 +437,19 @@ def test_r5_pytest_weight_is_its_n_value(command, cpus, weight):
     assert check_cache.pytest_weight(command, cpus) == weight
 
 
+def test_scheduler_uses_the_same_cpu_share_for_implicit_parallelism(monkeypatch):
+    monkeypatch.delenv(check_cache.CPU_BUDGET_ENV, raising=False)
+    monkeypatch.setattr(check_cache.test_slots, "available_cpus", lambda: 9)
+    monkeypatch.setattr(check_cache.os, "getloadavg", lambda: (1.0, 1.0, 1.0))
+    assert check_cache.scheduling_limits() == (9, 3, 3)
+    for cmd in ("pytest", "python3 -m pytest scripts/tests/ -q", "pytest scripts/tests -k fast"):
+        assert check_cache.pytest_weight(cmd, 9, suite_workers=3) == 3
+    for cmd in ("pytest -n0 scripts/tests", "pytest scripts/tests/test_x.py", "pytest --co scripts/tests"):
+        assert check_cache.pytest_weight(cmd, 9, suite_workers=3) == 1
+    monkeypatch.setattr(check_cache.os, "getloadavg", lambda: (12.0, 1.0, 1.0))
+    assert check_cache.scheduling_limits() == (9, 0, 3)
+
+
 def test_r5_cap_and_budget_resolution():
     assert check_cache.resolve_cap(2, {}) == 2
     assert check_cache.resolve_cap(2, {check_cache.PARALLEL_ENV: "1"}) == 1

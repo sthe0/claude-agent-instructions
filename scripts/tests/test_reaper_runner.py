@@ -1175,10 +1175,11 @@ def test_every_catalogue_mutant_is_killed_and_the_control_is_green():
     from concurrent.futures import ThreadPoolExecutor
 
     import reaper_mutation_control as control
+    from lib.test_slots import pool_workers
 
     names = list(control.CATALOGUE)
     workers = mutant_workers(os.environ, resource.getrlimit(resource.RLIMIT_NPROC)[0])
-    with ThreadPoolExecutor(max_workers=workers) as pool:
+    with pool_workers(workers) as count, ThreadPoolExecutor(max_workers=count) as pool:
         survivors = dict(zip(names, pool.map(control.run_mutant, names)))
     assert survivors == {name: control.KILLED for name in names}
     assert control.run_control() == 0

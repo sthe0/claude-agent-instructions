@@ -220,6 +220,33 @@ def test_a_killed_holder_frees_its_slots_without_any_cleanup(holders, slot_dir):
         assert holder.wait_s < 1.0
 
 
+def test_smaller_budget_counts_busy_slots_above_its_own_range(slot_dir):
+    with test_slots.acquire(4, limits=limits(slot_dir)) as low:
+        with test_slots.acquire(4, limits=limits(slot_dir)):
+            low.release()
+            assert not test_slots._fits(slot_dir, total=4, want=1)
+            assert test_slots._fits(slot_dir, total=6, want=2)
+    with test_slots.acquire(2, limits=limits(slot_dir, 4, 2)) as holder:
+        assert holder.count == 2
+
+
+def test_launcher_limits_old_checkouts_without_their_own_conftest(slot_dir, tmp_path, monkeypatch):
+    pytest.importorskip("xdist")
+    monkeypatch.delenv("PYTEST_XDIST_WORKER", raising=False)
+    monkeypatch.delenv("PYTEST_XDIST_WORKER_COUNT", raising=False)
+    monkeypatch.delenv("PYTEST_DISABLE_PLUGIN_AUTOLOAD", raising=False)
+    project = tmp_path / "old"
+    project.mkdir()
+    (project / "test_old.py").write_text(
+        "import os\ndef test_count():\n"
+        "    assert os.environ['PYTEST_XDIST_WORKER_COUNT'] == os.environ['CORE_TEST_SLOTS_HELD']\n")
+    proc = subprocess.run(
+        [sys.executable, str(SCRIPTS_DIR / "lib/test_slots.py"), "pytest", "--", "-q", "-n", "8", "--maxprocesses", "2",
+         "-p", "no:cacheprovider", "test_old.py"], cwd=project, capture_output=True, text=True, timeout=120)
+    assert proc.returncode == 0 and "1 passed" in proc.stdout, proc.stdout + proc.stderr
+    assert not test_slots.held(slot_dir)
+
+
 def test_a_run_under_the_held_marker_takes_nothing(slot_dir, monkeypatch):
     monkeypatch.setenv(test_slots.HELD_ENV, "3")
     holder = test_slots.acquire(4, limits=limits(slot_dir))
@@ -458,6 +485,31 @@ def test_nested_explicit_run_respects_its_own_cpus_and_maxprocesses(slot_dir, mo
     _xdist_auto.pytest_configure(config)
     assert config.option.numprocesses == expected and config.option.tx == ["popen"] * expected
     assert not slot_dir.exists() and not config.cleanups
+
+
+def test_nested_pytest_cannot_multiply_a_worker_reservation(slot_dir, monkeypatch):
+    monkeypatch.setenv("PYTEST_XDIST_WORKER", "gw2")
+    monkeypatch.setenv(test_slots.HELD_ENV, "4")
+    worker = ExplicitConfig(0)
+    worker.workerinput = {}
+    _xdist_auto.pytest_configure(worker)
+    assert os.environ[test_slots.HELD_ENV] == "1"
+    nested = ExplicitConfig(9)
+    _xdist_auto.pytest_configure(nested)
+    assert nested.option.numprocesses == 1 and nested.option.tx == ["popen"]
+    with test_slots.pool_workers(6) as count:
+        assert count == 1
+    assert not slot_dir.exists()
+
+
+def test_cpu_pool_uses_the_same_queue_and_releases_on_error(slot_dir, monkeypatch):
+    monkeypatch.delenv("PYTEST_XDIST_WORKER", raising=False)
+    monkeypatch.setattr(test_slots, "available_cpus", lambda: 6)
+    with pytest.raises(RuntimeError):
+        with test_slots.pool_workers(6) as count:
+            assert count == len(test_slots.held(slot_dir)) == 2
+            raise RuntimeError()
+    assert not test_slots.held(slot_dir)
 
 
 def test_a_serial_run_takes_no_slot(slot_dir, monkeypatch):

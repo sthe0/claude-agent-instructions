@@ -63,6 +63,7 @@ if str(SCRIPTS_DIR) not in sys.path:
 
 from agentctl import plan  # noqa: E402 - protocol tokens are read as plan.X at call time
 from agentctl.config import Thresholds, parse_config_md  # noqa: E402
+from agentctl.cost import COST_LOG  # noqa: E402
 from agentctl.own_contour import OWN_SESSION_ENV  # noqa: E402
 from agentctl.render import build_site_prompt, topo_unit_refusal  # noqa: E402
 from lib import config_root, review_block  # noqa: E402
@@ -70,7 +71,6 @@ from lib import config_root, review_block  # noqa: E402
 SPAWNER = SCRIPTS_DIR / "spawn-specialist.py"
 AGENTCTL_CLI = SCRIPTS_DIR / "agentctl-cli.py"
 AGENTCTL_OWN = SCRIPTS_DIR / "agentctl-own.py"
-COST_LOG = Path.home() / ".local" / "log" / "claude-spawn-costs.jsonl"
 
 SATISFIED = ("current", "override", "held")
 DIGEST_RE = re.compile(r"[0-9a-f]{64}")

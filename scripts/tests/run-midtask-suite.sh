@@ -21,7 +21,7 @@ git -C "$tmp/tree" checkout --quiet --detach "$head"
 cd "$tmp/tree" || exit 1
 report="$tmp/junit.xml"
 
-python3 -m pytest -n 8 -q -p no:cacheprovider --junitxml="$report" scripts/tests
+python3 "$repo/scripts/lib/test_slots.py" pytest -- -n auto -q -p no:cacheprovider --junitxml="$report" scripts/tests
 rc=$?
 if [[ $rc -eq 0 ]]; then
     echo "mid-task suite: green at $head"

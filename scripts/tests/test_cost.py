@@ -2,6 +2,9 @@
 from __future__ import annotations
 
 import json
+import os
+import subprocess
+import sys
 from pathlib import Path
 
 import pytest
@@ -40,6 +43,30 @@ def _make_spawn_stage(index: int, cost_usd=None, duration_ms=None, spawn_count=0
 # ---------------------------------------------------------------------------
 # read_rows
 # ---------------------------------------------------------------------------
+
+@pytest.mark.parametrize("iteration", range(2))
+def test_default_log_is_private_for_each_test_and_its_children(tmp_path, iteration):
+    log = cost.COST_LOG
+    assert log == cost.default_log() and not log.exists()
+    assert tmp_path not in log.parents
+    for key in ("AGENTCTL_EVIDENCE_ROOT", "CLAUDE_PROJECT_DIR"):
+        folder = Path(os.environ[key])
+        assert folder.is_dir() and tmp_path not in folder.parents and not list(folder.iterdir())
+    log.write_text(json.dumps({"iteration": iteration}) + "\n")
+    assert cost.read_rows() == [{"iteration": iteration}]
+    cmd = [sys.executable, "-c", "from agentctl import cost; import json; print(json.dumps(cost.read_rows()))"]
+    result = subprocess.check_output(cmd, cwd=Path(cost.__file__).resolve().parents[1], text=True)
+    assert json.loads(result) == cost.read_rows()
+
+
+def test_test_log_does_not_override_deliberate_home_or_production(tmp_path, monkeypatch):
+    monkeypatch.setenv("HOME", str(tmp_path))
+    expected = tmp_path / ".local/log/claude-spawn-costs.jsonl"
+    assert cost.default_log() == expected
+    monkeypatch.setenv("AGENTCTL_TEST_COST_HOME", str(tmp_path))
+    monkeypatch.delenv("PYTEST_CURRENT_TEST", raising=False)
+    assert cost.default_log() == expected
+
 
 def test_read_rows_missing_file_returns_empty(tmp_path):
     assert cost.read_rows(tmp_path / "nonexistent.jsonl") == []

@@ -44,6 +44,7 @@ from typing import Mapping, NamedTuple, Sequence
 
 import proc_tree  # sibling module in scripts/; supervised launch + recursive teardown
 from agentctl import grants  # the sole validator every materialized rule/add_dir passes through
+from agentctl.cost import COST_LOG
 from agentctl.config import (  # the one definition of the child-contour kill switch
     CHILD_CONTOUR_LINKING_ENV,
     CHILD_CONTOUR_LINKING_KEY,
@@ -129,7 +130,6 @@ REPO_ROOT = Path(__file__).resolve().parent.parent
 SKILLS_DIR = skills_dir()
 CONFIG_MD = REPO_ROOT / "config.md"
 PERMISSIONS_CLI = REPO_ROOT / "scripts" / "permissions-cli.py"
-COST_LOG = Path.home() / ".local" / "log" / "claude-spawn-costs.jsonl"
 
 
 def _spawn_tags() -> dict:

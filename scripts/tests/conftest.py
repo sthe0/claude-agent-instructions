@@ -43,6 +43,13 @@ import spawner_launcher  # noqa: E402
 
 spawner_launcher.install()
 
+from agentctl import cost as _cost  # noqa: E402
+
+# Protect imports that bind the default before function fixtures run. Each worker
+# keeps its own scratch ledger. The function fixture also reaches child processes.
+_collection_costs = tempfile.TemporaryDirectory(prefix="core-tests-costs-")
+_cost.COST_LOG = Path(_collection_costs.name) / "costs.jsonl"
+
 from agentctl.store import FileStateStore  # noqa: E402
 from lib import host_llm, judge_ledger  # noqa: E402
 import _core_shuffle  # noqa: E402
@@ -260,8 +267,25 @@ def _isolate_decision_log(tmp_path, monkeypatch):
     monkeypatch.setenv("AGENTCTL_DECISION_LOG", str(tmp_path / "decision-log.jsonl"))
 
 
+@pytest.fixture
+def _service_dir(tmp_path_factory):
+    """A private sibling of tmp_path. Numbered mktemp scans every preceding test."""
+    return Path(tempfile.mkdtemp(prefix="services-", dir=tmp_path_factory.getbasetemp()))
+
+
 @pytest.fixture(autouse=True)
-def _isolate_telemetry(tmp_path_factory, monkeypatch):
+def _isolate_cost_log(_service_dir, monkeypatch):
+    """A plan refresh must never parse the operator's entire spawn history."""
+    from agentctl import cost
+
+    log = _service_dir / "costs.jsonl"
+    monkeypatch.setattr(cost, "COST_LOG", log)
+    monkeypatch.setenv("AGENTCTL_TEST_COST_LOG", str(log))
+    monkeypatch.setenv("AGENTCTL_TEST_COST_HOME", str(Path.home()))
+
+
+@pytest.fixture(autouse=True)
+def _isolate_telemetry(_service_dir, monkeypatch):
     """The telemetry record and its spool (lib/telemetry) live under the config root; no
     test may open the live record or append to a live spool. The env vars reach the hook
     and CLI subprocesses a test spawns. The directory sits outside the test's own tmp_path,
@@ -281,17 +305,19 @@ def _isolate_telemetry(tmp_path_factory, monkeypatch):
     monkeypatch.setattr(telemetry_sync, "spawned_retries", spawned, raising=False)
     monkeypatch.setattr(telemetry_sync, "_spawn_retry", lambda stem, begun, session: spawned.append(
         (stem, begun, session)))
-    record_dir = tmp_path_factory.mktemp("telemetry-record")
+    record_dir = _service_dir / "telemetry-record"
+    record_dir.mkdir()
     monkeypatch.setenv("AGENTCTL_TELEMETRY_DB", str(record_dir / "telemetry.sqlite"))
     monkeypatch.setenv("AGENTCTL_TELEMETRY_SPOOL", str(record_dir / "spool"))
     monkeypatch.delenv("AGENTCTL_TELEMETRY_FAULT", raising=False)
 
 
 @pytest.fixture(autouse=True)
-def _isolate_flaky_journal(tmp_path_factory, monkeypatch):
+def _isolate_flaky_journal(_service_dir, monkeypatch):
     """A suite-gate run that sees an unconfirmed failure appends to the flaky journal; no test may
     append to the operator's journal, whether the default one or one SUITE_GATE_FLAKY_JOURNAL names."""
-    journal_dir = tmp_path_factory.mktemp("flaky-journal")
+    journal_dir = _service_dir / "flaky-journal"
+    journal_dir.mkdir()
     monkeypatch.setenv("SUITE_GATE_FLAKY_JOURNAL", str(journal_dir / "flaky-pending.jsonl"))
 
 
@@ -321,7 +347,7 @@ def _isolate_edit_ledger(tmp_path, monkeypatch):
 
 
 @pytest.fixture(autouse=True)
-def _parent_session_outside_any_project(tmp_path_factory, monkeypatch):
+def _parent_session_outside_any_project(_service_dir, monkeypatch):
     """spawn-specialist refuses a child outside every project when its parent runs in a
     project that registers hooks. Pin the parent to an empty directory (outside the test's
     own tmp_path, which tests list) so no spawn test depends on whether the real
@@ -329,7 +355,9 @@ def _parent_session_outside_any_project(tmp_path_factory, monkeypatch):
     refusal set their own parent. A test that clears CLAUDE_PROJECT_DIR does not fall back
     to the real session's transcript: `_default_claude_runtime_host` replaces the session
     id with one that names no transcript."""
-    monkeypatch.setenv("CLAUDE_PROJECT_DIR", str(tmp_path_factory.mktemp("parent-outside-any-project")))
+    parent = _service_dir / "parent-outside-any-project"
+    parent.mkdir()
+    monkeypatch.setenv("CLAUDE_PROJECT_DIR", str(parent))
 
 
 @pytest.fixture
@@ -864,20 +892,20 @@ def _no_real_keychain_lookup_by_default(monkeypatch):
 
 
 @pytest.fixture(autouse=True)
-def _evidence_root_isolated_by_default(tmp_path_factory, monkeypatch):
+def _evidence_root_isolated_by_default(_service_dir, monkeypatch):
     """Default $AGENTCTL_EVIDENCE_ROOT (agentctl.cli.evidence_dir_for's
     test-only override) to a fresh directory for the suite at large, so no
     test ever creates or resolves under the REAL default evidence root just
     by calling `cmd_evidence_dir`/`cmd_dispatch`/a developer spawn without
     itself asking for evidence-dir behaviour.
 
-    `tmp_path_factory.mktemp` rather than a given test's own `tmp_path`: it
-    is a sibling of every test's own `tmp_path`, so no Edit(//<tmp_path>/**)
+    It is outside the test's own `tmp_path`, so no Edit(//<tmp_path>/**)
     baseline deny for that tree shadows a write grant synthesized for an
     evidence dir nested underneath it.
 
     Does not touch $AGENTCTL_SCRATCH_ROOTS; `_hermetic_scratch_roots` owns it."""
-    root = tmp_path_factory.mktemp("evidence-root")
+    root = _service_dir / "evidence-root"
+    root.mkdir()
     monkeypatch.setenv("AGENTCTL_EVIDENCE_ROOT", str(root))
 
 
