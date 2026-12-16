@@ -462,7 +462,7 @@ def check_telemetry_prune(run: Run, stamp: str) -> None:
     if proc is None or proc.returncode != 0:
         return
     run.record(stamp)
-    err("telemetry prune: the retention pass ran; a run record line went to telemetry-prune.runs.jsonl")
+    err("telemetry prune: the retention pass ran")
 
 
 CHECKS = [

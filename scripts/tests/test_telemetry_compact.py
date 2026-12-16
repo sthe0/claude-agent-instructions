@@ -226,6 +226,7 @@ def test_a_mid_apply_failure_leaves_the_original_valid(env, quiet_syncs):
     finally:
         conn.close()
     assert _digest(stale_bak) == stale_digest
+    assert len(_runs_lines(env)) == 1          # the failed apply added no completed-looking run line
     _no_side_files(record, allow_bak=True)
 
 

@@ -61,13 +61,14 @@ def sync_processes_alive() -> "list[int] | None":
 
 def _kind_rows(conn, now: "dt.datetime | None") -> dict:
     """Per kind {rows, expired_rows, cutoff}: what the retention map would delete, read
-    through the read-only connection with `importer.prune`'s own cutoffs."""
+    through the read-only connection with `importer.prune`'s own cutoffs (`importer.cutoff_for`
+    computes them, so the projections here and the rows prune deletes are one expression)."""
     days = importer.retention_days()
     kind_days = importer.kind_days_map()
     now = now or dt.datetime.now(dt.timezone.utc)
     kinds = {}
     for (kind,) in conn.execute("SELECT DISTINCT kind FROM events ORDER BY kind"):
-        cutoff = (now - dt.timedelta(days=kind_days.get(kind, days))).isoformat(timespec="microseconds")
+        cutoff = importer.cutoff_for(kind, kind_days, days, now)
         rows = conn.execute("SELECT COUNT(*) FROM events WHERE kind = ?", (kind,)).fetchone()[0]
         expired = conn.execute("SELECT COUNT(*) FROM events WHERE kind = ? AND time < ?",
                                (kind, cutoff)).fetchone()[0]
@@ -139,8 +140,10 @@ def _counts(conn) -> dict:
 
 
 def _verify_compacted(tmp: Path, expected: dict) -> None:
-    """The copy must open read-only, pass quick_check and hold every table's row count."""
-    conn = store.open_record_readonly(tmp, timeout_s=30.0)
+    """The copy must open read-only, pass quick_check and hold every table's row count. It is
+    opened immutable — it cannot change under the exclusive compact lock, and the open then
+    creates no -wal/-shm pair beside a file about to be renamed into place."""
+    conn = store.open_record_readonly(tmp, timeout_s=30.0, immutable=True)
     try:
         check = conn.execute("PRAGMA quick_check").fetchone()
         if not check or check[0] != "ok":
@@ -207,7 +210,6 @@ def apply(floor_gb: "float | None" = None, now: "dt.datetime | None" = None) -> 
         tmp = record.with_name(f"{record.name}.compact-{os.getpid()}.tmp")
         try:
             prune_result = importer.prune(now=now)
-            importer.record_prune_run(prune_result)
             conn = store.open_for_merge(record)
             try:
                 conn.execute("PRAGMA wal_checkpoint(TRUNCATE)")
@@ -235,6 +237,10 @@ def apply(floor_gb: "float | None" = None, now: "dt.datetime | None" = None) -> 
             _unlink(tmp)
             raise CompactRefused(f"refuse: {exc}; the original record is unchanged") from exc
         os.chmod(record, store.RECORD_MODE)
+    # The run-record line is written only after the swap landed: a refused or failed apply
+    # must not leave a completed-looking prune record behind (record_prune_run itself
+    # swallows a write failure — the compact is not failed by it).
+    importer.record_prune_run(prune_result)
     _sweep_old_baks(record)
     return {"applied": True, "record": str(record), "bak": str(bak),
             "bytes_before": bytes_before, "bytes_after": _file_bytes(record),

@@ -1073,6 +1073,14 @@ def kind_days_map() -> dict:
     return mapping
 
 
+def cutoff_for(kind: str, kind_days: dict, days: int, now: datetime) -> str:
+    """The retention cutoff for one kind — the map's entry, else the default window — as the
+    microsecond-ISO string the events time column compares against. `prune`'s batch loop and
+    the compact's per-kind report both compute their cutoffs through this one place, so the
+    rows a dry run projects and the rows prune deletes cannot drift apart."""
+    return (now - timedelta(days=kind_days.get(kind, days))).isoformat(timespec="microseconds")
+
+
 def _prune_batch_sql(protected: bool) -> str:
     exclusion = "AND event_id NOT IN (SELECT value FROM json_each(?)) " if protected else ""
     return ("DELETE FROM events WHERE event_id IN (SELECT event_id FROM events "
@@ -1140,7 +1148,7 @@ def prune(days: "int | None" = None, now: "datetime | None" = None) -> dict:
 
     sql = _prune_batch_sql(protected=bool(keep))
     for kind in kinds:
-        cutoff = (now - timedelta(days=kind_days.get(kind, days))).isoformat(timespec="microseconds")
+        cutoff = cutoff_for(kind, kind_days, days, now)
         removed = 0
         while True:
             def work(conn, _sql=sql, _args=(kind, cutoff, json.dumps(keep)) if keep else (kind, cutoff)):
