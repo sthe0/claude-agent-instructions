@@ -188,7 +188,8 @@ def _junit_status(xml_path: Path) -> "dict[tuple[str, str], list[str]]":
 
 def _run_child(subject: Path, ids: "tuple[str, ...]", xml_path: Path) -> int:
     env = dict(os.environ)
-    env.update(PYTHONPATH=str(subject), SMOKE_GATE_MUTATION_CHILD="1", PYTHONDONTWRITEBYTECODE="1")
+    env.update(PYTHONPATH=str(subject), SMOKE_GATE_MUTATION_CHILD="1", PYTHONDONTWRITEBYTECODE="1",
+               PYTEST_DISABLE_PLUGIN_AUTOLOAD="1")
     env.pop("PYTEST_ADDOPTS", None)
     command = [
         sys.executable, "-m", "pytest", "-p", "no:xdist", "-p", "no:cacheprovider", "-q", "--tb=no",
