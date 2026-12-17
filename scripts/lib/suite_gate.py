@@ -850,7 +850,7 @@ def _hold_slots(xdist_ok: bool, select: Sequence[str],
     limits = test_slots.configured()
     want = slots or os.cpu_count() or 1
     holder = test_slots.acquire(
-        want, limits=limits,
+        want, limits=limits, adaptive=slots is None,
         on_wait=lambda holders: print(test_slots.describe_wait(want, limits, holders), file=sys.stderr, flush=True))
     return holder, slot_holder_extra_tasks(limits) if holder.source == test_slots.ACQUIRED else None
 
@@ -1289,6 +1289,10 @@ def default_runner(repo: Path, sha: str, root: Path, *, select: Sequence[str], t
             report_path=str(report) if report.is_file() else "",
             store_note=store_note,
         )
+        if plan is not None and holder is not None:
+            # Pytest has exited. Processing the traces and updating the store
+            # take one CPU even for a full suite. Keep the original run count above.
+            holder.release_spares()
         settled = settle_reuse(plan, sha, finished) if plan is not None else finished
         from lib.telemetry.meter import activity
         activity.suite(settled)

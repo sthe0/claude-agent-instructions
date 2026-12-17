@@ -131,7 +131,7 @@ def _say(line: str) -> None:
     print(line, file=sys.stderr, flush=True)
 
 
-def _take_slots(config, want: int) -> int:
+def _take_slots(config, want: int, *, adaptive: bool = False) -> int:
     """Hold up to ``want`` worker slots for the session; returns how many workers may run."""
     scripts = str(Path(__file__).resolve().parents[1])
     if scripts not in sys.path:
@@ -141,7 +141,8 @@ def _take_slots(config, want: int) -> int:
     limits = test_slots.configured()
     try:
         holder = test_slots.acquire(
-            want, limits=limits, on_wait=lambda holders: _say(test_slots.describe_wait(want, limits, holders)))
+            want, limits=limits, adaptive=adaptive,
+            on_wait=lambda holders: _say(test_slots.describe_wait(want, limits, holders)))
     except test_slots.SlotWaitExpired as exc:
         import pytest
 
@@ -173,7 +174,7 @@ def pytest_configure(config, min_workers=2):
             n = min(n, cap)
         if n < min_workers:
             return
-        n = _take_slots(config, n)
+        n = _take_slots(config, n, adaptive=True)
         if n < min_workers:
             return
         config.option.numprocesses = n

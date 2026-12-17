@@ -68,6 +68,53 @@ def alternates(root: Path) -> str:
     return (root / gate.ALTERNATES).read_text(encoding="utf-8").strip()
 
 
+def test_only_the_default_worker_request_can_start_a_slot_short(monkeypatch):
+    from lib import test_slots
+
+    budget = test_slots.Limits(8, 4, Path(os.environ[test_slots.DIR_ENV]), max_wait_s=0)
+    monkeypatch.setattr(test_slots, "configured", lambda: budget)
+    monkeypatch.setattr(test_slots, "AUTO_REDUCE_AFTER_S", 0)
+    monkeypatch.setattr(gate.os, "cpu_count", lambda: 12)
+    with test_slots.acquire(4, limits=budget), test_slots.acquire(1, limits=budget):
+        with pytest.raises(test_slots.SlotWaitExpired):
+            gate._hold_slots(True, (), slots=4)
+        holder, _ = gate._hold_slots(True, ())
+        with holder:
+            assert holder.count == 3 and len(test_slots.held(budget.directory)) == 8
+
+
+@pytest.mark.parametrize("crash", [False, True])
+def test_only_one_slot_stays_held_while_writing_the_results(source, sandbox, monkeypatch, crash):
+    from lib import test_slots
+
+    directory = Path(os.environ[test_slots.DIR_ENV])
+    budget = test_slots.Limits(4, 4, directory)
+    events = []
+
+    def run_group(argv, *, env, pass_fds, **kwargs):
+        events.append(("run", len(pass_fds), len(test_slots.held(directory))))
+        return 0, "ok", False
+
+    def settle(plan, sha, run):
+        events.append(("store", run.slots_held, len(test_slots.held(directory))))
+        if crash:
+            raise RuntimeError("store failed")
+        return run
+
+    monkeypatch.setattr(gate, "hermetic_unavailable", lambda: "")
+    monkeypatch.setattr(gate, "_hold_slots", lambda *a: (test_slots.acquire(4, limits=budget), None))
+    monkeypatch.setattr(gate, "plan_reuse", lambda *a, **kw: (object(), ""))
+    monkeypatch.setattr(gate, "run_group", run_group)
+    monkeypatch.setattr(gate, "settle_reuse", settle)
+    if crash:
+        with pytest.raises(RuntimeError, match="store failed"):
+            gate.default_runner(source, SHA, sandbox, select=(), timeout_s=50)
+    else:
+        assert gate.default_runner(source, SHA, sandbox, select=(), timeout_s=50).slots_held == 4
+    assert events == [("run", 4, 4), ("store", 4, 1)]
+    assert test_slots.held(directory) == []
+
+
 def test_pytest_runs_behind_cap_run_then_the_hermetic_runner(source, sandbox, calls, monkeypatch):
     monkeypatch.setattr(gate, "hermetic_unavailable", lambda: "")
     run = gate.default_runner(source, SHA, sandbox, select=(), timeout_s=50)

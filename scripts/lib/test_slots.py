@@ -49,6 +49,7 @@ MAX_WAIT_KEY = "test-slots-max-wait-s"
 DEFAULT_DIR = "/tmp/core-test-slots-<uid>"  # config.md: test-slots-dir
 DEFAULT_MAX_WAIT_S = 14400  # config.md: test-slots-max-wait-s
 WAIT_REPORT_S = 60.0
+AUTO_REDUCE_AFTER_S = 300.0
 
 HELD_ENV = "CORE_TEST_SLOTS_HELD"
 DIR_ENV = "CORE_TEST_SLOTS_DIR"
@@ -378,6 +379,15 @@ class Holder:
         """The slot descriptors, to hand to a child (``pass_fds``) that must keep the slots if this process dies."""
         return tuple(self._fds)
 
+    def release_spares(self) -> None:
+        """Once the workers have exited, keep one slot for serial work owned by this process."""
+        if self.source != ACQUIRED or len(self._fds) <= 1:
+            return
+        while len(self._fds) > 1:
+            os.close(self._fds.pop())
+        self.slots = self.slots[:1]
+        self.count = 1
+
     def release(self) -> None:
         for fd in self._fds:
             os.close(fd)
@@ -448,9 +458,11 @@ class _Wait:
 
 
 def acquire(want: int, *, limits: Limits | None = None, poll_s: float = POLL_S,
-            on_wait=None, report_s: float = WAIT_REPORT_S, clock=time.time) -> Holder:
+            on_wait=None, report_s: float = WAIT_REPORT_S, clock=time.time, adaptive: bool = False) -> Holder:
     """Hold ``min(want, per_run, total)`` slots, waiting in the queue until they are free.
 
+    An automatic runner that can use the actual grant may opt in to starting
+    one slot short after a sustained wait, with at least 75% of its share.
     A process that already runs under slots (``inherited``) gets a holder of that count that
     holds nothing. ``on_wait`` is called with the current holders when the run starts to wait
     and every ``report_s`` after; past ``limits.max_wait_s`` it raises ``SlotWaitExpired``.
@@ -470,6 +482,12 @@ def acquire(want: int, *, limits: Limits | None = None, poll_s: float = POLL_S,
         while not _try_lock(queue_fd):
             wait.tick()
         while not _fits(directory, limits.total, want):
+            # A single serial controller can strand three free slots in an
+            # eight-slot pool. Only the queue owner may take a smaller share.
+            if (adaptive and want >= 4 and time.monotonic() - wait.started >= AUTO_REDUCE_AFTER_S
+                    and _fits(directory, limits.total, want - 1)):
+                want -= 1
+                break
             wait.tick()
         while True:
             for i in range(limits.total):

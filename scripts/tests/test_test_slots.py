@@ -188,6 +188,60 @@ def test_a_run_takes_at_most_its_per_run_share(slot_dir):
         assert holder.count == 4 and len(test_slots.held(slot_dir)) == 4
 
 
+@pytest.mark.parametrize("want,busy,adaptive,grant", [
+    (12, 4, True, 4), (12, 5, True, 3), (4, 5, False, None),
+    (4, 6, True, None), (3, 6, True, None),
+])
+def test_only_large_automatic_requests_can_start_one_short_after_five_minutes(
+        slot_dir, monkeypatch, want, busy, adaptive, grant):
+    elapsed = 0.0
+
+    def clock():
+        return elapsed
+
+    def advance(seconds):
+        nonlocal elapsed
+        elapsed += seconds
+
+    monkeypatch.setattr(test_slots, "time", types.SimpleNamespace(monotonic=clock, sleep=advance))
+    budget = test_slots.Limits(8, 4, slot_dir, max_wait_s=360)
+    with test_slots.acquire(busy, limits=limits(slot_dir, per_run=8)):
+        def reserve():
+            return test_slots.acquire(want, limits=budget, adaptive=adaptive, poll_s=60, clock=clock)
+
+        if grant is None:
+            with pytest.raises(test_slots.SlotWaitExpired):
+                reserve()
+            assert elapsed == 360
+        else:
+            with reserve() as holder:
+                assert holder.wait_s == (300 if grant == 3 else 0)
+                assert holder.count == len(holder.fds) == grant
+                assert not test_slots._fits(slot_dir, 8, 1)
+        assert test_slots._fits(slot_dir, 8, 8 - busy)
+
+
+def test_serial_tail_returns_all_but_one_slot_to_the_queue(slot_dir):
+    budget = test_slots.Limits(4, 4, slot_dir, max_wait_s=2)
+    with test_slots.acquire(4, limits=budget) as holder:
+        first = holder.fds[0]
+        holder.release_spares()
+        holder.release_spares()
+        assert holder.fds == (first,) and holder.slots == ("slot-0",) and holder.count == 1
+        with test_slots.acquire(3, limits=budget) as other:
+            assert other.slots == ("slot-1", "slot-2", "slot-3")
+            assert not test_slots._fits(slot_dir, 4, 1)
+        assert test_slots.held(slot_dir) == [("slot-0", os.getpid())]
+    assert test_slots.held(slot_dir) == []
+
+
+def test_serial_tail_cannot_change_an_inherited_reservation(slot_dir, monkeypatch):
+    monkeypatch.setenv(test_slots.HELD_ENV, "4")
+    with test_slots.acquire(4, limits=limits(slot_dir)) as holder:
+        holder.release_spares()
+        assert holder.count == 4 and holder.source == test_slots.INHERITED and not holder.fds
+
+
 def test_the_wait_message_names_the_share_the_run_waits_for(tmp_path):
     text = test_slots.describe_wait(12, limits(tmp_path), [("slot-0", 7), ("slot-1", 7), ("slot-2", 9)])
     assert text.startswith("test slots: waiting for 4 of 8 ") and text.endswith("(3 held by pid 7, 9)")
