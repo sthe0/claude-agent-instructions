@@ -2,12 +2,16 @@
 from __future__ import annotations
 
 import os
+import subprocess
 import sys
+import textwrap
+from pathlib import Path
 from types import SimpleNamespace
 
 import pytest
 
 from lib import pytest_worktree_limits as bridge, test_slots
+from lib import install_worktree_limits, legacy_controller
 
 
 def test_linked_worktree_requires_a_matching_backlink(tmp_path):
@@ -53,3 +57,98 @@ def test_legacy_requests_restore_the_environment_and_release_slots(
     assert not cleanups
     with test_slots.acquire(2, limits=test_slots.configured()) as holder:
         assert holder.count == (int(held) if held else 2)
+
+
+def _legacy_api():
+    fields = ("DEFAULT_DIR", "SLOT_PREFIX", "QUEUE_FILE", "HELD_ENV", "DIR_ENV", "ACQUIRED", "INHERITED")
+    return SimpleNamespace(**{key: getattr(test_slots, key) for key in fields}, DEFAULT_TOTAL=12,
+                           acquire=lambda *a, **kw: "original", SlotWaitExpired=type("Expired", (Exception,), {}))
+
+
+def test_controller_clips_only_the_shared_queue_and_retains_legacy_errors(tmp_path, monkeypatch):
+    module = _legacy_api()
+    legacy_controller._adapt(module)
+    monkeypatch.delenv(test_slots.HELD_ENV, raising=False)
+    monkeypatch.setenv(test_slots.DIR_ENV, str(tmp_path / "slots"))
+    private = test_slots.Limits(12, 12, tmp_path / "other", 0)
+    assert module.acquire(12, limits=private) == "original"
+    old = test_slots.Limits(12, 12, tmp_path / "slots", 0)
+    for cpus, grant in ((12, 4), (6, 2), (1, 1)):
+        monkeypatch.setattr(test_slots, "available_cpus", lambda: cpus)
+        with module.acquire(12, limits=old) as holder:
+            assert holder.count == grant and holder.source == module.ACQUIRED
+            assert len(holder.fds) == grant
+        assert test_slots._fits(old.directory, 1, 1)
+    with module.acquire(1, limits=old):
+        with pytest.raises(module.SlotWaitExpired):
+            module.acquire(1, limits=old)
+    assert old.total == 12
+
+
+def test_controller_preserves_narrower_request_and_ignores_other_protocols(tmp_path, monkeypatch):
+    module = _legacy_api()
+    monkeypatch.setenv(test_slots.DIR_ENV, str(tmp_path))
+    monkeypatch.delenv(test_slots.HELD_ENV, raising=False)
+    monkeypatch.setattr(test_slots, "available_cpus", lambda: 12)
+    module.configured = lambda: test_slots.Limits(2, 1, tmp_path)
+    legacy_controller._adapt(module)
+    with module.acquire(12) as holder:
+        assert holder.count == 1
+    for attr in ("available_cpus", "QUEUE_FILE"):
+        module = _legacy_api()
+        setattr(module, attr, "other")
+        legacy_controller._adapt(module)
+        assert module.acquire(1) == "original"
+
+
+def test_opt_in_matches_real_script_parent_and_only_legacy_slot_imports(tmp_path):
+    # Run a real import after processing the same .pth file as the optional wheel.
+    # The driver launches before pytest. Do not rely on pytest plugin autoload.
+    site = tmp_path / "site"
+    (site / "core_worktree_limits").mkdir(parents=True)
+    (site / "core_worktree_limits/__init__.py").touch()
+    for name in ("test_slots.py", "legacy_controller.py"):
+        source = Path(test_slots.__file__).with_name(name)
+        (site / "core_worktree_limits" / name).write_bytes(source.read_bytes())
+    driver = tmp_path / "controllers"
+    driver.mkdir()
+    other = tmp_path / "other"
+    other.mkdir()
+    marker = site / "core_worktree_limits.pth"
+    marker.write_text(install_worktree_limits.controller_hook(driver), encoding="ascii")
+    old = tmp_path / "scripts/lib"
+    old.mkdir(parents=True)
+    (old / "__init__.py").touch()
+    (old / "test_slots.py").write_text(textwrap.dedent("""
+        DEFAULT_TOTAL = 12
+        DEFAULT_DIR, SLOT_PREFIX, QUEUE_FILE = "/tmp/core-test-slots-<uid>", "slot-", "queue"
+        HELD_ENV, DIR_ENV = "CORE_TEST_SLOTS_HELD", "CORE_TEST_SLOTS_DIR"
+        ACQUIRED, INHERITED = "acquired", "inherited"
+        def acquire(want): return want
+    """))
+    code = textwrap.dedent("""
+        import site, sys
+        site.addsitedir(sys.argv[1])
+        site.addsitedir(sys.argv[1])
+        sys.path.insert(0, sys.argv[2])
+        from lib import test_slots as old
+        print(hasattr(old.acquire, "__wrapped__"),
+              sum(getattr(x, "__name__", "") == "_ControllerSlots" for x in sys.meta_path))
+    """)
+    (driver / "check.py").write_text(code)
+    (other / "check.py").write_text(code)
+    (driver / "link.py").symlink_to(other / "check.py")
+
+    def run(script, **env):
+        return subprocess.check_output(
+            [sys.executable, "-S", script.name, str(site), str(old.parent)], cwd=script.parent,
+            env=dict(CORE_PYTEST_WORKTREE_LIMITS="on") | env, text=True, timeout=30).strip()
+
+    assert run(driver / "check.py") == "True 1"
+    assert run(driver / "check.py", CORE_PYTEST_WORKTREE_LIMITS="off") == "False 0"
+    assert run(other / "check.py") == "False 0"
+    assert run(driver / "link.py") == "False 0"
+    driver.rename(tmp_path / "former")
+    driver.mkdir()
+    (driver / "check.py").write_text(code)
+    assert run(driver / "check.py") == "False 0"

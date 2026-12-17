@@ -25,6 +25,8 @@ A run waits at most ``test-slots-max-wait-s`` for its slots, then ``acquire`` ra
       Print who holds which slot (from /proc/locks). Read-only; exit 0.
   test_slots.py pytest -- -n auto scripts/tests
       Use this checkout's slot budget for pytest in the current directory, including old trees.
+  test_slots.py run --slots 2 -- python3 older-controller.py
+      Reserve CPU before importing another checkout. The command must honor the granted share.
 """
 from __future__ import annotations
 
@@ -496,13 +498,33 @@ def _cmd_held(args: argparse.Namespace) -> int:
     return 0
 
 
-def _cmd_pytest(args: argparse.Namespace) -> int:
-    """Exec in the caller's cwd. The kernel releases the reservation on pytest exit."""
-    argv = args.pytest_args
+def _launch(argv: list[str], requested: int | None, *, pytest: bool) -> int:
+    """Resolve the launcher's config before importing the target. Keep the locks through exec."""
     if argv[:1] == ["--"]:
         argv = argv[1:]
-    limits = configured()
-    want = 1 if os.environ.get("PYTEST_XDIST_WORKER") else limits.per_run
+    if not argv and not pytest:
+        raise SystemExit("test_slots.py run requires a command after --")
+    scripts = Path(__file__).resolve().parents[1]
+    sys.path.insert(0, str(scripts))
+    limits = configured(scripts.parent / "config.md")
+    want = 1 if os.environ.get("PYTEST_XDIST_WORKER") else share(requested or limits.per_run, limits)
+    if pytest:
+        want = _pytest_request(argv, want)
+    with acquire(want, limits=limits, on_wait=lambda held: print(
+            describe_wait(want, limits, held), file=sys.stderr, flush=True)) as holder:
+        n = min(holder.count, want)
+        env = dict(os.environ, CORE_TEST_SLOTS_HELD=str(n), PYTEST_XDIST_AUTO_NUM_WORKERS=str(n))
+        if pytest:
+            if (importlib.util.find_spec("xdist") is not None and "no:xdist" not in argv
+                    and (not env.get("PYTEST_DISABLE_PLUGIN_AUTOLOAD") or "xdist.plugin" in argv)):
+                argv = [*argv, "--maxprocesses", str(n)]
+            argv = [sys.executable, "-m", "pytest", *argv]
+        for fd in holder.fds:
+            os.set_inheritable(fd, True)
+        os.execvpe(argv[0], argv, env)
+
+
+def _pytest_request(argv: list[str], want: int) -> int:
     for i, flag in enumerate(argv):
         if flag in ("-n", "--numprocesses", "--maxprocesses"):
             value = argv[i + 1] if i + 1 < len(argv) else ""
@@ -514,16 +536,7 @@ def _cmd_pytest(args: argparse.Namespace) -> int:
             continue
         if value.isascii() and value.isdigit():
             want = min(want, max(1, int(value)))
-    with acquire(want, limits=limits, on_wait=lambda held: print(
-            describe_wait(want, limits, held), file=sys.stderr, flush=True)) as holder:
-        n = min(holder.count, want)
-        env = dict(os.environ, CORE_TEST_SLOTS_HELD=str(n), PYTEST_XDIST_AUTO_NUM_WORKERS=str(n))
-        if (importlib.util.find_spec("xdist") is not None and "no:xdist" not in argv
-                and (not env.get("PYTEST_DISABLE_PLUGIN_AUTOLOAD") or "xdist.plugin" in argv)):
-            argv = [*argv, "--maxprocesses", str(n)]
-        for fd in holder.fds:
-            os.set_inheritable(fd, True)
-        os.execve(sys.executable, [sys.executable, "-m", "pytest", *argv], env)
+    return want
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -535,8 +548,14 @@ def main(argv: list[str] | None = None) -> int:
     show.set_defaults(func=_cmd_held)
     run = sub.add_parser("pytest", help="run pytest here under this checkout's adaptive CPU budget")
     run.add_argument("pytest_args", nargs=argparse.REMAINDER)
-    run.set_defaults(func=_cmd_pytest)
+    run.set_defaults(func=lambda args: _launch(args.pytest_args, None, pytest=True))
+    command = sub.add_parser("run", help="run a slot-aware controller under this checkout's budget")
+    command.add_argument("--slots", type=int, help="requested share, capped at this checkout's per-run limit")
+    command.add_argument("argv", nargs=argparse.REMAINDER)
+    command.set_defaults(func=lambda args: _launch(args.argv, args.slots, pytest=False))
     args = parser.parse_args(argv)
+    if args.command == "run" and args.slots is not None and args.slots < 1:
+        parser.error("--slots must be positive")
     return args.func(args)
 
 

@@ -254,6 +254,63 @@ def test_a_run_under_the_held_marker_takes_nothing(slot_dir, monkeypatch):
     assert not slot_dir.exists() or test_slots.held(slot_dir) == []
 
 
+def test_controller_reserves_before_import_and_old_controller_inherits(slot_dir, tmp_path, monkeypatch):
+    """An old checkout can still read its own fixed settings but cannot reserve a second time."""
+    monkeypatch.delenv("PYTEST_XDIST_WORKER", raising=False)
+    project = tmp_path / "old"
+    project.mkdir()
+    (project / "config.md").write_text("| `test-slots-total` | `12` |\n| `test-slots-per-run` | `12` |\n")
+    (project / "controller.py").write_text(textwrap.dedent("""
+        import os, sys
+        from pathlib import Path
+        assert sys.argv[1:] == ["-n", "1", "two words"]
+        grant = int(os.environ["CORE_TEST_SLOTS_HELD"])
+        assert grant == int(os.environ["PYTEST_XDIST_AUTO_NUM_WORKERS"])
+        sys.path.insert(0, os.environ["TEST_SCRIPTS"])
+        from lib import test_slots as slots
+        limits = slots.configured(Path("config.md"))
+        with slots.acquire(12, limits=limits) as old:
+            assert old.source == slots.INHERITED and old.count == grant
+            assert not slots._fits(limits.directory, grant, 1)
+            assert slots._fits(limits.directory, grant + 1, 1)
+        print(grant)
+        sys.exit(7)
+    """))
+    env = dict(os.environ, TEST_SCRIPTS=str(SCRIPTS_DIR))
+    proc = subprocess.run(
+        [sys.executable, str(SCRIPTS_DIR / "lib/test_slots.py"), "run", "--slots", "999", "--",
+         sys.executable, "controller.py", "-n", "1", "two words"],
+        cwd=project, env=env, capture_output=True, text=True, timeout=30)
+    assert proc.returncode == 7, proc.stdout + proc.stderr
+    assert int(proc.stdout) == test_slots.configured().per_run
+    assert test_slots._fits(slot_dir, 1, 1)
+
+
+@pytest.mark.parametrize("args", [["run", "--"], ["run", "--slots", "0", "--", "false"]])
+def test_controller_rejects_bad_requests_before_acquiring(slot_dir, args):
+    with pytest.raises(SystemExit):
+        test_slots.main(args)
+    assert not slot_dir.exists()
+
+
+def test_controller_nested_in_worker_gets_one_and_releases_on_exec_failure(
+    slot_dir, monkeypatch,
+):
+    monkeypatch.setenv("PYTEST_XDIST_WORKER", "gw2")
+
+    def fail(program, argv, env):
+        assert program == "older" and argv == ["older", "--slots", "20"]
+        assert env[test_slots.HELD_ENV] == "1"
+        assert not test_slots._fits(slot_dir, 1, 1)
+        raise FileNotFoundError(program)
+
+    monkeypatch.setattr(os, "execvpe", fail)
+    monkeypatch.setattr(sys, "path", sys.path.copy())
+    with pytest.raises(FileNotFoundError):
+        test_slots.main(["run", "--", "older", "--slots", "20"])
+    assert test_slots._fits(slot_dir, 1, 1)
+
+
 def test_a_child_of_a_holder_inherits_without_the_marker(slot_dir):
     with test_slots.acquire(2, limits=limits(slot_dir)):
         proc = subprocess.run(

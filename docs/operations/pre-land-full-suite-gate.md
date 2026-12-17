@@ -48,17 +48,42 @@ checkout, change into it and run
 The launcher uses the main checkout's budget and runs the older checkout's tests.
 The same launcher backs `scripts/tests/run-midtask-suite.sh`.
 
+Start temporary controllers that use the slot protocol from the current main checkout:
+
+```sh
+python3 /path/to/main/scripts/lib/test_slots.py run --slots 2 -- python3 old-controller.py
+```
+
+The outer command acquires the reservation before the controller imports its copy
+of Core. The controller must honor the granted share (`CORE_TEST_SLOTS_HELD` or
+the count returned by `test_slots.acquire`). The share may be smaller than the
+requested number. Omit `--slots` to request the current per-run maximum.
+Use one invocation per job to release capacity between jobs. A controller that
+clears the environment and opens a separate mount or PID namespace must relay
+the grant to its child and respect it when choosing workers.
+
 For direct pytest in older linked worktrees, install the optional pytest11 plugin
 with `~/.venv/bin/python scripts/lib/install_worktree_limits.py` from the main
 checkout. It builds offline and binds to this Git common directory. It checks
 the worktree backlink and defers to the native hook in current checkouts.
 It only affects new pytest processes using that interpreter and plugin autoload.
-Dedicated clones, already running controllers and older gate launchers that
-reserve their own slots keep their original limits. Use the launcher above
-when plugin autoload is disabled. To disable the bridge for one process set
+Dedicated clones and controllers that reserve their own slots before pytest
+keep their original limits by default. Use the launcher above when plugin
+autoload is disabled. To disable the bridge for one process set
 `CORE_PYTEST_WORKTREE_LIMITS=off`. To uninstall it run
 `~/.venv/bin/python -m pip uninstall core-worktree-limits`.
 Installing or removing a distribution changes the suite environment fingerprint.
+
+For pinned controllers whose source must stay unchanged, the same installer
+accepts `--controller-dir /absolute/path/to/controllers`. This opts in one
+directory, with no descendants. It adds a wheel-owned Python startup check
+for the script path. Matching scripts also verify the real parent, owner,
+device and inode. Only the legacy `scripts/lib/test_slots.py` queue protocol
+is adapted, at acquisition time. The old config remains readable and the
+controller keeps its original timeout. A current module or a private pool
+is left alone. Reinstall after replacing the directory, or reinstall without
+`--controller-dir` to remove this early check while retaining the pytest plugin.
+The early check requires a new Python process with site initialization enabled.
 
 ## Hermetic run
 
