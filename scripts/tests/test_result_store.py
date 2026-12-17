@@ -451,6 +451,54 @@ def test_a_run_that_collected_nothing_and_left_nothing_out_proves_nothing(tmp_pa
     assert gate.observe(settled, CAND).reason
 
 
+def test_sandbox_executes_with_stable_tools_and_keys_the_path_it_actually_uses(tmp_path):
+    root = tmp_path / "sandbox"
+    codex = tmp_path / ".codex"
+    releases = codex / "packages/app-server-daemon/releases"
+    first, older = (releases / v / "codex-path" for v in ("current", "old"))
+    bundled = tmp_path / "@openai/codex-linux-x64/vendor/platform/codex-path"
+    for folder in (first, older, bundled):
+        folder.mkdir(parents=True)
+        (folder / "rg").touch(mode=0o755)
+        (folder / "rg").chmod(0o755)
+    preferred = tmp_path / "test-stubs"
+    unrelated = tmp_path / "other/tmp/arg0/codex-arg0-private"
+    tools = tmp_path / "project-tools"
+
+    def prepared(*entries):
+        path = os.pathsep.join(map(str, entries))
+        caller = {"PATH": path, "LC_TERMINAL": "editor", "LC_TERMINAL_VERSION": "1", "LC_CTYPE": "C"}
+        env = gate.suite_env(root, "/user", root / "failed", (), rs.process_inputs(caller))
+        assert caller["PATH"] == path and caller["LC_TERMINAL"] == "editor"
+        return env
+
+    a = prepared(preferred, codex / "tmp/arg0-linux/codex-arg0A", first, older, bundled, unrelated, tools, preferred)
+    b = prepared(preferred, first, codex / "tmp/arg0/codex-arg0B", unrelated, tools, first)
+    assert a["PATH"] == b["PATH"] == os.pathsep.join(map(str, (preferred, first, unrelated, tools)))
+    assert "LC_TERMINAL" not in a and "LC_TERMINAL_VERSION" not in a and a["LC_CTYPE"] == "C"
+    fp = {"dists": [], "git": "git"}
+    key = rs.current_environment(fp, a)
+    assert key == rs.current_environment(fp, b)
+    other = prepared(tools, first, unrelated, preferred)
+    assert rs.current_environment(fp, a) != rs.current_environment(fp, other)
+    (first / "rg").unlink()
+    fallback = prepared(preferred, first, older, tools)
+    assert fallback["PATH"] == os.pathsep.join(map(str, (preferred, older, tools)))
+    # The key reflects the supplied child environment, even after a tool disappears.
+    assert key == rs.current_environment(fp, a)
+    assert key != rs.current_environment(fp, fallback)
+    assert prepared(bundled, older, preferred)["PATH"] == os.pathsep.join(map(str, (bundled, preferred)))
+    custom = tmp_path / "project/codex-path"
+    assert prepared(custom)["PATH"] == str(custom)
+
+
+def test_sandbox_uses_the_effective_locale_and_preserves_a_specific_lang_without_lc_all():
+    for value, expected in (("", "en_US.UTF-8"), ("C", "C")):
+        env = {"LANG": "en_US.UTF-8", "LC_ALL": value}
+        rs.stabilize_suite_inputs(env)
+        assert env["LANG"] == expected
+
+
 def test_isolated_process_inputs_are_bounded_and_only_their_digest_enters_the_key(tmp_path):
     fp = {"dists": [], "git": "git"}
     path = str(tmp_path / "empty-tools")

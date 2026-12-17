@@ -728,6 +728,7 @@ def suite_env(root: Path, userbase: str, failures_file: Path, scrub: Sequence[st
               base_env: dict[str, str] | None = None) -> dict[str, str]:
     """The environment of the sandboxed pytest: scrubbed, rooted in the sandbox, same user site."""
     env = dict(base_env if base_env is not None else shared.clean_env())
+    result_store.stabilize_suite_inputs(env)
     extra_path = env.get(EXTRA_PYTHONPATH_ENV, "")
     for name in list(env):
         if (name in scrub or name.startswith("AGENTCTL_")

@@ -150,11 +150,47 @@ def process_inputs(env: Mapping[str, str]) -> dict[str, str]:
     return {k: v for k, v in env.items() if k in {"PATH", "USER", "LOGNAME", "TZ", "LANG"} or k.startswith("LC_")}
 
 
+def stabilize_suite_inputs(env: dict[str, str]) -> None:
+    """Prepare a child environment, or its shadow prediction, before fingerprinting.
+
+    Long-running shells accumulate a temporary launcher directory per Codex
+    process and stale releases of the bundled rg. Keep the first available
+    rg in its original search position. Other tool and stub priorities stand.
+    """
+    env.pop("LC_TERMINAL", None)
+    env.pop("LC_TERMINAL_VERSION", None)
+    if env.get("LC_ALL"):
+        # A login shell can reset LANG without changing the effective locale.
+        env["LANG"] = env["LC_ALL"]
+    if "PATH" not in env:
+        return
+    entries, bundled_rg = [], False
+    for raw in dict.fromkeys(env["PATH"].split(os.pathsep)):
+        p = Path(raw)
+        if (p.is_absolute() and p.parts[-4:-2] == (".codex", "tmp")
+                and p.parent.name in ("arg0", "arg0-linux") and p.name.startswith("codex-arg0")):
+            continue
+        release = p.parts[-6:-2] == (".codex", "packages", "app-server-daemon", "releases")
+        package = (len(p.parts) >= 5 and p.parts[-5] == "@openai"
+                   and p.parts[-4].startswith("codex-") and p.parts[-3] == "vendor")
+        if p.is_absolute() and p.name == "codex-path" and (release or package):
+            if bundled_rg or not os.path.isfile(p / "rg") or not os.access(p / "rg", os.X_OK):
+                continue
+            bundled_rg = True
+        entries.append(raw)
+    if entries:
+        env["PATH"] = os.pathsep.join(entries)
+
+
 def current_environment(fingerprint_: Mapping | None = None, env: Mapping[str, str] | None = None) -> Environment:
     found = fingerprint_ if fingerprint_ is not None else fingerprint(env)
     dists = tuple((str(n), str(v)) for n, v in found["dists"])
     if fingerprint_ is None or env is not None:
         scope = process_inputs(os.environ if env is None else env)
+        if env is None:
+            # Only a shadow lookup predicts the launch environment. The gate
+            # always keys the exact PATH it already prepared for the child.
+            stabilize_suite_inputs(scope)
         dists += (("isolated-inputs-v1", _sha([sys.executable, scope])),)
     return Environment(current_interpreter(), dists, str(found["git"]))
 

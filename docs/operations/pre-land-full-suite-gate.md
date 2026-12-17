@@ -144,7 +144,11 @@ and seconds spent building, waiting for slots and running tests.
 
 Isolated checks inherit the executable search path, user name, time zone and
 locale. The cache key includes a digest of those inputs and the interpreter
-path. Other session variables are excluded from the test environment.
+path. The suite sandbox drops temporary Codex launch directories, duplicate
+search entries and terminal identifiers. It keeps the first usable bundled
+`rg` in search order and applies `LC_ALL` to `LANG` when set. These changes
+apply to the child process before hashing. The caller's shell stays intact.
+Other session variables are excluded from the test environment.
 The tracer records pytest configuration as data, including absent configuration
 files along the path from each test up to the repository root. A run without
 isolation executes without serving shared passes.
