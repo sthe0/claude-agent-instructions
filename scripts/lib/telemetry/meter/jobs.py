@@ -5,7 +5,7 @@ import hashlib
 import json
 
 from . import activity
-from .ingest import label, number, stamp
+from .ingest import label, number, single_model, stamp
 
 TEXT = ("session", "engine", "task", "epoch", "kind", "name", "node", "outcome")
 NUMBERS = ("duration_s", "cpu_s", "own_cpu_s", "rss_mib", "child_rss_mib", "wait_s",
@@ -51,8 +51,7 @@ def opencode(conn, obj, raw, ts, stats):
     if obj.get("host") != "opencode" or "root_cost_usd" not in obj:
         return
     tokens = obj.get("tokens") or {}
-    models = obj.get("models")
-    model = label(models[0]) if isinstance(models, list) and len(models) == 1 else None
+    model = single_model(obj)
     if not isinstance(tokens, dict):
         tokens = {}
     counts = [number(tokens.get(k)) for k in ("input", "output", "cache_read", "cache_write", "reasoning")]

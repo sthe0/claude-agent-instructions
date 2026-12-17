@@ -30,15 +30,29 @@ def peak_mib():
     return rss / (MIB if sys.platform == "darwin" else 1024)
 
 
+def _disk_read():
+    # Linux accounts actual storage I/O separately from bytes served by the page cache.
+    try:
+        with open("/proc/self/io") as handle:
+            for line in handle:
+                if line.startswith("read_bytes:"):
+                    return int(line.split()[1])
+    except (OSError, ValueError):
+        pass
+    return None
+
+
 class Budget:
     def __init__(self, *, cpu_s=CPU_S, wall_s=WALL_S, max_bytes=MAX_BYTES):
         self.started = time.time()
         self.start_cpu = time.process_time()
         self.start_wall = time.monotonic()
+        self.start_disk = _disk_read()
         self.cpu_s = cpu_s
         self.wall_s = wall_s
         self.max_bytes = max_bytes
         self.read = 0
+        self.active = {}
 
     def check(self):
         if time.process_time() - self.start_cpu >= self.cpu_s:
@@ -59,8 +73,10 @@ class Budget:
         return data
 
     def summary(self):
+        disk = _disk_read()
         return {"started": self.started, "cpu_s": round(time.process_time() - self.start_cpu, 5),
                 "wall_s": round(time.monotonic() - self.start_wall, 4), "bytes": self.read,
+                "disk_read_bytes": disk - self.start_disk if None not in (disk, self.start_disk) else None,
                 "peak_mib": round(peak_mib(), 2)}
 
 
@@ -71,6 +87,8 @@ def _discover(conn, budget, stats):
     since = db.get(conn, "since")
     first_quality = not db.get(conn, "quality_ready")
     shard = db.get(conn, "shard", 0)
+    budget.active = {owner: seen for owner, seen in db.get(conn, "active", {}).items()
+                     if seen >= now - sources.HOT_SECONDS}
     known = {row["source"]: row for row in conn.execute("SELECT * FROM inputs")}
     work = []
 
@@ -210,7 +228,7 @@ def _page(conn, src, budget, stats):
                 size = pos  # partial tail, revisit only when the file changes
                 break
             if not skipping:
-                ingest.consume(conn, src, raw, pos, int(budget.started * 1000), batch)
+                ingest.consume(conn, src, raw, pos, int(budget.started * 1000), batch, budget.active)
             skipping = False
             pos += len(raw)
             batch["lines"] += 1
@@ -258,6 +276,7 @@ def collect(*, initialize=False, budget=None):
                 reason = str(stop)
             result = {**budget.summary(), "limit": reason, "counts": dict(stats), "queue": db.backlog(conn)}
             with conn:
+                db.put(conn, "active", budget.active)
                 conn.execute("INSERT INTO attempts(started,summary) VALUES(?,?)",
                              (budget.started, json.dumps(result)))
                 conn.execute("DELETE FROM attempts WHERE id <= (SELECT max(id) FROM attempts)-2880")

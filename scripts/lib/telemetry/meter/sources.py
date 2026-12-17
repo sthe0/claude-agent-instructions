@@ -45,9 +45,11 @@ def _entries(path):
         return
 
 
-def _selected(key, row, cut, shard):
+def _selected(row, cut, shard):
+    # Nearby inodes often share the same disk read. Keep them in one cold batch.
+    # Hashing the path instead amplified cold metadata reads on a busy machine.
     return (row is None or row["pending"] is not None or row["mtime"] >= cut
-            or int(key[:8], 16) % SHARDS == shard)
+            or (row["ino"] // 256) % SHARDS == shard)
 
 
 def suite_root():
@@ -80,17 +82,23 @@ def candidates(known, now, shard, budget):
             budget.check()
             if item.name.endswith(".jsonl") and item.is_file(follow_symlinks=False):
                 src = Source(Path(item.path), "transcript", item.name[:-6])
-                if _selected(src.key, known.get(src.key), cut, shard):
+                if src.owner in budget.active or _selected(known.get(src.key), cut, shard):
                     yield src
             elif item.is_dir(follow_symlinks=False):
                 owner = item.name
                 key = Source(Path(item.path + ".jsonl"), "transcript").key
-                if not _selected(key, known.get(key), cut, shard):
+                parent = known.get(key)
+                if owner not in budget.active and not _selected(parent, cut, shard):
                     continue
                 for child in _entries(Path(item.path) / "subagents"):
                     budget.check()
                     if child.name.endswith(".jsonl") and child.is_file(follow_symlinks=False):
-                        yield Source(Path(child.path), "subagent", owner)
+                        src = Source(Path(child.path), "subagent", owner)
+                        # Revisit a cold family together. For hot or orphaned directories,
+                        # discover new children immediately and rotate the old ones.
+                        cold_family = parent is not None and parent["mtime"] < cut and owner not in budget.active
+                        if cold_family or _selected(known.get(src.key), cut, shard):
+                            yield src
 
 
 def metadata(source):

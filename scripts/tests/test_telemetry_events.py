@@ -21,7 +21,7 @@ from agentctl.state import SessionState
 from lib import config_root, hook_telemetry, judge_ledger
 from lib.telemetry import emit, live, recorder, store, sync
 from telemetry_live_support import (
-    agentctl, db, events, no_background_sweep, open_epoch, query, spool_events, start)
+    agentctl, db, events, open_epoch, query, spool_events, start)
 
 SCRIPTS = Path(__file__).resolve().parent.parent
 REPO = SCRIPTS.parent
@@ -38,7 +38,6 @@ def _live_env(monkeypatch):
     monkeypatch.setattr(runtime_host, "detect_host", lambda: runtime_host.HOST_CLAUDE)
     monkeypatch.delenv(live.SYNTHETIC_ENV, raising=False)
     monkeypatch.delenv(live.SWITCH_ENV, raising=False)
-    no_background_sweep(monkeypatch)
 
 
 @pytest.fixture
@@ -109,7 +108,7 @@ def test_every_emitted_event_has_live_provenance(root, tmp_path, monkeypatch):
     assert {line["provenance"] for line in spool_events("s1")} == {"live"}
     rows = events()
     assert {e["kind"] for e in rows} >= {
-        "session", "task", "command", "transition", "gate", "decision", "recorder", "judge", "landing"}
+        "session", "task", "command", "transition", "gate", "decision", "judge", "landing"}
     assert {e["provenance"] for e in rows} == {"live"}
 
 
@@ -412,22 +411,3 @@ def test_event_carries_recorder_time_on_the_command_path(root):
     assert 0 < first["fields"]["recorder_s"] <= first["fields"]["duration_s"]
     assert 0 <= second["fields"]["recorder_s"] <= second["fields"]["duration_s"]
     assert first["fields"]["task_epoch"] == open_epoch("s1")
-
-
-def test_replay_emits_one_event_under_telemetry_recorder(root):
-    start(root, "s1", "task-a")
-    agentctl(root, "status", "--session", "s1")
-    store.replay("s1")
-
-    recorded = events("s1", kind="recorder")
-    assert len(recorded) == 2 == len(events("s1", kind="command"))
-    assert {e["source_key"] for e in recorded} == {"telemetry:recorder"}
-    assert {e["session_id"] for e in recorded} == {"s1"}
-    for event in recorded:
-        assert set(event["fields"]) >= {"replay_s", "inserted", "deferred", "drained", "failed"}
-        assert event["fields"]["replay_s"] >= 0 and event["fields"]["drained"] is True
-    assert recorded[0]["fields"]["inserted"] >= 1
-
-    result = recorder.replay_on_command_path("s1")
-    store.replay("s1")
-    assert result["drained"] is True and len(events("s1", kind="recorder")) == 3

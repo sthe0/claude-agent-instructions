@@ -130,7 +130,10 @@ def _spend(conn, start, end, prices, limit):
             amounts["dispatches_without_cost"] += 1
         else:
             amounts.update(reported=1, reported_usd=row["cost"])
-        add(None, row["task"] or task, phase, row["role"] or "spawned-child", "dispatch", amounts)
+        host = row["host"] if "host" in row.keys() else None
+        model = row["model"] if "model" in row.keys() else None
+        route = f"{host}-dispatch" if host else "dispatch"
+        add(model, row["task"] or task, phase, row["role"] or "spawned-child", route, amounts)
 
     for row in conn.execute("SELECT * FROM host_usage WHERE ts BETWEEN ? AND ?", (start, end)):
         amounts = Counter({k: row[k] or 0 for k in (*TOKENS, "reasoning")})

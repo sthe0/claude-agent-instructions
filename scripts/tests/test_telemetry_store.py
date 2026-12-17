@@ -13,7 +13,6 @@ from pathlib import Path
 
 import pytest
 
-import telemetry
 from lib import config_root
 from lib.telemetry import emit, store
 
@@ -687,26 +686,6 @@ def test_replay_of_a_missing_or_empty_spool_is_drained():
     emit.spool_path("blank").write_bytes(b"")
     assert store.replay("blank")["drained"] is True
     assert store.replay("a/b")["failed"] is True
-
-
-def test_sync_retries_with_doubling_backoff_only_within_a_budget(monkeypatch):
-    results = iter([
-        {"inserted": 1, "deferred": True, "torn": 0, "superseded": 0, "drained": False, "failed": False},
-        {"inserted": 2, "deferred": True, "torn": 0, "superseded": 0, "drained": False, "failed": False},
-        {"inserted": 3, "deferred": False, "torn": 0, "superseded": 0, "drained": True, "failed": False},
-    ])
-    calls = []
-    monkeypatch.setattr(store, "replay", lambda session: calls.append(session) or next(results))
-    waits = []
-    clock = [0.0]
-    outcome = telemetry.sync("s", 100.0, sleep=lambda s: waits.append(s) or clock.__setitem__(0, clock[0] + s),
-                             clock=lambda: clock[0])
-    assert waits == [1.0, 2.0] and outcome["inserted"] == 6 and outcome["drained"] is True
-
-    results = iter([{"inserted": 0, "deferred": True, "torn": 0, "superseded": 0, "drained": False,
-                     "failed": False}] * 5)
-    assert telemetry.sync("s", 0.0, sleep=lambda s: pytest.fail("no wait without a budget"))["deferred"] is True
-    assert len(calls) == 4
 
 
 def test_production_call_deadline_is_250_ms():

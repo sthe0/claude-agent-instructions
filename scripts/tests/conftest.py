@@ -59,6 +59,7 @@ from lib.telemetry.meter import activity as _activity  # noqa: E402
 
 # A top-level invocation is a job. Workers and nested runs are part of it.
 _meter_start = _activity.start() if _own_launch_log and "CORE_TEST_REPORT" not in os.environ else None
+_meter_ran = 0
 
 from _xdist_auto import pytest_configure, pytest_terminal_summary  # noqa: E402,F401
 from slow_selection import pytest_addoption, pytest_collection_modifyitems  # noqa: E402,F401
@@ -181,6 +182,13 @@ def pytest_runtest_makereport(item, call):
         report.longrepr = f"{LAUNCH_MARKER} in {item.nodeid}:\n" + "\n".join(new)
 
 
+def pytest_runtest_logreport(report):
+    """Count executed test bodies on the controller, including failures and excluding skips."""
+    global _meter_ran
+    if _meter_start is not None and report.when == "call" and not report.skipped:
+        _meter_ran += 1
+
+
 def pytest_sessionfinish(session, exitstatus):
     """On the controller, fail the run for every launch a guard logged, including one from a
     child that dropped PYTEST_CURRENT_TEST and so names no test."""
@@ -201,7 +209,7 @@ def pytest_sessionfinish(session, exitstatus):
     if _meter_start is not None:
         slots, wait = getattr(session.config, "_meter_slots", (None, None))
         _activity.finish(_meter_start, "pytest", name="pytest", session=_activity.session(),
-                         outcome=str(int(session.exitstatus)), ran=session.testscollected, slots=slots, wait_s=wait)
+                         outcome=str(int(session.exitstatus)), ran=_meter_ran, slots=slots, wait_s=wait)
 
 
 # The plan-level places a SUBSTANTIVE plan owes the submission seam, as TOML an author
@@ -302,18 +310,10 @@ def _isolate_telemetry(_service_dir, monkeypatch):
 
     An in-process store call gets a 30 s deadline instead of the production 0.25 s, so a
     test on a loaded machine does not lose its write to the fail-open timeout. Subprocesses
-    a test spawns keep the production deadline.
-
-    An in-process sync never starts a detached retry process (it would outlive the test and write
-    into a record the test has already left); `sync.spawned_retries` lists what it would start."""
+    a test spawns keep the production deadline."""
     from lib.telemetry import store
-    from lib.telemetry import sync as telemetry_sync
 
     monkeypatch.setattr(store, "DEADLINE_S", 30.0)
-    spawned = []
-    monkeypatch.setattr(telemetry_sync, "spawned_retries", spawned, raising=False)
-    monkeypatch.setattr(telemetry_sync, "_spawn_retry", lambda stem, begun, session: spawned.append(
-        (stem, begun, session)))
     record_dir = _service_dir / "telemetry-record"
     record_dir.mkdir()
     monkeypatch.setenv("AGENTCTL_TELEMETRY_DB", str(record_dir / "telemetry.sqlite"))

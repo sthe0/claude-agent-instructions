@@ -17,12 +17,19 @@ def directory():
     return config_root.telemetry_dir() / "meter"
 
 
-def enabled() -> bool:
-    """Only an explicit opt-in in this profile. Tests and synthetic runs stay isolated."""
+def allowed() -> bool:
+    """Keep local overrides, tests and synthetic runs isolated."""
     if os.environ.get("AGENTCTL_METER", "").strip().lower() == "off":
         return False
     if any(os.environ.get(k) for k in ("PYTEST_CURRENT_TEST", "AGENT_TELEMETRY_TEST", "AGENTCTL_TELEMETRY_DB",
                                        "AGENTCTL_TELEMETRY_SPOOL", "AGENTCTL_TELEMETRY_SYNTHETIC")):
+        return False
+    return True
+
+
+def enabled() -> bool:
+    """Only an explicit opt-in in this profile."""
+    if not allowed():
         return False
     try:
         root = directory()

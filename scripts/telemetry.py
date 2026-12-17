@@ -1,7 +1,7 @@
 """Command line of the telemetry record.
 
-    telemetry.py sync [--session <id>] [--stale] [--budget SECONDS]
-    telemetry.py sync --retry-deferred STEM --parent-begun T [--parent-session S]
+    telemetry.py meter {init,enable,disable,collect,status,report} [--hours N] [--limit N]
+    telemetry.py sync [--session <id>] [--budget SECONDS]
     telemetry.py emit-precommit --started <epoch seconds> --exit <code>
     telemetry.py import [--transcripts] [--all] [--max-rss-mib N] [--stats-json FILE] [--sources DIR]
     telemetry.py snapshot-sources --out DIR [--since-landing F] [--check-space]
@@ -124,13 +124,9 @@ lib/telemetry/report.py, as is `agent-report.py core-version`.
 
 `sync` runs one sync (lib/telemetry/sync.py): it replays the named session's spool and every
 other spool with unreplayed bytes, files the rows the events imply and prints the result as one
-JSON line. `--session` marks a sync a SessionEnd hook started; `--stale` a sweep the command path
-started; both may be absent for a manual run. It exits 0 on deferral or store failure (the spools
-keep the events). `--budget S` is how long it keeps retrying a deferred spool (default
-`sync.BUDGET_S`). Deferred spools wait for the next sync by default. Only
-`AGENTCTL_TELEMETRY_AUTO_SYNC=on` enables background syncs and detached retries via
-`sync --retry-deferred STEM --parent-begun T [--parent-session S]` (sync.run_retry), which answers
-the deferring sync's trigger T and gives up sync.RETRY_CEILING_S after it. `emit-precommit` writes the `precommit` event of one pre-commit run; `now` prints
+JSON line. --session prioritizes a session and records its end trigger. --budget bounds
+in-process waits for deferred spools. Any remaining work waits for a later explicit sync.
+`emit-precommit` writes the `precommit` event of one pre-commit run; `now` prints
 the epoch time the hook measures from; `path` prints the record's path.
 """
 from __future__ import annotations
@@ -143,26 +139,6 @@ from pathlib import Path
 
 from lib import config_root
 from lib.telemetry import live, store, sync as telemetry_sync
-
-BACKOFF_FIRST_S = 1.0
-BACKOFF_MAX_S = 30.0
-
-
-def sync(session_id: str, budget_s: float = 0.0, sleep=time.sleep, clock=time.monotonic) -> dict:
-    """Replay one spool, retrying while it is not drained: waits 1 s, doubling to at most 30 s,
-    and stops when the next wait would pass the budget."""
-    end = clock() + budget_s
-    wait = BACKOFF_FIRST_S
-    total = {"inserted": 0, "torn": 0, "superseded": 0}
-    while True:
-        result = store.replay(session_id)
-        for key in total:
-            total[key] += result[key]
-        if result["drained"] or result["failed"] or budget_s <= 0 or clock() + wait > end:
-            return {**result, **total}
-        sleep(wait)
-        wait = min(wait * 2, BACKOFF_MAX_S)
-
 
 def emit_precommit(started: float, exit_code: int) -> "str | None":
     duration = max(0.0, time.time() - started) if started > 0 else None
@@ -360,7 +336,7 @@ def _check_record(args) -> int:
             result = report.check_latency(conn, args.max_seconds, landed_at, datetime.now(timezone.utc),
                                           outage, entries if isinstance(entries, list) else None, second_window,
                                           lock_contention, judged_floor)
-    except (report.KnownLossError, ValueError, TypeError, KeyError) as err:
+    except (report.KnownLossError, ValueError, TypeError, KeyError, OSError) as err:
         print(f"{args.command}: {err}", file=sys.stderr)
         return 2
     finally:
@@ -393,17 +369,12 @@ def main(argv=None) -> int:
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     sub = parser.add_subparsers(dest="command", required=True)
     meter = sub.add_parser("meter", help="incremental resource counters in a separate local database")
-    meter.add_argument("action", choices=("init", "collect", "status", "report"))
+    meter.add_argument("action", choices=("init", "enable", "disable", "collect", "status", "report"))
     meter.add_argument("--hours", type=float, default=24.0, help="report window in hours")
     meter.add_argument("--limit", type=int, default=30, help="maximum groups per dimension")
     sync_cmd = sub.add_parser("sync", help="replay spools into the record and file what the events imply")
-    sync_cmd.add_argument("--session", default=None, help="the session whose SessionEnd started this sync")
-    sync_cmd.add_argument("--stale", action="store_true", help="a sweep started by the command path")
+    sync_cmd.add_argument("--session", default=None, help="prioritize this ended session")
     sync_cmd.add_argument("--budget", type=float, default=None, help="seconds to keep retrying while deferred")
-    sync_cmd.add_argument("--retry-deferred", metavar="STEM", default=None,
-                          help="retry this spool a sync left deferred, answering that sync's trigger")
-    sync_cmd.add_argument("--parent-begun", metavar="T", default=None, help="the begun time of the deferring sync")
-    sync_cmd.add_argument("--parent-session", metavar="S", default=None, help="the session of the deferring sync")
     pre = sub.add_parser("emit-precommit", help="record one pre-commit run")
     pre.add_argument("--started", type=float, default=0.0)
     pre.add_argument("--exit", dest="exit_code", type=int, default=0)
@@ -500,13 +471,9 @@ def main(argv=None) -> int:
     args = parser.parse_args(argv)
     if args.command == "meter":
         from lib.telemetry.meter import cli
+        if __name__ == "__main__" and args.action in ("init", "collect"):
+            cli.worker._limits()
         return cli.run(args)
-    if args.command == "sync" and ((args.retry_deferred is None) != (args.parent_begun is None)
-                                   or (args.parent_session is not None and args.retry_deferred is None)):
-        sync_cmd.error("--retry-deferred needs --parent-begun, and --parent-begun/--parent-session need it")
-    if args.command == "sync" and args.retry_deferred is not None and (
-            args.session is not None or args.stale or args.budget is not None):
-        sync_cmd.error("--retry-deferred takes none of --session, --stale, --budget")
     if args.command == "check-latency" and (args.sync_outage_from is None) != (
             args.sync_outage_until_landing is None and args.sync_outage_until is None):
         lat.error("--sync-outage-from needs one of --sync-outage-until-landing / --sync-outage-until, and they need it")
@@ -562,10 +529,7 @@ def main(argv=None) -> int:
     if args.command == "emit-precommit":
         emit_precommit(args.started, args.exit_code)
         return 0
-    if args.retry_deferred is not None:
-        result = telemetry_sync.run_retry(args.retry_deferred, args.parent_begun, args.parent_session)
-    else:
-        result = telemetry_sync.run(args.session, args.budget)
+    result = telemetry_sync.run(args.session, args.budget)
     print(json.dumps(result, sort_keys=True, default=str))
     return 0
 

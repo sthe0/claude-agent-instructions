@@ -485,6 +485,13 @@ def main(argv: "list[str] | None" = None) -> int:
     parser.add_argument("--force-run", action="store_true", help="ignore the throttle without consuming it")
     args = parser.parse_args(argv)
 
+    if not args.dry_run:
+        try:
+            from lib.telemetry.meter.wake import ensure_running
+            ensure_running()
+        except Exception:
+            pass
+
     run = Run(args.dry_run, args.force_run, TOTAL_BUDGET_S)
     for stamp, check in CHECKS:
         if run.left() < MIN_SLICE_S:

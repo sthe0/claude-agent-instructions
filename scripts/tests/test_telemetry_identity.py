@@ -16,7 +16,7 @@ from agentctl.store import FileStateStore
 from lib import config_root, marker_extract
 from lib.telemetry import live, store, sync
 from telemetry_live_support import (
-    agentctl, events, make_resolved, no_background_sweep, open_epoch, query, reset, start, tasks)
+    agentctl, events, make_resolved, open_epoch, query, reset, spool_events, start, tasks)
 
 
 @pytest.fixture(autouse=True)
@@ -30,7 +30,6 @@ def _live_env(monkeypatch):
     monkeypatch.setattr(runtime_host, "detect_host", lambda: runtime_host.HOST_CLAUDE)
     monkeypatch.delenv(live.SYNTHETIC_ENV, raising=False)
     monkeypatch.delenv(live.SWITCH_ENV, raising=False)
-    no_background_sweep(monkeypatch)
 
 
 @pytest.fixture
@@ -71,7 +70,7 @@ def test_reset_under_synthetic_env_opens_synthetic_row(root, monkeypatch):
 def test_reset_with_continue_epoch_attaches_to_the_open_row(root):
     start(root, "s1", "task-a")
     epoch = open_epoch("s1")
-    assert epoch == _open_events("s1")[0]["event_id"]
+    assert epoch == next(row["event_id"] for row in spool_events("s1") if row["kind"] == "task")
 
     reset(root, "s1", "task-a", "--force", "--continue-epoch", epoch)
     agentctl(root, "status", "--session", "s1")

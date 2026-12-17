@@ -2,7 +2,6 @@
 from __future__ import annotations
 
 import contextlib
-import fcntl
 import json
 import os
 import sqlite3
@@ -10,6 +9,7 @@ from pathlib import Path
 
 from lib import config_root
 from lib.telemetry import emit
+from lib.telemetry.locks import lock as lock
 
 Error = sqlite3.Error
 SCHEMA = """
@@ -28,7 +28,7 @@ CREATE INDEX IF NOT EXISTS usage_time ON usage(ts);
 CREATE INDEX IF NOT EXISTS usage_session ON usage(session, ts);
 CREATE TABLE IF NOT EXISTS spawns (
     id TEXT PRIMARY KEY, ts INTEGER, parent TEXT, child TEXT, task TEXT, role TEXT,
-    cost REAL, duration_ms REAL, outcome TEXT
+    cost REAL, duration_ms REAL, outcome TEXT, model TEXT, host TEXT
 );
 CREATE INDEX IF NOT EXISTS spawns_child ON spawns(child, ts);
 CREATE INDEX IF NOT EXISTS spawns_time ON spawns(ts);
@@ -71,21 +71,6 @@ def private_dir() -> Path:
 
 
 @contextlib.contextmanager
-def lock(path):
-    """The owner is the open descriptor, so death releases the lock."""
-    fd = os.open(path, os.O_CREAT | os.O_RDWR | os.O_NOFOLLOW, 0o600)
-    try:
-        try:
-            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
-        except BlockingIOError:
-            yield False
-        else:
-            yield True
-    finally:
-        os.close(fd)
-
-
-@contextlib.contextmanager
 def connect(*, write=False):
     path = file()
     if write:
@@ -103,6 +88,11 @@ def connect(*, write=False):
             db.execute("PRAGMA journal_mode=WAL")
             db.execute("PRAGMA synchronous=FULL")
             db.executescript(SCHEMA)
+            # The first local pilot kept the dispatch amount without its host stamp.
+            columns = {row["name"] for row in db.execute("PRAGMA table_info(spawns)")}
+            for name in ("model", "host"):
+                if name not in columns:
+                    db.execute(f"ALTER TABLE spawns ADD COLUMN {name} TEXT")
         else:
             db.execute("PRAGMA query_only=ON")
         yield db

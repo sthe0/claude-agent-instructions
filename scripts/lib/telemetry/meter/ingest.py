@@ -22,6 +22,11 @@ def stamp(value):
     return phases._ms(value)
 
 
+def single_model(obj):
+    models = obj.get("models")
+    return label(models[0]) if isinstance(models, list) and len(models) == 1 else None
+
+
 def _message(db, src, obj, offset, stats):
     if obj.get("type") != "assistant":
         return
@@ -53,7 +58,7 @@ def _message(db, src, obj, offset, stats):
     stats["winners"] += cursor.rowcount
 
 
-def consume(db, src, raw, offset, now_ms, stats):
+def consume(db, src, raw, offset, now_ms, stats, active=None):
     if not raw.strip():
         return
     try:
@@ -63,6 +68,14 @@ def consume(db, src, raw, offset, now_ms, stats):
         if obj.get("test") is True:
             stats["test_lines"] += 1
             return
+        if active is not None and len(active) < 2048:
+            owner = None
+            if src.kind in ("gate", "decision", "activity"):
+                owner = label(obj.get("session"))
+            elif src.kind == "subagent":
+                owner = src.owner
+            if owner and owner != "unknown":
+                active[owner] = now_ms / 1000
         ts = stamp(obj.get("ts")) if src.kind in ("spawn", "judge", "quality") else None
         if src.kind in ("activity", "quality"):
             from . import jobs
@@ -75,10 +88,11 @@ def consume(db, src, raw, offset, now_ms, stats):
             _message(db, src, obj, offset, stats)
         elif src.kind == "spawn" and obj.get("event", "spawn") == "spawn":
             # Use the dispatch delta. The running session total includes earlier resumes.
-            inserted = db.execute("INSERT OR IGNORE INTO spawns VALUES(?,?,?,?,?,?,?,?,?)", (
-                hashlib.sha256(raw).hexdigest(), ts or now_ms, label(obj.get("session_id")),
+            inserted = db.execute("INSERT OR IGNORE INTO spawns VALUES(?,?,?,?,?,?,?,?,?,?,?)", (
+                hashlib.sha256(raw).hexdigest(), ts or now_ms, label(obj.get("session_id") or obj.get("spawner_session")),
                 label(obj.get("child_session_id")), label(obj.get("task_id")), label(obj.get("kind")),
-                number(obj.get("cost_usd")), number(obj.get("duration_ms")), label(obj.get("outcome_class"))))
+                number(obj.get("cost_usd")), number(obj.get("duration_ms")), label(obj.get("outcome_class")),
+                single_model(obj), label(obj.get("host"))))
             stats["spawns"] += inserted.rowcount
         elif src.kind == "judge" and obj.get("kind") == "call":
             usage = obj.get("usage")

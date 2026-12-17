@@ -174,6 +174,19 @@ def test_child_files_and_cold_session_rediscovery(profile, tmp_path):
     assert rows("SELECT mid,role FROM usage ORDER BY mid") == [("child", "agent-tool"), ("new", "root")]
 
 
+def test_new_hook_decision_pulls_a_resumed_session_out_of_cold_rotation(profile, monkeypatch):
+    src = profile / "resumed.jsonl"
+    src.write_bytes(line("old"))
+    os.utime(src, (10, 10))
+    collect.collect(initialize=True)
+    append(src, line("after-resume"))
+    monkeypatch.setattr(sources, "_selected", lambda *args: False)
+    decision = next(s.path for s in sources.ledgers() if s.kind == "decision")
+    append(decision, b'{"session":"resumed","decision":"silent"}\n')
+    collect.collect()
+    assert rows() == [("after-resume", 5)]
+
+
 def test_ledgers_own_deltas_and_judge_usage(profile):
     collect.collect(initialize=True)
     logs = {s.kind: s.path for s in sources.ledgers()}
@@ -235,6 +248,7 @@ def test_dispatch_amount_supersedes_transcript_and_preserves_input_counts(profil
     assert _report()["totals"]["estimated_usd"] > 0
     logs = {s.kind: s.path for s in sources.ledgers()}
     dispatch = dict(ts="2026-02-04T11:00:01Z", session_id="parent", child_session_id="s",
+                    models=["claude-sonnet-4"], host="claude",
                     duration_ms=1100, cost_usd=1.5, session_total_usd=70, task_id="child-task")
     append(logs["spawn"], json.dumps(dispatch).encode() + b"\n")
     collect.collect()
@@ -243,7 +257,17 @@ def test_dispatch_amount_supersedes_transcript_and_preserves_input_counts(profil
     assert report["totals"]["estimated_usd"] is None
     assert report["totals"]["reported_usd"] == 1.5
     assert report["totals"]["input"] == 5
+    assert [(row["key"], row["reported_usd"]) for row in report["by"]["model"]] == [("claude-sonnet-4", 1.5)]
+    assert {row["key"] for row in report["by"]["route"]} == {"claude-transcript", "claude-dispatch"}
     assert {row["key"] for row in report["by"]["task"]} == {"child-task"}
+
+
+def test_do_not_assign_a_multi_model_bill_to_one_model(profile):
+    collect.collect(initialize=True)
+    path = next(s.path for s in sources.ledgers() if s.kind == "spawn")
+    append(path, b'{"ts":"2026-02-04T11:00:01Z","models":["a","b"],"cost_usd":2}\n')
+    collect.collect()
+    assert [(row["key"], row["reported_usd"]) for row in _report()["by"]["model"]] == [("unknown", 2)]
 
 
 def test_opencode_root_has_separate_tokens_no_repeat_of_spawn_total(profile):
@@ -340,6 +364,32 @@ def test_job_and_git_record_deduplicate_the_same_suite(profile, monkeypatch, tmp
     record.write_text(json.dumps({"sandbox_core_sha": "new", "pytest_exit": 1, "timeout_started_at": started}))
     collect.collect()
     assert rows("SELECT count(*) FROM jobs") == [(2,)]
+
+
+def test_direct_pytest_records_executed_calls_after_skips_and_early_stop(monkeypatch):
+    # Restore the live controller before pytest reports this test's own call.
+    with monkeypatch.context() as scoped:
+        _check_direct_counts(scoped)
+
+
+def _check_direct_counts(monkeypatch):
+    from types import SimpleNamespace
+    import conftest
+
+    reports = []
+    monkeypatch.setattr(conftest, "_meter_start", object())
+    monkeypatch.setattr(conftest, "_meter_ran", 0)
+    monkeypatch.setattr(conftest, "_own_launch_log", None)
+    monkeypatch.setattr(conftest, "_launch_log_lines", lambda: [])
+    monkeypatch.setattr(conftest._activity, "finish", lambda *a, **kw: reports.append(kw))
+    for phase, outcome in (("setup", "passed"), ("call", "passed"), ("teardown", "passed"),
+                           ("setup", "skipped"), ("call", "skipped"), ("call", "failed")):
+        conftest.pytest_runtest_logreport(SimpleNamespace(when=phase, skipped=outcome == "skipped"))
+    session = SimpleNamespace(config=SimpleNamespace(_meter_slots=(2, 1.5)), exitstatus=1, testscollected=100)
+    conftest.pytest_sessionfinish(session, 1)
+    assert len(reports) == 1
+    assert reports[0]["ran"] == 2 and reports[0]["outcome"] == "1"
+    assert (reports[0]["slots"], reports[0]["wait_s"]) == (2, 1.5)
 
 
 def test_activity_fails_open_and_obeys_kill_switch(profile, monkeypatch):
