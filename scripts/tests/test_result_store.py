@@ -353,6 +353,37 @@ def test_a_run_that_was_not_hermetic_stores_nothing_and_says_so(tmp_path):
     assert not plan.store.exists()
 
 
+@pytest.mark.parametrize("override", ["default", "explicit", "symlink", "hardlink", "private"])
+def test_extra_python_modules_cannot_supply_or_receive_shared_passes(tmp_path, monkeypatch, override):
+    common = tmp_path / "git"
+    monkeypatch.setattr(gate, "_common_dir", lambda repo: str(common))
+    monkeypatch.delenv(rs.STORE_ENV, raising=False)
+    shared = rs.store_path(common)
+    shared.parent.mkdir(parents=True)
+    shared.touch()
+    custom = tmp_path / "experiment.sqlite"
+    if override == "symlink":
+        custom.symlink_to(shared)
+    if override == "hardlink":
+        custom.hardlink_to(shared)
+    if override != "default":
+        monkeypatch.setenv(rs.STORE_ENV, str(shared if override == "explicit" else custom))
+    monkeypatch.setenv(gate.EXTRA_PYTHONPATH_ENV, str(tmp_path / "local-modules"))
+    lookups = []
+
+    def fingerprint(**kwargs):
+        lookups.append(True)
+        raise ValueError("experiment")
+
+    monkeypatch.setattr(rs, "current_environment", fingerprint)
+    plan, note = gate.plan_reuse(tmp_path, tmp_path / "sandbox", {}, tmp_path)
+    assert plan is None and "every test runs" in note
+    if override == "private":
+        assert lookups and "experiment" in note
+    else:
+        assert not lookups and gate.EXTRA_PYTHONPATH_ENV in note
+
+
 @pytest.mark.parametrize("error", [zlib.error("bad blob"), KeyError(7), json.JSONDecodeError("x", "", 0)])
 def test_a_store_that_fails_on_lookup_costs_the_reuse_not_the_run(monkeypatch, tmp_path, error):
     def failing_lookup(self, ids, environment, resolve, *rest):
@@ -420,13 +451,14 @@ def test_a_run_that_collected_nothing_and_left_nothing_out_proves_nothing(tmp_pa
     assert gate.observe(settled, CAND).reason
 
 
-def test_isolated_process_inputs_are_bounded_and_only_their_digest_enters_the_key():
+def test_isolated_process_inputs_are_bounded_and_only_their_digest_enters_the_key(tmp_path):
     fp = {"dists": [], "git": "git"}
-    env = {"TZ": "UTC", "LC_CTYPE": "C", "PATH": "/bin", "SESSION_EXAMPLE": "one"}
-    assert rs.process_inputs(env) == {"TZ": "UTC", "LC_CTYPE": "C", "PATH": "/bin"}
+    path = str(tmp_path / "empty-tools")
+    env = {"TZ": "UTC", "LC_CTYPE": "C", "PATH": path, "SESSION_EXAMPLE": "one"}
+    assert rs.process_inputs(env) == {"TZ": "UTC", "LC_CTYPE": "C", "PATH": path}
     first = rs.current_environment(fp, env)
     assert first == rs.current_environment(fp, {**env, "SESSION_EXAMPLE": "two"})
-    assert "/bin" not in repr(first)
+    assert path not in repr(first)
     for key in ("TZ", "LC_CTYPE", "PATH"):
         assert first.digest != rs.current_environment(fp, {**env, key: "changed"}).digest
 

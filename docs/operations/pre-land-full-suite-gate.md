@@ -149,6 +149,11 @@ The tracer records pytest configuration as data, including absent configuration
 files along the path from each test up to the repository root. A run without
 isolation executes without serving shared passes.
 
+An extra module on `SUITE_GATE_EXTRA_PYTHONPATH` may change test behaviour
+without changing any distribution version. Explicit verification declines this
+override. The gate runs all tests in this case. Experiments that need reuse
+must supply their own `CORE_RESULT_STORE` outside the shared results directory.
+
 With `AGENTCTL_SHARED_PYTEST=isolated`, agentctl also recognizes the plain
 `python3 -m pytest scripts/tests -q` form. Only presentation flags and an
 optional leading `cd` to the exact absolute venue are allowed for that form.

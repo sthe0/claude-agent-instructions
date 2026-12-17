@@ -851,9 +851,6 @@ def _hold_slots(xdist_ok: bool, select: Sequence[str],
     holder = test_slots.acquire(
         want, limits=limits,
         on_wait=lambda holders: print(test_slots.describe_wait(want, limits, holders), file=sys.stderr, flush=True))
-    if holder.source == test_slots.ACQUIRED:
-        from lib.telemetry.meter import activity
-        activity.report_slot_wait(holder.wait_s)
     return holder, slot_holder_extra_tasks(limits) if holder.source == test_slots.ACQUIRED else None
 
 
@@ -968,6 +965,13 @@ def plan_reuse(repo: Path, root: Path, env: dict[str, str], scripts: Path, *,
     try:
         common = Path(_common_dir(repo))
         path = result_store.check_store_path(common) if check_files else result_store.store_path(common)
+        if not check_files and os.environ.get(EXTRA_PYTHONPATH_ENV):
+            # Extra modules can change behaviour without changing distribution
+            # versions. Keep distribution experiments in their own private DB.
+            if (not os.environ.get(result_store.STORE_ENV)
+                    or path.resolve().is_relative_to(result_store.results_dir(common).resolve())
+                    or (path.exists() and path.stat().st_nlink != 1)):
+                return None, f"{EXTRA_PYTHONPATH_ENV} requires a private result store, every test runs"
         environment = result_store.current_environment(env=env)
         if check_files:
             # A selected run has a smaller, deterministic environment, no narrowed
@@ -1232,8 +1236,6 @@ def default_runner(repo: Path, sha: str, root: Path, *, select: Sequence[str], t
     junit, report = root / JUNIT_NAME, root / REPORT_NAME
     for stale in (failures_file, junit, report):
         stale.unlink(missing_ok=True)
-    # Opt-in selected verification does not inherit user or session state. The
-    # environment of ordinary full runs and the gate's mandatory reruns is unchanged.
     # A test reading an arbitrary session variable cannot share a pass across
     # sessions. Use the same small, fingerprinted input set on candidate, base,
     # reruns and explicit verification. Keep the opt-in distribution probe.
@@ -1241,7 +1243,7 @@ def default_runner(repo: Path, sha: str, root: Path, *, select: Sequence[str], t
     if base is not None and not check_files and os.environ.get(EXTRA_PYTHONPATH_ENV):
         base[EXTRA_PYTHONPATH_ENV] = os.environ[EXTRA_PYTHONPATH_ENV]
     env = suite_env(root, userbase, failures_file, sandbox_scrub_names(scripts / SANDBOX_SCRIPT), base)
-    env.pop("CORE_VERIFY_WAIT_PROBE", None)
+    env.pop(test_slots.WAIT_PROBE_ENV, None)
     if check_files:
         env["AGENTCTL_SLOW_TESTS"] = "all"
     env[REPORT_ENV] = str(report)
@@ -1249,8 +1251,6 @@ def default_runner(repo: Path, sha: str, root: Path, *, select: Sequence[str], t
     try:
         holder, extra_tasks = _hold_slots(xdist_ok, select, slots)
     except test_slots.SlotWaitExpired as exc:
-        from lib.telemetry.meter import activity
-        activity.report_slot_wait(exc.waited_s)
         return SuiteRun(None, (), core_sha, build_s=build_s, xdist_ok=xdist_ok, slots_unavailable=str(exc),
                         slot_wait_s=exc.waited_s)
     try:

@@ -142,7 +142,8 @@ def test_opt_in_matches_real_script_parent_and_only_legacy_slot_imports(tmp_path
     def run(script, **env):
         return subprocess.check_output(
             [sys.executable, "-S", script.name, str(site), str(old.parent)], cwd=script.parent,
-            env=dict(CORE_PYTEST_WORKTREE_LIMITS="on") | env, text=True, timeout=30).strip()
+            env={"PATH": os.environ["PATH"], "CORE_PYTEST_WORKTREE_LIMITS": "on", **env},
+            text=True, timeout=30).strip()
 
     assert run(driver / "check.py") == "True 1"
     assert run(driver / "check.py", CORE_PYTEST_WORKTREE_LIMITS="off") == "False 0"

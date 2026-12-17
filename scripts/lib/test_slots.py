@@ -52,6 +52,7 @@ WAIT_REPORT_S = 60.0
 
 HELD_ENV = "CORE_TEST_SLOTS_HELD"
 DIR_ENV = "CORE_TEST_SLOTS_DIR"
+WAIT_PROBE_ENV = "CORE_VERIFY_WAIT_PROBE"
 SLOT_PREFIX = "slot-"
 QUEUE_FILE = "queue"
 POLL_S = 0.25
@@ -406,6 +407,25 @@ def pool_workers(want: int):
         yield holder.count if holder.source == ACQUIRED else 1
 
 
+def report_slot_wait(seconds: float) -> None:
+    """Best-effort elapsed time for an enclosing check, including launchers and old worktrees.
+
+    The limiter is also shipped in a standalone wheel. Keep the sender independent
+    of the checkout and never import a candidate's telemetry code during startup.
+    """
+    token = os.environ.get(WAIT_PROBE_ENV)
+    if not token or len(token) != 32 or not token.isalnum():
+        return
+    try:
+        import socket
+        end = time.monotonic()
+        with socket.socket(socket.AF_UNIX, socket.SOCK_DGRAM) as sender:
+            sender.setblocking(False)
+            sender.sendto(json.dumps([end - seconds, end]).encode(), "\0core-check-" + token)
+    except Exception:
+        pass
+
+
 class _Wait:
     """The deadline of one acquisition and its periodic report of the holders."""
 
@@ -419,6 +439,7 @@ class _Wait:
         """One poll interval of waiting: report when due, raise past the deadline, then sleep."""
         now = time.monotonic()
         if now >= self.deadline:
+            report_slot_wait(now - self.started)
             raise SlotWaitExpired(now - self.started, held(self.directory))
         if self.on_wait is not None and (self.next_report is None or now >= self.next_report):
             self.on_wait(held(self.directory))
@@ -473,7 +494,11 @@ def acquire(want: int, *, limits: Limits | None = None, poll_s: float = POLL_S,
     for fd in fds:
         os.ftruncate(fd, 0)
         os.write(fd, f"{os.getpid()}\n".encode())
-    return Holder(want, ACQUIRED, queued_at, clock(), tuple(names), fds)
+    holder = Holder(want, ACQUIRED, queued_at, clock(), tuple(names), fds)
+    # Only the queue owner reports. A nested pytest may inherit the same
+    # reservation from this module's run/pytest CLI or from an outer controller.
+    report_slot_wait(holder.wait_s)
+    return holder
 
 
 def describe_wait(want: int, limits: Limits, holders: list[tuple[str, int]]) -> str:

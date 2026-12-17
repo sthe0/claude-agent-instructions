@@ -110,24 +110,6 @@ def command(mark, args, harness, state, directive):
         pass
 
 
-_PROBE_ENV = "CORE_VERIFY_WAIT_PROBE"
-
-
-def report_slot_wait(seconds):
-    """Best-effort timing from a nested controller, independent of captured output."""
-    token = os.environ.get(_PROBE_ENV)
-    if not token or len(token) != 32 or not token.isalnum():
-        return
-    try:
-        import socket
-        end = time.monotonic()
-        with socket.socket(socket.AF_UNIX, socket.SOCK_DGRAM) as sender:
-            sender.setblocking(False)
-            sender.sendto(json.dumps([end - seconds, end]).encode(), "\0core-check-" + token)
-    except Exception:
-        pass
-
-
 def _read_waits(sock, start, end, timings):
     spans = []
     for _ in range(64):
@@ -161,11 +143,13 @@ def watch_check(timings):
     try:
         if sys.platform == "linux" and enabled():
             import socket
+            from lib.test_slots import WAIT_PROBE_ENV
+
             token = uuid.uuid4().hex
             sock = socket.socket(socket.AF_UNIX, socket.SOCK_DGRAM)
             sock.setblocking(False)
             sock.bind("\0core-check-" + token)
-            env = {**os.environ, _PROBE_ENV: token}
+            env = {**os.environ, WAIT_PROBE_ENV: token}
     except Exception:
         pass
     start = time.monotonic()

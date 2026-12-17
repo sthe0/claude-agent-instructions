@@ -334,15 +334,17 @@ def test_without_proc_locks_only_the_marker_says_a_run_holds_slots(slot_dir):
     assert proc.stdout.split() == ["None", "2"], proc.stderr
 
 
-def test_a_wait_past_the_limit_raises_naming_the_holders_and_reports_while_it_waits(slot_dir):
-    reports = []
+def test_a_wait_past_the_limit_raises_naming_the_holders_and_reports_while_it_waits(slot_dir, monkeypatch):
+    reports, times = [], []
     whole = limits(slot_dir)
     with test_slots.acquire(4, limits=whole), test_slots.acquire(4, limits=whole):
+        monkeypatch.setattr(test_slots, "report_slot_wait", times.append)
         bounded = test_slots.Limits(8, 4, slot_dir, max_wait_s=1)
         started = time.monotonic()
         with pytest.raises(test_slots.SlotWaitExpired) as caught:
             test_slots.acquire(4, limits=bounded, poll_s=0.05, on_wait=reports.append, report_s=0.3)
     assert 1.0 <= time.monotonic() - started < 10
+    assert times == [caught.value.waited_s]
     assert {pid for _, pid in caught.value.holders} == {os.getpid()}
     assert f"held by pid {os.getpid()}" in str(caught.value)
     assert len(reports) >= 2 and all(len(r) == 8 for r in reports), "the report repeats while the run waits"
