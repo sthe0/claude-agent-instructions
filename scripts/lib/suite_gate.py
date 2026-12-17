@@ -238,6 +238,7 @@ class SuiteRun:
     ran_tests: tuple[str, ...] = ()  # read from the report while the sandbox still exists
     store_note: str = ""
     reuse_warning: str = ""
+    reused_test_s: float = 0.0
     catalogue_reused_s: Mapping[str, float] = dataclasses.field(default_factory=dict)  # reused catalogue id -> test-seconds it took
     catalogue_ran: tuple[str, ...] = ()  # registered catalogue tests this run ran
 
@@ -1130,6 +1131,7 @@ def settle_reuse(plan: ReusePlan, sha: str, run: SuiteRun) -> SuiteRun:
                                stored_results=stored, always_rerun_tests=always,
                                always_rerun_reasons=dict(reasons), ran_tests=ran_tests, store_note=note,
                                reuse_warning=warning,
+                               reused_test_s=round(sum(plan.hits[i].duration_s for i in reused), 3),
                                catalogue_reused_s={i: plan.hits[i].duration_s for i in reused
                                                    if plan.registry.find(i) is not None},
                                catalogue_ran=tuple(i for i in ran_tests if plan.registry.find(i) is not None))
@@ -1171,7 +1173,7 @@ def reuse_fields(run: SuiteRun) -> dict:
     ran = run.ran_tests
     return {
         "results": {"reuse": run.reuse_active, "ran": len(ran), "reused": len(run.reused),
-                    "stored": run.stored_results, "always_rerun": run.always_rerun_tests,
+                    "reused_test_s": run.reused_test_s, "stored": run.stored_results, "always_rerun": run.always_rerun_tests,
                     "always_rerun_reasons": dict(run.always_rerun_reasons), "note": run.store_note,
                     "warning": run.reuse_warning,
                     "catalogue_reused_s": dict(run.catalogue_reused_s), "catalogue_ran": list(run.catalogue_ran)},
@@ -1278,7 +1280,10 @@ def default_runner(repo: Path, sha: str, root: Path, *, select: Sequence[str], t
             report_path=str(report) if report.is_file() else "",
             store_note=store_note,
         )
-        return settle_reuse(plan, sha, finished) if plan is not None else finished
+        settled = settle_reuse(plan, sha, finished) if plan is not None else finished
+        from lib.telemetry.meter import activity
+        activity.suite(settled)
+        return settled
     finally:
         if holder is not None:
             holder.release()

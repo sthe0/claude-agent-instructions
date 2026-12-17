@@ -146,6 +146,7 @@ def _take_slots(config, want: int) -> int:
         import pytest
 
         raise pytest.UsageError(str(exc)) from exc
+    config._meter_slots = (holder.count, getattr(holder, "wait_s", None))
     if holder.source == test_slots.ACQUIRED:
         os.environ[test_slots.HELD_ENV] = str(holder.count)
 

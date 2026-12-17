@@ -68,9 +68,22 @@ def _discover(conn, budget, stats):
     """Mark work before reading it. Known pending sources keep their age across restarts."""
     now = budget.started
     bootstrap = not db.get(conn, "primed")
+    since = db.get(conn, "since")
+    first_quality = not db.get(conn, "quality_ready")
     shard = db.get(conn, "shard", 0)
     known = {row["source"]: row for row in conn.execute("SELECT * FROM inputs")}
     work = []
+
+    def queue(src, visited, pending, length):
+        # Save small fresh deltas before walking cold directories. Cap this
+        # preference so a single active ledger cannot starve the other sources.
+        allowance = min(2 * MIB, budget.max_bytes // 4)
+        if length <= PAGE and budget.read + length + 8192 <= allowance:
+            conn.commit()
+            if not _consume_page(conn, src, budget, stats):
+                return
+        work.append((visited, pending, src))
+
     for src in sources.candidates(known, now, shard, budget):
         budget.check()
         try:
@@ -87,14 +100,18 @@ def _discover(conn, budget, stats):
         if old is not None and (info.st_dev, info.st_ino, size, modified) == (
                 old["dev"], old["ino"], old["size"], old["mtime"]):
             if old["pending"] is not None:
-                work.append((old["visited"], old["pending"], src))
+                queue(src, old["visited"], old["pending"], size - old["pos"])
             continue
-        if old is not None and (old["dev"], old["ino"]) == (info.st_dev, info.st_ino) and size >= old["pos"]:
+        if src.kind == "suite":
+            # A gate record is a replaced snapshot, never an append-only log.
+            pos = size if bootstrap or modified < since * 1e9 else 0
+            first, anchor, skipping, pending, visited = None, None, 0, (now if pos < size else None), 0
+        elif old is not None and (old["dev"], old["ino"]) == (info.st_dev, info.st_ino) and size >= old["pos"]:
             pos, first, anchor, skipping = old["pos"], old["first"], old["anchor"], old["skipping"]
             pending, visited = old["pending"] or now, old["visited"]
         else:
             # At activation only metadata is required, even for a multi-GB archive.
-            baseline = old is None and bootstrap
+            baseline = old is None and (bootstrap or (first_quality and src.kind == "quality"))
             pos, first, anchor, skipping = (size if baseline else 0), None, None, 0
             pending, visited = (None if baseline or not size else now), 0
             if old is not None:
@@ -103,11 +120,13 @@ def _discover(conn, budget, stats):
                      (key, src.kind, info.st_dev, info.st_ino, size, modified,
                       pos, first, anchor, skipping, pending, visited))
         if pending is not None:
-            work.append((visited, pending, src))
+            queue(src, visited, pending, size - pos)
         if stats["checked"] % 256 == 0:
             conn.commit()
     if bootstrap:
         db.put(conn, "primed", True)
+    if first_quality:
+        db.put(conn, "quality_ready", True)
     db.put(conn, "shard", (shard + 1) % sources.SHARDS)
     conn.commit()
     return collections.deque(v[2] for v in sorted(work, key=lambda x: (x[0], x[1])))
@@ -150,6 +169,16 @@ def _page(conn, src, budget, stats):
         info = os.fstat(fd)
         if (info.st_dev, info.st_ino) != (row["dev"], row["ino"]) or info.st_size < row["size"]:
             raise OSError("source rotated")
+        if src.kind == "suite":
+            from . import jobs
+            batch = collections.Counter()
+            if row["size"] > MAX_LINE:
+                batch["oversize"] += 1
+            else:
+                jobs.suite(conn, budget.pread(fd, row["size"], 0), batch)
+            conn.execute("UPDATE inputs SET pos=size,pending=NULL,visited=? WHERE source=?",
+                         (budget.started, src.key))
+            return False, batch
         pos = _resume(budget, fd, row, stats)
         skipping = bool(pos and row["skipping"])
         initial = pos
@@ -192,6 +221,18 @@ def _page(conn, src, budget, stats):
     return more, batch
 
 
+def _consume_page(conn, src, budget, stats):
+    try:
+        with conn:
+            more, batch = _page(conn, src, budget, stats)
+    except OSError:
+        stats["unreadable"] += 1
+        return False
+    stats.update(batch)
+    stats["pages"] += 1
+    return more
+
+
 def collect(*, initialize=False, budget=None):
     """Establish the forward-only boundary exactly once. Repeating init never skips data."""
     budget = budget or Budget()
@@ -211,15 +252,7 @@ def collect(*, initialize=False, budget=None):
                 while work:
                     budget.check()
                     src = work.popleft()
-                    try:
-                        with conn:
-                            more, batch = _page(conn, src, budget, stats)
-                    except OSError:
-                        stats["unreadable"] += 1
-                        continue
-                    stats.update(batch)
-                    stats["pages"] += 1
-                    if more:
+                    if _consume_page(conn, src, budget, stats):
                         work.append(src)
             except Limit as stop:
                 reason = str(stop)

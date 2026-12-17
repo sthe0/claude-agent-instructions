@@ -29,6 +29,22 @@ It uses no transcript bodies and does not change archive offsets. The default li
 are 3 CPU seconds, 30 elapsed seconds and 16 MiB of input per pass. New and recently
 active files are checked first. One of twelve cold shards is checked each pass.
 
+Run `python3 scripts/telemetry.py meter report --hours 24 --limit 30` to see spend
+by task, model, route, phase and role, plus wait, execution, peak memory and test
+reuse by operation. Task and phase lookups use the event time so a delayed opening
+can resolve earlier imports. The report separates client amounts from token estimates.
+A priced dispatch already covers its child. OpenCode root figures come from its own
+quality row. A proxied call in a Claude transcript is counted there once. Standalone
+sessions outside this profile are outside this meter. A missing tariff leaves USD
+unknown. Supply model-specific rates in `opencode-prices.toml` under the profile
+using the fields `input_per_mtok`, `output_per_mtok`, `cache_read_per_mtok` and
+`cache_write_per_mtok`. Rates are resolved when the report runs.
+
+CPU seconds of an engine command include the children it waited for. Its individual
+checks and suites can overlap with this total. Process and child RSS are separate
+high-water marks. Reused test seconds measure historical work, which may have run
+in parallel. The gate's measured queue wait stays separate from execution time.
+
 **Mechanism registry** (`tables/registry.toml`). One entry per mechanism that emits an event: every hook of
 `install-reminder-hooks.sh`, every engine gate, one `judge:<name>` per `judge_ledger.JUDGE_NAMES` (with
 `calling_modules`), every `agentctl` command, the spawner, the landing events, the pre-commit hook and the four

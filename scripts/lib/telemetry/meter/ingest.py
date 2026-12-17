@@ -63,7 +63,14 @@ def consume(db, src, raw, offset, now_ms, stats):
         if obj.get("test") is True:
             stats["test_lines"] += 1
             return
-        ts = stamp(obj.get("ts")) if src.kind in ("spawn", "judge") else None
+        ts = stamp(obj.get("ts")) if src.kind in ("spawn", "judge", "quality") else None
+        if src.kind in ("activity", "quality"):
+            from . import jobs
+            if src.kind == "activity":
+                jobs.record(db, obj, stats)
+            else:
+                jobs.opencode(db, obj, raw, ts or now_ms, stats)
+            return
         if src.kind in ("transcript", "subagent"):
             _message(db, src, obj, offset, stats)
         elif src.kind == "spawn" and obj.get("event", "spawn") == "spawn":

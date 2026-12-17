@@ -55,6 +55,11 @@ from lib import host_llm, judge_ledger  # noqa: E402
 import _core_shuffle  # noqa: E402
 import _test_report  # noqa: E402
 import dep_tracer  # noqa: E402
+from lib.telemetry.meter import activity as _activity  # noqa: E402
+
+# A top-level invocation is a job. Workers and nested runs are part of it.
+_meter_start = _activity.start() if _own_launch_log and "CORE_TEST_REPORT" not in os.environ else None
+
 from _xdist_auto import pytest_configure, pytest_terminal_summary  # noqa: E402,F401
 from slow_selection import pytest_addoption, pytest_collection_modifyitems  # noqa: E402,F401
 
@@ -193,6 +198,10 @@ def pytest_sessionfinish(session, exitstatus):
             session.exitstatus = pytest.ExitCode.TESTS_FAILED
     if _own_launch_log:
         Path(_own_launch_log).unlink(missing_ok=True)
+    if _meter_start is not None:
+        slots, wait = getattr(session.config, "_meter_slots", (None, None))
+        _activity.finish(_meter_start, "pytest", name="pytest", session=_activity.session(),
+                         outcome=str(int(session.exitstatus)), ran=session.testscollected, slots=slots, wait_s=wait)
 
 
 # The plan-level places a SUBSTANTIVE plan owes the submission seam, as TOML an author

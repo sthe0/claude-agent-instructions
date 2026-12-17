@@ -26,7 +26,10 @@ class Source:
 
 
 def ledgers():
+    for path in sorted((config_root.telemetry_dir() / "meter").glob("activity-????????.jsonl")):
+        yield Source(path, "activity")
     yield Source(default_log(), "spawn")
+    yield Source(default_log().with_name("claude-task-quality.jsonl"), "quality")
     yield Source(config_root.agentctl_judge_ledger_log(), "judge")
     yield Source(config_root.agentctl_gate_log(), "gate")
     yield Source(config_root.decision_log(), "decision")
@@ -47,8 +50,26 @@ def _selected(key, row, cut, shard):
             or int(key[:8], 16) % SHARDS == shard)
 
 
+def suite_root():
+    """Find the common Git directory without running Git in the collector."""
+    dotgit = Path(__file__).resolve().parents[4] / ".git"
+    if dotgit.is_dir():
+        return dotgit / "suite-gate"
+    if dotgit.is_file():
+        gitdir = dotgit.read_text().strip().removeprefix("gitdir: ")
+        admin = dotgit.parent / gitdir
+        return (admin / (admin / "commondir").read_text().strip()).resolve() / "suite-gate"
+    return None
+
+
 def candidates(known, now, shard, budget):
     yield from ledgers()
+    shared = suite_root() if not os.environ.get("PYTEST_CURRENT_TEST") else None
+    if shared:
+        for folder in (shared, shared / "baseline"):
+            for item in _entries(folder):
+                if item.name.endswith(".json") and item.is_file(follow_symlinks=False):
+                    yield Source(Path(item.path), "suite")
     cut = int((now - HOT_SECONDS) * 1e9)
     # Scope is the working profile. Do not follow project links into another profile.
     for project in _entries(config_root.agent_home() / "projects"):

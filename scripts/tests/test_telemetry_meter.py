@@ -185,3 +185,172 @@ def test_ledgers_own_deltas_and_judge_usage(profile):
     assert stats["test_lines"] == stats["decision"] == stats["silent"] == stats["gate"] == 1
     assert rows("SELECT task,cost FROM spawns") == [("a", 0.2)]
     assert rows("SELECT role, input FROM usage") == [("judge", 12)]
+
+
+def test_slow_discovery_does_not_hold_back_small_changes(profile, monkeypatch):
+    collect.collect(initialize=True)
+    src = profile / "s.jsonl"
+    src.write_bytes(line("A"))
+
+    def blocked(*_):
+        yield sources.Source(src, "transcript", "s")
+        raise collect.Limit("wall")
+
+    with monkeypatch.context() as mp:
+        mp.setattr(sources, "candidates", blocked)
+        assert collect.collect()["limit"] == "wall"
+    assert rows() == [("A", 5)]
+    assert collect.collect()["bytes"] == 0
+
+
+def _report():
+    from lib.telemetry.meter.report import report
+    return report(hours=6, now=ingest.stamp("2026-02-04T12:00:00Z") / 1000)
+
+
+def test_by_task_reconciles_late_points_and_a_task_reset(profile):
+    collect.collect(initialize=True)
+    src = profile / "s.jsonl"
+    src.write_bytes(line("first", model="claude-sonnet-4") + line("second", ts="2026-02-04T11:20:00Z"))
+    collect.collect()
+    assert _report()["totals"]["unbound"] == 2
+    path = db.root() / "activity-20260204.jsonl"
+    for mid, when, task, node in (("T1", "10:40", "old", "PLANNING"), ("T2", "11:10", "new", "EXECUTING")):
+        row = dict(id=mid, epoch=mid, kind="command", session="s", engine="engine", task=task, node=node,
+                   ts_ms=ingest.stamp(f"2026-02-04T{when}:00Z"))
+        append(path, json.dumps(row).encode() + b"\n")
+    collect.collect()
+    r = _report()
+    assert {v["key"]: v["messages"] for v in r["by"]["task"]} == {"old": 1, "new": 1}
+    assert {v["key"] for v in r["by"]["phase"]} == {"planning", "execution"}
+    assert r["totals"]["estimated_usd"] == pytest.approx((5 * 3 + 15 + 2 * 0.30) / 1e6)
+    assert r["totals"]["unpriced"] == 1
+    assert r["totals"]["cache_read_share"] == pytest.approx(2/7, abs=1e-5)
+
+
+def test_dispatch_amount_supersedes_transcript_and_preserves_input_counts(profile):
+    collect.collect(initialize=True)
+    (profile / "s.jsonl").write_bytes(line("first", model="claude-sonnet-4"))
+    collect.collect()
+    assert _report()["totals"]["estimated_usd"] > 0
+    logs = {s.kind: s.path for s in sources.ledgers()}
+    dispatch = dict(ts="2026-02-04T11:00:01Z", session_id="parent", child_session_id="s",
+                    duration_ms=1100, cost_usd=1.5, session_total_usd=70, task_id="child-task")
+    append(logs["spawn"], json.dumps(dispatch).encode() + b"\n")
+    collect.collect()
+    report = _report()
+    assert report["totals"]["covered_by_dispatch"] == 1
+    assert report["totals"]["estimated_usd"] is None
+    assert report["totals"]["reported_usd"] == 1.5
+    assert report["totals"]["input"] == 5
+    assert {row["key"] for row in report["by"]["task"]} == {"child-task"}
+
+
+def test_opencode_root_has_separate_tokens_no_repeat_of_spawn_total(profile):
+    collect.collect(initialize=True)
+    logs = {s.kind: s.path for s in sources.ledgers()}
+    quality = dict(ts="2026-02-04T11:00:01Z", host="opencode", session="op", total_cost_usd=10,
+                   task_id="host", root_cost_usd=0.25, models=["test"], tokens={"input": 100, "reasoning": 20})
+    append(logs["quality"], json.dumps(quality).encode() + b"\n")
+    collect.collect()
+    report = _report()
+    assert report["totals"]["reported_usd"] == 0.25
+    assert report["totals"]["input"] == 100
+    assert report["totals"]["reasoning"] == 20
+    assert report["by"]["route"][0]["key"] == "opencode"
+
+
+def test_project_estimate_across_files_includes_only_unique_priced_contributions(profile):
+    from lib.agent_report import cost
+
+    a, b = profile / "a.jsonl", profile / "b.jsonl"
+    a.write_bytes(line("msg", model="claude-sonnet-4") * 2)
+    b.write_bytes(line("msg", model="claude-sonnet-4") + line("x", model="gpt-6.3-astra") + line("z"))
+    result = cost.parse_transcripts([a, b])
+    assert result["by_model_tokens"]["claude-sonnet-4"]["input_tokens"] == 5
+    assert result["interactive_usd"] == pytest.approx((5 * 3 + 15 + 2 * .3) / 1e6)
+    assert result["unpriced_messages"] == {"gpt-6.3-astra": 1, "glm-5": 1}
+    assert "Unpriced" in cost.budget_report(result, 0.1, "test")
+
+
+def test_unknown_is_not_free_and_explicit_tariffs_can_be_supplied(profile):
+    from lib import transcript_cost
+
+    collect.collect(initialize=True)
+    (profile / "s.jsonl").write_bytes(line("A"))
+    collect.collect()
+    r = _report()
+    assert r["totals"]["estimated_usd"] is None
+    assert r["totals"]["unpriced"] == 1
+    prices = db.root().parent.parent / "opencode-prices.toml"
+    prices.write_text('[models."glm-5"]\ninput_per_mtok=1\noutput_per_mtok=2\n'
+                      'cache_read_per_mtok=0\ncache_write_per_mtok=1\n')
+    updated = _report()
+    assert updated["totals"]["estimated_usd"] == pytest.approx(7e-6)
+    assert updated["local_price_version"] != r["local_price_version"]
+    assert transcript_cost.estimate({}, "unknown") is None
+
+
+def test_resource_signal_excludes_payload_and_does_not_open_archive(profile, monkeypatch):
+    from types import SimpleNamespace
+    from lib.telemetry.meter import activity
+
+    collect.collect(initialize=True)
+    monkeypatch.setattr(activity, "enabled", lambda: True)
+    args = SimpleNamespace(command="reset", session="engine", secret="DO_NOT_COPY")
+    state = SimpleNamespace(task_id="task1", session_id="engine", history=["DO_NOT_COPY"])
+    directive = SimpleNamespace(ok=True, node="APPROVED", action="run", detail="DO_NOT_COPY")
+    activity.command(activity.start(), args, "s", state, directive)
+    activity.verification(state, SimpleNamespace(check_id="check1", decision="hit", duration_s=2,
+                           pytest_stats={"reused": 4, "ran": 9, "predicted": 20, "discrepancies": 1}))
+    [file] = db.root().glob("activity-*.jsonl")
+    assert b"DO_NOT_COPY" not in file.read_bytes()
+    assert file.stat().st_mode & 0o777 == 0o600
+    collect.collect()
+    assert rows("SELECT session,engine,task,node FROM jobs WHERE kind='command'") == [("s", "engine", "task1", "APPROVED")]
+    assert rows("SELECT outcome,ran,reused,predicted,discrepancies FROM jobs WHERE kind='check'") == [("hit", 9, 4, 20, 1)]
+    assert rows("SELECT count(*) FROM jobs WHERE epoch IS NOT NULL AND cpu_s>=0 AND rss_mib>0") == [(1,)]
+    assert not (db.root().parent / "telemetry.sqlite").exists()
+
+
+def test_job_and_git_record_deduplicate_the_same_suite(profile, monkeypatch, tmp_path):
+    from lib.telemetry.meter import activity
+    from lib import suite_gate
+
+    collect.collect(initialize=True)
+    monkeypatch.setattr(activity, "enabled", lambda: True)
+    started = "2026-02-04T11:00:00Z"
+    run = suite_gate.SuiteRun(0, (), "sha", timeout_started_at=started, reuse_active=True,
+                              cpu_s=11, duration_s=4, ran_tests=("x",), reused={"y": "abc"},
+                              reused_test_s=33.5, slots_held=3, slot_wait_s=44)
+    activity.suite(run)
+    record = tmp_path / "suite.json"
+    record.write_text(json.dumps({"sandbox_core_sha": "sha", "pytest_exit": 0, "duration_s": 4,
+                                  **suite_gate.cost_fields(run), **suite_gate.reuse_fields(run)}))
+    normal = sources.candidates
+
+    def files(*a):
+        yield from normal(*a)
+        yield sources.Source(record, "suite")
+
+    monkeypatch.setattr(sources, "candidates", files)
+    collect.collect()
+    assert rows("SELECT cpu_s, wait_s, ran, reused, saved_test_s, slots FROM jobs") == [(11, 44, 1, 1, 33.5, 3)]
+    assert collect.collect()["bytes"] == 0
+    record.write_text(json.dumps({"sandbox_core_sha": "new", "pytest_exit": 1, "timeout_started_at": started}))
+    collect.collect()
+    assert rows("SELECT count(*) FROM jobs") == [(2,)]
+
+
+def test_activity_fails_open_and_obeys_kill_switch(profile, monkeypatch):
+    from lib.telemetry.meter import activity
+
+    collect.collect(initialize=True)
+    (db.root() / "enabled").write_text("1")
+    assert not activity.enabled()  # test environment
+    monkeypatch.setenv("AGENTCTL_METER", "off")
+    assert activity.start() is None
+    with monkeypatch.context() as mp:
+        mp.setattr(activity, "enabled", lambda: True)
+        mp.setattr(os, "write", lambda *_: (_ for _ in ()).throw(OSError("disk full")))
+        activity.emit("end", session="s")

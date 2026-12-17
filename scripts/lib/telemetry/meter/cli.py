@@ -10,7 +10,10 @@ from .collect import collect
 
 def run(args):
     try:
-        if args.action == "status":
+        if args.action == "report":
+            from .report import report
+            result = report(args.hours, args.limit)
+        elif args.action == "status":
             result = db.status()
         else:
             result = collect(initialize=args.action == "init")

@@ -32,6 +32,22 @@ CREATE TABLE IF NOT EXISTS spawns (
 );
 CREATE INDEX IF NOT EXISTS spawns_child ON spawns(child, ts);
 CREATE INDEX IF NOT EXISTS spawns_time ON spawns(ts);
+CREATE TABLE IF NOT EXISTS jobs (
+    id TEXT PRIMARY KEY, ts INTEGER, session TEXT, engine TEXT, task TEXT, epoch TEXT,
+    kind TEXT, name TEXT, node TEXT, outcome TEXT, duration_s REAL, cpu_s REAL,
+    own_cpu_s REAL, rss_mib REAL, child_rss_mib REAL, wait_s REAL, slots INTEGER,
+    disk_mib REAL, build_s REAL, ran INTEGER, reused INTEGER, saved_test_s REAL,
+    predicted INTEGER, discrepancies INTEGER
+);
+CREATE INDEX IF NOT EXISTS jobs_session_time ON jobs(session, ts);
+CREATE INDEX IF NOT EXISTS jobs_engine_time ON jobs(engine, ts);
+CREATE INDEX IF NOT EXISTS jobs_time ON jobs(ts);
+CREATE TABLE IF NOT EXISTS host_usage (
+    id TEXT PRIMARY KEY, ts INTEGER, session TEXT, task TEXT, role TEXT, model TEXT,
+    input INTEGER, output INTEGER, cache_read INTEGER, cache_write INTEGER,
+    reasoning INTEGER, cost REAL
+);
+CREATE INDEX IF NOT EXISTS host_usage_time ON host_usage(ts);
 CREATE TABLE IF NOT EXISTS attempts (
     id INTEGER PRIMARY KEY, started REAL, summary TEXT
 );
