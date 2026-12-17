@@ -392,6 +392,109 @@ def _check_direct_counts(monkeypatch):
     assert (reports[0]["slots"], reports[0]["wait_s"]) == (2, 1.5)
 
 
+def test_wait_samples_merge_overlaps_and_ignore_malformed_intervals():
+    from lib.telemetry.meter import activity
+    from unittest.mock import Mock
+
+    sock = Mock()
+    sock.recv.side_effect = [b"[7, 9]", b"[3, 5]", b"[4, 8]", b"[6, 6]", b"bad", b"[1, 200]",
+                             b"null", b"[9, 8]", BlockingIOError()]
+    timing = {}
+    activity._read_waits(sock, 2, 10, timing)
+    assert timing == {"slot_samples": 4, "slot_wait_s": 6.0}
+
+
+def test_check_without_meter_or_socket_does_not_override_environment(monkeypatch):
+    import socket
+    from lib import test_slots
+    from lib.telemetry.meter import activity
+
+    def broken(*args):
+        raise OSError("no sockets in this environment")
+
+    monkeypatch.setattr(socket, "socket", broken)
+    for on in (True, False):
+        monkeypatch.setattr(activity, "enabled", lambda: on)
+        timing = {}
+        with activity.watch_check(timing) as env:
+            assert env is None
+        assert set(timing) == {"shell_s"}
+    monkeypatch.setenv(test_slots.WAIT_PROBE_ENV, "a" * 32)
+    test_slots.report_slot_wait(1)
+
+
+@pytest.fixture
+def local_wait_socket():
+    """Some Linux sandboxes forbid even a local datagram. Exercise fallback there."""
+    import errno
+    import socket
+    import sys
+    import uuid
+
+    if sys.platform != "linux":
+        return False
+    try:
+        with socket.socket(socket.AF_UNIX, socket.SOCK_DGRAM) as probe:
+            probe.bind("\0core-check-" + uuid.uuid4().hex)
+    except OSError as exc:
+        if exc.errno not in (errno.EPERM, errno.EACCES, errno.EAFNOSUPPORT):
+            raise
+        return False
+    return True
+
+
+def test_nested_shell_reports_slot_wait_without_writing_to_stdout_or_parent_env(monkeypatch, local_wait_socket):
+    import sys
+    import shlex
+    from pathlib import Path
+    from agentctl import cli_common
+    from lib import test_slots
+    from lib.telemetry.meter import activity
+
+    monkeypatch.setattr(activity, "enabled", lambda: True)
+    monkeypatch.delenv(test_slots.WAIT_PROBE_ENV, raising=False)
+    scripts = str(Path(__file__).resolve().parents[1])
+    code = "from lib import test_slots; test_slots.report_slot_wait(0.01); print('ok')"
+    child = shlex.join([sys.executable, "-c", code])
+    command = "PYTHONPATH=" + shlex.quote(scripts) + " bash -c " + shlex.quote(child)
+    timing = {}
+    ok, result = cli_common._run_check(command, 0, None, timings=timing)
+    assert ok and result.stdout == "ok\n"
+    assert test_slots.WAIT_PROBE_ENV not in os.environ
+    if not local_wait_socket:
+        assert set(timing) == {"shell_s"}
+        return
+    assert timing["slot_samples"] == 1 and timing["slot_wait_s"] == pytest.approx(0.01)
+    assert timing["shell_s"] >= timing["slot_wait_s"]
+
+
+def test_outer_launcher_reports_once_when_the_child_inherits_its_slots(tmp_path, monkeypatch, local_wait_socket):
+    import shlex
+    import sys
+    from pathlib import Path
+    from agentctl import cli_common
+    from lib import test_slots
+    from lib.telemetry.meter import activity
+
+    scripts = Path(__file__).resolve().parents[1]
+    monkeypatch.setattr(activity, "enabled", lambda: True)
+    monkeypatch.delenv(test_slots.HELD_ENV, raising=False)
+    monkeypatch.setenv(test_slots.DIR_ENV, str(tmp_path / "slots"))
+    monkeypatch.setenv("PYTHONPATH", str(scripts))
+    child = ("from lib import test_slots as s; h = s.acquire(1); "
+             "print(h.source, h.count); h.release()")
+    command = shlex.join([sys.executable, str(scripts / "lib/test_slots.py"), "run", "--slots", "1",
+                          "--", sys.executable, "-c", child])
+    timing = {}
+    ok, result = cli_common._run_check(command, 0, None, timings=timing)
+    assert ok and result.stdout == "inherited 1\n"
+    if not local_wait_socket:
+        assert set(timing) == {"shell_s"}
+        return
+    assert timing.get("slot_samples") == 1
+    assert 0 <= timing["slot_wait_s"] <= timing["shell_s"]
+
+
 def test_activity_fails_open_and_obeys_kill_switch(profile, monkeypatch):
     from lib.telemetry.meter import activity
 

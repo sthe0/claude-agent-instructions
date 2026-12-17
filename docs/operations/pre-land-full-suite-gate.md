@@ -6,7 +6,7 @@ A change can pass review and its own tests and still break a test far from the f
 
 - `scripts/lib/suite_gate.py` — the decision rule and the run, record and baseline handling.
 - `scripts/lib/hermetic_run.py` — the namespace runner pytest runs in (§ Hermetic run).
-- `scripts/suite-gate.py` — the CLI: `run`, `check`, `show`, `waive`, `pre-push`.
+- `scripts/suite-gate.py` — the CLI for `run`, `verify`, `check`, `show`, `waive` and `pre-push`.
 - `scripts/lib/landing_gate.py` — the layer shared with the instruction smoke gate: binding a record to a candidate and a remote tip, the record store, the pre-push loop and the output defusing. The smoke gate (`pre-land-instruction-smoke-test.md` § Landing gate) is built on the same layer.
 - `scripts/land-branch.py` and `githooks/pre-push` — the two places that enforce it.
 
@@ -40,6 +40,17 @@ Both slot settings default to `auto`. Each new run checks CPU affinity and the t
 
 A full run takes up to `test-slots-per-run` worker slots of the machine-wide `test-slots-total` (`scripts/lib/test_slots.py`) before pytest starts, waiting in a queue while other runs hold them, and runs with as many xdist workers as it holds; its timeout starts once it holds them. While it waits it prints the holders' pids every minute; after `test-slots-max-wait-s` (14400 s) it gives up and the run is UNAVAILABLE, naming them. pytest inherits the slot descriptors, so a gate killed mid-run leaves the slots held until its pytest tree exits. The reruns of new failures are serial and take no slot. Every other parallel `pytest` of `scripts/tests` takes slots the same way, so a gate and an interactive run share the limit. pytest runs under `scripts/cap-run.sh`. That script caps the user's machine-wide thread count at its count on entry plus a headroom, so a run started later spends from the headroom of the runs already going. For this reason a run that holds slots gets the per-run headroom (`fanout-cap-extra-tasks`, read from config) once for every full share the slot holders together can run, `ceil(test-slots-total / test-slots-per-run)`; threads grow with workers, and runs that hold no slot are not counted. `python3 scripts/lib/test_slots.py held` shows who holds which slot.
 
+An automatic full suite or auto-parallel pytest waiting five minutes can
+start one worker short if its capped share was at least four. With eight
+slots, a four-worker suite and a serial controller can then run alongside
+a three-worker suite. Only the owner of the queue lock can take this smaller
+share. Explicit reservations and inherited counts are unchanged.
+
+Once pytest exits, the runner returns spare slots to the queue and keeps one
+for the final disk measurement, trace processing and result storage. The
+record keeps the count used by pytest. An inherited reservation stays under
+its owner's control.
+
 An xdist worker passes one slot to nested pytest and to CPU-heavy mutation pools.
 A standalone pool takes slots from the same queue. Reservations held under an
 older, higher limit still count toward the current budget. To test an older
@@ -48,17 +59,42 @@ checkout, change into it and run
 The launcher uses the main checkout's budget and runs the older checkout's tests.
 The same launcher backs `scripts/tests/run-midtask-suite.sh`.
 
+Start temporary controllers that use the slot protocol from the current main checkout:
+
+```sh
+python3 /path/to/main/scripts/lib/test_slots.py run --slots 2 -- python3 old-controller.py
+```
+
+The outer command acquires the reservation before the controller imports its copy
+of Core. The controller must honor the granted share (`CORE_TEST_SLOTS_HELD` or
+the count returned by `test_slots.acquire`). The share may be smaller than the
+requested number. Omit `--slots` to request the current per-run maximum.
+Use one invocation per job to release capacity between jobs. A controller that
+clears the environment and opens a separate mount or PID namespace must relay
+the grant to its child and respect it when choosing workers.
+
 For direct pytest in older linked worktrees, install the optional pytest11 plugin
 with `~/.venv/bin/python scripts/lib/install_worktree_limits.py` from the main
 checkout. It builds offline and binds to this Git common directory. It checks
 the worktree backlink and defers to the native hook in current checkouts.
 It only affects new pytest processes using that interpreter and plugin autoload.
-Dedicated clones, already running controllers and older gate launchers that
-reserve their own slots keep their original limits. Use the launcher above
-when plugin autoload is disabled. To disable the bridge for one process set
+Dedicated clones and controllers that reserve their own slots before pytest
+keep their original limits by default. Use the launcher above when plugin
+autoload is disabled. To disable the bridge for one process set
 `CORE_PYTEST_WORKTREE_LIMITS=off`. To uninstall it run
 `~/.venv/bin/python -m pip uninstall core-worktree-limits`.
 Installing or removing a distribution changes the suite environment fingerprint.
+
+For pinned controllers whose source must stay unchanged, the same installer
+accepts `--controller-dir /absolute/path/to/controllers`. This opts in one
+directory, with no descendants. It adds a wheel-owned Python startup check
+for the script path. Matching scripts also verify the real parent, owner,
+device and inode. Only the legacy `scripts/lib/test_slots.py` queue protocol
+is adapted, at acquisition time. The old config remains readable and the
+controller keeps its original timeout. A current module or a private pool
+is left alone. Reinstall after replacing the directory, or reinstall without
+`--controller-dir` to remove this early check while retaining the pytest plugin.
+The early check requires a new Python process with site initialization enabled.
 
 ## Hermetic run
 
@@ -89,6 +125,61 @@ its predecessor, then checks the checkout and store again. A killed holder
 releases the lock. Dirty trees, unavailable isolation, required output files,
 negative controls, compound shell commands and unsupported options take the
 ordinary command path. The gate's serial failure confirmations always run fresh.
+
+## Reusing test results in a full verification check
+
+Run `python3 scripts/suite-gate.py verify` in a clean Core checkout when a
+verification script needs the current list of failing tests. Use `-C DIR` to
+target another worktree of this repository. The command prints one JSON object.
+
+| Exit | Status | Evidence |
+|---|---|---|
+| 0 | `passed` | `sha` and an empty `failed` list |
+| 1 | `failed` | `sha` and the complete failing test IDs in `failed` |
+| 2 | `unavailable` | `reason`, with no authoritative failure list |
+
+Only consume the first two outcomes after checking the matching status and
+commit. Treat absent output, malformed JSON, collection or fixture errors,
+interruption and any other exit as unavailable. A regression wrapper can compare
+the failing IDs against its own approved baseline. The command performs no
+baseline subtraction, retries, remote lookup or admission. Landing still needs
+the required suite and smoke records.
+
+The runner collects the suite in an isolated clone and consults the full-suite
+store after acquiring CPU slots. It validates test dependencies and the
+environment again, executes misses, and preserves failures. Verification and
+landing of the same commit share a lock. A dirty checkout, changed HEAD,
+blocked reuse or missing isolation makes explicit verification unavailable.
+The JSON `metrics` include tests run, reused and stored, mandatory rerun reasons,
+and seconds spent building, waiting for slots and running tests.
+
+The store indexes the environment digest, test ID and recording time. A full
+run reads candidate IDs for its own environment before loading dependency
+lists. The first writable open adds the index to an existing store in place.
+Collection, dependency checks and the age limits for catalogue results still apply.
+
+Isolated checks inherit the executable search path, user name, time zone and
+locale. The cache key includes a digest of those inputs and the interpreter
+path. The suite sandbox drops temporary Codex launch directories, duplicate
+search entries and terminal identifiers. It keeps the first usable bundled
+`rg` in search order and applies `LC_ALL` to `LANG` when set. These changes
+apply to the child process before hashing. The caller's shell stays intact.
+Other session variables are excluded from the test environment.
+The tracer records pytest configuration as data, including absent configuration
+files along the path from each test up to the repository root. A run without
+isolation executes without serving shared passes.
+
+An extra module on `SUITE_GATE_EXTRA_PYTHONPATH` may change test behaviour
+without changing any distribution version. Explicit verification declines this
+override. The gate runs all tests in this case. Experiments that need reuse
+must supply their own `CORE_RESULT_STORE` outside the shared results directory.
+
+With `AGENTCTL_SHARED_PYTEST=isolated`, agentctl also recognizes the plain
+`python3 -m pytest scripts/tests -q` form. Only presentation flags and an
+optional leading `cd` to the exact absolute venue are allowed for that form.
+An explicit worker count, arbitrary shell clause, custom script or selection
+keeps its original execution path. The default `shadow` mode leaves full
+commands untouched. Use the explicit command to request isolation from a wrapper.
 
 ## What is exempt
 

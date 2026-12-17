@@ -436,7 +436,8 @@ def traced(tmp_path_factory):
 
 
 def _is_import_candidate(rel: str, digest: str) -> bool:
-    return digest == "absent" and (rel.endswith(".py") or "." not in rel.rsplit("/", 1)[-1])
+    return digest == "absent" and (rel.endswith(".py") or "." not in rel.rsplit("/", 1)[-1]
+                                   or Path(rel).name in dep_tracer._PYTEST_CONFIGS)
 
 
 def assert_record(traced, nodeid, files, *, reasons=(), probes=None, listings=None):
@@ -447,6 +448,23 @@ def assert_record(traced, nodeid, files, *, reasons=(), probes=None, listings=No
     assert record["listings"] == (listings or {})
     for rel, digest in record["files"].items():
         assert digest == fsha(traced["root"] / rel)
+
+
+@pytest.mark.parametrize("name, text", [
+    ("pytest.ini", "[pytest]\naddopts = -q\n"),
+    ("pyproject.toml", '[tool.pytest.ini_options]\naddopts = "-q"\n'),
+])
+def test_pytest_configuration_is_a_data_input_and_new_candidates_invalidate_it(tmp_path, name, text):
+    root = _make_repo(tmp_path / "source", {name: text, "sub/test_cfg.py": "def test_it(): pass\n"})
+    target = tmp_path / "records"
+    done = _pytest(root, target, "sub")
+    assert done.returncode == 0, done.stdout[-500:] + done.stderr[-500:]
+    record = dep_tracer.load_records(target)["sub/test_cfg.py::test_it"]
+    assert not record["always_rerun"]
+    assert record["files"][name] == fsha(root / name)
+    assert record["probes"]["sub/pytest.ini"] == record["probes"]["sub/conftest.py"] == "absent"
+    (root / name).write_text(text + "# edited\n")
+    assert record["files"][name] != fsha(root / name)
 
 
 def test_imported_module_is_recorded(traced):

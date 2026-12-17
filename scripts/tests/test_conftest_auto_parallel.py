@@ -8,6 +8,7 @@ this file starts goes through `scripts/cap-run.sh`.
 """
 from __future__ import annotations
 
+import importlib.metadata
 import importlib.util
 import os
 import signal
@@ -189,7 +190,7 @@ def _no_xdist_environment(monkeypatch):
 def _slots_granted(monkeypatch, tmp_path_factory):
     # The fan-out decision is pinned here; the slot limiter it calls is pinned in
     # test_test_slots.py. A mini suite run below takes real slots, from a private directory.
-    monkeypatch.setattr(_xdist_auto, "_take_slots", lambda config, want: want)
+    monkeypatch.setattr(_xdist_auto, "_take_slots", lambda config, want, **kw: want)
     monkeypatch.setenv("CORE_TEST_SLOTS_DIR", str(tmp_path_factory.mktemp("slots")))
     monkeypatch.delenv("CORE_TEST_SLOTS_HELD", raising=False)
 
@@ -232,6 +233,23 @@ class FakeConfig:
         if default is _UNSET:
             raise ValueError(f"no option named {name!r}")
         return default
+
+
+def test_auto_parallel_uses_the_smaller_grant_but_explicit_counts_wait(monkeypatch):
+    requests = []
+
+    def take(config, want, *, adaptive=False):
+        requests.append((want, adaptive))
+        return 3 if adaptive else want
+
+    monkeypatch.setattr(_xdist_auto, "_take_slots", take)
+    auto = FakeConfig(auto_workers=4)
+    explicit = FakeConfig(argv=("-n", "4"), numprocesses=4, tx=["popen"] * 4)
+    pytest_configure(auto)
+    pytest_configure(explicit)
+    assert requests == [(4, True), (4, False)]
+    assert auto.option.numprocesses == 3 and auto.option.tx == ["popen"] * 3
+    assert explicit.option.numprocesses == 4 and explicit.option.tx == ["popen"] * 4
 
 
 class FakeReporter:
@@ -534,6 +552,12 @@ def _run_mini_suite(root, extra_env=None, extra_args=()):
     env = _clean_env(PYTEST_XDIST_AUTO_NUM_WORKERS="3", **(extra_env or {}))
     if env.get("PYTEST_DISABLE_PLUGIN_AUTOLOAD") and "no:xdist" not in extra_args:
         extra_args = ("-p", "xdist.plugin", *extra_args)
+    elif not env.get("PYTEST_DISABLE_PLUGIN_AUTOLOAD"):
+        # Exercise xdist's actual entry point within the task cap. Unrelated
+        # site plugins can start native thread pools in every worker at exit.
+        ignore = [arg for p in importlib.metadata.entry_points(group="pytest11")
+                  if p.name != "xdist" for arg in ("-p", "no:" + p.name)]
+        extra_args = (*ignore, *extra_args)
     proc = _cap_run(
         150, 120, sys.executable, "-m", "pytest", str(suite), "-q", "-p", "no:cacheprovider",
         *extra_args, cwd=str(root), env=env, wait=150,

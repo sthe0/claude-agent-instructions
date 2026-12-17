@@ -93,9 +93,10 @@ def start_python(procs, code: str, **kw) -> subprocess.Popen:
 
 def test_a_dead_idle_tree_is_removable_and_measured(root):
     candidate = make_tree(root)
-    result = judge(candidate)
-    assert (result.action, result.slug) == (REMOVE, "removable")
-    assert result.size >= 5000
+    for defer in (False, True):
+        result = judge(candidate, defer_kept_size=defer)
+        assert (result.action, result.slug) == (REMOVE, "removable")
+        assert result.size >= 5000
 
 
 def test_a_tree_younger_than_the_idle_floor_is_kept(root):
@@ -121,7 +122,42 @@ def test_a_fresh_file_deep_in_the_tree_keeps_it(root):
     deep.write_text("y", encoding="utf-8")
     os.utime(deep, (now - 60, now - 60))
     os.utime(candidate / "sub", (old, old))
-    assert judge(candidate, now=now).slug == liveness.IDLE_FLOOR
+    for defer in (False, True):
+        result = judge(candidate, now=now, defer_kept_size=defer)
+        assert result.slug == liveness.IDLE_FLOOR and result.size >= 5000
+
+
+@pytest.mark.parametrize("slug", [
+    liveness.SESSION_OWNED, liveness.HELD, liveness.HOLDER_SWEEP_INCOMPLETE, liveness.OS_ERROR,
+])
+def test_protected_trees_can_skip_measurement_even_when_their_root_is_old(root, slug):
+    candidate = make_tree(root)
+    sweep = liveness.HolderSweep()
+    if slug == liveness.HELD:
+        sweep.held["cwd"].append(str(candidate / "sub"))
+    if slug == liveness.HOLDER_SWEEP_INCOMPLETE:
+        sweep.incomplete = "unreadable"
+    options = dict(owned=lambda _: slug == liveness.SESSION_OWNED, sweep=sweep,
+                   mounts=None if slug == liveness.OS_ERROR else frozenset())
+    full = judge(candidate, **options)
+    assert full.size >= 5000 and full.slug == slug
+    result = judge(candidate, defer_kept_size=True, scandir_fn=lambda _: pytest.fail("walked"), **options)
+    assert (result.action, result.slug, result.size) == (KEEP, slug, 0)
+    assert liveness.UNMEASURED in result.detail
+
+
+def test_an_old_unprotected_root_still_needs_a_full_read_when_measurement_can_be_deferred(root):
+    candidate = make_tree(root)
+    (candidate / "sub" / ".git").mkdir()
+    result = judge(candidate, defer_kept_size=True)
+    assert (result.action, result.slug) == (KEEP, liveness.NESTED_GIT)
+    assert result.size >= 5000
+
+    def unreadable(path):
+        raise PermissionError(path)
+
+    blocked = judge(candidate, defer_kept_size=True, scandir_fn=unreadable)
+    assert (blocked.action, blocked.slug) == (KEEP, liveness.OS_ERROR)
 
 
 def test_a_candidate_of_another_uid_is_kept(root):

@@ -509,6 +509,8 @@ def _suite_gate_registry_venue(tmp_path):
 @pytest.mark.parametrize("command", [
     "python3 scripts/suite-gate.py run",
     "python3 scripts/suite-gate.py run --remote-sha abc123 --timeout 60",
+    "python3 scripts/suite-gate.py verify",
+    "python3 scripts/suite-gate.py verify -C .",
     "python3 scripts/suite-gate.py check",
     "python3 scripts/suite-gate.py waive --sha abc --reason because",
 ])
@@ -541,6 +543,11 @@ def test_suite_gate_read_only_subcommands_resolve_to_no_resources(tmp_path, comm
     "python3 scripts/suite-gate.py run --exempt",
     "python3 scripts/suite-gate.py run --timeout",
     "python3 scripts/suite-gate.py run -C ..",
+    "python3 scripts/suite-gate.py verify -C ..",
+    "python3 scripts/suite-gate.py verify --ref HEAD",
+    "python3 scripts/suite-gate.py verify --remote-sha abc123",
+    "python3 scripts/suite-gate.py verify --waiver because",
+    "python3 scripts/suite-gate.py verify unexpected",
     "python3 scripts/suite-gate.py pre-push a b c",
 ])
 def test_suite_gate_outside_the_reviewed_grammar_is_unresolved(tmp_path, command):

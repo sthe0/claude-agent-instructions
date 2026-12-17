@@ -97,6 +97,28 @@ Detail text and path are printed on one line: a tab, newline or carriage return 
 
 ## Disk pressure
 
+During ordinary SessionStart, noncritical pressure and veto scans, a kept
+snapshot can include `kept_unmeasured`. These entries have an explicit
+`size not measured` note. Byte totals then cover only measured entries.
+The session-state reaper skips protected evidence trees. The temporary
+directory, scratch and OpenCode probe reapers can skip sizing directories
+already protected by a session, a holder or an incomplete check. They can
+also keep a directory when the root itself is within its idle floor. Such
+a keep does not classify nested mounts or Git repositories. Explicit and
+critical scans of the target measure the trees. Every potential removal
+still requires the full walk, repeated immediately before deletion.
+
+A due scan can read `ctx.routine_pressure_free_percent` during an ordinary live pressure pass.
+The value is the latest free percentage for that reaper, including the second reading for
+last-resort work. It is absent at or below 2% free, with command-line overrides, in dry runs,
+in scans that only veto other proposals and during removal. A plugin may defer an expensive
+measurement when it has recent evidence that its target is unchanged and comfortably under
+budget. It must bound the age of that evidence and measure again before removal.
+
+The pressure log records `timings` by reaper. `scan_s` includes veto scans across both phases
+and `remove_s` includes attempted removals, including refused or failed attempts. Both measure
+elapsed seconds. Count actual removals separately from the outcome log.
+
 Difficulty removed: the 24-hour throttle lets residue fill a disk long before the next pass. The pressure mode changes **when** a reaper runs, never what it may delete.
 
 - **Contract.** A reaper may define `pressure_paths(ctx)`. `ctx.pressured` is the set of reaper names made due by pressure in this pass (empty in every other pass), so a reaper whose removal is costly may restrict that removal to pressure passes. Plugin-layer reapers may declare `pressure_paths` too.
