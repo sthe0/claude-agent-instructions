@@ -587,9 +587,9 @@ def main(argv: list[str] | None = None) -> int:
                      help="seconds to wait for the slots (default: config.md test-slots-max-wait-s)")
     run.add_argument("cmd", nargs=argparse.REMAINDER, help="the command to run, after a bare --")
     run.set_defaults(func=_cmd_run)
-    py = sub.add_parser("pytest", help="run pytest here under this checkout's adaptive CPU budget")
-    py.add_argument("pytest_args", nargs=argparse.REMAINDER)
-    py.set_defaults(func=_cmd_pytest)
+    pytest_cmd = sub.add_parser("pytest", help="run pytest here under this checkout's adaptive CPU budget")
+    pytest_cmd.add_argument("pytest_args", nargs=argparse.REMAINDER)
+    pytest_cmd.set_defaults(func=_cmd_pytest)
     args = parser.parse_args(argv)
     if args.command == "run":
         cmd = list(args.cmd)
