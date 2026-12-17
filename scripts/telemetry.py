@@ -7,7 +7,8 @@
     telemetry.py snapshot-sources --out DIR [--since-landing F] [--check-space]
     telemetry.py check-reconcile --scratch DB --sources DIR
     telemetry.py rebuild [--transcripts]
-    telemetry.py prune [--retention-days N]
+    telemetry.py prune [--retention-days N] [--scheduled]
+    telemetry.py compact [--dry-run | --apply] [--floor-gb N]
     telemetry.py check-profile-unchanged --reference F --premises P --transcripts-snapshot T
     telemetry.py align-causes [--inputs DIR] [--draft | --text-out FILE | --report]
     telemetry.py check-causes --imported --expect N
@@ -52,8 +53,21 @@ copy unless the free bytes cover the copies plus twice the live record. `check-r
 the scratch record DB an import of DIR built with the live record, opened read-only, per source
 kind (lib/telemetry/reconcile.py), and exits 1 on a row the live record lacks below its importer
 offset or a kind with no checked row, 2 on unreadable input. `rebuild` moves a corrupt record aside and
-builds a new one with the same origin id from the spools and the sources; `prune` deletes the sync
-and decision rows older than `telemetry-prune-retention-days` (config.md) or `--retention-days`.
+builds a new one with the same origin id from the spools and the sources; `prune` deletes the
+rows of every kind older than its window — `telemetry-prune-kind-days` (config.md) per kind, else
+`telemetry-prune-retention-days` or `--retention-days` for the unlisted kinds. `prune --scheduled`
+also appends the run record line (timestamp, rows removed per kind, spools, duration) to
+telemetry-prune.runs.jsonl under ~/.local/state ($AGENTCTL_TELEMETRY_PRUNE_RUNS redirects it).
+
+`compact` (lib/telemetry/compact.py) prints the dry-run report — the record's file size, the
+per-kind row counts, the rows the retention map would delete, the projected post-compact size
+and the disk verdict — changing nothing (`--dry-run`, the default). `--apply` refuses below the
+`--floor-gb` free-disk floor (default 10 GB), while a telemetry.py sync process is alive, or
+when the projected post-compact free space would fall below the floor; then, under an
+exclusive lock beside the record, it prunes, VACUUMs into a verified copy and swaps it in by
+atomic rename, keeping the original as telemetry.sqlite.bak-<ts>. A refusal or a mid-apply
+failure leaves the original record valid; a successful apply deletes .bak files older than
+7 days.
 `check-profile-unchanged` recomputes the time-profile aggregate from stage 1's frozen inputs and
 compares it with the frozen reference (lib/telemetry/profile_check.py: exit 0 unchanged, 1 a figure
 differs, 2 a premise or the session set differs).
@@ -406,8 +420,18 @@ def main(argv=None) -> int:
     rec.add_argument("--sources", required=True, help="the snapshot-sources directory it imported")
     rebuild_cmd = sub.add_parser("rebuild", help="rebuild a corrupt record from the spools and the sources")
     rebuild_cmd.add_argument("--transcripts", action="store_true")
-    prune_cmd = sub.add_parser("prune", help="delete sync and decision rows past the retention window")
+    prune_cmd = sub.add_parser("prune", help="delete the retention-expired rows of every kind past its window")
     prune_cmd.add_argument("--retention-days", type=int, default=None)
+    prune_cmd.add_argument("--scheduled", action="store_true",
+                           help="append the run record line telemetry-prune.runs.jsonl expects")
+    comp = sub.add_parser("compact", help="report the record's size and retention reach, or compact it")
+    mode = comp.add_mutually_exclusive_group()
+    mode.add_argument("--dry-run", dest="apply", action="store_false", default=False,
+                      help="print the report and change nothing (the default)")
+    mode.add_argument("--apply", dest="apply", action="store_true",
+                      help="prune, VACUUM into a verified copy and swap it in")
+    comp.add_argument("--floor-gb", type=float, default=None,
+                      help="refuse --apply below this free-disk floor (default 10)")
     check = sub.add_parser("check-profile-unchanged", help="compare the time-profile aggregate with the frozen reference")
     check.add_argument("--reference", required=True)
     check.add_argument("--premises", required=True)
@@ -503,8 +527,14 @@ def main(argv=None) -> int:
         return 0 if report["complete"] else 1
     if args.command == "prune":
         from lib.telemetry import importer
-        print(json.dumps(importer.prune(args.retention_days), sort_keys=True))
+        result = importer.prune(args.retention_days)
+        if args.scheduled:
+            importer.record_prune_run(result)
+        print(json.dumps(result, sort_keys=True))
         return 0
+    if args.command == "compact":
+        from lib.telemetry import compact
+        return compact.run(args.apply, args.floor_gb)
     if args.command == "check-profile-unchanged":
         from lib.telemetry import profile_check
         return profile_check.run(args.reference, args.premises, args.transcripts_snapshot)

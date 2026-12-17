@@ -1,14 +1,18 @@
 #!/usr/bin/env python3
 """SessionStart hook: run the periodic due checks and surface what each finds.
 
-Nine standing checks used to be nine SessionStart hooks — curator
+Ten standing checks used to be nine SessionStart hooks — curator
 offer, self-diagnose, phase3 readiness, promote-scan, policy-scorecard ledger
 refresh, budget calibration, sigma sentinel, improvement-scan count and
 judge-ceiling drift — so every session start launched nine interpreters and the
-registry carried nine rows. This hook owns them all. Each check keeps its own
-throttle stamp under ~/.local/state/ and its own interval (DUE_INTERVALS_S),
-runs its read-only producer as a bounded subprocess and prints to stderr; the
-grooming offer goes to stdout because it is an instruction to the model.
+registry carried nine rows. This hook owns them all, plus the telemetry retention
+prune, which is not a read-only scan: `telemetry.py prune --scheduled` deletes
+rows, so a prune that fails or is killed by the budget keeps its stale stamp (a
+pass that did not finish is not a pass), and a dry run skips it entirely. Each
+check keeps its own throttle stamp under ~/.local/state/ and its own interval
+(DUE_INTERVALS_S), runs its producer as a bounded subprocess and prints to
+stderr; the grooming offer goes to stdout because it is an instruction to the
+model.
 
 The checks share one TOTAL_BUDGET_S wall-clock budget. A check that cannot start
 inside it, or whose producer is missing or killed by it, keeps its stale stamp, so
@@ -17,8 +21,8 @@ it runs again at the next session start.
 Fail-open: an error in one check is swallowed and the next check still runs.
 Exit status is always 0.
 
-  --dry-run    report only: ignores the throttle, writes no stamp and no store row,
-               and does not launch the scorecard refresh.
+  --dry-run    report only: ignores the throttle, writes no stamp, no store row and
+               no prune run record, and does not launch the scorecard refresh.
   --force-run  ignores the throttle and writes no throttle stamp; the phase3
                baseline is still established when absent.
 """
@@ -53,12 +57,14 @@ DUE_INTERVALS_S = {
     "claude-sigma-sentinel.stamp": 30 * 86400,
     "claude-improvement-scan.stamp": 7 * 86400,
     "claude-judge-ceiling-drift.stamp": 7 * 86400,
+    "claude-telemetry-prune.stamp": 24 * 3600,
 }
 PHASE3_BASELINE_STAMP = "claude-phase3-baseline.stamp"
 
 TOTAL_BUDGET_S = 20.0
 MIN_SLICE_S = 1.0
 MAX_PRINTED_LINES = 10
+PRUNE_CAP_S = 15.0
 
 WARN_RE = re.compile(r"^lint-prose-length: WARN — ([^:]+): .*?(\d+)% of limit")
 PHASE3_DUE_PREFIX = "phase3-readiness: DUE"
@@ -446,6 +452,19 @@ def check_judge_ceiling_drift(run: Run, stamp: str) -> None:
         )
 
 
+def check_telemetry_prune(run: Run, stamp: str) -> None:
+    """The retention prune as a bounded producer. Unlike the read-only checks, a prune that
+    fails or is killed keeps its stale stamp — a pass that did not finish is not a pass — and
+    a dry run never runs it, because the prune deletes rows."""
+    if run.dry_run or not run.due(stamp):
+        return
+    proc = run.produce(SCRIPTS_DIR / "telemetry.py", "prune", "--scheduled", cap_s=PRUNE_CAP_S)
+    if proc is None or proc.returncode != 0:
+        return
+    run.record(stamp)
+    err("telemetry prune: the retention pass ran")
+
+
 CHECKS = [
     ("claude-sigma-sentinel.stamp", check_sigma_sentinel),
     ("claude-improvement-scan.stamp", check_improvement_scan),
@@ -456,6 +475,7 @@ CHECKS = [
     ("claude-phase3-due.stamp", check_phase3),
     ("claude-self-diagnose.stamp", check_self_diagnose),
     ("claude-promote-scan.stamp", check_promote_scan),
+    ("claude-telemetry-prune.stamp", check_telemetry_prune),
 ]
 
 

@@ -72,7 +72,8 @@ Keys and values for the coordination machinery; edit values here, refer to them 
 | `resource-grant-judge-timeout-s` | `15` | Seconds the opaque-code judge may run; at most `resource-grant-hook-timeout-s` minus 5. |
 | `resource-estimate-drift-repeat` | `2` | Distinct tasks in which one executor kind's resource request must under-estimate before self-diagnosis proposes an edit to that kind's skill. |
 | `time-profile-half-life-days` | `7` | Half-life in days of the session age weight in `agent-report.py time-profile`; a session this old counts half as much as one that just ended. |
-| `telemetry-prune-retention-days` | `70` | Age in days beyond which `telemetry.py prune` deletes sync and decision rows of the telemetry record; per-task aggregate rows are never pruned. |
+| `telemetry-prune-retention-days` | `70` | Age in days beyond which `telemetry.py prune` deletes the telemetry record's rows of every kind the per-kind map does not list; per-task aggregate rows are never pruned. |
+| `telemetry-prune-kind-days` | `gate=14, decision=14` | Per-kind retention overrides of `telemetry.py prune`, `kind=days, kind=days`; a kind absent from this row keeps `telemetry-prune-retention-days` and is reported as unmapped in the prune result. |
 | `telemetry-abandon-window-days` | `7` | Days of silence after which an unresolved task counts as ended in `improvement-scan.py substrate`, so a difficulty it left open weighs as never closed. |
 | `substrate-mass-threshold` | `28` | Difficulty mass per functional place at or above which `improvement-scan.py substrate` reports the place as a substrate-adequacy finding. |
 

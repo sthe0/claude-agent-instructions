@@ -64,11 +64,15 @@ the modes that cannot be counted per session are named in `uncounted_modes`.
 **Rebuild and prune.** `telemetry.py rebuild [--transcripts]` moves a corrupt record aside as
 `<name>.corrupt-<stamp>`, builds a new one that keeps the origin from the `.origin` side file,
 replays every spool and re-imports the sources, and lists the sessions whose live-only events
-did not come back (`rebuilt_sessions`). `telemetry.py prune [--retention-days N]` (default
-`telemetry-prune-retention-days` in `config.md`) deletes sync and decision rows past the
-window; task and session aggregates stay, and the first commit and trigger rows that bound a
-kept latency interval, and the `sync.deferred` row of a spool still holding unreplayed bytes,
-are kept.
+did not come back (`rebuilt_sessions`). `telemetry.py prune [--retention-days N]` deletes the
+retention-expired rows of every kind: per-kind windows from `telemetry-prune-kind-days` in
+`config.md`, the `telemetry-prune-retention-days` default for the kinds the map does not list
+(those are reported as `unmapped_kinds` in the result, never silently kept forever). The delete
+runs as bounded SQL batches whose `kind = ? AND time < ?` predicate the `events_kind_time` index
+serves, one batch per write transaction, so a sync can take the store's write lock between
+batches; the result reports the removed count per kind. Task and session aggregates stay, and
+the first commit and trigger rows that bound a kept latency interval, and the `sync.deferred`
+row of a spool still holding unreplayed bytes, are kept.
 
 A spool is removed only when its session has ended and the spool is fully replayed, and both
 are re-read under the spool's lock (`sync.prune_spool`). An unreplayed byte count is taken

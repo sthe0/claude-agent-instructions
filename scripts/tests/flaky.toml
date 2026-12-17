@@ -90,6 +90,7 @@
 "scripts/tests/test_review_exhaustion_reflection.py::test_backstop_refusal_outside_the_boundary_names_the_boundary_reasons" = { count = 1, first_seen = "2026-12-11T03:08:55Z", last_seen = "2026-12-11T03:08:55Z" }
 "scripts/tests/test_review_exhaustion_reflection.py::test_resolve_keeps_a_crossing_recorded_after_the_disclosure_snapshot" = { count = 1, first_seen = "2026-12-11T03:08:55Z", last_seen = "2026-12-11T03:08:55Z" }
 "scripts/tests/test_review_exhaustion_reflection.py::test_resolve_survives_a_fault_clearing_the_crossing_record" = { count = 1, first_seen = "2026-12-11T03:08:55Z", last_seen = "2026-12-11T03:08:55Z" }
+"scripts/tests/test_slow_selection.py::test_collection_traces_registry_but_not_unrelated_node_paths" = { count = 1, first_seen = "2026-12-16T14:06:45Z", last_seen = "2026-12-16T14:06:45Z" }
 "scripts/tests/test_substrate_adequacy.py::test_two_tasks_of_one_session_each_count_their_difficulty" = { count = 2, first_seen = "2026-11-19T19:17:36Z", last_seen = "2026-11-19T19:19:35Z" }
 "scripts/tests/test_substrate_adequacy.py::test_unaligned_imported_rows_each_count" = { count = 1, first_seen = "2026-11-19T19:19:35Z", last_seen = "2026-11-19T19:19:35Z" }
 "scripts/tests/test_substrate_adequacy.py::test_unknown_mechanism_count_shown" = { count = 1, first_seen = "2026-11-19T10:17:03Z", last_seen = "2026-11-19T10:17:03Z" }

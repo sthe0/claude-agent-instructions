@@ -14,11 +14,22 @@ from pathlib import Path
 
 import pytest
 
-from lib import config_root, judge_ledger
+from lib import config_root, judge_ledger, time_profile
 from lib.telemetry import importer, live, profile_check, store
 from telemetry_live_support import no_background_sweep, query
 
 BASE = datetime(2026, 1, 1, tzinfo=timezone.utc)
+
+
+def pin_prune_config(monkeypatch, tmp_path, kind_days: "str | None") -> None:
+    """Pin the config.md the prune reads: the default retention row plus an optional per-kind map,
+    so a test's verdict never depends on the repository's own config.md."""
+    text = "| `telemetry-prune-retention-days` | `70` | the default window |\n"
+    if kind_days is not None:
+        text += f"| `telemetry-prune-kind-days` | `{kind_days}` | the per-kind map |\n"
+    config = tmp_path / "config.md"
+    config.write_text(text, encoding="utf-8")
+    monkeypatch.setattr(time_profile, "CONFIG_PATH", config)
 
 
 def at(seconds: float) -> str:
