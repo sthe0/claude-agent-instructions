@@ -12,8 +12,8 @@ import sys
 import time
 
 from ..locks import lock
-from . import activity, db
-from .collect import Budget, CPU_S, MIB, PERIOD, WALL_S, collect
+from . import PERIOD, activity, db
+from .collect import Budget, CPU_S, MIB, WALL_S, collect
 
 MEMORY = 128 * MIB
 LATE = 2 * PERIOD

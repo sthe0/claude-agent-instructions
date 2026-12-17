@@ -488,7 +488,7 @@ def main(argv: "list[str] | None" = None) -> int:
     if not args.dry_run:
         try:
             from lib.telemetry.meter.wake import ensure_running
-            ensure_running()
+            ensure_running(automatic=True)
         except Exception:
             pass
 

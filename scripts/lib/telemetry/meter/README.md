@@ -18,7 +18,10 @@ python3 scripts/telemetry.py meter disable
   `enable` also initializes a new store on its first pass.
 - `enable` creates an explicit marker in the private profile directory
   `telemetry/meter/`. One process holds the profile lock and sleeps between passes.
-  Concurrent starts share that lock. SessionStart revives an absent worker.
+  Concurrent starts share that lock. SessionStart and UserPromptSubmit can revive
+  an absent worker. Both hooks share one launch attempt per 300 seconds, including
+  a failed launch. They pass no prompt or session content to the collector.
+  Without another prompt or new session, use `enable` to recover immediately.
 - `status` shows worker liveness, last attempt, observed backlog and the most recent
   passes. `bytes` counts input data including cursor fingerprints. `disk_read_bytes`
   is the kernel's storage accounting for the collector, including filesystem metadata

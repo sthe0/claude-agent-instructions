@@ -48,6 +48,36 @@ def test_singleton_handoff_and_recovery_without_forwarding_session_secrets(profi
     assert not worker.status()["running"]
 
 
+def test_hooks_share_a_recovery_budget_even_after_failed_exec(profile, monkeypatch):
+    monkeypatch.delenv("PYTEST_CURRENT_TEST")
+    db.private_dir()
+    (profile / "enabled").touch()
+    calls = []
+
+    def failed(*args, **kwargs):
+        calls.append("failed")
+        raise OSError("no process slots")
+
+    monkeypatch.setattr(wake.subprocess, "Popen", failed)
+    with pytest.raises(OSError):
+        wake.ensure_running(automatic=True)
+    monkeypatch.setattr(wake.subprocess, "Popen", lambda *a, **kw: calls.append("ok"))
+    assert not wake.ensure_running(automatic=True)
+    assert calls == ["failed"]
+    prior = time.time() - worker.PERIOD - 1
+    lock = profile / "worker.lock"
+    os.utime(lock, (prior, prior))
+    with lease(lock) as fd:
+        assert fd is not None
+        assert not wake.ensure_running(automatic=True)
+    assert wake.ensure_running(automatic=True)
+    assert not wake.ensure_running(automatic=True)
+    assert worker.enable()["started"]
+    worker.disable()
+    assert not wake.ensure_running(automatic=True)
+    assert calls == ["failed", "ok", "ok"]
+
+
 def test_synthetic_environment_cannot_enable_real_work(profile, monkeypatch):
     monkeypatch.setenv("AGENTCTL_METER", "off")
     with pytest.raises(ValueError):
