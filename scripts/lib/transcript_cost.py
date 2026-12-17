@@ -97,12 +97,43 @@ USAGE_KEYS = (
 )
 
 
+def known_rates(model: str | None, prices=None) -> dict | None:
+    """Only explicit tariffs are suitable for a spend report. Local model ids take precedence."""
+    name = model if isinstance(model, str) else ""
+    if prices:
+        row = prices.get(name, prices.get(name.rsplit("/", 1)[-1]))
+        if isinstance(row, dict):
+            import math
+            rates = {short: row.get(short + "_per_mtok") for _, short in USAGE_KEYS}
+            if all(type(v) in (float, int) and 0 <= v < 1e15 and math.isfinite(v) for v in rates.values()):
+                return rates
+            return None
+    return next((v for k, v in PRICING_USD_PER_MTOK.items() if k in name.lower()), None)
+
+
+def estimate(usage: dict, model: str | None, prices=None) -> float | None:
+    """USD at an identified rate. Preserve unknown separately from a zero price."""
+    rates = known_rates(model, prices)
+    if rates is None:
+        return None
+    return sum((usage.get(raw, 0) or 0) * rates[short] for raw, short in USAGE_KEYS) / 1_000_000
+
+
 def rates_for(model: str | None) -> dict:
-    m = (model or "").lower()
-    for key in PRICING_USD_PER_MTOK:
-        if key in m:
-            return PRICING_USD_PER_MTOK[key]
-    return _FALLBACK_RATES
+    """Legacy guardrail weighting, including its conservative default for unknown models."""
+    return known_rates(model) or _FALLBACK_RATES
+
+
+def first_usage(msg: dict, seen: set[str]) -> bool:
+    """One contribution per identified message across all files. Anonymous lines stand alone."""
+    if not isinstance(msg.get("usage"), dict):
+        return False
+    mid = msg.get("id")
+    if isinstance(mid, str) and mid:
+        if mid in seen:
+            return False
+        seen.add(mid)
+    return True
 
 
 def token_cost(usage: dict, model: str | None) -> float:
@@ -209,14 +240,11 @@ def rows_from(objects: Iterable[dict]) -> Iterator[UsageRow]:
         msg = obj.get("message")
         if not isinstance(msg, dict):
             continue
-        usage = msg.get("usage")
-        if not isinstance(usage, dict):
+        if not first_usage(msg, seen):
             continue
+        usage = msg["usage"]
         raw_id = msg.get("id")
         if isinstance(raw_id, str) and raw_id:
-            if raw_id in seen:
-                continue
-            seen.add(raw_id)
             key = raw_id
         else:
             anonymous += 1

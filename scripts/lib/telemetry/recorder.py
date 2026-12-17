@@ -3,11 +3,8 @@
 Difficulty removed: the engine's acts had to reach the record without per-handler emission code
 and without slowing the command. `begin` and `finish` bracket one verb: a command event (verb,
 outcome, node before and after, duration, recorder time), a transition event when the node moved,
-the task identity events of a depth-0 start or reset, the check events of `verify-final`, then one
-replay of the session's spool under the store's single 250 ms deadline. With
-`AGENTCTL_TELEMETRY_AUTO_SYNC=on`, other waiting spools can also trigger a detached
-`telemetry.py sync --stale` under the sweep lock. No git, harness or transcript read
-happens here; the detached sync does those.
+the task identity events of a depth-0 start or reset, and the check events of a verification. Only append local events here. The explicit archive
+command imports them later.
 
 Task identity: a task row opens only at depth 0, its epoch the id of the opening `task` event. The
 session's open epoch lives in the `<session>.epoch` sidecar (live.py), so a harness resume of the
@@ -16,7 +13,7 @@ to another task, or to the same task without `--continue-epoch` while the epoch 
 abandons the old epoch; an epoch that reached RESOLVED is never reopened.
 
 A verb cut short by SIGTERM or SIGINT after it saved its state still gets its command row
-(`record_cut_short`, outcome `interrupted`, from `cli.main`), once and without the replay; a
+(`record_cut_short`, outcome `interrupted`, from `cli.main`), once; a
 SIGKILL or an OOM kill after the save still loses it.
 
 Everything here is fail-open and a no-op under AGENTCTL_TELEMETRY=off.
@@ -24,11 +21,8 @@ Everything here is fail-open and a no-op under AGENTCTL_TELEMETRY=off.
 from __future__ import annotations
 
 import contextlib
-import fcntl
 import os
 import signal
-import subprocess
-import sys
 import tempfile
 import time
 from dataclasses import dataclass
@@ -36,10 +30,6 @@ from pathlib import Path
 
 from lib.telemetry import emit, live, store
 
-SWEEP_LOCK = ".sweep.lock"
-SWEEP_STAMP = ".sweep.stamp"
-SWEEP_MIN_INTERVAL_S = 60.0
-SCRIPTS_DIR = Path(__file__).resolve().parents[2]
 RESOLVED = "RESOLVED"
 OPENING_VERBS = ("start", "reset")
 
@@ -192,7 +182,7 @@ def _check_events(ctx: Context, state) -> None:
 
 
 def finish(ctx: "Context | None", args, state_store, directive) -> None:
-    """Record the verb that just ran: its events, then one replay and the sweep. Never raises."""
+    """Record the verb that just ran: append its events to the spool. Never raises."""
     if ctx is None:
         return
     try:
@@ -211,7 +201,7 @@ def _command_fields(ctx: Context, outcome: str, node_after) -> dict:
 
 def record_cut_short(ctx: "Context | None", state_store, outcome: str, extra: dict) -> None:
     """The command row of a verb cut short after it saved its state, unless `finish` already wrote
-    it. No replay and no sweep: the row waits in the spool for the next one. Never raises."""
+    it. The row waits in the spool until import. Never raises."""
     if ctx is None or ctx.row_emitted:
         return
     try:
@@ -246,75 +236,3 @@ def _finish(ctx: Context, args, state_store, directive) -> None:
             "command": verb, "from": ctx.node_before, "to": node_after})
     if verb == "verify-final" and state is not None:
         _check_events(ctx, state)
-    replay_on_command_path(session)
-    maybe_sweep(session)
-
-
-def replay_on_command_path(session: str) -> dict:
-    """Apply the session's spool once under the store's single deadline and record how long it
-    took as a recorder event, attributed to the session whose command ran it."""
-    started = time.perf_counter()
-    result = store.replay(session)
-    live.emit_event(session, "recorder", "telemetry:recorder", {
-        "replay_s": round(time.perf_counter() - started, 6), "inserted": result["inserted"],
-        "deferred": result["deferred"], "drained": result["drained"], "failed": result["failed"]})
-    return result
-
-
-# --- the command-path sweep ----------------------------------------------------------
-
-def _waiting_spools(own: str) -> "list[Path]":
-    try:
-        return [Path(entry.path) for entry in os.scandir(live.spool_dir())
-                if entry.name.endswith(emit.SPOOL_SUFFIX) and entry.name != own + emit.SPOOL_SUFFIX]
-    except OSError:
-        return []
-
-
-def _spawn_sweep(lock_fd: int) -> None:
-    """Start `telemetry.py sync --stale` detached; the child inherits the sweep lock, so it is held
-    until the sync exits."""
-    subprocess.Popen(
-        [sys.executable, str(SCRIPTS_DIR / "telemetry.py"), "sync", "--stale"],
-        stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
-        start_new_session=True, pass_fds=(lock_fd,), cwd=str(SCRIPTS_DIR))
-
-
-def maybe_sweep(session: str) -> bool:
-    """Start a detached stale sync when another spool is waiting and the last sweep is older than
-    SWEEP_MIN_INTERVAL_S or older than that spool; never waits for it. True when one was started."""
-    if not live.auto_sync_enabled():
-        return False
-    spools = _waiting_spools(emit.session_file_stem(session) or session)
-    if not spools:
-        return False
-    spool_dir = live.spool_dir()
-    stamp = spool_dir / SWEEP_STAMP
-    try:
-        stamp_time = stamp.stat().st_mtime
-    except OSError:
-        stamp_time = 0.0
-    newest = 0.0
-    for path in spools:
-        try:
-            newest = max(newest, path.stat().st_mtime)
-        except OSError:
-            pass
-    if newest <= stamp_time and time.time() - stamp_time < SWEEP_MIN_INTERVAL_S:
-        return False
-    try:
-        fd = os.open(spool_dir / SWEEP_LOCK, os.O_RDWR | os.O_CREAT, emit.PRIVATE_FILE_MODE)
-    except OSError:
-        return False
-    try:
-        try:
-            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
-        except BlockingIOError:
-            return False
-        _spawn_sweep(fd)
-        stamp.touch()
-        return True
-    except OSError:
-        return False
-    finally:
-        os.close(fd)

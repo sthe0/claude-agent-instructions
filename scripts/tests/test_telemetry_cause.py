@@ -18,7 +18,7 @@ from agentctl import cli, mandate, runtime_host
 from agentctl.state import Critique, Declaration, Difficulty, Investigation, Node, SessionState
 from lib import config_root
 from lib.telemetry import cause, live, store, sync, tables
-from telemetry_live_support import no_background_sweep, query, spool_events
+from telemetry_live_support import query, spool_events
 from test_difficulty import _declare, _investigate, _to_failed_stage1
 from test_telemetry_tables import tables_root  # noqa: F401  (fixture)
 
@@ -47,7 +47,6 @@ def _live_env(monkeypatch):
     monkeypatch.setattr(runtime_host, "detect_host", lambda: runtime_host.HOST_CLAUDE)
     monkeypatch.delenv(live.SYNTHETIC_ENV, raising=False)
     monkeypatch.delenv(live.SWITCH_ENV, raising=False)
-    no_background_sweep(monkeypatch)
 
 
 def _two_mechanisms_of_different_places() -> tuple:

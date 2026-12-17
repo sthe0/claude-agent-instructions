@@ -22,7 +22,7 @@ from lib import config_root, hook_telemetry, judge_ledger
 from lib.agent_report import run as run_report
 from lib.telemetry import emit, live, store
 from telemetry_live_support import (
-    agentctl, events, make_resolved, no_background_sweep, query, spool_events, start)
+    agentctl, events, make_resolved, query, spool_events, start)
 from test_telemetry_identity import _run_spawn
 
 SCRIPTS = Path(__file__).resolve().parent.parent
@@ -35,7 +35,6 @@ def _live_env(monkeypatch):
     monkeypatch.delenv("CLAUDE_CODE_SESSION_ID", raising=False)
     monkeypatch.delenv(live.SYNTHETIC_ENV, raising=False)
     monkeypatch.delenv(live.SWITCH_ENV, raising=False)
-    no_background_sweep(monkeypatch)
 
 
 def _task(root, session: str) -> "list[tuple[int, str]]":
@@ -162,7 +161,7 @@ def test_forced_emission_failure_raises_counted_loss(tmp_path, monkeypatch):
     assert spool_events("failing") == [] and not emit.spool_path("failing").exists()
     assert emit.drop_count("failing") == emitted
     assert store.replay("failing")["inserted"] == 0
-    assert events("failing") == []
+    assert not store.record_path().exists()
 
 
 def _ledgers(base: Path) -> "dict[str, Path]":

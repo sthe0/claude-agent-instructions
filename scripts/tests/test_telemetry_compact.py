@@ -106,7 +106,16 @@ def test_dry_run_reports_sizes_counts_and_verdict_without_touching_anything(env)
     assert report["kinds"]["gate"]["expired_rows"] == 2
     assert report["rows"] == 5 and report["expired_rows"] == 2
     assert 0 < report["projected_bytes"] < report["bytes"]
-    assert report["verdict"] == "compact"
+    # The default floor is real even on a nearly full test volume. Check the
+    # decision against this snapshot and exercise acceptance independently.
+    if report["free_bytes"] < report["floor_bytes"]:
+        assert report["verdict"] == "refuse: free space below the floor"
+    elif report["projected_free_bytes"] < report["floor_bytes"]:
+        assert report["verdict"] == "refuse: projected post-compact free space below the floor"
+    else:
+        assert report["verdict"] == "compact"
+    permitted = _compact_cli(env, "--floor-gb", "0")
+    assert permitted.returncode == 0 and json.loads(permitted.stdout)["verdict"] == "compact"
     assert report["bytes"] == _bytes(record) + _bytes(record.with_name(record.name + "-wal"))
     assert _digest(record) == before_main
     # The read-only open may leave a zero-byte -wal/-shm pair beside the record; the report

@@ -168,6 +168,7 @@ def test_act_key_normalization_is_one_function_used_by_recorder_importer_report(
     monkeypatch.setattr(live, "act_key", lambda verb: real(verb) + "#one-function")
 
     start(world.tmp / "engine-root", "S1", "task-a")
+    assert store.replay("S1")["drained"]
     assert "cli:start#one-function" in {e["source_key"] for e in events("S1", "command")}, "recorder"
 
     world.state("H", [{"ts": at(1), "event": "start"}, {"ts": at(2), "event": "record_result"}])
@@ -1070,12 +1071,6 @@ def test_min_judged_below_one_refused(world, tmp_path, floor):
     assert exit_code(latency_argv(tmp_path, "--min-judged-after-landing", str(landing), "--min-judged", floor)) == 2
 
 
-@pytest.mark.parametrize("extra", [["--session", "s-1"], ["--stale"], ["--budget", "5"]])
-def test_retry_deferred_refuses_options_it_ignores(world, extra):
-    argv = ["sync", "--retry-deferred", "s-r", "--parent-begun", at(0), *extra]
-    assert exit_code(argv) == 2
-
-
 def test_min_judged_after_landing_passes_at_floor(world):
     judged_sessions()
     met = judge(floor=(1000, 2))
@@ -1302,7 +1297,6 @@ def test_verb_leaving_through_system_exit_zero_after_save_writes_no_error_row(tm
         raise SystemExit(0)
 
     monkeypatch.setitem(cli.COMMANDS, "start", saves_then_exits)
-    monkeypatch.setattr(recorder, "maybe_sweep", lambda session: False)
     with pytest.raises(SystemExit) as stop:
         cli.main(["--state-root", str(tmp_path / "state"), "start", "--session", INTERRUPTED_SESSION,
                   "--task", "t", "--goal", "g", "--done-criterion", "d", "--criterion-type", "measurable"])

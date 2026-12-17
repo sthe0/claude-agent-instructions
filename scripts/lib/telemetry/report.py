@@ -525,22 +525,6 @@ def self_cost_failures(cost: dict, min_land_attempts: int, min_landing_intervals
 EVENT_MATCH_SLACK_S = 2.0
 
 
-def _read_jsonl(path) -> list:
-    try:
-        text = path.read_text(encoding="utf-8")
-    except OSError:
-        return []
-    rows = []
-    for raw in text.splitlines():
-        try:
-            row = json.loads(raw)
-        except ValueError:
-            continue
-        if isinstance(row, dict):
-            rows.append(row)
-    return rows
-
-
 def agentctl_command_keys() -> frozenset:
     """The act key of every agentctl verb, read from the CLI's own parser."""
     from agentctl import cli
@@ -563,8 +547,9 @@ def _engine_acts(task_sessions: list, command_keys: "frozenset | None" = None) -
         for entry in history if isinstance(history, list) else ():
             if isinstance(entry, dict) and entry.get("event") and live.act_key(entry["event"]) in command_keys:
                 acts.append((session, live.act_key(entry["event"]), phases._ms(entry.get("ts"))))
-    for row in _read_jsonl(config_root.agentctl_gate_log()):
-        if row.get("session") in task_sessions and row.get("gate"):
+    from . import gate_index
+    for row in gate_index.rows(config_root.agentctl_gate_log(), set(task_sessions)):
+        if row.get("gate"):
             acts.append((row["session"], f"gate:{row['gate']}", phases._ms(row.get("ts"))))
     return acts
 

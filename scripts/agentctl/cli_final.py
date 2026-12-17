@@ -18,6 +18,7 @@ from . import (
     delivery_channel,
     plan_resources,
 )
+from lib.telemetry.meter import activity
 from .config import Thresholds
 from .directive import Directive
 from .dispatch import Runner, subprocess_runner
@@ -378,6 +379,7 @@ def _log_final_events(
         if not e.decision:
             continue
         counts[e.decision] = counts.get(e.decision, 0) + 1
+        activity.verification(state, e)
         state.log(
             "verify_final_check", check=e.check_id, venue=e.venue, decision=e.decision,
             reason=e.reason, duration_s=round(e.duration_s, 3), exit=e.exit_code,
