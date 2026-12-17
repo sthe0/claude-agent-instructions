@@ -1,0 +1,80 @@
+"""Look for new files, active transcripts, pending reads and a rotating cold sample."""
+from __future__ import annotations
+
+import hashlib
+import os
+import stat
+from dataclasses import dataclass
+from pathlib import Path
+
+from agentctl.cost import default_log
+from lib import config_root
+
+HOT_SECONDS = 3600
+SHARDS = 12
+
+
+@dataclass(frozen=True)
+class Source:
+    path: Path
+    kind: str
+    owner: str = ""
+
+    @property
+    def key(self):
+        return hashlib.sha256(os.fsencode(self.path)).hexdigest()[:32]
+
+
+def ledgers():
+    yield Source(default_log(), "spawn")
+    yield Source(config_root.agentctl_judge_ledger_log(), "judge")
+    yield Source(config_root.agentctl_gate_log(), "gate")
+    yield Source(config_root.decision_log(), "decision")
+
+
+def _entries(path):
+    try:
+        if path.is_symlink():
+            return
+        with os.scandir(path) as entries:
+            yield from entries
+    except (FileNotFoundError, NotADirectoryError):
+        return
+
+
+def _selected(key, row, cut, shard):
+    return (row is None or row["pending"] is not None or row["mtime"] >= cut
+            or int(key[:8], 16) % SHARDS == shard)
+
+
+def candidates(known, now, shard, budget):
+    yield from ledgers()
+    cut = int((now - HOT_SECONDS) * 1e9)
+    # Scope is the working profile. Do not follow project links into another profile.
+    for project in _entries(config_root.agent_home() / "projects"):
+        budget.check()
+        if not project.is_dir(follow_symlinks=False):
+            continue
+        for item in _entries(Path(project.path)):
+            budget.check()
+            if item.name.endswith(".jsonl") and item.is_file(follow_symlinks=False):
+                src = Source(Path(item.path), "transcript", item.name[:-6])
+                if _selected(src.key, known.get(src.key), cut, shard):
+                    yield src
+            elif item.is_dir(follow_symlinks=False):
+                owner = item.name
+                key = Source(Path(item.path + ".jsonl"), "transcript").key
+                if not _selected(key, known.get(key), cut, shard):
+                    continue
+                for child in _entries(Path(item.path) / "subagents"):
+                    budget.check()
+                    if child.name.endswith(".jsonl") and child.is_file(follow_symlinks=False):
+                        yield Source(Path(child.path), "subagent", owner)
+
+
+def metadata(source):
+    try:
+        info = source.path.stat(follow_symlinks=False)
+        return info if stat.S_ISREG(info.st_mode) else None
+    except FileNotFoundError:
+        return None

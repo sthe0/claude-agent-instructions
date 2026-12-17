@@ -19,6 +19,16 @@ applies the spool to a SQLite record exactly once.
 | `tokens.py` | Token accounting. A collector reads root, spawned-child and subagent transcripts and the judge ledger incrementally. Each file keeps its own offset under consumer `tokens`, and the offset commits in the same transaction as the rows. The collector writes one `token_usage` row per message id across the record: the winning line is the earliest timestamp, then the original before a copy, then the earliest session start, path and offset. Each row carries its task (null with no open epoch), role, phase, model and four counts. It also writes `context_births` (spawn, compaction, resume; content-based ids), compaction pre/post sizes, `judge_usage`, and one `standing_surface` row per origin and canonical HEAD (UTF-8 bytes of the always-loaded files plus SessionStart hook output). `sync` and `import` call it. `check-tokens` checks a task's conservation and the imported coverage. |
 | `substrate.py` | Substrate adequacy for `improvement-scan.py substrate`: the severity mass of difficulties per functional place, attributed through the registry and rolled up through `part_of`, plus the calibration walk. Reads only through `report.tasks()` / `report.difficulties()`; writes nothing. |
 
+**Incremental accounting.** `python3 scripts/telemetry.py meter init` establishes a
+separate position for each existing file at its observed size. Repeating it preserves
+the positions. `meter collect` reads new complete lines of working-profile transcripts,
+subagents, dispatch costs, judge usage and gate and decision ledgers. `meter status`
+shows the last passes, their CPU and elapsed seconds, peak RSS and remaining work.
+The private `telemetry/meter/meter.sqlite` holds identifiers, timing and counters.
+It uses no transcript bodies and does not change archive offsets. The default limits
+are 3 CPU seconds, 30 elapsed seconds and 16 MiB of input per pass. New and recently
+active files are checked first. One of twelve cold shards is checked each pass.
+
 **Mechanism registry** (`tables/registry.toml`). One entry per mechanism that emits an event: every hook of
 `install-reminder-hooks.sh`, every engine gate, one `judge:<name>` per `judge_ledger.JUDGE_NAMES` (with
 `calling_modules`), every `agentctl` command, the spawner, the landing events, the pre-commit hook and the four

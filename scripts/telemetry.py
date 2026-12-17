@@ -392,6 +392,8 @@ def _portability(args) -> int:
 def main(argv=None) -> int:
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     sub = parser.add_subparsers(dest="command", required=True)
+    meter = sub.add_parser("meter", help="incremental resource counters in a separate local database")
+    meter.add_argument("action", choices=("init", "collect", "status"))
     sync_cmd = sub.add_parser("sync", help="replay spools into the record and file what the events imply")
     sync_cmd.add_argument("--session", default=None, help="the session whose SessionEnd started this sync")
     sync_cmd.add_argument("--stale", action="store_true", help="a sweep started by the command path")
@@ -494,6 +496,9 @@ def main(argv=None) -> int:
     sub.add_parser("now", help="print the epoch time")
     sub.add_parser("path", help="print the record's path")
     args = parser.parse_args(argv)
+    if args.command == "meter":
+        from lib.telemetry.meter import cli
+        return cli.run(args)
     if args.command == "sync" and ((args.retry_deferred is None) != (args.parent_begun is None)
                                    or (args.parent_session is not None and args.retry_deferred is None)):
         sync_cmd.error("--retry-deferred needs --parent-begun, and --parent-begun/--parent-session need it")
