@@ -541,13 +541,24 @@ def execute_pass(
         cancelled.append(f"{len(skipped_modules)} reaper module(s) skipped at discovery")
     scanned: "dict[str, list[Verdict]]" = {}
     failed_scans: "set[str]" = set()
-    for reaper in reapers:
+
+    def needs_proposals(r: registry.Reaper) -> bool:
+        return not dry_run and r.name not in due and getattr(r.module, "WANTS_VETO_PATHS", False) is True
+
+    # A veto-only scan can keep unrelated trees cheaply. All scans still run
+    # before removal. Preserve the discovery order for arbitration below.
+    for reaper in sorted(reapers, key=needs_proposals):
         started = time.monotonic()
         try:
+            veto_paths = None
+            if needs_proposals(reaper):
+                veto_paths = tuple(os.path.realpath(v.path) for name, items in scanned.items()
+                                   if name in due for v in items if v.action == REMOVE)
             scan_ctx = dataclasses.replace(
                 ctx, due=reaper.name in due,
                 routine_pressure_free_percent=(routine_free or {}).get(reaper.name),
                 scheduled_scan=not manual,
+                veto_paths=veto_paths,
             )
             scanned[reaper.name] = _normalize(reaper.module.scan(scan_ctx))
         except Exception as exc:

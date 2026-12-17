@@ -152,6 +152,13 @@ Residuals: the live clauses (a run started by the real systemd, the real environ
 
 ## The `git-worktrees` reaper
 
+When this reaper can only veto other removals, the runner lists the real
+paths proposed by all due reapers first (`WANTS_VETO_PATHS = True`). Git
+still lists every linked checkout on each pass. A checkout with no overlap
+gets a keep verdict immediately. An equal path, parent or child receives
+the full worktree checks. The backup report is only needed on a reporting
+scan. Dry runs, due scans, removals and backup operations run as before.
+
 Source: `scripts/reaper/builtin/git_worktrees.py`. It looks at the repository that contains the reaper code and returns exactly one verdict for every `git worktree list --porcelain` entry except the first (the main checkout), with the reason in the verdict (`main branch`, `not under temp root`, `fresh`, `owned`, `missing directory`, `locked`, `dirty`, `unlanded <N>`, ...).
 
 - **Paths are compared by real path**: git prints resolved paths, while `$TMPDIR` or a session's working directory may be spelled through a symlink.

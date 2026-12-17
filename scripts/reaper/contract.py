@@ -169,6 +169,9 @@ class ReapContext:
     measurement. Removals always need fresh evidence.
     ``scheduled_scan`` identifies the ordinary throttled scan at session start.
     ``may_defer_kept_size`` permits skipping size-only walks of protected trees.
+    ``veto_paths`` lists the real paths proposed for removal by due reapers.
+    Only a live, non-due scan with ``WANTS_VETO_PATHS = True`` receives it.
+    A disjoint path may be kept immediately. None requires normal evaluation.
     """
 
     now: float
@@ -185,6 +188,7 @@ class ReapContext:
     param_sources: "dict[str, dict[str, str]]" = field(default_factory=dict)
     routine_pressure_free_percent: "float | None" = None
     scheduled_scan: bool = False
+    veto_paths: "tuple[str, ...] | None" = None
 
     @property
     def may_defer_kept_size(self) -> bool:
