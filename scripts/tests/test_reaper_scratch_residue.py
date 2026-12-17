@@ -237,6 +237,16 @@ def test_a_retention_that_is_not_an_integer_of_at_least_one_keeps_everything(wor
     assert reason_of(verdict) in (sr.RETENTION_UNSET, sr.RETENTION_BELOW_FLOOR)
 
 
+def test_scratch_discovery_skips_files_links_and_foreign_devices(world):
+    for name in ("z", "a"):
+        (world.tmp / name).mkdir()
+    (world.tmp / "file").write_text("data")
+    (world.tmp / "link").symlink_to(world.tmp / "z")
+    dev = world.tmp.stat().st_dev
+    assert sr._subdirs(str(world.tmp), dev, sr.Budget(10)) == [str(world.tmp / x) for x in ("a", "z")]
+    assert sr._subdirs(str(world.tmp), dev + 1, sr.Budget(10)) == []
+
+
 def test_a_spent_budget_stops_the_walk_and_leaves_the_rest_for_the_next_run(world):
     world.stale_dir(world.scratch)
     world.pad()

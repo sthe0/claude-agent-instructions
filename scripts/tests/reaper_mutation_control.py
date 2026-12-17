@@ -1352,8 +1352,8 @@ CATALOGUE: "dict[str, Mutant]" = {
     ),
     "sr-pad-walk": Mutant(
         SCRATCH_RESIDUE,
-        "    if prefix:\n        names = [name for name in names if name.startswith(prefix)]",
-        "    if prefix:\n        pass",
+        "                if prefix and not entry.name.startswith(prefix):",
+        "                if False:",
         _ids(T_SR, "test_a_scratchpad_shape_under_a_prefix_less_dir_is_not_scanned"),
     ),
     "sr-session-owned": Mutant(

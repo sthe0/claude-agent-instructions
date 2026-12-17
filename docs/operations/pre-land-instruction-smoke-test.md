@@ -4,6 +4,11 @@ An instruction change (a rule, a skill, an import, a hook) can pass every unit t
 
 ## Invocation
 
+Each offline CLI launch runs its hooks with a private `TMPDIR` inside
+the sandbox. This keeps the session scratchpad and pytest directory
+searches local to the probe. A failure to create that directory makes the
+probe unavailable.
+
 Build a sandbox of the committed candidate, then verify it:
 
 ```

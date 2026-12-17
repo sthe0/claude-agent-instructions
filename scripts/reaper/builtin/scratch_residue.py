@@ -115,22 +115,25 @@ def _subdirs(parent: str, dev: int, budget: Budget, prefix: str = "") -> "list[s
     """Real directories directly under ``parent``, on ``dev``; empty once the budget is spent."""
     if budget.spent():
         return []
+    out = []
     try:
-        names = sorted(os.listdir(parent))
+        with os.scandir(parent) as entries:
+            for entry in entries:
+                if prefix and not entry.name.startswith(prefix):
+                    continue
+                try:
+                    # Most non-session entries can be rejected from d_type.
+                    # Still check the device and mode of every directory.
+                    if not entry.is_dir(follow_symlinks=False):
+                        continue
+                    st = entry.stat(follow_symlinks=False)
+                except OSError:
+                    continue
+                if stat.S_ISDIR(st.st_mode) and st.st_dev == dev:
+                    out.append(entry.path)
     except OSError:
         return []
-    if prefix:
-        names = [name for name in names if name.startswith(prefix)]
-    out = []
-    for name in names:
-        path = os.path.join(parent, name)
-        try:
-            st = os.lstat(path)
-        except OSError:
-            continue
-        if stat.S_ISDIR(st.st_mode) and st.st_dev == dev:
-            out.append(path)
-    return out
+    return sorted(out)
 
 
 def _scratchpads(budget: Budget) -> "list[tuple[str, str]]":
