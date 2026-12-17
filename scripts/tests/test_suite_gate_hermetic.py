@@ -83,8 +83,10 @@ def test_only_the_default_worker_request_can_start_a_slot_short(monkeypatch):
             assert holder.count == 3 and len(test_slots.held(budget.directory)) == 8
 
 
-@pytest.mark.parametrize("crash", [False, True])
-def test_only_one_slot_stays_held_while_writing_the_results(source, sandbox, monkeypatch, crash):
+@pytest.mark.parametrize("crash,reuse", [
+    (None, True), (None, False), ("run", True), ("disk", True), ("store", True),
+])
+def test_only_one_slot_stays_held_while_writing_the_results(source, sandbox, monkeypatch, crash, reuse):
     from lib import test_slots
 
     directory = Path(os.environ[test_slots.DIR_ENV])
@@ -93,25 +95,39 @@ def test_only_one_slot_stays_held_while_writing_the_results(source, sandbox, mon
 
     def run_group(argv, *, env, pass_fds, **kwargs):
         events.append(("run", len(pass_fds), len(test_slots.held(directory))))
+        if crash == "run":
+            raise RuntimeError("run failed")
         return 0, "ok", False
+
+    def measure(path):
+        events.append(("disk", len(test_slots.held(directory))))
+        if crash == "disk" and len(events) > 1:
+            raise RuntimeError("disk failed")
+        return 2
 
     def settle(plan, sha, run):
         events.append(("store", run.slots_held, len(test_slots.held(directory))))
-        if crash:
+        if crash == "store":
             raise RuntimeError("store failed")
         return run
 
+    peak = gate.DiskPeak
+    monkeypatch.setattr(gate, "DiskPeak", lambda path: peak(path, interval_s=3600, measure=measure))
     monkeypatch.setattr(gate, "hermetic_unavailable", lambda: "")
     monkeypatch.setattr(gate, "_hold_slots", lambda *a: (test_slots.acquire(4, limits=budget), None))
     monkeypatch.setattr(gate, "plan_reuse", lambda *a, **kw: (object(), ""))
     monkeypatch.setattr(gate, "run_group", run_group)
     monkeypatch.setattr(gate, "settle_reuse", settle)
     if crash:
-        with pytest.raises(RuntimeError, match="store failed"):
+        with pytest.raises(RuntimeError, match=f"{crash} failed"):
             gate.default_runner(source, SHA, sandbox, select=(), timeout_s=50)
     else:
-        assert gate.default_runner(source, SHA, sandbox, select=(), timeout_s=50).slots_held == 4
-    assert events == [("run", 4, 4), ("store", 4, 1)]
+        result = gate.default_runner(source, SHA, sandbox, select=(), timeout_s=50, reuse_results=reuse)
+        assert result.slots_held == 4 and result.peak_disk_mb == 2
+    expected = [("disk", 4), ("run", 4, 4), ("disk", 1)]
+    if crash not in ("run", "disk") and reuse:
+        expected.append(("store", 4, 1))
+    assert events == expected
     assert test_slots.held(directory) == []
 
 

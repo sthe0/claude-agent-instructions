@@ -6,7 +6,7 @@ A change can pass review and its own tests and still break a test far from the f
 
 - `scripts/lib/suite_gate.py` — the decision rule and the run, record and baseline handling.
 - `scripts/lib/hermetic_run.py` — the namespace runner pytest runs in (§ Hermetic run).
-- `scripts/suite-gate.py` — the CLI: `run`, `check`, `show`, `waive`, `pre-push`.
+- `scripts/suite-gate.py` — the CLI for `run`, `verify`, `check`, `show`, `waive` and `pre-push`.
 - `scripts/lib/landing_gate.py` — the layer shared with the instruction smoke gate: binding a record to a candidate and a remote tip, the record store, the pre-push loop and the output defusing. The smoke gate (`pre-land-instruction-smoke-test.md` § Landing gate) is built on the same layer.
 - `scripts/land-branch.py` and `githooks/pre-push` — the two places that enforce it.
 
@@ -47,8 +47,9 @@ a three-worker suite. Only the owner of the queue lock can take this smaller
 share. Explicit reservations and inherited counts are unchanged.
 
 Once pytest exits, the runner returns spare slots to the queue and keeps one
-for serial trace processing and result storage. The record keeps the count
-used by pytest. An inherited reservation stays under its owner's control.
+for the final disk measurement, trace processing and result storage. The
+record keeps the count used by pytest. An inherited reservation stays under
+its owner's control.
 
 An xdist worker passes one slot to nested pytest and to CPU-heavy mutation pools.
 A standalone pool takes slots from the same queue. Reservations held under an

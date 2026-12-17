@@ -1262,14 +1262,21 @@ def default_runner(repo: Path, sha: str, root: Path, *, select: Sequence[str], t
             if plan is not None:
                 extra_pytest_args = (*extra_pytest_args, "-p", REUSE_PLUGIN_MODULE)
         argv = pytest_argv(root, select, timeout_s, extra_tasks, wrapper, extra_pytest_args)
+        slots_held = holder.count if holder else 0
         if holder is not None:
-            env[XDIST_WORKERS_ENV] = env[test_slots.HELD_ENV] = str(holder.count)
+            env[XDIST_WORKERS_ENV] = env[test_slots.HELD_ENV] = str(slots_held)
         cpu_before = _children_cpu_s()
         timeout_started = time.time()
         ran = time.monotonic()
         with DiskPeak(root) as disk:
-            code, out, timed_out = run_group(argv, cwd=root / "core", env=env, timeout_s=timeout_s,
-                                             pass_fds=holder.fds if holder else ())
+            try:
+                code, out, timed_out = run_group(argv, cwd=root / "core", env=env, timeout_s=timeout_s,
+                                                 pass_fds=holder.fds if holder else ())
+            finally:
+                # The final disk scan can take minutes on a busy machine.
+                # Return the workers before joining the sampler and storing traces.
+                if holder is not None:
+                    holder.release_spares()
         duration_s = time.monotonic() - ran
         cpu_s = _children_cpu_s() - cpu_before
         finished = SuiteRun(
@@ -1277,7 +1284,7 @@ def default_runner(repo: Path, sha: str, root: Path, *, select: Sequence[str], t
             log_tail="\n".join(out.splitlines()[-LOG_TAIL_LINES:]), build_s=build_s,
             duration_s=duration_s, cpu_s=cpu_s, peak_disk_mb=disk.peak_mb,
             slot_wait_s=holder.wait_s if holder else 0.0,
-            slots_held=holder.count if holder else 0,
+            slots_held=slots_held,
             slots_source=holder.source if holder else "",
             queued_at=iso_instant(holder.queued_at) if holder else "",
             slots_acquired_at=iso_instant(holder.acquired_at) if holder else "",
@@ -1289,10 +1296,6 @@ def default_runner(repo: Path, sha: str, root: Path, *, select: Sequence[str], t
             report_path=str(report) if report.is_file() else "",
             store_note=store_note,
         )
-        if plan is not None and holder is not None:
-            # Pytest has exited. Processing the traces and updating the store
-            # take one CPU even for a full suite. Keep the original run count above.
-            holder.release_spares()
         settled = settle_reuse(plan, sha, finished) if plan is not None else finished
         from lib.telemetry.meter import activity
         activity.suite(settled)
