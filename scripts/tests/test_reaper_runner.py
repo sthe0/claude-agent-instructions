@@ -229,6 +229,21 @@ def test_list_prints_name_layer_and_file_for_each_layer(hermetic, capsys):
 
 # ── arbitration ───────────────────────────────────────────────────────────
 
+@pytest.mark.parametrize("options,scheduled", [
+    ({}, True), ({"force_run": True}, False), ({"only": "a"}, False), ({"dry_run": True}, False),
+])
+def test_only_the_scheduled_scan_can_defer_size_outside_pressure(env, options, scheduled):
+    a = Fake("a")
+    seen = []
+    a.reaper.module.scan = lambda ctx: seen.append(("scan", ctx.may_defer_kept_size)) or [rm(env.item)]
+    a.reaper.module.remove = lambda path, ctx: seen.append(("remove", ctx.may_defer_kept_size))
+    env.run([a], **options)
+    expected = [("scan", scheduled)]
+    if not options.get("dry_run"):
+        expected.append(("remove", False))
+    assert seen == expected
+
+
 def test_keep_wins_over_a_remove_on_the_same_path(env):
     a, b = Fake("a", [rm(env.item)]), Fake("b", [keep(env.item)])
     env.run([a, b])

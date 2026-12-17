@@ -547,6 +547,7 @@ def execute_pass(
             scan_ctx = dataclasses.replace(
                 ctx, due=reaper.name in due,
                 routine_pressure_free_percent=(routine_free or {}).get(reaper.name),
+                scheduled_scan=not manual,
             )
             scanned[reaper.name] = _normalize(reaper.module.scan(scan_ctx))
         except Exception as exc:

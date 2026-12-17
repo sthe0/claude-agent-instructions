@@ -97,6 +97,15 @@ Detail text and path are printed on one line: a tab, newline or carriage return 
 
 ## Disk pressure
 
+During ordinary SessionStart, noncritical pressure and veto scans, a kept
+snapshot can include `kept_unmeasured`. These entries have an explicit
+`size not measured` note. Byte totals then cover only measured entries.
+The session-state reaper skips protected evidence trees. The temporary
+directory reaper can keep an instruction sandbox by its root timestamps
+alone when the root is already within the three-day idle floor. Older roots
+still need a full walk, as do explicit and critical scans of the target.
+Removal always repeats the full check.
+
 A due scan can read `ctx.routine_pressure_free_percent` during an ordinary live pressure pass.
 The value is the latest free percentage for that reaper, including the second reading for
 last-resort work. It is absent at or below 2% free, with command-line overrides, in dry runs,

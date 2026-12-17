@@ -667,8 +667,8 @@ CATALOGUE: "dict[str, Mutant]" = {
         + _ids(T_RESIDUE, "test_an_incomplete_sweep_reaches_the_snapshot_as_a_slug_with_the_cause_as_detail"),
     ),
     "residue-snapshot-helpers-count": Mutant(
-        TEMP_RESIDUE, 'return {"unreadable_helpers_skipped": max(skipped, default=0)}',
-        'return {"unreadable_helpers_skipped": 0}',
+        TEMP_RESIDUE, 'extra = {"unreadable_helpers_skipped": max(skipped, default=0)}',
+        'extra = {"unreadable_helpers_skipped": 0}',
         _ids(T_RESIDUE, "test_the_snapshot_counts_the_unreadable_helpers_the_sweep_skipped"),
     ),
     "residue-dry-run-cause": Mutant(

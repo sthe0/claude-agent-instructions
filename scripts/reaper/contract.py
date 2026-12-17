@@ -167,6 +167,8 @@ class ReapContext:
     ``routine_pressure_free_percent`` is available only to a due scan in an ordinary
     noncritical pressure pass. A plugin may use it to defer work on a recent unchanged
     measurement. Removals always need fresh evidence.
+    ``scheduled_scan`` identifies the ordinary throttled scan at session start.
+    ``may_defer_kept_size`` permits skipping size-only walks of protected trees.
     """
 
     now: float
@@ -182,6 +184,13 @@ class ReapContext:
     params: "dict[str, dict[str, object]]" = field(default_factory=dict)
     param_sources: "dict[str, dict[str, str]]" = field(default_factory=dict)
     routine_pressure_free_percent: "float | None" = None
+    scheduled_scan: bool = False
+
+    @property
+    def may_defer_kept_size(self) -> bool:
+        return not self.dry_run and (
+            self.scheduled_scan or not self.due or self.routine_pressure_free_percent is not None
+        )
 
     def owned_path(self, path: str) -> bool:
         return path_owned(path, self.scope_records, self.now, self.heartbeat_ttl_hours)

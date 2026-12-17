@@ -458,7 +458,7 @@ def test_the_pressure_paths_are_the_existing_store_roots(world):
     assert css.pressure_paths(world.ctx()) == [str(world.evidence)]
 
 
-@pytest.mark.parametrize("options", [{"routine_pressure_free_percent": 5.0}, {"due": False}])
+@pytest.mark.parametrize("options", [{"routine_pressure_free_percent": 5.0}, {"due": False}, {"scheduled_scan": True}])
 def test_ordinary_or_veto_only_scans_skip_size_walks_but_keep_the_same_decisions(world, monkeypatch, options):
     protected = world.entry("running", node="EXECUTING")
     world.dir(world.evidence, "untied")

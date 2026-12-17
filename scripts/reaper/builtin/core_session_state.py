@@ -37,7 +37,7 @@ The two store roots are the pressure paths (`runner --on-pressure`): a pressure 
 reaper due before its throttle, under the same rules.
 
 `summary()` prints one `store=` line per existing store (removable, kept and untied counts and
-bytes) and one `reason=` line per keep reason. An ordinary pressure scan skips size-only
+bytes) and one `reason=` line per keep reason. Ordinary session and pressure scans skip size-only
 walks of entries the session evidence already protects. The summary and kept snapshot
 flag those entries as unmeasured. Explicit and critical scans still measure them.
 """
@@ -306,7 +306,7 @@ def _judge(path: str, store: Store, ctx: ReapContext, world: World) -> "tuple[li
     tied = name in world.states
 
     def keep(slug: str, detail: str) -> "tuple[liveness.Judgment, bool]":
-        if not ctx.dry_run and (not ctx.due or ctx.routine_pressure_free_percent is not None):
+        if ctx.may_defer_kept_size:
             return liveness.Judgment(KEEP, slug, f"{detail} ({UNMEASURED})"), tied
         return liveness.Judgment(KEEP, slug, detail, _size(path, store)), tied
 

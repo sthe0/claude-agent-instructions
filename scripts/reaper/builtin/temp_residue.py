@@ -20,6 +20,11 @@ not owned by a live session, no mount or nested repository inside, idle past
 `IDLE_FLOOR_SECONDS`); everything else is kept with a slug and a reason. The floor is this
 module's constant: tests move it or `ctx.now`, no environment variable or config key does.
 
+An ordinary scan can keep a recent instruction sandbox by the root alone. Its
+own mtime and ctime participate in the full tree maximum. Descending into a
+running suite could only make that maximum newer. The snapshot marks skipped
+sizes. Candidates for removal still undergo the full proof twice.
+
 One exemption from the nested-repository clause, for kind `instruction-sandbox` only: the
 sandbox script makes `<candidate>/core` a `git clone --shared`, so every sandbox holds a `.git`.
 That clone is judged to hold nothing of value when `disposable_shared_clone` proves, with a
@@ -82,6 +87,7 @@ PATTERNS = {
 OPT_IN_OFF = "opt-in-off-would-remove"
 NOT_A_CANDIDATE = "not-a-candidate"
 SKIPPED_TAG = "helpers_skipped="
+UNMEASURED = "size not measured"
 REASONS = (
     liveness.IDLE_FLOOR, liveness.HELD, liveness.SESSION_OWNED, liveness.FOREIGN_OWNER,
     liveness.NOT_A_DIRECTORY, liveness.MOUNT_INSIDE, liveness.NESTED_GIT,
@@ -348,6 +354,20 @@ def pressure_paths(ctx: ReapContext) -> "list[str]":
     return list(dict.fromkeys(s.base for s in _sources()))
 
 
+def _scan_judgment(path: str, source: Source, ctx: ReapContext,
+                   sweep: liveness.HolderSweep, mounts: "frozenset[str] | None") -> liveness.Judgment:
+    if source.kind == SANDBOX_KIND and ctx.may_defer_kept_size:
+        try:
+            top = os.lstat(path)
+        except OSError:
+            pass  # The full check below reports the error or judges a replacement.
+        else:
+            if (stat.S_ISDIR(top.st_mode) and top.st_uid == os.getuid() and top.st_dev == source.dev
+                    and ctx.now - max(top.st_mtime, top.st_ctime) < IDLE_FLOOR_SECONDS):
+                return liveness.Judgment(KEEP, liveness.IDLE_FLOOR, f"recent sandbox root ({UNMEASURED})")
+    return _judge(path, source, ctx, sweep, mounts)
+
+
 def scan(ctx: ReapContext) -> "list[Verdict]":
     candidates = [(s, path) for s in _sources() for path in _children(s)]
     if not candidates:
@@ -356,7 +376,7 @@ def scan(ctx: ReapContext) -> "list[Verdict]":
     mounts = _mounts()
     sweep = liveness.sweep_holders()
     return [
-        _verdict(source.kind, path, _judge(path, source, ctx, sweep, mounts), ctx, enabled, sweep.helpers_skipped)
+        _verdict(source.kind, path, _scan_judgment(path, source, ctx, sweep, mounts), ctx, enabled, sweep.helpers_skipped)
         for source, path in candidates
     ]
 
@@ -376,9 +396,13 @@ def remove(path: str, ctx: ReapContext) -> bool:
 
 
 def snapshot_extra(verdicts: "list[Verdict]") -> "dict[str, int]":
-    """Fields the runner adds to the kept snapshot: how many unreadable system helpers the sweep skipped."""
+    """Report unreadable helpers and directories kept without measuring their contents."""
     skipped = [int(tag[len(SKIPPED_TAG):]) for v in verdicts for tag in v.tags if tag.startswith(SKIPPED_TAG)]
-    return {"unreadable_helpers_skipped": max(skipped, default=0)}
+    extra = {"unreadable_helpers_skipped": max(skipped, default=0)}
+    count = sum(v.action == KEEP and v.reason.endswith(f"({UNMEASURED})") for v in verdicts)
+    if count:
+        extra["kept_unmeasured"] = count
+    return extra
 
 
 def dry_run_notes(verdicts: "list[Verdict]") -> "list[str]":
