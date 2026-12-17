@@ -20,9 +20,8 @@ write transaction for 361 s; the fixed code ran 103 transactions, the longest 4.
 Since PR 9 no session is read inside a write transaction: the tests observe it with a probe in the
 patched read, a second connection whose BEGIN IMMEDIATE under the store's real deadline must
 succeed while the read runs. A waiting session is passed over while its mark is unchanged; every
-sync ends with a sync.end row carrying the longest write transaction; a spool still deferred when
-the budget runs out is retried by one detached process per stem. The retry tests inject the clock
-and the sleep, so none asserts a wall-clock duration.
+sync ends with a sync.end row carrying the longest write transaction. Deferred spools remain
+available to the next manual invocation.
 
 Since PR 11 the hold's own semantics are under test: a sync whose BEGIN IMMEDIATE waited on
 a second writer reports a max_lock_hold_ms that excludes that wait (store._begin reads the
@@ -49,16 +48,14 @@ import math
 import os
 import re
 import sqlite3
-import subprocess
-import sys
 from contextlib import contextmanager
 from datetime import datetime, timedelta, timezone
 
 import pytest
 
 from lib import config_root
-from lib.telemetry import live, recorder, store, sync
-from telemetry_live_support import events, no_background_sweep
+from lib.telemetry import live, store, sync
+from telemetry_live_support import events
 
 REAL_DEADLINE_S = store.DEADLINE_S
 SESSIONS = 120
@@ -397,14 +394,13 @@ def test_materialize_rereads_waiting_session_after_parent_spawn_event_arrives(mo
 @pytest.fixture
 def live_env(monkeypatch):
     """A sync's verdict must not depend on the caller's session, the real canon checkout, the
-    real transcripts or a background sweep."""
+    real transcripts."""
     monkeypatch.delenv("CLAUDE_CODE_SESSION_ID", raising=False)
     monkeypatch.delenv(live.SYNTHETIC_ENV, raising=False)
     monkeypatch.delenv(live.SWITCH_ENV, raising=False)
     monkeypatch.delenv(sync.HARNESS_VERSION_ENV, raising=False)
     monkeypatch.setattr(sync, "_canon_state", lambda: ("canon-head", 0))
     monkeypatch.setattr(config_root, "projects_roots", lambda: [])
-    no_background_sweep(monkeypatch)
     assert store.transact(lambda conn: None)["committed"] is True
 
 
@@ -535,72 +531,19 @@ def test_sync_end_written_when_nothing_committed(live_env):
         "kind": "sweep", "committed": 0, "deferred": 0, "retries": 0}
 
 
-def test_deferred_spool_retried_after_budget_until_commit(live_env, monkeypatch):
-    """The parent's own session stem and another stem: each deferred, each retried to its A mark."""
-    for stem in ("s-own", "s-other"):
-        _emit(stem)
+@pytest.mark.parametrize("recording_off", [False, True])
+def test_manual_sync_leaves_deferred_spool_for_next_run(live_env, monkeypatch, recording_off):
+    monkeypatch.setenv("AGENTCTL_TELEMETRY_AUTO_SYNC", "on")
+    _emit("s-held")
+    if recording_off:
+        monkeypatch.setenv(live.SWITCH_ENV, "off")
     monkeypatch.setattr(store, "DEADLINE_S", 0.2)
-    with _held("s-own.lock"), _held("s-other.lock"):
-        parent = sync.run("s-own", budget_s=0)
-    assert sorted(parent["deferred"]) == sorted(parent["retried"]) == ["s-other", "s-own"]
-    assert sorted(stem for stem, _, _ in sync.spawned_retries) == ["s-other", "s-own"]
-    assert {session for _, _, session in sync.spawned_retries} == {"s-own"}
-    begun = sync._iso(sync.spawned_retries[0][1])
-
-    for stem, parent_begun, session in sync.spawned_retries:
-        outcome = sync.run_retry(stem, sync._iso(parent_begun), session)
-        assert outcome["outcome"] == "replayed" and outcome["committed"] is True, outcome
-
-    commits = [e["fields"] for e in _own(sync.SYNC_COMMIT)]
-    assert sorted(c["session"] for c in commits) == ["s-other", "s-own"]
-    assert all(c["retry"] is True for c in commits)
-    assert len(_own(sync.TRIGGER_START)) == 1
-    ends = [e["fields"] for e in _own(sync.SYNC_END)]
-    assert sorted(e["kind"] for e in ends) == ["retry", "retry", "session_end"]
-    assert {e["trigger_start"] for e in ends} == {begun}
-
-
-def test_retry_after_budget_stops_when_another_sync_replayed(live_env, monkeypatch):
-    _emit("s-done")
-    _emit("s-stuck")
-    parent = sync.run()
-    assert {"s-done", "s-stuck"} <= set(parent["committed"]), parent
-    _emit("s-stuck")
-    conn = store.open_record()
-    assert conn is not None
-    try:
-        assert sync.unreplayed_bytes(conn, "s-done") == 0
-        assert sync.unreplayed_bytes(conn, "s-stuck") > 0
-    finally:
-        conn.close()
-
-    replay = store.replay
-
-    def replay_with_short_lock_wait(stem, deadline_s=None):
-        if stem in ("s-done", "s-stuck") and deadline_s is None:
-            deadline_s = 0.01
-        return replay(stem, deadline_s=deadline_s)
-
-    monkeypatch.setattr(store, "replay", replay_with_short_lock_wait)
-    begun = sync._now()
-    now, slept = [begun], []
-    monkeypatch.setattr(sync, "_now", lambda: now[0])
-
-    def sleep(seconds):
-        slept.append(seconds)
-        now[0] += timedelta(seconds=seconds)
-    monkeypatch.setattr(sync, "_sleep", sleep)
-
-    with _held("s-done.lock"):
-        done = sync.run_retry("s-done", sync._iso(begun))
-    assert done["outcome"] == "replayed_elsewhere" and done["attempts"] == 1 and slept == []
-
-    with _held("s-stuck.lock"):
-        stuck = sync.run_retry("s-stuck", sync._iso(begun))
-    assert stuck["outcome"] == "ceiling" and stuck["committed"] is False
-    assert max(slept) == sync.BACKOFF_MAX_S and sum(slept) <= sync.RETRY_CEILING_S
-    retry_ends = [e["fields"] for e in _own(sync.SYNC_END) if e["fields"]["kind"] == "retry"]
-    assert [e["attempts"] for e in retry_ends] == [1, stuck["attempts"]]
+    with _held("s-held.lock"):
+        parent = sync.run("s-held", budget_s=0)
+    assert parent["deferred"] == ["s-held"]
+    assert parent["retried"] == []
+    assert _own(sync.SYNC_END)[-1]["fields"]["retries"] == 0
+    assert sync.run("s-held", budget_s=0)["committed"] == ["s-held"]
 
 
 def _materialize_fails(monkeypatch) -> None:
@@ -619,53 +562,6 @@ def test_materialize_failure_in_sync_recorded_as_deferred(live_env, monkeypatch)
     _materialize_fails(monkeypatch)
     sync.run("s-file")
     assert _materialize_deferrals() == [{"session": "s-file", "phase": "materialize"}]
-
-
-def test_materialize_failure_in_retry_recorded_as_deferred(live_env, monkeypatch):
-    _materialize_fails(monkeypatch)
-    assert sync.run_retry("s-file", sync._iso(sync._now()))["outcome"] == "replayed"
-    assert _materialize_deferrals() == [{"session": "s-file", "phase": "materialize"}]
-
-
-def test_deferred_spool_retried_by_one_sync_only(live_env):
-    _emit("s-held")
-    before = len(events())
-
-    with _held("s-held" + sync.RETRY_LOCK_SUFFIX):
-        outcome = sync.run_retry("s-held", sync._iso(sync._now()))
-
-    assert outcome == {"kind": "retry", "stem": "s-held", "outcome": "held_elsewhere"}
-    assert len(events()) == before
-
-
-def test_sweep_retry_does_not_hold_sweep_lock(live_env, monkeypatch):
-    """A sweep holds SWEEP_LOCK on an inheritable descriptor (recorder passes it to the sweep);
-    the retry child it starts must not inherit it, or every later sweep is refused for the retry's life."""
-    started = []
-    real_popen = subprocess.Popen
-
-    def popen(args, **kwargs):
-        started.append(kwargs)
-        process = real_popen(args, **kwargs)
-        started.append(process)
-        return process
-    monkeypatch.setattr(sync.subprocess, "Popen", popen)
-    live.spool_dir().mkdir(parents=True, exist_ok=True)
-    fd = os.open(live.spool_dir() / recorder.SWEEP_LOCK, os.O_RDWR | os.O_CREAT, 0o600)
-    os.set_inheritable(fd, True)
-    fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
-    try:
-        sync._popen_detached([sys.executable, "-c", "import time; time.sleep(60)"])
-    finally:
-        os.close(fd)
-    kwargs, process = started
-    try:
-        assert kwargs["close_fds"] is True and not kwargs.get("pass_fds")
-        with _held(recorder.SWEEP_LOCK):
-            pass
-    finally:
-        process.kill()
-        process.wait()
 
 
 # --- PR 10: no tasks-table lookups inside the write transaction ------------------------------

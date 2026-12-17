@@ -95,6 +95,7 @@
 "scripts/lib/result_store.py" = { disposition = "not-canon", category = "not-canon", reason = "creates, trims and evicts the result store database under the git common dir (or the path CORE_RESULT_STORE names); no tracked file" }
 "scripts/lib/flake_list.py" = { disposition = "not-canon", category = "not-canon", reason = "appends to the flaky-test journal under the git common dir and writes the flaky.toml fold only as a git commit object on a ref the caller names; no working-tree file" }
 "scripts/lib/test_slots.py" = { disposition = "not-canon", category = "not-canon", reason = "creates and writes its pid into slot lock files under the per-user test-slots-dir in /tmp; no tracked file" }
+"scripts/lib/install_worktree_limits.py" = { disposition = "not-canon", category = "not-canon", reason = "builds the worker plugin in a temporary directory for the chosen wheel directory or virtual environment" }
 "scripts/lib/gate_retention.py" = { disposition = "not-canon", category = "not-canon", reason = "creates and removes gate sandboxes and their owner files under the temp dir, and writes, trims and evicts evidence and baselines under the git common dir; no tracked file" }
 "scripts/lib/landing_gate.py" = { disposition = "not-canon", category = "not-canon", reason = "writes gate records under the git common dir, temp file then rename; no tracked file" }
 "scripts/lib/engine_session_binding.py" = { disposition = "not-canon", category = "not-canon", reason = "harness-to-engine session binding records under the agentctl state dir, temp file then rename; no tracked file" }
@@ -107,7 +108,9 @@
 "scripts/agentctl/cli.py" = { disposition = "not-canon", category = "not-canon", reason = "engine state, evidence, gate and quality logs under ~/.local and the agentctl state dir; plan snapshots under the session dir" }
 "scripts/agentctl/answer_ledger.py" = { disposition = "not-canon", category = "not-canon", reason = "append-only answer ledger beside the session state file in the agentctl state dir" }
 "scripts/lib/telemetry/live.py" = { disposition = "not-canon", category = "not-canon", reason = "per-session spool, epoch sidecar and end marker under the telemetry spool dir in the state tree; no tracked file" }
-"scripts/lib/telemetry/recorder.py" = { disposition = "not-canon", category = "not-canon", reason = "creates the spool dir under the state tree and starts the detached sweep; no tracked file" }
+"scripts/lib/telemetry/recorder.py" = { disposition = "not-canon", category = "not-canon", reason = "appends engine events under the telemetry spool directory of the working profile" }
+"scripts/lib/telemetry/gate_index.py" = { disposition = "not-canon", category = "not-canon", reason = "atomically replaces a disposable index of gate offsets beside the local telemetry record" }
+"scripts/lib/telemetry/meter/worker.py" = { disposition = "not-canon", category = "not-canon", reason = "keeps worker status, activation marker and wake pipe under the private meter directory of the working profile" }
 "scripts/lib/telemetry/sync.py" = { disposition = "not-canon", category = "not-canon", reason = "removes drained spools and their end and epoch sidecars under the telemetry spool dir in the state tree; no tracked file" }
 "scripts/agentctl/cli_common.py" = { disposition = "not-canon", category = "not-canon", reason = "engine state, evidence, gate and quality logs under ~/.local and the agentctl state dir; plan snapshots under the session dir" }
 "scripts/agentctl/cli_final.py" = { disposition = "not-canon", category = "not-canon", reason = "engine state, evidence, gate and quality logs under ~/.local and the agentctl state dir; plan snapshots under the session dir" }
@@ -128,6 +131,7 @@
 "scripts/agentctl/render.py" = { disposition = "not-canon", category = "not-canon", reason = "plan render directory in the agentctl state dir, built in a temp dir then swapped" }
 "scripts/agentctl/segment_resolver.py" = { disposition = "not-canon", category = "not-canon", reason = "parser that classifies the effect of a command string, naming git write subcommands as data; writes no file" }
 "scripts/agentctl/store.py" = { disposition = "not-canon", category = "not-canon", reason = "session state JSON in the agentctl state dir" }
+"scripts/agentctl/shared_pytest.py" = { disposition = "not-canon", category = "not-canon", reason = "keeps temporary reports in a scratch directory and writes the discrepancy marker and check locks under the git common dir" }
 "scripts/agentctl/task_accumulator.py" = { disposition = "not-canon", category = "not-canon", reason = "per-task accumulator files in the agentctl state dir" }
 "scripts/agentctl/workspace_cleanup.py" = { disposition = "not-canon", category = "not-canon", reason = "registry records in the agentctl state dir; removes only registered, clean, landed linked worktrees, mounts and scratch, never a protected root (the canonical checkout included)" }
 "scripts/cap-run.sh" = { disposition = "not-canon", category = "not-canon", reason = "runs a command under ulimit/timeout; its only `>` is a usage message to stderr" }
@@ -184,6 +188,7 @@
 "scripts/lib/telemetry/store.py" = { disposition = "not-canon", category = "not-canon", reason = "move_record_aside renames the record and its WAL files to a `.corrupt-<stamp>` name under the config root; no tracked file" }
 "scripts/lib/telemetry/portability.py" = { disposition = "not-canon", category = "not-canon", reason = "creates the export file the caller names and the check-roundtrip files inside the workdir the caller names; the record is only read; no tracked file" }
 "scripts/lib/telemetry/importer.py" = { disposition = "not-canon", category = "not-canon", reason = "prune removes drained spools under the config root; no tracked file" }
+"scripts/lib/telemetry/compact.py" = { disposition = "not-canon", category = "not-canon", reason = "prunes and VACUUMs the telemetry record under the config root, swapping a verified copy in by rename and keeping the original beside it as .bak-<ts>; no tracked file" }
 "scripts/lib/telemetry/snapshot.py" = { disposition = "not-canon", category = "not-canon", reason = "copies the import sources and writes their manifest into the --out directory the caller names; the live sources are only read; no tracked file" }
 "scripts/lib/telemetry/profile_check.py" = { disposition = "not-canon", category = "not-canon", reason = "extracts the frozen snapshots into a scratch directory it creates and removes; no tracked file" }
 "scripts/lib/telemetry/align.py" = { disposition = "exempt", category = "exempt-maintenance", reason = "the one-off align-causes run rewrites the committed causes fixture, its draft and its report; run by a maintainer inside a worktree, reviewed in the diff" }

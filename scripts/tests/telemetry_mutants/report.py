@@ -73,7 +73,7 @@ MUTANTS = [
      "tests": [_R + "test_readers_return_the_declared_fields"]},
     # check-events
     {"name": "check_events_ignores_gates", "file": _REPORT,
-     "anchor": "if row.get(\"session\") in task_sessions and row.get(\"gate\"):",
+     "anchor": "if row.get(\"gate\"):",
      "replacement": "if False:",
      "tests": [_R + "test_check_events_fails_on_a_missing_event_row"]},
     {"name": "unrecorded_window_ignored", "file": _REPORT,

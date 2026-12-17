@@ -63,6 +63,36 @@ def test_pass_is_reused_while_nothing_it_depends_on_changed(store, tree):
     assert found[T1].candidate_sha == CAND
 
 
+def test_prepared_key_is_byte_compatible_with_old_rows(tree):
+    name = T1 + '["ü\\\\",試験]'
+    for deps in ([], deps_in(tree)[::-1], [(rs.FILE, 'a,"\\x', "test")]):
+        assert rs.compute_key(name, deps, environment()) == rs._sha(
+            ["result", name, sorted(deps), environment().digest])
+
+
+def test_equal_blobs_share_validation_and_never_share_a_verdict(store, tree, monkeypatch):
+    deps = deps_in(tree)
+    store.put(CAND, environment(), {T1: deps, T2: deps})
+    store._db.execute("UPDATE result SET key=? WHERE test_id=?", (rs.compute_key(T1, deps, environment()), T2))
+    inflate = zlib.decompress
+    decoded = []
+
+    def count(blob):
+        decoded.append(1)
+        return inflate(blob)
+
+    monkeypatch.setattr(rs.zlib, "decompress", count)
+    assert set(hits(store, tree, (T1, T2))) == {T1}
+    assert len(decoded) == 1
+    monkeypatch.setattr(rs, "LOOKUP_CACHE_BYTES", 0)
+    assert set(hits(store, tree, (T1, T2))) == {T1}
+    assert len(decoded) == 3
+    visited = []
+    assert store.lookup([T1, T2], environment(), lambda k, p: visited.append(p) or "changed") == {}
+    assert visited == ["lib/a.py"] and len(decoded) == 4
+    assert set(hits(store, tree, (T1, T2))) == {T1}
+
+
 def test_test_without_a_stored_pass_is_not_a_hit(store, tree):
     store.put(CAND, environment(), {T1: deps_in(tree)})
     assert T2 not in hits(store, tree, (T1, T2))
@@ -247,6 +277,57 @@ def test_a_failure_and_an_always_rerun_test_are_never_stored(tmp_path):
         assert json.loads(opened.get_meta(rs.ALWAYS_RERUN_META)) == ["t::git"]
         assert json.loads(opened.get_meta(rs.FAILED_META)) == ["t::fail"]
     assert settled.stored_results == 1 and settled.always_rerun_tests == 1 and settled.reuse_active
+
+
+def test_settle_streams_traces_and_keeps_the_last_occurrence(tmp_path, monkeypatch):
+    plan = plan_in(tmp_path)
+    ids = ["t::new", "t::blocked", "t::missing"]
+    traced(plan.tracer_dir, ids[:2], always={"t::new"})
+    # A worker can report an id more than once. Keep the final dependencies
+    # and remove a pass if its final trace cannot be reused.
+    rows = [
+        {"kind": "test", "id": node, "files": [], "listings": {"lib": "dir"},
+         "probes": {"later.py": "absent"}, "always_rerun": why}
+        for node, why in [("t::new", []), ("t::blocked", ["git-repo"]), ("t::foreign", [])]
+    ]
+    (plan.tracer_dir / "second.jsonl").write_text("".join(json.dumps(row) + "\n" for row in rows))
+    monkeypatch.setattr(rs._tracer(), "load_records", lambda *a, **kw: pytest.fail("loaded every trace"))
+    settled = gate.settle_reuse(plan, CAND, finished_run(tmp_path, ids, exit_code=0))
+    assert settled.stored_results == 1 and settled.always_rerun_tests == 1
+    assert settled.always_rerun_reasons == {"git-repo": 1}
+    with rs.ResultStore(plan.store) as opened:
+        assert opened.test_ids() == ["t::new"]
+        hits_ = opened.lookup(ids, environment(), lambda kind, path: {"lib": "dir", "later.py": "absent"}[path])
+        assert set(hits_) == {"t::new"}
+        assert opened.lookup(ids, environment(), lambda kind, path: "dir") == {}
+
+
+def test_staged_passes_retain_distinct_digests_after_spilling(tmp_path):
+    first = [(rs.PROBE, "maybe.py", "absent"), (rs.LISTING, "lib", "dir")]
+    second = [(rs.PROBE, "maybe.py", "sha256:aa"), (rs.LISTING, "lib", "dir")]
+    with rs.staged_passes(tmp_path, memory_bytes=1) as batch:
+        batch.add(T1, first)
+        batch.add(T2, second)
+        assert list(batch) == [T1, T2] and len(batch) == 2
+        assert batch[T1] == first
+        batch.add(T1, [])
+        assert batch[T1] == [] and batch[T2] == second
+        batch.discard(T1)
+        assert set(batch) == {T2}
+        with pytest.raises(KeyError):
+            batch[T1]
+    assert not list(tmp_path.iterdir())
+
+
+def test_broken_trace_never_publishes_an_earlier_pass(tmp_path):
+    plan = plan_in(tmp_path)
+    traced(plan.tracer_dir, [T1])
+    (plan.tracer_dir / "second.jsonl").write_text('{"kind":')
+    settled = gate.settle_reuse(plan, CAND, finished_run(tmp_path, [T1], exit_code=0))
+    assert settled.pytest_exit == 0 and not settled.stored_results
+    assert "JSONDecodeError" in settled.store_note
+    with rs.ResultStore(plan.store) as opened:
+        assert not opened.test_ids()
 
 
 def test_meta_round_trips_and_a_missing_name_is_none(tmp_path):

@@ -81,6 +81,7 @@ def age(path: Path, hours: float) -> None:
 def repo(tmp_path, monkeypatch) -> Repo:
     root = tmp_path.resolve() / "world"
     root.mkdir()
+    monkeypatch.chdir(root)
     monkeypatch.setenv("GIT_CONFIG_GLOBAL", "/dev/null")
     monkeypatch.setenv("GIT_CONFIG_NOSYSTEM", "1")
     for who in ("AUTHOR", "COMMITTER"):

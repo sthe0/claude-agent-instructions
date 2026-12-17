@@ -36,7 +36,29 @@ A test that fails once and passes twice is a flake, and no one learns of it from
 
 ## Worker slots
 
+Both slot settings default to `auto`. Each new run checks CPU affinity and the tightest visible CPU quota. Two thirds of available CPUs form the shared pool and one third is the per-run maximum, both rounded down to at least one. With 12 CPUs the limits are 8 and 4, with 6 they are 4 and 2. Positive integers can override either fraction within the available capacity. `python3 scripts/lib/test_slots.py held --json` reports both effective limits and the current holders.
+
 A full run takes up to `test-slots-per-run` worker slots of the machine-wide `test-slots-total` (`scripts/lib/test_slots.py`) before pytest starts, waiting in a queue while other runs hold them, and runs with as many xdist workers as it holds; its timeout starts once it holds them. While it waits it prints the holders' pids every minute; after `test-slots-max-wait-s` (14400 s) it gives up and the run is UNAVAILABLE, naming them. pytest inherits the slot descriptors, so a gate killed mid-run leaves the slots held until its pytest tree exits. The reruns of new failures are serial and take no slot. Every other parallel `pytest` of `scripts/tests` takes slots the same way, so a gate and an interactive run share the limit. pytest runs under `scripts/cap-run.sh`. That script caps the user's machine-wide thread count at its count on entry plus a headroom, so a run started later spends from the headroom of the runs already going. For this reason a run that holds slots gets the per-run headroom (`fanout-cap-extra-tasks`, read from config) once for every full share the slot holders together can run, `ceil(test-slots-total / test-slots-per-run)`; threads grow with workers, and runs that hold no slot are not counted. `python3 scripts/lib/test_slots.py held` shows who holds which slot.
+
+An xdist worker passes one slot to nested pytest and to CPU-heavy mutation pools.
+A standalone pool takes slots from the same queue. Reservations held under an
+older, higher limit still count toward the current budget. To test an older
+checkout, change into it and run
+`python3 /path/to/main/scripts/lib/test_slots.py pytest -- -n auto scripts/tests`.
+The launcher uses the main checkout's budget and runs the older checkout's tests.
+The same launcher backs `scripts/tests/run-midtask-suite.sh`.
+
+For direct pytest in older linked worktrees, install the optional pytest11 plugin
+with `~/.venv/bin/python scripts/lib/install_worktree_limits.py` from the main
+checkout. It builds offline and binds to this Git common directory. It checks
+the worktree backlink and defers to the native hook in current checkouts.
+It only affects new pytest processes using that interpreter and plugin autoload.
+Dedicated clones, already running controllers and older gate launchers that
+reserve their own slots keep their original limits. Use the launcher above
+when plugin autoload is disabled. To disable the bridge for one process set
+`CORE_PYTEST_WORKTREE_LIMITS=off`. To uninstall it run
+`~/.venv/bin/python -m pip uninstall core-worktree-limits`.
+Installing or removing a distribution changes the suite environment fingerprint.
 
 ## Hermetic run
 
@@ -45,6 +67,28 @@ A test that reads the live repository (its refs move with every landing), the ag
 The runner exits 125 when it itself fails (namespaces refused, a mount refused, the command not startable), so the gate reports `the hermetic runner failed before pytest ran` and the run is UNAVAILABLE, not taken for pytest's own exit 2.
 
 **Where the namespaces are unavailable the gate does not stop: it runs unhidden, and says so.** It prints `NOT HERMETIC: <reason>` on stderr when the run starts, writes `hermetic: false` and `hermetic_reason` into the record, and `suite-gate.py run` and `check` end the decision line with `[NOT HERMETIC: <reason>]` (`SUITE: ADMITTED (PASS) [NOT HERMETIC: …]`). Read such a PASS as the weaker, pre-isolation verdict: tests that read the live repository ran against it. `scripts/tests/gate_speedup_control.py hermetic-run` never accepts a non-hermetic run.
+
+## Selected pytest checks in agentctl
+
+For plain file checks in this repository, `record-result` and `verify-final`
+default to `AGENTCTL_SHARED_PYTEST=shadow`. A read-only lookup in the gate store
+predicts passes. The original command still runs. When pytest produces a report,
+`stage_pytest_reuse` and the `pytest_reuse` field of `verify_final_check` record
+counts for collected tests, predictions and discrepancies. A discrepancy creates
+`suite-gate/selected-reuse.blocked` under the common Git directory. Inspect the
+failure before removing that marker. Set the variable to `off` to skip this mechanism.
+
+Opting into `AGENTCTL_SHARED_PYTEST=isolated` runs eligible file checks on the
+clean commit in the gate sandbox with a restricted environment and all slow
+tests enabled. Each worker collects its own current selection, including `-k`
+and parameters. A genuinely empty selection retains exit 5. Only successful
+tests with complete traces can populate `suite-gate/results/checks`. This store
+is separate from the landing gate. Its key includes the execution environment
+and current dependency digests. The same selection on the same commit waits for
+its predecessor, then checks the checkout and store again. A killed holder
+releases the lock. Dirty trees, unavailable isolation, required output files,
+negative controls, compound shell commands and unsupported options take the
+ordinary command path. The gate's serial failure confirmations always run fresh.
 
 ## What is exempt
 

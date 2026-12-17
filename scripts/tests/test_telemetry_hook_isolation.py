@@ -7,7 +7,8 @@ from pathlib import Path
 
 SCRIPTS = Path(__file__).resolve().parent.parent
 FORBIDDEN = ("sqlite3", "lib.telemetry.store")
-RESULT_STORE_MODULES = {"lib/result_store.py"}
+# Both have their own files. Neither may open telemetry_db or be imported by hooks.
+RESULT_STORE_MODULES = {"lib/result_store.py", "lib/telemetry/meter/db.py"}
 # Open OpenCode's own session database read-only: the probe cases to observe what a probe
 # run wrote, `lib/opencode_cost.py` to give the row writers a session's cost, tokens and
 # models. None touches the telemetry record (no `telemetry_db` call, so

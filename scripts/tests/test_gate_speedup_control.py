@@ -934,7 +934,16 @@ def test_a_catalogue_that_dropped_a_rewritten_file_from_its_key_fails_case_b_alo
     assert control.judge_mutation(mutation_outcomes(b={"rerun": []})) == ["b"]
 
 
-def test_the_mutation_scenario_restores_the_key_exclusion_when_it_stops_early(monkeypatch):
+@pytest.fixture
+def small_control_registry(monkeypatch):
+    """The cleanup tests stop before picking any edits. Only the mandate entry is needed."""
+    ck = control.catalogue_key
+    rewritten = frozenset({"scripts/agentctl/mandate.py"})
+    subject = ck.Subject(control.MUTATION_ONLY, (), rewritten, (), rewritten=rewritten)
+    monkeypatch.setattr(ck, "load", lambda *_args: ck.Registry((subject,)))
+
+
+def test_the_mutation_scenario_restores_the_key_exclusion_when_it_stops_early(monkeypatch, small_control_registry):
     class Failing:
         def __init__(self, *_a):
             pass
@@ -954,7 +963,9 @@ def test_the_mutation_scenario_restores_the_key_exclusion_when_it_stops_early(mo
     assert os.environ[control.catalogue_key.EXCLUDE_ENV] == "scripts/kept.py"
 
 
-def test_the_mutation_drop_control_without_a_warm_store_saves_its_own_copy_and_removes_it(monkeypatch):
+def test_the_mutation_drop_control_without_a_warm_store_saves_its_own_copy_and_removes_it(
+    monkeypatch, small_control_registry,
+):
     saved = []
 
     class FakeExperiment:

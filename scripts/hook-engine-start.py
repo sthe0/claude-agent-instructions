@@ -290,6 +290,14 @@ def main(argv: list[str] | None = None) -> int:
         # still nudge on an empty prompt? No — nothing to steer; stay silent.
         return 0
 
+    # A long-lived session can outlast the collector after host memory pressure.
+    # No prompt or session data enters the profile-wide liveness check.
+    try:
+        from lib.telemetry.meter.wake import ensure_running
+        ensure_running(automatic=True)
+    except Exception:
+        pass
+
     # Engine is the default control path: if no session exists yet, create one now
     # (idempotent, best-effort) so the agent never has to remember `agentctl start`.
     if session_id and _load_state(session_id) is None:

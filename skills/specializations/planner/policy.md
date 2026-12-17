@@ -66,6 +66,23 @@ To achieve a PR task that the user can accept without a replan per review round:
 
 ## Verify-final check shape
 
+For a deterministic, targeted command, complete the `submit-plan` draft before approval.
+List the test files, implementation, imports, fixtures, configuration and data it reads.
+For example, a final check of the argv reader can use the following fields when its
+imports and fixtures read only these paths.
+
+```toml
+[[final_check]]
+command = "python3 -m pytest -q scripts/tests/test_argv_text.py"
+verify_reads = ["scripts/tests/test_argv_text.py", "scripts/tests/conftest.py", "scripts/tests/slow_tests.toml", "scripts/agentctl/**", "scripts/lib/**", "scripts/tests/*.py", "config.md"]
+cacheable = true
+```
+
+Use the same `verify_reads` field on a stage. Leave the declaration out when inputs are
+uncertain or depend on Git history, live services, credentials or time. Keep final checks
+that observe those resources uncached. Review any data files under `docs/` and
+`memory-global/` as well as Markdown.
+
 *Difficulty removed:* each whole-suite check re-runs at `verify-final` after any commit, so a plan with several of them multiplies the slowest step of the gate, and a docs-only commit still costs the full suite.
 
 - Declare `verify_reads` (`scripts/agentctl/README.md` § Check venue) only on a **targeted** check, one that runs named tests or a named script and reads neither git history nor any `docs/` or `memory-global/` Markdown beyond what it declares (the engine cannot see such a read, and a narrowed hit would then miss the change); `[]` is a valid declaration. The engine then serves it from an earlier green when the only changes since are `.md` files under `docs/` or `memory-global/` that the check neither declares nor names in its command.
@@ -141,6 +158,8 @@ A measurable stage's `verify_command` is trusted only after being shown it CAN f
 - **`negative_control_waiver`** — a non-empty reason a control genuinely cannot be built (e.g. the check has no discoverable known-bad input, or running one would be destructive). A waiver is logged, never silently accepted without a reason string.
 
 `submission.py` refuses a substantive plan's measurable/shell stage that has neither field; landed checks, `acceptance_review` stages and `[[final_check]]` entries are exempt (their own control shape differs — a landed check's exit contract is engine-synthesized, not author-written). Author the control alongside the positive `verify_command`, not as an afterthought once the stage otherwise looks done — a control invented late tends to reuse the same faulty assumption the positive check already carries. Detail on the engine mechanics (when it runs, what a non-discriminating control does to the stage): `scripts/agentctl/README.md` § Negative controls.
+
+**Hand-run the control on the delivered tree, before `record-result`.** For a stage whose control feeds bad input to code this order itself delivers — a mutant of the delivered head, a fixture provocation — the stage's `procedure` includes running `negative_control` once the delivered tree exists, and the stage result records the observed exit. The run is what catches the two authoring failures inspection misses: **pass-semantics** (a command that exits 0 when the check behaves correctly — it demonstrates the guards refuse, then reports that as success, so it can never go red) and **accidental non-zero** (a `-k` filter matching nothing — pytest exit 5 — reads as discrimination while exercising no input at all). *Difficulty removed:* all four controls of the telemetry-store-bloat-fix plan carried exactly these defects past the author, both pair reviews and the whole-plan review; the engine caught them only at `record-result`, after the stage's full verify had already run, and the correction cost a full difficulty cycle plus a plan revision (2026-12-16).
 
 A stage whose done criterion is a repo-wide green gate (a joint battery, a full suite) owes its plan review the **consumer enumeration of every contract the stage introduces**: a full-suite baseline run on the base revision, or an inventory of the touched contract's call sites. The gate counts only the consumers it runs, so a reviewer who has not seen the enumeration cannot tell a green gate from a narrowed one and cannot attest the stage on it — a green verdict over a consumer set the reviewer never saw attests only what was run. The stage's plan carries the enumeration (or a pointer to it) as review material, and the review brief names where it lives.
 

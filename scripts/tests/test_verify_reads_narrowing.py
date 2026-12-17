@@ -268,6 +268,53 @@ def test_no_declaration_keeps_the_stage_two_reason(store):
     assert second.bash_calls == [CMD]
 
 
+TARGET = "scripts/tests/test_argv_text.py"
+PYTEST = "python3 -m pytest -q " + TARGET
+
+
+def test_data_changes_must_match_an_executed_shadow_before_explicit_opt_in(store, kind, monkeypatch):
+    monkeypatch.delenv(check_cache.DATA_ENV, raising=False)
+    sid = "data-" + kind
+    second, cid = _scenario(store, sid, kind, PYTEST, [TARGET], diffs=_docs_change("docs/table.json"))
+    assert second.bash_calls.count(PYTEST) == 1
+    assert _last_run(store, sid)[cid][1].startswith(check_cache.DATA_SHADOW)
+    monkeypatch.setenv(check_cache.DATA_ENV, "verified")
+    _again(store, sid)
+    third = _Runner("C", diffs={(_tree(B), _tree("C")): ["docs/table.json"]})
+    _verify(store, sid, third)
+    assert PYTEST not in third.bash_calls
+    assert _last_run(store, sid)[cid][1].startswith(check_cache.DATA_HIT)
+    # A derived green is revoked on rollback, even on exactly that tree.
+    monkeypatch.setenv(check_cache.DATA_ENV, "off")
+    _again(store, sid)
+    fourth = _Runner("C", diffs={(_tree(B), _tree("C")): ["docs/table.json"]})
+    _verify(store, sid, fourth)
+    assert fourth.bash_calls.count(PYTEST) == 1
+
+
+def test_a_failed_data_prediction_keeps_the_check_red_and_blocks_promotion(store, monkeypatch):
+    monkeypatch.setenv(check_cache.DATA_ENV, "verified")
+    sid = "data-red"
+    second, cid = _scenario(store, sid, "stage", PYTEST, [TARGET], diffs=_docs_change("docs/table.json"),
+                            exits={PYTEST: 1})
+    assert second.bash_calls == [PYTEST]
+    assert _last_run(store, sid)[cid][1].startswith(check_cache.DATA_SHADOW)
+    state = store.load(sid)
+    assert check_cache.verified_data_rules(state.history) is None
+    assert [r["outcome"] for r in state.history if r["event"] == "verify_final_run"][-1] == "failed"
+
+
+@pytest.mark.parametrize("reads,changed", [
+    ([], "docs/x.json"), ([TARGET], "scripts/a.py"), ([TARGET], "docs/../x.json"),
+    ([TARGET, "docs/*"], "docs/x.json"), (["other.py"], "docs/x.json"),
+])
+def test_data_trials_cannot_relax_existing_guards(store, monkeypatch, reads, changed):
+    monkeypatch.setenv(check_cache.DATA_ENV, "verified")
+    second, cid = _scenario(store, "data-scope", "stage", PYTEST, reads, diffs=_docs_change(changed))
+    assert second.bash_calls == [PYTEST]
+    assert not _last_run(store, "data-scope")[cid][1].startswith(check_cache.DATA_SHADOW)
+
+
 @pytest.mark.parametrize("changed", [
     ["scripts/agentctl/cli.py"],
     ["tests/unit/test_a.py"],
@@ -631,6 +678,26 @@ def test_plan_loader_defaults_to_no_declaration():
     doc = parse_plan(_plan(final_extra={}))
     assert doc.stages[0].criterion.verify_reads is None
     assert doc.meta.final_check[0].verify_reads is None
+
+
+def test_draft_inputs_round_trip_as_toml_without_altering_the_plan():
+    import tomllib
+    from agentctl.plan import check_input_suggestions
+    doc = parse_plan(_plan({"verify_command": PYTEST}, {"command": PYTEST + " -k plain"}))
+    suggestions = check_input_suggestions(doc.stages, doc.meta.final_check)
+    stage, final = [tomllib.loads(w.split("\n", 1)[1]) for w in suggestions]
+    assert "cacheable" not in stage and final["cacheable"] is True
+    assert {TARGET, "scripts/tests/conftest.py", "config.md"} <= set(stage["verify_reads"])
+    assert doc.stages[0].criterion.verify_reads is None and not doc.meta.final_check[0].cacheable
+    declared = parse_plan(_plan({"verify_command": PYTEST, **stage}, {"command": PYTEST, **final}))
+    assert not check_input_suggestions(declared.stages, declared.meta.final_check)
+
+
+@pytest.mark.parametrize("command", ["pytest scripts/tests", PYTEST + " && echo done", "git log", PYTEST + " --lf"])
+def test_dynamic_and_whole_suite_checks_get_no_draft_inputs(command):
+    from agentctl.plan import check_input_suggestions
+    doc = parse_plan(_plan({"verify_command": command}, {"command": command}))
+    assert not check_input_suggestions(doc.stages, doc.meta.final_check)
 
 
 @pytest.mark.parametrize("bad", ["docs/a.md", [1], [""], ["/etc/x"], ["../x"], ["docs/../x"], None])

@@ -220,6 +220,33 @@ def test_a_killed_holder_frees_its_slots_without_any_cleanup(holders, slot_dir):
         assert holder.wait_s < 1.0
 
 
+def test_smaller_budget_counts_busy_slots_above_its_own_range(slot_dir):
+    with test_slots.acquire(4, limits=limits(slot_dir)) as low:
+        with test_slots.acquire(4, limits=limits(slot_dir)):
+            low.release()
+            assert not test_slots._fits(slot_dir, total=4, want=1)
+            assert test_slots._fits(slot_dir, total=6, want=2)
+    with test_slots.acquire(2, limits=limits(slot_dir, 4, 2)) as holder:
+        assert holder.count == 2
+
+
+def test_launcher_limits_old_checkouts_without_their_own_conftest(slot_dir, tmp_path, monkeypatch):
+    pytest.importorskip("xdist")
+    monkeypatch.delenv("PYTEST_XDIST_WORKER", raising=False)
+    monkeypatch.delenv("PYTEST_XDIST_WORKER_COUNT", raising=False)
+    monkeypatch.delenv("PYTEST_DISABLE_PLUGIN_AUTOLOAD", raising=False)
+    project = tmp_path / "old"
+    project.mkdir()
+    (project / "test_old.py").write_text(
+        "import os\ndef test_count():\n"
+        "    assert os.environ['PYTEST_XDIST_WORKER_COUNT'] == os.environ['CORE_TEST_SLOTS_HELD']\n")
+    proc = subprocess.run(
+        [sys.executable, str(SCRIPTS_DIR / "lib/test_slots.py"), "pytest", "--", "-q", "-n", "8", "--maxprocesses", "2",
+         "-p", "no:cacheprovider", "test_old.py"], cwd=project, capture_output=True, text=True, timeout=120)
+    assert proc.returncode == 0 and "1 passed" in proc.stdout, proc.stdout + proc.stderr
+    assert not test_slots.held(slot_dir)
+
+
 def test_a_run_under_the_held_marker_takes_nothing(slot_dir, monkeypatch):
     monkeypatch.setenv(test_slots.HELD_ENV, "3")
     holder = test_slots.acquire(4, limits=limits(slot_dir))
@@ -321,18 +348,87 @@ def test_the_slot_dir_must_be_a_directory_of_this_user(tmp_path, monkeypatch):
         test_slots.acquire(1, limits=limits(link))
 
 
-def test_the_config_rows_equal_the_code_defaults(monkeypatch):
+@pytest.mark.parametrize("cpus, total, per_run", [(1, 1, 1), (2, 1, 1), (4, 2, 1), (6, 4, 2),
+                                                 (8, 5, 2), (12, 8, 4), (24, 16, 8)])
+def test_auto_slots_follow_available_cpus(monkeypatch, tmp_path, cpus, total, per_run):
     monkeypatch.delenv(test_slots.DIR_ENV, raising=False)
+    monkeypatch.setattr(test_slots, "available_cpus", lambda: cpus)
     configured = test_slots.configured()
-    assert (configured.total, configured.per_run) == (test_slots.DEFAULT_TOTAL, test_slots.DEFAULT_PER_RUN) == (12, 12)
+    assert (configured.total, configured.per_run) == (total, per_run)
+    assert configured == test_slots.configured(tmp_path / "missing.md")
     assert configured.directory == Path(f"/tmp/core-test-slots-{os.getuid()}")
 
 
-def test_the_dir_override_and_bad_rows(tmp_path):
+def test_affinity_and_quota_are_checked_again_for_each_run(monkeypatch):
+    monkeypatch.setattr(os, "process_cpu_count", lambda: 24, raising=False)
+    monkeypatch.setattr(os, "sched_getaffinity", lambda pid: set(range(12)), raising=False)
+    monkeypatch.setattr(test_slots, "_cgroup_cpus", lambda: None)
+    assert test_slots.configured().per_run == 4
+    monkeypatch.setattr(test_slots, "_cgroup_cpus", lambda: 6)
+    assert test_slots.configured().per_run == 2
+    monkeypatch.setattr(os, "sched_getaffinity", lambda pid: {0}, raising=False)
+    assert test_slots.configured().total == 1
+
+
+def test_cgroup_v2_reads_the_tightest_ancestor_and_floors_fractional_cpus(tmp_path):
+    mount = tmp_path / "unified"
+    group = mount / "parent" / "leaf"
+    group.mkdir(parents=True)
+    (tmp_path / "cgroup").write_text("0::/parent/leaf\n")
+    (tmp_path / "mountinfo").write_text(f"1 0 0:1 / {mount} ro - cgroup2 cgroup rw\n")
+    (mount / "cpu.max").write_text("500000 100000")
+    (group.parent / "cpu.max").write_text("275000 100000")
+    (group / "cpu.max").write_text("max 100000")
+    assert test_slots._cgroup_cpus(tmp_path) == 2
+    (group / "cpu.max").write_text("50000 100000")
+    assert test_slots._cgroup_cpus(tmp_path) == 1
+    (group / "cpu.max").write_text("malformed")
+    (group.parent / "cpu.max").write_text("0 0")
+    assert test_slots._cgroup_cpus(tmp_path) == 5
+
+
+def test_cgroup_v1_respects_the_mounted_subtree_and_unlimited_quota(tmp_path):
+    mount = tmp_path / "cpu,cpuacct"
+    leaf = mount / "leaf"
+    leaf.mkdir(parents=True)
+    (tmp_path / "cgroup").write_text("8:cpu,cpuacct:/host/leaf\n0::/user.slice\n")
+    (tmp_path / "mountinfo").write_text(f"1 0 0:1 /host {mount} ro - cgroup cgroup rw,cpu,cpuacct\n")
+    (leaf / "cpu.cfs_quota_us").write_text("-1")
+    (leaf / "cpu.cfs_period_us").write_text("100000")
+    assert test_slots._cgroup_cpus(tmp_path) is None
+    (mount / "cpu.cfs_quota_us").write_text("600000")
+    (mount / "cpu.cfs_period_us").write_text("100000")
+    assert test_slots._cgroup_cpus(tmp_path) == 6
+    (tmp_path / "cgroup").write_text("8:cpu,cpuacct:/\n")
+    assert test_slots._cgroup_cpus(tmp_path) == 6
+
+
+def test_unknown_cpu_count_and_missing_proc_still_allow_one_worker(tmp_path, monkeypatch):
+    assert test_slots._cgroup_cpus(tmp_path) is None
+    monkeypatch.setattr(test_slots, "_cgroup_cpus", lambda: None)
+    monkeypatch.setattr(os, "cpu_count", lambda: None)
+    monkeypatch.delattr(os, "process_cpu_count", raising=False)
+    monkeypatch.delattr(os, "sched_getaffinity", raising=False)
+    assert test_slots.available_cpus() == 1
+
+
+def test_explicit_limits_are_bounded_by_available_cpus_and_total(tmp_path, monkeypatch):
+    config = tmp_path / "config.md"
+    config.write_text("| `test-slots-total` | `5` |\n| `test-slots-per-run` | `7` |\n")
+    monkeypatch.setattr(test_slots, "available_cpus", lambda: 12)
+    limits = test_slots.configured(config)
+    assert (limits.total, limits.per_run) == (5, 5)
+    monkeypatch.setattr(test_slots, "available_cpus", lambda: 2)
+    limits = test_slots.configured(config)
+    assert (limits.total, limits.per_run) == (2, 2)
+
+
+def test_the_dir_override_and_bad_rows(tmp_path, monkeypatch):
+    monkeypatch.setattr(test_slots, "available_cpus", lambda: 12)
     config = tmp_path / "config.md"
     config.write_text("| `test-slots-total` | `x` |\n| `test-slots-per-run` | `2` |\n"
                       "| `test-slots-dir` | `/tmp/s-<uid>` |\n", encoding="utf-8")
-    assert test_slots.configured(config, env={}) == test_slots.Limits(test_slots.DEFAULT_TOTAL, 2, Path(f"/tmp/s-{os.getuid()}"))
+    assert test_slots.configured(config, env={}) == test_slots.Limits(8, 2, Path(f"/tmp/s-{os.getuid()}"))
     assert test_slots.configured(config, env={test_slots.DIR_ENV: str(tmp_path)}).directory == tmp_path
 
 
@@ -357,7 +453,7 @@ class ExplicitConfig:
 
 def test_an_explicit_n_above_the_share_runs_with_the_per_run_share(slot_dir, monkeypatch):
     monkeypatch.delenv("PYTEST_XDIST_WORKER", raising=False)
-    share = test_slots.DEFAULT_PER_RUN
+    share = test_slots.configured().per_run
     config = ExplicitConfig(share + 4)
     _xdist_auto.pytest_configure(config)
     assert config.option.numprocesses == share and config.option.tx == ["popen"] * share
@@ -376,6 +472,44 @@ def test_a_parallel_run_that_waits_past_the_limit_stops_with_a_usage_error(slot_
     monkeypatch.setattr(test_slots, "acquire", expired)
     with pytest.raises(pytest.UsageError, match="held by pid 4242"):
         _xdist_auto.pytest_configure(ExplicitConfig(12))
+
+
+@pytest.mark.parametrize("workers, maximum, expected", [(6, None, 2), (12, 2, 2), (3, None, 1)])
+def test_nested_explicit_run_respects_its_own_cpus_and_maxprocesses(slot_dir, monkeypatch, workers, maximum, expected):
+    monkeypatch.delenv("PYTEST_XDIST_WORKER", raising=False)
+    monkeypatch.setattr(test_slots, "available_cpus", lambda: workers)
+    monkeypatch.setenv(test_slots.HELD_ENV, "8")
+    config = ExplicitConfig(24)
+    config.option.maxprocesses = maximum
+    config.pluginmanager.hasplugin = lambda name: name == "xdist.plugin"
+    _xdist_auto.pytest_configure(config)
+    assert config.option.numprocesses == expected and config.option.tx == ["popen"] * expected
+    assert not slot_dir.exists() and not config.cleanups
+
+
+def test_nested_pytest_cannot_multiply_a_worker_reservation(slot_dir, monkeypatch):
+    monkeypatch.setenv("PYTEST_XDIST_WORKER", "gw2")
+    monkeypatch.setenv(test_slots.HELD_ENV, "4")
+    worker = ExplicitConfig(0)
+    worker.workerinput = {}
+    _xdist_auto.pytest_configure(worker)
+    assert os.environ[test_slots.HELD_ENV] == "1"
+    nested = ExplicitConfig(9)
+    _xdist_auto.pytest_configure(nested)
+    assert nested.option.numprocesses == 1 and nested.option.tx == ["popen"]
+    with test_slots.pool_workers(6) as count:
+        assert count == 1
+    assert not slot_dir.exists()
+
+
+def test_cpu_pool_uses_the_same_queue_and_releases_on_error(slot_dir, monkeypatch):
+    monkeypatch.delenv("PYTEST_XDIST_WORKER", raising=False)
+    monkeypatch.setattr(test_slots, "available_cpus", lambda: 6)
+    with pytest.raises(RuntimeError):
+        with test_slots.pool_workers(6) as count:
+            assert count == len(test_slots.held(slot_dir)) == 2
+            raise RuntimeError()
+    assert not test_slots.held(slot_dir)
 
 
 def test_a_serial_run_takes_no_slot(slot_dir, monkeypatch):

@@ -168,6 +168,7 @@ class World:
 
 
 def build_world(tmp_path, monkeypatch, with_gate=True):
+    monkeypatch.chdir(tmp_path)
     for name in ("GIT_DIR", "GIT_WORK_TREE", "GIT_INDEX_FILE", "GIT_COMMON_DIR"):
         monkeypatch.delenv(name, raising=False)
     monkeypatch.setenv("HOME", str(tmp_path))
@@ -776,6 +777,38 @@ def test_the_lock_serialises_concurrent_holders(tmp_path):
     assert got.is_set()
 
 
+def test_waiter_sees_green_published_under_candidate_lock(world, monkeypatch):
+    from concurrent.futures import ThreadPoolExecutor
+
+    cand = world.code_commit()
+    runner = FakeRunner({cand: ()})
+    entering = threading.Event()
+    publish = threading.Event()
+    writing = shared.write_record
+
+    def paused(*args, **kwargs):
+        entering.set()
+        assert publish.wait(10)
+        return writing(*args, **kwargs)
+
+    monkeypatch.setattr(shared, "write_record", paused)
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        first = pool.submit(world.run, runner, cand, reuse=True)
+        assert entering.wait(10)
+        second = pool.submit(world.run, runner, cand, reuse=True)
+        try:
+            import fcntl
+            lock = shared.record_path(world.common, gate.RECORD_DIR, cand).with_suffix(".lock")
+            with lock.open("a+") as stream, pytest.raises(BlockingIOError):
+                fcntl.flock(stream, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        finally:
+            publish.set()
+        assert first.result().record == second.result().record
+    assert runner.shas() == [cand]
+    world.run(runner, cand, reuse=False, reuse_results=False)
+    assert runner.shas() == [cand, cand]
+
+
 # ── admission: binding, status, waiver ────────────────────────────────────
 
 def test_a_pass_record_bound_to_candidate_and_tip_is_admitted():
@@ -1292,7 +1325,7 @@ def test_a_full_run_holds_its_slots_while_pytest_runs_and_tells_pytest_how_many(
     root = tmp_path / "root"
     root.mkdir()
     run = gate.default_runner(tmp_path, SHA_A, root, select=(), timeout_s=50)
-    want = min(os.cpu_count() or 1, test_slots.DEFAULT_PER_RUN)
+    want = test_slots.configured().per_run
     (during,) = seen
     assert len(during["held"]) == want and {pid for _, pid in during["held"]} == {os.getpid()}
     held_keys = sorted(test_slots._file_key(os.stat(_slot_dir() / slot)) for slot, _ in during["held"])
@@ -1312,7 +1345,7 @@ def test_the_timeout_starts_after_the_wait_for_slots(tmp_path, monkeypatch):
 
     limits = test_slots.configured()
     blockers = [test_slots.acquire(limits.per_run, limits=limits) for _ in range(limits.total // limits.per_run)]
-    assert len(test_slots.held(limits.directory)) == limits.total
+    assert 0 <= limits.total - len(test_slots.held(limits.directory)) < limits.per_run
     freed = []
 
     def free_later():

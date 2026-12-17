@@ -19,6 +19,34 @@ applies the spool to a SQLite record exactly once.
 | `tokens.py` | Token accounting. A collector reads root, spawned-child and subagent transcripts and the judge ledger incrementally. Each file keeps its own offset under consumer `tokens`, and the offset commits in the same transaction as the rows. The collector writes one `token_usage` row per message id across the record: the winning line is the earliest timestamp, then the original before a copy, then the earliest session start, path and offset. Each row carries its task (null with no open epoch), role, phase, model and four counts. It also writes `context_births` (spawn, compaction, resume; content-based ids), compaction pre/post sizes, `judge_usage`, and one `standing_surface` row per origin and canonical HEAD (UTF-8 bytes of the always-loaded files plus SessionStart hook output). `sync` and `import` call it. `check-tokens` checks a task's conservation and the imported coverage. |
 | `substrate.py` | Substrate adequacy for `improvement-scan.py substrate`: the severity mass of difficulties per functional place, attributed through the registry and rolled up through `part_of`, plus the calibration walk. Reads only through `report.tasks()` / `report.difficulties()`; writes nothing. |
 
+**Incremental accounting.** `python3 scripts/telemetry.py meter init` establishes a
+separate position for each existing file at its observed size. Repeating it preserves
+the positions. `meter collect` reads new complete lines of working-profile transcripts,
+subagents, dispatch costs, judge usage and gate and decision ledgers. `meter status`
+shows the last passes, their CPU and elapsed seconds, peak RSS and remaining work.
+The private `telemetry/meter/meter.sqlite` holds identifiers, timing and counters.
+It uses no transcript bodies and does not change archive offsets. The default limits
+are 3 CPU seconds, 30 elapsed seconds and 16 MiB of input per pass. New and recently
+active files are checked first. One of twelve cold shards is checked each pass.
+
+Run `python3 scripts/telemetry.py meter report --hours 24 --limit 30` to see spend
+by task, model, route, phase and role, plus wait, execution, peak memory and test
+reuse by operation. Task and phase lookups use the event time so a delayed opening
+can resolve earlier imports. The report separates client amounts from token estimates.
+A priced dispatch already covers its child. A dispatch with a single recorded model
+contributes its amount to that model. A multi-model total stays in the unknown group
+because the ledger gives no breakdown. OpenCode root figures come from its own
+quality row. A proxied call in a Claude transcript is counted there once. Standalone
+sessions outside this profile are outside this meter. A missing tariff leaves USD
+unknown. Supply model-specific rates in `opencode-prices.toml` under the profile
+using the fields `input_per_mtok`, `output_per_mtok`, `cache_read_per_mtok` and
+`cache_write_per_mtok`. Rates are resolved when the report runs.
+
+CPU seconds of an engine command include the children it waited for. Its individual
+checks and suites can overlap with this total. Process and child RSS are separate
+high-water marks. Reused test seconds measure historical work, which may have run
+in parallel. The gate's measured queue wait stays separate from execution time.
+
 **Mechanism registry** (`tables/registry.toml`). One entry per mechanism that emits an event: every hook of
 `install-reminder-hooks.sh`, every engine gate, one `judge:<name>` per `judge_ledger.JUDGE_NAMES` (with
 `calling_modules`), every `agentctl` command, the spawner, the landing events, the pre-commit hook and the four
@@ -64,11 +92,15 @@ the modes that cannot be counted per session are named in `uncounted_modes`.
 **Rebuild and prune.** `telemetry.py rebuild [--transcripts]` moves a corrupt record aside as
 `<name>.corrupt-<stamp>`, builds a new one that keeps the origin from the `.origin` side file,
 replays every spool and re-imports the sources, and lists the sessions whose live-only events
-did not come back (`rebuilt_sessions`). `telemetry.py prune [--retention-days N]` (default
-`telemetry-prune-retention-days` in `config.md`) deletes sync and decision rows past the
-window; task and session aggregates stay, and the first commit and trigger rows that bound a
-kept latency interval, and the `sync.deferred` row of a spool still holding unreplayed bytes,
-are kept.
+did not come back (`rebuilt_sessions`). `telemetry.py prune [--retention-days N]` deletes the
+retention-expired rows of every kind: per-kind windows from `telemetry-prune-kind-days` in
+`config.md`, the `telemetry-prune-retention-days` default for the kinds the map does not list
+(those are reported as `unmapped_kinds` in the result, never silently kept forever). The delete
+runs as bounded SQL batches whose `kind = ? AND time < ?` predicate the `events_kind_time` index
+serves, one batch per write transaction, so a sync can take the store's write lock between
+batches; the result reports the removed count per kind. Task and session aggregates stay, and
+the first commit and trigger rows that bound a kept latency interval, and the `sync.deferred`
+row of a spool still holding unreplayed bytes, are kept.
 
 A spool is removed only when its session has ended and the spool is fully replayed, and both
 are re-read under the spool's lock (`sync.prune_spool`). An unreplayed byte count is taken
@@ -107,8 +139,8 @@ reported on its `sync.end`) judges the work a sync does inside the lock, never t
 before it. Since PR 12 the checkpoint pass is out of that work entirely: every writable
 connection sets `PRAGMA wal_autocheckpoint` to `store.WAL_AUTOCHECKPOINT_PAGES` (0 — the
 in-COMMIT pass is off, and the pragma carries the constant, so no connection falls back to
-SQLite's default), and the checkpoint runner (`store.CheckpointRunner`, started by every
-sync and retry) runs `PRAGMA wal_checkpoint(PASSIVE)` on a connection of its own, outside
+SQLite's default), and the checkpoint runner (`store.CheckpointRunner`, started by each
+manual sync) runs `PRAGMA wal_checkpoint(PASSIVE)` on a connection of its own, outside
 every write transaction, at least once per `store.CHECKPOINT_PERIOD_S` (10 s since PR 13)
 while a sync runs and once more when it stops — so a pass cannot stretch a hold at the lock
 level, and the WAL is still bounded: the backlog a sync's writes leave is copied into the
@@ -137,6 +169,21 @@ newer than that origin's last merged one; a row of unresolved origin is only ins
 twice into a new record under D and exits 1 on a count mismatch, a row added by the second merge
 or a text row; it refuses when D's disk has less than three times the record's size free, and
 writes nothing outside D. On a multi-GB record it takes about as much disk and time as two merges.
+
+**Explicit archive import.** When archive recording is enabled, commands append to their
+own spool and `SessionEnd` writes its marker. Run `python3 scripts/telemetry.py sync` to
+import pending events and refresh archive reports. A single import holds the archive lock.
+The optional `--session` prioritizes that session in the full scan. The `--budget` option
+bounds in-process retry waits. Remaining work stays in the spool for the next invocation.
+`AGENTCTL_TELEMETRY=off` disables emission to these spools. The [resource meter](meter/README.md)
+has a separate opt-in and its own counters.
+
+`check-events` reads each matching gate from the independent gate log. On first
+use with a large file it builds a compact block index in `gate-offsets-v1` beside
+the archive. Later checks extend it when new lines arrive. A replaced or truncated
+file, changed boundary fingerprints or a damaged cache invalidate the positions.
+This assumes append-only logs. For an in-place edit to the middle of a log followed
+by an append, remove the disposable index to force a fresh scan.
 
 **Run it.** `python3 scripts/telemetry.py sync --session <id> [--budget S]`,
 `python3 scripts/telemetry.py path`,

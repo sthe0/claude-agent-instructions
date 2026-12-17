@@ -39,6 +39,7 @@ Pointers to the leaves that govern how the root coordinator reasons, plans, dele
 - [Own research precedes escalation](../own-research-precedes-escalation.md) — spend the cheap channels already held (memory, repo, docs/web, MCP, a domain-expert subagent) before a question reaches the user, at every moment a question arises, not only at plan approval; scope by kind (knowledge vs decision/permission/preference).
 - [Effect, not executor, classifies Substantive](../effect-not-executor-classifies-substantive.md) — a task is Substantive whenever its effect is external/irreversible, even when the agent only delivers commands/config for the user to run rather than executing them itself.
 - [Unanswered question survives the turn](../unanswered-question-survives-turn.md) — a user reply's embedded question, or an AskUserQuestion that timed out after answer content was already written mid-turn, must be restated and re-asked at the next gate rather than silently dropped.
+- [Technical grant is not social authorization](../technical-grant-not-social-authorization.md) — an IDM/ACL/dictionaries grant authorizes the API call, not the act; a mutation of an owner-visible shared object under the user's login (e.g. a platform registry owned by a third-party robot) needs the owners identified and the change routed through the user first, even when the API accepts it silently (benchmark-platform registry incident, 2026-12-16).
 
 ## Reasoning and engineering practices
 

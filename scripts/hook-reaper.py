@@ -23,6 +23,8 @@ and the project's .claude/reapers. Contract, flags and layers: docs/operations/r
 """
 from __future__ import annotations
 
+import os
+import subprocess
 import sys
 from pathlib import Path
 
@@ -31,5 +33,22 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 from lib import hook_telemetry  # noqa: E402
 from reaper.runner import main  # noqa: E402
 
+
+def _lower_priority() -> None:
+    """Keep automatic cleanup behind interactive work, including any tools it starts."""
+    try:
+        if os.getpriority(os.PRIO_PROCESS, 0) < 10:
+            os.setpriority(os.PRIO_PROCESS, 0, 10)
+    except (AttributeError, OSError):
+        pass
+    try:
+        subprocess.run(["/usr/bin/ionice", "-c", "2", "-n", "7", "-p", str(os.getpid())],
+                       timeout=2, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    except (OSError, subprocess.TimeoutExpired):
+        pass
+
+
 if __name__ == "__main__":
+    if sys.argv[1:] in (["--on-pressure"], ["--upkeep-only", "--no-wait"]):
+        _lower_priority()
     sys.exit(hook_telemetry.run(main, mechanism="hook-reaper"))

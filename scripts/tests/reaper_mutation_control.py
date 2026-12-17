@@ -446,7 +446,7 @@ CATALOGUE: "dict[str, Mutant]" = {
     ),
     "pressure-cooldown": Mutant(
         RUNNER,
-        "elapsed = ignore_cooldown or prev is None or (ctx.now - prev) >= PRESSURE_COOLDOWN_MIN * 60.0",
+        "elapsed = ignore_cooldown or prev is None or (ctx.now - prev) >= delay",
         "elapsed = True",
         _ids(T_PRESSURE, "test_cooldown_not_elapsed_is_not_due",
              "test_a_second_pass_inside_the_cooldown_does_not_run"),
