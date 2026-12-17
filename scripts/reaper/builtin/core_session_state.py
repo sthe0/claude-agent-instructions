@@ -37,7 +37,9 @@ The two store roots are the pressure paths (`runner --on-pressure`): a pressure 
 reaper due before its throttle, under the same rules.
 
 `summary()` prints one `store=` line per existing store (removable, kept and untied counts and
-bytes) and one `reason=` line per keep reason; the reason counts add up to the stores' kept counts.
+bytes) and one `reason=` line per keep reason. An ordinary pressure scan skips size-only
+walks of entries the session evidence already protects. The summary and kept snapshot
+flag those entries as unmeasured. Explicit and critical scans still measure them.
 """
 from __future__ import annotations
 
@@ -77,6 +79,7 @@ REASONS = (
     liveness.OS_ERROR, OPT_IN_OFF,
 )
 UNTIED_TAG = "tied=0"
+UNMEASURED = "size not measured"
 
 
 @dataclasses.dataclass(frozen=True)
@@ -158,7 +161,11 @@ def _read_state(path: Path) -> "dict | None":
         data = json.loads(path.read_text(encoding="utf-8"))
     except (OSError, ValueError):
         return None
-    return data if isinstance(data, dict) else None
+    if not isinstance(data, dict):
+        return None
+    # Keep only the fields needed for lineage and activity. Holding the full
+    # histories of thousands of sessions defeats the purpose of the sweep.
+    return {key: data[key] for key in ("node", "parent_link", "effort_child_runs") if key in data}
 
 
 def _read_states(state_dir: Path) -> "dict[str, dict | None]":
@@ -299,6 +306,8 @@ def _judge(path: str, store: Store, ctx: ReapContext, world: World) -> "tuple[li
     tied = name in world.states
 
     def keep(slug: str, detail: str) -> "tuple[liveness.Judgment, bool]":
+        if not ctx.dry_run and (not ctx.due or ctx.routine_pressure_free_percent is not None):
+            return liveness.Judgment(KEEP, slug, f"{detail} ({UNMEASURED})"), tied
         return liveness.Judgment(KEEP, slug, detail, _size(path, store)), tied
 
     if world.retention_problem or world.retention_days is None:
@@ -363,6 +372,11 @@ def remove(path: str, ctx: ReapContext) -> bool:
     return True
 
 
+def snapshot_extra(verdicts: "list[Verdict]") -> dict:
+    count = sum(v.action == KEEP and v.reason.endswith(f"({UNMEASURED})") for v in verdicts)
+    return {"kept_unmeasured": count} if count else {}
+
+
 def summary(verdicts: "list[Verdict]") -> str:
     stores = [s.base for s in _stores()]
     counts = {
@@ -391,4 +405,6 @@ def summary(verdicts: "list[Verdict]") -> str:
         for base, c in counts.items()
     ]
     lines.extend(f"{NAME} reason={slug} count={n} bytes={b}" for slug, (n, b) in reasons.items() if n)
+    for key, value in snapshot_extra(verdicts).items():
+        lines.append(f"{NAME} {key}={value}")
     return "\n".join(lines)

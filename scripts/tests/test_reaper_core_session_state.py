@@ -458,6 +458,38 @@ def test_the_pressure_paths_are_the_existing_store_roots(world):
     assert css.pressure_paths(world.ctx()) == [str(world.evidence)]
 
 
+@pytest.mark.parametrize("options", [{"routine_pressure_free_percent": 5.0}, {"due": False}])
+def test_ordinary_or_veto_only_scans_skip_size_walks_but_keep_the_same_decisions(world, monkeypatch, options):
+    protected = world.entry("running", node="EXECUTING")
+    world.dir(world.evidence, "untied")
+    removable = world.entry("old")
+    reference = world.judged()
+    monkeypatch.setattr(css, "_size", lambda *args: pytest.fail("walked a protected tree for reporting"))
+    verdicts = css.scan(world.ctx(pressured=frozenset({css.NAME}), **options))
+    assert {Path(v.path).name: outcome(v) for v in verdicts} == reference
+    assert css.snapshot_extra(verdicts) == {"kept_unmeasured": 2}
+    assert "kept_unmeasured=2" in css.summary(verdicts)
+    assert any(v.path == str(protected) and css.UNMEASURED in v.reason for v in verdicts)
+    assert any(v.path == str(removable) and v.action == REMOVE and v.size > 0 for v in verdicts)
+
+
+@pytest.mark.parametrize("dry", [True, False])
+def test_explicit_and_critical_scans_measure_protected_entries(world, dry):
+    world.entry("running", node="EXECUTING")
+    verdicts = css.scan(world.ctx(pressured=frozenset({css.NAME}), dry_run=dry))
+    assert len(verdicts) == 1 and verdicts[0].size > 0
+    assert not css.snapshot_extra(verdicts)
+
+
+def test_state_projection_drops_history_but_preserves_bad_lineage(world):
+    world.entry("running", node="EXECUTING")
+    path = world.state_dir / "running.json"
+    data = {"node": "RESOLVED", "history": ["large"] * 1000, "effort_child_runs": "malformed"}
+    path.write_text(json.dumps(data))
+    assert css._read_state(path) == {"node": "RESOLVED", "effort_child_runs": "malformed"}
+    assert world.judged()["running"] == css.LINEAGE_UNREADABLE
+
+
 def test_a_pressure_pass_removes_the_removable_entries_and_nothing_else(world, monkeypatch):
     gone = [world.entry("old1"), world.entry("old2")]
     kept = [
