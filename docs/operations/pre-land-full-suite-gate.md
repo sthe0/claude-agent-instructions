@@ -152,6 +152,11 @@ blocked reuse or missing isolation makes explicit verification unavailable.
 The JSON `metrics` include tests run, reused and stored, mandatory rerun reasons,
 and seconds spent building, waiting for slots and running tests.
 
+The store indexes the environment digest, test ID and recording time. A full
+run reads candidate IDs for its own environment before loading dependency
+lists. The first writable open adds the index to an existing store in place.
+Collection, dependency checks and the age limits for catalogue results still apply.
+
 Isolated checks inherit the executable search path, user name, time zone and
 locale. The cache key includes a digest of those inputs and the interpreter
 path. The suite sandbox drops temporary Codex launch directories, duplicate

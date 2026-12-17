@@ -104,6 +104,7 @@ CREATE TABLE IF NOT EXISTS result (
     catalogue INTEGER NOT NULL DEFAULT 0,
     UNIQUE (test_id, key));
 CREATE INDEX IF NOT EXISTS result_by_test ON result (test_id, stored_at);
+CREATE INDEX IF NOT EXISTS result_by_env_test ON result (env, test_id, stored_at);
 CREATE INDEX IF NOT EXISTS result_by_use ON result (last_used);
 """
 
@@ -412,10 +413,14 @@ class ResultStore:
         return written
 
     def _rows(self, test_id: str, env: str | None = None) -> list[tuple[str, str, bytes, float, float, int]]:
+        # A nullable OR predicate prevents SQLite from restricting the seek
+        # to this environment before it visits the pages holding dependency blobs.
+        where = "test_id=?" if env is None else "test_id=? AND env=?"
+        args = (test_id,) if env is None else (test_id, env)
         return self._db.execute(
-            "SELECT key, candidate, deps, stored_at, duration_s, catalogue FROM result WHERE test_id=? "
-            "AND (? IS NULL OR env=?) ORDER BY stored_at DESC, id DESC LIMIT ?",
-            (test_id, env, env, ROWS_PER_TEST)).fetchall()
+            "SELECT key, candidate, deps, stored_at, duration_s, catalogue FROM result "
+            f"WHERE {where} ORDER BY stored_at DESC, id DESC LIMIT ?",
+            (*args, ROWS_PER_TEST)).fetchall()
 
     def stored_deps(self, blob: bytes) -> list[Dep]:
         """The dependency list stored in one row: each ``[coord id, digest id]`` pair back to (kind, path, digest).
@@ -530,7 +535,11 @@ class ResultStore:
     def count(self) -> int:
         return self._db.execute("SELECT COUNT(*) FROM result").fetchone()[0]
 
-    def test_ids(self) -> list[str]:
+    def test_ids(self, environment: Environment | None = None) -> list[str]:
+        """Candidates only. The test runner still collects every test and validates each hit."""
+        if environment is not None:
+            return [row[0] for row in self._db.execute(
+                "SELECT DISTINCT test_id FROM result WHERE env=? ORDER BY test_id", (environment.digest,))]
         return [row[0] for row in self._db.execute("SELECT DISTINCT test_id FROM result ORDER BY test_id")]
 
     def in_files(self, files: Iterable[str]) -> list[str]:

@@ -994,7 +994,7 @@ def plan_reuse(repo: Path, root: Path, env: dict[str, str], scripts: Path, *,
         for subject in registry.subjects:
             catalogue_key.narrow(subject, recording)
         with result_store.ResultStore(path) as store:
-            ids = store.in_files(check_files) if check_files else store.test_ids()
+            ids = store.in_files(check_files) if check_files else store.test_ids(environment)
             hits = store.lookup(ids, environment, recording, registry, catalogue_key.max_age_s())
     except Exception as exc:  # a corrupt or dangling row (zlib.error, KeyError) must cost the reuse, never the verdict
         return None, f"result store unavailable, every test runs: {one_line(f'{type(exc).__name__}: {exc}', 200)}"

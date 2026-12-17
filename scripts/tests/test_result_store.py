@@ -121,6 +121,31 @@ def test_deleting_a_file_the_test_only_statted_changes_the_key(store, tree):
     assert hits(store, tree) == {}
 
 
+def test_environment_index_filters_candidate_ids_and_preserves_old_runs(tmp_path, tree):
+    path = tmp_path / "store.sqlite"
+    first = environment()
+    second = environment({**FP, "git": "git version 2.45.0"})
+    absent = environment({**FP, "dists": []})
+    deps = deps_in(tree)
+    with rs.ResultStore(path) as store:
+        store.put("old", first, {T2: deps, T1: deps}, now=1)
+        store.put("new", second, {T2: deps}, now=2)
+        store._db.execute("DROP INDEX result_by_env_test")  # simulate an earlier writer
+    with rs.ResultStore(path, readonly=True) as reader:
+        assert reader.test_ids(second) == [T2]
+        assert hits(reader, tree, [T2], first)[T2].candidate_sha == "old"
+    with rs.ResultStore(path) as store:
+        columns = store._db.execute("PRAGMA index_info(result_by_env_test)").fetchall()
+        assert [row[2] for row in columns] == ["env", "test_id", "stored_at"]
+        assert store.test_ids() == store.test_ids(first) == [T1, T2]
+        assert store.test_ids(second) == [T2] and store.test_ids(absent) == []
+        assert [hit.candidate_sha for hit in hits(store, tree, [T1, T2], second).values()] == ["new"]
+        assert [r["candidate"] for r in store.rows_of(T2)] == ["new", "old"]
+        (tree / "lib" / "a.py").write_text("A = 2\n")
+        assert not hits(store, tree, store.test_ids(first), first)
+        assert not hits(store, tree, store.test_ids(second), second)
+
+
 def test_changed_interpreter_changes_the_key(monkeypatch, tree):
     deps = deps_in(tree)
     here = rs.compute_key(T1, deps, environment())
