@@ -196,7 +196,8 @@ def _sources(budget: Budget) -> "list[tuple[str, str, str | None, int]]":
 
 
 def _judge(path: str, kind: str, session: "str | None", dev: int, ctx: ReapContext, floor_s: float,
-           sweep: liveness.HolderSweep, mounts: "frozenset[str] | None") -> liveness.Judgment:
+           sweep: liveness.HolderSweep, mounts: "frozenset[str] | None", *,
+           defer_kept_size: bool = False) -> liveness.Judgment:
     def owned(candidate: str) -> bool:
         return ctx.owned_path(candidate) or (session is not None and ctx.owned_session(session))
 
@@ -207,6 +208,7 @@ def _judge(path: str, kind: str, session: "str | None", dev: int, ctx: ReapConte
     if stat.S_ISDIR(st.st_mode):
         return liveness.judge_residue(
             path, root_dev=dev, now=ctx.now, floor_s=floor_s, sweep=sweep, mounts=mounts, owned=owned,
+            defer_kept_size=defer_kept_size,
         )
     return liveness.judge_file(path, now=ctx.now, floor_s=floor_s, sweep=sweep, owned=owned)
 
@@ -231,7 +233,8 @@ def scan(ctx: ReapContext) -> "list[Verdict]":
                     tags=tags + (f"reason={problem}",),
                 ))
                 continue
-            judgment = _judge(path, kind, session, dev, ctx, floor_s, sweep, mounts)
+            judgment = _judge(path, kind, session, dev, ctx, floor_s, sweep, mounts,
+                              defer_kept_size=ctx.may_defer_kept_size)
             if judgment.action == REMOVE:
                 if not ctx.dry_run and not enabled:
                     reason = (f"{OPT_IN_OFF}: {judgment.detail}; set {NAME} = true in the machine's"
@@ -245,6 +248,10 @@ def scan(ctx: ReapContext) -> "list[Verdict]":
                     size=judgment.size,
                 ))
     return verdicts
+
+
+def snapshot_extra(verdicts: "list[Verdict]") -> "dict[str, int]":
+    return liveness.kept_size_fields(verdicts)
 
 
 def _source_of(path: str) -> "tuple[str, str | None, int] | None":

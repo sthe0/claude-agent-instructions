@@ -543,8 +543,8 @@ CATALOGUE: "dict[str, Mutant]" = {
     ),
     "residue-session-owned": Mutant(
         LIVENESS,
-        '        if owned(path):\n            return _keep(SESSION_OWNED, "a live session-scope record owns it", facts.size)',
-        '        if False:\n            return _keep(SESSION_OWNED, "a live session-scope record owns it", facts.size)',
+        '        if owned(path):\n            return protected(SESSION_OWNED, "a live session-scope record owns it")',
+        '        if False:\n            return protected(SESSION_OWNED, "a live session-scope record owns it")',
         _ids(T_LIVENESS, "test_a_candidate_owned_by_a_live_session_is_kept")
         + _ids(T_RESIDUE, "test_a_candidate_of_a_live_session_is_kept_session_owned"),
     ),
@@ -556,8 +556,8 @@ CATALOGUE: "dict[str, Mutant]" = {
     ),
     "residue-proc-unreadable-keeps": Mutant(
         LIVENESS,
-        "        if sweep.incomplete:\n            return _keep(HOLDER_SWEEP_INCOMPLETE, sweep.incomplete, facts.size)",
-        "        if False:\n            return _keep(HOLDER_SWEEP_INCOMPLETE, sweep.incomplete, facts.size)",
+        "        if sweep.incomplete:\n            return protected(HOLDER_SWEEP_INCOMPLETE, sweep.incomplete)",
+        "        if False:\n            return protected(HOLDER_SWEEP_INCOMPLETE, sweep.incomplete)",
         _ids(T_LIVENESS, "test_an_incomplete_sweep_keeps_every_candidate_with_its_own_slug")
         + _ids(T_RESIDUE, "test_an_incomplete_sweep_keeps_every_candidate"),
     ),

@@ -79,7 +79,7 @@ REASONS = (
     liveness.OS_ERROR, OPT_IN_OFF,
 )
 UNTIED_TAG = "tied=0"
-UNMEASURED = "size not measured"
+UNMEASURED = liveness.UNMEASURED
 
 
 @dataclasses.dataclass(frozen=True)
@@ -373,8 +373,7 @@ def remove(path: str, ctx: ReapContext) -> bool:
 
 
 def snapshot_extra(verdicts: "list[Verdict]") -> dict:
-    count = sum(v.action == KEEP and v.reason.endswith(f"({UNMEASURED})") for v in verdicts)
-    return {"kept_unmeasured": count} if count else {}
+    return liveness.kept_size_fields(verdicts)
 
 
 def summary(verdicts: "list[Verdict]") -> str:

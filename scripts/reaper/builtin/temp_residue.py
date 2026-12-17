@@ -87,7 +87,7 @@ PATTERNS = {
 OPT_IN_OFF = "opt-in-off-would-remove"
 NOT_A_CANDIDATE = "not-a-candidate"
 SKIPPED_TAG = "helpers_skipped="
-UNMEASURED = "size not measured"
+UNMEASURED = liveness.UNMEASURED
 REASONS = (
     liveness.IDLE_FLOOR, liveness.HELD, liveness.SESSION_OWNED, liveness.FOREIGN_OWNER,
     liveness.NOT_A_DIRECTORY, liveness.MOUNT_INSIDE, liveness.NESTED_GIT,
@@ -331,11 +331,13 @@ def disposable_shared_clone(candidate: str, git_entries: "list[str]") -> bool:
 
 
 def _judge(path: str, source: Source, ctx: ReapContext,
-           sweep: liveness.HolderSweep, mounts: "frozenset[str] | None") -> liveness.Judgment:
+           sweep: liveness.HolderSweep, mounts: "frozenset[str] | None", *,
+           defer_kept_size: bool = False) -> liveness.Judgment:
     return liveness.judge_residue(
         path, root_dev=source.dev, now=ctx.now, floor_s=IDLE_FLOOR_SECONDS, sweep=sweep,
         mounts=mounts, owned=ctx.owned_path,
         git_exemption=disposable_shared_clone if source.kind == SANDBOX_KIND else None,
+        defer_kept_size=defer_kept_size,
     )
 
 
@@ -354,20 +356,6 @@ def pressure_paths(ctx: ReapContext) -> "list[str]":
     return list(dict.fromkeys(s.base for s in _sources()))
 
 
-def _scan_judgment(path: str, source: Source, ctx: ReapContext,
-                   sweep: liveness.HolderSweep, mounts: "frozenset[str] | None") -> liveness.Judgment:
-    if source.kind == SANDBOX_KIND and ctx.may_defer_kept_size:
-        try:
-            top = os.lstat(path)
-        except OSError:
-            pass  # The full check below reports the error or judges a replacement.
-        else:
-            if (stat.S_ISDIR(top.st_mode) and top.st_uid == os.getuid() and top.st_dev == source.dev
-                    and ctx.now - max(top.st_mtime, top.st_ctime) < IDLE_FLOOR_SECONDS):
-                return liveness.Judgment(KEEP, liveness.IDLE_FLOOR, f"recent sandbox root ({UNMEASURED})")
-    return _judge(path, source, ctx, sweep, mounts)
-
-
 def scan(ctx: ReapContext) -> "list[Verdict]":
     candidates = [(s, path) for s in _sources() for path in _children(s)]
     if not candidates:
@@ -375,10 +363,11 @@ def scan(ctx: ReapContext) -> "list[Verdict]":
     enabled = opt_in.enabled(NAME)
     mounts = _mounts()
     sweep = liveness.sweep_holders()
-    return [
-        _verdict(source.kind, path, _scan_judgment(path, source, ctx, sweep, mounts), ctx, enabled, sweep.helpers_skipped)
-        for source, path in candidates
-    ]
+    verdicts = []
+    for source, path in candidates:
+        judgment = _judge(path, source, ctx, sweep, mounts, defer_kept_size=ctx.may_defer_kept_size)
+        verdicts.append(_verdict(source.kind, path, judgment, ctx, enabled, sweep.helpers_skipped))
+    return verdicts
 
 
 def remove(path: str, ctx: ReapContext) -> bool:
@@ -399,9 +388,7 @@ def snapshot_extra(verdicts: "list[Verdict]") -> "dict[str, int]":
     """Report unreadable helpers and directories kept without measuring their contents."""
     skipped = [int(tag[len(SKIPPED_TAG):]) for v in verdicts for tag in v.tags if tag.startswith(SKIPPED_TAG)]
     extra = {"unreadable_helpers_skipped": max(skipped, default=0)}
-    count = sum(v.action == KEEP and v.reason.endswith(f"({UNMEASURED})") for v in verdicts)
-    if count:
-        extra["kept_unmeasured"] = count
+    extra.update(liveness.kept_size_fields(verdicts))
     return extra
 
 

@@ -101,10 +101,12 @@ During ordinary SessionStart, noncritical pressure and veto scans, a kept
 snapshot can include `kept_unmeasured`. These entries have an explicit
 `size not measured` note. Byte totals then cover only measured entries.
 The session-state reaper skips protected evidence trees. The temporary
-directory reaper can keep an instruction sandbox by its root timestamps
-alone when the root is already within the three-day idle floor. Older roots
-still need a full walk, as do explicit and critical scans of the target.
-Removal always repeats the full check.
+directory, scratch and OpenCode probe reapers can skip sizing directories
+already protected by a session, a holder or an incomplete check. They can
+also keep a directory when the root itself is within its idle floor. Such
+a keep does not classify nested mounts or Git repositories. Explicit and
+critical scans of the target measure the trees. Every potential removal
+still requires the full walk, repeated immediately before deletion.
 
 A due scan can read `ctx.routine_pressure_free_percent` during an ordinary live pressure pass.
 The value is the latest free percentage for that reaper, including the second reading for

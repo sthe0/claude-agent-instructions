@@ -149,6 +149,34 @@ def test_a_fresh_root_is_kept_for_debugging(state):
     assert "idle" in reason
 
 
+def test_routine_pressure_skips_recent_probe_contents_but_checks_older_roots_and_removal(state, monkeypatch):
+    opt_in(state)
+    recent = make_root(state, "root.fresh", mtime=FRESH)
+    old = make_root(state, "root.old")
+    ctx = make_ctx(state)
+    ctx.routine_pressure_free_percent = 4.0
+    visited = []
+    walk = liveness.walk_tree
+
+    def trace(top, *args, **kwargs):
+        visited.append(top)
+        return walk(top, *args, **kwargs)
+
+    monkeypatch.setattr(liveness, "walk_tree", trace)
+    fresh, stale = opr.scan(ctx)
+    assert (fresh.path, fresh.action, fresh.size) == (str(recent), KEEP, 0)
+    assert stale.action == REMOVE and stale.size >= 4096
+    assert opr.snapshot_extra([fresh, stale]) == {"kept_unmeasured": 1}
+    assert visited == [str(old)]
+    (old / "inner" / ".git").mkdir()
+    assert not opr.remove(str(old), ctx) and old.is_dir()
+    assert not opr.remove(str(recent), ctx) and recent.is_dir()
+    assert visited == [str(old), str(old), str(recent)]
+    ctx.routine_pressure_free_percent = None
+    ctx.pressured = frozenset({opr.NAME})
+    assert all(v.size >= 4096 for v in opr.scan(ctx))
+
+
 def test_without_a_retention_nothing_is_removable(state):
     opt_in(state)
     make_root(state, "root.old")
