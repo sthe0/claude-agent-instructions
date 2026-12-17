@@ -501,6 +501,8 @@ def execute_pass(
     pressured: "frozenset[str] | None" = None,
     kept_dir: "Path | None" = None,
     observe: "dict[str, int] | None" = None,
+    routine_free: "dict[str, float] | None" = None,
+    timings: "dict[str, dict[str, float]] | None" = None,
 ) -> int:
     """Run one pass over ``reapers`` (every discovered reaper). See the module docstring.
 
@@ -540,13 +542,22 @@ def execute_pass(
     scanned: "dict[str, list[Verdict]]" = {}
     failed_scans: "set[str]" = set()
     for reaper in reapers:
+        started = time.monotonic()
         try:
-            scanned[reaper.name] = _normalize(reaper.module.scan(dataclasses.replace(ctx, due=reaper.name in due)))
+            scan_ctx = dataclasses.replace(
+                ctx, due=reaper.name in due,
+                routine_pressure_free_percent=(routine_free or {}).get(reaper.name),
+            )
+            scanned[reaper.name] = _normalize(reaper.module.scan(scan_ctx))
         except Exception as exc:
             scanned[reaper.name] = []
             failed_scans.add(reaper.name)
             cancelled.append(f"scan of {reaper.name} failed")
             print(f"reaper {reaper.name}: scan failed: {type(exc).__name__}: {exc}", file=err)
+        finally:
+            if timings is not None:
+                row = timings.setdefault(reaper.name, {"scan_s": 0.0, "remove_s": 0.0})
+                row["scan_s"] += time.monotonic() - started
 
     if observe is not None:
         observe["reapers_run"] += len(reapers) - len(failed_scans)
@@ -597,6 +608,7 @@ def execute_pass(
             continue
         reaper, verdict = executor
         logged = False
+        started = time.monotonic()
         try:
             _append_removal_log(log_path, now, reaper, verdict, provenance)
             logged = True
@@ -616,6 +628,9 @@ def execute_pass(
                 )
             print(f"reaper {reaper.name}: FAILED to remove {verdict.path}: {type(exc).__name__}: {exc}", file=err)
             continue
+        finally:
+            if timings is not None:
+                timings[reaper.name]["remove_s"] += time.monotonic() - started
         _append_outcome_log(log_path, now, reaper, verdict, provenance, OUTCOME_REMOVED, verdict.reason, err)
         removed += 1
         removed_paths.add(verdict.path)
@@ -694,6 +709,10 @@ def execute_pressure(
     if observe is None:
         observe = {"reapers_run": 0, "errors": 0}
     errors_before = observe["errors"]
+    current_free = {r.name: r.free for r in readings}
+    timings: "dict[str, dict[str, float]]" = {}
+    routine = (not ctx.dry_run and not force and only is None and threshold_source == "config"
+               and all("cli" not in sources.values() for sources in ctx.param_sources.values()))
 
     def run(pressured: "frozenset[str]") -> int:
         return execute_pass(
@@ -701,6 +720,9 @@ def execute_pressure(
             dry_run=ctx.dry_run, force_run=False, only=None,
             stamps=stamps, log_path=log_path, out=out, err=err,
             skipped_modules=skipped_modules, pressured=pressured, kept_dir=kept_dir, observe=observe,
+            routine_free={name: current_free[name] for name in pressured
+                          if routine and current_free[name] > PRESSURE_CRITICAL_PERCENT},
+            timings=timings,
         )
 
     if ctx.dry_run:
@@ -723,6 +745,7 @@ def execute_pressure(
                 )
             }
             free_after = {name: round(after[name].free, 2) if name in after else None for name in sorted(last)}
+            current_free.update({name: reading.free for name, reading in after.items()})
             run_last = frozenset(name for name in last if name in after and after[name].status == "due")
             skipped = last - run_last
             for name in sorted(skipped):
@@ -738,6 +761,7 @@ def execute_pressure(
     record = {
         "ts": _iso(ctx.now), "threshold": threshold, "threshold_source": threshold_source,
         "free": {r.name: round(r.free, 2) for r in readings}, "due": sorted(due), "removed": removed,
+        "timings": {name: {key: round(value, 6) for key, value in row.items()} for name, row in timings.items()},
         **_provenance(pressured=True, manual=False),
     }
     if last:

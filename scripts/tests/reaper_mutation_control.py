@@ -439,8 +439,8 @@ CATALOGUE: "dict[str, Mutant]" = {
     ),
     "pressure-keeps-veto": Mutant(
         RUNNER,
-        "_normalize(reaper.module.scan(dataclasses.replace(ctx, due=reaper.name in due)))",
-        "(_normalize(reaper.module.scan(dataclasses.replace(ctx, due=reaper.name in due))) if reaper.name in due else [])",
+        "_normalize(reaper.module.scan(scan_ctx))",
+        "(_normalize(reaper.module.scan(scan_ctx)) if reaper.name in due else [])",
         _ids(T_PRESSURE, "test_non_due_keep_vetoes_pressured_removal",
              "test_every_reaper_scans_in_a_pressure_pass_but_only_the_pressured_one_is_due"),
     ),

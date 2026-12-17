@@ -164,6 +164,9 @@ class ReapContext:
     string laid over the machine-local ``[params.NAME]`` table of the opt-in file;
     ``param_sources[NAME][KEY]`` is ``cli`` or ``table``, so a reaper can refuse a key that must
     come only from an explicit command line.
+    ``routine_pressure_free_percent`` is available only to a due scan in an ordinary
+    noncritical pressure pass. A plugin may use it to defer work on a recent unchanged
+    measurement. Removals always need fresh evidence.
     """
 
     now: float
@@ -178,6 +181,7 @@ class ReapContext:
     session: "tuple[str, bool, bool] | None" = None
     params: "dict[str, dict[str, object]]" = field(default_factory=dict)
     param_sources: "dict[str, dict[str, str]]" = field(default_factory=dict)
+    routine_pressure_free_percent: "float | None" = None
 
     def owned_path(self, path: str) -> bool:
         return path_owned(path, self.scope_records, self.now, self.heartbeat_ttl_hours)
