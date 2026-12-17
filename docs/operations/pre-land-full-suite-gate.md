@@ -161,9 +161,14 @@ Collection, dependency checks and the age limits for catalogue results still app
 Isolated checks inherit the executable search path, user name, time zone and
 locale. The cache key includes a digest of those inputs and the interpreter
 path. The suite sandbox drops temporary Codex launch directories, duplicate
-search entries and terminal identifiers. It keeps the first usable bundled
-`rg` in search order and applies `LC_ALL` to `LANG` when set. These changes
-apply to the child process before hashing. The caller's shell stays intact.
+search entries and terminal identifiers. It applies `LC_ALL` to `LANG` when set
+and keeps the first usable bundled `rg` in search order. When that Codex
+directory holds just one regular executable ELF file of at most 32 MiB,
+the sandbox takes a private copy. The key records its SHA-256 digest and
+search position, so two Codex releases shipping identical bytes can share
+results. A different binary or a different search order changes the key.
+For symlinks, wrappers, extra files or a failed copy, the child and key
+retain the original directory. The caller's shell stays intact.
 Other session variables are excluded from the test environment.
 The tracer records pytest configuration as data, including absent configuration
 files along the path from each test up to the repository root. A run without

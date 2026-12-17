@@ -46,6 +46,7 @@ import json
 import os
 import shutil
 import sqlite3
+import stat
 import subprocess
 import sys
 import tempfile
@@ -151,7 +152,56 @@ def process_inputs(env: Mapping[str, str]) -> dict[str, str]:
     return {k: v for k, v in env.items() if k in {"PATH", "USER", "LOGNAME", "TZ", "LANG"} or k.startswith("LC_")}
 
 
-def stabilize_suite_inputs(env: dict[str, str]) -> None:
+def _bundled_rg_dir(p: Path) -> bool:
+    release = p.parts[-6:-2] == (".codex", "packages", "app-server-daemon", "releases")
+    package = (len(p.parts) >= 5 and p.parts[-5] == "@openai"
+               and p.parts[-4].startswith("codex-") and p.parts[-3] == "vendor")
+    return p.is_absolute() and p.name == "codex-path" and (release or package)
+
+
+def _rg_bytes(directory: Path) -> bytes | None:
+    """Only snapshot a standalone executable. Leave wrappers and unknown layouts alone."""
+    tool = directory / "rg"
+    limit = 32 << 20
+    try:
+        if directory.is_symlink() or os.listdir(directory) != ["rg"] or not os.access(tool, os.X_OK):
+            return None
+        info = tool.lstat()
+        if not stat.S_ISREG(info.st_mode) or info.st_size > limit:
+            return None
+        with os.fdopen(os.open(tool, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK), "rb") as handle:
+            if not os.path.samestat(info, os.fstat(handle.fileno())):
+                return None
+            data = handle.read(info.st_size + 1)
+        end = tool.lstat()
+        if (data.startswith(b"\x7fELF") and len(data) == info.st_size
+                and os.path.samestat(info, end) and info.st_mtime_ns == end.st_mtime_ns
+                and info.st_ctime_ns == end.st_ctime_ns):
+            return data
+    except OSError:
+        pass
+    return None
+
+
+def _stage_rg(source: Path, root: Path) -> str:
+    """Freeze the actual PATH entry for the lifetime of this isolated run."""
+    contents = _rg_bytes(source)
+    if contents is not None:
+        directory = root / "suite-rg"
+        try:
+            directory.mkdir(mode=0o700)
+            tool = directory / "rg"
+            with tool.open("xb") as handle:
+                handle.write(contents)
+            tool.chmod(0o500)
+            if os.access(tool, os.X_OK):
+                return str(directory)
+        except OSError:
+            pass
+    return str(source)
+
+
+def stabilize_suite_inputs(env: dict[str, str], *, sandbox: Path | None = None) -> None:
     """Prepare a child environment, or its shadow prediction, before fingerprinting.
 
     Long-running shells accumulate a temporary launcher directory per Codex
@@ -171,16 +221,36 @@ def stabilize_suite_inputs(env: dict[str, str]) -> None:
         if (p.is_absolute() and p.parts[-4:-2] == (".codex", "tmp")
                 and p.parent.name in ("arg0", "arg0-linux") and p.name.startswith("codex-arg0")):
             continue
-        release = p.parts[-6:-2] == (".codex", "packages", "app-server-daemon", "releases")
-        package = (len(p.parts) >= 5 and p.parts[-5] == "@openai"
-                   and p.parts[-4].startswith("codex-") and p.parts[-3] == "vendor")
-        if p.is_absolute() and p.name == "codex-path" and (release or package):
+        if _bundled_rg_dir(p):
             if bundled_rg or not os.path.isfile(p / "rg") or not os.access(p / "rg", os.X_OK):
                 continue
             bundled_rg = True
+            if sandbox is not None:
+                raw = _stage_rg(p, sandbox)
         entries.append(raw)
     if entries:
         env["PATH"] = os.pathsep.join(entries)
+
+
+def _key_rg(scope: dict[str, str], env: Mapping[str, str] | None) -> None:
+    """Key the frozen tool by bytes and position, independent of the random sandbox name."""
+    if env is None:
+        stabilize_suite_inputs(scope)
+    entries = scope.get("PATH", "").split(os.pathsep)
+    for i, raw in enumerate(entries):
+        path = Path(raw)
+        if env is None:
+            if not _bundled_rg_dir(path):
+                continue
+        elif (path.name != "suite-rg" or str(path.parent / "home") != env.get("HOME")
+              or str(path.parent / "core") != env.get("CLAUDE_INSTRUCTIONS_REPO")):
+            continue
+        contents = _rg_bytes(path)
+        if contents is not None:
+            entries[i] = "<suite-rg>"
+            scope["PATH"] = os.pathsep.join(entries)
+            scope["suite-rg"] = f"{i}:{hashlib.sha256(contents).hexdigest()}"
+        break
 
 
 def current_environment(fingerprint_: Mapping | None = None, env: Mapping[str, str] | None = None) -> Environment:
@@ -188,10 +258,7 @@ def current_environment(fingerprint_: Mapping | None = None, env: Mapping[str, s
     dists = tuple((str(n), str(v)) for n, v in found["dists"])
     if fingerprint_ is None or env is not None:
         scope = process_inputs(os.environ if env is None else env)
-        if env is None:
-            # Only a shadow lookup predicts the launch environment. The gate
-            # always keys the exact PATH it already prepared for the child.
-            stabilize_suite_inputs(scope)
+        _key_rg(scope, env)
         dists += (("isolated-inputs-v1", _sha([sys.executable, scope])),)
     return Environment(current_interpreter(), dists, str(found["git"]))
 
