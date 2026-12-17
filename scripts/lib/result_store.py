@@ -145,9 +145,18 @@ def fingerprint(env: Mapping[str, str] | None = None, timeout_s: int = 120) -> d
     return json.loads(proc.stdout)
 
 
+def process_inputs(env: Mapping[str, str]) -> dict[str, str]:
+    """Caller-supplied variables inherited by isolated tests, also part of their key."""
+    return {k: v for k, v in env.items() if k in {"PATH", "USER", "LOGNAME", "TZ", "LANG"} or k.startswith("LC_")}
+
+
 def current_environment(fingerprint_: Mapping | None = None, env: Mapping[str, str] | None = None) -> Environment:
     found = fingerprint_ if fingerprint_ is not None else fingerprint(env)
-    return Environment(current_interpreter(), tuple((str(n), str(v)) for n, v in found["dists"]), str(found["git"]))
+    dists = tuple((str(n), str(v)) for n, v in found["dists"])
+    if fingerprint_ is None or env is not None:
+        scope = process_inputs(os.environ if env is None else env)
+        dists += (("isolated-inputs-v1", _sha([sys.executable, scope])),)
+    return Environment(current_interpreter(), dists, str(found["git"]))
 
 
 def compute_key(test_id: str, deps: Iterable[Dep], environment: Environment) -> str:

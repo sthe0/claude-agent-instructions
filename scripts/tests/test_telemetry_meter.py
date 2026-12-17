@@ -392,6 +392,58 @@ def _check_direct_counts(monkeypatch):
     assert (reports[0]["slots"], reports[0]["wait_s"]) == (2, 1.5)
 
 
+def test_wait_samples_merge_overlaps_and_ignore_malformed_intervals():
+    from lib.telemetry.meter import activity
+    from unittest.mock import Mock
+
+    sock = Mock()
+    sock.recv.side_effect = [b"[7, 9]", b"[3, 5]", b"[4, 8]", b"[6, 6]", b"bad", b"[1, 200]",
+                             b"null", b"[9, 8]", BlockingIOError()]
+    timing = {}
+    activity._read_waits(sock, 2, 10, timing)
+    assert timing == {"slot_samples": 4, "slot_wait_s": 6.0}
+
+
+def test_check_without_meter_or_socket_does_not_override_environment(monkeypatch):
+    import socket
+    from lib.telemetry.meter import activity
+
+    def broken(*args):
+        raise OSError("no sockets in this environment")
+
+    monkeypatch.setattr(socket, "socket", broken)
+    for on in (True, False):
+        monkeypatch.setattr(activity, "enabled", lambda: on)
+        timing = {}
+        with activity.watch_check(timing) as env:
+            assert env is None
+        assert set(timing) == {"shell_s"}
+    monkeypatch.setenv(activity._PROBE_ENV, "a" * 32)
+    activity.report_slot_wait(1)
+
+
+def test_nested_shell_reports_slot_wait_without_writing_to_stdout_or_parent_env(monkeypatch):
+    import sys
+    import shlex
+    from pathlib import Path
+    from agentctl import cli_common
+    from lib.telemetry.meter import activity
+
+    if sys.platform != "linux":
+        pytest.skip("abstract unix sockets")
+    monkeypatch.setattr(activity, "enabled", lambda: True)
+    monkeypatch.delenv(activity._PROBE_ENV, raising=False)
+    scripts = str(Path(__file__).resolve().parents[1])
+    code = "from lib.telemetry.meter import activity; activity.report_slot_wait(0.01); print('ok')"
+    child = shlex.join([sys.executable, "-c", code])
+    command = "PYTHONPATH=" + shlex.quote(scripts) + " bash -c " + shlex.quote(child)
+    timing = {}
+    ok, result = cli_common._run_check(command, 0, None, timings=timing)
+    assert ok and result.stdout == "ok\n"
+    assert timing["slot_samples"] == 1 and timing["slot_wait_s"] == pytest.approx(0.01)
+    assert timing["shell_s"] >= timing["slot_wait_s"] and activity._PROBE_ENV not in os.environ
+
+
 def test_activity_fails_open_and_obeys_kill_switch(profile, monkeypatch):
     from lib.telemetry.meter import activity
 

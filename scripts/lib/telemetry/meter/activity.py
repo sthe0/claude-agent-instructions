@@ -1,6 +1,7 @@
 """One append at a command boundary. This module is safe to import from a hook."""
 from __future__ import annotations
 
+import contextlib
 import hashlib
 import json
 import os
@@ -109,14 +110,87 @@ def command(mark, args, harness, state, directive):
         pass
 
 
+_PROBE_ENV = "CORE_VERIFY_WAIT_PROBE"
+
+
+def report_slot_wait(seconds):
+    """Best-effort timing from a nested controller, independent of captured output."""
+    token = os.environ.get(_PROBE_ENV)
+    if not token or len(token) != 32 or not token.isalnum():
+        return
+    try:
+        import socket
+        end = time.monotonic()
+        with socket.socket(socket.AF_UNIX, socket.SOCK_DGRAM) as sender:
+            sender.setblocking(False)
+            sender.sendto(json.dumps([end - seconds, end]).encode(), "\0core-check-" + token)
+    except Exception:
+        pass
+
+
+def _read_waits(sock, start, end, timings):
+    spans = []
+    for _ in range(64):
+        try:
+            raw = sock.recv(128)
+        except BlockingIOError:
+            break
+        try:
+            left, right = json.loads(raw)
+            if start - 1 <= left <= right <= end and right >= start:
+                spans.append((max(start, left), right))
+        except (ValueError, TypeError):
+            continue
+    if spans:
+        # Two controllers can wait at the same time. Count the union once.
+        cursor, total = start, 0.0
+        for left, right in sorted(spans):
+            total += max(0.0, right - max(cursor, left))
+            cursor = max(cursor, right)
+        timings.update(slot_wait_s=round(total, 6), slot_samples=len(spans))
+
+
+@contextlib.contextmanager
+def watch_check(timings):
+    """One private Linux datagram address per shell. No files, reader thread or polling.
+
+    Nested wrappers usually close inherited descriptors. They pass the random
+    address through the environment instead. Missing samples stay unknown.
+    """
+    sock = env = None
+    try:
+        if sys.platform == "linux" and enabled():
+            import socket
+            token = uuid.uuid4().hex
+            sock = socket.socket(socket.AF_UNIX, socket.SOCK_DGRAM)
+            sock.setblocking(False)
+            sock.bind("\0core-check-" + token)
+            env = {**os.environ, _PROBE_ENV: token}
+    except Exception:
+        pass
+    start = time.monotonic()
+    try:
+        yield env
+    finally:
+        end = time.monotonic()
+        timings["shell_s"] = round(end - start, 6)
+        if sock is not None:
+            with contextlib.suppress(Exception):
+                with sock:
+                    _read_waits(sock, start, end, timings)
+
+
 def verification(state, entry):
     try:
         if not enabled():
             return
         stats = entry.pytest_stats
+        timing = getattr(entry, "timings", {})
         emit("check", session=session() or state.session_id, engine=state.session_id, task=state.task_id,
              name=entry.check_id, outcome=entry.decision, duration_s=round(entry.duration_s, 4),
-             cpu_s=stats.get("cpu_s"), wait_s=stats.get("wait_s"), ran=stats.get("ran"),
+             cpu_s=stats.get("cpu_s"), wait_s=timing.get("slot_wait_s"), ran=stats.get("ran"),
+             schedule_s=timing.get("schedule_s"), execution_s=timing.get("execution_s"),
+             cache_s=timing.get("cache_s"), reuse_lock_s=timing.get("reuse_lock_s"),
              reused=stats.get("reused"), predicted=stats.get("predicted"), discrepancies=stats.get("discrepancies"))
     except Exception:
         pass

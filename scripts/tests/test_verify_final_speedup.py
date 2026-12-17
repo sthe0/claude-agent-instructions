@@ -329,6 +329,36 @@ def test_r5_parallel_one_is_serial(store, monkeypatch):
     assert len(runner.bash_calls) == 2
 
 
+def test_final_timings_keep_scheduler_queue_and_execution_separate(store, monkeypatch):
+    _two_checks(store, "phases")
+    runner = _Runner(delay=0.05)
+    _real_runner(monkeypatch, runner, parallel=1, budget=8)
+    assert _verify(store, "phases", None).ok
+    first, second = [c["timings"] for c in _events(store, "phases", "verify_final_check")]
+    assert second["schedule_s"] >= first["execution_s"] >= 0.045
+    assert second["decision_s"] > first["decision_s"]
+    assert second["execution_s"] == second["shell_s"]
+    assert "slot_wait_s" not in second
+    run = _events(store, "phases", "verify_final_run")[-1]
+    phases = run["timings"]
+    assert phases["plan_s"] >= phases["lookup_s"] >= 0
+    assert 0 <= phases["identity_s"] <= phases["plan_s"]
+    assert phases["run_s"] >= 0.09 and phases["record_s"] >= 0
+    assert run["duration_s"] + 0.001 >= second["decision_s"]
+
+
+def test_negative_control_carries_a_reason_instead_of_attempting_shared_reuse(store, monkeypatch):
+    state = _verifying(store, "control", ["pytest scripts/tests/test_something.py"])
+    state.stages[0].criterion.negative_control = "false"
+    store.save(state)
+    runner = _Runner()
+    _real_runner(monkeypatch, runner, parallel=1, budget=8)
+    assert _verify(store, "control", None).ok
+    event = _events(store, "control", "verify_final_check")[0]
+    assert event["pytest_reuse"] == {"fallback": "negative_control"}
+    assert event["decision"] == "miss" and len(runner.bash_calls) == 1
+
+
 def test_r5_injected_runner_is_always_serial(store, monkeypatch):
     _two_checks(store, "r5-inject")
     monkeypatch.setenv("AGENTCTL_VERIFY_FINAL_PARALLEL", "4")

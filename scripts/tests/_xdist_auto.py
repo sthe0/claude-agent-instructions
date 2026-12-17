@@ -137,6 +137,7 @@ def _take_slots(config, want: int) -> int:
     if scripts not in sys.path:
         sys.path.append(scripts)
     from lib import test_slots
+    from lib.telemetry.meter import activity
 
     limits = test_slots.configured()
     try:
@@ -145,9 +146,11 @@ def _take_slots(config, want: int) -> int:
     except test_slots.SlotWaitExpired as exc:
         import pytest
 
+        activity.report_slot_wait(exc.waited_s)
         raise pytest.UsageError(str(exc)) from exc
     config._meter_slots = (holder.count, getattr(holder, "wait_s", None))
     if holder.source == test_slots.ACQUIRED:
+        activity.report_slot_wait(getattr(holder, "wait_s", None))
         os.environ[test_slots.HELD_ENV] = str(holder.count)
 
         def release():

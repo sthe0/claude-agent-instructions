@@ -115,6 +115,47 @@ releases the lock. Dirty trees, unavailable isolation, required output files,
 negative controls, compound shell commands and unsupported options take the
 ordinary command path. The gate's serial failure confirmations always run fresh.
 
+## Reusing test results in a full verification check
+
+Run `python3 scripts/suite-gate.py verify` in a clean Core checkout when a
+verification script needs the current list of failing tests. Use `-C DIR` to
+target another worktree of this repository. The command prints one JSON object.
+
+| Exit | Status | Evidence |
+|---|---|---|
+| 0 | `passed` | `sha` and an empty `failed` list |
+| 1 | `failed` | `sha` and the complete failing test IDs in `failed` |
+| 2 | `unavailable` | `reason`, with no authoritative failure list |
+
+Only consume the first two outcomes after checking the matching status and
+commit. Treat absent output, malformed JSON, collection or fixture errors,
+interruption and any other exit as unavailable. A regression wrapper can compare
+the failing IDs against its own approved baseline. The command performs no
+baseline subtraction, retries, remote lookup or admission. Landing still needs
+the required suite and smoke records.
+
+The runner collects the suite in an isolated clone and consults the full-suite
+store after acquiring CPU slots. It validates test dependencies and the
+environment again, executes misses, and preserves failures. Verification and
+landing of the same commit share a lock. A dirty checkout, changed HEAD,
+blocked reuse or missing isolation makes explicit verification unavailable.
+The JSON `metrics` include tests run, reused and stored, mandatory rerun reasons,
+and seconds spent building, waiting for slots and running tests.
+
+Isolated checks inherit the executable search path, user name, time zone and
+locale. The cache key includes a digest of those inputs and the interpreter
+path. Other session variables are excluded from the test environment.
+The tracer records pytest configuration as data, including absent configuration
+files along the path from each test up to the repository root. A run without
+isolation executes without serving shared passes.
+
+With `AGENTCTL_SHARED_PYTEST=isolated`, agentctl also recognizes the plain
+`python3 -m pytest scripts/tests -q` form. Only presentation flags and an
+optional leading `cd` to the exact absolute venue are allowed for that form.
+An explicit worker count, arbitrary shell clause, custom script or selection
+keeps its original execution path. The default `shadow` mode leaves full
+commands untouched. Use the explicit command to request isolation from a wrapper.
+
 ## What is exempt
 
 A landing that changes only `.md` files under `memory-global/` or `docs/` is exempt (the memory/docs-only case): such files cannot fail a test. The decision reads git's own path list over the whole range, counts both sides of a rename and every deletion, and treats an empty change list as required. It cannot be requested. A repository without `scripts/suite-gate.py` in either the tip or the candidate tree is not gated at all.

@@ -80,6 +80,21 @@ def test_pytest_runs_behind_cap_run_then_the_hermetic_runner(source, sandbox, ca
     assert run.pytest_argv == tuple(argv)
 
 
+def test_isolated_checks_keep_the_keyed_locale_and_drop_session_variables(source, sandbox, monkeypatch):
+    seen = []
+
+    def fake(argv, *, env, **kwargs):
+        seen.append(env)
+        return 0, "ok", False
+
+    monkeypatch.setattr(gate, "run_group", fake)
+    monkeypatch.setattr(gate, "hermetic_unavailable", lambda: "")
+    monkeypatch.setenv("SESSION_EXAMPLE", "session-dependent-value")
+    monkeypatch.setenv("TZ", "UTC")
+    gate.default_runner(source, SHA, sandbox, select=(), timeout_s=50, reuse_results=False)
+    assert len(seen) == 1 and seen[0]["TZ"] == "UTC" and "SESSION_EXAMPLE" not in seen[0]
+
+
 def test_the_source_work_tree_git_directory_checkout_and_agent_homes_are_hidden(source, sandbox, calls, monkeypatch):
     monkeypatch.setattr(gate, "hermetic_unavailable", lambda: "")
     monkeypatch.setenv("CLAUDE_AGENT_HOME", "/agent/home")
@@ -114,6 +129,7 @@ def test_the_clone_reads_the_sources_objects_through_the_rebinding_only(source, 
 
 def test_a_run_without_namespaces_goes_on_unhidden_and_says_why(source, sandbox, calls, monkeypatch):
     monkeypatch.setattr(gate, "hermetic_unavailable", lambda: "user namespaces unavailable: EPERM")
+    monkeypatch.setattr(gate, "plan_reuse", lambda *a, **k: pytest.fail("unisolated check tried to serve passes"))
     run = gate.default_runner(source, SHA, sandbox, select=(), timeout_s=50)
     (argv,) = calls
     assert str(gate.HERMETIC_SCRIPT) not in argv

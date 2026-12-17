@@ -420,6 +420,17 @@ def test_a_run_that_collected_nothing_and_left_nothing_out_proves_nothing(tmp_pa
     assert gate.observe(settled, CAND).reason
 
 
+def test_isolated_process_inputs_are_bounded_and_only_their_digest_enters_the_key():
+    fp = {"dists": [], "git": "git"}
+    env = {"TZ": "UTC", "LC_CTYPE": "C", "PATH": "/bin", "SESSION_EXAMPLE": "one"}
+    assert rs.process_inputs(env) == {"TZ": "UTC", "LC_CTYPE": "C", "PATH": "/bin"}
+    first = rs.current_environment(fp, env)
+    assert first == rs.current_environment(fp, {**env, "SESSION_EXAMPLE": "two"})
+    assert "/bin" not in repr(first)
+    for key in ("TZ", "LC_CTYPE", "PATH"):
+        assert first.digest != rs.current_environment(fp, {**env, key: "changed"}).digest
+
+
 def test_suite_env_forwards_only_the_opt_in_extra_pythonpath(tmp_path):
     base = {"PYTHONPATH": "/elsewhere", rs.STORE_ENV: "/x", gate.EXTRA_PYTHONPATH_ENV: "/extra"}
     env = gate.suite_env(tmp_path, "/u", tmp_path / "f", (), base)
@@ -438,8 +449,11 @@ def test_plugin_leaves_out_the_named_tests_and_writes_the_ones_it_left_out(tmp_p
     env = {**os.environ, "PYTHONPATH": str(TESTS), "CORE_RESULT_REUSE_IDS": str(ids),
            "CORE_RESULT_REUSE_OUT": str(tmp_path / "out"), "PYTEST_ADDOPTS": ""}
     env.pop("CORE_TEST_REPORT", None)
+    # With -c /dev/null pytest otherwise walks ancestors of the test up to
+    # the filesystem root, including the machine's shared temporary directory.
     proc = subprocess.run([sys.executable, "-m", "pytest", "-q", "-p", "result_reuse_plugin", "-p", "no:cacheprovider",
-                           "--rootdir", str(tmp_path), "-c", os.devnull, str(tmp_path / "test_x.py")],
+                           "--rootdir", str(tmp_path), "--confcutdir", str(tmp_path),
+                           "-c", os.devnull, str(tmp_path / "test_x.py")],
                           cwd=tmp_path, env=env, capture_output=True, text=True)
     assert proc.returncode == 0, proc.stdout
     assert "1 passed, 1 deselected" in proc.stdout
@@ -452,6 +466,7 @@ def test_plugin_does_nothing_without_the_gate_variables(tmp_path):
     env = {k: v for k, v in os.environ.items() if not k.startswith("CORE_RESULT")}
     env["PYTHONPATH"] = str(TESTS)
     proc = subprocess.run([sys.executable, "-m", "pytest", "-q", "-p", "result_reuse_plugin", "-p", "no:cacheprovider",
-                           "-c", os.devnull, "--rootdir", str(tmp_path), str(tmp_path / "test_x.py")],
+                           "--rootdir", str(tmp_path), "--confcutdir", str(tmp_path),
+                           "-c", os.devnull, str(tmp_path / "test_x.py")],
                           cwd=tmp_path, env=env, capture_output=True, text=True)
     assert proc.returncode == 0 and "1 passed" in proc.stdout and not list(tmp_path.glob("out.*"))

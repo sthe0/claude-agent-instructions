@@ -851,6 +851,9 @@ def _hold_slots(xdist_ok: bool, select: Sequence[str],
     holder = test_slots.acquire(
         want, limits=limits,
         on_wait=lambda holders: print(test_slots.describe_wait(want, limits, holders), file=sys.stderr, flush=True))
+    if holder.source == test_slots.ACQUIRED:
+        from lib.telemetry.meter import activity
+        activity.report_slot_wait(holder.wait_s)
     return holder, slot_holder_extra_tasks(limits) if holder.source == test_slots.ACQUIRED else None
 
 
@@ -1231,11 +1234,14 @@ def default_runner(repo: Path, sha: str, root: Path, *, select: Sequence[str], t
         stale.unlink(missing_ok=True)
     # Opt-in selected verification does not inherit user or session state. The
     # environment of ordinary full runs and the gate's mandatory reruns is unchanged.
-    base = None
-    if check_files:
-        base = {k: v for k, v in os.environ.items() if k in {"PATH", "USER", "LOGNAME", "TZ", "LANG"}
-                or k.startswith("LC_")}
+    # A test reading an arbitrary session variable cannot share a pass across
+    # sessions. Use the same small, fingerprinted input set on candidate, base,
+    # reruns and explicit verification. Keep the opt-in distribution probe.
+    base = result_store.process_inputs(os.environ) if not hermetic_reason else None
+    if base is not None and not check_files and os.environ.get(EXTRA_PYTHONPATH_ENV):
+        base[EXTRA_PYTHONPATH_ENV] = os.environ[EXTRA_PYTHONPATH_ENV]
     env = suite_env(root, userbase, failures_file, sandbox_scrub_names(scripts / SANDBOX_SCRIPT), base)
+    env.pop("CORE_VERIFY_WAIT_PROBE", None)
     if check_files:
         env["AGENTCTL_SLOW_TESTS"] = "all"
     env[REPORT_ENV] = str(report)
@@ -1243,12 +1249,14 @@ def default_runner(repo: Path, sha: str, root: Path, *, select: Sequence[str], t
     try:
         holder, extra_tasks = _hold_slots(xdist_ok, select, slots)
     except test_slots.SlotWaitExpired as exc:
+        from lib.telemetry.meter import activity
+        activity.report_slot_wait(exc.waited_s)
         return SuiteRun(None, (), core_sha, build_s=build_s, xdist_ok=xdist_ok, slots_unavailable=str(exc),
                         slot_wait_s=exc.waited_s)
     try:
         # Resolve against the latest committed store after the slot queue, so
         # waiters see the preceding run's passes and expiry is checked at start.
-        if reuse_results and (not select or check_files):
+        if reuse_results and not hermetic_reason and (not select or check_files):
             plan, store_note = plan_reuse(repo, root, env, scripts, check_files=check_files)
             if plan is not None:
                 extra_pytest_args = (*extra_pytest_args, "-p", REUSE_PLUGIN_MODULE)
@@ -1329,6 +1337,11 @@ def _exclusive(path: Path):
             yield
         finally:
             fcntl.flock(fh, fcntl.LOCK_UN)
+
+
+def candidate_lock(common_dir: Path, sha: str):
+    """Serialize full verification and landing runs before either requests CPU slots."""
+    return _exclusive(shared.record_path(common_dir, RECORD_DIR, sha).with_suffix(".lock"))
 
 
 def remove_sandbox(root: Path, parent: str | Path) -> None:
@@ -1600,7 +1613,7 @@ def run_suite(repo: str | Path, candidate_sha: str, tip: str, *, runner: Runner 
             refused=True,
         )
     common_dir = shared.git_common_dir(repo)
-    with _exclusive(shared.record_path(common_dir, RECORD_DIR, candidate_sha).with_suffix(".lock")):
+    with candidate_lock(common_dir, candidate_sha):
         if reuse:
             stored = candidate_record(common_dir, candidate_sha)
             if stored is not None and record_admits(stored, candidate_sha, tip)[0]:

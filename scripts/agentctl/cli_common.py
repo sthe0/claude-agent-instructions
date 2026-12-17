@@ -2617,7 +2617,7 @@ def _submission_problems(doc, runner: Runner | None, weight_class: str | None,
 
 
 def _run_check(command: str, expected_exit: int, runner: Runner | None, cwd: str | None = None, *,
-               pytest_stats: dict | None = None):
+               pytest_stats: dict | None = None, timings: dict | None = None):
     """Run `command` via the injected runner; return (ok, result).
 
     When `cwd` is set, prefixes `cd <cwd> && ` so the Runner protocol
@@ -2628,12 +2628,29 @@ def _run_check(command: str, expected_exit: int, runner: Runner | None, cwd: str
     prefix = f"cd {shlex.quote(cwd)} && " if cwd else ""
 
     def execute(extra=""):
-        return run(["bash", "-c", prefix + extra + command])
+        argv = ["bash", "-c", prefix + extra + command]
+        if timings is None or runner is not None:
+            return run(argv)
+        from lib.telemetry.meter import activity
+        with activity.watch_check(timings) as env:
+            return run(argv) if env is None else run(argv, env=env)
 
     result = None
     if pytest_stats is not None and runner is None and expected_exit == 0 and "pytest" in command:
         from . import shared_pytest
-        result = shared_pytest.try_check(command, cwd, pytest_stats, execute)
+        started = time.monotonic()
+        try:
+            result = shared_pytest.try_check(command, cwd, pytest_stats, execute)
+        finally:
+            if timings is not None:
+                # The shadow lookup calls execute() itself. Keep that shell's
+                # time out of the cache figure, even if its report is missing.
+                spent = time.monotonic() - started - timings.get("shell_s", 0)
+                for key in ("slot_wait_s", "reuse_lock_s", "execution_s", "build_s"):
+                    if key in pytest_stats:
+                        timings[key] = pytest_stats[key]
+                        spent -= pytest_stats[key]
+                timings["cache_s"] = round(max(0.0, spent), 6)
     if result is None:
         result = execute()
     return result.returncode == expected_exit, result
@@ -2817,7 +2834,7 @@ def _check_definition_digest(crit) -> str:
     extra re-run) rather than a crash or a silent wrong hit."""
     digest = hashlib.sha256()
     if "pytest" in (crit.verify_command or "") and os.environ.get("AGENTCTL_SHARED_PYTEST") == "isolated":
-        digest.update(b"isolated-pytest-v1\x00")
+        digest.update(b"isolated-pytest-v2\x00")
     for part in (
         crit.verify_command or "",
         str(crit.expected_exit),
