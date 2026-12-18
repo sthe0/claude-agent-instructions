@@ -24,7 +24,7 @@ import pytest
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
 from agentctl import cli, machine, norm_handoff  # noqa: E402
-from agentctl.state import Node, SessionState
+from agentctl.state import InvariantError, Node, SessionState, StageStatus, WeightClass
 from agentctl.store import FileStateStore
 from reaper import liveness
 from session_scope import registry
@@ -55,8 +55,10 @@ STAGE_INDEX = 1
 
 def _hook(name: str):
     """A `scripts/<name>.py` module, which its hyphenated name keeps from being imported."""
-    spec = importlib.util.spec_from_file_location(name.replace("-", "_"), SCRIPTS / f"{name}.py")
+    key = name.replace("-", "_")
+    spec = importlib.util.spec_from_file_location(key, SCRIPTS / f"{name}.py")
     module = importlib.util.module_from_spec(spec)
+    sys.modules[key] = module  # a dataclass resolves its module through sys.modules
     spec.loader.exec_module(module)
     return module
 
@@ -241,30 +243,60 @@ def test_the_running_rule_reads_the_ttl_of_the_hook(world, monkeypatch):
 def test_a_closed_node_without_a_parent_link_is_not_a_session_state(world):
     state = _session("orphan")
     state.node = CLOSED
-    with pytest.raises(Exception, match="parent_link"):
+    with pytest.raises(InvariantError, match="parent_link"):
         FileStateStore(world).save(state)
 
 
-def test_status_drive_and_record_result_answer_for_a_closed_child(world):
+def _closed_child(world, *, settled=False) -> FileStateStore:
+    """A linked child closed with `sib-1` as the sibling that delivered its stage; with
+    `settled`, its stage record holds the outcome PASSED, as a child closed after its
+    work was delivered and recorded does."""
     store = _refusal_world(world)
     child = store.load("child-a")
-    child.stages = [_stage()]
+    stage = _stage()
+    if settled:
+        stage.outcome.status = StageStatus.PASSED.value
+    child.stages = [stage]
     write_closure(child, "sib-1")
     store.save(child)
+    return store
+
+
+def test_status_drive_and_record_result_answer_for_a_closed_child(world):
+    store = _closed_child(world)
     before = store.load("child-a").to_json()
 
     status = _run(world, "status", session="child-a")
     drive = _run(world, "drive", session="child-a")
     record = _run(world, "record-result", session="child-a", status="passed", actual="a")
     close = _run(world, "close", session="child-a", status="passed")
+    block = _run(world, "block", session="child-a")
 
     assert (status["ok"], status["node"]) == (True, CLOSED)
     assert status["data"]["resolution_passed"] is False
     assert (drive["ok"], drive["node"]) == (False, CLOSED)
     for result in (record, close):
         assert result["ok"] is False
+    assert (block["ok"], block["node"]) == (False, CLOSED)
     assert store.load("child-a").to_json() == before
     assert machine.legal_targets(CLOSED) == []
+
+
+def test_resolve_does_not_run_for_a_closed_child(world, monkeypatch):
+    """No gate of the resolution evaluates for a closed child, settled or not: the
+    refusal comes before the first one."""
+    from agentctl import cli_final
+
+    logged = []
+    monkeypatch.setattr(cli_final, "_log_gate", lambda *a, **k: logged.append(a))
+    store = _closed_child(world, settled=True)
+    before = store.load("child-a").to_json()
+
+    resolved = _run(world, "resolve", session="child-a", by="user", quality=4)
+
+    assert (resolved["ok"], resolved["node"]) == (False, CLOSED)
+    assert logged == []
+    assert store.load("child-a").to_json() == before
 
 
 # --- the readers ------------------------------------------------------------------------------
@@ -434,8 +466,45 @@ def test_cleaners_keep_a_closed_child_record_by_their_own_rules(world, monkeypat
 def test_closed_child_production_edit_is_denied(world):
     gate = _hook("hook-state-gate")
 
-    assert gate.gate_decision("SUBSTANTIVE", CLOSED) == (
-        "deny", "plan-approval gate not passed (node=CLOSED); approve the plan first")
+    decision, reason = gate.gate_decision("SUBSTANTIVE", CLOSED)
+    assert (decision, "plan-approval" in reason) == ("deny", False)
+    assert "closed" in reason
+
+
+def test_turn_end_hook_asks_nothing_of_a_closed_child(world):
+    """A closed child whose stage record is settled is asked for no `verify-final`: the
+    hook refuses that command at the node CLOSED. The live child shows the rule would
+    otherwise ask."""
+    hook = _hook("hook-turn-end-gate")
+
+    def blockers(state):
+        state.weight_class = WeightClass.SUBSTANTIVE.value
+        ctx = hook.TurnContext(last_user_text="", invocations=frozenset(), transcript_path="",
+                               session_key=state.session_id, agentctl_state=state)
+        return hook.resolution_turn_blockers(ctx)
+
+    assert blockers(_closed_child(world, settled=True).load("child-a")) == []
+    live = _session("child-live")
+    live.stages = _closed_child(world, settled=True).load("child-a").stages
+    assert "verify-final" in blockers(live)[0]
+
+
+def test_a_closed_child_owns_no_plan(world, tmp_path):
+    """The plan a closed child held is free: no live session owns it, so the edit gate
+    does not deny a write to it in that child's name. A live child's plan is still owned."""
+    gate = _hook("hook-state-gate")
+    store = FileStateStore(world)
+    closed = _session("child-a", parent="parent-1", stages=[_stage()])
+    closed.plan_path = str(tmp_path / "plan-closed.toml")
+    write_closure(closed, "sib-1")
+    store.save(closed)
+    live = _session("child-live", parent="parent-1")
+    live.plan_path = str(tmp_path / "plan-live.toml")
+    store.save(live)
+    own_state = world / "parent-1.json"
+
+    assert gate.foreign_plan_owner(closed.plan_path, own_state) is None
+    assert gate.foreign_plan_owner(live.plan_path, own_state) is not None
 
 
 def _recorded_child(world, sid: str, norm_digest: str):
@@ -519,9 +588,9 @@ def test_the_self_check_admits_the_closed_node():
 
 
 SEARCH_PATTERNS = (
-    r"\bRESOLVED\b", "parent_link", "node ==", '"node"', "resolve_agentctl_state_file",
-    "agentctl_state_dir", "_linked_children", "harness_index", "driven_sessions",
-    "transcript_for_session",
+    r"\bRESOLVED\b", "parent_link", r"\.node\b", "node ==", r"store\.load\(",
+    "resolve_agentctl_state_file", "agentctl_state", "all_stages_passed", "_linked_children",
+    "harness_index", "driven_sessions", "transcript_for_session",
 )
 SEARCH_SKIP_DIRS = ("tests", "__pycache__")
 NAMED_READERS = (
@@ -544,14 +613,15 @@ CLASSIFICATION = {
     "scripts/plan_dashboard/model.py": ("reader", "the dashboard reads a session's node for its liveness and for the end of its root usage", "test_dashboard_shows_a_closed_child_as_closed"),
     "scripts/lib/telemetry/importer.py": ("reader", "ends a task epoch only at a history entry that resolves the task; a closure entry is not one", "test_telemetry_does_not_read_a_closure_as_a_resolution"),
     "scripts/inline-size-calibrate.py": ("reader", "counts a session's landing only when its node is RESOLVED", "test_inline_size_calibrate_leaves_a_closed_child_out"),
-    "scripts/agentctl/cli_control.py": ("reader", "children lists each linked child's node; drive and close read the named session's own node", "test_children_listing_names_a_closed_child"),
-    "scripts/hook-state-gate.py": ("reader", "the edit gate denies a node that is not approved to edit; a closed child stays denied", "test_closed_child_production_edit_is_denied"),
+    "scripts/agentctl/cli_control.py": ("reader", "children lists each linked child's node; drive, block and close read the named session's own node", "test_children_listing_names_a_closed_child"),
+    "scripts/hook-state-gate.py": ("reader", "the edit gate denies a closed child with a reason that names the closure, and reports no closed child as the owner of a plan", "test_a_closed_child_owns_no_plan"),
+    "scripts/hook-turn-end-gate.py": ("reader", "the turn-end hook asks for `verify-final` from a session whose stages are settled and whose resolution gate is open; a closed child is asked for nothing", "test_turn_end_hook_asks_nothing_of_a_closed_child"),
     "scripts/spawn-specialist.py": ("reader", "resumes the child last spawned for a stage while its node is neither RESOLVED nor CLOSED", "test_spawner_does_not_resume_a_closed_child"),
     # readers that need no change: how a closed child appears to each
     "scripts/agentctl/child_runs.py": ("reader", "finds a dispatch's linked children by their parent link alone, so a closed child stays a child run", None),
     "scripts/agentctl/cli_common.py": ("reader", "lists a parent's children by their parent link alone, judge_on_parent follows a child's link to its parent", None),
     "scripts/agentctl/cli_dispatch.py": ("reader", "reads the spawned child's parent link to tell a child escalation from a root one", None),
-    "scripts/agentctl/cli_final.py": ("reader", "lists the named session's children by parent link and reads their escalations, not their nodes", None),
+    "scripts/agentctl/cli_final.py": ("reader", "resolve refuses a closed session before any resolution gate runs; its children listing reads escalations, not nodes", "test_resolve_does_not_run_for_a_closed_child"),
     "scripts/agentctl/gates.py": ("reader", "lists the un-adopted escalations of a parent's linked children, leaving out a closed child's", "test_a_closed_child_adds_no_escalation_orphan"),
     "scripts/hook-plan-delivery-gate.py": ("reader", "decides by a session's node only whether it is at PLAN_READY; a closed child is not", None),
     "scripts/lib/telemetry/phases.py": ("reader", "replays each history entry's node for a dwell report; a closed child dwells at CLOSED", "test_telemetry_does_not_read_a_closure_as_a_resolution"),
@@ -564,7 +634,13 @@ CLASSIFICATION = {
     # cleaners
     "scripts/reaper/builtin/core_session_state.py": ("cleaner", "judges a state file's residue by the lineage root's node and never writes engine state", "test_cleaners_keep_a_closed_child_record_by_their_own_rules"),
     "scripts/reaper/builtin/agentctl_state.py": ("cleaner", "removes only a state file that stayed at CLASSIFIED; a closed one is kept", "test_cleaners_keep_a_closed_child_record_by_their_own_rules"),
+    "scripts/agentctl/cli_results.py": ("neither", OWN_SESSION),
     # neither
+    "scripts/agentctl/advisor.py": ("neither", WORDS_ONLY + ": a directive's node"),
+    "scripts/agentctl/cli_questions.py": ("neither", OWN_SESSION),
+    "scripts/agentctl/cli_review.py": ("neither", OWN_SESSION),
+    "scripts/bench-verify-final.py": ("neither", "a benchmark that loads one named session to time verify-final; reads no child"),
+    "scripts/lib/telemetry/meter/activity.py": ("neither", WORDS_ONLY + ": a directive's node"),
     "scripts/agentctl/state.py": ("neither", "defines the node values and the session record; reads no session"),
     "scripts/agentctl-own.py": ("neither", "checks that the calling session carries a parent link; reads no node"),
     "scripts/lib/config_root.py": ("neither", "resolves where a state file lies; reads none"),
@@ -588,15 +664,10 @@ CLASSIFICATION = {
     "scripts/agentctl/plan.py": ("neither", WORDS_ONLY + ": a plan document's node"),
     "scripts/agentctl/plan_convert.py": ("neither", OWN_SESSION),
     "scripts/agentctl/plan_refs.py": ("neither", WORDS_ONLY + ": a plan document's node"),
-    "scripts/agentctl/plugins_review_dispatch.py": ("neither", OWN_SESSION),
-    "scripts/agentctl/plugins_tracker.py": ("neither", OWN_SESSION),
     "scripts/agentctl/render.py": ("neither", WORDS_ONLY + ": a finding label and a marker text"),
-    "scripts/agentctl/segment_resolver.py": ("neither", WORDS_ONLY + ": the Node.js interpreter"),
     "scripts/agentctl/store.py": ("neither", "loads and saves state files without reading a node"),
     "scripts/agentctl/submission.py": ("neither", WORDS_ONLY + ": a plan document's node"),
     "scripts/agentctl/task_accumulator.py": ("neither", "keeps its own per-task records; the node names appear in docstrings"),
-    "scripts/agentctl/tool_contracts.py": ("neither", WORDS_ONLY + ": the Node.js interpreter"),
-    "scripts/check-exception-set-enumeration.py": ("neither", WORDS_ONLY + ": a pytest node id"),
     "scripts/escape-hatch-report.py": ("neither", "reads delivery sidecars, never state files"),
     "scripts/gen_crutch_registry.py": ("neither", WORDS_ONLY + ": registry prose"),
     "scripts/hook-ask-answer-record.py": ("neither", "appends answer-ledger rows beside driven sessions' state files; reads no node", None),
@@ -606,14 +677,10 @@ CLASSIFICATION = {
     "scripts/hook-resource-grant-check.py": ("neither", "judges tool calls against the handoff record in the environment; reads no state file"),
     "scripts/lib/agent_report/opencode_defects.py": ("neither", "reads state files only for their difficulty records and runtime host"),
     "scripts/lib/bash_write_targets.py": ("neither", WORDS_ONLY + ": resolving a copy destination"),
-    "scripts/lib/hook_script.py": ("neither", WORDS_ONLY + ": an interpreter name"),
     "scripts/lib/hook_wiring.py": ("neither", WORDS_ONLY + ": a settings rule"),
     "scripts/lib/host_llm.py": ("neither", "reads a state file only for its runtime host"),
     "scripts/lib/host_stamp.py": ("neither", "reads a state file only for its task id"),
     "scripts/lib/planner_plan_check.py": ("neither", WORDS_ONLY + ": a reply marker"),
-    "scripts/lib/shell_tokens.py": ("neither", WORDS_ONLY + ": a lexing library"),
-    "scripts/lib/telemetry/meter/jobs.py": ("neither", WORDS_ONLY + ": a column of the telemetry jobs table"),
-    "scripts/lib/telemetry/meter/report.py": ("neither", WORDS_ONLY + ": a column of the telemetry jobs table"),
     "scripts/lib/telemetry/profile_check.py": ("neither", "compares telemetry aggregates; reads no state file"),
     "scripts/lib/telemetry/report.py": ("neither", "reads state files only for the timings of recorded commands"),
     "scripts/lib/telemetry/snapshot.py": ("neither", "copies state files byte-wise into a snapshot"),
@@ -624,7 +691,6 @@ CLASSIFICATION = {
     "scripts/lib/writer_pass.py": ("neither", WORDS_ONLY + ": a docstring"),
     "scripts/opencode_probe/child/shared_c.py": ("neither", "points the probe at a state root; reads no node"),
     "scripts/plan-dashboard.py": ("neither", "prints what plan_dashboard.model already read"),
-    "scripts/plan-fit-report.py": ("neither", WORDS_ONLY + ": a plan document's node"),
     "scripts/plan_dashboard/attention.py": ("neither", "reads transcripts; its state is the transcript's own"),
     "scripts/plan_dashboard/tui.py": ("neither", "renders rows plan_dashboard.model already read"),
     "scripts/self_diagnose_store.py": ("neither", "keeps its own findings store"),

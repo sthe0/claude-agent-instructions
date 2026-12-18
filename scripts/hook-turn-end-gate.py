@@ -469,6 +469,10 @@ def resolution_turn_blockers(ctx: TurnContext) -> list[str]:
     state = ctx.agentctl_state
     if state is None:
         return []
+    # A session closed by `agentctl close-child` has no resolution gate to pass: its task
+    # ended with the RESOLVED sibling, and `verify-final` refuses at its node.
+    if getattr(state, "node", None) == "CLOSED":
+        return []
     # weight_class is persisted as the plain WeightClass value string.
     if getattr(state, "weight_class", None) != "SUBSTANTIVE":
         return []

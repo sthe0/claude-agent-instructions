@@ -1290,7 +1290,8 @@ def escalation_orphans(state: SessionState, children) -> list[dict]:
     `children` are the states of the sessions linked to it. Only a record `adopt-escalation`
     would adopt is listed (`child_escalations`): an escalation whose norm digest no longer
     matches its stage's current norm is left out, the stage was replanned since, and a
-    blocker nobody can discharge would only strand the session."""
+    blocker nobody can discharge would only strand the session. A child closed by
+    `close-child` as superseded adds none: its escalation went with the child."""
     orphans: list[dict] = []
     for child in children:
         if child.node == Node.CLOSED.value:

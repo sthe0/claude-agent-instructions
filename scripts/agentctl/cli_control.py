@@ -144,7 +144,7 @@ def _run_step(fn, args, *, store: StateStore, runner: Runner | None, trace: list
 
 def cmd_block(args, *, store: StateStore, runner: Runner | None = None) -> Directive:
     state = _require(store, args.session)
-    if state.node in (Node.RESOLVED.value, Node.BLOCKED.value):
+    if state.node in (Node.RESOLVED.value, Node.BLOCKED.value, Node.CLOSED.value):
         return Directive(False, state.node, "noop", f"cannot block from node={state.node}")
     _park_node(state)
     state.log("block", reason=getattr(args, "reason", None))
@@ -774,9 +774,9 @@ def _scope_conflict_rule() -> "importlib.util.types.ModuleType":
 
 
 def _not_a_child(child, args, store) -> str | None:
-    if child is not None and child.parent_link:
-        return None
-    return f"session {args.session} carries no parent link in the engine's records"
+    if child is None or not child.parent_link:
+        return f"session {args.session} carries no parent link in the engine's records"
+    return None
 
 
 def _already_closed(child, args, store) -> str | None:

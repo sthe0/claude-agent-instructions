@@ -967,6 +967,10 @@ def cmd_verify_final(args, *, store: StateStore, runner: Runner | None = None) -
 
 def cmd_resolve(args, *, store: StateStore, runner: Runner | None = None) -> Directive:
     state = _require(store, args.session)
+    if state.node == Node.CLOSED.value:
+        return Directive(False, state.node, "noop",
+                         "resolve does not run for a closed session: its task ended with the "
+                         "RESOLVED sibling named by `agentctl close-child`")
     # plugin gates fold into resolve (not verify_final) so a plugin can let the
     # session reach RESOLUTION — where its publish-directive fires — yet still
     # block the final resolve until its sub-condition is met.

@@ -364,14 +364,14 @@ def _closing_event(state: dict) -> "str | None":
 
 def _slice_root(windows, usage_rows, events, closing_event) -> None:
     first = events[0][0] if events else None
-    resolve_at = max((m for m, e in events if e.get("event") == closing_event), default=None) if closing_event else None
+    closing_at = max((m for m, e in events if e.get("event") == closing_event), default=None) if closing_event else None
     unattributed = windows[-1]
     for row in usage_rows:
         moment = row.ts
         if moment is None:
             unattributed["_root"] += row.usd
             continue
-        if (first is not None and moment < first) or (resolve_at is not None and moment > resolve_at):
+        if (first is not None and moment < first) or (closing_at is not None and moment > closing_at):
             continue
         holding = [w for w in windows[:-1] if _holds(w, moment)]
         target = max(holding, key=lambda w: w["_start"]) if holding else unattributed

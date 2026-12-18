@@ -101,9 +101,10 @@ def load_gate_fields(path: Path) -> tuple[str | None, str, str | None, bool] | N
 
 
 def foreign_plan_owner(file_path: str, own_state: Path) -> tuple[Path, str | None, str] | None:
-    """(state_path, weight_class, node) of a live (node != RESOLVED) session other
-    than the writer whose plan_path is file_path, else None. Unreadable or malformed
-    state files are skipped: the ownership lookup fails open, never the write."""
+    """(state_path, weight_class, node) of a live (node neither RESOLVED nor CLOSED)
+    session other than the writer whose plan_path is file_path, else None. Unreadable
+    or malformed state files are skipped: the ownership lookup fails open, never the
+    write."""
     target = os.path.realpath(file_path)
     dirs = [config_root.agentctl_state_dir(), config_root.agentctl_legacy_state_dir()]
     for d in dict.fromkeys(dirs):
@@ -119,7 +120,7 @@ def foreign_plan_owner(file_path: str, own_state: Path) -> tuple[Path, str | Non
             if fields is None:
                 continue
             weight, node, plan_path, _linked = fields
-            if node == "RESOLVED" or not isinstance(plan_path, str) or not plan_path:
+            if node in ("RESOLVED", "CLOSED") or not isinstance(plan_path, str) or not plan_path:
                 continue
             if os.path.realpath(plan_path) == target:
                 return entry, weight, node
@@ -160,6 +161,8 @@ def gate_decision(weight_class: str | None, node: str, is_plan: bool = False,
     # Closed/blocked task: a prod edit here means the agent is acting on a stale session.
     if node in ("RESOLVED", "BLOCKED"):
         return "deny", f"task {node.lower()}; run `agentctl reset` for a new task before editing"
+    if node == "CLOSED":
+        return "deny", "task closed by `agentctl close-child`; a closed session edits nothing"
     if weight_class == "CHAT":
         # chat is terminal at ROUTED and never does production edits
         return "allow", ""
