@@ -610,6 +610,10 @@ def test_evidence_dir_of_an_opencode_session_lies_outside_the_agent_home(tmp_pat
     from agentctl import cli_common
     from lib import config_root
 
+    # Model the active profile in the test. A plain shell on a migrated
+    # machine may resolve the two roots to different directories.
+    for name in ("CLAUDE_CONFIG_DIR", "CLAUDE_AGENT_HOME"):
+        monkeypatch.setenv(name, str(tmp_path / "agent-home"))
     assert cli_common.LAUNCH_STATE_HOME_ENV == oe.LAUNCH_STATE_HOME_ENV
     monkeypatch.delenv(cli_common.EVIDENCE_ROOT_ENV, raising=False)
     monkeypatch.setenv("AGENTCTL_SCRATCH_ROOTS", str(tmp_path / "no-scratch-here"))
