@@ -16,6 +16,7 @@ Loaded into every session via `@~/.claude-agent/memory-global/MEMORY.md` import 
 
 ## Tooling and mechanics
 
+- [Topology driver clobbers pair-review records](leaves/topo-driver-clobbers-pair-records.md) — `plan-review-topological.py` accepts any target and pair records are single-slot keyed by pair name (no plan binding): a driver run against an order draft silently overwrites the live plan's reviews (the internal basket-measurement ticket, 11/16 records lost); verify the target has no `[[stage]]` blocks, never point the driver at an order draft, re-run compose after record-writing runs.
 - [Language-reminder hook coverage gap](leaves/language-reminder-hook-coverage-gap.md) — `hook-prompt-reminders.py` language check fires only on `UserPromptSubmit`; a pure tool-only/task-notification continuation turn gets no nudge — verify dialogue language yourself.
 - [Stop-gate turn delimitation blind spot after compaction](leaves/stop-gate-turn-delimitation-compaction-blind-spot.md) — `hook-turn-end-gate.py analyze()` counts compaction-injected synthetic user-text entries as turn openers, so a pre-compaction `Skill` call is invisible and the gate false-blocks once per session; do not re-run the skill — state in the reply that it already ran.
 - [Subagent resume and transcripts](leaves/subagent-resume-and-transcripts.md) — `SendMessage` resume mechanism (needs `CLAUDE_CODE_EXPERIMENTAL_AGENT_TEAMS=1`), transcript layout under `~/.claude/projects/.../subagents/`, subagent auto-compaction, cleanup.
