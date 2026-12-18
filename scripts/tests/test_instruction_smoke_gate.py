@@ -15,6 +15,7 @@ from pathlib import Path
 import pytest
 
 from lib import instruction_smoke_gate as gate
+from sample_changes import MEMORY_INDEX_PATH
 
 SCRIPTS_DIR = Path(__file__).resolve().parents[1]
 CLI_PATH = SCRIPTS_DIR / "instruction-smoke-gate.py"
@@ -157,7 +158,7 @@ def push_line(local_sha, remote_sha, ref="refs/heads/main"):
 # ── surface classifier ────────────────────────────────────────────────────
 
 def test_surface_exempt_paths_are_exactly_the_named_ones():
-    exempt = ["docs/a.md", "docs/deep/b.md", "memory-global/MEMORY.md", "scripts/tests/test_x.py", "README.md"]
+    exempt = ["docs/a.md", "docs/deep/b.md", MEMORY_INDEX_PATH, "scripts/tests/test_x.py", "README.md"]
     assert gate.surface_paths(exempt) == []
     assert not gate.touches_surface(exempt)
 

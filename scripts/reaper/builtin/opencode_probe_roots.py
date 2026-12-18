@@ -110,11 +110,11 @@ def scan(ctx: ReapContext) -> "list[Verdict]":
         if not (path / MARKER).is_file():
             verdicts.append(_keep(path, NO_MARKER, "no probe-run marker; not a probe root"))
             continue
-        verdicts.append(_judge(path, ctx, snapshot))
+        verdicts.append(_judge(path, ctx, snapshot, defer_kept_size=ctx.may_defer_kept_size))
     return verdicts
 
 
-def _judge(path: Path, ctx: ReapContext, snapshot=_snapshot) -> Verdict:
+def _judge(path: Path, ctx: ReapContext, snapshot=_snapshot, *, defer_kept_size: bool = False) -> Verdict:
     """One candidate root; the first clause that fails decides the keep reason."""
     days, problem = _retention(ctx)
     if days is None:
@@ -126,6 +126,7 @@ def _judge(path: Path, ctx: ReapContext, snapshot=_snapshot) -> Verdict:
     judgment = liveness.judge_residue(
         str(path), root_dev=root_dev, now=ctx.now, floor_s=days * 86400.0,
         sweep=sweep, mounts=mounts, owned=ctx.owned_path,
+        defer_kept_size=defer_kept_size,
     )
     if judgment.action == REMOVE:
         if not ctx.dry_run and not opt_in.enabled(NAME):
@@ -133,6 +134,10 @@ def _judge(path: Path, ctx: ReapContext, snapshot=_snapshot) -> Verdict:
             return Verdict(str(path), KEEP, reason, tags=(f"reason={OPT_IN_OFF}",), size=judgment.size)
         return Verdict(str(path), REMOVE, judgment.detail, size=judgment.size)
     return Verdict(str(path), KEEP, judgment.detail, tags=(f"reason={judgment.slug}",), size=judgment.size)
+
+
+def snapshot_extra(verdicts: "list[Verdict]") -> "dict[str, int]":
+    return liveness.kept_size_fields(verdicts)
 
 
 def pressure_paths(ctx: ReapContext) -> "list[str]":

@@ -167,7 +167,7 @@ def test_an_edit_outside_the_declared_set_keeps_the_catalogue_pass(store, tree, 
 
 
 @pytest.mark.parametrize("path", ["conftest.py", "scripts/conftest.py", "scripts/tests/conftest.py",
-                                  "pytest.ini", "scripts/tests/pyproject.toml"])
+                                  "pytest.ini", "scripts/tests/pyproject.toml", "pytest.toml", "scripts/.pytest.toml"])
 def test_implicit_pytest_configuration_invalidates_a_catalogue_without_extra_inputs(store, tree, path):
     def load():
         return ck.load(tree, {}, declared=lambda *_: DECLARED)

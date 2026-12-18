@@ -24,5 +24,5 @@ resolver = "instruction_smoke_gate"
 
 [[script]]
 path = "scripts/suite-gate.py"
-sha256 = "db75e3c909a430912a230bfd0d4f51bceec34f6f570987b0485d937ffad53ec8"
+sha256 = "0dc689b6719683c968756e02c74db82d81f7d889ebbf2ddb7a568d3653f7007c"
 resolver = "suite_gate"

@@ -164,6 +164,22 @@ def test_a_fresh_entry_of_each_type_is_kept_at_the_idle_floor(world):
     assert set(verdicts) == {str(pad_entry), str(cc_file)}
 
 
+@pytest.mark.parametrize("owned", [True, False])
+def test_scheduled_scratch_scan_skips_protected_trees_and_explicit_measurement_still_works(world, monkeypatch, owned):
+    entry = world.stale_dir(world.pad(session="active"))
+    ctx = world.ctx(records=[world.record("active")]) if owned else world.ctx(now=world.t0 + 60)
+    ctx.scheduled_scan = True
+    with monkeypatch.context() as patch:
+        patch.setattr(liveness, "walk_tree", lambda *a, **k: pytest.fail("walked protected scratch tree"))
+        [v] = sr.scan(ctx)
+    slug = liveness.SESSION_OWNED if owned else liveness.IDLE_FLOOR
+    assert (v.path, v.action, reason_of(v), v.size) == (str(entry), KEEP, slug, 0)
+    assert sr.snapshot_extra([v]) == {"kept_unmeasured": 1}
+    ctx.dry_run = True
+    [measured] = sr.scan(ctx)
+    assert measured.size >= 3000 and sr.snapshot_extra([measured]) == {}
+
+
 def test_a_nested_git_directory_keeps_the_entry(world):
     entry = world.stale_dir(world.scratch)
     (entry / ".git").mkdir()
@@ -235,6 +251,16 @@ def test_a_retention_that_is_not_an_integer_of_at_least_one_keeps_everything(wor
     verdict = by_path(sr.scan(world.ctx(params={sr.NAME: {sr.RETENTION_KEY: value}})))[str(entry)]
     assert verdict.action == KEEP
     assert reason_of(verdict) in (sr.RETENTION_UNSET, sr.RETENTION_BELOW_FLOOR)
+
+
+def test_scratch_discovery_skips_files_links_and_foreign_devices(world):
+    for name in ("z", "a"):
+        (world.tmp / name).mkdir()
+    (world.tmp / "file").write_text("data")
+    (world.tmp / "link").symlink_to(world.tmp / "z")
+    dev = world.tmp.stat().st_dev
+    assert sr._subdirs(str(world.tmp), dev, sr.Budget(10)) == [str(world.tmp / x) for x in ("a", "z")]
+    assert sr._subdirs(str(world.tmp), dev + 1, sr.Budget(10)) == []
 
 
 def test_a_spent_budget_stops_the_walk_and_leaves_the_rest_for_the_next_run(world):

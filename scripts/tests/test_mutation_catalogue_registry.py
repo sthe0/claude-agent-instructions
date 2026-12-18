@@ -11,6 +11,8 @@ import ast
 import fnmatch
 import importlib
 import multiprocessing
+import os
+import subprocess
 import sys
 import tomllib
 from concurrent.futures import ProcessPoolExecutor
@@ -31,6 +33,26 @@ def module_of(entry: dict):
     if tests_dir not in sys.path:
         sys.path.insert(0, tests_dir)
     return importlib.import_module(Path(entry["module"]).stem)
+
+
+@pytest.mark.parametrize("name", ["reaper", "mandate", "rx", "smoke_gate", "suite_gate"])
+def test_serial_mutation_children_use_builtin_pytest_plugins_and_keep_the_selected_ids(name, tmp_path, monkeypatch):
+    module = importlib.import_module(name + "_mutation_control")
+    monkeypatch.delenv("PYTEST_DISABLE_PLUGIN_AUTOLOAD", raising=False)
+    monkeypatch.setenv("PYTEST_ADDOPTS", "-n auto")
+    selected = ("tests/test_sample.py::test_a", "tests/test_sample.py::test_b")
+    report = tmp_path / "report.xml"
+
+    def run(argv, *, cwd, env, **kwargs):
+        assert env["PYTEST_DISABLE_PLUGIN_AUTOLOAD"] == "1" and "PYTEST_ADDOPTS" not in env
+        assert env[name.upper() + "_MUTATION_CHILD"] == "1"
+        assert "no:xdist" in argv and cwd == tmp_path
+        assert argv[-3:] == [f"--junitxml={report}", *selected]
+        return subprocess.CompletedProcess(argv, 1)
+
+    monkeypatch.setattr(module.subprocess, "run", run)
+    assert module._run_child(tmp_path, selected, report) == 1
+    assert "PYTEST_DISABLE_PLUGIN_AUTOLOAD" not in os.environ and os.environ["PYTEST_ADDOPTS"] == "-n auto"
 
 
 @lru_cache(maxsize=128)

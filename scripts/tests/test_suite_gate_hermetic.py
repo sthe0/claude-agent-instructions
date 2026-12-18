@@ -68,6 +68,69 @@ def alternates(root: Path) -> str:
     return (root / gate.ALTERNATES).read_text(encoding="utf-8").strip()
 
 
+def test_only_the_default_worker_request_can_start_a_slot_short(monkeypatch):
+    from lib import test_slots
+
+    budget = test_slots.Limits(8, 4, Path(os.environ[test_slots.DIR_ENV]), max_wait_s=0)
+    monkeypatch.setattr(test_slots, "configured", lambda: budget)
+    monkeypatch.setattr(test_slots, "AUTO_REDUCE_AFTER_S", 0)
+    monkeypatch.setattr(gate.os, "cpu_count", lambda: 12)
+    with test_slots.acquire(4, limits=budget), test_slots.acquire(1, limits=budget):
+        with pytest.raises(test_slots.SlotWaitExpired):
+            gate._hold_slots(True, (), slots=4)
+        holder, _ = gate._hold_slots(True, ())
+        with holder:
+            assert holder.count == 3 and len(test_slots.held(budget.directory)) == 8
+
+
+@pytest.mark.parametrize("crash,reuse", [
+    (None, True), (None, False), ("run", True), ("disk", True), ("store", True),
+])
+def test_only_one_slot_stays_held_while_writing_the_results(source, sandbox, monkeypatch, crash, reuse):
+    from lib import test_slots
+
+    directory = Path(os.environ[test_slots.DIR_ENV])
+    budget = test_slots.Limits(4, 4, directory)
+    events = []
+
+    def run_group(argv, *, env, pass_fds, **kwargs):
+        events.append(("run", len(pass_fds), len(test_slots.held(directory))))
+        if crash == "run":
+            raise RuntimeError("run failed")
+        return 0, "ok", False
+
+    def measure(path):
+        events.append(("disk", len(test_slots.held(directory))))
+        if crash == "disk" and len(events) > 1:
+            raise RuntimeError("disk failed")
+        return 2
+
+    def settle(plan, sha, run):
+        events.append(("store", run.slots_held, len(test_slots.held(directory))))
+        if crash == "store":
+            raise RuntimeError("store failed")
+        return run
+
+    peak = gate.DiskPeak
+    monkeypatch.setattr(gate, "DiskPeak", lambda path: peak(path, interval_s=3600, measure=measure))
+    monkeypatch.setattr(gate, "hermetic_unavailable", lambda: "")
+    monkeypatch.setattr(gate, "_hold_slots", lambda *a: (test_slots.acquire(4, limits=budget), None))
+    monkeypatch.setattr(gate, "plan_reuse", lambda *a, **kw: (object(), ""))
+    monkeypatch.setattr(gate, "run_group", run_group)
+    monkeypatch.setattr(gate, "settle_reuse", settle)
+    if crash:
+        with pytest.raises(RuntimeError, match=f"{crash} failed"):
+            gate.default_runner(source, SHA, sandbox, select=(), timeout_s=50)
+    else:
+        result = gate.default_runner(source, SHA, sandbox, select=(), timeout_s=50, reuse_results=reuse)
+        assert result.slots_held == 4 and result.peak_disk_mb == 2
+    expected = [("disk", 4), ("run", 4, 4), ("disk", 1)]
+    if crash not in ("run", "disk") and reuse:
+        expected.append(("store", 4, 1))
+    assert events == expected
+    assert test_slots.held(directory) == []
+
+
 def test_pytest_runs_behind_cap_run_then_the_hermetic_runner(source, sandbox, calls, monkeypatch):
     monkeypatch.setattr(gate, "hermetic_unavailable", lambda: "")
     run = gate.default_runner(source, SHA, sandbox, select=(), timeout_s=50)
@@ -78,6 +141,21 @@ def test_pytest_runs_behind_cap_run_then_the_hermetic_runner(source, sandbox, ca
     assert argv.index("pytest") > runner_at
     assert run.hermetic and run.hermetic_reason == ""
     assert run.pytest_argv == tuple(argv)
+
+
+def test_isolated_checks_keep_the_keyed_locale_and_drop_session_variables(source, sandbox, monkeypatch):
+    seen = []
+
+    def fake(argv, *, env, **kwargs):
+        seen.append(env)
+        return 0, "ok", False
+
+    monkeypatch.setattr(gate, "run_group", fake)
+    monkeypatch.setattr(gate, "hermetic_unavailable", lambda: "")
+    monkeypatch.setenv("SESSION_EXAMPLE", "session-dependent-value")
+    monkeypatch.setenv("TZ", "UTC")
+    gate.default_runner(source, SHA, sandbox, select=(), timeout_s=50, reuse_results=False)
+    assert len(seen) == 1 and seen[0]["TZ"] == "UTC" and "SESSION_EXAMPLE" not in seen[0]
 
 
 def test_the_source_work_tree_git_directory_checkout_and_agent_homes_are_hidden(source, sandbox, calls, monkeypatch):
@@ -114,6 +192,7 @@ def test_the_clone_reads_the_sources_objects_through_the_rebinding_only(source, 
 
 def test_a_run_without_namespaces_goes_on_unhidden_and_says_why(source, sandbox, calls, monkeypatch):
     monkeypatch.setattr(gate, "hermetic_unavailable", lambda: "user namespaces unavailable: EPERM")
+    monkeypatch.setattr(gate, "plan_reuse", lambda *a, **k: pytest.fail("unisolated check tried to serve passes"))
     run = gate.default_runner(source, SHA, sandbox, select=(), timeout_s=50)
     (argv,) = calls
     assert str(gate.HERMETIC_SCRIPT) not in argv

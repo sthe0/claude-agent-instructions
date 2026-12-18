@@ -46,6 +46,7 @@ import json
 import os
 import shutil
 import sqlite3
+import stat
 import subprocess
 import sys
 import tempfile
@@ -104,6 +105,7 @@ CREATE TABLE IF NOT EXISTS result (
     catalogue INTEGER NOT NULL DEFAULT 0,
     UNIQUE (test_id, key));
 CREATE INDEX IF NOT EXISTS result_by_test ON result (test_id, stored_at);
+CREATE INDEX IF NOT EXISTS result_by_env_test ON result (env, test_id, stored_at);
 CREATE INDEX IF NOT EXISTS result_by_use ON result (last_used);
 """
 
@@ -145,9 +147,120 @@ def fingerprint(env: Mapping[str, str] | None = None, timeout_s: int = 120) -> d
     return json.loads(proc.stdout)
 
 
+def process_inputs(env: Mapping[str, str]) -> dict[str, str]:
+    """Caller-supplied variables inherited by isolated tests, also part of their key."""
+    return {k: v for k, v in env.items() if k in {"PATH", "USER", "LOGNAME", "TZ", "LANG"} or k.startswith("LC_")}
+
+
+def _bundled_rg_dir(p: Path) -> bool:
+    release = p.parts[-6:-2] == (".codex", "packages", "app-server-daemon", "releases")
+    package = (len(p.parts) >= 5 and p.parts[-5] == "@openai"
+               and p.parts[-4].startswith("codex-") and p.parts[-3] == "vendor")
+    return p.is_absolute() and p.name == "codex-path" and (release or package)
+
+
+def _rg_bytes(directory: Path) -> bytes | None:
+    """Only snapshot a standalone executable. Leave wrappers and unknown layouts alone."""
+    tool = directory / "rg"
+    limit = 32 << 20
+    try:
+        if directory.is_symlink() or os.listdir(directory) != ["rg"] or not os.access(tool, os.X_OK):
+            return None
+        info = tool.lstat()
+        if not stat.S_ISREG(info.st_mode) or info.st_size > limit:
+            return None
+        with os.fdopen(os.open(tool, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK), "rb") as handle:
+            if not os.path.samestat(info, os.fstat(handle.fileno())):
+                return None
+            data = handle.read(info.st_size + 1)
+        end = tool.lstat()
+        if (data.startswith(b"\x7fELF") and len(data) == info.st_size
+                and os.path.samestat(info, end) and info.st_mtime_ns == end.st_mtime_ns
+                and info.st_ctime_ns == end.st_ctime_ns):
+            return data
+    except OSError:
+        pass
+    return None
+
+
+def _stage_rg(source: Path, root: Path) -> str:
+    """Freeze the actual PATH entry for the lifetime of this isolated run."""
+    contents = _rg_bytes(source)
+    if contents is not None:
+        directory = root / "suite-rg"
+        try:
+            directory.mkdir(mode=0o700)
+            tool = directory / "rg"
+            with tool.open("xb") as handle:
+                handle.write(contents)
+            tool.chmod(0o500)
+            if os.access(tool, os.X_OK):
+                return str(directory)
+        except OSError:
+            pass
+    return str(source)
+
+
+def stabilize_suite_inputs(env: dict[str, str], *, sandbox: Path | None = None) -> None:
+    """Prepare a child environment, or its shadow prediction, before fingerprinting.
+
+    Long-running shells accumulate a temporary launcher directory per Codex
+    process and stale releases of the bundled rg. Keep the first available
+    rg in its original search position. Other tool and stub priorities stand.
+    """
+    env.pop("LC_TERMINAL", None)
+    env.pop("LC_TERMINAL_VERSION", None)
+    if env.get("LC_ALL"):
+        # A login shell can reset LANG without changing the effective locale.
+        env["LANG"] = env["LC_ALL"]
+    if "PATH" not in env:
+        return
+    entries, bundled_rg = [], False
+    for raw in dict.fromkeys(env["PATH"].split(os.pathsep)):
+        p = Path(raw)
+        if (p.is_absolute() and p.parts[-4:-2] == (".codex", "tmp")
+                and p.parent.name in ("arg0", "arg0-linux") and p.name.startswith("codex-arg0")):
+            continue
+        if _bundled_rg_dir(p):
+            if bundled_rg or not os.path.isfile(p / "rg") or not os.access(p / "rg", os.X_OK):
+                continue
+            bundled_rg = True
+            if sandbox is not None:
+                raw = _stage_rg(p, sandbox)
+        entries.append(raw)
+    if entries:
+        env["PATH"] = os.pathsep.join(entries)
+
+
+def _key_rg(scope: dict[str, str], env: Mapping[str, str] | None) -> None:
+    """Key the frozen tool by bytes and position, independent of the random sandbox name."""
+    if env is None:
+        stabilize_suite_inputs(scope)
+    entries = scope.get("PATH", "").split(os.pathsep)
+    for i, raw in enumerate(entries):
+        path = Path(raw)
+        if env is None:
+            if not _bundled_rg_dir(path):
+                continue
+        elif (path.name != "suite-rg" or str(path.parent / "home") != env.get("HOME")
+              or str(path.parent / "core") != env.get("CLAUDE_INSTRUCTIONS_REPO")):
+            continue
+        contents = _rg_bytes(path)
+        if contents is not None:
+            entries[i] = "<suite-rg>"
+            scope["PATH"] = os.pathsep.join(entries)
+            scope["suite-rg"] = f"{i}:{hashlib.sha256(contents).hexdigest()}"
+        break
+
+
 def current_environment(fingerprint_: Mapping | None = None, env: Mapping[str, str] | None = None) -> Environment:
     found = fingerprint_ if fingerprint_ is not None else fingerprint(env)
-    return Environment(current_interpreter(), tuple((str(n), str(v)) for n, v in found["dists"]), str(found["git"]))
+    dists = tuple((str(n), str(v)) for n, v in found["dists"])
+    if fingerprint_ is None or env is not None:
+        scope = process_inputs(os.environ if env is None else env)
+        _key_rg(scope, env)
+        dists += (("isolated-inputs-v1", _sha([sys.executable, scope])),)
+    return Environment(current_interpreter(), dists, str(found["git"]))
 
 
 def compute_key(test_id: str, deps: Iterable[Dep], environment: Environment) -> str:
@@ -337,17 +450,25 @@ class ResultStore:
         stamp = time.time() if now is None else now
         written = 0
         subjects = {i: registry.find(i) for i in results} if registry is not None else {}
+        # Adjacent tests from the same file often have identical inputs. Keep
+        # only the last encoding, local to this transaction and its interned IDs.
+        previous: tuple[list[Dep], bytes, bytes] | None = None
         self._db.execute("BEGIN IMMEDIATE")
         try:
             for test_id in results:
-                stored_deps = sorted(results[test_id])
                 subject = subjects.get(test_id)
                 if subject is not None:
                     if clean_tree is None:
                         continue
-                    stored_deps = catalogue_key.narrow(subject, clean_tree)
-                key = compute_key(test_id, stored_deps, environment)
-                blob = zlib.compress(json.dumps(self._interned(stored_deps), separators=(",", ":")).encode())
+                    deps = catalogue_key.narrow(subject, clean_tree)
+                else:
+                    deps = results[test_id]
+                stored_deps = sorted(tuple(dep) for dep in deps)
+                if previous is None or previous[0] != stored_deps:
+                    previous = (stored_deps, _encode(stored_deps),
+                                zlib.compress(_encode(self._interned(stored_deps))))
+                _, encoded, blob = previous
+                key = _key_from_json(test_id, encoded, environment)
                 self._db.execute(
                     "INSERT INTO result (test_id, key, env, deps, candidate, stored_at, last_used, duration_s, catalogue) "
                     "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?) ON CONFLICT (test_id, key) DO UPDATE SET "
@@ -367,10 +488,14 @@ class ResultStore:
         return written
 
     def _rows(self, test_id: str, env: str | None = None) -> list[tuple[str, str, bytes, float, float, int]]:
+        # A nullable OR predicate prevents SQLite from restricting the seek
+        # to this environment before it visits the pages holding dependency blobs.
+        where = "test_id=?" if env is None else "test_id=? AND env=?"
+        args = (test_id,) if env is None else (test_id, env)
         return self._db.execute(
-            "SELECT key, candidate, deps, stored_at, duration_s, catalogue FROM result WHERE test_id=? "
-            "AND (? IS NULL OR env=?) ORDER BY stored_at DESC, id DESC LIMIT ?",
-            (test_id, env, env, ROWS_PER_TEST)).fetchall()
+            "SELECT key, candidate, deps, stored_at, duration_s, catalogue FROM result "
+            f"WHERE {where} ORDER BY stored_at DESC, id DESC LIMIT ?",
+            (*args, ROWS_PER_TEST)).fetchall()
 
     def stored_deps(self, blob: bytes) -> list[Dep]:
         """The dependency list stored in one row: each ``[coord id, digest id]`` pair back to (kind, path, digest).
@@ -485,7 +610,11 @@ class ResultStore:
     def count(self) -> int:
         return self._db.execute("SELECT COUNT(*) FROM result").fetchone()[0]
 
-    def test_ids(self) -> list[str]:
+    def test_ids(self, environment: Environment | None = None) -> list[str]:
+        """Candidates only. The test runner still collects every test and validates each hit."""
+        if environment is not None:
+            return [row[0] for row in self._db.execute(
+                "SELECT DISTINCT test_id FROM result WHERE env=? ORDER BY test_id", (environment.digest,))]
         return [row[0] for row in self._db.execute("SELECT DISTINCT test_id FROM result ORDER BY test_id")]
 
     def in_files(self, files: Iterable[str]) -> list[str]:

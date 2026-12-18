@@ -407,6 +407,8 @@ def _resolve_instruction_smoke_gate(argv: list[str], venue_real: str):
 def _resolve_suite_gate(argv: list[str], venue_real: str):
     """The reviewed grammar of `suite-gate.py`: one subcommand, then its flags.
 
+    `verify` writes per-test results and takes locks in the git common dir.
+    It accepts only the venue switch, never fetches and grants no landing.
     `run` fetches the remote tip and writes the record, baseline and logs under the git common
     dir; `waive` rewrites a record there; `check` without `--remote-sha` fetches (a tracking-ref
     write in the common dir). `show`, `pre-push` and `check` with an explicit `--remote-sha` read
@@ -417,7 +419,7 @@ def _resolve_suite_gate(argv: list[str], venue_real: str):
     from .tool_contracts import Resolution  # deferred: see module docstring
 
     who = "suite-gate.py"
-    if not argv or argv[0] not in {"run", "check", "show", "waive", "pre-push"}:
+    if not argv or argv[0] not in {"run", "verify", "check", "show", "waive", "pre-push"}:
         return Resolution(
             "unresolved", reason_class="contract-unresolved",
             reason=f"{who}: first argument is not a reviewed subcommand",
@@ -425,6 +427,7 @@ def _resolve_suite_gate(argv: list[str], venue_real: str):
     command, rest = argv[0], argv[1:]
     value_flags, max_positionals = {
         "run": ({"-C", "--remote", "--trunk", "--ref", "--remote-sha", "--timeout", "--waiver"}, 0),
+        "verify": ({"-C"}, 0),
         "check": ({"-C", "--remote", "--trunk", "--sha", "--remote-sha", "--record"}, 0),
         "show": ({"-C", "--sha"}, 0),
         "waive": ({"-C", "--remote", "--trunk", "--sha", "--reason"}, 0),

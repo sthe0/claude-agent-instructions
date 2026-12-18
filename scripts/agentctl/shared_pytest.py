@@ -1,4 +1,4 @@
-"""Cross-session reuse for simple file checks. Ordinary checks only compare predictions.
+"""Cross-session reuse for isolated pytest. Ordinary file checks compare predictions.
 
 An isolated selection can publish per-test passes in its own store. A local shell
 command never publishes any PASS. Failed predictions disable serving selected
@@ -23,7 +23,7 @@ from .dispatch import RunResult
 MODE_ENV = "AGENTCTL_SHARED_PYTEST"
 REPO = Path(__file__).resolve().parents[2]
 _FILE = re.compile(r"(scripts/tests/(?:[A-Za-z0-9_]+/)*test_[A-Za-z0-9_]+\.py)(?:::[A-Za-z0-9_]+)*\Z")
-_PRESENTATION = {"-q", "--quiet", "--disable-warnings", "--tb=short", "--tb=line"}
+_PRESENTATION = {"-q", "--quiet", "--disable-warnings", "--tb=short", "--tb=line", "--tb=no"}
 _CONFLICTS = ("PYTEST_ADDOPTS", "PYTEST_PLUGINS", "PYTEST_DISABLE_PLUGIN_AUTOLOAD", "PYTEST_CURRENT_TEST",
               "PYTEST_XDIST_WORKER", "CORE_TEST_REPORT", "CORE_RESULT_REUSE_IDS", "CORE_DEP_TRACER",
               "CORE_CATALOGUE_KEY_EXCLUDE", "SUITE_GATE_EXTRA_PYTHONPATH")
@@ -35,7 +35,7 @@ class Selection:
     files: tuple[str, ...]
 
 
-def selection(command: str, *, syntax_only: bool = False) -> Selection | None:
+def selection(command: str, *, syntax_only: bool = False, allow_suite: bool = False) -> Selection | None:
     """Only use syntax_only to draft declarations, never to substitute an execution."""
     if not re.fullmatch(r"[a-zA-Z0-9_./: ='-]+", command):
         return None
@@ -55,6 +55,8 @@ def selection(command: str, *, syntax_only: bool = False) -> Selection | None:
         args = args[3:]
     else:
         return None
+    if allow_suite and [a for a in args if a not in _PRESENTATION] in (["scripts/tests"], ["scripts/tests/"]):
+        return Selection((), ())
     selectors, paths = [], []
     while args:
         token = args.pop(0)
@@ -112,40 +114,96 @@ def _shadow(repo, common, chosen, metrics, execute):
         return result
 
 
-def _isolated(repo, common, chosen, metrics):
+def _full_result(run, sha, details):
+    """Preserve raw failures for the caller's own regression policy. Never use a landing verdict."""
+    from lib import suite_gate as gate
+
+    observation = gate.observe(run, sha)
+    if observation.reason or observation.unfinished or not run.report_path:
+        return RunResult(2, stderr=observation.reason or "incomplete suite report")
+    report = gate._test_report()
+    rows = report.read_lines(run.report_path)
+    collected = set(report.collected_ids(rows))
+    failed = set(observation.failed)
+    if (run.pytest_exit != int(bool(failed)) or not (collected or run.reused)
+            or not failed <= collected or collected.intersection(run.reused)
+            or failed != {r["nodeid"] for r in rows if r.get("when") == "call" and r.get("outcome") == "failed"}
+            or any(r.get("outcome") == "failed" and r.get("when") != "call" for r in rows)):
+        return RunResult(2, stderr="collection, fixture or inconsistent suite result")
+    if details is not None:
+        details.update(sha=sha, failed=sorted(failed))
+    return RunResult(run.pytest_exit, stdout=run.log_tail, stderr=run.store_note)
+
+
+def _isolated(repo, common, chosen, metrics, *, details=None):
     from lib import gate_retention, suite_gate as gate
 
     blocked = common / "suite-gate" / "selected-reuse.blocked"
     sha = _clean_commit(repo)
     if not sha or blocked.exists() or gate.hermetic_unavailable():
+        metrics["fallback"] = "dirty" if not sha else "blocked" if blocked.exists() else "isolation_unavailable"
         return None
     # Linked worktrees of one commit share a lock. The waiter verifies its own
     # checkout again and performs a new pytest collection against the published rows.
     key = hashlib.sha256(repr((sha, chosen.selectors)).encode()).hexdigest()
     start = time.monotonic()
-    with gate._exclusive(common / "suite-gate" / "check-locks" / (key[:3] + ".lock")):
+    lock = (gate._exclusive(common / "suite-gate" / "check-locks" / (key[:3] + ".lock"))
+            if chosen.files else gate.candidate_lock(common, sha))
+    with lock:
+        metrics["reuse_lock_s"] = round(time.monotonic() - start, 6)
         if _clean_commit(repo) != sha or blocked.exists():
+            metrics["fallback"] = "changed_while_waiting"
             return None
-        metrics.update(mode="isolated", wait_s=round(time.monotonic() - start, 3))
+        metrics.update(mode="isolated", scope="files" if chosen.files else "suite")
         with gate_retention.sandbox(gate.SANDBOX_PARENT, gate.SANDBOX_PREFIX) as root:
             run = gate.default_runner(repo, sha, root, select=chosen.selectors, check_files=chosen.files,
                                       timeout_s=gate.configured_timeout_s())
-            if not run.hermetic or run.sandbox_core_sha != sha or run.pytest_exit is None or run.timed_out:
-                return None
-            if _clean_commit(repo) != sha or blocked.exists():
+            metrics.update(slot_wait_s=round(run.slot_wait_s, 6), execution_s=round(run.duration_s, 6),
+                           build_s=round(run.build_s, 6), cpu_s=round(run.cpu_s, 3))
+            if (not run.hermetic or run.sandbox_core_sha != sha or run.pytest_exit is None or run.timed_out
+                    or _clean_commit(repo) != sha or blocked.exists()):
+                metrics["fallback"] = "incomplete_or_changed"
+                if not chosen.files:
+                    return RunResult(2, stderr=run.slots_unavailable or run.detail or "incomplete or changed suite")
                 return None
             actual = gate.ran_ids(run)
+            metrics.update(ran=len(actual), reused=len(run.reused), stored=run.stored_results,
+                           reuse_active=run.reuse_active, always_rerun=run.always_rerun_tests,
+                           rerun_reasons=dict(run.always_rerun_reasons), store_issue=bool(run.store_note))
+            if not chosen.files:
+                return _full_result(run, sha, details)
             if run.pytest_exit == 0 and not (actual or run.reused):
                 return None
-            metrics.update(ran=len(actual), reused=len(run.reused), stored=run.stored_results,
-                           cpu_s=round(run.cpu_s, 3))
             return RunResult(run.pytest_exit, stdout=run.log_tail, stderr=run.store_note)
+
+
+def verify_suite(repo: Path) -> tuple[int, dict]:
+    """One explicit, isolated full run. No baseline, retries, waiver or admission record."""
+    from lib import suite_gate as gate
+
+    metrics, details = {}, {}
+    try:
+        repo = repo.resolve()
+        common = Path(gate._common_dir(repo)).resolve()
+        if (common != Path(gate._common_dir(REPO)).resolve() or not (repo / ".git").exists()
+                or not (repo / "scripts/tests/conftest.py").is_file() or any(os.environ.get(k) for k in _CONFLICTS)):
+            return 2, {"status": "unavailable", "reason": "unsupported repository or environment"}
+        result = _isolated(repo, common, Selection((), ()), metrics, details=details)
+        if result is None or result.returncode not in (0, 1) or "failed" not in details:
+            reason = result.stderr if result is not None else metrics.get("fallback", "no evidence")
+            return 2, {"status": "unavailable", "reason": reason, "metrics": metrics}
+        return result.returncode, {"status": "failed" if result.returncode else "passed", **details, "metrics": metrics}
+    except Exception as exc:
+        return 2, {"status": "unavailable", "reason": type(exc).__name__, "metrics": metrics}
 
 
 def try_check(command: str, cwd: str | None, metrics: dict, execute) -> RunResult | None:
     """None asks the caller to execute the unmodified command. Never retry a shadowed shell call."""
     mode = os.environ.get(MODE_ENV, "shadow")
-    if mode not in ("shadow", "isolated") or any(os.environ.get(k) for k in _CONFLICTS):
+    if mode not in ("shadow", "isolated"):
+        return None
+    if any(os.environ.get(k) for k in _CONFLICTS):
+        metrics["fallback"] = "environment"
         return None
     result, started = None, False
 
@@ -156,22 +214,33 @@ def try_check(command: str, cwd: str | None, metrics: dict, execute) -> RunResul
         return result
 
     try:
-        chosen = selection(command)
-        if not chosen:
-            return None
         repo = Path(cwd or os.getcwd()).resolve()
+        # Plans often restate the exact absolute venue. Strip only this literal
+        # no-op for parsing. Never split or skip any other shell clause.
+        prefix = f"cd {shlex.quote(str(repo))} && "
+        redundant_cd = command.startswith(prefix)
+        chosen = selection(command.removeprefix(prefix), allow_suite=mode == "isolated")
+        if not chosen:
+            metrics["fallback"] = "unsupported_command"
+            return None
         if not (repo / "scripts/tests/conftest.py").is_file() or not (repo / ".git").exists():
+            metrics["fallback"] = "different_repository"
             return None
         from lib import suite_gate as gate
 
         common = Path(gate._common_dir(repo)).resolve()
         if common != Path(gate._common_dir(REPO)).resolve():
+            metrics["fallback"] = "different_repository"
             return None
         if mode == "isolated":
             return _isolated(repo, common, chosen, metrics)
-        return _shadow(repo, common, chosen, metrics, once)
+        # A variable assignment on the cd builtin would not reach pytest.
+        shadow_exec = (lambda assignment: once("export " + assignment + "&& ")) if redundant_cd else once
+        return _shadow(repo, common, chosen, metrics, shadow_exec)
     except Exception as exc:
         if started and result is None:
             raise
         metrics["fallback"] = type(exc).__name__
+        if metrics.get("scope") == "suite":
+            return RunResult(2, stderr="isolated suite unavailable: " + type(exc).__name__)
         return result

@@ -28,6 +28,8 @@ A run waits at most ``test-slots-max-wait-s`` for its slots, then ``acquire`` ra
       instead of racing it. Exit 2 when the slots did not come free within S seconds.
   test_slots.py pytest -- -n auto scripts/tests
       Use this checkout's slot budget for pytest in the current directory, including old trees.
+  test_slots.py run --slots 2 -- python3 older-controller.py
+      Reserve CPU before importing another checkout. The command must honor the granted share.
 """
 from __future__ import annotations
 
@@ -52,9 +54,12 @@ MAX_WAIT_KEY = "test-slots-max-wait-s"
 DEFAULT_DIR = "/tmp/core-test-slots-<uid>"  # config.md: test-slots-dir
 DEFAULT_MAX_WAIT_S = 14400  # config.md: test-slots-max-wait-s
 WAIT_REPORT_S = 60.0
+AUTO_REDUCE_AFTER_S = 300.0
+AUTO_REDUCE_TWO_AFTER_S = 600.0
 
 HELD_ENV = "CORE_TEST_SLOTS_HELD"
 DIR_ENV = "CORE_TEST_SLOTS_DIR"
+WAIT_PROBE_ENV = "CORE_VERIFY_WAIT_PROBE"
 SLOT_PREFIX = "slot-"
 QUEUE_FILE = "queue"
 POLL_S = 0.25
@@ -338,8 +343,8 @@ def _try_lock(fd: int) -> bool:
     return True
 
 
-def _fits(directory: Path, total: int, want: int) -> bool:
-    """Include high-numbered slots held by a larger or older checkout.
+def _available(directory: Path, total: int) -> int:
+    """Count remaining capacity, including locks above a smaller checkout's limit.
 
     Only the queue owner may start a new reservation. Probe by flock so this also
     sees locks outside this process's PID namespace. A released slot can only add
@@ -354,11 +359,11 @@ def _fits(directory: Path, total: int, want: int) -> bool:
             try:
                 if not _try_lock(fd):
                     occupied += 1
-                    if occupied + want > total:
-                        return False
+                    if occupied >= total:
+                        return 0
             finally:
                 os.close(fd)
-    return True
+    return total - occupied
 
 
 @dataclass
@@ -379,6 +384,15 @@ class Holder:
     def fds(self) -> tuple[int, ...]:
         """The slot descriptors, to hand to a child (``pass_fds``) that must keep the slots if this process dies."""
         return tuple(self._fds)
+
+    def release_spares(self) -> None:
+        """Once the workers have exited, keep one slot for serial work owned by this process."""
+        if self.source != ACQUIRED or len(self._fds) <= 1:
+            return
+        while len(self._fds) > 1:
+            os.close(self._fds.pop())
+        self.slots = self.slots[:1]
+        self.count = 1
 
     def release(self) -> None:
         for fd in self._fds:
@@ -409,6 +423,25 @@ def pool_workers(want: int):
         yield holder.count if holder.source == ACQUIRED else 1
 
 
+def report_slot_wait(seconds: float) -> None:
+    """Best-effort elapsed time for an enclosing check, including launchers and old worktrees.
+
+    The limiter is also shipped in a standalone wheel. Keep the sender independent
+    of the checkout and never import a candidate's telemetry code during startup.
+    """
+    token = os.environ.get(WAIT_PROBE_ENV)
+    if not token or len(token) != 32 or not token.isalnum():
+        return
+    try:
+        import socket
+        end = time.monotonic()
+        with socket.socket(socket.AF_UNIX, socket.SOCK_DGRAM) as sender:
+            sender.setblocking(False)
+            sender.sendto(json.dumps([end - seconds, end]).encode(), "\0core-check-" + token)
+    except Exception:
+        pass
+
+
 class _Wait:
     """The deadline of one acquisition and its periodic report of the holders."""
 
@@ -422,6 +455,7 @@ class _Wait:
         """One poll interval of waiting: report when due, raise past the deadline, then sleep."""
         now = time.monotonic()
         if now >= self.deadline:
+            report_slot_wait(now - self.started)
             raise SlotWaitExpired(now - self.started, held(self.directory))
         if self.on_wait is not None and (self.next_report is None or now >= self.next_report):
             self.on_wait(held(self.directory))
@@ -431,9 +465,11 @@ class _Wait:
 
 def acquire(want: int, *, limits: Limits | None = None, poll_s: float = POLL_S,
             on_wait=None, report_s: float = WAIT_REPORT_S, clock=time.time,
-            exclusive: bool = False) -> Holder:
+            exclusive: bool = False, adaptive: bool = False) -> Holder:
     """Hold ``min(want, per_run, total)`` slots, waiting in the queue until they are free.
 
+    An automatic runner that can use the actual grant may opt in to starting
+    one or two slots short after a sustained wait, with at least half its share.
     A process that already runs under slots (``inherited``) gets a holder of that count that
     holds nothing. ``on_wait`` is called with the current holders when the run starts to wait
     and every ``report_s`` after; past ``limits.max_wait_s`` it raises ``SlotWaitExpired``.
@@ -454,7 +490,15 @@ def acquire(want: int, *, limits: Limits | None = None, poll_s: float = POLL_S,
     try:
         while not _try_lock(queue_fd):
             wait.tick()
-        while not _fits(directory, limits.total, want):
+        while (free := _available(directory, limits.total)) < want:
+            # Serial controllers can strand two or three slots. Probe once
+            # per poll and always prefer the largest grant that fits.
+            if adaptive and want >= 4:
+                waited = time.monotonic() - wait.started
+                if ((free == want - 1 and waited >= AUTO_REDUCE_AFTER_S)
+                        or (free == want - 2 and waited >= AUTO_REDUCE_TWO_AFTER_S)):
+                    want = free
+                    break
             wait.tick()
         while True:
             for i in range(limits.total):
@@ -479,7 +523,11 @@ def acquire(want: int, *, limits: Limits | None = None, poll_s: float = POLL_S,
     for fd in fds:
         os.ftruncate(fd, 0)
         os.write(fd, f"{os.getpid()}\n".encode())
-    return Holder(want, ACQUIRED, queued_at, clock(), tuple(names), fds)
+    holder = Holder(want, ACQUIRED, queued_at, clock(), tuple(names), fds)
+    # Only the queue owner reports. A nested pytest may inherit the same
+    # reservation from this module's run/pytest CLI or from an outer controller.
+    report_slot_wait(holder.wait_s)
+    return holder
 
 
 def describe_wait(want: int, limits: Limits, holders: list[tuple[str, int]],
@@ -525,7 +573,7 @@ def _cmd_run(args: argparse.Namespace) -> int:
         return 2
     env = dict(os.environ)
     env[HELD_ENV] = str(holder.count)
-    child = subprocess.Popen(args.cmd, env=env, pass_fds=holder.fds)
+    child = subprocess.Popen(args.argv, env=env, pass_fds=holder.fds)
 
     def forward(signum, _frame):
         try:
@@ -542,13 +590,41 @@ def _cmd_run(args: argparse.Namespace) -> int:
         holder.release()
 
 
-def _cmd_pytest(args: argparse.Namespace) -> int:
-    """Exec in the caller's cwd. The kernel releases the reservation on pytest exit."""
-    argv = args.pytest_args
+def _run_dispatch(args: argparse.Namespace) -> int:
+    """Serve the run subcommand: --all takes every slot through the exclusive path,
+    anything else is the slot-aware controller."""
+    if args.all:
+        return _cmd_run(args)
+    return _launch(args.argv, args.slots, pytest=False)
+
+
+def _launch(argv: list[str], requested: int | None, *, pytest: bool) -> int:
+    """Resolve the launcher's config before importing the target. Keep the locks through exec."""
     if argv[:1] == ["--"]:
         argv = argv[1:]
-    limits = configured()
-    want = 1 if os.environ.get("PYTEST_XDIST_WORKER") else limits.per_run
+    if not argv and not pytest:
+        raise SystemExit("test_slots.py run requires a command after --")
+    scripts = Path(__file__).resolve().parents[1]
+    sys.path.insert(0, str(scripts))
+    limits = configured(scripts.parent / "config.md")
+    want = 1 if os.environ.get("PYTEST_XDIST_WORKER") else share(requested or limits.per_run, limits)
+    if pytest:
+        want = _pytest_request(argv, want)
+    with acquire(want, limits=limits, on_wait=lambda held: print(
+            describe_wait(want, limits, held), file=sys.stderr, flush=True)) as holder:
+        n = min(holder.count, want)
+        env = dict(os.environ, CORE_TEST_SLOTS_HELD=str(n), PYTEST_XDIST_AUTO_NUM_WORKERS=str(n))
+        if pytest:
+            if (importlib.util.find_spec("xdist") is not None and "no:xdist" not in argv
+                    and (not env.get("PYTEST_DISABLE_PLUGIN_AUTOLOAD") or "xdist.plugin" in argv)):
+                argv = [*argv, "--maxprocesses", str(n)]
+            argv = [sys.executable, "-m", "pytest", *argv]
+        for fd in holder.fds:
+            os.set_inheritable(fd, True)
+        os.execvpe(argv[0], argv, env)
+
+
+def _pytest_request(argv: list[str], want: int) -> int:
     for i, flag in enumerate(argv):
         if flag in ("-n", "--numprocesses", "--maxprocesses"):
             value = argv[i + 1] if i + 1 < len(argv) else ""
@@ -560,16 +636,7 @@ def _cmd_pytest(args: argparse.Namespace) -> int:
             continue
         if value.isascii() and value.isdigit():
             want = min(want, max(1, int(value)))
-    with acquire(want, limits=limits, on_wait=lambda held: print(
-            describe_wait(want, limits, held), file=sys.stderr, flush=True)) as holder:
-        n = min(holder.count, want)
-        env = dict(os.environ, CORE_TEST_SLOTS_HELD=str(n), PYTEST_XDIST_AUTO_NUM_WORKERS=str(n))
-        if (importlib.util.find_spec("xdist") is not None and "no:xdist" not in argv
-                and (not env.get("PYTEST_DISABLE_PLUGIN_AUTOLOAD") or "xdist.plugin" in argv)):
-            argv = [*argv, "--maxprocesses", str(n)]
-        for fd in holder.fds:
-            os.set_inheritable(fd, True)
-        os.execve(sys.executable, [sys.executable, "-m", "pytest", *argv], env)
+    return want
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -579,25 +646,32 @@ def main(argv: list[str] | None = None) -> int:
     show.add_argument("--dir", default=None, help="slot directory (default: config.md test-slots-dir)")
     show.add_argument("--json", action="store_true")
     show.set_defaults(func=_cmd_held)
-    run = sub.add_parser("run", help="run a command holding every slot of the directory")
-    run.add_argument("--all", action="store_true", required=True,
+    run = sub.add_parser("run",
+                         help="run a slot-aware controller under this checkout's budget, or take every slot with --all")
+    run.add_argument("--all", action="store_true",
                      help="take every slot of the directory for the duration of the command")
+    run.add_argument("--slots", type=int, help="requested share, capped at this checkout's per-run limit")
     run.add_argument("--dir", default=None, help="slot directory (default: config.md test-slots-dir)")
     run.add_argument("--max-wait", type=int, default=None,
                      help="seconds to wait for the slots (default: config.md test-slots-max-wait-s)")
-    run.add_argument("cmd", nargs=argparse.REMAINDER, help="the command to run, after a bare --")
-    run.set_defaults(func=_cmd_run)
+    run.add_argument("argv", nargs=argparse.REMAINDER, help="the command to run, after a bare --")
+    run.set_defaults(func=_run_dispatch)
     pytest_cmd = sub.add_parser("pytest", help="run pytest here under this checkout's adaptive CPU budget")
     pytest_cmd.add_argument("pytest_args", nargs=argparse.REMAINDER)
-    pytest_cmd.set_defaults(func=_cmd_pytest)
+    pytest_cmd.set_defaults(func=lambda args: _launch(args.pytest_args, None, pytest=True))
     args = parser.parse_args(argv)
     if args.command == "run":
-        cmd = list(args.cmd)
-        if cmd and cmd[0] == "--":
-            cmd = cmd[1:]
-        if not cmd:
-            parser.error("run: a command is required after --")
-        args.cmd = cmd
+        if args.all and args.slots is not None:
+            parser.error("--all and --slots are mutually exclusive")
+        if args.slots is not None and args.slots < 1:
+            parser.error("--slots must be positive")
+        if args.all:
+            cmd = list(args.argv)
+            if cmd and cmd[0] == "--":
+                cmd = cmd[1:]
+            if not cmd:
+                parser.error("run: a command is required after --")
+            args.argv = cmd
     return args.func(args)
 
 
