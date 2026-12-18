@@ -152,6 +152,13 @@ Residuals: the live clauses (a run started by the real systemd, the real environ
 
 ## The `git-worktrees` reaper
 
+When this reaper can only veto other removals, the runner lists the real
+paths proposed by all due reapers first (`WANTS_VETO_PATHS = True`). Git
+still lists every linked checkout on each pass. A checkout with no overlap
+gets a keep verdict immediately. An equal path, parent or child receives
+the full worktree checks. The backup report is only needed on a reporting
+scan. Dry runs, due scans, removals and backup operations run as before.
+
 Source: `scripts/reaper/builtin/git_worktrees.py`. It looks at the repository that contains the reaper code and returns exactly one verdict for every `git worktree list --porcelain` entry except the first (the main checkout), with the reason in the verdict (`main branch`, `not under temp root`, `fresh`, `owned`, `missing directory`, `locked`, `dirty`, `unlanded <N>`, ...).
 
 - **Paths are compared by real path**: git prints resolved paths, while `$TMPDIR` or a session's working directory may be spelled through a symlink.
@@ -201,6 +208,11 @@ The removal runs plain `git worktree remove` and **never** `git branch -D`: the 
 **Publication** (`remove-publish`, and the module's `publish()` behind it) runs only under supervision, never from a throttled pass: it commits the uncommitted edits (modified and untracked files, never ignored ones), runs the pre-push gates over `origin/main..HEAD` — the org-neutral checker always, plus the configured `secrets_check_command` (unset or failing: refused) — pushes `refs/heads/<branch>:refs/heads/backup/<branch>` to origin, and reads the ref back with `ls-remote`; the removal proceeds only when the remote ref equals the local head sha. Every refusal is a keep with its reason.
 
 ## The `agentctl-state` reaper
+
+When the reaper can only veto removals and no proposal overlaps its state
+directory, it keeps every matching name without reading the session files.
+This includes symlinks to possible targets elsewhere. An overlapping path,
+an unknown proposal set, a dry run or a due scan gets the full checks.
 
 Source: `scripts/reaper/builtin/agentctl_state.py`. agentctl writes `<config root>/agentctl/state/<session>.json` for every session it classifies and never deletes it; almost all of these files belong to sessions that stopped at the first node, `CLASSIFIED` (a chat, a small change), and nothing reads them again.
 

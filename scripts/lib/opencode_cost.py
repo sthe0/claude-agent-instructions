@@ -65,9 +65,9 @@ def integration_data_home() -> Path:
     """The XDG data directory of the integration's OpenCode processes (a root launch and a spawned
     child alike). Every row writer that reads a root's figures looks here, never at the data
     directory of its own process: that one may be the user's plain OpenCode store."""
-    from lib import opencode_events, opencode_launch
+    from lib import opencode_events
 
-    return Path(opencode_launch.xdg_roots(opencode_events.integration_dir())["XDG_DATA_HOME"])
+    return Path(opencode_events.xdg_roots(opencode_events.integration_dir())["XDG_DATA_HOME"])
 
 
 def prices_path() -> Path:

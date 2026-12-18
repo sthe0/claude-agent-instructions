@@ -257,6 +257,37 @@ def test_keep_from_a_reaper_that_is_not_due_still_vetoes(env):
     assert a.removed == [] and b.dues == [False]
 
 
+def test_veto_paths_include_all_due_proposals_and_resolve_symlinks_in_either_order(env):
+    alias = env.tmp / "alias"
+    alias.symlink_to(env.item, target_is_directory=True)
+    env.stamp("guard", NOW - HOUR)
+    env.stamp("idle", NOW - HOUR)
+    seen = []
+    guard = Fake("guard")
+    guard.reaper.module.WANTS_VETO_PATHS = True
+    guard.reaper.module.scan = lambda ctx: seen.append(ctx.veto_paths) or [keep(env.item)]
+    idle = Fake("idle", [rm(env.tmp / "idle")])
+    a = Fake("a", [rm(alias / "one"), keep(env.tmp / "other")])
+    b = Fake("b", [rm(env.item / "two")])
+    env.run([guard, a, idle, b])
+    assert seen == [(str(env.item / "one"), str(env.item / "two"))]
+    assert not (a.removed or b.removed or idle.removed)
+    env.run([a, b, guard], force_run=True)
+    assert seen[-1] is None
+    env.run([a, b, guard], dry_run=True, only="a")
+    assert seen[-1] is None
+
+
+def test_failed_veto_scan_cancels_the_pass_after_due_scans(env):
+    guard = Fake("guard", scan_exc=RuntimeError("cannot list worktrees"))
+    guard.reaper.module.WANTS_VETO_PATHS = True
+    env.stamp("guard", NOW - HOUR)
+    a = Fake("a", [rm(env.item)])
+    env.run([guard, a])
+    assert a.scans == guard.scans == 1
+    assert not a.removed and not env.log_records()
+
+
 def test_remove_proposed_only_by_a_reaper_that_is_not_due_is_not_executed(env):
     env.stamp("b", NOW - HOUR)
     a, b = Fake("a", []), Fake("b", [rm(env.item)])

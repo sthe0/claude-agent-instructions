@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import json
 import os
+import shutil
 import subprocess
 import sys
 import zlib
@@ -68,6 +69,29 @@ def test_prepared_key_is_byte_compatible_with_old_rows(tree):
     for deps in ([], deps_in(tree)[::-1], [(rs.FILE, 'a,"\\x', "test")]):
         assert rs.compute_key(name, deps, environment()) == rs._sha(
             ["result", name, sorted(deps), environment().digest])
+
+
+def test_adjacent_equal_deps_share_encoding_but_each_pass_has_its_own_key(store, tree, monkeypatch):
+    deps = deps_in(tree)
+    other = [(rs.FILE, "lib/a.py", "changed"), *deps[1:]]
+    inputs = {T1: [], T2: [], T1 + "[a]": deps, T2 + "[ü]": deps[::-1], T1 + "[b]": other}
+    intern = store._interned
+    calls = []
+
+    def count(row):
+        calls.append(tuple(row))
+        return intern(row)
+
+    monkeypatch.setattr(store, "_interned", count)
+    assert store.put(CAND, environment(), inputs) == len(inputs)
+    for name, row in inputs.items():
+        (key, _, blob, *rest), = store._rows(name)
+        assert key == rs.compute_key(name, row, environment())
+        assert store.stored_deps(blob) == sorted(row)
+    assert len(calls) == 3
+    assert set(hits(store, tree, inputs)) == set(inputs) - {T1 + "[b]"}
+    store.put(CAND, environment(), {T2: other})
+    assert len(calls) == 4  # encoding does not outlive its transaction
 
 
 def test_equal_blobs_share_validation_and_never_share_a_verdict(store, tree, monkeypatch):
@@ -522,6 +546,74 @@ def test_sandbox_uses_the_effective_locale_and_preserves_a_specific_lang_without
         env = {"LANG": "en_US.UTF-8", "LC_ALL": value}
         rs.stabilize_suite_inputs(env)
         assert env["LANG"] == expected
+
+
+def test_identical_bundled_rg_survives_a_release_change_but_a_new_tool_or_search_order_does_not(
+        tmp_path, monkeypatch):
+    base = tmp_path / ".codex/packages/app-server-daemon/releases"
+    first, second = [base / version / "codex-path" for version in ("first", "second")]
+    for folder in (first, second):
+        folder.mkdir(parents=True)
+        (folder / "rg").write_bytes(b"\x7fELF-first")
+        (folder / "rg").chmod(0o755)
+        # A first read on a relatime mount changes atime even if the bytes stay put.
+        os.utime(folder / "rg", (1, 1))
+    preferred = tmp_path / "test-stubs"
+    prepared = []
+
+    def run(*dirs):
+        root = tmp_path / f"run-{len(prepared)}"
+        root.mkdir()
+        path = os.pathsep.join(map(str, dirs))
+        caller = {"PATH": path}
+        env = gate.suite_env(root, "/user", root / "failed", (), caller)
+        assert caller == {"PATH": path}
+        prepared.append(env)
+        tool = Path(shutil.which("rg", path=env["PATH"]))
+        assert tool.is_relative_to(root) and not tool.is_symlink()
+        return rs.current_environment(FP, env), tool
+
+    a, frozen = run(preferred, first, second)
+    b, _ = run(preferred, second, first)
+    assert a == b
+    c, _ = run(second, preferred)
+    assert c != a
+    (first / "rg").write_bytes(b"\x7fELF-other")
+    assert frozen.read_bytes() == b"\x7fELF-first"
+    assert rs.current_environment(FP, prepared[0]) == a
+    assert run(preferred, first)[0] != a
+    assert run(preferred, second)[0] == a
+    for name in rs.process_inputs(os.environ):
+        monkeypatch.delenv(name)
+    monkeypatch.setenv("PATH", os.pathsep.join(map(str, (preferred, second))))
+    monkeypatch.setattr(rs, "fingerprint", lambda env: FP)
+    assert rs.current_environment() == b
+
+
+@pytest.mark.parametrize("kind", ["sibling", "link", "wrapper", "occupied", "huge"])
+def test_unknown_bundles_and_existing_destinations_keep_the_original_path(tmp_path, kind):
+    src = tmp_path / "@openai/codex-linux-x64/vendor/platform/codex-path"
+    src.mkdir(parents=True)
+    tool = src / "rg"
+    tool.write_bytes(b"\x7fELF-first")
+    tool.chmod(0o755)
+    root = tmp_path / "private"
+    root.mkdir()
+    if kind == "sibling":
+        (src / "other").touch()
+    elif kind == "link":
+        tool.rename(tmp_path / "target")
+        tool.symlink_to(tmp_path / "target")
+    elif kind == "wrapper":
+        tool.write_bytes(b"#!/bin/sh\nexit 1\n")
+    elif kind == "huge":
+        with tool.open("ab") as out:
+            out.truncate(128 << 20)
+    else:
+        (root / "suite-rg").symlink_to(tmp_path, target_is_directory=True)
+    env = gate.suite_env(root, "/user", root / "failed", (), {"PATH": str(src)})
+    assert env["PATH"] == str(src)
+    assert not (tmp_path / "rg").exists()
 
 
 def test_isolated_process_inputs_are_bounded_and_only_their_digest_enters_the_key(tmp_path):

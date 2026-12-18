@@ -38,6 +38,9 @@ from pathlib import Path
 from cli_module_anchor import anchor_target
 
 SCRIPTS_DIR = Path(__file__).resolve().parent.parent
+# The real regularity cited by mandate.item_norm_toml. Keep this input
+# explicit so the catalogue key includes the bytes used by the control.
+MANDATE_GROUND = "memory-global/leaves/regularities/a-controls-defects-surface-only-when-it-is-executed.md"
 RULES = "agentctl/mandate.py"
 STORE = "agentctl/mandate_store.py"
 WIDENING = "lib/widening_targets.py"
@@ -1123,11 +1126,17 @@ def _run_child(subject: Path, ids: "tuple[str, ...]", xml_path: Path) -> int:
     return subprocess.run(command, cwd=subject, env=env, capture_output=True, text=True).returncode
 
 
+def _copy_ground(parent: Path) -> None:
+    target = parent / MANDATE_GROUND
+    target.parent.mkdir(parents=True, exist_ok=True)
+    shutil.copy2(SCRIPTS_DIR.parent / MANDATE_GROUND, target)
+
+
 def _copy_subject(parent: Path) -> Path:
     subject = parent / "scripts"
     shutil.copytree(SCRIPTS_DIR, subject, symlinks=True, ignore=shutil.ignore_patterns("__pycache__", ".pytest_cache"))
     shutil.copy2(SCRIPTS_DIR.parent / "config.md", parent / "config.md")
-    (parent / "memory-global").symlink_to(SCRIPTS_DIR.parent / "memory-global")
+    _copy_ground(parent)
     return subject
 
 

@@ -50,6 +50,7 @@ DEFAULT_DIR = "/tmp/core-test-slots-<uid>"  # config.md: test-slots-dir
 DEFAULT_MAX_WAIT_S = 14400  # config.md: test-slots-max-wait-s
 WAIT_REPORT_S = 60.0
 AUTO_REDUCE_AFTER_S = 300.0
+AUTO_REDUCE_TWO_AFTER_S = 600.0
 
 HELD_ENV = "CORE_TEST_SLOTS_HELD"
 DIR_ENV = "CORE_TEST_SLOTS_DIR"
@@ -337,8 +338,8 @@ def _try_lock(fd: int) -> bool:
     return True
 
 
-def _fits(directory: Path, total: int, want: int) -> bool:
-    """Include high-numbered slots held by a larger or older checkout.
+def _available(directory: Path, total: int) -> int:
+    """Count remaining capacity, including locks above a smaller checkout's limit.
 
     Only the queue owner may start a new reservation. Probe by flock so this also
     sees locks outside this process's PID namespace. A released slot can only add
@@ -353,11 +354,11 @@ def _fits(directory: Path, total: int, want: int) -> bool:
             try:
                 if not _try_lock(fd):
                     occupied += 1
-                    if occupied + want > total:
-                        return False
+                    if occupied >= total:
+                        return 0
             finally:
                 os.close(fd)
-    return True
+    return total - occupied
 
 
 @dataclass
@@ -462,7 +463,7 @@ def acquire(want: int, *, limits: Limits | None = None, poll_s: float = POLL_S,
     """Hold ``min(want, per_run, total)`` slots, waiting in the queue until they are free.
 
     An automatic runner that can use the actual grant may opt in to starting
-    one slot short after a sustained wait, with at least 75% of its share.
+    one or two slots short after a sustained wait, with at least half its share.
     A process that already runs under slots (``inherited``) gets a holder of that count that
     holds nothing. ``on_wait`` is called with the current holders when the run starts to wait
     and every ``report_s`` after; past ``limits.max_wait_s`` it raises ``SlotWaitExpired``.
@@ -481,13 +482,15 @@ def acquire(want: int, *, limits: Limits | None = None, poll_s: float = POLL_S,
     try:
         while not _try_lock(queue_fd):
             wait.tick()
-        while not _fits(directory, limits.total, want):
-            # A single serial controller can strand three free slots in an
-            # eight-slot pool. Only the queue owner may take a smaller share.
-            if (adaptive and want >= 4 and time.monotonic() - wait.started >= AUTO_REDUCE_AFTER_S
-                    and _fits(directory, limits.total, want - 1)):
-                want -= 1
-                break
+        while (free := _available(directory, limits.total)) < want:
+            # Serial controllers can strand two or three slots. Probe once
+            # per poll and always prefer the largest grant that fits.
+            if adaptive and want >= 4:
+                waited = time.monotonic() - wait.started
+                if ((free == want - 1 and waited >= AUTO_REDUCE_AFTER_S)
+                        or (free == want - 2 and waited >= AUTO_REDUCE_TWO_AFTER_S)):
+                    want = free
+                    break
             wait.tick()
         while True:
             for i in range(limits.total):

@@ -40,11 +40,12 @@ Both slot settings default to `auto`. Each new run checks CPU affinity and the t
 
 A full run takes up to `test-slots-per-run` worker slots of the machine-wide `test-slots-total` (`scripts/lib/test_slots.py`) before pytest starts, waiting in a queue while other runs hold them, and runs with as many xdist workers as it holds; its timeout starts once it holds them. While it waits it prints the holders' pids every minute; after `test-slots-max-wait-s` (14400 s) it gives up and the run is UNAVAILABLE, naming them. pytest inherits the slot descriptors, so a gate killed mid-run leaves the slots held until its pytest tree exits. The reruns of new failures are serial and take no slot. Every other parallel `pytest` of `scripts/tests` takes slots the same way, so a gate and an interactive run share the limit. pytest runs under `scripts/cap-run.sh`. That script caps the user's machine-wide thread count at its count on entry plus a headroom, so a run started later spends from the headroom of the runs already going. For this reason a run that holds slots gets the per-run headroom (`fanout-cap-extra-tasks`, read from config) once for every full share the slot holders together can run, `ceil(test-slots-total / test-slots-per-run)`; threads grow with workers, and runs that hold no slot are not counted. `python3 scripts/lib/test_slots.py held` shows who holds which slot.
 
-An automatic full suite or auto-parallel pytest waiting five minutes can
-start one worker short if its capped share was at least four. With eight
-slots, a four-worker suite and a serial controller can then run alongside
-a three-worker suite. Only the owner of the queue lock can take this smaller
-share. Explicit reservations and inherited counts are unchanged.
+An automatic full suite or auto-parallel pytest with a capped share of at
+least four can start one worker short after five minutes or two workers short
+after ten. With eight slots, a four-worker suite and two serial controllers
+leave room for a two-worker suite. Only the owner of the queue lock can take
+a smaller share. It takes the largest available grant up to its cap.
+Explicit reservations and inherited counts are unchanged.
 
 Once pytest exits, the runner returns spare slots to the queue and keeps one
 for the final disk measurement, trace processing and result storage. The
@@ -156,14 +157,21 @@ and seconds spent building, waiting for slots and running tests.
 The store indexes the environment digest, test ID and recording time. A full
 run reads candidate IDs for its own environment before loading dependency
 lists. The first writable open adds the index to an existing store in place.
+Within one write transaction, consecutive identical dependency lists share
+their serialized and compressed bytes. Each test keeps its own key and result.
 Collection, dependency checks and the age limits for catalogue results still apply.
 
 Isolated checks inherit the executable search path, user name, time zone and
 locale. The cache key includes a digest of those inputs and the interpreter
 path. The suite sandbox drops temporary Codex launch directories, duplicate
-search entries and terminal identifiers. It keeps the first usable bundled
-`rg` in search order and applies `LC_ALL` to `LANG` when set. These changes
-apply to the child process before hashing. The caller's shell stays intact.
+search entries and terminal identifiers. It applies `LC_ALL` to `LANG` when set
+and keeps the first usable bundled `rg` in search order. When that Codex
+directory holds just one regular executable ELF file of at most 32 MiB,
+the sandbox takes a private copy. The key records its SHA-256 digest and
+search position, so two Codex releases shipping identical bytes can share
+results. A different binary or a different search order changes the key.
+For symlinks, wrappers, extra files or a failed copy, the child and key
+retain the original directory. The caller's shell stays intact.
 Other session variables are excluded from the test environment.
 The tracer records pytest configuration as data, including absent configuration
 files along the path from each test up to the repository root. A run without

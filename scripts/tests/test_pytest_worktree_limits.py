@@ -59,6 +59,34 @@ def test_legacy_requests_restore_the_environment_and_release_slots(
         assert holder.count == (int(held) if held else 2)
 
 
+@pytest.mark.parametrize("explicit", [None, 4])
+def test_legacy_auto_parallel_can_start_two_short_but_explicit_workers_must_wait(
+    tmp_path, monkeypatch, explicit,
+):
+    auto = SimpleNamespace(__file__=tmp_path / "scripts/tests/_xdist_auto.py", wants_auto_parallel=lambda c: True)
+    monkeypatch.setitem(sys.modules, "_xdist_auto", auto)
+    monkeypatch.delenv(test_slots.HELD_ENV, raising=False)
+    monkeypatch.delenv("PYTEST_XDIST_WORKER", raising=False)
+    budget = test_slots.Limits(8, 4, tmp_path / "locks", 0)
+    monkeypatch.setattr(test_slots, "limits_from_rows", lambda *args: budget)
+    monkeypatch.setattr(test_slots, "AUTO_REDUCE_TWO_AFTER_S", 0)
+    cleanups = []
+    option = SimpleNamespace(numprocesses=explicit)
+    config = SimpleNamespace(option=option, getoption=lambda k, d: getattr(option, k, d), add_cleanup=cleanups.append,
+                             hook=SimpleNamespace(pytest_xdist_auto_num_workers=lambda config: 12))
+    with test_slots.acquire(4, limits=budget), test_slots.acquire(2, limits=budget):
+        if explicit is None:
+            bridge.limit(config, tmp_path)
+            assert option.maxprocesses == config._core_worktree_workers == 2
+            assert os.environ[test_slots.HELD_ENV] == "2"
+            cleanups.pop()()
+        else:
+            with pytest.raises(pytest.UsageError):
+                bridge.limit(config, tmp_path)
+        assert test_slots._available(budget.directory, 8) == 2
+        assert not cleanups and test_slots.HELD_ENV not in os.environ
+
+
 def _legacy_api():
     fields = ("DEFAULT_DIR", "SLOT_PREFIX", "QUEUE_FILE", "HELD_ENV", "DIR_ENV", "ACQUIRED", "INHERITED")
     return SimpleNamespace(**{key: getattr(test_slots, key) for key in fields}, DEFAULT_TOTAL=12,
@@ -78,7 +106,7 @@ def test_controller_clips_only_the_shared_queue_and_retains_legacy_errors(tmp_pa
         with module.acquire(12, limits=old) as holder:
             assert holder.count == grant and holder.source == module.ACQUIRED
             assert len(holder.fds) == grant
-        assert test_slots._fits(old.directory, 1, 1)
+        assert test_slots._available(old.directory, 1) == 1
     with module.acquire(1, limits=old):
         with pytest.raises(module.SlotWaitExpired):
             module.acquire(1, limits=old)
