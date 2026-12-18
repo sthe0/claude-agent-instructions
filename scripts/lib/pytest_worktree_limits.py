@@ -55,7 +55,7 @@ def limit(config, root: Path) -> None:
     cap = min(requested, config.getoption("maxprocesses", None) or requested)
     want = 1 if os.environ.get("PYTEST_XDIST_WORKER") else slots.share(cap, limits)
     try:
-        holder = slots.acquire(want, limits=limits, on_wait=lambda held: print(
+        holder = slots.acquire(want, limits=limits, adaptive=explicit is None, on_wait=lambda held: print(
             slots.describe_wait(want, limits, held), file=sys.stderr, flush=True))
     except slots.SlotWaitExpired as exc:
         raise pytest.UsageError(str(exc)) from exc

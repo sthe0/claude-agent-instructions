@@ -59,10 +59,7 @@ def launch_config_file(integration: Path) -> Path:
     return Path(integration) / "spawns" / "launch" / "config.json"
 
 
-def xdg_roots(integration: Path) -> dict[str, str]:
-    base = Path(integration)
-    return {"XDG_CONFIG_HOME": str(base / "config"), "XDG_DATA_HOME": str(base / "data"),
-            "XDG_STATE_HOME": str(base / "xdg-state"), "XDG_CACHE_HOME": str(base / "cache")}
+xdg_roots = oe.xdg_roots
 
 
 def _substituted(value, integration: Path):

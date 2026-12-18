@@ -353,6 +353,7 @@ class _FinalEntry:
     error: str = ""
     log_note: str = ""
     pytest_stats: dict = field(default_factory=dict)
+    timings: dict = field(default_factory=dict)
     has_control: bool = False
 
     def failure(self) -> str:
@@ -373,6 +374,7 @@ def _write_fail_log(session_id: str, e: _FinalEntry, stdout: str, stderr: str) -
 
 def _log_final_events(
     state: SessionState, entries: list[_FinalEntry], *, outcome: str, started: float, peak: int,
+    phases: dict,
 ) -> None:
     counts = {check_cache.HIT: 0, check_cache.NARROWED: 0, check_cache.DEDUP: 0, check_cache.MISS: 0}
     for e in entries:
@@ -383,11 +385,12 @@ def _log_final_events(
         state.log(
             "verify_final_check", check=e.check_id, venue=e.venue, decision=e.decision,
             reason=e.reason, duration_s=round(e.duration_s, 3), exit=e.exit_code,
+            timings=e.timings,
             **({"pytest_reuse": e.pytest_stats} if e.pytest_stats else {}),
         )
     state.log(
         "verify_final_run", outcome=outcome, duration_s=round(time.monotonic() - started, 3),
-        counts=counts, parallelism=peak,
+        counts=counts, parallelism=peak, timings={k: round(v, 6) for k, v in phases.items()},
     )
 
 
@@ -418,6 +421,7 @@ def _evaluate_final_checks_in(
     snapshots: dict[str, _VenueSnapshot],
 ) -> tuple[list[str], Directive | None]:
     started = time.monotonic()
+    phases = {"identity_s": 0.0, "lookup_s": 0.0, "run_s": 0.0, "record_s": 0.0}
     entries: list[_FinalEntry] = []
     tree_ids: dict[str, str | None] = {}
     data_rules = check_cache.verified_data_rules(state.history)
@@ -426,15 +430,18 @@ def _evaluate_final_checks_in(
         """(tree identity, raw tree sha) of a venue, computed once per venue directory."""
         venue = cwd or str(REPO_ROOT)
         if venue not in tree_ids:
+            before = time.monotonic()
             snapshots[venue] = _VenueSnapshot(keep_objects=True)
             tree_ids[venue] = _venue_tree_identity(cwd, runner, snapshots[venue])
+            phases["identity_s"] += time.monotonic() - before
         return tree_ids[venue], snapshots[venue].tree
 
     def refuse(check_id: str, cwd: str | None, message: str) -> tuple[list[str], Directive]:
         entries.append(_FinalEntry(
             check_id, cwd or str(REPO_ROOT), "", decision=check_cache.MISS, reason="refused",
         ))
-        _log_final_events(state, entries, outcome="refused", started=started, peak=0)
+        phases["plan_s"] = time.monotonic() - started
+        _log_final_events(state, entries, outcome="refused", started=started, peak=0, phases=phases)
         return [], _diagnose_venue_refusal(state, store, message)
 
     def landed_entry(check_id: str, spec, failure: str) -> tuple[_FinalEntry | None, str | None]:
@@ -447,7 +454,7 @@ def _evaluate_final_checks_in(
         return _FinalEntry(
             check_id, str(REPO_ROOT), "", decision=check_cache.MISS, reason="landed",
             duration_s=time.monotonic() - t0, exit_code=result.returncode, ok=ok,
-            landed_failure=failure,
+            landed_failure=failure, timings={"decision_s": round(time.monotonic() - started, 6)},
         ), None
 
     stage_commands = {
@@ -529,33 +536,61 @@ def _evaluate_final_checks_in(
             return None
         return _GitTreeProbe(snapshot)
 
+    lookup_start = time.monotonic()
     decided = {d.spec.id: d for d in check_cache.narrow_misses(
         check_cache.decide([e.spec for e in entries if e.spec is not None], state.check_cache),
         state.check_cache, probe_for,
     )}
+    phases["lookup_s"] = time.monotonic() - lookup_start
     to_run = [e for e in entries if e.spec is not None and decided[e.spec.id].decision == check_cache.MISS]
+    decision_at = round(time.monotonic() - started, 6)
 
     def run_one(e: _FinalEntry):
         t0 = time.monotonic()
+        e.timings["schedule_s"] = round(t0 - submitted, 6)
         eligible = (e.spec.cacheable and e.spec.key is not None and not e.has_control
                     and not decided[e.spec.id].reason.startswith(check_cache.DATA_SHADOW))
-        ok, result = _run_check(e.spec.command, e.spec.expected_exit, runner, cwd=e.cwd,
-                                pytest_stats=e.pytest_stats if eligible else None)
-        return ok, result.returncode, time.monotonic() - t0, "", result.stdout, result.stderr
+        if runner is None and "pytest" in e.spec.command:
+            if not eligible:
+                e.pytest_stats["fallback"] = (
+                    "negative_control" if e.has_control else "not_cacheable" if not e.spec.cacheable
+                    else "identity_unavailable" if e.spec.key is None else "data_shadow"
+                )
+            elif e.spec.expected_exit != 0:
+                e.pytest_stats["fallback"] = "nonzero_expected"
+        try:
+            ok, result = _run_check(e.spec.command, e.spec.expected_exit, runner, cwd=e.cwd,
+                                    pytest_stats=e.pytest_stats if eligible else None, timings=e.timings)
+        finally:
+            finished = time.monotonic()
+            e.duration_s = finished - t0
+            e.timings["decision_s"] = round(finished - started, 6)
+            if "shell_s" in e.timings:
+                # Time in a shell without an observed slot wait. It can include
+                # other work performed concurrently with a nested controller.
+                active = max(0.0, e.timings["shell_s"] - e.timings.get("slot_wait_s", 0))
+                e.timings["execution_s"] = round(e.timings.get("execution_s", 0) + active, 6)
+            elif runner is not None:
+                e.timings["execution_s"] = round(e.duration_s, 6)
+        return ok, result.returncode, "", result.stdout, result.stderr
 
     def raised(exc: Exception):
-        return False, None, 0.0, f"{type(exc).__name__}: {exc}", "", ""
+        return False, None, f"{type(exc).__name__}: {exc}", "", ""
 
     cap, budget, cpus, suite_workers = 1, 0, 1, 1
     if runner is None and len(to_run) > 1:
         cap = check_cache.resolve_cap(Thresholds().verify_final_parallel_max())
         if cap > 1:
             cpus, budget, suite_workers = check_cache.scheduling_limits()
+    submitted = time.monotonic()
+    phases["plan_s"] = submitted - started
     results, peak = check_cache.run_bounded(
         [check_cache.Job(check_cache.pytest_weight(e.spec.command, cpus, suite_workers=suite_workers),
                          (lambda e=e: run_one(e))) for e in to_run],
         cap=cap, budget=budget, on_error=raised,
     )
+    recorded = time.monotonic()
+    phases["run_s"] = recorded - submitted
     ran = {e.check_id: r for e, r in zip(to_run, results)}
 
     by_id = {e.check_id: e for e in entries}
@@ -565,8 +600,9 @@ def _evaluate_final_checks_in(
             continue
         d = decided[e.spec.id]
         e.decision, e.reason = d.decision, d.reason
+        e.timings.setdefault("decision_s", decision_at)
         if d.decision == check_cache.MISS:
-            e.ok, e.exit_code, e.duration_s, e.error, stdout, stderr = ran[e.check_id]
+            e.ok, e.exit_code, e.error, stdout, stderr = ran[e.check_id]
             if e.error and not e.reason.startswith(check_cache.DATA_SHADOW):
                 e.reason = f"raised: {e.error}"
             elif not e.ok and (stdout or stderr):
@@ -588,14 +624,16 @@ def _evaluate_final_checks_in(
             e.exit_code = None
         else:
             earlier = by_id[d.same_as]
+            e.timings["decision_s"] = earlier.timings.get("decision_s", decision_at)
             if d.same_as in ran:
-                e.ok, e.exit_code, _, e.error, _, _ = ran[d.same_as]
+                e.ok, e.exit_code, e.error, _, _ = ran[d.same_as]
             else:
                 e.ok, e.exit_code, e.error = earlier.ok, earlier.exit_code, earlier.error
             e.log_note = earlier.log_note
     failures = [e.failure() for e in entries if not e.ok]
+    phases["record_s"] = time.monotonic() - recorded
     _log_final_events(
-        state, entries, outcome="failed" if failures else "passed", started=started, peak=peak,
+        state, entries, outcome="failed" if failures else "passed", started=started, peak=peak, phases=phases,
     )
     return failures, None
 

@@ -248,6 +248,22 @@ def resync(session: str = SESSION) -> sqlite3.Row:
         conn.close()
 
 
+def test_cost_reader_finds_the_launched_store_without_importing_the_launcher(tmp_path, monkeypatch):
+    from lib import catalogue_key, opencode_launch
+
+    integration = tmp_path / "integration with spaces"
+    monkeypatch.setenv("AGENT_OPENCODE_HOME", str(integration))
+    monkeypatch.setenv("XDG_DATA_HOME", str(tmp_path / "plain"))
+    expected = Path(opencode_launch.xdg_roots(integration)["XDG_DATA_HOME"])
+    assert opencode_cost.integration_data_home() == expected == integration / "data"
+
+    # Shared fixtures import cost accounting. A launch dependency would put
+    # the probe harness's home files into every mutation catalogue's key.
+    imports = catalogue_key.import_closure(SCRIPTS.parent, "scripts/lib/opencode_cost.py")
+    assert "scripts/lib/opencode_launch.py" not in imports
+    assert "scripts/opencode_probe/isolated.py" not in imports
+
+
 def test_missing_cost_is_unknown_not_zero(machine, tmp_path):
     machine.bind(via="harness")
     drive_one(SITE_KEY, "claude", machine)

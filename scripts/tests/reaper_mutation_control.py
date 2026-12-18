@@ -439,8 +439,8 @@ CATALOGUE: "dict[str, Mutant]" = {
     ),
     "pressure-keeps-veto": Mutant(
         RUNNER,
-        "_normalize(reaper.module.scan(dataclasses.replace(ctx, due=reaper.name in due)))",
-        "(_normalize(reaper.module.scan(dataclasses.replace(ctx, due=reaper.name in due))) if reaper.name in due else [])",
+        "_normalize(reaper.module.scan(scan_ctx))",
+        "(_normalize(reaper.module.scan(scan_ctx)) if reaper.name in due else [])",
         _ids(T_PRESSURE, "test_non_due_keep_vetoes_pressured_removal",
              "test_every_reaper_scans_in_a_pressure_pass_but_only_the_pressured_one_is_due"),
     ),
@@ -543,8 +543,8 @@ CATALOGUE: "dict[str, Mutant]" = {
     ),
     "residue-session-owned": Mutant(
         LIVENESS,
-        '        if owned(path):\n            return _keep(SESSION_OWNED, "a live session-scope record owns it", facts.size)',
-        '        if False:\n            return _keep(SESSION_OWNED, "a live session-scope record owns it", facts.size)',
+        '        if owned(path):\n            return protected(SESSION_OWNED, "a live session-scope record owns it")',
+        '        if False:\n            return protected(SESSION_OWNED, "a live session-scope record owns it")',
         _ids(T_LIVENESS, "test_a_candidate_owned_by_a_live_session_is_kept")
         + _ids(T_RESIDUE, "test_a_candidate_of_a_live_session_is_kept_session_owned"),
     ),
@@ -556,8 +556,8 @@ CATALOGUE: "dict[str, Mutant]" = {
     ),
     "residue-proc-unreadable-keeps": Mutant(
         LIVENESS,
-        "        if sweep.incomplete:\n            return _keep(HOLDER_SWEEP_INCOMPLETE, sweep.incomplete, facts.size)",
-        "        if False:\n            return _keep(HOLDER_SWEEP_INCOMPLETE, sweep.incomplete, facts.size)",
+        "        if sweep.incomplete:\n            return protected(HOLDER_SWEEP_INCOMPLETE, sweep.incomplete)",
+        "        if False:\n            return protected(HOLDER_SWEEP_INCOMPLETE, sweep.incomplete)",
         _ids(T_LIVENESS, "test_an_incomplete_sweep_keeps_every_candidate_with_its_own_slug")
         + _ids(T_RESIDUE, "test_an_incomplete_sweep_keeps_every_candidate"),
     ),
@@ -667,8 +667,8 @@ CATALOGUE: "dict[str, Mutant]" = {
         + _ids(T_RESIDUE, "test_an_incomplete_sweep_reaches_the_snapshot_as_a_slug_with_the_cause_as_detail"),
     ),
     "residue-snapshot-helpers-count": Mutant(
-        TEMP_RESIDUE, 'return {"unreadable_helpers_skipped": max(skipped, default=0)}',
-        'return {"unreadable_helpers_skipped": 0}',
+        TEMP_RESIDUE, 'extra = {"unreadable_helpers_skipped": max(skipped, default=0)}',
+        'extra = {"unreadable_helpers_skipped": 0}',
         _ids(T_RESIDUE, "test_the_snapshot_counts_the_unreadable_helpers_the_sweep_skipped"),
     ),
     "residue-dry-run-cause": Mutant(
@@ -1352,8 +1352,8 @@ CATALOGUE: "dict[str, Mutant]" = {
     ),
     "sr-pad-walk": Mutant(
         SCRATCH_RESIDUE,
-        "    if prefix:\n        names = [name for name in names if name.startswith(prefix)]",
-        "    if prefix:\n        pass",
+        "                if prefix and not entry.name.startswith(prefix):",
+        "                if False:",
         _ids(T_SR, "test_a_scratchpad_shape_under_a_prefix_less_dir_is_not_scanned"),
     ),
     "sr-session-owned": Mutant(
@@ -1464,7 +1464,8 @@ def _junit_status(xml_path: Path) -> "dict[tuple[str, str], list[str]]":
 
 def _run_child(subject: Path, ids: "tuple[str, ...]", xml_path: Path) -> int:
     env = dict(os.environ)
-    env.update(PYTHONPATH=str(subject), REAPER_MUTATION_CHILD="1", PYTHONDONTWRITEBYTECODE="1")
+    env.update(PYTHONPATH=str(subject), REAPER_MUTATION_CHILD="1", PYTHONDONTWRITEBYTECODE="1",
+               PYTEST_DISABLE_PLUGIN_AUTOLOAD="1")
     env.pop("PYTEST_ADDOPTS", None)
     command = [
         sys.executable, "-m", "pytest", "-p", "no:xdist", "-p", "no:cacheprovider", "-q", "--tb=no",

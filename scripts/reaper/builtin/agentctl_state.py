@@ -26,6 +26,7 @@ from lib import config_root
 from reaper.contract import KEEP, REMOVE, ReapContext, Verdict
 
 NAME = "agentctl-state"
+WANTS_VETO_PATHS = True
 THROTTLE_HOURS = 24.0
 MIN_AGE_DAYS = 30.0
 RESIDUE_NODE = "CLASSIFIED"
@@ -60,7 +61,14 @@ def scan(ctx: ReapContext) -> "list[Verdict]":
         names = sorted(os.listdir(root))
     except FileNotFoundError:
         return []
-    return [judge(root / name, ctx) for name in names if STATE_FILE_NAME.fullmatch(name)]
+    states = [name for name in names if STATE_FILE_NAME.fullmatch(name)]
+    if not ctx.due and not ctx.dry_run and ctx.veto_paths is not None:
+        # A symlinked state file always vetoes removal, even when its target
+        # is outside this directory. Keep every matching name in arbitration.
+        real = os.path.realpath(root)
+        if not any(os.path.commonpath((real, p)) in (real, p) for p in ctx.veto_paths):
+            return [Verdict(str(root / name), KEEP, "outside proposed removals") for name in states]
+    return [judge(root / name, ctx) for name in states]
 
 
 def remove(path: str, ctx: ReapContext) -> bool:
