@@ -478,17 +478,16 @@ def _deleted_source_losses(conn, epochs: set, sessions: set, vanished: list, bes
     counted under the named loss: the record is the only memory of them, so their token_usage rows
     - those the re-read loop's winners do not already represent - are added to the comparison's
     expected side instead of falling silently out of it. Bounded to absent sources of listed
-    sessions whose directory still exists (a record synced without its projects tree keeps the
-    strict mismatch) and with a committed offset; a source that still exists keeps the strict
-    comparison, and one deleted mid-scan stays under `vanished`. Only the deleted sources' own
-    rows count: a present sibling of the same session keeps the strict comparison for its rows."""
+    sessions with a committed offset (a record synced without its projects tree counts its
+    absent sources as lost - a known limitation, machine scoping is its own stage); a source
+    that still exists keeps the strict comparison, and one deleted mid-scan stays under
+    `vanished`. Only the deleted sources' own rows count: a present sibling of the same session
+    keeps the strict comparison for its rows."""
     groups = {}
     marks = ",".join("?" for _ in epochs)
     for (source,) in conn.execute("SELECT DISTINCT source FROM import_offsets WHERE consumer = ? "
                                    "ORDER BY source", (CONSUMER,)):
         if Path(source).exists() or source in vanished:
-            continue
-        if not Path(source).parent.exists():
             continue
         if conn.execute("SELECT 1 FROM import_offsets WHERE source = ? AND consumer = ? "
                         "AND read_outcome = 'committed' LIMIT 1", (source, CONSUMER)).fetchone() is None:

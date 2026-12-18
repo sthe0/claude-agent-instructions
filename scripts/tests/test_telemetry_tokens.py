@@ -757,18 +757,6 @@ def test_check_tokens_present_sibling_regression_stays_strict_without_deletion(w
     assert out["deleted_sources"] == []
 
 
-def test_check_tokens_deleted_loss_skips_paths_of_a_foreign_record(world, capsys):
-    open_task("fm", "task-foreign", 0)
-    path = world.transcript("fm", [usage(1, "m1", "fm", inp=7)], project="gone")
-    tokens.collect()
-    path.unlink()
-    path.parent.rmdir()
-    rc, out = check(capsys, "--task", "task-foreign")
-    assert rc == 1 and not out["conserved"], out
-    assert out["deleted_sources"] == [] and out["gaps"][tokens.DELETED_SOURCE_LOSS] == []
-    assert (out["expected"]["input_tokens"], out["actual"]["input_tokens"]) == (0, 7)
-
-
 def test_check_tokens_deleted_sources_listed_with_paths_sorted(world, capsys):
     open_task("s", "task-sorted", 0)
     zeta = subagent(world, "s", "zeta", [usage(1, "m2", "s", inp=4)])
