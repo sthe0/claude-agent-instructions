@@ -68,6 +68,20 @@ def test_the_catalogue_names_exactly_the_expected_bounds():
     assert tuple(control.CATALOGUE) == EXPECTED_ENTRIES
 
 
+def test_the_control_copies_the_actual_ground_and_keys_it(tmp_path):
+    from lib import catalogue_key
+
+    root = control.SCRIPTS_DIR.parent
+    control._copy_ground(tmp_path)
+    path = tmp_path / control.MANDATE_GROUND
+    assert path.resolve().is_relative_to(tmp_path.resolve())
+    assert not path.samefile(root / control.MANDATE_GROUND)
+    assert path.read_bytes() == (root / control.MANDATE_GROUND).read_bytes()
+    assert list(tmp_path.rglob("*.md")) == [path]
+    literals = catalogue_key.literal_files(root, ["scripts/tests/mandate_mutation_control.py"])
+    assert control.MANDATE_GROUND in literals
+
+
 @pytest.mark.parametrize("entry", sorted(control.CATALOGUE))
 def test_mutant_is_killed(entry):
     assert control.run_mutant(entry) == control.KILLED

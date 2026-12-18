@@ -24,6 +24,7 @@ import pytest
 from lib import flake_list
 from lib import landing_gate as shared
 from lib import suite_gate as gate
+from sample_changes import MEMORY_INDEX_PATH, MEMORY_LEAF_PATH
 
 SCRIPTS_DIR = Path(__file__).resolve().parents[1]
 REPO_DIR = SCRIPTS_DIR.parent
@@ -228,7 +229,7 @@ def push_line(local_sha, remote_sha, ref="refs/heads/main"):
 
 # ── exemption: derived from git's path list only ──────────────────────────
 
-@pytest.mark.parametrize("path", ["docs/a.md", "docs/deep/b.md", "memory-global/MEMORY.md", "memory-global/leaves/x.md"])
+@pytest.mark.parametrize("path", ["docs/a.md", "docs/deep/b.md", MEMORY_INDEX_PATH, MEMORY_LEAF_PATH])
 def test_exempt_paths_are_markdown_under_the_two_trees(path):
     assert gate.is_exempt_path(path)
 
