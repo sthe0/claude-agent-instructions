@@ -53,7 +53,7 @@ FILE = "file"
 LISTING = "listing"
 PROBE = "probe"
 PYTEST_DIRS = frozenset({".", "scripts", "scripts/tests", "scripts/tests/dep_tracer_site"})
-PYTEST_CONFIGS = ("pytest.ini", ".pytest.ini", "pyproject.toml", "tox.ini", "setup.cfg", "setup.py",
+PYTEST_CONFIGS = ("pytest.ini", ".pytest.ini", "pytest.toml", ".pytest.toml", "pyproject.toml", "tox.ini", "setup.cfg", "setup.py",
                   "conftest.py", "__init__.py")
 DISCOVERY_MARKERS = ("__init__.py", "pyvenv.cfg", "conda-meta/history")
 IGNORED_NAMES = ("__pycache__", ".pytest_cache")  # excluded from dep_tracer.listing_digest

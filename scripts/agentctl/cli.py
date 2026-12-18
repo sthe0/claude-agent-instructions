@@ -22,6 +22,7 @@ from pathlib import Path
 from lib import hook_telemetry
 from lib.engine_session_binding import harness_session_id
 from lib.telemetry import recorder
+from lib.telemetry.meter import activity
 from . import (
     gates,
     grants as _grants,
@@ -418,6 +419,7 @@ def _track_saves(store) -> dict:
         with recorder.interrupts_blocked():
             result = save(*args, **kwargs)
             saves["saved"] = True
+            saves["state"] = args[0] if args else kwargs.get("state")
         recorder.sync_point(recorder.SYNC_AFTER_SAVE_ENV, store)
         return result
 
@@ -442,6 +444,7 @@ def main(argv: list[str] | None = None, *, allow_abbrev: bool = True) -> int:
     previous_handlers = _install_interrupt_handlers()
     saves = _track_saves(store)
     recording = None
+    measure = activity.start()
     try:
         recording = recorder.begin(args.command, session, store)
         try:
@@ -451,6 +454,7 @@ def main(argv: list[str] | None = None, *, allow_abbrev: bool = True) -> int:
         else:
             _fire_plugins(args, store, directive)
         recorder.finish(recording, args, store, directive)
+        activity.command(measure, args, harness, saves.get("state"), directive)
     except Interrupted as stop:
         if saves["saved"]:
             recorder.record_cut_short(recording, store, "interrupted",

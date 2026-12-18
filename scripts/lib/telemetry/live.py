@@ -24,7 +24,6 @@ from lib import config_root
 from lib.telemetry import emit
 
 SWITCH_ENV = "AGENTCTL_TELEMETRY"
-AUTO_SYNC_ENV = "AGENTCTL_TELEMETRY_AUTO_SYNC"
 SYNTHETIC_ENV = "AGENTCTL_TELEMETRY_SYNTHETIC"
 EPOCH_SUFFIX = ".epoch"
 END_SUFFIX = ".end"
@@ -65,11 +64,6 @@ def normalized_source_key(source_key: str) -> str:
 
 def enabled() -> bool:
     return os.environ.get(SWITCH_ENV, "").strip().lower() != "off"
-
-
-def auto_sync_enabled() -> bool:
-    """Only an explicit opt-in permits a detached sync, including retries of a manual sync."""
-    return enabled() and os.environ.get(AUTO_SYNC_ENV, "").strip().lower() == "on"
 
 
 def spool_dir() -> Path:

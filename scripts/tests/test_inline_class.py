@@ -7,6 +7,7 @@ import pytest
 
 from agentctl import inline_class as ic
 from agentctl.inline_class import Change, Measure
+from sample_changes import MEMORY_INDEX_PATH, MEMORY_LEAF_PATH
 
 SCRIPTS_DIR = Path(__file__).resolve().parent.parent
 REPO_ROOT = SCRIPTS_DIR.parent
@@ -46,7 +47,7 @@ def test_a_memory_leaf_excluded():
 
 
 def test_the_memory_index_is_counted():
-    assert _lines(Change("memory-global/MEMORY.md", 4, 1)) == 5
+    assert _lines(Change(MEMORY_INDEX_PATH, 4, 1)) == 5
 
 
 def test_a_skill_file_and_the_root_instructions_are_counted():
@@ -70,7 +71,7 @@ def test_exclusion_reasons_are_reported():
         [
             Change("scripts/tests/test_x.py", 1, 0),
             Change("scripts/crutch_registry.toml", 1, 0),
-            Change("memory-global/leaves/x.md", 1, 0),
+            Change(MEMORY_LEAF_PATH, 1, 0),
             Change("scripts/a.py", 1, 0),
         ],
         GENERATED,

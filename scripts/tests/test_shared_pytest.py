@@ -161,3 +161,90 @@ def test_explicit_control_nonzero_exit_and_injected_runner_use_the_original_comm
     for expected, injected, stats in ((0, None, None), (1, None, {}), (0, runner, {})):
         cli_common._run_check(COMMAND, expected, injected, str(repo), pytest_stats=stats)
     assert seen == [["bash", "-c", f"cd {shlex.quote(str(repo))} && {COMMAND}"]] * 3
+
+
+def test_only_repeated_literal_venue_is_eligible_for_shadow(repo):
+    seed(repo)
+    prefixes = []
+    def execute(prefix):
+        prefixes.append(prefix)
+        return RunResult(1)
+    original = "cd " + shlex.quote(str(repo)) + " && " + COMMAND
+    result = checks.try_check(original, str(repo), {}, execute)
+    assert result.returncode == 1 and len(prefixes) == 1
+    assert prefixes[0].startswith("export CORE_TEST_REPORT=") and prefixes[0].endswith("&& ")
+    for cmd in (original + " && python3 custom.py", "cd .. && " + COMMAND, "cd $HERE && " + COMMAND):
+        stats = {}
+        assert checks.try_check(cmd, str(repo), stats, pytest.fail) is None
+        assert stats["fallback"] == "unsupported_command"
+
+
+@pytest.mark.parametrize("extra", [
+    " -n 8", " -k test", " --junitxml=out.xml", " && true", " --lf", " -m smoke", " " + FILE, " --co",
+])
+def test_whole_suite_does_not_absorb_selectors_or_side_effects(repo, extra):
+    assert checks.selection("pytest -q scripts/tests" + extra, allow_suite=True) is None
+
+
+@pytest.fixture
+def suite(repo, monkeypatch, tmp_path_factory):
+    from lib import gate_retention
+    from contextlib import contextmanager
+
+    @contextmanager
+    def sandbox(*args):
+        yield tmp_path_factory.mktemp("isolated")
+
+    monkeypatch.setattr(checks, "_clean_commit", lambda path: "a" * 40)
+    monkeypatch.setattr(gate, "hermetic_unavailable", lambda: "")
+    monkeypatch.setattr(gate_retention, "sandbox", sandbox)
+    monkeypatch.setattr(checks, "_CONFLICTS", tuple(k for k in checks._CONFLICTS if k != "PYTEST_CURRENT_TEST"))
+    def setup(*, failed=(), outcome="passed", phase="call", code=0, reuse=None, hermetic=True, timed_out=False):
+        def run(path, sha, root, **kwargs):
+            assert path == repo and not kwargs["select"] and not kwargs["check_files"]
+            report = root / "report.jsonl"
+            rows = [{"kind": "collected", "nodeid": NODE}]
+            if outcome:
+                rows.append({"kind": "report", "when": phase, "nodeid": NODE, "outcome": outcome})
+            report.write_text("".join(json.dumps(row) + "\n" for row in rows))
+            return gate.SuiteRun(code, failed, sha, timed_out=timed_out, report_path=str(report),
+                                 hermetic=hermetic, reused=reuse or {}, duration_s=4.5, slot_wait_s=2.75)
+        monkeypatch.setattr(gate, "default_runner", run)
+    setup()
+    return setup
+
+
+def test_explicit_suite_reports_raw_failures_without_comparing_a_baseline(repo, suite):
+    suite(failed=(NODE,), outcome="failed", code=1, reuse={"other": "b" * 40})
+    code, report = checks.verify_suite(repo)
+    assert (code, report["status"], report["failed"]) == (1, "failed", [NODE])
+    assert report["sha"] == "a" * 40
+    assert report["metrics"]["ran"] == report["metrics"]["reused"] == 1
+    assert report["metrics"]["slot_wait_s"] == 2.75 and report["metrics"]["execution_s"] == 4.5
+    assert not list((repo / ".git/suite-gate").rglob("*.json"))
+    assert gate.shared.record_path(repo / ".git", gate.RECORD_DIR, "a" * 40).with_suffix(".lock").exists()
+
+
+@pytest.mark.parametrize("invalid", [
+    {"outcome": ""}, {"timed_out": True}, {"hermetic": False}, {"code": 2},
+    {"code": 1, "failed": ("collection",)}, {"code": 1, "failed": (NODE,), "phase": "setup", "outcome": "failed"},
+    {"code": 1, "failed": (NODE,), "phase": "teardown", "outcome": "failed"},
+    {"outcome": "failed"}, {"reuse": {NODE: "c" * 40}},
+])
+def test_incomplete_or_contradictory_evidence_can_never_be_a_green_suite(repo, suite, invalid):
+    suite(**invalid)
+    code, report = checks.verify_suite(repo)
+    assert code == 2 and report["status"] == "unavailable" and "failed" not in report
+
+
+def test_only_opted_in_whole_suite_uses_full_store_and_checks_head_again(repo, suite, monkeypatch):
+    command = "python3 -m pytest scripts/tests/ -q --tb=no"
+    assert checks.try_check(command, str(repo), {}, pytest.fail) is None
+    monkeypatch.setenv(checks.MODE_ENV, "isolated")
+    stats = {}
+    assert checks.try_check(command, str(repo), stats, pytest.fail).returncode == 0
+    assert stats["scope"] == "suite" and "reuse_lock_s" in stats and "wait_s" not in stats
+    commits = iter(["a" * 40, "a" * 40, "b" * 40])
+    monkeypatch.setattr(checks, "_clean_commit", lambda path: next(commits))
+    assert checks.verify_suite(repo)[0] == 2
+    assert list(commits) == []

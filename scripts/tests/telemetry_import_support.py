@@ -16,7 +16,7 @@ import pytest
 
 from lib import config_root, judge_ledger, time_profile
 from lib.telemetry import importer, live, profile_check, store
-from telemetry_live_support import no_background_sweep, query
+from telemetry_live_support import query
 
 BASE = datetime(2026, 1, 1, tzinfo=timezone.utc)
 
@@ -95,7 +95,6 @@ class World:
         monkeypatch.delenv("CLAUDE_CODE_SESSION_ID", raising=False)
         monkeypatch.delenv(live.SYNTHETIC_ENV, raising=False)
         monkeypatch.delenv(live.SWITCH_ENV, raising=False)
-        no_background_sweep(monkeypatch)
 
     def add(self, path: Path, *objs) -> list:
         """Append the objects (or raw bytes) as lines; each result is (offset, sha256, raw)."""

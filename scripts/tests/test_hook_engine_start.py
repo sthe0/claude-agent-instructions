@@ -92,6 +92,27 @@ def test_main_full_stdin_to_stdout(tmp_path, monkeypatch, capsys):
     assert "s-x" in out
 
 
+def test_live_prompt_recovers_meter_without_exposing_prompt_or_blocking_on_failure(tmp_path, monkeypatch, capsys):
+    from lib.telemetry.meter import wake
+
+    mod = _load_module()
+    state_dir = _point_roots_at(monkeypatch, tmp_path)
+    _write_state(state_dir, "s-x", node="EXECUTING", task_id="example")
+    calls = []
+
+    def failed(*args, **kwargs):
+        calls.append((args, kwargs))
+        raise OSError("unavailable")
+
+    monkeypatch.setattr(wake, "ensure_running", failed)
+    monkeypatch.setattr("sys.stdin", __import__("io").StringIO(
+        json.dumps({"session_id": "s-x", "prompt": "private text"})
+    ))
+    assert mod.main() == 0
+    assert calls == [((), {"automatic": True})]
+    assert "EXECUTING" in capsys.readouterr().out
+
+
 def test_main_empty_prompt_silent(tmp_path, monkeypatch, capsys):
     mod = _load_module()
     _point_roots_at(monkeypatch, tmp_path)

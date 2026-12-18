@@ -106,8 +106,15 @@ def test_dry_run_reports_sizes_counts_and_verdict_without_touching_anything(env)
     assert report["kinds"]["gate"]["expired_rows"] == 2
     assert report["rows"] == 5 and report["expired_rows"] == 2
     assert 0 < report["projected_bytes"] < report["bytes"]
-    # The default-floor verdict is the machine's call (its free disk decides); a floor the
-    # fixture always satisfies pins the compact verdict without reading the real machine.
+    # The default-floor verdict is the machine's call (its free disk decides) — check the
+    # decision against this snapshot, self-consistent against the report's own figures; a
+    # floor the fixture always satisfies pins the compact verdict without reading the machine.
+    if report["free_bytes"] < report["floor_bytes"]:
+        assert report["verdict"] == "refuse: free space below the floor"
+    elif report["projected_free_bytes"] < report["floor_bytes"]:
+        assert report["verdict"] == "refuse: projected post-compact free space below the floor"
+    else:
+        assert report["verdict"] == "compact"
     proc_ok = _compact_cli(env, "--floor-gb", "0")
     assert proc_ok.returncode == 0, proc_ok.stderr
     report_ok = json.loads(proc_ok.stdout)

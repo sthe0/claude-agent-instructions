@@ -10,16 +10,9 @@ from pathlib import Path
 
 from agentctl import cli
 from lib import config_root
-from lib.telemetry import emit, recorder, store
+from lib.telemetry import emit, store
 
 SHA = "cd" * 32
-REAL_MAYBE_SWEEP = recorder.maybe_sweep
-
-
-def no_background_sweep(monkeypatch) -> None:
-    """A test's verdict must not depend on a detached `telemetry.py sync --stale` racing it:
-    the command-path sweep is off unless the test starts it itself (REAL_MAYBE_SWEEP)."""
-    monkeypatch.setattr(recorder, "maybe_sweep", lambda session: False)
 
 
 def agentctl(state_root, *argv) -> dict:

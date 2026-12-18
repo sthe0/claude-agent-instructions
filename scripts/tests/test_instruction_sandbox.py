@@ -669,6 +669,29 @@ def test_offline_child_never_borrows_auth_or_inherits_a_provider_route(tmp_path,
     assert not {"CLAUDE_CODE_OAUTH_TOKEN", "ANTHROPIC_BASE_URL", "HTTPS_PROXY"} & env.keys()
 
 
+def test_offline_probes_give_the_real_hooks_private_temp_roots(tmp_path):
+    live = _load_live()
+    caller = {"TMPDIR": str(tmp_path / "outside")}
+    temp = [Path(live.build_child_env(caller, tmp_path, offline=True)[0]["TMPDIR"]) for _ in range(2)]
+    assert temp[0] != temp[1] and caller["TMPDIR"] == str(tmp_path / "outside")
+    for path in temp:
+        assert path.parent == tmp_path and path.is_dir() and not path.is_symlink()
+        assert path.stat().st_mode & 0o077 == 0
+
+
+def test_offline_probe_refuses_to_launch_when_private_temp_creation_fails(live_root, monkeypatch, capsys):
+    live = _load_live()
+    monkeypatch.setattr(live.hermetic_run, "enter_namespaces", lambda: None)
+    monkeypatch.setattr(live, "run_launch", lambda *a, **k: pytest.fail("used the caller's temp root"))
+
+    def denied(**kwargs):
+        raise PermissionError("test temp refused")
+
+    monkeypatch.setattr(live.tempfile, "mkdtemp", denied)
+    rc = live.main(["--root", str(live_root), "--cwd", str(live_root), "--expect", "token"])
+    assert rc == live.EXIT_UNAVAILABLE and "test temp refused" in capsys.readouterr().out
+
+
 @pytest.mark.parametrize("refuse_socket", [False, True], ids=["unshare", "loopback-socket"])
 def test_default_probe_stops_if_network_isolation_is_unavailable(live_root, monkeypatch, capsys, refuse_socket):
     live = _load_live()

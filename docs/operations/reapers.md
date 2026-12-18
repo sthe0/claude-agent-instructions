@@ -97,6 +97,28 @@ Detail text and path are printed on one line: a tab, newline or carriage return 
 
 ## Disk pressure
 
+During ordinary SessionStart, noncritical pressure and veto scans, a kept
+snapshot can include `kept_unmeasured`. These entries have an explicit
+`size not measured` note. Byte totals then cover only measured entries.
+The session-state reaper skips protected evidence trees. The temporary
+directory, scratch and OpenCode probe reapers can skip sizing directories
+already protected by a session, a holder or an incomplete check. They can
+also keep a directory when the root itself is within its idle floor. Such
+a keep does not classify nested mounts or Git repositories. Explicit and
+critical scans of the target measure the trees. Every potential removal
+still requires the full walk, repeated immediately before deletion.
+
+A due scan can read `ctx.routine_pressure_free_percent` during an ordinary live pressure pass.
+The value is the latest free percentage for that reaper, including the second reading for
+last-resort work. It is absent at or below 2% free, with command-line overrides, in dry runs,
+in scans that only veto other proposals and during removal. A plugin may defer an expensive
+measurement when it has recent evidence that its target is unchanged and comfortably under
+budget. It must bound the age of that evidence and measure again before removal.
+
+The pressure log records `timings` by reaper. `scan_s` includes veto scans across both phases
+and `remove_s` includes attempted removals, including refused or failed attempts. Both measure
+elapsed seconds. Count actual removals separately from the outcome log.
+
 Difficulty removed: the 24-hour throttle lets residue fill a disk long before the next pass. The pressure mode changes **when** a reaper runs, never what it may delete.
 
 - **Contract.** A reaper may define `pressure_paths(ctx)`. `ctx.pressured` is the set of reaper names made due by pressure in this pass (empty in every other pass), so a reaper whose removal is costly may restrict that removal to pressure passes. Plugin-layer reapers may declare `pressure_paths` too.
@@ -129,6 +151,13 @@ Difficulty removed: the hook trigger fires only while a Claude session ends or s
 Residuals: the live clauses (a run started by the real systemd, the real environment, linger) are discharged only by running `--check` on the machine; `ExecStart` freezes the installer's `python3` path, so reinstall after moving it; the check does not read what the manager would otherwise have passed on (`SSH_AUTH_SOCK` in the manager's environment is removed by the unset line, and the observation is what proves it).
 
 ## The `git-worktrees` reaper
+
+When this reaper can only veto other removals, the runner lists the real
+paths proposed by all due reapers first (`WANTS_VETO_PATHS = True`). Git
+still lists every linked checkout on each pass. A checkout with no overlap
+gets a keep verdict immediately. An equal path, parent or child receives
+the full worktree checks. The backup report is only needed on a reporting
+scan. Dry runs, due scans, removals and backup operations run as before.
 
 Source: `scripts/reaper/builtin/git_worktrees.py`. It looks at the repository that contains the reaper code and returns exactly one verdict for every `git worktree list --porcelain` entry except the first (the main checkout), with the reason in the verdict (`main branch`, `not under temp root`, `fresh`, `owned`, `missing directory`, `locked`, `dirty`, `unlanded <N>`, ...).
 
@@ -179,6 +208,11 @@ The removal runs plain `git worktree remove` and **never** `git branch -D`: the 
 **Publication** (`remove-publish`, and the module's `publish()` behind it) runs only under supervision, never from a throttled pass: it commits the uncommitted edits (modified and untracked files, never ignored ones), runs the pre-push gates over `origin/main..HEAD` — the org-neutral checker always, plus the configured `secrets_check_command` (unset or failing: refused) — pushes `refs/heads/<branch>:refs/heads/backup/<branch>` to origin, and reads the ref back with `ls-remote`; the removal proceeds only when the remote ref equals the local head sha. Every refusal is a keep with its reason.
 
 ## The `agentctl-state` reaper
+
+When the reaper can only veto removals and no proposal overlaps its state
+directory, it keeps every matching name without reading the session files.
+This includes symlinks to possible targets elsewhere. An overlapping path,
+an unknown proposal set, a dry run or a due scan gets the full checks.
 
 Source: `scripts/reaper/builtin/agentctl_state.py`. agentctl writes `<config root>/agentctl/state/<session>.json` for every session it classifies and never deletes it; almost all of these files belong to sessions that stopped at the first node, `CLASSIFIED` (a chat, a small change), and nothing reads them again.
 

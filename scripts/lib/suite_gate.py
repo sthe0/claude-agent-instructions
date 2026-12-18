@@ -238,6 +238,7 @@ class SuiteRun:
     ran_tests: tuple[str, ...] = ()  # read from the report while the sandbox still exists
     store_note: str = ""
     reuse_warning: str = ""
+    reused_test_s: float = 0.0
     catalogue_reused_s: Mapping[str, float] = dataclasses.field(default_factory=dict)  # reused catalogue id -> test-seconds it took
     catalogue_ran: tuple[str, ...] = ()  # registered catalogue tests this run ran
 
@@ -727,6 +728,7 @@ def suite_env(root: Path, userbase: str, failures_file: Path, scrub: Sequence[st
               base_env: dict[str, str] | None = None) -> dict[str, str]:
     """The environment of the sandboxed pytest: scrubbed, rooted in the sandbox, same user site."""
     env = dict(base_env if base_env is not None else shared.clean_env())
+    result_store.stabilize_suite_inputs(env, sandbox=root)
     extra_path = env.get(EXTRA_PYTHONPATH_ENV, "")
     for name in list(env):
         if (name in scrub or name.startswith("AGENTCTL_")
@@ -848,7 +850,7 @@ def _hold_slots(xdist_ok: bool, select: Sequence[str],
     limits = test_slots.configured()
     want = slots or os.cpu_count() or 1
     holder = test_slots.acquire(
-        want, limits=limits,
+        want, limits=limits, adaptive=slots is None,
         on_wait=lambda holders: print(test_slots.describe_wait(want, limits, holders), file=sys.stderr, flush=True))
     return holder, slot_holder_extra_tasks(limits) if holder.source == test_slots.ACQUIRED else None
 
@@ -964,6 +966,13 @@ def plan_reuse(repo: Path, root: Path, env: dict[str, str], scripts: Path, *,
     try:
         common = Path(_common_dir(repo))
         path = result_store.check_store_path(common) if check_files else result_store.store_path(common)
+        if not check_files and os.environ.get(EXTRA_PYTHONPATH_ENV):
+            # Extra modules can change behaviour without changing distribution
+            # versions. Keep distribution experiments in their own private DB.
+            if (not os.environ.get(result_store.STORE_ENV)
+                    or path.resolve().is_relative_to(result_store.results_dir(common).resolve())
+                    or (path.exists() and path.stat().st_nlink != 1)):
+                return None, f"{EXTRA_PYTHONPATH_ENV} requires a private result store, every test runs"
         environment = result_store.current_environment(env=env)
         if check_files:
             # A selected run has a smaller, deterministic environment, no narrowed
@@ -985,7 +994,7 @@ def plan_reuse(repo: Path, root: Path, env: dict[str, str], scripts: Path, *,
         for subject in registry.subjects:
             catalogue_key.narrow(subject, recording)
         with result_store.ResultStore(path) as store:
-            ids = store.in_files(check_files) if check_files else store.test_ids()
+            ids = store.in_files(check_files) if check_files else store.test_ids(environment)
             hits = store.lookup(ids, environment, recording, registry, catalogue_key.max_age_s())
     except Exception as exc:  # a corrupt or dangling row (zlib.error, KeyError) must cost the reuse, never the verdict
         return None, f"result store unavailable, every test runs: {one_line(f'{type(exc).__name__}: {exc}', 200)}"
@@ -1130,6 +1139,7 @@ def settle_reuse(plan: ReusePlan, sha: str, run: SuiteRun) -> SuiteRun:
                                stored_results=stored, always_rerun_tests=always,
                                always_rerun_reasons=dict(reasons), ran_tests=ran_tests, store_note=note,
                                reuse_warning=warning,
+                               reused_test_s=round(sum(plan.hits[i].duration_s for i in reused), 3),
                                catalogue_reused_s={i: plan.hits[i].duration_s for i in reused
                                                    if plan.registry.find(i) is not None},
                                catalogue_ran=tuple(i for i in ran_tests if plan.registry.find(i) is not None))
@@ -1171,7 +1181,7 @@ def reuse_fields(run: SuiteRun) -> dict:
     ran = run.ran_tests
     return {
         "results": {"reuse": run.reuse_active, "ran": len(ran), "reused": len(run.reused),
-                    "stored": run.stored_results, "always_rerun": run.always_rerun_tests,
+                    "reused_test_s": run.reused_test_s, "stored": run.stored_results, "always_rerun": run.always_rerun_tests,
                     "always_rerun_reasons": dict(run.always_rerun_reasons), "note": run.store_note,
                     "warning": run.reuse_warning,
                     "catalogue_reused_s": dict(run.catalogue_reused_s), "catalogue_ran": list(run.catalogue_ran)},
@@ -1227,13 +1237,14 @@ def default_runner(repo: Path, sha: str, root: Path, *, select: Sequence[str], t
     junit, report = root / JUNIT_NAME, root / REPORT_NAME
     for stale in (failures_file, junit, report):
         stale.unlink(missing_ok=True)
-    # Opt-in selected verification does not inherit user or session state. The
-    # environment of ordinary full runs and the gate's mandatory reruns is unchanged.
-    base = None
-    if check_files:
-        base = {k: v for k, v in os.environ.items() if k in {"PATH", "USER", "LOGNAME", "TZ", "LANG"}
-                or k.startswith("LC_")}
+    # A test reading an arbitrary session variable cannot share a pass across
+    # sessions. Use the same small, fingerprinted input set on candidate, base,
+    # reruns and explicit verification. Keep the opt-in distribution probe.
+    base = result_store.process_inputs(os.environ) if not hermetic_reason else None
+    if base is not None and not check_files and os.environ.get(EXTRA_PYTHONPATH_ENV):
+        base[EXTRA_PYTHONPATH_ENV] = os.environ[EXTRA_PYTHONPATH_ENV]
     env = suite_env(root, userbase, failures_file, sandbox_scrub_names(scripts / SANDBOX_SCRIPT), base)
+    env.pop(test_slots.WAIT_PROBE_ENV, None)
     if check_files:
         env["AGENTCTL_SLOW_TESTS"] = "all"
     env[REPORT_ENV] = str(report)
@@ -1246,19 +1257,26 @@ def default_runner(repo: Path, sha: str, root: Path, *, select: Sequence[str], t
     try:
         # Resolve against the latest committed store after the slot queue, so
         # waiters see the preceding run's passes and expiry is checked at start.
-        if reuse_results and (not select or check_files):
+        if reuse_results and not hermetic_reason and (not select or check_files):
             plan, store_note = plan_reuse(repo, root, env, scripts, check_files=check_files)
             if plan is not None:
                 extra_pytest_args = (*extra_pytest_args, "-p", REUSE_PLUGIN_MODULE)
         argv = pytest_argv(root, select, timeout_s, extra_tasks, wrapper, extra_pytest_args)
+        slots_held = holder.count if holder else 0
         if holder is not None:
-            env[XDIST_WORKERS_ENV] = env[test_slots.HELD_ENV] = str(holder.count)
+            env[XDIST_WORKERS_ENV] = env[test_slots.HELD_ENV] = str(slots_held)
         cpu_before = _children_cpu_s()
         timeout_started = time.time()
         ran = time.monotonic()
         with DiskPeak(root) as disk:
-            code, out, timed_out = run_group(argv, cwd=root / "core", env=env, timeout_s=timeout_s,
-                                             pass_fds=holder.fds if holder else ())
+            try:
+                code, out, timed_out = run_group(argv, cwd=root / "core", env=env, timeout_s=timeout_s,
+                                                 pass_fds=holder.fds if holder else ())
+            finally:
+                # The final disk scan can take minutes on a busy machine.
+                # Return the workers before joining the sampler and storing traces.
+                if holder is not None:
+                    holder.release_spares()
         duration_s = time.monotonic() - ran
         cpu_s = _children_cpu_s() - cpu_before
         finished = SuiteRun(
@@ -1266,7 +1284,7 @@ def default_runner(repo: Path, sha: str, root: Path, *, select: Sequence[str], t
             log_tail="\n".join(out.splitlines()[-LOG_TAIL_LINES:]), build_s=build_s,
             duration_s=duration_s, cpu_s=cpu_s, peak_disk_mb=disk.peak_mb,
             slot_wait_s=holder.wait_s if holder else 0.0,
-            slots_held=holder.count if holder else 0,
+            slots_held=slots_held,
             slots_source=holder.source if holder else "",
             queued_at=iso_instant(holder.queued_at) if holder else "",
             slots_acquired_at=iso_instant(holder.acquired_at) if holder else "",
@@ -1278,7 +1296,10 @@ def default_runner(repo: Path, sha: str, root: Path, *, select: Sequence[str], t
             report_path=str(report) if report.is_file() else "",
             store_note=store_note,
         )
-        return settle_reuse(plan, sha, finished) if plan is not None else finished
+        settled = settle_reuse(plan, sha, finished) if plan is not None else finished
+        from lib.telemetry.meter import activity
+        activity.suite(settled)
+        return settled
     finally:
         if holder is not None:
             holder.release()
@@ -1324,6 +1345,11 @@ def _exclusive(path: Path):
             yield
         finally:
             fcntl.flock(fh, fcntl.LOCK_UN)
+
+
+def candidate_lock(common_dir: Path, sha: str):
+    """Serialize full verification and landing runs before either requests CPU slots."""
+    return _exclusive(shared.record_path(common_dir, RECORD_DIR, sha).with_suffix(".lock"))
 
 
 def remove_sandbox(root: Path, parent: str | Path) -> None:
@@ -1595,7 +1621,7 @@ def run_suite(repo: str | Path, candidate_sha: str, tip: str, *, runner: Runner 
             refused=True,
         )
     common_dir = shared.git_common_dir(repo)
-    with _exclusive(shared.record_path(common_dir, RECORD_DIR, candidate_sha).with_suffix(".lock")):
+    with candidate_lock(common_dir, candidate_sha):
         if reuse:
             stored = candidate_record(common_dir, candidate_sha)
             if stored is not None and record_admits(stored, candidate_sha, tip)[0]:
