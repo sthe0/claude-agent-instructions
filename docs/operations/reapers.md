@@ -209,6 +209,11 @@ The removal runs plain `git worktree remove` and **never** `git branch -D`: the 
 
 ## The `agentctl-state` reaper
 
+When the reaper can only veto removals and no proposal overlaps its state
+directory, it keeps every matching name without reading the session files.
+This includes symlinks to possible targets elsewhere. An overlapping path,
+an unknown proposal set, a dry run or a due scan gets the full checks.
+
 Source: `scripts/reaper/builtin/agentctl_state.py`. agentctl writes `<config root>/agentctl/state/<session>.json` for every session it classifies and never deletes it; almost all of these files belong to sessions that stopped at the first node, `CLASSIFIED` (a chat, a small change), and nothing reads them again.
 
 - It looks only at plain `<session>.json` names (the whole name matches `[0-9A-Za-z_-]+\.json`). Every other file in the directory gets no verdict at all.
