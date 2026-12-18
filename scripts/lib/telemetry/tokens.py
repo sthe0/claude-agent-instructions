@@ -37,21 +37,27 @@ HOOK_SCAN_LINES = 200
 
 # --- what the collector reads ---------------------------------------------------------------
 
+def _owning_session(path: Path) -> tuple:
+    """(owning session, is an Agent-tool subagent) of a transcript path: a `subagents/` child
+    belongs to its grandparent session, every other transcript to its stem."""
+    subagent = path.parent.name == "subagents"
+    return (path.parent.parent.name if subagent else path.stem), subagent
+
+
 def transcripts(sessions=None) -> "list[tuple[Path, str, bool]]":
     """(path, owning session, is an Agent-tool subagent) of every transcript, or of `sessions`'."""
     found = []
     frozen = snapshot.active()
     if frozen is not None:
         for path in frozen.live_paths(snapshot.TRANSCRIPT):
-            subagent = path.parent.name == "subagents"
-            session = path.parent.parent.name if subagent else path.stem
+            session, subagent = _owning_session(path)
             if sessions is None or session in sessions:
                 found.append((path, session, subagent))
         return found
     for root in config_root.projects_roots():
         for stem in ("*",) if sessions is None else sessions:
-            own = [(p, p.stem, False) for p in sorted(root.glob(f"*/{stem}.jsonl"))]
-            subs = [(p, p.parent.parent.name, True) for p in sorted(root.glob(f"*/{stem}/subagents/*.jsonl"))]
+            own = [(p, *_owning_session(p)) for p in sorted(root.glob(f"*/{stem}.jsonl"))]
+            subs = [(p, *_owning_session(p)) for p in sorted(root.glob(f"*/{stem}/subagents/*.jsonl"))]
             found.extend(own + subs)
     return found
 
@@ -467,34 +473,36 @@ def _task_sessions(conn, epochs: set) -> set:
 DELETED_SOURCE_LOSS = "source_deleted_after_read"
 
 
-def _session_of_source(source: str) -> str:
-    """The owning session of a transcript source path, as `transcripts` derives it."""
-    path = Path(source)
-    return path.parent.parent.name if path.parent.name == "subagents" else path.stem
-
-
 def _deleted_source_losses(conn, epochs: set, sessions: set, vanished: list, best: dict) -> list:
     """Per-session rows of the task's transcript sources deleted after their last committed read,
     counted under the named loss: the record is the only memory of them, so their token_usage rows
     - those the re-read loop's winners do not already represent - are added to the comparison's
-    expected side instead of falling silently out of it. Bounded to absent sources with a
-    committed offset; a source that still exists keeps the strict comparison, and one deleted
-    mid-scan stays under `vanished`."""
-    out, seen = [], set()
+    expected side instead of falling silently out of it. Bounded to absent sources of listed
+    sessions whose directory still exists (a record synced without its projects tree keeps the
+    strict mismatch) and with a committed offset; a source that still exists keeps the strict
+    comparison, and one deleted mid-scan stays under `vanished`. Only the deleted sources' own
+    rows count: a present sibling of the same session keeps the strict comparison for its rows."""
+    groups = {}
     marks = ",".join("?" for _ in epochs)
-    for (source,) in conn.execute("SELECT DISTINCT source FROM import_offsets WHERE consumer = ?", (CONSUMER,)):
+    for (source,) in conn.execute("SELECT DISTINCT source FROM import_offsets WHERE consumer = ? "
+                                   "ORDER BY source", (CONSUMER,)):
         if Path(source).exists() or source in vanished:
+            continue
+        if not Path(source).parent.exists():
             continue
         if conn.execute("SELECT 1 FROM import_offsets WHERE source = ? AND consumer = ? "
                         "AND read_outcome = 'committed' LIMIT 1", (source, CONSUMER)).fetchone() is None:
             continue
-        session = _session_of_source(source)
-        if session not in sessions or session in seen:
-            continue
-        seen.add(session)
-        loss = {"session": session, "rows": 0, **dict.fromkeys(TOKEN_COLUMNS, 0)}
+        session = _owning_session(Path(source))[0]
+        if session in sessions:
+            groups.setdefault(session, []).append(source)
+    out = []
+    for session, sources in groups.items():
+        loss = {"session": session, "sources": sources, "rows": 0, **dict.fromkeys(TOKEN_COLUMNS, 0)}
+        source_marks = ",".join("?" for _ in sources)
         for row in conn.execute(f"SELECT message_id, {', '.join(TOKEN_COLUMNS)} FROM token_usage "
-                                 f"WHERE session_id = ? AND task_epoch IN ({marks})", (session, *epochs)):
+                                 f"WHERE session_id = ? AND task_epoch IN ({marks}) "
+                                 f"AND transcript IN ({source_marks})", (session, *epochs, *sources)):
             message_id, *values = row
             if message_id in best:
                 continue

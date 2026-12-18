@@ -666,8 +666,8 @@ def test_check_tokens_counts_source_deleted_after_read(world, capsys):
     path.unlink()
     rc, out = check(capsys, "--task", "task-del")
     assert rc == 0 and out["conserved"], out
-    assert out["deleted_sources"] == [{"session": "s", "rows": 1, "input_tokens": 7, "cache_write_tokens": 0,
-                                       "cache_read_tokens": 0, "output_tokens": 3}]
+    assert out["deleted_sources"] == [{"session": "s", "sources": [str(path)], "rows": 1, "input_tokens": 7,
+                                       "cache_write_tokens": 0, "cache_read_tokens": 0, "output_tokens": 3}]
     assert out["gaps"][tokens.DELETED_SOURCE_LOSS] == ["s"]
 
 
@@ -724,5 +724,60 @@ def test_check_tokens_deleted_loss_skips_re_read_copies(world, capsys):
     rc, out = check(capsys, "--task", "task-cp")
     assert rc == 0 and out["conserved"], out
     assert out["expected"]["input_tokens"] == out["actual"]["input_tokens"] == 17
-    assert out["deleted_sources"] == [{"session": "a", "rows": 0, "input_tokens": 0, "cache_write_tokens": 0,
-                                       "cache_read_tokens": 0, "output_tokens": 0}]
+    assert out["deleted_sources"] == [{"session": "a", "sources": [str(gone)], "rows": 0, "input_tokens": 0,
+                                       "cache_write_tokens": 0, "cache_read_tokens": 0, "output_tokens": 0}]
+
+
+def _present_sibling_regressed(world) -> tuple:
+    """A session whose subagent transcript's committed byte_offset regressed to zero: its rows
+    fall outside the winners, so the comparison stays strict for them."""
+    open_task("s", "task-sib", 0)
+    own = world.transcript("s", [usage(1, "m1", "s", inp=7, out=3)])
+    sub = subagent(world, "s", "part", [usage(2, "m2", "s", inp=6, out=2)])
+    tokens.collect()
+    write_record("UPDATE import_offsets SET byte_offset = 0 WHERE source = ? AND consumer = 'tokens'", str(sub))
+    return own, sub
+
+
+def test_check_tokens_deleted_loss_stays_strict_for_a_present_sibling(world, capsys):
+    own, _ = _present_sibling_regressed(world)
+    own.unlink()
+    rc, out = check(capsys, "--task", "task-sib")
+    assert rc == 1 and not out["conserved"], out
+    assert [loss["session"] for loss in out["deleted_sources"]] == ["s"]
+    assert out["deleted_sources"][0]["sources"] == [str(own)]
+    assert out["deleted_sources"][0]["rows"] == 1 and out["deleted_sources"][0]["input_tokens"] == 7
+    assert (out["expected"]["input_tokens"], out["actual"]["input_tokens"]) == (7, 13)
+
+
+def test_check_tokens_present_sibling_regression_stays_strict_without_deletion(world, capsys):
+    _present_sibling_regressed(world)
+    rc, out = check(capsys, "--task", "task-sib")
+    assert rc == 1 and not out["conserved"], out
+    assert out["deleted_sources"] == []
+
+
+def test_check_tokens_deleted_loss_skips_paths_of_a_foreign_record(world, capsys):
+    open_task("fm", "task-foreign", 0)
+    path = world.transcript("fm", [usage(1, "m1", "fm", inp=7)], project="gone")
+    tokens.collect()
+    path.unlink()
+    path.parent.rmdir()
+    rc, out = check(capsys, "--task", "task-foreign")
+    assert rc == 1 and not out["conserved"], out
+    assert out["deleted_sources"] == [] and out["gaps"][tokens.DELETED_SOURCE_LOSS] == []
+    assert (out["expected"]["input_tokens"], out["actual"]["input_tokens"]) == (0, 7)
+
+
+def test_check_tokens_deleted_sources_listed_with_paths_sorted(world, capsys):
+    open_task("s", "task-sorted", 0)
+    zeta = subagent(world, "s", "zeta", [usage(1, "m2", "s", inp=4)])
+    alpha = subagent(world, "s", "alpha", [usage(1, "m1", "s", inp=3)])
+    tokens.collect()
+    zeta.unlink()
+    alpha.unlink()
+    rc, out = check(capsys, "--task", "task-sorted")
+    assert rc == 0 and out["conserved"], out
+    loss = out["deleted_sources"][0]
+    assert loss["session"] == "s" and loss["sources"] == [str(alpha), str(zeta)]
+    assert (loss["rows"], loss["input_tokens"]) == (2, 7)

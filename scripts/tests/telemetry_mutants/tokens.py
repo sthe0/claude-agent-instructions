@@ -160,4 +160,12 @@ MUTANTS = [
      "anchor": "            if message_id in best:\n                continue",
      "replacement": "            if False:\n                continue",
      "tests": [_K + "test_check_tokens_deleted_loss_skips_re_read_copies"]},
+    {"name": "deleted_source_loss_spills_to_siblings", "file": _TOKENS,
+     "anchor": 'f"AND transcript IN ({source_marks})", (session, *epochs, *sources)):',
+     "replacement": '"AND 1", (session, *epochs)):',
+     "tests": [_K + "test_check_tokens_deleted_loss_stays_strict_for_a_present_sibling"]},
+    {"name": "deleted_source_loss_counts_foreign_records", "file": _TOKENS,
+     "anchor": "        if not Path(source).parent.exists():\n            continue",
+     "replacement": "        if False:\n            continue",
+     "tests": [_K + "test_check_tokens_deleted_loss_skips_paths_of_a_foreign_record"]},
 ]
