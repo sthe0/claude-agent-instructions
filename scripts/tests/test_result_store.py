@@ -71,6 +71,29 @@ def test_prepared_key_is_byte_compatible_with_old_rows(tree):
             ["result", name, sorted(deps), environment().digest])
 
 
+def test_adjacent_equal_deps_share_encoding_but_each_pass_has_its_own_key(store, tree, monkeypatch):
+    deps = deps_in(tree)
+    other = [(rs.FILE, "lib/a.py", "changed"), *deps[1:]]
+    inputs = {T1: [], T2: [], T1 + "[a]": deps, T2 + "[ü]": deps[::-1], T1 + "[b]": other}
+    intern = store._interned
+    calls = []
+
+    def count(row):
+        calls.append(tuple(row))
+        return intern(row)
+
+    monkeypatch.setattr(store, "_interned", count)
+    assert store.put(CAND, environment(), inputs) == len(inputs)
+    for name, row in inputs.items():
+        (key, _, blob, *rest), = store._rows(name)
+        assert key == rs.compute_key(name, row, environment())
+        assert store.stored_deps(blob) == sorted(row)
+    assert len(calls) == 3
+    assert set(hits(store, tree, inputs)) == set(inputs) - {T1 + "[b]"}
+    store.put(CAND, environment(), {T2: other})
+    assert len(calls) == 4  # encoding does not outlive its transaction
+
+
 def test_equal_blobs_share_validation_and_never_share_a_verdict(store, tree, monkeypatch):
     deps = deps_in(tree)
     store.put(CAND, environment(), {T1: deps, T2: deps})

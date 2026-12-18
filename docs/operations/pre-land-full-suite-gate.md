@@ -156,6 +156,8 @@ and seconds spent building, waiting for slots and running tests.
 The store indexes the environment digest, test ID and recording time. A full
 run reads candidate IDs for its own environment before loading dependency
 lists. The first writable open adds the index to an existing store in place.
+Within one write transaction, consecutive identical dependency lists share
+their serialized and compressed bytes. Each test keeps its own key and result.
 Collection, dependency checks and the age limits for catalogue results still apply.
 
 Isolated checks inherit the executable search path, user name, time zone and

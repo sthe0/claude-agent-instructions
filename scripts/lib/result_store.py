@@ -450,17 +450,25 @@ class ResultStore:
         stamp = time.time() if now is None else now
         written = 0
         subjects = {i: registry.find(i) for i in results} if registry is not None else {}
+        # Adjacent tests from the same file often have identical inputs. Keep
+        # only the last encoding, local to this transaction and its interned IDs.
+        previous: tuple[list[Dep], bytes, bytes] | None = None
         self._db.execute("BEGIN IMMEDIATE")
         try:
             for test_id in results:
-                stored_deps = sorted(results[test_id])
                 subject = subjects.get(test_id)
                 if subject is not None:
                     if clean_tree is None:
                         continue
-                    stored_deps = catalogue_key.narrow(subject, clean_tree)
-                key = compute_key(test_id, stored_deps, environment)
-                blob = zlib.compress(json.dumps(self._interned(stored_deps), separators=(",", ":")).encode())
+                    deps = catalogue_key.narrow(subject, clean_tree)
+                else:
+                    deps = results[test_id]
+                stored_deps = sorted(tuple(dep) for dep in deps)
+                if previous is None or previous[0] != stored_deps:
+                    previous = (stored_deps, _encode(stored_deps),
+                                zlib.compress(_encode(self._interned(stored_deps))))
+                _, encoded, blob = previous
+                key = _key_from_json(test_id, encoded, environment)
                 self._db.execute(
                     "INSERT INTO result (test_id, key, env, deps, candidate, stored_at, last_used, duration_s, catalogue) "
                     "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?) ON CONFLICT (test_id, key) DO UPDATE SET "
