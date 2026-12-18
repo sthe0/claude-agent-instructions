@@ -457,6 +457,8 @@ def resolution_turn_blockers(ctx: TurnContext) -> list[str]:
 
     Fires ONLY under the full conjunction, all read from the frozen context:
       - a readable agentctl SessionState exists (absent -> fail open, never fire);
+      - the session is not at CLOSED: a child closed by `agentctl close-child`
+        owes no resolution, its task having ended with the RESOLVED sibling;
       - weight_class is SUBSTANTIVE (CHAT / SMALL_CHANGE never resolve this way);
       - a plan is submitted AND every stage's outcome is PASSED
         (all_stages_passed(): False for an empty plan or any unpassed stage);
@@ -469,8 +471,6 @@ def resolution_turn_blockers(ctx: TurnContext) -> list[str]:
     state = ctx.agentctl_state
     if state is None:
         return []
-    # A session closed by `agentctl close-child` has no resolution gate to pass: its task
-    # ended with the RESOLVED sibling, and `verify-final` refuses at its node.
     if getattr(state, "node", None) == "CLOSED":
         return []
     # weight_class is persisted as the plain WeightClass value string.

@@ -469,6 +469,8 @@ def test_closed_child_production_edit_is_denied(world):
     decision, reason = gate.gate_decision("SUBSTANTIVE", CLOSED)
     assert (decision, "plan-approval" in reason) == ("deny", False)
     assert "closed" in reason
+    # The gate of a linked child names the closure alone: no verb moves a closed session.
+    assert gate.linked_decision("SUBSTANTIVE", CLOSED) == (decision, reason)
 
 
 def test_turn_end_hook_asks_nothing_of_a_closed_child(world):
@@ -590,7 +592,7 @@ def test_the_self_check_admits_the_closed_node():
 SEARCH_PATTERNS = (
     r"\bRESOLVED\b", "parent_link", r"\.node\b", "node ==", r"store\.load\(",
     "resolve_agentctl_state_file", "agentctl_state", "all_stages_passed", "_linked_children",
-    "harness_index", "driven_sessions", "transcript_for_session",
+    "harness_index", "driven_sessions", "transcript_for_session", "FileStateStore",
 )
 SEARCH_SKIP_DIRS = ("tests", "__pycache__")
 NAMED_READERS = (
@@ -647,6 +649,10 @@ CLASSIFICATION = {
     "scripts/lib/engine_session_binding.py": ("neither", "binds a conversation to an engine session by a state file's existence and its parent link; reads no node"),
     "scripts/verify-agentctl.py": ("neither", "checks that every node is reached through the transition table or a named side channel and that a terminal node may end without an edge; reads no session of the store"),
     "scripts/agent_commit_trailer.py": ("neither", "reads a state file only for the task's tracker and plan keys"),
+    "scripts/hook-escalation-diagnosis-gate.py": ("neither", "loads the session it was called for and reads only its difficulty declaration; never its node or parent link"),
+    "scripts/session_scope/registry.py": ("neither", "names FileStateStore in its docstring; reads scope files and no engine state"),
+    "scripts/agentctl/__init__.py": ("neither", WORDS_ONLY + ": a docstring that lists the store among the engine's layers"),
+    "scripts/agentctl/enumerate_sidecar.py": ("neither", "names FileStateStore.save in its docstring; writes a sidecar, never a state"),
     "scripts/agentctl/cli.py": ("neither", "dispatches commands; the node names appear in its docstring"),
     "scripts/agentctl/cli_approval.py": ("neither", OWN_SESSION),
     "scripts/agentctl/cli_difficulty.py": ("neither", OWN_SESSION),

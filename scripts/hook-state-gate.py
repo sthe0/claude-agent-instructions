@@ -204,6 +204,8 @@ def linked_decision(weight_class: str | None, node: str) -> tuple[str, str]:
     channel the child moves its own node with."""
     if node in ALLOW_NODES:
         return "allow", ""
+    if node == "CLOSED":
+        return gate_decision(weight_class, node)
     _, reason = gate_decision(weight_class, node)
     reason = reason or f"production edits are released only at {', '.join(sorted(ALLOW_NODES))}"
     return "deny", (
