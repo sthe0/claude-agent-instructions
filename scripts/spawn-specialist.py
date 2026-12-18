@@ -2917,7 +2917,8 @@ def resumable_child_session(
     started.
 
     Resumable only when this spawn runs in the workdir it ran in, its engine session is
-    not RESOLVED, its transcript is under that workdir's project directory, and either
+    neither RESOLVED nor CLOSED (closed by `close-child` as superseded), its transcript is
+    under that workdir's project directory, and either
     the norm it adopted is the stage's current norm (`norm_digest`) or it escalated
     exactly that adopted norm to this parent stage (`Difficulty.escalated_to`) and the
     parent has since fixed it. Any other changed norm mints a fresh session: the engine
@@ -2934,7 +2935,7 @@ def resumable_child_session(
         state = store.load(session)
     except Exception:
         return None
-    if state is not None and state.node == Node.RESOLVED.value:
+    if state is not None and state.node in (Node.RESOLVED.value, Node.CLOSED.value):
         return None
     link = state.parent_link if state is not None else None
     if link is not None and link.get("norm_digest") != norm_digest:

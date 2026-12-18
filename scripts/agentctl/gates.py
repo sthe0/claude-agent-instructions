@@ -1293,6 +1293,8 @@ def escalation_orphans(state: SessionState, children) -> list[dict]:
     blocker nobody can discharge would only strand the session."""
     orphans: list[dict] = []
     for child in children:
+        if child.node == Node.CLOSED.value:
+            continue
         link = child.parent_link or {}
         if link.get("parent_session") != state.session_id:
             continue

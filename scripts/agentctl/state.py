@@ -138,6 +138,9 @@ class Node(str, Enum):
     RESOLVED = "RESOLVED"
     BLOCKED = "BLOCKED"
     DIAGNOSING = "DIAGNOSING"  # difficulty cycle active: declare -> investigate -> critique -> replan
+    # A linked child closed by `close-child` before it settled its stage. Closed is not
+    # resolved: no stage or resolution requirement holds at this node, and no edge leaves it.
+    CLOSED = "CLOSED"
 
 
 # Nodes at or past EXECUTING on the spawn path — once here, a SPAWN route must
@@ -3144,6 +3147,8 @@ class SessionState:
                 raise InvariantError("node=RESOLVED requires resolution.passed")
             if any(not is_settled(s) for s in self.stages):
                 raise InvariantError("node=RESOLVED requires every stage PASSED or SKIPPED")
+        if self.node == Node.CLOSED.value and not isinstance(self.parent_link, dict):
+            raise InvariantError("node=CLOSED requires a parent_link: only a linked child is closed")
         if self.route == Route.SPAWN.value and self.weight_class != WeightClass.SUBSTANTIVE.value:
             raise InvariantError("route=SPAWN requires weight_class=SUBSTANTIVE")
         if (

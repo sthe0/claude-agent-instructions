@@ -79,9 +79,10 @@ HANDBUILT_STAGE_OBSERVATION = (
 )
 
 # Nodes allowed to have no outgoing table edge.
-TERMINAL_NODES = {"RESOLVED", "BLOCKED"}
-# Nodes reachable by a side-channel command rather than the pure table.
-SIDE_CHANNEL_REACHABLE = {"BLOCKED"}
+TERMINAL_NODES = {"RESOLVED", "BLOCKED", "CLOSED"}
+# Nodes reachable by a side-channel command rather than the pure table
+# (BLOCKED by `block`, CLOSED by `close-child`).
+SIDE_CHANNEL_REACHABLE = {"BLOCKED", "CLOSED"}
 
 
 def check_state_roundtrip() -> list[str]:

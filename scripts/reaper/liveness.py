@@ -101,6 +101,7 @@ KIND_SCOPE = "session-scope"
 KIND_ENGINE = "engine-task"
 KIND_PROCESS = "process"
 RESOLVED_NODE = "RESOLVED"
+CLOSED_NODE = "CLOSED"
 STATE_FILE_NAME = re.compile(r"[0-9A-Za-z_-]+\.json")
 
 HOLDER_KINDS = ("cwd", "exe", "fd", "maps")
@@ -603,7 +604,7 @@ class EngineTask:
 
 
 def read_engine_tasks(state_dir: "Path | None" = None) -> "tuple[list[EngineTask], str | None]":
-    """Every agentctl session state whose node is not RESOLVED, and why the store could not be read in full.
+    """Every agentctl session state whose node is neither RESOLVED nor CLOSED, and why the store could not be read in full.
 
     Reads ``<state dir>/<session>.json`` as plain JSON (the store's own format), never importing the
     engine. A missing store holds nothing, and so does a zero-byte state file (it records no task); an
@@ -635,7 +636,7 @@ def read_engine_tasks(state_dir: "Path | None" = None) -> "tuple[list[EngineTask
         if not isinstance(node, str):
             problems.append(f"{path}: no node")
             continue
-        if node == RESOLVED_NODE:
+        if node in (RESOLVED_NODE, CLOSED_NODE):
             continue
         roots = tuple(
             _lexical(value) for key in ("repo_root", "delivery_worktree")
@@ -657,7 +658,7 @@ def path_holders(
 
     * a live session-scope record (``ctx.scope_records``, the ownership rule of ``contract.owning_record``)
       whose cwd or repo_root is at or inside the path;
-    * an agentctl session state whose node is not RESOLVED and whose repo_root or delivery_worktree is at
+    * an agentctl session state whose node is neither RESOLVED nor CLOSED and whose repo_root or delivery_worktree is at
       or inside it (``engine-task``: session id and task id);
     * a process whose cwd, exe, an open fd or a mapped file is at or inside it (one ``sweep_holders`` call).
 

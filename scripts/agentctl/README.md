@@ -137,7 +137,7 @@ start → classify → plan → submit-plan → approve → partition → next-s
 | `pop-subplan` | Finish a service sub-plan: restore parent frame from `plan_stack`, mark originating stage PASSED (`RESOLVED → EXECUTING`). |
 | `effort-check` | **Read-only** effort-divergence report (`--session <sid>`): every scale's actual, comparand, ratio and whether it is at or past its threshold, plus what `divergence()` *would* name. Never transitions, never seeds a difficulty, never appends to `effort_fires`, never saves state — a read command with a side effect would be a second, hidden fire site. `ok=True` on every path, including "not armed". Compares against the STORED estimate, deliberately not a re-derived one, so it cannot disagree with the gate it watches. Run on demand; no hook drives it — see § Effort divergence. |
 | `status` | Inspect the current node + directive; no transition. `data.parent_link` summarizes the session's own norm-handoff link (§ Norm handoff), or is `null`. |
-| `children` | **Read-only** (`--session <parent> [--json]`): lists the engine sessions whose `parent_link.parent_session` is `<parent>` — session id, spawning `stage_index`, `node`, `recursion_depth`, the open difficulty's level (or none) and whether it is RESOLVED, and its `escalations` (the child's parent-norm escalations with their derived `open`/`closed`/`unadopted` status). Writes no state file; a state file that does not load is skipped. See § Norm handoff. |
+| `children` | **Read-only** (`--session <parent> [--json]`): lists the engine sessions whose `parent_link.parent_session` is `<parent>` — session id, spawning `stage_index`, `node`, `recursion_depth`, the open difficulty's level (or none), whether it is RESOLVED, whether it is `CLOSED` (§ Closing a superseded child), and its `escalations` (the child's parent-norm escalations with their derived `open`/`closed`/`unadopted` status). Writes no state file; a state file that does not load is skipped. See § Norm handoff. |
 | `adopt-escalation` | `--session <parent> --child <sid>`: open this session's counterpart of a linked child's parent-norm escalation that dispatch never adopted (`escalated_from` on the opened difficulty); refused when the child's state record does not verify. User-authority verb. See § Norm mismatch. |
 | `drive` | **Orchestrator** — walk the *opening* spine (`classify → … → next-stage`) in one call, firing only legal forward edges from the current node. **Stops at the plan-approval gate** (`PLAN_READY`) unless given `--approved-by <who>` (threaded into `approve --by`). Routes chat/small-change without a plan gate; stops at `PARTITIONED` when the M1–M4 verdict suggests a split. Idempotent (no-op at/after `EXECUTING`). Adds **no** node/transition/gate. |
 | `close` | **Orchestrator** — walk the *closing* spine (`record-result → verify-final → resolution-probe`) in one call. **Stops at the resolution gate** (`RESOLUTION`) unless given `--confirmed-by <who>`. Surfaces resolution blockers — core **and** plugin-phase (e.g. `experience`) — by delegating to `cmd_resolve` (empty `--by` = read-only probe). A FAILED stage routes to `DIAGNOSING` and is surfaced, never swallowed; remaining stages are never auto-run. Idempotent (no-op at `RESOLVED`). Adds **no** node/transition/gate. |
@@ -416,6 +416,30 @@ The gate keys on the **record carrying targets, not on the label** of its failur
 **`children`.** `agentctl children --session P [--json]` lists the sessions linked to `P` (see the command table); `status` carries the session's own link summary (`parent_session`, `stage_index`, `depth`, `norm_digest`). Both are read-only.
 
 `SCHEMA_VERSION` 50 adds `parent_link` (default `None`); a v49 state file loads unlinked with its `recursion_depth` unchanged. Unlinked spawns and sessions, and the `hook-state-gate.py` path of an unlinked session, behave exactly as before.
+
+### Closing a superseded child (`close-child`)
+
+*Difficulty removed:* when one stage was dispatched twice and the second linked child delivered it, the first child's engine session stayed `EXECUTING` for good — the reaper counted it as the holder of its worktree, the dashboard showed it as live, and nothing said its record was finished.
+
+**The command.** `agentctl close-child --session <child> --superseded-by <sibling>` closes the linked child `<child>` (the engine session id) because the sibling delivered the same stage. `--superseded-by` names the engine session id of that sibling. The command takes the sibling from the engine's records, never from the caller: `<sibling>` must be a linked child of the same parent session and the same `stage_index` whose node is `RESOLVED`.
+
+**Choosing the sibling.** When more than one sibling is `RESOLVED`, name the latest: the child whose `resolve` history entry carries the latest time. The closure records the sibling the flag names and no other.
+
+**Refusals.** Each refusal is its own answer; the node and the state file of the child stay as they were.
+
+| Reason | Given when |
+|---|---|
+| `not-a-child` | the session carries no `parent_link` |
+| `already-closed` | the session's node is `CLOSED` |
+| `already-resolved` | the session's node is `RESOLVED` |
+| `conversation-still-running` | the child's conversation still runs, by the rule of `scripts/hook-scope-conflict.py` (a session-scope heartbeat within `LIVE_TTL_S`, and a live process when the record carries a pid) |
+| `no-resolved-sibling` | no other linked child of the same parent and stage is `RESOLVED`, or `--superseded-by` does not name one of them |
+
+**The closed state.** The node of the child becomes `CLOSED`, and its history gets one `close_child` entry with `node`, `superseded_by`, `parent_session`, `stage_index` and `stage` — the child's own record of its stage as it stood, settled or not, copied before anything else changed. Closed is not resolved: no resolution gate, quality rating or solved stamp runs, no edge of the state machine leaves `CLOSED`, and `record-result`, `verify-final`, `resolve` and `drive` refuse a closed session. `agentctl children` lists it with `node=CLOSED` and `closed: true`.
+
+**Readers.** The reaper's path query no longer counts a closed child as the holder of its `repo_root` or `delivery_worktree`; the plan dashboard shows its liveness as `closed`; the engine-start hook of the closed child says the task is closed. A re-dispatch of the stage does not resume the closed child (`spawn-specialist.py`), and its un-adopted escalation no longer blocks the parent's resolution (`gates.escalation_orphans`).
+
+**The record is kept.** A closed child's state file is kept as the cleaners keep every other session's: `agentctl-state` removes only a session that stayed at `CLASSIFIED`, so the record stays; `core-session-state` judges the child's residue by its lineage root exactly as before the closure — kept while the root is not `RESOLVED`, then until the lineage has been idle for the retention. Neither cleaner writes the record.
 
 ### The own contour of a linked child (`agentctl-own.py`, `AGENTCTL_OWN_SESSION`)
 

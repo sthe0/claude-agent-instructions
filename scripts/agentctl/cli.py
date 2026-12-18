@@ -238,6 +238,7 @@ from .cli_control import (
     cmd_pop_subplan,
     cmd_drive,
     cmd_close,
+    cmd_close_child,
 )
 from .cli_mandate import (
     cmd_task_reset,
@@ -335,6 +336,7 @@ COMMANDS = {
     "adopt-escalation": cmd_adopt_escalation,
     "drive": cmd_drive,
     "close": cmd_close,
+    "close-child": cmd_close_child,
     "push-subplan": cmd_push_subplan,
     "pop-subplan": cmd_pop_subplan,
     "task-reset": cmd_task_reset,

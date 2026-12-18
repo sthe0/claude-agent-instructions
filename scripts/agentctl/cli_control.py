@@ -5,8 +5,13 @@ from __future__ import annotations
 
 import argparse
 import copy
+import dataclasses
+import functools
+import importlib.util
 import json
+import time
 from pathlib import Path
+from session_scope import registry
 from . import effort, effort_segments, gates
 from .directive import Directive
 from .dispatch import Runner
@@ -248,6 +253,7 @@ def cmd_children(args, *, store: StateStore, runner: Runner | None = None) -> Di
             "recursion_depth": child.recursion_depth,
             "difficulty_level": child.difficulty.level if child.difficulty is not None else None,
             "resolved": child.node == Node.RESOLVED.value,
+            "closed": child.node == Node.CLOSED.value,
             "escalations": _escalation_rows(child, parent, parent_state),
         })
     data = {"parent_session": parent, "children": children}
@@ -257,7 +263,7 @@ def cmd_children(args, *, store: StateStore, runner: Runner | None = None) -> Di
         lines = [
             f"{c['session']} stage={c['stage_index']} node={c['node']} depth={c['recursion_depth']} "
             f"difficulty={c['difficulty_level'] if c['difficulty_level'] is not None else 'none'}"
-            f"{' resolved' if c['resolved'] else ''}"
+            f"{' resolved' if c['resolved'] else ''}{' closed' if c['closed'] else ''}"
             + "".join(f" escalation {e['child_uid']}={e['status']}" for e in c["escalations"])
             for c in children
         ]
@@ -558,7 +564,7 @@ def cmd_drive(args, *, store: StateStore, runner: Runner | None = None) -> Direc
         return Directive(True, node, "noop",
                          f"drive: session already at {node}; opening spine complete",
                          data={"trace": trace})
-    if node in (Node.BLOCKED.value, Node.DIAGNOSING.value):
+    if node in (Node.BLOCKED.value, Node.DIAGNOSING.value, Node.CLOSED.value):
         return Directive(False, node, "noop",
                          f"drive: session at {node}; resolve that before driving",
                          data={"trace": trace})
@@ -754,7 +760,101 @@ def cmd_close(args, *, store: StateStore, runner: Runner | None = None) -> Direc
     return Directive(True, node, "inspect", f"close: stopped at {node}", data={"trace": trace})
 
 
+_SCOPE_CONFLICT_HOOK = Path(__file__).resolve().parent.parent / "hook-scope-conflict.py"
+
+
+@functools.lru_cache(maxsize=1)
+def _scope_conflict_rule() -> "importlib.util.types.ModuleType":
+    """scripts/hook-scope-conflict.py loaded by its path (its name cannot be imported): the
+    home of the one rule for which conversation is still live."""
+    spec = importlib.util.spec_from_file_location("hook_scope_conflict", _SCOPE_CONFLICT_HOOK)
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module
+
+
+def _not_a_child(child, args, store) -> str | None:
+    if child is not None and child.parent_link:
+        return None
+    return f"session {args.session} carries no parent link in the engine's records"
+
+
+def _already_closed(child, args, store) -> str | None:
+    return None if child.node != Node.CLOSED.value else f"session {args.session} is closed already"
+
+
+def _already_resolved(child, args, store) -> str | None:
+    return None if child.node != Node.RESOLVED.value else f"session {args.session} is RESOLVED"
+
+
+def _conversation_still_running(child, args, store) -> str | None:
+    records = registry.load_all(registry.DEFAULT_SCOPES_DIR)
+    live = registry.live_sessions(
+        records, time.time(), _scope_conflict_rule().LIVE_TTL_S, registry.live_pid_check(records))
+    if all(record.session_id != child.session_id for record in live):
+        return None
+    return (f"conversation {child.session_id} still runs: its session scope is live by the "
+            "rule of scripts/hook-scope-conflict.py")
+
+
+def _no_resolved_sibling(child, args, store) -> str | None:
+    link = child.parent_link
+    parent, stage_index = link.get("parent_session"), link.get("stage_index")
+    siblings = [
+        sibling for sibling in _linked_children(store, parent)
+        if sibling.session_id != child.session_id
+        and sibling.parent_link.get("stage_index") == stage_index
+        and sibling.node == Node.RESOLVED.value
+    ]
+    if any(sibling.session_id == args.superseded_by for sibling in siblings):
+        return None
+    if not siblings:
+        return (f"no other linked child of {parent} at stage {stage_index} is RESOLVED")
+    resolved = ", ".join(sibling.session_id for sibling in siblings)
+    return (f"{args.superseded_by} is not one of the RESOLVED linked children of {parent} at "
+            f"stage {stage_index} ({resolved})")
+
+
+#: reason -> the check that refuses with it. The order is the order the refusals are read.
+_CLOSE_CHILD_CHECKS = {
+    "not-a-child": _not_a_child,
+    "already-closed": _already_closed,
+    "already-resolved": _already_resolved,
+    "conversation-still-running": _conversation_still_running,
+    "no-resolved-sibling": _no_resolved_sibling,
+}
+
+
+def cmd_close_child(args, *, store: StateStore, runner: Runner | None = None) -> Directive:
+    """Close the linked child `--session` because the RESOLVED sibling `--superseded-by`
+    delivered the same stage of the same parent session. The sibling is checked against the
+    engine's records, never taken from the caller. The child's record of its stage is copied
+    into the closure as it stands, settled or not. Closed is not resolved: the node becomes
+    CLOSED, no resolution gate runs and no edge leaves the node."""
+    child = store.load(args.session)
+    for reason, check in _CLOSE_CHILD_CHECKS.items():
+        detail = check(child, args, store)
+        if detail is not None:
+            return Directive(False, child.node if child is not None else "(none)", "noop",
+                             f"close-child refused: {reason}: {detail}", data={"reason": reason})
+    stage_index = child.parent_link.get("stage_index")
+    stage_record = next((dataclasses.asdict(s) for s in child.stages if s.index == stage_index), None)
+    child.log("close_child", node=Node.CLOSED.value, superseded_by=args.superseded_by,
+              parent_session=child.parent_link.get("parent_session"), stage_index=stage_index,
+              stage=stage_record)
+    child.node = Node.CLOSED.value
+    store.save(child)
+    return Directive(True, child.node, "noop",
+                     f"session {child.session_id} is CLOSED, superseded by {args.superseded_by}",
+                     data={"superseded_by": args.superseded_by, "stage_index": stage_index})
+
+
 def register(sub, add):
+    sp = add("close-child"); sp.add_argument("--session", required=True,
+                                             help="the linked child to close")
+    sp.add_argument("--superseded-by", dest="superseded_by", required=True,
+                    help="engine session id of the RESOLVED sibling that delivered the same stage")
+
     sp = add("block"); sp.add_argument("--session", required=True); sp.add_argument("--reason", default="")
     sp = add("unblock"); sp.add_argument("--session", required=True)
     sp = add("children"); sp.add_argument("--session", required=True)

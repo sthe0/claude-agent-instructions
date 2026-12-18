@@ -1,0 +1,666 @@
+"""`agentctl close-child`: a superseded linked child is closed by one engine command.
+
+Every session here is built in a temporary store. The closure record is written into a
+child's state directly (`write_closure`) or by the command; nothing touches the engine's
+own store. `scripts/tests/test_close_child_mutants.py` removes one refusal at a time.
+"""
+from __future__ import annotations
+
+import contextlib
+import dataclasses
+import datetime as dt
+import importlib.util
+import io
+import json
+import os
+import re
+import sys
+import time
+from pathlib import Path
+from types import SimpleNamespace
+
+import pytest
+
+sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
+
+from agentctl import cli, machine, norm_handoff  # noqa: E402
+from agentctl.state import Node, SessionState
+from agentctl.store import FileStateStore
+from reaper import liveness
+from session_scope import registry
+
+SCRIPTS = Path(__file__).resolve().parent.parent
+README = SCRIPTS / "agentctl" / "README.md"
+STAGE_PLAN = Path(__file__).resolve().parent / "fixtures" / "plan_two_stage.toml"
+MANUAL_SECTION = "### Closing a superseded child (`close-child`)"
+REFUSALS = (
+    "no-resolved-sibling",
+    "already-closed",
+    "already-resolved",
+    "not-a-child",
+    "conversation-still-running",
+)
+REFUSAL_TESTS = {
+    "no-resolved-sibling": "test_refuses_no_resolved_sibling",
+    "already-closed": "test_refuses_already_closed",
+    "already-resolved": "test_refuses_already_resolved",
+    "not-a-child": "test_refuses_not_a_child",
+    "conversation-still-running": "test_refuses_conversation_still_running",
+}
+CLOSURE_TEST = "test_closure_record_is_copied_before_the_node_changes"
+#: The node a closed child holds, as the engine stores it.
+CLOSED = "CLOSED"
+STAGE_INDEX = 1
+
+
+def _hook(name: str):
+    """A `scripts/<name>.py` module, which its hyphenated name keeps from being imported."""
+    spec = importlib.util.spec_from_file_location(name.replace("-", "_"), SCRIPTS / f"{name}.py")
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module
+
+
+def _stage():
+    from agentctl.plan import load_plan
+
+    return load_plan(str(STAGE_PLAN), strict=False).stages[0]
+
+
+def _session(sid: str, *, node: str = "EXECUTING", parent: str | None = None, stages=()) -> SessionState:
+    state = SessionState(session_id=sid, task_id=f"task-{sid}")
+    state.node = node
+    state.approval.passed = True
+    state.resolution.passed = node == "RESOLVED"
+    if parent is not None:
+        state.parent_link = {"parent_session": parent, "stage_index": STAGE_INDEX, "depth": 1}
+    state.stages = list(stages)
+    return state
+
+
+def write_closure(state: SessionState, sibling: str) -> None:
+    """The closure record and the node of a closed child, written straight into the state."""
+    state.log("close_child", node=CLOSED, superseded_by=sibling,
+              parent_session=state.parent_link["parent_session"],
+              stage_index=state.parent_link["stage_index"],
+              stage=dataclasses.asdict(state.stages[0]) if state.stages else None)
+    state.node = CLOSED
+
+
+def _run(root: Path, command: str, **flags) -> dict:
+    argv = ["--state-root", str(root), command]
+    for name, value in flags.items():
+        argv.extend(["--" + name.replace("_", "-"), str(value)])
+    out, err = io.StringIO(), io.StringIO()
+    with contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
+        try:
+            rc = cli.main(argv)
+        except SystemExit as exit_:
+            # An exit is the parser's refusal, for instance an unknown command.
+            return {"ok": False, "rc": exit_.code, "data": {}, "detail": err.getvalue()}
+    result = json.loads(out.getvalue())
+    result["rc"] = rc
+    return result
+
+
+def _refused(world: Path, session: str) -> dict:
+    """The answer of `close-child` for `session`, once it ran at all: a refusal is an
+    answer with a node; a parser exit, as for an unknown command, is not."""
+    result = _run(world, "close-child", session=session, superseded_by="sib-1")
+    assert "node" in result, f"close-child did not run: {result['detail']}"
+    return result
+
+
+@pytest.fixture
+def world(tmp_path, monkeypatch) -> Path:
+    """The state root of a temporary engine store; the session-scope registry and the agent
+    home of the hooks point into the same temporary tree."""
+    home = tmp_path / "home"
+    monkeypatch.delenv("CLAUDE_CONFIG_DIR", raising=False)
+    monkeypatch.setenv("CLAUDE_AGENT_HOME", str(home))
+    monkeypatch.setenv("HOME", str(tmp_path / "userhome"))
+    monkeypatch.setattr(registry, "DEFAULT_SCOPES_DIR", tmp_path / "scopes")
+    return home / "agentctl" / "state"
+
+
+# --- the command -----------------------------------------------------------------------------
+
+
+def test_closure_record_is_copied_before_the_node_changes(world):
+    store = FileStateStore(world)
+    child, sibling, parent = "child-a", "child-b", "parent-1"
+    store.save(_session(parent))
+    store.save(_session(sibling, node="RESOLVED", parent=parent))
+    store.save(_session(child, parent=parent, stages=[_stage()]))
+
+    result = _run(world, "close-child", session=child, superseded_by=sibling)
+
+    assert (result["ok"], result["node"]) == (True, CLOSED), result
+    closed = store.load(child)
+    assert closed.node == CLOSED
+    assert closed.resolution.passed is False
+    assert [s.outcome.status for s in closed.stages] == [s.outcome.status for s in _session(child, stages=[_stage()]).stages]
+    assert [e["event"] for e in closed.history if e["event"] == "resolve"] == []
+    record = {k: v for k, v in closed.history[-1].items() if k != "ts"}
+    assert record == {
+        "event": "close_child", "node": CLOSED, "superseded_by": sibling,
+        "parent_session": parent, "stage_index": STAGE_INDEX,
+        "stage": dataclasses.asdict(_stage()),
+    }
+
+
+def test_two_resolved_children_each_closure_names_its_flagged_sibling(world):
+    store = FileStateStore(world)
+    parent, resolved = "parent-1", {"sib-1": "task-1", "sib-2": "task-2"}
+    store.save(_session(parent))
+    for sid, task in resolved.items():
+        store.save(_session(sid, node="RESOLVED", parent=parent))
+    live = {"child-1": "sib-1", "child-2": "sib-2"}
+    for sid in live:
+        store.save(_session(sid, parent=parent))
+
+    for child, flagged in live.items():
+        assert _run(world, "close-child", session=child, superseded_by=flagged)["ok"] is True
+        closure = store.load(child).history[-1]
+        assert closure["superseded_by"] == flagged
+        assert [k for k in closure if k.startswith("sib")] == []
+
+
+def _refusal_world(world, *, child_node="EXECUTING", linked=True, sibling="RESOLVED"):
+    store = FileStateStore(world)
+    parent = "parent-1"
+    store.save(_session(parent))
+    store.save(_session("child-a", node=child_node, parent=parent if linked else None))
+    if sibling is not None:
+        store.save(_session("sib-1", node=sibling, parent=parent))
+    return store
+
+
+def test_refuses_no_resolved_sibling(world):
+    store = _refusal_world(world, sibling=None)
+    refused = _refused(world, "child-a")
+    assert refused["ok"] is False
+    assert refused["data"]["reason"] == "no-resolved-sibling"
+    assert store.load("child-a").node == "EXECUTING"
+
+
+def test_refuses_already_closed(world):
+    store = _refusal_world(world)
+    closed = store.load("child-a")
+    write_closure(closed, "sib-1")
+    store.save(closed)
+
+    refused = _refused(world, "child-a")
+
+    assert (refused["ok"], refused["data"]["reason"]) == (False, "already-closed")
+    assert len(store.load("child-a").history) == len(closed.history)
+
+
+def test_refuses_already_resolved(world):
+    _refusal_world(world)
+    resolved = FileStateStore(world).load("sib-1")
+
+    refused = _refused(world, "sib-1")
+
+    assert (refused["ok"], refused["data"]["reason"]) == (False, "already-resolved")
+    assert FileStateStore(world).load("sib-1").to_json() == resolved.to_json()
+
+
+def test_refuses_not_a_child(world):
+    _refusal_world(world, linked=False)
+
+    for session in ("child-a", "no-such-session"):
+        refused = _refused(world, session)
+        assert (refused["ok"], refused["data"]["reason"]) == (False, "not-a-child")
+
+
+def test_refuses_conversation_still_running(world):
+    store = _refusal_world(world)
+    registry.heartbeat("child-a", time.time(), registry.DEFAULT_SCOPES_DIR, os.getpid())
+
+    refused = _refused(world, "child-a")
+
+    assert refused["ok"] is False
+    assert refused["data"]["reason"] == "conversation-still-running"
+    assert "conversation child-a still runs" in refused["detail"]
+    assert store.load("child-a").node == "EXECUTING"
+
+
+def test_the_running_rule_reads_the_ttl_of_the_hook(world, monkeypatch):
+    from agentctl import cli_control
+
+    _refusal_world(world)
+    hook = cli_control._scope_conflict_rule()
+    registry.heartbeat("child-a", time.time() - 30, registry.DEFAULT_SCOPES_DIR, os.getpid())
+
+    assert _run(world, "close-child", session="child-a", superseded_by="sib-1")["data"]["reason"] == "conversation-still-running"
+    monkeypatch.setattr(hook, "LIVE_TTL_S", 5.0)
+    assert _run(world, "close-child", session="child-a", superseded_by="sib-1")["ok"] is True
+
+
+def test_a_closed_node_without_a_parent_link_is_not_a_session_state(world):
+    state = _session("orphan")
+    state.node = CLOSED
+    with pytest.raises(Exception, match="parent_link"):
+        FileStateStore(world).save(state)
+
+
+def test_status_drive_and_record_result_answer_for_a_closed_child(world):
+    store = _refusal_world(world)
+    child = store.load("child-a")
+    child.stages = [_stage()]
+    write_closure(child, "sib-1")
+    store.save(child)
+    before = store.load("child-a").to_json()
+
+    status = _run(world, "status", session="child-a")
+    drive = _run(world, "drive", session="child-a")
+    record = _run(world, "record-result", session="child-a", status="passed", actual="a")
+    close = _run(world, "close", session="child-a", status="passed")
+
+    assert (status["ok"], status["node"]) == (True, CLOSED)
+    assert status["data"]["resolution_passed"] is False
+    assert (drive["ok"], drive["node"]) == (False, CLOSED)
+    for result in (record, close):
+        assert result["ok"] is False
+    assert store.load("child-a").to_json() == before
+    assert machine.legal_targets(CLOSED) == []
+
+
+# --- the readers ------------------------------------------------------------------------------
+
+
+def test_liveness_does_not_count_a_closed_child_as_a_holder(world):
+    store = FileStateStore(world)
+    for sid in ("child-live", "child-closed", "child-resolved"):
+        store.save(_session(sid))
+    closed = store.load("child-closed")
+    closed.parent_link = {"parent_session": "parent-1", "stage_index": STAGE_INDEX}
+    closed.stages = [_stage()]
+    write_closure(closed, "child-resolved")
+    store.save(closed)
+    resolved = store.load("child-resolved")
+    resolved.node, resolved.resolution.passed = Node.RESOLVED.value, True
+    store.save(resolved)
+
+    tasks, error = liveness.read_engine_tasks(world)
+
+    assert (error, [t.session_id for t in tasks]) == (None, ["child-live"])
+
+
+def test_engine_start_hook_says_the_closed_child_is_closed(world, monkeypatch, capsys):
+    store = FileStateStore(world)
+    child = _session("child-a", parent="parent-1", stages=[_stage()])
+    write_closure(child, "sib-1")
+    store.save(child)
+    hook = _hook("hook-engine-start")
+    monkeypatch.setattr(sys, "stdin", io.StringIO(json.dumps(
+        {"session_id": "child-a", "prompt": "continue the work"})))
+
+    assert hook.main() == 0
+
+    lines = capsys.readouterr().out.splitlines()
+    assert any("task-child-a" in line and "is closed (node=CLOSED)" in line for line in lines)
+    assert not any(line.startswith("Live session") for line in lines)
+
+
+def test_dashboard_shows_a_closed_child_as_closed(world):
+    from plan_dashboard import model
+
+    store = FileStateStore(world)
+    child = _session("child-a", parent="parent-1")
+    child.history = [{"event": "start", "ts": "2026-01-01T00:00:00+00:00"}]
+    write_closure(child, "sib-1")
+    child.history[-1]["ts"] = "2026-01-01T00:30:00+00:00"
+    store.save(child)
+    closed = store.load("child-a").to_dict()
+    first = dt.datetime(2026, 1, 1, tzinfo=dt.timezone.utc)
+    moment = first + dt.timedelta(hours=12)
+    window = dt.timedelta(days=30)
+    usage = [SimpleNamespace(ts=first + dt.timedelta(minutes=m), usd=1.0) for m in (10, 20, 40)]
+
+    live = model._liveness(closed, moment, moment + dt.timedelta(minutes=5), window)
+    finished = model.phases(closed, [], usage)
+
+    def root_cost(windows):
+        return sum(w["root_cost_usd"] or 0 for w in windows) + sum(root_cost(w["children"]) for w in windows)
+
+    assert live == "closed"
+    assert root_cost(finished) == 2.0
+
+
+def test_telemetry_does_not_read_a_closure_as_a_resolution(world):
+    from lib.telemetry import importer, phases
+
+    store = FileStateStore(world)
+    parent = _session("parent-1")
+    parent.history = [{"event": "start", "ts": "2026-01-01T00:00:00+00:00"}]
+    def history_of(sid, entries):
+        state = _session(sid, parent="parent-1")
+        state.history = [{"event": name, "ts": when, **fields} for name, when, fields in entries]
+        store.save(state)
+        return store.load(sid).history
+
+    closed_history = history_of("child-a", [
+        ("start", "2026-01-01T00:00:00+00:00", {}),
+        ("close_child", "2026-01-01T00:30:00+00:00", {"node": CLOSED})])
+    resolved_history = history_of("child-b", [
+        ("start", "2026-01-01T00:00:00+00:00", {}),
+        ("resolve", "2026-01-01T00:05:00+00:00", {"node": Node.RESOLVED.value})])
+    sessions = {sid: importer._Session(sid, world / f"{sid}.json",
+                                       importer._project_state(store.load(sid).to_dict()), False)
+                for sid in ("child-a", "child-b")}
+
+    epochs, facts = importer._assign_epochs(list(sessions.values()))
+
+    assert facts[epochs["child-a"]]["ended_at"] is None
+    assert facts[epochs["child-b"]]["ended_at"] == "2026-01-01T00:05:00.000+00:00"
+    assert importer._is_resolved(closed_history[-1]) is False
+    assert phases.history_points(closed_history)[-1][1] == CLOSED
+    assert phases.phase_of_node(CLOSED) == "other"
+
+
+def test_inline_size_calibrate_leaves_a_closed_child_out(world):
+    calibrate = _hook("inline-size-calibrate")
+
+    store = FileStateStore(world)
+    child = _session("child-a", parent="parent-1", stages=[_stage()])
+    write_closure(child, "sib-1")
+    store.save(child)
+
+    assert calibrate.session_landing(store.load("child-a").to_dict()) is None
+
+
+def test_children_listing_names_a_closed_child(world):
+    store = _refusal_world(world)
+    child = store.load("child-a")
+    write_closure(child, "sib-1")
+    store.save(child)
+
+    listing = _run(world, "children", session="parent-1")
+
+    assert "children" in listing["data"], listing
+    rows = {row["session"]: row for row in listing["data"]["children"]}
+    assert (rows["child-a"]["node"], rows["child-a"]["closed"]) == (CLOSED, True)
+    assert (rows["sib-1"]["resolved"], rows["sib-1"]["closed"]) == (True, False)
+    assert "node=CLOSED depth=0 difficulty=none closed\n" in listing["detail"]
+
+
+def test_cleaners_keep_a_closed_child_record_by_their_own_rules(world, monkeypatch):
+    from reaper.builtin import agentctl_state, core_session_state as css
+    from reaper.contract import REMOVE, ReapContext
+
+    home, tmp = world.parents[1], world.parents[2]
+    evidence = tmp / "evidence"
+    (evidence / "child-a").mkdir(parents=True)
+    (tmp / "xdg" / "agent-reviews").mkdir(parents=True)
+    monkeypatch.setenv("CLAUDE_CONFIG_DIR", str(home))
+    monkeypatch.setenv("AGENTCTL_EVIDENCE_ROOT", str(evidence))
+    monkeypatch.setenv("XDG_STATE_HOME", str(tmp / "xdg"))
+    monkeypatch.delenv("INVOCATION_ID", raising=False)
+    monkeypatch.setattr(liveness, "sweep_holders", lambda *a, **k: liveness.HolderSweep())
+    store = FileStateStore(world)
+    parent = _session("parent-1")
+    parent.history = [{"event": "start", "ts": "2026-01-01T00:00:00+00:00"}]
+    store.save(parent)
+    child = _session("child-a", parent="parent-1", stages=[_stage()])
+    write_closure(child, "sib-1")
+    store.save(child)
+    record = (world / "child-a.json").read_bytes()
+    opt_in = home / "reaper" / "opt-in.toml"
+    opt_in.parent.mkdir(parents=True)
+    opt_in.write_text(f"{css.NAME} = true\n[params.{css.NAME}]\n{css.RETENTION_KEY} = 3\n")
+    ctx = ReapContext(now=time.time() + 20 * 86400.0, dry_run=True,
+                      project_dir=tmp / "project", deadletter_dir=tmp / "deadletter",
+                      params={css.NAME: {css.RETENTION_KEY: 3}})
+
+    def verdicts():
+        return {Path(v.path).name: v for v in css.scan(ctx)}
+
+    assert "node CLOSED" == agentctl_state.judge(world / "child-a.json", ctx).reason
+    assert verdicts()["child-a"].action != REMOVE
+
+    resolved = store.load("parent-1")
+    resolved.node, resolved.resolution.passed = Node.RESOLVED.value, True
+    store.save(resolved)
+    aged = time.time() - 10 * 86400
+    for name in ("parent-1.json", "child-a.json"):
+        os.utime(world / name, (aged, aged))
+
+    assert verdicts()["child-a"].action == REMOVE
+    assert (world / "child-a.json").read_bytes() == record
+
+
+def test_closed_child_production_edit_is_denied(world):
+    gate = _hook("hook-state-gate")
+
+    assert gate.gate_decision("SUBSTANTIVE", CLOSED) == (
+        "deny", "plan-approval gate not passed (node=CLOSED); approve the plan first")
+
+
+def _recorded_child(world, sid: str, norm_digest: str):
+    """A linked child `sid` recorded as the child last spawned for the parent's stage, with
+    a transcript under the workdir's project directory: what a re-dispatch finds to resume."""
+    spawner = _hook("spawn-specialist")
+    store = FileStateStore(world)
+    workdir = str(world.parent)
+    child = _session(sid, parent="parent-1")
+    child.parent_link["norm_digest"] = norm_digest
+    store.save(child)
+    norm_handoff.write_child_session(world, "parent-1", STAGE_INDEX, session=sid, workdir=workdir)
+    projects = world.parents[1] / "projects"
+    projects.mkdir(parents=True, exist_ok=True)
+    transcript = (spawner.projects_roots()[0] / spawner._project_dir_name(workdir)
+                  / f"{sid}.jsonl")
+    transcript.parent.mkdir(parents=True, exist_ok=True)
+    transcript.write_text("{}", encoding="utf-8")
+    return spawner, store, workdir
+
+
+def test_spawner_resumes_the_live_child_and_never_the_resolved_one(world):
+    """The reachability control of the closed-child test below: the resume decision is
+    taken from the child's node."""
+    digest = "d" * 64
+    spawner, store, workdir = _recorded_child(world, "child-a", digest)
+    decide = lambda: spawner.resumable_child_session(  # noqa: E731
+        store, "parent-1", STAGE_INDEX, workdir, digest)
+
+    assert decide()[0] == "child-a"
+
+    resolved = store.load("child-a")
+    resolved.node, resolved.resolution.passed = Node.RESOLVED.value, True
+    store.save(resolved)
+
+    assert decide() is None
+
+
+def test_spawner_does_not_resume_a_closed_child(world):
+    digest = "d" * 64
+    spawner, store, workdir = _recorded_child(world, "child-a", digest)
+    closed = store.load("child-a")
+    write_closure(closed, "child-resolved")
+    store.save(closed)
+
+    assert spawner.resumable_child_session(store, "parent-1", STAGE_INDEX, workdir, digest) is None
+
+
+def test_a_closed_child_adds_no_escalation_orphan(world, monkeypatch):
+    """The parent's resolution is blocked by the escalations of its live children only."""
+    from agentctl import gates
+
+    parent = _session("parent-1", stages=[_stage()])
+    live = _session("child-live", parent="parent-1")
+    closed = _session("child-closed", parent="parent-1")
+    write_closure(closed, "child-resolved")
+    def escalations(stage, child):
+        return [{"child_session": child.session_id, "child_uid": "uid-1",
+                 "declaration": {"reason": "the norm cannot be met"}}], ""
+
+    monkeypatch.setattr(gates, "child_escalations", escalations)
+    store = FileStateStore(world)
+    store.save(parent)
+
+    for child in (live, closed):
+        store.save(child)
+        orphans = gates.escalation_orphans(parent, [store.load(child.session_id)])
+        assert [o["child_session"] for o in orphans] == ([] if child is closed else [child.session_id])
+
+
+def test_the_self_check_admits_the_closed_node():
+    verify = _hook("verify-agentctl")
+
+    nodes = {node.value for node in Node}
+    assert verify.check_reachability(
+        nodes, machine.TRANSITIONS, Node.CLASSIFIED.value, verify.SIDE_CHANNEL_REACHABLE) == []
+    assert verify.check_dead_ends(nodes, machine.TRANSITIONS, verify.TERMINAL_NODES) == []
+
+
+# --- the search and the manual ----------------------------------------------------------------
+
+
+SEARCH_PATTERNS = (
+    r"\bRESOLVED\b", "parent_link", "node ==", '"node"', "resolve_agentctl_state_file",
+    "agentctl_state_dir", "_linked_children", "harness_index", "driven_sessions",
+    "transcript_for_session",
+)
+SEARCH_SKIP_DIRS = ("tests", "__pycache__")
+NAMED_READERS = (
+    "scripts/reaper/liveness.py",
+    "scripts/hook-engine-start.py",
+    "scripts/plan_dashboard/model.py",
+    "scripts/lib/telemetry/importer.py",
+    "scripts/inline-size-calibrate.py",
+    "scripts/agentctl/cli_control.py",
+)
+
+OWN_SESSION = "reads the node or parent link only of the session a command or hook was called for"
+WORDS_ONLY = "the term names something other than a stored session's node"
+
+#: path -> (kind: reader, cleaner or neither; why; the test that shows a reader, when one exists).
+CLASSIFICATION = {
+    # readers, changed by this stage or shown unchanged by a test
+    "scripts/reaper/liveness.py": ("reader", "counts a session state as the holder of its roots while its node is neither RESOLVED nor CLOSED", "test_liveness_does_not_count_a_closed_child_as_a_holder"),
+    "scripts/hook-engine-start.py": ("reader", "the start hook says from its node whether the session's task is closed or live", "test_engine_start_hook_says_the_closed_child_is_closed"),
+    "scripts/plan_dashboard/model.py": ("reader", "the dashboard reads a session's node for its liveness and for the end of its root usage", "test_dashboard_shows_a_closed_child_as_closed"),
+    "scripts/lib/telemetry/importer.py": ("reader", "ends a task epoch only at a history entry that resolves the task; a closure entry is not one", "test_telemetry_does_not_read_a_closure_as_a_resolution"),
+    "scripts/inline-size-calibrate.py": ("reader", "counts a session's landing only when its node is RESOLVED", "test_inline_size_calibrate_leaves_a_closed_child_out"),
+    "scripts/agentctl/cli_control.py": ("reader", "children lists each linked child's node; drive and close read the named session's own node", "test_children_listing_names_a_closed_child"),
+    "scripts/hook-state-gate.py": ("reader", "the edit gate denies a node that is not approved to edit; a closed child stays denied", "test_closed_child_production_edit_is_denied"),
+    "scripts/spawn-specialist.py": ("reader", "resumes the child last spawned for a stage while its node is neither RESOLVED nor CLOSED", "test_spawner_does_not_resume_a_closed_child"),
+    # readers that need no change: how a closed child appears to each
+    "scripts/agentctl/child_runs.py": ("reader", "finds a dispatch's linked children by their parent link alone, so a closed child stays a child run", None),
+    "scripts/agentctl/cli_common.py": ("reader", "lists a parent's children by their parent link alone, judge_on_parent follows a child's link to its parent", None),
+    "scripts/agentctl/cli_dispatch.py": ("reader", "reads the spawned child's parent link to tell a child escalation from a root one", None),
+    "scripts/agentctl/cli_final.py": ("reader", "lists the named session's children by parent link and reads their escalations, not their nodes", None),
+    "scripts/agentctl/gates.py": ("reader", "lists the un-adopted escalations of a parent's linked children, leaving out a closed child's", "test_a_closed_child_adds_no_escalation_orphan"),
+    "scripts/hook-plan-delivery-gate.py": ("reader", "decides by a session's node only whether it is at PLAN_READY; a closed child is not", None),
+    "scripts/lib/telemetry/phases.py": ("reader", "replays each history entry's node for a dwell report; a closed child dwells at CLOSED", "test_telemetry_does_not_read_a_closure_as_a_resolution"),
+    "scripts/lib/telemetry/recorder.py": ("reader", "records the named session's node before and after a command; a closed child is recorded as CLOSED", None),
+    "scripts/lib/time_profile.py": ("reader", "builds per-node dwell overlays through telemetry.phases", None),
+    "scripts/lib/agent_report/host_comparison.py": ("reader", "leaves linked children out of the comparison by their parent link and counts a task resolved from its own history", None),
+    "scripts/mandate_cycle/driver.py": ("reader", "reads a child's node and reports its contour incomplete until it is RESOLVED; a closed child stays incomplete", None),
+    "scripts/opencode-e2e.py": ("reader", OWN_SESSION, None),
+    "scripts/opencode_probe/child/c_c1.py": ("reader", "passes the probe's check only while the child's node is EXECUTING; a closed child does not pass", None),
+    # cleaners
+    "scripts/reaper/builtin/core_session_state.py": ("cleaner", "judges a state file's residue by the lineage root's node and never writes engine state", "test_cleaners_keep_a_closed_child_record_by_their_own_rules"),
+    "scripts/reaper/builtin/agentctl_state.py": ("cleaner", "removes only a state file that stayed at CLASSIFIED; a closed one is kept", "test_cleaners_keep_a_closed_child_record_by_their_own_rules"),
+    # neither
+    "scripts/agentctl/state.py": ("neither", "defines the node values and the session record; reads no session"),
+    "scripts/agentctl-own.py": ("neither", "checks that the calling session carries a parent link; reads no node"),
+    "scripts/lib/config_root.py": ("neither", "resolves where a state file lies; reads none"),
+    "scripts/lib/engine_session_binding.py": ("neither", "binds a conversation to an engine session by a state file's existence and its parent link; reads no node"),
+    "scripts/verify-agentctl.py": ("neither", "checks that every node is reached through the transition table or a named side channel and that a terminal node may end without an edge; reads no session of the store"),
+    "scripts/agent_commit_trailer.py": ("neither", "reads a state file only for the task's tracker and plan keys"),
+    "scripts/agentctl/cli.py": ("neither", "dispatches commands; the node names appear in its docstring"),
+    "scripts/agentctl/cli_approval.py": ("neither", OWN_SESSION),
+    "scripts/agentctl/cli_difficulty.py": ("neither", OWN_SESSION),
+    "scripts/agentctl/cli_order.py": ("neither", OWN_SESSION),
+    "scripts/agentctl/cli_plan.py": ("neither", OWN_SESSION),
+    "scripts/agentctl/cli_replan.py": ("neither", OWN_SESSION),
+    "scripts/agentctl/cli_session.py": ("neither", OWN_SESSION),
+    "scripts/agentctl/code_effects.py": ("neither", WORDS_ONLY + ": a syntax-tree node"),
+    "scripts/agentctl/delivery.py": ("neither", "reads and writes the delivery sidecar beside a state file, never the state"),
+    "scripts/agentctl/grants.py": ("neither", WORDS_ONLY + ": the Node.js interpreter"),
+    "scripts/agentctl/machine.py": ("neither", "defines the transition table between node names; reads no session"),
+    "scripts/agentctl/mandate.py": ("neither", WORDS_ONLY + ": a mandate-cycle record field"),
+    "scripts/agentctl/norm_handoff.py": ("neither", "builds the handoff record a child adopts and reads the child-session pointer; reads no stored node"),
+    "scripts/agentctl/pane_title.py": ("neither", OWN_SESSION),
+    "scripts/agentctl/plan.py": ("neither", WORDS_ONLY + ": a plan document's node"),
+    "scripts/agentctl/plan_convert.py": ("neither", OWN_SESSION),
+    "scripts/agentctl/plan_refs.py": ("neither", WORDS_ONLY + ": a plan document's node"),
+    "scripts/agentctl/plugins_review_dispatch.py": ("neither", OWN_SESSION),
+    "scripts/agentctl/plugins_tracker.py": ("neither", OWN_SESSION),
+    "scripts/agentctl/render.py": ("neither", WORDS_ONLY + ": a finding label and a marker text"),
+    "scripts/agentctl/segment_resolver.py": ("neither", WORDS_ONLY + ": the Node.js interpreter"),
+    "scripts/agentctl/store.py": ("neither", "loads and saves state files without reading a node"),
+    "scripts/agentctl/submission.py": ("neither", WORDS_ONLY + ": a plan document's node"),
+    "scripts/agentctl/task_accumulator.py": ("neither", "keeps its own per-task records; the node names appear in docstrings"),
+    "scripts/agentctl/tool_contracts.py": ("neither", WORDS_ONLY + ": the Node.js interpreter"),
+    "scripts/check-exception-set-enumeration.py": ("neither", WORDS_ONLY + ": a pytest node id"),
+    "scripts/escape-hatch-report.py": ("neither", "reads delivery sidecars, never state files"),
+    "scripts/gen_crutch_registry.py": ("neither", WORDS_ONLY + ": registry prose"),
+    "scripts/hook-ask-answer-record.py": ("neither", "appends answer-ledger rows beside driven sessions' state files; reads no node", None),
+    "scripts/hook-guard-permission-surface.py": ("neither", "reads a state file only for its permission requests"),
+    "scripts/hook-prompt-reminders.py": ("neither", OWN_SESSION),
+    "scripts/hook-resolution-reminder.py": ("neither", OWN_SESSION),
+    "scripts/hook-resource-grant-check.py": ("neither", "judges tool calls against the handoff record in the environment; reads no state file"),
+    "scripts/lib/agent_report/opencode_defects.py": ("neither", "reads state files only for their difficulty records and runtime host"),
+    "scripts/lib/bash_write_targets.py": ("neither", WORDS_ONLY + ": resolving a copy destination"),
+    "scripts/lib/hook_script.py": ("neither", WORDS_ONLY + ": an interpreter name"),
+    "scripts/lib/hook_wiring.py": ("neither", WORDS_ONLY + ": a settings rule"),
+    "scripts/lib/host_llm.py": ("neither", "reads a state file only for its runtime host"),
+    "scripts/lib/host_stamp.py": ("neither", "reads a state file only for its task id"),
+    "scripts/lib/planner_plan_check.py": ("neither", WORDS_ONLY + ": a reply marker"),
+    "scripts/lib/shell_tokens.py": ("neither", WORDS_ONLY + ": a lexing library"),
+    "scripts/lib/telemetry/meter/jobs.py": ("neither", WORDS_ONLY + ": a column of the telemetry jobs table"),
+    "scripts/lib/telemetry/meter/report.py": ("neither", WORDS_ONLY + ": a column of the telemetry jobs table"),
+    "scripts/lib/telemetry/profile_check.py": ("neither", "compares telemetry aggregates; reads no state file"),
+    "scripts/lib/telemetry/report.py": ("neither", "reads state files only for the timings of recorded commands"),
+    "scripts/lib/telemetry/snapshot.py": ("neither", "copies state files byte-wise into a snapshot"),
+    "scripts/lib/telemetry/substrate.py": ("neither", "reads the status of a telemetry task row, not a stored session"),
+    "scripts/lib/telemetry/sync.py": ("neither", "reads state files only for their host binds and plan fields"),
+    "scripts/lib/time_profile_uncertainty.py": ("neither", "compares dwell overlays; reads no state file's node itself"),
+    "scripts/lib/widening_targets.py": ("neither", "uses the state directory only as a path a grant may not cover"),
+    "scripts/lib/writer_pass.py": ("neither", WORDS_ONLY + ": a docstring"),
+    "scripts/opencode_probe/child/shared_c.py": ("neither", "points the probe at a state root; reads no node"),
+    "scripts/plan-dashboard.py": ("neither", "prints what plan_dashboard.model already read"),
+    "scripts/plan-fit-report.py": ("neither", WORDS_ONLY + ": a plan document's node"),
+    "scripts/plan_dashboard/attention.py": ("neither", "reads transcripts; its state is the transcript's own"),
+    "scripts/plan_dashboard/tui.py": ("neither", "renders rows plan_dashboard.model already read"),
+    "scripts/self_diagnose_store.py": ("neither", "keeps its own findings store"),
+    "scripts/spawn-cursor-escape.py": ("neither", WORDS_ONLY + ": a reply marker"),
+}
+
+
+def search(scripts: Path) -> "dict[str, list[str]]":
+    """Terms found, per `.py` file under `scripts/` outside the skipped directories."""
+    hits = {}
+    for path in sorted(scripts.rglob("*.py")):
+        if set(path.relative_to(scripts).parts) & set(SEARCH_SKIP_DIRS):
+            continue
+        text = path.read_text(encoding="utf-8")
+        found = [pattern for pattern in SEARCH_PATTERNS if re.search(pattern, text)]
+        if found:
+            hits[path.relative_to(scripts.parent).as_posix()] = found
+    return hits
+
+
+def test_search_finds_named_readers():
+    hits = search(SCRIPTS)
+    missing = sorted(set(hits) ^ set(CLASSIFICATION))
+    assert not missing, f"files reached by the search and classifications differ: {missing}"
+    for path, entry in CLASSIFICATION.items():
+        kind, _, test = (*entry, None)[:3]
+        assert entry[0] in ("reader", "cleaner", "neither"), f"{path}: {entry}"
+        if kind == "reader" and test is not None:
+            assert test in globals(), f"{path}: no test {test}"
+    assert all(CLASSIFICATION[path][0] == "reader" and CLASSIFICATION[path][2] for path in NAMED_READERS)
+
+
+def test_manual_section_names_the_command_its_flags_and_every_refusal():
+    text = README.read_text(encoding="utf-8")
+    section = text.split(MANUAL_SECTION, 1)[1].split("\n### ", 1)[0]
+    names = ("close-child", "--session", "--superseded-by", "CLOSED", "close_child", *REFUSALS)
+    for name in names:
+        assert section.count(name) >= 1, name
+    assert "RESOLVED" in section and "kept" in section
