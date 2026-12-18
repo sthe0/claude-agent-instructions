@@ -140,4 +140,24 @@ MUTANTS = [
     {"name": "standing_surface_keyed_on_head_only", "file": _MIGRATION, "anchor": "    UNIQUE (origin, core_head)",
      "replacement": "    UNIQUE (core_head)",
      "tests": [_K + "test_standing_surface_rows_of_two_origins_at_one_head_coexist"]},
+    {"name": "deleted_source_loss_silent", "file": _TOKENS,
+     "anchor": '"vanished": vanished, "deleted_sources": deleted_sources}',
+     "replacement": '"vanished": vanished, "deleted_sources": []}',
+     "tests": [_K + "test_check_tokens_counts_source_deleted_after_read",
+               _K + "test_check_tokens_lists_deleted_source_sums"]},
+    {"name": "deleted_source_loss_covers_present", "file": _TOKENS,
+     "anchor": "        if Path(source).exists() or source in vanished:",
+     "replacement": "        if source in vanished:",
+     "tests": [_K + "test_check_tokens_stays_strict_for_present_sources"]},
+    {"name": "deleted_source_loss_ignores_offset", "file": _TOKENS,
+     "anchor": ('        if conn.execute("SELECT 1 FROM import_offsets WHERE source = ? AND consumer = ? "\n'
+                 '                        "AND read_outcome = \'committed\' LIMIT 1", (source, CONSUMER)).fetchone() '
+                 "is None:\n"
+                 "            continue"),
+     "replacement": "        if False:\n            continue",
+     "tests": [_K + "test_check_tokens_deleted_loss_requires_committed_offset"]},
+    {"name": "deleted_source_loss_double_counts", "file": _TOKENS,
+     "anchor": "            if message_id in best:\n                continue",
+     "replacement": "            if False:\n                continue",
+     "tests": [_K + "test_check_tokens_deleted_loss_skips_re_read_copies"]},
 ]
