@@ -188,12 +188,15 @@ def test_a_run_takes_at_most_its_per_run_share(slot_dir):
         assert holder.count == 4 and len(test_slots.held(slot_dir)) == 4
 
 
-@pytest.mark.parametrize("want,busy,adaptive,grant", [
-    (12, 4, True, 4), (12, 5, True, 3), (4, 5, False, None),
-    (4, 6, True, None), (3, 6, True, None),
+@pytest.mark.parametrize("cap,want,busy,adaptive,grant,seconds", [
+    (4, 12, 4, True, 4, 0), (4, 12, 5, True, 3, 300),
+    (4, 4, 6, True, 2, 600), (4, 12, 7, True, None, 660),
+    (4, 4, 5, False, None, 660), (4, 4, 6, False, None, 660),
+    (4, 3, 6, True, None, 660), (6, 6, 4, True, 4, 600),
+    (6, 6, 5, True, None, 660),
 ])
-def test_only_large_automatic_requests_can_start_one_short_after_five_minutes(
-        slot_dir, monkeypatch, want, busy, adaptive, grant):
+def test_only_large_automatic_requests_can_start_up_to_two_short_after_waiting(
+        slot_dir, monkeypatch, cap, want, busy, adaptive, grant, seconds):
     elapsed = 0.0
 
     def clock():
@@ -204,7 +207,7 @@ def test_only_large_automatic_requests_can_start_one_short_after_five_minutes(
         elapsed += seconds
 
     monkeypatch.setattr(test_slots, "time", types.SimpleNamespace(monotonic=clock, sleep=advance))
-    budget = test_slots.Limits(8, 4, slot_dir, max_wait_s=360)
+    budget = test_slots.Limits(8, cap, slot_dir, max_wait_s=660)
     with test_slots.acquire(busy, limits=limits(slot_dir, per_run=8)):
         def reserve():
             return test_slots.acquire(want, limits=budget, adaptive=adaptive, poll_s=60, clock=clock)
@@ -212,13 +215,13 @@ def test_only_large_automatic_requests_can_start_one_short_after_five_minutes(
         if grant is None:
             with pytest.raises(test_slots.SlotWaitExpired):
                 reserve()
-            assert elapsed == 360
+            assert elapsed == seconds
         else:
             with reserve() as holder:
-                assert holder.wait_s == (300 if grant == 3 else 0)
+                assert holder.wait_s == seconds
                 assert holder.count == len(holder.fds) == grant
-                assert not test_slots._fits(slot_dir, 8, 1)
-        assert test_slots._fits(slot_dir, 8, 8 - busy)
+                assert test_slots._available(slot_dir, 8) == 0
+        assert test_slots._available(slot_dir, 8) == 8 - busy
 
 
 def test_serial_tail_returns_all_but_one_slot_to_the_queue(slot_dir):
@@ -230,7 +233,7 @@ def test_serial_tail_returns_all_but_one_slot_to_the_queue(slot_dir):
         assert holder.fds == (first,) and holder.slots == ("slot-0",) and holder.count == 1
         with test_slots.acquire(3, limits=budget) as other:
             assert other.slots == ("slot-1", "slot-2", "slot-3")
-            assert not test_slots._fits(slot_dir, 4, 1)
+            assert test_slots._available(slot_dir, 4) == 0
         assert test_slots.held(slot_dir) == [("slot-0", os.getpid())]
     assert test_slots.held(slot_dir) == []
 
@@ -278,8 +281,8 @@ def test_smaller_budget_counts_busy_slots_above_its_own_range(slot_dir):
     with test_slots.acquire(4, limits=limits(slot_dir)) as low:
         with test_slots.acquire(4, limits=limits(slot_dir)):
             low.release()
-            assert not test_slots._fits(slot_dir, total=4, want=1)
-            assert test_slots._fits(slot_dir, total=6, want=2)
+            assert test_slots._available(slot_dir, total=4) == 0
+            assert test_slots._available(slot_dir, total=6) == 2
     with test_slots.acquire(2, limits=limits(slot_dir, 4, 2)) as holder:
         assert holder.count == 2
 
@@ -325,8 +328,8 @@ def test_controller_reserves_before_import_and_old_controller_inherits(slot_dir,
         limits = slots.configured(Path("config.md"))
         with slots.acquire(12, limits=limits) as old:
             assert old.source == slots.INHERITED and old.count == grant
-            assert not slots._fits(limits.directory, grant, 1)
-            assert slots._fits(limits.directory, grant + 1, 1)
+            assert slots._available(limits.directory, grant) == 0
+            assert slots._available(limits.directory, grant + 1) == 1
         print(grant)
         sys.exit(7)
     """))
@@ -337,7 +340,7 @@ def test_controller_reserves_before_import_and_old_controller_inherits(slot_dir,
         cwd=project, env=env, capture_output=True, text=True, timeout=30)
     assert proc.returncode == 7, proc.stdout + proc.stderr
     assert int(proc.stdout) == test_slots.configured().per_run
-    assert test_slots._fits(slot_dir, 1, 1)
+    assert test_slots._available(slot_dir, 1) == 1
 
 
 @pytest.mark.parametrize("args", [["run", "--"], ["run", "--slots", "0", "--", "false"]])
@@ -355,14 +358,14 @@ def test_controller_nested_in_worker_gets_one_and_releases_on_exec_failure(
     def fail(program, argv, env):
         assert program == "older" and argv == ["older", "--slots", "20"]
         assert env[test_slots.HELD_ENV] == "1"
-        assert not test_slots._fits(slot_dir, 1, 1)
+        assert test_slots._available(slot_dir, 1) == 0
         raise FileNotFoundError(program)
 
     monkeypatch.setattr(os, "execvpe", fail)
     monkeypatch.setattr(sys, "path", sys.path.copy())
     with pytest.raises(FileNotFoundError):
         test_slots.main(["run", "--", "older", "--slots", "20"])
-    assert test_slots._fits(slot_dir, 1, 1)
+    assert test_slots._available(slot_dir, 1) == 1
 
 
 def test_a_child_of_a_holder_inherits_without_the_marker(slot_dir):
