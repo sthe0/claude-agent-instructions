@@ -280,21 +280,35 @@ def _read_presented_rendering(args, state: SessionState, kind: str = "") -> tupl
         return b"", "", Directive(False, state.node, "noop", "rendering file must be UTF-8 text")
 
 
+_BINDING_RANK = {
+    writer_pass.WRITER_OUTPUT: 0,
+    writer_pass.POST_WITNESS: 0,
+    writer_pass.UNREADABLE: 1,
+}
+
+
 def _present_writer_gate(state: SessionState, text: str, kind: str) -> tuple[dict, Directive | None]:
     """`(writer_gate, refusal)`: the rendering's bytes must be bound to a tech-writer
-    witness in this session's transcript — the published-text hook's table
+    witness in this session's transcript or, for a linked child, in the transcript of the
+    conversation driving it — the published-text hook's table
     (hook-published-text-writer-gate.py `_decide_text`) minus its content-rule
     judge, which checks ticket-text publication rules, not a plan rendering.
-    Run last by every caller, so a rendering refused anyway costs no writer pass."""
+    Run last by every caller, so a rendering refused anyway costs no writer pass. A pass in
+    the driving conversation counts only for the bytes it is bound to."""
     writer_gate: dict
     if os.environ.get(writer_pass.OVERRIDE_ENV) == "0":
         writer_gate = {"outcome": "override"}
     else:
-        transcript_path = _present_plan_transcript(state.session_id)
-        if transcript_path is None:
+        own_path = _present_plan_transcript(state.session_id)
+        driving_path = engine_session_binding.driving_transcript_for_session(state.session_id)
+        paths = [path for path in (own_path, driving_path) if path is not None]
+        if not paths:
             writer_gate = {"outcome": "no_transcript"}
         else:
-            binding = writer_pass.bind(text, transcript_path)
+            bindings = [(path, writer_pass.bind(text, path)) for path in paths]
+            # The best verdict decides: a pass in either transcript passes the rendering.
+            transcript_path, binding = min(
+                bindings, key=lambda pair: _BINDING_RANK.get(pair[1].strength, 2))
             writer_gate = {
                 "outcome": "bound", "strength": binding.strength,
                 "evidence": binding.evidence, "transcript": str(transcript_path),
@@ -302,9 +316,10 @@ def _present_writer_gate(state: SessionState, text: str, kind: str) -> tuple[dic
             if binding.strength == writer_pass.UNREADABLE:
                 writer_gate["outcome"] = "unreadable"
             elif binding.strength in writer_pass.REFUSING_STRENGTHS:
+                transcripts = " nor in ".join(str(path) for path in paths)
                 return writer_gate, Directive(
                     False, state.node, "noop",
-                    f"rendering is not bound to a tech-writer witness in {transcript_path}: "
+                    f"rendering is not bound to a tech-writer witness in {transcripts}: "
                     f"{binding.strength} — run the tech-writer pass on these exact bytes "
                     "(Skill tech-writer, or spawn-specialist.py --kind tech-writer) and "
                     "rewrite the whole rendering file with Write after it — an Edit fragment "

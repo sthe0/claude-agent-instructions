@@ -15,7 +15,8 @@ read, never trusted.
 
 The same records answer the reverse question, which conversation transcript belongs to an
 engine session (``transcript_for_session``): the delivery proof and the writer gate read the
-transcript of the conversation that ran the session.
+transcript of the conversation that ran the session. ``driving_transcript_for_session`` names
+the second transcript a linked child's gates read, that of the conversation which drives it.
 """
 from __future__ import annotations
 
@@ -128,14 +129,20 @@ def harness_index() -> dict[str, list[str]]:
 
 
 def _is_linked_child(session: str) -> bool:
+    return _parent_link(session) is not None
+
+
+def _parent_link(session: str) -> dict | None:
+    """The ``parent_link`` record of linked child ``session``, or None."""
     path = config_root.resolve_agentctl_state_file(session)
     if path is None:
-        return False
+        return None
     try:
         data = json.loads(path.read_text(encoding="utf-8"))
     except (OSError, ValueError):
-        return False
-    return isinstance(data, dict) and isinstance(data.get("parent_link"), dict)
+        return None
+    link = data.get("parent_link") if isinstance(data, dict) else None
+    return link if isinstance(link, dict) else None
 
 
 def _shadow_transcripts(name: str) -> list[Path]:
@@ -156,12 +163,35 @@ def transcript_for_session(session: str) -> Path | None:
     from a new conversation works. A linked child's harness id equals its engine id by
     construction, and its parent drives it with verbs of its own (approve, resolve) from a
     transcript that may be newer, so a linked child looks only at its own transcript; the
-    parent pointer in its state is never followed. Derived, never supplied: the gated actor
-    must not choose which transcript is checked."""
+    conversation that drives it is read apart, through ``driving_transcript_for_session``.
+    Derived, never supplied: the gated actor must not choose which transcript is checked."""
     if not session:
         return None
-    found: list[Path] = []
     names = [session] if _is_linked_child(session) else [session, *harness_sessions_driving(session)]
+    return _newest_transcript(names)
+
+
+def driving_transcript_for_session(session: str) -> Path | None:
+    """The newest transcript of the conversation that drives linked child ``session``, or
+    None for any other session.
+
+    A conversation drives a linked child when the bindings of the child name it beside the
+    child's own conversation, or, when they name no other one, when the bindings of the
+    parent session that the child's ``parent_link`` names tie it to that parent. Every
+    candidate is a session id taken from a binding, never the newest file of a directory."""
+    if not session or not _is_linked_child(session):
+        return None
+    names = [name for name in harness_sessions_driving(session) if name != session]
+    if not names:
+        parent = _parent_link(session).get("parent_session")
+        if not isinstance(parent, str):
+            return None
+        names = [name for name in harness_sessions_driving(parent) if name != session]
+    return _newest_transcript(names)
+
+
+def _newest_transcript(names: list[str]) -> Path | None:
+    found: list[Path] = []
     for name in dict.fromkeys(names):
         found.extend(config_root.iter_transcripts(f"*/{name}.jsonl"))
         found.extend(_shadow_transcripts(name))

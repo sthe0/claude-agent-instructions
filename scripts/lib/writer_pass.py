@@ -81,8 +81,10 @@ gate from inside a child transcript.
 That one transcript is the engine session's OWN run. In-process callers that hold an
 engine session rather than a payload (`agentctl present-plan`) obtain it from
 `engine_session_binding.transcript_for_session`, which finds the conversation that drove
-the session, so a linked child's own witness is read; the parent pointer in the child's
-state is never followed.
+the session, so a linked child's own witness is read; `agentctl present-plan` binds the
+same bytes a second time against the transcript of the conversation that drives a linked
+child (`engine_session_binding.driving_transcript_for_session`), found from the session
+bindings, and a pass there counts only for the bytes it is bound to.
 
 COST BOUND. The largest transcript observed on this machine is 27,241,348
 bytes (~27 MB), so an unbounded scan is not an option inside a hook's

@@ -45,7 +45,7 @@ import shlex
 import subprocess
 from dataclasses import dataclass, field
 from pathlib import Path
-from lib import ask_evidence, host_stamp, opencode_cost, transcript_turns
+from lib import ask_evidence, engine_session_binding, host_stamp, opencode_cost, transcript_turns
 from lib.runtime_models import HOST_OPENCODE
 from .cli_common import (
     REPO_ROOT,
@@ -747,7 +747,9 @@ def _resolution_ask_gate(state: SessionState, args, *, channel_ok: bool = True) 
     the gate, and the reason given when --resolution-ask-unverifiable stood in for an
     unreadable transcript — so a bypass is never silent. `channel_ok` is False while
     another resolve blocker stands, so the headless channel is asked only about a
-    resolve that can otherwise succeed."""
+    resolve that can otherwise succeed. A linked child's answer is also read in the
+    transcript of the conversation driving it, and counts there only under the marker
+    `[resolution-ask:<the child's engine session id>]`."""
     env = os.environ.get("AGENTCTL_RESOLUTION_ASK_GATE")
     record = {"override": env if env in ("0", "1") else None, "unverifiable": None}
     if not gates.resolution_ask_gate_active(state):
@@ -768,10 +770,19 @@ def _resolution_ask_gate(state: SessionState, args, *, channel_ok: bool = True) 
             return [], record
         return [prefix + "the resolution question was delivered through the headless "
                          "channel but it gave no `confirm` answer"], record
-    path = _present_plan_transcript(state.session_id)
-    scan = ask_evidence.ask_after_event(path, RESOLUTION_ASK_MARKER, verified_at)
     given = getattr(args, "resolution_ask_unverifiable", None)
-    if scan is None:
+    escape_note = ("" if given is None else
+                   " (--resolution-ask-unverifiable is refused: the transcript is readable)")
+    # (path, marker, where the ask is looked for); the driving transcript only for a linked child.
+    own_path = _present_plan_transcript(state.session_id)
+    driving_path = engine_session_binding.driving_transcript_for_session(state.session_id)
+    scans = [(own_path, RESOLUTION_ASK_MARKER, "this session's transcript")]
+    if driving_path is not None and driving_path != own_path:
+        scans.append((driving_path, f"[resolution-ask:{state.session_id}]",
+                      "the transcript of the conversation driving this linked child"))
+    found = [(path, marker, where, ask_evidence.ask_after_event(path, marker, verified_at))
+             for path, marker, where in scans]
+    if all(scan is None for _path, _marker, _where, scan in found):
         reason = (given or "").strip()
         if reason:
             record["unverifiable"] = reason
@@ -780,39 +791,49 @@ def _resolution_ask_gate(state: SessionState, args, *, channel_ok: bool = True) 
                          "so the resolution ask cannot be verified"
                          + (" — --resolution-ask-unverifiable must be non-empty" if given is not None
                             else " — pass --resolution-ask-unverifiable '<why the transcript is unavailable>'")], record
+    blockers_by_transcript = [_marked_ask_blockers(path, scan, marker, verified_at, escape_note, where)
+                              for path, marker, where, scan in found]
+    if any(not blockers for blockers in blockers_by_transcript):
+        return [], record
+    return [prefix + blocker for blockers in blockers_by_transcript for blocker in blockers], record
+
+
+def _marked_ask_blockers(path, scan, marker: str, verified_at, escape_note: str, where: str) -> list[str]:
+    """Why the transcript at ``path`` holds no answered ask carrying ``marker`` after
+    ``verified_at``; empty when it holds one. ``scan`` is None when it cannot be read."""
+    if scan is None:
+        return [f"cannot locate or read {where}, so the resolution ask cannot be verified there"]
     marked = scan.marked
-    escape_note = ("" if given is None else
-                   " (--resolution-ask-unverifiable is refused: the transcript is readable)")
     if not marked:
-        return [prefix + f"no AskUserQuestion carrying the marker {RESOLUTION_ASK_MARKER!r} in an "
-                         "option label or description was found in this session's transcript — "
-                         "ask the resolution question (with the 1-5 rating) after verify-final"
-                         + escape_note], record
+        return [f"no AskUserQuestion carrying the marker {marker!r} in an "
+                f"option label or description was found in {where} — "
+                "ask the resolution question (with the 1-5 rating) after verify-final"
+                + escape_note]
     after = [ask.answered for ask in scan.after]
     if not after and any(ask.ts is None for ask in marked):
-        return [prefix + f"a {RESOLUTION_ASK_MARKER!r} ask has a missing or unparsable timestamp "
-                         "in the transcript, so its order against verify-final cannot be "
-                         "established — ask the resolution question again; "
-                         + RESOLUTION_ASK_RULE_HINT + escape_note], record
+        return [f"a {marker!r} ask has a missing or unparsable timestamp "
+                "in the transcript, so its order against verify-final cannot be "
+                "established — ask the resolution question again; "
+                + RESOLUTION_ASK_RULE_HINT + escape_note]
     if not after:
         misplaced_after = [
             inp for inp, ts, _ in transcript_turns.ask_user_question_calls(path)
             if ts is not None and ts > verified_at
-            and not transcript_turns.has_marker_option(inp, RESOLUTION_ASK_MARKER)
-            and transcript_turns.has_marker_in_question_text(inp, RESOLUTION_ASK_MARKER)
+            and not transcript_turns.has_marker_option(inp, marker)
+            and transcript_turns.has_marker_in_question_text(inp, marker)
         ]
         if misplaced_after:
-            return [prefix + f"the {RESOLUTION_ASK_MARKER!r} marker appears in the question "
-                             "text of an ask after verify-final, but it must be in an option "
-                             "label or description — re-ask with the marker placed inside an "
-                             "option; " + RESOLUTION_ASK_RULE_HINT + escape_note], record
-        return [prefix + f"the {RESOLUTION_ASK_MARKER!r} ask predates the latest verify-final — "
-                         "ask the resolution question again now that final verification has passed; "
-                         + RESOLUTION_ASK_RULE_HINT + escape_note], record
+            return [f"the {marker!r} marker appears in the question "
+                    "text of an ask after verify-final, but it must be in an option "
+                    "label or description — re-ask with the marker placed inside an "
+                    "option; " + RESOLUTION_ASK_RULE_HINT + escape_note]
+        return [f"the {marker!r} ask predates the latest verify-final — "
+                "ask the resolution question again now that final verification has passed; "
+                + RESOLUTION_ASK_RULE_HINT + escape_note]
     if not any(after):
-        return [prefix + f"the {RESOLUTION_ASK_MARKER!r} ask after verify-final has not been "
-                         "answered — resolve only after the user answers it" + escape_note], record
-    return [], record
+        return [f"the {marker!r} ask after verify-final has not been "
+                "answered — resolve only after the user answers it" + escape_note]
+    return []
 
 
 def cmd_verify_final(args, *, store: StateStore, runner: Runner | None = None) -> Directive:
