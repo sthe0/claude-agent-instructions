@@ -106,7 +106,12 @@ def test_dry_run_reports_sizes_counts_and_verdict_without_touching_anything(env)
     assert report["kinds"]["gate"]["expired_rows"] == 2
     assert report["rows"] == 5 and report["expired_rows"] == 2
     assert 0 < report["projected_bytes"] < report["bytes"]
-    assert report["verdict"] == "compact"
+    # The default-floor verdict is the machine's call (its free disk decides); a floor the
+    # fixture always satisfies pins the compact verdict without reading the real machine.
+    proc_ok = _compact_cli(env, "--floor-gb", "0")
+    assert proc_ok.returncode == 0, proc_ok.stderr
+    report_ok = json.loads(proc_ok.stdout)
+    assert report_ok["floor_bytes"] == 0 and report_ok["verdict"] == "compact"
     assert report["bytes"] == _bytes(record) + _bytes(record.with_name(record.name + "-wal"))
     assert _digest(record) == before_main
     # The read-only open may leave a zero-byte -wal/-shm pair beside the record; the report
