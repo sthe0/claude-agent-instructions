@@ -77,10 +77,17 @@ def cmd_reset(args, *, store: StateStore, runner: Runner | None = None) -> Direc
     `effort-replan-absolute` reopens a recorded user decision; the count it reads lives
     in the cross-session accumulator precisely because this command discards state."""
     prior = store.load(args.session)
+    forced = getattr(args, "force", False)
+    if prior is not None and prior.node == Node.CLOSED.value and not forced:
+        return Directive(
+            False, prior.node, "noop",
+            f"prior task '{prior.task_id}' was closed by `agentctl close-child`; "
+            "only --force discards a closed session, with its closure record",
+        )
     if (
         prior is not None
         and prior.node not in (Node.RESOLVED.value, Node.ROUTED.value, Node.BLOCKED.value)
-        and not getattr(args, "force", False)
+        and not forced
     ):
         return Directive(
             False, prior.node, "noop",

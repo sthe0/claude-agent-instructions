@@ -14,6 +14,7 @@ import io
 import json
 import os
 import re
+import subprocess
 import sys
 import time
 from pathlib import Path
@@ -165,7 +166,7 @@ def test_two_resolved_children_each_closure_names_its_flagged_sibling(world):
         assert _run(world, "close-child", session=child, superseded_by=flagged)["ok"] is True
         closure = store.load(child).history[-1]
         assert closure["superseded_by"] == flagged
-        assert [k for k in closure if k.startswith("sib")] == []
+        assert set(closure) == {"ts", "event", "node", "superseded_by", "parent_session", "stage_index", "stage"}
 
 
 def _refusal_world(world, *, child_node="EXECUTING", linked=True, sibling="RESOLVED"):
@@ -299,6 +300,138 @@ def test_resolve_does_not_run_for_a_closed_child(world, monkeypatch):
     assert store.load("child-a").to_json() == before
 
 
+#: Commands whose function is not reached with `--session` alone, each with the argument
+#: its parser demands before the command runs. `reset` is not among them: the test runs
+#: it with the `--task` its parser demands, and without `--force` it refuses.
+NOT_REACHED: tuple[tuple[str, str], ...] = (
+    ("start", "--task"),
+    ("plugin-activate", "--plugin"),
+    ("plugin-deactivate", "--plugin"),
+    ("plugin-record", "--plugin"),
+    ("ledger-add", "--id"),
+    ("ledger-candidate", "--id"),
+    ("ledger-dispose", "--id"),
+    ("ledger-enumerate", "--artifact"),
+    ("question-raise", "--id"),
+    ("question-research", "--id"),
+    ("question-dispose", "--id"),
+    ("question-rebind", "--id"),
+    ("question-retire", "--id"),
+    ("question-enumerate-worker", "--plan"),
+    ("question-enumerate-escape", "--reason"),
+    ("question-candidate-dispose", "--id"),
+    ("order-raise", "--id"),
+    ("order-dispose", "--id"),
+    ("order-submit", "--plan"),
+    ("order-challenge-dismiss", "--id"),
+    ("plan-render", "--plan"),
+    ("plan-grants", "--plan"),
+    ("plan-generalizations", "--plan"),
+    ("plan-digest", "--plan"),
+    ("plan-externalize", "--plan"),
+    ("plan-seal", "--plan"),
+    ("plan-convert", "--plan"),
+    ("plan-convert-live", "--by"),
+    ("submit-plan", "--plan"),
+    ("confirm-delivery", "--by"),
+    ("plan-review", "--verdict"),
+    ("plan-review-pair-history", "--pair"),
+    ("accept-protected-grant", "--id"),
+    ("stage-review", "--verdict"),
+    ("code-review", "--verdict"),
+    ("approve", "--by"),
+    ("resolve-permission", "--decision"),
+    ("evidence-dir", "--stage"),
+    ("workspace-register", "path"),
+    ("record-result", "--status"),
+    ("record-landing", "--stage"),
+    ("declare", "--expected"),
+    ("investigate", "--localized-expectation"),
+    ("critique", "--functional-ground"),
+    ("resolve", "--by"),
+    ("reject", "--reason"),
+    ("fire-acknowledge", "--by"),
+    ("check-coverage", "--new"),
+    ("adopt-escalation", "--child"),
+    ("close-child", "--superseded-by"),
+    ("push-subplan", "--plan"),
+    ("task-reset", "--task"),
+    ("mandate-grant", "--by"),
+    ("mandate-extend", "--by"),
+    ("mandate-limits", "--by"),
+    ("mandate-resume", "--by"),
+    ("mandate-retry", "--by"),
+)
+#: The number of commands whose function the test reaches on the day it was written: a
+#: command added to `cli.COMMANDS` moves this count, and belongs here or in `NOT_REACHED`.
+REACHED_COUNT = 37
+
+
+def _closed_child_file(world: Path, *, settled: bool) -> Path:
+    _closed_child(world, settled=settled)
+    return world / "child-a.json"
+
+
+@pytest.mark.parametrize("settled", [False, True])
+def test_no_command_moves_a_closed_child(world, monkeypatch, settled):
+    """No command of the engine, run for a closed child, changes its state file. Every
+    command in `cli.COMMANDS` runs with `--session` naming the child and no other
+    argument that could change the file; `reset` runs twice, bare and with `--task`,
+    and both times it refuses without `--force`. `reset --force` is the one command and
+    flag that discards a session by design, a closed one as any other
+    (`test_reset_force_discards_a_closed_child`)."""
+    path = _closed_child_file(world, settled=settled)
+    before = path.read_bytes()
+    reached = []
+    for name, function in cli.COMMANDS.items():
+        def counted(args, _name=name, _function=function, **kwargs):
+            reached.append(_name)
+            return _function(args, **kwargs)
+        monkeypatch.setitem(cli.COMMANDS, name, counted)
+
+    def no_process(*args, **kwargs):
+        raise AssertionError(f"a command started a process: {args[:1]}")
+    for spawn in ("Popen", "run", "call", "check_call", "check_output"):
+        monkeypatch.setattr(subprocess, spawn, no_process)
+
+    results = {
+        name: _run(world, name, session="child-a")
+        for name in cli.COMMANDS
+        if name != "reset"
+    }
+    for flags in ({}, {"task": "new-task"}):
+        results["reset"] = _run(world, "reset", session="child-a", **flags)
+        assert path.read_bytes() == before, f"reset {flags} changed the closed child"
+    reset = results["reset"]
+    assert (reset["ok"], reset["node"]) == (False, CLOSED)
+    assert "was closed by `agentctl close-child`" in reset["detail"]
+    assert "only --force discards a closed session" in reset["detail"]
+
+    assert len(reached) == REACHED_COUNT == len(set(reached))
+    assert set(reached) == set(cli.COMMANDS) - {name for name, _ in NOT_REACHED}
+    for name, argument in NOT_REACHED:
+        assert results[name]["rc"] == 2, (name, results[name])
+        assert argument in results[name]["detail"], (name, results[name]["detail"])
+    for name, result in results.items():
+        assert path.read_bytes() == before, f"{name} changed the closed child"
+
+
+def test_reset_force_discards_a_closed_child(world):
+    """`reset --force` discards a closed child's record as any other session's: it is
+    the one command and flag that does so by design."""
+    store = _closed_child(world)
+    assert (store.load("child-a").node, len(store.load("child-a").history)) == (CLOSED, 1)
+
+    out = io.StringIO()
+    with contextlib.redirect_stdout(out):
+        rc = cli.main(["--state-root", str(world), "reset", "--session", "child-a", "--task", "new-task", "--force"])
+    reset = json.loads(out.getvalue())
+
+    assert (rc, reset["ok"], reset["node"]) == (0, True, "CLASSIFIED"), reset
+    state = store.load("child-a")
+    assert (state.task_id, state.node, [e["event"] for e in state.history]) == ("new-task", "CLASSIFIED", ["reset"])
+
+
 # --- the readers ------------------------------------------------------------------------------
 
 
@@ -328,12 +461,19 @@ def test_engine_start_hook_says_the_closed_child_is_closed(world, monkeypatch, c
     hook = _hook("hook-engine-start")
     monkeypatch.setattr(sys, "stdin", io.StringIO(json.dumps(
         {"session_id": "child-a", "prompt": "continue the work"})))
+    stamped = []
+    monkeypatch.setattr(hook, "_stamp_prompt_ts", lambda *a, **k: stamped.append(a))
 
     assert hook.main() == 0
 
     lines = capsys.readouterr().out.splitlines()
-    assert any("task-child-a" in line and "is closed (node=CLOSED)" in line for line in lines)
+    closed = [line for line in lines if "is closed (node=CLOSED)" in line]
+    assert len(closed) == 1
+    assert "`agentctl close-child`" in closed[0]
+    assert "Session `sib-1` continues the task." in closed[0]
+    assert "agentctl reset" not in closed[0]
     assert not any(line.startswith("Live session") for line in lines)
+    assert stamped == []
 
 
 def test_dashboard_shows_a_closed_child_as_closed(world):
@@ -469,6 +609,9 @@ def test_closed_child_production_edit_is_denied(world):
     decision, reason = gate.gate_decision("SUBSTANTIVE", CLOSED)
     assert (decision, "plan-approval" in reason) == ("deny", False)
     assert "closed" in reason
+    # A plan file is refused before the reason that sends a live child back through `replan`.
+    plan_decision, plan_reason = gate.gate_decision("SUBSTANTIVE", CLOSED, is_plan=True)
+    assert (plan_decision, plan_reason) == ("deny", reason)
     # The gate of a linked child names the closure alone: no verb moves a closed session.
     assert gate.linked_decision("SUBSTANTIVE", CLOSED) == (decision, reason)
 

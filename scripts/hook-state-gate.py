@@ -139,7 +139,13 @@ def gate_decision(weight_class: str | None, node: str, is_plan: bool = False,
     DIAGNOSING is the one execution-side node where authoring a plan IS legitimate
     (#9): it is where the corrected plan is written before `replan`. But only once
     the difficulty record is complete — `diagnosing_plan_ok` (computed by the caller
-    from gates.difficulty_blockers) carries that predicate in."""
+    from gates.difficulty_blockers) carries that predicate in.
+
+    A closed child is refused first, for a plan file as for code: its reason names
+    the closure, and no verb moves a closed session.
+    """
+    if node == "CLOSED":
+        return "deny", "task closed by `agentctl close-child`; a closed session edits nothing"
     if is_plan:
         if node in PLAN_MUTABLE_NODES:
             return "allow", ""
@@ -161,8 +167,6 @@ def gate_decision(weight_class: str | None, node: str, is_plan: bool = False,
     # Closed/blocked task: a prod edit here means the agent is acting on a stale session.
     if node in ("RESOLVED", "BLOCKED"):
         return "deny", f"task {node.lower()}; run `agentctl reset` for a new task before editing"
-    if node == "CLOSED":
-        return "deny", "task closed by `agentctl close-child`; a closed session edits nothing"
     if weight_class == "CHAT":
         # chat is terminal at ROUTED and never does production edits
         return "allow", ""
@@ -201,7 +205,8 @@ def linked_decision(weight_class: str | None, node: str) -> tuple[str, str]:
     """The gate for a linked child's production code: it is an executor of the stage
     its own plan was approved for, so only the execution nodes release an edit — CHAT
     included, which the root gate lets through before EXECUTING. The reason names the
-    channel the child moves its own node with."""
+    channel the child moves its own node with; for a closed child it names the closure
+    alone, because no verb moves a closed session."""
     if node in ALLOW_NODES:
         return "allow", ""
     if node == "CLOSED":

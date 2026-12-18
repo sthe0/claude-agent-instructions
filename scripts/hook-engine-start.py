@@ -264,6 +264,14 @@ def build_message(session_id: str) -> str:
     weight = data.get("weight_class")
     task = data.get("task_id")
 
+    if node == "CLOSED":
+        closure = next((e for e in reversed(data.get("history", [])) if e.get("event") == "close_child"), None)
+        sibling = f" Session `{closure['superseded_by']}` continues the task." if closure else ""
+        return (
+            f"[engine-start] Prior task '{task}' is closed (node=CLOSED): `agentctl close-child` "
+            f"closed this child.{sibling} No engine verb moves a closed session."
+        )
+
     closed = node in _CLOSED_NODES or (weight == "CHAT" and node == "ROUTED")
     if closed:
         return (
@@ -301,7 +309,13 @@ def main(argv: list[str] | None = None) -> int:
 
     # Engine is the default control path: if no session exists yet, create one now
     # (idempotent, best-effort) so the agent never has to remember `agentctl start`.
-    if session_id and _load_state(session_id) is None:
+    data = _load_state(session_id)
+    if data is not None and data.get("node") == "CLOSED":
+        # No stamp: it would write the closed child's state file, kept as close-child wrote it.
+        print(build_message(session_id))
+        return 0
+
+    if session_id and data is None:
         if _autostart(session_id, prompt):
             _stamp_prompt_ts(session_id, time.time())
             print(
