@@ -66,7 +66,7 @@ from agentctl.config import Thresholds, parse_config_md  # noqa: E402
 from agentctl.cost import COST_LOG  # noqa: E402
 from agentctl.own_contour import OWN_SESSION_ENV  # noqa: E402
 from agentctl.render import build_site_prompt, topo_unit_refusal  # noqa: E402
-from lib import config_root, review_block  # noqa: E402
+from lib import config_root, engine_session_binding, review_block  # noqa: E402
 
 SPAWNER = SCRIPTS_DIR / "spawn-specialist.py"
 AGENTCTL_CLI = SCRIPTS_DIR / "agentctl-cli.py"
@@ -175,13 +175,16 @@ def forwarded_digest(pair: str, digest: "str | None") -> "str | None":
 def build_spawn_argv(args, pair: str, plan_path: str, *, dry_run: bool,
                      history_path: "str | None" = None,
                      view_root: "str | None" = None,
-                     agreed_understanding: "str | None" = None) -> list[str]:
+                     agreed_understanding: "str | None" = None,
+                     workdir: "str | None" = None) -> list[str]:
     selector = ["--model", args.model] if args.model else ["--complexity", args.complexity or "high"]
     argv = [
         "--kind", "thinker", *selector, "--effort", "high",
         "--review-topo", pair, "--plan", plan_path,
         "--done-criterion", done_criterion(pair), "--criterion-type", "acceptance-review",
     ]
+    if workdir is not None:
+        argv += ["--workdir", workdir]
     if history_path is not None:
         argv += ["--review-topo-history", history_path]
     if view_root is not None:
@@ -192,6 +195,28 @@ def build_spawn_argv(args, pair: str, plan_path: str, *, dry_run: bool,
     if dry_run:
         argv.append("--dry-run")
     return argv
+
+
+def reviewer_workdir(session: "str | None", cwd: str) -> "tuple[str | None, str | None]":
+    """The directory every reviewer of `session` starts in, and None; or None and the
+    reason no directory is available. The project directory of `session` is offered first
+    and the driver's own directory `cwd` second; the spawner's own rule decides for each
+    whether a specialist may start there, so no directory is passed unchecked."""
+    spawner = _spawner_module()
+    transcript = engine_session_binding.transcript_for_session(session)
+    project = spawner._transcript_root(session, [transcript]) if transcript else None
+    refused = []
+    for directory in (project, cwd):
+        if directory is None:
+            refused.append(f"the project directory of session {session} is unknown")
+        elif not os.path.isdir(directory):
+            refused.append(f"{directory} does not exist")
+        else:
+            reason = spawner.user_only_reason(directory, spawner.dispatched_venue(directory, session)[1], session)
+            if reason is None:
+                return directory, None
+            refused.append(f"{directory}: {reason}")
+    return None, f"no working directory for a reviewer of session {session}: " + "; ".join(refused)
 
 
 def _spawner_module():
@@ -517,6 +542,11 @@ class Driver:
         self.env = env
         self.engine_script = AGENTCTL_OWN if own else AGENTCTL_CLI
         self.sid = None if own else args.session
+        self.workdir: "str | None" = None
+        if own:
+            self.workdir_session = os.environ.get(OWN_SESSION_ENV, "").strip() or None
+        else:
+            self.workdir_session = args.session
         self.view_root = getattr(args, "view_root", None)
         self.named = set(args.pairs.split(",")) if args.pairs else None
         self.spawned: set[str] = set()
@@ -613,7 +643,7 @@ class Driver:
         offset = cost_log_size()
         argv = build_spawn_argv(self.args, pair, self.plan_path, dry_run=False,
                                 history_path=history_path, view_root=self.view_root,
-                                agreed_understanding=self.agreed)
+                                agreed_understanding=self.agreed, workdir=self.workdir)
         rc, out, err = spawn_pair(argv)
         return Launched(rc, out, err, offset, sha, view_dir)
 
@@ -717,7 +747,7 @@ class Driver:
                 spawn_cmd = build_spawn_argv(self.args, pair, self.plan_path, dry_run=False,
                                              history_path=HISTORY_PLACEHOLDER if history_path else None,
                                              view_root=self.view_root,
-                                             agreed_understanding=self.agreed)
+                                             agreed_understanding=self.agreed, workdir=self.workdir)
                 if history_path:
                     emit(f"  history: {shlex.join([sys.executable, str(self.engine_script), 'plan-review-pair-history', *session_args(self.sid), '--target', self.plan_path, '--pair', pair])}"
                          f" > {HISTORY_PLACEHOLDER}")
@@ -729,7 +759,8 @@ class Driver:
                 rc, out, err = spawn_pair(build_spawn_argv(self.args, pair, self.plan_path, dry_run=True,
                                                            history_path=history_path,
                                                            view_root=self.view_root,
-                                                           agreed_understanding=self.agreed))
+                                                           agreed_understanding=self.agreed,
+                                                           workdir=self.workdir))
                 chars, files = DRY_CHARS_RE.search(out), DRY_VIEW_RE.search(out)
                 if rc != 0 or chars is None or files is None:
                     emit(f"TOPO-REFUSED: pair={pair} spawner --dry-run exited {rc} ({CEILING_HINT})")
@@ -773,6 +804,10 @@ class Driver:
             self.cleanup_history()
 
     def _run(self, parser: argparse.ArgumentParser) -> int:
+        self.workdir, refusal = reviewer_workdir(self.workdir_session, os.getcwd())
+        if refusal is not None and not self.args.dry_run:
+            print(f"error: {refusal}", file=sys.stderr)
+            return 2
         self.agreed = self.read_agreement()
         try:
             walk = self.read_walk()

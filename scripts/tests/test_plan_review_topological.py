@@ -174,6 +174,9 @@ class Rig:
         self.specs: dict = {}
         monkeypatch.setattr(drv, "spawn_pair", self.spawn)
         monkeypatch.setattr(drv, "run_agentctl", engine.run)
+        # The scripted session has no state in the default store; the real rule would read
+        # the machine's own.
+        monkeypatch.setattr(drv, "reviewer_workdir", lambda session, cwd: (cwd, None))
 
     @property
     def sha(self) -> str:
