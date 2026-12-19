@@ -293,6 +293,38 @@ class CheckpointRunner(threading.Thread):
         return self._passes
 
 
+def truncate_wal(timeout_s: "float | None" = None) -> bool:
+    """One wal_checkpoint(TRUNCATE) pass on its own short-lived connection: copy the
+    accumulated WAL frames into the record and truncate the file back to zero.
+
+    This is the pass that actually bounds a long single-process bulk writer such as the
+    import: a PASSIVE pass copies nothing when it lands inside the writer's own open
+    write transaction — the import's batch duty cycle leaves no quiet window, so in the
+    stage-17 slice smoke every PASSIVE pass returned ckpt=0 and the WAL grew to disk-full
+    — and copies but cannot reset while a reader holds an open transaction. TRUNCATE runs
+    between the writer's own transactions (the importer paces it on its batch commits),
+    waits out an open reader up to the busy timeout, and truncates the file instead of
+    leaving a ratcheting high-water mark. Returns False when the pass could not finish
+    (busy readers past the timeout, missing record); never raises."""
+    if timeout_s is None:
+        timeout_s = CHECKPOINT_BUSY_S
+    record = config_root.telemetry_db()
+    if not record.exists():
+        return False
+
+    def run():
+        conn = sqlite3.connect(
+            "file:" + urllib.parse.quote(str(record)) + "?mode=rw", uri=True,
+            timeout=timeout_s, isolation_level=None)
+        try:
+            row = conn.execute("PRAGMA wal_checkpoint(TRUNCATE)").fetchone()
+            return row[0] == 0
+        finally:
+            conn.close()
+
+    return _guarded(run, lambda: False, lambda: False)
+
+
 # --- record creation, origin, migrations -------------------------------------------
 
 def _probe_fts5() -> bool:

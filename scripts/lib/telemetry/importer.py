@@ -147,6 +147,7 @@ class _Run:
         self.deadline = _clock() + BUDGET_S
         self.live_sessions = set()
         self.commit_index = None
+        self.last_checkpoint = 0.0  # first batch checkpoints immediately; the WAL never accumulates a period before the first bound
 
     def exhausted(self, delay: float) -> bool:
         return _clock() + delay > self.deadline
@@ -174,11 +175,24 @@ def _commit(run: _Run, work) -> dict:
     while True:
         out = store.transact(work, deadline_s=BATCH_DEADLINE_S)
         if out["committed"] or out["failed"]:
+            if out["committed"]:
+                _pace_wal(run)
             return out
         if run.exhausted(delay):
             return out
         _sleep(delay)
         delay = min(delay * 2, BACKOFF_MAX_S)
+
+
+def _pace_wal(run: _Run) -> None:
+    """Bound the import's WAL: one TRUNCATE pass per CHECKPOINT_PERIOD_S, run here — between
+    the import's own write transactions, when no transaction of its own can block the copy.
+    PASSIVE copying cannot bound a long import: a pass that lands inside an open write
+    transaction (the batch duty cycle leaves no quiet window) or under an open reader copies
+    nothing, and the WAL grows to disk-full; TRUNCATE waits out the reader and truncates."""
+    if _clock() - run.last_checkpoint >= store.CHECKPOINT_PERIOD_S:
+        run.last_checkpoint = _clock()
+        store.truncate_wal()
 
 
 def _settle(run: _Run, out: dict) -> bool:
@@ -976,8 +990,6 @@ def _run_import(include_transcripts: bool, replay_all_spools: bool) -> dict:
         stats.fail()
         return _report(stats, None)
     boot.close()
-    runner = store.CheckpointRunner()
-    runner.start_if_active()
     try:
         run = _Run(store.origin_id(), ro)
         if snapshot.active() is None:
@@ -997,7 +1009,6 @@ def _run_import(include_transcripts: bool, replay_all_spools: bool) -> dict:
         return _report(run.stats, ro)
     finally:
         ro.close()
-        runner.stop()
 
 
 def _report(stats: _Stats, ro) -> dict:
