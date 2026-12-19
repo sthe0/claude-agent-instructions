@@ -90,7 +90,8 @@ def test_branch02_owned_with_title(store, monkeypatch):
     rec = Recorder()
     d = _classify(store, sid, monkeypatch, OWNED_ENV, rec, title="Probe title")
     assert d.ok, d.detail
-    assert rec.calls == [["tmux", "select-pane", "-t", PANE, "-T", "✳ Probe title"]]
+    assert rec.calls == [["tmux", "select-pane", "-t", PANE, "-T", "✳ Probe title",
+                          ";", "set-option", "-w", "-t", PANE, "automatic-rename", "on"]]
     assert store.load(sid).task_title == "Probe title"
 
 
@@ -101,7 +102,7 @@ def test_branch03_second_classify_after_reset(store, monkeypatch):
     cli.cmd_reset(ns(session=sid, task="t-second", goal="", done_criterion="",
                      criterion_type="measurable", recursion_depth=0), store=store)
     assert _classify(store, sid, monkeypatch, OWNED_ENV, rec, title="Second title").ok
-    assert [c[-1] for c in rec.calls] == ["✳ First title", "✳ Second title"]
+    assert [c[c.index("-T") + 1] for c in rec.calls] == ["✳ First title", "✳ Second title"]
     assert store.load(sid).task_title == "Second title"
 
 
