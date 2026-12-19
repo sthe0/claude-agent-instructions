@@ -131,6 +131,7 @@ from .cli_common import (
     _order_agreement_refusal,
 )
 from .cli_order import _order_draft_violations, _planning_estimate_refusal
+from .cli_session import closed_child_refusal
 
 
 def _loop_self_check(state: SessionState, thresholds: Thresholds) -> dict | None:
@@ -283,7 +284,9 @@ def _read_presented_rendering(args, state: SessionState, kind: str = "") -> tupl
 _BINDING_RANK = {
     writer_pass.WRITER_OUTPUT: 0,
     writer_pass.POST_WITNESS: 0,
-    writer_pass.UNREADABLE: 1,
+    # A refusal that a transcript holds outranks a transcript that cannot be read.
+    **dict.fromkeys(writer_pass.REFUSING_STRENGTHS, 1),
+    writer_pass.UNREADABLE: 2,
 }
 
 
@@ -662,6 +665,9 @@ def cmd_plan(args, *, store: StateStore, runner: Runner | None = None) -> Direct
 
 def cmd_submit_plan(args, *, store: StateStore, runner: Runner | None = None) -> Directive:
     state = _require(store, args.session)
+    refused = closed_child_refusal(state)
+    if refused is not None:
+        return refused
     _fire_refusal = _judge_and_refuse(state, store, args, effort_segments.ACT_SUBMIT_PLAN, "submit_plan")
     if _fire_refusal is not None:
         return _fire_refusal

@@ -11,8 +11,8 @@ The driving conversation is found in one of two ways, and every test names the w
 
 When neither holds, the child is driven by no conversation and both gates read only the
 child's own transcript. Every session, binding and transcript is built in a temporary store;
-no living session is named. The new lookup is imported inside the test that reads it, so that
-on the code before the change this file is collected and its tests fail on the gate's answer.
+no living session is named. The lookups are those of ``lib.engine_session_binding``, imported
+above, and a test fails on the gate's answer when a lookup lacks the behaviour it names.
 """
 from __future__ import annotations
 
@@ -231,9 +231,35 @@ def test_resolution_gate_refuses_a_child_that_no_conversation_drives_and_reads_n
 
     assert _asked(store, CHILD) != []
     assert scanned == [transcript_path(home, CHILD)]
-    driving = getattr(engine_session_binding, "driving_transcript_for_session", None)
-    if driving is not None:
-        assert driving(CHILD) is None
+    assert engine_session_binding.driving_transcript_for_session(CHILD) is None
+
+
+def test_lookup_takes_the_second_way_when_the_first_names_no_transcript(home):
+    """The bindings of the child name a conversation of which no transcript is found,
+    and the bindings of its parent name one that is found: the conversation of the
+    parent's bindings is read, and it is the only second transcript read."""
+    engine_session_binding.record_drive(DRIVER, PARENT, DRIVE_AT)
+    engine_session_binding.record_drive("conversation-without-transcript", CHILD, DRIVE_AT)
+    store, verified = _linked_at_resolution(home, CHILD)
+    write_lines(home, DRIVER, json.dumps(ask_entry("a1", verified + 10, label=f"Resolve {CHILD_MARKER}")),
+                json.dumps(answer_entry("a1", verified + 20)))
+    write_lines(home, CHILD, json.dumps({"type": "assistant", "message": {"content": []}}))
+
+    assert _asked(store, CHILD) == []
+    assert engine_session_binding.driving_transcript_for_session(CHILD) == transcript_path(home, DRIVER)
+
+
+def test_resolution_gate_refuses_a_transcript_that_cannot_be_read(home):
+    """The control of item (f): the resolution gate already refuses when the child's own
+    transcript cannot be read, before and after the publication gate's order changes."""
+    store, _verified = _linked_at_resolution(home, CHILD)
+    transcript_path(home, CHILD).mkdir(parents=True)
+
+    assert _asked(store, CHILD) != []
+
+
+# --- publication gate ------------------------------------------------------------------------
+
 
 
 # --- publication gate ------------------------------------------------------------------------
@@ -337,6 +363,33 @@ def test_own_transcript_lookup_of_a_session_with_a_driving_conversation_is_uncha
     os.utime(driving, (1_700_000_100, 1_700_000_100))
 
     assert engine_session_binding.transcript_for_session("plain-session") == driving
+
+
+def test_publication_gate_refuses_on_a_refusal_read_in_a_readable_transcript(home):
+    """A transcript that can be read and holds no witness for the bytes refuses, although
+    the driving conversation's transcript cannot be read."""
+    engine_session_binding.record_drive(DRIVER, CHILD, DRIVE_AT)
+    store = _store(home)
+    cli.cmd_start(Namespace(session=CHILD, task="demo", goal="g", done_criterion="dc",
+                            criterion_type="measurable", recursion_depth=0), store=store)
+    _link(store, CHILD)
+    write_lines(home, CHILD, _assistant({"type": "text", "text": "plain turn"}))
+    transcript_path(home, DRIVER).mkdir(parents=True)
+
+    assert _refused(_writer_gate(store, CHILD))
+
+
+def test_publication_gate_passes_when_every_transcript_cannot_be_read_and_none_refuses(home):
+    """No transcript can be read and none refuses: the gate passes and names its outcome."""
+    engine_session_binding.record_drive(DRIVER, CHILD, DRIVE_AT)
+    store = _store(home)
+    cli.cmd_start(Namespace(session=CHILD, task="demo", goal="g", done_criterion="dc",
+                            criterion_type="measurable", recursion_depth=0), store=store)
+    _link(store, CHILD)
+    transcript_path(home, CHILD).mkdir(parents=True)
+    transcript_path(home, DRIVER).mkdir(parents=True)
+
+    assert _writer_gate(store, CHILD)[0]["outcome"] == "unreadable"
 
 
 # --- the texts ---------------------------------------------------------------------------------

@@ -176,18 +176,23 @@ def driving_transcript_for_session(session: str) -> Path | None:
     None for any other session.
 
     A conversation drives a linked child when the bindings of the child name it beside the
-    child's own conversation, or, when they name no other one, when the bindings of the
-    parent session that the child's ``parent_link`` names tie it to that parent. Every
+    child's own conversation, or, when they name none of which a transcript is found,
+    when the bindings of the parent session that the child's ``parent_link`` names tie it
+    to that parent. Every
     candidate is a session id taken from a binding, never the newest file of a directory."""
-    if not session or not _is_linked_child(session):
+    link = _parent_link(session) if session else None
+    if link is None:
         return None
-    names = [name for name in harness_sessions_driving(session) if name != session]
-    if not names:
-        parent = _parent_link(session).get("parent_session")
-        if not isinstance(parent, str):
-            return None
-        names = [name for name in harness_sessions_driving(parent) if name != session]
-    return _newest_transcript(names)
+    own = [name for name in harness_sessions_driving(session) if name != session]
+    found = _newest_transcript(own)
+    if found is not None:
+        return found
+    parent = link.get("parent_session")
+    if not isinstance(parent, str):
+        return None
+    # The second way also when the first names conversations of which no transcript exists.
+    parents = [name for name in harness_sessions_driving(parent) if name != session]
+    return _newest_transcript(parents)
 
 
 def _newest_transcript(names: list[str]) -> Path | None:

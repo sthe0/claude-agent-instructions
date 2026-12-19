@@ -24,7 +24,7 @@ import pytest
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
-from agentctl import cli, machine, norm_handoff  # noqa: E402
+from agentctl import cli, machine, norm_handoff, plugins  # noqa: E402
 from agentctl.state import InvariantError, Node, SessionState, StageStatus, WeightClass
 from agentctl.store import FileStateStore
 from reaper import liveness
@@ -93,7 +93,10 @@ def write_closure(state: SessionState, sibling: str) -> None:
 def _run(root: Path, command: str, **flags) -> dict:
     argv = ["--state-root", str(root), command]
     for name, value in flags.items():
-        argv.extend(["--" + name.replace("_", "-"), str(value)])
+        if name == "_bare":  # flags without a value
+            argv.extend(value)
+        else:
+            argv.extend(["--" + name.rstrip("_").replace("_", "-"), str(value)])
     out, err = io.StringIO(), io.StringIO()
     with contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
         try:
@@ -300,87 +303,158 @@ def test_resolve_does_not_run_for_a_closed_child(world, monkeypatch):
     assert store.load("child-a").to_json() == before
 
 
-#: Commands whose function is not reached with `--session` alone, each with the argument
-#: its parser demands before the command runs. `reset` is not among them: the test runs
-#: it with the `--task` its parser demands, and without `--force` it refuses.
-NOT_REACHED: tuple[tuple[str, str], ...] = (
-    ("start", "--task"),
-    ("plugin-activate", "--plugin"),
-    ("plugin-deactivate", "--plugin"),
-    ("plugin-record", "--plugin"),
-    ("ledger-add", "--id"),
-    ("ledger-candidate", "--id"),
-    ("ledger-dispose", "--id"),
-    ("ledger-enumerate", "--artifact"),
-    ("question-raise", "--id"),
-    ("question-research", "--id"),
-    ("question-dispose", "--id"),
-    ("question-rebind", "--id"),
-    ("question-retire", "--id"),
-    ("question-enumerate-worker", "--plan"),
-    ("question-enumerate-escape", "--reason"),
-    ("question-candidate-dispose", "--id"),
-    ("order-raise", "--id"),
-    ("order-dispose", "--id"),
-    ("order-submit", "--plan"),
-    ("order-challenge-dismiss", "--id"),
-    ("plan-render", "--plan"),
-    ("plan-grants", "--plan"),
-    ("plan-generalizations", "--plan"),
-    ("plan-digest", "--plan"),
-    ("plan-externalize", "--plan"),
-    ("plan-seal", "--plan"),
-    ("plan-convert", "--plan"),
-    ("plan-convert-live", "--by"),
-    ("submit-plan", "--plan"),
-    ("confirm-delivery", "--by"),
-    ("plan-review", "--verdict"),
-    ("plan-review-pair-history", "--pair"),
-    ("accept-protected-grant", "--id"),
-    ("stage-review", "--verdict"),
-    ("code-review", "--verdict"),
-    ("approve", "--by"),
-    ("resolve-permission", "--decision"),
-    ("evidence-dir", "--stage"),
-    ("workspace-register", "path"),
-    ("record-result", "--status"),
-    ("record-landing", "--stage"),
-    ("declare", "--expected"),
-    ("investigate", "--localized-expectation"),
-    ("critique", "--functional-ground"),
-    ("resolve", "--by"),
-    ("reject", "--reason"),
-    ("fire-acknowledge", "--by"),
-    ("check-coverage", "--new"),
-    ("adopt-escalation", "--child"),
-    ("close-child", "--superseded-by"),
-    ("push-subplan", "--plan"),
-    ("task-reset", "--task"),
-    ("mandate-grant", "--by"),
-    ("mandate-extend", "--by"),
-    ("mandate-limits", "--by"),
-    ("mandate-resume", "--by"),
-    ("mandate-retry", "--by"),
+#: The arguments, beside `--session`, that the table test gives each command of the
+#: engine: the ones its parser demands and the ones a run needs to reach the code that
+#: saves. `reset` is run by the test with the `--task` its parser demands, and without
+#: `--force` it refuses. A command added to `cli.COMMANDS` belongs here.
+COMMAND_ARGUMENTS: dict[str, dict[str, str]] = {
+    "start": {"task": "new-task"},
+    "plugin-activate": {"plugin": "tracker"},
+    "plugin-deactivate": {"plugin": "tracker"},
+    "plugin-record": {"plugin": "tracker", "phase": "result"},
+    "ledger-add": {"id": "c1", "status": "axiom"},
+    "ledger-candidate": {"id": "k2"},
+    "ledger-dispose": {"id": "k1", "as_": "dismissed", "reason": "not load-bearing"},
+    "ledger-enumerate": {"artifact": "stage"},
+    "question-raise": {"id": "q2", "target": "stage", "control": "test_x"},
+    "question-research": {"id": "q1", "attempted": "read the code"},
+    "question-dispose": {"id": "q1", "to": "assumed"},
+    "question-rebind": {"id": "q1", "confirm_still_valid": "yes"},
+    "question-retire": {"id": "q1", "reason": "the stage is gone"},
+    "question-enumerate-worker": {"plan": str(STAGE_PLAN), "digest": "0" * 64},
+    "question-enumerate-escape": {"reason": "enumerate_rounds_exhausted", "note": "the rounds are spent"},
+    "question-candidate-dispose": {"id": "qc-1", "as_": "dismissed"},
+    "order-raise": {"id": "E1", "element": "one requirement"},
+    "order-dispose": {"id": "E1", "as_": "cut", "reason": "not required"},
+    "order-submit": {"plan": str(STAGE_PLAN)},
+    "order-challenge-dismiss": {"id": "c-1", "note": "the challenge is met"},
+    "plan-render": {"plan": str(STAGE_PLAN)},
+    "plan-grants": {"plan": str(STAGE_PLAN)},
+    "plan-generalizations": {"plan": str(STAGE_PLAN)},
+    "plan-digest": {"plan": str(STAGE_PLAN)},
+    "plan-externalize": {"plan": str(STAGE_PLAN)},
+    "plan-seal": {"plan": str(STAGE_PLAN)},
+    "plan-convert": {"plan": str(STAGE_PLAN), "out": "converted.toml"},
+    "plan-convert-live": {"by": "agent"},
+    "submit-plan": {"plan": str(STAGE_PLAN)},
+    "confirm-delivery": {"by": "agent", "note": "a one-off run", "escape_reason": "manual"},
+    "plan-review": {"verdict": "pass"},
+    "plan-review-pair-history": {"pair": "base-1"},
+    "accept-protected-grant": {"id": "g-1", "note": "accepted"},
+    "stage-review": {"verdict": "pass"},
+    "code-review": {"verdict": "pass", "not_checked": "none"},
+    "approve": {"by": "agent"},
+    "resolve-permission": {"decision": "denied"},
+    "evidence-dir": {"stage": "1"},
+    "workspace-register": {"path": str(STAGE_PLAN.parent)},
+    "record-result": {"status": "passed"},
+    "record-landing": {"stage": "1", "head": "abc1234", "base": "def5678"},
+    "declare": {"expected": "e", "actual": "a", "mismatch": "m"},
+    "investigate": {"localized_expectation": "e", "localized_actual": "a"},
+    "critique": {"functional_ground": "g", "replanning_task": "t"},
+    "resolve": {"by": "user"},
+    "reject": {"reason": "the order is withdrawn"},
+    "fire-acknowledge": {"by": "user", "decision": "continue"},
+    "check-coverage": {"new": "N1"},
+    "adopt-escalation": {"child": "child-a"},
+    "close-child": {"superseded_by": "sib-1"},
+    "push-subplan": {"plan": str(STAGE_PLAN)},
+    "task-reset": {"task": "task-child-a", "reason": "a new order", "by": "user"},
+    "mandate-grant": {"by": "user"},
+    "mandate-extend": {"days": "7", "by": "user"},
+    "mandate-limits": {"by": "user"},
+    "mandate-resume": {"by": "user"},
+    "mandate-retry": {"by": "user", "issue": "1"},
+    "mandate-stop": {},
+    "mandate-status": {},
+    "ledger-check": {},
+    "question-list": {},
+    "question-check": {},
+    "question-enumerate": {},
+    "order-agree": {},
+    "order-list": {},
+    "classify": {},
+    "plan": {},
+    "present-plan": {},
+    "plan-review-delta": {},
+    "plan-review-walk": {},
+    "plan-review-compose": {},
+    "risk-accept": {},
+    "accept": {},
+    "partition": {},
+    "partition-units": {},
+    "next-stage": {},
+    "dispatch": {},
+    "stage-grants": {},
+    "grant-stats": {},
+    "normalize": {},
+    "difficulty-open": {},
+    "difficulty-close": {},
+    "verify-final": {},
+    "replan": {},
+    "effort-check": {},
+    "block": {},
+    "unblock": {},
+    "status": {},
+    "children": {},
+    "pop-subplan": {},
+    "drive": {},
+    "close": {},
+    "plan-resources": {},
+}
+#: Commands whose function a run with the argument of the table still does not reach.
+#: `workspace-register` takes a positional path, which `_run` cannot pass.
+NOT_REACHED: tuple[str, ...] = ("workspace-register",)
+#: The commands that arm a live child for the table test, run before the child is closed:
+#: each leaves an active plugin or an entry that a later command of the same kind
+#: disposes or replaces, so that a command which saves only an armed session, or only
+#: one that holds the entry it names, reaches its save on the closed child.
+ARMING = (
+    ("plugin-activate", {"plugin": "ledger"}),
+    ("plugin-activate", {"plugin": "premise"}),
+    ("plugin-activate", {"plugin": "tracker"}),
+    ("plugin-record", {"plugin": "tracker", "phase": "result"}),
+    ("ledger-add", {"id": "c1", "status": "axiom"}),
+    ("ledger-candidate", {"id": "k1"}),
+    ("question-raise", {"id": "q1", "target": "stage", "control": "test_x"}),
+    ("order-raise", {"id": "E1", "element": "one requirement"}),
 )
-#: The number of commands whose function the test reaches on the day it was written: a
-#: command added to `cli.COMMANDS` moves this count, and belongs here or in `NOT_REACHED`.
-REACHED_COUNT = 37
 
 
-def _closed_child_file(world: Path, *, settled: bool) -> Path:
-    _closed_child(world, settled=settled)
+def _armed_child_file(world: Path, *, settled: bool) -> Path:
+    """The state file of a closed child that holds a plan, active plugins and the entries
+    of `ARMING`, so that a command refusing for want of one of them is read as the
+    refusal it is."""
+    _refusal_world(world)
+    for command, arguments in ARMING:
+        armed = _run(world, command, session="child-a", **arguments)
+        assert armed["ok"], (command, armed)
+    store = FileStateStore(world)
+    child = store.load("child-a")
+    stage = _stage()
+    if settled:
+        stage.outcome.status = StageStatus.PASSED.value
+    child.stages = [stage]
+    child.weight_class = WeightClass.SUBSTANTIVE.value
+    child.plan_path = str(STAGE_PLAN)
+    write_closure(child, "sib-1")
+    store.save(child)
     return world / "child-a.json"
 
 
 @pytest.mark.parametrize("settled", [False, True])
 def test_no_command_moves_a_closed_child(world, monkeypatch, settled):
     """No command of the engine, run for a closed child, changes its state file. Every
-    command in `cli.COMMANDS` runs with `--session` naming the child and no other
-    argument that could change the file; `reset` runs twice, bare and with `--task`,
-    and both times it refuses without `--force`. `reset --force` is the one command and
-    flag that discards a session by design, a closed one as any other
-    (`test_reset_force_discards_a_closed_child`)."""
-    path = _closed_child_file(world, settled=settled)
+    command in `cli.COMMANDS` runs with `--session` naming the child and the argument
+    of `COMMAND_ARGUMENTS`; the child holds a plan, a stage and the entries of `ARMING`,
+    so that a command refusing for want of one of them is read as the refusal it is.
+    `reset` runs twice, bare and with `--task`, and both times it refuses without
+    `--force`. `reset --force` is the one command and flag that discards a session by
+    design, a closed one as any other (`test_reset_force_discards_a_closed_child`). A command
+    that writes a file beside the state (`plan-convert --out`) writes it under the
+    temporary tree, not under the directory the tests run from."""
+    path = _armed_child_file(world, settled=settled)
+    monkeypatch.chdir(world.parent.parent)
     before = path.read_bytes()
     reached = []
     for name, function in cli.COMMANDS.items():
@@ -394,26 +468,81 @@ def test_no_command_moves_a_closed_child(world, monkeypatch, settled):
     for spawn in ("Popen", "run", "call", "check_call", "check_output"):
         monkeypatch.setattr(subprocess, spawn, no_process)
 
-    results = {
-        name: _run(world, name, session="child-a")
-        for name in cli.COMMANDS
-        if name != "reset"
-    }
+    results = {}
     for flags in ({}, {"task": "new-task"}):
         results["reset"] = _run(world, "reset", session="child-a", **flags)
-        assert path.read_bytes() == before, f"reset {flags} changed the closed child"
     reset = results["reset"]
+    changed = []
+    for name, arguments in COMMAND_ARGUMENTS.items():
+        results[name] = _run(world, name, session="child-a", **arguments)
+        if path.read_bytes() != before:
+            changed.append(name)
+            path.write_bytes(before)  # every later command meets the closed child again
     assert (reset["ok"], reset["node"]) == (False, CLOSED)
     assert "was closed by `agentctl close-child`" in reset["detail"]
     assert "only --force discards a closed session" in reset["detail"]
 
-    assert len(reached) == REACHED_COUNT == len(set(reached))
-    assert set(reached) == set(cli.COMMANDS) - {name for name, _ in NOT_REACHED}
-    for name, argument in NOT_REACHED:
+    assert set(COMMAND_ARGUMENTS) == set(cli.COMMANDS) - {"reset"}, "a command was added to the engine or removed from the table"
+    unreached = sorted(set(COMMAND_ARGUMENTS) - set(NOT_REACHED) - set(reached))
+    assert unreached == [], {name: results[name]["detail"] for name in unreached}
+    assert len(reached) == len(set(reached)), "a command ran twice"
+    assert changed == [], f"commands that changed the closed child: {changed}"
+    for name in NOT_REACHED:
         assert results[name]["rc"] == 2, (name, results[name])
-        assert argument in results[name]["detail"], (name, results[name]["detail"])
-    for name, result in results.items():
-        assert path.read_bytes() == before, f"{name} changed the closed child"
+
+
+#: The commands of the engine that save the state of a closed child when nothing refuses
+#: them: the state of a session is replaced (`start`) or gets an entry that the
+#: command records. Each refuses a closed child before it saves.
+WRITERS = (
+    "start",
+    "plugin-activate",
+    "plugin-deactivate",
+    "plugin-record",
+    "ledger-add",
+    "ledger-candidate",
+    "ledger-dispose",
+    "question-raise",
+    "question-research",
+    "question-dispose",
+    "question-rebind",
+    "question-retire",
+    "order-raise",
+    "order-dispose",
+    "submit-plan",
+    "plan-review",
+)
+
+
+def _closed_child_file(world: Path, *, settled: bool) -> Path:
+    _closed_child(world, settled=settled)
+    return world / "child-a.json"
+
+
+@pytest.mark.parametrize("command", WRITERS)
+def test_writer_refuses_a_closed_child(world, command):
+    path = _armed_child_file(world, settled=False)
+    before = path.read_bytes()
+
+    refused = _run(world, command, session="child-a", **COMMAND_ARGUMENTS[command])
+
+    assert (refused["ok"], refused["node"]) == (False, CLOSED), refused
+    assert "was closed by `agentctl close-child`" in refused["detail"], refused["detail"]
+    assert path.read_bytes() == before
+
+
+@pytest.mark.parametrize("if_absent", [(), ("--if-absent",)])
+def test_start_refuses_a_closed_child(world, if_absent):
+    """With `--if-absent`, `start` used to answer that the closed child is a session
+    that is live; without it, `start` replaced the closed child with a fresh session."""
+    path = _closed_child_file(world, settled=False)
+    before = path.read_bytes()
+
+    registered = _run(world, "start", session="child-a", task="new-task", _bare=if_absent)
+
+    assert (registered["ok"], registered["node"]) == (False, CLOSED), registered
+    assert "was closed by `agentctl close-child`" in registered["detail"]
+    assert path.read_bytes() == before
 
 
 def test_reset_force_discards_a_closed_child(world):
@@ -790,6 +919,7 @@ CLASSIFICATION = {
     "scripts/agentctl-own.py": ("neither", "checks that the calling session carries a parent link; reads no node"),
     "scripts/lib/config_root.py": ("neither", "resolves where a state file lies; reads none"),
     "scripts/lib/engine_session_binding.py": ("neither", "binds a conversation to an engine session by a state file's existence and its parent link; reads no node"),
+    "scripts/plan-review-topological.py": ("neither", "locates a reviewer's working directory from a transcript through transcript_for_session; reads no node and no state file"),
     "scripts/verify-agentctl.py": ("neither", "checks that every node is reached through the transition table or a named side channel and that a terminal node may end without an edge; reads no session of the store"),
     "scripts/agent_commit_trailer.py": ("neither", "reads a state file only for the task's tracker and plan keys"),
     "scripts/hook-escalation-diagnosis-gate.py": ("neither", "loads the session it was called for and reads only its difficulty declaration; never its node or parent link"),
@@ -879,3 +1009,23 @@ def test_manual_section_names_the_command_its_flags_and_every_refusal():
     for name in names:
         assert section.count(name) >= 1, name
     assert "RESOLVED" in section and "kept" in section
+
+
+def test_manual_command_table_has_a_row_for_close_child():
+    """The table of commands names `close-child`, and every row names a command the
+    engine registers: the table does not list every command, and it lists none that
+    does not exist."""
+    text = README.read_text(encoding="utf-8")
+    table = text.split("| Command | Effect (transition) |", 1)[1].split("\n\n", 1)[0]
+    rows = re.findall(r"^\| `([a-z-]+)` \|", table, flags=re.M)
+
+    assert "close-child" in rows
+    assert [name for name in rows if name not in cli.COMMANDS] == []
+
+
+def test_start_hook_reads_no_closed_node_below_its_own_branch():
+    """The start hook answers a `CLOSED` node in a branch of its own, before the list of
+    the nodes that ask for a `reset`; the list names no node that never reaches it."""
+    hook = _hook("hook-engine-start")
+
+    assert "CLOSED" not in hook._CLOSED_NODES

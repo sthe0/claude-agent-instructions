@@ -35,7 +35,22 @@ from .cli_common import (
 )
 
 
+def closed_child_refusal(state: SessionState) -> Directive | None:
+    """The answer of a command that would save the state of a closed child; None for
+    every other session. A closed child's record is kept as the closure left it."""
+    if state.node != Node.CLOSED.value:
+        return None
+    return Directive(
+        False, state.node, "noop",
+        f"session '{state.session_id}' was closed by `agentctl close-child`; "
+        "no command moves a closed session, and only `reset --force` discards it",
+    )
+
+
 def cmd_start(args, *, store: StateStore, runner: Runner | None = None) -> Directive:
+    existing = store.load(args.session)
+    if existing is not None and existing.node == Node.CLOSED.value:
+        return closed_child_refusal(existing)
     if getattr(args, "if_absent", False):
         existing = store.load(args.session)
         if existing is not None and existing.node != Node.RESOLVED.value:
@@ -199,6 +214,9 @@ def cmd_plugin_activate(args, *, store: StateStore, runner: Runner | None = None
     specific kwargs (e.g. --tracker-key) are stashed in the seeded bag. Idempotent
     — safe to re-run on resume; merges new kwargs into the existing bag."""
     state = _require(store, args.session)
+    refused = closed_child_refusal(state)
+    if refused is not None:
+        return refused
     name = args.plugin
     if name not in plugins.REGISTRY:
         return Directive(
@@ -223,6 +241,9 @@ def cmd_plugin_deactivate(args, *, store: StateStore, runner: Runner | None = No
     auto-retire (terminal) is the normal path; this is for a lapsed trigger or a
     user change of mind. Archives the bag for audit."""
     state = _require(store, args.session)
+    refused = closed_child_refusal(state)
+    if refused is not None:
+        return refused
     ok = plugins.deactivate(state, args.plugin)
     state.log("plugin_deactivate", plugin=args.plugin, was_active=ok)
     store.save(state)
@@ -248,6 +269,9 @@ def cmd_plugin_record(args, *, store: StateStore, runner: Runner | None = None) 
     every other stage's. Omitting --stage keeps the plain phase key, unchanged
     for every other caller of this command (plan/result/status/searched/…)."""
     state = _require(store, args.session)
+    refused = closed_child_refusal(state)
+    if refused is not None:
+        return refused
     bag = state.plugins.get(args.plugin)
     if bag is None:
         return Directive(False, state.node, "noop", f"plugin {args.plugin!r} is not active")
@@ -346,6 +370,9 @@ def cmd_ledger_add(args, *, store: StateStore, runner: Runner | None = None) -> 
     --premise/--basis filled in: UPSERT, last write wins. Fires no plugin event —
     recording a claim must not re-trigger the resolve nudge."""
     state = _require(store, args.session)
+    refused = closed_child_refusal(state)
+    if refused is not None:
+        return refused
     bag = state.plugins.get("ledger")
     if bag is None:
         return Directive(False, state.node, "noop", "plugin 'ledger' is not active")
@@ -401,6 +428,9 @@ def cmd_ledger_candidate(args, *, store: StateStore, runner: Runner | None = Non
     candidate is done via ledger-dispose, not by re-raising it. Fires no plugin
     event."""
     state = _require(store, args.session)
+    refused = closed_child_refusal(state)
+    if refused is not None:
+        return refused
     bag = state.plugins.get("ledger")
     if bag is None:
         return Directive(False, state.node, "noop", "plugin 'ledger' is not active")
@@ -435,6 +465,9 @@ def cmd_ledger_dispose(args, *, store: StateStore, runner: Runner | None = None)
     anyway — the gate still owns whether the --claim id is real/load-bearing,
     this command only owns whether the required flag was passed at all."""
     state = _require(store, args.session)
+    refused = closed_child_refusal(state)
+    if refused is not None:
+        return refused
     bag = state.plugins.get("ledger")
     if bag is None:
         return Directive(False, state.node, "noop", "plugin 'ledger' is not active")

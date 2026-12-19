@@ -773,7 +773,6 @@ def _resolution_ask_gate(state: SessionState, args, *, channel_ok: bool = True) 
     given = getattr(args, "resolution_ask_unverifiable", None)
     escape_note = ("" if given is None else
                    " (--resolution-ask-unverifiable is refused: the transcript is readable)")
-    # (path, marker, where the ask is looked for); the driving transcript only for a linked child.
     own_path = _present_plan_transcript(state.session_id)
     driving_path = engine_session_binding.driving_transcript_for_session(state.session_id)
     scans = [(own_path, RESOLUTION_ASK_MARKER, "this session's transcript")]

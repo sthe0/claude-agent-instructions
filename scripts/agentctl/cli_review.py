@@ -86,6 +86,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from .config import Thresholds
 from . import effort_segments
+from .cli_session import closed_child_refusal
 from .cli_common import (
     _book_and_judge,
     _note_mandated_review,
@@ -1165,6 +1166,9 @@ def cmd_plan_review(args, *, store: StateStore, runner: Runner | None = None) ->
     """Record a thinker review of a plan version (`_record_plan_review`), after refusing a `pass` that
     leaves an un-overridden grounding defect standing."""
     state = _require(store, args.session)
+    refused = closed_child_refusal(state)
+    if refused is not None:
+        return refused
     warnings: list[str] = []
     refusal = _grounding_pass_refusal(args, state, store, runner, warnings)
     d = refusal if refusal is not None else _record_plan_review(args, store=store, runner=runner)

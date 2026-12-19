@@ -1,15 +1,22 @@
-"""One mutant per refusal of `close-child`: a scratch copy of the delivered `scripts/`
-directory with that refusal removed makes exactly that refusal's test red, while the tests
-of the other four refusals and of the closure record stay green. A copy with nothing removed
-runs the six tests green.
+"""One mutant per refusal of a closed child and per change of the transcript lookup: a
+scratch copy of the delivered `scripts/` directory with that change removed makes exactly
+the test of the change red, while a copy with nothing removed runs the same tests green.
 
 The copy is made once per session under pytest's temporary directory and removed afterwards;
-each mutant changes one line of the copy's `agentctl/cli_control.py` and puts the line back.
+each mutant changes the lines of one command or lookup in the copy and puts them back.
+
+* each refusal of `close-child` (`agentctl/cli_control.py`): one of the six tests of the
+  command turns red;
+* each command that refuses a closed child (`start`, the plugin, ledger, question and order
+  writers, `submit-plan`): the test of that command turns red;
+* the second way of the transcript lookup and the rank of a refusal in the publication gate:
+  the test of the lookup or of the gate turns red.
 """
 from __future__ import annotations
 
 import os
 import shutil
+from contextlib import contextmanager
 import subprocess
 import sys
 from pathlib import Path
@@ -18,7 +25,7 @@ import pytest
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 
-from test_close_child import REFUSALS, REFUSAL_TESTS  # noqa: E402
+from test_close_child import REFUSALS, REFUSAL_TESTS, WRITERS  # noqa: E402
 
 SCRIPTS = Path(__file__).resolve().parent.parent
 MUTATED = Path("agentctl") / "cli_control.py"
@@ -33,28 +40,82 @@ GUARD_TESTS = (
     "test_closure_record_is_copied_before_the_node_changes",
     *(REFUSAL_TESTS[refusal] for refusal in REFUSALS),
 )
+COMMAND_TESTS = "test_close_child.py"
+GATES_TESTS = "test_linked_child_gates.py"
+#: The refusal of a closed child as the three modules that hold it spell it.
+REFUSAL = (
+    "    refused = closed_child_refusal(state)\n"
+    "    if refused is not None:\n"
+    "        return refused\n"
+)
+BAG_REFUSAL = (
+    "    if (refused := _closed_child(store, args.session)) is not None:\n"
+    "        return refused\n"
+)
+START_REFUSAL = (
+    "    if existing is not None and existing.node == Node.CLOSED.value:\n"
+    "        return closed_child_refusal(existing)\n"
+)
+#: command -> (file, function, the refusal's lines)
+WRITER_CHANGES = {
+    "start": ("agentctl/cli_session.py", "cmd_start", START_REFUSAL),
+    "submit-plan": ("agentctl/cli_plan.py", "cmd_submit_plan", REFUSAL),
+    "plan-review": ("agentctl/cli_review.py", "cmd_plan_review", REFUSAL),
+    **{command: ("agentctl/cli_session.py", f"cmd_{command.replace('-', '_')}", REFUSAL)
+       for command in WRITERS if command.startswith(("plugin-", "ledger-"))},
+    **{command: ("agentctl/cli_questions.py", f"cmd_{command.replace('-', '_')}", BAG_REFUSAL)
+       for command in WRITERS if command.startswith(("question-", "order-"))},
+}
+LOOKUP = ("lib/engine_session_binding.py", (
+    "    found = _newest_transcript(own)\n"
+    "    if found is not None:\n"
+    "        return found\n"
+), (
+    "    if own:\n"
+    "        return _newest_transcript(own)\n"
+))
+RANK = ("agentctl/cli_plan.py", (
+    "    **dict.fromkeys(writer_pass.REFUSING_STRENGTHS, 1),\n"
+    "    writer_pass.UNREADABLE: 2,\n"
+), "    writer_pass.UNREADABLE: 1,\n")
+OUTPUT_KEEP = 6000
+RANK_TEST = "test_publication_gate_refuses_on_a_refusal_read_in_a_readable_transcript"
+LOOKUP_TEST = "test_lookup_takes_the_second_way_when_the_first_names_no_transcript"
 RUN_TIMEOUT_S = 600
+#: The tail of the output of the last run of the copy, shown with a failed assertion.
+OUTPUT: "list[str]" = []
 
 
 @pytest.fixture(scope="session")
 def scratch(tmp_path_factory) -> Path:
-    """A scratch copy of `scripts/` without the tests and the compiled bytecode."""
+    """A scratch copy of `scripts/` with `config.md` beside it, without the compiled bytecode."""
     copy = tmp_path_factory.mktemp("close-child-scratch") / "scripts"
-    shutil.copytree(SCRIPTS, copy, ignore=shutil.ignore_patterns("tests", "__pycache__"))
-    (copy / "tests" / "fixtures").mkdir(parents=True)
-    for name in ("test_close_child.py", "fixtures/plan_two_stage.toml"):
-        shutil.copy2(Path(__file__).parent / name, copy / "tests" / name)
+    shutil.copytree(SCRIPTS, copy, ignore=shutil.ignore_patterns("__pycache__", ".pytest_cache"))
+    shutil.copy2(SCRIPTS.parent / "config.md", copy.parent / "config.md")
     yield copy
     shutil.rmtree(copy.parent, ignore_errors=True)
 
 
-def run_tests(scratch: Path) -> "dict[str, str]":
-    """Test name -> `passed` or `failed`, for the six tests of the scratch copy."""
+def _failed(scratch: Path, arguments: "list[str]") -> "set[str]":
+    """The tests a run of the scratch copy reports as failed."""
     env = dict(os.environ, PYTHONDONTWRITEBYTECODE="1")
     completed = subprocess.run(
-        [sys.executable, "-m", "pytest", "-q", "-p", "no:cacheprovider", "--tb=no", "-rf",
-         str(scratch / "tests" / "test_close_child.py"), "-k", "refuses or closure_record"],
+        [sys.executable, "-m", "pytest", "-q", "-p", "no:cacheprovider", "--tb=short", "-rf",
+         *arguments],
         cwd=scratch, env=env, capture_output=True, text=True, timeout=RUN_TIMEOUT_S)
+    assert completed.returncode in (0, 1), completed.stdout[-2000:] + completed.stderr[-2000:]
+    OUTPUT.append(completed.stdout[-OUTPUT_KEEP:])
+    return {line.split("::", 1)[1].split(" - ")[0].split()[0]
+            for line in completed.stdout.splitlines() if line.startswith("FAILED ")}
+
+
+def run_tests(scratch: Path) -> "dict[str, str]":
+    """Test name -> `passed` or `failed`, for the six tests of the scratch copy."""
+    completed = subprocess.run(
+        [sys.executable, "-m", "pytest", "-q", "-p", "no:cacheprovider", "--tb=no", "-rf",
+         str(scratch / "tests" / COMMAND_TESTS), "-k", "test_refuses_ or closure_record"],
+        cwd=scratch, env=dict(os.environ, PYTHONDONTWRITEBYTECODE="1"),
+        capture_output=True, text=True, timeout=RUN_TIMEOUT_S)
     assert completed.returncode in (0, 1), completed.stdout[-2000:] + completed.stderr[-2000:]
     failed = {line.split("::", 1)[1].split(" - ")[0].split()[0]
               for line in completed.stdout.splitlines() if line.startswith("FAILED ")}
@@ -78,5 +139,69 @@ def test_without_one_refusal_only_its_own_test_is_red(scratch, refusal):
         test: "failed" if test == REFUSAL_TESTS[refusal] else "passed" for test in GUARD_TESTS}
 
 
-def test_the_untouched_copy_runs_the_six_tests_green(scratch):
+@contextmanager
+def _without(scratch: Path, change: "tuple", replacement: str):
+    """Rewrites `change`'s lines in the copy for the body of the `with` block, then restores them."""
+    file, function, lines = change
+    mutated = scratch / file
+    original = mutated.read_text(encoding="utf-8")
+    start = original.index(f"def {function}(")
+    head, body = original[:start], original[start:]
+    assert lines in body, (file, function)
+    try:
+        mutated.write_text(head + body.replace(lines, replacement, 1), encoding="utf-8")
+        yield
+    finally:
+        mutated.write_text(original, encoding="utf-8")
+
+
+def _node(test_file: str, test: str) -> "list[str]":
+    return [str(Path("tests") / test_file) + "::" + test]
+
+
+@pytest.mark.parametrize("command", WRITERS, ids=WRITERS)
+def test_without_its_refusal_the_writer_changes_a_closed_child(scratch, command):
+    file, function, lines = WRITER_CHANGES[command]
+    test = f"test_writer_refuses_a_closed_child[{command}]"
+    with _without(scratch, (file, function, lines), ""):
+        failed = _failed(scratch, _node(COMMAND_TESTS, test))
+
+    assert failed == {test}
+
+
+@pytest.mark.parametrize("if_absent", ["if_absent0", "if_absent1"])
+def test_without_its_refusal_start_answers_for_a_closed_child(scratch, if_absent):
+    test = f"test_start_refuses_a_closed_child[{if_absent}]"
+    with _without(scratch, WRITER_CHANGES["start"], ""):
+        failed = _failed(scratch, _node(COMMAND_TESTS, test))
+
+    assert failed == {test}
+
+
+@pytest.mark.parametrize(
+    "change, test",
+    [(LOOKUP, LOOKUP_TEST), (RANK, RANK_TEST)],
+    ids=["lookup-second-way", "gate-rank-of-a-refusal"],
+)
+def test_without_its_change_the_lookup_or_the_gate_loses_it(scratch, change, test):
+    file, lines, replacement = change
+    mutated = scratch / file
+    original = mutated.read_text(encoding="utf-8")
+    assert original.count(lines) == 1
+    try:
+        mutated.write_text(original.replace(lines, replacement), encoding="utf-8")
+        failed = _failed(scratch, _node(GATES_TESTS, test))
+    finally:
+        mutated.write_text(original, encoding="utf-8")
+
+    assert failed == {test}
+
+
+def test_the_untouched_copy_runs_the_tests_green(scratch):
     assert run_tests(scratch) == {test: "passed" for test in GUARD_TESTS}
+    tests = [f"test_writer_refuses_a_closed_child[{command}]" for command in WRITERS]
+    tests += ["test_start_refuses_a_closed_child", RANK_TEST, LOOKUP_TEST]
+    failed = set()
+    for test_file, names in ((COMMAND_TESTS, tests[:len(WRITERS) + 1]), (GATES_TESTS, tests[-2:])):
+        failed |= _failed(scratch, [str(Path("tests") / test_file), "-k", " or ".join(names)])
+        assert failed == set(), OUTPUT[-1]

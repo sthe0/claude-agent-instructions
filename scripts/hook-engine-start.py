@@ -43,9 +43,8 @@ from lib import config_root, hook_telemetry  # noqa: E402
 
 SCRIPTS_DIR = Path(__file__).resolve().parent  # `python3 -m agentctl` runs from here
 
-# Nodes from which a fresh prompt may legitimately re-arm the engine for a NEW task. CLOSED is
-# a linked child closed by `agentctl close-child`.
-_CLOSED_NODES = ("RESOLVED", "CLOSED")
+# Nodes from which a fresh prompt may legitimately re-arm the engine for a NEW task.
+_CLOSED_NODES = ("RESOLVED",)
 
 # node -> cheap next-step hint for a live session.
 _NEXT_HINTS = {
