@@ -264,4 +264,8 @@ MUTANTS = [
      "anchor": 'judge_ledger_path=ledgers["judge"],',
      "replacement": "judge_ledger_path=None,",
      "tests": [_FROZEN_LEDGERS]},
+    {"name": "import_runs_without_checkpoint_runner", "file": _IMPORTER,
+     "anchor": "    runner = store.CheckpointRunner()\n    runner.start_if_active()",
+     "replacement": "    runner = store.CheckpointRunner()",
+     "tests": [_I + "test_import_bounds_its_wal_with_checkpoint_runner"]},
 ]

@@ -976,6 +976,8 @@ def _run_import(include_transcripts: bool, replay_all_spools: bool) -> dict:
         stats.fail()
         return _report(stats, None)
     boot.close()
+    runner = store.CheckpointRunner()
+    runner.start_if_active()
     try:
         run = _Run(store.origin_id(), ro)
         if snapshot.active() is None:
@@ -995,6 +997,7 @@ def _run_import(include_transcripts: bool, replay_all_spools: bool) -> dict:
         return _report(run.stats, ro)
     finally:
         ro.close()
+        runner.stop()
 
 
 def _report(stats: _Stats, ro) -> dict:
