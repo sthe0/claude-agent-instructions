@@ -5,6 +5,7 @@ from __future__ import annotations
 import json
 import os
 import shutil
+import sqlite3
 import subprocess
 import sys
 import uuid
@@ -90,26 +91,43 @@ def test_second_import_adds_no_row(world):
     assert query("SELECT COUNT(*) FROM events WHERE provenance = 'imported'")[0][0] == snapshot
 
 
-def test_import_bounds_its_wal_with_checkpoint_runner(world, monkeypatch):
-    """WAL_AUTOCHECKPOINT_PAGES = 0 left the paced runner the record's only WAL-bounding mechanism:
-    an import that starts no runner balloons its WAL until the disk fills and batches fail."""
-    launches, stops = [], []
-
-    class RecordingRunner:
-        active = True
-
-        def start_if_active(self):
-            launches.append(1)
-
-        def stop(self):
-            stops.append(1)
-            return len(stops)
-
-    monkeypatch.setattr(store, "CheckpointRunner", RecordingRunner)
+def test_import_truncates_its_wal_on_the_batch_pace(world, monkeypatch):
+    """WAL_AUTOCHECKPOINT_PAGES = 0 left the import path with no WAL bounding, and PASSIVE
+    copying cannot supply it (a pass inside an open write transaction or under an open reader
+    copies nothing — the stage-17 slice smoke's WAL grew to disk-full), so the import itself
+    paces a TRUNCATE pass on its batch commits."""
+    calls = []
+    monkeypatch.setattr(store, "truncate_wal", lambda: calls.append(1) or True)
     gate_lines(world)
     report = world.run()
     assert report["complete"] and report["errors"] == 0
-    assert launches == [1] and stops == [1]
+    assert calls, "the import never bounded its WAL"
+
+
+def test_truncate_wal_bounds_the_record_despite_an_open_reader(world, monkeypatch):
+    """An open read transaction is the live shape that blocks every PASSIVE reset, so frames
+    accumulate; a TRUNCATE pass must wait the reader out and truncate the file, and report
+    (not raise on) a reader that outwaits its busy timeout."""
+    monkeypatch.setattr(store, "CHECKPOINT_BUSY_S", 0)
+    gate_lines(world)
+    world.run()
+    assert store.truncate_wal() is True
+    reader = sqlite3.connect(f"file:{store.record_path()}?mode=ro", uri=True, isolation_level=None)
+    try:
+        reader.execute("BEGIN")
+        reader.execute("SELECT COUNT(*) FROM events").fetchone()
+        event = {"event_id": str(uuid.uuid4()), "session_id": "s-reader", "kind": "gate",
+                 "source_key": "diag", "provenance": "live",
+                 "time": "2026-12-19T00:00:00.000000+00:00", "fields": {"pad": "x" * 4096}}
+        assert store.insert_rows("events", [event])["inserted"] == 1
+        wal = Path(str(store.record_path()) + "-wal")
+        assert os.path.getsize(wal) > 0
+        assert store.truncate_wal(timeout_s=0) is False
+        reader.execute("ROLLBACK")
+    finally:
+        reader.close()
+    assert store.truncate_wal(timeout_s=1) is True
+    assert not wal.exists() or os.path.getsize(wal) == 0
 
 
 def test_imported_gate_rows_hold_r2_fields_and_back_reference_without_payload(world):
