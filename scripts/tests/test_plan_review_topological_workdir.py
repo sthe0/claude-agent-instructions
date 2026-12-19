@@ -9,9 +9,11 @@ located by session id, never as the newest file of a directory.
 
 Every test builds its session, its state, its bindings and its transcripts in temporary
 stores and names no living session, and none starts a specialist: the spawner is replaced
-by a function that records its arguments. The spawner's own rule is asked for real; only
-the places it reads (the engine store, the transcripts under the login home, the scratch
-roots) are moved into the temporary tree.
+by a function that records its arguments. The spawner's own rule is asked for real, with
+the inputs the spawner's own run has: the working directory and the conversation that
+`CLAUDE_CODE_SESSION_ID` names, never the reviewed session, which the arguments the driver
+hands the spawner do not name. Only the places the rule reads (the engine store, the
+transcripts under the login home, the scratch roots) are moved into the temporary tree.
 
 The driver is hyphenated, so it is loaded by path inside a fixture, never at module scope.
 """
@@ -22,6 +24,7 @@ import hashlib
 import json
 import os
 import re
+import shlex
 import shutil
 from pathlib import Path
 from types import SimpleNamespace
@@ -41,8 +44,12 @@ SCRIPTS = Path(__file__).resolve().parent.parent
 DRIVER = "driving-conversation"
 OTHER = "other-conversation"
 CHILD = "child-session"
+LAUNCHER = "launching-conversation"
 REFUSAL = "no working directory for a reviewer"
-PROJECT_STATES = ("unknown", "gone", "refused")
+#: The spawner's reason for a directory that is no delivery venue of any session; its run
+#: never names the session of a venue, so this is the reason it hands its rule.
+NO_VENUE = "no --session names the engine session"
+PROJECT_STATES = ("unknown", "gone", "unparsable", "refused")
 PLAN_KINDS = ("plan", "draft")
 
 
@@ -88,13 +95,25 @@ def world(tmp_path, monkeypatch):
 
     monkeypatch.setattr(world.drv, "_spawner_module", spawner_at_home)
     _session_at_venue(FileStateStore(), world.venue)
+    _launching(world, world.project)
     return world
+
+
+def _launching(world, directory: Path) -> None:
+    """The conversation that starts the driver runs in `directory`. The spawner's rule
+    asks whether a directory is the project directory of that conversation."""
+    session = f"{LAUNCHER}-{_dir_name(directory)}"
+    _transcript(world, session, directory)
+    world.monkeypatch.setenv("CLAUDE_CODE_SESSION_ID", session)
 
 
 def session_without_usable_project(world, state: str) -> "Path | None":
     """Leave `SID` with its project directory in the given state and return the directory
     the engine names for it, if any."""
     if state == "unknown":
+        return None
+    if state == "unparsable":
+        _transcript(world, SID, world.project).write_text("not a transcript entry\n", encoding="utf-8")
         return None
     _transcript(world, SID, world.project)
     if state == "gone":
@@ -119,7 +138,8 @@ class DraftEngine(FakeEngine):
         return super().run(argv, env, script)
 
 
-def run(world, capsys, *, cwd: Path, plan: str = "plan", own: "str | None" = None):
+def run(world, capsys, *, cwd: Path, plan: str = "plan", own: "str | None" = None,
+        dry_run: bool = False):
     """Run the driver from `cwd` on a staged plan or an order draft, for `SID` or, under
     `--own`, for session `own`. The engine and the spawner are replaced: the spawner
     records its arguments and answers a passing review."""
@@ -146,6 +166,7 @@ def run(world, capsys, *, cwd: Path, plan: str = "plan", own: "str | None" = Non
     else:
         world.monkeypatch.setenv(world.drv.OWN_SESSION_ENV, own)
         argv = ["--own", *argv]
+    argv += ["--dry-run"] if dry_run else []
     rc = world.drv.main(argv)
     captured = capsys.readouterr()
     return SimpleNamespace(rc=rc, out=captured.out, err=captured.err, spawns=spawns, engine=engine)
@@ -176,17 +197,21 @@ def test_a_session_reviews_its_own_plan_from_its_own_project_directory(world, ca
 def test_a_reviewer_of_a_session_without_a_usable_project_directory_runs_in_the_drivers_directory(
         world, capsys, state):
     """Passes before and after the change: a review started inside a project for a session
-    whose project directory is unknown, gone or refused keeps starting its reviewers there."""
+    whose project directory is unknown, gone, refused or named by no readable line of its
+    transcript keeps starting its reviewers there."""
     session_without_usable_project(world, state)
-    result = run(world, capsys, cwd=world.venue)
+    launching = _checkout(world.tmp / "project-of-the-launching-conversation")
+    _launching(world, launching)
+    result = run(world, capsys, cwd=launching)
     assert result.rc == 0
-    assert reviewer_dirs(result, world.venue) == [str(world.venue)]
+    assert reviewer_dirs(result, launching) == [str(launching)]
 
 
 def test_a_review_started_inside_the_project_directory_of_the_session_keeps_its_reviewers_there(
         world, capsys):
     """Passes before and after the change."""
     _transcript(world, SID, world.project)
+    _launching(world, world.project)
     result = run(world, capsys, cwd=world.project)
     assert result.rc == 0
     assert reviewer_dirs(result, world.project) == [str(world.project)]
@@ -211,7 +236,8 @@ def test_the_driver_refuses_before_its_first_reviewer_when_no_directory_is_avail
     elif state == "gone":
         assert str(named) in result.err and "does not exist" in result.err
     else:
-        assert str(named) in result.err and "not in the delivery venue" in result.err
+        assert str(named) in result.err and NO_VENUE in result.err
+    assert str(plain) in result.err and result.err.count(NO_VENUE) >= 1
 
 
 def test_the_directory_comes_from_the_transcript_of_the_session_not_the_newest_of_its_directory(
@@ -224,6 +250,49 @@ def test_the_directory_comes_from_the_transcript_of_the_session_not_the_newest_o
     result = run(world, capsys, cwd=world.venue)
     assert result.rc == 0
     assert reviewer_dirs(result, world.venue) == [str(world.project)]
+
+
+def test_a_directory_the_spawner_would_load_with_the_users_settings_only_is_not_given(
+        world, capsys):
+    """The project directory of the reviewed session is not the project directory of the
+    conversation that starts the driver: there the spawner would load the user's settings
+    only, so the driver offers no other directory and refuses."""
+    _transcript(world, SID, world.project)
+    _launching(world, world.venue)
+    plain = world.tmp / "not-a-project"
+    plain.mkdir()
+    result = run(world, capsys, cwd=plain)
+    assert (result.rc, result.spawns) == (2, [])
+    assert str(world.project) in result.err and NO_VENUE in result.err
+
+
+def test_a_directory_refused_as_both_candidates_is_named_once(world, capsys):
+    """The project directory of the reviewed session is the driver's own directory and the
+    spawner refuses it: the refusal names it once."""
+    _transcript(world, SID, world.project)
+    _launching(world, world.venue)
+    result = run(world, capsys, cwd=world.project)
+    assert (result.rc, result.spawns) == (2, [])
+    assert result.err.count(str(world.project)) == 1
+
+
+@pytest.mark.parametrize("state", PROJECT_STATES)
+def test_a_dry_run_is_never_refused_for_want_of_a_directory(world, capsys, state):
+    session_without_usable_project(world, state)
+    plain = world.tmp / "not-a-project"
+    plain.mkdir()
+    result = run(world, capsys, cwd=plain, dry_run=True)
+    assert result.rc == 0
+    assert [line for line in (result.out + result.err).splitlines() if line.startswith("error:")] == []
+
+
+def test_a_dry_run_names_the_working_directory_of_every_reviewer(world, capsys):
+    _transcript(world, SID, world.project)
+    result = run(world, capsys, cwd=world.venue, dry_run=True)
+    assert result.rc == 0
+    spawns = [shlex.split(line) for line in result.out.splitlines() if "  spawn: " in line]
+    assert spawns
+    assert [flag(spawn, "--workdir") for spawn in spawns] == [str(world.project)] * len(spawns)
 
 
 def test_the_manual_names_the_working_directory_the_reviewers_receive():

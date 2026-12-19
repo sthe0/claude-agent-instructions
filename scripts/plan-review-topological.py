@@ -200,19 +200,23 @@ def build_spawn_argv(args, pair: str, plan_path: str, *, dry_run: bool,
 def reviewer_workdir(session: "str | None", cwd: str) -> "tuple[str | None, str | None]":
     """The directory every reviewer of `session` starts in, and None; or None and the
     reason no directory is available. The project directory of `session` is offered first
-    and the driver's own directory `cwd` second; the spawner's own rule decides for each
-    whether a specialist may start there, so no directory is passed unchecked."""
+    and the driver's own directory `cwd` second, each once; the spawner's own rule decides
+    for each whether a specialist may start there, asked with the inputs the spawner's own
+    run has: the arguments the driver hands it name no session, and the session whose
+    project the spawner compares a directory with is the conversation that started the
+    driver, never the session under review."""
     spawner = _spawner_module()
     transcript = engine_session_binding.transcript_for_session(session)
     project = spawner._transcript_root(session, [transcript]) if transcript else None
+    launching = os.environ.get("CLAUDE_CODE_SESSION_ID")
     refused = []
-    for directory in (project, cwd):
+    for directory in dict.fromkeys((project, cwd)):
         if directory is None:
             refused.append(f"the project directory of session {session} is unknown")
         elif not os.path.isdir(directory):
             refused.append(f"{directory} does not exist")
         else:
-            reason = spawner.user_only_reason(directory, spawner.dispatched_venue(directory, session)[1], session)
+            reason = spawner.user_only_reason(directory, spawner.dispatched_venue(directory, None)[1], launching)
             if reason is None:
                 return directory, None
             refused.append(f"{directory}: {reason}")
