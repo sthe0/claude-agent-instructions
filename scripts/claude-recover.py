@@ -31,8 +31,9 @@ first four call the machine-local hooks ~/.config/claude/recover.d/<NN>-*.sh; th
 tmux window per session with `claude --resume`. A dry run prints the plan and calls the hooks
 with RECOVER_DRY_RUN=1; nothing of Core's own is executed. Restore never starts a tmux server
 and never touches the unit that owns it. That is a property of the plan builder, which emits
-only `new-window -d` commands for the sessions phase (see session_command()); tmux_run itself
-runs whatever argv it is given.
+only `new-window -d` commands for the sessions phase (see session_command()), each followed by a
+`rename-window` that pins the snapshot name (see pin_window_name()); tmux_run itself runs
+whatever argv it is given.
 
 Hook contract: env RECOVER_PHASE (disk-pre|mounts|compose|disk-post), RECOVER_DRY_RUN (0|1),
 RECOVER_PLAN (JSON of the plan; the mounts hook mounts exactly the entries with
@@ -673,7 +674,18 @@ def session_command(sess: dict, name: str, prompt: str | None, config: dict) -> 
     inner = " ".join(["env", *assigns, *(shlex.quote(a) for a in claude)])
     shell = f"{inner}; echo EXITED; sleep 3600"
     return [config["tmux_bin"], "new-window", "-d", "-t", f"{config['tmux_session']}:",
+            "-P", "-F", "#{window_id}",
             "-n", name, "-c", sess.get("cwd") or home_dir(), shell]
+
+
+def pin_window_name(window_id: str, name: str) -> tuple[int, str]:
+    """Keep the snapshot name on a reopened window. `-n` alone does not hold: a machine's
+    tmux.conf may turn automatic-rename back on in an after-new-window hook, and then the name
+    follows the pane title, which a resumed claude overwrites. rename-window turns
+    automatic-rename off for that one window."""
+    if not window_id.startswith("@"):
+        return 1, f"new-window printed no window id ({window_id!r})"
+    return tmux_run(["rename-window", "-t", window_id, name])
 
 
 def decide_sessions(snap_sessions: list[dict], alive: set[str], mounts: list[dict],
@@ -1033,6 +1045,10 @@ class Restorer:
                 sess["status"] = "done" if rc == 0 else "failed"
                 if rc:
                     sess["detail"] = tail_text(msg, 300)
+                else:
+                    prc, pmsg = pin_window_name(msg.splitlines()[-1] if msg else "", sess["name"])
+                    if prc:
+                        sess["detail"] = "window name not pinned: " + tail_text(pmsg, 200)
                 if i + 1 < len(pending):
                     time.sleep(min(pause, self.deadline.remaining()))
             self.log(f"session {sess['session_id']} ({sess['name']}) {sess['cwd']}: "

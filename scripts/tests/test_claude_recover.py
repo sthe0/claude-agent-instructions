@@ -512,6 +512,7 @@ case "$1" in
   list-panes) cat "$0.out" ;;
   has-session) [ -e "$0.session" ] ;;
   new-session|start-server|kill-server|kill-session) echo "forbidden: $1" >&2; exit 99 ;;
+  new-window) n=$(cat "$0.wid" 2>/dev/null || echo 0); echo $((n + 1)) > "$0.wid"; echo "@$((n + 1))" ;;
   *) exit 0 ;;
 esac
 """
@@ -807,11 +808,27 @@ def test_full_restore_mounts_then_opens_every_session(rw):
     assert len(new_windows(rw)) == 3
     sess = by(plan, "sessions", "session_id")["sess-aaa"]
     cmd = next(c for c in new_windows(rw) if "sess-aaa" in c)
-    assert "-d -t ccgram: -n work -c /home/u/proj" in cmd
+    assert "-d -t ccgram: -P -F #{window_id} -n work -c /home/u/proj" in cmd
     assert "claude --resume sess-aaa" in cmd and "CLAUDE_PERSONAL=1" in cmd
     assert "EXITED" in cmd and "SECRET" not in cmd and "--model" not in cmd
     assert sess["command"][:3] == [str(rw.tmux), "new-window", "-d"]
     assert_no_forbidden_calls(rw)
+
+
+def test_each_reopened_window_gets_its_snapshot_name_pinned(rw):
+    """claude retitles its pane and automatic-rename would follow it; rename-window on the id
+    that new-window printed keeps the snapshot name."""
+    rw.reboot()
+    plan = rw.plan()
+    calls = rw.calls()
+    renames = [c for c in calls if c.startswith("tmux rename-window")]
+    assert len(renames) == len(new_windows(rw)) == 3
+    for idx, c in enumerate(calls):
+        if c.startswith("tmux new-window"):
+            assert calls[idx + 1].startswith("tmux rename-window -t @")
+    names = {s["name"] for s in plan["sessions"]}
+    assert {c.split(" ", 4)[4] for c in renames} == names
+    assert not any("not pinned" in s.get("detail", "") for s in plan["sessions"])
 
 
 def test_phase_order_in_a_real_run(rw):
@@ -1137,7 +1154,7 @@ def test_low_memory_pauses_session_opening(rw):
 
 def test_new_window_failure_is_reported_and_fails_the_run(rw):
     rw.reboot()
-    body = FAKE_TMUX.replace("*) exit 0 ;;", "new-window) echo boom >&2; exit 1 ;;\n  *) exit 0 ;;")
+    body = FAKE_TMUX.replace("  new-window)", "  new-window) echo boom >&2; exit 1 ;;\n  new-window-unused)")
     rw.script(rw.tmux, body)
     res = rw.run("--format", "json", boot="boot-2")
     plan = json.loads(res.stdout)
@@ -1241,7 +1258,7 @@ def test_restore_talks_to_tmux_only_to_find_the_session_and_open_windows(rw):
     rw.plan()
     verbs = {c.split()[1] for c in rw.calls() if c.startswith("tmux ")}
     assert new_windows(rw)
-    assert verbs == {"has-session", "list-panes", "new-window"}
+    assert verbs == {"has-session", "list-panes", "new-window", "rename-window"}
 
 
 def test_hook_exit_nothing_to_do_does_not_retry_the_mounts_phase(rw):
