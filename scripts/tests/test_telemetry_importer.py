@@ -90,6 +90,28 @@ def test_second_import_adds_no_row(world):
     assert query("SELECT COUNT(*) FROM events WHERE provenance = 'imported'")[0][0] == snapshot
 
 
+def test_import_bounds_its_wal_with_checkpoint_runner(world, monkeypatch):
+    """WAL_AUTOCHECKPOINT_PAGES = 0 left the paced runner the record's only WAL-bounding mechanism:
+    an import that starts no runner balloons its WAL until the disk fills and batches fail."""
+    launches, stops = [], []
+
+    class RecordingRunner:
+        active = True
+
+        def start_if_active(self):
+            launches.append(1)
+
+        def stop(self):
+            stops.append(1)
+            return len(stops)
+
+    monkeypatch.setattr(store, "CheckpointRunner", RecordingRunner)
+    gate_lines(world)
+    report = world.run()
+    assert report["complete"] and report["errors"] == 0
+    assert launches == [1] and stops == [1]
+
+
 def test_imported_gate_rows_hold_r2_fields_and_back_reference_without_payload(world):
     [(offset, sha, _)] = world.add(world.gate, {**world.gate_line("R"), "payload": "SECRET", "blockers": ["x"]})
     world.run()
