@@ -7,6 +7,7 @@ is refused while its pointer essence passes."""
 from __future__ import annotations
 
 import hashlib
+import json
 import os
 from argparse import Namespace
 from pathlib import Path
@@ -23,9 +24,11 @@ from test_manifest_approve_gate import (
     _cover, _rendering, _to_plan_ready, armed_presentation, ns,
 )
 
+# The six plans used to set the cap in e4175c7c were measured with
+# scripts/measure-essence-shapes.py. The fixture retains their byte counts
+# and replaces the source names with labels after measurement.
 CAP_BASIS_PATH = Path(os.environ.get(
-    "AGENTCTL_CAP_BASIS",
-    "/home/the0/claude-agent-instructions-planview-redesign.inputs/cap-basis.json"))
+    "AGENTCTL_CAP_BASIS", Path(__file__).parent / "fixtures/presentation-cap-basis.json"))
 
 _PLAN = """\
 [meta]
@@ -58,7 +61,7 @@ output_artifacts = ["tests/test_mod.py"]
 
 
 def test_essence_cap_equals_measured_basis():
-    basis = __import__("json").loads(CAP_BASIS_PATH.read_text(encoding="utf-8"))
+    basis = json.loads(CAP_BASIS_PATH.read_text(encoding="utf-8"))
     assert PLAN_PRESENTATION_ESSENCE_CAP_BYTES == basis["chosen_cap"]
     assert basis["chosen_cap"] >= 2 * basis["max_bytes"]
     assert basis["chosen_cap"] % 4096 == 0
@@ -66,6 +69,9 @@ def test_essence_cap_equals_measured_basis():
     assert basis["plans"] and all(
         {"name", "bytes", "pointer_essence_bytes", "delta_essence_bytes"} == set(p)
         for p in basis["plans"])
+    largest = max(max(p["pointer_essence_bytes"], p["delta_essence_bytes"]) for p in basis["plans"])
+    assert basis["max_bytes"] == largest
+    assert basis["chosen_cap"] == ((2 * largest + 4095) // 4096) * 4096
 
 
 def test_full_kind_cap_unchanged_64k():

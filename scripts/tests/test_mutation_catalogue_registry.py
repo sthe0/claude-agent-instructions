@@ -157,6 +157,11 @@ def test_reaper_catalogue_tracks_evidence_resolution_without_cli_handlers(regist
     } <= subject.paths
 
 
+def test_presentation_catalogue_tracks_the_measured_cap(registry):
+    subject = next(s for s in registry.subjects if s.name == "presentation")
+    assert "scripts/tests/fixtures/presentation-cap-basis.json" in subject.paths
+
+
 def test_a_file_named_by_literal_path_joins_the_set_and_a_directory_does_not(tmp_path):
     (tmp_path / "scripts/tests").mkdir(parents=True)
     (tmp_path / "scripts/tests/data.txt").write_text("x")
