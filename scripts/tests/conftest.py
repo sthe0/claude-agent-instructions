@@ -1004,7 +1004,9 @@ def venued_fixtures_dir(tmp_path, tmp_path_factory):
     dst = tmp_path_factory.mktemp("venued-fixtures")
     for entry in src.iterdir():
         target = dst / entry.name
-        if entry.is_file() and entry.suffix == ".toml":
+        # A stat here is a traced dependency of this shared fixture. Non-TOML
+        # entries only need their names to make links, regardless of type.
+        if entry.suffix == ".toml" and entry.is_file():
             text = entry.read_text(encoding="utf-8")
             try:
                 is_plan = "meta" in tomllib.loads(text)
