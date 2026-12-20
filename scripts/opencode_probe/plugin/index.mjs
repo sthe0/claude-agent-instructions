@@ -38,7 +38,7 @@ function plain(value, depth = 0) {
   return out;
 }
 
-const log = (entry, t = Date.now()) => appendFileSync(LOG, JSON.stringify({ ...entry, t }) + "\n");
+const log = (entry) => appendFileSync(LOG, JSON.stringify({ ...entry, t: Date.now() }) + "\n");
 
 function serialized(value) {
   const seen = new WeakSet();

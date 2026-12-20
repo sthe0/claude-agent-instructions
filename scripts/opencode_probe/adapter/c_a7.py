@@ -12,8 +12,9 @@ unobserved when the session could not be driven or a row never ran.
 Beside the verdict, the evidence's ``observation`` places the turn-end hook in time against the turn's last text
 (``_observation``, ``_classify``), and the probe plugin's raw session reads (``PROBE_SESSION_READS``) land in full in
 ``A7-reads/`` of the run's record dir; ``digests`` and ``differs_from_d`` compare the reads at each moment with those
-after the turn (``_compared``), and ``early_hooks`` lists texts a tool or prompt hook ran ahead of. The stub holds its answer to the second step's request until the plugin's
-read between the steps returned. None of this enters the verdict.
+after the turn (``_compared``), and ``early_hooks`` lists texts a tool or prompt hook ran ahead of. The stub holds
+its answer to the second step's request until the plugin's read between the steps returned. None of this enters the
+verdict.
 """
 import json
 import time
