@@ -837,7 +837,8 @@ def _no_reported_order_exemption_by_default(request, monkeypatch):
     The modules that own the exemption opt out and set the state they exercise."""
     if request.module.__name__ in _OWNS_ORDER_AGREEMENT_EXEMPTION:
         return
-    from agentctl import cli_plan, gates
+    from agentctl import gates
+    from agentctl.state import SessionState
 
     # Arming itself must not follow the machine either: where the answer hook is wired (an
     # installed machine, the suite gate's sandbox home) every substantive session the suite
@@ -847,14 +848,14 @@ def _no_reported_order_exemption_by_default(request, monkeypatch):
     if request.module.__name__ != "test_ask_answer_record_hook":
         monkeypatch.setattr(gates, "answer_hook_registered", lambda: False)
 
-    arm = cli_plan._arm_order_agreement
+    # Patch the state write without importing command handlers into every test's cache key.
+    record = SessionState.record_order_arming
 
-    def arm_without_reported_exemption(state):
-        reason = arm(state)
+    def arm_without_reported_exemption(state, exemption):
+        record(state, exemption)
         state.order_agreement_exemption = ""
-        return reason
 
-    monkeypatch.setattr(cli_plan, "_arm_order_agreement", arm_without_reported_exemption)
+    monkeypatch.setattr(SessionState, "record_order_arming", arm_without_reported_exemption)
 
 
 @pytest.fixture(autouse=True)

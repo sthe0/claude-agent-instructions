@@ -515,16 +515,6 @@ def _required_exemption_line(state: SessionState) -> str:
     return f"[order-exempt: {reason}]"
 
 
-def _arm_order_agreement(state: SessionState) -> str:
-    """Set the arming fields at classify and return the exemption reason. Classify is the only
-    writer, and each substantive classify re-evaluates arming against the environment as it
-    stands then."""
-    reason = _order_agreement_exemption(state)
-    state.order_agreement_armed = not reason
-    state.order_agreement_exemption = reason
-    return reason
-
-
 def cmd_classify(args, *, store: StateStore, runner: Runner | None = None) -> Directive:
     state = _require(store, args.session)
     try:
@@ -612,7 +602,8 @@ def cmd_classify(args, *, store: StateStore, runner: Runner | None = None) -> Di
     exemption = ""
     if result.weight_class == WeightClass.SUBSTANTIVE.value:
         plugins.auto_activate_for(state)
-        exemption = _arm_order_agreement(state)
+        exemption = _order_agreement_exemption(state)
+        state.record_order_arming(exemption)
 
     store.save(state)
     d = Directive(True, state.node, action, detail, data={"reasons": result.reasons})

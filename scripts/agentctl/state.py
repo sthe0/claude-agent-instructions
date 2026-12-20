@@ -3378,6 +3378,11 @@ class SessionState:
 
     all_stages_passed = all_stages_settled  # legacy name; means "settled" (PASSED or SKIPPED)
 
+    def record_order_arming(self, exemption: str) -> None:
+        """Replace both fields together on each substantive classification."""
+        self.order_agreement_armed = not exemption
+        self.order_agreement_exemption = exemption
+
     def log(self, event: str, **fields) -> None:
         self.history.append({"event": event, **fields})
 

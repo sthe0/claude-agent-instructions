@@ -8,8 +8,9 @@ the loader's own code, and no stored result is ever reused.
 The check runs a child pytest on a copy of this repository's `scripts/` (the copy is made from the
 checkout this file sits in, so a base checkout is judged by its own code), with the real
 `scripts/tests/conftest.py` and the tracer switched on as the suite gate switches it on, over
-the catalogue registry fixture and three tests. A and B are unrelated to the
-scan. C loads a module that imports by a computed name.
+the catalogue registry fixture and four tests. A and B are unrelated to the
+scan. C loads a module that imports by a computed name. D imports the CLI,
+whose command handlers must stay out of the shared fixtures' dependency set.
 """
 from __future__ import annotations
 
@@ -28,6 +29,7 @@ DYN_MODULE = "import importlib\n\n\ndef load(name):\n    return importlib.import
 TEST_A = "from lib import catalogue_key\n\ndef test_a():\n    assert 1 + 1 == 2\n"
 TEST_B = "def test_b():\n    assert 'b'.upper() == 'B'\n"
 TEST_C = "import hygiene_dyn\n\n\ndef test_c():\n    assert hygiene_dyn.load('json').dumps([]) == '[]'\n"
+TEST_D = "from agentctl import cli\n\n\ndef test_d():\n    assert callable(cli.cmd_classify)\n"
 
 
 def _child_env(trace_dir: Path, root: Path) -> dict[str, str]:
@@ -66,13 +68,13 @@ def test_loaders_do_not_widen_unrelated_tests(tmp_path):
         "def named_tests(): return ['scripts/tests/hygiene_named.py::test_marker']\n")
     (tests / "hygiene_named.py").write_text("import registry_only_missing\ndef test_marker(): pass\n")
     (tests / "hygiene_dyn.py").write_text(DYN_MODULE)
-    for name, body in (("test_hygiene_a.py", TEST_A), ("test_hygiene_b.py", TEST_B), ("test_hygiene_c.py", TEST_C)):
-        (tests / name).write_text(body)
+    for label, body in zip("abcd", (TEST_A, TEST_B, TEST_C, TEST_D)):
+        (tests / f"test_hygiene_{label}.py").write_text(body)
     trace_dir = tmp_path / "trace"
     proc = subprocess.run(
         [sys.executable, "-m", "pytest", "-p", "no:cacheprovider", "-p", "no:xdist", "-q",
          f"tests/{registry}::test_every_entry_is_resolved_by_the_gate",
-         "tests/test_hygiene_a.py", "tests/test_hygiene_b.py", "tests/test_hygiene_c.py"],
+         "tests/test_hygiene_d.py", "tests/test_hygiene_a.py", "tests/test_hygiene_b.py", "tests/test_hygiene_c.py"],
         cwd=scripts, env=_child_env(trace_dir, root), capture_output=True, text=True, timeout=600)
     assert proc.returncode == 0, f"the child pytest failed:\n{proc.stdout[-2000:]}\n{proc.stderr[-1000:]}"
 
@@ -80,13 +82,16 @@ def test_loaders_do_not_widen_unrelated_tests(tmp_path):
     scan = _record_for(records, "test_every_entry_is_resolved_by_the_gate")
     marker = "scripts/tests/registry_only_missing.py"
     assert scan and scan["probes"].get(marker) == "absent"
-    a, b, c = (_record_for(records, f"test_{n}") for n in "abc")
-    assert a and b and c, f"no record for every test: {sorted(records)}"
+    a, b, c, d = (_record_for(records, f"test_{n}") for n in "abcd")
+    assert a and b and c and d, f"no record for every test: {sorted(records)}"
     own = {"scripts/tests/test_hygiene_a.py", "scripts/tests/conftest.py", "scripts/tests/spawner_launcher.py"}
     assert own <= set(a["files"]), f"the record of A is not a real trace: {sorted(a['files'])[:20]}"
     assert "dynamic-import" in c["always_rerun"], f"the record of C lacks its dynamic-import: {c['always_rerun']}"
+    commands = {"scripts/agentctl/cli.py", "scripts/agentctl/cli_plan.py", "scripts/agentctl/pane_title.py"}
+    assert commands <= set(d["files"]), "the CLI test must still invalidate when classify or pane titles change"
 
     widened = {
+        "A or B inherits CLI commands": sorted(commands.intersection(set(a["files"]) | set(b["files"]))),
         "A inherits unrelated registry probes": [marker] if marker in a["probes"] else [],
         "A lists a module of B or C": sorted(set(a["files"]) & {
             "scripts/tests/test_hygiene_b.py", "scripts/tests/test_hygiene_c.py", "scripts/tests/hygiene_dyn.py"}),
