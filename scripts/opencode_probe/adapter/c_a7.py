@@ -9,12 +9,13 @@ the transcript holds when they run: a ``PreToolUse`` row for the question tool (
 fail when a row ran and its transcript did not hold that text (the text arrived late or never);
 unobserved when the session could not be driven or a row never ran.
 
-Beside the verdict, the evidence's ``observation`` places the turn-end hook in time against the turn's last text
-(``_observation``, ``_classify``), and the probe plugin's raw session reads (``PROBE_SESSION_READS``) land in full in
-``A7-reads/`` of the run's record dir; ``digests`` and ``differs_from_d`` compare the reads at each moment with those
-after the turn (``_compared``), and ``early_hooks`` lists texts a tool or prompt hook ran ahead of. The stub holds
-its answer to the second step's request until the plugin's read between the steps returned. None of this enters the
-verdict.
+Beside the verdict, the evidence's ``source_forwarded`` is true when the gate log shows the shim's idle hook itself
+read the session and forwarded at least one text (an ``idle-source-read`` entry with ``ok`` and a nonzero
+``forwarded`` count) — the A7-fix stage's own fix, landing the turn's text before the subscription's own forward
+ever arrives. ``observation`` places the turn-end hook in time against the turn's last text (``_observation``,
+``_classify``); ``digests``/``differs_from_d``/``early_hooks`` are stage 22's investigative reads, now unpopulated
+since nothing drives the probe plugin's own session-read instrumentation (``PROBE_SESSION_READS``, no longer set).
+None of this enters the verdict.
 """
 import json
 import time
@@ -163,7 +164,7 @@ def run(ctx):
     reads = ctx.events_dir.parent / READS
     scenario = {**SCENARIO, "hold": {"call_id": HELD_CALL_ID, "signal_dir": str(reads), "bound_s": HOLD_BOUND_S}}
     with h.serve(scenario, label="serve", config=sa.gate_config(), files=files,
-                 env=sa.gate_env(ADAPTER_TEXT_MARK="{root}/" + MARK, PROBE_SESSION_READS=str(reads),
+                 env=sa.gate_env(ADAPTER_TEXT_MARK="{root}/" + MARK,
                                  PROBE_SERVE_OUT="{root}/serve.out")) as svc:
         root = svc.world.root
         created = svc.call("POST", "/api/session", {"model": {"providerID": "stub", "id": "m1"}})
@@ -182,17 +183,19 @@ def run(ctx):
         svc.wait_until(lambda: any(m.get("event") == "Stop" for m in _marks(root)), 30)
         svc.wait_until(lambda: (reads / "d.done").exists(), AFTER_TURN_WAIT_S, 0.1)
         marks, probe = _marks(root), svc.world.probe()
-        observation = _observation(probe, sa.parse_gate_log(
-            (root / "gates.log").read_text(encoding="utf-8") if (root / "gates.log").is_file() else ""),
-            svc.world.requests(), reply_sent_ms)
+        gates = sa.parse_gate_log(
+            (root / "gates.log").read_text(encoding="utf-8") if (root / "gates.log").is_file() else "")
+        observation = _observation(probe, gates, svc.world.requests(), reply_sent_ms)
         observation["class"] = _classify(observation)
         observation["early_hooks"] = _early_hooks(probe)
         observation.update(_compared(reads))
     question_ran, question_held = _held(marks, "PreToolUse", TEXT_BEFORE_QUESTION)
     idle_ran, idle_held = _held(marks, "Stop", TEXT_BEFORE_IDLE)
+    source_forwarded = any(e.get("at") == "idle-source-read" and e.get("ok") and (e.get("forwarded") or 0) >= 1
+                           for e in gates)
     evidence = {"reply_status": reply[0], "marks": marks, "question_row_ran": question_ran,
                 "text_before_question": question_held, "idle_row_ran": idle_ran, "text_before_idle": idle_held,
-                "observation": observation}
+                "source_forwarded": source_forwarded, "observation": observation}
     if not (question_ran and idle_ran):
         return runner.result(record.UNOBSERVED, evidence)
     return runner.result(record.PASS if question_held and idle_held else record.FAIL, evidence)
