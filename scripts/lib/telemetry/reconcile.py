@@ -20,6 +20,11 @@ check opens the live record read-only and compares the two per source kind of th
   `import.run` of the live record's own origin (an engine state file has no importer offset),
   `after_last_live_import`, the bound printed as `last_complete_live_import`; live history
   rows of the session that the current file no longer yields are `superseded_engine_state`.
+- retention carve-out: a below-offset scratch row the live record lacks whose event time lies
+  before the retention horizon (the run's now minus `telemetry-prune-retention-days`, the same
+  window `prune` deletes by, overridable by `--retention-days N`) is counted `retention_pruned`
+  and never failed — the live prune deleted it, so its absence is maintenance, not loss. A row
+  at or after the horizon, and a row with an empty time, keep the unchanged rule.
 
 The other consumers and tables (contours, sessions, causes, losses, judge_usage) are listed as
 not_reconciled. A manifest kind with zero checked rows fails unless it is in OFFSET_FREE_KINDS,
@@ -29,6 +34,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
 from lib.telemetry import importer, live, snapshot, store, sync, tokens
@@ -106,6 +112,16 @@ class _Records:
         self.scratch_origin, self.live_origin = store._read_origin(scratch), store._read_origin(live_conn)
         self._live_sessions = None
         self._last_live_import = _UNREAD
+        self.retention_horizon = None
+
+    def pruned_retention(self, scratch_id: str) -> bool:
+        """Whether the prune window, not the record's health, explains the live lack of this row:
+        its scratch event time lies before the retention horizon. An empty time never counts."""
+        if self.retention_horizon is None:
+            return False
+        row = self.scratch.execute("SELECT time FROM events WHERE event_id = ?", (scratch_id,)).fetchone()
+        moment = sync.parse_time(row[0]) if row else None
+        return moment is not None and moment < self.retention_horizon
 
     def session_is_live(self, session: str) -> bool:
         if self._live_sessions is None:
@@ -185,6 +201,8 @@ def _reconcile_lines(records: _Records, source: str, chunk: list, offset: int, o
             continue
         if _held_by_live_row(records, live_id, scratch_id):
             kind.count("held_by_live_row")
+        elif records.pruned_retention(scratch_id):
+            kind.count("retention_pruned")
         else:
             kind.miss({"source": source, "offset": position, "live_id": live_id})
 
@@ -240,6 +258,8 @@ def _reconcile_state(records: _Records, frozen: snapshot.Snapshot, kind: _Kind) 
                 kind.count("live_session_history")
             elif records.after_last_live_import(scratch_id):
                 kind.count("after_last_live_import")
+            elif records.pruned_retention(scratch_id):
+                kind.count("retention_pruned")
             else:
                 kind.checked += 1
                 kind.miss({"state": str(path), "session": session, "live_id": live_id})
@@ -249,18 +269,21 @@ def _reconcile_state(records: _Records, frozen: snapshot.Snapshot, kind: _Kind) 
         kind.count("superseded_engine_state", len(history_rows - set(current)))
 
 
-def check(scratch_path, sources_dir) -> "tuple[int, dict]":
+def check(scratch_path, sources_dir, retention_days=None) -> "tuple[int, dict]":
     """(exit code, report) of reconciling the scratch record built from `sources_dir`.
 
     The live side is the record `store.record_path()` names, so the scratch overrides
     (AGENTCTL_TELEMETRY_DB, AGENTCTL_TELEMETRY_SPOOL) must be unset for this run; a scratch record
     that is the live one (the same file, or a copy: both carry the live origin) is refused
-    (ReconcileInputError)."""
+    (ReconcileInputError). `retention_days` overrides the `telemetry-prune-retention-days`
+    window the carve-out reads by default."""
     try:
         frozen = snapshot.Snapshot(sources_dir)
         scratch = store.open_record_readonly(scratch_path)
         live_conn = store.open_record_readonly(store.record_path())
         records = _Records(scratch, live_conn)
+        days = importer.retention_days() if retention_days is None else retention_days
+        records.retention_horizon = datetime.now(timezone.utc) - timedelta(days=days)
     except (OSError, ValueError, KeyError, TypeError, store.sqlite3.Error) as err:
         raise ReconcileInputError(str(err)) from err
     if records.scratch_origin == records.live_origin:
@@ -285,5 +308,6 @@ def check(scratch_path, sources_dir) -> "tuple[int, dict]":
               "not_reconciled": list(NOT_RECONCILED), "live_offset_read": "import_offsets.byte_offset of the "
               "live record per (live source path, copy generation, consumer events | tokens)",
               "last_complete_live_import": bound.isoformat() if bound is not None else None,
+              "retention_horizon": records.retention_horizon.isoformat(),
               "reconciled": not failed}
     return (1 if failed else 0), report

@@ -276,4 +276,12 @@ MUTANTS = [
      "replacement": "    if False:\n",
      "tests": [_T + "test_check_reconcile_refuses_scratch_that_is_the_live_file",
                _T + "test_check_reconcile_refuses_scratch_that_is_a_copy_of_the_live_record"]},
+    {"name": "check_reconcile_fails_retention_pruned_rows", "file": _RECONCILE,
+     "anchor": "            kind.count(\"held_by_live_row\")\n        elif records.pruned_retention(scratch_id):\n",
+     "replacement": "            kind.count(\"held_by_live_row\")\n        elif False:\n",
+     "tests": [_T + "test_check_reconcile_counts_retention_pruned_rows"]},
+    {"name": "check_reconcile_excuses_row_after_horizon", "file": _RECONCILE,
+     "anchor": "        return moment is not None and moment < self.retention_horizon\n",
+     "replacement": "        return moment is not None\n",
+     "tests": [_T + "test_check_reconcile_still_fails_missing_row_after_horizon"]},
 ]

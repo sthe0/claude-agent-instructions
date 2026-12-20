@@ -574,9 +574,12 @@ def mutate(db: Path, sql: str, *args) -> int:
         conn.close()
 
 
-def reconcile_run(scratch: Path, out: Path) -> "tuple[int, dict]":
+WIDE_RETENTION_DAYS = 10000  # the horizon falls before every fixture time, so nothing is pruned
+
+
+def reconcile_run(scratch: Path, out: Path, days=None) -> "tuple[int, dict]":
     from lib.telemetry import reconcile
-    return reconcile.check(scratch, out)
+    return reconcile.check(scratch, out, retention_days=days)
 
 
 def imported_live(world, monkeypatch) -> "tuple[dict, Path, Path]":
@@ -605,7 +608,7 @@ def test_check_reconcile_fails_on_missing_live_row(world, monkeypatch, where):
     deleted = mutate(config_root.telemetry_db(), f"DELETE FROM events WHERE event_id = "
                                                  f"(SELECT event_id FROM events WHERE {where} LIMIT 1)")
     assert deleted == 1
-    code, result = reconcile_run(scratch, out)
+    code, result = reconcile_run(scratch, out, days=WIDE_RETENTION_DAYS)
     assert code == 1 and not result["reconciled"]
     assert sum(k["missing"] for k in result["kinds"].values()) == 1
 
@@ -628,6 +631,52 @@ def test_check_reconcile_counts_live_rows_missing_from_scratch(world, monkeypatc
     code, result = reconcile_run(scratch, out)
     assert code == 0, result
     assert result["kinds"]["ledger"]["counted"]["live_not_in_scratch"] == 1
+
+
+def test_check_reconcile_counts_retention_pruned_rows(world, monkeypatch):
+    """A below-offset row the live record pruned is maintenance, not loss: the default horizon
+    (now minus telemetry-prune-retention-days) falls after every at()-based fixture time, so the
+    deleted live row is counted retention_pruned and the run exits 0."""
+    _, out, scratch = imported_live(world, monkeypatch)
+    deleted = mutate(config_root.telemetry_db(), "DELETE FROM events WHERE event_id = "
+                                                 "(SELECT event_id FROM events WHERE kind = 'gate' LIMIT 1)")
+    assert deleted == 1
+    code, result = reconcile_run(scratch, out)
+    assert code == 0 and result["reconciled"], result
+    assert result["kinds"]["ledger"]["counted"]["retention_pruned"] == 1
+    assert result["kinds"]["ledger"]["missing"] == 0
+    assert result["retention_horizon"]
+
+
+def test_check_reconcile_still_fails_missing_row_after_horizon(world, monkeypatch):
+    sources(world)
+    recent = datetime.now(timezone.utc) - timedelta(minutes=5)
+    world.add(world.gate, {"ts": int(recent.timestamp() * 1000), "session": "R",
+                           "gate": "plan", "passed": True})
+    assert world.run(replay_all_spools=True)["rows_added"] > 0
+    out = take(world)
+    scratch = scratch_import(world, monkeypatch, out)
+    deleted = mutate(config_root.telemetry_db(), "DELETE FROM events WHERE event_id = "
+                                                 "(SELECT event_id FROM events WHERE kind = 'gate' "
+                                                 "ORDER BY time DESC LIMIT 1)")
+    assert deleted == 1
+    code, result = reconcile_run(scratch, out)
+    assert code == 1 and not result["reconciled"], result
+    ledger = result["kinds"]["ledger"]
+    assert ledger["missing"] == 1 and ledger["counted"].get("retention_pruned", 0) == 0
+
+
+def test_check_reconcile_never_prunes_an_empty_time_row(world, monkeypatch):
+    sources(world)
+    world.add(world.gate, {"session": "R", "gate": "plan", "passed": True})
+    assert world.run(replay_all_spools=True)["rows_added"] > 0
+    out = take(world)
+    scratch = scratch_import(world, monkeypatch, out)
+    deleted = mutate(config_root.telemetry_db(), "DELETE FROM events WHERE kind = 'gate' AND time = ''")
+    assert deleted == 1
+    code, result = reconcile_run(scratch, out)
+    assert code == 1, result
+    assert result["kinds"]["ledger"]["counted"].get("retention_pruned", 0) == 0
 
 
 def test_check_reconcile_engine_state_superseded_rows_counted(world, monkeypatch):
@@ -716,7 +765,7 @@ def reconcile_state_history_against_runs(world, monkeypatch, runs, entry_minutes
     if merged:
         mutate(config_root.telemetry_db(), "INSERT INTO merge_state (origin, taken_at) VALUES (?, ?)",
                "elsewhere", run_time(0))
-    return reconcile_run(scratch, out)
+    return reconcile_run(scratch, out, days=WIDE_RETENTION_DAYS)
 
 
 @pytest.mark.parametrize("runs, merged, entries, missing, forgiven, bound", [
