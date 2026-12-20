@@ -206,6 +206,33 @@ def test_a_running_child_holds_the_resolved_root_and_every_session_of_the_lineag
     assert world.judged() == {sid: css.LINEAGE_LIVE for sid in ("root", "mid", "leaf")}
 
 
+def test_parent_links_are_indexed_once_and_run_only_children_still_hold_the_root(world, monkeypatch):
+    world.entry("root")
+    world.session("linked", parent="ro.ot", runs=[run()])
+    world.entry("other", runs=[run(child="listed", ended=time.time())])
+    world.session("listed", runs=[run()])
+    world.entry("idle")
+    normalized = []
+    normalize = css.safe_session_id
+
+    def counted(sid):
+        normalized.append(sid)
+        return normalize(sid)
+
+    monkeypatch.setattr(css, "safe_session_id", counted)
+    assert world.judged() == {"root": css.LINEAGE_LIVE, "other": css.LINEAGE_LIVE, "idle": "remove"}
+    assert normalized.count("ro.ot") == 1
+
+
+def test_remove_sees_a_new_child_link_even_when_reusing_the_scan_context(world):
+    target = world.entry("root")
+    ctx = world.ctx()
+    assert world.judged(ctx) == {"root": "remove"}
+    world.session("new", parent="root", runs=[run()])
+    assert css.LINEAGE_LIVE in refusal(target, ctx)
+    assert target.exists()
+
+
 def test_a_live_run_of_an_ancestor_holds_the_descendants_entries(world):
     world.session("root", runs=[run(child="mid")])
     world.session("mid", node="EXECUTING", parent="root")

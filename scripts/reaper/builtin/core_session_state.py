@@ -45,6 +45,7 @@ still measure them.
 from __future__ import annotations
 
 import dataclasses
+import functools
 import json
 import os
 import re
@@ -110,6 +111,17 @@ class World:
     retention_problem: "str | None"
     sweep: liveness.HolderSweep
     mounts: "frozenset[str] | None"
+
+    @functools.cached_property
+    def children_by_parent(self) -> dict[str, list[str]]:
+        """Index reverse links once per state snapshot. Each removal builds a fresh World."""
+        children: dict[str, list[str]] = {}
+        for sid, state in self.states.items():
+            link = state.get("parent_link") if state is not None else None
+            parent = link.get("parent_session") if isinstance(link, dict) else None
+            if isinstance(parent, str):
+                children.setdefault(safe_session_id(parent), []).append(sid)
+        return children
 
 
 def _evidence_root() -> "str | None":
@@ -192,14 +204,9 @@ def _parent_of(data: dict) -> "tuple[str | None, bool]":
     return safe_session_id(parent), True
 
 
-def _children_of(member: str, data: dict, states: "dict[str, dict | None]") -> "tuple[set[str], bool]":
+def _children_of(member: str, data: dict, world: World) -> "tuple[set[str], bool]":
     """``(sessions spawned by member, well formed)``: by `parent_link` in any state and by the member's own runs."""
-    found = {
-        sid for sid, other in states.items()
-        if other is not None and isinstance(other.get("parent_link"), dict)
-        and isinstance(other["parent_link"].get("parent_session"), str)
-        and safe_session_id(other["parent_link"]["parent_session"]) == member
-    }
+    found = set(world.children_by_parent.get(member, ()))
     runs = data.get("effort_child_runs")
     if runs is None:
         return found, True
@@ -243,7 +250,7 @@ def _lineage(entry: str, world: World) -> Lineage:
             tree.unreadable = f"{member}: state unreadable"
             return tree
         tree.members.add(member)
-        kids, well_formed = _children_of(member, data, world.states)
+        kids, well_formed = _children_of(member, data, world)
         if not well_formed:
             tree.unreadable = f"{member}: malformed effort_child_runs"
             return tree
