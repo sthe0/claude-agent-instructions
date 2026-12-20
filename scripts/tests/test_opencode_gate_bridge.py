@@ -1852,6 +1852,18 @@ def test_shim_awaits_text_forward_before_verdict(tmp_path):
     assert "bridge-error" not in kinds and "forward-error" not in kinds
 
 
+def test_shim_idle_entry_carries_a_stamp(tmp_path):
+    before_ms = time.time() * 1000
+    steps = [{"hook": "session.experimental.idle", "input": {"sessionID": "ses_x", "background": []}}]
+    result = _shim(tmp_path, steps)
+    assert [s["threw"] for s in result["results"]] == [None]
+    entries = [e for e in _gate_log(tmp_path) if e.get("at") == "idle-entry"]
+    assert len(entries) == 1
+    assert entries[0]["sessionID"] == "ses_x"
+    stamp = entries[0]["t"]
+    assert isinstance(stamp, (int, float)) and stamp >= before_ms - 1000
+
+
 def _decided_step(tmp_path, decided):
     if decided == "PreToolUse":
         return {"hook": "tool.execute.before", "input": {"tool": "read", "id": "c1", "sessionID": "ses_x",

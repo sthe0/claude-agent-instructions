@@ -481,6 +481,7 @@ function install(ctx, failures) {
   });
 
   ctx.session.hook("experimental.idle", async (input) => {
+    log({ at: "idle-entry", sessionID: input.sessionID, t: Date.now() });
     const held = idle.get(input.sessionID) || 0;
     const answer = await asked("experimental.idle", input, await directory(input));
     if (answer.failed) {
