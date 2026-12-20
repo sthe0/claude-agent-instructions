@@ -45,10 +45,11 @@ def stamp_new_history(state: SessionState, now: dt.datetime | None = None) -> No
 
 
 class ClosedChildSave(Exception):
-    """A save of a session whose record on disk is already closed: a closed child is
-    never saved again, so its closure record stays the last word on the session. The
-    record is read again from disk because a state held in memory may have been built
-    before its session was closed, and then neither of its two nodes says so."""
+    """A save of a state at node CLOSED whose record on disk is closed too: no command
+    saves a closed child again, so its closure record stays the last word on the session.
+    The record on disk is read because the state in memory can be older than it. A state
+    at any other node is saved as before: `reset --force` builds a new state over a
+    closed record, and a state read before the closure and saved after it is not caught."""
 
     def __init__(self, state: SessionState):
         super().__init__(
