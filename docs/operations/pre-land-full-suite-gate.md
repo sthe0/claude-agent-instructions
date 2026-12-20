@@ -195,6 +195,12 @@ Within one write transaction, consecutive identical dependency lists share
 their serialized and compressed bytes. Each test keeps its own key and result.
 Collection, dependency checks and the age limits for catalogue results still apply.
 
+In a traced full run, the reuse plugin schedules remaining cases marked
+`core_trace_first` before the other tests. This lets the agreement mutation
+checks run before unrelated reads accumulate in each worker. The tracer still
+records every dependency. Any unexplained read or external command prevents
+reuse. Selected runs, explicit filters and seeded shuffles keep their order.
+
 Isolated checks inherit the executable search path, user name, time zone and
 locale. The cache key includes a digest of those inputs and the interpreter
 path. For a virtual environment with matching local `python` and `python3`

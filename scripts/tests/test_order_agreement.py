@@ -1390,6 +1390,7 @@ def test_the_killer_table_names_every_agreement_mutant():
     assert set(_KILLERS) <= set(MUTANTS)
 
 
+@pytest.mark.core_trace_first
 @pytest.mark.skipif(bool(os.environ.get(ENV)), reason="the file is already running under a mutant")
 @pytest.mark.parametrize("mutant", sorted(_KILLERS))
 def test_agreement_mutant_is_killed(mutant):

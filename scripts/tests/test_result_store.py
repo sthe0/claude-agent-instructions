@@ -709,6 +709,38 @@ def test_suite_env_forwards_only_the_opt_in_extra_pythonpath(tmp_path):
 
 # ── the plugin ────────────────────────────────────────────────────────────
 
+@pytest.mark.parametrize("mode", ["full", "untraced", "selected", "explicit", "shuffle", "keyword", "marker"])
+def test_only_a_traced_full_suite_runs_marked_cases_first_without_changing_coverage(tmp_path, monkeypatch, mode):
+    from types import SimpleNamespace
+
+    import result_reuse_plugin as plugin
+
+    ids = tmp_path / "ids"
+    ids.write_text("cached\nremoved\n")
+    monkeypatch.setenv(plugin.IDS_ENV, str(ids))
+    monkeypatch.setenv(plugin.OUT_ENV, str(tmp_path / "out"))
+    monkeypatch.setenv("CORE_DEP_TRACER", "0" if mode == "untraced" else "1")
+    monkeypatch.setenv("CORE_RESULT_REUSE_SELECTED", "1" if mode == "selected" else "0")
+    options = {"shuffle": {"--core-shuffle-seed": 0}, "keyword": {"keyword": "a"},
+               "marker": {"markexpr": "not slow"}}.get(mode, {})
+    dropped = []
+    config = SimpleNamespace(args=["scripts/tests/test_a.py"] if mode == "explicit" else ["scripts/tests"],
+                             getoption=options.get,
+                             hook=SimpleNamespace(pytest_deselected=lambda items: dropped.extend(items)))
+
+    def item(name, early=False):
+        mark = pytest.mark.core_trace_first.mark if early else None
+        return SimpleNamespace(nodeid=name, iter_markers=lambda: [mark] if mark else [],
+                               get_closest_marker=lambda key: mark if key == "core_trace_first" else None)
+
+    items = [item("a"), item("one", True), item("cached", True), item("b"), item("two", True)]
+    plugin.pytest_collection_modifyitems(config, items)
+    expected = ["one", "two", "a", "b"] if mode == "full" else ["a", "one", "b", "two"]
+    assert [i.nodeid for i in items] == expected
+    assert [i.nodeid for i in dropped] == ["cached"]
+    assert (tmp_path / f"out.{os.getpid()}").read_text() == "cached\n"
+
+
 def test_plugin_leaves_out_the_named_tests_and_writes_the_ones_it_left_out(tmp_path):
     (tmp_path / "test_x.py").write_text("def test_a(): pass\n\ndef test_b(): assert False\n")
     ids = tmp_path / "ids.txt"

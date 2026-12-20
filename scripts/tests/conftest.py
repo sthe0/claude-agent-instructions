@@ -124,6 +124,12 @@ def pytest_addhooks(pluginmanager):
     dep_tracer.register(pluginmanager)
 
 
+@pytest.hookimpl(specname="pytest_configure")
+def pytest_register_trace_first(config):
+    config.addinivalue_line(
+        "markers", "core_trace_first: run early in a traced full suite to limit unrelated worker reads")
+
+
 @pytest.hookimpl(specname="pytest_collection_modifyitems")
 def pytest_drop_arc_canary_unless_requested(config, items):
     """The arc launcher canary runs only under ARC_CANARY_RUN=1, even when its file is named
