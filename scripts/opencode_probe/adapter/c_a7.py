@@ -31,10 +31,7 @@ TEXT_BEFORE_QUESTION = "a7-said-before-the-question"
 TEXT_BEFORE_IDLE = "a7-said-before-the-turn-end"
 MARK = "text-mark.jsonl"
 READS = "A7-reads"
-HELD_CALL_ID = "call_m1_0_0"
 PROMPT_TIMEOUT_S = 180.0
-HOLD_BOUND_S = 60
-AFTER_TURN_WAIT_S = 30
 SCENARIO = {"models": {"m1": [{"text": TEXT_BEFORE_QUESTION,
                                "tool_calls": [{"name": "question", "arguments": c_p5.QUESTION}]},
                               {"text": TEXT_BEFORE_IDLE}]}}
@@ -162,8 +159,7 @@ def run(ctx):
         {"event": "Stop", "script": str(sa.TEXT_PROBE), "timeout_s": 10}])
     files = {**sa.gate_files(inert=ctx.inert), "extra-rows.toml": rows}
     reads = ctx.events_dir.parent / READS
-    scenario = {**SCENARIO, "hold": {"call_id": HELD_CALL_ID, "signal_dir": str(reads), "bound_s": HOLD_BOUND_S}}
-    with h.serve(scenario, label="serve", config=sa.gate_config(), files=files,
+    with h.serve(SCENARIO, label="serve", config=sa.gate_config(), files=files,
                  env=sa.gate_env(ADAPTER_TEXT_MARK="{root}/" + MARK,
                                  PROBE_SERVE_OUT="{root}/serve.out")) as svc:
         root = svc.world.root
@@ -181,7 +177,6 @@ def run(ctx):
         reply_sent_ms = time.time() * 1000
         reply = svc.call("POST", f"/api/session/{session}/form/{form['id']}/reply", {"answer": answer})
         svc.wait_until(lambda: any(m.get("event") == "Stop" for m in _marks(root)), 30)
-        svc.wait_until(lambda: (reads / "d.done").exists(), AFTER_TURN_WAIT_S, 0.1)
         marks, probe = _marks(root), svc.world.probe()
         gates = sa.parse_gate_log(
             (root / "gates.log").read_text(encoding="utf-8") if (root / "gates.log").is_file() else "")
