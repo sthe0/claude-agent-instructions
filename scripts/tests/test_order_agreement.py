@@ -45,7 +45,7 @@ from types import SimpleNamespace
 
 import pytest
 
-from agentctl import answer_ledger, checkrun, cli, delivery, delivery_channel, gates, runtime_host
+from agentctl import answer_ledger, checkrun, cli, delivery, delivery_channel, gates, grounding, runtime_host
 from agentctl.state import (
     CHALLENGE_DISMISSED,
     CONCERN_OPEN,
@@ -67,6 +67,8 @@ from agentctl.store import FileStateStore
 from conftest import declare_venue
 from lib import config_root, hook_wiring, opencode_events
 from order_agreement_mutants import ENV, MUTANTS, apply_active_mutant
+from order_agreement_mutation_control import KILLERS as _KILLERS
+from plan_site_fixture import GROUNDED_SOURCE
 from test_meta_order import _COVERAGE, _FINAL_CHECK, _PLAN
 from test_order_phase import (
     RENDERING, _LINES, _delivered_transcript, _draft, _present, _review, _submit, run_hook,
@@ -138,7 +140,20 @@ def home(tmp_path, monkeypatch):
     monkeypatch.setenv("CLAUDE_CONFIG_DIR", str(tmp_path))
     monkeypatch.delenv("CLAUDE_AGENT_HOME", raising=False)
     monkeypatch.delenv("AGENT_RECURSION_DEPTH", raising=False)
+    # _PLAN cites one real regularity. Exercise the normal reader and resolver
+    # with that source without depending on every unrelated global leaf.
+    leaves = tmp_path / "leaves"
+    rel = Path("regularities") / (GROUNDED_SOURCE.removeprefix("regularity:") + ".md")
+    (leaves / rel).parent.mkdir(parents=True)
+    (leaves / rel).write_bytes((grounding.engine_leaves_root() / rel).read_bytes())
+    monkeypatch.setattr(grounding, "engine_leaves_root", lambda: leaves)
     return tmp_path
+
+
+def test_sample_plan_source_resolves_in_the_agreement_fixture(home):
+    corpus = grounding.load_ground_corpus(grounding.engine_leaves_root())
+    assert len(corpus.items) == 1
+    assert grounding.source_problems(GROUNDED_SOURCE, corpus) == []
 
 
 @pytest.fixture
@@ -1357,24 +1372,6 @@ def test_non_test_sources_never_read_the_mutant_variable():
 
 
 # --- the negative control: each planted defect is caught ---------------------------------
-
-_KILLERS = {
-    "agree_without_ask": "test_order_agree_refuses_without_a_recorded_answer",
-    "divergence_ignored": "test_submit_plan_refuses_a_diverging_understanding",
-    "challenge_not_recorded": "test_blocking_understanding_concern_is_recorded_as_a_challenge",
-    "understanding_routes_order_token": "test_a_challenged_understanding_concern_does_not_hold_the_plan_review",
-    "reraise_unmatched": "test_a_reraise_of_an_open_challenge_opens_nothing",
-    "explicit_host_arms": "test_classify_does_not_arm_on_an_explicit_host_flag",
-    "depth_flag_exempts": "test_classify_arms_despite_a_recursion_depth_flag",
-    "headless_channel_ignored": "test_classify_exempts_with_a_reason",
-    "exemption_report_unchecked": "test_essence_of_an_exempt_root_refuses_without_the_exemption_line",
-    "exemption_asks_children": "test_essence_of_a_linked_child_needs_no_exemption_line",
-    "exemption_over_asks": "test_essence_of_an_armed_root_needs_no_exemption_line",
-    "challenge_token_marker_blind": "test_a_marked_understanding_concern_opens_a_challenge",
-    "challenge_after_downgrade":
-        "test_a_post_pass_understanding_concern_opens_a_challenge_that_blocks_the_gate",
-}
-
 
 def _kill(mutant: str) -> None:
     assert mutant in MUTANTS, f"{mutant} is not in the mutant table"

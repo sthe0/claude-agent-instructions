@@ -162,6 +162,21 @@ def test_presentation_catalogue_tracks_the_measured_cap(registry):
     assert "scripts/tests/fixtures/presentation-cap-basis.json" in subject.paths
 
 
+def test_agreement_catalogue_covers_the_sample_source_and_refuses_opaque_children(registry):
+    from order_agreement_mutation_control import KILLERS
+    from plan_site_fixture import GROUNDED_SOURCE
+
+    subject = registry.find("scripts/tests/test_order_agreement.py::test_agreement_mutant_is_killed[explicit_host_arms]")
+    assert subject.name == "order-agreement"
+    assert {node.partition("::")[2] for node in subject.named} == set(KILLERS.values())
+    source = "memory-global/leaves/regularities/" + GROUNDED_SOURCE.split(":")[1] + ".md"
+    assert {source, "scripts/tests/order_agreement_mutants.py", "scripts/tests/plan_site_fixture.py"} <= subject.paths
+    trace = dict(files={source: "digest"}, listings={"scripts/tests": "digest"}, always_rerun=["repo-wide-listing"])
+    assert subject.permits_trace(trace)
+    assert not subject.permits_trace(dict(trace, files={"memory-global/leaves/unrelated.md": "digest"}))
+    assert not subject.permits_trace(dict(trace, always_rerun=["repo-wide-listing", "non-python-subprocess"]))
+
+
 def test_a_file_named_by_literal_path_joins_the_set_and_a_directory_does_not(tmp_path):
     (tmp_path / "scripts/tests").mkdir(parents=True)
     (tmp_path / "scripts/tests/data.txt").write_text("x")

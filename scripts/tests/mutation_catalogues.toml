@@ -64,6 +64,15 @@ inputs = ["scripts/tests/conftest.py", "scripts/tests/slow_tests.toml", "config.
           "scripts/tests/dep_tracer_site/sitecustomize.py", "permissions/global.json"]
 
 [[catalogue]]
+name = "order-agreement"
+module = "scripts/tests/order_agreement_mutation_control.py"
+tests = ["scripts/tests/test_order_agreement.py::test_agreement_mutant_is_killed"]
+inputs = ["scripts/tests/conftest.py", "scripts/tests/slow_tests.toml", "config.md",
+          "scripts/tests/dep_tracer_site/sitecustomize.py", "scripts/tests/order_agreement_mutants.py",
+          "memory-global/leaves/regularities/a-controls-defects-surface-only-when-it-is-executed.md",
+          "permissions/global.json"]
+
+[[catalogue]]
 name = "dashboard-model"
 module = "scripts/tests/plan_dashboard_mutations.py"
 tests = ["scripts/tests/test_plan_dashboard_mutation_catalogue.py::test_a_mutation_turns_a_model_test_red"]
