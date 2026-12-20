@@ -18,7 +18,7 @@ from types import SimpleNamespace
 
 import pytest
 
-from agentctl import cli, gates
+from agentctl import cli, gates, log_paths
 from agentctl.dispatch import RunResult
 from agentctl.plan import PlanError, load_plan
 from agentctl.stage_norm import StageNorm
@@ -975,7 +975,7 @@ def test_child_subplan_verifies_and_resolves_with_a_parent_obligation_open(
 
 def test_verify_final_refusal_is_logged_as_a_gate(store, plans, norms, tmp_path, monkeypatch):
     gate_log = tmp_path / "gates.jsonl"
-    patch_cli_name(monkeypatch, "GATE_LOG", gate_log)
+    monkeypatch.setattr(log_paths, "GATE_LOG", gate_log)
     f = _norm_file(norms)
     _start(store, "d2", plans("base"))
     _pass(store, "d2", 1)

@@ -380,9 +380,9 @@ def config_root_check_armed(monkeypatch):
 def _isolate_task_quality_ledger(tmp_path, monkeypatch):
     """The scorecard aggregates the real ledger into degradation flags, so a
     test resolve must never append to it."""
-    from agentctl import cli_final
+    from agentctl import log_paths
     log = tmp_path / "task-quality.jsonl"
-    monkeypatch.setattr(cli_final, "TASK_QUALITY_LOG", log)
+    monkeypatch.setattr(log_paths, "TASK_QUALITY_LOG", log)
 
 
 def patch_cli_name(monkeypatch, name, value):
@@ -398,12 +398,11 @@ def patch_cli_name(monkeypatch, name, value):
 @pytest.fixture(autouse=True)
 def _isolate_gate_log(tmp_path, monkeypatch):
     """policy-scorecard reads the gate log as production telemetry, so no test may append
-    to the real one. The env var reaches subprocesses; GATE_LOG is bound at import in
-    cli_common, which reads it."""
-    from agentctl import cli_common
+    to the real one. The environment variable also reaches subprocesses."""
+    from agentctl import log_paths
     log = tmp_path / "gate-log.jsonl"
     monkeypatch.setenv("AGENTCTL_GATE_LOG", str(log))
-    monkeypatch.setattr(cli_common, "GATE_LOG", log)
+    monkeypatch.setattr(log_paths, "GATE_LOG", log)
 
 
 @pytest.fixture(autouse=True)

@@ -222,20 +222,20 @@ def test_exempt_set_judges_edited_passed_principle(store, world):
 
 
 def test_exempt_set_same_at_review_and_submission(store, world, monkeypatch):
-    from agentctl import cli_common
+    from agentctl import grounding
 
     plan = _plan(world, statement1=f"Cache it {BAD}")
     _approved(store, plan)
     _finish_stage_1(store)
     state = store.load("gn")
     callers = []
-    real = cli_common._grounding_exempt_stages
+    real = grounding.exempt_stages
 
     def spy(*a, **kw):
         callers.append(_stack_names())
         return real(*a, **kw)
 
-    monkeypatch.setattr(cli_common, "_grounding_exempt_stages", spy)
+    monkeypatch.setattr(grounding, "exempt_stages", spy)
 
     at_submission = _problems(plan, Judge(), state=state, baseline=_doc(plan))
     at_review = _review(store, plan, Judge())

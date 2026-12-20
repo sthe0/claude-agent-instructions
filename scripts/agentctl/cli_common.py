@@ -35,6 +35,7 @@ from . import (
     grants as _grants,
     grounding,
     grounding_gate,
+    log_paths,
     mandate_store,
     norm_handoff,
     order_approvals,
@@ -53,6 +54,7 @@ from . import config as agentctl_config
 from .config import Thresholds
 from .directive import Directive, DIRECTIVE_ESCALATE_TO_USER
 from .dispatch import Runner, subprocess_runner
+from .grounding import corpus_inputs as _grounding_inputs, exempt_stages as _grounding_exempt_stages
 from .machine import transition
 from .render import render_plan_generalizations
 from .plan import (
@@ -100,9 +102,6 @@ from .store import FileStateStore, StateStore, safe_session_id as _safe_session_
 
 
 REPO_ROOT = Path(__file__).resolve().parent.parent.parent
-
-
-GATE_LOG = config_root.agentctl_gate_log()
 
 
 _VALID_QUALITY_RATINGS = (1, 2, 3, 4, 5)
@@ -2043,33 +2042,6 @@ def _frozen_edge_stages(state: SessionState, baseline, new) -> frozenset[int]:
                      and s.supplies == old[s.index])
 
 
-def _grounding_exempt_stages(state: SessionState, baseline, new) -> frozenset[int]:
-    """PASSED stages whose `[stage.principle]` `new` leaves as `baseline` had it: finished
-    work is not re-judged, an edited principle is. With no baseline every PASSED stage is
-    exempt; with no state none is."""
-    if state is None:
-        return frozenset()
-    passed = {s.index for s in state.stages
-              if s.outcome.status == StageStatus.PASSED.value}
-    if baseline is None:
-        return frozenset(passed)
-    old = {s.index: s.principle for s in baseline.stages}
-    return frozenset(s.index for s in new.stages
-                     if s.index in passed and s.index in old and s.principle == old[s.index])
-
-
-def _grounding_inputs(doc) -> dict:
-    meta = doc.meta
-    project = Path(meta.repo_root) / ".claude" / "agent-memory" if meta.repo_root else None
-    staged = Path(meta.delivery_worktree) / "memory-global" / "leaves" if meta.delivery_worktree else None
-    return {
-        "global_leaves": grounding.engine_leaves_root(),
-        "project_root": project if project is not None and project.is_dir() else None,
-        "staged_leaves": staged if staged is not None and staged.is_dir() else None,
-        "task_id": meta.task_id or None,
-    }
-
-
 def _generalizations_block(doc, locale: str = "en") -> str:
     corpus = grounding.load_ground_corpus(**_grounding_inputs(doc))
     return render_plan_generalizations(doc, corpus, locale)
@@ -2347,9 +2319,8 @@ def _log_gate(state: SessionState, gate: str, blockers: list[str], *, passed: bo
     """Append one {ts, session, node, gate, blockers, passed} line to GATE_LOG.
 
     Fail-open: any I/O error is swallowed so telemetry never blocks a gate
-    transition. Mirrors cost.py's tolerant append-only JSONL-ledger idiom. Reads
-    GATE_LOG as a module global (not a captured default) so tests can monkeypatch
-    cli.GATE_LOG and have this pick it up on the next call.
+    transition. Mirrors cost.py's tolerant append-only JSONL-ledger idiom.
+    Read log_paths.GATE_LOG on each call so a fixture can redirect the next write.
 
     Each call writes one line whether the gate passed or refused: escalation_orphans,
     frozen_stage and renorm_final are called on every evaluation too, so a gate's
@@ -2377,7 +2348,7 @@ def _log_gate(state: SessionState, gate: str, blockers: list[str], *, passed: bo
         "blockers": list(blockers),
         "passed": passed,
     }
-    backref = _append_jsonl(GATE_LOG, row)
+    backref = _append_jsonl(log_paths.GATE_LOG, row)
     try:
         live.emit_event(state.session_id, "gate", f"gate:{gate}", {
             "session": state.session_id, "verb": live.current_verb(), "gate": gate,

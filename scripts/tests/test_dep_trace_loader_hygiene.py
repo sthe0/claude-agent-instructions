@@ -68,13 +68,14 @@ def test_loaders_do_not_widen_unrelated_tests(tmp_path):
         "def named_tests(): return ['scripts/tests/hygiene_named.py::test_marker']\n")
     (tests / "hygiene_named.py").write_text("import registry_only_missing\ndef test_marker(): pass\n")
     (tests / "hygiene_dyn.py").write_text(DYN_MODULE)
-    for label, body in zip("abcd", (TEST_A, TEST_B, TEST_C, TEST_D)):
+    cases = {"d": TEST_D, "a": TEST_A, "b": TEST_B, "c": TEST_C}
+    for label, body in cases.items():
         (tests / f"test_hygiene_{label}.py").write_text(body)
     trace_dir = tmp_path / "trace"
     proc = subprocess.run(
         [sys.executable, "-m", "pytest", "-p", "no:cacheprovider", "-p", "no:xdist", "-q",
          f"tests/{registry}::test_every_entry_is_resolved_by_the_gate",
-         "tests/test_hygiene_d.py", "tests/test_hygiene_a.py", "tests/test_hygiene_b.py", "tests/test_hygiene_c.py"],
+         *(f"tests/test_hygiene_{label}.py" for label in cases)],
         cwd=scripts, env=_child_env(trace_dir, root), capture_output=True, text=True, timeout=600)
     assert proc.returncode == 0, f"the child pytest failed:\n{proc.stdout[-2000:]}\n{proc.stderr[-1000:]}"
 
@@ -86,9 +87,14 @@ def test_loaders_do_not_widen_unrelated_tests(tmp_path):
     assert a and b and c and d, f"no record for every test: {sorted(records)}"
     own = {"scripts/tests/test_hygiene_a.py", "scripts/tests/conftest.py", "scripts/tests/spawner_launcher.py"}
     assert own <= set(a["files"]), f"the record of A is not a real trace: {sorted(a['files'])[:20]}"
+    shared = {"scripts/agentctl/state.py", "scripts/agentctl/log_paths.py"}
+    assert shared <= set(a["files"]) & set(b["files"]), "changes to shared fixture inputs must invalidate both tests"
     assert "dynamic-import" in c["always_rerun"], f"the record of C lacks its dynamic-import: {c['always_rerun']}"
-    commands = {"scripts/agentctl/cli.py", "scripts/agentctl/cli_plan.py", "scripts/agentctl/pane_title.py"}
-    assert commands <= set(d["files"]), "the CLI test must still invalidate when classify or pane titles change"
+    commands = {
+        "scripts/agentctl/cli.py", "scripts/agentctl/cli_plan.py", "scripts/agentctl/pane_title.py",
+        "scripts/agentctl/cli_final.py", "scripts/agentctl/cli_common.py",
+    }
+    assert commands <= set(d["files"]), "changes to command handlers must invalidate the CLI test"
 
     widened = {
         "A or B inherits CLI commands": sorted(commands.intersection(set(a["files"]) | set(b["files"]))),
