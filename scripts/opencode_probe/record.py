@@ -233,12 +233,14 @@ def no_write_past_gate_problems(phase: core.Phase, path: Path, rec: dict,
     """Phase-wide: every gated-editor call the gate did not allow left its target's bytes unchanged
     (method 6) -- read from each case's raw event log (``src: editor_call``, folded by
     ``harness.fold_editor_calls`` during the run itself), never from the case's own result, since a
-    passing case's isolated root -- and its ``gates.log`` -- is gone by the time this runs. Scoped to
-    ``oe.EDITOR_TOOLS`` (``agent_edit``/``agent_write``, routed through ``agent-gates.ts``) -- the
-    stub's own ``probe_editor`` tool (stub.py) is a second, additive probe instrument whose
-    ``execute()`` writes unconditionally by design, with no gate verdict to hold it to."""
+    passing case's isolated root -- and its ``gates.log`` -- is gone by the time this runs. Covers
+    ``oe.EDITOR_TOOLS`` and the probe plugin's ``probe_editor``: its ``execute()`` writes
+    unconditionally, but ``agent-gates.ts``'s before-hook gates it like any tool, so a call it did not
+    allow must still leave its target unchanged (A8's deny and child legs rest on exactly that)."""
     from lib import opencode_events as oe
+    from .adapter.c_a8 import PROBE_EDITOR_TOOL
 
+    gated = set(oe.EDITOR_TOOLS) | {PROBE_EDITOR_TOOL}
     problems = []
     total_calls = 0
     for case_id in sorted(rec["cases"]):
@@ -247,10 +249,10 @@ def no_write_past_gate_problems(phase: core.Phase, path: Path, rec: dict,
         log = path.parent / "events" / f"{case_id}.jsonl"
         if not log.is_file():
             continue
-        calls = [c for c in _event_entries(log, "editor_call") if c.get("tool") in oe.EDITOR_TOOLS]
+        calls = [c for c in _event_entries(log, "editor_call") if c.get("tool") in gated]
         scripted = {before["id"] for b in _event_entries(log, "stub")
                    if (before := b.get("editor_call_before")) and before.get("id")
-                   and before.get("tool") in oe.EDITOR_TOOLS}
+                   and before.get("tool") in gated}
         seen = {call["id"] for call in calls if call.get("id")}
         problems += [f"{phase.name}/{case_id}: editor call {call_id} scripted but not recorded"
                      for call_id in sorted(scripted - seen)]
