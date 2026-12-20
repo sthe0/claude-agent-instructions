@@ -11,7 +11,8 @@ unobserved when the session could not be driven or a row never ran.
 
 Beside the verdict, the evidence's ``observation`` places the turn-end hook in time against the turn's last text
 (``_observation``, ``_classify``), and the probe plugin's raw session reads (``PROBE_SESSION_READS``) land in full in
-``A7-reads/`` of the run's record dir. The stub holds its answer to the second step's request until the plugin's
+``A7-reads/`` of the run's record dir; ``digests`` and ``differs_from_d`` compare the reads at each moment with those
+after the turn (``_compared``), and ``early_hooks`` lists texts a tool or prompt hook ran ahead of. The stub holds its answer to the second step's request until the plugin's
 read between the steps returned. None of this enters the verdict.
 """
 import json
@@ -83,6 +84,57 @@ def _observation(probe, gates, requests, reply_sent_ms):
     }
 
 
+def _early_hooks(probe):
+    """Per ``tool.execute.before`` and ``session.prompt`` call: the texts already created when it was called that
+    reached the subscription only after it."""
+    texts = [e for e in probe if e.get("at") == "event" and isinstance(e.get("event"), dict)
+             and e["event"].get("type") == "session.text.ended"]
+    return [{"hook": e["at"], "t": e.get("t"),
+             "texts_created_before_arrived_after": [x["event"].get("data", {}).get("text") for x in texts
+                                                   if (x["event"].get("created") or 0) <= e.get("t", 0) < x["t"]]}
+            for e in probe if e.get("at") in ("tool.execute.before", "session.prompt")]
+
+
+def _raw_read(reads_dir, moment, source):
+    path = reads_dir / f"{moment}--{source}.json"
+    return json.loads(path.read_text(encoding="utf-8")) if path.is_file() else {}
+
+
+def _digest(reads_dir, moment):
+    """The fields compared across moments, from the plugin's own ``ctx.session.context`` and ``ctx.session.get``
+    reads and the HTTP status of the status routes."""
+    context = _raw_read(reads_dir, moment, "ctx.session.context").get("result")
+    messages = context if isinstance(context, list) else []
+    session = _raw_read(reads_dir, moment, "ctx.session.get").get("result") or {}
+    status = {}
+    for source in ("http.session.status", "http.session.id.status"):
+        read = _raw_read(reads_dir, moment, source)
+        status[source] = (read.get("result") or {}).get("status") if read.get("ok") else read.get("error")
+    return {
+        "message_count": len(messages),
+        "messages": [[m.get("id"), m.get("type"), m.get("finish")] for m in messages],
+        "tool_states": {p.get("id"): (p.get("state") or {}).get("status") for m in messages
+                        for p in m.get("content") or [] if isinstance(p, dict) and p.get("type") == "tool"},
+        "message_times": {m.get("id"): m.get("time") for m in messages},
+        "session_outcome": session.get("outcome") if isinstance(session, dict) else None,
+        "session_time": session.get("time") if isinstance(session, dict) else None,
+        "status": status,
+    }
+
+
+def _differs(one, other):
+    return {key: [one[key], other[key]] for key in one if one[key] != other[key]}
+
+
+def _compared(reads_dir):
+    moments = sorted({p.name.split("--")[0] for p in reads_dir.glob("*--*.json")}) if reads_dir.is_dir() else []
+    digests = {m: _digest(reads_dir, m) for m in moments}
+    after = digests.get("d")
+    return {"digests": digests,
+            "differs_from_d": {m: _differs(digests[m], after) for m in moments
+                               if after is not None and (m == "b" or m.startswith("c"))}}
+
+
 def _classify(observation):
     """Where the first idle entry falls: before-reply, after-reply-before-step (before the second step's start),
     between (before the last text ended), equal, or H-lag (strictly after it); None when a stamp is missing."""
@@ -128,11 +180,13 @@ def run(ctx):
         reply = svc.call("POST", f"/api/session/{session}/form/{form['id']}/reply", {"answer": answer})
         svc.wait_until(lambda: any(m.get("event") == "Stop" for m in _marks(root)), 30)
         svc.wait_until(lambda: (reads / "d.done").exists(), AFTER_TURN_WAIT_S, 0.1)
-        marks = _marks(root)
-        observation = _observation(svc.world.probe(), sa.parse_gate_log(
+        marks, probe = _marks(root), svc.world.probe()
+        observation = _observation(probe, sa.parse_gate_log(
             (root / "gates.log").read_text(encoding="utf-8") if (root / "gates.log").is_file() else ""),
             svc.world.requests(), reply_sent_ms)
         observation["class"] = _classify(observation)
+        observation["early_hooks"] = _early_hooks(probe)
+        observation.update(_compared(reads))
     question_ran, question_held = _held(marks, "PreToolUse", TEXT_BEFORE_QUESTION)
     idle_ran, idle_held = _held(marks, "Stop", TEXT_BEFORE_IDLE)
     evidence = {"reply_status": reply[0], "marks": marks, "question_row_ran": question_ran,

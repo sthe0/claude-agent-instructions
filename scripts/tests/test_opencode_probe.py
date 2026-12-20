@@ -1579,6 +1579,47 @@ def test_a7_falls_back_to_arrival_stamps_when_created_is_later_than_arrival():
     assert c_a7._classify(observation) is None
 
 
+def test_a7_compares_each_moment_with_the_reads_after_the_turn(tmp_path):
+    from opencode_probe.adapter import c_a7
+
+    step = {"id": "msg_2", "type": "assistant", "finish": "stop", "time": {"completed": 5},
+            "content": [{"type": "text", "text": "said"}, {"type": "tool", "id": "call_1", "state": {"status": "completed"}}]}
+    idle = {"id": "msg_3", "type": "idle", "time": {"created": 9}}
+
+    def write(moment, messages, session, status_error=None):
+        reads = {"ctx.session.context": {"ok": True, "result": messages},
+                 "ctx.session.get": {"ok": True, "result": session},
+                 "http.session.status": {"ok": True, "result": {"status": 400}},
+                 "http.session.id.status": {"ok": False, "error": status_error} if status_error else
+                 {"ok": True, "result": {"status": 404}}}
+        for source, read in reads.items():
+            (tmp_path / f"{moment}--{source}.json").write_text(json.dumps(read), encoding="utf-8")
+
+    write("a", [], {})
+    write("b", [step], {"outcome": "succeeded", "time": {"idle": 9}})
+    write("c1", [step], {"time": {}})
+    write("d", [step, idle], {"outcome": "succeeded", "time": {"idle": 9}})
+    compared = c_a7._compared(tmp_path)
+    assert compared["digests"]["c1"]["tool_states"] == {"call_1": "completed"}
+    assert sorted(compared["differs_from_d"]) == ["b", "c1"]
+    assert sorted(compared["differs_from_d"]["c1"]) == [
+        "message_count", "message_times", "messages", "session_outcome", "session_time"]
+    assert compared["differs_from_d"]["c1"]["message_count"] == [1, 2]
+    assert sorted(compared["differs_from_d"]["b"]) == ["message_count", "message_times", "messages"]
+    assert c_a7._compared(tmp_path / "absent") == {"digests": {}, "differs_from_d": {}}
+
+
+@pytest.mark.parametrize("hook_t,ahead_of", [(620, ["said"]), (660, [])])
+def test_a7_lists_the_texts_a_tool_hook_ran_ahead_of(hook_t, ahead_of):
+    from opencode_probe.adapter import c_a7
+
+    probe = [{"at": "event", "t": 650, "event": {"type": "session.text.ended", "created": 600, "data": {"text": "said"}}},
+             {"at": "tool.execute.before", "t": hook_t}, {"at": "session.prompt", "t": 10}]
+    assert c_a7._early_hooks(probe) == [
+        {"hook": "tool.execute.before", "t": hook_t, "texts_created_before_arrived_after": ahead_of},
+        {"hook": "session.prompt", "t": 10, "texts_created_before_arrived_after": []}]
+
+
 def test_a8_is_a_k7_case_of_the_adapter_phase():
     from opencode_probe import core
     from opencode_probe.adapter import c_a8
