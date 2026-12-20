@@ -148,6 +148,15 @@ def test_the_set_is_the_declared_files_and_no_more(entry, registry):
     assert all((REPO / path).is_file() for path in subject.literal)
 
 
+def test_reaper_catalogue_tracks_evidence_resolution_without_cli_handlers(registry):
+    subject = next(s for s in registry.subjects if s.name == "reaper")
+    assert not {"scripts/agentctl/cli_common.py", "scripts/agentctl/pane_title.py"} & subject.paths
+    assert {
+        "scripts/agentctl/evidence_paths.py", "scripts/agentctl/exempt_paths.py",
+        "scripts/agentctl/grants.py", "scripts/agentctl/store.py",
+    } <= subject.paths
+
+
 def test_a_file_named_by_literal_path_joins_the_set_and_a_directory_does_not(tmp_path):
     (tmp_path / "scripts/tests").mkdir(parents=True)
     (tmp_path / "scripts/tests/data.txt").write_text("x")

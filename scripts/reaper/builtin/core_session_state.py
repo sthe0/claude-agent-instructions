@@ -5,7 +5,7 @@ verification logs and artifacts) and a busy machine's volume fills with director
 that ended long ago, while nothing reclaims them.
 
 Candidates are the top-level entries of two stores: the engine's evidence store, found through the
-engine's own resolver (`agentctl.cli_common._evidence_session_dir`, so `AGENTCTL_EVIDENCE_ROOT` and
+engine's own resolver (`agentctl.evidence_paths._evidence_session_dir`, so `AGENTCTL_EVIDENCE_ROOT` and
 `XDG_STATE_HOME` decide), and `agent-reviews` under the same XDG state root. An entry is removed only
 when every clause below holds; a failing clause keeps it with its own slug (`REASONS`).
 
@@ -127,8 +127,8 @@ class World:
 def _evidence_root() -> "str | None":
     """The engine's evidence store, from its own resolver; None when it resolves to none (a scratch root)."""
     try:
-        from agentctl import cli_common
-        return str(cli_common._evidence_session_dir("probe", "x").parent.parent)
+        from agentctl import evidence_paths
+        return str(evidence_paths._evidence_session_dir("probe", "x").parent.parent)
     except Exception:
         return None
 

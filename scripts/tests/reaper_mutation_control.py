@@ -1264,10 +1264,6 @@ CATALOGUE: "dict[str, Mutant]" = {
         OPENCODE_PROBE_ROOTS, "    return [str(runs_dir())]\n", "    return []\n",
         _ids(T_OPR, "test_the_pressure_paths_are_the_runs_dir"),
     ),
-    "reopen-absence-silent": Mutant(
-        CLI_SESSION, "    absent = _absent_evidence_dir(args.session) if reopening else None\n", "    absent = None\n",
-        _ids(T_REOPEN, "test_a_reopen_whose_evidence_directory_is_gone_reports_the_path_and_still_reopens"),
-    ),
     # ── broken-memory-links (reaper/builtin/broken_memory_links.py) ──────────
     "bml-optin": Mutant(
         BROKEN_MEMORY_LINKS, "        if not ctx.dry_run and not enabled:", "        if False:",
@@ -1448,6 +1444,18 @@ CATALOGUE: "dict[str, Mutant]" = {
 }
 
 
+# The reopen case reaches the whole CLI through its real reset and resolution tests.
+# It runs as a separate pytest case with full dependency tracing. The standalone
+# runner still lists and executes both sets.
+REOPEN_MUTANTS = {
+    "reopen-absence-silent": Mutant(
+        CLI_SESSION, "    absent = _absent_evidence_dir(args.session) if reopening else None\n", "    absent = None\n",
+        _ids(T_REOPEN, "test_a_reopen_whose_evidence_directory_is_gone_reports_the_path_and_still_reopens"),
+    ),
+}
+ALL_MUTANTS = {**CATALOGUE, **REOPEN_MUTANTS}
+
+
 def _junit_status(xml_path: Path) -> "dict[tuple[str, str], list[str]]":
     """(module stem, test name) -> statuses seen: failure | error | skipped | passed."""
     seen: "dict[tuple[str, str], list[str]]" = {}
@@ -1499,7 +1507,7 @@ def _classify(ids: "tuple[str, ...]", xml_path: Path, child_rc: int) -> "tuple[s
 
 
 def run_mutant(name: str) -> int:
-    mutant = CATALOGUE[name]
+    mutant = ALL_MUTANTS[name]
     try:
         with tempfile.TemporaryDirectory(prefix="reaper-mutant-") as tmp:
             subject = _copy_subject(Path(tmp))
@@ -1521,8 +1529,8 @@ def run_mutant(name: str) -> int:
         return CRASH
 
 
-def run_control() -> int:
-    ids = tuple(dict.fromkeys(i for m in CATALOGUE.values() for i in m.ids))
+def run_control(mutants=ALL_MUTANTS) -> int:
+    ids = tuple(dict.fromkeys(i for m in mutants.values() for i in m.ids))
     with tempfile.TemporaryDirectory(prefix="reaper-control-") as tmp:
         subject = _copy_subject(Path(tmp))
         xml_path = Path(tmp) / "result.xml"
@@ -1538,20 +1546,20 @@ def run_control() -> int:
 
 
 def rewritten_files() -> "list[str]":
-    """Repository-relative files the catalogue rewrites."""
+    """Repository-relative files rewritten by the registered reaper test."""
     return sorted({f"scripts/{m.relpath}" for m in CATALOGUE.values()})
 
 
 def named_tests() -> "list[str]":
-    """Repository-relative ids of the tests that must kill a mutant."""
+    """Repository-relative test ids for the registered reaper test."""
     return sorted({f"scripts/{i}" for m in CATALOGUE.values() for i in m.ids})
 
 
 def run_mutants(pattern: str) -> int:
     """One mutant by exact name (its own exit code), or every match of a glob: 0 only when all are killed."""
-    if pattern in CATALOGUE:
+    if pattern in ALL_MUTANTS:
         return run_mutant(pattern)
-    names = [name for name in sorted(CATALOGUE) if fnmatch.fnmatch(name, pattern)]
+    names = [name for name in sorted(ALL_MUTANTS) if fnmatch.fnmatch(name, pattern)]
     if not names:
         print(f"{pattern}: no mutant in the catalogue matches", file=sys.stderr)
         return 2
@@ -1571,7 +1579,7 @@ def main(argv: "list[str] | None" = None) -> int:
     group.add_argument("--list", action="store_true")
     args = parser.parse_args(argv)
     if args.list:
-        for name, mutant in CATALOGUE.items():
+        for name, mutant in ALL_MUTANTS.items():
             print(f"{name} {mutant.relpath} {len(mutant.ids)} ids")
         return 0
     if args.control:
