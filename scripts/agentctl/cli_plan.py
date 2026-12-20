@@ -1072,6 +1072,9 @@ def cmd_present_plan(args, *, store: StateStore, runner: Runner | None = None) -
     hand-enumerate stages itself.
     """
     state = _require(store, args.session)
+    refused = closed_child_refusal(state)
+    if refused is not None:
+        return refused
     _book_and_judge(state, store, args, effort_segments.ACT_PRESENT_PLAN)
     if getattr(args, "kind", None) == PLAN_PRESENTATION_KIND_ORDER:
         return _present_order(args, state, store=store)

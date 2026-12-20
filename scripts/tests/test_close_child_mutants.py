@@ -8,10 +8,13 @@ each mutant changes the lines of one command or lookup in the copy and puts them
 * each refusal of `close-child` (`agentctl/cli_control.py`): one of the six tests of the
   command turns red;
 * each command that refuses a closed child (`start`, the plugin, ledger, question and order
-  writers, `submit-plan`, `confirm-delivery`): with the store's guard removed as well, the
-  test of that command turns red;
+  writers, `submit-plan`, `present-plan`, `confirm-delivery`): with the store's guard
+  removed as well, the test of that command turns red; without its refusal alone, the
+  command reaches a save that the store refuses, and `present-plan` and `confirm-delivery`
+  write their stamp first;
 * the store's refusal of a save over a closed record (`agentctl/store.py`): without it the
-  four commands that reach their save change the closed child;
+  four commands that reach their save, a state read before the closure and a resumed child
+  closed after its load are saved over the closed record;
 * the second way of the transcript lookup and the rank of a refusal in the publication gate:
   the test of the lookup or of the gate turns red.
 """
@@ -57,13 +60,15 @@ BAG_REFUSAL = (
     "        return refused\n"
 )
 START_REFUSAL = (
-    "    if existing is not None and existing.node == Node.CLOSED.value:\n"
-    "        return closed_child_refusal(existing)\n"
+    "    refused = closed_child_refusal(existing)\n"
+    "    if refused is not None:\n"
+    "        return refused\n"
 )
 #: command -> (file, function, the refusal's lines)
 WRITER_CHANGES = {
     "start": ("agentctl/cli_session.py", "cmd_start", START_REFUSAL),
     "submit-plan": ("agentctl/cli_plan.py", "cmd_submit_plan", REFUSAL),
+    "present-plan": ("agentctl/cli_plan.py", "cmd_present_plan", REFUSAL),
     "plan-review": ("agentctl/cli_review.py", "cmd_plan_review", REFUSAL),
     **{command: ("agentctl/cli_session.py", f"cmd_{command.replace('-', '_')}", REFUSAL)
        for command in WRITERS if command.startswith(("plugin-", "ledger-"))},
@@ -73,21 +78,27 @@ WRITER_CHANGES = {
 }
 #: The store's refusal of a save over a closed record (`agentctl/store.py`).
 STORE_GUARD = (
-    "        if state.node == Node.CLOSED.value:\n"
+    "        if not _replacing_closed.get():\n"
     "            on_disk = self.load(state.session_id)\n"
     "            if on_disk is not None and on_disk.node == Node.CLOSED.value:\n"
-    "                raise ClosedChildSave(state)\n"
+    "                raise ClosedChildSave(on_disk)\n"
 )
 TABLE_TEST = "test_no_command_moves_a_closed_child"
+WRITER_TEST = "test_writer_refuses_a_closed_child"
+ARM_TEST = "test_without_its_own_refusal_the_store_stops_the_writer"
 SAVE_TESTS = {
     "test_no_command_moves_a_closed_child[False]",
     "test_no_command_moves_a_closed_child[True]",
     "test_store_refuses_the_save_of_a_closed_record",
+    "test_store_saves_the_transitions_out_of_and_into_a_closed_record",
+    "test_store_refuses_a_state_read_before_the_closure",
+    "test_a_resumed_child_closed_after_its_load_is_not_saved_over",
     *("test_command_reaching_its_save_changes_no_file_of_a_closed_child"
       f"[{command}]" for command in REACHES_SAVE),
+    *(f"{ARM_TEST}[{command}]" for command in WRITERS),
 }
 STAMP_TEST = "test_confirm_delivery_leaves_no_stamp_for_a_closed_child"
-WRITER_TEST = "test_writer_refuses_a_closed_child"
+CHANNEL_STAMP_TEST = "test_present_plan_leaves_no_stamp_for_a_closed_child_when_a_channel_answers"
 LOOKUP = ("lib/engine_session_binding.py", (
     "    found = _newest_transcript(own)\n"
     "    if found is not None:\n"
@@ -207,10 +218,14 @@ def test_without_its_refusal_the_writer_changes_a_closed_child(scratch, command)
     assert failed == {test}
 
 
-def test_without_the_store_guard_the_commands_reaching_a_save_change_the_closed_child(scratch):
+def test_without_the_store_guard_nothing_stops_a_save_over_a_closed_record(scratch):
+    """Without the guard, the four commands that reach their save, every writer whose own
+    refusal is gone in the run, and a state read before the closure are saved over the
+    closed record."""
     with _without(scratch, (STORE_FILE, None, STORE_GUARD)):
         failed = _failed_k(scratch, COMMAND_TESTS, TABLE_TEST + " or reaching_its_save or "
-                          "refuses_the_save_of")
+                          "refuses_the_save_of or transitions_out_of or state_read_before or "
+                          "resumed_child_closed or " + ARM_TEST)
 
     assert failed == SAVE_TESTS
 
@@ -222,10 +237,20 @@ def test_without_its_refusal_confirm_delivery_writes_its_stamp(scratch):
     assert failed == {STAMP_TEST, f"{WRITER_TEST}[confirm-delivery]"}
 
 
+def test_without_its_refusal_present_plan_writes_its_stamp(scratch):
+    with _without(scratch, WRITER_CHANGES["present-plan"]):
+        failed = _failed_k(scratch, COMMAND_TESTS, "present_plan or writer_refuses_a_closed_child")
+
+    assert failed == {CHANNEL_STAMP_TEST, f"{WRITER_TEST}[present-plan]"}
+
+
 @pytest.mark.parametrize("if_absent", ["if_absent0", "if_absent1"])
 def test_without_its_refusal_start_answers_for_a_closed_child(scratch, if_absent):
+    """As for the writers: the store's refusal alone still stops `start`, so the mutant takes
+    the guard away with the refusal."""
     test = f"test_start_refuses_a_closed_child[{if_absent}]"
-    with _without(scratch, WRITER_CHANGES["start"], ""):
+    with _without(scratch, (STORE_FILE, None, STORE_GUARD)), \
+            _without(scratch, WRITER_CHANGES["start"], ""):
         failed = _failed(scratch, _node(COMMAND_TESTS, test))
 
     assert failed == {test}
@@ -252,10 +277,8 @@ def test_without_its_change_the_lookup_or_the_gate_loses_it(scratch, change, tes
 
 def test_the_untouched_copy_runs_the_tests_green(scratch):
     assert run_tests(scratch) == {test: "passed" for test in GUARD_TESTS}
-    tests = [f"test_writer_refuses_a_closed_child[{command}]" for command in WRITERS]
-    tests += ["test_start_refuses_a_closed_child", STAMP_TEST,
-              "without_the_store_guard", "without_its_refusal_confirm_delivery", RANK_TEST, LOOKUP_TEST]
-    failed = set()
-    for test_file, names in ((COMMAND_TESTS, tests[:len(WRITERS) + 1]), (GATES_TESTS, tests[-2:])):
-        failed |= _failed(scratch, [str(Path("tests") / test_file), "-k", " or ".join(names)])
+    command_tests = [f"{WRITER_TEST}[{command}]" for command in WRITERS] + [
+        "test_start_refuses_a_closed_child", STAMP_TEST, CHANNEL_STAMP_TEST]
+    for test_file, names in ((COMMAND_TESTS, command_tests), (GATES_TESTS, [RANK_TEST, LOOKUP_TEST])):
+        failed = _failed(scratch, [str(Path("tests") / test_file), "-k", " or ".join(names)])
         assert failed == set(), OUTPUT[-1]

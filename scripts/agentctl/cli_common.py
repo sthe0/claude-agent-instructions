@@ -3646,6 +3646,7 @@ _SESSION_COMMANDS = (
     "investigate", "critique", "normalize", "difficulty-open", "difficulty-close",
     "verify-final", "resolve", "reject",
     "replan", "fire-acknowledge", "check-coverage", "effort-check", "block", "unblock", "status", "children",
+    "close-child",
     "adopt-escalation", "drive", "close", "push-subplan", "pop-subplan", "task-reset",
     "mandate-grant", "mandate-limits", "mandate-extend", "mandate-resume", "mandate-retry", "mandate-stop",
     "mandate-status", "workspace-register",
@@ -3708,6 +3709,7 @@ _RESOLVE_ROWS: tuple[tuple[str, tuple[str, ...]], ...] = (
 _DO_NOT_WRAP_ROWS: tuple[tuple[str, tuple[str, ...], str], ...] = (
     ("state_root", (_ROOT,), "directory path the state store is rooted at"),
     ("session", _SESSION_COMMANDS, "session id — the slug state is keyed by"),
+    ("superseded_by", ("close-child",), "session id of the sibling that superseded the child"),
     ("task", ("start", "reset", "push-subplan", "task-reset"), "task slug, not a description"),
     ("child", ("adopt-escalation",), "session id of the linked child"),
     ("criterion_type", ("start", "reset"), "one of two fixed verification kinds"),

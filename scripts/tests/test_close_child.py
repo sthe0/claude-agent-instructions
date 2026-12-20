@@ -24,12 +24,16 @@ import pytest
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
-from agentctl import cli, cli_results, machine, norm_handoff, plugins, premise  # noqa: E402
+from agentctl import (  # noqa: E402
+    cli, cli_plan, cli_questions, cli_results, cli_review, cli_session, delivery, delivery_channel,
+    machine, norm_handoff, plugins, premise,
+)
 from agentctl.state import (
     CheckKind, FinalCheck, InvariantError, LandedSpec, Node, PlanPresentation, SessionState,
     StageStatus, WeightClass,
 )
-from agentctl.store import ClosedChildSave, FileStateStore
+from agentctl.store import ClosedChildSave, FileStateStore, replacing_closed_record
+from lib import writer_pass
 from reaper import liveness
 from session_scope import registry
 
@@ -319,7 +323,7 @@ COMMAND_ARGUMENTS: dict[str, dict[str, str]] = {
     "ledger-candidate": {"id": "k2"},
     "ledger-dispose": {"id": "k1", "as_": "dismissed", "reason": "not load-bearing"},
     "ledger-enumerate": {"artifact": "stage"},
-    "question-raise": {"id": "q2", "target": "stage", "control": "stage 1 verify_command"},
+    "question-raise": {"id": "q2", "target": "stage", "control": "stage 1 done_criterion"},
     "question-research": {"id": "q1", "attempted": "read the code"},
     "question-dispose": {"id": "q1", "to": "assumed"},
     "question-rebind": {"id": "q1", "confirm_still_valid": "yes"},
@@ -478,6 +482,44 @@ def _files(root: Path) -> "dict[str, bytes]":
     return {entry.name: entry.read_bytes() for entry in root.iterdir()}
 
 
+def _count_refused_saves(monkeypatch) -> "dict[str, int]":
+    """Count, per session, the saves of `FileStateStore` the store refuses, by a run
+    made with the wrapper this installs."""
+    refused_saves: "dict[str, int]" = {}
+    save = FileStateStore.save
+
+    def counting_save(self, state):
+        refused_saves.setdefault(state.session_id, 0)
+        try:
+            save(self, state)
+        except ClosedChildSave:
+            refused_saves[state.session_id] += 1
+            raise
+
+    monkeypatch.setattr(FileStateStore, "save", counting_save)
+    return refused_saves
+
+
+def _present_essence(world: Path, directory: Path) -> dict:
+    """The last answer of `present-plan --kind essence` for the session, with the lines
+    the command asks for pasted into the rendering, as the coordinator does."""
+    rendering = directory / "essence.md"
+    rendering.write_text("the plan\n", encoding="utf-8")
+    for _ in range(6):
+        answer = _run(world, "present-plan", session="child-a", kind="essence",
+                      rendering_file=str(rendering))
+        if answer["ok"]:
+            return answer
+        data = answer.get("data") or {}
+        lines = [*(data.get("pointer_lines") or []), *(data.get("floor_lines") or []),
+                 *(data.get("generalizations_block") or ""), *(data.get("overrides_block") or "")]
+        if not any(lines):
+            return answer
+        rendering.write_text(rendering.read_text(encoding="utf-8").rstrip("\n") + "\n"
+                             + "\n".join(line for line in lines if line) + "\n", encoding="utf-8")
+    return answer
+
+
 def _refuses_closed_child(answer: dict) -> bool:
     return (answer["ok"] is False and answer.get("node") == CLOSED and answer.get("action") == "noop"
             and "session 'child-a' was closed by `agentctl close-child`" in answer["detail"])
@@ -503,24 +545,13 @@ def test_no_command_moves_a_closed_child(world, monkeypatch, settled):
     the store and each answers the refusal; any other command reaching a refused save
     fails the test. `reset` runs twice, bare and with `--task`, and both times it refuses
     without `--force`. `reset --force` discards a closed child like any other session
-    A command that writes a file outside
-    the state directory (`plan-convert --out`) writes it under the temporary tree, not
-    under the directory the tests run from."""
+    (`test_reset_force_discards_a_closed_child`). A command that writes a file outside the
+    state directory (`plan-convert --out`) writes it under the temporary tree, not under
+    the directory the tests run from."""
     path = _armed_child_file(world, settled=settled)
     monkeypatch.chdir(world.parent.parent)
     monkeypatch.setattr(cli_results, "subprocess_runner", _landing_runner)
-    refused_saves: "dict[str, int]" = {}
-    save = FileStateStore.save
-
-    def counting_save(self, state):
-        refused_saves.setdefault(state.session_id, 0)
-        try:
-            save(self, state)
-        except ClosedChildSave:
-            refused_saves[state.session_id] += 1
-            raise
-
-    monkeypatch.setattr(FileStateStore, "save", counting_save)
+    refused_saves = _count_refused_saves(monkeypatch)
     before = _files(world)
     reached = []
     for name, function in cli.COMMANDS.items():
@@ -572,8 +603,10 @@ def test_no_command_moves_a_closed_child(world, monkeypatch, settled):
 
 #: The commands of the engine that refuse a closed child in the command itself, before
 #: anything is written: the state of a session is replaced (`start`) or gets an entry that
-#: the command records, or a file is written beside the state before the save
-#: (`confirm-delivery`). The store refuses the save of each of them as a second line.
+#: the command records, or a file is written beside the state before the save. Both lines
+#: are kept. The command's refusal answers before the command books anything, takes a lock
+#: or writes; the guard of the store is the line for every writer, with or without a
+#: refusal of its own, and it is what stops a writer whose own refusal is gone.
 WRITERS = (
     "start",
     "plugin-activate",
@@ -593,7 +626,13 @@ WRITERS = (
     "submit-plan",
     "plan-review",
     "confirm-delivery",
+    "present-plan",
 )
+#: The commands of `WRITERS` that write a stamp beside the state before their save. It is
+#: written when the command runs without its own refusal, which is why both are kept: the
+#: command's refusal answers before the command books anything, takes a lock or writes a
+#: file; the guard is the line for every writer, with or without a refusal of its own.
+STAMP_WRITERS = ("confirm-delivery", "present-plan")
 
 
 def _closed_child_file(world: Path, *, settled: bool) -> Path:
@@ -640,13 +679,69 @@ def test_confirm_delivery_leaves_no_stamp_for_a_closed_child(world):
     assert _refuses_closed_child(refused), refused
 
 
+def test_present_plan_leaves_no_stamp_for_a_closed_child_when_a_channel_answers(world, monkeypatch, tmp_path):
+    """With a delivery channel configured that answers, `present-plan --kind essence` would
+    write its stamp beside the state file and then save the closed child. For a closed
+    child the channel is not asked, no file is added or changed and the answer is the
+    refusal of a closed child."""
+    _armed_child_file(world, settled=False)
+    before = _files(world)
+    monkeypatch.setenv("AGENTCTL_PLAN_REVIEW", "0")
+    monkeypatch.setenv(writer_pass.OVERRIDE_ENV, "0")
+    asked: "list[str]" = []
+    monkeypatch.setattr(delivery_channel, "load_command", lambda: ["channel-of-the-test"])
+    monkeypatch.setattr(
+        delivery_channel, "deliver",
+        lambda kind, payload: asked.append(kind) or delivery_channel.Delivery(kind, "0" * 64, True))
+
+    answer = _present_essence(world, tmp_path)
+
+    assert _files(world) == before, "present-plan wrote a file for the closed child"
+    assert _refuses_closed_child(answer), answer
+    assert asked == []
+
+
+@pytest.mark.parametrize("command", WRITERS, ids=WRITERS)
+def test_without_its_own_refusal_the_store_stops_the_writer(world, monkeypatch, tmp_path, command):
+    """For one run the refusal of a closed child answers nothing in the commands, so the
+    command runs as if it had no refusal of its own, and the store's guard stays: the
+    writer reaches a save and the store refuses it, and no file of the child's state
+    directory is added or changed, except that a command of `STAMP_WRITERS` writes its
+    stamp. So each writer is stopped twice, by its own refusal and by the guard. The
+    answer of the run is left as it is: `cli.main` turns the refusal of the store into
+    the refusal of a closed child."""
+    _armed_child_file(world, settled=False)
+    monkeypatch.setenv("AGENTCTL_PLAN_REVIEW", "0")
+    monkeypatch.setenv(writer_pass.OVERRIDE_ENV, "0")
+    before = _files(world)
+    refused_saves = _count_refused_saves(monkeypatch)
+    for module in (cli_session, cli_questions, cli_review, cli_plan):
+        monkeypatch.setattr(module, "closed_child_refusal", lambda state: None, raising=False)
+
+    if command == "present-plan":
+        answer = _present_essence(world, tmp_path)
+    else:
+        answer = _run(world, command, session="child-a", **COMMAND_ARGUMENTS[command])
+
+    after = _files(world)
+    # The stamp is the one file a command of `STAMP_WRITERS` writes before its save; it
+    # is what the command's own refusal keeps from being written.
+    stamp = delivery.stamp_path_for(world / "child-a.json").name
+    written = {name: content for name, content in after.items() if name != stamp}
+    assert set(after) - set(before) <= ({stamp} if command in STAMP_WRITERS else set())
+    assert refused_saves["child-a"] > 0, f"{command} reached no save of the closed child: {answer}"
+    assert written == {name: content for name, content in before.items() if name != stamp}, \
+        f"{command} changed the closed child"
+    assert _refuses_closed_child(answer), answer
+
+
 # --- the store --------------------------------------------------------------------------------
 
 
 def test_store_refuses_the_save_of_a_closed_record(world):
-    """`FileStateStore.save` writes nothing when the record on disk and the state to save
-    are both closed, changed or not, and raises `ClosedChildSave`, which carries the
-    session id. No temporary file stays in the root."""
+    """`FileStateStore.save` writes nothing when the record on disk is closed, changed or
+    not, and raises `ClosedChildSave`, which carries the session id and the closed record
+    on disk, not the state that was to be saved. No temporary file stays in the root."""
     _armed_child_file(world, settled=False)
     store = FileStateStore(world)
     before = _files(world)
@@ -662,21 +757,61 @@ def test_store_refuses_the_save_of_a_closed_record(world):
 
 
 def test_store_saves_the_transitions_out_of_and_into_a_closed_record(world):
-    """The store refuses only a record that is closed on disk and closed in the state to
-    save. The closing of a child, the new state `reset --force` builds over a closed
-    record and every save of a record that is not closed are written as before."""
+    """The store refuses every save over a record that is closed on disk. The closing of
+    a child is written, because the record on disk is not closed when it is saved; the
+    new state `reset --force` builds is written only through `replacing_closed_record`,
+    the way that command saves it; every save of a record that is not closed is written as
+    before."""
     store = _closed_child(world, settled=False)
     before = _files(world)
     fresh = _session("child-a", node="CLASSIFIED")
     fresh.log("reset")
 
-    store.save(fresh)
+    with pytest.raises(ClosedChildSave):
+        store.save(fresh)
+    assert _files(world) == before
 
-    assert _files(world) != before
+    with replacing_closed_record():
+        store.save(fresh)
+
     assert store.load("child-a").node == "CLASSIFIED"
     live = _session("child-a", node="EXECUTING")
     store.save(live)
     assert store.load("child-a").node == "EXECUTING"
+
+
+def test_store_refuses_a_state_read_before_the_closure(world):
+    """A live state loaded before its session was closed and saved after it: the record
+    on disk is closed, so the store refuses the save whatever the node of the state in
+    memory, and the closed record stays as the closure wrote it."""
+    store = _refusal_world(world)
+    live = store.load("child-a")
+    assert live.node != CLOSED and _refused(world, "child-a")["ok"]
+    before = _files(world)
+
+    with pytest.raises(ClosedChildSave) as raised:
+        store.save(live)
+
+    assert raised.value.session_id == "child-a"
+    assert _files(world) == before
+    assert store.load("child-a").node == CLOSED
+
+
+def test_a_resumed_child_closed_after_its_load_is_not_saved_over(world, monkeypatch):
+    """The spawner loads the state of the child it will resume and saves it with the
+    renewed link before the child starts. When the child was closed between the two,
+    the store refuses that save and the closed record stays as it is."""
+    store = _refusal_world(world)
+    resumed = store.load("child-a")
+    assert _refused(world, "child-a")["ok"]
+    before = _files(world)
+    adopted = {"parent_session": "parent-1", "stage_index": STAGE_INDEX, "depth": 1, "norm_digest": "d"}
+    monkeypatch.setattr(norm_handoff, "verify_env_value", lambda raw: (adopted, None))
+
+    with pytest.raises(ClosedChildSave):
+        _hook("spawn-specialist").refresh_resumed_child_link(store, resumed, "handoff")
+
+    assert _files(world) == before
 
 
 def test_close_child_saves_the_closing(world):
@@ -707,7 +842,8 @@ def test_start_refuses_a_closed_child(world, if_absent):
 
 def test_reset_force_discards_a_closed_child(world):
     """`reset --force` discards a closed child's record as any other session's: it is
-    the one command and flag that does so by design."""
+    the one command and flag that does so by design, and it is the one caller that saves
+    inside `replacing_closed_record`."""
     store = _closed_child(world)
     assert (store.load("child-a").node, len(store.load("child-a").history)) == (CLOSED, 1)
 
@@ -917,9 +1053,10 @@ def test_turn_end_hook_asks_nothing_of_a_closed_child(world):
                                session_key=state.session_id, agentctl_state=state)
         return hook.resolution_turn_blockers(ctx)
 
-    assert blockers(_closed_child(world, settled=True).load("child-a")) == []
+    closed = _closed_child(world, settled=True).load("child-a")
+    assert blockers(closed) == []
     live = _session("child-live")
-    live.stages = _closed_child(world, settled=True).load("child-a").stages
+    live.stages = closed.stages
     assert "verify-final" in blockers(live)[0]
 
 

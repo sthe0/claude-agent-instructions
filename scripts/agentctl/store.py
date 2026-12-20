@@ -7,6 +7,8 @@ touching the state machine or classification logic.
 """
 from __future__ import annotations
 
+import contextlib
+import contextvars
 import datetime as dt
 import os
 import tempfile
@@ -45,18 +47,33 @@ def stamp_new_history(state: SessionState, now: dt.datetime | None = None) -> No
 
 
 class ClosedChildSave(Exception):
-    """A save of a state at node CLOSED whose record on disk is closed too: no command
-    saves a closed child again, so its closure record stays the last word on the session.
-    The record on disk is read because the state in memory can be older than it. A state
-    at any other node is saved as before: `reset --force` builds a new state over a
-    closed record, and a state read before the closure and saved after it is not caught."""
+    """A save over a record that is closed on disk, whatever the node of the state in
+    memory: a state read before its session was closed is as old as the closure, so the
+    record on disk alone decides. No command but `reset --force` writes over a closed
+    record, so its closure record stays the last word on the session."""
 
     def __init__(self, state: SessionState):
+        """`state` is the closed record on disk, not the state of the refused save."""
         super().__init__(
             f"session '{state.session_id}' was closed by `agentctl close-child`; "
             "no command moves a closed session, and only `reset --force` discards it")
         self.session_id = state.session_id
         self.state = state
+
+
+_replacing_closed = contextvars.ContextVar("agentctl_replacing_closed_record", default=False)
+
+
+@contextlib.contextmanager
+def replacing_closed_record():
+    """While the block runs, `FileStateStore.save` may write over a record that is closed
+    on disk. `reset --force` is the one command that saves inside it: it discards a
+    session's record by design, a closed one as any other."""
+    token = _replacing_closed.set(True)
+    try:
+        yield
+    finally:
+        _replacing_closed.reset(token)
 
 
 class StateStore(Protocol):
@@ -91,10 +108,10 @@ class FileStateStore:
 
     def save(self, state: SessionState) -> None:
         state.check_invariants()
-        if state.node == Node.CLOSED.value:
+        if not _replacing_closed.get():
             on_disk = self.load(state.session_id)
             if on_disk is not None and on_disk.node == Node.CLOSED.value:
-                raise ClosedChildSave(state)
+                raise ClosedChildSave(on_disk)
         stamp_new_history(state)
         self.root.mkdir(parents=True, exist_ok=True)
         # Truncate-then-write lost the only good copy on ENOSPC (2026-10-23).
