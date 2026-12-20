@@ -509,6 +509,61 @@ def test_inert_deny_disables_all_three_refusals(tmp_path):
     assert {e["at"] for e in inert_log} >= {"tool.execute.before", "permission.evaluate", "session.prompt"}
 
 
+def _drive_reads(work, reads_dir):
+    work.mkdir()
+    driver_js = """
+import plugin from %(plugin)s;
+import fs from "node:fs";
+const hooks = {};
+let onEvent = null;
+const domain = () => ({ hook: (name, fn) => { hooks[name] = fn; } });
+const session = { ...domain(), get: async () => ({ id: "s1" }), list: async () => [],
+                  context: () => { throw new Error("no context here"); } };
+plugin.setup({ tool: domain(), permission: domain(), session,
+               event: { subscribe: (cb) => { onEvent = cb; return undefined; } } });
+const reads = process.env.PROBE_SESSION_READS;
+onEvent({ type: "session.step.ended", created: Date.now(), data: { sessionID: "s1", finish: "stop" } });
+await hooks["experimental.idle"]({ sessionID: "s1" });
+const done = () => ["b", "d"].every((m) => fs.existsSync(`${reads}/${m}.done`));
+if (reads) {
+  fs.writeFileSync(reads + "/b.trigger", "x");
+  const deadline = Date.now() + 10000;
+  while (!done() && Date.now() < deadline) await new Promise((r) => setTimeout(r, 20));
+  await new Promise((r) => setTimeout(r, 200));
+}
+console.log(JSON.stringify({ done: Boolean(reads) && done() }));
+"""
+    log_path = work / "log.jsonl"
+    env = {"PATH": os.environ["PATH"], "PROBE_LOG": str(log_path),
+           **({"PROBE_SESSION_READS": str(reads_dir)} if reads_dir else {})}
+    driver = work / "reads-driver.mjs"
+    driver.write_text(driver_js % {"plugin": json.dumps((core.PROBE_DIR / "plugin" / "index.mjs").as_uri())},
+                      encoding="utf-8")
+    done = subprocess.run(["node", str(driver)], env=env, capture_output=True, text=True, timeout=30, check=True)
+    return json.loads(done.stdout), [json.loads(line) for line in log_path.read_text(encoding="utf-8").splitlines()]
+
+
+def test_probe_plugin_stamps_entries_and_reads_the_session_only_under_its_flag(tmp_path):
+    out, log = _drive_reads(tmp_path / "off", None)
+    assert out == {"done": False} and all(isinstance(e["t"], int) for e in log)
+    assert not [e for e in log if e["at"] in ("reads.setup", "session-read")]
+
+    reads = tmp_path / "reads"
+    out, log = _drive_reads(tmp_path / "on", reads)
+    assert out == {"done": True} and all(isinstance(e["t"], int) for e in log)
+    got = json.loads((reads / "a--ctx.session.get.json").read_text(encoding="utf-8"))
+    assert got["ok"] and got["result"] == {"id": "s1"} and got["returned"] >= got["started"]
+    refused = json.loads((reads / "c1--ctx.session.context.json").read_text(encoding="utf-8"))
+    assert not refused["ok"] and "no context here" in refused["error"]
+    unaddressed = json.loads((reads / "b--http.session.message.json").read_text(encoding="utf-8"))
+    assert not unaddressed["ok"] and "no --port" in unaddressed["error"]
+    assert (reads / "d--ctx.session.list.json").is_file()
+    arrival = next(e["t"] for e in log if e["at"] == "event")
+    idle_entry = next(e["t"] for e in log if e["at"] == "session.experimental.idle")
+    read_starts = {e["moment"]: e["started"] for e in log if e["at"] == "session-read"}
+    assert read_starts["a"] >= arrival and read_starts["c1"] >= idle_entry and "b" in read_starts
+
+
 def test_inert_harness_sets_the_plugin_switch(tmp_path):
     inert = harness.Harness("T1", tmp_path / "e", state=tmp_path / "s", binary=fake_binary(tmp_path), inert=True)
     plain = harness.Harness("T1", tmp_path / "e", state=tmp_path / "s", binary=fake_binary(tmp_path))
@@ -1486,6 +1541,42 @@ def test_a7_judges_the_first_run_of_a_row_not_a_later_one():
     assert c_a7._held(marks, "Stop", "said") == (True, False)
     assert c_a7._held(list(reversed(marks)), "Stop", "said") == (True, True)
     assert c_a7._held(marks, "PreToolUse", "said") == (False, False)
+
+
+def _a7_probe_log(idle_t, created_offset=0):
+    base = 1_797_345_228_000
+
+    def event(kind, created, arrived):
+        return {"at": "event", "t": base + arrived, "event": {"type": kind, "created": base + created + created_offset}}
+    return [event("session.step.started", 0, 2), event("session.tool.success", 300, 305),
+            event("session.step.started", 500, 520), event("session.text.ended", 600, 650),
+            {"at": "session.experimental.idle", "t": base + idle_t},
+            {"at": "session-read", "moment": "c1", "source": "ctx.session.get", "ok": True, "started": 1, "returned": 2}]
+
+
+@pytest.mark.parametrize("idle_t,expected", [(100, "before-reply"), (400, "after-reply-before-step"),
+                                             (550, "between"), (600, "equal"), (620, "H-lag")])
+def test_a7_classifies_the_first_idle_entry_on_the_created_time_base(idle_t, expected):
+    from opencode_probe.adapter import c_a7
+
+    gates = [{"at": "idle-entry", "t": 1_797_345_228_000 + idle_t + 3}]
+    observation = c_a7._observation(_a7_probe_log(idle_t), gates, [{"hold": {"ended_by": "read"}}],
+                                    1_797_345_228_200)
+    assert observation["created_le_arrival"] and observation["time_base"] == "created"
+    assert observation["shim_idle_t"][0] - observation["probe_idle_t"][0] == 3
+    assert observation["second_step_started"] == {"created": 1_797_345_228_500, "arrived": 1_797_345_228_520}
+    assert observation["hold"] == [{"ended_by": "read"}] and observation["reads"][0]["moment"] == "c1"
+    assert c_a7._classify(observation) == expected
+
+
+def test_a7_falls_back_to_arrival_stamps_when_created_is_later_than_arrival():
+    from opencode_probe.adapter import c_a7
+
+    observation = c_a7._observation(_a7_probe_log(620, created_offset=100), [], [], 1_797_345_228_200)
+    assert not observation["created_le_arrival"] and observation["time_base"] == "arrived"
+    assert c_a7._classify(observation) == "between"
+    observation["second_step_started"] = None
+    assert c_a7._classify(observation) is None
 
 
 def test_a8_is_a_k7_case_of_the_adapter_phase():

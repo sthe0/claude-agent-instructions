@@ -1809,7 +1809,7 @@ def test_bridge_failure_on_the_turn_end_event_ends_the_turn(tmp_path):
     steps = [{"hook": "session.experimental.idle", "input": {"sessionID": "ses_i", "background": []}}]
     result = _shim(tmp_path, steps, AGENT_GATE_EXTRA_ROWS=str(broken))
     assert result["results"][0]["threw"] is None and result["synthetic"] == []
-    assert [e["at"] for e in _gate_log(tmp_path) if e["at"] != "loaded"] == ["bridge-error"]
+    assert [e["at"] for e in _gate_log(tmp_path) if e["at"] not in ("loaded", "idle-entry")] == ["bridge-error"]
 
 
 def test_idle_counter_caps_continues(tmp_path):
