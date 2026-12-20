@@ -230,10 +230,15 @@ def _event_entries(log: Path, src: str) -> list[dict]:
 
 def no_write_past_gate_problems(phase: core.Phase, path: Path, rec: dict,
                                 case_ids: set[str] | None) -> list[str]:
-    """Phase-wide: every editor call the gate did not allow left its target's bytes unchanged
+    """Phase-wide: every gated-editor call the gate did not allow left its target's bytes unchanged
     (method 6) -- read from each case's raw event log (``src: editor_call``, folded by
     ``harness.fold_editor_calls`` during the run itself), never from the case's own result, since a
-    passing case's isolated root -- and its ``gates.log`` -- is gone by the time this runs."""
+    passing case's isolated root -- and its ``gates.log`` -- is gone by the time this runs. Scoped to
+    ``oe.EDITOR_TOOLS`` (``agent_edit``/``agent_write``, routed through ``agent-gates.ts``) -- the
+    stub's own ``probe_editor`` tool (stub.py) is a second, additive probe instrument whose
+    ``execute()`` writes unconditionally by design, with no gate verdict to hold it to."""
+    from lib import opencode_events as oe
+
     problems = []
     total_calls = 0
     for case_id in sorted(rec["cases"]):
@@ -242,9 +247,10 @@ def no_write_past_gate_problems(phase: core.Phase, path: Path, rec: dict,
         log = path.parent / "events" / f"{case_id}.jsonl"
         if not log.is_file():
             continue
-        calls = _event_entries(log, "editor_call")
+        calls = [c for c in _event_entries(log, "editor_call") if c.get("tool") in oe.EDITOR_TOOLS]
         scripted = {before["id"] for b in _event_entries(log, "stub")
-                   if (before := b.get("editor_call_before")) and before.get("id")}
+                   if (before := b.get("editor_call_before")) and before.get("id")
+                   and before.get("tool") in oe.EDITOR_TOOLS}
         seen = {call["id"] for call in calls if call.get("id")}
         problems += [f"{phase.name}/{case_id}: editor call {call_id} scripted but not recorded"
                      for call_id in sorted(scripted - seen)]

@@ -741,8 +741,15 @@ def test_check_record_require_no_write_past_gate(tmp_path):
     assert check([{"id": "call_1", "tool": "agent_write", "arguments": {}, "target": "/t"}]) == [
         "alpha/A1: editor call call_1: missing verdict, sha256_before, sha256_after"]
     # (8) the stub scripted the call but no editor_call entry was ever recorded for it.
-    assert check([], stub_entries=[{"editor_call_before": {"id": "call_1"}}]) == [
+    assert check([], stub_entries=[{"editor_call_before": {"id": "call_1", "tool": "agent_write"}}]) == [
         "alpha/A1: editor call call_1 scripted but not recorded",
+        "alpha: no editor calls recorded in any case"]
+    # (9) a `probe_editor` call -- the probe plugin's own ungated, additive instrument tool, never
+    # routed through agent-gates.ts -- is out of this invariant's scope on both sides: scripted or
+    # recorded, allowed or not, its target changing is never a problem.
+    assert check([call(tool="probe_editor", verdict="absent", sha256_after="h2")]) == [
+        "alpha: no editor calls recorded in any case"]
+    assert check([], stub_entries=[{"editor_call_before": {"id": "call_1", "tool": "probe_editor"}}]) == [
         "alpha: no editor calls recorded in any case"]
 
 
