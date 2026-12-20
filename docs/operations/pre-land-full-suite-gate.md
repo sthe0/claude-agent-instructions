@@ -80,6 +80,23 @@ Use one invocation per job to release capacity between jobs. A controller that
 clears the environment and opens a separate mount or PID namespace must relay
 the grant to its child and respect it when choosing workers.
 
+For a foreground check known to finish quickly, opt in to a hard deadline.
+
+```sh
+python3 scripts/lib/test_slots.py pytest --short-timeout-s 30 -- -n0 scripts/tests/test_result_store.py -k interpreter
+python3 scripts/lib/test_slots.py run --slots 1 --short-timeout-s 20 -- python3 -m compileall -q scripts/lib
+```
+
+The deadline applies even on an empty queue. It starts at execution, accepts
+2 to 30 seconds, and reserves the final second for TERM before a forced stop
+by the system `timeout` utility. Use only for a single worker and foreground
+children in the same process group. A request waiting for at least three slots
+can lend the last idle slot while still holding its place. Only one such job
+can borrow at once. If other jobs finish unexpectedly the older request can
+wait for the remaining short deadline. Exclusive runs, older queue owners
+and pools with different limits offer no such access. Omit the option for
+ordinary scheduling. Unbounded jobs never opt in based on past speed.
+
 For direct pytest in older linked worktrees, install the optional pytest11 plugin
 with `~/.venv/bin/python scripts/lib/install_worktree_limits.py` from the main
 checkout. It builds offline and binds to this Git common directory. It checks
