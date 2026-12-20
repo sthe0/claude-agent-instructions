@@ -14,6 +14,7 @@ import stat
 import subprocess
 import sys
 import threading
+import time
 import types
 import urllib.request
 from pathlib import Path
@@ -341,6 +342,59 @@ def test_stub_logs_editor_call_before_and_after_hashes(tmp_path):
                       "arguments": {"path": str(target), "content": "after"}, "target": str(target),
                       "sha256_before": hashlib.sha256(b"before\n").hexdigest()}
     assert after == {"id": "call_m1_0_0", "sha256_after": hashlib.sha256(b"after\n").hexdigest()}
+
+
+def _hold_stub(tmp_path, bound_s):
+    scenario = tmp_path / "scenario.json"
+    scenario.write_text(json.dumps({"models": {"m1": [{"text": "one"}, {"text": "two"}, {"text": "three"}]},
+                                    "hold": {"call_id": "call_m1_0_0", "signal_dir": str(tmp_path / "reads"),
+                                             "bound_s": bound_s}}), encoding="utf-8")
+    return stub.start_stub(scenario)
+
+
+def _holds_logged(tmp_path):
+    return [json.loads(line)["hold"] for line in (tmp_path / "requests.jsonl").read_text().splitlines()
+            if "hold" in json.loads(line)]
+
+
+def test_stub_hold_ends_when_the_read_signals_done(tmp_path):
+    server, port = _hold_stub(tmp_path, bound_s=30)
+    tools = [{"function": {"name": "question", "parameters": {}}}]
+    tool_result = [{"role": "tool", "tool_call_id": "call_m1_0_0", "content": "ok"}]
+
+    def signal_done():
+        trigger = tmp_path / "reads" / "b.trigger"
+        deadline = time.monotonic() + 20
+        while not trigger.exists() and time.monotonic() < deadline:
+            time.sleep(0.02)
+        (tmp_path / "reads" / "b.done").write_text("", encoding="utf-8")
+
+    signaller = threading.Thread(target=signal_done)
+    signaller.start()
+    try:
+        _post(port, {"model": "m1", "messages": tool_result})
+        assert not (tmp_path / "reads" / "b.trigger").exists()
+        _post(port, {"model": "m1", "tools": tools, "messages": tool_result})
+        _post(port, {"model": "m1", "tools": tools, "messages": tool_result})
+    finally:
+        signaller.join(30)
+        server.shutdown()
+    holds = _holds_logged(tmp_path)
+    assert len(holds) == 1 and holds[0]["ended_by"] == "read" and holds[0]["ended"] >= holds[0]["started"]
+
+
+def test_stub_hold_ends_at_its_bound_without_a_signal(tmp_path):
+    server, port = _hold_stub(tmp_path, bound_s=0.3)
+    tools = [{"function": {"name": "question", "parameters": {}}}]
+    try:
+        _post(port, {"model": "m1", "tools": tools, "messages": [{"role": "user", "content": "go"}]})
+        reply = _post(port, {"model": "m1", "tools": tools,
+                             "messages": [{"role": "tool", "tool_call_id": "call_m1_0_0", "content": "ok"}]})
+    finally:
+        server.shutdown()
+    assert reply["choices"][0]["message"]["content"] == "two"
+    holds = _holds_logged(tmp_path)
+    assert len(holds) == 1 and holds[0]["ended_by"] == "bound"
 
 
 def test_subject_file_change_stales_only_its_phase(tmp_path):

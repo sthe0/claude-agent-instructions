@@ -6,6 +6,7 @@ that carries tools consumes the next turn of its model (an exhausted script answ
 (both may be present); ``"error": <http status>`` answers that status instead and ``"hang": <seconds>``
 delays the answer. Requests without tools (title generation) get a fixed reply and
 consume nothing. Every request is appended to ``requests.jsonl`` beside the scenario file.
+A top-level ``"hold"`` key holds one answer until a file signal (``StubState.hold_after_tool_result``).
 """
 from __future__ import annotations
 
@@ -52,6 +53,30 @@ class StubState:
         with self.lock:
             self.scenario = json.loads(self.scenario_path.read_text(encoding="utf-8"))
             self.cursor: dict[str, int] = {}
+            self.held = False
+
+    def hold_after_tool_result(self, has_tools: bool, messages: list[dict]) -> None:
+        """The scenario's ``"hold": {"call_id", "signal_dir", "bound_s"}`` holds the answer to the first
+        request that offers tools and carries that call's result: it writes ``b.trigger`` in the signal
+        dir and waits for ``b.done`` (the probe plugin's session read returned) or for the bound."""
+        hold = self.scenario.get("hold")
+        if not hold or not has_tools or not any(
+                m.get("role") == "tool" and m.get("tool_call_id") == hold["call_id"] for m in messages):
+            return
+        with self.lock:
+            if self.held:
+                return
+            self.held = True
+        signal_dir = Path(hold["signal_dir"])
+        signal_dir.mkdir(parents=True, exist_ok=True)
+        started = time.time() * 1000
+        (signal_dir / "b.trigger").write_text(str(started), encoding="utf-8")
+        deadline = time.monotonic() + float(hold.get("bound_s", 60))
+        done = signal_dir / "b.done"
+        while not done.exists() and time.monotonic() < deadline:
+            time.sleep(0.02)
+        self.log({"hold": {"call_id": hold["call_id"], "started": started, "ended": time.time() * 1000,
+                           "ended_by": "read" if done.exists() else "bound"}})
 
     def next_turn(self, model: str, has_tools: bool) -> tuple[dict, int]:
         if not has_tools:
@@ -152,6 +177,7 @@ def _make_handler(state: StubState):
                        "messages": body.get("messages"), "stream": bool(body.get("stream"))})
             if bool(tools):
                 state.script_editor_calls(model, turn, index)
+            state.hold_after_tool_result(bool(tools), body.get("messages") or [])
             if turn.get("hang"):
                 time.sleep(float(turn["hang"]))
             if turn.get("error"):
