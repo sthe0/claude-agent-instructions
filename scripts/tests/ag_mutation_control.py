@@ -99,7 +99,7 @@ MUTANTS: list[tuple[str, list[Substitution], set[str]]] = [
         (SUBMISSION, "        return out\n    # Plan-level first",
          "        return out\n" + _SUBMIT_CALL + "    # Plan-level first"),
     ], {"ag5"}),
-    ("A3", [(RENDER, "    problems = grant_shadow.plan_grant_shadow_problems(doc)", "    problems = []")],
+    ("A3", [(CLI, "    problems = grant_shadow.plan_grant_shadow_problems(doc)", "    problems = []")],
      {"ag6", "ag7"}),
     ("A4", [(SHADOW, "        except (spawn.GrantShadowError, _grants.GrantValidationError) as exc:\n",
              "        except spawn.GrantShadowError:\n            continue\n"

@@ -19,8 +19,8 @@ from pathlib import Path
 from lib import leaf_forms
 from lib import principle_provenance as pp
 
+from .plan import is_substantive
 from .state import SessionState, StageStatus
-from .submission import is_substantive
 
 # kind -> (corpus area, frontmatter schema)
 GROUND_KINDS = {

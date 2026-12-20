@@ -8,19 +8,24 @@ the loader's own code, and no stored result is ever reused.
 The check runs a child pytest on a copy of this repository's `scripts/` (the copy is made from the
 checkout this file sits in, so a base checkout is judged by its own code), with the real
 `scripts/tests/conftest.py` and the tracer switched on as the suite gate switches it on, over
-the catalogue registry fixture and four tests. A and B are unrelated to the
-scan. C loads a module that imports by a computed name. D imports the CLI,
-whose command handlers must stay out of the shared fixtures' dependency set.
+the catalogue registry fixture and five tests. A and B are unrelated to the
+scan. C loads a module that imports by a computed name. D imports the CLI.
+E loads the spawner through the cached grant check before A and B run on the
+same worker. Neither the command handlers nor the spawner belong to A or B.
 """
 from __future__ import annotations
 
+import importlib.util
 import os
+import py_compile
 import shutil
 import subprocess
 import sys
 from pathlib import Path
 
 import dep_tracer
+import pytest
+import spawner_launcher
 
 SENTINEL = "DEP-TRACE-WIDENED"
 SCRIPTS = Path(__file__).resolve().parents[1]
@@ -30,6 +35,13 @@ TEST_A = "from lib import catalogue_key\n\ndef test_a():\n    assert 1 + 1 == 2\
 TEST_B = "def test_b():\n    assert 'b'.upper() == 'B'\n"
 TEST_C = "import hygiene_dyn\n\n\ndef test_c():\n    assert hygiene_dyn.load('json').dumps([]) == '[]'\n"
 TEST_D = "from agentctl import cli\n\n\ndef test_d():\n    assert callable(cli.cmd_classify)\n"
+TEST_E = """from agentctl import grant_shadow, plan
+
+
+def test_e():
+    doc = plan.PlanDoc(plan.PlanMeta(task_id="tracer"))
+    assert grant_shadow.plan_grant_shadow_problems(doc) == []
+"""
 
 
 def _child_env(trace_dir: Path, root: Path) -> dict[str, str]:
@@ -43,6 +55,29 @@ def _child_env(trace_dir: Path, root: Path) -> dict[str, str]:
 
 def _record_for(records: dict[str, dict], name: str) -> dict | None:
     return next((r for node, r in records.items() if node.endswith(f"::{name}")), None)
+
+
+@pytest.mark.parametrize("precompiled", [False, True])
+def test_guarded_spawner_never_shares_bytecode_with_production(tmp_path, monkeypatch, precompiled):
+    source = tmp_path / "spawn-specialist.py"
+    source.write_text("def config_root_refusal(): return 'refuse'\n")
+    monkeypatch.setattr(sys, "pycache_prefix", None)
+    monkeypatch.setattr(sys, "dont_write_bytecode", False)
+    cached = Path(importlib.util.cache_from_source(str(source)))
+    if precompiled:
+        py_compile.compile(str(source), doraise=True)
+        original = cached.read_bytes()
+
+    spec = importlib.util.spec_from_file_location("test_spawner", source)
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    assert module.config_root_refusal() is None
+    monkeypatch.setattr(spawner_launcher, "ARMED", True)
+    assert module.config_root_refusal() == "refuse"
+    if precompiled:
+        assert cached.read_bytes() == original
+    else:
+        assert not cached.exists()
 
 
 def test_loaders_do_not_widen_unrelated_tests(tmp_path):
@@ -68,7 +103,7 @@ def test_loaders_do_not_widen_unrelated_tests(tmp_path):
         "def named_tests(): return ['scripts/tests/hygiene_named.py::test_marker']\n")
     (tests / "hygiene_named.py").write_text("import registry_only_missing\ndef test_marker(): pass\n")
     (tests / "hygiene_dyn.py").write_text(DYN_MODULE)
-    cases = {"d": TEST_D, "a": TEST_A, "b": TEST_B, "c": TEST_C}
+    cases = {"d": TEST_D, "e": TEST_E, "a": TEST_A, "b": TEST_B, "c": TEST_C}
     for label, body in cases.items():
         (tests / f"test_hygiene_{label}.py").write_text(body)
     trace_dir = tmp_path / "trace"
@@ -83,8 +118,8 @@ def test_loaders_do_not_widen_unrelated_tests(tmp_path):
     scan = _record_for(records, "test_every_entry_is_resolved_by_the_gate")
     marker = "scripts/tests/registry_only_missing.py"
     assert scan and scan["probes"].get(marker) == "absent"
-    a, b, c, d = (_record_for(records, f"test_{n}") for n in "abcd")
-    assert a and b and c and d, f"no record for every test: {sorted(records)}"
+    a, b, c, d, e = (_record_for(records, f"test_{n}") for n in "abcde")
+    assert a and b and c and d and e, f"no record for every test: {sorted(records)}"
     own = {"scripts/tests/test_hygiene_a.py", "scripts/tests/conftest.py", "scripts/tests/spawner_launcher.py"}
     assert own <= set(a["files"]), f"the record of A is not a real trace: {sorted(a['files'])[:20]}"
     shared = {"scripts/agentctl/state.py", "scripts/agentctl/log_paths.py"}
@@ -95,9 +130,12 @@ def test_loaders_do_not_widen_unrelated_tests(tmp_path):
         "scripts/agentctl/cli_final.py", "scripts/agentctl/cli_common.py",
     }
     assert commands <= set(d["files"]), "changes to command handlers must invalidate the CLI test"
+    grants = {"scripts/agentctl/grant_shadow.py", "scripts/spawn-specialist.py"}
+    assert grants <= set(e["files"]), "changes to the spawner must invalidate the grant test"
 
     widened = {
         "A or B inherits CLI commands": sorted(commands.intersection(set(a["files"]) | set(b["files"]))),
+        "A or B inherits grant checks": sorted(grants.intersection(set(a["files"]) | set(b["files"]))),
         "A inherits unrelated registry probes": [marker] if marker in a["probes"] else [],
         "A lists a module of B or C": sorted(set(a["files"]) & {
             "scripts/tests/test_hygiene_b.py", "scripts/tests/test_hygiene_c.py", "scripts/tests/hygiene_dyn.py"}),

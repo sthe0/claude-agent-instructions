@@ -56,6 +56,7 @@ from .plan import (
     dropped_grants_report,
 )
 from .render import (
+    plan_grants_directive,
     plan_render_stage_arg_type,
     plan_summary_text,
     render_plan_grants,
@@ -876,6 +877,25 @@ def cmd_submit_plan(args, *, store: StateStore, runner: Runner | None = None) ->
             "`approve` will refuse without a bound presentation + delivery proof"
         )
     return d
+
+
+def cmd_plan_grants(args, *, store=None, runner=None) -> Directive:
+    """Render the plan's per-stage grant set on demand — a read-only PROJECTION,
+    never written to disk, mirroring `cmd_plan_render`'s pattern exactly. `--format
+    json` returns a machine-readable per-stage breakdown (declared/derived/dropped,
+    each with provenance) plus the plan's `grants_sha256` — the same digest
+    `present-plan`/`approve` bind — for a caller that wants to script against it
+    rather than read prose.
+
+    A spawn stage whose child settings the spawn would refuse (see
+    `grant_shadow`) makes the projection not-ok — one line per problem,
+    worded as the spawn-time refusal — while a mixed-spelling advisory only
+    adds an `advisory:` line."""
+    doc = load_plan(args.plan)
+    fmt = getattr(args, "format", "compact") or "compact"
+    problems = grant_shadow.plan_grant_shadow_problems(doc)
+    advisories = grant_shadow.mixed_spelling_advisories(doc)
+    return plan_grants_directive(doc, fmt, problems, advisories)
 
 
 def cmd_plan_generalizations(args, *, store=None, runner=None) -> Directive:
