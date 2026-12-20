@@ -25,6 +25,12 @@ Outcomes follow the smoke gate: PASS, FAIL, UNAVAILABLE. UNAVAILABLE (a timeout,
 
 The record also says what the run cost: `cpu_s` (CPU of the run's process tree), `peak_disk_mb` (largest size of the sandbox, sampled every minute), `slot_wait_s` and `slots_held`, the instants `queued_at`, `slots_acquired_at` and `timeout_started_at`, the `pytest_argv` it ran, and whether it was `hermetic` (with `hermetic_reason` when not). The verdict part: `new_failures` (the confirmed ids), `unconfirmed`, `unfinished` and `reruns` (per id: `first_run` `failed` or `unfinished`, `failed_rounds`, `result` `confirmed` or `unconfirmed`). Beside it lie `<sha>.log`, `<sha>.junit.xml` and `<sha>.tests.jsonl` (one line per collected test and per test phase, keyed by pytest node id; `scripts/tests/_test_report.py`).
 
+A disk scan has five seconds. At exit, waiting for a scan already in progress
+and starting the final scan share one five-second budget. A timeout or failed
+scan sets `disk_sample_incomplete`. The peak is the maximum of the completed
+measurements, or null if none succeeded. Disk sampling does not decide the
+test verdict or change sandbox cleanup.
+
 ## The flaky list
 
 A test that fails once and passes twice is a flake, and no one learns of it from a gate that simply admits the landing. `scripts/lib/flake_list.py` keeps the trace in two places:

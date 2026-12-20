@@ -213,6 +213,7 @@ def suite(run):
              session=session(), name="pytest", outcome="timeout" if run.timed_out else str(run.pytest_exit),
              duration_s=run.duration_s, cpu_s=run.cpu_s, child_rss_mib=_usage()[3],
              wait_s=run.slot_wait_s, slots=run.slots_held, disk_mib=run.peak_disk_mb,
+             disk_sample_incomplete=getattr(run, "disk_sample_incomplete", False),
              build_s=run.build_s, ran=len(run.ran_tests) if run.reuse_active else None,
              reused=len(run.reused), saved_test_s=run.reused_test_s,
              **_reuse_fields(getattr(run, "reuse_group", ""), getattr(run, "reuse_misses", None)))

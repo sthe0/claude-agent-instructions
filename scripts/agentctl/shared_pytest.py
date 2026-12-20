@@ -175,7 +175,8 @@ def _isolated(repo, common, chosen, metrics, *, details=None):
             run = gate.default_runner(repo, sha, root, select=chosen.selectors, check_files=chosen.files,
                                       timeout_s=gate.configured_timeout_s())
             metrics.update(slot_wait_s=round(run.slot_wait_s, 6), execution_s=round(run.duration_s, 6),
-                           build_s=round(run.build_s, 6), cpu_s=round(run.cpu_s, 3))
+                           build_s=round(run.build_s, 6), cpu_s=round(run.cpu_s, 3),
+                           disk_sample_incomplete=run.disk_sample_incomplete)
             if (not run.hermetic or run.sandbox_core_sha != sha or run.pytest_exit is None or run.timed_out
                     or _clean_commit(repo) != sha or blocked.exists()):
                 metrics["fallback"] = "incomplete_or_changed"
