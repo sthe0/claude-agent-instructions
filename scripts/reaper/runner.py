@@ -554,9 +554,11 @@ def execute_pass(
             if needs_proposals(reaper):
                 veto_paths = tuple(os.path.realpath(v.path) for name, items in scanned.items()
                                    if name in due for v in items if v.action == REMOVE)
+            free = (routine_free or {}).get(reaper.name)
             scan_ctx = dataclasses.replace(
                 ctx, due=reaper.name in due,
-                routine_pressure_free_percent=(routine_free or {}).get(reaper.name),
+                automatic_pressure_scan=free is not None,
+                routine_pressure_free_percent=free if free is not None and free > PRESSURE_CRITICAL_PERCENT else None,
                 scheduled_scan=not manual,
                 veto_paths=veto_paths,
             )
@@ -732,8 +734,7 @@ def execute_pressure(
             dry_run=ctx.dry_run, force_run=False, only=None,
             stamps=stamps, log_path=log_path, out=out, err=err,
             skipped_modules=skipped_modules, pressured=pressured, kept_dir=kept_dir, observe=observe,
-            routine_free={name: current_free[name] for name in pressured
-                          if routine and current_free[name] > PRESSURE_CRITICAL_PERCENT},
+            routine_free={name: current_free[name] for name in pressured} if routine else None,
             timings=timings,
         )
 

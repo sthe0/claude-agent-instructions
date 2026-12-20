@@ -97,15 +97,21 @@ Detail text and path are printed on one line: a tab, newline or carriage return 
 
 ## Disk pressure
 
-During ordinary SessionStart, noncritical pressure and veto scans, a kept
+During ordinary SessionStart, automatic pressure and veto scans, a kept
 snapshot can include `kept_unmeasured`. These entries have an explicit
 `size not measured` note. Byte totals then cover only measured entries.
-The session-state reaper skips protected evidence trees. The temporary
-directory, scratch and OpenCode probe reapers can skip sizing directories
+The session-state reaper skips size-only walks of trees protected by
+retention or session evidence. It does this even at 2% free or below
+when `ctx.automatic_pressure_scan` is true. Use `--on-pressure --dry-run`
+to include their sizes when the reaper is due. Explicit overrides such
+as `--force-run` and `--only` also retain full measurements of the target.
+
+During ordinary SessionStart, noncritical pressure and veto scans, the
+temporary directory, scratch and OpenCode probe reapers can skip sizing directories
 already protected by a session, a holder or an incomplete check. They can
 also keep a directory when the root itself is within its idle floor. Such
-a keep does not classify nested mounts or Git repositories. Explicit and
-critical scans of the target measure the trees. Every potential removal
+a keep does not classify nested mounts or Git repositories. These reapers
+measure the trees on explicit and critical scans of the target. Every potential removal
 still requires the full walk, repeated immediately before deletion.
 
 A due scan can read `ctx.routine_pressure_free_percent` during an ordinary live pressure pass.

@@ -458,7 +458,10 @@ def test_the_pressure_paths_are_the_existing_store_roots(world):
     assert css.pressure_paths(world.ctx()) == [str(world.evidence)]
 
 
-@pytest.mark.parametrize("options", [{"routine_pressure_free_percent": 5.0}, {"due": False}, {"scheduled_scan": True}])
+@pytest.mark.parametrize("options", [
+    {"routine_pressure_free_percent": 5.0}, {"automatic_pressure_scan": True},
+    {"due": False}, {"scheduled_scan": True},
+])
 def test_ordinary_or_veto_only_scans_skip_size_walks_but_keep_the_same_decisions(world, monkeypatch, options):
     protected = world.entry("running", node="EXECUTING")
     world.dir(world.evidence, "untied")
@@ -473,10 +476,10 @@ def test_ordinary_or_veto_only_scans_skip_size_walks_but_keep_the_same_decisions
     assert any(v.path == str(removable) and v.action == REMOVE and v.size > 0 for v in verdicts)
 
 
-@pytest.mark.parametrize("dry", [True, False])
-def test_explicit_and_critical_scans_measure_protected_entries(world, dry):
+@pytest.mark.parametrize("options", [{}, {"dry_run": True}, {"dry_run": True, "automatic_pressure_scan": True}])
+def test_explicit_scans_measure_protected_entries(world, options):
     world.entry("running", node="EXECUTING")
-    verdicts = css.scan(world.ctx(pressured=frozenset({css.NAME}), dry_run=dry))
+    verdicts = css.scan(world.ctx(pressured=frozenset({css.NAME}), **options))
     assert len(verdicts) == 1 and verdicts[0].size > 0
     assert not css.snapshot_extra(verdicts)
 
@@ -505,8 +508,22 @@ def test_a_pressure_pass_removes_the_removable_entries_and_nothing_else(world, m
     monkeypatch.setenv("CLAUDE_REAPER_PLUGIN_DIR", str(world.root / "plugins"))
     world.opt_in(retention=3)
     clock_forward(monkeypatch, 20)
+    walks = []
+    walk = liveness.walk_tree
+
+    def counted(path, *args, **kwargs):
+        walks.append(Path(path))
+        return walk(path, *args, **kwargs)
+
+    monkeypatch.setattr(liveness, "walk_tree", counted)
     assert runner.main(["--on-pressure"], discover=only_reaper) == 0
     assert not any(path.exists() for path in gone) and all(path.exists() for path in kept)
+    # At exactly 2% free, skip accounting only for the two lineage-protected entries.
+    # The held tree still gets its walk. Both deleted trees are checked again at removal.
+    assert sorted(walks) == sorted(gone * 2 + [kept[2]])
+    snapshot = json.loads((runner.kept_snapshot_dir() / f"{css.NAME}.json").read_text(encoding="utf-8"))
+    assert snapshot["kept_unmeasured"] == 2
+    assert {Path(row["path"]) for row in snapshot["kept"] if css.UNMEASURED in row["detail"]} == set(kept[:2])
     [record] = [json.loads(line) for line in runner.pressure_log_path().read_text(encoding="utf-8").splitlines()]
     assert record["removed"] == 2 and record["due"] == [css.NAME]
     rows = [json.loads(line) for line in runner.removal_log_path().read_text(encoding="utf-8").splitlines()]

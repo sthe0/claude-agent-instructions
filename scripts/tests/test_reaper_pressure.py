@@ -407,32 +407,36 @@ class LastResortPair:
         return [self.a, self.b]
 
 
-@pytest.mark.parametrize("free, options, cli, expected", [
-    (3.0, {}, False, 3.0),
-    (2.0, {}, False, None),
-    (1.0, {}, False, None),
-    (3.0, {"force": True}, False, None),
-    (3.0, {"only": "a"}, False, None),
-    (3.0, {"threshold_source": "flag"}, False, None),
-    (3.0, {}, True, None),
+@pytest.mark.parametrize("free, options, cli, automatic, expected", [
+    (3.0, {}, False, True, 3.0),
+    (2.0, {}, False, True, None),
+    (1.0, {}, False, True, None),
+    (0.0, {}, False, True, None),
+    (3.0, {"force": True}, False, False, None),
+    (3.0, {"only": "a"}, False, False, None),
+    (3.0, {"threshold_source": "flag"}, False, False, None),
+    (3.0, {}, True, False, None),
 ])
-def test_only_routine_noncritical_scans_can_defer_a_measurement(env, free, options, cli, expected):
+def test_only_routine_noncritical_scans_can_defer_a_measurement(env, free, options, cli, automatic, expected):
     a = pressured_fake("a", [], env.tmp)
     env.free[str(env.tmp)] = free
     seen = []
 
     def scan(ctx):
-        seen.append(("scan", ctx.routine_pressure_free_percent))
+        seen.append(("scan", ctx.automatic_pressure_scan, ctx.routine_pressure_free_percent, ctx.may_defer_kept_size))
         return [rm(env.item)]
 
+    def remove(path, ctx):
+        seen.append(("remove", ctx.automatic_pressure_scan, ctx.routine_pressure_free_percent))
+
     a.reaper.module.scan = scan
-    a.reaper.module.remove = lambda path, ctx: seen.append(("remove", ctx.routine_pressure_free_percent))
+    a.reaper.module.remove = remove
     runner.execute_pressure(
         [a.reaper], env.ctx(param_sources={"a": {"key": "cli" if cli else "table"}}),
         threshold=THRESHOLD, stamps=env.stamps, log_path=env.log, pressure_log=env.pressure_log,
         out=io.StringIO(), err=io.StringIO(), **options,
     )
-    assert seen == [("scan", expected), ("remove", None)]
+    assert seen == [("scan", automatic, expected, expected is not None), ("remove", False, None)]
     timing = env.pressure_records()[0]["timings"]["a"]
     assert timing["scan_s"] >= 0 and timing["remove_s"] >= 0
 
@@ -441,11 +445,16 @@ def test_only_routine_noncritical_scans_can_defer_a_measurement(env, free, optio
 def test_last_resort_uses_the_second_reading_and_veto_scans_get_no_hint(env, after, expected):
     pair = LastResortPair(env, freed_by_b=after)
     seen = []
-    pair.a.reaper.module.scan = lambda ctx: seen.append(ctx.routine_pressure_free_percent) or []
+
+    def scan(ctx):
+        seen.append((ctx.automatic_pressure_scan, ctx.routine_pressure_free_percent))
+        return []
+
+    pair.a.reaper.module.scan = scan
     env.run(pair.fakes)
-    assert seen == [None, expected]
+    assert seen == [(False, None), (True, expected)]
     env.run(pair.fakes, dry_run=True, now=NOW + 24 * 3600)
-    assert seen[-1] is None
+    assert seen[-1] == (False, None)
 
 
 def test_a_last_resort_reaper_runs_after_the_ordinary_ones(env):
