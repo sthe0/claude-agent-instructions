@@ -50,6 +50,9 @@ const failing = new Set(scenario.failing || []);
 const sleep = (ms) => new Promise((done) => setTimeout(done, ms));
 const getDelays = scenario.sessionGetDelays || [];
 let getCalls = 0;
+const contextDelays = scenario.sessionContextDelays || [];
+let contextCalls = 0;
+const sessionContexts = [];
 const register = (kind, name, fn) => {
   if (failing.has(kind + "." + name)) throw new Error("registration refused: " + kind + "." + name);
   hooks[kind + "." + name] = fn;
@@ -83,6 +86,12 @@ const ctx = {
       const directory = scenario.sessions ? scenario.sessions[arg.sessionID] : scenario.defaultDirectory;
       return directory === undefined ? {} : { location: { directory } };
     },
+    context: scenario.noSessionContext ? undefined : async (arg) => {
+      sessionContexts.push(arg);
+      await sleep(contextDelays[contextCalls++] || 0);
+      if (scenario.sessionContextThrows) throw new Error("session.context refused");
+      return (scenario.sessionContext && scenario.sessionContext[arg.sessionID]) || [];
+    },
   },
   shell: { hook: (name, fn) => register("shell", name, fn) },
   event: { subscribe: (fn) => {
@@ -114,8 +123,8 @@ for (const step of scenario.steps) {
   results.push({ threw, input: step.input });
 }
 await Promise.all(unawaited);
-console.log(JSON.stringify({ results, synthetic, sessionGets, hooks: Object.keys(hooks), setupThrew, pulls,
-                             tools: registeredTools.map((t) => t.name) }));
+console.log(JSON.stringify({ results, synthetic, sessionGets, sessionContexts, hooks: Object.keys(hooks), setupThrew,
+                             pulls, tools: registeredTools.map((t) => t.name) }));
 """
 
 
@@ -194,7 +203,8 @@ DEFAULT = object()
 
 
 def _shim(tmp_path, steps, location=DEFAULT, failing=(), cwd=None, sessions=None, no_session_get=False,
-          session_get_throws=False, session_get_delays=(), iterator=False, **more):
+          session_get_throws=False, session_get_delays=(), iterator=False, session_context=None,
+          no_session_context=False, session_context_throws=False, session_context_delays=(), **more):
     if NODE is None:
         pytest.skip("node is not installed; the shim is driven by a plain Node runtime")
     shim = tmp_path / "agent-gates.mjs"
@@ -206,7 +216,8 @@ def _shim(tmp_path, steps, location=DEFAULT, failing=(), cwd=None, sessions=None
         "cwd": str(cwd or tmp_path), "steps": steps, "location": location, "failing": list(failing),
         "sessions": sessions, "defaultDirectory": str(tmp_path.resolve()), "noSessionGet": no_session_get,
         "sessionGetThrows": session_get_throws, "sessionGetDelays": list(session_get_delays),
-        "iterator": iterator}))
+        "iterator": iterator, "sessionContext": session_context, "noSessionContext": no_session_context,
+        "sessionContextThrows": session_context_throws, "sessionContextDelays": list(session_context_delays)}))
     env = _env(tmp_path, **{"AGENT_GATE_BRIDGE": str(BRIDGE), "AGENT_GATE_PYTHON": sys.executable,
                             "AGENT_GATE_LOG": str(tmp_path / "gates.log"),
                             "AGENT_GATE_SETUP_MARKER": str(tmp_path / "setup.marker"), **more})
@@ -1809,7 +1820,8 @@ def test_bridge_failure_on_the_turn_end_event_ends_the_turn(tmp_path):
     steps = [{"hook": "session.experimental.idle", "input": {"sessionID": "ses_i", "background": []}}]
     result = _shim(tmp_path, steps, AGENT_GATE_EXTRA_ROWS=str(broken))
     assert result["results"][0]["threw"] is None and result["synthetic"] == []
-    assert [e["at"] for e in _gate_log(tmp_path) if e["at"] not in ("loaded", "idle-entry")] == ["bridge-error"]
+    assert [e["at"] for e in _gate_log(tmp_path)
+            if e["at"] not in ("loaded", "idle-entry", "idle-source-read")] == ["bridge-error"]
 
 
 def test_idle_counter_caps_continues(tmp_path):
@@ -1850,6 +1862,67 @@ def test_shim_awaits_text_forward_before_verdict(tmp_path):
     assert len(result["sessionGets"]) >= 2
     kinds = [e["at"] for e in _gate_log(tmp_path)]
     assert "bridge-error" not in kinds and "forward-error" not in kinds
+
+
+def _context_messages(text, message="msg_ctx_0", ordinal=0):
+    """A ctx.session.context message list (user message, then a stop-finished assistant message) whose
+    content[ordinal] is the given text part; earlier slots (if any) are filled with an irrelevant tool part, as
+    on 2.3.2 an assistant message's content holds tool parts before its final text."""
+    content = [{"type": "tool", "id": f"t{i}", "state": {"status": "completed"}} for i in range(ordinal)]
+    content.append({"type": "text", "text": text})
+    return [{"id": "msg_ctx_user", "type": "user", "content": []},
+            {"id": message, "type": "assistant", "finish": "stop", "content": content}]
+
+
+def test_shim_idle_reads_last_text_from_the_session(tmp_path):
+    """No session.text.ended ever reaches the subscription (no "event" step at all): only the idle hook's own
+    ctx.session.context read can put the text in the transcript before the Stop row runs."""
+    reader = _script(tmp_path, "sees_text.py", SEES_TEXT)
+    rows_file = _rows(tmp_path, [{"event": "Stop", "script": str(reader), "timeout_s": 20}])
+    messages = _context_messages("ANNOUNCED source-read answer", message="msg_ctx_1", ordinal=1)
+    steps = [{"hook": "session.experimental.idle", "input": {"sessionID": "ses_x", "background": []}}]
+    result = _shim(tmp_path, steps, session_context={"ses_x": messages}, AGENT_GATE_EXTRA_ROWS=str(rows_file),
+                   RECORD_FILE=str(tmp_path / "seen.jsonl"))
+    assert [s["threw"] for s in result["results"]] == [None]
+    assert _recorded(tmp_path / "seen.jsonl") == [{"event": "Stop", "has_text": True}]
+    records = [r for r in _recorded(tmp_path / "oc" / "state" / "transcripts" / "ses_x.jsonl") if r["type"] != "attachment"]
+    (record,) = records
+    assert record["message"]["content"] == [{"type": "text", "text": "ANNOUNCED source-read answer"}]
+    reads = [e for e in _gate_log(tmp_path) if e["at"] == "idle-source-read"]
+    assert reads == [{"at": "idle-source-read", "sessionID": "ses_x", "ok": True, "forwarded": 1}]
+    kinds = [e["at"] for e in _gate_log(tmp_path)]
+    assert "bridge-error" not in kinds and "forward-error" not in kinds
+
+
+def test_shim_idle_source_text_is_recorded_once(tmp_path):
+    """The subscription announces the same text the source read finds at idle time: the bridge's own
+    de-duplication by (message id, ordinal) keeps the transcript to one record, not two."""
+    announced = {"type": "session.text.ended",
+                 "data": _text_data("ANNOUNCED answer", "ses_x", ordinal=0, message="msg_ctx_2")}
+    messages = _context_messages("ANNOUNCED answer", message="msg_ctx_2", ordinal=0)
+    steps = [{"hook": "event", "input": announced, "nowait": True, "settleMs": 50},
+             {"hook": "session.experimental.idle", "input": {"sessionID": "ses_x", "background": []}}]
+    result = _shim(tmp_path, steps, session_context={"ses_x": messages},
+                   RECORD_FILE=str(tmp_path / "seen.jsonl"))
+    assert [s["threw"] for s in result["results"]] == [None, None]
+    records = [r for r in _recorded(tmp_path / "oc" / "state" / "transcripts" / "ses_x.jsonl") if r["type"] != "attachment"]
+    assert len(records) == 1
+    reads = [e for e in _gate_log(tmp_path) if e["at"] == "idle-source-read"]
+    assert reads == [{"at": "idle-source-read", "sessionID": "ses_x", "ok": True, "forwarded": 1}]
+    kinds = [e["at"] for e in _gate_log(tmp_path)]
+    assert "bridge-error" not in kinds and "forward-error" not in kinds
+
+
+def test_shim_idle_source_read_failure_keeps_todays_path(tmp_path):
+    """A source read that throws never refuses or holds the turn: it is logged and the idle hook runs its
+    existing path exactly as if the read had not been attempted."""
+    steps = [{"hook": "session.experimental.idle", "input": {"sessionID": "ses_x", "background": []}}]
+    result = _shim(tmp_path, steps, session_context_throws=True)
+    assert [s["threw"] for s in result["results"]] == [None]
+    reads = [e for e in _gate_log(tmp_path) if e["at"] == "idle-source-read"]
+    assert len(reads) == 1 and reads[0]["sessionID"] == "ses_x" and reads[0]["ok"] is False
+    assert "refused" in reads[0]["error"]
+    assert [e["at"] for e in _gate_log(tmp_path)] == ["loaded", "idle-entry", "idle-source-read"]
 
 
 def test_shim_idle_entry_carries_a_stamp(tmp_path):

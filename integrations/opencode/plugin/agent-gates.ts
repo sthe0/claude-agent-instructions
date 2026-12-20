@@ -480,8 +480,43 @@ function install(ctx, failures) {
     for (const line of answer.context || []) log({ at: "context", sessionID: input.sessionID, text: line });
   });
 
+  // The turn's last text is in the session before the subscription delivers its own session.text.ended for it
+  // (stage 22's observation, 10/10 live runs): a context read started at idle-hook entry already holds the
+  // stop-finished step's text, 11-31 ms before that event arrives. So the idle hook refreshes its view of the
+  // session from ctx.session.context before it asks for a verdict, forwarding every assistant text part through
+  // the same chained forward the subscription itself uses (forwardText, defined below): the bridge's own
+  // de-duplication by message id and part ordinal means a text this reaches twice is still recorded once. A
+  // failed or timed-out read changes nothing: it is logged and today's path (the subscription's own forward,
+  // whenever it arrives) is all that runs.
+  const readSourceTexts = async (sessionID) => {
+    let timer;
+    try {
+      const messages = await Promise.race([
+        ctx.session.context({ sessionID }),
+        new Promise((_, reject) => { timer = setTimeout(() => reject(new Error(`ctx.session.context timed out after ${BRIDGE_TIMEOUT_MS} ms`)), BRIDGE_TIMEOUT_MS); }),
+      ]).finally(() => clearTimeout(timer));
+      if (!Array.isArray(messages)) throw new Error("ctx.session.context gave no message list");
+      let forwarded = 0;
+      for (const message of messages) {
+        if (!message || message.type !== "assistant") continue;
+        const content = Array.isArray(message.content) ? message.content : [];
+        for (let ordinal = 0; ordinal < content.length; ordinal += 1) {
+          const part = content[ordinal];
+          if (part && part.type === "text" && typeof part.text === "string" && part.text.trim()) {
+            await forwardText({ type: TEXT_EVENT, data: { sessionID, assistantMessageID: message.id, ordinal, text: part.text } });
+            forwarded += 1;
+          }
+        }
+      }
+      log({ at: "idle-source-read", sessionID, ok: true, forwarded });
+    } catch (error) {
+      log({ at: "idle-source-read", sessionID, ok: false, error: String(error).slice(0, 200) });
+    }
+  };
+
   ctx.session.hook("experimental.idle", async (input) => {
     log({ at: "idle-entry", sessionID: input.sessionID, t: Date.now() });
+    await readSourceTexts(input.sessionID);
     const held = idle.get(input.sessionID) || 0;
     const answer = await asked("experimental.idle", input, await directory(input));
     if (answer.failed) {
