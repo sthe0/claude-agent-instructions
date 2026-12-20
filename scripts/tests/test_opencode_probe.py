@@ -647,6 +647,19 @@ def test_latest_record_takes_the_newest_matching_one(tmp_path):
     assert found[0] == second and found[0] != first
 
 
+def test_latest_record_orders_collision_suffixes_numerically(tmp_path):
+    probe = make_probe(tmp_path)
+    alpha = phase_of(probe, "alpha")
+    state = tmp_path / "state"
+    digest = core.phase_hash(alpha, probe)
+    for suffix in ("", "-9", "-10"):
+        rec_dir = state / "runs" / f"20260101T000000Z{suffix}"
+        rec_dir.mkdir(parents=True)
+        record.write_record(rec_dir, "2.3.2", alpha.name, digest, {"A1": {"status": "pass", "evidence": {}}})
+    found = record.latest_record(state, "alpha", "2.3.2", digest)
+    assert found[0].parent.name == "20260101T000000Z-10"
+
+
 def test_check_record_requires_an_event_log_per_case(tmp_path):
     probe = make_probe(tmp_path)
     alpha = phase_of(probe, "alpha")

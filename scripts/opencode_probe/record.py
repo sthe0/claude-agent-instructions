@@ -76,12 +76,20 @@ def read_record(path: Path) -> dict | None:
     return record if isinstance(record, dict) and record.get("schema") == SCHEMA else None
 
 
+def _record_order(path: Path) -> tuple[str, int]:
+    """Creation order of a record dir: its stamp, then ``new_record_dir``'s collision suffix as a
+    number -- as a string ``-10`` would sort before ``-9``."""
+    stamp, _, suffix = path.name.partition("-")
+    return stamp, int(suffix) if suffix.isdigit() else 0
+
+
 def latest_record(state: Path, phase: str, version: str, suite_sha256: str) -> tuple[Path, dict] | None:
     """The newest ``runs/*/record.json`` of the phase with this version and phase hash."""
     runs = state / "runs"
     if not runs.is_dir():
         return None
-    for entry in sorted((p for p in runs.iterdir() if re.match(r"\d{8}T\d{6}Z", p.name)), reverse=True):
+    for entry in sorted((p for p in runs.iterdir() if re.match(r"\d{8}T\d{6}Z", p.name)),
+                        key=_record_order, reverse=True):
         record = read_record(entry / "record.json")
         if record and record.get("phase") == phase and record.get("version") == version \
                 and record.get("suite_sha256") == suite_sha256:
