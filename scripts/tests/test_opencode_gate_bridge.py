@@ -1896,11 +1896,12 @@ def test_shim_idle_reads_last_text_from_the_session(tmp_path):
 
 def test_shim_idle_source_text_is_recorded_once(tmp_path):
     """The subscription announces the same text the source read finds at idle time: the bridge's own
-    de-duplication by (message id, ordinal) keeps the transcript to one record, not two."""
+    de-duplication by (message id, ordinal) keeps the transcript to one record, not two. The idle hook starts
+    while the announcement's own forward is still in flight, so the shim has not seen it accepted yet."""
     announced = {"type": "session.text.ended",
                  "data": _text_data("ANNOUNCED answer", "ses_x", ordinal=0, message="msg_ctx_2")}
     messages = _context_messages("ANNOUNCED answer", message="msg_ctx_2", ordinal=0)
-    steps = [{"hook": "event", "input": announced, "nowait": True, "settleMs": 50},
+    steps = [{"hook": "event", "input": announced, "nowait": True},
              {"hook": "session.experimental.idle", "input": {"sessionID": "ses_x", "background": []}}]
     result = _shim(tmp_path, steps, session_context={"ses_x": messages},
                    RECORD_FILE=str(tmp_path / "seen.jsonl"))
@@ -1911,6 +1912,20 @@ def test_shim_idle_source_text_is_recorded_once(tmp_path):
     assert reads == [{"at": "idle-source-read", "sessionID": "ses_x", "ok": True, "forwarded": 1}]
     kinds = [e["at"] for e in _gate_log(tmp_path)]
     assert "bridge-error" not in kinds and "forward-error" not in kinds
+
+
+def test_shim_idle_source_read_skips_texts_already_accepted(tmp_path):
+    """Each forward starts a bridge process: a second turn end over the same session history resends nothing
+    the bridge already accepted, so a long session does not pay one process per past text at every turn end."""
+    messages = _context_messages("EARLIER answer", message="msg_ctx_3", ordinal=0)
+    idle = {"hook": "session.experimental.idle", "input": {"sessionID": "ses_x", "background": []}}
+    result = _shim(tmp_path, [idle, idle], session_context={"ses_x": messages},
+                   RECORD_FILE=str(tmp_path / "seen.jsonl"))
+    assert [s["threw"] for s in result["results"]] == [None, None]
+    reads = [e["forwarded"] for e in _gate_log(tmp_path) if e["at"] == "idle-source-read"]
+    assert reads == [1, 0]
+    records = [r for r in _recorded(tmp_path / "oc" / "state" / "transcripts" / "ses_x.jsonl") if r["type"] != "attachment"]
+    assert len(records) == 1
 
 
 def test_shim_idle_source_read_failure_keeps_todays_path(tmp_path):

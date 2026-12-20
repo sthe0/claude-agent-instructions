@@ -158,9 +158,10 @@ that mechanism was seen to refuse.
   session (ten runs, A7's observation report) shows `ctx.session.context` at idle-hook entry already holding
   the turn's final text 11-31 ms before the subscription delivers that same text's `session.text.ended` — so
   waiting only on the chain above can still decide the turn-end verdict on a transcript the subscription has
-  not caught up to yet. The idle hook reads the session itself first and forwards any assistant text parts it
-  finds through the same chained forward the subscription uses; the bridge's existing de-duplication by
-  message id and part ordinal keeps a text reaching it twice recorded once. A failed or timed-out read is
+  not caught up to yet. The idle hook reads the session itself first and forwards the assistant text parts the
+  bridge has not yet accepted through the same chained forward the subscription uses (each forward starts a
+  bridge process, so past texts are not resent at every turn end); the bridge's existing de-duplication by
+  message id and part ordinal keeps a text that is still in flight and reaches it twice recorded once. A failed or timed-out read is
   logged (`idle-source-read`, `ok: false`) and changes nothing else — the hook falls through to waiting on the
   subscription's own forward exactly as before.
 - **Grep.** The credential check compares real paths (symlinks resolved on both sides, a tail that does

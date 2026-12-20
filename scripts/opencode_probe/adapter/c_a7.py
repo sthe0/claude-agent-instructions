@@ -11,10 +11,10 @@ unobserved when the session could not be driven or a row never ran.
 
 Beside the verdict, the evidence's ``source_forwarded`` is true when the gate log shows the shim's idle hook itself
 read the session and forwarded at least one text (an ``idle-source-read`` entry with ``ok`` and a nonzero
-``forwarded`` count) — the A7-fix stage's own fix, landing the turn's text before the subscription's own forward
-ever arrives. ``observation`` places the turn-end hook in time against the turn's last text (``_observation``,
-``_classify``); ``digests``/``differs_from_d``/``early_hooks`` are stage 22's investigative reads, now unpopulated
-since nothing drives the probe plugin's own session-read instrumentation (``PROBE_SESSION_READS``, no longer set).
+``forwarded`` count), the read that lands the turn's text before the subscription's own forward arrives.
+``observation`` places the turn-end hook in time against the turn's last text (``_observation``, ``_classify``);
+``digests``/``differs_from_d``/``early_hooks`` stay empty unless the probe plugin's own session reads
+(``PROBE_SESSION_READS``) are switched on, which A7 no longer does.
 None of this enters the verdict.
 """
 import json

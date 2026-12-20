@@ -481,13 +481,16 @@ function install(ctx, failures) {
   });
 
   // The turn's last text is in the session before the subscription delivers its own session.text.ended for it
-  // (stage 22's observation, 10/10 live runs): a context read started at idle-hook entry already holds the
+  // (10/10 live runs under opencode serve): a context read started at idle-hook entry already holds the
   // stop-finished step's text, 11-31 ms before that event arrives. So the idle hook refreshes its view of the
-  // session from ctx.session.context before it asks for a verdict, forwarding every assistant text part through
-  // the same chained forward the subscription itself uses (forwardText, defined below): the bridge's own
-  // de-duplication by message id and part ordinal means a text this reaches twice is still recorded once. A
-  // failed or timed-out read changes nothing: it is logged and today's path (the subscription's own forward,
-  // whenever it arrives) is all that runs.
+  // session from ctx.session.context before it asks for a verdict, forwarding each assistant text part not yet
+  // accepted by the bridge through the same chained forward the subscription itself uses (forwardText, defined
+  // below). Every forward starts a bridge process, so texts already accepted are skipped rather than resent on
+  // every turn end; a text still in flight may reach the bridge twice, and its de-duplication by message id and
+  // part ordinal records it once. A failed or timed-out read changes nothing: it is logged and the
+  // subscription's own forward, whenever it arrives, is all that runs.
+  const acceptedTexts = new Map();
+  const textKey = (data) => `${data.assistantMessageID}#${data.ordinal}`;
   const readSourceTexts = async (sessionID) => {
     let timer;
     try {
@@ -503,7 +506,9 @@ function install(ctx, failures) {
         for (let ordinal = 0; ordinal < content.length; ordinal += 1) {
           const part = content[ordinal];
           if (part && part.type === "text" && typeof part.text === "string" && part.text.trim()) {
-            await forwardText({ type: TEXT_EVENT, data: { sessionID, assistantMessageID: message.id, ordinal, text: part.text } });
+            const data = { sessionID, assistantMessageID: message.id, ordinal, text: part.text };
+            if (acceptedTexts.get(sessionID)?.has(textKey(data))) continue;
+            await forwardText({ type: TEXT_EVENT, data });
             forwarded += 1;
           }
         }
@@ -557,7 +562,12 @@ function install(ctx, failures) {
     const data = { ...event.data };
     return chained(sessionID, async () => {
       const answer = await verdict(TEXT_EVENT, data, await directory(data));
-      if (answer.failed) log({ at: "bridge-error", event: TEXT_EVENT, error: answer.failed });
+      if (answer.failed) {
+        log({ at: "bridge-error", event: TEXT_EVENT, error: answer.failed });
+        return;
+      }
+      if (!acceptedTexts.has(sessionID)) acceptedTexts.set(sessionID, new Set());
+      acceptedTexts.get(sessionID).add(textKey(data));
     });
   };
   const forwardSession = (event) => {
@@ -568,6 +578,7 @@ function install(ctx, failures) {
       const answer = await verdict(name, data, await directory(data));
       if (answer.failed) log({ at: "bridge-error", event: name, error: answer.failed });
       for (const line of answer.context || []) log({ at: "context", sessionID: data.sessionID, text: line });
+      if (name === "session.deleted") acceptedTexts.delete(data.sessionID);
     });
   };
   const forward = (event) => (event?.type === TEXT_EVENT ? forwardText(event) : forwardSession(event));
