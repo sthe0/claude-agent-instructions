@@ -27,6 +27,7 @@ import shutil
 import subprocess
 import tempfile
 import uuid
+from collections import Counter
 from pathlib import Path
 from typing import Collection, Mapping, NamedTuple, Sequence
 
@@ -311,17 +312,36 @@ def _entry_key(entry: Mapping) -> tuple:
     return (entry.get("resource"), entry.get("effect"))
 
 
+def _matching_subsequence(entries: Sequence[Mapping], action: str) -> list[tuple]:
+    """``entries``, in order, whose action is ``action`` or the wildcard ``*`` (which matches any action
+    under last-match-wins), as ``(resource, effect)`` pairs -- the ordered view `editor_twin_problems`
+    compares, so that a `*` entry interleaved between an `edit` entry and its editor twin is weighed
+    identically on both sides rather than erased by a position-blind set comparison."""
+    return [_entry_key(e) for e in entries if e.get("action") in (action, "*")]
+
+
 def editor_twin_problems(entries: Sequence[Mapping]) -> list[str]:
-    """Where a block (``child_config``'s base or agent permissions) breaks the editor-twin bound: every
-    ``edit`` entry (resource, effect) must have a matching entry of the same (resource, effect) for each
-    ``EDITOR_TOOLS`` id, and vice versa -- an editor entry is never invented free-hand, and an `edit` grant
-    or deny is never silently withheld from the gated editor. Order and duplicates don't matter."""
-    edit_keys = {_entry_key(e) for e in entries if e.get("action") == "edit"}
+    """Where a block (``child_config``'s base or agent permissions) breaks the editor-twin bound: for each
+    ``EDITOR_TOOLS`` id, the ordered subsequence of entries matching that id or `*` must equal, element for
+    element in resource and effect, the ordered subsequence of entries matching `edit` or `*` -- an editor
+    entry is never invented free-hand, an `edit` grant or deny is never silently withheld from the gated
+    editor, and the two resolve identically under `evaluate_permission`'s last-match-wins even when a `*`
+    entry sits between an `edit` entry and its twin. A same-key check alone would miss that last case: a
+    `*` deny between a matched `edit allow *` and `agent_edit allow *` pair resolves `edit` to deny and the
+    editor to allow, though every entry still has a same-key twin -- caught here because the two entries'
+    *subsequences*, not just their key sets, are compared."""
+    edit_seq = _matching_subsequence(entries, "edit")
+    edit_counts = Counter(edit_seq)
     problems: list[str] = []
     for tool in oe.EDITOR_TOOLS:
-        tool_keys = {_entry_key(e) for e in entries if e.get("action") == tool}
-        problems += [f"{tool} is missing the edit twin {k}" for k in sorted(edit_keys - tool_keys)]
-        problems += [f"{tool} has {k} with no edit twin" for k in sorted(tool_keys - edit_keys)]
+        tool_seq = _matching_subsequence(entries, tool)
+        tool_counts = Counter(tool_seq)
+        missing = edit_counts - tool_counts
+        extra = tool_counts - edit_counts
+        problems += [f"{tool} is missing the edit twin {k}" for k in sorted(missing.elements())]
+        problems += [f"{tool} has {k} with no edit twin" for k in sorted(extra.elements())]
+        if not missing and not extra and tool_seq != edit_seq:
+            problems.append(f"{tool}'s twin order diverges from edit's: {tool_seq} != {edit_seq}")
     return problems
 
 

@@ -1073,6 +1073,7 @@ def test_editor_entries_are_twins_of_the_edit_entries(tmp_path):
     secret = outside / "key.txt"
     secret.write_text("old\n", encoding="utf-8")
     plan = opencode_spawn.permission_config("acceptEdits", str(work), [str(outside)], [], [], [str(secret)])
+    assert hasattr(opencode_spawn, "editor_twin_problems"), "opencode_spawn must expose editor_twin_problems"
     assert opencode_spawn.editor_twin_problems(plan.base) == []
     assert opencode_spawn.editor_twin_problems(plan.agent) == []
 
@@ -1081,6 +1082,25 @@ def test_editor_entries_are_twins_of_the_edit_entries(tmp_path):
     assert any("agent_write" in p and "missing" in p for p in problems), problems
     extra = plan.agent + [{"action": "agent_edit", "resource": "/elsewhere", "effect": "allow"}]
     assert any("no edit twin" in p for p in opencode_spawn.editor_twin_problems(extra)), extra
+    # Same two keys on both sides, but the editor's own two entries come in the opposite order --
+    # a position-blind set equality sees a twin for every entry and misses that the two subsequences
+    # (and so the last-match-wins verdict each resolves to) are reversed relative to one another.
+    reordered = [
+        {"action": "edit", "resource": "a", "effect": "allow"},
+        {"action": "edit", "resource": "b", "effect": "deny"},
+        {"action": "agent_edit", "resource": "b", "effect": "deny"},
+        {"action": "agent_edit", "resource": "a", "effect": "allow"},
+    ]
+    assert opencode_spawn.editor_twin_problems(reordered) != [], reordered
+    # A `*`-action entry interleaved between an `edit` entry and its twin resolves the two
+    # differently under last-match-wins, though a position-blind set equality sees a twin for
+    # every entry -- the case method (3)'s invariant names by its exact shape.
+    wildcard_interleaved = [
+        {"action": "edit", "resource": "*", "effect": "allow"},
+        {"action": "*", "resource": "secret/*", "effect": "deny"},
+        {"action": "agent_edit", "resource": "*", "effect": "allow"},
+    ]
+    assert opencode_spawn.editor_twin_problems(wildcard_interleaved) != [], wildcard_interleaved
 
     config_path = _child_write_config(tmp_path, plan)
     editor_args = {"agent_edit": lambda path: {"path": path, "oldString": "old", "newString": "new"},

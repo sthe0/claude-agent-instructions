@@ -857,6 +857,7 @@ def test_request_tool_lists_are_per_request():
     the distinction A8's `child_offered` check needs."""
     requests = [{"tools": ["shell", "agent_write"]}, {"tools": ["shell"]}, {"tools": []}]
     run = harness.Run("r", Path("."), [], {}, 0, False, "", "", requests=requests)
+    assert hasattr(run, "request_tool_lists"), "harness.Run must expose a per-request tool-list accessor"
     assert run.request_tool_lists() == [["agent_write", "shell"], ["shell"], []]
     assert run.tool_list() == ["agent_write", "shell"]
     assert any("agent_write" in tools for tools in run.request_tool_lists())
