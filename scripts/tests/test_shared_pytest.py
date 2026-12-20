@@ -309,6 +309,41 @@ def test_auto_never_substitutes_an_ineligible_suite(repo, suite, monkeypatch, re
     assert calls == [["bash", "-c", f"cd {shlex.quote(str(repo))} && {command}"]]
 
 
+@pytest.mark.parametrize("name,value", [
+    ("AGENTCTL_CAP_BASIS", "custom.json"), ("AGENTCTL_CAP_BASIS", ""),
+    ("PYTHONWARNINGS", "error"), ("PYTHONHASHSEED", "123"), ("PYTHONUSERBASE", "/extra"),
+    ("PLAN_DASHBOARD_REQUIRE_NODE", "1"), ("HOOK_CONTRACT_BASE_REF", "HEAD~2"),
+    ("ORDER_AGREEMENT_MUTANT", "skip"), ("CLAUDE_RECOVER_MUTANTS", "1"),
+    ("HOST_LLM_SITES_REGEN", "1"), ("COVERAGE_PROCESS_START", ".coveragerc"),
+    ("PYTEST_XDIST_AUTO_NUM_WORKERS", "2"), ("AGENT_OPENCODE_PROBE_STATE", "probe.json"),
+])
+def test_auto_preserves_test_overrides_and_never_uses_an_isolated_green(repo, suite, monkeypatch, name, value):
+    _auto(monkeypatch)
+    command = "python3 -m pytest scripts/tests -q"
+    key = check_cache.check_key("v", "tree", command, 0)
+    monkeypatch.setenv(name, value)
+    assert check_cache.check_key("v", "tree", command, 0) != key
+    stats, calls = {}, []
+    monkeypatch.setattr(cli_common, "subprocess_runner", lambda argv: calls.append(argv) or RunResult(1))
+    ok, result = cli_common._run_check(command, 0, None, str(repo), pytest_stats=stats)
+    assert not ok and result.returncode == 1 and stats["fallback"] == "environment"
+    assert calls == [["bash", "-c", f"cd {shlex.quote(str(repo))} && {command}"]]
+
+
+def test_auto_partitions_session_greens_when_a_wrapper_takes_precedence(repo, suite, monkeypatch):
+    _auto(monkeypatch)
+    command = "python3 -m pytest scripts/tests -q"
+    key = check_cache.check_key("v", "tree", command, 0)
+    wrapper = repo / "python3"
+    wrapper.write_text("#!/bin/sh\nexit 1\n")
+    wrapper.chmod(0o700)
+    monkeypatch.setenv("PATH", str(repo) + os.pathsep + os.environ["PATH"])
+    assert check_cache.check_key("v", "tree", command, 0) != key
+    stats = {}
+    assert checks.try_check(command, str(repo), stats, pytest.fail) is None
+    assert stats["fallback"] == "unsupported_command"
+
+
 def test_auto_does_not_retry_incomplete_suite_evidence_in_the_shell(repo, suite, monkeypatch):
     _auto(monkeypatch)
     suite(timed_out=True)

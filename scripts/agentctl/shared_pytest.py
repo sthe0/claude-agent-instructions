@@ -27,9 +27,20 @@ _PRESENTATION = {"-q", "--quiet", "--disable-warnings", "--tb=short", "--tb=line
 _CONFLICTS = ("PYTEST_ADDOPTS", "PYTEST_PLUGINS", "PYTEST_DISABLE_PLUGIN_AUTOLOAD", "PYTEST_CURRENT_TEST",
               "PYTEST_XDIST_WORKER", "CORE_TEST_REPORT", "CORE_RESULT_REUSE_IDS", "CORE_DEP_TRACER",
               "CORE_CATALOGUE_KEY_EXCLUDE", "SUITE_GATE_EXTRA_PYTHONPATH")
-_AUTO_CONFLICTS = ("PYTHONPATH", "PYTHONHOME", "BASH_ENV", "CORE_RESULT_STORE", "AGENTCTL_SLOW_TESTS",
-                   "AGENTCTL_SLOW_BASE", "ARC_CANARY_RUN", "AGENT_OPENCODE_CREDENTIAL_TESTS",
-                   "BASH_FUNC_python%%", "BASH_FUNC_python3%%", "BASH_FUNC_pytest%%")
+_AUTO_CONFLICTS = ("PYTHONPATH", "PYTHONHOME", "PYTHONUSERBASE", "PYTHONNOUSERSITE", "PYTHONSAFEPATH",
+                   "PYTHONWARNINGS", "PYTHONHASHSEED", "PYTHONOPTIMIZE", "PYTEST_XDIST_AUTO_NUM_WORKERS",
+                   "BASH_ENV", "BASH_FUNC_python%%", "BASH_FUNC_python3%%", "BASH_FUNC_pytest%%",
+                   "CORE_RESULT_STORE", "AGENTCTL_SLOW_TESTS", "AGENTCTL_SLOW_BASE", "AGENTCTL_CAP_BASIS",
+                   "ARC_CANARY_RUN", "AGENT_OPENCODE_CREDENTIAL_TESTS", "AGENT_OPENCODE_PROBE_STATE",
+                   "HOST_LLM_SITES_REGEN", "EFFORT_RULES_REGISTRY")
+
+
+def _auto_overridden() -> bool:
+    # Isolation discards these inputs. Even an empty path can be meaningful
+    # (e.g. Path(os.environ.get("AGENTCTL_CAP_BASIS", default))).
+    return (any(k in os.environ for k in _AUTO_CONFLICTS)
+            or any(k.startswith(("PLAN_DASHBOARD_", "HOOK_CONTRACT_", "COVERAGE_", "CLAUDE_RECOVER_"))
+                   or k.endswith(("_MUTANT", "_MUTANTS", "_MUTATION", "_MUTATION_CHILD")) for k in os.environ))
 
 
 @dataclass(frozen=True)
@@ -93,8 +104,12 @@ def cache_tag(command: str) -> bytes:
     if mode == "auto" and "scripts/tests" in command:
         body = command.rpartition(" && ")[2] if command.startswith("cd ") else command
         chosen = selection(body, syntax_only=True, allow_suite=True)
-        if chosen and not chosen.files and not any(os.environ.get(k) for k in _CONFLICTS + _AUTO_CONFLICTS):
-            return b"auto-pytest-suite-v1\x00"
+        if chosen and not chosen.files and not any(os.environ.get(k) for k in _CONFLICTS) and not _auto_overridden():
+            try:
+                if selection(body, allow_suite=True) == chosen:
+                    return b"auto-pytest-suite-v2\x00"
+            except OSError:
+                pass  # a disappeared launcher cannot use an isolated green
     return b""
 
 
@@ -243,7 +258,7 @@ def try_check(command: str, cwd: str | None, metrics: dict, execute) -> RunResul
             metrics["fallback"] = "unsupported_command"
             return None
         if mode == "auto":
-            if not chosen.files and any(os.environ.get(k) for k in _AUTO_CONFLICTS):
+            if not chosen.files and _auto_overridden():
                 metrics["fallback"] = "environment"
                 return None
             mode = "shadow" if chosen.files else "isolated"

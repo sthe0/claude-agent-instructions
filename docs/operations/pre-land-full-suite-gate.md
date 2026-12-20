@@ -225,9 +225,11 @@ In `auto` and `isolated`, a cacheable full check such as
 `python3 -m pytest scripts/tests -q` can reuse the full store. The command
 must ask for success, with no negative control. Only presentation flags and
 an optional leading `cd` to the exact absolute venue are allowed. The checkout
-must be clean and share the engine's Git directory. Custom Python paths,
-pytest overrides, an explicit worker count, shell clauses and wrappers keep
-the ordinary command path in `auto`. An interrupted or inconsistent isolated
+must be clean and share the engine's Git directory. Python or pytest
+overrides, custom test inputs such as `AGENTCTL_CAP_BASIS`, mutation
+controls, an explicit worker count, shell clauses and wrappers keep the
+ordinary command path in `auto`. The launcher and environment are checked
+before looking up a session green. An interrupted or inconsistent isolated
 suite fails verification without launching a second full run.
 
 Set `AGENTCTL_SHARED_PYTEST=shadow` to restore ordinary full commands with
