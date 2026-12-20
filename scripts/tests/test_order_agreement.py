@@ -35,6 +35,7 @@ import hashlib
 import importlib.util
 import json
 import os
+import shlex
 import subprocess
 import sys
 import time
@@ -44,7 +45,7 @@ from types import SimpleNamespace
 
 import pytest
 
-from agentctl import answer_ledger, cli, delivery, delivery_channel, gates, runtime_host
+from agentctl import answer_ledger, checkrun, cli, delivery, delivery_channel, gates, runtime_host
 from agentctl.state import (
     CHALLENGE_DISMISSED,
     CONCERN_OPEN,
@@ -82,6 +83,50 @@ RESTART_HINT = "register it with scripts/install-reminder-hooks.sh and restart t
 @pytest.fixture(autouse=True)
 def _planted_mutant(monkeypatch):
     apply_active_mutant(monkeypatch)
+
+
+def _sample_stage_runner(venue, run):
+    """Keep the two advisory failures in _PLAN without starting pytest in an empty venue."""
+    prefix = f"cd {shlex.quote(str(venue))} && "
+    configs = {"pytest.ini", ".pytest.ini", "pytest.toml", ".pytest.toml", "pyproject.toml", "tox.ini", "setup.cfg"}
+
+    def observe(argv):
+        if argv == ["bash", "-c", prefix + "false"]:
+            return checkrun.RunResult(1)
+        if argv == ["bash", "-c", prefix + "pytest -q"] and not any(
+            p.suffix == ".py" or p.name in configs or p.is_symlink() for p in venue.rglob("*")
+        ):
+            return checkrun.RunResult(5, "no tests ran\n")
+        return run(argv)
+
+    return observe
+
+
+@pytest.fixture(autouse=True)
+def _empty_stage_observations(tmp_path, monkeypatch):
+    # Injecting a runner at cmd_submit_plan would also replace the plan advisor.
+    default = checkrun._default_runner
+    monkeypatch.setattr(checkrun, "_default_runner", lambda timeout_s: _sample_stage_runner(tmp_path, default(timeout_s)))
+
+
+def test_sample_stage_runner_only_models_the_empty_plan_venue(tmp_path):
+    venue = tmp_path / "empty venue"
+    venue.mkdir()
+    prefix = ["bash", "-c"]
+    check = prefix + [f"cd {shlex.quote(str(venue))} && pytest -q"]
+    observe = _sample_stage_runner(venue, lambda argv: checkrun.RunResult(17, argv[-1]))
+    assert observe(check).returncode == 5
+    assert observe(prefix + [f"cd {shlex.quote(str(venue))} && false"]).returncode == 1
+    assert observe(prefix + ["pytest -q"]).returncode == 17
+    assert observe(prefix + [check[-1] + " -x"]).returncode == 17
+    assert observe(prefix + [f"cd {shlex.quote(str(tmp_path))} && pytest -q"]).returncode == 17
+    for name in ("test_sample.py", "conftest.py", "pyproject.toml", ".pytest.ini"):
+        path = venue / name
+        path.touch()
+        assert observe(check).returncode == 17
+        path.unlink()
+    (venue / "linked").symlink_to(tmp_path / "elsewhere")
+    assert observe(check).returncode == 17
 
 
 def ns(**kw) -> Namespace:
