@@ -7,24 +7,32 @@ SCRIPTS_DIR="$(dirname "${BASH_SOURCE[0]}")" || SCRIPTS_DIR="."
 # shellcheck source=scripts/lib/config-root.sh
 source "$SCRIPTS_DIR/lib/config-root.sh"  # exports CLAUDE_AGENT_HOME (system root — isolated or legacy)
 FAIL=0
-_realpath() { python3 -c 'import os,sys;print(os.path.realpath(sys.argv[1]))' "$1"; }
+# Resolve a group in one interpreter. Keep paths as separate arguments, and
+# flush before the next diagnostic so both success and failure stay in order.
+links=()
+check_link() { links+=("$1" "$2"); }
+flush_links() {
+  if (( ${#links[@]} == 0 )); then return 0; fi
+  python3 - "${links[@]}" <<'PY' || FAIL=1
+import os
+import sys
 
-check_link() {
-  local linkpath="$1" expected_target="$2"
-  if [[ ! -L "$linkpath" ]]; then
-    echo "FAIL: not a symlink: $linkpath"
-    FAIL=1
-    return
-  fi
-  local actual expected
-  actual="$(_realpath "$linkpath")"
-  expected="$(_realpath "$expected_target")"
-  if [[ "$actual" != "$expected" ]]; then
-    echo "FAIL: $linkpath -> $actual (expected $expected)"
-    FAIL=1
-  else
-    echo "OK: $linkpath"
-  fi
+failed = False
+for i in range(1, len(sys.argv), 2):
+    link, target = sys.argv[i:i + 2]
+    if not os.path.islink(link):
+        print(f"FAIL: not a symlink: {link}")
+        failed = True
+        continue
+    actual, expected = os.path.realpath(link), os.path.realpath(target)
+    if actual != expected:
+        print(f"FAIL: {link} -> {actual} (expected {expected})")
+        failed = True
+    else:
+        print(f"OK: {link}")
+sys.exit(int(failed))
+PY
+  links=()
 }
 
 if [[ -x "$REPO/scripts/verify-layout-contract.sh" ]]; then
@@ -62,18 +70,19 @@ check_link "$CLAUDE_AGENT_HOME/memory-global" "$REPO/memory-global"
 
 for f in "$REPO/agents/"*.md; do
   [[ -f "$f" ]] || continue
-  base="$(basename "$f")"
+  base="${f##*/}"
   [[ "$base" == "README.md" ]] && continue
   check_link "$CLAUDE_AGENT_HOME/agents/$base" "$f"
 done
 
 for f in "$REPO/cursor/agents/"*.md; do
   [[ -f "$f" ]] || continue
-  base="$(basename "$f")"
+  base="${f##*/}"
   [[ "$base" == "README.md" ]] && continue
   check_link "$HOME/.cursor/agents/$base" "$f"
 done
 
+flush_links
 if [[ -L "$HOME/.cursor/agents" ]]; then
   echo "FAIL: ~/.cursor/agents must be a directory, not a symlink"
   FAIL=1
@@ -83,13 +92,14 @@ if [[ -d "$REPO/skills" ]]; then
   for d in "$REPO/skills/"*/; do
     [[ -d "$d" ]] || continue
     d="${d%/}"
-    base="$(basename "$d")"
+    base="${d##*/}"
     # The specializations/ container is not symlinked; its contents are flattened.
     [[ "$base" == "specializations" ]] && continue
     check_link "$CLAUDE_AGENT_HOME/skills/$base" "$d"
   done
 fi
 
+flush_links
 if [[ -x "$REPO/cursor/scripts/cursor-doctor.sh" ]]; then
   echo "=== Cursor readiness ==="
   "$REPO/cursor/scripts/cursor-doctor.sh" || FAIL=1
@@ -99,10 +109,11 @@ if [[ -d "$REPO/skills/specializations" ]]; then
   for d in "$REPO/skills/specializations/"*/; do
     [[ -d "$d" ]] || continue
     d="${d%/}"
-    check_link "$CLAUDE_AGENT_HOME/skills/$(basename "$d")" "$d"
+    check_link "$CLAUDE_AGENT_HOME/skills/${d##*/}" "$d"
   done
 fi
 
+flush_links
 # Stale agents that should no longer exist
 for stale in manager.md memory.md self-improvement.md; do
   if [[ -L "$CLAUDE_AGENT_HOME/agents/$stale" || -f "$CLAUDE_AGENT_HOME/agents/$stale" ]]; then
