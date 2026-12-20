@@ -163,7 +163,12 @@ Collection, dependency checks and the age limits for catalogue results still app
 
 Isolated checks inherit the executable search path, user name, time zone and
 locale. The cache key includes a digest of those inputs and the interpreter
-path. The suite sandbox drops temporary Codex launch directories, duplicate
+path. For a virtual environment with matching local `python` and `python3`
+aliases, both the fingerprint and pytest run with that environment's `python3`.
+When an absolute search path exposes only the matching base `python3` and
+neither `python` nor `pytest`, the sandbox puts the venv containing pytest
+first. An explicitly positioned venv or a custom launcher keeps its position.
+The suite sandbox drops temporary Codex launch directories, duplicate
 search entries and terminal identifiers. It applies `LC_ALL` to `LANG` when set
 and keeps the first usable bundled `rg` in search order. When that Codex
 directory holds just one regular executable ELF file of at most 32 MiB,

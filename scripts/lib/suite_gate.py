@@ -784,7 +784,7 @@ def pytest_argv(root: Path, select: Sequence[str], timeout_s: int, extra_tasks: 
         "--extra-tasks", str(extra_tasks), "--own-tasks", str(extra_tasks)]
     return [
         str(cap_run), *headroom, "--timeout", str(timeout_s + KILL_GRACE_S + CAP_RUN_SLACK_S), "--",
-        *wrapper, sys.executable, "-m", "pytest", *(select or ["scripts/tests"]),
+        *wrapper, result_store.suite_python(), "-m", "pytest", *(select or ["scripts/tests"]),
         "-q", "--continue-on-collection-errors", "--rootdir", str((root / "core").resolve()),
         "-p", PLUGIN_MODULE, "-p", "no:cacheprovider", "--junitxml", str(root / JUNIT_NAME),
         *extra_args,
@@ -978,7 +978,7 @@ def plan_reuse(repo: Path, root: Path, env: dict[str, str], scripts: Path, *,
             # A selected run has a smaller, deterministic environment, no narrowed
             # catalogue keys and its own schema tag. Never mix with full-suite rows.
             scope = {k: v.replace(str(root), "<sandbox>") for k, v in env.items()}
-            scope["python"] = sys.executable
+            scope["python"] = result_store.suite_python()
             stamp = hashlib.sha256(json.dumps(scope, sort_keys=True).encode()).hexdigest()
             environment = dataclasses.replace(
                 environment, distributions=(*environment.distributions, ("selected-pytest-v1", stamp)))

@@ -500,6 +500,50 @@ def test_a_run_that_collected_nothing_and_left_nothing_out_proves_nothing(tmp_pa
     assert gate.observe(settled, CAND).reason
 
 
+def test_suite_uses_one_real_venv_launcher_for_aliases_without_masking_custom_tools(tmp_path, monkeypatch):
+    base = tmp_path / "system/bin"
+    venv = tmp_path / "env/bin"
+    stubs = tmp_path / "tools"
+    for folder in (base, venv, stubs):
+        folder.mkdir(parents=True)
+    for path in (base / "python3", venv / "pytest"):
+        path.touch()
+        path.chmod(0o755)
+    for name in ("python", "python3"):
+        (venv / name).symlink_to(base / "python3")
+    monkeypatch.setattr(sys, "base_prefix", str(base.parent))
+    monkeypatch.setattr(sys, "prefix", str(venv.parent))
+    monkeypatch.setattr(sys, "executable", str(venv / "python"))
+
+    def prepared(*dirs):
+        env = {"PATH": os.pathsep.join(map(str, dirs))}
+        rs.stabilize_suite_inputs(env)
+        return env
+
+    activated = prepared(venv, base)
+    assert prepared(base) == activated
+    assert shutil.which("python3", path=activated["PATH"]) == str(venv / "python3")
+    argv = gate.pytest_argv(tmp_path, (), 100)
+    assert argv[argv.index("-m") - 1] == str(venv / "python3")
+    key = rs.current_environment(FP, activated)
+    monkeypatch.setattr(sys, "executable", str(venv / "python3"))
+    assert rs.current_environment(FP, prepared(base)) == key
+    assert prepared(base, venv)["PATH"] == os.pathsep.join(map(str, (base, venv)))
+    for tool in ("python", "python3", "pytest"):
+        stub = stubs / tool
+        stub.symlink_to(base / "python3")
+        explicit = prepared(stubs, base)
+        assert explicit["PATH"] == os.pathsep.join(map(str, (stubs, base)))
+        assert rs.current_environment(FP, explicit) != key
+        stub.unlink()
+    (venv / "python3").unlink()
+    (venv / "python3").touch()
+    monkeypatch.setattr(sys, "executable", str(venv / "python"))
+    assert rs.suite_python() == str(venv / "python")
+    assert rs.current_environment(FP, activated) != key
+    assert prepared(base)["PATH"] == str(base)
+
+
 def test_sandbox_executes_with_stable_tools_and_keys_the_path_it_actually_uses(tmp_path):
     root = tmp_path / "sandbox"
     codex = tmp_path / ".codex"
