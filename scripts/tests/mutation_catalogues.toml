@@ -69,6 +69,7 @@ module = "scripts/tests/order_agreement_mutation_control.py"
 tests = ["scripts/tests/test_order_agreement.py::test_agreement_mutant_is_killed"]
 inputs = ["scripts/tests/conftest.py", "scripts/tests/slow_tests.toml", "config.md",
           "scripts/tests/dep_tracer_site/sitecustomize.py", "scripts/tests/order_agreement_mutants.py",
+          "scripts/hook-ask-answer-record.py",
           "memory-global/leaves/regularities/a-controls-defects-surface-only-when-it-is-executed.md",
           "permissions/global.json"]
 

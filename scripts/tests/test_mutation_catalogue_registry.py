@@ -170,8 +170,10 @@ def test_agreement_catalogue_covers_the_sample_source_and_refuses_opaque_childre
     assert subject.name == "order-agreement"
     assert {node.partition("::")[2] for node in subject.named} == set(KILLERS.values())
     source = "memory-global/leaves/regularities/" + GROUNDED_SOURCE.split(":")[1] + ".md"
-    assert {source, "scripts/tests/order_agreement_mutants.py", "scripts/tests/plan_site_fixture.py"} <= subject.paths
-    trace = dict(files={source: "digest"}, listings={"scripts/tests": "digest"}, always_rerun=["repo-wide-listing"])
+    hook = "scripts/hook-ask-answer-record.py"
+    assert {source, hook, "scripts/tests/order_agreement_mutants.py", "scripts/tests/plan_site_fixture.py"} <= subject.paths
+    trace = dict(files={source: "digest", hook: "digest"}, listings={"scripts/tests": "digest"},
+                 always_rerun=["repo-wide-listing"])
     assert subject.permits_trace(trace)
     assert not subject.permits_trace(dict(trace, files={"memory-global/leaves/unrelated.md": "digest"}))
     assert not subject.permits_trace(dict(trace, always_rerun=["repo-wide-listing", "non-python-subprocess"]))
