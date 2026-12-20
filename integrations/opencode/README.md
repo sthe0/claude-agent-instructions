@@ -139,7 +139,13 @@ that mechanism was seen to refuse.
   tool pair (`EDITOR_TOOLS`) through `tool.transform`, judged by the same rows as the built-in `edit`/`write`
   calls they are mapped to. `patch` stays refused regardless. For `edit` and `agent_edit` alike, the bridge
   reads the target file to check that `oldString` matches. It does not copy the file contents it read into
-  the shadow transcript; the edit arguments supplied by the model are still part of the call.
+  the shadow transcript; the edit arguments supplied by the model are still part of the call. Being judged is
+  not being offered: `scripts/lib/opencode_spawn.py`'s `permission_config()` must give every `edit`-action
+  permission entry a twin for each `EDITOR_TOOLS` id (`_with_editor_twins`), or OpenCode's own tool-gating
+  never lists `agent_edit`/`agent_write` for a spawned child at all, whatever the bridge would have judged
+  (probe A8). `editor_twin_problems()` checks the twin holds not just by key but by the gate's own
+  last-match-wins order, since a wildcard entry interleaved between an `edit` entry and its twin can
+  otherwise resolve the two to opposite verdicts.
 - **Assistant text.** The shim forwards the text an assistant message ended with (`session.text.ended`) to the
   bridge, which only appends it to the shadow transcript as an assistant text record (once for a message id and
   part ordinal); no row runs for it. The text, the session's `session.created` / `session.deleted` and the
