@@ -2803,8 +2803,9 @@ def _check_definition_digest(crit) -> str:
     field existed) simply stops matching, so it degrades to a cache miss (one
     extra re-run) rather than a crash or a silent wrong hit."""
     digest = hashlib.sha256()
-    if "pytest" in (crit.verify_command or "") and os.environ.get("AGENTCTL_SHARED_PYTEST") == "isolated":
-        digest.update(b"isolated-pytest-v2\x00")
+    if "pytest" in (crit.verify_command or ""):
+        from . import shared_pytest
+        digest.update(shared_pytest.cache_tag(crit.verify_command))
     for part in (
         crit.verify_command or "",
         str(crit.expected_exit),

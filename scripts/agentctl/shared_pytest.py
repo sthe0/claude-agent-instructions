@@ -27,6 +27,9 @@ _PRESENTATION = {"-q", "--quiet", "--disable-warnings", "--tb=short", "--tb=line
 _CONFLICTS = ("PYTEST_ADDOPTS", "PYTEST_PLUGINS", "PYTEST_DISABLE_PLUGIN_AUTOLOAD", "PYTEST_CURRENT_TEST",
               "PYTEST_XDIST_WORKER", "CORE_TEST_REPORT", "CORE_RESULT_REUSE_IDS", "CORE_DEP_TRACER",
               "CORE_CATALOGUE_KEY_EXCLUDE", "SUITE_GATE_EXTRA_PYTHONPATH")
+_AUTO_CONFLICTS = ("PYTHONPATH", "PYTHONHOME", "BASH_ENV", "CORE_RESULT_STORE", "AGENTCTL_SLOW_TESTS",
+                   "AGENTCTL_SLOW_BASE", "ARC_CANARY_RUN", "AGENT_OPENCODE_CREDENTIAL_TESTS",
+                   "BASH_FUNC_python%%", "BASH_FUNC_python3%%", "BASH_FUNC_pytest%%")
 
 
 @dataclass(frozen=True)
@@ -36,7 +39,7 @@ class Selection:
 
 
 def selection(command: str, *, syntax_only: bool = False, allow_suite: bool = False) -> Selection | None:
-    """Only use syntax_only to draft declarations, never to substitute an execution."""
+    """Use syntax_only for declarations and cache labels, never to substitute an execution."""
     if not re.fullmatch(r"[a-zA-Z0-9_./: ='-]+", command):
         return None
     try:
@@ -80,6 +83,19 @@ def _clean_commit(repo: Path) -> str | None:
     if git("status", "--porcelain", "--untracked-files=all", "--ignore-submodules=none"):
         return None
     return git("rev-parse", "--verify", "HEAD")
+
+
+def cache_tag(command: str) -> bytes:
+    """Partition both session caches before lookup. Syntax alone never authorizes execution."""
+    mode = os.environ.get(MODE_ENV, "auto")
+    if mode == "isolated":
+        return b"isolated-pytest-v2\x00"
+    if mode == "auto" and "scripts/tests" in command:
+        body = command.rpartition(" && ")[2] if command.startswith("cd ") else command
+        chosen = selection(body, syntax_only=True, allow_suite=True)
+        if chosen and not chosen.files and not any(os.environ.get(k) for k in _CONFLICTS + _AUTO_CONFLICTS):
+            return b"auto-pytest-suite-v1\x00"
+    return b""
 
 
 def _shadow(repo, common, chosen, metrics, execute):
@@ -199,8 +215,9 @@ def verify_suite(repo: Path) -> tuple[int, dict]:
 
 def try_check(command: str, cwd: str | None, metrics: dict, execute) -> RunResult | None:
     """None asks the caller to execute the unmodified command. Never retry a shadowed shell call."""
-    mode = os.environ.get(MODE_ENV, "shadow")
-    if mode not in ("shadow", "isolated"):
+    mode = os.environ.get(MODE_ENV, "auto")
+    if mode not in ("auto", "shadow", "isolated"):
+        metrics["fallback"] = "disabled"
         return None
     if any(os.environ.get(k) for k in _CONFLICTS):
         metrics["fallback"] = "environment"
@@ -219,10 +236,15 @@ def try_check(command: str, cwd: str | None, metrics: dict, execute) -> RunResul
         # no-op for parsing. Never split or skip any other shell clause.
         prefix = f"cd {shlex.quote(str(repo))} && "
         redundant_cd = command.startswith(prefix)
-        chosen = selection(command.removeprefix(prefix), allow_suite=mode == "isolated")
+        chosen = selection(command.removeprefix(prefix), allow_suite=mode != "shadow")
         if not chosen:
             metrics["fallback"] = "unsupported_command"
             return None
+        if mode == "auto":
+            if not chosen.files and any(os.environ.get(k) for k in _AUTO_CONFLICTS):
+                metrics["fallback"] = "environment"
+                return None
+            mode = "shadow" if chosen.files else "isolated"
         if not (repo / "scripts/tests/conftest.py").is_file() or not (repo / ".git").exists():
             metrics["fallback"] = "different_repository"
             return None

@@ -108,7 +108,8 @@ The runner exits 125 when it itself fails (namespaces refused, a mount refused, 
 ## Selected pytest checks in agentctl
 
 For plain file checks in this repository, `record-result` and `verify-final`
-default to `AGENTCTL_SHARED_PYTEST=shadow`. A read-only lookup in the gate store
+use shadow comparison in the default `AGENTCTL_SHARED_PYTEST=auto` mode.
+A read-only lookup in the gate store
 predicts passes. The original command still runs. When pytest produces a report,
 `stage_pytest_reuse` and the `pytest_reuse` field of `verify_final_check` record
 counts for collected tests, predictions and discrepancies. A discrepancy creates
@@ -187,12 +188,19 @@ without changing any distribution version. Explicit verification declines this
 override. The gate runs all tests in this case. Experiments that need reuse
 must supply their own `CORE_RESULT_STORE` outside the shared results directory.
 
-With `AGENTCTL_SHARED_PYTEST=isolated`, agentctl also recognizes the plain
-`python3 -m pytest scripts/tests -q` form. Only presentation flags and an
-optional leading `cd` to the exact absolute venue are allowed for that form.
-An explicit worker count, arbitrary shell clause, custom script or selection
-keeps its original execution path. The default `shadow` mode leaves full
-commands untouched. Use the explicit command to request isolation from a wrapper.
+In `auto` and `isolated`, a cacheable full check such as
+`python3 -m pytest scripts/tests -q` can reuse the full store. The command
+must ask for success, with no negative control. Only presentation flags and
+an optional leading `cd` to the exact absolute venue are allowed. The checkout
+must be clean and share the engine's Git directory. Custom Python paths,
+pytest overrides, an explicit worker count, shell clauses and wrappers keep
+the ordinary command path in `auto`. An interrupted or inconsistent isolated
+suite fails verification without launching a second full run.
+
+Set `AGENTCTL_SHARED_PYTEST=shadow` to restore ordinary full commands with
+file predictions, or `off` to disable both. The automatic and explicit
+isolated modes have distinct session cache keys. For a wrapper that needs
+the list of failed tests, use the explicit `suite-gate.py verify` command.
 
 ## What is exempt
 
