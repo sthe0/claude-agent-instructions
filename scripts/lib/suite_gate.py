@@ -241,6 +241,8 @@ class SuiteRun:
     reused_test_s: float = 0.0
     catalogue_reused_s: Mapping[str, float] = dataclasses.field(default_factory=dict)  # reused catalogue id -> test-seconds it took
     catalogue_ran: tuple[str, ...] = ()  # registered catalogue tests this run ran
+    reuse_group: str = ""  # correlation only, never evidence that a pass holds
+    reuse_misses: Mapping[str, int] = dataclasses.field(default_factory=dict)
 
 
 class Runner(Protocol):
@@ -953,6 +955,7 @@ class ReusePlan:
     core: Path = Path()
     digests: Mapping[tuple[str, str], str] = dataclasses.field(default_factory=dict)  # (kind, path) -> digest at the lookup
     selected: bool = False
+    candidates: frozenset[str] = frozenset()
 
 
 def plan_reuse(repo: Path, root: Path, env: dict[str, str], scripts: Path, *,
@@ -1007,7 +1010,7 @@ def plan_reuse(repo: Path, root: Path, env: dict[str, str], scripts: Path, *,
     if check_files:
         env["CORE_RESULT_REUSE_SELECTED"] = "1"
     return ReusePlan(path, environment, tracer_dir, out_prefix, hits, registry, root / "core", digests,
-                     bool(check_files)), ""
+                     bool(check_files), frozenset(ids)), ""
 
 
 TREE_TAG_SUFFIX = ".tree"
@@ -1057,6 +1060,7 @@ def settle_reuse(plan: ReusePlan, sha: str, run: SuiteRun) -> SuiteRun:
                 for i in part.read_text(encoding="utf-8").splitlines() if i}
     reused = {i: plan.hits[i].candidate_sha for i in sorted(left_out) if i in plan.hits}
     stored, always, note, warning, reasons = 0, 0, "", "", collections.Counter()
+    always_ids: set[str] = set()
     if run.hermetic and not run.timed_out and run.pytest_exit in (0, 1) and run.sandbox_core_sha == sha and run.report_path:
         try:
             lines = _test_report().read_lines(run.report_path)
@@ -1135,7 +1139,24 @@ def settle_reuse(plan: ReusePlan, sha: str, run: SuiteRun) -> SuiteRun:
     exit_code = run.pytest_exit
     if exit_code == NO_TESTS_COLLECTED_EXIT and reused and not ran_tests and not run.timed_out:
         exit_code = 0  # every collected test was left out as reused, which pytest reports as "no tests"
+    group = ""
+    misses: collections.Counter[str] = collections.Counter()
+    if (run.hermetic and not run.timed_out and run.sandbox_core_sha == sha
+            and exit_code in (0, 1) and (ran_tests or reused)):
+        # A cold and a warm run must name the same group regardless of xdist order.
+        identity = (sha, plan.environment.digest, plan.selected, sorted(set(ran_tests).union(reused)))
+        group = hashlib.sha256(json.dumps(identity, separators=(",", ":")).encode()).hexdigest()[:24]
+        for test_id in ran_tests:
+            if test_id in always_ids:
+                misses["mandatory"] += 1
+            elif test_id in plan.hits:
+                misses["executed_hit"] += 1
+            elif test_id in plan.candidates:
+                misses["unmatched_key"] += 1
+            else:
+                misses["no_candidate"] += 1
     return dataclasses.replace(run, pytest_exit=exit_code, reuse_active=True, reused=reused,
+                               reuse_group=group, reuse_misses=dict(misses),
                                stored_results=stored, always_rerun_tests=always,
                                always_rerun_reasons=dict(reasons), ran_tests=ran_tests, store_note=note,
                                reuse_warning=warning,

@@ -164,6 +164,26 @@ def watch_check(timings):
                     _read_waits(sock, start, end, timings)
 
 
+def _reuse_fields(group, misses, mode="", fallback=""):
+    """Keep unknown labels, exception names and arbitrary command data out of the signal."""
+    fields = {}
+    if isinstance(group, str) and len(group) == 24 and all(c in "0123456789abcdef" for c in group):
+        fields["reuse_group"] = group
+    if isinstance(misses, dict):
+        counts = {k: v for k, v in misses.items() if k in ("mandatory", "no_candidate", "unmatched_key", "executed_hit")
+                  and type(v) is int and v > 0}
+        if counts:
+            fields["reuse_misses"] = counts
+    if fallback:
+        known = ("dirty", "blocked", "isolation_unavailable", "changed_while_waiting", "incomplete_or_changed",
+                 "disabled", "environment", "unsupported_command", "different_repository", "negative_control",
+                 "not_cacheable", "identity_unavailable", "data_shadow", "nonzero_expected")
+        fields["reuse_status"] = fallback if fallback in known else "other"
+    elif mode in ("isolated", "shadow"):
+        fields["reuse_status"] = mode
+    return fields
+
+
 def verification(state, entry):
     try:
         if not enabled():
@@ -175,7 +195,8 @@ def verification(state, entry):
              cpu_s=stats.get("cpu_s"), wait_s=timing.get("slot_wait_s"), ran=stats.get("ran"),
              schedule_s=timing.get("schedule_s"), execution_s=timing.get("execution_s"),
              cache_s=timing.get("cache_s"), reuse_lock_s=timing.get("reuse_lock_s"),
-             reused=stats.get("reused"), predicted=stats.get("predicted"), discrepancies=stats.get("discrepancies"))
+             reused=stats.get("reused"), predicted=stats.get("predicted"), discrepancies=stats.get("discrepancies"),
+             **_reuse_fields(stats.get("reuse_group"), stats.get("reuse_misses"), stats.get("mode"), stats.get("fallback")))
     except Exception:
         pass
 
@@ -193,6 +214,7 @@ def suite(run):
              duration_s=run.duration_s, cpu_s=run.cpu_s, child_rss_mib=_usage()[3],
              wait_s=run.slot_wait_s, slots=run.slots_held, disk_mib=run.peak_disk_mb,
              build_s=run.build_s, ran=len(run.ran_tests) if run.reuse_active else None,
-             reused=len(run.reused), saved_test_s=run.reused_test_s)
+             reused=len(run.reused), saved_test_s=run.reused_test_s,
+             **_reuse_fields(getattr(run, "reuse_group", ""), getattr(run, "reuse_misses", None)))
     except Exception:
         pass

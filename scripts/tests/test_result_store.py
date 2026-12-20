@@ -8,6 +8,7 @@ suite run is ``gate_speedup_control.py reuse-scenario``.
 """
 from __future__ import annotations
 
+import dataclasses
 import json
 import os
 import shutil
@@ -326,6 +327,31 @@ def test_a_failure_and_an_always_rerun_test_are_never_stored(tmp_path):
         assert json.loads(opened.get_meta(rs.ALWAYS_RERUN_META)) == ["t::git"]
         assert json.loads(opened.get_meta(rs.FAILED_META)) == ["t::fail"]
     assert settled.stored_results == 1 and settled.always_rerun_tests == 1 and settled.reuse_active
+
+
+def test_reuse_group_tracks_complete_inputs_across_hits_and_counts_only_actual_misses(tmp_path):
+    plan = plan_in(tmp_path)
+    traced(plan.tracer_dir, [T1, T2], always={T2})
+    def run(p, ids=(T2, T1), sha=CAND, **changes):
+        trial = dataclasses.replace(finished_run(tmp_path, ids, exit_code=0), sandbox_core_sha=sha, **changes)
+        return gate.settle_reuse(p, sha, trial)
+
+    cold = run(plan)
+    assert len(cold.reuse_group) == 24 and cold.reuse_misses == {"no_candidate": 1, "mandatory": 1}
+    assert run(plan, (T1, T2)).reuse_group == cold.reuse_group
+    assert run(plan, (T1,)).reuse_group != cold.reuse_group
+    assert run(plan, sha="d" * 40).reuse_group != cold.reuse_group
+    assert run(dataclasses.replace(plan, selected=True)).reuse_group != cold.reuse_group
+    other = dataclasses.replace(plan.environment, interpreter="other")
+    assert run(dataclasses.replace(plan, environment=other)).reuse_group != cold.reuse_group
+    assert not run(plan, timed_out=True).reuse_group and not run(plan, hermetic=False).reuse_group
+    assert run(dataclasses.replace(plan, candidates=frozenset([T1]))).reuse_misses["unmatched_key"] == 1
+    prediction = dataclasses.replace(plan, hits={T1: rs.Hit(CAND, "k")})
+    assert run(prediction).reuse_misses["executed_hit"] == 1
+    (tmp_path / "out.1").write_text(T1 + "\n")
+    warm = run(prediction, (T2,))
+    assert warm.reuse_group == cold.reuse_group and warm.reuse_misses == {"mandatory": 1}
+    assert warm.reused == {T1: CAND}
 
 
 def test_settle_streams_traces_and_keeps_the_last_occurrence(tmp_path, monkeypatch):

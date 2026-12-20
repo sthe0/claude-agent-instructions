@@ -155,6 +155,16 @@ blocked reuse or missing isolation makes explicit verification unavailable.
 The JSON `metrics` include tests run, reused and stored, mandatory rerun reasons,
 and seconds spent building, waiting for slots and running tests.
 
+The optional local resource meter and verification metrics include a short
+`reuse_group` digest of the candidate commit, environment, suite or selected
+scope and sorted IDs of both executed and reused tests. Group matching suite
+events across sessions to spot repeated work. A check event can describe the
+same execution, so do not sum both. The digest never authorizes reuse.
+`reuse_misses` counts mandatory reruns, tests without a candidate, candidates
+with no valid key (including expiry), and hits executed despite a prediction.
+The meter only adds these counts, the digest and bounded status labels to its
+local activity log. Test names, commands and exception text stay out of it.
+
 The store indexes the environment digest, test ID and recording time. A full
 run reads candidate IDs for its own environment before loading dependency
 lists. The first writable open adds the index to an existing store in place.

@@ -184,6 +184,7 @@ def _isolated(repo, common, chosen, metrics, *, details=None):
                 return None
             actual = gate.ran_ids(run)
             metrics.update(ran=len(actual), reused=len(run.reused), stored=run.stored_results,
+                           reuse_group=run.reuse_group, reuse_misses=dict(run.reuse_misses),
                            reuse_active=run.reuse_active, always_rerun=run.always_rerun_tests,
                            rerun_reasons=dict(run.always_rerun_reasons), store_issue=bool(run.store_note))
             if not chosen.files:
