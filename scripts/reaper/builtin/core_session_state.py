@@ -178,6 +178,10 @@ def _read_state(path: Path) -> "dict | None":
         return None
     # Keep only the fields needed for lineage and activity. Holding the full
     # histories of thousands of sessions defeats the purpose of the sweep.
+    # A parent link can carry a large context. Preserve malformed links so
+    # _parent_of still refuses to treat the session as a root.
+    if isinstance(link := data.get("parent_link"), dict):
+        data["parent_link"] = {"parent_session": link.get("parent_session")}
     return {key: data[key] for key in ("node", "parent_link", "effort_child_runs") if key in data}
 
 

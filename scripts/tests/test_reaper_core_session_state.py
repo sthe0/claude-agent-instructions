@@ -520,6 +520,22 @@ def test_state_projection_drops_history_but_preserves_bad_lineage(world):
     assert world.judged()["running"] == css.LINEAGE_UNREADABLE
 
 
+def test_state_projection_keeps_only_the_session_id_from_a_parent_link(world):
+    world.entry("child", parent="root")
+    path = world.state_dir / "child.json"
+    link = {"parent_session": "root", "context": ["large"] * 1000}
+    path.write_text(json.dumps({"node": "RESOLVED", "parent_link": link}))
+    assert css._read_state(path)["parent_link"] == {"parent_session": "root"}
+
+
+@pytest.mark.parametrize("link", [{}, {"parent_session": False}, {"parent_session": ""}, "malformed"])
+def test_state_projection_cannot_turn_a_bad_parent_link_into_a_root(world, link):
+    world.entry("child")
+    path = world.state_dir / "child.json"
+    path.write_text(json.dumps({"node": "RESOLVED", "parent_link": link}))
+    assert world.judged()["child"] == css.LINEAGE_UNREADABLE
+
+
 def test_a_pressure_pass_removes_the_removable_entries_and_nothing_else(world, monkeypatch):
     gone = [world.entry("old1"), world.entry("old2")]
     kept = [
