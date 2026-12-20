@@ -198,7 +198,8 @@ def test_a_reviewer_of_a_session_without_a_usable_project_directory_runs_in_the_
         world, capsys, state):
     """Passes before and after the change: a review started inside a project for a session
     whose project directory is unknown, gone, refused or named by no readable line of its
-    transcript keeps starting its reviewers there."""
+    transcript keeps starting its reviewers in the driver's own directory, which is the
+    project of the conversation that started the driver."""
     session_without_usable_project(world, state)
     launching = _checkout(world.tmp / "project-of-the-launching-conversation")
     _launching(world, launching)
@@ -215,6 +216,19 @@ def test_a_review_started_inside_the_project_directory_of_the_session_keeps_its_
     result = run(world, capsys, cwd=world.project)
     assert result.rc == 0
     assert reviewer_dirs(result, world.project) == [str(world.project)]
+
+
+def test_without_a_launching_conversation_no_directory_is_its_project(world, capsys, monkeypatch):
+    """`CLAUDE_CODE_SESSION_ID` unset: the project directory of the reviewed session exists
+    and is known, and still no directory counts as the project of the launching
+    conversation, so the driver refuses and says that the conversation is not named."""
+    monkeypatch.delenv("CLAUDE_CODE_SESSION_ID", raising=False)
+    _transcript(world, SID, world.project)
+
+    result = run(world, capsys, cwd=world.project)
+
+    assert (result.rc, result.spawns) == (2, [])
+    assert str(world.project) in result.err and "CLAUDE_CODE_SESSION_ID is unset" in result.err
 
 
 @pytest.mark.parametrize("plan", PLAN_KINDS)

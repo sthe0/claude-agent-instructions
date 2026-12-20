@@ -197,6 +197,10 @@ def build_spawn_argv(args, pair: str, plan_path: str, *, dry_run: bool,
     return argv
 
 
+NOT_LAUNCHED = ("; the conversation that started the driver is not named "
+                "(CLAUDE_CODE_SESSION_ID is unset), so no directory counts as its project")
+
+
 def reviewer_workdir(session: "str | None", cwd: str) -> "tuple[str | None, str | None]":
     """The directory every reviewer of `session` starts in, and None; or None and the
     reason no directory is available. The project directory of `session` is offered first
@@ -219,7 +223,7 @@ def reviewer_workdir(session: "str | None", cwd: str) -> "tuple[str | None, str 
             reason = spawner.user_only_reason(directory, spawner.dispatched_venue(directory, None)[1], launching)
             if reason is None:
                 return directory, None
-            refused.append(f"{directory}: {reason}")
+            refused.append(f"{directory}: {reason}" + (NOT_LAUNCHED if not launching else ""))
     return None, f"no working directory for a reviewer of session {session}: " + "; ".join(refused)
 
 
