@@ -226,9 +226,12 @@ In `auto` and `isolated`, a cacheable full check such as
 must ask for success, with no negative control. Only presentation flags and
 an optional leading `cd` to the exact absolute venue are allowed. The checkout
 must be clean and share the engine's Git directory. Python or pytest
-overrides, custom test inputs such as `AGENTCTL_CAP_BASIS`, mutation
-controls, an explicit worker count, shell clauses and wrappers keep the
-ordinary command path in `auto`. The launcher and environment are checked
+overrides, custom test inputs such as `AGENTCTL_CAP_BASIS` and `SYNC_SCRIPT`,
+opt-in tests, golden regeneration, mutation controls, an explicit worker
+count, shell clauses and wrappers keep the ordinary command path in `auto`.
+When adding an environment variable that selects tests, fixtures or external
+programs, cover it in `shared_pytest._auto_overridden` and its regression
+tests so isolation cannot silently drop the input. The launcher and environment are checked
 before looking up a session green. An interrupted or inconsistent isolated
 suite fails verification without launching a second full run.
 

@@ -316,6 +316,12 @@ def test_auto_never_substitutes_an_ineligible_suite(repo, suite, monkeypatch, re
     ("ORDER_AGREEMENT_MUTANT", "skip"), ("CLAUDE_RECOVER_MUTANTS", "1"),
     ("HOST_LLM_SITES_REGEN", "1"), ("COVERAGE_PROCESS_START", ".coveragerc"),
     ("PYTEST_XDIST_AUTO_NUM_WORKERS", "2"), ("AGENT_OPENCODE_PROBE_STATE", "probe.json"),
+    ("ARC_LAND_PR_SH", "/local/dry-run"), ("SYNC_SCRIPT", "/local/old-sync"),
+    ("E2E_JUDGE_STUB_DIR", "none"), ("PLAN_CONVERT_ACCEPT_PLAN", "input.toml"),
+    ("HOST_LAUNCH_REGEN", "1"), ("CORE_TESTS_LAUNCH_LOG", "/local/launches"),
+    ("CORE_RESULT_REUSE_SELECTED", "1"), ("CORE_DEP_TRACER_ROOT", "/source"),
+    ("CORE_RESULT_REUSE_OUT", "out"), ("PYTHONINTMAXSTRDIGITS", "640"),
+    ("PYTHONDEVMODE", "1"), ("PYTHONUTF8", "0"), ("PYTHONIOENCODING", "ascii"),
 ])
 def test_auto_preserves_test_overrides_and_never_uses_an_isolated_green(repo, suite, monkeypatch, name, value):
     _auto(monkeypatch)
