@@ -323,7 +323,7 @@ def _present_writer_gate(state: SessionState, text: str, kind: str) -> tuple[dic
                 return writer_gate, Directive(
                     False, state.node, "noop",
                     f"rendering is not bound to a tech-writer witness in {transcripts}: "
-                    f"{binding.strength} — run the tech-writer pass on these exact bytes "
+                    f"{binding.strength} in {transcript_path} — run the tech-writer pass on these exact bytes "
                     "(Skill tech-writer, or spawn-specialist.py --kind tech-writer) and "
                     "rewrite the whole rendering file with Write after it — an Edit fragment "
                     f"never binds the whole body; {writer_pass.OVERRIDE_ENV}=0 overrides",
@@ -1464,6 +1464,9 @@ def cmd_confirm_delivery(args, *, store: StateStore, runner: Runner | None = Non
     approval would apply to every non-substantive replan on such a machine.
     """
     state = _require(store, args.session)
+    refused = closed_child_refusal(state)
+    if refused is not None:
+        return refused
     kind = getattr(args, "kind", None) or PLAN_PRESENTATION_KIND_ESSENCE
     if kind not in PLAN_PRESENTATION_KINDS:
         return Directive(

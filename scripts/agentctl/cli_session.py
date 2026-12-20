@@ -52,7 +52,6 @@ def cmd_start(args, *, store: StateStore, runner: Runner | None = None) -> Direc
     if existing is not None and existing.node == Node.CLOSED.value:
         return closed_child_refusal(existing)
     if getattr(args, "if_absent", False):
-        existing = store.load(args.session)
         if existing is not None and existing.node != Node.RESOLVED.value:
             return Directive(
                 True, existing.node, "continue",
@@ -93,12 +92,10 @@ def cmd_reset(args, *, store: StateStore, runner: Runner | None = None) -> Direc
     in the cross-session accumulator precisely because this command discards state."""
     prior = store.load(args.session)
     forced = getattr(args, "force", False)
-    if prior is not None and prior.node == Node.CLOSED.value and not forced:
-        return Directive(
-            False, prior.node, "noop",
-            f"prior task '{prior.task_id}' was closed by `agentctl close-child`; "
-            "only --force discards a closed session, with its closure record",
-        )
+    if prior is not None and not forced:
+        refused = closed_child_refusal(prior)
+        if refused is not None:
+            return refused
     if (
         prior is not None
         and prior.node not in (Node.RESOLVED.value, Node.ROUTED.value, Node.BLOCKED.value)

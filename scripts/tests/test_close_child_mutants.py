@@ -8,7 +8,10 @@ each mutant changes the lines of one command or lookup in the copy and puts them
 * each refusal of `close-child` (`agentctl/cli_control.py`): one of the six tests of the
   command turns red;
 * each command that refuses a closed child (`start`, the plugin, ledger, question and order
-  writers, `submit-plan`): the test of that command turns red;
+  writers, `submit-plan`, `confirm-delivery`): with the store's guard removed as well, the
+  test of that command turns red;
+* the store's refusal of a save over a closed record (`agentctl/store.py`): without it the
+  four commands that reach their save change the closed child;
 * the second way of the transcript lookup and the rank of a refusal in the publication gate:
   the test of the lookup or of the gate turns red.
 """
@@ -25,10 +28,11 @@ import pytest
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 
-from test_close_child import REFUSALS, REFUSAL_TESTS, WRITERS  # noqa: E402
+from test_close_child import REACHES_SAVE, REFUSALS, REFUSAL_TESTS, WRITERS  # noqa: E402
 
 SCRIPTS = Path(__file__).resolve().parent.parent
 MUTATED = Path("agentctl") / "cli_control.py"
+STORE_FILE = "agentctl/store.py"
 CHECK_LINE = {
     "no-resolved-sibling": '    "no-resolved-sibling": _no_resolved_sibling,\n',
     "already-closed": '    "already-closed": _already_closed,\n',
@@ -63,9 +67,27 @@ WRITER_CHANGES = {
     "plan-review": ("agentctl/cli_review.py", "cmd_plan_review", REFUSAL),
     **{command: ("agentctl/cli_session.py", f"cmd_{command.replace('-', '_')}", REFUSAL)
        for command in WRITERS if command.startswith(("plugin-", "ledger-"))},
+    "confirm-delivery": ("agentctl/cli_plan.py", "cmd_confirm_delivery", REFUSAL),
     **{command: ("agentctl/cli_questions.py", f"cmd_{command.replace('-', '_')}", BAG_REFUSAL)
        for command in WRITERS if command.startswith(("question-", "order-"))},
 }
+#: The store's refusal of a save over a closed record (`agentctl/store.py`).
+STORE_GUARD = (
+    "        if state.node == Node.CLOSED.value:\n"
+    "            on_disk = self.load(state.session_id)\n"
+    "            if on_disk is not None and on_disk.node == Node.CLOSED.value:\n"
+    "                raise ClosedChildSave(state)\n"
+)
+TABLE_TEST = "test_no_command_moves_a_closed_child"
+SAVE_TESTS = {
+    "test_no_command_moves_a_closed_child[False]",
+    "test_no_command_moves_a_closed_child[True]",
+    "test_store_refuses_the_save_of_a_closed_record",
+    *("test_command_reaching_its_save_changes_no_file_of_a_closed_child"
+      f"[{command}]" for command in REACHES_SAVE),
+}
+STAMP_TEST = "test_confirm_delivery_leaves_no_stamp_for_a_closed_child"
+WRITER_TEST = "test_writer_refuses_a_closed_child"
 LOOKUP = ("lib/engine_session_binding.py", (
     "    found = _newest_transcript(own)\n"
     "    if found is not None:\n"
@@ -140,19 +162,31 @@ def test_without_one_refusal_only_its_own_test_is_red(scratch, refusal):
 
 
 @contextmanager
-def _without(scratch: Path, change: "tuple", replacement: str):
-    """Rewrites `change`'s lines in the copy for the body of the `with` block, then restores them."""
+def _without(scratch: Path, change: "tuple", replacement: str = ""):
+    """Rewrites `change`'s lines in the copy for the body of the `with` block, then restores
+    them. With `function`, the lines are the first match inside that function's body;
+    without it, the file's only match."""
     file, function, lines = change
     mutated = scratch / file
     original = mutated.read_text(encoding="utf-8")
-    start = original.index(f"def {function}(")
-    head, body = original[:start], original[start:]
-    assert lines in body, (file, function)
+    if function is None:
+        assert original.count(lines) == 1, file
+        rewritten = original.replace(lines, replacement)
+    else:
+        start = original.index(f"def {function}(")
+        head, body = original[:start], original[start:]
+        assert lines in body, (file, function)
+        rewritten = head + body.replace(lines, replacement, 1)
     try:
-        mutated.write_text(head + body.replace(lines, replacement, 1), encoding="utf-8")
+        mutated.write_text(rewritten, encoding="utf-8")
         yield
     finally:
         mutated.write_text(original, encoding="utf-8")
+
+
+def _failed_k(scratch: Path, test_file: str, expression: str) -> "set[str]":
+    """The tests of one file a run of the copy reports as failed, among those `expression` selects."""
+    return _failed(scratch, [str(Path("tests") / test_file), "-k", expression])
 
 
 def _node(test_file: str, test: str) -> "list[str]":
@@ -161,12 +195,31 @@ def _node(test_file: str, test: str) -> "list[str]":
 
 @pytest.mark.parametrize("command", WRITERS, ids=WRITERS)
 def test_without_its_refusal_the_writer_changes_a_closed_child(scratch, command):
+    """With the command's refusal gone, the store's refusal alone keeps the closed child as it
+    was; so the mutant takes the store's guard away with the refusal, and then the command
+    writes for the closed child."""
     file, function, lines = WRITER_CHANGES[command]
-    test = f"test_writer_refuses_a_closed_child[{command}]"
-    with _without(scratch, (file, function, lines), ""):
+    test = f"{WRITER_TEST}[{command}]"
+    with _without(scratch, (STORE_FILE, None, STORE_GUARD)), \
+            _without(scratch, (file, function, lines)):
         failed = _failed(scratch, _node(COMMAND_TESTS, test))
 
     assert failed == {test}
+
+
+def test_without_the_store_guard_the_commands_reaching_a_save_change_the_closed_child(scratch):
+    with _without(scratch, (STORE_FILE, None, STORE_GUARD)):
+        failed = _failed_k(scratch, COMMAND_TESTS, TABLE_TEST + " or reaching_its_save or "
+                          "refuses_the_save_of")
+
+    assert failed == SAVE_TESTS
+
+
+def test_without_its_refusal_confirm_delivery_writes_its_stamp(scratch):
+    with _without(scratch, WRITER_CHANGES["confirm-delivery"]):
+        failed = _failed_k(scratch, COMMAND_TESTS, "confirm_delivery or writer_refuses_a_closed_child")
+
+    assert failed == {STAMP_TEST, f"{WRITER_TEST}[confirm-delivery]"}
 
 
 @pytest.mark.parametrize("if_absent", ["if_absent0", "if_absent1"])
@@ -200,7 +253,8 @@ def test_without_its_change_the_lookup_or_the_gate_loses_it(scratch, change, tes
 def test_the_untouched_copy_runs_the_tests_green(scratch):
     assert run_tests(scratch) == {test: "passed" for test in GUARD_TESTS}
     tests = [f"test_writer_refuses_a_closed_child[{command}]" for command in WRITERS]
-    tests += ["test_start_refuses_a_closed_child", RANK_TEST, LOOKUP_TEST]
+    tests += ["test_start_refuses_a_closed_child", STAMP_TEST,
+              "without_the_store_guard", "without_its_refusal_confirm_delivery", RANK_TEST, LOOKUP_TEST]
     failed = set()
     for test_file, names in ((COMMAND_TESTS, tests[:len(WRITERS) + 1]), (GATES_TESTS, tests[-2:])):
         failed |= _failed(scratch, [str(Path("tests") / test_file), "-k", " or ".join(names)])

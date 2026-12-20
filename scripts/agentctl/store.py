@@ -15,7 +15,7 @@ from typing import Protocol
 
 from lib import config_root
 
-from .state import SessionState
+from .state import Node, SessionState
 
 DEFAULT_ROOT = config_root.agentctl_state_dir()
 
@@ -42,6 +42,20 @@ def stamp_new_history(state: SessionState, now: dt.datetime | None = None) -> No
     for event in state.history[start:]:
         event.setdefault("ts", stamp)
     state._loaded_history_len = len(state.history)
+
+
+class ClosedChildSave(Exception):
+    """A save of a session whose record on disk is already closed: a closed child is
+    never saved again, so its closure record stays the last word on the session. The
+    record is read again from disk because a state held in memory may have been built
+    before its session was closed, and then neither of its two nodes says so."""
+
+    def __init__(self, state: SessionState):
+        super().__init__(
+            f"session '{state.session_id}' was closed by `agentctl close-child`; "
+            "no command moves a closed session, and only `reset --force` discards it")
+        self.session_id = state.session_id
+        self.state = state
 
 
 class StateStore(Protocol):
@@ -76,6 +90,10 @@ class FileStateStore:
 
     def save(self, state: SessionState) -> None:
         state.check_invariants()
+        if state.node == Node.CLOSED.value:
+            on_disk = self.load(state.session_id)
+            if on_disk is not None and on_disk.node == Node.CLOSED.value:
+                raise ClosedChildSave(state)
         stamp_new_history(state)
         self.root.mkdir(parents=True, exist_ok=True)
         # Truncate-then-write lost the only good copy on ENOSPC (2026-10-23).

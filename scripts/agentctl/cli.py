@@ -51,7 +51,7 @@ from .dispatch import subprocess_runner
 from .plan import load_plan, load_plan_with_digest, plan_meta_digest, plan_stage_digests
 from .render import cmd_plan_grants, cmd_plan_render
 from .state import canonical_normalization_destination, PARENT_DIFFICULTY_ENV, PermissionRequest
-from .store import FileStateStore
+from .store import ClosedChildSave, FileStateStore
 # Re-exported: read as agentctl.cli.<name> by scripts/agentctl/plan_convert.py, scripts/mandate_cycle/driver.py, scripts/spawn-specialist.py, 43 test files.
 from .cli_common import (
     REPO_ROOT,
@@ -101,6 +101,7 @@ from .cli_common import (
 )
 from .cli_common import _BindingStore, _fire_plugins, _inject_default_session, _is_followed_by_gate
 from .cli_session import (
+    closed_child_refusal,
     cmd_start,
     cmd_reset,
     cmd_plugin_activate,
@@ -451,6 +452,8 @@ def main(argv: list[str] | None = None, *, allow_abbrev: bool = True) -> int:
         recording = recorder.begin(args.command, session, store)
         try:
             directive = fn(args, store=store)
+        except ClosedChildSave as exc:
+            directive = closed_child_refusal(exc.state)
         except Exception as exc:  # surface as a failed directive, not a traceback
             directive = Directive(False, "(error)", "error", str(exc))
         else:

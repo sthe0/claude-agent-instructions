@@ -1458,6 +1458,8 @@ def judge_on_parent(session_id: str, act: str, *, store: StateStore, rows: list[
     parent's side, for the next one. Fails open: the child's act has already happened."""
     try:
         child = store.load(session_id)
+        if child is not None and child.node == Node.CLOSED.value:
+            return
         link = child.parent_link if child is not None else None
         parent_id = link.get("parent_session") if isinstance(link, dict) else None
         if not parent_id:
@@ -3933,7 +3935,7 @@ def _fire_plugins(args, store: StateStore, directive: Directive) -> None:
         return
     try:
         state = store.load(session)
-        if state is None or not plugins.active(state):
+        if state is None or state.node == Node.CLOSED.value or not plugins.active(state):
             return
         plugins.fire(event, state, directive)
         store.save(state)
