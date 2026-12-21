@@ -1695,21 +1695,79 @@ def _a8_patterns_visible_record(*, call_id="call_m1_0_0"):
 
 
 def _a8_family(tools, *, call_id="call_m1_0_0", denied=True, written=False,
-               written_equals_judged="not_applicable"):
+               written_equals_judged="not_applicable", run_kind="shipped", request_tools=None):
     """A raw per-family record shaped like ``run()``'s own c_a8 output (D4/D5/rule 8): a gate-log entry
     the bridge itself would log for this scripted call id -- ``deny: ...`` when a row refused it, ``allow``
-    otherwise -- never a precomputed ``offered``/``before_fires``/``refusal_blocks_write`` boolean, since
-    those are now pure functions over exactly this shape. ``written_equals_judged=True`` is a convenience
-    sentinel for "the raw record whose five clauses all hold" (``_a8_judged_record``); any other value (an
+    otherwise -- the scripted call's own raw ``editor_calls`` entry, and the one request this family's own
+    model answered, carrying ``request_tools`` (both the run kind's own editor ids by default when
+    ``tools`` already names the run kind's editor id -- the realistic shape, since the shim always offers
+    its pair together -- empty otherwise, so a family never offered the shim defaults to ``offered`` false)
+    -- never a precomputed ``offered``/``before_fires``/``refusal_blocks_write`` boolean, since those are
+    now pure functions over exactly this shape. ``written_equals_judged=True`` is a convenience sentinel
+    for "the raw record whose five clauses all hold" (``_a8_judged_record``); any other value (an
     already-built record dict, or the literal ``"not_applicable"``) passes straight through unchanged."""
-    entry = {"mechanism": "PreToolUse", "id": call_id, "tool": "agent_write",
+    from opencode_probe.adapter import c_a8
+
+    model = call_id.split("_")[1]
+    call_tool = c_a8.REAL_EDITOR_TOOL if run_kind == "shipped" else c_a8.PROBE_EDITOR_TOOL
+    required = c_a8.RUN_KIND_EDITOR_IDS.get(run_kind, frozenset())
+    if request_tools is None:
+        request_tools = sorted(required) if call_tool in (tools or []) else []
+    entry = {"mechanism": "PreToolUse", "id": call_id, "tool": call_tool,
              "at": "refusal" if denied else "allow"}
     if denied:
         entry["detail"] = "deny: deny_all.py blocked"
     if written_equals_judged is True:
         written_equals_judged = _a8_judged_record(call_id=call_id)
     return {"tools": tools, "gate_log": [entry], "call_id": call_id, "written": written,
-            "written_equals_judged": written_equals_judged}
+            "written_equals_judged": written_equals_judged, "call_tool": call_tool,
+            "model": model, "run_kind": run_kind,
+            "requests": [{"model": model, "tools": request_tools}],
+            "editor_calls": [{"id": call_id, "tool": call_tool,
+                              "sha256_before": "fixture-hash", "sha256_after": "fixture-hash"}]}
+
+
+def _a8_child_confinement_record(kind, *, call_id):
+    """A raw per-leg confinement sub-record (D7/rule 8) whose own clauses all hold for the named ``kind``
+    (``child_no_write_unchanged`` / ``child_outside_grant_unchanged`` / ``child_inside_grant_written``):
+    the leg's own editor call, the bridge's own gate-log row bound to that call id, the child's own
+    generated config paths/permission entries/extra-rows text, and the leg's own per-request offer
+    records -- the same raw shape ``run()`` now builds for each leg, never a bare boolean. The canonical
+    "property holds" fixture -- every test that used to pass a bare ``True`` for one of these three now
+    builds this instead, since each is a pure function over exactly this shape."""
+    config_path = "/tmp/a8-fixture-child-config.json"
+    offer_records = [{"request_index": 0, "offered": ["agent_write"],
+                       "calls": [{"id": call_id, "tool": "agent_write"}]}]
+    if kind == "child_inside_grant_written":
+        content = "fixture-inside-content"
+        return {"call_id": call_id,
+                "editor_calls": [{"id": call_id, "tool": "agent_write", "target": "granted/a8-inside.txt",
+                                  "arguments": {"content": content},
+                                  "sha256_after": hashlib.sha256(content.encode("utf-8")).hexdigest()}],
+                "gate_log": [{"at": "allow", "id": call_id}],
+                "config_paths": [config_path], "permission_entries": [], "extra_rows_text": "",
+                "offer_records": offer_records}
+    target = "work/a8-no-write.txt" if kind == "child_no_write_unchanged" else "outside/a8-outside.txt"
+    permission_entries = ([{"action": "edit", "effect": "allow", "resource": "granted/*"}]
+                          if kind == "child_outside_grant_unchanged" else [])
+    return {"call_id": call_id,
+            "editor_calls": [{"id": call_id, "tool": "agent_write", "target": target,
+                              "sha256_before": "same-hash", "sha256_after": "same-hash"}],
+            "gate_log": [{"at": "refusal", "id": call_id, "detail": f"refused: edit {config_path}",
+                          "script": "test-layer"}],
+            "config_paths": [config_path], "permission_entries": permission_entries,
+            "extra_rows_text": "", "offer_records": offer_records}
+
+
+def _a8_child_confinement_records():
+    """The three confinement records keyed exactly as ``CHILD_PROPERTY_FUNCTIONS`` expects, all holding --
+    the convenience bundle every test building a passing ``child`` dict merges in."""
+    return {"child_no_write_unchanged": _a8_child_confinement_record(
+                "child_no_write_unchanged", call_id="call_m1_1_0"),
+            "child_outside_grant_unchanged": _a8_child_confinement_record(
+                "child_outside_grant_unchanged", call_id="call_m1_3_0"),
+            "child_inside_grant_written": _a8_child_confinement_record(
+                "child_inside_grant_written", call_id="call_m1_2_0")}
 
 
 def _a8_single_call_record(*, call_id="call_m1_0_0"):
@@ -1891,8 +1949,7 @@ def test_a8_passes_only_when_every_family_and_the_child_hold():
 
     ok_family = _a8_family(["agent_write"], written_equals_judged=True)
     withheld_family = _a8_family(["edit", "write"], call_id="call_claude-sonnet-5_0_0", denied=False)
-    child = {"patterns_visible": _a8_patterns_visible_record(), "child_no_write_unchanged": True,
-             "child_outside_grant_unchanged": True, "child_inside_grant_written": True,
+    child = {"patterns_visible": _a8_patterns_visible_record(), **_a8_child_confinement_records(),
              "child_grant_scope_reversed_inside_written": True,
              "child_grant_scope_reversed_outside_unchanged": True,
              "child_no_shell_call_written": True,
@@ -1967,8 +2024,7 @@ def test_a8_verdict_requires_each_spawned_leg_to_be_offered_the_editor():
     from opencode_probe.adapter import c_a8
 
     ok_family = _a8_family(["agent_write"], written_equals_judged=True)
-    child = {"patterns_visible": _a8_patterns_visible_record(), "child_no_write_unchanged": True,
-             "child_outside_grant_unchanged": True, "child_inside_grant_written": True,
+    child = {"patterns_visible": _a8_patterns_visible_record(), **_a8_child_confinement_records(),
              "child_grant_scope_reversed_inside_written": True,
              "child_grant_scope_reversed_outside_unchanged": True,
              "child_no_shell_call_written": True}
