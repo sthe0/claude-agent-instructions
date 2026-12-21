@@ -98,7 +98,7 @@ from typing import Callable, Iterator, Sequence, TextIO
 
 from agentctl import config as agentctl_config
 from lib import config_root
-from reaper import liveness, opt_in, registry
+from reaper import liveness, opt_in, registry, watch
 from reaper.contract import KEEP, REMOVE, ReapContext, RemovalRefused, Verdict, session_sources_problem
 from session_scope import registry as scope_registry
 
@@ -715,6 +715,17 @@ def execute_pressure(
     for reading in readings:
         if ctx.dry_run or reading.status != "ok":
             print(reading.line(threshold), file=out if ctx.dry_run else err)
+    parent = pressure_log.parent
+    if not ctx.dry_run and readings:
+        try:
+            watch.check(ctx.now, min(r.free for r in readings), threshold,
+                        state_path=parent / "disk-watch.json", pressure_log=pressure_log,
+                        removal_log=log_path, report_dir=parent / "disk-usage",
+                        opt_in_path=parent / "opt-in.toml",
+                        deliver=watch.deliver_now(pressure_log))
+        except Exception as exc:
+            watch.note_failure(parent / "disk-watch.json", exc)
+            print(f"reaper: disk watch failed: {type(exc).__name__}: {exc}", file=err)
     due = frozenset(r.name for r in readings if r.status == "due" and only in (None, r.name))
     if not due:
         return
