@@ -281,7 +281,11 @@ MUTANTS = [
      "replacement": "            kind.count(\"held_by_live_row\")\n        elif False:\n",
      "tests": [_T + "test_check_reconcile_counts_retention_pruned_rows"]},
     {"name": "check_reconcile_excuses_row_after_horizon", "file": _RECONCILE,
-     "anchor": "        return moment is not None and moment < self.retention_horizon\n",
-     "replacement": "        return moment is not None\n",
+     "anchor": "        return moment < horizon\n",
+     "replacement": "        return True\n",
      "tests": [_T + "test_check_reconcile_still_fails_missing_row_after_horizon"]},
+    {"name": "check_reconcile_kind_lookup_dropped", "file": _RECONCILE,
+     "anchor": "            importer.cutoff_for(row[1], self.kind_days, self.retention_days, self.retention_now))\n",
+     "replacement": "            importer.cutoff_for(row[1], {}, self.retention_days, self.retention_now))\n",
+     "tests": [_T + "test_check_reconcile_counts_retention_pruned_rows"]},
 ]

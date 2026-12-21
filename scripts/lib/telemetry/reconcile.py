@@ -21,10 +21,12 @@ check opens the live record read-only and compares the two per source kind of th
   `after_last_live_import`, the bound printed as `last_complete_live_import`; live history
   rows of the session that the current file no longer yields are `superseded_engine_state`.
 - retention carve-out: a below-offset scratch row the live record lacks whose event time lies
-  before the retention horizon (the run's now minus `telemetry-prune-retention-days`, the same
-  window `prune` deletes by, overridable by `--retention-days N`) is counted `retention_pruned`
-  and never failed — the live prune deleted it, so its absence is maintenance, not loss. A row
-  at or after the horizon, and a row with an empty time, keep the unchanged rule.
+  before the retention horizon of its own kind (the kind's `telemetry-prune-kind-days` entry,
+  else the run's now minus `telemetry-prune-retention-days` — the same per-kind cutoff_for
+  `prune` deletes by, the default window overridable by `--retention-days N`) is counted
+  `retention_pruned` and never failed — the live prune deleted it, so its absence is
+  maintenance, not loss. A row at or after its kind's horizon, and a row with an empty time,
+  keep the unchanged rule.
 
 The other consumers and tables (contours, sessions, causes, losses, judge_usage) are listed as
 not_reconciled. A manifest kind with zero checked rows fails unless it is in OFFSET_FREE_KINDS,
@@ -113,15 +115,24 @@ class _Records:
         self._live_sessions = None
         self._last_live_import = _UNREAD
         self.retention_horizon = None
+        self.kind_days = None
+        self.retention_days = None
+        self.retention_now = None
 
     def pruned_retention(self, scratch_id: str) -> bool:
         """Whether the prune window, not the record's health, explains the live lack of this row:
-        its scratch event time lies before the retention horizon. An empty time never counts."""
+        its scratch event time lies before the retention horizon of its own kind — the kind's
+        `telemetry-prune-kind-days` entry, else the default window — through the same cutoff_for
+        prune deletes by. An empty time never counts."""
         if self.retention_horizon is None:
             return False
-        row = self.scratch.execute("SELECT time FROM events WHERE event_id = ?", (scratch_id,)).fetchone()
+        row = self.scratch.execute("SELECT time, kind FROM events WHERE event_id = ?", (scratch_id,)).fetchone()
         moment = sync.parse_time(row[0]) if row else None
-        return moment is not None and moment < self.retention_horizon
+        if moment is None:
+            return False
+        horizon = datetime.fromisoformat(
+            importer.cutoff_for(row[1], self.kind_days, self.retention_days, self.retention_now))
+        return moment < horizon
 
     def session_is_live(self, session: str) -> bool:
         if self._live_sessions is None:
@@ -283,7 +294,10 @@ def check(scratch_path, sources_dir, retention_days=None) -> "tuple[int, dict]":
         live_conn = store.open_record_readonly(store.record_path())
         records = _Records(scratch, live_conn)
         days = importer.retention_days() if retention_days is None else retention_days
-        records.retention_horizon = datetime.now(timezone.utc) - timedelta(days=days)
+        records.kind_days = importer.kind_days_map()
+        records.retention_days = days
+        records.retention_now = datetime.now(timezone.utc)
+        records.retention_horizon = records.retention_now - timedelta(days=days)
     except (OSError, ValueError, KeyError, TypeError, store.sqlite3.Error) as err:
         raise ReconcileInputError(str(err)) from err
     if records.scratch_origin == records.live_origin:
@@ -309,5 +323,6 @@ def check(scratch_path, sources_dir, retention_days=None) -> "tuple[int, dict]":
               "live record per (live source path, copy generation, consumer events | tokens)",
               "last_complete_live_import": bound.isoformat() if bound is not None else None,
               "retention_horizon": records.retention_horizon.isoformat(),
+              "retention_kind_days": records.kind_days,
               "reconciled": not failed}
     return (1 if failed else 0), report

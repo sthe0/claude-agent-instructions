@@ -20,7 +20,7 @@ import pytest
 from agentctl import advisor
 from lib import config_root, host_llm, judge_ledger
 from lib.telemetry import importer, live, recorder, report, snapshot, store, sync, tokens
-from telemetry_import_support import at, line, world  # noqa: F401  (world is a fixture)
+from telemetry_import_support import at, line, pin_prune_config, world  # noqa: F401  (world is a fixture)
 from telemetry_live_support import events, query, spool_events, start
 from test_core_version_report import S, appeared, event as cv_event, put, task, trigger, view
 from test_core_version_report import event as record_event
@@ -602,7 +602,8 @@ def test_check_reconcile_passes_on_matching_record(world, monkeypatch, capsys):
 
 @pytest.mark.parametrize("where", ["kind = 'gate'", "kind = 'command' AND session_id = 'R'"],
                          ids=["ledger", "engine-state-of-session-with-other-rows"])
-def test_check_reconcile_fails_on_missing_live_row(world, monkeypatch, where):
+def test_check_reconcile_fails_on_missing_live_row(world, monkeypatch, tmp_path, where):
+    pin_prune_config(monkeypatch, tmp_path, None)  # no per-kind entry: --retention-days moves every kind
     _, out, scratch = imported_live(world, monkeypatch)
     assert world.count("events", "session_id = 'R' AND kind <> 'command'") > 0
     deleted = mutate(config_root.telemetry_db(), f"DELETE FROM events WHERE event_id = "
@@ -633,22 +634,33 @@ def test_check_reconcile_counts_live_rows_missing_from_scratch(world, monkeypatc
     assert result["kinds"]["ledger"]["counted"]["live_not_in_scratch"] == 1
 
 
-def test_check_reconcile_counts_retention_pruned_rows(world, monkeypatch):
-    """A below-offset row the live record pruned is maintenance, not loss: the default horizon
-    (now minus telemetry-prune-retention-days) falls after every at()-based fixture time, so the
-    deleted live row is counted retention_pruned and the run exits 0."""
-    _, out, scratch = imported_live(world, monkeypatch)
+def test_check_reconcile_counts_retention_pruned_rows(world, monkeypatch, tmp_path):
+    """A below-offset row the live record pruned is maintenance, not loss — judged by its own
+    kind's horizon, not the default one: the deleted gate row is 30 days back, older than its
+    kind's 14-day window yet younger than the default 70-day window, so the per-kind carve-out
+    counts it retention_pruned and the run exits 0; a flat default-only carve-out leaves the same
+    row missing (the check_reconcile_kind_lookup_dropped mutant pins exactly that flat behaviour)."""
+    pin_prune_config(monkeypatch, tmp_path, "gate=14, decision=14")
+    sources(world)
+    thirty_days_ago = datetime.now(timezone.utc) - timedelta(days=30)
+    world.add(world.gate, {"ts": int(thirty_days_ago.timestamp() * 1000), "session": "R",
+                           "gate": "plan", "passed": True})
+    assert world.run(replay_all_spools=True)["rows_added"] > 0
+    out = take(world)
+    scratch = scratch_import(world, monkeypatch, out)
     deleted = mutate(config_root.telemetry_db(), "DELETE FROM events WHERE event_id = "
-                                                 "(SELECT event_id FROM events WHERE kind = 'gate' LIMIT 1)")
+                                                 "(SELECT event_id FROM events WHERE kind = 'gate' "
+                                                 "ORDER BY time DESC LIMIT 1)")
     assert deleted == 1
     code, result = reconcile_run(scratch, out)
     assert code == 0 and result["reconciled"], result
     assert result["kinds"]["ledger"]["counted"]["retention_pruned"] == 1
     assert result["kinds"]["ledger"]["missing"] == 0
-    assert result["retention_horizon"]
+    assert result["retention_horizon"] and result["retention_kind_days"] == {"gate": 14, "decision": 14}
 
 
-def test_check_reconcile_still_fails_missing_row_after_horizon(world, monkeypatch):
+def test_check_reconcile_still_fails_missing_row_after_horizon(world, monkeypatch, tmp_path):
+    pin_prune_config(monkeypatch, tmp_path, "gate=14, decision=14")
     sources(world)
     recent = datetime.now(timezone.utc) - timedelta(minutes=5)
     world.add(world.gate, {"ts": int(recent.timestamp() * 1000), "session": "R",
