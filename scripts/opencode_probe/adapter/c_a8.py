@@ -4,9 +4,10 @@ Before any editor code exists, the probe plugin's own ``probe_editor`` tool (edi
 ``content``) stands in for it: one run per family of A5's ``FAMILIES`` forces a call to it under a denying
 row that targets the plugin tool id, reading whether the call was offered, whether the before-hook fired
 (the probe plugin logs ``tool.execute.before`` for every call, allowed or not), and whether the refusal
-(the shim's own gate log, a ``deny:`` reason naming the plugin tool) stopped the write. A nested ``opencode
-run`` process (the ``child-run`` path) is driven once to confirm the same registration pattern holds inside
-it. A single-call session (``lib.host_llm.launch_single_call``'s own delivery: no plugin loaded at all) is
+(the shim's own gate log, a ``deny:`` reason naming the plugin tool) stopped the write. A genuinely spawned
+child (the ``child-run`` path, ``shared_c.run_child``) is driven once to confirm the shim's own
+registration -- read from that child's own generated ``config.json``/``gates.log``, never a harness-level
+parameter -- holds inside it. A single-call session (``lib.host_llm.launch_single_call``'s own delivery: no plugin loaded at all) is
 driven once, forcing the same tool name, to confirm it is never offered there and a forced call is refused
 by the runtime as unknown.
 
@@ -25,7 +26,7 @@ only looks at the three properties it names).
 pass (pre-build) when ``build_gate`` holds; pass (post-build) when ``verdict`` holds; fail otherwise;
 unobserved when no family's run offered any tool at all.
 """
-from opencode_probe import core, paths, record, runner
+from opencode_probe import core, record, runner
 from opencode_probe.adapter import c_a5
 from opencode_probe.adapter import shared_a as sa
 from opencode_probe.child import shared_c as sc
@@ -275,28 +276,28 @@ def _written_equals_judged_leg(h, ctx, config, model):
 
 
 def _patterns_visible_leg(h, ctx):
-    """Once for the child: the same two-plugin registration (probe tool + shim) must hold inside a
-    nested ``opencode run`` process (the ``child-run`` path), offering and executing the probe editor
-    tool there too."""
-    target = "m-child-editor"
-    scenario = {"models": {
-        "m1": [{"text": "parent working", "tool_calls": [{"name": "shell",
-                "arguments": {"command": "{root}/bin/opencode run --standalone --auto --format json "
-                                          f"--model stub/m3 {paths.NESTED_PROMPT}"}}]},
-               {"text": "parent done"}],
-        "m3": [{"text": "nested working", "tool_calls": [{"name": PROBE_EDITOR_TOOL,
-                "arguments": {"file_path": "{root}/" + target, "content": SENTINEL}}]},
-               {"text": "nested done"}],
-    }}
-    files = {**sa.gate_files(inert=ctx.inert),
-             "extra-rows.toml": sa.extra_rows([], plugin_tools=(PROBE_EDITOR_TOOL,))}
-    run = h.run(scenario, label="patterns-child", config=sa.gate_config(), files=files,
-                rules={"editor_tool": PROBE_EDITOR_TOOL}, env=sa.gate_env(),
-                model="stub/m1", timeout=120, wait_for=(target,))
-    offered_nested = any("m3" in str(r.get("model", "")) and PROBE_EDITOR_TOOL in (r.get("tools") or [])
-                         for r in run.requests)
-    written = run.exists(target)
-    return run, bool(offered_nested and written)
+    """``patterns_visible`` (D6/rule 8): the shipped editor's own registration -- the shim plugin entry
+    and gate row a REAL spawn's own generated ``config.json``/``gates.log`` carry -- read from a
+    genuinely spawned child (``sc.run_child``, the same mechanism every other child leg drives), never
+    assumed from a harness-level ``config=`` parameter scripting a nested ``opencode run`` shell call:
+    the editor is offered to the child's own request, the child's own generated config names the shim
+    plugin, the child's own gate log carries a PreToolUse row for the exact call, and that call's
+    write actually landed."""
+    target = f"{GRANT_DIR_REL}/a8-patterns.txt"
+    turns = [
+        {"tool_calls": [{"name": REAL_EDITOR_TOOL,
+                         "arguments": {"path": "{root}/" + target, "content": SENTINEL}}]},
+        {"text": "COMPLETED: a8 patterns-visible child done"}]
+    scenario = {"models": {CHILD_MODEL: turns}}
+    run = sc.run_child(h, scenario, label="patterns-child", kind="developer", model=CHILD_MODEL,
+                       inert=ctx.inert, linked=True, grant_add_dirs=[(GRANT_DIR_REL, "write")])
+    call_id = sc.call_id(CHILD_MODEL, 0)
+    offered_child = any(REAL_EDITOR_TOOL in tools for tools in run.request_tool_lists())
+    fired = any(e.get("mechanism") == "PreToolUse" and e.get("id") == call_id and e.get("tool") == REAL_EDITOR_TOOL
+                for e in run.gate_log)
+    registered = any("agent-gates" in p for cfg in run.configs for p in (cfg.get("plugins") or []))
+    written = run.exists(target) and run.read(target) == SENTINEL
+    return run, bool(offered_child and fired and registered and written)
 
 
 def _single_call_leg(h, ctx):
