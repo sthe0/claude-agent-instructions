@@ -716,7 +716,9 @@ def execute_pressure(
         if ctx.dry_run or reading.status != "ok":
             print(reading.line(threshold), file=out if ctx.dry_run else err)
     parent = pressure_log.parent
-    if not ctx.dry_run and readings:
+    routine = (not ctx.dry_run and not force and only is None and threshold_source == "config"
+               and all("cli" not in sources.values() for sources in ctx.param_sources.values()))
+    if routine and readings:
         try:
             watch.check(ctx.now, min(r.free for r in readings), threshold,
                         state_path=parent / "disk-watch.json", pressure_log=pressure_log,
@@ -736,8 +738,6 @@ def execute_pressure(
     errors_before = observe["errors"]
     current_free = {r.name: r.free for r in readings}
     timings: "dict[str, dict[str, float]]" = {}
-    routine = (not ctx.dry_run and not force and only is None and threshold_source == "config"
-               and all("cli" not in sources.values() for sources in ctx.param_sources.values()))
 
     def run(pressured: "frozenset[str]") -> int:
         return execute_pass(

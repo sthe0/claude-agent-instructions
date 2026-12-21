@@ -7,6 +7,7 @@ from __future__ import annotations
 
 import io
 import json
+import subprocess
 import sys
 from datetime import datetime, timezone
 from pathlib import Path
@@ -31,6 +32,16 @@ def iso(ts: float) -> str:
 
 def utc_date(ts: float) -> str:
     return datetime.fromtimestamp(ts, timezone.utc).date().isoformat()
+
+
+@pytest.fixture(autouse=True)
+def no_real_launch(monkeypatch):
+    """No test of this module may start a real disk-usage scan: every process start is recorded
+    and the module fails on any attempt, caught or not."""
+    attempts: list = []
+    monkeypatch.setattr(watch.subprocess, "Popen", lambda argv, **kw: attempts.append(argv))
+    yield
+    assert attempts == []
 
 
 class World:
@@ -126,6 +137,13 @@ def test_key_off_does_nothing(world):
 def test_no_send_before_24_hours_below(world):
     world.opt_in()
     world.state(below_since=iso(NOW - 2 * HOUR))
+    assert world.check(NOW, 5.0) is False
+    assert world.calls == []
+
+
+def test_no_send_at_exactly_24_hours_below(world):
+    world.opt_in()
+    world.state(below_since=iso(NOW - DAY))
     assert world.check(NOW, 5.0) is False
     assert world.calls == []
 
@@ -291,6 +309,20 @@ def test_byhand_part_names_non_reclaimed_rows(world):
     byhand = text.rsplit("by hand:", 1)[1]
     assert "/hand" in byhand and "/other" in byhand
     assert "/gone" not in byhand
+    assert "older than one day" not in byhand
+
+
+def test_stale_report_is_said_in_the_byhand_part(world):
+    world.opt_in()
+    world.sent_due(NOW)
+    world.report(utc_date(NOW - 2 * DAY), [
+        {"bytes": 10 ** 9, "label": "cache", "path": "/hand", "reaper_status": "none"},
+    ])
+    world.check(NOW, 5.0)
+    text = sent_text(world)
+    byhand = text.rsplit("by hand:", 1)[1]
+    assert "older than one day" in byhand
+    assert "/hand" in byhand
 
 
 def test_the_message_carries_the_four_labels(world):
@@ -321,47 +353,66 @@ def test_imports_are_standard_library_and_package_modules():
 
 # ── wiring into the pressure pass ──────────────────────────────────────────
 
-def run_pass(env: PressureEnv, fakes, *, now=NOW, dry_run=False, only="ghost"):
+def run_pass(env: PressureEnv, fakes, *, now=NOW, dry_run=False, only=None, force=False,
+             threshold=THRESHOLD, threshold_source="config"):
+    """A pass through the real ``execute_pressure``: every fake gets a fresh pressure stamp, so
+    it reads below the threshold but stays in cooldown — the watch runs on the readings while
+    no reaper executes and no pressure row is written."""
     out, err = io.StringIO(), io.StringIO()
+    env.stamps.mkdir(parents=True, exist_ok=True)
+    for f in fakes:
+        (env.stamps / f"{f.name}.pressure.stamp").write_text(str(now), encoding="utf-8")
     runner.execute_pressure(
         [f.reaper for f in fakes], env.ctx(dry_run=dry_run, now=now),
-        threshold=THRESHOLD, stamps=env.stamps, log_path=env.log,
+        threshold=threshold, stamps=env.stamps, log_path=env.log,
         pressure_log=env.pressure_log, out=out, err=err, clock=lambda: now, only=only,
+        force=force, threshold_source=threshold_source,
     )
     return out.getvalue(), err.getvalue()
 
 
+def enable_watch(env: PressureEnv) -> Path:
+    (env.pressure_log.parent / "opt-in.toml").write_text("disk-watch = true\n", encoding="utf-8")
+    return env.pressure_log.parent / "disk-watch.json"
+
+
 def test_pressure_pass_runs_the_watch(env):
-    env.opt_in = env.pressure_log.parent / "opt-in.toml"
-    env.opt_in.write_text("disk-watch = true\n", encoding="utf-8")
+    state_path = enable_watch(env)
     a = pressured_fake("a", [], env.tmp)
     env.free[str(env.tmp)] = 5.0
     run_pass(env, [a])
-    state = json.loads((env.pressure_log.parent / "disk-watch.json").read_text(encoding="utf-8"))
+    state = json.loads(state_path.read_text(encoding="utf-8"))
     assert state["below_since"] == iso(NOW)
+    assert env.pressure_records() == []
 
 
 def test_pressure_pass_hands_the_watch_the_real_delivery(env, monkeypatch):
-    opt_in = env.pressure_log.parent / "opt-in.toml"
-    opt_in.write_text("disk-watch = true\n", encoding="utf-8")
-    state_path = env.pressure_log.parent / "disk-watch.json"
+    state_path = enable_watch(env)
     state_path.write_text(json.dumps({"below_since": iso(NOW - 30 * HOUR)}), encoding="utf-8")
     world = World(env.tmp)
     monkeypatch.setattr(watch, "deliver_now", lambda pressure_log: world.deliver)
+    launches: "list[tuple[Path, float]]" = []
+
+    def record_launch(report_dir, state, now):
+        launches.append((report_dir, now))
+        return False
+
+    monkeypatch.setattr(watch, "_start_report_run", record_launch)
     a = pressured_fake("a", [], env.tmp)
     env.free[str(env.tmp)] = 5.0
     run_pass(env, [a])
+    assert launches == [(env.tmp / "disk-usage", NOW)]
     assert len(world.calls) == 1
     text = world.calls[0][0]
     for label in ("free space:", "cleanup:", "consumers:", "by hand:"):
         assert label in text
     assert "5.0% free" in text
     assert f"below the {THRESHOLD:.1f}% threshold" in text
+    assert env.pressure_records() == []
 
 
 def test_dry_run_calls_no_watch(env, monkeypatch):
-    opt_in = env.pressure_log.parent / "opt-in.toml"
-    opt_in.write_text("disk-watch = true\n", encoding="utf-8")
+    enable_watch(env)
     calls: list = []
     monkeypatch.setattr(watch, "check", lambda *args, **kwargs: calls.append(1))
     a = pressured_fake("a", [], env.tmp)
@@ -370,9 +421,41 @@ def test_dry_run_calls_no_watch(env, monkeypatch):
     assert calls == []
 
 
+def test_forced_pass_leaves_the_watch_off(env):
+    state_path = enable_watch(env)
+    a = pressured_fake("a", [], env.tmp)
+    env.free[str(env.tmp)] = 5.0
+    run_pass(env, [a])
+    assert state_path.exists()
+    state_path.unlink()
+    run_pass(env, [a], force=True)
+    assert not state_path.exists()
+
+
+def test_flag_threshold_pass_leaves_the_watch_off(env):
+    state_path = enable_watch(env)
+    a = pressured_fake("a", [], env.tmp)
+    env.free[str(env.tmp)] = 5.0
+    run_pass(env, [a])
+    assert state_path.exists()
+    state_path.unlink()
+    run_pass(env, [a], threshold=THRESHOLD, threshold_source="flag")
+    assert not state_path.exists()
+
+
+def test_only_pass_leaves_the_watch_off(env):
+    state_path = enable_watch(env)
+    a = pressured_fake("a", [], env.tmp)
+    env.free[str(env.tmp)] = 5.0
+    run_pass(env, [a])
+    assert state_path.exists()
+    state_path.unlink()
+    run_pass(env, [a], only="ghost")
+    assert not state_path.exists()
+
+
 def test_unwritable_state_path_leaves_the_pass_completed(env):
-    opt_in = env.pressure_log.parent / "opt-in.toml"
-    opt_in.write_text("disk-watch = true\n", encoding="utf-8")
+    enable_watch(env)
     (env.pressure_log.parent / "disk-watch.json").mkdir()
     a = pressured_fake("a", [], env.tmp)
     env.free[str(env.tmp)] = 5.0
@@ -382,8 +465,7 @@ def test_unwritable_state_path_leaves_the_pass_completed(env):
 
 
 def test_watch_error_recorded_in_state_and_on_stderr(env, monkeypatch):
-    opt_in = env.pressure_log.parent / "opt-in.toml"
-    opt_in.write_text("disk-watch = true\n", encoding="utf-8")
+    enable_watch(env)
     state_path = env.pressure_log.parent / "disk-watch.json"
     state_path.write_text(json.dumps({"below_since": iso(NOW - 30 * HOUR)}), encoding="utf-8")
 
@@ -398,3 +480,47 @@ def test_watch_error_recorded_in_state_and_on_stderr(env, monkeypatch):
     assert "RuntimeError: planted" in err
     state = json.loads(state_path.read_text(encoding="utf-8"))
     assert "RuntimeError: planted" in state["last_error"]
+
+
+# ── the detached report launcher ───────────────────────────────────────────
+
+def test_report_run_start_is_limited_by_the_gap(tmp_path, monkeypatch):
+    started: list = []
+    monkeypatch.setattr(watch.subprocess, "Popen", lambda argv, **kw: started.append(argv))
+    report_dir = tmp_path / "disk-usage"
+    state: dict = {}
+    assert watch._start_report_run(report_dir, state, NOW) is True
+    assert state["report_run"] == iso(NOW)
+    assert watch._start_report_run(report_dir, state, NOW + HOUR) is False
+    assert len(started) == 1
+    assert watch._start_report_run(report_dir, state, NOW + watch.REPORT_RUN_GAP) is True
+    assert len(started) == 2
+
+
+def test_failed_report_run_still_records_and_blocks_the_gap(tmp_path, monkeypatch):
+    def broken(argv, **kw):
+        raise OSError("no spawn")
+
+    monkeypatch.setattr(watch.subprocess, "Popen", broken)
+    report_dir = tmp_path / "disk-usage"
+    state: dict = {}
+    assert watch._start_report_run(report_dir, state, NOW) is False
+    assert state["report_run"] == iso(NOW)
+    assert watch._start_report_run(report_dir, state, NOW + 60) is False
+
+
+def test_report_run_starts_the_report_script_detached(tmp_path, monkeypatch):
+    started: "list[tuple[list, dict]]" = []
+    monkeypatch.setattr(watch.subprocess, "Popen",
+                        lambda argv, **kw: started.append((argv, kw)))
+    report_dir = tmp_path / "disk-usage"
+    assert watch._start_report_run(report_dir, {}, NOW) is True
+    [(argv, kwargs)] = started
+    assert argv[:3] == ["nice", "-n", "19"]
+    assert argv[3] == sys.executable
+    assert argv[4] == str(Path(watch.__file__).resolve().parent.parent / "disk-usage-report.py")
+    assert argv[5:] == ["--out-dir", str(report_dir)]
+    assert kwargs["start_new_session"] is True
+    assert kwargs["stdin"] is subprocess.DEVNULL
+    assert kwargs["stdout"] is subprocess.DEVNULL
+    assert kwargs["stderr"] is subprocess.DEVNULL

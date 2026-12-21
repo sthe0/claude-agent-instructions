@@ -1449,8 +1449,9 @@ CATALOGUE: "dict[str, Mutant]" = {
         _ids(T_WATCH, "test_key_off_does_nothing"),
     ),
     "watch-below-since-ignored": Mutant(
-        WATCH, "    if now - start < DAY:\n", "    if False:\n",
-        _ids(T_WATCH, "test_no_send_before_24_hours_below"),
+        WATCH, "    if now - start <= DAY:\n", "    if False:\n",
+        _ids(T_WATCH, "test_no_send_before_24_hours_below",
+             "test_no_send_at_exactly_24_hours_below"),
     ),
     "watch-last-sent-ignored": Mutant(
         WATCH,
@@ -1523,7 +1524,7 @@ CATALOGUE: "dict[str, Mutant]" = {
              "test_watch_error_recorded_in_state_and_on_stderr"),
     ),
     "watch-call-site-dropped": Mutant(
-        RUNNER, "    if not ctx.dry_run and readings:\n", "    if False and readings:\n",
+        RUNNER, "    if routine and readings:\n", "    if False and readings:\n",
         _ids(T_WATCH, "test_pressure_pass_runs_the_watch",
              "test_pressure_pass_hands_the_watch_the_real_delivery"),
     ),

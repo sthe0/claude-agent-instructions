@@ -108,6 +108,7 @@ def _date_shortage(window: "list[tuple[float, float, float]] | None", state: dic
     if last_above is not None:
         qualifying = [ts for ts, _ in below if ts > last_above]
     else:
+        # Rows the pressure pass writes are always below their threshold, so this barrier is defensive.
         barrier = max(
             (ts for ts, free, threshold in (window or []) if free >= threshold), default=None)
         qualifying = [ts for ts, _ in below if barrier is None or ts > barrier]
@@ -241,14 +242,15 @@ def _compose(now: float, free: float, threshold: float, start: float,
     else:
         parts.append(f"consumers: the report of {date} has no rows")
     loose = [row for row in rows if row.get("reaper_status") != "reclaimed"]
+    stale_note = f"the newest report is of {date}, older than one day; " if stale else ""
     if not loose:
-        parts.append("by hand: the report names nothing to free by hand")
+        parts.append(f"by hand: {stale_note}the report names nothing to free by hand")
     else:
         largest = sorted(loose, key=lambda row: row.get("bytes", 0), reverse=True)[:TOP]
         joined = ", ".join(
             f"{row.get('path', '?')} ({_human(row.get('bytes', 0))}, {row.get('reaper_status', '')})"
             for row in largest)
-        parts.append(f"by hand: to free by hand, no reaper reclaims them: {joined}")
+        parts.append(f"by hand: {stale_note}to free by hand, no reaper reclaims them: {joined}")
     return "\n\n".join(parts)
 
 
@@ -281,7 +283,7 @@ def check(now: float, free: float, threshold: float, *, state_path: Path,
     last_attempt = _epoch(state.get("last_attempt"))
     if last_attempt is not None and now - last_attempt < HOUR:
         return False
-    if now - start < DAY:
+    if now - start <= DAY:
         return False
     state["last_attempt"] = _iso(now)
     _write_state(state_path, state)
