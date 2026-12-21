@@ -126,7 +126,8 @@ import self_diagnose_store as findings_store
 from agentctl.cost import COST_LOG as SPAWN_LEDGER, read_rows as read_spawn_rows
 from agentctl import advisor
 import lib.prompt_judges as prompt_judges
-from lib import semantic_join
+from lib import config_root, scan_evidence, semantic_join
+from lib.transcript_cost import first_usage, parse_ts_or_none
 from si_feedback_detect import find_signals, strip_injected_context
 LEDGER = Path.home() / ".local" / "log" / "claude-policy-ledger.jsonl"
 # Per-task quality ledger written by `agentctl resolve --quality` (agentctl/cli.py
@@ -171,7 +172,7 @@ CLUSTER_MIN = 8  # >= this many consecutive mechanical main-thread calls
 # fail-open judge behind a prefilter (lib/prompt_judges.py).
 # Bumped whenever a counting rule changes: upsert re-scans any row stamped with an
 # older version, so a new rule reaches every in-window session.
-SCAN_VERSION = 3
+SCAN_VERSION = 4
 # None = no judge: every prefilter hit is counted unjudged. Only the CLI path
 # installs the real runner; tests install a fake.
 _CORRECTION_JUDGE_RUNNER = None
@@ -400,31 +401,55 @@ INHERIT_OPUS_RATE_THRESHOLD = 0.30
 
 
 def _model_key(model: str | None) -> str:
-    m = (model or "").lower()
+    m = model.lower() if isinstance(model, str) else ""
     for k in MODEL_KEYS:
         if k in m:
             return k
-    return "opus"  # main thread / unknown defaults to opus
+    return "unpriced"
 
 
-def _resolved_spawn_model(tool_use: dict) -> str:
-    """The model a spawn actually ran on: explicit model: > Explore->haiku > opus."""
+def _resolved_spawn_model(tool_use: dict, parent: str | None) -> str:
+    """Explicit model, Explore default, or the actual spawning model."""
     inp = tool_use.get("input") or {}
     if inp.get("model"):
         return _model_key(inp.get("model"))
     if (inp.get("subagent_type") or "") == "Explore":
         return "haiku"
-    return "opus"  # inherits the opus parent
+    return _model_key(parent)
 
 
 def _empty_model_tokens() -> dict:
     return {k: {f: 0 for f, _ in USAGE_FIELDS} for k in MODEL_KEYS}
 
 
-def _add_usage(model_tokens: dict, usage: dict, model: str | None) -> None:
-    bucket = model_tokens[_model_key(model)]
-    for short, raw in USAGE_FIELDS:
-        bucket[short] += int(usage.get(raw, 0) or 0)
+class _Usage:
+    """Track usage once across streams, retaining later chunks for tool accounting."""
+
+    def __init__(self):
+        self.seen: set[str] = set()
+        self.priced = _empty_model_tokens()
+        self.unpriced: dict[str, dict] = {}
+        self.cost = self.window_cost = 0.0
+        self.window_unpriced = 0
+
+    def add(self, msg, in_window):
+        if not first_usage(msg, self.seen):
+            return
+        model, usage = msg.get("model"), msg["usage"]
+        key = _model_key(model)
+        if key in self.priced:
+            bucket = self.priced[key]
+            amount = token_cost(usage, key)
+            self.cost += amount
+            if in_window:
+                self.window_cost += amount
+        else:
+            name = model if isinstance(model, str) and model else "unknown"
+            bucket = self.unpriced.setdefault(name, {k: 0 for k, _ in USAGE_FIELDS})
+            if in_window and any(usage.get(raw) for _, raw in USAGE_FIELDS):
+                self.window_unpriced += 1
+        for short, raw in USAGE_FIELDS:
+            bucket[short] += int(usage.get(raw, 0) or 0)
 
 
 def _cache_read_cost(model_tokens: dict) -> float:
@@ -470,11 +495,39 @@ def _commit_range_lines(good: str | None, bad: str | None) -> list[str]:
     return [f"  {line}" for line in proc.stdout.splitlines()[:20]]
 
 
-def _scan_session(main_file: Path) -> dict | None:
+def _inputs(main_file: Path) -> dict:
+    engine = scan_evidence.engine_id(main_file.stem)
+    state = config_root.resolve_agentctl_state_file(engine)
+    children = main_file.parent / main_file.stem / "subagents"
+    try:
+        child_stamps = sorted((p.name, p.stat().st_mtime_ns) for p in children.glob("*.jsonl"))
+        return {"engine": engine, "history": state.stat().st_mtime_ns if state else None,
+                "children": [[name, stamp] for name, stamp in child_stamps]}
+    except OSError:
+        return {"engine": engine, "unavailable": True}
+
+
+def _scan_session(main_file: Path, *, window=None) -> dict | None:
     """Scan one session (main transcript + its sub-agent transcripts) -> ledger row."""
     session_id = main_file.stem
-    model_tokens = _empty_model_tokens()
-    cost = 0.0
+    inputs = _inputs(main_file)
+    mtime = main_file.stat().st_mtime
+    usage = _Usage()
+    first = future = None
+
+    def inside(t):
+        nonlocal first, future
+        if not window or t is None:
+            return False
+        lo, hi = window
+        if t >= hi:
+            future = min(future or t, t)
+        if lo <= t < hi:
+            first = min(first or t, t)
+            return True
+        return False
+
+    scoped = Counter()
     spawns = Counter()       # resolved model -> count
     spawns_total = inherit_opus = no_explicit_model = 0
     main_read_bash = 0
@@ -482,7 +535,8 @@ def _scan_session(main_file: Path) -> dict | None:
     run = 0                  # current consecutive-mechanical run length
     askq = prompts = interrupts = corrections = corrections_unjudged = 0
     user_questions = user_questions_unjudged = freetext_askuser_answers = 0
-    replans = overcome_difficulty = subagent_failures = 0
+    transitions = scan_evidence.replan_times(inputs["engine"])
+    overcome_difficulty = subagent_failures = 0
     edits_per_path: Counter = Counter()
     resolution_confirmed = resolution_unjudged = 0
     timestamps: list[dt.datetime] = []
@@ -491,19 +545,14 @@ def _scan_session(main_file: Path) -> dict | None:
     resolution_cache = _resolution_cache()
 
     for d in _iter_jsonl(main_file):
-        ts = d.get("timestamp") or (d.get("message") or {}).get("ts")
-        if isinstance(ts, str):
-            try:
-                timestamps.append(parse_ts(ts))
-            except ValueError:
-                pass
         typ = d.get("type")
         msg = d.get("message") if isinstance(d.get("message"), dict) else {}
+        ts = parse_ts_or_none(d.get("timestamp") or msg.get("ts"))
+        if ts:
+            timestamps.append(ts)
+        active = inside(ts)
         if typ == "assistant":
-            usage = msg.get("usage")
-            if usage:
-                _add_usage(model_tokens, usage, msg.get("model"))
-                cost += token_cost(usage, msg.get("model"))
+            usage.add(msg, active)
             for c in (msg.get("content") or []):
                 if not (isinstance(c, dict) and c.get("type") == "tool_use"):
                     continue
@@ -511,12 +560,14 @@ def _scan_session(main_file: Path) -> dict | None:
                 is_mech = False
                 if name in AGENT_TOOLS:
                     spawns_total += 1
-                    rm = _resolved_spawn_model(c)
+                    rm = _resolved_spawn_model(c, msg.get("model"))
                     spawns[rm] += 1
                     if not (c.get("input") or {}).get("model"):
                         no_explicit_model += 1
                         if rm == "opus":
                             inherit_opus += 1
+                    if run >= CLUSTER_MIN:
+                        clusters += 1
                     run = 0  # delegation breaks any cluster
                 elif name == "AskUserQuestion":
                     askq += 1
@@ -540,7 +591,11 @@ def _scan_session(main_file: Path) -> dict | None:
                                        or _CURL_POLL.search(cmd))
                 elif name in MECH_TOOLS:
                     is_mech = True
-                # cluster accounting
+                # Count a window cluster when its own run reaches the threshold.
+                if active:
+                    scoped["run"] = scoped["run"] + 1 if is_mech else 0
+                    if scoped["run"] == CLUSTER_MIN:
+                        scoped["clusters"] += 1
                 if is_mech:
                     run += 1
                 elif name not in AGENT_TOOLS:
@@ -583,8 +638,10 @@ def _scan_session(main_file: Path) -> dict | None:
                         deadline=_judge_deadline)
                     if verdict is None:
                         corrections_unjudged += 1
+                        scoped["corrections_unjudged"] += int(active)
                     elif verdict:
                         corrections += 1
+                        scoped["corrections"] += int(active)
                 if prompt_judges.question_prefilter(stripped):
                     verdict = prompt_judges.prompt_verdict(
                         stripped, judge=advisor.judge_user_question,
@@ -603,10 +660,6 @@ def _scan_session(main_file: Path) -> dict | None:
                         resolution_unjudged += 1
                     elif verdict:
                         resolution_confirmed = 1
-        # REPLAN can appear in assistant text or tool_result text
-        if typ in ("assistant", "user"):
-            if "REPLAN:" in _msg_text(msg.get("content")):
-                replans += 1
     if run >= CLUSTER_MIN:
         clusters += 1
 
@@ -618,11 +671,21 @@ def _scan_session(main_file: Path) -> dict | None:
                 if d.get("type") != "assistant":
                     continue
                 msg = d.get("message") if isinstance(d.get("message"), dict) else {}
-                usage = msg.get("usage")
-                if usage:
-                    _add_usage(model_tokens, usage, msg.get("model"))
-                    cost += token_cost(usage, msg.get("model"))
+                usage.add(msg, inside(parse_ts_or_none(d.get("timestamp") or msg.get("ts"))))
 
+    extra = {}
+    if window:
+        scoped_replans = None if transitions is None else sum(inside(t) for t in transitions)
+        extra["telemetry"] = {
+            "since": window[0].isoformat(), "until": window[1].isoformat(),
+            "first": first.isoformat() if first else None,
+            "future": future.isoformat() if future else None,
+            "cost_usd": round(usage.window_cost, 6), "priced_by": PRICING_SHA,
+            "unpriced_messages": usage.window_unpriced,
+            "missed_delegation_clusters": scoped["clusters"],
+            "attention": {k: scoped[k] for k in ("corrections", "corrections_unjudged")},
+            "effectiveness": {"replans": scoped_replans},
+        }
     rework_edits = sum(v - 1 for v in edits_per_path.values() if v > 1)
     if not timestamps:
         return None
@@ -637,15 +700,18 @@ def _scan_session(main_file: Path) -> dict | None:
         "first_ts": first_ts.isoformat(),
         "last_ts": last_ts.isoformat(),
         "instructions_head": _instructions_head_at(first_ts),
-        "mtime": main_file.stat().st_mtime,
+        "mtime": mtime,
         "scan_version": SCAN_VERSION,
-        "model_tokens": model_tokens,
-        "cost_usd": round(cost, 6),
-        "cache_read_usd": round(_cache_read_cost(model_tokens), 6),
+        "inputs": inputs,
+        **extra,
+        "model_tokens": usage.priced,
+        "unpriced_model_tokens": usage.unpriced,
+        "cost_usd": round(usage.cost, 6),
+        "cache_read_usd": round(_cache_read_cost(usage.priced), 6),
         "priced_by": PRICING_SHA,
         "main_read_bash": main_read_bash,
         "agent_spawns": {
-            "total": spawns_total,
+            "total": spawns_total, "unpriced": spawns["unpriced"],
             **{k: spawns[k] for k in MODEL_KEYS},
             "no_explicit_model": no_explicit_model,
             "inherit_opus": inherit_opus,
@@ -668,7 +734,7 @@ def _scan_session(main_file: Path) -> dict | None:
         "effectiveness": {
             "resolution_confirmed": resolution_confirmed,
             "resolution_unjudged": 0 if resolution_confirmed else resolution_unjudged,
-            "replans": replans,
+            "replans": None if transitions is None else len(transitions),
             "overcome_difficulty": overcome_difficulty,
             "subagent_failures": subagent_failures,
             "rework_edits": rework_edits,
@@ -778,8 +844,8 @@ def reprice(dry_run: bool = False) -> str:
     return "\n".join(out)
 
 
-def in_window_files(days: int, project: str | None) -> list[Path]:
-    cutoff = dt.datetime.now(dt.timezone.utc) - dt.timedelta(days=days)
+def in_window_files(days: int, project: str | None, *, known=None, cutoff=None) -> list[Path]:
+    cutoff = cutoff or dt.datetime.now(dt.timezone.utc) - dt.timedelta(days=days)
     roots = projects_roots()
     proj_dirs = ([root / project for root in roots] if project
                  else [p for root in roots for p in root.iterdir() if p.is_dir()])
@@ -789,6 +855,14 @@ def in_window_files(days: int, project: str | None) -> list[Path]:
             continue
         for f in pd.glob("*.jsonl"):
             try:
+                cached = (known or {}).get(f.stem, {})
+                last = parse_ts_or_none(cached.get("last_ts"))
+                if last and cached.get("project") == pd.name:
+                    if last >= cutoff:
+                        files.append(f)  # a changed file will be parsed once by the scanner
+                        continue
+                    if cached.get("mtime") == f.stat().st_mtime:
+                        continue
                 hit = False
                 for d in _iter_jsonl(f):
                     ts = d.get("timestamp") or (d.get("message") or {}).get("ts")
@@ -806,7 +880,7 @@ def in_window_files(days: int, project: str | None) -> list[Path]:
     return files
 
 
-def upsert(days: int, project: str | None) -> tuple[dict[str, dict], int, int]:
+def upsert(days: int, project: str | None, *, until=None) -> tuple[dict[str, dict], int, int]:
     """Scan in-window files; (re)scan when mtime grew, the row predates SCAN_VERSION,
     or it holds unjudged corrections and a judge is available now.
     Returns (ledger, scanned, skipped)."""
@@ -815,17 +889,24 @@ def upsert(days: int, project: str | None) -> tuple[dict[str, dict], int, int]:
     scanned = skipped = 0
     _judge_deadline = prompt_judges.open_deadline(_CORRECTION_JUDGE_RUNNER)
     try:
-        for f in in_window_files(days, project):
+        window = (until - dt.timedelta(days=days), until) if until else None
+        files = (in_window_files(days, project, known=rows, cutoff=window[0])
+                 if window else in_window_files(days, project))
+        for f in files:
             sid = f.stem
             existing = rows.get(sid)
             try:
                 mtime = f.stat().st_mtime
             except OSError:
                 continue
-            if existing and _row_is_current(existing, mtime):
-                skipped += 1
-                continue
-            row = _scan_session(f)
+            if (existing and _row_is_current(existing, mtime)
+                    and not (existing.get("inputs") or {}).get("unavailable")
+                    and existing.get("inputs") == _inputs(f)):
+                scope = existing.get("telemetry") or {}
+                if not window or (scope.get("priced_by") == PRICING_SHA and scan_evidence.covers(scope, *window)):
+                    skipped += 1
+                    continue
+            row = _scan_session(f, window=window)
             if row is None:
                 continue
             if existing:  # preserve manual rating across re-scans
@@ -903,10 +984,14 @@ def _row_day_span(r: dict,
     return days, total
 
 
+def _unpriced_tokens(r: dict) -> int:
+    return sum(sum(bucket.values()) for bucket in r.get("unpriced_model_tokens", {}).values())
+
+
 def _row_tokens(r: dict) -> int:
     """Every token a session used, over all models and usage fields."""
     stored = r.get("model_tokens", {})
-    return sum(stored.get(k, {}).get(short, 0)
+    return _unpriced_tokens(r) + sum(stored.get(k, {}).get(short, 0)
                for k in MODEL_KEYS for short, _ in USAGE_FIELDS)
 
 
@@ -985,7 +1070,9 @@ def _aggregate(window: list[dict],
         "resolution_unjudged": sum(_resolution_undecided(r) for r in window),
         "questions_unjudged": sum(
             (r.get("user_signals") or {}).get("n_user_questions_unjudged", 0) for r in window),
-        "replans": sum(r["effectiveness"]["replans"] for r in window),
+        "replans": sum(r["effectiveness"]["replans"] or 0 for r in window),
+        "missing_history": sum(r["effectiveness"]["replans"] is None for r in window),
+        "unpriced_tokens": sum(_unpriced_tokens(r) for r in window),
         "overcome_difficulty": sum(r["effectiveness"]["overcome_difficulty"] for r in window),
         "subagent_failures": sum(r["effectiveness"]["subagent_failures"] for r in window),
         "rework_edits": sum(r["effectiveness"]["rework_edits"] for r in window),
@@ -1011,7 +1098,7 @@ def _aggregate(window: list[dict],
     a["active_days"] = _active_days(window, lo, hi)
     a["window_days"] = (_window_span_days(lo, hi)
                         if lo is not None and hi is not None else 0)
-    a["tokens_total"] = sum(tok[k][short] for k in MODEL_KEYS for short, _ in USAGE_FIELDS)
+    a["tokens_total"] = sum(_row_tokens(r) for r in window)
     # Spend rate. Its numerator covers exactly the time extent its denominator
     # does — the days of [lo, hi) — so spend a session earned BEFORE the window
     # opened is left out of a window it did not happen in. `cost_usd` above is
@@ -1555,6 +1642,14 @@ def scorecard(rows: dict[str, dict], days: int, project: str | None,
              f"{_arrow(cur['clusters'], prev['clusters'])}")
     L.append("")
     L.append("## Efficiency")
+    if any((r.get("scan_version") or 0) < SCAN_VERSION for r in rows.values()):
+        L.append("- Older ledger rows can contain repeated message usage or text-based replan counts. "
+                 "Refresh those sessions before comparing periods.")
+    if cur["unpriced_tokens"]:
+        L.append(f"- Partial USD figures. **{cur['unpriced_tokens']:,}** unpriced tokens "
+                 "are included in token totals only.")
+    if cur["missing_history"]:
+        L.append(f"- Replan history unavailable for **{cur['missing_history']}** session(s).")
     L.append(f"- Cost: **${cur['cost_usd']:.2f}**  ·  $/session **${cur['cost_per_session']:.3f}**  "
              f"{_arrow(cur['cost_per_session'], prev['cost_per_session'])}")
     L.append(f"- cache_read share of cost: **{cur['cache_read_share']:.0%}**  "
@@ -2065,6 +2160,7 @@ def main(argv: list[str] | None = None) -> int:
     p.add_argument("--days", type=int, default=7, help="window size in days (default 7)")
     p.add_argument("--project", help="restrict to one project dir name, looked up under every config root's projects/ (both are unioned)")
     p.add_argument("--ledger-only", action="store_true", help="upsert without printing (for the hook)")
+    p.add_argument("--telemetry-until", help="also measure detector inputs in the window ending at this ISO time")
     p.add_argument("--no-judge", action="store_true",
                    help="make no judge call: prefilter hits without a cached verdict "
                         "are counted as corrections_unjudged / n_user_questions_unjudged / "
@@ -2124,7 +2220,10 @@ def main(argv: list[str] | None = None) -> int:
     global _CORRECTION_JUDGE_RUNNER
     if not a.no_judge:
         _CORRECTION_JUDGE_RUNNER = advisor.subprocess_runner
-    rows, scanned, skipped = upsert(a.days, a.project)
+    until = parse_ts_or_none(a.telemetry_until)
+    if a.telemetry_until is not None and (not until or a.days < 1):
+        p.error("telemetry needs a valid ISO --telemetry-until and positive --days")
+    rows, scanned, skipped = upsert(a.days, a.project, until=until)
     if a.ledger_only:
         print(f"policy-scorecard: ledger upsert — scanned {scanned}, "
               f"unchanged {skipped}, total rows {len(rows)}", file=sys.stderr)

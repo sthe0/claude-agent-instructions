@@ -17,6 +17,15 @@ from __future__ import annotations
 HARD_SINK_CLASSES = frozenset({"pretooluse_deny", "stop_block", "exit_code_2"})
 
 KNOWN_UNGUARDED_HARD_SINKS = {
+    "273d971dbf994757": (
+        "scripts/lib/scheduled_auth.py", "check",
+        "A scheduler fire, matching task and session ids, exact prompt equality, "
+        "a provider authentication_failed event with the exact login timeout "
+        "and a positive time window identify a repeated failed tick. The hook "
+        "never infers intent from prose. A slash prefix exempts commands. "
+        "Missing or ambiguous events pass through. The negative cases are in "
+        "test_scheduled_auth.py.",
+    ),
     "470d72f243768e36": (
         "scripts/record-experience.py", "refuse",
         "sink-only scope with no regex: refuse() prints caller-built problems "

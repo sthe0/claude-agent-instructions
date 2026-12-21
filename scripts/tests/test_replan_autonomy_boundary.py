@@ -1103,3 +1103,81 @@ def test_e2e_agent_replan_cycle_without_user(eng):
     assert [r["by"] for r in eng.ledger(plan)["records"]] == ["user"]
 
 
+
+def _coincident_ceiling(eng):
+    from agentctl import task_accumulator
+    plan = approved_order(eng)
+    agent_session(eng, "a1", plan)
+    thr = Thresholds().effort_replan_absolute()
+    task_accumulator.add("task-a1", "replan_count", thr, session_id="seed")
+    eng.seed_replans("a1", thr)
+    fired = eng.run("record_result", session="a1", status="failed", actual="boom")
+    assert eng.state("a1").effort_fires[-1]["scale"] == effort.SCALE_REPLANS, fired
+    eng.diagnose("a1")
+    return eng.write(plan_text(stage3=True, revised=True))
+
+
+def _bind_revision(eng, candidate):
+    return eng.run("fire_acknowledge", session="a1", decision="revise", by="agent",
+                   continue_plan=candidate)
+
+
+def test_one_diagnosis_closes_coincident_replan_limits_only_for_the_exact_correction(eng):
+    candidate = _coincident_ceiling(eng)
+    bound = _bind_revision(eng, candidate)
+    assert bound["ok"] and bound["action"] == "replan", bound
+    before = eng.state("a1")
+    assert len(before.agent_ack_difficulty_ids) == 1
+    other = eng.write(Path(candidate).read_text() + "\n# other version\n")
+    assert not renegotiate(eng, "a1", other)["ok"]
+    assert not renegotiate(eng, "a1", candidate, decision="rescope")["ok"]
+    assert not renegotiate(eng, "a1", candidate, coverage_waiver="skip")["ok"]
+    assert not eng.state("a1").renegotiations
+    applied = renegotiate(eng, "a1", candidate)
+    assert applied["ok"], applied
+    after = eng.state("a1")
+    assert after.agent_ack_difficulty_ids == before.agent_ack_difficulty_ids
+    assert after.renegotiations[-1]["shared_diagnosis"] == before.agent_ack_difficulty_ids[0]
+    assert len(after.renegotiations) == 1
+
+
+def test_a_combined_decision_cannot_preapprove_more_permissions_or_a_later_ceiling(eng):
+    candidate = _coincident_ceiling(eng)
+    widened = eng.write(plan_text(stage3=True, revised=True, extra_outputs=("additional.py",)))
+    assert not _bind_revision(eng, widened)["ok"]
+    assert not eng.state("a1").effort_fires[-1].get("ack")
+    assert _bind_revision(eng, candidate)["ok"]
+    from agentctl import task_accumulator
+    task_accumulator.add("task-a1", "replan_count", 1, session_id="parallel")
+    assert not renegotiate(eng, "a1", candidate)["ok"]
+    assert not eng.state("a1").renegotiations
+
+
+def test_a_later_ceiling_needs_separate_evidence_even_for_the_same_version(eng):
+    from agentctl import task_accumulator
+    replans_fire(eng)
+    eng.diagnose("a1")
+    task_accumulator.add("task-a1", "replan_count", Thresholds().effort_replan_absolute())
+    assert not _bind_revision(eng, eng.write(plan_text(stage3=True, revised=True)))["ok"]
+    assert ack(eng)["ok"]
+
+@pytest.mark.parametrize("reason", ["disabled", "counter", "budget", "normalization", "customer"])
+def test_joint_replan_cannot_be_used_after_the_basis_changed(eng, monkeypatch, reason):
+    from agentctl import task_accumulator
+    candidate = _coincident_ceiling(eng)
+    assert _bind_revision(eng, candidate)["ok"]
+    if reason == "disabled":
+        monkeypatch.setenv("AGENTCTL_JOINT_REPLAN", "0")
+    elif reason == "counter":
+        task_accumulator.add("task-a1", "replans_since_user_decision", Thresholds().effort_replan_backstop())
+    elif reason == "customer":
+        assert eng.run("fire_acknowledge", session="a1", decision="continue", by="user")["ok"]
+    else:
+        state = eng.state("a1")
+        if reason == "budget":
+            state.effort_actuals[effort.ACTUAL_SPEND_KEY] = 1000000.0
+        else:
+            state.difficulty.normalization.factor = "changed"
+        eng.store.save(state)
+    assert not renegotiate(eng, "a1", candidate)["ok"]
+    assert not eng.state("a1").renegotiations

@@ -101,9 +101,9 @@ Procedure step 6).
    python3 scripts/improvement-scan.py telemetry \
      --emit-evidence evidence.json --days <window>
    ```
-   This mechanizes `systemic-pattern-scan.md`'s manual cross-session friction
-   scan — the resume unit is a session, gated on its transcript's own mtime
-   (`LedgerCursor`), so a rerun only rescans sessions that grew.
+   Inspect the window and unpriced counts. The cursor emits changed sessions
+   including late reviews. Use a fresh cursor for a full replay. Separate child
+   runtime, root delay and human wait (see docs/operations/improvement-scan.md).
 
 6. **State each candidate's functional ground.** Read `evidence.json`'s items.
    For each, write one ground record: `detector`, `functional_ground` (the

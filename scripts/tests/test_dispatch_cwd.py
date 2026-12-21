@@ -74,12 +74,14 @@ def _to_executing(store, sid, venued_fixtures_dir):
     return cli.cmd_next_stage(ns(session=sid), store=store)
 
 
-def test_cmd_dispatch_uses_delivery_worktree_as_cwd(store, venued_fixtures_dir):
+def test_cmd_dispatch_uses_delivery_worktree_as_cwd(store, venued_fixtures_dir, tmp_path):
     sid = "cwd-delivery"
     _to_executing(store, sid, venued_fixtures_dir)
     state = store.load(sid)
-    state.delivery_worktree = "/repo/.claude/worktrees/demo-two-stage"
-    state.repo_root = "/repo"
+    delivery = tmp_path / "repo/.claude/worktrees/demo-two-stage"
+    delivery.mkdir(parents=True)
+    state.delivery_worktree = str(delivery)
+    state.repo_root = str(tmp_path / "repo")
     store.save(state)
 
     seen_cwd = []
@@ -90,15 +92,16 @@ def test_cmd_dispatch_uses_delivery_worktree_as_cwd(store, venued_fixtures_dir):
 
     cli.cmd_dispatch(ns(session=sid, budget="medium", complexity="medium",
                         dry_run=False), store=store, runner=runner)
-    assert seen_cwd == ["/repo/.claude/worktrees/demo-two-stage"]
+    assert seen_cwd == [str(delivery)]
 
 
-def test_cmd_dispatch_falls_back_to_repo_root_without_delivery_worktree(store, venued_fixtures_dir):
+def test_cmd_dispatch_falls_back_to_repo_root_without_delivery_worktree(store, venued_fixtures_dir, tmp_path):
+    (tmp_path / "repo").mkdir()
     sid = "cwd-repo-root"
     _to_executing(store, sid, venued_fixtures_dir)
     state = store.load(sid)
     state.delivery_worktree = None
-    state.repo_root = "/repo"
+    state.repo_root = str(tmp_path / "repo")
     store.save(state)
 
     seen_cwd = []
@@ -109,7 +112,7 @@ def test_cmd_dispatch_falls_back_to_repo_root_without_delivery_worktree(store, v
 
     cli.cmd_dispatch(ns(session=sid, budget="medium", complexity="medium",
                         dry_run=False), store=store, runner=runner)
-    assert seen_cwd == ["/repo"]
+    assert seen_cwd == [str(tmp_path / "repo")]
 
 
 def test_cmd_dispatch_cwd_none_when_neither_set(store, venued_fixtures_dir):

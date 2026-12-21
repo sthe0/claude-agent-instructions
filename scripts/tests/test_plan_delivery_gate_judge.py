@@ -1,10 +1,7 @@
-"""hook-plan-delivery-gate.py's Stage 8 extension: the receipt/freshness/
-delivery/marker checks apply only to an ask agentctl.advisor.judge_approval_ask
-identifies as the plan-approval ask, not to every AskUserQuestion at node
-PLAN_READY. See test_plan_delivery_gate_presentation.py for the (unchanged
-in strength) checks themselves, driven there with a constant-YES classifier
-stub; this file is what actually exercises the classifier's own YES/NO/
-absent-runner outcomes end-to-end.
+"""Reserved markers request a specific gate. For an unmarked question at
+PLAN_READY the classifier still decides whether approval checks apply.
+Exercise YES, NO, absent and timed-out classifiers without depending on one
+for evidence of delivery.
 """
 from __future__ import annotations
 
@@ -82,17 +79,13 @@ def run_hook_no_claude(payload: dict, config_dir: Path) -> subprocess.CompletedP
 # (a) an unrelated ask at PLAN_READY is allowed -------------------------------
 
 def test_unrelated_ask_is_allowed_where_an_approval_ask_would_be_denied(tmp_path):
-    # The scope discriminator, stated on the axis the classifier actually
-    # governs: the DENY verdict. Receipt and marker are present but the
-    # rendering never landed, so an ask judged YES DENIES here
-    # (test_identified_approval_ask_never_delivered_still_denies). A NO must
-    # let it through -- and certify nothing, there being nothing to certify.
+    # An unmarked, unrelated question passes even with no delivered essence.
     # The second boundary at 110 is what puts the submission (100) in an
     # earlier turn, so the same-turn check upstream cannot be what allows or
     # denies here.
     write_full_state(tmp_path, "u1", plan_presentations=[make_receipt(RENDERING, presented_ts=100.0)])
     t = write_transcript(tmp_path / "t.jsonl", [user_prompt_entry(90.0), user_prompt_entry(110.0)])
-    proc = run_hook_answering(ask_payload("u1", t, question="Which color?"), tmp_path, "NO")
+    proc = run_hook_answering(ask_payload("u1", t, with_marker=False, question="Which color?"), tmp_path, "NO")
     assert not _is_deny(proc)
     assert _stamp(tmp_path, "u1") is None
 
@@ -110,7 +103,7 @@ def test_unrelated_ask_still_certifies_a_delivery_it_observed(tmp_path):
         text_only_entry(105.0, RENDERING),
         user_prompt_entry(110.0),
     ])
-    proc = run_hook_answering(ask_payload("u2", t, question="Which color?"), tmp_path, "NO")
+    proc = run_hook_answering(ask_payload("u2", t, with_marker=False, question="Which color?"), tmp_path, "NO")
     assert not _is_deny(proc)
     stamp = _stamp(tmp_path, "u2")
     assert stamp is not None
@@ -168,7 +161,7 @@ def test_absent_claude_binary_allows_and_still_certifies_the_delivery(tmp_path):
         text_only_entry(105.0, RENDERING),
         user_prompt_entry(110.0),
     ])
-    proc = run_hook_no_claude(ask_payload("c1", t), tmp_path)
+    proc = run_hook_no_claude(ask_payload("c1", t, with_marker=False), tmp_path)
     assert proc.returncode == 0
     assert not _is_deny(proc)
     stamp = _stamp(tmp_path, "c1")
@@ -182,7 +175,7 @@ def test_absent_claude_binary_certifies_nothing_when_nothing_landed(tmp_path):
     # transcript whose turns are all boundaries -- the rendering never landed.
     write_full_state(tmp_path, "c2", plan_presentations=[make_receipt(RENDERING, presented_ts=100.0)])
     t = write_transcript(tmp_path / "t.jsonl", [user_prompt_entry(90.0), user_prompt_entry(110.0)])
-    proc = run_hook_no_claude(ask_payload("c2", t), tmp_path)
+    proc = run_hook_no_claude(ask_payload("c2", t, with_marker=False), tmp_path)
     assert proc.returncode == 0
     assert not _is_deny(proc)
     assert _stamp(tmp_path, "c2") is None
@@ -218,7 +211,7 @@ def test_judged_invocation_writes_entered_and_decided_for_approval_ask(tmp_path)
         text_only_entry(105.0, RENDERING),
         user_prompt_entry(110.0),
     ])
-    proc = run_hook_answering(ask_payload("e1", t), tmp_path, "YES")
+    proc = run_hook_answering(ask_payload("e1", t, with_marker=False), tmp_path, "YES")
     assert proc.returncode == 0
 
     records = _ledger_records(tmp_path)
@@ -336,7 +329,7 @@ def test_budget_exhausted_before_the_call_fails_open_and_logs_stage_budget(tmp_p
     # reading -> 20.0 (remaining = -7.0, well under the 11s floor).
     monkeypatch.setattr(mod, "time", _FakeTime([0.0, 20.0]))
 
-    decision, reason, sp, receipt = mod.decide(ask_payload("g1", t))
+    decision, reason, sp, receipt = mod.decide(ask_payload("g1", t, with_marker=False))
     assert decision == "allow"
     assert reason == ""
     # The fail-open allow carries the certificate, because the delivery was
@@ -352,3 +345,13 @@ def test_budget_exhausted_before_the_call_fails_open_and_logs_stage_budget(tmp_p
     assert len(decided) == 1
     assert decided[0]["stage"] == "budget"
     assert decided[0]["verdict"] is False
+
+
+def test_marked_ask_needs_proof_even_when_model_disagrees_or_is_absent(tmp_path):
+    write_full_state(tmp_path, "det", plan_presentations=[make_receipt(RENDERING, presented_ts=100.0)])
+    t = write_transcript(tmp_path / "t.jsonl", [user_prompt_entry(110.0)])
+    payload = ask_payload("det", t)
+    assert _is_deny(run_hook_answering(payload, tmp_path, "NO"))
+    assert _is_deny(run_hook_no_claude(payload, tmp_path))
+    assert _stamp(tmp_path, "det") is None
+    assert not [r for r in _ledger_records(tmp_path) if r.get("judge") == "approval_ask"]

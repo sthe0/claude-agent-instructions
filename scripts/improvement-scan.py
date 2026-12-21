@@ -26,11 +26,10 @@ same purity predicate `agentctl/gates.py`'s guardians are held to.
 Checkpoint scheme, per producer — deliberately NOT unified into one primitive
 (see this stage's `principle` in the plan for the full argument):
 
-  telemetry (`backlog` producer's sibling)  -> mtime-gated upsert, following
-      `policy-scorecard.upsert`'s scheme (`scripts/policy-scorecard.py`). The
-      resume unit is a SESSION, and a session's own transcript file already
-      carries an mtime we control and can compare cheaply. `LedgerCursor`
-      re-processes a session only when its stored mtime has grown.
+  telemetry -> update changed source files in policy-scorecard. Emit a session
+      again when its transcript, window length or measured evidence changes.
+      A late review disposition can change a result without touching the root
+      transcript.
 
   backlog                                   -> frozen-baseline-JSON delta,
       following `spawn-outcome-report.py`'s `--freeze-baseline` scheme. The
@@ -68,7 +67,8 @@ if str(SCRIPT_DIR) not in sys.path:
     sys.path.insert(0, str(SCRIPT_DIR))
 
 import self_diagnose_store as sds  # noqa: E402
-from lib import semantic_join, time_profile, time_profile_uncertainty  # noqa: E402
+from lib import scan_evidence, semantic_join, time_profile, time_profile_uncertainty  # noqa: E402
+from lib.transcript_cost import parse_ts_or_none  # noqa: E402
 from difficulty_channel import DifficultyRecord, Severity, get_channel, is_registered  # noqa: E402
 from difficulty_channel.adapters import load_adapter  # noqa: E402
 from difficulty_channel.port import StreamUnsupported  # noqa: E402
@@ -543,15 +543,11 @@ def write_board(board: PriorBoard, path: "str | Path") -> None:
 
 @dataclass
 class LedgerCursor:
-    """Per-session mtime watermark, following `policy-scorecard.upsert`'s
-    scheme exactly: a session is due for re-processing only when its stored
-    mtime has grown. Persisted ALONGSIDE the store (its own file), never
-    embedded inside it — the store's rows are closure state for findings, the
-    cursor is progress state for a scan, and conflating them would make a hand
-    edit to one accidentally corrupt the other's invariants.
+    """Written after the evidence file. Accept old mtime marks, but re-evaluate
+    them once against all inputs, including the review and spawn ledgers.
     """
 
-    sessions: "dict[str, float]" = field(default_factory=dict)
+    sessions: "dict[str, str | float]" = field(default_factory=dict)
 
     @classmethod
     def load(cls, path: "str | Path") -> "LedgerCursor":
@@ -564,7 +560,7 @@ class LedgerCursor:
         sessions = {}
         for sid, mtime in raw.items():
             try:
-                sessions[str(sid)] = float(mtime)
+                sessions[str(sid)] = (mtime if isinstance(mtime, str) and mtime.startswith("v2:") else float(mtime))
             except (TypeError, ValueError):
                 continue
         return cls(sessions=sessions)
@@ -576,11 +572,11 @@ class LedgerCursor:
         tmp.write_text(json.dumps(self.sessions, ensure_ascii=False), encoding="utf-8")
         os.replace(tmp, p)
 
-    def is_due(self, session_id: str, mtime: float) -> bool:
-        """True unless this exact mtime was already processed for this session."""
+    def is_due(self, session_id: str, mtime: str | float) -> bool:
+        """True unless the same inputs were already processed."""
         return self.sessions.get(session_id) != mtime
 
-    def mark(self, session_id: str, mtime: float) -> None:
+    def mark(self, session_id: str, mtime: str | float) -> None:
         self.sessions[session_id] = mtime
 
 
@@ -620,9 +616,10 @@ def _detect_cost_concentration(row: dict, spawn_rows: "list[dict]", *, config_pa
         return None
     return {
         "detector": "cost-concentration",
-        "measured": {"cost_usd": cost, "threshold_usd": threshold},
+        "measured": {"cost_usd": cost, "threshold_usd": threshold,
+                     "unpriced_messages": row.get("unpriced_messages", 0)},
         "description": (
-            f"session cost ${cost:.2f} >= {COST_CONCENTRATION_MULTIPLE:g}x "
+            f"priced session usage ${cost:.2f} >= {COST_CONCENTRATION_MULTIPLE:g}x "
             f"the large-tier budget (${threshold:.2f})"
         ),
     }
@@ -692,34 +689,23 @@ def _detect_condition4_gap_recurrence(row: dict, spawn_rows: "list[dict]", *, co
     threshold = _read_config_float(CONDITION4_GAP_THRESHOLD_CONFIG_KEY, config_path)
     if threshold is None:
         return None
-    path = Path(os.environ.get(ESCALATION_LEDGER_ENV) or DEFAULT_ESCALATION_LEDGER)
-    try:
-        text = path.read_text(encoding="utf-8")
-    except (OSError, UnicodeDecodeError):
+    session = row.get("session_id")
+    if not session:
         return None
-    last_outcome: "dict[tuple, str]" = {}
-    for line in text.splitlines():
-        try:
-            entry = json.loads(line)
-        except json.JSONDecodeError:
-            continue
-        if not isinstance(entry, dict):
-            continue
-        key = tuple(entry.get(k) for k in ("session", "plan_path", "unit"))
-        outcome = entry.get("outcome")
-        if None in key or outcome is None:
-            continue
-        last_outcome[key] = outcome
-    confirmed = sum(1 for outcome in last_outcome.values() if outcome == "confirmed-gap")
+    confirmed = row.get("confirmed_pairs")
+    if confirmed is None:
+        engine = scan_evidence.engine_id(session)
+        path = Path(os.environ.get(ESCALATION_LEDGER_ENV) or DEFAULT_ESCALATION_LEDGER)
+        confirmed = scan_evidence.confirmed_gaps(path, {engine})[engine]
     if confirmed < threshold:
         return None
     return {
         "detector": "condition4-gap-recurrence",
         "measured": {"confirmed_pairs": confirmed, "threshold": threshold},
         "description": (
-            f"{confirmed} net-confirmed condition-4 plan-review gap(s) across reviewed pairs "
+            f"{confirmed} reviewed pair(s) with blocking condition-4 findings in this session "
             f">= the {CONDITION4_GAP_THRESHOLD_CONFIG_KEY} threshold ({threshold:g}) "
-            "— planners keep leaving interfaces incomplete"
+            "— check the distinct interfaces before attributing a cause"
         ),
     }
 
@@ -775,40 +761,56 @@ def _load_ledger_rows(path: "str | Path") -> "list[dict]":
 def _group_spawn_rows_by_session(spawn_rows: "Iterable[dict]") -> "dict[str, list[dict]]":
     by_session: "dict[str, list[dict]]" = {}
     for r in spawn_rows:
-        sid = r.get("session_id")
-        if sid:
+        sid = r.get("session_id") or r.get("spawner_session")
+        if isinstance(sid, str) and sid:
             by_session.setdefault(sid, []).append(r)
     return by_session
 
 
 def scan_telemetry(
-    ledger_rows: "list[dict]",
-    spawn_rows: "list[dict]",
-    cursor: LedgerCursor,
-    *,
-    config_path: "str | Path" = CONFIG_PATH,
-) -> "tuple[list[dict], list[tuple[str, float]]]":
-    """Run every detector against every ledger row the cursor still owes a pass to.
+    ledger_rows: list[dict], spawn_rows: list[dict], cursor: LedgerCursor, *,
+    config_path: str | Path = CONFIG_PATH,
+    window: tuple[datetime, datetime] | None = None,
+) -> tuple[list[dict], list[tuple[str, str]]]:
+    """Return evidence and pending marks. Commit marks only after writing evidence."""
+    def included(raw):
+        ts = parse_ts_or_none(raw)
+        return not window or (ts is not None and window[0] <= ts < window[1])
 
-    Returns (evidence_items, due_marks). `due_marks` — the (session_id, mtime)
-    pairs the caller must feed to `cursor.mark` — is returned rather than
-    applied here, so the caller can defer marking until AFTER a successful
-    evidence write: a crash between scan and persist must reprocess the
-    session next run, never silently skip it.
-    """
-    by_session = _group_spawn_rows_by_session(spawn_rows)
-    items: "list[dict]" = []
-    due_marks: "list[tuple[str, float]]" = []
+    rows = []
     for row in ledger_rows:
-        session_id = row.get("session_id")
-        mtime = row.get("mtime")
-        if session_id is None or mtime is None:
+        sid = row.get("session_id")
+        if not isinstance(sid, str) or not sid or row.get("mtime") is None:
             continue
-        if not cursor.is_due(session_id, mtime):
-            continue
-        due_marks.append((session_id, mtime))
-        items.extend(run_detectors(row, by_session.get(session_id, []), config_path=config_path))
-    return items, due_marks
+        engine = (row.get("inputs") or {}).get("engine") or scan_evidence.engine_id(sid)
+        if window:
+            scope = row.get("telemetry") or {}
+            if not scan_evidence.covers(scope, *window) or not included(scope.get("first")):
+                continue  # never substitute whole-session totals for a missing window
+            row = {**row, **scope}
+        rows.append((sid, engine, row))
+
+    if not rows:
+        return [], []
+    path = Path(os.environ.get(ESCALATION_LEDGER_ENV) or DEFAULT_ESCALATION_LEDGER)
+    gaps = scan_evidence.confirmed_gaps(path, {engine for _, engine, _ in rows}, *(window or ()))
+    spawns = _group_spawn_rows_by_session(r for r in spawn_rows if included(r.get("ts")))
+    items, marks = [], []
+    for sid, engine, row in rows:
+        children = spawns.get(sid, [])
+        if engine != sid:
+            children = children + [r for r in spawns.get(engine, []) if not r.get("session_id")]
+        row = dict(row, confirmed_pairs=gaps[engine])
+        # Include the evidence, not the clock. Re-running a sliding window with
+        # unchanged findings must not count as another occurrence.
+        found = run_detectors(row, children, config_path=config_path)
+        inputs = [row["mtime"], row.get("scan_version"), engine, found,
+                  (window[1] - window[0]).total_seconds() if window else None]
+        stamp = "v2:" + hashlib.sha256(json.dumps(inputs, sort_keys=True).encode()).hexdigest()
+        if cursor.is_due(sid, stamp):
+            marks.append((sid, stamp))
+            items.extend(found)
+    return items, marks
 
 
 def build_evidence_bundle(
@@ -2362,7 +2364,13 @@ def _run_telemetry_scan(args: argparse.Namespace) -> int:
     spawn_ledger_path = Path(args.spawn_ledger) if args.spawn_ledger else SPAWN_LEDGER_DEFAULT
     cursor_path = Path(args.cursor) if args.cursor else DEFAULT_TELEMETRY_CURSOR
 
-    ok, message = shell.refresh_policy_ledger(args.days, ledger_path=ledger_path)
+    raw_until = getattr(args, "until", None)
+    until = parse_ts_or_none(raw_until) if raw_until else datetime.now(timezone.utc)
+    if until is None or args.days < 1:
+        print("telemetry needs a valid ISO --until and positive --days", file=sys.stderr)
+        return 2
+    since = until - timedelta(days=args.days)
+    ok, message = shell.refresh_policy_ledger(args.days, ledger_path=ledger_path, until=until.isoformat())
     degraded = not ok
     if degraded:
         print(f"improvement-scan telemetry: degraded — ledger refresh failed: {message}", file=sys.stderr)
@@ -2370,13 +2378,17 @@ def _run_telemetry_scan(args: argparse.Namespace) -> int:
     cursor = LedgerCursor.load(cursor_path)
     ledger_rows = _load_ledger_rows(ledger_path)
     spawn_rows = read_spawn_rows(spawn_ledger_path)
-    items, due_marks = scan_telemetry(ledger_rows, spawn_rows, cursor)
+    items, due_marks = scan_telemetry(ledger_rows, spawn_rows, cursor, window=(since, until))
 
     bundle = build_evidence_bundle(
         items, days=args.days, sessions_scanned=len(due_marks),
         degraded_refresh=degraded, degraded_reason=(message if degraded else None),
     )
 
+    bundle["since"], bundle["until"] = since.isoformat(), until.isoformat()
+    bundle["unpriced_messages"] = sum(
+        scope.get("unpriced_messages", 0) for row in ledger_rows
+        if scan_evidence.covers((scope := row.get("telemetry") or {}), since, until))
     if not args.dry_run:
         _atomic_write_json(bundle, args.emit_evidence)
         for session_id, mtime in due_marks:
@@ -2734,6 +2746,7 @@ def build_parser() -> argparse.ArgumentParser:
         help="scan mode: refresh the policy ledger, run detectors, write the evidence bundle here",
     )
     p_telemetry.add_argument("--days", type=int, default=DEFAULT_TELEMETRY_DAYS, help="scan mode: policy-scorecard --days window")
+    p_telemetry.add_argument("--until", help="exclusive window end, ISO timestamp (default: now)")
     p_telemetry.add_argument("--ledger", default=None, help="scan mode: policy ledger path (default: ~/.local/log/claude-policy-ledger.jsonl)")
     p_telemetry.add_argument("--spawn-ledger", default=None, help="scan mode: spawn-cost ledger path (default: agentctl.cost.COST_LOG)")
     p_telemetry.add_argument("--cursor", default=None, help="scan mode: LedgerCursor state path")

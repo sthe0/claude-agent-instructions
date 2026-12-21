@@ -272,7 +272,8 @@ def test_approve_regenerates_in_recorded_locale(home_store, fixtures_dir, tmp_pa
 def test_approval_binds_digests_not_essence_prose(home_store, fixtures_dir, tmp_path,
                                                    armed_presentation, channel):
     plan, rendering, receipt = _presented(home_store, fixtures_dir, tmp_path, "ag6")
-    # prose edits change nothing: no reader of the essence text parses prose
+    # The premise plugin checks the manifest, while proof of delivery binds
+    # the complete presentation. A prose edit preserves only the former.
     state = home_store.load("ag6")
     state.plan_presentations[-1].rendering_text = \
         receipt.rendering_text.replace("Summary of the plan.", "Entirely different prose.")
@@ -286,6 +287,10 @@ def test_approval_binds_digests_not_essence_prose(home_store, fixtures_dir, tmp_
     assert d.ok is False
 
     Path(plan).write_bytes(original)
+    d = cli.cmd_approve(ns(session="ag6", by="user"), store=home_store)
+    assert not d.ok and any("delivery proof is stale" in b for b in d.data["blockers"])
+    state.plan_presentations[-1].rendering_text = receipt.rendering_text
+    home_store.save(state)
     d = cli.cmd_approve(ns(session="ag6", by="user"), store=home_store)
     assert d.ok is True, d.detail
 

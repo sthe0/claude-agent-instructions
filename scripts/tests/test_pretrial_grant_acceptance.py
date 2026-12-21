@@ -90,6 +90,8 @@ def _reach_plan_ready_delivered(home_store, fixtures_dir, tmp_path, sid: str, ru
     rendering = _write_rendering(tmp_path, "essence text", plan_path=plan)
     presented = _present_pointer_form(home_store, sid, rendering)
     assert presented.ok, f"setup: present-plan failed: {presented.detail}"
+    if rule == WILDCARD_PUSH:
+        assert any(PROTECTED_ENTRY in msg for msg in presented.data["protected_decisions"])
     from agentctl import delivery
     confirmed = cli.cmd_confirm_delivery(
         ns(session=sid, by="fedor", note="hook not installed in test",

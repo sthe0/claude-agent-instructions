@@ -192,8 +192,7 @@ def test_receipt_for_different_plan_path_blocks_as_stale_never_says_delivery(gat
         _subst(plan_presentations=[pp]), "/plan.toml", diff_kind="refinement")
     assert blockers and "stale" in blockers[0]
     assert "replan-diff presentation" in blockers[0]
-    # hook-plan-delivery-gate.py's _receipt_stale_reason partitions gates'
-    # messages by the substring "delivery" — this label must never contain it.
+    # Keep receipt and delivery diagnostics distinct.
     assert "delivery" not in blockers[0]
 
 
@@ -564,7 +563,7 @@ def test_case11_same_turn_rendering_not_stamped(tmp_path):
     proc = run_hook(_replan_ask_payload("hk2", t, with_marker=True), tmp_path)
 
     assert proc.returncode == 0
-    assert not _is_deny(proc)
+    assert _is_deny(proc)
     assert _stamp(tmp_path, "hk2") is None
 
 
