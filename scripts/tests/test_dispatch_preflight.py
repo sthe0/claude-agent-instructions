@@ -124,6 +124,27 @@ def test_read_only_reviewer_reports_via_coordinator(live, store):
     assert not store.load(SID).runtime_grants
 
 
+@pytest.mark.parametrize("mode,missing", [("report", True), ("report", False), ("0", True)])
+def test_report_records_the_prediction_on_the_original_dispatch_without_paths(
+    live, store, monkeypatch, mode, missing,
+):
+    monkeypatch.setenv("AGENTCTL_DISPATCH_PREFLIGHT", mode)
+    if missing:
+        live.active_stage().supplies = [Supply(on=2, delivery="artifact", artifact="private-input.json")]
+        store.save(live)
+    d = run(store, runner=lambda *a, **k: dispatch.RunResult(0, "INCOMPLETE: test"))
+    assert d.action == "decide_incomplete"
+    events = [item for item in store.load(SID).history if item["event"] == "dispatch"]
+    assert len(events) == 1
+    observation = events[0].get("handoff_preflight")
+    if mode == "0":
+        assert observation is None
+    else:
+        assert observation == {"mode": "report", "blockers": int(missing),
+                               "warnings": len(d.data.get("preflight", {}).get("warnings", []))}
+    assert "private-input" not in json.dumps(events[0])
+
+
 def test_inputs_are_not_confused_with_future_or_report_paths(live):
     from agentctl import handoff
     stage = live.active_stage()

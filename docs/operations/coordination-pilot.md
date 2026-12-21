@@ -64,6 +64,8 @@ For a grant-sensitive launch or a continuation run `agentctl dispatch --session 
 * After an incomplete result, inspect `data.continuation` and the evidence directory. Reapply the same constraints if needed. A resumed child gets its current node and passed stages. Inspect any `checkpoint.scope.reasons` against the proposed handoff before repeating work. A changed norm needs reconciliation and approval. Use the existing permission and replan routes for changes outside the approved boundary.
 * Set `AGENTCTL_DISPATCH_PREFLIGHT=report` for advisory checks on the normal route, or `0` to skip automatic inspection and the added resume reminder. The explicit view stays available. In a pilot count earlier refusals, later permission requests, successful continuations and mistaken stops separately.
 
+In report mode each ordinary dispatch stores `handoff_preflight` on its existing history event. The blocker and warning counts include zeroes so you can also check misses. Compare these predictions to actual permission requests and incomplete results for the same launch. The stored counts exclude paths and arguments. An explicit preview creates no history event.
+
 ## Bounded PR review rounds
 
 Opt in at plan time only for a stage that already has fixed positive and negative checks. Include every eligible file in the stage's outputs or material and describe what stays fixed across rounds. The series is part of the approval, reviewer brief and carry identity. An example in `[[stage]]` follows.

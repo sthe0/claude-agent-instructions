@@ -1484,6 +1484,11 @@ def _dispatch(args, *, store: StateStore, runner: Runner | None = None,
                                "signal": prediction["signal"], "after": prediction["after"],
                                "kind": prediction["next"]["kind"],
                                "usd": prediction["next"]["usd"], "minutes": prediction["next"]["minutes"]}}
+    if mode == "report":
+        # Include clear predictions in the comparison group. Paths and rule
+        # details stay in the immediate response, out of the event history.
+        fields["handoff_preflight"] = {"mode": "report", "blockers": len(preflight["blockers"]),
+                                       "warnings": len(preflight["warnings"])}
     state.log("dispatch", stage=stage.index, kind=stage.spawn_kind(), returncode=result.returncode, **fields)
     if result.returncode != 0 and _is_recursion_refusal(result):
         # spawn-specialist refused at the recursion cap or on the norm-loop rule
