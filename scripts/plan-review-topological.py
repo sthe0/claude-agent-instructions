@@ -528,6 +528,7 @@ class Driver:
         self.history_lock = threading.Lock()
         self.draft = is_order_draft(plan_path)
         self.agreed: "str | None" = None
+        self.checked_sha: str | None = None
 
     def engine(self, argv: list[str]) -> dict:
         return run_agentctl(argv, self.env, self.engine_script)
@@ -572,7 +573,25 @@ class Driver:
     def read_walk(self) -> dict:
         if self.draft:
             return draft_walk()
-        directive = self.agentctl("plan-review-walk", "--format", "json")
+        mode = self.env.get("AGENTCTL_PLAN_PREFLIGHT", "on")
+        flags = ["--preflight"] if mode != "0" and self.checked_sha is None else []
+        directive = self.agentctl("plan-review-walk", "--format", "json", *flags)
+        report = (directive.get("data") or {}).get("preflight")
+        if report:
+            self.checked_sha = report["plan_sha256"]
+            for problem in report["blockers"]:
+                emit(f"PLAN-PREFLIGHT: {problem}")
+            for warning in report["warnings"][:5]:
+                emit(f"PLAN-PREFLIGHT advice: {warning}")
+            if report["pending"] or len(report["warnings"]) > 5:
+                emit(f"PLAN-PREFLIGHT: {len(report['pending'])} pending, {len(report['warnings'])} "
+                     "advisories. See plan-review-walk --preflight for details.")
+            for obs in report["submit_observations"]:
+                if obs.get("negative") and obs["negative"] != "discriminates":
+                    emit(f"PLAN-PREFLIGHT stage {obs['stage']} negative_control at submission: "
+                         f"{obs['negative']} (exit {obs['negative_exit']})")
+            if report["blockers"] and mode == "report" and directive.get("action") == "fix_plan":
+                return directive["data"]
         if not directive.get("ok"):
             raise RuntimeError(f"plan-review-walk failed: {directive.get('detail', '')}")
         return directive["data"]
@@ -606,6 +625,9 @@ class Driver:
             self.refuse(pair, refusal)
             return None
         sha = hashlib.sha256(Path(self.plan_path).read_bytes()).hexdigest()
+        if self.checked_sha is not None and sha != self.checked_sha:
+            self.refuse(pair, "plan changed since preflight. Restart the walk on the edited version.")
+            return None
         if history_path is not None:
             view_dir = view_dir_for(self.plan_path, pair, self.view_root, history_path=history_path)
         else:

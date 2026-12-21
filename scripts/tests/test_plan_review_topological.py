@@ -899,7 +899,9 @@ def test_td16_the_stage1_bundle_carries_every_token_the_driver_parses(drv, make_
 def test_td17_every_agentctl_call_targets_the_plan_argument_not_the_session_plan(
         make_env, make_rig, tmp_path, monkeypatch):
     env = make_env()
-    other = _write(tmp_path / "other.toml", {**_data(), "meta": {**_data()["meta"], "goal": "another goal"}})
+    data = _data()
+    data["meta"].update(goal="another goal", weight_class="small_change", repo_root=str(tmp_path))
+    other = _write(tmp_path / "other.toml", data)
     monkeypatch.chdir(tmp_path)
     rig = make_rig(RealEngine(tmp_path / "state", monkeypatch), other)
     rc, out = rig.run(plan="other.toml")
@@ -939,3 +941,89 @@ def test_td17_the_driver_never_passes_a_regression_command(make_rig):
     rig.specs = {"a": {"verdict": "revise"}}
     rig.run()
     assert all("--regression-command" not in argv for argv, _ in rig.engine.calls)
+
+
+def test_preflight_batches_syntax_control_and_submission_errors_before_spending(real, tmp_path, monkeypatch):
+    env, rig = real
+    marker = tmp_path / "must-not-run"
+    data = _data()
+    data["stage"][0].update(verify_command=f"touch {marker}", negative_control=f"touch {marker}")
+    data["stage"][1]["verify_command"] = "if true; then"
+    data["final_check"][0]["command"] = "echo )"
+    _write(env.plan, data)
+    monkeypatch.setenv("BASH_ENV", str(tmp_path / "startup"))
+    (tmp_path / "startup").write_text(f"touch {marker}")
+    monkeypatch.setenv("AGENTCTL_ADVISOR", "1")
+    before = env.store.path(SID).read_bytes()
+    rc, lines = rig.run()
+    assert rc == 2 and not rig.spawned()
+    text = "\n".join(lines)
+    assert "negative_control" in text and "stage 2" in text and "final_check 1" in text
+    assert "weight_class" in text
+    assert not marker.exists() and env.store.path(SID).read_bytes() == before
+
+
+def test_preflight_report_is_bound_to_candidate_and_skips_future_artifacts(real, tmp_path):
+    env, rig = real
+    data = _data()
+    data["meta"]["repo_root"] = str(tmp_path)
+    data["stage"][0].update(output_artifacts=["out/will-exist.py"],
+                           verify_command="python3 out/will-exist.py", negative_control="python3 out/will-exist.py --bad")
+    _write(env.plan, data)
+    before = env.store.path(SID).read_bytes()
+    result = rig.engine.run(["plan-review-walk", "--session", SID, "--target", str(env.plan),
+                             "--preflight", "--format", "json"], {})
+    report = result["data"]["preflight"]
+    assert report["plan_sha256"] == rig.sha
+    assert any("out/will-exist.py" in m for m in report["pending"])
+    assert not any("out/will-exist.py" in m for m in report["blockers"])
+    assert env.store.path(SID).read_bytes() == before
+    assert not rig.spawns
+
+
+def test_preflight_rejects_changed_plan_before_next_paid_review(real, monkeypatch):
+    env, rig = real
+    spawn = rig.spawn
+
+    def change_after_first(argv):
+        result = spawn(argv)
+        if len(rig.spawns) == 1:
+            env.plan.write_text(env.plan.read_text() + "\n# concurrent edit\n")
+        return result
+
+    monkeypatch.setattr(rig.drv, "spawn_pair", change_after_first)
+    rc, lines = rig.run("--parallel", "1")
+    assert rc == 2 and len(rig.spawned()) == 1
+    assert any("changed" in line for line in lines)
+
+
+def test_unsubmitted_incomplete_target_is_refused_before_any_review(real, tmp_path):
+    env, rig = real
+    target = _write(tmp_path / "new.toml", _data())
+    rc, lines = rig.run(plan=target)
+    assert rc == 2 and not rig.spawned()
+    assert any("weight_class" in line for line in lines)
+    assert not env.state().plan_pair_reviews
+
+
+def test_preflight_report_mode_is_advisory_for_new_submission_problems(real, tmp_path, monkeypatch):
+    env, rig = real
+    target = _write(tmp_path / "new.toml", _data())
+    monkeypatch.setenv("AGENTCTL_PLAN_PREFLIGHT", "report")
+    rc, lines = rig.run(plan=target)
+    assert rc == 0 and rig.spawned()
+    assert any("weight_class" in line for line in lines)
+
+def test_preflight_names_missing_negative_inputs_but_never_turns_them_into_evidence(real, tmp_path):
+    env, rig = real
+    data = _data()
+    data["meta"]["repo_root"] = str(tmp_path)
+    data["stage"][0].update(verify_command="echo ok", negative_control="python3 tests/missing_check.py")
+    data["stage"][1].update(verify_command="echo done", negative_control="exit 1")
+    _write(env.plan, data)
+    result = rig.engine.run(["plan-review-walk", "--session", SID, "--target", str(env.plan),
+                             "--preflight", "--format", "json"], {})
+    report = result["data"]["preflight"]
+    assert any("negative_control" in w and "tests/missing_check.py" in w for w in report["warnings"])
+    assert any("stage 2" in w and "unconditional" in w for w in report["warnings"])
+    assert not report["submit_observations"] and not rig.spawns

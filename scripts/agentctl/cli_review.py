@@ -1825,7 +1825,7 @@ def cmd_plan_review_walk(args, *, store: StateStore, runner: Runner | None = Non
     if not target:
         return Directive(False, state.node, "noop", "no plan to walk: submit a plan first, or pass --target <plan.toml>")
     try:
-        doc = load_plan(target)
+        doc, _, digest = load_plan_with_digest(target)
         view = _carried_view(store, state, target)
         rows = gates.pair_walk(view, doc, target)
     except (OSError, PlanError) as e:
@@ -1850,6 +1850,14 @@ def cmd_plan_review_walk(args, *, store: StateStore, runner: Runner | None = Non
         "discharges": gates.pair_discharged_stages(view, doc, target),
         "levels": levels,
     }
+    if getattr(args, "preflight", False):
+        from .plan_preflight import inspect_candidate
+        report = inspect_candidate(store, state, doc, target, digest)
+        walk["preflight"] = report
+        if report["blockers"]:
+            return Directive(False, state.node, "fix_plan",
+                             "Correct the candidate before review. Repeat plan-review-walk --preflight.",
+                             data=walk)
     if getattr(args, "format", "text") == "json":
         return Directive(True, state.node, "inspect", json.dumps(walk, indent=2), data=walk)
     lines = [f"review units and pairs of {target} (base before service; readiness is advisory):"]
@@ -2246,6 +2254,8 @@ def register(sub, add):
                     help="plan file to diff against recorded reviews (defaults to the "
                          "session's current plan_path)")
     sp = add("plan-review-walk"); sp.add_argument("--session", required=True)
+    sp.add_argument("--preflight", action="store_true",
+                    help="collect submission, command and handoff problems without running checks or judges")
     sp.add_argument("--target", default=None,
                     help="plan file to walk (defaults to the session's current plan_path); "
                          "every digest, pair and depth is computed from it")

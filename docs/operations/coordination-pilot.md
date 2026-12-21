@@ -1,0 +1,23 @@
+# Coordination pilot
+
+Use one switch at a time. Compare similar tasks, including long reviews, infrastructure work and engine changes. Record the model and the switches in force. Track procedural questions, time to each accepted stage, reopened work, missed overruns, manual corrections and unauthorized actions separately. Concurrent child durations overlap. Unknown model prices stay unpriced. On a stale acceptance, an unauthorized action or an unearned pass, disable the affected change and recheck the result against the current order.
+
+## Before plan review
+
+Run `agentctl plan-review-walk --session S --target P --preflight --format json`. Read `data.preflight` for the plan and order digests, independent blockers, warnings, pending inputs and observations from the last submission of those bytes. The walk checks the declared supply edges and grants and parses shell syntax in a clean environment. It never runs plan commands or a model judge. A syntax error, changed order or repeated positive command needs repair before review. Legacy accepted bytes can still be reviewed. Real submission, review and acceptance checks remain authoritative.
+
+The topological driver runs this once before paid work, refuses a changed version and still reuses current pairs. `AGENTCTL_PLAN_PREFLIGHT=report` records the advice on the normal route. Set it to `0` to skip automatic inspection in the driver and replan. The explicit walk remains available in either mode.
+
+On a critical artifact edge, name the exact path in the producer's outputs and the consumer's supply. Put the schema version in the interface and test it with a minimal record written by the producer and read by the actual consumer. Test empty input and a wrong version independently. Include a positive assertion that the expected work ran. A review of a path cannot prove the semantics of its contents.
+
+For a negative control with positive exit 0, the following shell pattern distinguishes the expected rejection from a broken fixture. Use a safe local fixture and the real checker. Here exit 2 with exactly the indicated message is the contractual error. An unexpected failure exits 126 so the engine refuses to judge it.
+
+```bash
+test -r fixtures/v0.json || exit 126
+rc=0
+out=$(python3 check.py fixtures/v0.json 2>&1) || rc=$?
+test "$rc" = 2 && test "$out" = "unsupported version 0" || exit 126
+exit 1
+```
+
+Submission observations are advisory. A timeout, signal or unavailable command gives no negative evidence. Never retry a publication, a write to an external system or a load test as a probe.

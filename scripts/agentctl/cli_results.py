@@ -6,7 +6,7 @@ from __future__ import annotations
 import os
 import time
 from . import advisor, cost, effort, effort_segments, gates, runtime_host
-from .checkrun import NEGATIVE_CONTROL_REFUSED_EXIT_CODES
+from .checkrun import control_launch_error
 from .config import Thresholds
 from .directive import Directive
 from .dispatch import Runner, subprocess_runner
@@ -499,7 +499,7 @@ def _record_result(args, *, store: StateStore, runner: Runner | None = None) -> 
                 neg_matched, neg_result = _run_check(
                     crit.negative_control, crit.expected_exit, runner, cwd=cwd,
                 )
-                if neg_result.returncode in NEGATIVE_CONTROL_REFUSED_EXIT_CODES:
+                if error := control_launch_error(neg_result.returncode, neg_result.timed_out):
                     # The control command itself never ran (typo, missing binary) —
                     # a fact about the exit code alone, not a judgment on whether the
                     # bad input was caught. Refuse like an unresolvable venue: never
@@ -509,8 +509,7 @@ def _record_result(args, *, store: StateStore, runner: Runner | None = None) -> 
                     return Directive(
                         False, state.node, "fix_control",
                         f"stage {stage.index} negative_control refused: exit "
-                        f"{neg_result.returncode} (command not found or not "
-                        f"executable): {crit.negative_control}",
+                        f"{neg_result.returncode} ({error}): {crit.negative_control}",
                     )
                 if neg_matched:
                     passed = False

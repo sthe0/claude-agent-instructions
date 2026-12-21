@@ -782,11 +782,21 @@ def cmd_submit_plan(args, *, store: StateStore, runner: Runner | None = None) ->
     state.plan_submitted_ts = time.time()
     state.log("submit_plan", plan=plan_path, verified=True, revised=resubmitting,
               plan_sha256=_submitted_plan_sha256)
+    submit_event = state.history[-1]
     if not _review_cycle_arrive(state, _submitted_plan_sha256) and resubmitting:
         fired = _evaluate_review_trigger(
             state, store, gates.plan_review_blockers(state, plan_path))
         if fired is not None:
             return fired
+    # Persist only typed outcomes on the event for these bytes. No command
+    # output enters history. Preflight can show these without running them.
+    observations = []
+    if state.weight_class == WeightClass.SUBSTANTIVE.value:
+        observations = observe_stage_checks(doc.stages, state.resolve_check_venue, runner)
+        submit_event["control_checks"] = [
+            {"stage": o.stage_index, "positive": o.label, "exit": o.returncode,
+             "negative": o.negative_control_label, "negative_exit": o.negative_control_returncode}
+            for o in observations]
     store.save(state)
     autonomy = _autonomy_directive_data(state, doc)
     override = _agent_review_override(state)
@@ -854,17 +864,7 @@ def cmd_submit_plan(args, *, store: StateStore, runner: Runner | None = None) ->
     )
     if grounding_warnings:
         d.data["advisories"].extend(grounding_warnings)
-    # Predsubmit check-run observation (C.2) — actually RUNS each stage's
-    # verify_command in its declared venue, warn-only, same advisories channel.
-    # Substantive-only, mirroring the reachability-blocker gate above: a
-    # non-substantive plan carries no verify_command discipline through this
-    # cycle at all, so there is nothing here for it to observe.
-    if state.weight_class == WeightClass.SUBSTANTIVE.value:
-        d.data.setdefault("advisories", []).extend(
-            format_observations(
-                observe_stage_checks(doc.stages, state.resolve_check_venue, runner)
-            )
-        )
+    d.data.setdefault("advisories", []).extend(format_observations(observations))
     if gates.plan_presentation_active(state):
         # A NUDGE, not the enforcement — the hash-bound gate in gates.
         # plan_presentation_blockers (checked at `approve`) is what actually

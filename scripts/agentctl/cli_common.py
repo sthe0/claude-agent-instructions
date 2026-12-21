@@ -2545,7 +2545,8 @@ def _submission_problems(doc, runner: Runner | None, weight_class: str | None,
                          frozen_edge_stages: frozenset[int] = frozenset(), *,
                          state: SessionState | None = None, baseline=None,
                          warnings: list[str] | None = None, plan_path=None,
-                         conditions_securing_required: bool = False) -> list[str]:
+                         conditions_securing_required: bool = False,
+                         deterministic_only: bool = False) -> list[str]:
     """The submission seam's REFUSING channel, with its judge resolved the way the advice
     channel's is — one place per channel, so no seam re-derives the enabled rule.
 
@@ -2561,7 +2562,7 @@ def _submission_problems(doc, runner: Runner | None, weight_class: str | None,
     every violation the plan's own bytes support and drops only the one that needed a
     judge, which is the direction that judge already fails in."""
     try:
-        enabled = advisor.resolve_enabled(weight_class)
+        enabled = not deterministic_only and advisor.resolve_enabled(weight_class)
     except Exception:
         enabled = False
     violations = submission_violations(

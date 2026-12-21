@@ -3,6 +3,8 @@
 Moved verbatim from cli.py; see cli.py for the command table."""
 from __future__ import annotations
 
+import os
+
 from . import (
     effort,
     gates,
@@ -1117,7 +1119,7 @@ def _replan_review_gate(ctx: _ReplanContext) -> Directive | None:
             replan_data = {"blockers": prblock, "plan_review_round_release": round_release}
         else:
             try:
-                review_doc = _load(args.plan)
+                review_doc, _, review_digest = load_plan_with_digest(args.plan)
             except (OSError, PlanError):
                 review_doc = None
             delta = gates.review_delta(gate_state, review_doc, args.plan)
@@ -1143,6 +1145,15 @@ def _replan_review_gate(ctx: _ReplanContext) -> Directive | None:
             )
             replan_data = {"blockers": prblock, "plan_review_round_release": round_release,
                            "review_delta": delta}
+            if review_doc and os.environ.get("AGENTCTL_PLAN_PREFLIGHT") != "0":
+                from .plan_preflight import inspect_candidate
+                report = inspect_candidate(store, state, review_doc, args.plan, review_digest)
+                replan_data["preflight"] = report
+                if report["blockers"] and os.environ.get("AGENTCTL_PLAN_PREFLIGHT") != "report":
+                    return Directive(False, state.node, "fix_plan",
+                                     "Fix the candidate before spending a review round. "
+                                     "Repeat plan-review-walk --preflight.",
+                                     data={**replan_data, "problems": report["blockers"]})
             changed = continuation_decision(state, review_doc.stages)[0].check_changed if review_doc else []
             if changed:
                 replan_data["check_changed"] = changed
