@@ -7,6 +7,21 @@ only ref pushes and a local `git branch -f` — never checkout, reset, or
 clean, so the caller's working tree and index are never touched. Refuses
 (exit 2) rather than force whenever the fast-forward precondition fails.
 
+A trunk that moved after the branch last took it in does not stop the landing
+(a continued landing). When the trunk tip fetched before the gates is not an
+ancestor of the branch, or the trunk moves again after that fetch (seen as a
+refused push or a gate refusal), the trunk is merged into the branch with a
+merge commit, never a rebase, written by git's own object commands (`git
+merge-tree --write-tree`, `git commit-tree`): no working tree is checked out,
+reset or cleaned, and the branch's own reference does not move. Both gates run
+on the merged tree before it is pushed, and the landing is recorded with the
+pushed merge commit as head and the fetched trunk tip as base. Each start of
+the landing merges the trunk once. The landing stops and pushes nothing in
+three cases, each named on stderr: the trunk cannot be merged without a
+conflict; a gate failed on the merged tree; the trunk moved more often than
+--supervise-attempts allows. A landing during which the trunk stands still
+lands as before.
+
 Branch deletion is PART of landing, not a separate ask: once the branch tip
 is pushed onto trunk, the branch (remote + local) and its linked worktree are
 leftovers, so landing finishes by removing them by default. Pass --keep-branch
@@ -29,7 +44,9 @@ to opt out (e.g. a release branch cut from the landed tip must outlive it).
                  [--session SID --stage N [--stage N ...]]
       Re-checks landability, then applies the instruction smoke gate and the
       suite gate (below), then runs, in order:
-        git push <remote> <landing-sha>:<trunk>      (the branch tip, or the flaky-journal fold on it)
+        git push <remote> <landing-sha>:<trunk>      (the branch tip, the merge of a moved
+                                                     trunk on it, or the flaky-journal fold
+                                                     on either)
         git push <remote> --delete <branch>          (unless --keep-branch)
         git branch -f <trunk> <landing-sha>          (unless --remote-only)
         git worktree remove <path>                   (the branch's worktree,
@@ -49,7 +66,7 @@ to opt out (e.g. a release branch cut from the landed tip must outlive it).
       before any push) records the landing for the agentctl landed check of
       each stage right after the landing push and before any deletion step:
         agentctl-cli.py record-landing --session SID --stage N
-                        --head <branch-tip-sha> --base <fetched remote tip>
+                        --head <landing-sha> --base <fetched remote tip>
       using the agentctl-cli.py next to this script, so a rebased delivery is
       proven from the landed range (scripts/agentctl/README.md § Landed
       checks). A failed record skips every deletion step (worktree and
@@ -60,13 +77,15 @@ to opt out (e.g. a release branch cut from the landed tip must outlive it).
       Instruction smoke gate (scripts/instruction-smoke-gate.py, library
       scripts/lib/instruction_smoke_gate.py): before any push it fetches
       <remote> <trunk>, refuses (NOT-LANDABLE, exit 2, nothing pushed) unless
-      that tip is an ancestor of the branch tip, and decides whether the gate
-      applies — scripts/instruction-sandbox.sh in the base or the candidate
-      tree — and whether the diff touches the instruction surface. A diff that
-      does is landed only on an admitted smoke record bound to the candidate
-      and that remote tip: a stored record is reused, otherwise the smoke runs
-      here (real CLI and hooks in an offline sandbox). Exactly one "SMOKE: ..."
-      line is printed before the push. --smoke-waiver REASON admits an
+      the tip it fetches a second time is an ancestor of the tree it judges
+      (the branch tip, or the merge commit of a continued landing), and decides
+      whether the gate applies — scripts/instruction-sandbox.sh in the base or
+      the candidate tree — and whether the diff touches the instruction
+      surface. A diff that does is landed only on an admitted smoke record
+      bound to the candidate and that remote tip: a stored record is reused,
+      otherwise the smoke runs here (real CLI and hooks in an offline sandbox).
+      Exactly one "SMOKE: ..." line is printed before the push. --smoke-waiver
+      REASON admits an
       UNAVAILABLE live launch with the reason recorded; --smoke-timeout bounds
       that launch. The pre-push hook (githooks/pre-push) re-checks the same
       record at push time; its "pre-push:" lines are relayed on success.
@@ -113,12 +132,13 @@ to opt out (e.g. a release branch cut from the landed tip must outlive it).
       between) while ONLY transient refusals repeat — a slot-queue expiry, an
       UNAVAILABLE gate record, or earlyoom SIGTERMing the child in any phase
       (the machine's memory watchdog; a landing process is collateral, not
-      the hog), the outcomes a saturated machine produces for hours. A
-      structural refusal (exit 2, e.g. a moved tip) or a SIGKILL stops the
-      supervisor at once, never auto-retried — the first needs a human-judged
-      rebase, the second means the machine insists. Progress
-      refusal (exit 2, e.g. a moved tip) stops the supervisor at once for a
-      human-judged rebase, never auto-retried. Progress
+      the hog), the outcomes a saturated machine produces for hours. A start
+      that ended because the trunk moved after its tip was fetched repeats too:
+      each start merges the trunk once, until --supervise-attempts starts were
+      made, and then the supervisor stops and names that (the third stop of a
+      continued landing). Any other refusal (exit 2: a conflict, a failing
+      gate) or a SIGKILL stops the supervisor at once — the first two need a
+      human, the last means the machine insists. Progress
       and terminal status (LANDED / FAILED / GAVE_UP) land in
       /tmp/land-<branch>.state, one line with the supervisor pid; each
       attempt's full output appends to /tmp/land-<branch>.log. The foreground
@@ -158,9 +178,9 @@ def _emit_landing(phase: str, session, payload: dict) -> None:
 AGENTCTL_CLI = Path(__file__).resolve().parent / "agentctl-cli.py"
 
 
-def _git(args, cwd):
+def _git(args, cwd, env=None):
     return subprocess.run(
-        ["git", *args], cwd=str(cwd), capture_output=True, text=True
+        ["git", *args], cwd=str(cwd), capture_output=True, text=True, env=env
     )
 
 
@@ -302,23 +322,89 @@ def _report_check(repo_root, assessment: Assessment) -> int:
     return 0
 
 
+# The names of the event a continued landing answers and of its three stops.
+MOVED_TRUNK = "the trunk moved after its tip was fetched"
+STOP_CONFLICT = "the trunk cannot be merged without a conflict"
+STOP_GATE = "a gate failed on the merged tree"
+STOP_MOVES = "the trunk moved more often than --supervise-attempts allows"
+
+
 def _fetch_tip(repo_root, assessment: Assessment):
-    """Fetch the remote tip once for both gates. Returns (refusal, tip): the tip must be an
-    ancestor of the candidate, since both gates bind their records to it."""
-    remote, branch, trunk, sha = (
-        assessment.remote, assessment.branch, assessment.trunk, assessment.branch_sha
-    )
+    """Fetch the remote tip once for both gates. Returns (refusal, tip); both gates bind their
+    records to the tip. A tip the candidate lacks is not a refusal: _merge_moved_trunk merges it."""
+    remote, trunk = assessment.remote, assessment.trunk
     try:
-        tip = gate.fetch_remote_tip(repo_root, remote, trunk)
-        if not gate.is_ancestor(repo_root, tip, sha):
-            return (
-                f"{remote}/{trunk} {gate.short(tip)} is not an ancestor of {branch!r}; "
-                f"merge {remote}/{trunk} into {branch!r} and rerun",
-                None,
-            )
+        return None, gate.fetch_remote_tip(repo_root, remote, trunk)
     except gate.GateError as exc:
         return f"cannot fetch the remote tip: {gate.one_line(exc, 400)}", None
-    return None, tip
+
+
+def _merge_moved_trunk(repo_root, assessment: Assessment, tip):
+    """Merge the fetched trunk tip into the candidate by git's object commands alone.
+
+    Returns (assessment, line, refusal). The merge is a commit on the candidate and the tip, written
+    by `git merge-tree --write-tree` and `git commit-tree`: no working tree, index or reference is
+    touched, the branch ref stays where it is, and the gates judge this commit and the push lands
+    it in place of the candidate. Its dates are pinned to the candidate's, so the same branch and
+    trunk give the same commit and the gate records stored for it serve a later start."""
+    remote, trunk, branch, sha = (
+        assessment.remote, assessment.trunk, assessment.branch, assessment.branch_sha
+    )
+    if gate.is_ancestor(repo_root, tip, sha):
+        return assessment, None, None
+    merged = _git(["merge-tree", "--write-tree", sha, tip], repo_root)
+    if merged.returncode != 0:
+        if merged.returncode != 1:
+            return (
+                assessment, None,
+                f"[land-branch] {remote}/{trunk} {gate.short(tip)} could not be merged into {branch!r}: "
+                f"git merge-tree exited {merged.returncode}: {gate.one_line(merged.stderr, 200)}",
+            )
+        where = "; ".join(gate.one_line(line, 120) for line in merged.stdout.splitlines()[1:3])
+        return (
+            assessment, None,
+            f"[land-branch] STOP ({STOP_CONFLICT}): {remote}/{trunk} {gate.short(tip)} cannot be "
+            f"merged into {branch!r} ({where or 'a conflict'}); nothing was merged or pushed",
+        )
+    date = _git(["show", "-s", "--format=%cI", sha], repo_root).stdout.strip()
+    env = {
+        **flake_list.shared.clean_env(), **suite_gate.GIT_IDENTITY,
+        "GIT_AUTHOR_DATE": date, "GIT_COMMITTER_DATE": date,
+    }
+    commit = _git(
+        ["commit-tree", "--no-gpg-sign", merged.stdout.splitlines()[0],
+         "-p", sha, "-p", tip, "-m", f"Merge {remote}/{trunk} into {branch}"],
+        repo_root, env=env,
+    )
+    if commit.returncode != 0:
+        return (
+            assessment, None,
+            f"[land-branch] {remote}/{trunk} {gate.short(tip)} could not be merged into {branch!r}: "
+            f"git commit-tree exited {commit.returncode}: {gate.one_line(commit.stderr, 200)}",
+        )
+    merge_sha = commit.stdout.strip()
+    line = (
+        f"[land-branch] merged {remote}/{trunk} {gate.short(tip)} into {branch!r} by references "
+        f"({gate.short(merge_sha)}); the branch stays at {gate.short(sha)}"
+    )
+    return replace(assessment, branch_sha=merge_sha), line, None
+
+
+def _trunk_moved_since(repo_root, assessment: Assessment, tip) -> bool:
+    """The remote trunk is no longer at the tip this start fetched, merged and judged."""
+    try:
+        return gate.fetch_remote_tip(repo_root, assessment.remote, assessment.trunk) != tip
+    except gate.GateError:
+        return False
+
+
+def _stopped_by_moved_trunk(assessment: Assessment, tip) -> int:
+    print(
+        f"[land-branch] {MOVED_TRUNK}: {assessment.remote}/{assessment.trunk} is no longer at "
+        f"{gate.short(tip)} and nothing was pushed. Each start of the landing merges the trunk "
+        f"once, so start the landing again.", file=sys.stderr,
+    )
+    return 2
 
 
 def _smoke_gate(repo_root, assessment: Assessment, tip, timeout_s, waiver, runner, model=None):
@@ -551,6 +637,11 @@ def _do_land(repo_root, assessment: Assessment, smoke_timeout=gate.DEFAULT_TIMEO
     _emit_landing("start", session, {"branch": branch, "tip": sha, "trunk": trunk, "remote": remote})
 
     refusal, remote_tip = _fetch_tip(repo_root, assessment)
+    merged_line = None
+    if refusal is None:
+        assessment, merged_line, refusal = _merge_moved_trunk(repo_root, assessment, remote_tip)
+        if merged_line:
+            print(merged_line)
     if refusal is None:
         assessment, fold_line = _fold_flaky_journal(repo_root, assessment, remote_tip)
         sha = assessment.branch_sha
@@ -567,6 +658,12 @@ def _do_land(repo_root, assessment: Assessment, smoke_timeout=gate.DEFAULT_TIMEO
             repo_root, assessment, remote_tip, smoke_timeout, smoke_waiver, runner, smoke_model
         )
     if refusal is not None:
+        if _trunk_moved_since(repo_root, assessment, remote_tip):
+            return _stopped_by_moved_trunk(assessment, remote_tip)
+        if merged_line:
+            refusal = (
+                f"[land-branch] STOP ({STOP_GATE}): {gate.short(sha)}: {refusal}; nothing was pushed"
+            )
         print(gate.defuse(f"NOT-LANDABLE: {refusal}"), file=sys.stderr)
         return 2
     print(smoke_line)
@@ -576,6 +673,8 @@ def _do_land(repo_root, assessment: Assessment, smoke_timeout=gate.DEFAULT_TIMEO
     _emit_landing("attempt", session, {
         "branch": branch, "tip": sha, "outcome": "pushed" if push_landing.returncode == 0 else "failed",
         "duration_s": round(time.perf_counter() - push_began, 3)})
+    if push_landing.returncode != 0 and _trunk_moved_since(repo_root, assessment, remote_tip):
+        return _stopped_by_moved_trunk(assessment, remote_tip)
     if push_landing.returncode != 0:
         print(
             f"[land-branch] push {branch}:{trunk} to {remote} FAILED (nothing else "
@@ -641,9 +740,12 @@ def _do_land(repo_root, assessment: Assessment, smoke_timeout=gate.DEFAULT_TIMEO
 # SAME script as a child, detached from this process tree via a double fork,
 # and retries the child only while its refusal is transient — the refusals a
 # saturated machine produces for hours (slot-queue expiry, an UNAVAILABLE gate
-# record). Any other failure (exit 2 structural refusal, git failure) stops
-# the supervisor at once for a human to judge; auto-retrying those would hide
-# a moved tip behind hours of pointless queue waiting.
+# record). A start that ended because the trunk moved after its tip was
+# fetched repeats too, since each start merges the trunk once; after
+# --supervise-attempts starts the supervisor gives up and names that stop.
+# Any other failure (exit 2 structural refusal, git failure) stops the
+# supervisor at once for a human to judge: a conflict and a failing gate do
+# not mend on a retry.
 #
 # One KILL is environmental too: earlyoom, this machine's memory watchdog,
 # SIGTERMs python3 processes the moment MemAvailable runs out (proof:
@@ -666,6 +768,10 @@ TRANSIENT_REFUSALS = (
 
 def _is_transient_refusal(output: str) -> bool:
     return any(marker in output for marker in TRANSIENT_REFUSALS)
+
+
+def _is_moved_trunk_refusal(output: str) -> bool:
+    return MOVED_TRUNK in output
 
 
 def _is_earlyoom_collateral(rc: int, output: str) -> bool:
@@ -755,12 +861,22 @@ def _run_supervised(argv, state_path, log_path, attempts, retry_sleep_s, *,
         if rc == 0:
             state("LANDED")
             return 0
-        if not _is_transient_refusal(output) and not _is_earlyoom_collateral(rc, output):
+        moved = _is_moved_trunk_refusal(output)
+        if not (moved or _is_transient_refusal(output) or _is_earlyoom_collateral(rc, output)):
             state("FAILED")
             return 1
         if attempt < attempts:
             state("RETRYING")
             sleep(retry_sleep_s)
+        elif moved:
+            with open(log_path, "a", encoding="utf-8") as fh:
+                fh.write(
+                    f"\n[land-branch] STOP ({STOP_MOVES}): {attempts} starts were made and "
+                    f"{MOVED_TRUNK} at the last of them (--supervise-attempts {attempts}); "
+                    f"nothing was pushed.\n"
+                )
+            state("GAVE_UP")
+            return 2
     state("GAVE_UP")
     return 2
 
@@ -858,7 +974,11 @@ def main(argv=None, *, runner=None, suite_runner=None) -> int:
     parser.add_argument(
         "--supervise", action="store_true",
         help="run the landing detached from this process tree, retrying only "
-             "transient refusals (slot-queue expiry, UNAVAILABLE records); "
+             "transient refusals (slot-queue expiry, UNAVAILABLE records) and a start that "
+             "ended because the trunk moved after its tip was fetched (the trunk is then "
+             "merged, never rebased); a landing stops when the trunk cannot be merged "
+             "without a conflict, when a gate failed on the merged tree, or when the trunk "
+             "moved more often than --supervise-attempts allows; "
              "status in /tmp/land-<branch>.state, output in /tmp/land-<branch>.log",
     )
     parser.add_argument(
