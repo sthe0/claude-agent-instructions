@@ -173,6 +173,7 @@ from .script_effects import StageEffectDeclaration
 from .state import (
     Actor,
     Amendment,
+    PRRounds,
     CheckKind,
     CheckVenue,
     Confidence,
@@ -751,6 +752,18 @@ def _parse_resource_requests(raw: object) -> "list[ResourceRequest]":
             allow=tuple(allow), add_dirs=tuple(dirs), defects=tuple(defects),
         ))
     return out
+
+
+def _parse_rounds(raw, context, verify, negative, criterion_type):
+    if (not isinstance(raw, dict) or set(raw) != {"target", "limit", "stop"}
+            or type(raw.get("limit")) is not int or raw["limit"] < 1
+            or not all(isinstance(raw[k], str) and raw[k].strip() and raw[k].isprintable()
+                       for k in ("target", "stop"))):
+        raise PlanError(f"{context}: pr_rounds needs a target, a positive integer limit and a stop condition")
+    if (criterion_type != CriterionType.MEASURABLE.value or not (verify or "").strip()
+            or not (negative or "").strip() or verify.strip() == negative.strip()):
+        raise PlanError(f"{context}: pr_rounds needs fixed measurable positive and negative checks")
+    return PRRounds(raw["target"].strip(), raw["limit"], raw["stop"].strip())
 
 
 def _parse_renorms(raw: object, context: str) -> list[str]:
@@ -2317,12 +2330,17 @@ def parse_plan(
                 effects=_parse_stage_effects(s.get("effects"), stage_ctx),
                 optional=raw_optional,
                 lazy=raw_lazy,
+                pr_rounds=(_parse_rounds(s["pr_rounds"], stage_ctx, verify_command, negative_control, crit_type)
+                           if "pr_rounds" in s else None),
                 backlog_issue=raw_backlog_issue,
                 amendments=_parse_amendments(s.get("amendments"), stage_ctx),
                 branch=_parse_branch(s.get("branch"), stage_ctx, strict=strict) or meta.branch,
             )
         )
 
+    series = [s.pr_rounds.target for s in stages if s.pr_rounds]
+    if len(series) != len(set(series)):
+        raise PlanError("pr_rounds target must identify a single stage in the plan")
     indices = [s.index for s in stages]
     if len(set(indices)) != len(indices):
         raise PlanError(f"duplicate stage indices: {indices}")
@@ -2854,6 +2872,7 @@ def _structural_signature(doc: PlanDoc) -> dict:
                 *effects_place(s),
                 *optional_place(s),
                 *lazy_place(s),
+                *round_place(s),
             )
             for s in doc.stages
         },
@@ -2865,6 +2884,11 @@ def optional_place(stage) -> tuple:
     element for an optional stage, EMPTY for every other stage, so a plan that declares no
     optional stage keeps the exact key it had before the field existed."""
     return ((("optional", stage.backlog_issue),),) if stage.optional else ()
+
+
+def round_place(stage) -> tuple:
+    series = getattr(stage, "pr_rounds", None)
+    return (("pr_rounds", series.target, series.limit, series.stop),) if series else ()
 
 
 def lazy_place(stage) -> tuple:
@@ -2968,7 +2992,10 @@ def procedure_place(stage) -> tuple:
     `_prose` is computed live between two documents and never persisted, so a tag costs
     nothing there, while retagging `verify_venue_at_final` in the two KEYS would flip
     every already-disposed question of every live session."""
-    return () if not stage.means.procedure else (("procedure", stage.means.procedure),)
+    # A bounded repetition is part of the procedure a reviewer must see.
+    # This tagged splice enters approved norm, carry, question and replan keys.
+    text = (("procedure", stage.means.procedure),) if stage.means.procedure else ()
+    return text + round_place(stage)
 
 
 def grants_place(stage) -> tuple:
@@ -4799,6 +4826,9 @@ STAGE_LEAF_CLASS: dict[str, str] = {
     "effects.resolver": "I",
     "optional": "I",
     "lazy": "I",
+    "pr_rounds.target": "I",
+    "pr_rounds.limit": "I",
+    "pr_rounds.stop": "I",
     "backlog_issue": "I",
     "amendments.date": "B",
     "amendments.text": "B",

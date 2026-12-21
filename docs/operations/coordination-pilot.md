@@ -61,3 +61,25 @@ For a grant-sensitive launch or a continuation run `agentctl dispatch --session 
 * Split protected edits out of the specialist's assignment. On a repeated launch in the same stage, an existing protected file explicitly in `renorms` without a pending norm edit gets a warning. Keep it with the coordinator. The warning grants no write and changes no acceptance condition.
 * After an incomplete result, inspect `data.continuation` and the evidence directory. Reapply the same constraints if needed. A resumed child gets its current node and passed stages. Inspect any `checkpoint.scope.reasons` against the proposed handoff before repeating work. A changed norm needs reconciliation and approval. Use the existing permission and replan routes for changes outside the approved boundary.
 * Set `AGENTCTL_DISPATCH_PREFLIGHT=report` for advisory checks on the normal route, or `0` to skip automatic inspection and the added resume reminder. The explicit view stays available. In a pilot count earlier refusals, later permission requests, successful continuations and mistaken stops separately.
+
+## Bounded PR review rounds
+
+Opt in at plan time only for a stage that already has fixed positive and negative checks. Include every eligible file in the stage's outputs or material and describe what stays fixed across rounds. The series is part of the approval, reviewer brief and carry identity. An example in `[[stage]]` follows.
+
+```toml
+pr_rounds = { target = "review-17", limit = 3, stop = "zero open findings on the current revision" }
+```
+
+Record an input, as the coordinator, before dispatch. The revision is the complete hash read from the review system. The check must independently verify it against the review evidence. These records do not query or change a remote.
+
+```sh
+agentctl pr-round --session "$S" --previous first --head "$REV" \
+    --file src/a.py --test tests/test_a.py::test_restore --usd 2 --minutes 10
+agentctl pr-round --session "$S" --stage 1 --show
+```
+
+The second command reads the latest receipt, bound target, estimate and cumulative test identifiers. In the next round supply the receipt as `--previous`. Use the same input to retry an interrupted write. A stale input, unapproved file, exhausted estimate or exceeded limit requires inspection. Replanning remains necessary for a different check, new grants, a larger budget or a new commitment. Reaching the round limit never counts as success.
+
+The approved checker can read `data.round` from the second command as JSON. It must compare the test list to actual collected and passing cases. Reject an absent round, a missing case or an obsolete version. Never interpolate identifiers into a shell program. Make the negative control exercise a real missing case. The stage must still pass the original checks, and tree-only cached results cannot prove the new inputs. The record by itself runs no test and provides no evidence of a passing result.
+
+Inspect the returned work and the stop condition. For a developer stage, bind `code-review` and the passing `record-result` to the latest `--round-receipt` and the same output `--code-ref`. Keep the prior control and observation requirements. A new receipt invalidates the previous review. Publication always follows its own authorization. Set `AGENTCTL_PR_ROUNDS=0` to stop new round records. This leaves existing control and evidence requirements in place.

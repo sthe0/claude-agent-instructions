@@ -30,6 +30,7 @@ from . import (
     plan_convert,
     plan_refs,
     plan_resources,
+    pr_round,
     cli_session,
     cli_questions,
     cli_order,
@@ -315,6 +316,7 @@ COMMANDS = {
     "workspace-register": cmd_workspace_register,
     "grant-stats": cmd_grant_stats,
     "record-result": cmd_record_result,
+    "pr-round": pr_round.cmd_pr_round,
     "record-landing": cmd_record_landing,
     "declare": cmd_declare,
     "investigate": cmd_investigate,
@@ -371,6 +373,7 @@ def build_parser(allow_abbrev: bool = True) -> argparse.ArgumentParser:
     cli_approval.register(sub, add)
     cli_dispatch.register(sub, add)
     cli_results.register(sub, add)
+    pr_round.register(sub, add)
     cli_difficulty.register(sub, add)
     cli_final.register(sub, add)
     cli_replan.register(sub, add)

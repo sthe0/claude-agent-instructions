@@ -11,6 +11,7 @@ from . import (
     gates,
     grounding_gate,
     protected_actions,
+    pr_round,
     carry_forward,
     order_approvals,
     plan_store,
@@ -2024,6 +2025,10 @@ def cmd_code_review(args, *, store: StateStore, runner: Runner | None = None) ->
             "only to developer-produced code",
         )
     code_ref = getattr(args, "code_ref", None) or None
+    receipt = getattr(args, "round_receipt", None)
+    if stage.pr_rounds and (not receipt or not code_ref or not pr_round.bound(state, stage, receipt)):
+        return Directive(False, state.node, "inspect_round",
+                         "review needs --code-ref and the current --round-receipt")
     not_checked = getattr(args, "not_checked", None) or ""
     if args.verdict == gates.CODE_REVIEW_VERDICTS[0] and not not_checked:
         # CODE_REVIEW_VERDICTS[0] is "pass" — an approving verdict with no stated
@@ -2052,7 +2057,8 @@ def cmd_code_review(args, *, store: StateStore, runner: Runner | None = None) ->
         ),
     )
     state.log("code_review", stage=stage.index, verdict=args.verdict,
-              reviewer=getattr(args, "reviewer", "") or "", not_checked=not_checked)
+              reviewer=getattr(args, "reviewer", "") or "", not_checked=not_checked,
+              **({"round_receipt": receipt} if stage.pr_rounds else {}))
     store.save(state)
     return Directive(
         True, state.node, "continue",
@@ -2310,6 +2316,7 @@ def register(sub, add):
                     help="the observation being reviewed (defaults to the stage's current "
                          "observation); binds the verdict to these exact bytes")
     sp = add("code-review"); sp.add_argument("--session", required=True)
+    sp.add_argument("--round-receipt", help="current pr-round receipt for a bounded review series")
     sp.add_argument("--verdict", choices=list(gates.CODE_REVIEW_VERDICTS), required=True,
                     help="pass = clears the code-review gate; revise = blocks; override = "
                          "user's explicit deadlock escape (requires --reviewer and --note)")

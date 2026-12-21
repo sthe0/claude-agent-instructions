@@ -327,6 +327,14 @@ def _optional_lines(s) -> list[str]:
     ]
 
 
+def _round_lines(s) -> list[str]:
+    rule = getattr(s, "pr_rounds", None)
+    if not rule:
+        return []
+    return [f"- **PR rounds** {rule.target} · at most {rule.limit}. Stop when {rule.stop}. "
+            "Keep the approved files, checks, permissions and budget. Record each input with pr-round."]
+
+
 def _lazy_lines(s) -> list[str]:
     """The lazy-stage marker, empty for a stage not marked lazy."""
     return ["- **Lazy:** yes — a sub-plan unfolds it; its budget then is the planning fallback"] if s.lazy else []
@@ -343,7 +351,7 @@ def render_plan_md(doc: PlanDoc) -> str:
         lines.append("")
         lines.append(f"- **Executor:** {s.actor.executor}")
         lines.extend(_optional_lines(s))
-        lines.extend(_lazy_lines(s))
+        lines.extend(_lazy_lines(s) + _round_lines(s))
         if s.actor.capability_required:
             lines.append(f"- **Capability required:** {s.actor.capability_required}")
         if s.subject.material:
@@ -530,7 +538,7 @@ def _stage_field_lines(
     lines.append("")
     lines.append(f"- **Executor:** {s.actor.executor}")
     lines.extend(_optional_lines(s))
-    lines.extend(_lazy_lines(s))
+    lines.extend(_lazy_lines(s) + _round_lines(s))
     if s.actor.capability_required:
         lines.append(f"- **Capability required:** {s.actor.capability_required}")
     if s.actor.cost_tier:

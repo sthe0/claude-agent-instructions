@@ -1242,6 +1242,12 @@ def cmd_present_plan(args, *, store: StateStore, runner: Runner | None = None) -
             _grants_doc = load_plan(target)
         except (OSError, PlanError):
             _grants_doc = None  # surfaced already by the coverage/anchor checks above
+        if blocks_mode == "verbatim" and _grants_doc and gates.plan_presentation_active(state):
+            from .presentation_manifests import round_floor
+            missing = [line for s in _grants_doc.stages if (line := round_floor(s)) and line not in text]
+            if missing:
+                return Directive(False, state.node, "noop", "include the approved round limits and stop conditions",
+                                 data={"floor_lines": missing})
         if blocks_mode == "pointer" and gates.plan_presentation_active(state):
             delta, delta_refusal = _replan_delta(store, state, _grants_doc,
                                                  _plan_file_sha256(target))

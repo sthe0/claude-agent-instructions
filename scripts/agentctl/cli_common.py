@@ -2259,6 +2259,7 @@ def _apply_refined_stage_fields(cur, refined) -> None:
     cur.supplies = list(refined.supplies)
     cur.optional = refined.optional
     cur.lazy = refined.lazy
+    cur.pr_rounds = refined.pr_rounds
     cur.backlog_issue = refined.backlog_issue
     cur.branch = refined.branch
     cur.amendments = list(refined.amendments)
@@ -3893,6 +3894,10 @@ def _fire_plugins(args, store: StateStore, directive: Directive) -> None:
     (a blocked resolve must still surface its publish nudge). A plugin-less session
     skips entirely (no reload, no behavior change). Plugin faults never crash the
     engine."""
+    if args.command == "dispatch" and getattr(args, "preflight", False):
+        # A structured read is never a dispatched child. Even saving an
+        # unchanged observer bag would bind a different harness session.
+        return
     event = plugins.event_for(args.command)
     if event is None:
         return

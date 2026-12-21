@@ -259,6 +259,7 @@ def build_argv(
     complexity: str = "medium",
     model: str | None = None,
     handoff_preview: bool = False,
+    round_receipt: str | None = None,
     inspect_root: Path | None = None,
     effort: str = "medium",
     dry_run: bool = False,
@@ -303,6 +304,8 @@ def build_argv(
     if session_id:
         argv.extend(["--session", session_id])
     argv.append("--plan-brief")
+    if round_receipt:
+        argv.extend(["--round-receipt", round_receipt])
     if continue_worktree:
         argv.extend(["--continue-worktree", continue_worktree])
     if constraints:
@@ -366,6 +369,7 @@ def dispatch_stage(
     complexity: str = "medium",
     model: str | None = None,
     handoff_preview: bool = False,
+    round_receipt: str | None = None,
     inspect_root: Path | None = None,
     effort: str = "medium",
     dry_run: bool = False,
@@ -392,6 +396,7 @@ def dispatch_stage(
             stage, plan_path, budget=budget, complexity=complexity, effort=effort,
             dry_run=dry_run, continue_worktree=continue_worktree,
             model=model, handoff_preview=handoff_preview, inspect_root=inspect_root,
+            round_receipt=round_receipt,
             constraints=norm_constraints, done_criterion=norm_done_criterion,
             runtime_host=runtime_host, project_settings=project_settings,
             session_id=session_id,

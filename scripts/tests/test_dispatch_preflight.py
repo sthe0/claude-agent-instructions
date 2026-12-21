@@ -210,3 +210,18 @@ def test_repeated_delivery_retains_existing_coordinator_norm_only_without_pendin
     live.pending_renorms = []
     live.log("replan")
     assert inspect()["blockers"]
+
+
+def test_cli_preview_never_fires_dispatch_observers(live, store, monkeypatch, capsys):
+    from agentctl import plugins
+    plugins.activate(live, "review_dispatch")
+    store.save(live)
+    before = store.path(SID).read_bytes()
+    calls = []
+    monkeypatch.setattr(plugins, "fire", lambda *a, **k: calls.append(a))
+    fake = dict(kind="developer", linked=True, verify_covered=True, verify_deny_match=False, writes=[])
+    monkeypatch.setattr(cli_dispatch, "dispatch_stage",
+                        lambda *a, **k: dispatch.RunResult(0, json.dumps(fake)))
+    capsys.readouterr()
+    assert cli.main(["--state-root", str(store.root), "dispatch", "--session", SID, "--preflight"]) == 0
+    assert not calls and store.path(SID).read_bytes() == before

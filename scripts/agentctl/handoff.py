@@ -25,7 +25,7 @@ def protected_paths(repo_root, delivery):
         ledger_dir=str(order_approvals._root(None)))
 
 
-def _protected(path: Path, protected) -> bool:
+def protected_file(path: Path, protected) -> bool:
     file = resources.FileResource(str(path), "write")
     return not file.covers(file, protected=protected) or any(probe(name) for name in (str(path), os.path.realpath(path))
                for probe in (widening_targets.is_live_settings,
@@ -84,7 +84,7 @@ def requirements(stage, cwd, *, coverage=None, dropped=(), planning=False, prote
         protected = protected_paths(str(root), None)
     for name in stage.subject.material_refs:
         path = _local(name, root)
-        if path and _protected(path, protected):
+        if path and protected_file(path, protected):
             (stop if stage.spawn_kind() in ("developer", "tech-writer") else warn)(
                 f"protected material {name!r} cannot be delegated for editing. "
                 "List a read-only dependency in knowledge_refs. Separate any privileged work")
@@ -93,7 +93,7 @@ def requirements(stage, cwd, *, coverage=None, dropped=(), planning=False, prote
         status = "unknown"
         if path is None:
             warn(f"check the actual destination of {name!r}")
-        elif _protected(path, protected):
+        elif protected_file(path, protected):
             status = "protected"
             (warn if name in established else stop)(
                 f"protected output {name!r} must stay with an authorized coordinator "

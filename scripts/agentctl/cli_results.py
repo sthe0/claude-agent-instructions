@@ -5,7 +5,7 @@ from __future__ import annotations
 
 import os
 import time
-from . import advisor, cost, effort, effort_segments, gates, runtime_host
+from . import advisor, cost, effort, effort_segments, gates, pr_round, runtime_host
 from .checkrun import control_launch_error
 from .config import Thresholds
 from .directive import Directive
@@ -274,6 +274,14 @@ def _record_result(args, *, store: StateStore, runner: Runner | None = None) -> 
     # Before any mutation: a refused PASS leaves the state file exactly as it was, so
     # the obligation is read from the files' bytes on the retry as on this call.
     if args.status == "passed":
+        receipt = getattr(args, "round_receipt", None)
+        if stage.pr_rounds and (not receipt or not pr_round.bound(state, stage, receipt)):
+            return Directive(False, state.node, "inspect_round",
+                             "record-result needs the current --round-receipt and the approved stage")
+        if (stage.pr_rounds and stage.needs_control() and gates.code_review_active(state)
+                and (not getattr(args, "code_ref", None) or not pr_round.review_is_current(state, stage, receipt))):
+            return Directive(False, state.node, "spawn_code_review",
+                             "review the latest round with its --round-receipt and current --code-ref")
         renorm_block = gates.pending_renorm_stage_blockers(state, stage.index)
         if renorm_block:
             return Directive(
@@ -460,7 +468,9 @@ def _record_result(args, *, store: StateStore, runner: Runner | None = None) -> 
             # two fields, so an unchanged tree + an edited control used to replay
             # a stale cache hit straight past the (now different) control.
             venue_snapshot = _VenueSnapshot()
-            tree_identity = _venue_tree_identity(cwd, runner, venue_snapshot) if has_check else None
+            # A round ledger is an input outside the venue tree.
+            tree_identity = (_venue_tree_identity(cwd, runner, venue_snapshot)
+                             if has_check and not stage.pr_rounds else None)
             identity = (
                 f"{tree_identity}:{_check_definition_digest(crit)}"
                 if tree_identity is not None else None
@@ -764,6 +774,7 @@ def register(sub, add):
                          f"AskUserQuestion, asked after the latest record-landing of any stage, "
                          f"whose chosen option carries {CONTENT_WAIVER_ASK_MARKER!r}")
     sp = add("record-result"); sp.add_argument("--session", required=True)
+    sp.add_argument("--round-receipt", help="current pr-round receipt once the stop condition holds")
     sp.add_argument("--status", choices=["passed", "failed"], required=True)
     sp.add_argument("--actual", default="")
     sp.add_argument("--control", default=None,

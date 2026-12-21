@@ -17,6 +17,7 @@ from . import (
     grants as _grants,
     order_approvals,
     permissions,
+    pr_round,
     plan_resources,
     resource_estimation,
     resources as _resources,
@@ -1297,6 +1298,12 @@ def _dispatch(args, *, store: StateStore, runner: Runner | None = None,
     # branch never runs — cmd_dispatch's behavior stays byte-identical to
     # before. On refusal _try_reattest has already logged the specific failing
     # condition; falling through below runs the existing, unmodified dispatch.
+    if stage.pr_rounds and not pr_round.bound(state, stage):
+        return Directive(False, state.node, "inspect_round",
+                         "record the current pr-round under this approval before dispatch")
+    if stage.pr_rounds and (host == runtime_host.HOST_CURSOR or getattr(args, "re_attest", False)):
+        return Directive(False, state.node, "inspect_round",
+                         "a round needs a fresh check and a host that can bind the receipt")
     if not inspect and bool(getattr(args, "re_attest", False)):
         directive = _try_reattest(state, stage, store, runner)
         if directive is not None:
@@ -1401,6 +1408,7 @@ def _dispatch(args, *, store: StateStore, runner: Runner | None = None,
             budget=tier,
             complexity=getattr(args, "complexity", "medium"), model=model,
             handoff_preview=inspect, inspect_root=inspect_root,
+            round_receipt=pr_round.latest(state, stage)["receipt"] if stage.pr_rounds else None,
             effort=effort_tier,
             continue_worktree=_continuation_worktree(state, stage),
             constraints=getattr(args, "constraints", "") or "",
@@ -1521,6 +1529,8 @@ def _dispatch(args, *, store: StateStore, runner: Runner | None = None,
         "returncode": result.returncode, "stdout": result.stdout, "stderr": result.stderr,
         "evidence_dir": evidence_dir,
     }
+    if stage.pr_rounds:
+        base["round_receipt"] = pr_round.latest(state, stage)["receipt"]
     if preflight.get("blockers") or preflight.get("warnings"):
         base["preflight"] = preflight
 

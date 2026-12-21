@@ -1370,6 +1370,7 @@ def build_parser() -> argparse.ArgumentParser:
         "else claude. `opencode` spawns an `opencode run` child and is refused with a named reason, "
         "never replaced by a Claude child, when a precondition is missing.",
     )
+    p.add_argument("--round-receipt", help="bind a dispatched review stage to its current inputs")
     p.add_argument("--handoff-preview", action="store_true",
                    help="inspect the stage as JSON without creating files or starting a child")
     p.add_argument("--dry-run", action="store_true", help="print the prompt and the command that would run, then exit")
@@ -3935,6 +3936,18 @@ def _launch(args, prompt_only: bool) -> "int | str":
             topo_bundle += "\n\n" + check_scripts_brief_section(topo_check_scripts)
     push_rules = push_allow_rules(linked, args.stage_index, args.kind)
 
+    series_input = ""
+    if args.round_receipt:
+        from agentctl import pr_round
+        from agentctl.store import FileStateStore
+        parent = FileStateStore(args.state_root).load(args.session) if args.session else None
+        current = parent.active_stage() if parent else None
+        if not (current and current.index == args.stage_index and current.spawn_kind() == args.kind
+                and pr_round.bound(parent, current, args.round_receipt)):
+            print("error: stale review round or wrong stage", file=sys.stderr)
+            log_refused("round-mismatch", {"kind": args.kind, "stage_index": args.stage_index})
+            return 2
+        series_input = pr_round.brief(parent, current)
     checkpoint = None
     resume_note = ""
     if resumed_state is not None and (args.handoff_preview or os.getenv("AGENTCTL_DISPATCH_PREFLIGHT") != "0"):
@@ -3958,7 +3971,7 @@ def _launch(args, prompt_only: bool) -> "int | str":
             own_contour=own_contour,
             own_plan=own_plan_path(own_session) if own_contour else None,
             push_rules=push_rules,
-        ) + (resume_note if own_contour else "")
+        ) + series_input + (resume_note if own_contour else "")
 
     try:
         prompt = brief(child_linked)

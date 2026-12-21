@@ -2443,6 +2443,14 @@ class Amendment:
     reason: str
 
 
+@dataclass(frozen=True)
+class PRRounds:
+    """The immutable bounds of a review series. Inputs go in session history."""
+    target: str
+    limit: int
+    stop: str
+
+
 @dataclass
 class Stage:
     index: int
@@ -2525,6 +2533,7 @@ class Stage:
     # None derives no commit/push resource and reports a dropped entry; None on every plan
     # authored before this field.
     branch: str | None = None
+    pr_rounds: PRRounds | None = None
 
     @property
     def depends_on(self) -> list[int]:
@@ -2580,6 +2589,7 @@ class Stage:
                 optional=bool(d.get("optional", False)),
                 backlog_issue=d.get("backlog_issue"),
                 lazy=bool(d.get("lazy", False)),
+                pr_rounds=PRRounds(**d["pr_rounds"]) if d.get("pr_rounds") else None,
                 amendments=[Amendment(**a) for a in d.get("amendments", [])],
                 branch=d.get("branch"),
             )
