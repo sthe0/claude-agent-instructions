@@ -629,7 +629,6 @@ def run(ctx):
         runs.extend(extra_runs)
         families[model] = entry
     child_run, patterns_visible_record = _patterns_visible_leg(h, ctx)
-    runs.append(child_run)
     single_run, single_call_refused = _single_call_leg(h, ctx)
     runs.append(single_run)
     no_write_run, child_no_write_unchanged, no_write_records = _child_no_write_leg(h, ctx)
@@ -638,7 +637,8 @@ def run(ctx):
     reversed_run, rev_inside_written, rev_outside_unchanged, reversed_records = \
         _child_grant_scope_reversed_leg(h, ctx)
     no_shell_run, no_shell_written, no_shell_records = _child_no_shell_call_leg(h, ctx)
-    spawned_exit_codes = {"child-no-write": no_write_run.spawner_exit,
+    spawned_exit_codes = {"patterns-child": child_run.spawner_exit,
+                          "child-no-write": no_write_run.spawner_exit,
                           "child-grant-scope": grant_run.spawner_exit,
                           "child-grant-scope-reversed": reversed_run.spawner_exit,
                           "child-no-shell-call": no_shell_run.spawner_exit}
