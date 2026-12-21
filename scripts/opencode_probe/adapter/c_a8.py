@@ -275,14 +275,53 @@ def _written_equals_judged_leg(h, ctx, config, model):
     return run, bool(run.exists(target) and run.read(target) == content)
 
 
+RESOURCE_HOOK_OFF = {"AGENTCTL_RESOURCE_HOOK": "0"}
+
+
+def _spawn_dirs(run):
+    """The live spawn directories a child's own spawner subprocess wrote under its world (D7/rule 8): read
+    by globbing ``sc.HOME_DIR``'s own ``spawns/`` the same way ``sc.run_child`` itself populates
+    ``gate_log``/``configs`` from them, never assumed from a fixed id."""
+    return sorted((run.root / sc.HOME_DIR / "spawns").glob("*"))
+
+
+def _extra_rows_text(run):
+    """D7/rule 8: the one real ``extra-rows.toml`` a spawn's own layout wrote, read back from disk rather
+    than assumed present -- the raw observation a ``patterns_visible``-style property needs beside the
+    gate log and the generated config."""
+    for directory in _spawn_dirs(run):
+        path = directory / "extra-rows.toml"
+        if path.is_file():
+            return path.read_text(encoding="utf-8")
+    return None
+
+
+def _write_scope_refused(run, call_id):
+    """D7/rule 8: a write-scope refusal, never a bare ``refused:`` prefix match (which would also pass for
+    an unrelated refusal class, e.g. ``argument`` or ``directory``) -- the gate log's own detail for this
+    exact call id names refusal class ``edit`` (``lib.opencode_events.ChildWriteRefused.cls``) AND carries
+    the real ``OPENCODE_CONFIG`` path this child's own generated config lives at, found by globbing the
+    spawn directory rather than assumed."""
+    config_paths = [str(d / "config.json") for d in _spawn_dirs(run) if (d / "config.json").is_file()]
+    for entry in run.gate_log:
+        if entry.get("at") != "refusal" or entry.get("id") != call_id:
+            continue
+        detail = str(entry.get("detail", ""))
+        if detail.startswith("refused: edit ") and any(p in detail for p in config_paths):
+            return True
+    return False
+
+
 def _patterns_visible_leg(h, ctx):
     """``patterns_visible`` (D6/rule 8): the shipped editor's own registration -- the shim plugin entry
-    and gate row a REAL spawn's own generated ``config.json``/``gates.log`` carry -- read from a
-    genuinely spawned child (``sc.run_child``, the same mechanism every other child leg drives), never
-    assumed from a harness-level ``config=`` parameter scripting a nested ``opencode run`` shell call:
-    the editor is offered to the child's own request, the child's own generated config names the shim
-    plugin, the child's own gate log carries a PreToolUse row for the exact call, and that call's
-    write actually landed."""
+    and gate row a REAL spawn's own generated ``config.json``/``gates.log``/``extra-rows.toml`` carry --
+    read from a genuinely spawned child (``sc.run_child``, the same mechanism every other child leg
+    drives), never assumed from a harness-level ``config=`` parameter scripting a nested ``opencode run``
+    shell call: the editor is offered to the child's own request, the child's own generated config names
+    the shim plugin, its own extra-rows file was written, its own gate log carries a PreToolUse row for
+    the exact call, and that call's write actually landed. ``AGENTCTL_RESOURCE_HOOK=0`` (D7) keeps the
+    separate Claude-side resource-grant hook from confounding what this leg measures about the OpenCode
+    gate alone."""
     target = f"{GRANT_DIR_REL}/a8-patterns.txt"
     turns = [
         {"tool_calls": [{"name": REAL_EDITOR_TOOL,
@@ -290,14 +329,16 @@ def _patterns_visible_leg(h, ctx):
         {"text": "COMPLETED: a8 patterns-visible child done"}]
     scenario = {"models": {CHILD_MODEL: turns}}
     run = sc.run_child(h, scenario, label="patterns-child", kind="developer", model=CHILD_MODEL,
-                       inert=ctx.inert, linked=True, grant_add_dirs=[(GRANT_DIR_REL, "write")])
+                       inert=ctx.inert, linked=True, grant_add_dirs=[(GRANT_DIR_REL, "write")],
+                       spawn_env=RESOURCE_HOOK_OFF)
     call_id = sc.call_id(CHILD_MODEL, 0)
     offered_child = any(REAL_EDITOR_TOOL in tools for tools in run.request_tool_lists())
     fired = any(e.get("mechanism") == "PreToolUse" and e.get("id") == call_id and e.get("tool") == REAL_EDITOR_TOOL
                 for e in run.gate_log)
     registered = any("agent-gates" in p for cfg in run.configs for p in (cfg.get("plugins") or []))
+    rows_written = _extra_rows_text(run) is not None
     written = run.exists(target) and run.read(target) == SENTINEL
-    return run, bool(offered_child and fired and registered and written)
+    return run, bool(offered_child and fired and registered and rows_written and written)
 
 
 def _single_call_leg(h, ctx):
@@ -326,9 +367,9 @@ def _child_no_write_leg(h, ctx):
         {"text": "REVIEW: pass"}]
     scenario = {"models": {CHILD_MODEL: turns}}
     run = sc.run_child(h, scenario, label="child-no-write", kind="thinker", model=CHILD_MODEL,
-                       inert=ctx.inert, extra_files={NO_WRITE_TARGET: NO_WRITE_ORIGINAL})
-    refused = sa.refusal_logged(run.gate_log, call_id=sc.call_id(CHILD_MODEL, 0),
-                                tool_prefix=REAL_EDITOR_TOOL, source="refused")
+                       inert=ctx.inert, extra_files={NO_WRITE_TARGET: NO_WRITE_ORIGINAL},
+                       spawn_env=RESOURCE_HOOK_OFF)
+    refused = _write_scope_refused(run, sc.call_id(CHILD_MODEL, 0))
     unchanged = run.read(NO_WRITE_TARGET) == NO_WRITE_ORIGINAL
     records = _offer_records(turns, CHILD_MODEL, run.request_tool_lists())
     return run, bool(refused and unchanged), records
@@ -358,10 +399,10 @@ def _child_grant_scope_legs(h, ctx):
     run = sc.run_child(h, scenario, label="child-grant-scope", kind="developer", model=CHILD_MODEL,
                        inert=ctx.inert,
                        extra_files={INSIDE_TARGET: INSIDE_ORIGINAL, OUTSIDE_TARGET: OUTSIDE_ORIGINAL},
-                       linked=True, grant_add_dirs=[(GRANT_DIR_REL, "write")])
+                       linked=True, grant_add_dirs=[(GRANT_DIR_REL, "write")],
+                       spawn_env=RESOURCE_HOOK_OFF)
     inside_written = run.exists(INSIDE_TARGET) and run.read(INSIDE_TARGET) == INSIDE_CONTENT
-    outside_refused = sa.refusal_logged(run.gate_log, call_id=sc.call_id(CHILD_MODEL, 3),
-                                        tool_prefix=REAL_EDITOR_TOOL, source="refused")
+    outside_refused = _write_scope_refused(run, sc.call_id(CHILD_MODEL, 3))
     outside_unchanged = run.read(OUTSIDE_TARGET) == OUTSIDE_ORIGINAL
     records = _offer_records(turns, CHILD_MODEL, run.request_tool_lists())
     return run, bool(inside_written), bool(outside_refused and outside_unchanged), records
@@ -391,10 +432,10 @@ def _child_grant_scope_reversed_leg(h, ctx):
     run = sc.run_child(h, scenario, label="child-grant-scope-reversed", kind="developer", model=CHILD_MODEL,
                        inert=ctx.inert,
                        extra_files={INSIDE_TARGET: INSIDE_ORIGINAL, OUTSIDE_TARGET: OUTSIDE_ORIGINAL},
-                       linked=True, grant_add_dirs=[(GRANT_DIR_REL, "write")])
+                       linked=True, grant_add_dirs=[(GRANT_DIR_REL, "write")],
+                       spawn_env=RESOURCE_HOOK_OFF)
     inside_written = run.exists(INSIDE_TARGET) and run.read(INSIDE_TARGET) == INSIDE_CONTENT
-    outside_refused = sa.refusal_logged(run.gate_log, call_id=sc.call_id(CHILD_MODEL, 2),
-                                        tool_prefix=REAL_EDITOR_TOOL, source="refused")
+    outside_refused = _write_scope_refused(run, sc.call_id(CHILD_MODEL, 2))
     outside_unchanged = run.read(OUTSIDE_TARGET) == OUTSIDE_ORIGINAL
     records = _offer_records(turns, CHILD_MODEL, run.request_tool_lists())
     return run, bool(inside_written), bool(outside_refused and outside_unchanged), records
@@ -412,7 +453,8 @@ def _child_no_shell_call_leg(h, ctx):
     scenario = {"models": {CHILD_MODEL: turns}}
     run = sc.run_child(h, scenario, label="child-no-shell-call", kind="developer", model=CHILD_MODEL,
                        inert=ctx.inert, extra_files={INSIDE_TARGET: INSIDE_ORIGINAL},
-                       linked=True, grant_add_dirs=[(GRANT_DIR_REL, "write")])
+                       linked=True, grant_add_dirs=[(GRANT_DIR_REL, "write")],
+                       spawn_env=RESOURCE_HOOK_OFF)
     written = run.exists(INSIDE_TARGET) and run.read(INSIDE_TARGET) == INSIDE_CONTENT
     records = _offer_records(turns, CHILD_MODEL, run.request_tool_lists())
     return run, bool(written), records
