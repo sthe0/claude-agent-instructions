@@ -163,6 +163,10 @@ def cmd_status(args, *, store: StateStore, runner: Runner | None = None) -> Dire
     state = store.load(args.session) if getattr(args, "session", None) else None
     if state is None:
         return Directive(True, "(none)", "start", "no session state; run start")
+    if getattr(args, "brief", False):
+        from .brief import build
+        return Directive(True, state.node, "inspect", "Current coordination summary. Read-only.",
+                         data=build(store, state))
     parent = (state.parent_link or {}).get("parent_session")
     escalations = _escalation_rows(state, parent, _load_or_none(store, parent)) if parent else []
     return Directive(
@@ -765,6 +769,7 @@ def register(sub, add):
     sp.add_argument("--child", required=True,
                     help="session id of the linked child whose parent-norm escalation to adopt")
     sp = add("status"); sp.add_argument("--session", required=False)
+    sp.add_argument("--brief", action="store_true", help="short read-only coordination summary")
 
     # drive: opening-spine orchestrator — union of classify signals + --plan +
     # --approved-by (the gate-cross token) + the M1–M4 partition markers.

@@ -108,3 +108,11 @@ A GLM session already running a recurring task can enter a wait after the exact 
 The next eligible tick is at least 20, 40, 80 or 120 minutes after the latest failure. No timer is created. A successful response, an intervening manual turn or ambiguous history ends the streak. A person can retry immediately or use `/login`. Automatic recovery may be delayed by the wait plus the time to the next existing tick. A resumed session uses the same checks. A launcher, an explicit resume prompt and login commands remain available. No identity, credential, provider, model or effort setting changes.
 
 Set `AGENTCTL_AUTH_WAIT=0` in the hook environment to disable waiting. A missing scheduler record, an unexpected transcript format, lack of a GLM model signal or a truncated history without a complete failed turn leaves the prompt alone.
+
+## Resuming work
+
+`agentctl status --brief` shows the order, recorded approval and grant digests, recent decisions, active stage, scope of outstanding review, decision boundaries and proposed next step. Without `--session` it follows the engine session the harness drives. Use the full `status` for all stages, `plan-review-delta` for complete review scope and `effort-check` for a fresh spend observation. A recorded approval can coexist with a changed or unreadable file. Reconcile the version before continuing.
+
+Remaining figures use the last booked spend, carried cost and live reservations. Null means unknown. A refusal label is advisory and tied to the same state and plan files. The label records the command, action and marker only. Read the original directive for the full cause. A new state write, including a prompt stamp, can invalidate the label. The summary never authorizes a transition.
+
+A root GLM session receives this summary from the existing SessionStart hook after compaction. `AGENTCTL_COMPACT_BRIEF=0` disables injection, `1` enables it for other root models too. Retrieval, selection and formatting are deterministic. The hook never chooses a substitute model, changes effort or executes a suggested command.

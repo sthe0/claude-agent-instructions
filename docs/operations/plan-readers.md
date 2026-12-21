@@ -135,6 +135,7 @@ enumerator finds and says why each one is routed or exempt. A test
 
 | Site | Disposition | Why |
 |---|---|---|
+| `scripts/agentctl/brief.py`:`_review` | routed through plan_digest_equivalent | Identifies the accepted plan in the short status including a converted equivalent. Review scope is reported separately. |
 | `scripts/agentctl/cli_review.py`:`_count_plan_review_round` | routed through plan_digest_equivalent | Decides whether a review round was already counted for this plan version by comparing the recorded counted digest with the current one. |
 | `scripts/agentctl/cli_review.py`:`cmd_accept` | routed through plan_digest_equivalent | Refuses to bind an acceptance to a plan file that is not the accepted version: the file's digest against the accepted plan digest. |
 | `scripts/agentctl/gates.py`:`acceptance_staleness` | routed through plan_digest_equivalent | Compares the digest a review without bindings was recorded against with the digest accepted now. |

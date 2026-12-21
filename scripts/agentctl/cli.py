@@ -29,6 +29,7 @@ from . import (
     order_approvals,
     plan_convert,
     plan_edit,
+    brief,
     plan_refs,
     plan_resources,
     pr_round,
@@ -436,10 +437,12 @@ def _track_saves(store) -> dict:
 
 def main(argv: list[str] | None = None, *, allow_abbrev: bool = True) -> int:
     harness = harness_session_id()
-    raw = _inject_default_session(
-        list(sys.argv[1:] if argv is None else argv), harness
-    )
+    supplied = list(sys.argv[1:] if argv is None else argv)
+    raw = _inject_default_session(supplied, harness)
     args = build_parser(allow_abbrev).parse_args(raw)
+    if (args.command == "status" and args.brief and len(raw) != len(supplied)
+            and not args.state_root):
+        args.session = brief.bound_session(harness)
     resolve_arg_text(args)
     session = getattr(args, "session", None)
     binds = bool(harness and session and not args.state_root)
@@ -450,6 +453,7 @@ def main(argv: list[str] | None = None, *, allow_abbrev: bool = True) -> int:
     fn = COMMANDS[args.command]
     previous_handlers = _install_interrupt_handlers()
     saves = _track_saves(store)
+    prior = brief.before(args, store)
     recording = None
     measure = activity.start()
     try:
@@ -460,6 +464,7 @@ def main(argv: list[str] | None = None, *, allow_abbrev: bool = True) -> int:
             directive = Directive(False, "(error)", "error", str(exc))
         else:
             _fire_plugins(args, store, directive)
+        brief.remember(args, store, prior, saves.get("state"), directive)
         recorder.finish(recording, args, store, directive)
         activity.command(measure, args, harness, saves.get("state"), directive)
     except Interrupted as stop:
