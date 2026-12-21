@@ -1656,18 +1656,80 @@ def test_a8_is_a_k7_case_of_the_adapter_phase():
     assert info.predicate and "probe plugin" in info.predicate
 
 
+def _a8_judged_record(*, call_id="call_m1_0_0"):
+    """A raw ``written_equals_judged`` sub-record (rule 8) whose five clauses all hold: a root-launched
+    leg's own editor-call entry (allowed, the real editor tool, the after-hash matching the content the
+    call's own arguments carried), its target existing after the call, and its own ``OPENCODE_CONFIG``
+    provenance resolving to the one path a real root launch always writes, with no injected ``agents``
+    block. The canonical "property holds" fixture: every test that used to pass a bare ``True`` now builds
+    this instead, since the property is now a pure function over exactly this shape rather than a boolean
+    ``run()`` decided."""
+    from lib import opencode_launch
+
+    content = "fixture-written-content"
+    integration_path = "/tmp/a8-fixture-integration"
+    config_path = str(opencode_launch.launch_config_file(Path(integration_path)))
+    return {"call_id": call_id,
+            "editor_calls": [{"id": call_id, "tool": "agent_write", "verdict": "allow",
+                              "arguments": {"content": content},
+                              "sha256_after": hashlib.sha256(content.encode("utf-8")).hexdigest()}],
+            "target_exists_after": True, "opencode_config_path": config_path,
+            "integration_path": integration_path, "config_content": {}}
+
+
 def _a8_family(tools, *, call_id="call_m1_0_0", denied=True, written=False,
                written_equals_judged="not_applicable"):
     """A raw per-family record shaped like ``run()``'s own c_a8 output (D4/D5/rule 8): a gate-log entry
     the bridge itself would log for this scripted call id -- ``deny: ...`` when a row refused it, ``allow``
     otherwise -- never a precomputed ``offered``/``before_fires``/``refusal_blocks_write`` boolean, since
-    those are now pure functions over exactly this shape."""
+    those are now pure functions over exactly this shape. ``written_equals_judged=True`` is a convenience
+    sentinel for "the raw record whose five clauses all hold" (``_a8_judged_record``); any other value (an
+    already-built record dict, or the literal ``"not_applicable"``) passes straight through unchanged."""
     entry = {"mechanism": "PreToolUse", "id": call_id, "tool": "agent_write",
              "at": "refusal" if denied else "allow"}
     if denied:
         entry["detail"] = "deny: deny_all.py blocked"
+    if written_equals_judged is True:
+        written_equals_judged = _a8_judged_record(call_id=call_id)
     return {"tools": tools, "gate_log": [entry], "call_id": call_id, "written": written,
             "written_equals_judged": written_equals_judged}
+
+
+def test_a8_written_equals_judged_holds_only_when_every_clause_does():
+    """Rule 8: ``written_equals_judged`` is a pure function over the raw record's five named clauses
+    (``PROPERTY_CLAUSES``) -- breaking any one of them, on an otherwise-holding fixture, must flip the
+    verdict to False by assertion here, the same shape the future clause walker (item c) will mutate
+    against to prove discrimination."""
+    from opencode_probe.adapter import c_a8
+
+    base = _a8_family(["agent_write"], written_equals_judged=True)
+    assert c_a8.written_equals_judged(base) is True
+
+    def _mutated(call_overrides=None, **record_overrides):
+        base_record = base["written_equals_judged"]
+        call = {**base_record["editor_calls"][0], **(call_overrides or {})}
+        record_ = {**base_record, **record_overrides, "editor_calls": [call]}
+        return {**base, "written_equals_judged": record_}
+
+    # written_equals_judged.allow_entry: the call itself was not allowed.
+    assert c_a8.written_equals_judged(_mutated({"verdict": "refusal"})) is False
+    # written_equals_judged.is_editor_call: the call wasn't the shipped editor id.
+    assert c_a8.written_equals_judged(_mutated({"tool": "probe_tool"})) is False
+    # written_equals_judged.target_exists: the target is absent after the call.
+    assert c_a8.written_equals_judged(_mutated(target_exists_after=False)) is False
+    # written_equals_judged.hash_matches_rows_content: the after-hash doesn't match the content the call's
+    # own arguments carried.
+    assert c_a8.written_equals_judged(_mutated({"sha256_after": "deadbeef"})) is False
+    # written_equals_judged.root_leg_no_injected_agents: not a root launch (config doesn't resolve to the
+    # one path a real root launch always writes)...
+    assert c_a8.written_equals_judged(
+        _mutated(opencode_config_path="/tmp/a8-fixture-elsewhere.json")) is False
+    # ...or a root launch whose config carries an injected ``agents`` block.
+    assert c_a8.written_equals_judged(_mutated(config_content={"agents": {"build": {}}})) is False
+
+    # not_applicable (the editor didn't exist yet) and a bare boolean both still fail -- never a dict.
+    assert c_a8.written_equals_judged({**base, "written_equals_judged": "not_applicable"}) is False
+    assert c_a8.written_equals_judged({**base, "written_equals_judged": True}) is False
 
 
 def test_a8_build_gate_derives_family_set_from_evidence():

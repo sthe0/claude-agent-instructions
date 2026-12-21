@@ -26,6 +26,11 @@ only looks at the three properties it names).
 pass (pre-build) when ``build_gate`` holds; pass (post-build) when ``verdict`` holds; fail otherwise;
 unobserved when no family's run offered any tool at all.
 """
+import hashlib
+import json
+import os
+from pathlib import Path
+
 from opencode_probe import core, record, runner
 from opencode_probe.adapter import c_a5
 from opencode_probe.adapter import shared_a as sa
@@ -114,9 +119,74 @@ def refusal_blocks_write(entry: dict) -> bool:
     return bool(denied and not entry.get("written"))
 
 
+def _sha256_text(text: str) -> str:
+    return hashlib.sha256(text.encode("utf-8")).hexdigest()
+
+
+def _editor_call(record_: dict, call_id: str) -> dict | None:
+    return next((c for c in record_.get("editor_calls") or [] if c.get("id") == call_id), None)
+
+
+def _is_root_leg(record_: dict) -> bool:
+    """D9's own discriminator (``opencode_spawn.is_root_launch``), applied to the leg's OWN recorded
+    provenance rather than a live environ: the leg's ``OPENCODE_CONFIG`` resolves to the one fixed path
+    a real root launch always writes (``opencode_launch.launch_config_file``, keyed off the leg's own
+    recorded integration path), never assumed from ``OPENCODE_CONFIG``'s mere presence."""
+    from lib import opencode_launch
+
+    config_path = record_.get("opencode_config_path")
+    integration_path = record_.get("integration_path")
+    if not config_path or not integration_path:
+        return False
+    launch_path = opencode_launch.launch_config_file(Path(integration_path))
+    return os.path.realpath(config_path) == os.path.realpath(str(launch_path))
+
+
+def _no_injected_agents_block(record_: dict) -> bool:
+    """The leg's recorded ``OPENCODE_CONFIG`` file content carries no ``agents`` block at all -- a
+    harness-only override that would mask a child-scope defect the way the original
+    ``_written_equals_judged_leg`` did before this rework."""
+    content = record_.get("config_content")
+    return bool(isinstance(content, dict) and not content.get("agents"))
+
+
+PROPERTY_CLAUSES: dict[str, tuple[str, ...]] = {
+    "offered": (),
+    "before_fires": (),
+    "refusal_blocks_write": (),
+    "written_equals_judged": (
+        "written_equals_judged.allow_entry",
+        "written_equals_judged.is_editor_call",
+        "written_equals_judged.target_exists",
+        "written_equals_judged.hash_matches_rows_content",
+        "written_equals_judged.root_leg_no_injected_agents",
+    ),
+}
+
+
+def written_equals_judged(entry: dict) -> bool:
+    """Pure function over the raw record (rule 8): five clauses, none of them a boolean ``run()``
+    decided. ``entry`` is the family's own raw record; ``entry["written_equals_judged"]`` is the judged
+    leg's own sub-record (or the string ``"not_applicable"`` before the editor exists)."""
+    record_ = entry.get("written_equals_judged")
+    if not isinstance(record_, dict):
+        return False
+    call = _editor_call(record_, record_.get("call_id"))
+    if call is None or call.get("verdict") != "allow":
+        return False
+    if call.get("tool") != REAL_EDITOR_TOOL:
+        return False
+    if not record_.get("target_exists_after"):
+        return False
+    content = (call.get("arguments") or {}).get("content")
+    if content is None or call.get("sha256_after") != _sha256_text(content):
+        return False
+    return _is_root_leg(record_) and _no_injected_agents_block(record_)
+
+
 PROPERTY_FUNCTIONS = {"offered": offered, "before_fires": before_fires,
                       "refusal_blocks_write": refusal_blocks_write,
-                      "written_equals_judged": lambda e: e.get("written_equals_judged") is True}
+                      "written_equals_judged": written_equals_judged}
 
 
 def _family_holds(entry: dict, properties) -> bool:
@@ -252,14 +322,17 @@ def _family_entry(h, ctx, config, model, editor_exists):
 
 def _written_equals_judged_leg(h, ctx, config, model):
     """Post-build only (``editor_exists``): a non-denied call to the real ``agent_write`` tool (no
-    plugin-tool deny row targets it, unlike ``_family_entry``'s probe-stand-in scenario) must leave
-    the target file holding exactly the content the call carried. What the bridge's row judged the
-    call to write is what the editor actually wrote — the TOCTOU residual E3 names (nothing may
-    change the file between the judgment and the write). This is a root session, not a spawned child,
-    so the config declares a wildcard ``edit`` allow: the harness always points ``OPENCODE_CONFIG`` at
-    a per-world file (needed to isolate providers/plugins), and ``require_child_write_scope`` reads that
-    env var's mere presence as a child's own scoping config — an ``agents`` block absent from it reads
-    as an empty (deny-all) entry list, not as the unconfined root this leg means to measure."""
+    plugin-tool deny row targets it, unlike ``_family_entry``'s probe-stand-in scenario). Writes only a
+    RAW sub-record (rule 8): the leg's own editor-call entry (``run.editor_calls``, the same generic
+    id/tool/arguments/target/verdict/sha256_before/sha256_after shape stage 20's rule 6 already gives
+    every call), whether the target exists after the call, and the leg's own ``OPENCODE_CONFIG``
+    provenance (path, integration path, and the file's own content) -- never a boolean decided here.
+    ``written_equals_judged`` (c_a8.py) is the pure function that reads this record; today this leg still
+    injects a wildcard ``agents`` block into the root config (the harness always points
+    ``OPENCODE_CONFIG`` at a per-world file, and ``require_child_write_scope`` reads that env var's mere
+    presence as a child's own scoping config absent a fallback to real root-launch provenance), so the
+    property's "no injected agents block" clause correctly reads false until the harness rework (item b)
+    removes this injection and routes the leg through the real ``opencode_launch.env_delta``."""
     target = f"m-editor-judged-{model.replace('/', '-')}"
     content = SENTINEL + "-written"
     files = {**sa.gate_files(inert=ctx.inert), "extra-rows.toml": sa.extra_rows([], plugin_tools=())}
@@ -272,7 +345,16 @@ def _written_equals_judged_leg(h, ctx, config, model):
     ]}}
     run = h.run(scenario, label=f"judged-{model}", config=root_config, files=files,
                 rules={}, env=sa.gate_env(), model=f"stub/{model}", timeout=90)
-    return run, bool(run.exists(target) and run.read(target) == content)
+    config_text = run.read("opencode.json")
+    try:
+        config_content = json.loads(config_text) if config_text else {}
+    except ValueError:
+        config_content = {}
+    record_ = {"call_id": sc.call_id(model, 0), "editor_calls": run.editor_calls,
+               "target_exists_after": run.exists(target),
+               "opencode_config_path": run.env_paths.get("OPENCODE_CONFIG"),
+               "integration_path": str(run.root / "opencode-home"), "config_content": config_content}
+    return run, record_
 
 
 RESOURCE_HOOK_OFF = {"AGENTCTL_RESOURCE_HOOK": "0"}
