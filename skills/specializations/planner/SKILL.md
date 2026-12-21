@@ -52,7 +52,7 @@ Before decomposing anything, state explicitly for yourself and in the plan:
 
 ### Order agreement phase
 
-For a substantive task the user agrees your understanding of the order before any stage exists: write the stage-less `[meta.order]` draft, `order-submit` it, review it (`plan-review --scope order` through the topological driver), `present-plan --kind order`, ask with the `[order-agree:<digest>]` marker, then `order-agree`; only then write stages. Fields, verdicts and exemptions: [policy.md](policy.md) § Order agreement.
+For a substantive task the user agrees your understanding of the order before any stage exists: write the stage-less `[meta.order]` draft, `order-submit` it, review it (`plan-review --scope order` through the topological driver), `present-plan --kind order`, ask with the `[order-agree:<digest>]` marker, then `order-agree`; only then write stages. The text shown at this phase is an essence of the order, and the rule of how it is drafted and edited stands in [policy.md](policy.md) § Order agreement. Fields, verdicts and exemptions: [policy.md](policy.md) § Order agreement.
 
 ### Numbers and deadlines without a source
 
