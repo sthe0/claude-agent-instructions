@@ -11,7 +11,7 @@ each mutant changes the lines of one command or lookup in the copy and puts them
   writers, `submit-plan`, `present-plan`, `confirm-delivery`): with the store's guard
   removed as well, the test of that command turns red; without its refusal alone, the
   command reaches a save that the store refuses, and `present-plan` and `confirm-delivery`
-  write their stamp first;
+  write their stamp first, the one only through a delivery channel that answers;
 * the store's refusal of a save over a closed record (`agentctl/store.py`): without it the
   four commands that reach their save, a state read before the closure and a resumed child
   closed after its load are saved over the closed record;
@@ -31,7 +31,8 @@ import pytest
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 
-from test_close_child import REACHES_SAVE, REFUSALS, REFUSAL_TESTS, WRITERS  # noqa: E402
+from test_close_child import (  # noqa: E402
+    REACHES_SAVE, REFUSALS, REFUSAL_TESTS, STAMP_WRITERS, WRITERS)
 
 SCRIPTS = Path(__file__).resolve().parent.parent
 MUTATED = Path("agentctl") / "cli_control.py"
@@ -86,6 +87,7 @@ STORE_GUARD = (
 TABLE_TEST = "test_no_command_moves_a_closed_child"
 WRITER_TEST = "test_writer_refuses_a_closed_child"
 ARM_TEST = "test_without_its_own_refusal_the_store_stops_the_writer"
+STAMP_WRITER_TEST = "test_without_its_own_refusal_a_stamp_writer_writes_only_its_stamp"
 SAVE_TESTS = {
     "test_no_command_moves_a_closed_child[False]",
     "test_no_command_moves_a_closed_child[True]",
@@ -96,6 +98,7 @@ SAVE_TESTS = {
     *("test_command_reaching_its_save_changes_no_file_of_a_closed_child"
       f"[{command}]" for command in REACHES_SAVE),
     *(f"{ARM_TEST}[{command}]" for command in WRITERS),
+    *(f"{STAMP_WRITER_TEST}[{command}]" for command in STAMP_WRITERS),
 }
 STAMP_TEST = "test_confirm_delivery_leaves_no_stamp_for_a_closed_child"
 CHANNEL_STAMP_TEST = "test_present_plan_leaves_no_stamp_for_a_closed_child_when_a_channel_answers"
@@ -225,7 +228,7 @@ def test_without_the_store_guard_nothing_stops_a_save_over_a_closed_record(scrat
     with _without(scratch, (STORE_FILE, None, STORE_GUARD)):
         failed = _failed_k(scratch, COMMAND_TESTS, TABLE_TEST + " or reaching_its_save or "
                           "refuses_the_save_of or transitions_out_of or state_read_before or "
-                          "resumed_child_closed or " + ARM_TEST)
+                          "resumed_child_closed or " + ARM_TEST + " or stamp_writer_writes")
 
     assert failed == SAVE_TESTS
 
@@ -235,13 +238,17 @@ def test_without_its_refusal_confirm_delivery_writes_its_stamp(scratch):
         failed = _failed_k(scratch, COMMAND_TESTS, "confirm_delivery or writer_refuses_a_closed_child")
 
     assert failed == {STAMP_TEST, f"{WRITER_TEST}[confirm-delivery]"}
+    assert "AssertionError: confirm-delivery wrote its stamp for the closed child" in OUTPUT[-1]
 
 
 def test_without_its_refusal_present_plan_writes_its_stamp(scratch):
+    """The row of the writer test is red for the stamp it wrote, which only a channel
+    that answers can have written, not for the text of its answer."""
     with _without(scratch, WRITER_CHANGES["present-plan"]):
         failed = _failed_k(scratch, COMMAND_TESTS, "present_plan or writer_refuses_a_closed_child")
 
     assert failed == {CHANNEL_STAMP_TEST, f"{WRITER_TEST}[present-plan]"}
+    assert "AssertionError: present-plan wrote its stamp for the closed child" in OUTPUT[-1]
 
 
 @pytest.mark.parametrize("if_absent", ["if_absent0", "if_absent1"])
@@ -278,7 +285,8 @@ def test_without_its_change_the_lookup_or_the_gate_loses_it(scratch, change, tes
 def test_the_untouched_copy_runs_the_tests_green(scratch):
     assert run_tests(scratch) == {test: "passed" for test in GUARD_TESTS}
     command_tests = [f"{WRITER_TEST}[{command}]" for command in WRITERS] + [
-        "test_start_refuses_a_closed_child", STAMP_TEST, CHANNEL_STAMP_TEST]
+        "test_start_refuses_a_closed_child", STAMP_TEST, CHANNEL_STAMP_TEST,
+        *(f"{STAMP_WRITER_TEST}[{command}]" for command in STAMP_WRITERS)]
     for test_file, names in ((COMMAND_TESTS, command_tests), (GATES_TESTS, [RANK_TEST, LOOKUP_TEST])):
         failed = _failed(scratch, [str(Path("tests") / test_file), "-k", " or ".join(names)])
         assert failed == set(), OUTPUT[-1]

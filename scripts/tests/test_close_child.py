@@ -628,8 +628,10 @@ WRITERS = (
     "confirm-delivery",
     "present-plan",
 )
-#: The commands of `WRITERS` that write a stamp beside the state before their save. It is
-#: written when the command runs without its own refusal, which is why both are kept: the
+#: The commands of `WRITERS` that write their delivery stamp beside the state file before
+#: their save: `confirm-delivery` with or without a delivery channel, `present-plan` only
+#: through a channel that answers. Without its own refusal the command writes its stamp,
+#: which is why both are kept: the
 #: command's refusal answers before the command books anything, takes a lock or writes a
 #: file; the guard is the line for every writer, with or without a refusal of its own.
 STAMP_WRITERS = ("confirm-delivery", "present-plan")
@@ -640,17 +642,43 @@ def _closed_child_file(world: Path, *, settled: bool) -> Path:
     return world / "child-a.json"
 
 
+def _stamp(world: Path) -> str:
+    """The name of the delivery stamp beside the state file of the child."""
+    return delivery.stamp_path_for(world / "child-a.json").name
+
+
+def _answering_channel(monkeypatch) -> "list[str]":
+    """A delivery channel configured for the run that answers every delivery; the list of
+    the kinds it was asked for is returned."""
+    monkeypatch.setenv("AGENTCTL_PLAN_REVIEW", "0")
+    monkeypatch.setenv(writer_pass.OVERRIDE_ENV, "0")
+    asked: "list[str]" = []
+    monkeypatch.setattr(delivery_channel, "load_command", lambda: ["channel-of-the-test"])
+    monkeypatch.setattr(
+        delivery_channel, "deliver",
+        lambda kind, payload: asked.append(kind) or delivery_channel.Delivery(kind, "0" * 64, True))
+    return asked
+
+
 @pytest.mark.parametrize("command", WRITERS)
-def test_writer_refuses_a_closed_child(world, command):
+def test_writer_refuses_a_closed_child(world, monkeypatch, tmp_path, command):
     """Each command refuses a closed child before it writes anything: the refusal is the
-    command's own, and it comes before the save the store would refuse."""
+    command's own, and it comes before the save the store would refuse. For `present-plan`
+    a delivery channel is configured that answers, so that the stamp the refusal keeps
+    from being written could be written; the stamp of `confirm-delivery` needs no channel."""
     _armed_child_file(world, settled=False)
+    if command == "present-plan":
+        _answering_channel(monkeypatch)
     before = _files(world)
 
-    refused = _run(world, command, session="child-a", **COMMAND_ARGUMENTS[command])
+    if command == "present-plan":
+        answer = _present_essence(world, tmp_path)
+    else:
+        answer = _run(world, command, session="child-a", **COMMAND_ARGUMENTS[command])
 
+    assert _stamp(world) not in _files(world), f"{command} wrote its stamp for the closed child"
     assert _files(world) == before, f"{command} wrote a file for the closed child"
-    assert _refuses_closed_child(refused), refused
+    assert _refuses_closed_child(answer), answer
 
 
 @pytest.mark.parametrize("command", REACHES_SAVE)
@@ -686,13 +714,7 @@ def test_present_plan_leaves_no_stamp_for_a_closed_child_when_a_channel_answers(
     refusal of a closed child."""
     _armed_child_file(world, settled=False)
     before = _files(world)
-    monkeypatch.setenv("AGENTCTL_PLAN_REVIEW", "0")
-    monkeypatch.setenv(writer_pass.OVERRIDE_ENV, "0")
-    asked: "list[str]" = []
-    monkeypatch.setattr(delivery_channel, "load_command", lambda: ["channel-of-the-test"])
-    monkeypatch.setattr(
-        delivery_channel, "deliver",
-        lambda kind, payload: asked.append(kind) or delivery_channel.Delivery(kind, "0" * 64, True))
+    asked = _answering_channel(monkeypatch)
 
     answer = _present_essence(world, tmp_path)
 
@@ -706,10 +728,14 @@ def test_without_its_own_refusal_the_store_stops_the_writer(world, monkeypatch, 
     """For one run the refusal of a closed child answers nothing in the commands, so the
     command runs as if it had no refusal of its own, and the store's guard stays: the
     writer reaches a save and the store refuses it, and no file of the child's state
-    directory is added or changed, except that a command of `STAMP_WRITERS` writes its
-    stamp. So each writer is stopped twice, by its own refusal and by the guard. The
-    answer of the run is left as it is: `cli.main` turns the refusal of the store into
-    the refusal of a closed child."""
+    directory is added or changed, with one exception: `confirm-delivery` writes its
+    stamp with no delivery channel, and it is the one file these rows, which configure
+    none, let it add. With a channel configured that answers, a command of `STAMP_WRITERS`
+    writes its stamp and nothing else
+    (`test_without_its_own_refusal_a_stamp_writer_writes_only_its_stamp`).
+    So each writer is stopped twice, by its own refusal and by the guard. The answer of
+    the run is left as it is: `cli.main` turns the refusal of the store into the refusal
+    of a closed child."""
     _armed_child_file(world, settled=False)
     monkeypatch.setenv("AGENTCTL_PLAN_REVIEW", "0")
     monkeypatch.setenv(writer_pass.OVERRIDE_ENV, "0")
@@ -724,14 +750,43 @@ def test_without_its_own_refusal_the_store_stops_the_writer(world, monkeypatch, 
         answer = _run(world, command, session="child-a", **COMMAND_ARGUMENTS[command])
 
     after = _files(world)
-    # The stamp is the one file a command of `STAMP_WRITERS` writes before its save; it
-    # is what the command's own refusal keeps from being written.
-    stamp = delivery.stamp_path_for(world / "child-a.json").name
-    written = {name: content for name, content in after.items() if name != stamp}
-    assert set(after) - set(before) <= ({stamp} if command in STAMP_WRITERS else set())
+    # `confirm-delivery` writes its stamp with no delivery channel, so its row may add that
+    # one file; the stamp of every other command is written only through a channel.
+    stamp = _stamp(world)
+    added = {stamp} if command == "confirm-delivery" else set()
+    assert set(after) - set(before) <= added, f"{command} added a file for the closed child"
     assert refused_saves["child-a"] > 0, f"{command} reached no save of the closed child: {answer}"
-    assert written == {name: content for name, content in before.items() if name != stamp}, \
+    assert {name: content for name, content in after.items() if name != stamp} == \
+        {name: content for name, content in before.items() if name != stamp}, \
         f"{command} changed the closed child"
+    assert _refuses_closed_child(answer), answer
+
+
+@pytest.mark.parametrize("command", STAMP_WRITERS, ids=STAMP_WRITERS)
+def test_without_its_own_refusal_a_stamp_writer_writes_only_its_stamp(world, monkeypatch, tmp_path, command):
+    """Without its own refusal a command of `STAMP_WRITERS` writes its stamp beside the state
+    file, and the stamp is the only file added and no file is changed, because the store
+    refuses the save that follows it. A delivery channel is configured that answers: the
+    stamp of `present-plan` is written only through one."""
+    _armed_child_file(world, settled=False)
+    asked = _answering_channel(monkeypatch)
+    before = _files(world)
+    assert _stamp(world) not in before
+    refused_saves = _count_refused_saves(monkeypatch)
+    for module in (cli_session, cli_questions, cli_review, cli_plan):
+        monkeypatch.setattr(module, "closed_child_refusal", lambda state: None, raising=False)
+
+    if command == "present-plan":
+        answer = _present_essence(world, tmp_path)
+        assert asked, "the stamp of present-plan is written only through a channel"
+    else:
+        answer = _run(world, command, session="child-a", **COMMAND_ARGUMENTS[command])
+
+    after = _files(world)
+    assert set(after) - set(before) == {_stamp(world)}, f"files added for the closed child: {sorted(set(after) ^ set(before))}"
+    assert {name: content for name, content in after.items() if name != _stamp(world)} == before, \
+        f"{command} changed the closed child"
+    assert refused_saves["child-a"] > 0, f"{command} reached no save of the closed child: {answer}"
     assert _refuses_closed_child(answer), answer
 
 
@@ -812,6 +867,64 @@ def test_a_resumed_child_closed_after_its_load_is_not_saved_over(world, monkeypa
         _hook("spawn-specialist").refresh_resumed_child_link(store, resumed, "handoff")
 
     assert _files(world) == before
+
+
+def test_spawner_starts_the_child_unlinked_when_the_renewed_link_is_refused(tmp_path, monkeypatch, capsys):
+    """The same refusal met by the spawner itself, in the lines that handle it and in the ones
+    that assemble the environment of the child: after the handler the spawner stands as an
+    unlinked spawn. It prints its warning, the environment handed to the launch names neither a
+    handoff nor an own session and holds no None, the command of the child names no session to
+    resume or to take, and the closed record stays as the closure left it. The spawn is driven
+    up to the launch with the helpers of `test_child_session_reuse`; the launcher is replaced
+    by one that only records."""
+    from test_child_contour_gate import _AMBIENT_ENV, HANDOFF_ENV, OWN_ENV, _parent_session
+    from test_child_session_reuse import _spawn, _start_child_engine, _write_transcript
+
+    for name in _AMBIENT_ENV:
+        monkeypatch.delenv(name, raising=False)
+    monkeypatch.setenv("CLAUDE_CODE_SESSION_ID", "agentctl-test-session")
+    config = tmp_path / "config"
+    (config / "skills" / "thinker").mkdir(parents=True)
+    (config / "skills" / "thinker" / "SKILL.md").write_text("# stub thinker skill for tests\n",
+                                                          encoding="utf-8")
+    for name, value in {"HOME": tmp_path / "home", "CLAUDE_CONFIG_DIR": config,
+                        "CLAUDE_AGENT_HOME": config}.items():
+        monkeypatch.setenv(name, str(value))
+    (tmp_path / "norms").mkdir()
+    monkeypatch.setenv("AGENTCTL_NORM_ROOTS", str(tmp_path / "norms"))
+    monkeypatch.setenv("AGENTCTL_REPLAN_AUTHORIZATION", "0")
+    home, workdir = tmp_path / "home", tmp_path / "work"
+    _parent_session(home)
+    first = _spawn(monkeypatch, home, workdir)
+    child = first.option("--session-id")
+    store = _start_child_engine(monkeypatch, home, first)
+    _write_transcript(workdir, child)
+
+    # The handoff record is written and the child is closed before the save that would
+    # renew its link: the closure lands between the spawner's load of the state and its save.
+    write_record = norm_handoff.write_record
+
+    closed_record = []
+
+    def written_then_closed(root, record):
+        written = write_record(root, record)
+        closed = store.load(child)
+        write_closure(closed, "sib-1")
+        store.save(closed)
+        closed_record.append(store.path(child).read_bytes())
+        return written
+
+    monkeypatch.setattr(norm_handoff, "write_record", written_then_closed)
+    second = _spawn(monkeypatch, home, workdir)
+    assert closed_record, "the setup: the closure did not land"
+    closed = closed_record[0]
+
+    assert None not in second.env.values(), "a None in the environment stops the launch"
+    assert "warning: norm handoff not written, spawning unlinked: " in capsys.readouterr().err
+    assert HANDOFF_ENV not in second.env, "the unlinked child is handed a handoff"
+    assert OWN_ENV not in second.env, "the unlinked child is handed an own session"
+    assert {"--resume", "--session-id"}.isdisjoint(second.cmd), second.cmd
+    assert store.path(child).read_bytes() == closed, "the spawner wrote the closed child's record"
 
 
 def test_close_child_saves_the_closing(world):
