@@ -287,9 +287,18 @@ class Harness:
     @contextmanager
     def world(self, scenario: dict, *, rules: dict | None = None, config: dict | None = None,
               files: dict[str, str] | None = None, env: dict[str, str] | None = None,
-              plugin: bool = True, stand_ins: bool = False,
+              plugin: bool = True, stand_ins: bool = False, real_launch: bool = False,
               tool_marker: str = "m-plugin-tool") -> Iterator[World]:
-        ensure_pinned_version(self.binary_source)
+        """``real_launch`` points ``OPENCODE_CONFIG`` at the real
+        ``lib.opencode_launch.launch_config_file(integration)`` path and sets the XDG/view-dir env
+        ``lib.opencode_launch.env_delta`` would, with ``integration`` taken from ``env``'s own
+        ``AGENT_OPENCODE_HOME`` (default ``{root}/opencode-home``) -- so ``opencode_spawn.is_root_launch``
+        recognizes the launch as root. The config CONTENT stays the harness's own stub-provider build
+        (never ``opencode_env.provider_config()``); the delta's own single-call ``OPENCODE_CONFIG_CONTENT``
+        override is dropped since a root launch must carry no inline agent block at all. Callers that also
+        set ``AGENT_GATE_LOG``/``AGENT_GATE_SETUP_MARKER`` via ``env`` (applied after this block, below) keep
+        those at the harness's own ``{root}``-rooted paths rather than the delta's ``integration/state`` ones."""
+        version = ensure_pinned_version(self.binary_source)
         root = isolated.make_root(self.state)
         envmap = isolated.isolated_env(root)
         isolated.assert_scratch_in_effect(root, envmap)
@@ -305,13 +314,28 @@ class Harness:
             def fill(text: str) -> str:
                 return text.replace("{root}", str(root)).replace("{port}", str(port))
 
+            if real_launch:
+                from lib import opencode_launch
+
+                integration = Path(fill(str((env or {}).get("AGENT_OPENCODE_HOME", "{root}/opencode-home"))))
+                for path in (integration, opencode_launch.view_dir(integration),
+                            *(Path(p) for p in opencode_launch.xdg_roots(integration).values())):
+                    path.mkdir(parents=True, exist_ok=True)
+                delta = opencode_launch.env_delta(integration, version, environ=envmap)
+                delta.pop("OPENCODE_CONFIG_CONTENT", None)
+                envmap.update(delta)
+                config_path = opencode_launch.launch_config_file(integration)
+                config_path.parent.mkdir(parents=True, exist_ok=True)
+            else:
+                config_path = root / "opencode.json"
+
             scenario_path = stub_dir / "scenario.json"
             scenario_path.write_text("{}", encoding="utf-8")
             server, port = stub.start_stub(scenario_path)
             scenario_path.write_text(fill(json.dumps(scenario)), encoding="utf-8")
             server.stub_state.reload()
             merged = deep_merge(self.base_config(plugin=plugin), config or {})
-            (root / "opencode.json").write_text(fill(json.dumps(merged)), encoding="utf-8")
+            config_path.write_text(fill(json.dumps(merged)), encoding="utf-8")
             for rel, text in (files or {}).items():
                 target = root / rel
                 target.parent.mkdir(parents=True, exist_ok=True)
@@ -335,15 +359,15 @@ class Harness:
             config: dict | None = None, files: dict[str, str] | None = None,
             prompt: str = "go", cli: tuple[str, ...] = (), env: dict[str, str] | None = None,
             cwd: str = "", timeout: int = 120, model: str = "stub/m1", wait_for: tuple[str, ...] = (),
-            settle: float = 6.0, plugin: bool = True, stand_ins: bool = False,
+            settle: float = 6.0, plugin: bool = True, stand_ins: bool = False, real_launch: bool = False,
             tool_marker: str = "m-plugin-tool", signal_after: tuple[float, int] | None = None) -> Run:
         """One ``opencode run`` in a fresh root. ``{root}`` and ``{port}`` expand in the scenario,
         config, files, rules and env values. ``wait_for`` paths (relative to R) are awaited for up to
         ``settle`` seconds after the process exits (a background subagent may still be running).
         ``signal_after`` is (seconds, signal number): the signal goes to the process itself once the
-        seconds pass with the process still running."""
+        seconds pass with the process still running. ``real_launch``: see ``world``."""
         with self.world(scenario, rules=rules, config=config, files=files, env=env, plugin=plugin,
-                        stand_ins=stand_ins, tool_marker=tool_marker) as w:
+                        stand_ins=stand_ins, real_launch=real_launch, tool_marker=tool_marker) as w:
             argv = [w.binary, *CLI_BASE, "--model", model, *[w.fill(a) for a in cli], w.fill(prompt)]
             workdir = w.root / cwd if cwd else w.root
             workdir.mkdir(parents=True, exist_ok=True)

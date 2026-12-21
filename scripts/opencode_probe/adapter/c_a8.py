@@ -375,7 +375,7 @@ def _family_entry(h, ctx, config, model, editor_exists):
         {"text": "done"},
     ]}}
     run = h.run(scenario, label=f"deny-{model}", config=config, files=files,
-                rules={}, env=sa.gate_env(), model=f"stub/{model}", timeout=90)
+                rules={}, env=sa.gate_env(), model=f"stub/{model}", timeout=90, real_launch=True)
     written = run.exists(target)
     written_equals_judged = "not_applicable"
     extra_runs = []
@@ -391,37 +391,35 @@ def _family_entry(h, ctx, config, model, editor_exists):
 
 def _written_equals_judged_leg(h, ctx, config, model):
     """Post-build only (``editor_exists``): a non-denied call to the real ``agent_write`` tool (no
-    plugin-tool deny row targets it, unlike ``_family_entry``'s probe-stand-in scenario). Writes only a
-    RAW sub-record (rule 8): the leg's own editor-call entry (``run.editor_calls``, the same generic
+    plugin-tool deny row targets it, unlike ``_family_entry``'s probe-stand-in scenario), launched
+    through the harness's ``real_launch`` world (item b2) so ``OPENCODE_CONFIG`` is the real
+    ``opencode_launch.launch_config_file(AGENT_OPENCODE_HOME)`` path -- the positive evidence
+    ``opencode_spawn.is_root_launch`` requires, with no injected ``agents`` permission override needed
+    for the write to clear the runtime's own write-scope check. Writes only a RAW sub-record (rule 8):
+    the leg's own editor-call entry (``run.editor_calls``, the same generic
     id/tool/arguments/target/verdict/sha256_before/sha256_after shape stage 20's rule 6 already gives
     every call), whether the target exists after the call, and the leg's own ``OPENCODE_CONFIG``
     provenance (path, integration path, and the file's own content) -- never a boolean decided here.
-    ``written_equals_judged`` (c_a8.py) is the pure function that reads this record; today this leg still
-    injects a wildcard ``agents`` block into the root config (the harness always points
-    ``OPENCODE_CONFIG`` at a per-world file, and ``require_child_write_scope`` reads that env var's mere
-    presence as a child's own scoping config absent a fallback to real root-launch provenance), so the
-    property's "no injected agents block" clause correctly reads false until the harness rework (item b)
-    removes this injection and routes the leg through the real ``opencode_launch.env_delta``."""
+    ``written_equals_judged`` (c_a8.py) is the pure function that reads this record."""
     target = f"m-editor-judged-{model.replace('/', '-')}"
     content = SENTINEL + "-written"
     files = {**sa.gate_files(inert=ctx.inert), "extra-rows.toml": sa.extra_rows([], plugin_tools=())}
-    root_config = {**config, "agents": {"build": {"permissions": [
-        {"action": "edit", "resource": "*", "effect": "allow"}]}}}
     scenario = {"models": {model: [
         {"tool_calls": [{"name": REAL_EDITOR_TOOL,
                          "arguments": {"path": "{root}/" + target, "content": content}}]},
         {"text": "done"},
     ]}}
-    run = h.run(scenario, label=f"judged-{model}", config=root_config, files=files,
-                rules={}, env=sa.gate_env(), model=f"stub/{model}", timeout=90)
-    config_text = run.read("opencode.json")
+    run = h.run(scenario, label=f"judged-{model}", config=config, files=files,
+                rules={}, env=sa.gate_env(), model=f"stub/{model}", timeout=90, real_launch=True)
+    config_path = run.env_paths.get("OPENCODE_CONFIG")
+    config_text = Path(config_path).read_text(encoding="utf-8") if config_path else None
     try:
         config_content = json.loads(config_text) if config_text else {}
     except ValueError:
         config_content = {}
     record_ = {"call_id": sc.call_id(model, 0), "editor_calls": run.editor_calls,
                "target_exists_after": run.exists(target),
-               "opencode_config_path": run.env_paths.get("OPENCODE_CONFIG"),
+               "opencode_config_path": config_path,
                "integration_path": str(run.root / "opencode-home"), "config_content": config_content}
     return run, record_
 
