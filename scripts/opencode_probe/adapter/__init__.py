@@ -33,6 +33,7 @@ SUBJECT_FILES = [
     "scripts/lib/unguarded_sink_allowlist.py",
     "docs/operations/lexical-meaning-inventory.toml",
     "docs/operations/hook-unparsable-input-inventory.toml",
+    "scripts/hook-a8-patterns-marker.py",
     "scripts/hook-ask-answer-record.py",
     "scripts/hook-branch-backup.py",
     "scripts/hook-burn-rate-guard.py",
