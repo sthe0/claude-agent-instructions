@@ -150,7 +150,7 @@ def machine(tmp_path, monkeypatch):
 def _recording_rules(monkeypatch) -> "list[tuple[str, bool, object]]":
     """Replace the two rules a model judges by recorders of the flag each is given; a rule
     asked without a judge reports nothing, as the real one does."""
-    seen: list[tuple[str, bool]] = []
+    seen: list[tuple[str, bool, object]] = []
     for name in JUDGED_RULES:
         def rule(stage, judge_runner=None, judge_enabled=False, _name=name):
             seen.append((_name, bool(judge_enabled), judge_runner))
@@ -171,6 +171,15 @@ def _recording_check(monkeypatch, drv, order: "list[str] | None" = None) -> list
         return []
 
     monkeypatch.setattr(drv, "submission_violations", check, raising=False)
+    return calls
+
+
+def _recording_driver_check(monkeypatch, drv) -> "list[tuple]":
+    """Put a recording function in place of the driver's own function that runs the check. An
+    order draft never reaches it, and the recorder of the inner check cannot show that."""
+    calls: "list[tuple]" = []
+    monkeypatch.setattr(drv, "plan_submission_problems",
+                        lambda *args, **kwargs: calls.append(args), raising=False)
     return calls
 
 
@@ -201,7 +210,8 @@ def test_the_check_reports_for_the_violating_plan_the_violations_submit_plan_nam
     problems = directive.data.get("problems", [])
 
     assert not directive.ok
-    assert problems and all(problem in problems for problem in _violations_of(plan, store.load(SID)))
+    assert problems, "submit-plan reports nothing for the violating plan"
+    assert all(problem in problems for problem in _violations_of(plan, store.load(SID)))
 
 
 # --- (2) a refused start costs no act of the review cycle -----------------------
@@ -317,7 +327,8 @@ def test_preserved_case2_a_plan_submit_plan_accepts_is_reviewed(
 
 def test_preserved_case9_an_order_draft_is_reviewed_and_the_check_is_not_called(
         machine, monkeypatch, capsys, drv):
-    """Passes before and after the change: a draft's review is recorded with scope `order`."""
+    """Passes before and after the change: a draft's review is recorded with scope `order`, and
+    the driver's own function that runs the check is not called for the draft."""
     plan = _draft(machine, name="plan.toml")
     engine = DraftEngine([["unit:base"]])
     spawns: list[list[str]] = []
@@ -332,7 +343,7 @@ def test_preserved_case9_an_order_draft_is_reviewed_and_the_check_is_not_called(
     monkeypatch.setattr(drv, "reviewer_workdir", lambda session, cwd: (cwd, None), raising=False)
     monkeypatch.setattr(drv, "COST_LOG", machine / "costs.jsonl")
     monkeypatch.setenv("AGENTCTL_TOPO_UNITS_DIR", str(machine / "topo"))
-    calls = _recording_check(monkeypatch, drv)
+    calls = _recording_driver_check(monkeypatch, drv)
 
     rc = drv.main(["--session", SID, "--plan", str(plan)])
     capsys.readouterr()
