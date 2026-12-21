@@ -35,9 +35,12 @@ so a child cannot reach base mode.
 
 Output lines: TOPO-PAIR, TOPO-REFUSED, TOPO-CURRENT, TOPO-WAITING, TOPO-DRY,
 TOPO-HISTORY-UNAVAILABLE (the history verb failed; the pair is reviewed without it),
-TOPO-SUMMARY, COMPOSE. Exit codes: 0 composed pass (or scoped run whose pairs passed),
+TOPO-SUMMARY, COMPOSE. Before its first reviewer the driver runs the engine's submission
+check on a plan with stages (not on an order draft, never in a dry run) and refuses a plan
+that fails it. Exit codes: 0 composed pass (or scoped run whose pairs passed),
 1 blocked (a revise, stale, missing or waiting pair remains), 2 a TOPO-REFUSED occurred
-anywhere in the run or a usage error, 3 nothing to review (every pair already current).
+anywhere in the run, a usage error, a plan that fails the submission check or no working
+directory for a reviewer, 3 nothing to review (every pair already current).
 """
 from __future__ import annotations
 
@@ -61,11 +64,13 @@ SCRIPTS_DIR = Path(__file__).resolve().parent
 if str(SCRIPTS_DIR) not in sys.path:
     sys.path.insert(0, str(SCRIPTS_DIR))
 
-from agentctl import plan  # noqa: E402 - protocol tokens are read as plan.X at call time
+from agentctl import cli_common, plan  # noqa: E402 - protocol tokens are read as plan.X at call time
 from agentctl.config import Thresholds, parse_config_md  # noqa: E402
 from agentctl.cost import COST_LOG  # noqa: E402
 from agentctl.own_contour import OWN_SESSION_ENV  # noqa: E402
 from agentctl.render import build_site_prompt, topo_unit_refusal  # noqa: E402
+from agentctl.store import FileStateStore  # noqa: E402
+from agentctl.submission import submission_violations  # noqa: E402
 from lib import config_root, engine_session_binding, review_block  # noqa: E402
 
 SPAWNER = SCRIPTS_DIR / "spawn-specialist.py"
@@ -81,6 +86,7 @@ DRY_CHARS_RE = re.compile(r"^# stdin: <prompt (\d+) chars>", re.MULTILINE)
 DRY_VIEW_RE = re.compile(r"^TOPO-VIEW: \S+ files=(\S*)", re.MULTILINE)
 HISTORY_PLACEHOLDER = "pair-history.json"
 CEILING_HINT = "exits: split the pair's plan content or dispatch this pair by hand (user override)"
+SUBMISSION_REFUSAL = "the plan fails the engine's submission check"
 
 
 class TopoRefused(Exception):
@@ -225,6 +231,31 @@ def reviewer_workdir(session: "str | None", cwd: str) -> "tuple[str | None, str 
                 return directory, None
             refused.append(f"{directory}: {reason}" + (NOT_LAUNCHED if not launching else ""))
     return None, f"no working directory for a reviewer of session {session}: " + "; ".join(refused)
+
+
+def session_submission_terms(session: "str | None") -> "tuple[str | None, bool]":
+    """The session's weight class and whether its plans must mark how each condition is
+    secured, as submit-plan reads them for the same session. A session the store does not
+    hold gives no class and no requirement, so the check then refuses nothing for the
+    session's sake."""
+    state = FileStateStore().load(session) if session else None
+    if state is None:
+        return None, False
+    return state.weight_class, cli_common._conditions_securing_required(state)
+
+
+def plan_submission_problems(plan_path: str, session: "str | None") -> list[str]:
+    """The engine's submission check on the plan, as submit-plan runs it for `session` with
+    the two rules a model judges off, so that no judge runs before the reviewers. Nothing
+    for a plan that does not load: the spawner then answers for it."""
+    try:
+        doc = plan.load_plan(plan_path)
+    except (plan.PlanError, ValueError, OSError):
+        return []
+    weight_class, securing_required = session_submission_terms(session)
+    return submission_violations(
+        doc, session_weight_class=weight_class, judge_enabled=False,
+        conditions_securing_required=securing_required)
 
 
 def _spawner_module():
@@ -816,6 +847,13 @@ class Driver:
         if refusal is not None and not self.args.dry_run:
             print(f"error: {refusal}", file=sys.stderr)
             return 2
+        if not self.draft and not self.args.dry_run:
+            problems = plan_submission_problems(self.plan_path, self.workdir_session)
+            if problems:
+                print(f"error: {SUBMISSION_REFUSAL}", file=sys.stderr)
+                for problem in problems:
+                    print(f"  {problem}", file=sys.stderr)
+                return 2
         self.agreed = self.read_agreement()
         try:
             walk = self.read_walk()
