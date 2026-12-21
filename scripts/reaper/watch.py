@@ -173,7 +173,10 @@ def _report_rows(path: Path) -> "list[dict]":
         doc = json.loads(Path(path).read_text(encoding="utf-8"))
     except (OSError, ValueError):
         return []
-    return [row for row in doc.get("entries", []) if isinstance(row, dict)]
+    if not isinstance(doc, dict) or not isinstance(doc.get("entries", []), list):
+        return []
+    return [row for row in doc.get("entries", [])
+            if isinstance(row, dict) and isinstance(row.get("bytes", 0), (int, float))]
 
 
 def _human(size: float) -> str:

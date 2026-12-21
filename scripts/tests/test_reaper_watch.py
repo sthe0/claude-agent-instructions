@@ -325,6 +325,39 @@ def test_stale_report_is_said_in_the_byhand_part(world):
     assert "/hand" in byhand
 
 
+def test_a_report_that_is_not_an_object_gives_no_rows(world):
+    world.opt_in()
+    world.sent_due(NOW)
+    date = utc_date(NOW - 2 * DAY)
+    world.report_dir.mkdir(parents=True, exist_ok=True)
+    (world.report_dir / f"disk-usage-{date}.json").write_text("[1, 2]", encoding="utf-8")
+    launches: list = []
+
+    def record_launch(report_dir, state, now):
+        launches.append((report_dir, now))
+        return True
+
+    assert world.check(NOW, 5.0, launch_report=record_launch) is True
+    text = sent_text(world)
+    assert "older than one day" in text
+    assert "a new report run is started" in text
+    assert launches == [(world.report_dir, NOW)]
+    assert "last_error" not in world.read_state()
+
+
+def test_a_row_whose_bytes_is_not_a_number_is_skipped(world):
+    world.opt_in()
+    world.sent_due(NOW)
+    world.report(utc_date(NOW), [
+        {"bytes": "123", "label": "bad", "path": "/bad", "reaper_status": "none"},
+        {"bytes": 10 ** 9, "label": "logs", "path": "/good", "reaper_status": "none"},
+    ])
+    world.check(NOW, 5.0)
+    text = sent_text(world)
+    assert "/good" in text
+    assert "/bad" not in text
+
+
 def test_the_message_carries_the_four_labels(world):
     world.opt_in()
     world.sent_due(NOW)
@@ -354,7 +387,7 @@ def test_imports_are_standard_library_and_package_modules():
 # ── wiring into the pressure pass ──────────────────────────────────────────
 
 def run_pass(env: PressureEnv, fakes, *, now=NOW, dry_run=False, only=None, force=False,
-             threshold=THRESHOLD, threshold_source="config"):
+             threshold=THRESHOLD, threshold_source="config", param_sources=None):
     """A pass through the real ``execute_pressure``: every fake gets a fresh pressure stamp, so
     it reads below the threshold but stays in cooldown — the watch runs on the readings while
     no reaper executes and no pressure row is written."""
@@ -363,7 +396,8 @@ def run_pass(env: PressureEnv, fakes, *, now=NOW, dry_run=False, only=None, forc
     for f in fakes:
         (env.stamps / f"{f.name}.pressure.stamp").write_text(str(now), encoding="utf-8")
     runner.execute_pressure(
-        [f.reaper for f in fakes], env.ctx(dry_run=dry_run, now=now),
+        [f.reaper for f in fakes],
+        env.ctx(dry_run=dry_run, now=now, param_sources=param_sources or {}),
         threshold=threshold, stamps=env.stamps, log_path=env.log,
         pressure_log=env.pressure_log, out=out, err=err, clock=lambda: now, only=only,
         force=force, threshold_source=threshold_source,
@@ -451,6 +485,17 @@ def test_only_pass_leaves_the_watch_off(env):
     assert state_path.exists()
     state_path.unlink()
     run_pass(env, [a], only="ghost")
+    assert not state_path.exists()
+
+
+def test_cli_parameter_pass_leaves_the_watch_off(env):
+    state_path = enable_watch(env)
+    a = pressured_fake("a", [], env.tmp)
+    env.free[str(env.tmp)] = 5.0
+    run_pass(env, [a])
+    assert state_path.exists()
+    state_path.unlink()
+    run_pass(env, [a], param_sources={"a": {"keep-hours": "cli"}})
     assert not state_path.exists()
 
 
