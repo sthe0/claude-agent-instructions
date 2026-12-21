@@ -71,7 +71,8 @@ claude-recover() { python3 "$_LAUNCHERS_SCRIPTS_DIR/claude-recover.py" "$@"; }
 # loop defines no extra commands and only claude-task is available.
 for _lp in $(_auth_list_ns claude); do
   [[ "$_lp" == "default" ]] && continue
+  # A shell function has no executable of its own for the snapshotter to identify.
   # shellcheck disable=SC2064
-  eval "claude-${_lp}() { _dispatch_agent claude '${_lp}' \"\$@\"; }"
+  eval "claude-${_lp}() { CLAUDE_RECOVER_LAUNCHER='claude-${_lp}' _dispatch_agent claude '${_lp}' \"\$@\"; }"
 done
 unset _lp
