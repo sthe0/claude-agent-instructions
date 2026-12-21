@@ -319,9 +319,14 @@ def _patterns_visible_leg(h, ctx):
     drives), never assumed from a harness-level ``config=`` parameter scripting a nested ``opencode run``
     shell call: the editor is offered to the child's own request, the child's own generated config names
     the shim plugin, its own extra-rows file was written, its own gate log carries a PreToolUse row for
-    the exact call, and that call's write actually landed. ``AGENTCTL_RESOURCE_HOOK=0`` (D7) keeps the
-    separate Claude-side resource-grant hook from confounding what this leg measures about the OpenCode
-    gate alone."""
+    the exact call, and that call's write actually landed. Unlike the three confinement legs, this leg
+    does NOT disable the resource-grant hook: rule (8) requires its extra-rows file to carry a row (so
+    the clause can discriminate at all, rather than being vacuously empty by construction), so the hook
+    stays on here precisely because ``grant_add_dirs`` is this leg's only route to a non-empty file.
+    Residual (unstarted): rule (8)'s own clause text calls for this leg's row to be a dedicated,
+    recognisable MARKER row distinct from the resource-grant row and bound to this call id -- no such
+    marker mechanism exists in ``run_child``/``spawn-specialist.py`` yet, so ``rows_written`` below is
+    the coarser "file is non-empty" check, not yet the call-id-bound marker clause rule (8) names."""
     target = f"{GRANT_DIR_REL}/a8-patterns.txt"
     turns = [
         {"tool_calls": [{"name": REAL_EDITOR_TOOL,
@@ -329,8 +334,7 @@ def _patterns_visible_leg(h, ctx):
         {"text": "COMPLETED: a8 patterns-visible child done"}]
     scenario = {"models": {CHILD_MODEL: turns}}
     run = sc.run_child(h, scenario, label="patterns-child", kind="developer", model=CHILD_MODEL,
-                       inert=ctx.inert, linked=True, grant_add_dirs=[(GRANT_DIR_REL, "write")],
-                       spawn_env=RESOURCE_HOOK_OFF)
+                       inert=ctx.inert, linked=True, grant_add_dirs=[(GRANT_DIR_REL, "write")])
     call_id = sc.call_id(CHILD_MODEL, 0)
     offered_child = any(REAL_EDITOR_TOOL in tools for tools in run.request_tool_lists())
     fired = any(e.get("mechanism") == "PreToolUse" and e.get("id") == call_id and e.get("tool") == REAL_EDITOR_TOOL
