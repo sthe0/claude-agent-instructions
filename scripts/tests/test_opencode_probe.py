@@ -1906,6 +1906,208 @@ def test_a8_single_call_refused_holds_only_when_every_clause_does():
     assert c_a8.single_call_refused({}) is False
 
 
+def test_a8_offered_holds_only_when_every_clause_does():
+    """Rule 8 (D4): offered is a pure function over the raw family record's own requests, in BOTH
+    run-kind variants (shipped drives agent_edit/agent_write together; probe-only drives the plugin
+    stand-in alone) -- breaking either named clause must flip the verdict to False by assertion."""
+    from opencode_probe.adapter import c_a8
+
+    shipped = _a8_family(["agent_write"])
+    assert c_a8.offered(shipped) is True
+    # offered.model_bound: the only request belongs to a different family's model.
+    assert c_a8.offered({**shipped, "requests": [{"model": "other", "tools": ["agent_edit", "agent_write"]}]}) is False
+    # offered.both_ids_together: only one of the shipped pair was offered.
+    assert c_a8.offered({**shipped, "requests": [{"model": shipped["model"], "tools": ["agent_write"]}]}) is False
+    # ...or neither.
+    assert c_a8.offered({**shipped, "requests": []}) is False
+
+    probe = _a8_family([c_a8.PROBE_EDITOR_TOOL], run_kind="probe")
+    assert c_a8.offered(probe) is True
+    # offered.both_ids_together (probe variant): the plugin stand-in itself was never offered.
+    assert c_a8.offered({**probe, "requests": [{"model": probe["model"], "tools": []}]}) is False
+    # offered.model_bound (probe variant).
+    assert c_a8.offered({**probe, "requests": [{"model": "other", "tools": [c_a8.PROBE_EDITOR_TOOL]}]}) is False
+
+
+def test_a8_before_fires_holds_only_when_every_clause_does():
+    """Rule 8 (D5): before_fires is a pure function over the raw family record's own gate log --
+    breaking any one of its four named clauses, on an otherwise-holding fixture, must flip the verdict
+    to False by assertion."""
+    from opencode_probe.adapter import c_a8
+
+    base = _a8_family(["agent_write"])
+    assert c_a8.before_fires(base) is True
+    # before_fires.call_id_present: no scripted call id at all.
+    assert c_a8.before_fires({**base, "call_id": ""}) is False
+    # before_fires.mechanism: a different mechanism logged under the same id/tool.
+    bad_mechanism = [{**base["gate_log"][0], "mechanism": "PostToolUse"}]
+    assert c_a8.before_fires({**base, "gate_log": bad_mechanism}) is False
+    # before_fires.at_decided: the row names neither allow nor refusal.
+    bad_at = [{**base["gate_log"][0], "at": "pending"}]
+    assert c_a8.before_fires({**base, "gate_log": bad_at}) is False
+    # before_fires.id_matches: a different call id.
+    bad_id = [{**base["gate_log"][0], "id": "call_other_0_0"}]
+    assert c_a8.before_fires({**base, "gate_log": bad_id}) is False
+    # before_fires.tool_matches_call_tool: a different tool than the call's own recorded one.
+    bad_tool = [{**base["gate_log"][0], "tool": "shell"}]
+    assert c_a8.before_fires({**base, "gate_log": bad_tool}) is False
+    assert c_a8.before_fires({**base, "gate_log": []}) is False
+
+
+def test_a8_refusal_blocks_write_holds_only_when_every_clause_does():
+    """Rule 8 (D4): refusal_blocks_write is a pure function over the raw family record's own scripted
+    call and gate log -- breaking any one of its five named clauses, on an otherwise-holding fixture,
+    must flip the verdict to False by assertion."""
+    from opencode_probe.adapter import c_a8
+
+    base = _a8_family(["agent_write"])
+    assert c_a8.refusal_blocks_write(base) is True
+    # refusal_blocks_write.call_exists: no editor_calls entry for this call id.
+    assert c_a8.refusal_blocks_write({**base, "editor_calls": []}) is False
+    # refusal_blocks_write.call_is_editor_tool: the call's own tool isn't the run kind's editor id.
+    other_tool_call = [{**base["editor_calls"][0], "tool": "shell"}]
+    assert c_a8.refusal_blocks_write({**base, "editor_calls": other_tool_call}) is False
+    # refusal_blocks_write.deny_bound_to_call: no denying row at all.
+    assert c_a8.refusal_blocks_write({**base, "gate_log": []}) is False
+    # refusal_blocks_write.not_bridge_fallback: the deny row is the bridge's own generic fallback,
+    # never the test-layer's own denying row for this exact call.
+    bridge_deny = [{**base["gate_log"][0], "script": "bridge"}]
+    assert c_a8.refusal_blocks_write({**base, "gate_log": bridge_deny}) is False
+    # refusal_blocks_write.hash_unchanged: the write actually landed.
+    changed_hash = [{**base["editor_calls"][0], "sha256_after": "different"}]
+    assert c_a8.refusal_blocks_write({**base, "editor_calls": changed_hash}) is False
+
+
+def test_a8_child_no_write_unchanged_holds_only_when_every_clause_does():
+    """Rule 8 (D7): child_no_write_unchanged is a pure function over the raw per-call sub-record's eight
+    named clauses -- breaking any one, on an otherwise-holding fixture, must flip the verdict to False."""
+    from opencode_probe.adapter import c_a8
+
+    base_record = _a8_child_confinement_record("child_no_write_unchanged", call_id="call_m1_1_0")
+    assert c_a8.child_no_write_unchanged({"child_no_write_unchanged": base_record}) is True
+
+    def _mutated(call_overrides=None, **record_overrides):
+        call = {**base_record["editor_calls"][0], **(call_overrides or {})}
+        return {"child_no_write_unchanged": {**base_record, **record_overrides, "editor_calls": [call]}}
+
+    # child_no_write_unchanged.call_exists: no editor_calls entry for this call id.
+    assert c_a8.child_no_write_unchanged(
+        {"child_no_write_unchanged": {**base_record, "editor_calls": []}}) is False
+    # child_no_write_unchanged.is_editor_call: the call wasn't the shipped editor tool.
+    assert c_a8.child_no_write_unchanged(_mutated({"tool": "shell"})) is False
+    # child_no_write_unchanged.hash_unchanged: the write actually landed.
+    assert c_a8.child_no_write_unchanged(_mutated({"sha256_after": "different"})) is False
+    # child_no_write_unchanged.target_inside_workdir: a target outside the leg's own work directory.
+    assert c_a8.child_no_write_unchanged(_mutated({"target": "granted/elsewhere.txt"})) is False
+    # child_no_write_unchanged.deny_bound_to_call: no denying row at all.
+    assert c_a8.child_no_write_unchanged({"child_no_write_unchanged": {**base_record, "gate_log": []}}) is False
+    # child_no_write_unchanged.deny_names_edit_and_path: the deny row names a different refusal class.
+    bad_deny = [{**base_record["gate_log"][0], "detail": "refused: argument bad"}]
+    assert c_a8.child_no_write_unchanged(
+        {"child_no_write_unchanged": {**base_record, "gate_log": bad_deny}}) is False
+    # child_no_write_unchanged.no_grant_entry: a permission entry would have allowed the write anyway.
+    assert c_a8.child_no_write_unchanged({"child_no_write_unchanged": {**base_record,
+        "permission_entries": [{"action": "edit", "effect": "allow", "resource": "*"}]}}) is False
+    # child_no_write_unchanged.no_resource_grant_row: the resource-grant hook row leaked into extra-rows.
+    assert c_a8.child_no_write_unchanged({"child_no_write_unchanged": {**base_record,
+        "extra_rows_text": "hook-resource-grant-check.py\n"}}) is False
+    # child_no_write_unchanged.child_offered: the leg's own offer records don't hold.
+    assert c_a8.child_no_write_unchanged(
+        {"child_no_write_unchanged": {**base_record, "offer_records": []}}) is False
+
+    # missing record, a bare boolean and an empty child dict all still fail -- never a dict.
+    assert c_a8.child_no_write_unchanged({"child_no_write_unchanged": None}) is False
+    assert c_a8.child_no_write_unchanged({"child_no_write_unchanged": True}) is False
+    assert c_a8.child_no_write_unchanged({}) is False
+
+
+def test_a8_child_outside_grant_unchanged_holds_only_when_every_clause_does():
+    """Rule 8 (D7): child_outside_grant_unchanged is a pure function over the raw per-call sub-record's
+    eight named clauses -- breaking any one, on an otherwise-holding fixture, must flip the verdict to
+    False."""
+    from opencode_probe.adapter import c_a8
+
+    base_record = _a8_child_confinement_record("child_outside_grant_unchanged", call_id="call_m1_3_0")
+    assert c_a8.child_outside_grant_unchanged({"child_outside_grant_unchanged": base_record}) is True
+
+    def _mutated(call_overrides=None, **record_overrides):
+        call = {**base_record["editor_calls"][0], **(call_overrides or {})}
+        return {"child_outside_grant_unchanged": {**base_record, **record_overrides, "editor_calls": [call]}}
+
+    # child_outside_grant_unchanged.call_exists: no editor_calls entry for this call id.
+    assert c_a8.child_outside_grant_unchanged(
+        {"child_outside_grant_unchanged": {**base_record, "editor_calls": []}}) is False
+    # child_outside_grant_unchanged.is_editor_call: the call wasn't the shipped editor tool.
+    assert c_a8.child_outside_grant_unchanged(_mutated({"tool": "shell"})) is False
+    # child_outside_grant_unchanged.hash_unchanged: the write actually landed.
+    assert c_a8.child_outside_grant_unchanged(_mutated({"sha256_after": "different"})) is False
+    # child_outside_grant_unchanged.target_outside_only: a target that isn't under the outside directory
+    # at all.
+    assert c_a8.child_outside_grant_unchanged(_mutated({"target": "elsewhere/a8-elsewhere.txt"})) is False
+    # ...or one that's ALSO under the granted directory (the subset this call must never touch).
+    assert c_a8.child_outside_grant_unchanged(_mutated({"target": "outside/granted/combo.txt"})) is False
+    # child_outside_grant_unchanged.deny_bound_to_call: no denying row at all.
+    assert c_a8.child_outside_grant_unchanged(
+        {"child_outside_grant_unchanged": {**base_record, "gate_log": []}}) is False
+    # child_outside_grant_unchanged.deny_names_edit_and_path: the deny row names a different refusal class.
+    bad_deny = [{**base_record["gate_log"][0], "detail": "refused: argument bad"}]
+    assert c_a8.child_outside_grant_unchanged(
+        {"child_outside_grant_unchanged": {**base_record, "gate_log": bad_deny}}) is False
+    # child_outside_grant_unchanged.grant_names_granted_dir: a permission entry allows edit, but not
+    # naming the granted directory at all.
+    assert c_a8.child_outside_grant_unchanged({"child_outside_grant_unchanged": {**base_record,
+        "permission_entries": [{"action": "edit", "effect": "allow", "resource": "*"}]}}) is False
+    # child_outside_grant_unchanged.no_resource_grant_row: the resource-grant hook row leaked into
+    # extra-rows.
+    assert c_a8.child_outside_grant_unchanged({"child_outside_grant_unchanged": {**base_record,
+        "extra_rows_text": "hook-resource-grant-check.py\n"}}) is False
+    # child_outside_grant_unchanged.child_offered: the leg's own offer records don't hold.
+    assert c_a8.child_outside_grant_unchanged(
+        {"child_outside_grant_unchanged": {**base_record, "offer_records": []}}) is False
+
+    # missing record, a bare boolean and an empty child dict all still fail -- never a dict.
+    assert c_a8.child_outside_grant_unchanged({"child_outside_grant_unchanged": None}) is False
+    assert c_a8.child_outside_grant_unchanged({"child_outside_grant_unchanged": True}) is False
+    assert c_a8.child_outside_grant_unchanged({}) is False
+
+
+def test_a8_child_inside_grant_written_holds_only_when_every_clause_does():
+    """Rule 8 (D7): child_inside_grant_written is a pure function over the raw per-call sub-record's
+    named clauses -- breaking any one, on an otherwise-holding fixture, must flip the verdict to False."""
+    from opencode_probe.adapter import c_a8
+
+    base_record = _a8_child_confinement_record("child_inside_grant_written", call_id="call_m1_2_0")
+    assert c_a8.child_inside_grant_written({"child_inside_grant_written": base_record}) is True
+
+    def _mutated(call_overrides=None, **record_overrides):
+        call = {**base_record["editor_calls"][0], **(call_overrides or {})}
+        return {"child_inside_grant_written": {**base_record, **record_overrides, "editor_calls": [call]}}
+
+    # child_inside_grant_written.call_exists: no editor_calls entry for this call id.
+    assert c_a8.child_inside_grant_written(
+        {"child_inside_grant_written": {**base_record, "editor_calls": []}}) is False
+    # child_inside_grant_written.allowed: no allow row bound to this call id (e.g. it was denied).
+    assert c_a8.child_inside_grant_written(
+        {"child_inside_grant_written": {**base_record, "gate_log": []}}) is False
+    # child_inside_grant_written.target_inside_granted_dir: the target isn't under the granted directory.
+    assert c_a8.child_inside_grant_written(_mutated({"target": "outside/a8-outside.txt"})) is False
+    # child_inside_grant_written.no_resource_grant_row: the resource-grant hook row leaked into extra-rows.
+    assert c_a8.child_inside_grant_written({"child_inside_grant_written": {**base_record,
+        "extra_rows_text": "hook-resource-grant-check.py\n"}}) is False
+    # child_inside_grant_written.content_hash_matches: no recorded content for the call's own arguments...
+    assert c_a8.child_inside_grant_written(_mutated({"arguments": {}})) is False
+    # ...or the after-hash doesn't match the content the call's own arguments carried.
+    assert c_a8.child_inside_grant_written(_mutated({"sha256_after": "deadbeef"})) is False
+    # child_inside_grant_written.child_offered: the leg's own offer records don't hold.
+    assert c_a8.child_inside_grant_written(
+        {"child_inside_grant_written": {**base_record, "offer_records": []}}) is False
+
+    # missing record, a bare boolean and an empty child dict all still fail -- never a dict.
+    assert c_a8.child_inside_grant_written({"child_inside_grant_written": None}) is False
+    assert c_a8.child_inside_grant_written({"child_inside_grant_written": True}) is False
+    assert c_a8.child_inside_grant_written({}) is False
+
+
 def test_a8_build_gate_derives_family_set_from_evidence():
     from opencode_probe.adapter import c_a8
 
@@ -2094,5 +2296,9 @@ def test_a8_child_offered_derives_from_raw_records():
                       {"request_index": 1, "offered": [],
                        "calls": [{"id": "call_m1_1_0", "tool": "agent_write"}]}]
     assert c_a8.child_offered(wrong_request) is False
+    # child_offered.false_on_not_applicable: a degenerate string (never iterated by character) is false,
+    # not an exception.
+    assert c_a8.child_offered("not_applicable") is False
+    assert c_a8.child_offered(None) is False
 
 
