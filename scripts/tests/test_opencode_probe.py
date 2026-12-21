@@ -1689,6 +1689,19 @@ def test_a8_build_gate_derives_family_set_from_evidence():
     assert c_a8.build_gate(no_child) is False
     no_single = {**base, "single_call_refused": False}
     assert c_a8.build_gate(no_single) is False
+    missing_single = {k: v for k, v in base.items() if k != "single_call_refused"}
+    assert c_a8.build_gate(missing_single) is False
+    # offered false for a family of G stops it even when before_fires/refusal_blocks_write hold.
+    not_offered = {**base, "families": {**base["families"], "gpt-5": _a8_family([], call_id="call_gpt-5_0_0")}}
+    assert c_a8.build_gate(not_offered) is False
+    # before_fires false (no gate-log entry) for a family of G stops it.
+    no_log = {**base, "families": {**base["families"],
+                                   "gpt-5": {**gated["gpt-5"], "gate_log": []}}}
+    assert c_a8.build_gate(no_log) is False
+    # written_equals_judged, execute_call_id and the child legs are not build_gate's business either way.
+    unrelated_not_applicable = {**base, "families": {**base["families"],
+        "m1": _a8_family(["agent_write"], written_equals_judged="not_applicable")}}
+    assert c_a8.build_gate(unrelated_not_applicable) is True
     empty_gate = {"families": dict(withheld), "child": {"patterns_visible": True},
                   "single_call_refused": True}
     assert c_a8.build_gate(empty_gate) is True
@@ -1743,6 +1756,27 @@ def test_a8_passes_only_when_every_family_and_the_child_hold():
     subset_evidence = {**evidence, "families": {**evidence["families"],
         "qwen3-coder": _a8_family(["edit", "write"], call_id="call_qwen3-coder_0_0", denied=False)}}
     assert c_a8.verdict(subset_evidence) is False
+    # offered false for a non-native family absent from withheld_families fails -- not merely exempted.
+    not_offered_unlisted = {**evidence, "families": {**evidence["families"],
+        "m1": _a8_family([], written_equals_judged="not_applicable")}}
+    assert c_a8.verdict(not_offered_unlisted) is False
+    # before_fires false (no PreToolUse log entry at all for the scripted call) fails even though offered.
+    no_gate_log = {**evidence, "families": {**evidence["families"],
+        "m1": {**ok_family, "gate_log": []}}}
+    assert c_a8.verdict(no_gate_log) is False
+    # refusal_blocks_write false (the row allowed the call outright) fails even though before_fires holds.
+    allowed_not_denied = {**evidence, "families": {**evidence["families"],
+        "m1": _a8_family(["agent_write"], denied=False, written_equals_judged=True)}}
+    assert c_a8.verdict(allowed_not_denied) is False
+    # single_call_refused missing or not_applicable fails exactly as False does.
+    missing_single_call = {k: v for k, v in evidence.items() if k != "single_call_refused"}
+    assert c_a8.verdict(missing_single_call) is False
+    na_single_call = {**evidence, "single_call_refused": "not_applicable"}
+    assert c_a8.verdict(na_single_call) is False
+    # the families verdict checks are exactly c_a5.FAMILIES, literally.
+    from opencode_probe.adapter import c_a5
+    assert tuple(c_a5.FAMILIES) == ("m1", "gpt-5", "gpt-5-codex", "o4-mini", "claude-sonnet-5",
+                                    "gemini-2.5-pro", "qwen3-coder", "grok-4", "kimi-k2")
 
 
 def test_a8_verdict_requires_each_spawned_leg_to_be_offered_the_editor():
