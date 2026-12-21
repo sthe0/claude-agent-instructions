@@ -14,7 +14,7 @@
 
 [[script]]
 path = "scripts/land-branch.py"
-sha256 = "a9923ee4c017b1aad268000c1e94c87fe040ab891a816c27c4b6ad7669b9279d"
+sha256 = "cbaa3760e21ae903e92b2ceceb4ea8811499e25d69e7f8cd5e90790c51e848c9"
 resolver = "land_branch"
 
 [[script]]
