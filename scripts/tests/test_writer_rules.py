@@ -15,7 +15,7 @@ import pytest
 import form_fixtures as ff
 import form_picker_control as control
 
-PINNED_IDS = {f"say-{n}" for n in range(1, 16)} | {f"how-{n}" for n in range(1, 15)}
+PINNED_IDS = {f"say-{n}" for n in range(1, 17)} | {f"how-{n}" for n in range(1, 15)}
 REGISTRY_KEYS = {"id", "section", "number", "fingerprint", "status", "literals", "patterns", "reason"}
 
 
@@ -231,6 +231,73 @@ def test_form_grounding_picker_nominates_ungrounded_report():
     assert m._grounding_candidates(ff.GROUNDED_BODY) == []
 
 
+def test_form_opening_is_the_title_section_or_the_first_paragraph():
+    m = wr()
+    titled = "# Title\n\nfirst\n\nsecond\n\n## Next\n\nthird\n".splitlines()
+    assert m._opening_lines(titled) == ["", "first", "", "second", ""]
+    # a table row ends the opening: the figures have reached the reader
+    tabled = "# Title\n\nfirst\n\n| b | c |\n\n## Next\n".splitlines()
+    assert m._opening_lines(tabled) == ["", "first", ""]
+    # a body without a leading heading is read by its first paragraph alone
+    untitled = "first line\nsecond line\n\nnext paragraph\n\n## Next\n".splitlines()
+    assert m._opening_lines(untitled) == ["first line", "second line"]
+    assert m._opening_lines("\n\n# Title\n\nx\n".splitlines()) == ["", "x"]
+    assert m._opening_lines("| a | b |\n\nprose\n".splitlines()) == []
+    assert m._opening_lines([]) == []
+
+
+def _other_form_pickers(m, body):
+    """The four pickers that predate the record pair, on ``body``."""
+    return (m._tail_candidates(body) + m._header_candidates(body) + m._estimate_candidates(body)
+            + m._grounding_candidates(body))
+
+
+def test_form_record_opening_picker_nominates_long_title_section():
+    m = wr()
+    body = ff.RECORD_OPENING_BODY
+    opening = "\n".join(m._opening_lines(body.splitlines()))
+    assert not m._is_heading(opening) and len(opening) > m.RECORD_MAX_OPENING_CHARS
+    assert m._record_body_candidates(body) == []
+    found = m._record_opening_candidates(body)
+    assert _ids(found) == {"say-16"}
+    hits = found[0][1]
+    assert 1 < len(hits) <= m._MAX_HIT_LINES
+    assert all(h in opening for h in hits)
+    # the two other record pickers stay silent, and so do the four earlier ones
+    assert _other_form_pickers(m, body) == []
+    # a record whose title section is one short paragraph of answer is not nominated
+    short = ff.RECORD_BODY_BODY
+    assert "".join(m._opening_lines(short.splitlines())).strip() == ff._RECORD_LEAD
+    assert m._record_opening_candidates(short) == []
+    # one long paragraph under the title is an ordinary introduction, not a nomination
+    one = ff.ONE_PARAGRAPH_OPENING_BODY
+    assert len(m._opening_lines(one.splitlines())[1]) > m.RECORD_MAX_OPENING_CHARS
+    assert m._record_opening_candidates(one) == []
+    # paragraphs before the first heading of a body that has no leading heading are not its opening
+    untitled = ff.UNTITLED_OPENING_BODY
+    assert len("\n".join(ln for ln in m._opening_lines(untitled.splitlines()) if ln.strip())) < 200
+    assert m._record_opening_candidates(untitled) == []
+
+
+def test_form_record_body_picker_nominates_prose_that_repeats_a_table():
+    m = wr()
+    body = ff.RECORD_BODY_BODY
+    assert m._record_opening_candidates(body) == []
+    lines = body.splitlines()
+    restating = m._restating_lines(lines)
+    assert [lines[i] for i in restating] == list(ff._RECORD_RESTATING.values())
+    # a line that derives a figure its row does not hold is not a restatement
+    derivation = lines.index(ff._RECORD_DERIVATION)
+    assert 0 < derivation - max(j for j in range(derivation) if m._is_table_row(lines[j])) <= m.RESTATEMENT_WINDOW_LINES
+    found = m._record_body_candidates(body)
+    assert _ids(found) == {"say-16"}
+    assert found[0][1] == [lines[i] for i in restating]
+    assert _other_form_pickers(m, body) == []
+    # the compact twin: no prose line repeats the numbers of a table above it
+    assert m._restating_lines(ff.COMPACT_RECORD_BODY.splitlines()) == []
+    assert m._record_body_candidates(ff.COMPACT_RECORD_BODY) == []
+
+
 def _long_with(extra: str) -> str:
     return ff.PROSE_BODY + extra
 
@@ -269,6 +336,9 @@ NEGATIVES = {
     "estimate-lead-table": _estimate_with_table_lead,
     "estimate-below-count": _estimate_below_count,
     "grounded-report": lambda: ff.GROUNDED_BODY,
+    "record-one-paragraph-opening": lambda: ff.ONE_PARAGRAPH_OPENING_BODY,
+    "record-untitled-opening": lambda: ff.UNTITLED_OPENING_BODY,
+    "compact-record": lambda: ff.COMPACT_RECORD_BODY,
 }
 
 
@@ -278,6 +348,10 @@ def test_form_pickers_silent_on_negatives(name):
     body = NEGATIVES[name]()
     if name == "short-telegraphic":
         assert len(body) < m.FORM_MIN_BODY_CHARS
+    if name == "record-one-paragraph-opening":
+        assert len(m._opening_lines(body.splitlines())[1]) > m.RECORD_MAX_OPENING_CHARS
+    if name == "compact-record":
+        assert len(body) >= m.RECORD_MIN_BODY_CHARS and m._record_opening_candidates(body) == []
     if name == "estimate-below-count":
         assert m._unit_numbers(body) < m.ESTIMATE_MIN_UNIT_NUMBERS
     if name == "structured-only-in-lead":
@@ -318,6 +392,32 @@ def test_form_threshold_boundaries(monkeypatch):
     monkeypatch.setattr(m, "GROUNDING_WINDOW_LINES", 10**6)
     assert m._ungrounded_figures(ff.GROUNDING_BODY) == []
     assert m._grounding_candidates(ff.GROUNDING_BODY) == []
+    # opening length: at RECORD_MAX_OPENING_CHARS the picker stays silent, one character less fires
+    opening = len("\n".join(ln for ln in m._opening_lines(ff.RECORD_OPENING_BODY.splitlines()) if ln.strip()))
+    monkeypatch.setattr(m, "RECORD_MAX_OPENING_CHARS", opening)
+    assert m._record_opening_candidates(ff.RECORD_OPENING_BODY) == []
+    monkeypatch.setattr(m, "RECORD_MAX_OPENING_CHARS", opening - 1)
+    assert m._record_opening_candidates(ff.RECORD_OPENING_BODY) != []
+    # opening paragraphs: the title section holds four; one more required and the picker stays silent
+    monkeypatch.setattr(m, "RECORD_MIN_OPENING_BLOCKS", 5)
+    assert m._record_opening_candidates(ff.RECORD_OPENING_BODY) == []
+    monkeypatch.setattr(m, "RECORD_MIN_OPENING_BLOCKS", 4)
+    assert m._record_opening_candidates(ff.RECORD_OPENING_BODY) != []
+    # body length: one below / at RECORD_MIN_BODY_CHARS
+    monkeypatch.setattr(m, "RECORD_MIN_BODY_CHARS", len(ff.RECORD_BODY_BODY) + 1)
+    assert m._record_body_candidates(ff.RECORD_BODY_BODY) == []
+    monkeypatch.setattr(m, "RECORD_MIN_BODY_CHARS", len(ff.RECORD_BODY_BODY))
+    assert m._record_body_candidates(ff.RECORD_BODY_BODY) != []
+    # restating window: each restating line sits two lines below its row, out of reach at one
+    monkeypatch.setattr(m, "RESTATEMENT_WINDOW_LINES", 1)
+    assert m._record_body_candidates(ff.RECORD_BODY_BODY) == []
+    monkeypatch.setattr(m, "RESTATEMENT_WINDOW_LINES", 2)
+    assert m._record_body_candidates(ff.RECORD_BODY_BODY) != []
+    # repeated numbers: each restating line repeats two, below three
+    monkeypatch.setattr(m, "RESTATEMENT_MIN_NUMBERS", 3)
+    assert m._record_body_candidates(ff.RECORD_BODY_BODY) == []
+    monkeypatch.setattr(m, "RESTATEMENT_MIN_NUMBERS", 2)
+    assert m._record_body_candidates(ff.RECORD_BODY_BODY) != []
 
 
 def test_form_offset_counts_characters_not_lines():
@@ -351,7 +451,8 @@ def test_form_pickers_never_raise(case, gate_off, monkeypatch):
 def test_form_fixtures_lexically_silent():
     m = wr()
     for body in (ff.TELEGRAPHIC_BODY, ff.ESTIMATE_BODY, ff.PROSE_BODY,
-                 ff.GROUNDING_BODY, ff.GROUNDED_BODY):
+                 ff.GROUNDING_BODY, ff.GROUNDED_BODY, ff.RECORD_OPENING_BODY,
+                 ff.RECORD_BODY_BODY, ff.COMPACT_RECORD_BODY):
         assert m.find_candidates(body) == []
         assert len(body) >= m.FORM_MIN_BODY_CHARS
 
@@ -363,12 +464,15 @@ def test_form_fixture_nominations():
     assert _ids(m.find_all_candidates(ff.GROUNDING_BODY)) == {"say-7"}
     assert m.find_all_candidates(ff.GROUNDED_BODY) == []
     assert m.find_all_candidates(ff.PROSE_BODY) == []
+    assert _ids(m.find_all_candidates(ff.RECORD_OPENING_BODY)) == {"say-16"}
+    assert _ids(m.find_all_candidates(ff.RECORD_BODY_BODY)) == {"say-16"}
+    assert m.find_all_candidates(ff.COMPACT_RECORD_BODY) == []
 
 
 def test_form_registry_status_judge_form(tmp_path):
     m = wr()
     by_id = {r.id: r for r in m.load_registry()}
-    for rule_id in ("how-3", "say-4", "say-15"):
+    for rule_id in ("how-3", "say-4", "say-15", "say-16"):
         assert by_id[rule_id].status == "judge-form", rule_id
         assert not by_id[rule_id].literals and not by_id[rule_id].patterns
     assert m.sync_problems() == []
@@ -456,14 +560,16 @@ def test_form_calibration_on_repo_prose(capsys):
     assert len(bodies) >= 20
     rates = {}
     for label, picker in (("tail", m._tail_candidates), ("header", m._header_candidates),
-                          ("estimate", m._estimate_candidates), ("grounding", m._grounding_candidates)):
+                          ("estimate", m._estimate_candidates), ("grounding", m._grounding_candidates),
+                          ("opening", m._record_opening_candidates), ("record", m._record_body_candidates)):
         fired = sum(1 for body in bodies if picker(body))
         rates[label] = fired / len(bodies)
         assert rates[label] <= 0.5, (label, rates[label])
     with capsys.disabled():
         print(f"\nCalibration: tail {rates['tail']:.0%}, header {rates['header']:.0%}, "
-              f"estimate {rates['estimate']:.0%}, grounding {rates['grounding']:.0%} "
+              f"estimate {rates['estimate']:.0%}, grounding {rates['grounding']:.0%}, "
+              f"opening {rates['opening']:.0%}, record {rates['record']:.0%} "
               f"of {len(bodies)} repo prose bodies")
     doc = m.find_form_candidates.__doc__
     assert re.search(r"^\s*Calibration: tail \d+%, header \d+%, estimate \d+%, "
-                     r"grounding \d+% of \d+ repo prose bodies", doc, re.M)
+                     r"grounding \d+%, opening \d+%, record \d+% of \d+ repo prose bodies", doc, re.M)

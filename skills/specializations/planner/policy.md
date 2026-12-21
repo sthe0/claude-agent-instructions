@@ -246,6 +246,18 @@ A convention already in the codebase (an existing `RESOURCES_DIR`/similar consta
 
 Left to the implementing stage, the artifact lands next to the raw output by constant reuse, and the difficulty surfaces only when the wider-audience grant is requested (2026-12-08: the masked retrieval JSON needed its own YT catalog, caught only by the user's approval-gate correction — see [[yt-access-granted-on-catalogs-only]]).
 
+## Criteria of a published record
+
+*Difficulty removed: a plan's done criteria asked a published record for a source and a read date on every line of its data file, for every figure of that file in the prose, and only «readable» of its text. Five reading rounds that each asked only whether the text was clear grew the record to about 16 000 characters; it passed the publication gate, and the task's owner returned it as neural slop full of water (2026-12-21).*
+
+**Rule.** A stage that publishes a text to the task's owner — a ticket comment, a report, a final summary — carries three criteria, each checked on the final body:
+
+1. **A size ceiling in characters.** About 8 000 by default; a longer record names in the plan who asked for the length.
+2. **The order of parts of the tech-writer's rule 16** — the answer in the opening, figures in tables with their sources, then the caveats as a list. A criterion that demands every figure of the data file in the prose contradicts this order: the data file is linked, and the prose states what its figures mean.
+3. **A bounded reading.** Each reading round asks what to remove as well as whether the text is clear, and the criterion names the number of rounds after which the record is published as read.
+
+A record that fails one of them is rewritten before publication. A reading round adds no sentence without naming the sentence it replaces.
+
 ## Adjacent debt
 
 *Difficulty removed: while planning an order a planner often sees a nearby open backlog item the order does not ask for. Folding it in as a required stage is scope creep past the order; leaving it unmentioned loses the observation; asking the user a separate question for each one spends their attention on a side issue.*
