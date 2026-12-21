@@ -147,10 +147,11 @@ artifact of this run — is out of this stage's scope per its own method and inv
 
 ## Verify run status, this session
 
-Segments 1-15, 16, 17 of the verify's literal form: confirmed passing (16, 17 via their
-`negative-base.sh` contract: `NEGATIVE-HOLDS` + exit 1). Segment 18 (inert-deny adapter
-negative, `negative-base.sh --in-place -- ... opencode-probe.py negative --phase adapter
---inert-deny`): launched in the background (job `bs9f5uv43`), result not yet available
-at report-writing time. Segment 11 (`opencode-e2e.py check-record --require-pass
---steps ...`): failing, per the section above — not a this-stage regression on current
-evidence, but not independently fixed either.
+Segments 1-15, 16, 17, 18 of the verify's literal form: confirmed passing (16-18 via
+their `negative-base.sh` contract: `NEGATIVE-HOLDS` + exit 1). Segment 18 (inert-deny
+adapter negative, `negative-base.sh --in-place -- ... opencode-probe.py negative --phase
+adapter --inert-deny`) record: `/home/the0/.local/state/opencode-probe/negative/20261221T164641Z`,
+two `NEGATIVE-HOLDS` lines, `EXIT:1` — matches `expected_negative_exit = 1`. Segment 11
+(`opencode-e2e.py check-record --require-pass --steps ...`): failing, per the section
+above — not a this-stage regression on current evidence, but not independently fixed
+either.
