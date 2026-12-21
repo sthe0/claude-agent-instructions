@@ -39,6 +39,14 @@ def _available(path: Path, *, directory=False):
         return False
 
 
+def _finding(report, level, field, expected, message):
+    # Keep the existing string list for driver output. Associate repairs by
+    # position at the check site, without guessing fields from error prose.
+    report[level].append(message)
+    if level == "blockers":
+        report["repairs"].append({"field": field, "expected": expected})
+
+
 def _check_command(where, command, cwd, outputs, report):
     if not command:
         return
@@ -46,7 +54,8 @@ def _check_command(where, command, cwd, outputs, report):
     if reason == "unavailable":
         report["warnings"].append(f"{where}: shell syntax check unavailable")
     elif reason:
-        report["blockers"].append(f"{where}: {reason}. Fix the shell syntax and repeat preflight.")
+        _finding(report, "blockers", where, "valid Bash syntax",
+                 f"{where}: {reason}. Fix the shell syntax and repeat preflight.")
     # No interpolation, invocation or traversal of an author's script. Look up
     # literal names only. A later stage can supply a file or change PATH.
     try:
@@ -105,7 +114,7 @@ def inspect_candidate(store, state, doc, target, digest):
 
     report = {
         "plan_sha256": digest, "order_sha256": plan.understanding_digest(doc),
-        "blockers": [], "warnings": [], "pending": [],
+        "blockers": [], "repairs": [], "warnings": [], "pending": [],
         "submit_observations": _last_observations(state, digest),
     }
     meta = doc.meta
@@ -118,8 +127,12 @@ def inspect_candidate(store, state, doc, target, digest):
     # those bytes can be required independently of making a new submission.
     accepted = state.accepted_plan_digest == digest or (
         not state.accepted_plan_digest and state.plan_verified and state.plan_path == target)
-    report["warnings" if accepted else "blockers"].extend(submission)
-    report["blockers"].extend(gates.order_agreement_blockers(state, doc))
+    for problem in submission:
+        _finding(report, "warnings" if accepted else "blockers", "submission",
+                 "satisfy the named submission requirement before the next review", problem)
+    for problem in gates.order_agreement_blockers(state, doc):
+        _finding(report, "blockers", "meta.order",
+                 "match the agreed order or obtain a new decision", problem)
     if state.weight_class == WeightClass.SUBSTANTIVE.value:
         root = next((v for v in (meta.repo_root, meta.delivery_worktree) if v and os.path.isabs(v)), None)
         report["warnings"].extend(plan.verify_command_reachability_blockers(doc.stages, meta.final_check, root))
@@ -145,6 +158,11 @@ def inspect_candidate(store, state, doc, target, digest):
             report["child_scope"] = scope
             report["warnings"].append("check child self-approval before review: " + ", ".join(scope["reasons"]))
     for stage in doc.stages:
+        for edge in stage.supplies:
+            if edge.delivery == "artifact" and edge.artifact:
+                report["pending"].append(
+                    f"stage {stage.index}: check {edge.artifact!r} from stage {edge.on} with the real "
+                    "consumer. Verify format, version and handling of empty or invalid input.")
         if stage.is_spawn() and inspect:
             info = handoff.requirements(
                 stage, venue.resolve_check_venue("delivery"), coverage=stage.grants,
@@ -152,7 +170,9 @@ def inspect_candidate(store, state, doc, target, digest):
                 protected=protected, planning=True)
             # Already approved legacy plans can still require review.
             level = "warnings" if accepted or mode == "report" else "blockers"
-            report[level].extend(f"stage {stage.index} {b}" for b in info["blockers"])
+            for problem in info["blockers"]:
+                _finding(report, level, f"stage {stage.index} handoff",
+                         "delegate only authorized work in the child role", f"stage {stage.index} {problem}")
             report["warnings"].extend(f"stage {stage.index} {w}" for w in info["warnings"])
         c = stage.criterion
         if not plan.runs_verify_command(c):
@@ -163,9 +183,14 @@ def inspect_candidate(store, state, doc, target, digest):
         _check_command(f"{where} negative_control", c.negative_control, cwd, outputs, report)
         _check_negative_input(stage, cwd, outputs, report)
         if c.negative_control and c.negative_control.strip() == (c.verify_command or "").strip():
-            report["blockers"].append(
-                f"{where} negative_control repeats verify_command. Supply a known-bad input "
-                "that fails for the intended reason.")
+            _finding(report, "blockers", f"{where} negative_control",
+                     "a distinct check that detects the intended defect",
+                     f"{where} negative_control repeats verify_command. Supply a known-bad input "
+                     "that fails for the intended reason.")
     for i, check in enumerate(meta.final_check or (), 1):
-        _check_command(f"final_check {i}", check.command, venue.resolve_check_venue(check.venue), outputs, report)
+        _check_command(f"final_check {i} command", check.command, venue.resolve_check_venue(check.venue), outputs, report)
+    if report["blockers"]:
+        report["recheck_argv"] = ["agentctl", "plan-review-walk", "--session", state.session_id,
+                                  "--target", str(target), "--expect-sha256", digest,
+                                  "--preflight", "--format", "json"]
     return report

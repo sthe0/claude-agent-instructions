@@ -1829,6 +1829,11 @@ def cmd_plan_review_walk(args, *, store: StateStore, runner: Runner | None = Non
         return Directive(False, state.node, "noop", "no plan to walk: submit a plan first, or pass --target <plan.toml>")
     try:
         doc, _, digest = load_plan_with_digest(target)
+        expected = getattr(args, "expect_sha256", None)
+        if expected is not None and digest != expected:
+            return Directive(False, state.node, "inspect",
+                             "candidate changed. Inspect the new version before repeating the walk.",
+                             data={"plan_sha256": digest})
         view = _carried_view(store, state, target)
         rows = gates.pair_walk(view, doc, target)
     except (OSError, PlanError) as e:
@@ -2271,6 +2276,7 @@ def register(sub, add):
                     help="plan file to diff against recorded reviews (defaults to the "
                          "session's current plan_path)")
     sp = add("plan-review-walk"); sp.add_argument("--session", required=True)
+    sp.add_argument("--expect-sha256", help="refuse if the candidate changed since the previous walk")
     sp.add_argument("--preflight", action="store_true",
                     help="collect submission, command and handoff problems without running checks or judges")
     sp.add_argument("--target", default=None,

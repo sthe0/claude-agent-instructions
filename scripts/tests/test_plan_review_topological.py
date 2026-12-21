@@ -1042,3 +1042,43 @@ def test_preflight_names_missing_negative_inputs_but_never_turns_them_into_evide
     assert any("negative_control" in w and "tests/missing_check.py" in w for w in report["warnings"])
     assert any("stage 2" in w and "unconditional" in w for w in report["warnings"])
     assert not report["submit_observations"] and not rig.spawns
+
+
+def test_preflight_repair_fields_and_repeat_command_are_bound_to_this_version(real, tmp_path):
+    env, rig = real
+    data = _data()
+    data["stage"][1].update(verify_command="true", negative_control="true")
+    data["final_check"][0]["command"] = "if true; then"
+    p = _write(tmp_path / "candidate ; draft.toml", data)
+    original = env.store.path(SID).read_bytes()
+    result = rig.engine.run(["plan-review-walk", "--session", SID, "--target", str(p),
+                             "--preflight", "--format", "json"], {})
+    assert result["action"] == "fix_plan"
+    report = result["data"]["preflight"]
+    repairs = report["repairs"]
+    assert len(repairs) == len(report["blockers"])
+    assert all(r["field"] and r["expected"] for r in repairs)
+    fields = {r["field"] for r in repairs}
+    assert {"stage 2 negative_control", "final_check 1 command"}.issubset(fields)
+    cmd = report["recheck_argv"]
+    assert cmd[:2] == ["agentctl", "plan-review-walk"] and str(p) in cmd
+    assert rig.engine.run(cmd[1:], {})["data"]["preflight"]["repairs"] == repairs
+    p.write_text(p.read_text() + "\n# other edit\n")
+    stale = rig.engine.run(cmd[1:], {})
+    assert not stale["ok"] and "changed" in stale["detail"]
+    assert "preflight" not in stale["data"]
+    assert not rig.spawns and env.store.path(SID).read_bytes() == original
+
+
+def test_explicit_artifact_edge_calls_for_a_real_consumer_check_even_without_shell_path(real):
+    env, rig = real
+    data = _data()
+    data["stage"][0].update(output_artifacts=["items.json"])
+    data["stage"][2]["supplies"][0].update(delivery="artifact", artifact="items.json")
+    _write(env.plan, data)
+    result = rig.engine.run(["plan-review-walk", "--session", SID, "--target", str(env.plan),
+                             "--preflight", "--format", "json"], {})
+    report = result["data"]["preflight"]
+    assert any("stage 3" in p and "stage 1" in p and "items.json" in p and "version" in p
+               for p in report["pending"])
+    assert not rig.spawns
