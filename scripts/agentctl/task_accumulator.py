@@ -480,15 +480,16 @@ def review_window(data: dict) -> int:
     return max(total - floor, totals["review_rounds_since_user_decision"])
 
 
-def _clear_decision(data: dict) -> None:
-    data["review_decision_floor"] = data["per_axis_totals"]["review_rounds"]
+def _clear_decision(data: dict, *, renew_plan: bool = True) -> None:
+    if renew_plan:
+        data["review_decision_floor"] = data["per_axis_totals"]["review_rounds"]
     for axis in SINCE_USER_AXES:
         data["per_axis_totals"][axis] = 0
 
 
 def clear_since_user_decision(
     task_id: str, *, session_id: str | None = None, now: float | str | None = None,
-    root: Path | None = None,
+    root: Path | None = None, renew_plan: bool = True,
 ) -> dict:
     """Zero only the `SINCE_USER_AXES`: the user took a decision (approval,
     fire-acknowledgement, renegotiation, review override, task-reset), so the
@@ -498,7 +499,7 @@ def clear_since_user_decision(
     path = _path(task_id, root)
     with _FileLock(path):
         data = _coerce(path.read_text(encoding="utf-8"), task_id) if path.exists() else _empty(task_id)
-        _clear_decision(data)
+        _clear_decision(data, renew_plan=renew_plan)
         if session_id and session_id not in data["session_ids_contributing"]:
             data["session_ids_contributing"].append(session_id)
         if now is not None:

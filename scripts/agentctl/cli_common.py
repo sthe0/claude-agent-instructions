@@ -3005,15 +3005,16 @@ def _require(store: StateStore, session_id: str) -> SessionState:
     return state
 
 
-def _clear_since_user_decision(state: SessionState, by: str) -> None:
+def _clear_since_user_decision(state: SessionState, by: str, *, renew_plan: bool = True) -> None:
     """A decision the user (not the agent) took restarts the agent self-decision
     backstops: the counters they read are 'since the last user decision'."""
     if (by or "").strip().casefold() == AGENT_ACTOR:
         return
     record = task_accumulator.clear_since_user_decision(
-        state.task_id, session_id=state.session_id, now=_utcnow())
+        state.task_id, session_id=state.session_id, now=_utcnow(), renew_plan=renew_plan)
     _mirror_review_window(state, record)
-    _sync_release_anchor(state)
+    if renew_plan:
+        _sync_release_anchor(state)
 
 
 def _replan_class_data(state: SessionState) -> dict:

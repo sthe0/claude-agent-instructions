@@ -241,13 +241,8 @@ def _deliver_presentation_via_channel(state: SessionState, presentation, raw: by
     state_file = config_root.resolve_agentctl_state_file(state.session_id)
     if state_file is None:
         return
-    delivery.write_stamp(state_file, delivery.DeliveryStamp(
-        plan_path=presentation.plan_path,
-        plan_sha256=presentation.plan_sha256,
-        rendering_sha256=presentation.rendering_sha256,
-        verified_ts=time.time(),
-        source=delivery.SOURCE_CHANNEL,
-    ))
+    delivery.write_stamp(state_file, delivery.bound_stamp(
+        presentation, verified_ts=time.time(), source=delivery.SOURCE_CHANNEL))
 
 
 def _read_presented_rendering(args, state: SessionState, kind: str = "") -> tuple[bytes, str, Directive | None]:
@@ -378,6 +373,7 @@ def _present_order(args, state: SessionState, *, store: StateStore) -> Directive
     if not path:
         return Directive(False, state.node, "noop",
                          "no order draft to present: order-submit a draft first")
+    initial_sha = _plan_file_sha256(path)
     try:
         doc, _ = load_order_draft(path)
     except (OSError, PlanError) as exc:
@@ -425,10 +421,13 @@ def _present_order(args, state: SessionState, *, store: StateStore) -> Directive
     writer_gate, refusal = _present_writer_gate(state, text, PLAN_PRESENTATION_KIND_ORDER)
     if refusal is not None:
         return refusal
+    if _plan_file_sha256(path) != initial_sha:
+        return Directive(False, state.node, "noop",
+                         "file changed during presentation checks, re-run present-plan")
     presentation = PlanPresentation(
         plan_path=path,
         kind=PLAN_PRESENTATION_KIND_ORDER,
-        plan_sha256=_plan_file_sha256(path),
+        plan_sha256=initial_sha,
         rendering_sha256=hashlib.sha256(raw).hexdigest(),
         rendering_text=text,
         presented_ts=time.time(),
@@ -436,6 +435,8 @@ def _present_order(args, state: SessionState, *, store: StateStore) -> Directive
     )
     _record_plan_presentation(state, presentation)
     state.log("present_plan", plan=path, kind=PLAN_PRESENTATION_KIND_ORDER,
+              plan_sha256=presentation.plan_sha256,
+              presentation_id=delivery.presentation_id(presentation),
               rendering_sha256=presentation.rendering_sha256,
               rejection_text=getattr(args, "rejection_text", None))
     store.save(state)
@@ -454,6 +455,7 @@ def _present_order(args, state: SessionState, *, store: StateStore) -> Directive
         "presentation receipt recorded (kind=order). Next: "
         + " Then, ".join(f"({i}) {step}" for i, step in enumerate(next_steps, 1)),
         data={
+            "presentation_id": delivery.presentation_id(presentation),
             "rendering_sha256": presentation.rendering_sha256,
             "understanding_sha256": presentation.understanding_sha256,
             "order_agree_marker": marker,
@@ -1099,6 +1101,7 @@ def cmd_present_plan(args, *, store: StateStore, runner: Runner | None = None) -
             f"essence/full always present state.plan_path ({state.plan_path!r})",
         )
     target = explicit_plan or state.plan_path
+    initial_sha = _plan_file_sha256(target)
     # The dialogue locale this rendering was made for (unknown/omitted -> "en"),
     # threaded into the pointer-form generators and recorded on the receipt for
     # every kind; pointer_bindings/pointer_head stay empty unless the essence's
@@ -1323,10 +1326,13 @@ def cmd_present_plan(args, *, store: StateStore, runner: Runner | None = None) -
     def _with_writer_gate(directive: Directive) -> Directive:
         return _attach_writer_gate(directive, writer_gate)
 
+    if _plan_file_sha256(target) != initial_sha:
+        return Directive(False, state.node, "noop",
+                         "file changed during presentation checks, re-run present-plan")
     presentation = PlanPresentation(
         plan_path=target,
         kind=kind,
-        plan_sha256=_plan_file_sha256(target),
+        plan_sha256=initial_sha,
         rendering_sha256=hashlib.sha256(raw).hexdigest(),
         rendering_text=text,
         presented_ts=time.time(),
@@ -1337,12 +1343,25 @@ def cmd_present_plan(args, *, store: StateStore, runner: Runner | None = None) -
         superseded_sha256=delta["superseded"] if delta else None,
     )
     _record_plan_presentation(state, presentation)
+    if (kind == PLAN_PRESENTATION_KIND_ESSENCE and state.node == Node.PLAN_READY.value
+            and gates.plan_presentation_active(state)
+            and os.environ.get("AGENTCTL_DELIVERY_PREFLIGHT") != "0"):
+        from .cli_approval import presentation_blockers
+        problems = presentation_blockers(state, store)
+        if _plan_file_sha256(target) != initial_sha:
+            problems.append("file changed during approval checks")
+        if problems:
+            return Directive(False, state.node, "fix_plan",
+                             "cannot present essence before approval blockers are resolved",
+                             data={"blockers": problems})
     # D9 capture: what the user said when sending a PRIOR presentation of this plan
     # back (a correction or rejection) — the one thing present_plan's own receipt
     # never had anywhere to record, since the text belongs to the user's reply, not
     # to the rendering being stamped now. Optional and free-text; its absence (the
     # ordinary case — a first presentation, or a clean approval) is not a refusal.
     state.log("present_plan", plan=target, kind=kind,
+              plan_sha256=presentation.plan_sha256,
+              presentation_id=delivery.presentation_id(presentation),
               rendering_sha256=presentation.rendering_sha256,
               rejection_text=getattr(args, "rejection_text", None))
     _deliver_presentation_via_channel(state, presentation, raw)
@@ -1369,9 +1388,11 @@ def cmd_present_plan(args, *, store: StateStore, runner: Runner | None = None) -
             + " Then, ".join(f"({i}) {step}" for i, step in enumerate(next_steps, 1))
         )
         data = {
+            "presentation_id": delivery.presentation_id(presentation),
             "rendering_sha256": presentation.rendering_sha256,
             "plan_sha256": presentation.plan_sha256,
             "show_full_plan_marker": SHOW_FULL_PLAN_MARKER,
+            "approval_binding": f"--presentation-id {delivery.presentation_id(presentation)}",
             "next_steps": next_steps,
             "closing_arming": figures,
         }
@@ -1408,6 +1429,7 @@ def cmd_present_plan(args, *, store: StateStore, runner: Runner | None = None) -
             + " Then, ".join(f"({i}) {step}" for i, step in enumerate(next_steps, 1))
         )
         data = {
+            "presentation_id": delivery.presentation_id(presentation),
             "rendering_sha256": presentation.rendering_sha256,
             "plan_sha256": presentation.plan_sha256,
             "authorize_replan_marker": AUTHORIZE_REPLAN_MARKER,
@@ -1507,18 +1529,25 @@ def cmd_confirm_delivery(args, *, store: StateStore, runner: Runner | None = Non
             "cannot resolve this session's state file — nowhere to write the "
             "delivery stamp sidecar",
         )
-    stamp = delivery.DeliveryStamp(
-        plan_path=receipt.plan_path,
-        plan_sha256=receipt.plan_sha256,
-        rendering_sha256=receipt.rendering_sha256,
-        verified_ts=time.time(),
-        source=delivery.SOURCE_OVERRIDE,
-        by=by,
-        note=note,
-        escape_reason=escape_reason,
-    )
-    delivery.write_stamp(state_file, stamp)
-    state.log("confirm_delivery", by=by, note=note, escape_reason=escape_reason, kind=kind)
+    prior = delivery.read_stamp(state_file, kind=kind)
+    pid = delivery.presentation_id(receipt)
+    same = (prior is not None and prior.presentation_id == pid and delivery.matches(prior, receipt)
+            and prior.source == delivery.SOURCE_OVERRIDE and prior.by == by
+            and prior.note == note and prior.escape_reason == escape_reason)
+    if same:
+        if any(h.get("event") == "confirm_delivery" and h.get("presentation_id") == pid
+               and h.get("verified_ts") == prior.verified_ts for h in state.history):
+            return Directive(True, state.node, "continue", "delivery override already recorded",
+                             data={"replayed": True, "presentation_id": pid})
+        # The proof landed but saving history failed. Keep the original answer boundary.
+        stamp = prior
+    else:
+        stamp = delivery.bound_stamp(
+            receipt, verified_ts=time.time(), source=delivery.SOURCE_OVERRIDE,
+            by=by, note=note, escape_reason=escape_reason)
+        delivery.write_stamp(state_file, stamp)
+    state.log("confirm_delivery", by=by, note=note, escape_reason=escape_reason, kind=kind,
+              presentation_id=pid, verified_ts=stamp.verified_ts)
     store.save(state)
     return Directive(
         True, state.node, "continue",

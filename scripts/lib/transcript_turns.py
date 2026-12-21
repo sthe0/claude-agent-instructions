@@ -58,35 +58,62 @@ def iso_to_epoch(ts: str) -> float | None:
         return None
 
 
-def latest_turn_start(transcript_path: Path) -> float | None:
-    """Epoch timestamp of the most recent turn-boundary entry (see
-    _is_real_user_prompt), or None when the observable is unavailable: unreadable
-    file, no boundary found, or the boundary entry's own timestamp is missing/
-    unparsable.
+def _from_end(path: Path):
+    # Share chunking with the Stop hooks. Keep this reader's replacement
+    # decoding so a damaged tool-use line still closes off earlier prose.
+    from transcript_read import _reverse_lines
+    with path.open("rb") as stream:
+        for raw in _reverse_lines(stream):
+            try:
+                entry = json.loads(raw.decode("utf-8", errors="replace"))
+            except (ValueError, RecursionError):
+                continue
+            if isinstance(entry, dict):
+                yield entry
 
-    Streams forward keeping only the last boundary seen: the answer is one float,
-    while materializing read_text().splitlines() peaked 6.2 GiB RSS on a 1.1 GiB
-    transcript (measured 2026-12-09) and got the phase gates killed."""
-    last_boundary: dict | None = None
+
+def _timestamp(entry: dict) -> float | None:
+    raw = entry.get("timestamp")
+    return iso_to_epoch(raw) if isinstance(raw, str) else None
+
+
+def latest_turn_start(transcript_path: Path) -> float | None:
+    """Stop at the newest real prompt even when its timestamp is missing."""
     try:
-        with transcript_path.open(encoding="utf-8", errors="replace") as fh:
-            for line in fh:
-                try:
-                    entry = json.loads(line)
-                except Exception:
-                    continue
-                if not isinstance(entry, dict):
-                    continue
-                if _is_real_user_prompt(entry):
-                    last_boundary = entry
-    except Exception:
+        for entry in _from_end(transcript_path):
+            if _is_real_user_prompt(entry):
+                return _timestamp(entry)
+    except OSError:
         return None
-    if last_boundary is None:
-        return None
-    ts = last_boundary.get("timestamp")
-    if not isinstance(ts, str):
-        return None
-    return iso_to_epoch(ts)
+    return None
+
+
+def _recent_deliveries(path: Path, since: float) -> list[tuple[str, float | None]]:
+    """Read closed turns back through the turn containing the presentation.
+
+    In reverse, the first boundary closes the previous turn. Its first
+    assistant message in reverse is the only possible final message.
+    Always require the opening boundary too. A missing timestamp on a
+    boundary cannot end the search early.
+    """
+    final = None
+    closed = False
+    results = []
+    for entry in _from_end(path):
+        if _is_real_user_prompt(entry):
+            if closed and final is not None:
+                text = _final_text(final)
+                if text is not None and (text[1] is None or text[1] > since):
+                    results.append(text)
+            final = None
+            closed = True
+            at = _timestamp(entry)
+            if at is not None and at <= since:
+                break
+        elif closed and final is None and entry.get("type") == "assistant":
+            final = entry
+    results.reverse()
+    return results
 
 
 def _final_text(entry: dict) -> tuple[str, float | None] | None:
@@ -113,7 +140,8 @@ def _final_text(entry: dict) -> tuple[str, float | None] | None:
     return text, (iso_to_epoch(ts) if isinstance(ts, str) else None)
 
 
-def delivered_final_texts(transcript_path: Path) -> list[tuple[str, float | None]] | None:
+def delivered_final_texts(transcript_path: Path, *, since: float | None = None
+                          ) -> list[tuple[str, float | None]] | None:
     """(text, epoch_ts) for every assistant message that was the FINAL assistant
     output of a COMPLETED turn — the only shape that proves the text actually
     rendered to the user.
@@ -158,6 +186,8 @@ def delivered_final_texts(transcript_path: Path) -> list[tuple[str, float | None
     killed.
     """
     try:
+        if since is not None:
+            return _recent_deliveries(transcript_path, since)
         with transcript_path.open(encoding="utf-8", errors="replace") as fh:
             results: list[tuple[str, float | None]] = []
             last_assistant: dict | None = None

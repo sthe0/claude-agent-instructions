@@ -7,6 +7,7 @@ import datetime as dt
 import os
 from . import (
     advisor,
+    delivery,
     effort,
     gates,
     mandate as mandate_rules,
@@ -31,6 +32,7 @@ from .plan import (
 from .state import (
     AGENT_ACTOR,
     CheckVenue,
+    PLAN_PRESENTATION_KIND_ESSENCE,
     is_skipped,
     Partition,
     GateRecord,
@@ -133,6 +135,7 @@ def _refresh_caches_from_plan_path(
     runner: Runner | None = None,
     advice: list[str] | None = None,
     baseline=None,
+    deterministic_only: bool = False,
 ) -> list[str]:
     """SUBMISSION SEAM (c). Re-load state.plan_path, validate it at submission grade, and
     — only if it is clean — refresh state.final_check plus each live stage's
@@ -188,7 +191,8 @@ def _refresh_caches_from_plan_path(
     violations = _submission_problems(refreshed, runner, state.weight_class,
                                       _frozen_edge_stages(state, baseline, refreshed),
                                       state=state, baseline=baseline, plan_path=state.plan_path,
-                                      conditions_securing_required=_conditions_securing_required(state))
+                                      conditions_securing_required=_conditions_securing_required(state),
+                                      deterministic_only=deterministic_only)
     if violations:
         return violations
     if advice is not None:
@@ -436,6 +440,54 @@ def _rekey_runtime_grants(state: SessionState, doc) -> None:
     state.runtime_grants = rekeyed
 
 
+def presentation_blockers(state: SessionState, store: StateStore) -> list[str]:
+    """Customer checks possible before delivery. Refresh only a scratch copy.
+    Final approval reruns these, semantic checks and the delivery gate."""
+    from copy import deepcopy
+    preview = deepcopy(state)
+    blockers = _refresh_caches_from_plan_path(
+        preview, baseline=_baseline_plan_for_tier(store, state), deterministic_only=True)
+    return (blockers + gates.blockers(preview, "plan_approval")
+            + plugins.plugin_gate_blockers(preview, "plan_approval")
+            + gates.protected_grant_blockers(preview, preview.plan_path)
+            + gates.grants_approval_blockers(preview, preview.plan_path))
+
+
+def _approval_identity(state: SessionState, args, *, replay: bool) -> str | None:
+    """Optional compare-and-set on customer approval. Never evidence of consent."""
+    expected = getattr(args, "presentation_id", None)
+    if expected is None:
+        return None
+    by = (args.by or "").strip()
+    if not by or by.casefold() == AGENT_ACTOR or by.startswith(mandate_rules.MANDATE_BASIS + ":"):
+        return "a presentation id can only accompany the customer's own approval"
+    receipt = gates._plan_presentation_for(state, PLAN_PRESENTATION_KIND_ESSENCE)
+    if receipt is None or delivery.presentation_id(receipt) != expected:
+        return "presentation_id changed or missing, check the current essence and decision"
+    if receipt.plan_path != state.plan_path:
+        return "plan_path changed since presentation"
+    try:
+        doc, _, digest = load_plan_with_digest(state.plan_path)
+    except (OSError, PlanError):
+        return "the presented plan is unavailable"
+    if digest != receipt.plan_sha256:
+        return "plan_sha256 changed since presentation"
+    if replay:
+        action = next((h for h in reversed(state.history) if h.get("event") == "approve"), {})
+        fields = {"by": args.by, "presentation_id": expected,
+                  "skip_optional": sorted(set(getattr(args, "skip_optional", None) or []))}
+        changed = [key for key, value in fields.items() if action.get(key) != value]
+        if not state.approval.passed or state.approval.by != args.by or state.accepted_plan_digest != digest:
+            changed.append("current approval")
+        if state.approved_grants_sha256 != entries_grants_sha256(materialized_grant_entries(doc)):
+            changed.append("grants")
+        if gates.order_agreement_blockers(state, doc):
+            changed.append("order")
+        if changed:
+            return "cannot replay approval, changed: " + ", ".join(changed)
+    return None
+
+
 def cmd_approve(args, *, store: StateStore, runner: Runner | None = None) -> Directive:
     # plan_presentation_blockers is fail-open on the RECEIPT side (mirrors
     # plan_review_blockers) but fail-CLOSED on the DELIVERY side: approval — the
@@ -452,7 +504,14 @@ def cmd_approve(args, *, store: StateStore, runner: Runner | None = None) -> Dir
         Node.VERIFYING.value, Node.RESOLUTION.value, Node.RESOLVED.value,
         Node.DIAGNOSING.value,
     })
+    keyed = getattr(args, "presentation_id", None) is not None
+    mismatch = _approval_identity(state, args, replay=state.node in _POST_APPROVAL_NODES)
+    if mismatch:
+        return Directive(False, state.node, "noop", mismatch)
     if state.node in _POST_APPROVAL_NODES:
+        if keyed:
+            return Directive(True, state.node, "no_action", "this approval is recorded",
+                             data={"replayed": True, "presentation_id": args.presentation_id})
         return Directive(
             True, state.node, "no_action",
             f"plan is already approved (node={state.node}); nothing needs approving here",
@@ -507,6 +566,9 @@ def cmd_approve(args, *, store: StateStore, runner: Runner | None = None) -> Dir
             _approved_doc, _approved_data, _approved_digest = load_plan_with_digest(state.plan_path)
         except (OSError, PlanError):
             _approved_doc = None
+    if keyed and (_approved_doc is None or _approved_digest != gates._plan_presentation_for(
+            state, PLAN_PRESENTATION_KIND_ESSENCE).plan_sha256):
+        return Directive(False, state.node, "noop", "plan_sha256 changed during approval")
     _approved_entries = materialized_grant_entries(_approved_doc) if _approved_doc is not None else None
     skip_optional = sorted(set(getattr(args, "skip_optional", None) or []))
     by_agent = bool(args.by and args.by.strip().casefold() == AGENT_ACTOR)
@@ -753,7 +815,12 @@ def cmd_approve(args, *, store: StateStore, runner: Runner | None = None) -> Dir
     elif mandate_basis:
         state.log("approve", by=args.by, basis=mandate_rules.MANDATE_BASIS)
     else:
-        state.log("approve", by=args.by)
+        receipt = gates._plan_presentation_for(state, PLAN_PRESENTATION_KIND_ESSENCE)
+        decision = {}
+        if receipt and receipt.plan_path == state.plan_path and receipt.plan_sha256 == _approved_digest:
+            decision = {"presentation_id": delivery.presentation_id(receipt),
+                        "skip_optional": skip_optional}
+        state.log("approve", by=args.by, **decision)
     _record_securing_firings(state, _approved_doc, _utcnow())
     if not mandate_basis:
         _clear_since_user_decision(state, args.by)
@@ -969,6 +1036,7 @@ def cmd_next_stage(args, *, store: StateStore, runner: Runner | None = None) -> 
 
 def register(sub, add):
     sp = add("approve"); sp.add_argument("--session", required=True); sp.add_argument("--by", required=True)
+    sp.add_argument("--presentation-id", help="bind a customer decision or retry to this exact essence")
     sp.add_argument("--skip-optional", dest="skip_optional", type=int, action="append",
                     default=[], metavar="INDEX",
                     help="decline an `optional = true` stage at approval (repeatable); the "

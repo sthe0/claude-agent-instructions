@@ -1116,7 +1116,8 @@ def _cmd_order_review(args, state: SessionState, *, store: StateStore) -> Direct
     state.order_reviews.append(review)
     question_ids = _record_review_questions(state, ORDER_REVIEW_SCOPE, question_texts)
     if review.verdict == gates._PLAN_REVIEW_OVERRIDE:
-        _clear_since_user_decision(state, reviewer)
+        # A decision on the order review does not settle a plan review.
+        _clear_since_user_decision(state, reviewer, renew_plan=False)
     state.log("order_review", target=target, verdict=review.verdict, reviewer=reviewer,
               understanding_sha256=review.understanding_sha256)
     store.save(state)

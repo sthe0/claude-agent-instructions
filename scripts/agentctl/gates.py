@@ -3086,9 +3086,8 @@ def _receipt_binding_blocker(receipt, target_plan: str | None, label: str,
     Fails OPEN on missing observables (mirrors plan_review_blockers's `if
     pr.plan_sha256:` legacy-degradation guard). `label` names the presentation
     kind in the message only (e.g. "plan presentation", "replan-diff
-    presentation") — never the word "delivery", since
-    hook-plan-delivery-gate.py's _receipt_stale_reason partitions gates'
-    messages by that substring. None == the receipt is still current."""
+    presentation"). The delivery hook also calls this binding check directly.
+    None == the receipt is still current."""
     if not target_plan or receipt.plan_path != target_plan:
         return (
             f"{label} is stale — it presented "
@@ -3111,13 +3110,15 @@ def _delivery_stamp_blocker(state: SessionState, receipt, probe) -> list[str]:
     bound to the exact receipt). Fails CLOSED — see plan_presentation_blockers'
     docstring for the full fail-open/fail-closed rationale. [] == delivered."""
     state_file = config_root.resolve_agentctl_state_file(state.session_id)
-    stamp = delivery.read_stamp(state_file) if state_file is not None else None
+    stamp = delivery.read_stamp(state_file, kind=receipt.kind) if state_file is not None else None
     if stamp is None:
         return [_no_stamp_blocker(probe if probe is not None else hook_wiring.probe)]
-    if stamp.plan_sha256 != receipt.plan_sha256 or stamp.rendering_sha256 != receipt.rendering_sha256:
+    changed = delivery.changed_fields(stamp, receipt)
+    if changed:
         return [
             "delivery proof is stale — it verified a different plan/rendering "
-            "than the current presentation receipt; re-present and re-verify "
+            f"than the current presentation receipt (changed: {', '.join(changed)}); "
+            "re-present and re-verify "
             "(or confirm-delivery --by <you> --note <why> --escape-reason "
             "<" + "|".join(delivery.DELIVERY_ESCAPE_REASONS) + ">)"
         ]
