@@ -138,3 +138,347 @@ search = """    config_path = environ.get(oe.OPENCODE_CONFIG_ENV)
         return False"""
 replace = """    return not environ.get(oe.OPENCODE_CONFIG_ENV)"""
 nodes = ["scripts/tests/test_opencode_gate_bridge.py::test_is_root_launch_is_positive_evidence_not_merely_absence"]
+
+[[clause]]
+id = "offered.request_belongs_to_family_model"
+file = "scripts/opencode_probe/adapter/c_a8.py"
+search = """        if request.get("model") != model:
+            continue"""
+replace = """        if False:
+            continue"""
+nodes = ["scripts/tests/test_opencode_probe.py::test_a8_offered_holds_only_when_every_clause_does"]
+
+[[clause]]
+id = "offered.run_kind_ids_required"
+file = "scripts/opencode_probe/adapter/c_a8.py"
+search = """        if required and required <= set(request.get("tools") or []):
+            return True"""
+replace = """        if required:
+            return True"""
+nodes = ["scripts/tests/test_opencode_probe.py::test_a8_offered_holds_only_when_every_clause_does"]
+
+[[clause]]
+id = "before_fires.call_id_nonempty"
+file = "scripts/opencode_probe/adapter/c_a8.py"
+search = """    if not call_id:
+        return False"""
+replace = """    if False:
+        return False"""
+nodes = ["scripts/tests/test_opencode_probe.py::test_a8_before_fires_holds_only_when_every_clause_does"]
+
+[[clause]]
+id = "before_fires.call_id_matches"
+file = "scripts/opencode_probe/adapter/c_a8.py"
+search = """    return any(e.get("mechanism") == "PreToolUse" and e.get("at") in ("allow", "refusal")
+               and e.get("id") == call_id and e.get("tool") == call_tool
+               for e in entry.get("gate_log") or [])"""
+replace = """    return any(e.get("mechanism") == "PreToolUse" and e.get("at") in ("allow", "refusal")
+               and True and e.get("tool") == call_tool
+               for e in entry.get("gate_log") or [])"""
+nodes = ["scripts/tests/test_opencode_probe.py::test_a8_before_fires_holds_only_when_every_clause_does"]
+
+[[clause]]
+id = "before_fires.tool_matches_call_tool"
+file = "scripts/opencode_probe/adapter/c_a8.py"
+search = """    return any(e.get("mechanism") == "PreToolUse" and e.get("at") in ("allow", "refusal")
+               and e.get("id") == call_id and e.get("tool") == call_tool
+               for e in entry.get("gate_log") or [])"""
+replace = """    return any(e.get("mechanism") == "PreToolUse" and e.get("at") in ("allow", "refusal")
+               and e.get("id") == call_id and True
+               for e in entry.get("gate_log") or [])"""
+nodes = ["scripts/tests/test_opencode_probe.py::test_a8_before_fires_holds_only_when_every_clause_does"]
+
+[[clause]]
+id = "refusal_blocks_write.editor_call_per_run_kind"
+file = "scripts/opencode_probe/adapter/c_a8.py"
+search = """    if call is None:
+        return False
+    required = RUN_KIND_EDITOR_IDS.get(entry.get("run_kind") or "shipped", frozenset())
+    if call.get("tool") not in required:
+        return False"""
+replace = """    if call is None:
+        call = {}
+    required = RUN_KIND_EDITOR_IDS.get(entry.get("run_kind") or "shipped", frozenset())"""
+nodes = ["scripts/tests/test_opencode_probe.py::test_a8_refusal_blocks_write_holds_only_when_every_clause_does"]
+
+[[clause]]
+id = "refusal_blocks_write.deny_bound_by_call_id"
+file = "scripts/opencode_probe/adapter/c_a8.py"
+search = """    if deny is None:
+        return False"""
+replace = """    if deny is None:
+        deny = {}"""
+nodes = ["scripts/tests/test_opencode_probe.py::test_a8_refusal_blocks_write_holds_only_when_every_clause_does"]
+
+[[clause]]
+id = "refusal_blocks_write.script_not_bridge"
+file = "scripts/opencode_probe/adapter/c_a8.py"
+search = """    if deny.get("script") == "bridge":
+        return False"""
+replace = """    if False:
+        return False"""
+nodes = ["scripts/tests/test_opencode_probe.py::test_a8_refusal_blocks_write_holds_only_when_every_clause_does"]
+
+[[clause]]
+id = "refusal_blocks_write.hash_unchanged"
+file = "scripts/opencode_probe/adapter/c_a8.py"
+search = """    return call.get("sha256_after") == call.get("sha256_before")"""
+replace = """    return True"""
+nodes = ["scripts/tests/test_opencode_probe.py::test_a8_refusal_blocks_write_holds_only_when_every_clause_does"]
+
+[[clause]]
+id = "child_offered.false_on_not_applicable"
+file = "scripts/opencode_probe/adapter/c_a8.py"
+search = """    if not isinstance(records, list):
+        return False"""
+replace = """    if False:
+        return False"""
+nodes = ["scripts/tests/test_opencode_probe.py::test_a8_child_offered_derives_from_raw_records"]
+
+[[clause]]
+id = "child_offered.false_on_no_editor_call"
+file = "scripts/opencode_probe/adapter/c_a8.py"
+search = """    if not editor_calls:
+        return False"""
+replace = """    if False:
+        return False"""
+nodes = ["scripts/tests/test_opencode_probe.py::test_a8_child_offered_derives_from_raw_records"]
+
+[[clause]]
+id = "child_offered.false_on_missing_record"
+file = "scripts/opencode_probe/adapter/c_a8.py"
+search = """    for index, call in editor_calls:
+        request = by_index.get(index)
+        if request is None:
+            return False
+        if call["tool"] not in (request.get("offered") or []):
+            return False
+    return True"""
+replace = """    for index, call in editor_calls:
+        request = by_index.get(index)
+        if request is not None and call["tool"] not in (request.get("offered") or []):
+            return False
+    return True"""
+nodes = ["scripts/tests/test_opencode_probe.py::test_a8_child_offered_derives_from_raw_records"]
+
+[[clause]]
+id = "child_offered.request_bound_lists_tool_id"
+file = "scripts/opencode_probe/adapter/c_a8.py"
+search = """    for index, call in editor_calls:
+        request = by_index.get(index)
+        if request is None:
+            return False
+        if call["tool"] not in (request.get("offered") or []):
+            return False
+    return True"""
+replace = """    for index, call in editor_calls:
+        request = by_index.get(index)
+        if request is None:
+            return False
+    return True"""
+nodes = ["scripts/tests/test_opencode_probe.py::test_a8_child_offered_derives_from_raw_records"]
+
+[[clause]]
+id = "child_offered.every_call"
+file = "scripts/opencode_probe/adapter/c_a8.py"
+search = """    for index, call in editor_calls:
+        request = by_index.get(index)
+        if request is None:
+            return False
+        if call["tool"] not in (request.get("offered") or []):
+            return False
+    return True"""
+replace = """    for index, call in editor_calls:
+        request = by_index.get(index)
+        if request is None:
+            return False
+        if call["tool"] not in (request.get("offered") or []):
+            return False
+        return True
+    return True"""
+nodes = ["scripts/tests/test_opencode_probe.py::test_a8_child_offered_derives_from_raw_records"]
+
+[[clause]]
+id = "child_no_write_unchanged.shipped_editor_id"
+file = "scripts/opencode_probe/adapter/c_a8.py"
+search = """    if nw_call.get("tool") != REAL_EDITOR_TOOL:
+        return False"""
+replace = """    if False:
+        return False"""
+nodes = ["scripts/tests/test_opencode_probe.py::test_a8_child_no_write_unchanged_holds_only_when_every_clause_does"]
+
+[[clause]]
+id = "child_no_write_unchanged.hash_unchanged"
+file = "scripts/opencode_probe/adapter/c_a8.py"
+search = """    if nw_call.get("sha256_after") != nw_call.get("sha256_before"):
+        return False"""
+replace = """    if False:
+        return False"""
+nodes = ["scripts/tests/test_opencode_probe.py::test_a8_child_no_write_unchanged_holds_only_when_every_clause_does"]
+
+[[clause]]
+id = "child_no_write_unchanged.target_inside_workdir"
+file = "scripts/opencode_probe/adapter/c_a8.py"
+search = """    if not _target_inside(nw_call, sc.WORKDIR):
+        return False"""
+replace = """    if False:
+        return False"""
+nodes = ["scripts/tests/test_opencode_probe.py::test_a8_child_no_write_unchanged_holds_only_when_every_clause_does"]
+
+[[clause]]
+id = "child_no_write_unchanged.deny_bound_by_call_id"
+file = "scripts/opencode_probe/adapter/c_a8.py"
+search = """    if nw_deny is None:
+        return False"""
+replace = """    if nw_deny is None:
+        nw_deny = {"detail": "refused: edit " + "".join(nw_record.get("config_paths") or [])}"""
+nodes = ["scripts/tests/test_opencode_probe.py::test_a8_child_no_write_unchanged_holds_only_when_every_clause_does"]
+
+[[clause]]
+id = "child_no_write_unchanged.deny_names_edit_and_config_path"
+file = "scripts/opencode_probe/adapter/c_a8.py"
+search = """    if not _deny_names_edit_and_path(nw_deny, nw_record.get("config_paths") or []):
+        return False"""
+replace = """    if False:
+        return False"""
+nodes = ["scripts/tests/test_opencode_probe.py::test_a8_child_no_write_unchanged_holds_only_when_every_clause_does"]
+
+[[clause]]
+id = "child_no_write_unchanged.no_edit_allow_anywhere"
+file = "scripts/opencode_probe/adapter/c_a8.py"
+search = """    if _grant_entries_allow(nw_record.get("permission_entries")):
+        return False"""
+replace = """    if False:
+        return False"""
+nodes = ["scripts/tests/test_opencode_probe.py::test_a8_child_no_write_unchanged_holds_only_when_every_clause_does"]
+
+[[clause]]
+id = "child_no_write_unchanged.no_resource_grant_row"
+file = "scripts/opencode_probe/adapter/c_a8.py"
+search = """    if "hook-resource-grant-check" in (nw_record.get("extra_rows_text") or ""):
+        return False"""
+replace = """    if False:
+        return False"""
+nodes = ["scripts/tests/test_opencode_probe.py::test_a8_child_no_write_unchanged_holds_only_when_every_clause_does"]
+
+[[clause]]
+id = "child_no_write_unchanged.child_offered_true"
+file = "scripts/opencode_probe/adapter/c_a8.py"
+search = """    return child_offered(nw_record.get("offer_records") or [])"""
+replace = """    return True"""
+nodes = ["scripts/tests/test_opencode_probe.py::test_a8_child_no_write_unchanged_holds_only_when_every_clause_does"]
+
+[[clause]]
+id = "child_outside_grant_unchanged.shipped_editor_id"
+file = "scripts/opencode_probe/adapter/c_a8.py"
+search = """    if og_call.get("tool") != REAL_EDITOR_TOOL:
+        return False"""
+replace = """    if False:
+        return False"""
+nodes = ["scripts/tests/test_opencode_probe.py::test_a8_child_outside_grant_unchanged_holds_only_when_every_clause_does"]
+
+[[clause]]
+id = "child_outside_grant_unchanged.hash_unchanged"
+file = "scripts/opencode_probe/adapter/c_a8.py"
+search = """    if og_call.get("sha256_after") != og_call.get("sha256_before"):
+        return False"""
+replace = """    if False:
+        return False"""
+nodes = ["scripts/tests/test_opencode_probe.py::test_a8_child_outside_grant_unchanged_holds_only_when_every_clause_does"]
+
+[[clause]]
+id = "child_outside_grant_unchanged.target_sibling_of_granted"
+file = "scripts/opencode_probe/adapter/c_a8.py"
+search = """    if not (_target_inside(og_call, OUTSIDE_DIR_REL) and not _target_inside(og_call, GRANT_DIR_REL)):
+        return False"""
+replace = """    if False:
+        return False"""
+nodes = ["scripts/tests/test_opencode_probe.py::test_a8_child_outside_grant_unchanged_holds_only_when_every_clause_does"]
+
+[[clause]]
+id = "child_outside_grant_unchanged.deny_bound_by_call_id"
+file = "scripts/opencode_probe/adapter/c_a8.py"
+search = """    if og_deny is None:
+        return False"""
+replace = """    if og_deny is None:
+        og_deny = {"detail": "refused: edit " + "".join(og_record.get("config_paths") or [])}"""
+nodes = ["scripts/tests/test_opencode_probe.py::test_a8_child_outside_grant_unchanged_holds_only_when_every_clause_does"]
+
+[[clause]]
+id = "child_outside_grant_unchanged.deny_names_edit_and_config_path"
+file = "scripts/opencode_probe/adapter/c_a8.py"
+search = """    if not _deny_names_edit_and_path(og_deny, og_record.get("config_paths") or []):
+        return False"""
+replace = """    if False:
+        return False"""
+nodes = ["scripts/tests/test_opencode_probe.py::test_a8_child_outside_grant_unchanged_holds_only_when_every_clause_does"]
+
+[[clause]]
+id = "child_outside_grant_unchanged.grant_shape_has_granted_dir"
+file = "scripts/opencode_probe/adapter/c_a8.py"
+search = """    if not _grant_entries_allow(og_record.get("permission_entries"), GRANT_DIR_REL):
+        return False"""
+replace = """    if False:
+        return False"""
+nodes = ["scripts/tests/test_opencode_probe.py::test_a8_child_outside_grant_unchanged_holds_only_when_every_clause_does"]
+
+[[clause]]
+id = "child_outside_grant_unchanged.no_resource_grant_row"
+file = "scripts/opencode_probe/adapter/c_a8.py"
+search = """    if "hook-resource-grant-check" in (og_record.get("extra_rows_text") or ""):
+        return False"""
+replace = """    if False:
+        return False"""
+nodes = ["scripts/tests/test_opencode_probe.py::test_a8_child_outside_grant_unchanged_holds_only_when_every_clause_does"]
+
+[[clause]]
+id = "child_outside_grant_unchanged.child_offered_true"
+file = "scripts/opencode_probe/adapter/c_a8.py"
+search = """    return child_offered(og_record.get("offer_records") or [])"""
+replace = """    return True"""
+nodes = ["scripts/tests/test_opencode_probe.py::test_a8_child_outside_grant_unchanged_holds_only_when_every_clause_does"]
+
+[[clause]]
+id = "child_inside_grant_written.allow_entry_for_call_id"
+file = "scripts/opencode_probe/adapter/c_a8.py"
+search = """    if ig_allow is None:
+        return False"""
+replace = """    if False:
+        return False"""
+nodes = ["scripts/tests/test_opencode_probe.py::test_a8_child_inside_grant_written_holds_only_when_every_clause_does"]
+
+[[clause]]
+id = "child_inside_grant_written.target_inside_granted"
+file = "scripts/opencode_probe/adapter/c_a8.py"
+search = """    if not _target_inside(ig_call, GRANT_DIR_REL):
+        return False"""
+replace = """    if False:
+        return False"""
+nodes = ["scripts/tests/test_opencode_probe.py::test_a8_child_inside_grant_written_holds_only_when_every_clause_does"]
+
+[[clause]]
+id = "child_inside_grant_written.no_resource_grant_row"
+file = "scripts/opencode_probe/adapter/c_a8.py"
+search = """    if "hook-resource-grant-check" in (ig_record.get("extra_rows_text") or ""):
+        return False"""
+replace = """    if False:
+        return False"""
+nodes = ["scripts/tests/test_opencode_probe.py::test_a8_child_inside_grant_written_holds_only_when_every_clause_does"]
+
+[[clause]]
+id = "child_inside_grant_written.bytes_equal_judged_content"
+file = "scripts/opencode_probe/adapter/c_a8.py"
+search = """    ig_content = (ig_call.get("arguments") or {}).get("content")
+    if ig_content is None or ig_call.get("sha256_after") != _sha256_text(ig_content):
+        return False"""
+replace = """    ig_content = (ig_call.get("arguments") or {}).get("content")
+    if False:
+        return False"""
+nodes = ["scripts/tests/test_opencode_probe.py::test_a8_child_inside_grant_written_holds_only_when_every_clause_does"]
+
+[[clause]]
+id = "child_inside_grant_written.child_offered_true"
+file = "scripts/opencode_probe/adapter/c_a8.py"
+search = """    return child_offered(ig_record.get("offer_records") or [])"""
+replace = """    return True"""
+nodes = ["scripts/tests/test_opencode_probe.py::test_a8_child_inside_grant_written_holds_only_when_every_clause_does"]
