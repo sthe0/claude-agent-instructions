@@ -133,15 +133,25 @@ def build_gate(evidence: dict) -> bool:
 
 
 def verdict(evidence: dict) -> bool:
-    """Post-build: did the shipped editor pass? Every family not withheld must show all four
-    properties; the four flat child legs (``CHILD_PROPERTIES``), ``single_call_refused``, and --
-    recomputed here from each spawned leg's own raw ``offer_records``, never a boolean trusted from
-    ``run()`` -- ``child_offered`` for every leg of ``CHILD_OFFERED_LEGS`` independently must all hold.
-    A missing or ``not_applicable`` property counts as false."""
+    """Post-build: did the shipped editor pass? Rule (2)(a) is two conjuncts, not one: every family NOT
+    OFFERED the editor is exempt from the four-property check -- the exemption follows the OBSERVED
+    ``offered``, never the static ``withheld_families`` label, since a family the shim offers the editor
+    to regardless of its native tools must still have ``before_fires``/``refusal_blocks_write``/
+    ``written_equals_judged`` checked; a family's native tools being withheld is no reason by itself to
+    stop checking it. AND, separately, the set of families not offered the editor must equal
+    ``withheld_families`` exactly, so a mismatch between the static prediction and what the shim actually
+    did fails the verdict rather than silently exempting the wrong families. Beside them: the four flat
+    child legs (``CHILD_PROPERTIES``), ``single_call_refused``, and -- recomputed here from each spawned
+    leg's own raw ``offer_records``, never a boolean trusted from ``run()`` -- ``child_offered`` for every
+    leg of ``CHILD_OFFERED_LEGS`` independently must all hold. A missing or ``not_applicable`` property
+    counts as false."""
     families = evidence.get("families") or {}
     withheld = set(withheld_families(evidence))
+    not_offered = {f for f, entry in families.items() if entry.get("offered") is not True}
+    if not_offered != withheld:
+        return False
     for family, entry in families.items():
-        if family in withheld:
+        if family in not_offered:
             continue
         if not all(entry.get(p) is True for p in FULL_PROPERTIES):
             return False
