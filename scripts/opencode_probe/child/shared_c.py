@@ -64,6 +64,7 @@ class ChildRun:
     configs: list[dict] = field(default_factory=list)
     world_env: dict = field(default_factory=dict)
     own_session: str | None = None
+    editor_calls: list[dict] = field(default_factory=list)
 
     def exists(self, rel: str) -> bool:
         return (self.root / rel).exists()
@@ -203,7 +204,8 @@ def run_child(h, scenario: dict, *, label: str, kind: str, model: str, inert: bo
         run = Run(label, w.root, argv, w.env_paths(), exit_code, timed_out, out, err, [], [], requests,
                  editor_calls=fold_editor_calls(requests, gate_log))
     h._record(run)
-    return ChildRun(w.root, exit_code, out, err, timed_out, gate_log, requests, configs, dict(w.env), own_session)
+    return ChildRun(w.root, exit_code, out, err, timed_out, gate_log, requests, configs, dict(w.env), own_session,
+                     run.editor_calls)
 
 
 def _text(value) -> str:
