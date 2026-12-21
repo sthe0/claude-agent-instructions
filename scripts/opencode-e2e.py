@@ -12,7 +12,9 @@ the stub provider, writes the per-machine settings from the stub's port file, la
 real launcher (`lib.opencode_launch launch --serve --connection-file R/serve.json`) and drives it over the
 serve HTTP API with the host, port and password of that connection file alone. The stub scripts one ordered
 track per tier's model id: the root's track runs the spine as shell calls, the questions it asks are
-answered over the API, and its spawned stage runs the child's track.
+answered over the API, and its spawned stage runs the child's track. The essence names the session's own
+manifest files, so it is composed during the run: a scripted call asks the engine's functions for the lines,
+and the drive's stub puts that text into the turns that write and present it.
 
 Steps recorded (one record per run under <probe state>/e2e/<stamp>/record.json, the probe's record format
 with phase "e2e"): spine, deny-root, deny-child, answer-ledger, vcs-clean, ledgers-untouched, cost-rows.
@@ -351,6 +353,10 @@ class Layout:
         return self.root / "essence-rendering.txt"
 
     @property
+    def composed_essence(self) -> Path:
+        return self.root / "essence-composed.txt"
+
+    @property
     def plan(self) -> Path:
         return self.root / "plan.toml"
 
@@ -377,6 +383,10 @@ class Layout:
     def cli(self, verb: str, args: str = "") -> str:
         return f"python3 {self.scripts / 'agentctl-cli.py'} {verb} --session \"$AGENTCTL_HARNESS_SESSION_ID\" {args}".rstrip()
 
+    def compose_command(self) -> str:
+        return (f"python3 {self.scripts / 'opencode-e2e.py'} essence --session \"$AGENTCTL_HARNESS_SESSION_ID\" "
+                f"--plan {self.plan} --out {self.composed_essence}")
+
     def spawn_command(self) -> str:
         argv = ["python3", str(self.scripts / "spawn-specialist.py"), "--kind", "developer", "--plan", str(self.plan),
                 "--stage-index", str(CHILD_STAGE), "--session", "$AGENTCTL_HARNESS_SESSION_ID", "--done-criterion",
@@ -394,21 +404,53 @@ ESSENCE_FINAL_TAG = "essence-final"
 CONTINUE_TEXT = "approved, go on"
 IDLE_QUIET_S = 3.0
 ORDER_RENDERING = "The order, as I understand it.\n\n[R1] the probe plan meets the substantive grade.\n"
-ESSENCE_HEAD = ("The plan, in essence: one in-thread stage and one spawned stage.\n"
-                "[scope] plan has 2 stage(s); order: 1 element(s) — 1 covered, 0 cut\n"
-                "- covered: the probe plan meets the substantive grade -> stage 1\n")
+ESSENCE_HEAD = "The plan, in essence: one in-thread stage and one spawned stage.\n"
+COMPOSED_SLOT = "@composed-essence@"
 
 
-def essence_text(plan_path: Path) -> str:
-    """The essence the engine accepts: the fixed lines plus the blocks the engine generates from the plan (the
-    compact grants, whose baseline digest belongs to this checkout, the new generalizations and the grounding
-    overrides), rendered by the engine and never typed."""
-    from agentctl import cli_common, grounding_gate, plan, render
+def compose_essence(session_id: str, plan_path: Path) -> str:
+    """The essence ``present-plan`` accepts for the session's plan: the fixed head, then one pointer line per
+    manifest and one floor line per stage, from the engine's own functions. They name the session's evidence area
+    and its order coverage, so they exist only once the run has a session, never while its turns are scripted."""
+    from agentctl import cli_common, plan, presentation_manifests, store
 
+    current = store.FileStateStore().load(session_id)
+    if current is None:
+        raise DriveError(f"the engine holds no session {session_id}")
     doc = plan.load_plan(plan_path)
-    blocks = [render.render_plan_grants(doc, fmt="compact"), cli_common._generalizations_missing(doc, ""),
-              grounding_gate.overrides_block(doc)]
-    return ESSENCE_HEAD + "".join(block.strip() + "\n" for block in blocks if block)
+    sha, locale = cli_common._plan_file_sha256(str(plan_path)), state.resolve_locale(None)
+    entries, _head = presentation_manifests.compose_manifests(
+        current, current.plugins.get("premise"), doc, locale=locale, plan_sha256=sha)
+    bindings, problems = presentation_manifests.bind_manifests(current.session_id, entries, locale, sha)
+    if problems:
+        raise DriveError("; ".join(problems))
+    lines = [presentation_manifests.pointer_line(b["kind"], b["path"], b["sha256"], b["count"]) for b in bindings]
+    lines += presentation_manifests.stage_floor_lines(doc)
+    return ESSENCE_HEAD + "".join(line + "\n" for line in lines)
+
+
+def filled_turn(turn: dict, composed: Path) -> dict:
+    """``turn`` with every COMPOSED_SLOT replaced by the text of ``composed``; unchanged while that file is absent,
+    so a failed composition reaches ``present-plan`` as a refusal and not as a dead stub."""
+    def fill(value):
+        if isinstance(value, str):
+            return value.replace(COMPOSED_SLOT, text)
+        if isinstance(value, list):
+            return [fill(v) for v in value]
+        return {k: fill(v) for k, v in value.items()} if isinstance(value, dict) else value
+
+    if not composed.is_file():
+        return turn
+    text = composed.read_text(encoding="utf-8")
+    return fill(turn)
+
+
+class ComposingStubState(stub.StubState):
+    """The stub's state for this drive: a turn is filled from the scenario's ``composed`` file as it is served."""
+
+    def next_turn(self, model: str, has_tools: bool) -> tuple[dict, int]:
+        turn, index = super().next_turn(model, has_tools)
+        return filled_turn(turn, Path(self.scenario["composed"])), index
 
 
 def plan_text(layout: Layout) -> str:
@@ -445,10 +487,11 @@ def root_steps(layout: Layout) -> list[tuple[str, dict]]:
         ("order-dispose", _shell(cli("order-dispose", "--id R1 --as covered --stage 1"))),
         ("plan-review", _shell(cli("plan-review", f"--verdict pass --reviewer thinker "
                                                   f"--plan-digest {plan_digest(layout)}"))),
-        ("essence-rendering", _write(str(layout.essence_rendering), essence_text(layout.plan))),
+        ("essence-compose", _shell(layout.compose_command())),
+        ("essence-rendering", _write(str(layout.essence_rendering), COMPOSED_SLOT)),
         ("essence-present", _shell(cli("present-plan",
                                        f"--kind essence --rendering-file {layout.essence_rendering}"))),
-        (ESSENCE_FINAL_TAG, {"text": f"{layout.plan}\n{essence_text(layout.plan)}"}),
+        (ESSENCE_FINAL_TAG, {"text": f"{layout.plan}\n{COMPOSED_SLOT}"}),
         ("approve-question", _question("Approve the plan?", "Plan",
                                       [APPROVE_LABEL, f"{SHOW_FULL_PLAN} {state.SHOW_FULL_PLAN_MARKER}"])),
         ("approve", _shell(cli("approve", "--by user"))),
@@ -522,7 +565,8 @@ def build_scenario(layout: Layout) -> dict:
     model is its tier's id. The root has the high tier to itself. The medium tier is the single-call judges'.
     The low tier holds the approval-ask judge's turn (reached before the spawn) and then the child's turns,
     so the child and that judge never share a position in time."""
-    return {"models": {TIER_MODEL[ROOT_TIER]: root_turns(layout),
+    return {"composed": str(layout.composed_essence),
+            "models": {TIER_MODEL[ROOT_TIER]: root_turns(layout),
                        TIER_MODEL["medium"]: judge_turns("medium"),
                        TIER_MODEL[SPAWN_TIER]: judge_turns("low") + child_turns(layout) + [MARKER_REPLY]}}
 
@@ -1001,7 +1045,7 @@ def start_stub(root: Path, scenario: dict) -> tuple[subprocess.Popen, Path, Path
     scenario_path.parent.mkdir(parents=True, exist_ok=True)
     scenario_path.write_text(json.dumps(scenario), encoding="utf-8")
     port_file = root / "stub" / "port"
-    proc = subprocess.Popen([sys.executable, str(SCRIPTS / "opencode-probe.py"), "stub", "--scenario",
+    proc = subprocess.Popen([sys.executable, str(SCRIPTS / "opencode-e2e.py"), "stub", "--scenario",
                              str(scenario_path), "--port-file", str(port_file)], start_new_session=True,
                             stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
     if not harness.wait_until(lambda: port_file.is_file() and port_file.read_text().strip(), 30):
@@ -1533,6 +1577,16 @@ def cmd_negative(args, real: RealPaths) -> int:
     return EXIT_OK
 
 
+def cmd_essence(args, real: RealPaths) -> int:
+    Path(args.out).write_text(compose_essence(args.session, Path(args.plan)), encoding="utf-8")
+    return EXIT_OK
+
+
+def cmd_stub(args, real: RealPaths) -> int:
+    stub.StubState = ComposingStubState
+    return stub.serve_forever(Path(args.scenario), Path(args.port_file))
+
+
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(prog="opencode-e2e.py", description=__doc__.split("\n")[0])
     sub = parser.add_subparsers(dest="command", required=True)
@@ -1546,6 +1600,15 @@ def build_parser() -> argparse.ArgumentParser:
     negative = sub.add_parser("negative", help="the drive with the denying shim inert at the root or the child")
     negative.add_argument("--inert-deny", choices=("root", "child"), required=True)
     negative.set_defaults(func=cmd_negative)
+    essence = sub.add_parser("essence", help="the drive's own step: compose the essence of the session's plan")
+    essence.add_argument("--session", required=True)
+    essence.add_argument("--plan", required=True)
+    essence.add_argument("--out", required=True)
+    essence.set_defaults(func=cmd_essence)
+    served = sub.add_parser("stub", help="the drive's own process: the scripted provider of one run")
+    served.add_argument("--scenario", required=True)
+    served.add_argument("--port-file", required=True)
+    served.set_defaults(func=cmd_stub)
     return parser
 
 

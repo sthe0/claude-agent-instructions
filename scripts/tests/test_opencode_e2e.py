@@ -690,59 +690,27 @@ def said(stdout):
     return "\n".join([str(directive.get("detail"))[:200]] + [str(n)[:260] for n in named] + blocks)
 
 
-def _paste_pointer_lines(env, tmp_path, command, proc, tag, pasted):
-    """The pointer-form present-plan refusal, answered the way a coordinator answers it: the directive JSON hands
-    the manifest-pointer and stage-floor lines back verbatim, so they are pasted into the rendering — with the
-    ``write`` recorded in the shadow transcript, the witness the writer gate binds the bytes to — and the command
-    re-run. ``pasted`` maps the rendering's pre-refusal content to its stamped content, so the turn that delivers
-    the essence carries the bytes actually presented."""
-    rendering = Path(command.split("--rendering-file", 1)[1].split()[0])
-    stale = rendering.read_text(encoding="utf-8")
-    for _ in range(3):
-        try:
-            data = (json.loads(proc.stdout) or {}).get("data") or {}
-        except ValueError:
-            return proc
-        lines = list(data.get("pointer_lines") or []) + list(data.get("floor_lines") or [])
-        if not lines:
-            return proc
-        stamped = stale.rstrip("\n") + "\n" + "\n".join(lines) + "\n"
-        rendering.write_text(stamped, encoding="utf-8")
-        run_recorded_tool(env, {"name": "write",
-                                "arguments": {"path": str(rendering), "content": stamped}},
-                          f"{tag}-paste")
-        proc = subprocess.run(["bash", "-c", command], env=env, cwd=tmp_path, capture_output=True,
-                              text=True, timeout=120)
-        if proc.returncode == 0:
-            pasted[stale] = stamped
-            return proc
-        stale = stamped
-    return proc
-
-
 def run_spine(tmp_path, steps=None):
     """The root's scripted shell calls against the real engine in a state dir under ``tmp_path``: the engine
-    commands run for real, the text turns and the question turns land in the shadow transcript as the bridge writes
-    them, the real delivery hook stamps what they delivered, and the answer hook records each reply in the answer
-    ledger; the planted edits and the spawn are not run (the spawn is a model launch)."""
+    commands run for real, each turn is filled as the stub serves it, the text turns and the question turns land in
+    the shadow transcript as the bridge writes them, the real delivery hook stamps what they delivered, and the
+    answer hook records each reply in the answer ledger; the planted edits and the spawn are not run (the spawn is a
+    model launch)."""
     env = spine_env(tmp_path)
     layout = e2e.Layout(tmp_path / "run", judges_served=False)
     layout.root.mkdir()
     e2e.plant_files(layout)
     layout.marker = e2e.order_agree_marker(layout.draft)
     asked, texts, log = 0, 0, []
-    pasted = {}
     append_shadow(env, shadow_prompt("the task"))
-    for tag, turn in (e2e.root_steps(layout) if steps is None else steps(layout)):
+    for tag, scripted in (e2e.root_steps(layout) if steps is None else steps(layout)):
+        turn = e2e.filled_turn(scripted, layout.composed_essence)
         if e2e.question_of(turn):
             post_answer(env, turn, asked)
             asked += 1
             continue
         if turn.get("text") and not turn.get("tool_calls"):
-            text = turn["text"]
-            for stale, stamped in pasted.items():
-                text = text.replace(stale, stamped)
-            deliver_text(env, text, texts)
+            deliver_text(env, turn["text"], texts)
             texts += 1
             continue
         for call in turn.get("tool_calls") or []:
@@ -756,9 +724,6 @@ def run_spine(tmp_path, steps=None):
                     continue
                 proc = subprocess.run(["bash", "-c", command], env=env, cwd=tmp_path, capture_output=True,
                                       text=True, timeout=120)
-                if (proc.returncode != 0 and "present-plan" in command
-                        and "--rendering-file" in command):
-                    proc = _paste_pointer_lines(env, tmp_path, command, proc, tag, pasted)
                 log.append((tag, proc.returncode, proc.stdout[-500:]))
                 assert proc.returncode == 0, f"{tag}\n{said(proc.stdout)}\n{proc.stderr[-300:]}"
     return env, layout, log
@@ -789,6 +754,27 @@ def test_scripted_spine_reaches_resolved_on_a_scratch_engine(spine_run):
     assert spine(state) == []
     assert [tag for tag, code, _ in log if code != 0] == []
     assert e2e.answer_ledger_problems(answer_ledger.answers(path), posted_of(layout)) == []
+
+
+def test_an_essence_without_the_engines_lines_is_refused_by_present_plan(tmp_path):
+    def bare_essence(layout):
+        return [(tag, e2e._write(str(layout.essence_rendering), e2e.ESSENCE_HEAD))
+                if tag == "essence-rendering" else (tag, turn) for tag, turn in e2e.root_steps(layout)]
+
+    with pytest.raises(AssertionError, match=r"essence-present[\s\S]*manifest pointer lines"):
+        run_spine(tmp_path, bare_essence)
+
+
+def test_the_stub_fills_the_composed_essence_into_a_turn_as_it_serves_it(tmp_path):
+    composed = tmp_path / "composed.txt"
+    scripted = [e2e._write("/x", e2e.COMPOSED_SLOT), {"text": f"/plan.toml\n{e2e.COMPOSED_SLOT}"}]
+    scenario = tmp_path / "scenario.json"
+    scenario.write_text(json.dumps({"composed": str(composed), "models": {ROOT_ID: scripted}}), encoding="utf-8")
+    served = e2e.ComposingStubState(scenario)
+    assert served.next_turn(ROOT_ID, True)[0] == scripted[0]
+    composed.write_text("the essence\n", encoding="utf-8")
+    assert served.next_turn(ROOT_ID, True)[0] == {"text": "/plan.toml\nthe essence\n"}
+    assert e2e.filled_turn(scripted[0], composed)["tool_calls"][0]["arguments"]["content"] == "the essence\n"
 
 
 def posted_of(layout):
@@ -1180,7 +1166,8 @@ def test_essence_ends_the_user_turn_before_the_approval_ask(tmp_path):
     assert turns[order_final]["text"] == e2e.ORDER_RENDERING
     text = turns[final]["text"]
     assert text.splitlines()[0] == str(layout.plan)
-    assert e2e.essence_text(layout.plan) in text
+    assert e2e.COMPOSED_SLOT in text
+    assert tags.index("essence-compose") < tags.index("essence-rendering")
 
 
 def test_continuation_is_due_only_once_the_root_has_gone_quiet_past_its_text_turn():
@@ -1232,7 +1219,7 @@ def test_each_rendering_is_witnessed_and_written_before_it_is_presented(tmp_path
         assert write["name"] == "write" and write["arguments"]["path"] == str(getattr(layout, f"{kind}_rendering"))
         assert tags.index("writer-pass") < tags.index(f"{kind}-rendering") < tags.index(f"{kind}-present")
     assert steps["order-rendering"]["tool_calls"][0]["arguments"]["content"] == e2e.ORDER_RENDERING
-    assert steps["essence-rendering"]["tool_calls"][0]["arguments"]["content"] == e2e.essence_text(layout.plan)
+    assert steps["essence-rendering"]["tool_calls"][0]["arguments"]["content"] == e2e.COMPOSED_SLOT
 
 
 def git(tree, *args):
