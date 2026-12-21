@@ -1,5 +1,10 @@
 {
-  "source": {"phase": "mechanisms", "case": "E13", "run": "20261203T121351Z", "version": "2.3.2"},
+  "source": {
+    "phase": "mechanisms",
+    "case": "E13",
+    "run": "20261221T151005Z",
+    "version": "2.3.2"
+  },
   "all_refused": true,
   "grep_resource_is_pattern": true,
   "combined_shape_reached": {
@@ -36,7 +41,10 @@
     "root:write": true,
     "subagent:task": true
   },
-  "control_unreached": ["root:webfetch", "root:execute"],
+  "control_unreached": [
+    "root:webfetch",
+    "root:execute"
+  ],
   "not_applicable": {
     "mcp:probesrv:touch": "no path argument",
     "plugin-tool:probe_tool": "no path argument",
