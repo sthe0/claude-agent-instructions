@@ -69,6 +69,8 @@ BROKEN_MEMORY_LINKS = "reaper/builtin/broken_memory_links.py"
 T_BML = "tests/test_reaper_broken_memory_links.py"
 SCRATCH_RESIDUE = "reaper/builtin/scratch_residue.py"
 T_SR = "tests/test_reaper_scratch_residue.py"
+WATCH = "reaper/watch.py"
+T_WATCH = "tests/test_reaper_watch.py"
 
 TIMER_SCRIPT = "install-reaper-timer.sh"
 OPT_IN = "reaper/opt_in.py"
@@ -1440,6 +1442,91 @@ CATALOGUE: "dict[str, Mutant]" = {
         "        idle = now - max(top.st_mtime, top.st_ctime)\n        if idle < 0:",
         _ids(T_LIVENESS, "test_a_file_younger_than_the_idle_floor_is_kept",
              "test_the_file_floor_is_exact_at_the_newest_of_mtime_and_ctime"),
+    ),
+    # ── disk watch (reaper/watch.py and its runner wiring) ────────────────────
+    "watch-optin-ignored": Mutant(
+        WATCH, "    if not opt_in.enabled(OPT_IN_KEY, opt_in_path):\n", "    if False:\n",
+        _ids(T_WATCH, "test_key_off_does_nothing"),
+    ),
+    "watch-below-since-ignored": Mutant(
+        WATCH, "    if now - start <= DAY:\n", "    if False:\n",
+        _ids(T_WATCH, "test_no_send_before_24_hours_below",
+             "test_no_send_at_exactly_24_hours_below"),
+    ),
+    "watch-last-sent-ignored": Mutant(
+        WATCH,
+        "    if last_send is not None and now - last_send < DAY:\n",
+        "    if False:\n",
+        _ids(T_WATCH, "test_second_run_within_24_hours_sends_nothing"),
+    ),
+    "watch-recurrence-lost": Mutant(
+        WATCH,
+        "    if last_send is not None and now - last_send < DAY:\n",
+        "    if last_send is not None:\n",
+        _ids(T_WATCH, "test_a_message_a_day_while_the_shortage_lasts"),
+    ),
+    "watch-recovered-not-reset": Mutant(
+        WATCH, '        state.pop("below_since", None)\n', "        pass\n",
+        _ids(T_WATCH, "test_recovery_clears_the_shortage_start"),
+    ),
+    "watch-old-row-dates-shortage": Mutant(
+        WATCH,
+        "        qualifying = [ts for ts, _ in below if ts > last_above]\n",
+        "        qualifying = [ts for ts, _ in below]\n",
+        _ids(T_WATCH, "test_row_before_the_last_recovery_is_ignored"),
+    ),
+    "watch-empty-state-barrier-dropped": Mutant(
+        WATCH,
+        "        barrier = max(\n"
+        "            (ts for ts, free, threshold in (window or []) if free >= threshold), default=None)\n"
+        "        qualifying = [ts for ts, _ in below if barrier is None or ts > barrier]\n",
+        "        barrier = None\n"
+        "        qualifying = [ts for ts, _ in below]\n",
+        _ids(T_WATCH, "test_empty_state_dates_after_the_barrier_row"),
+    ),
+    "watch-removed-count-zero": Mutant(
+        WATCH,
+        "        counts[reaper] = counts.get(reaper, 0) + 1\n",
+        "        counts[reaper] = 0\n",
+        _ids(T_WATCH, "test_cleanup_part_counts_outcome_rows"),
+    ),
+    "watch-log-gap-silent": Mutant(
+        WATCH,
+        '        return "cleanup: removal log unavailable, removed count unknown"\n',
+        '        return "cleanup: the automatic cleanup removed nothing in the last 24 h"\n',
+        _ids(T_WATCH, "test_unreadable_removal_log_states_the_gap"),
+    ),
+    "watch-consumers-empty": Mutant(
+        WATCH,
+        '        parts.append(f"consumers: largest rows of the report of {date}: {joined}")\n',
+        '        parts.append(f"consumers: the report of {date} has no rows")\n',
+        _ids(T_WATCH, "test_consumers_part_names_the_largest_rows"),
+    ),
+    "watch-byhand-empty": Mutant(
+        WATCH,
+        '    loose = [row for row in rows if row.get("reaper_status") != "reclaimed"]\n',
+        "    loose = []\n",
+        _ids(T_WATCH, "test_byhand_part_names_non_reclaimed_rows"),
+    ),
+    "watch-file-notifier-counts": Mutant(
+        WATCH,
+        "    sent = delivery.ok and delivery.notifier != notifiers.FILE_NOTIFIER\n",
+        "    sent = delivery.ok\n",
+        _ids(T_WATCH, "test_file_fallback_is_a_failed_attempt"),
+    ),
+    "watch-error-not-isolated": Mutant(
+        RUNNER,
+        "        except Exception as exc:\n"
+        '            watch.note_failure(parent / "disk-watch.json", exc)\n',
+        "        except KeyboardInterrupt as exc:\n"
+        '            watch.note_failure(parent / "disk-watch.json", exc)\n',
+        _ids(T_WATCH, "test_unwritable_state_path_leaves_the_pass_completed",
+             "test_watch_error_recorded_in_state_and_on_stderr"),
+    ),
+    "watch-call-site-dropped": Mutant(
+        RUNNER, "    if routine and readings:\n", "    if False and readings:\n",
+        _ids(T_WATCH, "test_pressure_pass_runs_the_watch",
+             "test_pressure_pass_hands_the_watch_the_real_delivery"),
     ),
 }
 
