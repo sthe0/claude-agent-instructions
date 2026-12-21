@@ -108,6 +108,7 @@ from .cli_common import (
     _log_gate,
     _run_check,
     _require,
+    _mirror_review_window,
     _clear_since_user_decision,
     _note_round_release,
     _evaluate_review_trigger,
@@ -359,7 +360,7 @@ def _count_review_round(state: SessionState, plan_sha256: str, *, thinker_record
         state.task_id, "review_rounds", 1, session_id=state.session_id, now=_utcnow(),
         mirror_axis="review_rounds_since_user_decision", **digest,
     )
-    state.review_rounds = totals["per_axis_totals"]["review_rounds"]
+    _mirror_review_window(state, totals)
     _sync_release_anchor(state)
 
 

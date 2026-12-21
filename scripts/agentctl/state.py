@@ -2731,8 +2731,9 @@ class SessionState:
     # mirrored from task_accumulator's `review_rounds` axis whenever cli.py loads the
     # session (`_require`) and after each increment. The accumulator, not this field,
     # is the source of truth: gates.py stays pure and reads only this mirror, as
-    # max(plan_review_rounds, review_rounds). 0 on legacy states (absent key ->
-    # dataclass default via from_dict's cls(**data)).
+    # a conservative fallback. CLI commands also attach review_window_rounds
+    # for the live decision window. Like _loaded_history_len it is transient.
+    # Older worktrees read the same JSON without a new top-level key.
     review_rounds: int = 0
     # sha256 of the plan bytes whose review last advanced plan_review_rounds on the
     # post-approval path (schema 30). The counted UNIT is a plan VERSION, not a recorded

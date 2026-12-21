@@ -404,33 +404,28 @@ def test_a_coverage_pass_over_one_plan_version_spends_exactly_one_round(
 
 def test_post_approval_versions_count_and_release_lands_in_the_verdict_directive(
         store, venued_fixtures_dir, tmp_path, gate_on):
-    """(a) Three post-approval verdicts on three distinct plan versions exhaust the
-    budget, and the third verdict's OWN Directive carries the release — the increment
-    sits before the blockers computation precisely so the coordinator is not told to
-    review again one call after the budget ran out."""
+    """Approval closes the previous spend window. A fresh, nonconvergent
+    cycle still releases on its fifth review, in that verdict's directive."""
     sid = "rr-post"
     plan = _copy_fixture(venued_fixtures_dir, tmp_path, "plan_two_stage.toml")
     _to_executing(store, sid, plan)
     assert store.load(sid).plan_review_rounds == 0
 
-    # The pre-approval pass in _to_executing is itself a counted thinker record, so the
-    # task's review_rounds leads plan_review_rounds by one and the valve opens at the
-    # fourth post-approval verdict.
     # Each verdict follows an edit of the plan: a blocking concern on a part unchanged
     # since the scope's previous record (here the approving pass) is recorded as advisory.
-    for n in range(3):
+    for n in range(4):
         _retitle_stage(plan, 2, f"Add tests, revision {n}")
         d = _revise_post(store, sid, plan)
         assert d.data["plan_review_round_release"] is None
         assert store.load(sid).plan_review_rounds == n + 1
 
-    _retitle_stage(plan, 2, "Add tests, revision 3")
+    _retitle_stage(plan, 2, "Add tests, revision 4")
     d = _revise_post(store, sid, plan)
     s = store.load(sid)
-    assert s.plan_review_rounds == 4
-    assert s.review_rounds == 5
+    assert s.plan_review_rounds == 5
+    assert s.review_rounds == 6
     assert gates.plan_review_round_release_active(s) is True
-    assert d.data["plan_review_round_release"] == {"rounds": 5, "review_rounds": 5, "threshold": 5}
+    assert d.data["plan_review_round_release"] == {"rounds": 5, "review_rounds": 6, "threshold": 5}
     assert len(d.data["blockers"]) == 1
     assert "round budget exhausted at round 5" in d.data["blockers"][0]
 
@@ -487,22 +482,18 @@ def test_release_reaches_the_coordinator_on_the_replan_path(
         _retitle_stage(plan, 2, f"Add tests, revision {n}")
         _revise_post(store, sid, plan)
     _retitle_stage(plan, 2, "Add tests, revision 5")
-    # plan_review_rounds counts the 5 post-approval versions; the task's review_rounds
-    # also holds the approving pass from _to_executing, so the valve's count is 6.
+    # The approving pass remains in the total. Both commands see the
+    # same fifth round of the new window and emit only one release.
     assert store.load(sid).plan_review_rounds == 5
     assert store.load(sid).review_rounds == 6
-
     d = cli.cmd_replan(ns(session=sid, plan=plan), store=store)
     assert d.ok is False and d.action == "plan_review"
     assert "needs a thinker review" not in d.detail
-    assert d.data["plan_review_round_release"] == {"rounds": 6, "review_rounds": 6, "threshold": 5}
+    assert d.data["plan_review_round_release"] == {"rounds": 5, "review_rounds": 6, "threshold": 5}
     assert len(d.data["blockers"]) == 1
-    assert "round budget exhausted at round 6" in d.data["blockers"][0]
-    # One event for the round, though two different commands surfaced it — the dedup is
-    # per round count, so the history stays countable as a metric. The earlier verdicts
-    # that crossed the threshold at 5 recorded their own event; this one adds round 6.
+    assert "round budget exhausted at round 5" in d.data["blockers"][0]
     events = [e for e in store.load(sid).history if e.get("event") == "plan_review_round_release"]
-    assert [e["rounds"] for e in events] == [5, 6]
+    assert [e["rounds"] for e in events] == [5]
 
 
 def _parent_at_executing(store, sid, *, rounds, digest):

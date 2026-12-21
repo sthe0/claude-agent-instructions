@@ -159,6 +159,7 @@ def _empty(task_id: str) -> dict:
         "task_id": task_id,
         "per_axis_totals": {axis: 0 for axis in AXES},
         "review_rounds_last_sha256": "",
+        "review_decision_floor": 0,
         "session_ids_contributing": [],
         "agent_backstop_crossings": [],
         "last_updated": None,
@@ -185,6 +186,7 @@ def _coerce(raw: str, task_id: str) -> dict:
         "task_id": data.get("task_id", task_id),
         "per_axis_totals": {axis: int(totals.get(axis, 0) or 0) for axis in AXES},
         "review_rounds_last_sha256": str(data.get("review_rounds_last_sha256") or ""),
+        "review_decision_floor": data.get("review_decision_floor", 0),
         "session_ids_contributing": list(data.get("session_ids_contributing") or []),
         "agent_backstop_crossings": [
             dict(c) for c in data.get("agent_backstop_crossings") or [] if isinstance(c, dict)],
@@ -400,6 +402,21 @@ def discard_crossings(
         return data
 
 
+def review_window(data: dict) -> int:
+    """Task spend since the last durable user decision.
+
+    Legacy writers can drop a new field or miss a mirrored increment.
+    Charge all unaccounted rounds. An agent reset cannot reduce the
+    since-user backstop even when it restarts the task ceiling.
+    """
+    totals = data["per_axis_totals"]
+    total = totals["review_rounds"]
+    floor = data.get("review_decision_floor")
+    if type(floor) is not int or not 0 <= floor <= total:
+        floor = 0
+    return max(total - floor, totals["review_rounds_since_user_decision"])
+
+
 def clear_since_user_decision(
     task_id: str, *, session_id: str | None = None, now: float | str | None = None,
     root: Path | None = None,
@@ -412,6 +429,7 @@ def clear_since_user_decision(
     path = _path(task_id, root)
     with _FileLock(path):
         data = _coerce(path.read_text(encoding="utf-8"), task_id) if path.exists() else _empty(task_id)
+        data["review_decision_floor"] = data["per_axis_totals"]["review_rounds"]
         for axis in SINCE_USER_AXES:
             data["per_axis_totals"][axis] = 0
         if session_id and session_id not in data["session_ids_contributing"]:

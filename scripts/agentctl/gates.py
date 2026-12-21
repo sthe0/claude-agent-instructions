@@ -2460,7 +2460,7 @@ def pair_discharged_stages(state: SessionState, doc, plan_path: str) -> "list[st
 #: without addressing it; an agent-authored override is admitted only with the
 #: reflection exit's record (`cli._plan_review_override_refusal`).
 _PLAN_REVIEW_ROUND_RELEASE_MESSAGE = (
-    "review round budget exhausted at round {rounds} (the task's review_rounds count "
+    "review round budget exhausted at round {rounds} (active review rounds count "
     "against config.md's effort-replan-absolute threshold, reused) — no further thinker review is required, but the "
     "decision is the coordinator's and must be recorded. Three exits, all executable from this "
     "state, in the order to try them: (1) the reflection exit — run the overcome-difficulty "
@@ -2494,7 +2494,7 @@ _PLAN_REVIEW_ROUND_RELEASE_MESSAGE = (
 #: is fixed by spending a further review round; only override or a scope edit
 #: is.
 _PLAN_REVIEW_ROUND_RELEASE_MESSAGE_POST_PASS = (
-    "review round budget exhausted at round {rounds} (the task's review_rounds count "
+    "review round budget exhausted at round {rounds} (active review rounds count "
     "against config.md's effort-replan-absolute threshold, reused) — a whole-plan or stage thinker PASS was already "
     "recorded this approval cycle, and a recorded pass is terminal: 'run a fresh "
     "whole-plan thinker review' is no longer an exit, because an on-budget pass would have "
@@ -2521,13 +2521,13 @@ _PLAN_REVIEW_ROUND_RELEASE_MESSAGE_POST_PASS = (
 #: (`Thresholds.effort_replan_absolute`) and comparison, differing only in WHERE their
 #: round count lives.
 #:
-#: The plan-review count is the larger of two: `plan_review_rounds` (reset by approve and
-#: replan) and `review_rounds` (the task's never-reset total, one per reviewed plan version
-#: or thinker record — the pairwise route's 700+ verdicts never touch the first). A max can
-#: only make a release easier to reach than the first counter alone.
+#: Keep the local non-convergence count as a floor. A CLI command
+#: supplies the task window on load and after every counter change.
+#: A bare legacy state without the live window conservatively uses the total.
 _PLAN_REVIEW_ROUND_COUNTER = RoundReleaseCounter(
     name="plan_review",
-    getter=lambda state: max(state.plan_review_rounds, getattr(state, "review_rounds", 0)),
+    getter=lambda state: max(state.plan_review_rounds,
+                             getattr(state, "review_window_rounds", getattr(state, "review_rounds", 0))),
 )
 _CODE_REVIEW_ROUND_COUNTER = RoundReleaseCounter(
     name="code_review", getter=lambda state: state.code_review_rounds,
@@ -2540,7 +2540,7 @@ _PLAN_ENUMERATE_ROUND_COUNTER = RoundReleaseCounter(
 def plan_review_round_release_active(state: SessionState | None, thr: Thresholds | None = None) -> bool:
     """True once the plan-review round count has reached the threshold this
     stage reuses rather than duplicating — config.md's `effort-replan-absolute`. The count is
-    `max(state.plan_review_rounds, state.review_rounds)` (see `_PLAN_REVIEW_ROUND_COUNTER`). Past this
+    the larger of local and open task rounds (see `_PLAN_REVIEW_ROUND_COUNTER`). Past this
     point `plan_review_blockers` stops demanding another review pass and routes to the user
     instead (see `_PLAN_REVIEW_ROUND_RELEASE_MESSAGE`).
 

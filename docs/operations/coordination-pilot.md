@@ -21,3 +21,7 @@ exit 1
 ```
 
 Submission observations are advisory. A timeout, signal or unavailable command gives no negative evidence. Never retry a publication, a write to an external system or a load test as a probe.
+
+## Review rounds
+
+`agentctl status --session S` reports `review_window` with total spend, the legacy and proposed counts, the effective count and whether either limit is reached. `AGENTCTL_REVIEW_WINDOW=report` compares both on the legacy route. Set it to `0` for the legacy count. The default charges at least the local cycle and every task round since the latest recorded user decision. A missing decision marker charges all rounds. A new stage, a different session and an agent decision cannot refill this window. A release redirects unresolved review. It grants no approval or override and leaves every existing blocker in force.

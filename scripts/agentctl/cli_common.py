@@ -2967,11 +2967,32 @@ def _landed_check_result(
     return result.returncode == 0, None, result
 
 
+def _mirror_review_window(state: SessionState, record: dict) -> None:
+    """Refresh after reading or changing the task. This derived value lives
+    for one command only. Older worktrees reject new top-level state keys."""
+    state.review_rounds = record["per_axis_totals"]["review_rounds"]
+    state.review_window_rounds = (
+        state.review_rounds if os.getenv("AGENTCTL_REVIEW_WINDOW") in {"0", "report"}
+        else task_accumulator.review_window(record))
+
+
+def _review_window_data(state: SessionState) -> dict:
+    record = task_accumulator.get(state.task_id)
+    _mirror_review_window(state, record)
+    return {
+        "legacy": max(state.plan_review_rounds, state.review_rounds),
+        "candidate": max(state.plan_review_rounds, task_accumulator.review_window(record)),
+        "effective": gates._PLAN_REVIEW_ROUND_COUNTER.value(state),
+        "total": state.review_rounds,
+        "release": _plan_review_release_active(state),
+    }
+
+
 def _require(store: StateStore, session_id: str) -> SessionState:
     state = store.load(session_id)
     if state is None:
         raise KeyError(f"no session {session_id!r}")
-    state.review_rounds = task_accumulator.get(state.task_id)["per_axis_totals"]["review_rounds"]
+    _mirror_review_window(state, task_accumulator.get(state.task_id))
     return state
 
 
@@ -2980,8 +3001,10 @@ def _clear_since_user_decision(state: SessionState, by: str) -> None:
     backstops: the counters they read are 'since the last user decision'."""
     if (by or "").strip().casefold() == AGENT_ACTOR:
         return
-    task_accumulator.clear_since_user_decision(
+    record = task_accumulator.clear_since_user_decision(
         state.task_id, session_id=state.session_id, now=_utcnow())
+    _mirror_review_window(state, record)
+    _sync_release_anchor(state)
 
 
 def _replan_class_data(state: SessionState) -> dict:
@@ -3112,7 +3135,8 @@ def _note_round_release(state, review_blockers, store: StateStore) -> dict | Non
     anchored = _sync_release_anchor(state)
     already_logged = any(
         e.get("event") == "plan_review_round_release" and e.get("rounds") == rounds
-        for e in state.history
+        and e.get("review_rounds", rounds) == state.review_rounds
+        for e in reversed(state.history)
     )
     if not already_logged:
         state.log("plan_review_round_release", rounds=rounds, review_rounds=state.review_rounds,
@@ -3869,6 +3893,7 @@ def _fire_plugins(args, store: StateStore, directive: Directive) -> None:
         state = store.load(session)
         if state is None or not plugins.active(state):
             return
+        _mirror_review_window(state, task_accumulator.get(state.task_id))
         plugins.fire(event, state, directive)
         store.save(state)
     except Exception as exc:  # observability without aborting the directive

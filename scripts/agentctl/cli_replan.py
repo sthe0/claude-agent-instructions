@@ -104,6 +104,7 @@ from .cli_common import (
     _effort_fire_refusal,
     _require,
     _clear_since_user_decision,
+    _mirror_review_window,
     _replan_class_data,
     _park_node,
     _enumeration_escape_counts,
@@ -970,8 +971,7 @@ def _replan_renegotiation_gate(ctx: _ReplanContext) -> Directive | None:
         # renegotiation-free loop could re-fire on every subsequent replan; zeroing
         # it here means the closing replan starts the scale's next
         # budget from zero instead.
-        task_accumulator.reset(state.task_id)
-        state.review_rounds = 0
+        _mirror_review_window(state, task_accumulator.reset(state.task_id))
         state.review_release_difficulty_id = None
         # The reset above is already on disk, so the record of the decision that earned it
         # lands with it: a later gate below may still refuse this replan.
