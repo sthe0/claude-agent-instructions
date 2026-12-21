@@ -852,6 +852,25 @@ def test_root_launch_record_distinguishes_root_from_child(tmp_path):
         oe.require_child_write_scope(str(target), str(tmp_path), no_record_env)
 
 
+def test_is_root_launch_is_positive_evidence_not_merely_absence(tmp_path):
+    """D9/rule 8's own clause (``clause_set.toml``'s ``d9.positive_evidence_not_absence``): plain
+    assertions directly on ``is_root_launch``, so a reversion to the pre-fix absence check (root
+    whenever ``OPENCODE_CONFIG`` is merely unset, E6) reddens by assertion -- unlike
+    ``test_root_launch_record_distinguishes_root_from_child`` above, whose own two refusal checks ride
+    ``pytest.raises`` and so would redden by ``Failed: DID NOT RAISE`` instead, which the clause walker's
+    assertion-only grading does not accept as a good failure."""
+    integration = tmp_path / "integration"
+    root_env = opencode_launch.env_delta(integration, "999.0.0", environ={})
+    assert opencode_spawn.is_root_launch(root_env) is True
+
+    layout = opencode_spawn.spawn_layout("spawn-1", integration=integration)
+    child_env = opencode_spawn.child_env(root_env, layout, bridge=root_env[oe.GATE_BRIDGE_ENV])
+    assert opencode_spawn.is_root_launch(child_env) is False
+
+    no_record_env = {k: v for k, v in root_env.items() if k != oe.OPENCODE_CONFIG_ENV}
+    assert opencode_spawn.is_root_launch(no_record_env) is False
+
+
 def test_an_edit_of_a_file_the_bridge_cannot_read_exactly_is_refused(tmp_path):
     (tmp_path / "real.txt").write_text("a", encoding="utf-8")
     (tmp_path / "link.txt").symlink_to(tmp_path / "real.txt")

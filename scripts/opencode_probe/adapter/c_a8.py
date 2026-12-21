@@ -189,6 +189,12 @@ PROPERTY_CLAUSES: dict[str, tuple[str, ...]] = {
     ),
 }
 
+D9_CLAUSE_ID = "d9.positive_evidence_not_absence"
+"""The clause walker's one entry outside ``PROPERTY_CLAUSES``: the root-vs-child discriminator
+(``opencode_spawn.is_root_launch``) the gate bridge reads through ``require_child_write_scope`` -- a
+discriminator this adapter depends on, not a property of its own raw record, so it is named here rather
+than folded into a property's own clause tuple."""
+
 
 def written_equals_judged(entry: dict) -> bool:
     """Pure function over the raw record (rule 8): five clauses, none of them a boolean ``run()``
