@@ -83,3 +83,20 @@ The second command reads the latest receipt, bound target, estimate and cumulati
 The approved checker can read `data.round` from the second command as JSON. It must compare the test list to actual collected and passing cases. Reject an absent round, a missing case or an obsolete version. Never interpolate identifiers into a shell program. Make the negative control exercise a real missing case. The stage must still pass the original checks, and tree-only cached results cannot prove the new inputs. The record by itself runs no test and provides no evidence of a passing result.
 
 Inspect the returned work and the stop condition. For a developer stage, bind `code-review` and the passing `record-result` to the latest `--round-receipt` and the same output `--code-ref`. Keep the prior control and observation requirements. A new receipt invalidates the previous review. Publication always follows its own authorization. Set `AGENTCTL_PR_ROUNDS=0` to stop new round records. This leaves existing control and evidence requirements in place.
+
+## Editing a plan in one batch
+
+Use this for several corrections to the **same version** of an existing plan. Get `data.root_digest` from `agentctl plan-digest --plan "$P" --format json` for the version you inspected. Keep that value with the edits. A fresh digest attached to stale edits defeats the version check.
+
+```sh
+agentctl plan-edit --session "$S" --plan "$P" --expect-sha256 "$DIGEST" \
+  --edits '[{"old_string":"Create a fixture","new_string":"Create a local fixture"},{"old_string":"Test fixture","new_string":"Check fixture lifetime"}]' --preflight
+```
+
+Read the diff, changed digest and optional preflight observations. Repeat with `--apply` to write, or use `--edits @file.json` with the same array. Edits are literal, ordered and unique against the intermediate text. The starting index must parse as a comparison baseline. The result must pass the full plan parser with pinned references. Preflight reports submission findings separately. Partial batches, mass replacement, reference part files and stage-less order drafts are outside this command.
+
+Only a root coordinator at a plan-writing node can use it on an owned regular TOML file directly in the active profile's plans directory. The scope and live owner checks run once for the batch. At commit the engine checks the node and file again, and serializes cooperating writers around the atomic replacement. Other editors do not take this lock. On conflict read the new version and rebuild the batch. If interrupted after replacement, compare the current digest with the preview's `after_sha256`. A saved index still needs the applicable submission, replan and approval steps. Set `AGENTCTL_PLAN_EDIT=0` to disable batch writes.
+
+## Later stages
+
+For work whose inputs arrive later, agree on the result, proof, dependencies, critical limits, resources and effort range up front. When the customer explicitly agrees, mark that stage `lazy = true` in the presented plan. At execution time a missing method can be developed via `push-subplan --originating-stage N --plan CHILD` and the normal child review, then `pop-subplan` after resolution. The agreed mark determines the planning allowance. Existing checks, grants, cost accounting and the parent result still apply. A different result or wider authority goes through the normal change process.

@@ -28,6 +28,7 @@ from . import (
     grants as _grants,
     order_approvals,
     plan_convert,
+    plan_edit,
     plan_refs,
     plan_resources,
     pr_round,
@@ -316,6 +317,7 @@ COMMANDS = {
     "workspace-register": cmd_workspace_register,
     "grant-stats": cmd_grant_stats,
     "record-result": cmd_record_result,
+    "plan-edit": plan_edit.cmd_plan_edit,
     "pr-round": pr_round.cmd_pr_round,
     "record-landing": cmd_record_landing,
     "declare": cmd_declare,
@@ -373,6 +375,7 @@ def build_parser(allow_abbrev: bool = True) -> argparse.ArgumentParser:
     cli_approval.register(sub, add)
     cli_dispatch.register(sub, add)
     cli_results.register(sub, add)
+    plan_edit.register(sub, add)
     pr_round.register(sub, add)
     cli_difficulty.register(sub, add)
     cli_final.register(sub, add)

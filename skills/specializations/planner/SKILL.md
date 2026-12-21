@@ -176,7 +176,9 @@ A plan too big to review or to hand to a model in one piece is written as a hype
 
 ### Tool guidance
 
-You inherit the manager's full toolset. For planning work, prefer **read-only** discovery (`Read`, `Grep`, `Glob`, `WebSearch`, `WebFetch`, intrasearch, wiki MCP, tracker MCP). The only `Write` you should perform during planning is writing the plan markdown file itself.
+You inherit the manager's full toolset. For planning work, prefer **read-only** discovery (`Read`, `Grep`, `Glob`, `WebSearch`, `WebFetch`, intrasearch, wiki MCP, tracker MCP). Limit edits to the plan. For several changes to one existing TOML index the root coordinator should [preview one version-bound batch](../../../docs/operations/coordination-pilot.md#editing-a-plan-in-one-batch) with `plan-edit` and supply `--apply` after inspecting the diff.
+
+For distant stages pin the result, checks, dependencies, constraints and resource range now. With explicit customer agreement use [lazy planning](../../../docs/operations/coordination-pilot.md#later-stages) for details that depend on later inputs. Keep the promised result fixed.
 
 ## Do not
 

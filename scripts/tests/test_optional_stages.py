@@ -900,6 +900,10 @@ ALLOWED_SINGLE_STAGE_SITES: "dict[tuple[str, str], str]" = {
         "norm targets across a replan; a SKIPPED stage is likewise counted as pending. "
         "KNOWN GAP shared with that helper, same Core issue, remove both entries together"
     ),
+    ("agentctl/handoff.py", "checkpoint"): (
+        "a resume brief names only previously delivered work. A SKIPPED stage produced no "
+        "verified result the child can reuse"
+    ),
     ("agentctl/carry_forward.py", "_Ctx.settled_rows"): (
         "asks which stages hold a delivered verdict whose review row may survive an agreed "
         "order change; a SKIPPED stage was never reviewed as delivered work, so only PASSED "

@@ -3605,7 +3605,7 @@ _SESSION_COMMANDS = (
     "order-raise", "order-dispose", "order-submit", "order-agree", "order-challenge-dismiss",
     "order-list", "classify", "plan",
     "plan-render", "plan-grants", "plan-generalizations", "plan-resources", "plan-digest", "plan-externalize",
-    "plan-seal", "plan-convert", "plan-convert-live", "submit-plan", "present-plan", "confirm-delivery", "plan-review",
+    "plan-seal", "plan-edit", "pr-round", "plan-convert", "plan-convert-live", "submit-plan", "present-plan", "confirm-delivery", "plan-review",
     "plan-review-delta", "plan-review-walk", "plan-review-compose", "plan-review-pair-history",
     "risk-accept", "accept-protected-grant", "stage-review", "code-review", "accept", "approve",
     "partition", "partition-units", "next-stage", "dispatch", "resolve-permission", "stage-grants", "evidence-dir", "grant-stats",
@@ -3621,6 +3621,7 @@ _SESSION_COMMANDS = (
 
 # (dest, subcommands that declare it)
 _RESOLVE_ROWS: tuple[tuple[str, tuple[str, ...]], ...] = (
+    ("edits", ("plan-edit",)),
     ("goal", ("start", "reset")),
     ("done_criterion", ("start", "reset")),
     ("note", ("plugin-record", "confirm-delivery", "plan-review", "stage-review", "code-review",
@@ -3673,6 +3674,15 @@ _RESOLVE_ROWS: tuple[tuple[str, tuple[str, ...]], ...] = (
 
 # (dest, subcommands that declare it, why '@' means nothing here)
 _DO_NOT_WRAP_ROWS: tuple[tuple[str, tuple[str, ...], str], ...] = (
+    ("expect_sha256", ("plan-edit",), "source digest"),
+    ("presentation_id", ("approve",), "delivery receipt identifier"),
+    ("round_receipt", ("code-review", "record-result"), "round digest"),
+    ("model", ("dispatch",), "model identifier"),
+    ("continue_plan", ("fire-acknowledge",), "candidate plan path"),
+    ("files", ("pr-round",), "repository paths"),
+    ("tests", ("pr-round",), "test identifiers"),
+    ("previous", ("pr-round",), "previous receipt digest or first"),
+    ("head", ("pr-round",), "review revision identifier"),
     ("state_root", (_ROOT,), "directory path the state store is rooted at"),
     ("session", _SESSION_COMMANDS, "session id — the slug state is keyed by"),
     ("task", ("start", "reset", "push-subplan", "task-reset"), "task slug, not a description"),
@@ -3701,7 +3711,7 @@ _DO_NOT_WRAP_ROWS: tuple[tuple[str, tuple[str, ...], str], ...] = (
      "structured control address matched against controls.MATERIALITY_GRAMMARS — a "
      "grammar-bound name, never the prose --control of record-result/close"),
     ("plan", ("plan-render", "plan-grants", "plan-generalizations", "plan-resources", "plan-digest", "plan-externalize",
-              "plan-seal", "plan-convert", "plan-review-delta", "submit-plan", "replan", "drive",
+              "plan-seal", "plan-edit", "plan-convert", "plan-review-delta", "submit-plan", "replan", "drive",
               "push-subplan", "question-enumerate", "question-enumerate-worker",
               "question-enumerate-escape", "question-dispose",
               "question-rebind", "question-raise", "present-plan", "order-dispose",

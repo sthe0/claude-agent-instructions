@@ -2405,14 +2405,23 @@ def load_plan_with_digest(
     if not p.exists():
         raise PlanError(f"plan file not found: {p}")
     data = p.read_bytes()
+    doc = parse_plan_bytes(data, p, strict=strict, strict_executor=strict_executor,
+                           base_dir=base_dir, root=root, read=read)
+    digest = hashlib.sha256(data).hexdigest()
+    return doc, data, digest
+
+
+def parse_plan_bytes(
+    data: bytes, p: Path, *, strict: bool = True, strict_executor: bool | None = None,
+    base_dir: str | Path | None = None, root: str | Path | None = None, read=None,
+) -> PlanDoc:
+    """Parse an index in memory with exactly the same reference rules as a file."""
     try:
         raw = tomllib.loads(data.decode("utf-8"))
     except tomllib.TOMLDecodeError as exc:
         raise PlanError(f"malformed TOML in plan file {p}: {exc}") from exc
     raw = _resolve_plan_refs(raw, p, base_dir, root, read)
-    doc = parse_plan(raw, strict=strict, strict_executor=strict_executor)
-    digest = hashlib.sha256(data).hexdigest()
-    return doc, data, digest
+    return parse_plan(raw, strict=strict, strict_executor=strict_executor)
 
 
 def load_order_draft(

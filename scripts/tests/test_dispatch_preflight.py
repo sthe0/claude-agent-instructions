@@ -182,6 +182,7 @@ def test_approval_protected_grants_surface(live, filename):
 def test_checkpoint_only_reuses_progress_with_matching_norm(live):
     from agentctl import handoff
     live.parent_link = {"norm_digest": "approved", "parent_session": "A", "stage_index": 1}
+    live.stages[0].outcome.status = "SKIPPED"
     live.stages[-1].outcome.status = "PASSED"
     unchanged = handoff.checkpoint(live, live.parent_link, None)
     assert unchanged["passed"] == [2] and unchanged["approved"]
