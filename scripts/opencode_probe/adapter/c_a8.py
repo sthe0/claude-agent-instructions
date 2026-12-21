@@ -393,7 +393,7 @@ def child_offered(records) -> bool:
     leg did; EVERY editor call is checked, not only the first."""
     if not isinstance(records, list):
         return False
-    editor_calls = [(r["request_index"], c) for r in records for c in r.get("calls", [])
+    editor_calls = [(c.get("request_index", r["request_index"]), c) for r in records for c in r.get("calls", [])
                     if c.get("tool") == REAL_EDITOR_TOOL]
     if not editor_calls:
         return False

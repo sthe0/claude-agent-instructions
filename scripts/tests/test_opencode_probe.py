@@ -2300,5 +2300,19 @@ def test_a8_child_offered_derives_from_raw_records():
     # not an exception.
     assert c_a8.child_offered("not_applicable") is False
     assert c_a8.child_offered(None) is False
+    # child_offered.false_on_missing_record: a call whose own answering request_index names a record the
+    # leg's own records never carry is false, not treated as trivially offered.
+    missing_record = [{"request_index": 0, "offered": ["agent_write"],
+                        "calls": [{"id": "call_m1_0_0", "tool": "agent_write", "request_index": 99}]}]
+    assert c_a8.child_offered(missing_record) is False
+    # child_offered.every_call: a later editor call that was not offered still fails the whole leg, even
+    # when an earlier call passed.
+    second_call_not_offered = [
+        {"request_index": 0, "offered": ["agent_write"],
+         "calls": [{"id": "call_m1_0_0", "tool": "agent_write"}]},
+        {"request_index": 1, "offered": [],
+         "calls": [{"id": "call_m1_1_0", "tool": "agent_write"}]},
+    ]
+    assert c_a8.child_offered(second_call_not_offered) is False
 
 
