@@ -5,9 +5,15 @@ points config_root's env-driven resolution (CLAUDE_AGENT_HOME + HOME) at a tmp
 tree (mirrors test_hook_resolution_state.py)."""
 from __future__ import annotations
 
+import errno
+import fcntl
 import importlib.util
+import io
 import json
+import os
 from pathlib import Path
+
+import pytest
 
 SCRIPTS_DIR = Path(__file__).resolve().parent.parent
 HOOK_SCRIPT = SCRIPTS_DIR / "hook-engine-start.py"
@@ -34,6 +40,124 @@ def _point_roots_at(monkeypatch, tmp_path: Path) -> Path:
 def _write_state(state_dir: Path, session_id: str, **fields) -> None:
     state_dir.mkdir(parents=True, exist_ok=True)
     (state_dir / f"{session_id}.json").write_text(json.dumps(fields), encoding="utf-8")
+
+
+@pytest.fixture
+def partial_state(monkeypatch, tmp_path):
+    root = _point_roots_at(monkeypatch, tmp_path)
+    _write_state(root, "legacy", node="EXECUTING", last_user_prompt_ts=60,
+                 user_prompt_count=5, extension={"keep": True})
+    path = root / "legacy.json"
+    path.chmod(0o600)
+    return path
+
+
+def test_raw_stamp_preserves_unknown_fields_and_private_mode(partial_state):
+    _load_module()._stamp_prompt_ts("legacy", 120)
+    data = json.loads(partial_state.read_bytes())
+    assert data == dict(node="EXECUTING", extension={"keep": True}, user_prompt_count=6,
+                        last_user_prompt_ts=120, effort_actuals={"active_minutes": 1})
+    assert partial_state.stat().st_mode & 0o777 == 0o600
+
+
+@pytest.mark.parametrize("fail_at", ["write", "fsync", "replace"])
+def test_raw_stamp_enospc_preserves_only_good_copy(partial_state, monkeypatch, fail_at):
+    mod = _load_module()
+    before = partial_state.read_bytes()
+    reached = []
+
+    def full(*args):
+        reached.append(True)
+        raise OSError(errno.ENOSPC, "disk full")
+
+    # Both Path.write_text and os.fdopen use io.open. Fail after a real partial
+    # write so an accidental return to truncating the live path also fails here.
+    real_open = io.open
+
+    def interrupted(file, mode="r", *args, **kwargs):
+        handle = real_open(file, mode, *args, **kwargs)
+        if mode == "w":
+            with handle:
+                handle.write('{"node":')
+                handle.flush()
+                full()
+        return handle
+
+    with monkeypatch.context() as patch:
+        if fail_at == "write":
+            patch.setattr(io, "open", interrupted)
+        else:
+            patch.setattr(os, fail_at, full)
+        mod._stamp_prompt_ts("legacy", 120)
+    assert reached
+    assert partial_state.read_bytes() == before
+    assert not list(partial_state.parent.glob("*.tmp"))
+    mod._stamp_prompt_ts("legacy", 180)
+    data = json.loads(partial_state.read_bytes())
+    assert data["user_prompt_count"] == 6
+    assert data["effort_actuals"]["active_minutes"] == 2
+
+
+def test_raw_stamp_skips_a_locked_state(partial_state, monkeypatch):
+    from agentctl import cli_common
+
+    monkeypatch.setattr(cli_common, "stamp_and_judge", lambda *a, **kw: False)
+    before = partial_state.read_bytes()
+    with partial_state.with_suffix(".lock").open("a") as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        _load_module()._stamp_prompt_ts("legacy", 120)
+    assert partial_state.read_bytes() == before
+
+
+def test_raw_stamp_discards_a_stale_patch(partial_state, monkeypatch):
+    newer = partial_state.with_suffix(".new")
+    newer.write_text('{"node":"BLOCKED","user_prompt_count":42}', encoding="utf-8")
+    expected = newer.read_bytes()
+    real_sync = os.fsync
+
+    def concurrent_save(fd):
+        real_sync(fd)
+        os.replace(newer, partial_state)
+
+    monkeypatch.setattr(os, "fsync", concurrent_save)
+    _load_module()._stamp_prompt_ts("legacy", 120)
+    assert partial_state.read_bytes() == expected
+    assert not list(partial_state.parent.glob("*.tmp"))
+
+
+@pytest.mark.parametrize("engine_available", [True, False])
+def test_full_session_survives_sync_failure(partial_state, monkeypatch, engine_available):
+    from agentctl import cli_common
+    from agentctl.state import SessionState
+
+    def unavailable(*args, **kwargs):
+        raise ImportError("incomplete engine checkout")
+
+    def full(fd):
+        attempts.append(fd)
+        raise OSError(errno.ENOSPC, "disk full")
+
+    mod = _load_module()
+    before = SessionState("legacy", "test").to_json().encode()
+    partial_state.write_bytes(before)
+    if not engine_available:
+        monkeypatch.setattr(cli_common, "stamp_and_judge", unavailable)
+    attempts = []
+    with monkeypatch.context() as patch:
+        patch.setattr(os, "fsync", full)
+        mod._stamp_prompt_ts("legacy", 120)
+    assert len(attempts) == 1
+    assert partial_state.read_bytes() == before
+    assert not list(partial_state.parent.glob("*.tmp"))
+    mod._stamp_prompt_ts("legacy", 180)
+    assert SessionState.from_json(partial_state.read_text()).user_prompt_count == 1
+
+
+@pytest.mark.parametrize("broken", [b"", b'{"node":', b"[]"])
+def test_stamp_leaves_unreadable_state_unchanged(partial_state, broken):
+    partial_state.write_bytes(broken)
+    _load_module()._stamp_prompt_ts("legacy", 120)
+    assert partial_state.read_bytes() == broken
 
 
 def test_no_state_emits_start_line(tmp_path, monkeypatch, capsys):
