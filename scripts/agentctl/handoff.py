@@ -11,6 +11,16 @@ from lib import widening_targets
 from . import grants, order_approvals, resources
 
 
+def preflight_mode() -> str:
+    """Observe ordinary launches until their predictions have been checked.
+
+    Only an explicit opt-in can turn a prediction into a refusal. Existing
+    launch prerequisites, grants and approval checks are independent.
+    """
+    value = os.getenv("AGENTCTL_DISPATCH_PREFLIGHT")
+    return value if value in ("0", "1") else "report"
+
+
 def _local(value: str, root: Path) -> Path | None:
     if (not isinstance(value, str) or not value.strip() or "://" in value
             or any(c in value for c in "*?$[]{}<>\n\0") or
@@ -62,6 +72,7 @@ def requirements(stage, cwd, *, coverage=None, dropped=(), planning=False, prote
     warn, stop = info["warnings"].append, info["blockers"].append
     root = Path(cwd or os.getcwd())
     if not planning and not root.is_dir():
+        info["unavailable_venue"] = True
         stop(f"delivery directory {root} is unavailable")
         return info
     for edge in stage.supplies:

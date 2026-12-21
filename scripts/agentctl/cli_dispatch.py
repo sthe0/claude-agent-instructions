@@ -1370,13 +1370,14 @@ def _dispatch(args, *, store: StateStore, runner: Runner | None = None,
         )
     coverage = _effective_stage_grants(state, stage.index)
     preflight = {}
-    mode = os.getenv("AGENTCTL_DISPATCH_PREFLIGHT")
+    mode = handoff.preflight_mode()
     if inspect or (mode != "0" and not dry_run):
         preflight = handoff.requirements(
             stage, child_cwd, coverage=coverage, dropped=dropped,
             protected=handoff.protected_paths(state.repo_root, child_cwd),
             established=handoff.established_targets(state, stage))
-        if preflight["blockers"] and (inspect or mode != "report"):
+        # A missing cwd would prevent the launcher from starting at all.
+        if preflight["blockers"] and (inspect or mode == "1" or preflight.get("unavailable_venue")):
             return Directive(False, state.node, "fix_handoff", " | ".join(preflight["blockers"]),
                              data={"preflight": preflight})
     _defects_before = len(state.materialization_defects)

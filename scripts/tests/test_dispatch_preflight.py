@@ -77,7 +77,8 @@ def test_preview_failure_never_charges_or_discloses_child_prompt(live, store, ca
     assert not d.ok and "PRIVATE TEXT" not in str(d)
 
 
-def test_missing_explicit_supply_refuses_without_charge_then_recovers(live, store, tmp_path):
+def test_missing_explicit_supply_refuses_without_charge_then_recovers(live, store, tmp_path, monkeypatch):
+    monkeypatch.setenv("AGENTCTL_DISPATCH_PREFLIGHT", "1")
     stage = live.active_stage()
     stage.supplies = [Supply(on=2, delivery="artifact", artifact="handoff.json")]
     store.save(live)
@@ -94,6 +95,7 @@ def test_protected_output_or_transformed_material_refused_knowledge_permitted(
     live, store, tmp_path, monkeypatch,
 ):
     from agentctl import handoff
+    monkeypatch.setenv("AGENTCTL_DISPATCH_PREFLIGHT", "1")
     link = Path(live.repo_root) / "link"
     link.symlink_to(tmp_path / ".claude", target_is_directory=True)
     stage = live.active_stage()
@@ -114,7 +116,8 @@ def test_protected_output_or_transformed_material_refused_knowledge_permitted(
         assert ("preflight" in d.data) == (mode == "report")
 
 
-def test_read_only_reviewer_reports_via_coordinator(live, store):
+def test_read_only_reviewer_reports_via_coordinator(live, store, monkeypatch):
+    monkeypatch.setenv("AGENTCTL_DISPATCH_PREFLIGHT", "1")
     stage = live.active_stage()
     stage.actor.executor = "spawn:code-reviewer"
     stage.output_artifacts = ["review.md"]
@@ -124,14 +127,20 @@ def test_read_only_reviewer_reports_via_coordinator(live, store):
     assert not store.load(SID).runtime_grants
 
 
-@pytest.mark.parametrize("mode,missing", [("report", True), ("report", False), ("0", True)])
+@pytest.mark.parametrize("mode,missing", [
+    (None, True), (None, False), ("report", True), ("report", False), ("0", True), ("unknown", True),
+])
 def test_report_records_the_prediction_on_the_original_dispatch_without_paths(
     live, store, monkeypatch, mode, missing,
 ):
-    monkeypatch.setenv("AGENTCTL_DISPATCH_PREFLIGHT", mode)
+    if mode is not None:
+        monkeypatch.setenv("AGENTCTL_DISPATCH_PREFLIGHT", mode)
     if missing:
         live.active_stage().supplies = [Supply(on=2, delivery="artifact", artifact="private-input.json")]
         store.save(live)
+        preview = run(store, preflight=True, runner=no_launch)
+        assert not preview.ok and preview.action == "fix_handoff"
+        assert not store.load(SID).effort_child_runs
     d = run(store, runner=lambda *a, **k: dispatch.RunResult(0, "INCOMPLETE: test"))
     assert d.action == "decide_incomplete"
     events = [item for item in store.load(SID).history if item["event"] == "dispatch"]

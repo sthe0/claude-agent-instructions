@@ -3950,11 +3950,13 @@ def _launch(args, prompt_only: bool) -> "int | str":
         series_input = pr_round.brief(parent, current)
     checkpoint = None
     resume_note = ""
-    if resumed_state is not None and (args.handoff_preview or os.getenv("AGENTCTL_DISPATCH_PREFLIGHT") != "0"):
+    if resumed_state is not None:
         from agentctl import handoff
-        checkpoint = handoff.checkpoint(resumed_state, handoff_record, _session_plan(resumed_state))
-        if os.getenv("AGENTCTL_DISPATCH_PREFLIGHT") not in ("0", "report"):
-            resume_note = handoff.checkpoint_text(checkpoint)
+        handoff_mode = handoff.preflight_mode()
+        if args.handoff_preview or handoff_mode == "1":
+            checkpoint = handoff.checkpoint(resumed_state, handoff_record, _session_plan(resumed_state))
+            if handoff_mode == "1":
+                resume_note = handoff.checkpoint_text(checkpoint)
 
     def brief(own_contour: bool) -> str:
         return assemble_prompt(

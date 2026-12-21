@@ -147,7 +147,7 @@ def inspect_candidate(store, state, doc, target, digest):
     venue = SessionState(session_id=state.session_id, task_id=state.task_id, repo_root=meta.repo_root,
                          delivery_worktree=meta.delivery_worktree)
     outputs = {name: s.index for s in doc.stages for name in (s.output_artifacts or ())}
-    mode = os.getenv("AGENTCTL_DISPATCH_PREFLIGHT")
+    mode = handoff.preflight_mode()
     inspect = mode != "0" and any(s.is_spawn() for s in doc.stages)
     protected = handoff.protected_paths(meta.repo_root, meta.delivery_worktree) if inspect else None
     entries = (plan.materialized_grant_entries(doc)

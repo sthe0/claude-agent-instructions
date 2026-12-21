@@ -996,6 +996,31 @@ def test_preflight_report_is_bound_to_candidate_and_skips_future_artifacts(real,
     assert not rig.spawns
 
 
+def test_protected_handoff_is_advisory_in_the_pilot_and_strict_only_when_enabled(real, tmp_path, monkeypatch):
+    env, rig = real
+    data = _data()
+    data["meta"]["repo_root"] = str(tmp_path)
+    data["stage"][0].update(executor="spawn:developer", output_artifacts=[".gitattributes"])
+    candidate = _write(tmp_path / "proposed.toml", data)
+    monkeypatch.delenv("AGENTCTL_DISPATCH_PREFLIGHT", raising=False)
+    for mode, expected in ((None, "warnings"), ("report", "warnings"), ("1", "blockers"), ("0", None)):
+        if mode is not None:
+            monkeypatch.setenv("AGENTCTL_DISPATCH_PREFLIGHT", mode)
+        result = rig.engine.run(["plan-review-walk", "--session", SID, "--target", str(candidate),
+                                 "--preflight", "--format", "json"], {})
+        report = result["data"]["preflight"]
+        for level in ("warnings", "blockers"):
+            assert any("protected output" in w for w in report[level]) == (level == expected)
+    # A legacy, verified path may need another review even with enforcement on.
+    monkeypatch.setenv("AGENTCTL_DISPATCH_PREFLIGHT", "1")
+    _write(env.plan, data)
+    legacy = rig.engine.run(["plan-review-walk", "--session", SID, "--target", str(env.plan),
+                             "--preflight", "--format", "json"], {})["data"]["preflight"]
+    assert any("protected output" in w for w in legacy["warnings"])
+    assert not any("protected output" in w for w in legacy["blockers"])
+    assert not rig.spawns
+
+
 def test_preflight_rejects_changed_plan_before_next_paid_review(real, monkeypatch):
     env, rig = real
     spawn = rig.spawn
