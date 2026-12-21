@@ -18,7 +18,7 @@ SCRIPTS = Path(__file__).resolve().parents[1]
 REPO = SCRIPTS.parent
 sys.path.insert(0, str(SCRIPTS))
 
-from lib import engine_session_binding, hook_parity, opencode_events as oe  # noqa: E402
+from lib import engine_session_binding, hook_parity, opencode_launch, opencode_spawn, opencode_events as oe  # noqa: E402
 
 BRIDGE = SCRIPTS / "opencode-gate-bridge.py"
 SHIM_DIR = REPO / "integrations" / "opencode" / "plugin"
@@ -129,13 +129,21 @@ console.log(JSON.stringify({ results, synthetic, sessionGets, sessionContexts, h
 
 
 def _env(tmp_path, **more):
+    """A session's environment, carrying ``OPENCODE_CONFIG`` the way production always does: by default, a
+    real root launch's own fixed path (``opencode_launch.launch_config_file``, under whichever
+    ``AGENT_OPENCODE_HOME`` ``more`` declares) — no file need exist there, since ``is_root_launch`` only
+    compares the path. A caller that passes its own ``OPENCODE_CONFIG`` (a child's config, written to its own
+    path) keeps it unchanged."""
     env = {k: v for k, v in os.environ.items()
            if k not in ("CLAUDE_CODE_SESSION_ID", "AGENTCTL_OWN_SESSION", "AGENTCTL_HARNESS_SESSION_ID",
                         "AGENTCTL_RUNTIME_HOST", "AGENT_GATE_EXTRA_ROWS", "OPENCODE_CONFIG", "OPENCODE_CONFIG_DIR",
                         "OPENCODE_CONFIG_PROJECT_DISABLE", "CLAUDE_AGENT_HOME", "PROBE_INERT")}
     (tmp_path / "home").mkdir(exist_ok=True)
+    integration = more.get("AGENT_OPENCODE_HOME", str(tmp_path / "oc"))
     env.update(CLAUDE_CONFIG_DIR=str(tmp_path / "home"), AGENT_OPENCODE_HOME=str(tmp_path / "oc"),
                **oe.PROJECT_CONFIG_OFF)
+    if oe.OPENCODE_CONFIG_ENV not in more:
+        env[oe.OPENCODE_CONFIG_ENV] = str(opencode_launch.launch_config_file(Path(integration)))
     env.update(more)
     return env
 
@@ -751,7 +759,7 @@ def test_editor_refuses_when_file_changed_after_judgment(tmp_path, monkeypatch, 
     module = _bridge_module()
     monkeypatch.setattr(module, "editor_file_unchanged", lambda *a, **k: False)
     monkeypatch.setenv("AGENT_OPENCODE_HOME", str(tmp_path / "oc"))
-    monkeypatch.delenv("OPENCODE_CONFIG", raising=False)
+    monkeypatch.setenv("OPENCODE_CONFIG", str(opencode_launch.launch_config_file(tmp_path / "oc")))
     monkeypatch.delenv("OPENCODE_CONFIG_DIR", raising=False)
     monkeypatch.setattr(sys, "stdin", io.StringIO(json.dumps(
         {"tool": "agent_edit", "cwd": str(tmp_path),
@@ -816,6 +824,32 @@ def test_editor_keeps_no_state_outside_protected_paths(tmp_path):
     assert result.returncode == 0, result.stderr
     after = {p for p in tmp_path.rglob("*") if p.is_file()}
     assert after - before == set(), f"unexpected new files: {after - before}"
+
+
+def test_root_launch_record_distinguishes_root_from_child(tmp_path):
+    """D9/E6: the root-vs-child discriminator (``opencode_spawn.is_root_launch``, read through
+    ``require_child_write_scope``) is positive evidence — the fixed path a real root launch writes its
+    config to (``opencode_launch.launch_config_file``) — never an absence. A real root environment
+    (``opencode_launch.env_delta``, the same function a launch uses) is bounded only by the rows; a spawned
+    child built FROM that same root environment as its base (``opencode_spawn.child_env``, proving a child
+    cannot inherit root status by starting from one) is refused; and an environment carrying no
+    ``OPENCODE_CONFIG`` record at all is refused too, never read as unconfined."""
+    integration = tmp_path / "integration"
+    root_env = opencode_launch.env_delta(integration, "999.0.0", environ={})
+    target = tmp_path / "f.txt"
+    target.write_text("old\n", encoding="utf-8")
+
+    oe.require_child_write_scope(str(target), str(tmp_path), root_env)
+    assert target.read_text(encoding="utf-8") == "old\n"
+
+    layout = opencode_spawn.spawn_layout("spawn-1", integration=integration)
+    child_env = opencode_spawn.child_env(root_env, layout, bridge=root_env[oe.GATE_BRIDGE_ENV])
+    with pytest.raises(oe.ChildWriteRefused):
+        oe.require_child_write_scope(str(target), str(tmp_path), child_env)
+
+    no_record_env = {k: v for k, v in root_env.items() if k != oe.OPENCODE_CONFIG_ENV}
+    with pytest.raises(oe.ChildWriteRefused):
+        oe.require_child_write_scope(str(target), str(tmp_path), no_record_env)
 
 
 def test_an_edit_of_a_file_the_bridge_cannot_read_exactly_is_refused(tmp_path):

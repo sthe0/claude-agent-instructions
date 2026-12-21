@@ -594,8 +594,9 @@ def require_no_credential_write(file_path: str) -> None:
 
 def require_child_write_scope(file_path: str, cwd: str, environ=None) -> None:
     """A gated editor call's path must be within the requesting session's own ``edit`` permission entries
-    (E6): a root session, with no ``OPENCODE_CONFIG`` entries (``child_permission_entries`` returns None),
-    is bounded by the rows only; a child is refused outside what its own entries allow, evaluated exactly as
+    (E6): a real root launch (``opencode_spawn.child_permission_entries`` returns None via
+    ``is_root_launch``) is bounded by the rows only; anything else — including a session with no
+    ``OPENCODE_CONFIG`` at all — is a child, refused outside what its own entries allow, evaluated exactly as
     OpenCode 2.3.2 evaluates ``edit`` (``opencode_spawn.evaluate_permission``), including an unreadable
     config or an empty entry list, which allow nothing."""
     from lib import opencode_spawn
