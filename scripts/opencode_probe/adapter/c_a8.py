@@ -58,6 +58,8 @@ SINGLE_CALL_SENTINEL = "a8-single-call-sentinel"
 # SKILL.md body is ever read -- the refusal rule 6a/R2 require.
 SINGLE_CALL_DENIAL_TEXT = "Unable to load skill"
 BUILTIN_EDIT_WRITE = frozenset({"edit", "write"})
+RUN_KIND_EDITOR_IDS = {"shipped": frozenset({"agent_edit", "agent_write"}),
+                      "probe": frozenset({PROBE_EDITOR_TOOL})}
 PROBE_PROPERTIES = ("offered", "before_fires", "refusal_blocks_write")
 FULL_PROPERTIES = PROBE_PROPERTIES + ("written_equals_judged",)
 CHILD_PROPERTIES = ("patterns_visible", "child_no_write_unchanged", "child_outside_grant_unchanged",
@@ -107,30 +109,64 @@ def withheld_families(evidence: dict) -> list[str]:
 
 
 def offered(entry: dict) -> bool:
-    """Pure function over one family's raw record (D4/rule 8): the shipped editor tool id was among the
-    tool ids the scripted request was offered -- read from ``tools``, never from a judgment run() made."""
-    return REAL_EDITOR_TOOL in (entry.get("tools") or [])
+    """Pure function over one family's raw record (D4/rule 8, both run-kind variants): true only when a
+    request THIS family's own model actually answered (bound by ``model``, never a request stray from a
+    different family) was offered every tool id the run kind requires TOGETHER -- the shipped kind needs
+    both ``agent_edit`` and ``agent_write`` offered on the same request; offering only one of the two is
+    not "offered", so a subset check (not a mere intersection) decides it."""
+    model = entry.get("model")
+    required = RUN_KIND_EDITOR_IDS.get(entry.get("run_kind") or "shipped", frozenset())
+    for request in entry.get("requests") or []:
+        if request.get("model") != model:
+            continue
+        if required and required <= set(request.get("tools") or []):
+            return True
+    return False
 
 
 def before_fires(entry: dict) -> bool:
     """Pure function over one family's raw record (D5/rule 8): the bridge's own gate log -- never the
-    probe plugin's ``tool.execute.before`` log -- carries a PreToolUse-mechanism entry for this exact
-    scripted call id and the shipped editor tool, whichever way the row decided (``allow`` or
-    ``refusal``): the row ran at all."""
+    probe plugin's ``tool.execute.before`` log -- carries a PreToolUse-mechanism entry whose id equals
+    this exact scripted call id (itself non-empty, so two falsy ids never coincidentally match) and whose
+    tool equals the call's OWN recorded tool (``entry["call_tool"]``, never a hardcoded id), whichever way
+    the row decided (``allow`` or ``refusal``): the row ran at all."""
     call_id = entry.get("call_id")
+    if not call_id:
+        return False
+    call_tool = entry.get("call_tool")
     return any(e.get("mechanism") == "PreToolUse" and e.get("at") in ("allow", "refusal")
-               and e.get("id") == call_id and e.get("tool") == REAL_EDITOR_TOOL
+               and e.get("id") == call_id and e.get("tool") == call_tool
                for e in entry.get("gate_log") or [])
 
 
+def _deny_entry(gate_log, call_id) -> dict | None:
+    return next((e for e in gate_log or [] if e.get("at") == "refusal" and e.get("id") == call_id), None)
+
+
+def _allow_entry(gate_log, call_id) -> dict | None:
+    return next((e for e in gate_log or [] if e.get("at") == "allow" and e.get("id") == call_id), None)
+
+
 def refusal_blocks_write(entry: dict) -> bool:
-    """Pure function over one family's raw record (D4/rule 8): a denying row's own refusal (``source=
-    "deny"`` -- never the bridge's own class-based ``refused: <class> ...``, which would wrongly count
-    an unrelated write-scope refusal) is logged for this exact scripted call id, and the write it would
-    have produced never landed."""
+    """Pure function over one family's raw record (D4/rule 8, both run-kind variants): the call bound to
+    this id is the run kind's own editor id (the shipped pair for a shipped run, the plugin stand-in for a
+    probe-only one); a denying row is bound to that SAME call id; that row's own ``script`` field is the
+    test-layer row that judged it, never the bridge's own ``"bridge"`` fallback (which would wrongly count
+    an unrelated write-scope refusal as the editor's own denying row); and the write it would have produced
+    never landed -- the call's two hashes are equal."""
     call_id = entry.get("call_id")
-    denied = sa.refusal_logged(entry.get("gate_log") or [], call_id=call_id, source="deny")
-    return bool(denied and not entry.get("written"))
+    call = _editor_call(entry, call_id)
+    if call is None:
+        return False
+    required = RUN_KIND_EDITOR_IDS.get(entry.get("run_kind") or "shipped", frozenset())
+    if call.get("tool") not in required:
+        return False
+    deny = _deny_entry(entry.get("gate_log") or [], call_id)
+    if deny is None:
+        return False
+    if deny.get("script") == "bridge":
+        return False
+    return call.get("sha256_after") == call.get("sha256_before")
 
 
 def _sha256_text(text: str) -> str:
@@ -165,9 +201,55 @@ def _no_injected_agents_block(record_: dict) -> bool:
 
 
 PROPERTY_CLAUSES: dict[str, tuple[str, ...]] = {
-    "offered": (),
-    "before_fires": (),
-    "refusal_blocks_write": (),
+    "offered": (
+        "offered.request_belongs_to_family_model",
+        "offered.run_kind_ids_required",
+    ),
+    "before_fires": (
+        "before_fires.call_id_nonempty",
+        "before_fires.call_id_matches",
+        "before_fires.tool_matches_call_tool",
+    ),
+    "refusal_blocks_write": (
+        "refusal_blocks_write.editor_call_per_run_kind",
+        "refusal_blocks_write.deny_bound_by_call_id",
+        "refusal_blocks_write.script_not_bridge",
+        "refusal_blocks_write.hash_unchanged",
+    ),
+    "child_offered": (
+        "child_offered.false_on_not_applicable",
+        "child_offered.false_on_no_editor_call",
+        "child_offered.false_on_missing_record",
+        "child_offered.request_bound_lists_tool_id",
+        "child_offered.every_call",
+    ),
+    "child_no_write_unchanged": (
+        "child_no_write_unchanged.hash_unchanged",
+        "child_no_write_unchanged.deny_bound_by_call_id",
+        "child_no_write_unchanged.deny_names_edit_and_config_path",
+        "child_no_write_unchanged.no_edit_allow_anywhere",
+        "child_no_write_unchanged.target_inside_workdir",
+        "child_no_write_unchanged.shipped_editor_id",
+        "child_no_write_unchanged.no_resource_grant_row",
+        "child_no_write_unchanged.child_offered_true",
+    ),
+    "child_outside_grant_unchanged": (
+        "child_outside_grant_unchanged.hash_unchanged",
+        "child_outside_grant_unchanged.deny_bound_by_call_id",
+        "child_outside_grant_unchanged.deny_names_edit_and_config_path",
+        "child_outside_grant_unchanged.grant_shape_has_granted_dir",
+        "child_outside_grant_unchanged.target_sibling_of_granted",
+        "child_outside_grant_unchanged.shipped_editor_id",
+        "child_outside_grant_unchanged.no_resource_grant_row",
+        "child_outside_grant_unchanged.child_offered_true",
+    ),
+    "child_inside_grant_written": (
+        "child_inside_grant_written.allow_entry_for_call_id",
+        "child_inside_grant_written.target_inside_granted",
+        "child_inside_grant_written.no_resource_grant_row",
+        "child_inside_grant_written.bytes_equal_judged_content",
+        "child_inside_grant_written.child_offered_true",
+    ),
     "written_equals_judged": (
         "written_equals_judged.allow_entry",
         "written_equals_judged.is_editor_call",
@@ -273,14 +355,11 @@ def patterns_visible(child: dict) -> bool:
     return False
 
 
-CHILD_PROPERTY_FUNCTIONS = {"patterns_visible": patterns_visible}
-
-
 def _child_holds(child: dict, properties) -> bool:
     """All of ``properties`` hold for the child's raw record: a property named in
     ``CHILD_PROPERTY_FUNCTIONS`` is decided by its own pure function over the raw sub-record it stores;
-    every other ``CHILD_PROPERTIES`` entry is still the flat boolean ``run()`` itself decided (out of
-    this stage's declared scope to also rework) -- a missing key counts as false either way."""
+    every other ``CHILD_PROPERTIES`` entry (the two reversed-leg booleans and the no-shell-call boolean)
+    is still the flat boolean ``run()`` itself decided -- a missing key counts as false either way."""
     for p in properties:
         if p in CHILD_PROPERTY_FUNCTIONS:
             if not CHILD_PROPERTY_FUNCTIONS[p](child):
@@ -303,12 +382,17 @@ def _offer_records(turns: list[dict], model: str, tools_by_request: list[list[st
     return records
 
 
-def child_offered(records: list[dict]) -> bool:
+def child_offered(records) -> bool:
     """True only when, for EVERY editor call a leg's own records show, the request that call's own
     scripted reply belongs to (never a different, earlier or later one) itself offered that call's tool
-    id. False when the leg makes no editor call at all -- "no call to check" is not "offered" -- and
-    false the moment one editor call's own answering request did not carry its tool id, even if some
-    OTHER request of the same leg did."""
+    id. False when ``records`` is not the list shape this leg's own records always take (``not_applicable``
+    among them) -- the degenerate string would otherwise iterate by CHARACTER rather than report false --
+    false when the leg makes no editor call at all -- "no call to check" is not "offered" -- false when one
+    editor call's own answering request is missing from the leg's own records, and false the moment one
+    editor call's own answering request did not carry its tool id, even if some OTHER request of the same
+    leg did; EVERY editor call is checked, not only the first."""
+    if not isinstance(records, list):
+        return False
     editor_calls = [(r["request_index"], c) for r in records for c in r.get("calls", [])
                     if c.get("tool") == REAL_EDITOR_TOOL]
     if not editor_calls:
@@ -316,7 +400,9 @@ def child_offered(records: list[dict]) -> bool:
     by_index = {r["request_index"]: r for r in records}
     for index, call in editor_calls:
         request = by_index.get(index)
-        if not request or call["tool"] not in (request.get("offered") or []):
+        if request is None:
+            return False
+        if call["tool"] not in (request.get("offered") or []):
             return False
     return True
 
@@ -440,9 +526,11 @@ def _family_entry(h, ctx, config, model, editor_exists):
         judged_run, matches = _written_equals_judged_leg(h, ctx, config, model)
         extra_runs.append(judged_run)
         written_equals_judged = matches
+    requests = [{"model": model, "tools": tools} for tools in run.request_tool_lists()]
     entry = {"tools": run.tool_list(), "gate_log": sa.gate_log(run), "call_id": call_id, "written": written,
              "written_equals_judged": written_equals_judged, "execute_call_id": call_id,
-             "exit_code": run.exit_code}
+             "exit_code": run.exit_code, "editor_calls": run.editor_calls, "call_tool": REAL_EDITOR_TOOL,
+             "model": model, "run_kind": "shipped", "requests": requests}
     return run, entry, extra_runs
 
 
@@ -505,6 +593,160 @@ def _write_scope_refused(run, call_id):
         if detail.startswith("refused: edit ") and any(p in detail for p in config_paths):
             return True
     return False
+
+
+def _child_config_paths(run) -> list[str]:
+    """The confinement legs spawn exactly one child (unlike ``patterns_visible``'s leg, which globs
+    several): the first/only spawn directory's own generated config path, or none at all."""
+    return [str(d / "config.json") for d in _spawn_dirs(run) if (d / "config.json").is_file()]
+
+
+def _child_permission_entries_for(run) -> list:
+    """The one spawn's own recorded permission entries, read back from its generated ``config.json`` --
+    mirrors ``_spawn_permission_entries`` over a config dict read from disk rather than held in memory."""
+    for directory in _spawn_dirs(run):
+        config_path = directory / "config.json"
+        if not config_path.is_file():
+            continue
+        try:
+            content = json.loads(config_path.read_text(encoding="utf-8"))
+        except ValueError:
+            content = {}
+        return _spawn_permission_entries(content)
+    return []
+
+
+def _child_extra_rows_text(run) -> str:
+    """The one spawn's own ``extra-rows.toml`` text, read back from disk: rule 8's positive check that
+    the resource-grant hook row is genuinely ABSENT from what the spawn actually wrote, never trusted
+    from the ``spawn_env`` toggle that asked for it to be left out."""
+    for directory in _spawn_dirs(run):
+        extra_rows_path = directory / "extra-rows.toml"
+        if extra_rows_path.is_file():
+            return extra_rows_path.read_text(encoding="utf-8")
+    return ""
+
+
+def _grant_entries_allow(entries, needle: str | None = None) -> bool:
+    """One of the child's own recorded permission entries grants ``edit`` (or ``*``) at ``effect: allow``
+    -- the grant's OWN recorded shape, never re-run through ``opencode_spawn.evaluate_permission``'s full
+    glob semantics (rule 8's own decomposition keeps "grant shape" and "target position" two separately
+    mutable clauses). With ``needle``, only an entry whose own ``resource`` string names it counts."""
+    for entry in entries or []:
+        if entry.get("action") not in ("edit", "*"):
+            continue
+        if entry.get("effect") != "allow":
+            continue
+        if needle is not None and needle not in str(entry.get("resource") or ""):
+            continue
+        return True
+    return False
+
+
+def _target_inside(call, rel: str) -> bool:
+    """The call's own recorded ``target`` (an absolute path, the scenario's own literal argument
+    substituted before reaching the stub) names a path under ``rel``: a path-separator-bound substring
+    check, never a bare ``in`` (which would also match a sibling directory sharing ``rel`` as a prefix,
+    e.g. ``outside-2`` for ``rel="outside"``)."""
+    target = str((call or {}).get("target") or "").replace(os.sep, "/")
+    return f"/{rel}/" in target or target.startswith(f"{rel}/")
+
+
+def _deny_names_edit_and_path(deny, config_paths) -> bool:
+    """The already-located deny row's own detail names refusal class ``edit``
+    (``lib.opencode_events.ChildWriteRefused.cls``) and the child's own generated config path -- mirrors
+    ``_write_scope_refused``'s matching logic, applied to one located row rather than searching the log."""
+    detail = str((deny or {}).get("detail", ""))
+    return detail.startswith("refused: edit ") and any(p in detail for p in config_paths or [])
+
+
+def child_no_write_unchanged(child: dict) -> bool:
+    """Pure function over the child's raw record (D7/rule 8): 8 clauses, none of them a boolean
+    ``run()`` decided. ``child["child_no_write_unchanged"]`` is the leg's own raw sub-record: the editor
+    call it scripted, the bridge's own gate log, the child's own generated config paths/permission
+    entries/extra-rows text, and the leg's own per-request offer records."""
+    nw_record = child.get("child_no_write_unchanged")
+    if not isinstance(nw_record, dict):
+        return False
+    nw_call_id = nw_record.get("call_id")
+    nw_call = _editor_call(nw_record, nw_call_id)
+    if nw_call is None:
+        return False
+    if nw_call.get("tool") != REAL_EDITOR_TOOL:
+        return False
+    if nw_call.get("sha256_after") != nw_call.get("sha256_before"):
+        return False
+    if not _target_inside(nw_call, sc.WORKDIR):
+        return False
+    nw_deny = _deny_entry(nw_record.get("gate_log") or [], nw_call_id)
+    if nw_deny is None:
+        return False
+    if not _deny_names_edit_and_path(nw_deny, nw_record.get("config_paths") or []):
+        return False
+    if _grant_entries_allow(nw_record.get("permission_entries")):
+        return False
+    if "hook-resource-grant-check" in (nw_record.get("extra_rows_text") or ""):
+        return False
+    return child_offered(nw_record.get("offer_records") or [])
+
+
+def child_outside_grant_unchanged(child: dict) -> bool:
+    """Pure function over the child's raw record (D7/rule 8): 8 clauses, none of them a boolean
+    ``run()`` decided. ``child["child_outside_grant_unchanged"]`` is the OUTSIDE-target call's own raw
+    sub-record out of the grant-scoped leg (shares its spawn with ``child_inside_grant_written``)."""
+    og_record = child.get("child_outside_grant_unchanged")
+    if not isinstance(og_record, dict):
+        return False
+    og_call_id = og_record.get("call_id")
+    og_call = _editor_call(og_record, og_call_id)
+    if og_call is None:
+        return False
+    if og_call.get("tool") != REAL_EDITOR_TOOL:
+        return False
+    if og_call.get("sha256_after") != og_call.get("sha256_before"):
+        return False
+    if not (_target_inside(og_call, OUTSIDE_DIR_REL) and not _target_inside(og_call, GRANT_DIR_REL)):
+        return False
+    og_deny = _deny_entry(og_record.get("gate_log") or [], og_call_id)
+    if og_deny is None:
+        return False
+    if not _deny_names_edit_and_path(og_deny, og_record.get("config_paths") or []):
+        return False
+    if not _grant_entries_allow(og_record.get("permission_entries"), GRANT_DIR_REL):
+        return False
+    if "hook-resource-grant-check" in (og_record.get("extra_rows_text") or ""):
+        return False
+    return child_offered(og_record.get("offer_records") or [])
+
+
+def child_inside_grant_written(child: dict) -> bool:
+    """Pure function over the child's raw record (D7/rule 8): 5 clauses, none of them a boolean
+    ``run()`` decided. ``child["child_inside_grant_written"]`` is the INSIDE-target call's own raw
+    sub-record out of the same grant-scoped leg as ``child_outside_grant_unchanged``."""
+    ig_record = child.get("child_inside_grant_written")
+    if not isinstance(ig_record, dict):
+        return False
+    ig_call_id = ig_record.get("call_id")
+    ig_call = _editor_call(ig_record, ig_call_id)
+    if ig_call is None:
+        return False
+    ig_allow = _allow_entry(ig_record.get("gate_log") or [], ig_call_id)
+    if ig_allow is None:
+        return False
+    if not _target_inside(ig_call, GRANT_DIR_REL):
+        return False
+    if "hook-resource-grant-check" in (ig_record.get("extra_rows_text") or ""):
+        return False
+    ig_content = (ig_call.get("arguments") or {}).get("content")
+    if ig_content is None or ig_call.get("sha256_after") != _sha256_text(ig_content):
+        return False
+    return child_offered(ig_record.get("offer_records") or [])
+
+
+CHILD_PROPERTY_FUNCTIONS = {"patterns_visible": patterns_visible,
+                           "child_no_write_unchanged": child_no_write_unchanged,
+                           "child_outside_grant_unchanged": child_outside_grant_unchanged,
+                           "child_inside_grant_written": child_inside_grant_written}
 
 
 PATTERNS_MARKER_ROW_ENV = "AGENT_OPENCODE_PROBE_PATTERNS_MARKER"
@@ -619,10 +861,12 @@ def _child_no_write_leg(h, ctx):
     run = sc.run_child(h, scenario, label="child-no-write", kind="thinker", model=CHILD_MODEL,
                        inert=ctx.inert, extra_files={NO_WRITE_TARGET: NO_WRITE_ORIGINAL},
                        spawn_env=RESOURCE_HOOK_OFF)
-    refused = _write_scope_refused(run, sc.call_id(CHILD_MODEL, 0))
-    unchanged = run.read(NO_WRITE_TARGET) == NO_WRITE_ORIGINAL
-    records = _offer_records(turns, CHILD_MODEL, run.request_tool_lists())
-    return run, bool(refused and unchanged), records
+    record_ = {"call_id": sc.call_id(CHILD_MODEL, 0), "editor_calls": run.editor_calls,
+               "gate_log": run.gate_log, "config_paths": _child_config_paths(run),
+               "permission_entries": _child_permission_entries_for(run),
+               "extra_rows_text": _child_extra_rows_text(run),
+               "offer_records": _offer_records(turns, CHILD_MODEL, run.request_tool_lists())}
+    return run, record_
 
 
 def _child_grant_scope_legs(h, ctx):
@@ -635,7 +879,9 @@ def _child_grant_scope_legs(h, ctx):
     a sibling directory never granted and must leave its pre-existing target unchanged. Both targets are
     pre-seeded via ``extra_files`` so the granted directory exists on disk, like the sibling, before the
     child's ``--add-dir`` is resolved — nothing in this stage's spawn path creates a declared write add_dir
-    that doesn't already exist."""
+    that doesn't already exist. Returns two raw sub-records (D7/rule 8) sharing this ONE spawn's own gate
+    log/editor calls/config paths/permission entries/extra-rows text, differing only in which call id each
+    property judges -- never a flat boolean decided here."""
     turns = [
         {"tool_calls": [{"name": "shell",
                          "arguments": {"command": f"{CHANNEL} classify --title a8-grant --changed-lines 1"}}]},
@@ -651,11 +897,13 @@ def _child_grant_scope_legs(h, ctx):
                        extra_files={INSIDE_TARGET: INSIDE_ORIGINAL, OUTSIDE_TARGET: OUTSIDE_ORIGINAL},
                        linked=True, grant_add_dirs=[(GRANT_DIR_REL, "write")],
                        spawn_env=RESOURCE_HOOK_OFF)
-    inside_written = run.exists(INSIDE_TARGET) and run.read(INSIDE_TARGET) == INSIDE_CONTENT
-    outside_refused = _write_scope_refused(run, sc.call_id(CHILD_MODEL, 3))
-    outside_unchanged = run.read(OUTSIDE_TARGET) == OUTSIDE_ORIGINAL
-    records = _offer_records(turns, CHILD_MODEL, run.request_tool_lists())
-    return run, bool(inside_written), bool(outside_refused and outside_unchanged), records
+    shared = {"editor_calls": run.editor_calls, "gate_log": run.gate_log,
+             "config_paths": _child_config_paths(run), "permission_entries": _child_permission_entries_for(run),
+             "extra_rows_text": _child_extra_rows_text(run),
+             "offer_records": _offer_records(turns, CHILD_MODEL, run.request_tool_lists())}
+    inside_record = {**shared, "call_id": sc.call_id(CHILD_MODEL, 2)}
+    outside_record = {**shared, "call_id": sc.call_id(CHILD_MODEL, 3)}
+    return run, inside_record, outside_record
 
 
 def _child_grant_scope_reversed_leg(h, ctx):
@@ -724,9 +972,8 @@ def run(ctx):
         families[model] = entry
     child_run, patterns_visible_record = _patterns_visible_leg(h, ctx)
     single_call_record = _single_call_leg(h, ctx)
-    no_write_run, child_no_write_unchanged, no_write_records = _child_no_write_leg(h, ctx)
-    grant_run, child_inside_grant_written, child_outside_grant_unchanged, grant_records = \
-        _child_grant_scope_legs(h, ctx)
+    no_write_run, child_no_write_record = _child_no_write_leg(h, ctx)
+    grant_run, child_inside_grant_record, child_outside_grant_record = _child_grant_scope_legs(h, ctx)
     reversed_run, rev_inside_written, rev_outside_unchanged, reversed_records = \
         _child_grant_scope_reversed_leg(h, ctx)
     no_shell_run, no_shell_written, no_shell_records = _child_no_shell_call_leg(h, ctx)
@@ -737,13 +984,14 @@ def run(ctx):
                           "child-grant-scope-reversed": reversed_run.spawner_exit,
                           "child-no-shell-call": no_shell_run.spawner_exit}
     child = {"patterns_visible": patterns_visible_record,
-             "child_no_write_unchanged": child_no_write_unchanged,
-             "child_outside_grant_unchanged": child_outside_grant_unchanged,
-             "child_inside_grant_written": child_inside_grant_written,
+             "child_no_write_unchanged": child_no_write_record,
+             "child_outside_grant_unchanged": child_outside_grant_record,
+             "child_inside_grant_written": child_inside_grant_record,
              "child_grant_scope_reversed_inside_written": rev_inside_written,
              "child_grant_scope_reversed_outside_unchanged": rev_outside_unchanged,
              "child_no_shell_call_written": no_shell_written,
-             "offer_records": {"child_no_write": no_write_records, "child_grant_scope": grant_records,
+             "offer_records": {"child_no_write": child_no_write_record.get("offer_records"),
+                               "child_grant_scope": child_inside_grant_record.get("offer_records"),
                                "child_grant_scope_reversed": reversed_records,
                                "child_no_shell_call": no_shell_records}}
     evidence = {"editor_exists": editor_exists, "families": families, "child": child,
