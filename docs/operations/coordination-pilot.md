@@ -100,3 +100,11 @@ Only a root coordinator at a plan-writing node can use it on an owned regular TO
 ## Later stages
 
 For work whose inputs arrive later, agree on the result, proof, dependencies, critical limits, resources and effort range up front. When the customer explicitly agrees, mark that stage `lazy = true` in the presented plan. At execution time a missing method can be developed via `push-subplan --originating-stage N --plan CHILD` and the normal child review, then `pop-subplan` after resolution. The agreed mark determines the planning allowance. Existing checks, grants, cost accounting and the parent result still apply. A different result or wider authority goes through the normal change process.
+
+## Scheduled login timeouts
+
+A GLM session already running a recurring task can enter a wait after the exact `authentication_failed` login timeout. The existing [UserPromptSubmit hook](https://code.claude.com/docs/en/hooks#userpromptsubmit-decision-control) checks a bounded tail of that session's transcript before booking effort. It requires a fresh scheduler marker and the same job, schedule and full prompt as a failed scheduled turn. The first suppressed tick raises one login notice. The client can still display its own block indicator for a withheld prompt.
+
+The next eligible tick is at least 20, 40, 80 or 120 minutes after the latest failure. No timer is created. A successful response, an intervening manual turn or ambiguous history ends the streak. A person can retry immediately or use `/login`. Automatic recovery may be delayed by the wait plus the time to the next existing tick. A resumed session uses the same checks. A launcher, an explicit resume prompt and login commands remain available. No identity, credential, provider, model or effort setting changes.
+
+Set `AGENTCTL_AUTH_WAIT=0` in the hook environment to disable waiting. A missing scheduler record, an unexpected transcript format, lack of a GLM model signal or a truncated history without a complete failed turn leaves the prompt alone.
