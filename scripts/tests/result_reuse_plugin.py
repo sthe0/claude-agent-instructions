@@ -35,13 +35,21 @@ def pytest_collection_modifyitems(config, items):
     if not source or not out:
         return
     wanted = reused_ids(source)
-    if os.environ.get("CORE_RESULT_REUSE_SELECTED") == "1":
+    selected = os.environ.get("CORE_RESULT_REUSE_SELECTED") == "1"
+    if selected:
         # A filter may select no tests. Only count ids remaining after actual
         # pytest selection, and let pytest itself decide runtime marks.
         wanted = {item.nodeid for item in items if item.nodeid in wanted
                   and not any(m.name in {"skip", "skipif", "xfail"} for m in item.iter_markers())}
     left_out = [item for item in items if item.nodeid in wanted]
     items[:] = [item for item in items if item.nodeid not in wanted]
+    if (not selected and os.environ.get("CORE_DEP_TRACER") == "1" and config.args == ["scripts/tests"]
+            and config.getoption("--core-shuffle-seed", None) is None
+            and not config.getoption("keyword", "") and not config.getoption("markexpr", "")):
+        # A previous caller can leave hundreds of unrelated reads in a worker's
+        # dependency trace. Keep the trace complete and run sensitive cases first.
+        # The stable sort preserves order within each group on every xdist worker.
+        items.sort(key=lambda item: item.get_closest_marker("core_trace_first") is None)
     if left_out:
         config.hook.pytest_deselected(items=left_out)
     Path(f"{out}.{os.getpid()}").write_text("".join(f"{item.nodeid}\n" for item in left_out), encoding="utf-8")

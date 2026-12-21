@@ -27,6 +27,27 @@ _PRESENTATION = {"-q", "--quiet", "--disable-warnings", "--tb=short", "--tb=line
 _CONFLICTS = ("PYTEST_ADDOPTS", "PYTEST_PLUGINS", "PYTEST_DISABLE_PLUGIN_AUTOLOAD", "PYTEST_CURRENT_TEST",
               "PYTEST_XDIST_WORKER", "CORE_TEST_REPORT", "CORE_RESULT_REUSE_IDS", "CORE_DEP_TRACER",
               "CORE_CATALOGUE_KEY_EXCLUDE", "SUITE_GATE_EXTRA_PYTHONPATH")
+_AUTO_CONFLICTS = (
+    "PYTHONPATH", "PYTHONHOME", "PYTHONUSERBASE", "PYTHONNOUSERSITE", "PYTHONSAFEPATH",
+    "PYTHONWARNINGS", "PYTHONHASHSEED", "PYTHONOPTIMIZE", "PYTEST_XDIST_AUTO_NUM_WORKERS",
+    "PYTHONINTMAXSTRDIGITS", "PYTHONDEVMODE", "PYTHONUTF8", "PYTHONIOENCODING",
+    "BASH_ENV", "BASH_FUNC_python%%", "BASH_FUNC_python3%%", "BASH_FUNC_pytest%%",
+    "CORE_RESULT_STORE", "CORE_RESULT_REUSE_SELECTED", "CORE_RESULT_REUSE_OUT", "CORE_TESTS_LAUNCH_LOG",
+    "CORE_DEP_TRACER_ROOT", "CORE_DEP_TRACER_DIR", "CORE_DEP_TRACER_CHILD_DIR", "CORE_DEP_TRACER_NO_SUBPROCESS",
+    # Keep opt-in tests, alternate sources and golden regeneration on the caller's command.
+    # Dropping an input can turn a failing test into a skip even on a completely cold run.
+    "AGENTCTL_SLOW_TESTS", "AGENTCTL_SLOW_BASE", "AGENTCTL_CAP_BASIS", "EFFORT_RULES_REGISTRY",
+    "ARC_CANARY_RUN", "ARC_LAND_PR_SH", "AGENT_OPENCODE_CREDENTIAL_TESTS", "AGENT_OPENCODE_PROBE_STATE",
+    "SYNC_SCRIPT", "E2E_JUDGE_STUB_DIR", "PLAN_CONVERT_ACCEPT_PLAN", "HOST_LLM_SITES_REGEN", "HOST_LAUNCH_REGEN",
+)
+
+
+def _auto_overridden() -> bool:
+    # Isolation discards these inputs. Even an empty path can be meaningful
+    # (e.g. Path(os.environ.get("AGENTCTL_CAP_BASIS", default))).
+    return (any(k in os.environ for k in _AUTO_CONFLICTS)
+            or any(k.startswith(("PLAN_DASHBOARD_", "HOOK_CONTRACT_", "COVERAGE_", "CLAUDE_RECOVER_"))
+                   or k.endswith(("_MUTANT", "_MUTANTS", "_MUTATION", "_MUTATION_CHILD")) for k in os.environ))
 
 
 @dataclass(frozen=True)
@@ -36,7 +57,7 @@ class Selection:
 
 
 def selection(command: str, *, syntax_only: bool = False, allow_suite: bool = False) -> Selection | None:
-    """Only use syntax_only to draft declarations, never to substitute an execution."""
+    """Use syntax_only for declarations and cache labels, never to substitute an execution."""
     if not re.fullmatch(r"[a-zA-Z0-9_./: ='-]+", command):
         return None
     try:
@@ -80,6 +101,23 @@ def _clean_commit(repo: Path) -> str | None:
     if git("status", "--porcelain", "--untracked-files=all", "--ignore-submodules=none"):
         return None
     return git("rev-parse", "--verify", "HEAD")
+
+
+def cache_tag(command: str) -> bytes:
+    """Partition both session caches before lookup. Syntax alone never authorizes execution."""
+    mode = os.environ.get(MODE_ENV, "auto")
+    if mode == "isolated":
+        return b"isolated-pytest-v2\x00"
+    if mode == "auto" and "scripts/tests" in command:
+        body = command.rpartition(" && ")[2] if command.startswith("cd ") else command
+        chosen = selection(body, syntax_only=True, allow_suite=True)
+        if chosen and not chosen.files and not any(os.environ.get(k) for k in _CONFLICTS) and not _auto_overridden():
+            try:
+                if selection(body, allow_suite=True) == chosen:
+                    return b"auto-pytest-suite-v2\x00"
+            except OSError:
+                pass  # a disappeared launcher cannot use an isolated green
+    return b""
 
 
 def _shadow(repo, common, chosen, metrics, execute):
@@ -159,7 +197,8 @@ def _isolated(repo, common, chosen, metrics, *, details=None):
             run = gate.default_runner(repo, sha, root, select=chosen.selectors, check_files=chosen.files,
                                       timeout_s=gate.configured_timeout_s())
             metrics.update(slot_wait_s=round(run.slot_wait_s, 6), execution_s=round(run.duration_s, 6),
-                           build_s=round(run.build_s, 6), cpu_s=round(run.cpu_s, 3))
+                           build_s=round(run.build_s, 6), cpu_s=round(run.cpu_s, 3),
+                           disk_sample_incomplete=run.disk_sample_incomplete)
             if (not run.hermetic or run.sandbox_core_sha != sha or run.pytest_exit is None or run.timed_out
                     or _clean_commit(repo) != sha or blocked.exists()):
                 metrics["fallback"] = "incomplete_or_changed"
@@ -168,6 +207,7 @@ def _isolated(repo, common, chosen, metrics, *, details=None):
                 return None
             actual = gate.ran_ids(run)
             metrics.update(ran=len(actual), reused=len(run.reused), stored=run.stored_results,
+                           reuse_group=run.reuse_group, reuse_misses=dict(run.reuse_misses),
                            reuse_active=run.reuse_active, always_rerun=run.always_rerun_tests,
                            rerun_reasons=dict(run.always_rerun_reasons), store_issue=bool(run.store_note))
             if not chosen.files:
@@ -199,8 +239,9 @@ def verify_suite(repo: Path) -> tuple[int, dict]:
 
 def try_check(command: str, cwd: str | None, metrics: dict, execute) -> RunResult | None:
     """None asks the caller to execute the unmodified command. Never retry a shadowed shell call."""
-    mode = os.environ.get(MODE_ENV, "shadow")
-    if mode not in ("shadow", "isolated"):
+    mode = os.environ.get(MODE_ENV, "auto")
+    if mode not in ("auto", "shadow", "isolated"):
+        metrics["fallback"] = "disabled"
         return None
     if any(os.environ.get(k) for k in _CONFLICTS):
         metrics["fallback"] = "environment"
@@ -219,10 +260,15 @@ def try_check(command: str, cwd: str | None, metrics: dict, execute) -> RunResul
         # no-op for parsing. Never split or skip any other shell clause.
         prefix = f"cd {shlex.quote(str(repo))} && "
         redundant_cd = command.startswith(prefix)
-        chosen = selection(command.removeprefix(prefix), allow_suite=mode == "isolated")
+        chosen = selection(command.removeprefix(prefix), allow_suite=mode != "shadow")
         if not chosen:
             metrics["fallback"] = "unsupported_command"
             return None
+        if mode == "auto":
+            if not chosen.files and _auto_overridden():
+                metrics["fallback"] = "environment"
+                return None
+            mode = "shadow" if chosen.files else "isolated"
         if not (repo / "scripts/tests/conftest.py").is_file() or not (repo / ".git").exists():
             metrics["fallback"] = "different_repository"
             return None

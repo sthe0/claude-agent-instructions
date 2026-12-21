@@ -19,7 +19,7 @@ from pathlib import Path
 import pytest
 from argparse import Namespace
 
-from agentctl import cli, cli_final
+from agentctl import cli, log_paths
 from agentctl.state import Node, StageStatus
 from agentctl import plan as plan_mod
 from agentctl.dispatch import RunResult
@@ -1300,7 +1300,7 @@ def test_cmd_resolve_quality_row_separates_asked_and_unasked_planning_misses(sto
 
     rows = [
         json.loads(line)
-        for line in cli_final.TASK_QUALITY_LOG.read_text(encoding="utf-8").splitlines()
+        for line in log_paths.TASK_QUALITY_LOG.read_text(encoding="utf-8").splitlines()
         if line.strip()
     ]
     row = rows[-1]

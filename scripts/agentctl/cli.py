@@ -49,7 +49,7 @@ from .config import Thresholds
 from .directive import Directive
 from .dispatch import subprocess_runner
 from .plan import load_plan, load_plan_with_digest, plan_meta_digest, plan_stage_digests
-from .render import cmd_plan_grants, cmd_plan_render
+from .render import cmd_plan_render
 from .state import canonical_normalization_destination, PARENT_DIFFICULTY_ENV, PermissionRequest
 from .store import ClosedChildSave, FileStateStore
 # Re-exported: read as agentctl.cli.<name> by scripts/agentctl/plan_convert.py, scripts/mandate_cycle/driver.py, scripts/spawn-specialist.py, 43 test files.
@@ -137,6 +137,7 @@ from .cli_plan import (
     cmd_plan,
     cmd_submit_plan,
     cmd_present_plan,
+    cmd_plan_grants,
     cmd_plan_generalizations,
     cmd_confirm_delivery,
 )

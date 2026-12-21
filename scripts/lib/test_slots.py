@@ -9,8 +9,8 @@ in a queue when they are taken.
 A slot is an ``flock`` on ``slot-<i>`` in a directory at a fixed per-user path (config key
 ``test-slots-dir``; never derived from HOME or TMPDIR, which the suite gate redirects for its
 sandbox). Slots are held by open file descriptors, so the kernel frees them when the holder
-dies; no stale-lock cleanup exists. Only the holder of the ``queue`` lock collects slots, so
-waiting runs never split the free slots between them.
+dies; no stale-lock cleanup exists. Only the queue owner can offer its last idle slot
+to one explicitly time-bounded check. Other waiters never split a reservation.
 
 A process started inside a run that already holds slots never acquires again: the run says so
 in ``CORE_TEST_SLOTS_HELD``, and an ancestor holding a slot (seen in /proc/locks) counts too,
@@ -23,10 +23,15 @@ A run waits at most ``test-slots-max-wait-s`` for its slots, then ``acquire`` ra
 
   test_slots.py held [--dir DIR] [--json]
       Print who holds which slot (from /proc/locks). Read-only; exit 0.
+  test_slots.py run --all [--dir DIR] [--max-wait S] -- <cmd...>
+      Run <cmd> holding every slot of the directory, so other runs queue behind it
+      instead of racing it. Exit 2 when the slots did not come free within S seconds.
   test_slots.py pytest -- -n auto scripts/tests
       Use this checkout's slot budget for pytest in the current directory, including old trees.
   test_slots.py run --slots 2 -- python3 older-controller.py
       Reserve CPU before importing another checkout. The command must honor the granted share.
+  test_slots.py pytest --short-timeout-s 30 -- -n0 scripts/tests/test_example.py
+      Reserve one slot for a bounded check, including while a larger request is blocked.
 """
 from __future__ import annotations
 
@@ -36,7 +41,10 @@ import fcntl
 import importlib.util
 import json
 import os
+import shutil
+import signal
 import stat
+import subprocess
 import sys
 import time
 from dataclasses import dataclass, field
@@ -57,6 +65,8 @@ DIR_ENV = "CORE_TEST_SLOTS_DIR"
 WAIT_PROBE_ENV = "CORE_VERIFY_WAIT_PROBE"
 SLOT_PREFIX = "slot-"
 QUEUE_FILE = "queue"
+SHORT_LEASE = "short-lease"
+SHORT_MAX_S = 30
 POLL_S = 0.25
 PROC_LOCKS = "/proc/locks"
 
@@ -341,8 +351,7 @@ def _try_lock(fd: int) -> bool:
 def _available(directory: Path, total: int) -> int:
     """Count remaining capacity, including locks above a smaller checkout's limit.
 
-    Only the queue owner may start a new reservation. Probe by flock so this also
-    sees locks outside this process's PID namespace. A released slot can only add
+    Probe by flock to see locks outside this process's PID namespace. A released slot can only add
     capacity during the scan. Empty files from past runs count for nothing.
     """
     occupied = 0
@@ -437,6 +446,54 @@ def report_slot_wait(seconds: float) -> None:
         pass
 
 
+@contextlib.contextmanager
+def _offer_last(directory: Path, total: int):
+    """Advertise one idle slot only while the queue owner sleeps between capacity probes."""
+    fd = None
+    try:
+        # No writes or new files in a pool that has never requested a short run.
+        if (directory / SHORT_LEASE).exists():
+            fd = _open_lock_file(directory / f"short-window-{total}")
+            _try_lock(fd)  # a concurrent probe may cost one polling interval
+    except OSError:
+        pass  # the optional offer must never prevent an ordinary reservation
+    try:
+        yield
+    finally:
+        if fd is not None:
+            os.close(fd)
+
+
+def _borrow_last(directory: Path, total: int, lease: int) -> tuple[str, int] | None:
+    """One borrower across all budgets. A different budget or a legacy owner never matches."""
+    if not _try_lock(lease):
+        return None
+    window = None
+    keep = False
+    try:
+        window = _open_lock_file(directory / f"short-window-{total}")
+        # A file alone means nothing. Check a live offer on both sides of
+        # taking a real slot. Recheck capacity in case another run exited.
+        if _try_lock(window) or _available(directory, total) != 1:
+            return None
+        for i in range(total):
+            name = f"{SLOT_PREFIX}{i}"
+            fd = _open_lock_file(directory / name)
+            try:
+                if _try_lock(fd):
+                    keep = _available(directory, total) == 0 and not _try_lock(window)
+                    return (name, fd) if keep else None
+            finally:
+                if not keep:
+                    os.close(fd)
+    finally:
+        if window is not None:
+            os.close(window)
+        if not keep:
+            fcntl.flock(lease, fcntl.LOCK_UN)
+    return None
+
+
 class _Wait:
     """The deadline of one acquisition and its periodic report of the holders."""
 
@@ -459,7 +516,8 @@ class _Wait:
 
 
 def acquire(want: int, *, limits: Limits | None = None, poll_s: float = POLL_S,
-            on_wait=None, report_s: float = WAIT_REPORT_S, clock=time.time, adaptive: bool = False) -> Holder:
+            on_wait=None, report_s: float = WAIT_REPORT_S, clock=time.time,
+            exclusive: bool = False, adaptive: bool = False, _short_lease: int | None = None) -> Holder:
     """Hold ``min(want, per_run, total)`` slots, waiting in the queue until they are free.
 
     An automatic runner that can use the actual grant may opt in to starting
@@ -467,13 +525,15 @@ def acquire(want: int, *, limits: Limits | None = None, poll_s: float = POLL_S,
     A process that already runs under slots (``inherited``) gets a holder of that count that
     holds nothing. ``on_wait`` is called with the current holders when the run starts to wait
     and every ``report_s`` after; past ``limits.max_wait_s`` it raises ``SlotWaitExpired``.
+    With ``exclusive`` the run takes every slot of the directory — ``min(want, total)``
+    past the per-run share cap — so other runs queue behind it instead of racing it.
     """
     limits = limits or configured()
     queued_at = clock()
     already = inherited(limits.directory)
     if already is not None:
         return Holder(already, INHERITED, queued_at, queued_at)
-    want = share(want, limits)
+    want = max(1, min(want, limits.total)) if exclusive else share(want, limits)
     directory = _private_dir(limits.directory)
     queue_fd = _open_lock_file(directory / QUEUE_FILE)
     fds: list[int] = []
@@ -481,8 +541,15 @@ def acquire(want: int, *, limits: Limits | None = None, poll_s: float = POLL_S,
     wait = _Wait(directory, limits.max_wait_s, poll_s, on_wait, report_s)
     try:
         while not _try_lock(queue_fd):
+            if _short_lease is not None and want == 1 and not exclusive:
+                borrowed = _borrow_last(directory, limits.total, _short_lease)
+                if borrowed:
+                    name, fd = borrowed
+                    names.append(name)
+                    fds.append(fd)
+                    break
             wait.tick()
-        while (free := _available(directory, limits.total)) < want:
+        while not fds and (free := _available(directory, limits.total)) < want:
             # Serial controllers can strand two or three slots. Probe once
             # per poll and always prefer the largest grant that fits.
             if adaptive and want >= 4:
@@ -491,7 +558,11 @@ def acquire(want: int, *, limits: Limits | None = None, poll_s: float = POLL_S,
                         or (free == want - 2 and waited >= AUTO_REDUCE_TWO_AFTER_S)):
                     want = free
                     break
-            wait.tick()
+            if free == 1 and want >= 3 and not exclusive:
+                with _offer_last(directory, limits.total):
+                    wait.tick()
+            else:
+                wait.tick()
         while True:
             for i in range(limits.total):
                 name = f"{SLOT_PREFIX}{i}"
@@ -516,15 +587,17 @@ def acquire(want: int, *, limits: Limits | None = None, poll_s: float = POLL_S,
         os.ftruncate(fd, 0)
         os.write(fd, f"{os.getpid()}\n".encode())
     holder = Holder(want, ACQUIRED, queued_at, clock(), tuple(names), fds)
-    # Only the queue owner reports. A nested pytest may inherit the same
+    # Only a new reservation reports. A nested pytest may inherit the same
     # reservation from this module's run/pytest CLI or from an outer controller.
     report_slot_wait(holder.wait_s)
     return holder
 
 
-def describe_wait(want: int, limits: Limits, holders: list[tuple[str, int]]) -> str:
+def describe_wait(want: int, limits: Limits, holders: list[tuple[str, int]],
+                   exclusive: bool = False) -> str:
+    waiting = max(1, min(want, limits.total)) if exclusive else share(want, limits)
     pids = sorted({pid for _, pid in holders})
-    return (f"test slots: waiting for {share(want, limits)} of {limits.total} in {limits.directory} "
+    return (f"test slots: waiting for {waiting} of {limits.total} in {limits.directory} "
             f"({len(holders)} held by pid {', '.join(map(str, pids)) or '-'})")
 
 
@@ -544,7 +617,52 @@ def _cmd_held(args: argparse.Namespace) -> int:
     return 0
 
 
-def _launch(argv: list[str], requested: int | None, *, pytest: bool) -> int:
+def _cmd_run(args: argparse.Namespace, limits: Limits) -> int:
+    """Run the command holding every slot of the directory; other runs queue behind it."""
+
+    def on_wait(current):
+        print(describe_wait(limits.total, limits, current, exclusive=True),
+              file=sys.stderr, flush=True)
+
+    try:
+        holder = acquire(limits.total, limits=limits, exclusive=True, on_wait=on_wait)
+    except SlotWaitExpired as expired:
+        print(str(expired), file=sys.stderr)
+        return 2
+    env = dict(os.environ)
+    env[HELD_ENV] = str(holder.count)
+    child = subprocess.Popen(args.argv, env=env, pass_fds=holder.fds)
+
+    def forward(signum, _frame):
+        try:
+            child.send_signal(signum)
+        except ProcessLookupError:
+            pass
+
+    previous = {sig: signal.signal(sig, forward) for sig in (signal.SIGTERM, signal.SIGINT)}
+    try:
+        return child.wait()
+    finally:
+        for sig, handler in previous.items():
+            signal.signal(sig, handler)
+        holder.release()
+
+
+def _run_dispatch(args: argparse.Namespace) -> int:
+    """Serve the run subcommand: --all takes every slot through the exclusive path,
+    anything else is the slot-aware controller."""
+    limits = None
+    if args.all or args.dir is not None or args.max_wait is not None:
+        base = configured() if args.all else configured(Path(__file__).resolve().parents[2] / "config.md")
+        limits = Limits(base.total, base.per_run, Path(args.dir) if args.dir is not None else base.directory,
+                        args.max_wait if args.max_wait is not None else base.max_wait_s)
+    if args.all:
+        return _cmd_run(args, limits)
+    return _launch(args.argv, args.slots, pytest=False, short_timeout_s=args.short_timeout_s, limits=limits)
+
+
+def _launch(argv: list[str], requested: int | None, *, pytest: bool,
+            short_timeout_s: int | None = None, limits: Limits | None = None) -> int:
     """Resolve the launcher's config before importing the target. Keep the locks through exec."""
     if argv[:1] == ["--"]:
         argv = argv[1:]
@@ -552,12 +670,25 @@ def _launch(argv: list[str], requested: int | None, *, pytest: bool) -> int:
         raise SystemExit("test_slots.py run requires a command after --")
     scripts = Path(__file__).resolve().parents[1]
     sys.path.insert(0, str(scripts))
-    limits = configured(scripts.parent / "config.md")
+    limits = limits or configured(scripts.parent / "config.md")
     want = 1 if os.environ.get("PYTEST_XDIST_WORKER") else share(requested or limits.per_run, limits)
     if pytest:
         want = _pytest_request(argv, want)
-    with acquire(want, limits=limits, on_wait=lambda held: print(
-            describe_wait(want, limits, held), file=sys.stderr, flush=True)) as holder:
+    with contextlib.ExitStack() as stack:
+        lease = None
+        if short_timeout_s is not None:
+            timeout = shutil.which("timeout", path=os.defpath)
+            if not timeout:
+                raise SystemExit("short checks require the system timeout utility")
+            want = 1
+            lease = _open_lock_file(_private_dir(limits.directory) / SHORT_LEASE)
+            stack.callback(os.close, lease)
+        try:
+            holder = stack.enter_context(acquire(want, limits=limits, _short_lease=lease, on_wait=lambda held: print(
+                describe_wait(want, limits, held), file=sys.stderr, flush=True)))
+        except SlotWaitExpired as expired:
+            print(str(expired), file=sys.stderr)
+            return 2
         n = min(holder.count, want)
         env = dict(os.environ, CORE_TEST_SLOTS_HELD=str(n), PYTEST_XDIST_AUTO_NUM_WORKERS=str(n))
         if pytest:
@@ -565,6 +696,11 @@ def _launch(argv: list[str], requested: int | None, *, pytest: bool) -> int:
                     and (not env.get("PYTEST_DISABLE_PLUGIN_AUTOLOAD") or "xdist.plugin" in argv)):
                 argv = [*argv, "--maxprocesses", str(n)]
             argv = [sys.executable, "-m", "pytest", *argv]
+        if short_timeout_s is not None:
+            # The supervisor keeps both locks through exec. Bound even a
+            # TERM-resistant foreground process group, including one admitted normally.
+            argv = [timeout, "--kill-after=1", "--", str(short_timeout_s - 1), *argv]
+            os.set_inheritable(lease, True)
         for fd in holder.fds:
             os.set_inheritable(fd, True)
         os.execvpe(argv[0], argv, env)
@@ -592,16 +728,41 @@ def main(argv: list[str] | None = None) -> int:
     show.add_argument("--dir", default=None, help="slot directory (default: config.md test-slots-dir)")
     show.add_argument("--json", action="store_true")
     show.set_defaults(func=_cmd_held)
-    run = sub.add_parser("pytest", help="run pytest here under this checkout's adaptive CPU budget")
-    run.add_argument("pytest_args", nargs=argparse.REMAINDER)
-    run.set_defaults(func=lambda args: _launch(args.pytest_args, None, pytest=True))
-    command = sub.add_parser("run", help="run a slot-aware controller under this checkout's budget")
-    command.add_argument("--slots", type=int, help="requested share, capped at this checkout's per-run limit")
-    command.add_argument("argv", nargs=argparse.REMAINDER)
-    command.set_defaults(func=lambda args: _launch(args.argv, args.slots, pytest=False))
+    run = sub.add_parser("run",
+                         help="run a slot-aware controller under this checkout's budget, or take every slot with --all")
+    run.add_argument("--all", action="store_true",
+                     help="take every slot of the directory for the duration of the command")
+    run.add_argument("--slots", type=int, help="requested share, capped at this checkout's per-run limit")
+    run.add_argument("--dir", default=None, help="slot directory (default: config.md test-slots-dir)")
+    run.add_argument("--max-wait", type=int, default=None,
+                     help="seconds to wait for the slots (default: config.md test-slots-max-wait-s)")
+    run.add_argument("argv", nargs=argparse.REMAINDER, help="the command to run, after a bare --")
+    run.set_defaults(func=_run_dispatch)
+    pytest_cmd = sub.add_parser("pytest", help="run pytest here under this checkout's adaptive CPU budget")
+    for command in (run, pytest_cmd):
+        command.add_argument("--short-timeout-s", type=int,
+                             help="single-slot foreground check, hard limit of 2 to 30 seconds including 1s TERM grace")
+    pytest_cmd.add_argument("pytest_args", nargs=argparse.REMAINDER)
+    pytest_cmd.set_defaults(func=lambda args: _launch(args.pytest_args, None, pytest=True,
+                                                     short_timeout_s=args.short_timeout_s))
     args = parser.parse_args(argv)
-    if args.command == "run" and args.slots is not None and args.slots < 1:
-        parser.error("--slots must be positive")
+    if args.command in ("run", "pytest") and args.short_timeout_s is not None:
+        if not 2 <= args.short_timeout_s <= SHORT_MAX_S:
+            parser.error("--short-timeout-s must be between 2 and 30")
+        if args.command == "run" and (args.all or args.slots != 1):
+            parser.error("run --short-timeout-s requires --slots 1")
+    if args.command == "run":
+        if args.all and args.slots is not None:
+            parser.error("--all and --slots are mutually exclusive")
+        if args.slots is not None and args.slots < 1:
+            parser.error("--slots must be positive")
+        if args.all:
+            cmd = list(args.argv)
+            if cmd and cmd[0] == "--":
+                cmd = cmd[1:]
+            if not cmd:
+                parser.error("run: a command is required after --")
+            args.argv = cmd
     return args.func(args)
 
 

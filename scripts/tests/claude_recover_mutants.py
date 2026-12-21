@@ -43,6 +43,31 @@ MUTANTS: dict[str, tuple[str, str, str]] = {
         "chosen = [min(items, key=_top_key)]",
         "chosen = items",
     ),
+    "pane-direct-child-only": (
+        "the snapshot misses Claude behind a multi-process launcher",
+        "    for _ in range(10):\n",
+        "    for _ in range(2):\n",
+    ),
+    "launcher-uses-inner-defaults": (
+        "a wrapper's explicit effort is replaced by the one it passed to Claude",
+        "return profile(executable.name, args)",
+        "return profile(executable.name, claude_args)",
+    ),
+    "unregistered-launcher-by-name": (
+        "an unrelated file named like a registered launcher is accepted",
+        "executable == registered or executable.samefile(registered)",
+        "registered.is_file()",
+    ),
+    "missing-launcher-fallback": (
+        "a missing launcher silently changes accounts on restore",
+        'raise ValueError(f"launcher unavailable: {path}")',
+        "return default, []",
+    ),
+    "missing-pane-overwrites-snapshot": (
+        "a live registered pane with unresolved parents is silently lost",
+        "    if missing:\n        raise TmuxError(",
+        "    if False:\n        raise TmuxError(",
+    ),
     "rotation-drops-prev-boot": (
         "rotation deletes the last snapshot of previous boots too",
         "        keep = set(files[-1:])\n",

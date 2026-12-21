@@ -30,11 +30,10 @@ from . import (
     effort,
     effort_continuation,
     effort_segments,
-    exempt_paths,
     gates,
-    grants as _grants,
     grounding,
     grounding_gate,
+    log_paths,
     mandate_store,
     norm_handoff,
     order_approvals,
@@ -53,6 +52,8 @@ from . import config as agentctl_config
 from .config import Thresholds
 from .directive import Directive, DIRECTIVE_ESCALATE_TO_USER
 from .dispatch import Runner, subprocess_runner
+from .evidence_paths import EVIDENCE_ROOT_ENV, LAUNCH_STATE_HOME_ENV, EvidenceDirError, _evidence_session_dir
+from .grounding import corpus_inputs as _grounding_inputs, exempt_stages as _grounding_exempt_stages
 from .machine import transition
 from .render import render_plan_generalizations
 from .plan import (
@@ -100,9 +101,6 @@ from .store import FileStateStore, StateStore, safe_session_id as _safe_session_
 
 
 REPO_ROOT = Path(__file__).resolve().parent.parent.parent
-
-
-GATE_LOG = config_root.agentctl_gate_log()
 
 
 _VALID_QUALITY_RATINGS = (1, 2, 3, 4, 5)
@@ -2045,33 +2043,6 @@ def _frozen_edge_stages(state: SessionState, baseline, new) -> frozenset[int]:
                      and s.supplies == old[s.index])
 
 
-def _grounding_exempt_stages(state: SessionState, baseline, new) -> frozenset[int]:
-    """PASSED stages whose `[stage.principle]` `new` leaves as `baseline` had it: finished
-    work is not re-judged, an edited principle is. With no baseline every PASSED stage is
-    exempt; with no state none is."""
-    if state is None:
-        return frozenset()
-    passed = {s.index for s in state.stages
-              if s.outcome.status == StageStatus.PASSED.value}
-    if baseline is None:
-        return frozenset(passed)
-    old = {s.index: s.principle for s in baseline.stages}
-    return frozenset(s.index for s in new.stages
-                     if s.index in passed and s.index in old and s.principle == old[s.index])
-
-
-def _grounding_inputs(doc) -> dict:
-    meta = doc.meta
-    project = Path(meta.repo_root) / ".claude" / "agent-memory" if meta.repo_root else None
-    staged = Path(meta.delivery_worktree) / "memory-global" / "leaves" if meta.delivery_worktree else None
-    return {
-        "global_leaves": grounding.engine_leaves_root(),
-        "project_root": project if project is not None and project.is_dir() else None,
-        "staged_leaves": staged if staged is not None and staged.is_dir() else None,
-        "task_id": meta.task_id or None,
-    }
-
-
 def _generalizations_block(doc, locale: str = "en") -> str:
     corpus = grounding.load_ground_corpus(**_grounding_inputs(doc))
     return render_plan_generalizations(doc, corpus, locale)
@@ -2349,9 +2320,8 @@ def _log_gate(state: SessionState, gate: str, blockers: list[str], *, passed: bo
     """Append one {ts, session, node, gate, blockers, passed} line to GATE_LOG.
 
     Fail-open: any I/O error is swallowed so telemetry never blocks a gate
-    transition. Mirrors cost.py's tolerant append-only JSONL-ledger idiom. Reads
-    GATE_LOG as a module global (not a captured default) so tests can monkeypatch
-    cli.GATE_LOG and have this pick it up on the next call.
+    transition. Mirrors cost.py's tolerant append-only JSONL-ledger idiom.
+    Read log_paths.GATE_LOG on each call so a fixture can redirect the next write.
 
     Each call writes one line whether the gate passed or refused: escalation_orphans,
     frozen_stage and renorm_final are called on every evaluation too, so a gate's
@@ -2379,7 +2349,7 @@ def _log_gate(state: SessionState, gate: str, blockers: list[str], *, passed: bo
         "blockers": list(blockers),
         "passed": passed,
     }
-    backref = _append_jsonl(GATE_LOG, row)
+    backref = _append_jsonl(log_paths.GATE_LOG, row)
     try:
         live.emit_event(state.session_id, "gate", f"gate:{gate}", {
             "session": state.session_id, "verb": live.current_verb(), "gate": gate,
@@ -2835,8 +2805,9 @@ def _check_definition_digest(crit) -> str:
     field existed) simply stops matching, so it degrades to a cache miss (one
     extra re-run) rather than a crash or a silent wrong hit."""
     digest = hashlib.sha256()
-    if "pytest" in (crit.verify_command or "") and os.environ.get("AGENTCTL_SHARED_PYTEST") == "isolated":
-        digest.update(b"isolated-pytest-v2\x00")
+    if "pytest" in (crit.verify_command or ""):
+        from . import shared_pytest
+        digest.update(shared_pytest.cache_tag(crit.verify_command))
     for part in (
         crit.verify_command or "",
         str(crit.expected_exit),
@@ -3302,44 +3273,6 @@ def _open_norm_mismatch(
         marker="OVERCOME-DIFFICULTY",
         data={**base, "norm_mismatch": mismatch},
     )
-
-
-EVIDENCE_ROOT_ENV = "AGENTCTL_EVIDENCE_ROOT"
-# The state home an OpenCode session's launcher recorded before it moved XDG_STATE_HOME into the integration
-# directory (lib.opencode_events.LAUNCH_STATE_HOME_ENV is the same name).
-LAUNCH_STATE_HOME_ENV = "AGENTCTL_LAUNCH_STATE_HOME"
-
-
-class EvidenceDirError(Exception):
-    """Raised when the durable per-stage evidence directory cannot be resolved —
-    it would fall under an OS-temp scratch root (exempt_paths.scratch_roots()), or
-    grants.validate_add_dir refuses it outright. No fallback search: the caller
-    fails loudly rather than silently degrading to a directory nobody granted."""
-
-
-def _evidence_session_dir(session_id: str, leaf: str) -> Path:
-    """`<evidence root>/<session>/<leaf>/` under the root and refusals evidence_dir_for
-    documents; shared with the verify-final failure logs."""
-    override = os.environ.get(EVIDENCE_ROOT_ENV)
-    if override:
-        root = Path(override)
-        skip_scratch_check = True
-    else:
-        state_home = next((value for value in (os.environ.get(LAUNCH_STATE_HOME_ENV), os.environ.get("XDG_STATE_HOME"))
-                           if value and Path(value).is_absolute()), None)
-        root = (Path(state_home) if state_home else Path.home() / ".local" / "state") / "agentctl-evidence"
-        skip_scratch_check = False
-    path = root / _safe_session_id(session_id) / leaf
-    if not skip_scratch_check and exempt_paths.under_scratch_root(str(path)):
-        raise EvidenceDirError(
-            f"evidence directory {path} resolves under an OS-temp scratch root — "
-            f"set ${EVIDENCE_ROOT_ENV}, ${LAUNCH_STATE_HOME_ENV} or $XDG_STATE_HOME to a durable location"
-        )
-    try:
-        _grants.validate_add_dir(str(path), "write")
-    except _grants.GrantValidationError as exc:
-        raise EvidenceDirError(f"evidence directory {path} refused: {exc}") from exc
-    return path
 
 
 def _cost_rows(args) -> list[dict]:

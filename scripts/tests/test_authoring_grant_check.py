@@ -188,12 +188,12 @@ def test_ag6_plan_grants_exits_one_on_collision(venue, tmp_path, capsys):
 
 def test_ag7_plan_grants_json_carries_shadow_problems(venue, tmp_path):
     bad = _plan(tmp_path / "bad.toml", [_collision_stage(venue)], repo_root=venue)
-    d = render.cmd_plan_grants(Namespace(plan=str(bad), format="json"))
+    d = cli.cmd_plan_grants(Namespace(plan=str(bad), format="json"))
     expected = _gs().plan_grant_shadow_problems(load_plan(bad))
     assert len(expected) == 1
     assert d.data["shadow_problems"] == expected
     good = _plan(tmp_path / "good.toml", [_clean_stage(venue)], repo_root=venue)
-    assert render.cmd_plan_grants(Namespace(plan=str(good), format="json")).data["shadow_problems"] == []
+    assert cli.cmd_plan_grants(Namespace(plan=str(good), format="json")).data["shadow_problems"] == []
 
 
 def test_ag8_in_thread_stage_is_not_checked(venue, tmp_path):

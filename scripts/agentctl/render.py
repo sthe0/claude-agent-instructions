@@ -2197,7 +2197,7 @@ def render_plan_grants(doc: PlanDoc, fmt: str = "compact", locale: str = "en") -
     applied without diffing `KIND_BASELINES` by eye. `fmt="full"`: every
     entry verbatim, including DR-V/DR-E, plus each dropped entry with its
     refusal reason. A machine-readable form (`--format json`) is not produced
-    here — `cmd_plan_grants` builds that directly from `StageGrants.to_dict()`.
+    here — `plan_grants_directive` builds that directly from `StageGrants.to_dict()`.
 
     `locale` selects the LABEL vocabulary only (state.PRESENTATION_LOCALES;
     unknown values collapse to "en", en byte-identical to the pre-locale
@@ -2480,24 +2480,8 @@ def render_plan_generalizations(doc: PlanDoc, corpus, locale: str = "en") -> str
     return "\n".join(lines) + "\n"
 
 
-def cmd_plan_grants(args, *, store=None, runner=None) -> Directive:
-    """Render the plan's per-stage grant set on demand — a read-only PROJECTION,
-    never written to disk, mirroring `cmd_plan_render`'s pattern exactly. `--format
-    json` returns a machine-readable per-stage breakdown (declared/derived/dropped,
-    each with provenance) plus the plan's `grants_sha256` — the same digest
-    `present-plan`/`approve` bind — for a caller that wants to script against it
-    rather than read prose.
-
-    A spawn stage whose child settings the spawn would refuse (see
-    `grant_shadow`) makes the projection not-ok — one line per problem,
-    worded as the spawn-time refusal — while a mixed-spelling advisory only
-    adds an `advisory:` line."""
-    from . import grant_shadow
-
-    doc = load_plan(args.plan)
-    fmt = getattr(args, "format", "compact") or "compact"
-    problems = grant_shadow.plan_grant_shadow_problems(doc)
-    advisories = grant_shadow.mixed_spelling_advisories(doc)
+def plan_grants_directive(doc: PlanDoc, fmt: str, problems: list[str], advisories: list[str]) -> Directive:
+    """Format the result of the authoring check supplied by the plan-grants command."""
     ok = not problems
     if fmt == "json":
         venue = _venue_for(doc)

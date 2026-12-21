@@ -99,7 +99,7 @@ MUTANTS: list[tuple[str, list[Substitution], set[str]]] = [
         (SUBMISSION, "        return out\n    # Plan-level first",
          "        return out\n" + _SUBMIT_CALL + "    # Plan-level first"),
     ], {"ag5"}),
-    ("A3", [(RENDER, "    problems = grant_shadow.plan_grant_shadow_problems(doc)", "    problems = []")],
+    ("A3", [(CLI, "    problems = grant_shadow.plan_grant_shadow_problems(doc)", "    problems = []")],
      {"ag6", "ag7"}),
     ("A4", [(SHADOW, "        except (spawn.GrantShadowError, _grants.GrantValidationError) as exc:\n",
              "        except spawn.GrantShadowError:\n            continue\n"
@@ -140,10 +140,7 @@ MUTANTS: list[tuple[str, list[Substitution], set[str]]] = [
              "    under = str(resolved).startswith(str(directory))\n")], {"mx6"}),
     ("X6", [(SHADOW, "    resolved = PurePosixPath(os.path.normpath(os.path.join(venue, relative[0])))\n",
              "    resolved = PurePosixPath(os.path.normpath(relative[0]))\n")], {"mx1"}),
-    ("X7", [(CLI, "    advisories = _replan_spelling_advisories(args.plan)\n"
-             "    if advisories:\n"
-             '        d.data.setdefault("advisories", []).extend(advisories)\n',
-             "")], {"mx10"}),
+    ("X7", [(CLI, "_replan_spelling_advisories(args.plan)", "[]")], {"mx10"}),
     ("X8", [(RENDER, "    ok = not problems\n", "    ok = not (problems or advisories)\n")], {"mx8"}),
     ("X9", [(SHADOW, '    if first[0].startswith("/") == second[0].startswith("/"):\n        return None\n',
              "    return first, second\n")], {"mx4", "mx6"}),

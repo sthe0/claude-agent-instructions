@@ -17,7 +17,7 @@ from pathlib import Path
 
 import pytest
 
-from agentctl import cli_common
+from agentctl import log_paths
 from lib import config_root, hook_telemetry, judge_ledger
 from lib.agent_report import run as run_report
 from lib.telemetry import emit, live, store
@@ -202,7 +202,7 @@ def _scenario(monkeypatch, tmp_path: Path, tag: str, recording: bool) -> dict:
     ledgers = _ledgers(base)
     with monkeypatch.context() as scoped:
         scoped.setenv("AGENTCTL_GATE_LOG", str(ledgers["gate"]))
-        scoped.setattr(cli_common, "GATE_LOG", ledgers["gate"])
+        scoped.setattr(log_paths, "GATE_LOG", ledgers["gate"])
         scoped.setenv("AGENTCTL_DECISION_LOG", str(ledgers["decision"]))
         scoped.setenv("AGENTCTL_JUDGE_LEDGER", str(ledgers["judge"]))
         scoped.setenv("AGENTCTL_TELEMETRY_DB", str(base / "record" / "telemetry.sqlite"))

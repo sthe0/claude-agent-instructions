@@ -286,6 +286,22 @@ class PlanDoc:
     raw_depends_on: dict[int, tuple[int, ...]] = field(default_factory=dict)
 
 
+def is_substantive(doc: PlanDoc) -> bool:
+    """Use the plan's declared weight for grounding and submission.
+
+    The loader also uses the plan's own class for _validate_substantive_stage.
+    Allowing session weight to override it here would split the two checks.
+    A substantive session requires a declaration via submission._undeclared_weight_class.
+    Venue declaration and command reachability are separate checks on the session.
+
+    Normalization treats "substantive " as substantive. The loader's .lower()
+    preserves whitespace, so submission._malformed_weight_class must reject
+    such declarations to keep the two checks in agreement on accepted plans.
+    """
+    wc = doc.meta.weight_class
+    return wc is not None and _normalize_string(wc) == "substantive"
+
+
 class PlanError(Exception):
     """The TOML plan is missing required structure.
 

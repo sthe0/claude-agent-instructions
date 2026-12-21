@@ -164,6 +164,8 @@ class ReapContext:
     string laid over the machine-local ``[params.NAME]`` table of the opt-in file;
     ``param_sources[NAME][KEY]`` is ``cli`` or ``table``, so a reaper can refuse a key that must
     come only from an explicit command line.
+    ``automatic_pressure_scan`` marks a due scan in a live pressure pass without overrides,
+    even at critical pressure. Only the session-state reaper uses it for size reporting.
     ``routine_pressure_free_percent`` is available only to a due scan in an ordinary
     noncritical pressure pass. A plugin may use it to defer work on a recent unchanged
     measurement. Removals always need fresh evidence.
@@ -189,6 +191,7 @@ class ReapContext:
     routine_pressure_free_percent: "float | None" = None
     scheduled_scan: bool = False
     veto_paths: "tuple[str, ...] | None" = None
+    automatic_pressure_scan: bool = False
 
     @property
     def may_defer_kept_size(self) -> bool:

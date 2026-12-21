@@ -1357,7 +1357,7 @@ PLAN_PRESENTATION_RENDERING_CAP_BYTES = 64 * 1024
 # shape included). Measured basis: scripts/measure-essence-shapes.py rendered the
 # pointer essence and a realistic delta essence (a three-stage changed-set plus
 # the widest plan's grants-delta) for the six widest real plans
-# (/home/the0/claude-agent-instructions-planview-redesign.inputs/cap-basis.json):
+# (scripts/tests/fixtures/presentation-cap-basis.json):
 # the largest essence measured max_bytes 291986, chosen_cap 585728 the smallest
 # multiple of 4096 at or above 2 * max_bytes — the same measured-margin form as
 # memory-index-max-bytes. The constant equals cap-basis.json's chosen_cap exactly
@@ -3383,6 +3383,11 @@ class SessionState:
         return bool(self.stages) and all(is_settled(s) for s in self.stages)
 
     all_stages_passed = all_stages_settled  # legacy name; means "settled" (PASSED or SKIPPED)
+
+    def record_order_arming(self, exemption: str) -> None:
+        """Replace both fields together on each substantive classification."""
+        self.order_agreement_armed = not exemption
+        self.order_agreement_exemption = exemption
 
     def log(self, event: str, **fields) -> None:
         self.history.append({"event": event, **fields})

@@ -3238,7 +3238,33 @@ reviewed_by = "coordinator"
 
 [sites."scripts/claude-recover.py::<module>::re.compile"]
 class = "structural"
-ground = "_BOOT_ID_RE fixes the character set of a kernel boot id used as a state-directory name (path-safety syntax)."
+ground = "_BOOT_ID_RE defines the allowed characters for a boot directory name. _LAUNCHER defines the claude- prefix and allowed characters for a registered launcher name."
+hits = 2
+hit_classes = ["structural", "structural"]
+reviewed_by = "coordinator"
+
+[sites."scripts/claude-recover.py::_launcher_for::pattern.fullmatch"]
+class = "structural"
+ground = "_LAUNCHER checks the name supplied as shell $0, an executable basename or the CLAUDE_RECOVER_LAUNCHER marker before looking up a local registration."
+hits = 3
+hit_classes = ["structural", "structural", "structural"]
+reviewed_by = "coordinator"
+
+[sites."scripts/claude-recover.py::_launcher_for::re.fullmatch"]
+class = "structural"
+ground = "Recognizes shell, Python and Node interpreter basenames to locate the wrapper path in argv[1]."
+hits = 1
+reviewed_by = "coordinator"
+
+[sites."scripts/claude-recover.py::_launcher_options::re.fullmatch"]
+class = "structural"
+ground = "Checks the character set and optional [1m] suffix of --model and --effort values before preserving them as launcher arguments."
+hits = 1
+reviewed_by = "coordinator"
+
+[sites."scripts/claude-recover.py::_resume_launcher::pattern.fullmatch"]
+class = "structural"
+ground = "_LAUNCHER validates the saved name as a single file name before resolving it under the launcher directory."
 hits = 1
 reviewed_by = "coordinator"
 

@@ -7,7 +7,7 @@ from pathlib import Path
 
 import pytest
 
-from agentctl import cli_final, runtime_host
+from agentctl import log_paths, runtime_host
 from lib import engine_session_binding
 from test_quality_row_task_type import _drive_to_resolved, _read_quality_rows
 
@@ -45,7 +45,7 @@ def test_new_rows_carry_host_harness_models_in_order(store, venued_fixtures_dir,
 
     _drive_to_resolved(store, "stamp-1", str(venued_fixtures_dir / "plan_two_stage.toml"))
 
-    row = _read_quality_rows(cli_final.TASK_QUALITY_LOG)[-1]
+    row = _read_quality_rows(log_paths.TASK_QUALITY_LOG)[-1]
     assert row.get("host") == "claude"
     assert row.get("harness_version") == "9.9.9"
     assert row.get("models") == ["m-a", "m-b"]
@@ -60,7 +60,7 @@ def test_harness_version_falls_back_to_the_transcript(store, venued_fixtures_dir
 
     _drive_to_resolved(store, "stamp-2", str(venued_fixtures_dir / "plan_two_stage.toml"))
 
-    assert _read_quality_rows(cli_final.TASK_QUALITY_LOG)[-1].get("harness_version") == "2.7.1"
+    assert _read_quality_rows(log_paths.TASK_QUALITY_LOG)[-1].get("harness_version") == "2.7.1"
 
 
 def test_an_unstamped_session_leaves_the_unknowns_null(store, venued_fixtures_dir, monkeypatch):
@@ -69,7 +69,7 @@ def test_an_unstamped_session_leaves_the_unknowns_null(store, venued_fixtures_di
 
     _drive_to_resolved(store, "stamp-3", str(venued_fixtures_dir / "plan_two_stage.toml"))
 
-    row = _read_quality_rows(cli_final.TASK_QUALITY_LOG)[-1]
+    row = _read_quality_rows(log_paths.TASK_QUALITY_LOG)[-1]
     assert row.get("harness_version") is None
     assert row.get("models") == []
 
@@ -175,7 +175,7 @@ def test_rows_carry_task_key_and_root_session_id(store, venued_fixtures_dir, tmp
     monkeypatch.setenv("CLAUDE_CODE_SESSION_ID", "root-7")
     monkeypatch.setattr(engine_session_binding, "transcript_for_session", lambda session: None)
     _drive_to_resolved(store, "eng-7", str(venued_fixtures_dir / "plan_two_stage.toml"))
-    quality = _read_quality_rows(cli_final.TASK_QUALITY_LOG)[-1]
+    quality = _read_quality_rows(log_paths.TASK_QUALITY_LOG)[-1]
     assert (quality["session"], quality["root_session_id"]) == ("eng-7", "root-7")
 
     spawner = _spawner()
@@ -247,7 +247,7 @@ def test_a_reopened_task_is_one_task_in_the_comparison(store, venued_fixtures_di
     ])
     _to_resolved(store, venued_fixtures_dir, "reopen-1")
 
-    rows = [r for r in _read_quality_rows(cli_final.TASK_QUALITY_LOG) if r["session"] == "reopen-1"]
+    rows = [r for r in _read_quality_rows(log_paths.TASK_QUALITY_LOG) if r["session"] == "reopen-1"]
     assert len(rows) == 2 and rows[0]["task_id"] == rows[1]["task_id"] == "demo"
     assert [r["total_cost_usd"] for r in rows] == [1.0, 2.0]
     report = host_comparison.summarize(rows, [], states=host_comparison.load_states(store.root))
@@ -274,7 +274,7 @@ def test_a_cycle_with_an_unpriced_spawn_has_no_task_cost(store, venued_fixtures_
 
     _drive_to_resolved(store, "unpriced-1", plan, cost_log=cost_log)
 
-    row = _read_quality_rows(cli_final.TASK_QUALITY_LOG)[-1]
+    row = _read_quality_rows(log_paths.TASK_QUALITY_LOG)[-1]
     assert (row["total_cost_usd"], row["unpriced_spawns"], row["spawn_count"]) == (1.0, 1, 2)
     report = host_comparison.summarize([row], [], states=host_comparison.load_states(store.root))
     claude = report["groups"]["claude"]["by_weight"]["SUBSTANTIVE"]
@@ -347,17 +347,17 @@ def test_harness_version_from_env_not_launch(store, venued_fixtures_dir, monkeyp
     monkeypatch.setattr(engine_session_binding, "transcript_for_session", lambda session: None)
     _drive_to_resolved(store, "ver-1", str(venued_fixtures_dir / "plan_two_stage.toml"))
     assert store.load("ver-1").harness_version == "3.4.5"
-    assert _read_quality_rows(cli_final.TASK_QUALITY_LOG)[-1]["harness_version"] == "3.4.5"
+    assert _read_quality_rows(log_paths.TASK_QUALITY_LOG)[-1]["harness_version"] == "3.4.5"
 
 
 def test_old_rows_untouched_unstamped_unknown(store, venued_fixtures_dir, monkeypatch):
     old = json.dumps({"ts": "2026-10-01T00:00:00+00:00", "session": "old-1", "quality": 3}) + "\n"
-    cli_final.TASK_QUALITY_LOG.write_text(old, encoding="utf-8")
+    log_paths.TASK_QUALITY_LOG.write_text(old, encoding="utf-8")
     monkeypatch.setattr(engine_session_binding, "transcript_for_session", lambda session: None)
 
     _drive_to_resolved(store, "new-1", str(venued_fixtures_dir / "plan_two_stage.toml"))
 
-    text = cli_final.TASK_QUALITY_LOG.read_text(encoding="utf-8")
+    text = log_paths.TASK_QUALITY_LOG.read_text(encoding="utf-8")
     assert text.startswith(old) and len(text.splitlines()) == 2
     assert "host" not in json.loads(text.splitlines()[0])
 

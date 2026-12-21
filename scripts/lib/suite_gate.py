@@ -82,6 +82,7 @@ CAP_RUN_SLACK_S = 30
 CAP_RUN_EXTRA_KEY = "fanout-cap-extra-tasks"
 CAP_RUN_EXTRA_TASKS = 512  # config.md: fanout-cap-extra-tasks
 DISK_SAMPLE_S = 60
+DISK_BUDGET_S = 5.0
 RERUN_ROUNDS = 2
 MAX_UNFINISHED_RERUN = 200
 JUNIT_NAME = "junit.xml"
@@ -241,6 +242,9 @@ class SuiteRun:
     reused_test_s: float = 0.0
     catalogue_reused_s: Mapping[str, float] = dataclasses.field(default_factory=dict)  # reused catalogue id -> test-seconds it took
     catalogue_ran: tuple[str, ...] = ()  # registered catalogue tests this run ran
+    reuse_group: str = ""  # correlation only, never evidence that a pass holds
+    reuse_misses: Mapping[str, int] = dataclasses.field(default_factory=dict)
+    disk_sample_incomplete: bool = False
 
 
 class Runner(Protocol):
@@ -522,6 +526,7 @@ def cost_fields(run: SuiteRun) -> dict:
     return {
         "cpu_s": round(run.cpu_s, 1),
         "peak_disk_mb": run.peak_disk_mb,
+        **({"disk_sample_incomplete": True} if run.disk_sample_incomplete else {}),
         "slot_wait_s": round(run.slot_wait_s, 3),
         "slots_held": run.slots_held,
         "slots_source": run.slots_source,
@@ -784,7 +789,7 @@ def pytest_argv(root: Path, select: Sequence[str], timeout_s: int, extra_tasks: 
         "--extra-tasks", str(extra_tasks), "--own-tasks", str(extra_tasks)]
     return [
         str(cap_run), *headroom, "--timeout", str(timeout_s + KILL_GRACE_S + CAP_RUN_SLACK_S), "--",
-        *wrapper, sys.executable, "-m", "pytest", *(select or ["scripts/tests"]),
+        *wrapper, result_store.suite_python(), "-m", "pytest", *(select or ["scripts/tests"]),
         "-q", "--continue-on-collection-errors", "--rootdir", str((root / "core").resolve()),
         "-p", PLUGIN_MODULE, "-p", "no:cacheprovider", "--junitxml", str(root / JUNIT_NAME),
         *extra_args,
@@ -800,42 +805,65 @@ def _children_cpu_s() -> float:
     return usage.ru_utime + usage.ru_stime
 
 
-def disk_mb(path: Path) -> int | None:
-    """Megabytes ``du -sxm`` reports for ``path`` (one filesystem), or None when du fails."""
-    proc = subprocess.run(["du", "-sxm", str(path)], capture_output=True, text=True)
+def disk_mb(path: Path, *, timeout_s: float = DISK_BUDGET_S) -> int | None:
+    """Return a complete single-filesystem measurement, or None on a failed or slow scan."""
     try:
-        return int(proc.stdout.split()[0])
-    except (IndexError, ValueError):
+        proc = subprocess.run(["du", "-sxm", str(path)], stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
+                              timeout=timeout_s)
+        return int(proc.stdout.split()[0]) if proc.returncode == 0 else None
+    except (IndexError, ValueError, OSError, subprocess.TimeoutExpired):
         return None
 
 
 class DiskPeak:
     """The largest size of a directory, sampled at start, every ``interval_s`` and at stop."""
 
-    def __init__(self, path: Path, interval_s: float = DISK_SAMPLE_S, measure=disk_mb):
+    def __init__(self, path: Path, interval_s: float = DISK_SAMPLE_S, measure=None):
         self._path, self._interval_s, self._measure = path, interval_s, measure
         self._stop = threading.Event()
         self._thread = threading.Thread(target=self._loop, daemon=True)
+        self._deadline = 0.0
+        self._error: Exception | None = None
         self.peak_mb: int | None = None
+        self.incomplete = False
 
-    def _sample(self) -> None:
-        mb = self._measure(self._path)
-        if mb is not None and (self.peak_mb is None or mb > self.peak_mb):
+    def _sample(self, budget: float) -> None:
+        mb = self._measure(self._path) if self._measure else disk_mb(self._path, timeout_s=budget)
+        if mb is None:
+            self.incomplete = True
+        elif self.peak_mb is None or mb > self.peak_mb:
             self.peak_mb = mb
 
     def _loop(self) -> None:
-        while not self._stop.wait(self._interval_s):
-            self._sample()
+        try:
+            while not self._stop.wait(self._interval_s):
+                started = time.monotonic()
+                self._sample(DISK_BUDGET_S)
+                if time.monotonic() - started >= DISK_BUDGET_S:
+                    self._stop.wait()  # avoid repeated scans on a stalled filesystem
+                    break
+            # One deadline covers both an in-flight scan and the final one.
+            remaining = self._deadline - time.monotonic() - 0.05  # leave time to reap du
+            if remaining > 0:
+                self._sample(remaining)
+            else:
+                self.incomplete = True
+        except Exception as exc:
+            self._error = exc
 
     def __enter__(self) -> "DiskPeak":
-        self._sample()
+        self._sample(DISK_BUDGET_S)
         self._thread.start()
         return self
 
     def __exit__(self, *exc) -> None:
+        self._deadline = time.monotonic() + DISK_BUDGET_S
         self._stop.set()
-        self._thread.join()
-        self._sample()
+        self._thread.join(timeout=max(0.0, self._deadline - time.monotonic()))
+        if self._thread.is_alive():
+            self.incomplete = True
+        elif self._error and not exc[0]:
+            raise self._error
 
 
 def _hold_slots(xdist_ok: bool, select: Sequence[str],
@@ -953,6 +981,7 @@ class ReusePlan:
     core: Path = Path()
     digests: Mapping[tuple[str, str], str] = dataclasses.field(default_factory=dict)  # (kind, path) -> digest at the lookup
     selected: bool = False
+    candidates: frozenset[str] = frozenset()
 
 
 def plan_reuse(repo: Path, root: Path, env: dict[str, str], scripts: Path, *,
@@ -978,7 +1007,7 @@ def plan_reuse(repo: Path, root: Path, env: dict[str, str], scripts: Path, *,
             # A selected run has a smaller, deterministic environment, no narrowed
             # catalogue keys and its own schema tag. Never mix with full-suite rows.
             scope = {k: v.replace(str(root), "<sandbox>") for k, v in env.items()}
-            scope["python"] = sys.executable
+            scope["python"] = result_store.suite_python()
             stamp = hashlib.sha256(json.dumps(scope, sort_keys=True).encode()).hexdigest()
             environment = dataclasses.replace(
                 environment, distributions=(*environment.distributions, ("selected-pytest-v1", stamp)))
@@ -1007,7 +1036,7 @@ def plan_reuse(repo: Path, root: Path, env: dict[str, str], scripts: Path, *,
     if check_files:
         env["CORE_RESULT_REUSE_SELECTED"] = "1"
     return ReusePlan(path, environment, tracer_dir, out_prefix, hits, registry, root / "core", digests,
-                     bool(check_files)), ""
+                     bool(check_files), frozenset(ids)), ""
 
 
 TREE_TAG_SUFFIX = ".tree"
@@ -1057,6 +1086,7 @@ def settle_reuse(plan: ReusePlan, sha: str, run: SuiteRun) -> SuiteRun:
                 for i in part.read_text(encoding="utf-8").splitlines() if i}
     reused = {i: plan.hits[i].candidate_sha for i in sorted(left_out) if i in plan.hits}
     stored, always, note, warning, reasons = 0, 0, "", "", collections.Counter()
+    always_ids: set[str] = set()
     if run.hermetic and not run.timed_out and run.pytest_exit in (0, 1) and run.sandbox_core_sha == sha and run.report_path:
         try:
             lines = _test_report().read_lines(run.report_path)
@@ -1135,7 +1165,24 @@ def settle_reuse(plan: ReusePlan, sha: str, run: SuiteRun) -> SuiteRun:
     exit_code = run.pytest_exit
     if exit_code == NO_TESTS_COLLECTED_EXIT and reused and not ran_tests and not run.timed_out:
         exit_code = 0  # every collected test was left out as reused, which pytest reports as "no tests"
+    group = ""
+    misses: collections.Counter[str] = collections.Counter()
+    if (run.hermetic and not run.timed_out and run.sandbox_core_sha == sha
+            and exit_code in (0, 1) and (ran_tests or reused)):
+        # A cold and a warm run must name the same group regardless of xdist order.
+        identity = (sha, plan.environment.digest, plan.selected, sorted(set(ran_tests).union(reused)))
+        group = hashlib.sha256(json.dumps(identity, separators=(",", ":")).encode()).hexdigest()[:24]
+        for test_id in ran_tests:
+            if test_id in always_ids:
+                misses["mandatory"] += 1
+            elif test_id in plan.hits:
+                misses["executed_hit"] += 1
+            elif test_id in plan.candidates:
+                misses["unmatched_key"] += 1
+            else:
+                misses["no_candidate"] += 1
     return dataclasses.replace(run, pytest_exit=exit_code, reuse_active=True, reused=reused,
+                               reuse_group=group, reuse_misses=dict(misses),
                                stored_results=stored, always_rerun_tests=always,
                                always_rerun_reasons=dict(reasons), ran_tests=ran_tests, store_note=note,
                                reuse_warning=warning,
@@ -1273,7 +1320,7 @@ def default_runner(repo: Path, sha: str, root: Path, *, select: Sequence[str], t
                 code, out, timed_out = run_group(argv, cwd=root / "core", env=env, timeout_s=timeout_s,
                                                  pass_fds=holder.fds if holder else ())
             finally:
-                # The final disk scan can take minutes on a busy machine.
+                # The final disk scan has a separate time budget.
                 # Return the workers before joining the sampler and storing traces.
                 if holder is not None:
                     holder.release_spares()
@@ -1283,6 +1330,7 @@ def default_runner(repo: Path, sha: str, root: Path, *, select: Sequence[str], t
             None if timed_out else code, read_failures(failures_file), core_sha, timed_out, True, xdist_ok,
             log_tail="\n".join(out.splitlines()[-LOG_TAIL_LINES:]), build_s=build_s,
             duration_s=duration_s, cpu_s=cpu_s, peak_disk_mb=disk.peak_mb,
+            disk_sample_incomplete=disk.incomplete,
             slot_wait_s=holder.wait_s if holder else 0.0,
             slots_held=slots_held,
             slots_source=holder.source if holder else "",

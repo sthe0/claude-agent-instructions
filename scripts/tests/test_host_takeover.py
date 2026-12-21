@@ -90,7 +90,7 @@ def test_takeover_through_engine_and_real_quality_row_writer_marks_mixed(tmp_pat
     """Two root sessions drive one engine session with the verbs a real root runs (each through the
     binding store `agentctl` itself uses); the quality row is the one `resolve` writes, and the report
     reads it."""
-    from agentctl import cli, cli_final, cost, store as store_module
+    from agentctl import cli, cost, log_paths, store as store_module
     from agentctl.cli_common import _BindingStore
     from conftest import STAGE_OBSERVATIONS
 
@@ -98,7 +98,7 @@ def test_takeover_through_engine_and_real_quality_row_writer_marks_mixed(tmp_pat
     monkeypatch.setattr(cost, "COST_LOG", tmp_path / "no-spawn-costs.jsonl")
     monkeypatch.setenv("CLAUDE_CONFIG_DIR", str(tmp_path / "home"))
     quality = tmp_path / "quality.jsonl"
-    monkeypatch.setattr(cli_final, "TASK_QUALITY_LOG", quality)
+    monkeypatch.setattr(log_paths, "TASK_QUALITY_LOG", quality)
 
     monkeypatch.setenv("AGENTCTL_HARNESS_SESSION_ID", "root-A")
     monkeypatch.setenv("CLAUDE_CODE_SESSION_ID", "root-A")
@@ -185,8 +185,8 @@ def test_state_dir_and_ledgers_are_the_same_under_launch_env_and_claude_env(tmp_
     from lib import opencode_launch
 
     script = ("import sys; sys.path.insert(0, %r); from lib import config_root; "
-              "from agentctl import cli_final; "
-              "print(config_root.agentctl_state_dir()); print(cli_final.TASK_QUALITY_LOG)") % str(SCRIPTS)
+              "from agentctl import log_paths; "
+              "print(config_root.agentctl_state_dir()); print(log_paths.TASK_QUALITY_LOG)") % str(SCRIPTS)
     home = tmp_path / "home"
     (home / ".claude-agent").mkdir(parents=True)
 

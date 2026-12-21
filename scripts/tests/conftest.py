@@ -124,6 +124,12 @@ def pytest_addhooks(pluginmanager):
     dep_tracer.register(pluginmanager)
 
 
+@pytest.hookimpl(specname="pytest_configure")
+def pytest_register_trace_first(config):
+    config.addinivalue_line(
+        "markers", "core_trace_first: run early in a traced full suite to limit unrelated worker reads")
+
+
 @pytest.hookimpl(specname="pytest_collection_modifyitems")
 def pytest_drop_arc_canary_unless_requested(config, items):
     """The arc launcher canary runs only under ARC_CANARY_RUN=1, even when its file is named
@@ -380,9 +386,9 @@ def config_root_check_armed(monkeypatch):
 def _isolate_task_quality_ledger(tmp_path, monkeypatch):
     """The scorecard aggregates the real ledger into degradation flags, so a
     test resolve must never append to it."""
-    from agentctl import cli_final
+    from agentctl import log_paths
     log = tmp_path / "task-quality.jsonl"
-    monkeypatch.setattr(cli_final, "TASK_QUALITY_LOG", log)
+    monkeypatch.setattr(log_paths, "TASK_QUALITY_LOG", log)
 
 
 def patch_cli_name(monkeypatch, name, value):
@@ -398,12 +404,11 @@ def patch_cli_name(monkeypatch, name, value):
 @pytest.fixture(autouse=True)
 def _isolate_gate_log(tmp_path, monkeypatch):
     """policy-scorecard reads the gate log as production telemetry, so no test may append
-    to the real one. The env var reaches subprocesses; GATE_LOG is bound at import in
-    cli_common, which reads it."""
-    from agentctl import cli_common
+    to the real one. The environment variable also reaches subprocesses."""
+    from agentctl import log_paths
     log = tmp_path / "gate-log.jsonl"
     monkeypatch.setenv("AGENTCTL_GATE_LOG", str(log))
-    monkeypatch.setattr(cli_common, "GATE_LOG", log)
+    monkeypatch.setattr(log_paths, "GATE_LOG", log)
 
 
 @pytest.fixture(autouse=True)
@@ -837,7 +842,8 @@ def _no_reported_order_exemption_by_default(request, monkeypatch):
     The modules that own the exemption opt out and set the state they exercise."""
     if request.module.__name__ in _OWNS_ORDER_AGREEMENT_EXEMPTION:
         return
-    from agentctl import cli_plan, gates
+    from agentctl import gates
+    from agentctl.state import SessionState
 
     # Arming itself must not follow the machine either: where the answer hook is wired (an
     # installed machine, the suite gate's sandbox home) every substantive session the suite
@@ -847,14 +853,14 @@ def _no_reported_order_exemption_by_default(request, monkeypatch):
     if request.module.__name__ != "test_ask_answer_record_hook":
         monkeypatch.setattr(gates, "answer_hook_registered", lambda: False)
 
-    arm = cli_plan._arm_order_agreement
+    # Patch the state write without importing command handlers into every test's cache key.
+    record = SessionState.record_order_arming
 
-    def arm_without_reported_exemption(state):
-        reason = arm(state)
+    def arm_without_reported_exemption(state, exemption):
+        record(state, exemption)
         state.order_agreement_exemption = ""
-        return reason
 
-    monkeypatch.setattr(cli_plan, "_arm_order_agreement", arm_without_reported_exemption)
+    monkeypatch.setattr(SessionState, "record_order_arming", arm_without_reported_exemption)
 
 
 @pytest.fixture(autouse=True)
@@ -1004,7 +1010,9 @@ def venued_fixtures_dir(tmp_path, tmp_path_factory):
     dst = tmp_path_factory.mktemp("venued-fixtures")
     for entry in src.iterdir():
         target = dst / entry.name
-        if entry.is_file() and entry.suffix == ".toml":
+        # A stat here is a traced dependency of this shared fixture. Non-TOML
+        # entries only need their names to make links, regardless of type.
+        if entry.suffix == ".toml" and entry.is_file():
             text = entry.read_text(encoding="utf-8")
             try:
                 is_plan = "meta" in tomllib.loads(text)

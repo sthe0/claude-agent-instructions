@@ -11,11 +11,11 @@ import contextlib
 import contextvars
 import datetime as dt
 import os
-import tempfile
 from pathlib import Path
 from typing import Protocol
 
 from lib import config_root
+from lib.state_file import replace_state
 
 from .state import Node, SessionState
 
@@ -114,18 +114,6 @@ class FileStateStore:
                 raise ClosedChildSave(on_disk)
         stamp_new_history(state)
         self.root.mkdir(parents=True, exist_ok=True)
-        # Truncate-then-write lost the only good copy on ENOSPC (2026-10-23).
-        fd, tmp = tempfile.mkstemp(dir=self.root, prefix=f"{_safe(state.session_id)}.",
-                                   suffix=".tmp")
-        try:
-            umask = os.umask(0)
-            os.umask(umask)
-            os.fchmod(fd, 0o666 & ~umask)
-            with os.fdopen(fd, "w", encoding="utf-8") as f:
-                f.write(state.to_json())
-                f.flush()
-                os.fsync(f.fileno())
-            os.replace(tmp, self.path(state.session_id))
-        except BaseException:
-            Path(tmp).unlink(missing_ok=True)
-            raise
+        umask = os.umask(0)
+        os.umask(umask)
+        replace_state(self.path(state.session_id), state.to_json(), 0o666 & ~umask)

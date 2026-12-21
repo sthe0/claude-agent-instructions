@@ -10,6 +10,7 @@ from . import (
     effort,
     enumerate_sidecar,
     gates,
+    log_paths,
     plugins,
     solved_marker,
     task_accumulator,
@@ -79,13 +80,6 @@ from .cli_common import (
     RESOLUTION_ASK_BLOCKER_PREFIX,
     _linked_children,
 )
-
-
-# Per-task quality ledger (quality-regression-tracking): one row per resolved
-# task, stamped with the instructions-repo HEAD so a quality drop can be
-# correlated back to an instruction-commit range. Same fixed-path/append-only
-# idiom as ~/.local/log/claude-spawn-costs.jsonl (spawn-specialist.py).
-TASK_QUALITY_LOG = Path.home() / ".local" / "log" / "claude-task-quality.jsonl"
 
 
 _GIT_HEAD_TIMEOUT_S = 5
@@ -199,11 +193,12 @@ def opencode_usage_fields(state) -> dict:
 
 
 def _write_quality_row(row: dict) -> None:
-    """Append one task-quality row to TASK_QUALITY_LOG. Fail-open like _log_gate:
-    an I/O error never blocks the resolve transition that already happened."""
+    """Append the resolved task's quality and instructions revision to the ledger.
+    An I/O error never blocks the resolve transition that already happened."""
     try:
-        TASK_QUALITY_LOG.parent.mkdir(parents=True, exist_ok=True)
-        with TASK_QUALITY_LOG.open("a", encoding="utf-8") as f:
+        path = log_paths.TASK_QUALITY_LOG
+        path.parent.mkdir(parents=True, exist_ok=True)
+        with path.open("a", encoding="utf-8") as f:
             f.write(json.dumps(row, ensure_ascii=False) + "\n")
     except OSError:
         pass

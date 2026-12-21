@@ -10,6 +10,7 @@ import argparse
 import importlib.util
 import json
 import os
+import shlex
 import shutil
 import subprocess
 import sys
@@ -115,6 +116,61 @@ def test_snapshot_keeps_only_top_claude_of_each_pane(world):
     assert world.run("snapshot").returncode == 0
     snap = world.last_snapshot()
     assert session_ids(snap) == {"sess-aaa", "sess-bbb", "sess-ccc"}
+
+
+def test_snapshot_prefers_nearest_interactive_even_when_descendant_pid_is_lower(world):
+    world.procs["50"] = dict(world.procs["101"], ppid=101, argv=["claude"])
+    world.build_proc()
+    (world.cfg / "sessions" / "50.json").write_text(json.dumps({
+        "kind": "interactive", "pid": 50, "sessionId": "inside-aaa"}))
+    world.run("snapshot")
+    assert session_ids(world.last_snapshot()) == {"sess-aaa", "sess-bbb", "sess-ccc"}
+    # A nested SDK process must not become the representative if its parent loses its file.
+    (world.cfg / "sessions" / "sess-bbb.json").unlink()
+    world.run("snapshot")
+    assert session_ids(world.last_snapshot()) == {"sess-aaa", "sess-ccc"}
+
+
+def test_snapshot_ignores_reused_pid_and_cycles(world):
+    record = world.cfg / "sessions" / "sess-aaa.json"
+    record.write_text(json.dumps(dict(json.loads(record.read_text()), procStart="123")))
+    world.procs["301"]["ppid"] = 302
+    world.procs["302"] = dict(world.procs["300"], ppid=301)
+    world.build_proc()
+    stat = world.proc / "101" / "stat"
+    stat.write_text("101 (a name) S 100 " + "0 " * 17 + "124\n")
+    assert world.run("snapshot").returncode == 0
+    assert session_ids(world.last_snapshot()) == {"sess-bbb"}
+    stat.write_text("101 (a name) S 100 " + "0 " * 17 + "123\n")
+    world.run("snapshot")
+    assert session_ids(world.last_snapshot()) == {"sess-aaa", "sess-bbb"}
+
+
+def test_snapshot_keeps_display_order_across_double_digit_and_moved_windows(world):
+    world.panes[0][1] = "@2"
+    world.panes[1][1] = "@10"
+    world.panes[2][:2] = ["main", "@1"]
+    world.write_tmux()
+    assert world.run("snapshot").returncode == 0
+    assert [s["pane"]["window_id"] for s in world.last_snapshot()["sessions"]] == ["@2", "@10", "@1"]
+
+
+def test_unresolved_live_registry_claim_does_not_replace_complete_snapshot(world):
+    record = world.cfg / "sessions" / "sess-aaa.json"
+    record.write_text(json.dumps(dict(json.loads(record.read_text()), procStart="123", tmux="main:@1.%1")))
+    stat = world.proc / "101" / "stat"
+    stat.write_text("101 (claude) S 100 " + "0 " * 17 + "123\n")
+    assert world.run("snapshot").returncode == 0
+    stamp = (world.state / "last-ok").read_text()
+    stat.write_text("101 (claude) S 999 " + "0 " * 17 + "123\n")
+    result = world.run("snapshot", now=T0 + 60)
+    assert result.returncode == 1 and "main:@1.%1" in result.stderr
+    assert len(world.snapshots()) == 1 and (world.state / "last-ok").read_text() == stamp
+    assert world.run("status", "--check-fresh", "180").returncode == 1
+    # A stale record for a reused pid is not evidence that a session went missing.
+    stat.write_text("101 (claude) S 999 " + "0 " * 17 + "999\n")
+    assert world.run("snapshot", now=T0 + 65).returncode == 0
+    assert session_ids(world.last_snapshot()) == {"sess-bbb", "sess-ccc"}
 
 
 def test_snapshot_binds_session_to_its_pane(world):
@@ -512,6 +568,7 @@ case "$1" in
   list-panes) cat "$0.out" ;;
   has-session) [ -e "$0.session" ] ;;
   new-session|start-server|kill-server|kill-session) echo "forbidden: $1" >&2; exit 99 ;;
+  new-window) n=$(cat "$0.wid" 2>/dev/null || echo 0); echo $((n + 1)) > "$0.wid"; echo "@$((n + 1))" ;;
   *) exit 0 ;;
 esac
 """
@@ -669,6 +726,129 @@ def mutating_calls(world: RWorld) -> list[str]:
             or c.startswith("tmux new-")]
 
 
+def register_launcher(rw, name="claude-bridge"):
+    path = rw.bin / name
+    rw.script(path, "#!/bin/sh\nexit 0\n")
+    directory = rw.hooks / "launchers"
+    directory.mkdir(exist_ok=True)
+    adapter = directory / name
+    adapter.symlink_to(path)
+    return path, adapter
+
+
+@pytest.mark.parametrize("outer_shell", [False, True])
+def test_reboot_round_trip_through_python_and_shell_wrappers(rw, outer_shell):
+    path, adapter = register_launcher(rw)
+    # The first launch uses the installed executable. Recovery adds a tmux shell around it.
+    bridge = ["python3", str(adapter if outer_shell else path), "--resume", "sess-aaa",
+              "--model=provider/engine-2.0", "--effort", "persistent",
+              "--", "--model", "SECRET-PROMPT"]
+    rw.procs["100"]["argv"] = ["bash", "-c", "env ...; sleep 3600"] if outer_shell else bridge
+    if outer_shell:
+        rw.procs["102"] = dict(rw.procs["100"], ppid=100, argv=bridge)
+    rw.procs["103"] = dict(rw.procs["100"], ppid=102 if outer_shell else 100,
+                           argv=["bash", "-c", "SECRET-SETTINGS", "claude-inner"])
+    rw.procs["101"]["ppid"] = 103
+    rw.procs["101"]["argv"] = ["claude", "--resume", "sess-aaa", "--settings", "/tmp/SECRET-SETTINGS",
+                               "--model=provider/engine-2.0", "--effort", "high", "--dangerously-skip-permissions",
+                               "--", "--model", "SECRET-PROMPT"]
+    rw.procs["101"]["environ"].update(ANTHROPIC_BASE_URL="http://localhost:12345",
+                                       ANTHROPIC_AUTH_TOKEN="SECRET-TOKEN-123",
+                                       CLAUDE_RECOVER_LAUNCHER="claude-inner")
+    register_launcher(rw, "claude-inner")
+    rw.build_proc()
+    rw.reboot()
+    snap = rw.last_snapshot()
+    assert session_ids(snap) == {"sess-aaa", "sess-bbb", "sess-ccc"}
+    row = by(snap, "sessions", "sessionId")["sess-aaa"]
+    assert row["launcher"] == "claude-bridge"
+    assert row["pane"]["pane_pid"] == 100
+    planned = rw.plan("--dry-run")
+    assert not new_windows(rw)
+    command = by(planned, "sessions", "session_id")["sess-aaa"]["command"]
+    assert shlex.split(command[-1].split(";")[0])[-7:] == [
+        str(adapter), "--resume", "sess-aaa", "--model", "provider/engine-2.0", "--effort", "persistent"]
+    assert "--settings" not in command[-1] and "--dangerously" not in command[-1]
+    for marker in (*SECRET_MARKERS, "localhost:12345"):
+        assert marker not in json.dumps([snap, planned])
+    applied = rw.plan()
+    assert by(applied, "sessions", "session_id")["sess-aaa"]["command"] == command
+    assert len(new_windows(rw)) == 3
+    assert_no_forbidden_calls(rw)
+
+
+@pytest.mark.parametrize("style", ["function", "marker", "direct", "unregistered", "lookalike"])
+def test_only_configured_launchers_match(rw, style):
+    path, adapter = register_launcher(rw, "claude-example")
+    if style == "function":
+        rw.procs["100"]["argv"] = ["bash", "-c", "SECRET-SETTINGS", path.name]
+    elif style == "direct":
+        rw.procs["100"]["argv"] = ["bash", str(path)]
+    elif style == "lookalike":
+        other = rw.root / path.name
+        rw.script(other, "#!/bin/sh\nexit 0\n")
+        rw.procs["100"]["argv"] = ["bash", str(other)]
+    else:
+        name = path.name if style == "marker" else "claude-unavailable"
+        rw.procs["101"]["environ"]["CLAUDE_RECOVER_LAUNCHER"] = name
+    rw.build_proc()
+    rw.reboot()
+    row = by(rw.last_snapshot(), "sessions", "sessionId")["sess-aaa"]
+    command = by(rw.plan("--dry-run"), "sessions", "session_id")["sess-aaa"]["command"][-1]
+    if style in ("unregistered", "lookalike"):
+        assert "launcher" not in row
+        assert "claude --resume sess-aaa" in command
+    else:
+        assert row["launcher"] == adapter.name
+        assert f"{shlex.quote(str(adapter))} --resume sess-aaa" in command
+        # A wrapper with no explicit options should apply its own defaults again.
+        assert ("--model opus" in command) == (style != "direct")
+
+
+def test_freshness_includes_launcher_and_explicit_model(rw):
+    path, adapter = register_launcher(rw)
+    rw.procs["100"]["argv"] = ["bash", str(path), "--model", "engine-1"]
+    rw.build_proc()
+    rw.run("snapshot")
+    assert rw.run("status", "--check-fresh", "180").returncode == 0
+    rw.procs["100"]["argv"][-1] = "engine-2"
+    rw.build_proc()
+    assert rw.run("status", "--check-fresh", "180").returncode == 1
+    rw.run("snapshot")
+    assert rw.run("status", "--check-fresh", "180").returncode == 0
+    adapter.unlink()
+    assert rw.run("status", "--check-fresh", "180").returncode == 1
+
+
+@pytest.mark.parametrize("problem", ["removed", "not-executable", "path", "invalid-type", "arguments"])
+def test_missing_or_invalid_launcher_never_falls_back_to_plain_claude(rw, problem):
+    path, adapter = register_launcher(rw)
+    rw.procs["100"]["argv"] = ["bash", str(path)]
+    rw.build_proc()
+    rw.reboot()
+    if problem == "removed":
+        adapter.unlink()
+    elif problem == "not-executable":
+        path.chmod(0o600)
+
+    def damage(snap):
+        row = by(snap, "sessions", "sessionId")["sess-aaa"]
+        if problem == "path":
+            row["launcher"] = "../claude-outside"
+        elif problem == "invalid-type":
+            row["launcher"] = ["claude-bridge"]
+        elif problem == "arguments":
+            row["launcher_args"] = ["--model", "--settings=SECRET-SETTINGS"]
+
+    snapshot = rw.edit_snapshot(damage)
+    plan = rw.plan("--auto", "--snapshot", str(snapshot), expect=1)
+    skipped = by(plan, "sessions", "session_id")["sess-aaa"]
+    assert (skipped["action"], skipped["status"], skipped["command"]) == ("skip-launcher", "failed", [])
+    assert "SECRET-SETTINGS" not in json.dumps(plan)
+    assert not (rw.state / "done-boot-2").exists()
+    assert len(new_windows(rw)) == 2 and not any("sess-aaa" in c for c in new_windows(rw))
+
+
 def test_restore_is_the_default_command(rw):
     rw.reboot()
     bare = rw.plan("--dry-run")
@@ -807,11 +987,27 @@ def test_full_restore_mounts_then_opens_every_session(rw):
     assert len(new_windows(rw)) == 3
     sess = by(plan, "sessions", "session_id")["sess-aaa"]
     cmd = next(c for c in new_windows(rw) if "sess-aaa" in c)
-    assert "-d -t ccgram: -n work -c /home/u/proj" in cmd
+    assert "-d -t ccgram: -P -F #{window_id} -n work -c /home/u/proj" in cmd
     assert "claude --resume sess-aaa" in cmd and "CLAUDE_PERSONAL=1" in cmd
     assert "EXITED" in cmd and "SECRET" not in cmd and "--model" not in cmd
     assert sess["command"][:3] == [str(rw.tmux), "new-window", "-d"]
     assert_no_forbidden_calls(rw)
+
+
+def test_each_reopened_window_gets_its_snapshot_name_pinned(rw):
+    """claude retitles its pane and automatic-rename would follow it; rename-window on the id
+    that new-window printed keeps the snapshot name."""
+    rw.reboot()
+    plan = rw.plan()
+    calls = rw.calls()
+    renames = [c for c in calls if c.startswith("tmux rename-window")]
+    assert len(renames) == len(new_windows(rw)) == 3
+    for idx, c in enumerate(calls):
+        if c.startswith("tmux new-window"):
+            assert calls[idx + 1].startswith("tmux rename-window -t @")
+    names = {s["name"] for s in plan["sessions"]}
+    assert {c.split(" ", 4)[4] for c in renames} == names
+    assert not any("not pinned" in s.get("detail", "") for s in plan["sessions"])
 
 
 def test_phase_order_in_a_real_run(rw):
@@ -1137,7 +1333,7 @@ def test_low_memory_pauses_session_opening(rw):
 
 def test_new_window_failure_is_reported_and_fails_the_run(rw):
     rw.reboot()
-    body = FAKE_TMUX.replace("*) exit 0 ;;", "new-window) echo boom >&2; exit 1 ;;\n  *) exit 0 ;;")
+    body = FAKE_TMUX.replace("  new-window)", "  new-window) echo boom >&2; exit 1 ;;\n  new-window-unused)")
     rw.script(rw.tmux, body)
     res = rw.run("--format", "json", boot="boot-2")
     plan = json.loads(res.stdout)
@@ -1241,7 +1437,7 @@ def test_restore_talks_to_tmux_only_to_find_the_session_and_open_windows(rw):
     rw.plan()
     verbs = {c.split()[1] for c in rw.calls() if c.startswith("tmux ")}
     assert new_windows(rw)
-    assert verbs == {"has-session", "list-panes", "new-window"}
+    assert verbs == {"has-session", "list-panes", "new-window", "rename-window"}
 
 
 def test_hook_exit_nothing_to_do_does_not_retry_the_mounts_phase(rw):
