@@ -2200,6 +2200,19 @@ def test_a8_passes_only_when_every_family_and_the_child_hold():
     not_offered_unlisted = {**evidence, "families": {**evidence["families"],
         "m1": _a8_family([], written_equals_judged="not_applicable")}}
     assert c_a8.verdict(not_offered_unlisted) is False
+    # D2's disjunction (rule 2(a)): recorded withheld_families may be EMPTY even when a native-pair
+    # family exists, when the shim offers the editor to that family anyway -- an empty recorded set is
+    # its own acceptable branch, not merely a stand-in for "no family of the native-pair set exists".
+    offered_anyway = _a8_family(["edit", "write", "agent_write"], call_id="call_claude-sonnet-5_0_0",
+                                 written_equals_judged=True)
+    empty_withheld = {**evidence, "families": {**evidence["families"], "claude-sonnet-5": offered_anyway},
+                      "withheld_families": []}
+    assert c_a8.verdict(empty_withheld) is True
+    # ...but the empty branch still requires the true not-offered set to actually be empty: a recorded
+    # [] alongside a family genuinely not offered the editor still fails (not_offered must equal the
+    # recorded set exactly, never merely a subset of it).
+    empty_withheld_but_not_offered = {**evidence, "withheld_families": []}
+    assert c_a8.verdict(empty_withheld_but_not_offered) is False
     # before_fires false (no PreToolUse log entry at all for the scripted call) fails even though offered.
     no_gate_log = {**evidence, "families": {**evidence["families"],
         "m1": {**ok_family, "gate_log": []}}}

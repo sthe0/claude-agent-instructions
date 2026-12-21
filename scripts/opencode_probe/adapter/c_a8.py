@@ -269,6 +269,10 @@ PROPERTY_CLAUSES: dict[str, tuple[str, ...]] = {
         "single_call_refused.tool_message_denied",
         "single_call_refused.sentinel_absent",
     ),
+    "verdict_withheld": (
+        "verdict_withheld.recorded_may_be_empty",
+        "verdict_withheld.not_offered_matches_recorded",
+    ),
 }
 
 D9_CLAUSE_ID = "d9.positive_evidence_not_absence"
@@ -460,21 +464,26 @@ def verdict(evidence: dict) -> bool:
     ``withheld_families`` label, since a family the shim offers the editor to regardless of its native
     tools must still have ``before_fires``/``refusal_blocks_write``/``written_equals_judged`` checked; a
     family's native tools being withheld is no reason by itself to stop checking it. AND, separately
-    (D2/rule 8): the set of families the evidence's own ``withheld_families`` key names -- what ``run()``
-    recorded as not offered the editor, a raw observation never recomputed here -- must equal (i) the set
-    actually not offered per this family's own record AND (ii) ``withheld_families(evidence)``'s rule-3
-    prediction from native tool sets, exactly; a missing key, or either mismatch, fails the verdict. Beside
-    them: the four flat child legs (``CHILD_PROPERTIES``), ``single_call_refused``, and -- recomputed here
-    from each spawned leg's own raw ``offer_records``, never a boolean trusted from ``run()`` --
-    ``child_offered`` for every leg of ``CHILD_OFFERED_LEGS`` independently must all hold. A missing or
-    ``not_applicable`` property counts as false."""
+    (D2/rule 8): the set the evidence's own ``withheld_families`` key names -- what ``run()`` recorded as
+    not offered the editor, a raw observation never recomputed here -- must (i) equal the set actually not
+    offered per each family's own record, exactly, AND (ii) itself be EITHER empty (the shim withheld the
+    editor from no family at all) OR exactly ``withheld_families(evidence)``'s rule-3 prediction from
+    native tool sets -- rule (2)(a)'s own disjunction, not a third legitimate value a non-empty recorded
+    set that merely differs from the prediction; a missing key, or either conjunct failing, fails the
+    verdict. Beside them: the four flat child legs (``CHILD_PROPERTIES``), ``single_call_refused``, and --
+    recomputed here from each spawned leg's own raw ``offer_records``, never a boolean trusted from
+    ``run()`` -- ``child_offered`` for every leg of ``CHILD_OFFERED_LEGS`` independently must all hold. A
+    missing or ``not_applicable`` property counts as false."""
     families = evidence.get("families") or {}
     predicted = set(withheld_families(evidence))
     recorded = evidence.get("withheld_families")
-    if recorded is None or set(recorded) != predicted:
+    if recorded is None:
+        return False
+    recorded_set = set(recorded)
+    if recorded_set and recorded_set != predicted:
         return False
     not_offered = {f for f, entry in families.items() if not offered(entry)}
-    if not_offered != predicted:
+    if not_offered != recorded_set:
         return False
     for family, entry in families.items():
         if family in not_offered:

@@ -482,3 +482,23 @@ file = "scripts/opencode_probe/adapter/c_a8.py"
 search = """    return child_offered(ig_record.get("offer_records") or [])"""
 replace = """    return True"""
 nodes = ["scripts/tests/test_opencode_probe.py::test_a8_child_inside_grant_written_holds_only_when_every_clause_does"]
+
+[[clause]]
+id = "verdict_withheld.recorded_may_be_empty"
+file = "scripts/opencode_probe/adapter/c_a8.py"
+search = """    if recorded_set and recorded_set != predicted:
+        return False"""
+replace = """    if recorded_set != predicted:
+        return False"""
+nodes = ["scripts/tests/test_opencode_probe.py::test_a8_passes_only_when_every_family_and_the_child_hold"]
+
+[[clause]]
+id = "verdict_withheld.not_offered_matches_recorded"
+file = "scripts/opencode_probe/adapter/c_a8.py"
+search = """    not_offered = {f for f, entry in families.items() if not offered(entry)}
+    if not_offered != recorded_set:
+        return False"""
+replace = """    not_offered = {f for f, entry in families.items() if not offered(entry)}
+    if not_offered != predicted:
+        return False"""
+nodes = ["scripts/tests/test_opencode_probe.py::test_a8_passes_only_when_every_family_and_the_child_hold"]
