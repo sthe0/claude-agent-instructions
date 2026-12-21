@@ -1253,9 +1253,13 @@ def _end_child_run(store: StateStore, state: SessionState, run: dict,
 def cmd_dispatch(args, *, store: StateStore, runner: Runner | None = None,
                  perm_checker=None) -> Directive:
     start = _utcnow()
-    directive = _dispatch(args, store=store, runner=runner, perm_checker=perm_checker)
     if getattr(args, "dry_run", False) or getattr(args, "preflight", False):
-        return directive
+        return _dispatch(args, store=store, runner=runner, perm_checker=perm_checker)
+    state = _require(store, args.session)
+    with pr_round.claim(store, state) as blocked:
+        if blocked:
+            return blocked
+        directive = _dispatch(args, store=store, runner=runner, perm_checker=perm_checker, state=state)
     rows = _cost_rows(args)
     judge_on_parent(args.session, effort_segments.ACT_DESCENDANT_DISPATCH, store=store, rows=rows)
     if (os.getenv("AGENTCTL_EFFORT_FORECAST") != "0" and "returncode" in directive.data):
@@ -1277,8 +1281,8 @@ def cmd_dispatch(args, *, store: StateStore, runner: Runner | None = None,
 
 
 def _dispatch(args, *, store: StateStore, runner: Runner | None = None,
-              perm_checker=None) -> Directive:
-    state = _require(store, args.session)
+              perm_checker=None, state=None) -> Directive:
+    state = state or _require(store, args.session)
     rows = _cost_rows(args)
     inspect = bool(getattr(args, "preflight", False))
     if not inspect:

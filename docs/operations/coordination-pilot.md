@@ -80,6 +80,8 @@ agentctl pr-round --session "$S" --stage 1 --show
 
 The second command reads the latest receipt, bound target, estimate and cumulative test identifiers. In the next round supply the receipt as `--previous`. Use the same input to retry an interrupted write. A stale input, unapproved file, exhausted estimate or exceeded limit requires inspection. Replanning remains necessary for a different check, new grants, a larger budget or a new commitment. Reaching the round limit never counts as success.
 
+A launch, code review or result check reserves the current round. During this time the checker may still read it with `--show`. On a busy response wait for the in-flight work to finish, then inspect the latest receipt before retrying. An inconsistent receipt chain requires inspection of the session history.
+
 The approved checker can read `data.round` from the second command as JSON. It must compare the test list to actual collected and passing cases. Reject an absent round, a missing case or an obsolete version. Never interpolate identifiers into a shell program. Make the negative control exercise a real missing case. The stage must still pass the original checks, and tree-only cached results cannot prove the new inputs. The record by itself runs no test and provides no evidence of a passing result.
 
 Inspect the returned work and the stop condition. For a developer stage, bind `code-review` and the passing `record-result` to the latest `--round-receipt` and the same output `--code-ref`. Keep the prior control and observation requirements. A new receipt invalidates the previous review. Publication always follows its own authorization. Set `AGENTCTL_PR_ROUNDS=0` to stop new round records. This leaves existing control and evidence requirements in place.

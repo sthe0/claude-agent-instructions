@@ -207,3 +207,72 @@ def test_late_state_change_survives_round_refusal(live, store, monkeypatch):
     monkeypatch.setattr(pr_round, "_remaining", race)
     assert not record(store).ok
     assert store.load(SID).history[-1]["event"] == "concurrent"
+
+
+def _check_fixture(live, store):
+    row = record(store).data["round"]
+    ref = "b" * 40
+    reviewed = cli.cmd_code_review(ns(session=SID, verdict="pass", not_checked="none", code_ref=ref,
+                                      reviewer="code-reviewer", round_receipt=row["receipt"]), store=store)
+    assert reviewed.ok
+    (Path(live.resolve_check_venue("delivery")) / "mod.py").write_text("value = 1")
+    return ns(session=SID, status="passed", actual="done", control="reviewed",
+              observation="Checked mod.py against the agreed module criterion and verified its contents",
+              code_ref=ref, round_receipt=row["receipt"])
+
+
+def test_next_input_cannot_replace_the_round_inside_a_live_check(live, store):
+    from agentctl.dispatch import subprocess_runner
+    args = _check_fixture(live, store)
+    requests = []
+
+    def checker(argv, **kwargs):
+        if not requests:
+            requests.append(record(store, previous=args.round_receipt, head="c"*40))
+            show = cli.COMMANDS["pr-round"](ns(session=SID, stage=1, show=True), store=store)
+            assert show.ok and show.data["round"]["receipt"] == args.round_receipt
+        return subprocess_runner(argv, **kwargs)
+
+    passed = cli.cmd_record_result(args, store=store, runner=checker)
+    assert requests and not requests[0].ok and "busy" in requests[0].detail
+    assert passed.ok
+    last = next(r for r in reversed(store.load(SID).history) if r["event"] == "record_result")
+    assert last["round_receipt"] == args.round_receipt
+
+
+def test_recheck_approval_after_the_check_finishes(live, store):
+    from agentctl.dispatch import subprocess_runner
+    args = _check_fixture(live, store)
+    ran = []
+
+    def checker(argv, **kwargs):
+        if not ran:
+            ran.append(True)
+            path = Path(live.plan_path)
+            path.write_bytes(path.read_bytes() + b"\n# concurrent plan update\n")
+        return subprocess_runner(argv, **kwargs)
+
+    d = cli.cmd_record_result(args, store=store, runner=checker)
+    assert ran and not d.ok
+    assert store.load(SID).active_stage().index == 1
+
+
+@pytest.mark.parametrize("old", [False, True])
+def test_corrupt_round_evidence_cannot_be_consumed_or_extended(live, store, old):
+    from agentctl import pr_round
+    first = record(store).data["round"]
+    second = record(store, head="b"*40, previous=first["receipt"]).data["round"]
+    st = store.load(SID)
+    events = [e for e in st.history if e["event"] == "pr_round"]
+    events[0 if old else 1]["round"]["tests"] = []
+    store.save(st)
+    assert not pr_round.bound(st, st.active_stage(), second["receipt"])
+    assert not cli.COMMANDS["pr-round"](ns(session=SID, stage=1, show=True), store=store).ok
+    assert not record(store, head="b"*40, previous=first["receipt"]).ok
+
+
+def test_lock_uses_the_same_task_mirror_as_the_command(live, store):
+    """A different session can change the task counter without updating this file."""
+    live.review_rounds += 4
+    store.save(live)
+    assert record(store).ok

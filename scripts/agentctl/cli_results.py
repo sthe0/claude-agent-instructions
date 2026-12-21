@@ -252,14 +252,18 @@ def cmd_record_landing(args, *, store: StateStore, runner: Runner | None = None)
 
 
 def cmd_record_result(args, *, store: StateStore, runner: Runner | None = None) -> Directive:
-    directive = _record_result(args, store=store, runner=runner)
+    state = _require(store, args.session)
+    with pr_round.claim(store, state) as blocked:
+        if blocked:
+            return blocked
+        directive = _record_result(args, store=store, runner=runner, state=state)
     judge_on_parent(args.session, effort_segments.ACT_DESCENDANT_RECORD_RESULT, store=store,
                     rows=_cost_rows(args))
     return directive
 
 
-def _record_result(args, *, store: StateStore, runner: Runner | None = None) -> Directive:
-    state = _require(store, args.session)
+def _record_result(args, *, store: StateStore, runner: Runner | None = None, state=None) -> Directive:
+    state = state or _require(store, args.session)
     stage = state.active_stage()
     if stage is None:
         return Directive(False, state.node, "next_stage", "no active stage to record")
@@ -685,7 +689,13 @@ def _record_result(args, *, store: StateStore, runner: Runner | None = None) -> 
             stage.criterion.observation = observation
         state.current_stage = None
         state.pending_renorms = gates.open_renorms(state)
-        state.log("record_result", stage=stage.index, status="passed")
+        if stage.pr_rounds:
+            fresh = _require(store, args.session)
+            if not pr_round.bound(fresh, fresh.active_stage(), receipt):
+                return Directive(False, fresh.node, "inspect_round",
+                                 "the approved plan or round changed while checking the result")
+        state.log("record_result", stage=stage.index, status="passed",
+                  **({"round_receipt": receipt} if stage.pr_rounds else {}))
         _settle_stage_arming(state, stage, effort_segments.ACT_PASSING_RECORD_RESULT, _utcnow())
         store.save(state)
         if state.all_stages_settled():

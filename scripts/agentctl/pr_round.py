@@ -5,11 +5,13 @@ the cost window or authorizes a push. The fixed control remains the judge.
 """
 from __future__ import annotations
 
+import fcntl
 import hashlib
 import json
 import math
 import os
 import re
+from contextlib import contextmanager
 from copy import deepcopy
 from dataclasses import asdict
 from pathlib import Path
@@ -36,19 +38,76 @@ def _declaration(stage):
 
 
 def _records(state, stage):
+    """Check every receipt and the selected series' order before reusing its inputs."""
+    rows = []
+    tests = set()
     for event in state.history:
-        if event.get("event") == "pr_round" and event["round"]["target"] == stage.pr_rounds.target:
-            yield event["round"]
+        if event.get("event") != "pr_round":
+            continue
+        row = event.get("round")
+        if (not isinstance(row, dict) or not row.get("target") or row.get("stage") != event.get("stage")
+                or row.get("receipt") != _digest({k: v for k, v in row.items() if k != "receipt"})):
+            raise ValueError("review round evidence is damaged. Inspect the session history")
+        if row["target"] != stage.pr_rounds.target:
+            continue
+        tests.update(row["added"])
+        if (row["number"] != len(rows) + 1 or row["tests"] != sorted(tests)
+                or row["previous"] != (rows[-1]["receipt"] if rows else "first")):
+            raise ValueError("review series has a missing or inconsistent predecessor")
+        rows.append(row)
+    return rows
 
 
 def latest(state, stage):
     if stage is None or not stage.pr_rounds:
         return None
-    row = next((e["round"] for e in reversed(state.history) if e.get("event") == "pr_round"
-                and e["round"]["target"] == stage.pr_rounds.target), None)
-    if row and row["declaration"] == _declaration(stage):
-        return row
+    try:
+        rows = _records(state, stage)
+        if rows and rows[-1]["declaration"] == _declaration(stage):
+            return rows[-1]
+    except (ValueError, KeyError, TypeError):
+        return None
     return None
+
+
+@contextmanager
+def claim(store, state):
+    """Reserve this series while the coordinator launches, reviews or checks it.
+
+    A per-session nonblocking lock keeps new inputs out of the running
+    check. The checker may still read --show. The normal prompt and effort
+    locks remain independent, including during a long child run.
+    """
+    stage = state.active_stage()
+    if not stage or not stage.pr_rounds:
+        yield None
+        return
+    busy = Directive(False, state.node, "inspect_round",
+                     "round busy or session changed. Read the current status before retrying")
+    try:
+        path = store.path(state.session_id).with_suffix(".pr-round.lock")
+        fd = os.open(path, os.O_CREAT | os.O_RDWR | os.O_NOFOLLOW, 0o600)
+    except OSError:
+        yield busy
+        return
+    try:
+        try:
+            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except OSError:
+            yield busy
+            return
+        # Compare like with like. Another session's task counter can be
+        # newer than the mirror persisted on this session's last write.
+        try:
+            live = _require(store, state.session_id)
+        except KeyError:
+            live = None
+        if not live or live.to_dict() != state.to_dict():
+            yield busy
+            return
+        yield None
+    finally:
+        os.close(fd)
 
 
 def _approved(state, stage):
@@ -124,7 +183,7 @@ def _record(args, store, state, stage):
     if not _approved(state, stage):
         raise ValueError("the plan or grants have moved. Review the current version")
     request = _request(args, state, stage)
-    previous = list(_records(state, stage))
+    previous = _records(state, stage)
     last = previous[-1] if previous else None
     if last and all(last.get(k) == v for k, v in request.items()):
         return Directive(True, state.node, "no_action", "this round is recorded",
@@ -157,7 +216,10 @@ def cmd_pr_round(args, *, store, runner=None):
         stage = state.stage(index) if index is not None else state.active_stage()
         if not stage or not stage.pr_rounds:
             return Directive(False, state.node, "noop", "no review series on this stage")
-        rows = list(_records(state, stage))
+        try:
+            rows = _records(state, stage)
+        except (ValueError, TypeError, KeyError) as exc:
+            return Directive(False, state.node, "inspect_round", str(exc))
         return Directive(True, state.node, "preview", "review series",
                          data={"policy": asdict(stage.pr_rounds), "round": latest(state, stage),
                                "previous": rows[-1]["receipt"] if rows else "first"})
@@ -168,10 +230,13 @@ def cmd_pr_round(args, *, store, runner=None):
         stage = state.active_stage()
         if not stage or not stage.pr_rounds or getattr(args, "stage", None) is not None:
             return Directive(False, state.node, "noop", "the active stage must declare pr_rounds")
-        try:
-            return _record(args, store, state, stage)
-        except ValueError as exc:
-            return Directive(False, state.node, "inspect_round", str(exc))
+        with claim(store, state) as blocked:
+            if blocked:
+                return blocked
+            try:
+                return _record(args, store, state, stage)
+            except (ValueError, TypeError, KeyError) as exc:
+                return Directive(False, state.node, "inspect_round", str(exc))
 
 
 def bound(state, stage, receipt=None):

@@ -2015,6 +2015,13 @@ def cmd_code_review(args, *, store: StateStore, runner: Runner | None = None) ->
     stays pure), so gates.code_review_blockers can reject a drift when record-result
     later supplies a different --code-ref."""
     state = _require(store, args.session)
+    with pr_round.claim(store, state) as blocked:
+        if blocked:
+            return blocked
+        return _record_review_for_active_stage(state, args, store)
+
+
+def _record_review_for_active_stage(state, args, store):
     stage = state.active_stage()
     if stage is None:
         return Directive(False, state.node, "next_stage", "no active stage to review")
