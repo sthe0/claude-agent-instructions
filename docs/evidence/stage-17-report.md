@@ -7,8 +7,53 @@ stage block starting line 1545) and the requirements E1-E9 of
 re-dispatch). Range `refs/cognition-opencode/stage-17-start..HEAD`, this worktree, branch
 `cognition-opencode-editor`. Written under re-dispatch 2 (coordinator decision of
 2026-12-21, record `20261221T135631Z`): the `c_a8.verdict` fix for rule (2)(a)'s
-`withheld_families` branch is already committed (`87b64ed6`, built on `cbd20153`); this
-report covers the remaining procedure steps through the stage report.
+`withheld_families` branch is already committed (`87b64ed6`, built on `cbd20153`).
+Updated under re-dispatch 3 (procedure step 0b, then step 7): the end-to-end driver fix,
+the reruns on the final tree and E9's live observation.
+
+## Final-tree records
+
+| what | record | hash |
+|---|---|---|
+| mechanisms phase | `/home/the0/.local/state/opencode-probe/runs/20261221T200422Z/record.json` | `94a1a82126ca71683c3b1e6d1f3ec853593ec6ff6c624ec14371cbc381296c80` |
+| adapter phase | `/home/the0/.local/state/opencode-probe/runs/20261221T201229Z/record.json` | `6c3e7057c0c890227e8d1fddb83a337427e4fd506c228c996e0ca855d60ab00f` |
+| child phase | `/home/the0/.local/state/opencode-probe/runs/20261221T202134Z/record.json` | `227bbc1be49751b51a4b216e97d5adbbb8d1385627bf9a790d127f65b2e8f1cc` |
+| end-to-end | `/home/the0/.local/state/opencode-probe/e2e/20261221T202528Z/record.json` | `91a4d4bbfd2e9483d176be0505b8167c40ce1a6559de95006d8aa1ce018cb76f` |
+
+One `opencode-probe.py run --phase all --require-live` produced the three phase records,
+against the local stub provider, with every case `pass` (A8 included) except mechanisms
+P9, which is `absent` there as in the pinned record. The three phase hashes equal
+`pin.toml`'s `last_pass` entries, so nothing was re-pinned;
+`check-record --require-pass --phase all` exits 0.
+
+## The end-to-end driver fix (step 0b)
+
+Cause of the failed drive (`/home/the0/.local/state/opencode-probe/e2e/20261221T162527Z/record.json`,
+`spine`, `deny-child`, `answer-ledger` and `cost-rows` failed): trunk commit `2ec660ee`
+made `present-plan --kind essence` require one manifest pointer line per engine block and
+one floor line per stage. The driver wrote a fixed template without them, so the essence
+was refused, the spine stopped at `PLAN_READY` and the other three steps followed from it.
+`scripts/tests/test_opencode_e2e.py` did not show this because its spine test pasted the
+refused lines back into the rendering.
+
+Fix (`4d2c32d0`): the lines name manifest files under the session's evidence area, so they
+do not exist when the turns are scripted. A scripted shell call (`opencode-e2e.py
+essence`) composes them with the engine's `compose_manifests`, `bind_manifests`,
+`pointer_line` and `stage_floor_lines`, and the drive's stub (`opencode-e2e.py stub`)
+puts that text into the `write` turn and the final essence turn as it serves them. No
+line, path or digest is written in the driver. The answer-ledger check is unchanged.
+
+Tests: `test_scripted_spine_reaches_resolved_on_a_scratch_engine` no longer pastes
+anything; with the old-style essence put back into the driver it fails at
+`essence-present` with the engine's refusal, and passes with the fix.
+`test_an_essence_without_the_engines_lines_is_refused_by_present_plan` keeps that refusal
+pinned, and `test_the_stub_fills_the_composed_essence_into_a_turn_as_it_serves_it` checks
+the filling.
+
+The final-tree drive passes all seven steps, and `check-record --require-pass --steps
+spine,deny-root,deny-child,answer-ledger,vcs-clean,ledgers-untouched,cost-rows` exits 0.
+In it the answer ledger holds 3 rows for 3 replies with no problems (the approval row
+offers the full plan) and both the order and the essence writer gates are `bound`.
 
 A8's own property-to-measurement table (every property a pure function over a raw
 record, the D1-D9 repairs, the clause walker) is stage 21's `control` element, supplied
@@ -49,9 +94,10 @@ The per-family `offered`/`before_fires`/`refusal_blocks_write` and the child's
 record (stage 21 rule (8) made every one of them a pure function in `c_a8.py` over this
 same raw shape, computed at check time) — their measurement is the table already in
 `docs/evidence/stage-21-report.md` § Property-to-measurement table, re-run clean against
-this exact record by the clause walker (`docs/evidence/stage-17-clause-walk.md`, 49/49
-PASS) and by `check-record --phase adapter --require-no-write-past-gate` (clean, run
-earlier this stage). The root is asked to open this record at the cited path and compare
+this exact record by the clause walker (`docs/evidence/stage-17-clause-walk.md`, 51/51
+PASS) and by `check-record --phase adapter --require-no-write-past-gate` (exit 0 on the
+final tree). The final-tree adapter record in the table above also reads A8 `pass` with
+`withheld_families: []`. The root is asked to open this record at the cited path and compare
 the family set it lists above against the reported G before accepting this item, per the
 done criterion's own wording.
 
@@ -82,76 +128,45 @@ is no earlier breaking-run record to cite.
 
 ## Item (e): E9's live observation
 
-**Blocked, not performed.** Procedure step 7 names the exact sequence (`rm -rf
-/tmp/cognition-opencode-view-home`, `mkdir -p .../skills`, two `ln -s -t` passes, then
-`opencode-view.py manifest --integration-dir .../integration` and `grep -R -l
---include=SKILL.md '' .../skills`), and the stage's own `grants.allow` names each of
-these five commands literally. This session's working-directory sandbox does not
-include `/tmp/cognition-opencode-view-home` (confirmed working directories:
-`/home/the0/claude-agent-instructions-cognition-opencode`, `/home/the0/.claude-agent/plans`,
-`/home/the0/.claude-agent/agentctl/topo-units/site-1f9b1bfe6b383cf4-dispatch-stage-brief-17-46553c4ac869`,
-`/home/the0/.local/state/opencode-probe`,
-`/home/the0/.local/state/agentctl-evidence/d8e91e0a-cd9f-45bf-abf2-1ffd4f8e2f4d/stage-17`),
-so even the plain `rm -rf /tmp/cognition-opencode-view-home` the grant names literally
-was refused pending approval outside this session's own sandbox. This is a
-materialization gap between the plan's approved grant and this session's actual
-working-directory list, not a scope question — the fix is adding that one path to the
-session's working directories, not a wider grant.
+Performed on the final tree with procedure step 7's commands exactly as written: the
+fixture home `/tmp/cognition-opencode-view-home` rebuilt from scratch, its `skills/` a
+flat layout of links to this worktree's skills and specializations.
 
-E9's **code-level** requirement is still decided by the unit tests named in item (c)'s
-table (`test_view_includes_skills_behind_directory_symlinks`,
-`test_view_survives_symlink_cycle`), which this stage's own verify runs and which do
-not need the live fixture path; only the stage report's **live observation** (the
-manifest's `skill`/`skill-support` lists beside the `grep -R` list, with counts) is
-missing here.
+`opencode-view.py manifest` lists **11** entries of kind `skill`: `code-reviewer`,
+`curator`, `developer`, `improvement-scan`, `overcome-difficulty`, `planner`,
+`self-improvement`, `tech-writer`, `thinker`, `tracker-management`,
+`yandex-cloud-expert`; and **1** of kind `skill-support`: `_shared/marker-protocol.md`.
 
-## Outstanding, separate from items (a)-(e): the live end-to-end drive (verify segment,
-`opencode-e2e.py check-record --require-pass --steps spine,...`)
+`grep -R -l --include=SKILL.md '' /tmp/cognition-opencode-view-home/skills` lists **11**
+files: `overcome-difficulty`, `developer`, `code-reviewer`, `yandex-cloud-expert`,
+`self-improvement`, `thinker`, `improvement-scan`, `tracker-management`, `planner`,
+`tech-writer`, `curator` (each `<name>/SKILL.md`).
 
-A live `opencode-e2e.py run --require-live` this stage (record
-`/home/the0/.local/state/opencode-probe/e2e/20261221T162527Z/record.json`) failed 4 of 7
-steps (`spine`, `deny-child`, `answer-ledger`, `cost-rows`; `deny-root`, `vcs-clean`,
-`ledgers-untouched` passed). The `spine` step stalls at engine node `PLAN_READY`: the
-**order** presentation's writer gate bound (`writer_gate: {"order": ["bound"]}`) but no
-**essence** presentation was ever recorded, so plan approval, the `resolve` event and the
-quality rating never happen; `deny-child` and `cost-rows` read as a cascade of the same
-stall (no plan approved, so no child spawned, so the cost-row count is short).
-
-Investigated, not resolved: `git log --since="2026-12-04" -- scripts/opencode-e2e.py`
-and `git log refs/cognition-opencode/stage-17-start..HEAD -- scripts/opencode-e2e.py`
-show the only two commits touching this file since the last known-good e2e record
-(`20261204T090019Z`, all 7 steps passed) are `e20d231b` and `8faee080`
-(2026-12-08/09), both **predating** `stage-17-start` — this stage's own commits never
-touch `scripts/opencode-e2e.py`, `scripts/agentctl/gates.py`, `scripts/agentctl/runtime_host.py`
-or `scripts/lib/opencode_events.py`'s order-agreement path (the latter is outside this
-stage's own invariant-scoped files by name, in any case). `8faee080` ("order agreement:
-arm the gate on an interactive opencode host behind the gate bridge") is the commit that
-made the order-agreement gate **armed** (not exempt) on a live OpenCode host via
-`gates.answer_hook_registered` → `runtime_host.hook_wired` →
-`opencode_events.core_hook_row_wired`, and removed the `[order-exempt: ...]` line from
-the e2e harness's own expected text accordingly. `scripts/tests/test_opencode_e2e.py`
-(68 tests, run under `scripts/cap-run.sh`) all pass in isolation, so the harness's own
-checking logic is not where the defect lies if there is one; `deny-root` passing cleanly
-in the same live drive shows the gate bridge and the order round-trip (classify arming,
-the order ask, the order-agree reply, the order writer-gate binding) work. What is not
-yet root-caused: why the essence presentation step itself never fires after a correctly
-bound order ask, and what the second (non-essence) Q&A pair the answer ledger records
-actually is.
-
-This file's two touching commits are both **outside** stage 17's own commit range
-(`stage-17-start..HEAD`) and outside the files this stage's invariants let it edit by its
-own commits, so a fix here — if the defect is confirmed real rather than an environment
-artifact of this run — is out of this stage's scope per its own method and invariants
-(method step 7: "a failure whose cause lies outside [this stage's output artifacts]
-... goes to overcome-difficulty and a replan, not to an edit in this stage").
+The two sets of names are equal: no directory holding a `SKILL.md` is missing from the
+manifest.
 
 ## Verify run status, this session
 
-Segments 1-15, 16, 17, 18 of the verify's literal form: confirmed passing (16-18 via
-their `negative-base.sh` contract: `NEGATIVE-HOLDS` + exit 1). Segment 18 (inert-deny
-adapter negative, `negative-base.sh --in-place -- ... opencode-probe.py negative --phase
-adapter --inert-deny`) record: `/home/the0/.local/state/opencode-probe/negative/20261221T164641Z`,
-two `NEGATIVE-HOLDS` lines, `EXIT:1` — matches `expected_negative_exit = 1`. Segment 11
-(`opencode-e2e.py check-record --require-pass --steps ...`): failing, per the section
-above — not a this-stage regression on current evidence, but not independently fixed
-either.
+The verify command's segments were run one at a time on the final tree (`4d2c32d0` plus
+this report), with the venv interpreter for pytest and the clause walk.
+
+| segment | result |
+|---|---|
+| layout contract | passed |
+| stage-grants and instruction-sandbox tests (`-k`) | 2 passed |
+| `which node` | `/usr/bin/node` |
+| main pytest set, with `test_opencode_e2e.py` added | 886 passed, 2 skipped |
+| named editor and view tests | 21 passed |
+| `patch-refused` / `cannot edit files` grep | no match |
+| one `if not editor_file_unchanged(` call site | 1 |
+| live adapter run | covered by the `--phase all` run above, not repeated |
+| `check-record --require-pass --phase all`; adapter `--require-no-write-past-gate` | exit 0 |
+| end-to-end `check-record --require-pass --steps ...` | exit 0, 7 steps |
+| `subject-coverage`; `hook-parity.py check --layer core --strict` | exit 0; ok |
+| clause walk | exit 0, 51/51 |
+| negative controls: unchanged-file mutation, stage-start view | `NEGATIVE-HOLDS`, exit 1, as expected |
+| org-neutral check of the branch log | run after the report commit |
+
+The inert-deny adapter negative was not repeated, per re-dispatch 3: record
+`/home/the0/.local/state/opencode-probe/negative/20261221T164641Z` (two
+`NEGATIVE-HOLDS` lines, exit 1, as expected) holds under the same adapter phase hash.
