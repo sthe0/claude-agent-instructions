@@ -466,6 +466,7 @@ def _record_result(args, *, store: StateStore, runner: Runner | None = None) -> 
                 if tree_identity is not None else None
             )
             cache_hit = _cached_check_hit(stage, identity)
+            check_start = time.monotonic()
             if cache_hit:
                 ok, result = True, None
             else:
@@ -550,6 +551,12 @@ def _record_result(args, *, store: StateStore, runner: Runner | None = None) -> 
                     stage.outcome.checked_tree_identity = identity
                     stage.outcome.checked_tree_sha = venue_snapshot.tree
                     stage.outcome.checked_tree_ok = True
+
+            if (passed and has_check and not cache_hit
+                    and os.getenv("AGENTCTL_EFFORT_FORECAST") != "0"):
+                state.log("stage_check_duration", stage=stage.index,
+                          definition=_check_definition_digest(crit), venue=crit.verify_venue,
+                          seconds=round(time.monotonic() - check_start, 3))
 
     # Cheap-judge COGNITION + PURE gate (runs AFTER the mechanical check above, so
     # a check the command itself contradicts never spends a judge call).

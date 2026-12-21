@@ -9,6 +9,7 @@ from . import (
     advisor,
     delivery,
     effort,
+    forecast,
     gates,
     mandate as mandate_rules,
     order_approvals,
@@ -1030,7 +1031,7 @@ def cmd_next_stage(args, *, store: StateStore, runner: Runner | None = None) -> 
     return Directive(
         True, state.node, action, detail,
         data={"stage": stage.index, "executor": stage.actor.executor,
-              "expected_result_image": stage.subject.result},
+              "expected_result_image": stage.subject.result, **forecast.data(state)},
     )
 
 

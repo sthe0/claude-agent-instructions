@@ -10,6 +10,7 @@ import uuid
 
 from . import (
     effort,
+    forecast,
     gates,
     advisor,
     carry_forward,
@@ -2221,13 +2222,17 @@ def cmd_effort_check(args, *, store: StateStore, runner: Runner | None = None) -
     if state is None:
         return Directive(True, "(none)", "start", "no session state; nothing to check",
                          data={"armed": False, "scales": []})
+    timing = {"check_minutes": getattr(args, "check_minutes", None),
+              "update_minutes": getattr(args, "update_minutes", None)}
     if not effort.armed(state):
         return Directive(
             True, state.node, "inspect",
             "effort trigger not armed (no approved-plan baseline); no scale can diverge",
-            data={"armed": False, "active": gates.effort_active(state), "scales": []},
+            data={"armed": False, "active": gates.effort_active(state), "scales": [],
+                  **forecast.data(state, **timing)},
         )
-    _refresh_spend(state, store, _cost_rows(args), state.plan_path)
+    rows = _cost_rows(args)
+    _refresh_spend(state, store, rows, state.plan_path)
     thr = Thresholds()
     multiple = thr.effort_divergence_multiple()
     # The SAME cross-session totals the fire sites pass, read once and used for both
@@ -2293,6 +2298,7 @@ def cmd_effort_check(args, *, store: StateStore, runner: Runner | None = None) -
             "would_fire": div.scale if div is not None else None,
             "framing": div.framing if div is not None else None,
             "scales": scales,
+            **forecast.data(state, rows=rows, now=now, thr=thr, **timing),
         },
     )
 
@@ -2363,5 +2369,7 @@ def register(sub, add):
                     help="corrected plan file to check against the active critique, "
                          "BEFORE spending a thinker plan-review on it")
     sp = add("effort-check"); sp.add_argument("--session", required=True)
+    sp.add_argument("--check-minutes", type=float, help="preview check duration, never changes a budget")
+    sp.add_argument("--update-minutes", type=float, help="preview minutes for refreshing the branch")
     sp.add_argument("--cost-log", dest="cost_log", default=None,
                     help="cost log file path (test override)")

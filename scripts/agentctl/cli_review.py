@@ -1854,7 +1854,9 @@ def cmd_plan_review_walk(args, *, store: StateStore, runner: Runner | None = Non
     }
     if getattr(args, "preflight", False):
         from .plan_preflight import inspect_candidate
+        from .forecast import review_prior
         report = inspect_candidate(store, state, doc, target, digest)
+        report.update(review_prior(state))
         walk["preflight"] = report
         if report["blockers"]:
             return Directive(False, state.node, "fix_plan",

@@ -11,6 +11,7 @@ from pathlib import Path
 from lib import widening_targets, kind_baselines, transcript_stops
 from . import (
     continuations,
+    forecast,
     gates,
     grants as _grants,
     order_approvals,
@@ -1146,7 +1147,7 @@ def _spawn_would_link() -> bool:
     return agentctl_config.child_contour_linking_enabled()
 
 
-def _begin_child_run(store: StateStore, state: SessionState, stage) -> dict | None:
+def _begin_child_run(store: StateStore, state: SessionState, stage, tier: str) -> dict | None:
     """Record the dispatch as an open child run and persist it BEFORE the blocking spawn,
     so a hook or a second reader sees the interval while the child is still running. Runs a
     dead dispatcher left open are closed first: the new run's child would otherwise be
@@ -1159,7 +1160,7 @@ def _begin_child_run(store: StateStore, state: SessionState, stage) -> dict | No
         child_runs.close_dead_runs(state.effort_child_runs, state_dir, state.session_id)
     run = {
         "child_session": None, "stage_index": stage.index, "started": _utcnow(),
-        "ended": None, "dispatcher_pid": os.getpid(),
+        "ended": None, "dispatcher_pid": os.getpid(), "budget_tier": tier,
     }
     state.effort_child_runs.append(run)
     store.save(state)
@@ -1249,15 +1250,35 @@ def _end_child_run(store: StateStore, state: SessionState, run: dict,
 
 def cmd_dispatch(args, *, store: StateStore, runner: Runner | None = None,
                  perm_checker=None) -> Directive:
+    start = _utcnow()
     directive = _dispatch(args, store=store, runner=runner, perm_checker=perm_checker)
-    judge_on_parent(args.session, effort_segments.ACT_DESCENDANT_DISPATCH, store=store, rows=_cost_rows(args))
+    if getattr(args, "dry_run", False):
+        return directive
+    rows = _cost_rows(args)
+    judge_on_parent(args.session, effort_segments.ACT_DESCENDANT_DISPATCH, store=store, rows=rows)
+    if (os.getenv("AGENTCTL_EFFORT_FORECAST") != "0" and "returncode" in directive.data):
+        # The launcher has now posted its cost. Surface early warnings in
+        # this response, even when the next step is a retry. This uses the
+        # same post-run read, never persists a second ledger or judges again.
+        try:
+            from copy import deepcopy
+            preview = deepcopy(store.load(args.session))
+            if preview and preview.effort_segments.get("armings"):
+                _refresh_spend(preview, store, rows, preview.plan_path, since=int(start))
+                updated = forecast.data(preview, rows=rows).get("forecast") or {}
+                if updated.get("signal"):
+                    directive.data["effort_update"] = {
+                        k: updated[k] for k in ("signal", "advice", "actual", "remaining", "reserved")}
+        except (OSError, KeyError, TypeError, ValueError, OverflowError, AttributeError):
+            pass
     return directive
 
 
 def _dispatch(args, *, store: StateStore, runner: Runner | None = None,
               perm_checker=None) -> Directive:
     state = _require(store, args.session)
-    _fire_refusal = _judge_and_refuse(state, store, args, effort_segments.ACT_DISPATCH, "dispatch")
+    rows = _cost_rows(args)
+    _fire_refusal = _judge_and_refuse(state, store, args, effort_segments.ACT_DISPATCH, "dispatch", rows=rows)
     if _fire_refusal is not None:
         return _fire_refusal
     try:
@@ -1344,7 +1365,9 @@ def _dispatch(args, *, store: StateStore, runner: Runner | None = None,
         if stage.spawn_kind() == "developer":
             return Directive(False, state.node, "noop", f"dispatch refused: {exc}")
         evidence_dir = None
-    child_run = None if dry_run else _begin_child_run(store, state, stage)
+    outlook = forecast.data(state, rows=rows, tier=tier)
+    del rows
+    child_run = None if dry_run else _begin_child_run(store, state, stage, tier)
     result = None
     try:
         result = dispatch_stage(
@@ -1381,10 +1404,18 @@ def _dispatch(args, *, store: StateStore, runner: Runner | None = None,
             f"stage {stage.index} dry-run preview (no state change)",
             data={
                 "returncode": result.returncode, "stdout": result.stdout,
-                "stderr": result.stderr, "evidence_dir": evidence_dir,
+                "stderr": result.stderr, "evidence_dir": evidence_dir, **outlook,
             },
         )
-    state.log("dispatch", stage=stage.index, kind=stage.spawn_kind(), returncode=result.returncode)
+    # Keep the as-of estimate, never a post-run fit or a second booking.
+    prediction = outlook.get("forecast") or {}
+    fields = {}
+    if prediction.get("next"):
+        fields = {"forecast": {"arming_id": prediction["arming_id"],
+                               "signal": prediction["signal"], "after": prediction["after"],
+                               "kind": prediction["next"]["kind"],
+                               "usd": prediction["next"]["usd"], "minutes": prediction["next"]["minutes"]}}
+    state.log("dispatch", stage=stage.index, kind=stage.spawn_kind(), returncode=result.returncode, **fields)
     if result.returncode != 0 and _is_recursion_refusal(result):
         # spawn-specialist refused at the recursion cap or on the norm-loop rule
         # (both exit 3, told apart by the LOOP_DETECTED stdout line) — a structural

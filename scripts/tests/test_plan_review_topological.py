@@ -943,6 +943,21 @@ def test_td17_the_driver_never_passes_a_regression_command(make_rig):
     assert all("--regression-command" not in argv for argv, _ in rig.engine.calls)
 
 
+def test_only_requested_review_work_is_priced_before_launch(real):
+    env, rig = real
+    rc, out = rig.run("--parallel", "1")
+    assert rc == 0 and rig.spawns
+    labels = [line.split()[0] for line in out if line.strip()]
+    assert labels.index("TOPO-FORECAST:") < labels.index("TOPO-PAIR:")
+    prices = [int(line.split("jobs=")[1].split()[0])
+              for line in out if line.startswith("TOPO-FORECAST:")]
+    assert sum(prices) == len(rig.spawned())
+    launches = list(rig.spawned())
+    rc, out = rig.run("--parallel", "1")
+    assert rc == 3 and rig.spawned() == launches  # every pair is current
+    assert not any(line.startswith("TOPO-FORECAST:") for line in out)
+
+
 def test_preflight_batches_syntax_control_and_submission_errors_before_spending(real, tmp_path, monkeypatch):
     env, rig = real
     marker = tmp_path / "must-not-run"

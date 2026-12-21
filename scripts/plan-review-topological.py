@@ -529,6 +529,7 @@ class Driver:
         self.draft = is_order_draft(plan_path)
         self.agreed: "str | None" = None
         self.checked_sha: str | None = None
+        self.review_prior: dict | None = None
 
     def engine(self, argv: list[str]) -> dict:
         return run_agentctl(argv, self.env, self.engine_script)
@@ -579,6 +580,9 @@ class Driver:
         report = (directive.get("data") or {}).get("preflight")
         if report:
             self.checked_sha = report["plan_sha256"]
+            self.review_prior = report.get("review_prior")
+            if self.review_prior and self.args.model and self.args.model != self.review_prior.get("model_hint"):
+                self.review_prior = {}  # explicit override has no prior
             for problem in report["blockers"]:
                 emit(f"PLAN-PREFLIGHT: {problem}")
             for warning in report["warnings"][:5]:
@@ -700,6 +704,12 @@ class Driver:
 
     def run_batch(self, batch: list[dict]) -> None:
         width = resolve_parallel(self.args.parallel, len(batch))
+        if batch and self.review_prior is not None and self.env.get("AGENTCTL_EFFORT_FORECAST") != "0":
+            from agentctl.forecast import review_batch
+            price = review_batch(self.review_prior, self.results, len(batch), width)
+            emit(f"TOPO-FORECAST: jobs={price['jobs']} parallel={price['parallel']} "
+                 f"estimated_units={price['usd'] if price['usd'] is not None else 'unknown'} "
+                 f"estimated_minutes={price['minutes'] if price['minutes'] is not None else 'unknown'}")
         if width <= 1:
             for row in batch:
                 outcome = self.launch(row)

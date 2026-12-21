@@ -1428,18 +1428,18 @@ def _judge_act(state: SessionState, act: str, *, store: StateStore | None,
     return fire
 
 
-def _book_and_judge(state: SessionState, store: StateStore, args, act: str) -> dict | None:
+def _book_and_judge(state: SessionState, store: StateStore, args, act: str, *, rows=None) -> dict | None:
     """Refresh the ledger at `act` and judge; a raised fire is saved even if the act goes no further."""
-    _refresh_spend(state, store, _cost_rows(args), state.plan_path)
+    _refresh_spend(state, store, _cost_rows(args) if rows is None else rows, state.plan_path)
     fire = _judge_act(state, act, store=store)
     if fire is not None:
         store.save(state)
     return fire
 
 
-def _judge_and_refuse(state: SessionState, store: StateStore, args, act: str, what: str) -> Directive | None:
+def _judge_and_refuse(state: SessionState, store: StateStore, args, act: str, what: str, *, rows=None) -> Directive | None:
     """`_book_and_judge`, then the open-fire gate: the refusal to return, or None to proceed."""
-    _book_and_judge(state, store, args, act)
+    _book_and_judge(state, store, args, act, rows=rows)
     efblock = gates.effort_fire_blockers(state)
     _log_gate(state, "effort_fire", efblock, passed=not efblock)
     if not efblock:
