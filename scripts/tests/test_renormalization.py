@@ -705,6 +705,9 @@ _STAGE_RESIDUAL_COVERAGE = {
     "means.means": "stage_question_key",
     "means.method": "stage_question_key",
     "means.procedure": "the one field the transplant sets — the residual's subject",
+    "pr_rounds.target": "stage_question_key via procedure_place, outside the sequence transplant",
+    "pr_rounds.limit": "stage_question_key via procedure_place, outside the sequence transplant",
+    "pr_rounds.stop": "stage_question_key via procedure_place, outside the sequence transplant",
     "actor.executor": "stage_question_key",
     "actor.capability_required": "stage_question_key",
     "actor.cost_tier": "the residual's own splice — outside stage_question_key because "

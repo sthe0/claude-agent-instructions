@@ -3175,7 +3175,7 @@ _ELEMENT_FIELDS: dict[str, tuple[str, ...] | None] = {
     "knowledge": ("knowledge", "subject.knowledge_refs"),
     "means": ("means.means",),
     "method": ("means.method",),
-    "procedure": ("means.procedure",),
+    "procedure": ("means.procedure", "pr_rounds.target", "pr_rounds.limit", "pr_rounds.stop"),
     "executor": ("actor.executor",),
     "capability": ("actor.capability_required",),
     "criterion": ("criterion.criterion_type", "criterion.done_criterion",
@@ -3202,6 +3202,9 @@ _ELEMENT_FIELDS: dict[str, tuple[str, ...] | None] = {
 # declared the field (or declared its default) keeps the digest it had before the field
 # existed — the declared-only rule the whole-stage payload follows.
 _ELIDED_WHEN_DEFAULT: dict[str, tuple[tuple, ...]] = {
+    "pr_rounds.target": ((None,),),
+    "pr_rounds.limit": ((None,),),
+    "pr_rounds.stop": ((None,),),
     "criterion.landed.provider": ((None,), ("git",)),
     "criterion.verify_reads": ((None,),),
 }
