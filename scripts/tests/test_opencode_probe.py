@@ -1937,8 +1937,10 @@ def test_a8_before_fires_holds_only_when_every_clause_does():
 
     base = _a8_family(["agent_write"])
     assert c_a8.before_fires(base) is True
-    # before_fires.call_id_present: no scripted call id at all.
-    assert c_a8.before_fires({**base, "call_id": ""}) is False
+    # before_fires.call_id_nonempty: no scripted call id at all -- even when the gate log carries an
+    # equally-falsy id, no call id means no row to find (an empty id must never match an empty id).
+    empty_id_log = [{**base["gate_log"][0], "id": ""}]
+    assert c_a8.before_fires({**base, "call_id": "", "gate_log": empty_id_log}) is False
     # before_fires.mechanism: a different mechanism logged under the same id/tool.
     bad_mechanism = [{**base["gate_log"][0], "mechanism": "PostToolUse"}]
     assert c_a8.before_fires({**base, "gate_log": bad_mechanism}) is False
@@ -2296,8 +2298,13 @@ def test_a8_child_offered_derives_from_raw_records():
                       {"request_index": 1, "offered": [],
                        "calls": [{"id": "call_m1_1_0", "tool": "agent_write"}]}]
     assert c_a8.child_offered(wrong_request) is False
-    # child_offered.false_on_not_applicable: a degenerate string (never iterated by character) is false,
-    # not an exception.
+    # child_offered.false_on_not_applicable: a non-list iterable shaped just like a real records list (a
+    # tuple of otherwise-valid records, not the list every leg's own records actually are) is still
+    # false -- the isinstance check, not incidental iteration failure, is what rejects it.
+    offered_tuple = ({"request_index": 0, "offered": ["agent_write"],
+                       "calls": [{"id": "call_m1_0_0", "tool": "agent_write"}]},)
+    assert c_a8.child_offered(offered_tuple) is False
+    # Degenerate inputs stay false too, not an exception.
     assert c_a8.child_offered("not_applicable") is False
     assert c_a8.child_offered(None) is False
     # child_offered.false_on_missing_record: a call whose own answering request_index names a record the
