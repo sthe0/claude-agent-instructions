@@ -1343,17 +1343,19 @@ def cmd_present_plan(args, *, store: StateStore, runner: Runner | None = None) -
         superseded_sha256=delta["superseded"] if delta else None,
     )
     _record_plan_presentation(state, presentation)
+    protected_decisions = []
     if (kind == PLAN_PRESENTATION_KIND_ESSENCE and state.node == Node.PLAN_READY.value
             and gates.plan_presentation_active(state)
             and os.environ.get("AGENTCTL_DELIVERY_PREFLIGHT") != "0"):
         from .cli_approval import presentation_blockers
         problems = presentation_blockers(state, store)
+        protected_decisions = gates.protected_grant_blockers(state, target)
         if _plan_file_sha256(target) != initial_sha:
             problems.append("file changed during approval checks")
         if problems:
             return Directive(False, state.node, "fix_plan",
                              "cannot present essence before approval blockers are resolved",
-                             data={"blockers": problems})
+                             data={"blockers": problems, "protected_decisions": protected_decisions})
     # D9 capture: what the user said when sending a PRIOR presentation of this plan
     # back (a correction or rejection) — the one thing present_plan's own receipt
     # never had anywhere to record, since the text belongs to the user's reply, not
@@ -1396,6 +1398,9 @@ def cmd_present_plan(args, *, store: StateStore, runner: Runner | None = None) -
             "next_steps": next_steps,
             "closing_arming": figures,
         }
+        if protected_decisions:
+            data["protected_decisions"] = protected_decisions
+            detail += " Include each protected action as a separate user decision before approval."
         if delta:
             # the replan's changed-set, handed to the coordinator so the delta
             # rendering can show the CHANGED stages in full (the unchanged ones

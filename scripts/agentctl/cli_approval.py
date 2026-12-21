@@ -450,7 +450,7 @@ def presentation_blockers(state: SessionState, store: StateStore) -> list[str]:
         preview, baseline=_baseline_plan_for_tier(store, state), deterministic_only=True)
     return (blockers + gates.blockers(preview, "plan_approval")
             + plugins.plugin_gate_blockers(preview, "plan_approval")
-            + gates.protected_grant_blockers(preview, preview.plan_path)
+            # A protected action is a decision to present, still required at approve.
             + gates.grants_approval_blockers(preview, preview.plan_path))
 
 

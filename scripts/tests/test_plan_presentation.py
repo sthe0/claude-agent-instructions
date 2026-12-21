@@ -1075,7 +1075,9 @@ def test_before_show_rejects_approval_blockers_without_changing_session(
     monkeypatch.setattr(plugins, "plugin_gate_blockers",
                         lambda _, gate: ["plugin mismatch"] if gate == "plan_approval" else [])
     d = _present_essence(home_store, sid, rendering)
-    assert not d.ok and {"plugin mismatch", "protected path"} <= set(d.data["blockers"])
+    assert not d.ok and "plugin mismatch" in d.data["blockers"]
+    assert "protected path" not in d.data["blockers"]
+    assert d.data["protected_decisions"] == ["protected path"]
     assert home_store.load(sid).to_dict() == before
 
 
