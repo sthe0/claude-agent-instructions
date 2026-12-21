@@ -6,7 +6,10 @@ before it starts a reviewer, with the session's weight class and securing decisi
 submit-plan reads them and with the two rules a model judges switched off. A plan with a
 violation is refused: no reviewer starts, no review record is written, the count of review
 acts of the open review cycle is what it was, and the driver exits 2 naming the violations.
-An order draft is reviewed without the check.
+A dry run is refused as a real run is. An order draft is reviewed without the check.
+
+The file imports nothing that origin/main does not hold, so that it is collected on a copy of
+that code and its tests of the refusal are red there.
 
 Every test builds its session and its state in a temporary store and names no living
 session; none starts a specialist: the spawner is replaced by a function that records its
@@ -28,7 +31,6 @@ from test_order_phase import _draft
 from test_plan_review_topological import (
     FakeEngine, RealEngine, _load, canonical_stdout, flag, make_rig, review_original, summary_line,
 )
-from test_plan_review_topological_workdir import DraftEngine
 from test_spawn_project_settings import SESSION as SID
 from test_submit_plan_surfaces import _session, _tier, _write_plan
 
@@ -53,8 +55,8 @@ def _rules_ran_without_a_judge(seen) -> bool:
 
 
 def _violating_plan(tmp_path) -> Path:
-    """The plan submit-plan accepts, whose stage names no file its knowledge rests on:
-    a plan with stages the check refuses and the plan loader accepts."""
+    """The plan the check refuses and the plan loader accepts: the plan submit-plan accepts
+    with its stage naming no file its knowledge rests on."""
     accepted = _write_plan(tmp_path, tier=_tier(1))
     lines = accepted.read_text(encoding="utf-8").splitlines(keepends=True)
     kept = ['knowledge_refs = []\n' if line.startswith("knowledge_refs = ") else line for line in lines]
@@ -105,11 +107,14 @@ def _reviewed(store, session, plan, tmp_path, monkeypatch, capsys, drv, *, no_wo
     monkeypatch.setattr(drv, "spawn_pair", spawn)
     monkeypatch.setattr(drv, "run_agentctl", engine.run)
     monkeypatch.setattr(drv, "COST_LOG", tmp_path / "costs.jsonl")
+    # A driver that has no working-directory rule of its own never asks for one.
     if no_workdir:
         monkeypatch.setattr(drv, "reviewer_workdir",
-                            lambda session, cwd: (None, "no working directory for a reviewer"))
+                            lambda session, cwd: (None, "no working directory for a reviewer"),
+                            raising=False)
     else:
-        monkeypatch.setattr(drv, "reviewer_workdir", lambda session, cwd: (cwd, None))
+        monkeypatch.setattr(drv, "reviewer_workdir", lambda session, cwd: (cwd, None),
+                            raising=False)
     monkeypatch.setenv("AGENTCTL_TOPO_UNITS_DIR", str(tmp_path / "topo"))
     rc = drv.main(["--session", session, "--plan", str(plan)])
     captured = capsys.readouterr()
@@ -118,6 +123,16 @@ def _reviewed(store, session, plan, tmp_path, monkeypatch, capsys, drv, *, no_wo
 
 def _acts(store, session) -> int:
     return store.load(session).review_cycle_acts
+
+
+class DraftEngine(FakeEngine):
+    """The scripted engine, answering also the record of an order draft's review."""
+
+    def run(self, argv, env, script=None):
+        if argv[0] == "plan-review" and flag(argv, "--scope") == "order":
+            self.calls.append((list(argv), dict(env)))
+            return {"ok": True, "data": {}}
+        return super().run(argv, env, script)
 
 
 @pytest.fixture
@@ -178,7 +193,7 @@ def test_a_plan_with_a_violation_stops_the_driver_before_any_reviewer(
     assert _acts(store, SID) == 3
 
 
-def test_the_violations_the_driver_names_are_the_ones_submit_plan_names(machine, monkeypatch):
+def test_the_check_reports_for_the_violating_plan_the_violations_submit_plan_names(machine, monkeypatch):
     store = _accepted(machine, monkeypatch, SID)
     plan = _violating_plan(machine)
     directive = cli.cmd_submit_plan(Namespace(session=SID, plan=str(plan)), store=store,
@@ -284,7 +299,7 @@ def test_the_check_receives_the_weight_class_and_the_securing_decision_of_the_se
 # --- the two preserved behaviours (R7) -------------------------------------------
 
 
-def test_preserved_case2_a_plan_submit_plan_accepts_is_reviewed_and_no_model_judged_rule_runs(
+def test_preserved_case2_a_plan_submit_plan_accepts_is_reviewed(
         machine, monkeypatch, capsys, drv):
     """Passes before and after the change: a plan submit-plan accepts is reviewed, and the two
     rules a model judges report nothing for it when they are asked without a judge."""
@@ -314,7 +329,7 @@ def test_preserved_case9_an_order_draft_is_reviewed_and_the_check_is_not_called(
 
     monkeypatch.setattr(drv, "spawn_pair", spawn)
     monkeypatch.setattr(drv, "run_agentctl", engine.run)
-    monkeypatch.setattr(drv, "reviewer_workdir", lambda session, cwd: (cwd, None))
+    monkeypatch.setattr(drv, "reviewer_workdir", lambda session, cwd: (cwd, None), raising=False)
     monkeypatch.setattr(drv, "COST_LOG", machine / "costs.jsonl")
     monkeypatch.setenv("AGENTCTL_TOPO_UNITS_DIR", str(machine / "topo"))
     calls = _recording_check(monkeypatch, drv)
@@ -328,14 +343,14 @@ def test_preserved_case9_an_order_draft_is_reviewed_and_the_check_is_not_called(
     assert calls == []
 
 
-def test_preserved_a_dry_run_is_not_refused_by_the_check(machine, make_rig, drv):
-    """Passes before and after the change: a dry run starts no reviewer and is never refused."""
+def test_a_dry_run_of_a_plan_with_a_violation_is_refused_and_starts_no_reviewer(machine, make_rig, drv):
+    """A dry run is refused by the check as a real run is: exit 2, no spawn, no engine call."""
     rig = make_rig(FakeEngine([["a"]]), plan_path=_violating_plan(machine))
 
     rc, lines = rig.run("--dry-run")
 
-    assert rc == 0
-    assert not [line for line in lines if line.startswith("error:")]
+    assert (rc, rig.spawns, rig.engine.calls) == (2, [], [])
+    assert not [line for line in lines if line.startswith("TOPO-")]
 
 
 # --- (6) the manual names the check ----------------------------------------------
@@ -348,3 +363,4 @@ def test_the_manual_names_the_check_the_refusal_and_the_stop():
     assert "submission_violations" in paragraph
     assert STOP in paragraph
     assert "starts no reviewer" in paragraph
+    assert "in a dry run as in a real run" in paragraph

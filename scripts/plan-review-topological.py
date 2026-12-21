@@ -36,8 +36,9 @@ so a child cannot reach base mode.
 Output lines: TOPO-PAIR, TOPO-REFUSED, TOPO-CURRENT, TOPO-WAITING, TOPO-DRY,
 TOPO-HISTORY-UNAVAILABLE (the history verb failed; the pair is reviewed without it),
 TOPO-SUMMARY, COMPOSE. Before its first reviewer the driver runs the engine's submission
-check on a plan with stages (not on an order draft, never in a dry run) and refuses a plan
-that fails it. Exit codes: 0 composed pass (or scoped run whose pairs passed),
+check on every plan that is not an order draft, in a dry run as in a real run, and refuses a
+plan that fails it; a plan that does not load is left to the engine's walk, which refuses it.
+Exit codes: 0 composed pass (or scoped run whose pairs passed),
 1 blocked (a revise, stale, missing or waiting pair remains), 2 a TOPO-REFUSED occurred
 anywhere in the run, a usage error, a plan that fails the submission check or no working
 directory for a reviewer, 3 nothing to review (every pair already current).
@@ -247,7 +248,7 @@ def session_submission_terms(session: "str | None") -> "tuple[str | None, bool]"
 def plan_submission_problems(plan_path: str, session: "str | None") -> list[str]:
     """The engine's submission check on the plan, as submit-plan runs it for `session` with
     the two rules a model judges off, so that no judge runs before the reviewers. Nothing
-    for a plan that does not load: the spawner then answers for it."""
+    for a plan that does not load: the engine's walk refuses it before any reviewer."""
     try:
         doc = plan.load_plan(plan_path)
     except (plan.PlanError, ValueError, OSError):
@@ -847,7 +848,7 @@ class Driver:
         if refusal is not None and not self.args.dry_run:
             print(f"error: {refusal}", file=sys.stderr)
             return 2
-        if not self.draft and not self.args.dry_run:
+        if not self.draft:
             problems = plan_submission_problems(self.plan_path, self.workdir_session)
             if problems:
                 print(f"error: {SUBMISSION_REFUSAL}", file=sys.stderr)
