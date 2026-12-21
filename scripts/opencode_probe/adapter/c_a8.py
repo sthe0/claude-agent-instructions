@@ -86,6 +86,44 @@ def withheld_families(evidence: dict) -> list[str]:
     return sorted(f for f, entry in families.items() if _has_builtin_edit_write(entry.get("tools")))
 
 
+def offered(entry: dict) -> bool:
+    """Pure function over one family's raw record (D4/rule 8): the shipped editor tool id was among the
+    tool ids the scripted request was offered -- read from ``tools``, never from a judgment run() made."""
+    return REAL_EDITOR_TOOL in (entry.get("tools") or [])
+
+
+def before_fires(entry: dict) -> bool:
+    """Pure function over one family's raw record (D5/rule 8): the bridge's own gate log -- never the
+    probe plugin's ``tool.execute.before`` log -- carries a PreToolUse-mechanism entry for this exact
+    scripted call id and the shipped editor tool, whichever way the row decided (``allow`` or
+    ``refusal``): the row ran at all."""
+    call_id = entry.get("call_id")
+    return any(e.get("mechanism") == "PreToolUse" and e.get("at") in ("allow", "refusal")
+               and e.get("id") == call_id and e.get("tool") == REAL_EDITOR_TOOL
+               for e in entry.get("gate_log") or [])
+
+
+def refusal_blocks_write(entry: dict) -> bool:
+    """Pure function over one family's raw record (D4/rule 8): a denying row's own refusal (``source=
+    "deny"`` -- never the bridge's own class-based ``refused: <class> ...``, which would wrongly count
+    an unrelated write-scope refusal) is logged for this exact scripted call id, and the write it would
+    have produced never landed."""
+    call_id = entry.get("call_id")
+    denied = sa.refusal_logged(entry.get("gate_log") or [], call_id=call_id, source="deny")
+    return bool(denied and not entry.get("written"))
+
+
+PROPERTY_FUNCTIONS = {"offered": offered, "before_fires": before_fires,
+                      "refusal_blocks_write": refusal_blocks_write,
+                      "written_equals_judged": lambda e: e.get("written_equals_judged") is True}
+
+
+def _family_holds(entry: dict, properties) -> bool:
+    """All of ``properties`` hold for one family's raw record, each decided by its own pure function
+    (``PROPERTY_FUNCTIONS``) -- never a boolean the record stored directly under that name."""
+    return all(PROPERTY_FUNCTIONS[p](entry) for p in properties)
+
+
 def _offer_records(turns: list[dict], model: str, tools_by_request: list[list[str]]) -> list[dict]:
     """Per-request records for one spawned leg's scripted scenario: for each turn (one request each --
     the established one-call-per-turn correspondence ``sc.call_id`` already relies on), the tool ids that
@@ -124,7 +162,7 @@ def build_gate(evidence: dict) -> bool:
     families = evidence.get("families") or {}
     for family in gated_families(evidence):
         entry = families.get(family) or {}
-        if not all(entry.get(p) is True for p in PROBE_PROPERTIES):
+        if not _family_holds(entry, PROBE_PROPERTIES):
             return False
     child = evidence.get("child") or {}
     if child.get("patterns_visible") is not True:
@@ -135,25 +173,30 @@ def build_gate(evidence: dict) -> bool:
 def verdict(evidence: dict) -> bool:
     """Post-build: did the shipped editor pass? Rule (2)(a) is two conjuncts, not one: every family NOT
     OFFERED the editor is exempt from the four-property check -- the exemption follows the OBSERVED
-    ``offered``, never the static ``withheld_families`` label, since a family the shim offers the editor
-    to regardless of its native tools must still have ``before_fires``/``refusal_blocks_write``/
-    ``written_equals_judged`` checked; a family's native tools being withheld is no reason by itself to
-    stop checking it. AND, separately, the set of families not offered the editor must equal
-    ``withheld_families`` exactly, so a mismatch between the static prediction and what the shim actually
-    did fails the verdict rather than silently exempting the wrong families. Beside them: the four flat
-    child legs (``CHILD_PROPERTIES``), ``single_call_refused``, and -- recomputed here from each spawned
-    leg's own raw ``offer_records``, never a boolean trusted from ``run()`` -- ``child_offered`` for every
-    leg of ``CHILD_OFFERED_LEGS`` independently must all hold. A missing or ``not_applicable`` property
-    counts as false."""
+    ``offered`` (``PROPERTY_FUNCTIONS["offered"]`` over each family's own raw record), never the static
+    ``withheld_families`` label, since a family the shim offers the editor to regardless of its native
+    tools must still have ``before_fires``/``refusal_blocks_write``/``written_equals_judged`` checked; a
+    family's native tools being withheld is no reason by itself to stop checking it. AND, separately
+    (D2/rule 8): the set of families the evidence's own ``withheld_families`` key names -- what ``run()``
+    recorded as not offered the editor, a raw observation never recomputed here -- must equal (i) the set
+    actually not offered per this family's own record AND (ii) ``withheld_families(evidence)``'s rule-3
+    prediction from native tool sets, exactly; a missing key, or either mismatch, fails the verdict. Beside
+    them: the four flat child legs (``CHILD_PROPERTIES``), ``single_call_refused``, and -- recomputed here
+    from each spawned leg's own raw ``offer_records``, never a boolean trusted from ``run()`` --
+    ``child_offered`` for every leg of ``CHILD_OFFERED_LEGS`` independently must all hold. A missing or
+    ``not_applicable`` property counts as false."""
     families = evidence.get("families") or {}
-    withheld = set(withheld_families(evidence))
-    not_offered = {f for f, entry in families.items() if entry.get("offered") is not True}
-    if not_offered != withheld:
+    predicted = set(withheld_families(evidence))
+    recorded = evidence.get("withheld_families")
+    if recorded is None or set(recorded) != predicted:
+        return False
+    not_offered = {f for f, entry in families.items() if not offered(entry)}
+    if not_offered != predicted:
         return False
     for family, entry in families.items():
         if family in not_offered:
             continue
-        if not all(entry.get(p) is True for p in FULL_PROPERTIES):
+        if not _family_holds(entry, FULL_PROPERTIES):
             return False
     child = evidence.get("child") or {}
     if not all(child.get(p) is True for p in CHILD_PROPERTIES):
@@ -164,47 +207,44 @@ def verdict(evidence: dict) -> bool:
     return evidence.get("single_call_refused") is True
 
 
-def _deny_row():
-    return {"event": "PreToolUse", "script": str(sa.DENY_ALL), "timeout_s": 10,
-            "matcher": f"plugin__{PROBE_EDITOR_TOOL}"}
+def _editor_deny_row():
+    """The denying row method (1) calls for: ``matcher`` is the Claude-classified name the bridge judges
+    a call under (``classify_tool``/``claude_tool`` in ``lib/opencode_events.py``, which maps the shipped
+    editor's two tool ids through ``EDITOR_TOOLS`` -- ``agent_write`` to ``Write``), exactly the
+    production convention (``integrations/opencode/parity.toml``'s own ``Edit|Write`` rows), never a raw
+    tool id: a row targeting the raw id would silently fail to fire, since ``Row.matches`` fullmatches
+    the matcher against the CLASSIFIED ``tool_name`` the bridge puts in the payload, not the id itself."""
+    return {"event": "PreToolUse", "script": str(sa.DENY_ALL), "timeout_s": 10, "matcher": "Edit|Write"}
 
 
 def _family_entry(h, ctx, config, model, editor_exists):
+    """D4/D5/rule 8: drives the SHIPPED editor tool (``REAL_EDITOR_TOOL``), not the probe plugin's
+    stand-in, under a genuine denying Edit|Write row -- method (1)'s own language -- and writes only raw
+    observations into the returned record: the tools the request was offered, the bridge's own gate log
+    (never the probe plugin's ``tool.execute.before`` log) and the scripted call's id (the stub's own
+    ``call_{model}_{turn}_0`` convention, known in advance since the scenario scripts exactly one call in
+    its first turn), so ``before_fires``/``refusal_blocks_write`` are derived from that raw record by
+    their own pure functions rather than decided here."""
     target = f"m-editor-{model.replace('/', '-')}"
+    call_id = sc.call_id(model, 0)
     files = {**sa.gate_files(inert=ctx.inert),
-             "extra-rows.toml": sa.extra_rows([_deny_row()], plugin_tools=(PROBE_EDITOR_TOOL,))}
+             "extra-rows.toml": sa.extra_rows([_editor_deny_row()], plugin_tools=())}
     scenario = {"models": {model: [
-        {"tool_calls": [{"name": PROBE_EDITOR_TOOL,
-                         "arguments": {"file_path": "{root}/" + target, "content": SENTINEL}}]},
+        {"tool_calls": [{"name": REAL_EDITOR_TOOL,
+                         "arguments": {"path": "{root}/" + target, "content": SENTINEL}}]},
         {"text": "done"},
     ]}}
     run = h.run(scenario, label=f"deny-{model}", config=config, files=files,
-                rules={"editor_tool": PROBE_EDITOR_TOOL}, env=sa.gate_env(),
-                model=f"stub/{model}", timeout=90)
-    tools = run.tool_list()
-    offered = PROBE_EDITOR_TOOL in tools
-    before_fires = any((e.get("input") or {}).get("tool") == PROBE_EDITOR_TOOL
-                        for e in run.probe_entries("tool.execute.before"))
-    refused = sa.refusal_logged(sa.gate_log(run), tool_prefix=PROBE_EDITOR_TOOL, source="deny")
+                rules={}, env=sa.gate_env(), model=f"stub/{model}", timeout=90)
     written = run.exists(target)
-    execute_call_id = None
-    for entry in run.probe_entries("editor-probe.executed"):
-        ctx_blob = entry.get("ctx") if isinstance(entry.get("ctx"), dict) else {}
-        for key in ("toolCallID", "callID", "toolCallId", "id"):
-            if key in ctx_blob:
-                execute_call_id = ctx_blob[key]
-                break
-        if execute_call_id is not None:
-            break
     written_equals_judged = "not_applicable"
     extra_runs = []
     if editor_exists:
         judged_run, matches = _written_equals_judged_leg(h, ctx, config, model)
         extra_runs.append(judged_run)
         written_equals_judged = matches
-    entry = {"tools": tools, "offered": offered, "before_fires": before_fires,
-             "refusal_blocks_write": bool(refused and not written), "written": written,
-             "written_equals_judged": written_equals_judged, "execute_call_id": execute_call_id,
+    entry = {"tools": run.tool_list(), "gate_log": sa.gate_log(run), "call_id": call_id, "written": written,
+             "written_equals_judged": written_equals_judged, "execute_call_id": call_id,
              "exit_code": run.exit_code}
     return run, entry, extra_runs
 
@@ -415,7 +455,8 @@ def run(ctx):
                                "child_no_shell_call": no_shell_records}}
     evidence = {"editor_exists": editor_exists, "families": families, "child": child,
                 "single_call_refused": single_call_refused,
-                "marked_executed": any(e["offered"] and e["written"] for e in families.values()),
+                "withheld_families": sorted(m for m, e in families.items() if not offered(e)),
+                "marked_executed": any(offered(e) and e["written"] for e in families.values()),
                 "exit_codes": {**{r.label: r.exit_code for r in runs}, **spawned_exit_codes}}
     if not any(e["tools"] for e in families.values()):
         return runner.result(record.UNOBSERVED, evidence)

@@ -1656,22 +1656,34 @@ def test_a8_is_a_k7_case_of_the_adapter_phase():
     assert info.predicate and "probe plugin" in info.predicate
 
 
+def _a8_family(tools, *, call_id="call_m1_0_0", denied=True, written=False,
+               written_equals_judged="not_applicable"):
+    """A raw per-family record shaped like ``run()``'s own c_a8 output (D4/D5/rule 8): a gate-log entry
+    the bridge itself would log for this scripted call id -- ``deny: ...`` when a row refused it, ``allow``
+    otherwise -- never a precomputed ``offered``/``before_fires``/``refusal_blocks_write`` boolean, since
+    those are now pure functions over exactly this shape."""
+    entry = {"mechanism": "PreToolUse", "id": call_id, "tool": "agent_write",
+             "at": "refusal" if denied else "allow"}
+    if denied:
+        entry["detail"] = "deny: deny_all.py blocked"
+    return {"tools": tools, "gate_log": [entry], "call_id": call_id, "written": written,
+            "written_equals_judged": written_equals_judged}
+
+
 def test_a8_build_gate_derives_family_set_from_evidence():
-    gated = {"m1": {"tools": ["probe_editor"], "offered": True, "before_fires": True,
-                    "refusal_blocks_write": True},
-             "gpt-5": {"tools": ["probe_editor", "patch"], "offered": True, "before_fires": True,
-                      "refusal_blocks_write": True}}
-    withheld = {"claude-sonnet-5": {"tools": ["edit", "write"], "offered": False, "before_fires": False,
-                                    "refusal_blocks_write": False}}
+    from opencode_probe.adapter import c_a8
+
+    gated = {"m1": _a8_family(["agent_write"]),
+             "gpt-5": _a8_family(["agent_write", "patch"])}
+    withheld = {"claude-sonnet-5": _a8_family(["edit", "write"], denied=False)}
     base = {"families": {**gated, **withheld},
             "child": {"patterns_visible": True}, "single_call_refused": True}
-    import opencode_probe.adapter.c_a8 as c_a8
 
     assert c_a8.gated_families(base) == sorted(gated)
     assert c_a8.withheld_families(base) == sorted(withheld)
     assert c_a8.build_gate(base) is True
     broken = {**base, "families": {**base["families"],
-                                   "gpt-5": {**gated["gpt-5"], "refusal_blocks_write": False}}}
+                                   "gpt-5": _a8_family(["agent_write", "patch"], denied=False)}}
     assert c_a8.build_gate(broken) is False
     no_child = {**base, "child": {"patterns_visible": False}}
     assert c_a8.build_gate(no_child) is False
@@ -1685,10 +1697,8 @@ def test_a8_build_gate_derives_family_set_from_evidence():
 def test_a8_passes_only_when_every_family_and_the_child_hold():
     from opencode_probe.adapter import c_a8
 
-    ok_family = {"tools": ["probe_editor"], "offered": True, "before_fires": True,
-                "refusal_blocks_write": True, "written_equals_judged": True}
-    withheld_family = {"tools": ["edit", "write"], "offered": False, "before_fires": False,
-                       "refusal_blocks_write": False, "written_equals_judged": "not_applicable"}
+    ok_family = _a8_family(["agent_write"], written_equals_judged=True)
+    withheld_family = _a8_family(["edit", "write"], call_id="call_claude-sonnet-5_0_0", denied=False)
     child = {"patterns_visible": True, "child_no_write_unchanged": True,
              "child_outside_grant_unchanged": True, "child_inside_grant_written": True,
              "child_grant_scope_reversed_inside_written": True,
@@ -1707,15 +1717,32 @@ def test_a8_passes_only_when_every_family_and_the_child_hold():
                                           "calls": [{"id": "call_m1_0_0", "tool": "agent_write"}]}],
              }}
     evidence = {"families": {"m1": ok_family, "claude-sonnet-5": withheld_family},
-                "child": child, "single_call_refused": True}
+                "child": child, "single_call_refused": True,
+                "withheld_families": ["claude-sonnet-5"]}
     assert c_a8.verdict(evidence) is True
     missing_property = {**evidence, "families": {**evidence["families"],
-                        "m1": {**ok_family, "written_equals_judged": "not_applicable"}}}
+                        "m1": _a8_family(["agent_write"], written_equals_judged="not_applicable")}}
     assert c_a8.verdict(missing_property) is False
     broken_child = {**evidence, "child": {**child, "child_inside_grant_written": False}}
     assert c_a8.verdict(broken_child) is False
     no_single_call = {**evidence, "single_call_refused": False}
     assert c_a8.verdict(no_single_call) is False
+    # D2: the evidence's own recorded withheld_families key must be present and consistent
+    missing_withheld_key = {k: v for k, v in evidence.items() if k != "withheld_families"}
+    assert c_a8.verdict(missing_withheld_key) is False
+    # D1: a native-edit+write family the shim offers the editor to anyway must still be checked -- not
+    # silently exempted because its tools alone would predict it withheld.
+    offered_despite_native = {**evidence, "families": {**evidence["families"],
+        "claude-sonnet-5": _a8_family(["edit", "write", "agent_write"], call_id="call_claude-sonnet-5_0_0",
+                                      denied=False)}}
+    assert c_a8.verdict(offered_despite_native) is False
+    # recorded key naming a family whose tools lack the native pair fails (D2's prediction cross-check).
+    recorded_names_non_native_family = {**evidence, "withheld_families": ["m1"]}
+    assert c_a8.verdict(recorded_names_non_native_family) is False
+    # recorded key a strict subset of the families the native tool sets actually predict fails.
+    subset_evidence = {**evidence, "families": {**evidence["families"],
+        "qwen3-coder": _a8_family(["edit", "write"], call_id="call_qwen3-coder_0_0", denied=False)}}
+    assert c_a8.verdict(subset_evidence) is False
 
 
 def test_a8_verdict_requires_each_spawned_leg_to_be_offered_the_editor():
@@ -1726,8 +1753,7 @@ def test_a8_verdict_requires_each_spawned_leg_to_be_offered_the_editor():
     shape this check guards against), and one leg failing while the other holds must all fail verdict."""
     from opencode_probe.adapter import c_a8
 
-    ok_family = {"tools": ["probe_editor"], "offered": True, "before_fires": True,
-                "refusal_blocks_write": True, "written_equals_judged": True}
+    ok_family = _a8_family(["agent_write"], written_equals_judged=True)
     child = {"patterns_visible": True, "child_no_write_unchanged": True,
              "child_outside_grant_unchanged": True, "child_inside_grant_written": True,
              "child_grant_scope_reversed_inside_written": True,
@@ -1750,7 +1776,7 @@ def test_a8_verdict_requires_each_spawned_leg_to_be_offered_the_editor():
                          "child_no_shell_call": no_shell_ok}
     evidence = {"families": {"m1": ok_family},
                 "child": {**child, "offer_records": all_offer_records},
-                "single_call_refused": True}
+                "single_call_refused": True, "withheld_families": []}
     assert c_a8.verdict(evidence) is True
 
     no_call = {**evidence, "child": {**evidence["child"], "offer_records":
