@@ -435,7 +435,9 @@ function install(ctx, failures) {
     const answer = await asked("tool.execute.before", input, cwd);
     if (answer.failed || answer.decision !== "allow") {
       const reason = answer.failed ? refused("gate-setup", answer.failed) : answer.reason || refused("gate-setup", "the gate bridge answered no decision");
-      log({ at: "refusal", mechanism: "PreToolUse", id: input.id, tool, script: answer.script || "bridge", detail: String(reason).slice(0, 200) });
+      // The full reason is recorded verbatim: a denial naming a child's own config path (E6's write-scope
+      // refusal) must stay whole for a reader to match it against that exact path, not a 200-char prefix of it.
+      log({ at: "refusal", mechanism: "PreToolUse", id: input.id, tool, script: answer.script || "bridge", detail: String(reason) });
       greps.delete(input.id);
       turnDown(input, reason);
       return;
