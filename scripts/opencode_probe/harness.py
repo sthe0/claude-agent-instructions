@@ -9,6 +9,7 @@ from __future__ import annotations
 import base64
 import json
 import os
+import shutil
 import signal
 import socket
 import subprocess
@@ -283,6 +284,31 @@ class Harness:
         if plugin:
             config["plugins"] = ["file://{root}/pdir"]
         return config
+
+    def start_single_call_stub(self, events_dir: Path, scenario: dict) -> tuple:
+        """A local stub for rule (6a)'s single-call leg, scratch-rooted under the case context's own
+        ``events_dir`` -- never the isolated run root ``world`` builds, since a single call never goes
+        through ``world``/``run``. Returns ``(server, port, scratch)``; the caller shuts the server down."""
+        scratch = Path(events_dir) / "single-call"
+        scratch.mkdir(parents=True, exist_ok=True)
+        scenario_path = scratch / "scenario.json"
+        scenario_path.write_text("{}", encoding="utf-8")
+        server, port = stub.start_stub(scenario_path)
+        scenario_path.write_text(json.dumps(scenario), encoding="utf-8")
+        server.stub_state.reload()
+        return server, port, scratch
+
+    @contextmanager
+    def single_call_skill_fixture(self, cwd: Path, skill_id: str, body: str) -> Iterator[Path]:
+        """A fixture skill under ``cwd/.claude/skills/<skill_id>`` for the single-call leg's scripted
+        ``skill`` call, removed again once the caller's ``with`` block exits."""
+        skill_dir = Path(cwd) / ".claude" / "skills" / skill_id
+        skill_dir.mkdir(parents=True, exist_ok=True)
+        (skill_dir / "SKILL.md").write_text(body, encoding="utf-8")
+        try:
+            yield skill_dir
+        finally:
+            shutil.rmtree(skill_dir, ignore_errors=True)
 
     @contextmanager
     def world(self, scenario: dict, *, rules: dict | None = None, config: dict | None = None,

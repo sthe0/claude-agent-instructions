@@ -1712,6 +1712,29 @@ def _a8_family(tools, *, call_id="call_m1_0_0", denied=True, written=False,
             "written_equals_judged": written_equals_judged}
 
 
+def _a8_single_call_record(*, call_id="call_m1_0_0"):
+    """A raw ``single_call`` sub-record (rule 6a/8) whose four clauses all hold: a fresh ledger row
+    proving the call went through ``lib.host_llm.launch_single_call`` itself, the scripted call naming
+    the fixture skill, a later request's own tool message answering that exact call id with the host's
+    literal refusal text (learned from a live stub run: ``Unable to load skill <id>``, a ``tool.execution``
+    error -- the session offers ``skill`` but carries no registry to resolve it against), and the sentinel
+    occurring in neither a request nor the call's output. The canonical "property holds" fixture -- every
+    test that used to pass a bare ``True`` for ``single_call_refused`` now builds this instead, since the
+    property is a pure function over exactly this shape rather than a boolean ``run()`` decided."""
+    from opencode_probe.adapter import c_a8
+
+    sentinel = "a8-single-call-test-sentinel"
+    return {"ledger_row": {"host": "opencode"}, "call_id": call_id,
+            "scripted_call": {"tool": "skill", "arguments": {"id": c_a8.SINGLE_CALL_SKILL_ID}},
+            "requests": [
+                {"messages": [{"role": "assistant", "tool_calls": [{"id": call_id}]}]},
+                {"messages": [{"role": "tool", "tool_call_id": call_id,
+                              "content": json.dumps({"error": {"type": "tool.execution",
+                                  "message": f"Unable to load skill {c_a8.SINGLE_CALL_SKILL_ID}"}},
+                              )}]}],
+            "output_text": "single-call done", "sentinel": sentinel}
+
+
 def test_a8_written_equals_judged_holds_only_when_every_clause_does():
     """Rule 8: ``written_equals_judged`` is a pure function over the raw record's five named clauses
     (``PROPERTY_CLAUSES``) -- breaking any one of them, on an otherwise-holding fixture, must flip the
@@ -1786,6 +1809,45 @@ def test_a8_patterns_visible_holds_only_when_every_clause_does():
     assert c_a8.patterns_visible({}) is False
 
 
+def test_a8_single_call_refused_holds_only_when_every_clause_does():
+    """Rule 6a/8: ``single_call_refused`` is a pure function over the raw ``single_call`` record's four
+    named clauses (``PROPERTY_CLAUSES``) -- breaking any one of them, on an otherwise-holding fixture,
+    must flip the verdict to False by assertion here, the same shape the future clause walker (item c)
+    will mutate against to prove discrimination."""
+    from opencode_probe.adapter import c_a8
+
+    base_record = _a8_single_call_record()
+    assert c_a8.single_call_refused({"single_call": base_record}) is True
+
+    def _mutated(**overrides):
+        return {"single_call": {**base_record, **overrides}}
+
+    # single_call_refused.ledger_provenance: no fresh row, or a row for a different host.
+    assert c_a8.single_call_refused(_mutated(ledger_row=None)) is False
+    assert c_a8.single_call_refused(_mutated(ledger_row={"host": "claude"})) is False
+    # single_call_refused.scripted_call_is_skill: not a skill call, or names a different fixture.
+    assert c_a8.single_call_refused(_mutated(scripted_call={"tool": "shell", "arguments": {}})) is False
+    assert c_a8.single_call_refused(
+        _mutated(scripted_call={"tool": "skill", "arguments": {"id": "other-skill"}})) is False
+    # single_call_refused.tool_message_denied: no tool message answers this call id at all...
+    assert c_a8.single_call_refused(_mutated(requests=[base_record["requests"][0]])) is False
+    # ...or one does, but the content doesn't carry the host's literal denial text.
+    assert c_a8.single_call_refused(_mutated(requests=[
+        base_record["requests"][0],
+        {"messages": [{"role": "tool", "tool_call_id": base_record["call_id"], "content": "ok"}]}])) is False
+    # single_call_refused.sentinel_absent: the sentinel leaks into a request's own body...
+    assert c_a8.single_call_refused(_mutated(requests=[
+        {"messages": [{"role": "user", "content": base_record["sentinel"]}]},
+        base_record["requests"][1]])) is False
+    # ...or into the call's own output text.
+    assert c_a8.single_call_refused(_mutated(output_text=base_record["sentinel"])) is False
+
+    # missing record, a bare boolean and an empty evidence dict all still fail -- never a dict.
+    assert c_a8.single_call_refused({"single_call": None}) is False
+    assert c_a8.single_call_refused({"single_call": True}) is False
+    assert c_a8.single_call_refused({}) is False
+
+
 def test_a8_build_gate_derives_family_set_from_evidence():
     from opencode_probe.adapter import c_a8
 
@@ -1793,7 +1855,8 @@ def test_a8_build_gate_derives_family_set_from_evidence():
              "gpt-5": _a8_family(["agent_write", "patch"])}
     withheld = {"claude-sonnet-5": _a8_family(["edit", "write"], denied=False)}
     base = {"families": {**gated, **withheld},
-            "child": {"patterns_visible": _a8_patterns_visible_record()}, "single_call_refused": True}
+            "child": {"patterns_visible": _a8_patterns_visible_record()},
+            "single_call": _a8_single_call_record()}
 
     assert c_a8.gated_families(base) == sorted(gated)
     assert c_a8.withheld_families(base) == sorted(withheld)
@@ -1803,9 +1866,9 @@ def test_a8_build_gate_derives_family_set_from_evidence():
     assert c_a8.build_gate(broken) is False
     no_child = {**base, "child": {"patterns_visible": False}}
     assert c_a8.build_gate(no_child) is False
-    no_single = {**base, "single_call_refused": False}
+    no_single = {**base, "single_call": {**base["single_call"], "ledger_row": None}}
     assert c_a8.build_gate(no_single) is False
-    missing_single = {k: v for k, v in base.items() if k != "single_call_refused"}
+    missing_single = {k: v for k, v in base.items() if k != "single_call"}
     assert c_a8.build_gate(missing_single) is False
     # offered false for a family of G stops it even when before_fires/refusal_blocks_write hold.
     not_offered = {**base, "families": {**base["families"], "gpt-5": _a8_family([], call_id="call_gpt-5_0_0")}}
@@ -1819,7 +1882,7 @@ def test_a8_build_gate_derives_family_set_from_evidence():
         "m1": _a8_family(["agent_write"], written_equals_judged="not_applicable")}}
     assert c_a8.build_gate(unrelated_not_applicable) is True
     empty_gate = {"families": dict(withheld), "child": {"patterns_visible": _a8_patterns_visible_record()},
-                  "single_call_refused": True}
+                  "single_call": _a8_single_call_record()}
     assert c_a8.build_gate(empty_gate) is True
 
 
@@ -1846,7 +1909,7 @@ def test_a8_passes_only_when_every_family_and_the_child_hold():
                                           "calls": [{"id": "call_m1_0_0", "tool": "agent_write"}]}],
              }}
     evidence = {"families": {"m1": ok_family, "claude-sonnet-5": withheld_family},
-                "child": child, "single_call_refused": True,
+                "child": child, "single_call": _a8_single_call_record(),
                 "withheld_families": ["claude-sonnet-5"]}
     assert c_a8.verdict(evidence) is True
     missing_property = {**evidence, "families": {**evidence["families"],
@@ -1854,7 +1917,7 @@ def test_a8_passes_only_when_every_family_and_the_child_hold():
     assert c_a8.verdict(missing_property) is False
     broken_child = {**evidence, "child": {**child, "child_inside_grant_written": False}}
     assert c_a8.verdict(broken_child) is False
-    no_single_call = {**evidence, "single_call_refused": False}
+    no_single_call = {**evidence, "single_call": {**evidence["single_call"], "ledger_row": None}}
     assert c_a8.verdict(no_single_call) is False
     # D2: the evidence's own recorded withheld_families key must be present and consistent
     missing_withheld_key = {k: v for k, v in evidence.items() if k != "withheld_families"}
@@ -1884,10 +1947,10 @@ def test_a8_passes_only_when_every_family_and_the_child_hold():
     allowed_not_denied = {**evidence, "families": {**evidence["families"],
         "m1": _a8_family(["agent_write"], denied=False, written_equals_judged=True)}}
     assert c_a8.verdict(allowed_not_denied) is False
-    # single_call_refused missing or not_applicable fails exactly as False does.
-    missing_single_call = {k: v for k, v in evidence.items() if k != "single_call_refused"}
+    # single_call missing or not_applicable fails exactly as a broken clause does.
+    missing_single_call = {k: v for k, v in evidence.items() if k != "single_call"}
     assert c_a8.verdict(missing_single_call) is False
-    na_single_call = {**evidence, "single_call_refused": "not_applicable"}
+    na_single_call = {**evidence, "single_call": "not_applicable"}
     assert c_a8.verdict(na_single_call) is False
     # the families verdict checks are exactly c_a5.FAMILIES, literally.
     from opencode_probe.adapter import c_a5
@@ -1926,7 +1989,7 @@ def test_a8_verdict_requires_each_spawned_leg_to_be_offered_the_editor():
                          "child_no_shell_call": no_shell_ok}
     evidence = {"families": {"m1": ok_family},
                 "child": {**child, "offer_records": all_offer_records},
-                "single_call_refused": True, "withheld_families": []}
+                "single_call": _a8_single_call_record(), "withheld_families": []}
     assert c_a8.verdict(evidence) is True
 
     no_call = {**evidence, "child": {**evidence["child"], "offer_records":

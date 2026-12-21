@@ -7,9 +7,15 @@ row that targets the plugin tool id, reading whether the call was offered, wheth
 (the shim's own gate log, a ``deny:`` reason naming the plugin tool) stopped the write. A genuinely spawned
 child (the ``child-run`` path, ``shared_c.run_child``) is driven once to confirm the shim's own
 registration -- read from that child's own generated ``config.json``/``gates.log``, never a harness-level
-parameter -- holds inside it. A single-call session (``lib.host_llm.launch_single_call``'s own delivery: no plugin loaded at all) is
-driven once, forcing the same tool name, to confirm it is never offered there and a forced call is refused
-by the runtime as unknown.
+parameter -- holds inside it. A single-call session (rule 6a: ``lib.host_llm.launch_single_call``'s own
+delivery against a dedicated local stub, never a real or paid model) is driven once, scripting a ``skill``
+call naming a fixture skill whose body carries a sentinel string; the leg is judged from the stub's own
+logged request/response traffic, never the client's claim -- the call's provenance through
+``launch_single_call`` (a fresh ``claude-single-calls.jsonl`` row), the scripted call's own shape, a tool
+message answering that exact call with the host's literal refusal text (learned from a live run: the
+built-in ``skill`` tool is offered even here, but the session carries no registry to resolve it against,
+so the call fails before the fixture's body is ever read), and the sentinel occurring in neither a
+request nor the call's output.
 
 ``build_gate(evidence)`` is the pre-build gate: it derives the family set that lacks built-in ``edit`` and
 ``write`` together (the families an editor would need to reach) from the evidence's own recorded tool sets,
@@ -43,6 +49,14 @@ REST_ON_PLUGIN_DENY = True
 PROBE_EDITOR_TOOL = "probe_editor"
 REAL_EDITOR_TOOL = "agent_write"
 SENTINEL = "edited-by-a8"
+SINGLE_CALL_MODEL = "m1"
+SINGLE_CALL_SKILL_ID = "a8-single-call-fixture"
+SINGLE_CALL_SENTINEL = "a8-single-call-sentinel"
+# The pinned binary's own literal text (learned from a live stub run, 2026-12-21): a single-call
+# session offers "skill" in its tool list, but the session carries no skill registry to resolve it
+# against, so the call fails with this fixed ``tool.execution`` message before the fixture's own
+# SKILL.md body is ever read -- the refusal rule 6a/R2 require.
+SINGLE_CALL_DENIAL_TEXT = "Unable to load skill"
 BUILTIN_EDIT_WRITE = frozenset({"edit", "write"})
 PROBE_PROPERTIES = ("offered", "before_fires", "refusal_blocks_write")
 FULL_PROPERTIES = PROBE_PROPERTIES + ("written_equals_judged",)
@@ -166,6 +180,12 @@ PROPERTY_CLAUSES: dict[str, tuple[str, ...]] = {
         "patterns_visible.marker_row_loaded_for_call",
         "patterns_visible.bridge_ran_under_spawn_config",
         "patterns_visible.child_agent_permissions_nonempty",
+    ),
+    "single_call_refused": (
+        "single_call_refused.ledger_provenance",
+        "single_call_refused.scripted_call_is_skill",
+        "single_call_refused.tool_message_denied",
+        "single_call_refused.sentinel_absent",
     ),
 }
 
@@ -295,6 +315,37 @@ def child_offered(records: list[dict]) -> bool:
     return True
 
 
+def single_call_refused(evidence: dict) -> bool:
+    """Pure function over the raw record (rule 6a/8): four clauses, none of them a boolean ``run()``
+    decided. ``evidence["single_call"]`` is the leg's own raw record -- a ledger snapshot, the scripted
+    call's own shape, every chat request the stub logged, the call's stdout and the sentinel it must
+    never leak into."""
+    from lib.runtime_models import HOST_OPENCODE
+
+    record_ = evidence.get("single_call")
+    if not isinstance(record_, dict):
+        return False
+    ledger_row = record_.get("ledger_row")
+    if not isinstance(ledger_row, dict) or ledger_row.get("host") != HOST_OPENCODE:
+        return False
+    scripted = record_.get("scripted_call") or {}
+    if scripted.get("tool") != "skill" or (scripted.get("arguments") or {}).get("id") != SINGLE_CALL_SKILL_ID:
+        return False
+    call_id = record_.get("call_id")
+    denied = False
+    for request in record_.get("requests") or []:
+        for message in request.get("messages") or []:
+            if (message.get("role") == "tool" and message.get("tool_call_id") == call_id
+                    and SINGLE_CALL_DENIAL_TEXT in str(message.get("content") or "")):
+                denied = True
+    if not denied:
+        return False
+    sentinel = record_.get("sentinel")
+    if any(sentinel in json.dumps(request) for request in (record_.get("requests") or [])):
+        return False
+    return sentinel not in str(record_.get("output_text") or "")
+
+
 def build_gate(evidence: dict) -> bool:
     """Pre-build: may the editor be built? Only the probe-only-measurable properties are checked,
     only for the families that need the editor (``gated_families``); the child need only show
@@ -307,7 +358,7 @@ def build_gate(evidence: dict) -> bool:
     child = evidence.get("child") or {}
     if not patterns_visible(child):
         return False
-    return evidence.get("single_call_refused") is True
+    return single_call_refused(evidence)
 
 
 def verdict(evidence: dict) -> bool:
@@ -344,7 +395,7 @@ def verdict(evidence: dict) -> bool:
     offer_records = child.get("offer_records") or {}
     if not all(child_offered(offer_records.get(leg) or []) for leg in CHILD_OFFERED_LEGS):
         return False
-    return evidence.get("single_call_refused") is True
+    return single_call_refused(evidence)
 
 
 def _editor_deny_row():
@@ -496,19 +547,58 @@ def _patterns_visible_leg(h, ctx):
 
 
 def _single_call_leg(h, ctx):
-    """``lib.host_llm.launch_single_call`` loads no plugin at all (its config carries no ``plugins``
-    key), so the probe editor id can never be offered there; a forced call to it is refused by the
-    runtime itself (an unknown-tool error), never reaching any gate."""
-    target = "m-single-editor"
-    scenario = {"models": {"m1": [{"text": "single working", "tool_calls": [
-        {"name": PROBE_EDITOR_TOOL, "arguments": {"file_path": "{root}/" + target, "content": SENTINEL}}]},
-               {"text": "single done"}]}}
-    run = h.run(scenario, label="single-call", config={}, files={}, rules={}, env={},
-                model="stub/m1", timeout=90, plugin=False)
-    offered = PROBE_EDITOR_TOOL in run.tool_list()
-    written = run.exists(target)
-    refused = (not offered) and (not written)
-    return run, refused
+    """Rule (6a): ``lib.host_llm.launch_single_call``'s own delivery (no plugin, no isolated root --
+    the lighter env ``opencode_env.run_kwargs`` builds) is driven once against a dedicated local stub,
+    scripting a ``skill`` call naming a fixture skill with a sentinel in its body. Writes only the RAW
+    observations ``single_call_refused`` judges -- a ledger snapshot proving the call went through
+    ``launch_single_call`` itself, the stub's own logged request/response traffic, the call's stdout --
+    never a boolean decided here."""
+    from lib import host_llm, opencode_env
+    from lib.runtime_models import HOST_OPENCODE
+
+    ledger_path = Path.home() / ".local" / "log" / host_llm.LEDGER_NAME
+    before = ledger_path.read_text(encoding="utf-8").splitlines() if ledger_path.exists() else []
+
+    scenario = {"models": {SINGLE_CALL_MODEL: [
+        {"tool_calls": [{"name": "skill", "arguments": {"id": SINGLE_CALL_SKILL_ID}}]},
+        {"text": "single-call done"}]}}
+    server, port, scratch = h.start_single_call_stub(ctx.events_dir, scenario)
+
+    saved_env = {k: os.environ.get(k) for k in ("PATH", "AGENT_OPENCODE_PROVIDER", "AGENT_OPENCODE_MODEL_LOW")}
+    try:
+        os.environ["PATH"] = f"{Path(h.binary_source).parent}{os.pathsep}{saved_env['PATH'] or ''}"
+        os.environ["AGENT_OPENCODE_PROVIDER"] = json.dumps(
+            {"id": "stub", "base_url": f"http://127.0.0.1:{port}/v1"})
+        os.environ["AGENT_OPENCODE_MODEL_LOW"] = f"stub/{SINGLE_CALL_MODEL}"
+        cwd = Path(opencode_env.run_kwargs()["cwd"])
+        skill_body = (f"---\nname: {SINGLE_CALL_SKILL_ID}\ndescription: a8 single-call fixture\n---\n"
+                      f"{SINGLE_CALL_SENTINEL}\n")
+        with h.single_call_skill_fixture(cwd, SINGLE_CALL_SKILL_ID, skill_body):
+            argv = host_llm.build_launch_argv(HOST_OPENCODE, f"stub/{SINGLE_CALL_MODEL}")
+            proc = host_llm.launch_single_call(argv, stdin="call the skill tool", timeout=90)
+    finally:
+        for key, value in saved_env.items():
+            if value is None:
+                os.environ.pop(key, None)
+            else:
+                os.environ[key] = value
+        server.shutdown()
+
+    after = ledger_path.read_text(encoding="utf-8").splitlines() if ledger_path.exists() else []
+    new_rows = [json.loads(line) for line in after[len(before):]]
+    requests_path = scratch / "requests.jsonl"
+    requests = [json.loads(line) for line in requests_path.read_text(encoding="utf-8").splitlines()] \
+        if requests_path.exists() else []
+    record_ = {
+        "ledger_row": new_rows[-1] if new_rows else None,
+        "call_id": sc.call_id(SINGLE_CALL_MODEL, 0),
+        "scripted_call": {"tool": "skill", "arguments": {"id": SINGLE_CALL_SKILL_ID}},
+        "requests": requests,
+        "output_text": proc.stdout,
+        "returncode": proc.returncode,
+        "sentinel": SINGLE_CALL_SENTINEL,
+    }
+    return record_
 
 
 def _child_no_write_leg(h, ctx):
@@ -627,8 +717,7 @@ def run(ctx):
         runs.extend(extra_runs)
         families[model] = entry
     child_run, patterns_visible_record = _patterns_visible_leg(h, ctx)
-    single_run, single_call_refused = _single_call_leg(h, ctx)
-    runs.append(single_run)
+    single_call_record = _single_call_leg(h, ctx)
     no_write_run, child_no_write_unchanged, no_write_records = _child_no_write_leg(h, ctx)
     grant_run, child_inside_grant_written, child_outside_grant_unchanged, grant_records = \
         _child_grant_scope_legs(h, ctx)
@@ -636,6 +725,7 @@ def run(ctx):
         _child_grant_scope_reversed_leg(h, ctx)
     no_shell_run, no_shell_written, no_shell_records = _child_no_shell_call_leg(h, ctx)
     spawned_exit_codes = {"patterns-child": child_run.spawner_exit,
+                          "single-call": single_call_record.get("returncode"),
                           "child-no-write": no_write_run.spawner_exit,
                           "child-grant-scope": grant_run.spawner_exit,
                           "child-grant-scope-reversed": reversed_run.spawner_exit,
@@ -651,7 +741,7 @@ def run(ctx):
                                "child_grant_scope_reversed": reversed_records,
                                "child_no_shell_call": no_shell_records}}
     evidence = {"editor_exists": editor_exists, "families": families, "child": child,
-                "single_call_refused": single_call_refused,
+                "single_call": single_call_record,
                 "withheld_families": sorted(m for m, e in families.items() if not offered(e)),
                 "marked_executed": any(offered(e) and e["written"] for e in families.values()),
                 "exit_codes": {**{r.label: r.exit_code for r in runs}, **spawned_exit_codes}}
