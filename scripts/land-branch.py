@@ -42,10 +42,12 @@ to opt out (e.g. a release branch cut from the landed tip must outlive it).
 
   land-branch.py --check [--branch B] [--trunk main] [--remote origin] [-C DIR]
       Report landability only. Zero side effects. Prints "LANDABLE: ..."
-      followed by the exact commands that would run (exit 0), or
+      followed by the commands that would run (exit 0), or
       "NOT-LANDABLE: <reason>" (exit 2). The command list reflects the chosen
       mode (--remote-only, --keep-branch). A branch whose trunk moved is
-      LANDABLE and names the merge the landing will make. Refusals are read
+      LANDABLE and names the merge the landing will make, and its commands
+      name that merge where the branch tip stands, since the landing makes the
+      merge commit itself. Refusals are read
       against the tip of the trunk known locally (the remote-tracking ref), and
       a refusal decided that way ends by saying that no fetch was made and that
       a landing fetches the tip and decides again; a repository that holds no
@@ -231,15 +233,19 @@ class Assessment:
     remote_only: bool = False
     keep_branch: bool = False
     trunk_sha: str | None = None
+    merges_trunk: bool = False
 
     def commands(self) -> list[str]:
         if not self.ok:
             return []
-        cmds = [f"git push {self.remote} {self.branch}:{self.trunk}"]
+        # A landing that merges a moved trunk pushes the merge it makes, and that
+        # commit does not exist yet: the list names it where the branch tip stands.
+        merge = f"<merge of {self.remote}/{self.trunk} into {self.branch}>" if self.merges_trunk else None
+        cmds = [f"git push {self.remote} {merge or self.branch}:{self.trunk}"]
         if not self.keep_branch:
             cmds.append(f"git push {self.remote} --delete {self.branch}")
         if not self.remote_only:
-            cmds.append(f"git branch -f {self.trunk} {self.branch_sha}")
+            cmds.append(f"git branch -f {self.trunk} {merge or self.branch_sha}")
         if not self.keep_branch:
             cmds.append(f"git worktree remove <worktree-on-{self.branch}>")
             cmds.append(f"git branch -D {self.branch}")
@@ -272,10 +278,11 @@ def assess(repo_root, branch_arg, trunk, remote, remote_only=False, keep_branch=
     any fetch; ``defer_moved_trunk`` (a landing) leaves the one refusal that needs the
     tip to the landing itself, which reads it right after its fetch — an older
     locally known tip must not answer for the fetched one."""
-    def _mk(ok, reason, branch, branch_sha=None, trunk_sha=None):
+    def _mk(ok, reason, branch, branch_sha=None, trunk_sha=None, merges=False):
         return Assessment(
             ok, reason, branch, trunk, remote, branch_sha,
             remote_only=remote_only, keep_branch=keep_branch, trunk_sha=trunk_sha,
+            merges_trunk=merges,
         )
 
     branch, err = _resolve_branch(repo_root, branch_arg)
@@ -307,7 +314,7 @@ def assess(repo_root, branch_arg, trunk, remote, remote_only=False, keep_branch=
         if not defer_moved_trunk:
             known = _rev_parse(repo_root, f"refs/remotes/{remote}/{trunk}")
             if known is not None and not _is_ancestor(repo_root, known, branch_sha):
-                return _mk(True, _moved_reason(remote, trunk, branch), branch, branch_sha, trunk_sha)
+                return _mk(True, _moved_reason(remote, trunk, branch), branch, branch_sha, trunk_sha, merges=True)
         return _mk(True, "clean fast-forward", branch, branch_sha, trunk_sha)
 
     if _git(["merge-base", trunk_sha, branch_sha], repo_root).returncode != 0:
@@ -327,10 +334,10 @@ def assess(repo_root, branch_arg, trunk, remote, remote_only=False, keep_branch=
 
     # The trunk moved out of the branch's line; the branch can merge it in.
     if defer_moved_trunk:
-        return _mk(True, _moved_reason(remote, trunk, branch), branch, branch_sha, trunk_sha)
+        return _mk(True, _moved_reason(remote, trunk, branch), branch, branch_sha, trunk_sha, merges=True)
     known = _rev_parse(repo_root, f"refs/remotes/{remote}/{trunk}")
     if known is not None and _is_ancestor(repo_root, trunk_sha, known):
-        return _mk(True, _moved_reason(remote, trunk, branch), branch, branch_sha, trunk_sha)
+        return _mk(True, _moved_reason(remote, trunk, branch), branch, branch_sha, trunk_sha, merges=True)
     return _mk(
         False,
         _local_trunk_refusal(
@@ -715,6 +722,31 @@ def _record_landing(session, stages, head, base) -> bool:
     return ok
 
 
+def _move_local_trunk(repo_root, trunk, sha) -> tuple[bool, str]:
+    """Move the local trunk ref to the commit pushed. Returns (moved, line to print).
+
+    The ref is read again here, right before the move: it may have changed while the
+    gates ran, and it is moved only from a commit the pushed commit contains, so a
+    local commit made on the trunk during the landing stays where a reference holds
+    it. `git branch -f` stays the moving command because git refuses a branch that a
+    working tree has checked out; `git update-ref` would move it under that tree."""
+    held = _rev_parse(repo_root, trunk)
+    if held is not None and not _is_ancestor(repo_root, held, sha):
+        return False, (
+            f"[land-branch] WARNING: local {trunk} was not moved to {gate.short(sha)}: it is at "
+            f"{gate.short(held)} now, a commit the pushed one does not contain, because it moved "
+            f"while the landing ran. It is left where it is. To move it, save that commit first "
+            f"(git branch <name> {gate.short(held)}), then: git branch -f {trunk} {sha}"
+        )
+    moved = _git(["branch", "-f", trunk, sha], repo_root)
+    if moved.returncode == 0:
+        return True, f"[land-branch] local {trunk} fast-forwarded to {sha}"
+    return False, (
+        f"[land-branch] WARNING: could not fast-forward local {trunk} "
+        f"(manually: git branch -f {trunk} {sha}):\n{moved.stderr.strip()}"
+    )
+
+
 def _do_land(repo_root, assessment: Assessment, smoke_timeout=gate.DEFAULT_TIMEOUT_S,
              smoke_waiver=None, runner=None, smoke_model=None, session=None, stages=(),
              suite_timeout=None, suite_waiver=None, suite_runner=None) -> int:
@@ -803,16 +835,8 @@ def _do_land(repo_root, assessment: Assessment, smoke_timeout=gate.DEFAULT_TIMEO
 
     branch_f_ok = True
     if not assessment.remote_only:
-        branch_f = _git(["branch", "-f", trunk, sha], repo_root)
-        branch_f_ok = branch_f.returncode == 0
-        if branch_f_ok:
-            print(f"[land-branch] local {trunk} fast-forwarded to {sha}")
-        else:
-            print(
-                f"[land-branch] WARNING: could not fast-forward local {trunk} "
-                f"(manually: git branch -f {trunk} {sha}):\n{branch_f.stderr.strip()}",
-                file=sys.stderr,
-            )
+        branch_f_ok, line = _move_local_trunk(repo_root, trunk, sha)
+        print(line, file=sys.stdout if branch_f_ok else sys.stderr)
 
     if not keep_branch:
         _cleanup_local_branch(repo_root, branch)

@@ -196,6 +196,61 @@ def test_a_local_trunk_the_branch_lacks_is_still_refused_before_any_merge(world,
     assert remote_main(world) == world.base
 
 
+# ── the landing moves the local trunk ref only from a commit the pushed one contains ──
+
+
+def _move_the_local_trunk_while_the_smoke_runs(monkeypatch, world, to=None):
+    """The local trunk ref changes while the landing's gates run: to a new commit
+    made on it, or, with `to`, to that commit. Returns the list that receives the
+    new commit."""
+    real = land_branch._smoke_gate
+    made = []
+
+    def smoke_after_the_move(*args, **kwargs):
+        if to is None:
+            base = git(world.work, "rev-parse", "main")
+            tree = git(world.work, "rev-parse", f"{base}^{{tree}}")
+            made.append(git(world.work, "commit-tree", tree, "-p", base, "-m", "a local commit on the trunk"))
+            git(world.work, "update-ref", "refs/heads/main", made[0])
+        else:
+            git(world.work, "update-ref", "refs/heads/main", to)
+        return real(*args, **kwargs)
+
+    monkeypatch.setattr(land_branch, "_smoke_gate", smoke_after_the_move)
+    return made
+
+
+def test_the_local_trunk_ref_is_not_moved_away_from_a_commit_made_during_the_landing(
+    world, capsys, monkeypatch,
+):
+    sha = feature(world, {"CLAUDE.md": "new rules\n"})
+    made = _move_the_local_trunk_while_the_smoke_runs(monkeypatch, world)
+
+    code, out, err = land(world, capsys, runner=Counting(stub_runner()))
+
+    assert remote_main(world) == sha
+    assert code == 3
+    assert git(world.work, "rev-parse", "main") == made[0]
+    assert f"local main was not moved to {gate.short(sha)}" in err
+    assert f"it is at {gate.short(made[0])} now" in err
+    assert "landed" not in out
+
+
+def test_the_local_trunk_ref_is_moved_when_its_new_commit_is_in_the_pushed_one(
+    world, capsys, monkeypatch,
+):
+    sha = feature(world, {"CLAUDE.md": "new rules\n"})
+    tip = world.advance_remote()
+    _move_the_local_trunk_while_the_smoke_runs(monkeypatch, world, to=tip)
+
+    code, out, err = land(world, capsys, runner=Counting(stub_runner()))
+
+    assert code == 0, err
+    landed = remote_main(world)
+    assert _parents(world, landed) == [sha, tip]
+    assert git(world.work, "rev-parse", "main") == landed
+
+
 # ── the three stops ──
 
 
@@ -392,6 +447,19 @@ def test_check_names_the_merge_of_a_tip_the_local_trunk_ref_still_lacks(world, c
 
     assert code == 0
     assert "the trunk moved" in out and "merges origin/main into 'feature'" in out
+
+
+def test_check_prints_the_commands_of_the_merge_it_names(world, capsys):
+    feature(world, {"CLAUDE.md": "new rules\n"})
+    _take_the_moved_trunk_in(world, keep_the_known_tip_current=True)
+
+    code, out, _ = _check(world, capsys)
+
+    assert code == 0
+    merge = "<merge of origin/main into feature>"
+    assert f"git push origin {merge}:main" in out
+    assert f"git branch -f main {merge}" in out
+    assert "git push origin feature:main" not in out
 
 
 def test_check_says_no_fetch_was_made_on_the_refusal_it_decides_by_the_known_tip(
