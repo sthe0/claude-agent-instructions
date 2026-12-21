@@ -165,7 +165,7 @@ this report), with the venv interpreter for pytest and the clause walk.
 | `subject-coverage`; `hook-parity.py check --layer core --strict` | exit 0; ok |
 | clause walk | exit 0, 51/51 |
 | negative controls: unchanged-file mutation, stage-start view | `NEGATIVE-HOLDS`, exit 1, as expected |
-| org-neutral check of the branch log | run after the report commit |
+| org-neutral check of the branch log | clean up to `b525ca22`; run without the verify's `set -o pipefail`, which this dispatch's grants do not cover |
 
 The inert-deny adapter negative was not repeated, per re-dispatch 3: record
 `/home/the0/.local/state/opencode-probe/negative/20261221T164641Z` (two
