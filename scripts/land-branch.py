@@ -1,16 +1,20 @@
 #!/usr/bin/env python3
-"""Land a branch onto trunk with ref-only, fast-forward-only git operations.
+"""Land a branch onto trunk with ref-only git operations.
 
 Mechanizes the dangerous, deterministic part of "land my working branch into
 main": advance trunk to the branch tip and drop the now-landed branch, using
 only ref pushes and a local `git branch -f` — never checkout, reset, or
-clean, so the caller's working tree and index are never touched. Refuses
-(exit 2) rather than force whenever the fast-forward precondition fails.
+clean, so the caller's working tree and index are never touched. A trunk that
+moved is merged into the branch, never rebased (a continued landing, below);
+three refusals remain, named below with their reasons.
 
 A trunk that moved after the branch last took it in does not stop the landing
-(a continued landing). When the trunk tip fetched before the gates is not an
-ancestor of the branch, or the trunk moves again after that fetch (seen as a
-refused push or a gate refusal), the trunk is merged into the branch with a
+(a continued landing). The landing meets the moved trunk at three places and
+continues at each: the local reference of the trunk, which assess reads
+before any fetch (a landing decides it right after its fetch, --check by the
+tip known locally); the tip fetched before the gates, when it is not an
+ancestor of the branch; and a push the remote refuses because the trunk moved
+since that fetch. At each place the trunk is merged into the branch with a
 merge commit, never a rebase, written by git's own object commands (`git
 merge-tree --write-tree`, `git commit-tree`): no working tree is checked out,
 reset or cleaned, and the branch's own reference does not move. Both gates run
@@ -22,6 +26,15 @@ conflict; a gate failed on the merged tree; the trunk moved more often than
 --supervise-attempts allows. A landing during which the trunk stands still
 lands as before.
 
+Three states are refused, each with a named reason and with nothing merged or
+pushed: a branch that shares no commit with the trunk (that is not a trunk
+that moved); a local reference of the trunk that holds a commit neither the
+branch nor the tip of the trunk holds — the landing ends by moving that
+reference and must not move it away from a commit that no reference would
+then hold (refused with --remote-only too; in a landing it is read right after
+the fetch of the tip, before any merge and any gate); and a branch whose tip
+the trunk already contains (nothing to land).
+
 Branch deletion is PART of landing, not a separate ask: once the branch tip
 is pushed onto trunk, the branch (remote + local) and its linked worktree are
 leftovers, so landing finishes by removing them by default. Pass --keep-branch
@@ -31,11 +44,16 @@ to opt out (e.g. a release branch cut from the landed tip must outlive it).
       Report landability only. Zero side effects. Prints "LANDABLE: ..."
       followed by the exact commands that would run (exit 0), or
       "NOT-LANDABLE: <reason>" (exit 2). The command list reflects the chosen
-      mode (--remote-only, --keep-branch). A final "SMOKE-STATUS: ..." line
-      reports the instruction smoke record (not required / admitted / pending)
-      from local state only — no fetch, no smoke run; a pending record does not
-      change the exit code. A "SUITE-STATUS: ..." line does the same for the
-      pre-land suite record.
+      mode (--remote-only, --keep-branch). A branch whose trunk moved is
+      LANDABLE and names the merge the landing will make. Refusals are read
+      against the tip of the trunk known locally (the remote-tracking ref), and
+      a refusal decided that way ends by saying that no fetch was made and that
+      a landing fetches the tip and decides again; a repository that holds no
+      remote-tracking ref is answered by the local trunk ref alone. A final
+      "SMOKE-STATUS: ..." line reports the instruction smoke record (not
+      required / admitted / pending) from local state only — no fetch, no
+      smoke run; a pending record does not change the exit code. A
+      "SUITE-STATUS: ..." line does the same for the pre-land suite record.
 
   land-branch.py [--branch B] [--trunk main] [--remote origin] [-C DIR]
                  [--remote-only] [--keep-branch]
@@ -137,7 +155,8 @@ to opt out (e.g. a release branch cut from the landed tip must outlive it).
       each start merges the trunk once, until --supervise-attempts starts were
       made, and then the supervisor stops and names that (the third stop of a
       continued landing). Any other refusal (exit 2: a conflict, a failing
-      gate) or a SIGKILL stops the supervisor at once — the first two need a
+      gate, or one of the three refusals named above) or a SIGKILL stops
+      the supervisor at once — the first two need a
       human, the last means the machine insists. Progress
       and terminal status (LANDED / FAILED / GAVE_UP) land in
       /tmp/land-<branch>.state, one line with the supervisor pid; each
@@ -211,6 +230,7 @@ class Assessment:
     branch_sha: str | None = None
     remote_only: bool = False
     keep_branch: bool = False
+    trunk_sha: str | None = None
 
     def commands(self) -> list[str]:
         if not self.ok:
@@ -226,11 +246,36 @@ class Assessment:
         return cmds
 
 
-def assess(repo_root, branch_arg, trunk, remote, remote_only=False, keep_branch=False) -> Assessment:
-    def _mk(ok, reason, branch, branch_sha=None):
+def _is_ancestor(repo_root, a, b) -> bool:
+    return _git(["merge-base", "--is-ancestor", a, b], repo_root).returncode == 0
+
+
+def _moved_reason(remote, trunk, branch) -> str:
+    return f"the trunk moved: the landing merges {remote}/{trunk} into {branch!r}"
+
+
+def _local_trunk_refusal(trunk, branch, decided_by) -> str:
+    """The refusal a moved trunk cannot repair: the local trunk ref holds a commit
+    neither the branch nor the trunk tip holds, and the landing ends by moving that
+    ref — it must not move it away from a commit that no reference would then hold."""
+    return (
+        f"non-fast-forward: {trunk!r} is not an ancestor of {branch!r} and holds a commit "
+        f"neither {branch!r} nor the trunk tip holds; the landing ends by moving {trunk!r} "
+        f"and must not move it away from a commit that no reference would then hold "
+        f"({decided_by})"
+    )
+
+
+def assess(repo_root, branch_arg, trunk, remote, remote_only=False, keep_branch=False,
+           defer_moved_trunk=False) -> Assessment:
+    """Landability of the branch against the trunk. The local trunk ref is read before
+    any fetch; ``defer_moved_trunk`` (a landing) leaves the one refusal that needs the
+    tip to the landing itself, which reads it right after its fetch — an older
+    locally known tip must not answer for the fetched one."""
+    def _mk(ok, reason, branch, branch_sha=None, trunk_sha=None):
         return Assessment(
             ok, reason, branch, trunk, remote, branch_sha,
-            remote_only=remote_only, keep_branch=keep_branch,
+            remote_only=remote_only, keep_branch=keep_branch, trunk_sha=trunk_sha,
         )
 
     branch, err = _resolve_branch(repo_root, branch_arg)
@@ -252,19 +297,49 @@ def assess(repo_root, branch_arg, trunk, remote, remote_only=False, keep_branch=
         return _mk(
             False,
             f"nothing to land: {trunk!r} is already at {branch!r}'s tip",
-            branch, branch_sha,
+            branch, branch_sha, trunk_sha,
         )
 
-    is_ancestor = _git(["merge-base", "--is-ancestor", trunk_sha, branch_sha], repo_root)
-    if is_ancestor.returncode != 0:
+    if _is_ancestor(repo_root, trunk_sha, branch_sha):
+        # The local trunk ref is contained in the branch: a clean fast-forward,
+        # unless the locally known tip already moved beyond it (--check names that
+        # merge; a landing's own fetch decides it).
+        if not defer_moved_trunk:
+            known = _rev_parse(repo_root, f"refs/remotes/{remote}/{trunk}")
+            if known is not None and not _is_ancestor(repo_root, known, branch_sha):
+                return _mk(True, _moved_reason(remote, trunk, branch), branch, branch_sha, trunk_sha)
+        return _mk(True, "clean fast-forward", branch, branch_sha, trunk_sha)
+
+    if _git(["merge-base", trunk_sha, branch_sha], repo_root).returncode != 0:
         return _mk(
             False,
-            f"non-fast-forward: {trunk!r} is not an ancestor of {branch!r} "
-            "(diverged or unrelated histories)",
-            branch, branch_sha,
+            f"non-fast-forward: {trunk!r} shares no commit with {branch!r} "
+            "(unrelated histories: not a trunk that moved)",
+            branch, branch_sha, trunk_sha,
         )
 
-    return _mk(True, "clean fast-forward", branch, branch_sha)
+    if _is_ancestor(repo_root, branch_sha, trunk_sha):
+        return _mk(
+            False,
+            f"nothing to land: {trunk!r} already contains {branch!r}'s tip",
+            branch, branch_sha, trunk_sha,
+        )
+
+    # The trunk moved out of the branch's line; the branch can merge it in.
+    if defer_moved_trunk:
+        return _mk(True, _moved_reason(remote, trunk, branch), branch, branch_sha, trunk_sha)
+    known = _rev_parse(repo_root, f"refs/remotes/{remote}/{trunk}")
+    if known is not None and _is_ancestor(repo_root, trunk_sha, known):
+        return _mk(True, _moved_reason(remote, trunk, branch), branch, branch_sha, trunk_sha)
+    return _mk(
+        False,
+        _local_trunk_refusal(
+            trunk, branch,
+            "assess made no fetch — it answers by the trunk tip known locally, "
+            "and a landing fetches the tip and decides again",
+        ),
+        branch, branch_sha, trunk_sha,
+    )
 
 
 def _stored_record(repo_root, sha):
@@ -337,6 +412,23 @@ def _fetch_tip(repo_root, assessment: Assessment):
         return None, gate.fetch_remote_tip(repo_root, remote, trunk)
     except gate.GateError as exc:
         return f"cannot fetch the remote tip: {gate.one_line(exc, 400)}", None
+
+
+def _local_trunk_orphaned(repo_root, assessment: Assessment, tip):
+    """The refusal a landing reads right after its fetch, before any merge and any gate:
+    the local trunk ref holds a commit neither the branch nor the fetched tip holds
+    (the landing ends by moving that ref and must not move it away from a commit that
+    no reference would then hold). A local trunk ref contained in the branch, or one
+    the fetched tip holds, is a moved trunk the landing continues by merging."""
+    trunk_sha = assessment.trunk_sha
+    if trunk_sha is None or _is_ancestor(repo_root, trunk_sha, assessment.branch_sha):
+        return None
+    if _is_ancestor(repo_root, trunk_sha, tip):
+        return None
+    return _local_trunk_refusal(
+        assessment.trunk, assessment.branch,
+        "decided against the fetched trunk tip right after the fetch",
+    )
 
 
 def _merge_moved_trunk(repo_root, assessment: Assessment, tip):
@@ -638,6 +730,8 @@ def _do_land(repo_root, assessment: Assessment, smoke_timeout=gate.DEFAULT_TIMEO
 
     refusal, remote_tip = _fetch_tip(repo_root, assessment)
     merged_line = None
+    if refusal is None:
+        refusal = _local_trunk_orphaned(repo_root, assessment, remote_tip)
     if refusal is None:
         assessment, merged_line, refusal = _merge_moved_trunk(repo_root, assessment, remote_tip)
         if merged_line:
@@ -1010,6 +1104,7 @@ def main(argv=None, *, runner=None, suite_runner=None) -> int:
     assessment = assess(
         repo_root, args.branch, args.trunk, args.remote,
         remote_only=args.remote_only, keep_branch=args.keep_branch,
+        defer_moved_trunk=not args.check,
     )
 
     if args.check:

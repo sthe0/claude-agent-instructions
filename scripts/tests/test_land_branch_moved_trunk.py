@@ -314,3 +314,176 @@ def test_the_manuals_landing_section_names_the_continuation_and_its_three_stops(
     for old in OLD_SENTENCES:
         assert old not in squeezed
     assert "human-judged rebase" not in section
+
+
+# ── the third place: the local reference of the trunk, read before any fetch ──
+
+
+def _check(world, capsys, *extra):
+    code = land_branch.main(["-C", str(world.work), "--check", "--branch", "feature", *extra])
+    captured = capsys.readouterr()
+    return code, captured.out, captured.err
+
+
+def _take_the_moved_trunk_in(world, keep_the_known_tip_current):
+    """Advance the local trunk ref to the moved remote tip, with the remote-tracking
+    ref either taken along (as a pull does) or held at the base (an older known tip)."""
+    tip = world.advance_remote()
+    git(world.work, "fetch", "-q", "origin", "main:main")
+    if not keep_the_known_tip_current:
+        git(world.work, "update-ref", "refs/remotes/origin/main", world.base)
+    return tip
+
+
+def test_the_local_trunk_ref_that_moved_is_merged_and_both_refs_read_the_pushed_merge(
+    world, capsys,
+):
+    sha = feature(world, {"CLAUDE.md": "new rules\n"})
+    tip = _take_the_moved_trunk_in(world, keep_the_known_tip_current=True)
+    runner = Counting(stub_runner())
+
+    code, out, err = land(world, capsys, runner=runner)
+
+    assert code == 0, err
+    landed = remote_main(world)
+    assert _parents(world, landed) == [sha, tip]
+    assert gate.is_ancestor(world.work, sha, landed)
+    assert git(world.work, "rev-parse", "feature") == sha
+    assert git(world.work, "rev-parse", "main") == landed
+    assert git(world.work, "rev-parse", "refs/remotes/origin/main") == landed
+    assert runner.calls == 1 and len(smoke_lines(out)) == 1
+    assert smoke_lines(out)[0].startswith(f"SMOKE: admitted {gate.short(landed)} (PASS; ran)")
+    assert f"merged origin/main {gate.short(tip)} into 'feature'" in out
+
+
+def test_a_landing_decides_the_moved_local_trunk_by_the_fetched_tip_not_an_older_known_one(
+    world, capsys,
+):
+    feature(world, {"CLAUDE.md": "new rules\n"})
+    tip = _take_the_moved_trunk_in(world, keep_the_known_tip_current=False)
+    assert git(world.work, "rev-parse", "main") == tip
+    assert git(world.work, "rev-parse", "refs/remotes/origin/main") == world.base
+
+    code, out, err = land(world, capsys, runner=Counting(stub_runner()))
+
+    assert code == 0, err
+    landed = remote_main(world)
+    assert _parents(world, landed) == [git(world.work, "rev-parse", "feature"), tip]
+
+
+def test_check_names_the_merge_a_moved_local_trunk_ref_needs(world, capsys):
+    feature(world, {"CLAUDE.md": "new rules\n"})
+    _take_the_moved_trunk_in(world, keep_the_known_tip_current=True)
+
+    code, out, _ = _check(world, capsys)
+
+    assert code == 0
+    assert "LANDABLE" in out and "the trunk moved" in out
+    assert "merges origin/main into 'feature'" in out
+
+
+def test_check_names_the_merge_of_a_tip_the_local_trunk_ref_still_lacks(world, capsys):
+    feature(world, {"CLAUDE.md": "new rules\n"})
+    tip = world.advance_remote()
+    git(world.work, "fetch", "-q", "origin")
+    assert git(world.work, "rev-parse", "refs/remotes/origin/main") == tip
+
+    code, out, _ = _check(world, capsys)
+
+    assert code == 0
+    assert "the trunk moved" in out and "merges origin/main into 'feature'" in out
+
+
+def test_check_says_no_fetch_was_made_on_the_refusal_it_decides_by_the_known_tip(
+    world, capsys,
+):
+    feature(world, {"CLAUDE.md": "new rules\n"})
+    git(world.work, "fetch", "-q", "origin")
+    git(world.work, "checkout", "-q", "main")
+    commit(world.work, {"README.md": "the trunk moves locally\n"})
+    git(world.work, "checkout", "-q", "feature")
+
+    code, out, _ = _check(world, capsys)
+
+    assert code == 2 and "NOT-LANDABLE" in out
+    assert "non-fast-forward" in out and "is not an ancestor of 'feature'" in out
+    assert "made no fetch" in out and "fetches the tip and decides again" in out
+    assert remote_main(world) == world.base
+
+
+def test_check_answers_a_repo_without_a_known_tip_by_the_local_trunk_ref_alone(world, capsys):
+    feature(world, {"CLAUDE.md": "new rules\n"})
+    git(world.work, "checkout", "-q", "main")
+    commit(world.work, {"README.md": "the trunk moves locally\n"})
+    git(world.work, "checkout", "-q", "feature")
+
+    code, out, _ = _check(world, capsys)
+
+    assert code == 2 and "NOT-LANDABLE" in out and "non-fast-forward" in out
+    assert remote_main(world) == world.base
+
+
+def test_a_branch_tip_the_trunk_already_contains_is_nothing_to_land(world, capsys, monkeypatch):
+    feature(world, {"CLAUDE.md": "new rules\n"})
+    git(world.work, "checkout", "-q", "main")
+    git(world.work, "merge", "--ff-only", "-q", "feature")
+    commit(world.work, {"README.md": "the trunk moves on\n"})
+    git(world.work, "checkout", "-q", "feature")
+    calls = _spy_git(monkeypatch)
+
+    code, _, err = land(world, capsys, runner=Counting())
+
+    assert code == 2 and "nothing to land" in err
+    assert "non-fast-forward" not in err
+    assert "merge-tree" not in {args[0] for args in calls}
+    assert remote_main(world) == world.base
+    code, out, _ = _check(world, capsys)
+    assert code == 2 and "nothing to land" in out
+
+
+def test_a_branch_with_its_own_history_is_still_refused(world, capsys, monkeypatch):
+    git(world.work, "checkout", "-q", "--orphan", "feature")
+    commit(world.work, {"CLAUDE.md": "own history\n"}, "own history")
+    calls = _spy_git(monkeypatch)
+
+    code, _, err = land(world, capsys, runner=Counting())
+
+    assert code == 2 and "non-fast-forward" in err
+    assert "merge-tree" not in {args[0] for args in calls}
+    assert remote_main(world) == world.base
+
+
+# ── the descriptions follow the continuation ──
+
+
+def test_the_descriptions_no_longer_call_the_tool_fast_forward_only():
+    root = Path(land_branch.__file__).resolve().parents[1]
+    state = (root / "scripts" / "agentctl" / "state.py").read_text(encoding="utf-8")
+    assert "land-branch.py is fast-forward only" not in state
+    assert "land-branch.py merges the trunk into the branch" in state
+
+    hook = (root / "scripts" / "hook-resolution-reminder.py").read_text(encoding="utf-8")
+    assert "ref-only ff" not in hook
+    assert "push/fast-forward" not in hook
+    assert "DIRECT push / fast-forward" not in hook
+    assert "landing-discipline.md" in hook
+
+    leaf = (root / "memory-global" / "leaves" / "landing-discipline.md").read_text(encoding="utf-8")
+    assert "fast-forward land for a repo with no distinct reviewer" not in leaf
+    assert "refusing non-ff" not in leaf
+    assert "(rebase / PR)" not in leaf
+
+    row = next(line for line in (root / "scripts" / "README.md").read_text(encoding="utf-8")
+               .splitlines() if line.startswith("| [land-branch.py]"))
+    assert "fast-forward-only" not in row and "refuses non-fast-forward" not in row
+    assert "a trunk that moved is merged" in row
+
+
+def test_the_manual_names_the_three_refusals_that_remain():
+    section = README.read_text(encoding="utf-8").split("### Landed checks", 1)[1].split("\n## ", 1)[0]
+    squeezed = _squeezed(section)
+    assert "shares no commit with the trunk" in squeezed
+    assert "no reference would then hold" in squeezed
+    assert "nothing to land" in squeezed
+    assert "the local reference of the trunk" in squeezed
+    assert "fast-forward-only" not in squeezed
