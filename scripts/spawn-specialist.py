@@ -3999,7 +3999,7 @@ def _main(argv: list[str] | None, prompt_only: bool) -> "int | str":
         except Exception as exc:
             print(f"warning: norm handoff not written, spawning unlinked: {exc}", file=sys.stderr)
             handoff_record, child_linked, own_session, resumed_transcript = None, False, None, None
-            own_plan_dir = None
+            handoff_env_value, own_plan_dir = None, None
             add_dir_argv = head_add_dir_argv + grant_add_dir_argv
             add_dir_paths = _paths_from_add_dir_argv(add_dir_argv)
             prompt = brief(False)
