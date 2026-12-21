@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import copy
 import dataclasses
+import datetime as dt
 import hashlib
 import json
 from argparse import Namespace
@@ -258,6 +259,14 @@ def test_tr2_pass_needs_a_digest_and_records_without_prerequisite_pairs(env):
     d = env.record("topo:3-2", "pass")
     assert d.ok, d.detail
     assert env.status("3-2") == "current"
+
+
+def test_mixed_revise_does_not_promote_interface_notes_to_confirmed_gaps(env):
+    remarks = [f"note: {C4} already covered", f"blocking: {CONDITION_MARKERS[0]} wrong target"]
+    assert env.record("topo:3-1", "revise", concerns=remarks).ok
+    assert env.ledger_lines() == []
+    assert env.record("topo:3-1", "override", reviewer="fedor", note="resolved").ok
+    assert env.ledger_lines() == []
 
 
 def test_tr3_condition4_ledger_lines_and_whole_plan_records_untouched(env):
@@ -1326,7 +1335,7 @@ def test_tr28_no_recurring_block_on_an_unrelated_edit_after_a_fresh_override(env
 
 
 LEDGER_KEYS = ("ts", "session", "plan_path", "task_id", "unit", "dependency_stage",
-               "condition", "concern", "concern_sha256", "outcome")
+               "condition", "concern", "concern_sha256", "outcome", "effective")
 
 
 def _load_scan():
@@ -1345,8 +1354,9 @@ def _load_scan():
 
 def _ledger_line(session="s1", plan="/p.toml", unit="3-1", outcome="confirmed-gap", concern="gap") -> dict:
     return dict(zip(LEDGER_KEYS, (
-        "2026-10-01T00:00:00+00:00", session, plan, "t", unit, 1, "C4", concern,
-        _text_sha(concern), outcome)))
+        (dt.datetime.now(dt.timezone.utc) - dt.timedelta(hours=1)).isoformat(),
+        session, plan, "t", unit, 1, "C4", concern,
+        _text_sha(concern), outcome, "blocking")))
 
 
 def _threshold_config(tmp_path: Path, threshold: int) -> Path:
@@ -1365,7 +1375,7 @@ def test_tr9_condition4_gap_detector_counts_distinct_net_confirmed_pair_keys(mak
 
     def fires(lines: list[dict], threshold: int = 3) -> bool:
         write(lines)
-        result = scan._detect_condition4_gap_recurrence({}, [], config_path=_threshold_config(tmp_path, threshold))
+        result = scan._detect_condition4_gap_recurrence({"session_id": "s1"}, [], config_path=_threshold_config(tmp_path, threshold))
         assert result is None or result["detector"] == "condition4-gap-recurrence"
         return result is not None
 
@@ -1377,6 +1387,9 @@ def test_tr9_condition4_gap_detector_counts_distinct_net_confirmed_pair_keys(mak
     assert not fires([_ledger_line(unit=u) for u in ("3-1", "3-1", "3-1", "3-2", "3-2")])
     assert not fires([_ledger_line(concern=f"wording {i}") for i in range(3)])
     assert fires(three[:2], threshold=2)
+    assert not fires(three[:2] + [_ledger_line(session="other")])
+    assert not fires(three[:2] + [dict(three[2], effective="note")])
+    assert not fires(three[:2] + [{k: v for k, v in three[2].items() if k != "effective"}])
 
     # (b) literal keys, against the real writer
     env = make_env()
@@ -1388,14 +1401,17 @@ def test_tr9_condition4_gap_detector_counts_distinct_net_confirmed_pair_keys(mak
     for line in real:
         assert set(line) <= set(LEDGER_KEYS)
         assert set(LEDGER_KEYS) - {"dependency_stage"} <= set(line)
-    result = scan._detect_condition4_gap_recurrence({}, [], config_path=_threshold_config(tmp_path, 3))
+    result = scan._detect_condition4_gap_recurrence({"session_id": SID}, [], config_path=_threshold_config(tmp_path, 3))
     assert result is not None and result["measured"]["confirmed_pairs"] == 3
 
     # (c) wiring through the real telemetry entry point
     assert scan._detect_condition4_gap_recurrence in scan.TELEMETRY_DETECTORS
-    monkeypatch.setattr(scan.shell, "refresh_policy_ledger", lambda days, ledger_path=None: (True, ""))
+    monkeypatch.setattr(scan.shell, "refresh_policy_ledger", lambda days, ledger_path=None, until=None: (True, ""))
     policy = tmp_path / "policy.jsonl"
-    policy.write_text(json.dumps({"session_id": "x", "mtime": 1.0}) + "\n", encoding="utf-8")
+    now = dt.datetime.now(dt.timezone.utc)
+    scope = dict(first=_ledger_line()["ts"], since=(now - dt.timedelta(days=7)).isoformat(),
+                 until=now.isoformat())
+    policy.write_text(json.dumps({"session_id": "s1", "mtime": 1.0, "telemetry": scope}) + "\n")
     spawn = tmp_path / "spawn.jsonl"
     spawn.write_text("", encoding="utf-8")
 

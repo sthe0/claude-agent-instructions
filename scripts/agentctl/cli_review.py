@@ -433,9 +433,10 @@ def _condition4_ledger_rows(
             "concern": concern,
             "concern_sha256": hashlib.sha256(concern.encode("utf-8")).hexdigest(),
             "outcome": outcome,
+            "effective": gates.EFFECTIVE_BLOCKING,
         }
-        for concern in concerns
-        if concern.lstrip().startswith(marker)
+        for i, concern in enumerate(concerns)
+        if concern.lstrip().startswith(marker) and gates.concern_is_blocking(review, i)
     ]
 
 
