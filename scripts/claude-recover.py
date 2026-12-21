@@ -10,7 +10,7 @@ Usage:
     claude-recover.py snapshot [--force]       take a snapshot (writes only if it changed)
     claude-recover.py status [--check-fresh N] summary; with --check-fresh, exit 0 only if the
                                                last-ok stamp is <= N seconds old and the last
-                                               snapshot's sessionId set equals the live one
+                                               snapshot's session ids and launchers match the live ones
     claude-recover.py select [--any-boot]      print the snapshot a restore would use
     claude-recover.py [restore] [--dry-run] …  rebuild the pre-crash state (the default command)
 
@@ -28,7 +28,7 @@ State: $CLAUDE_RECOVER_STATE_DIR (default ~/.local/state/claude-recover):
 Restore runs one plan, built by build_plan() from the chosen snapshot, the live state and the
 disk level, through five phases in order: disk-pre, mounts, compose, disk-post, sessions. The
 first four call the machine-local hooks ~/.config/claude/recover.d/<NN>-*.sh; the last opens one
-tmux window per session with `claude --resume`. A dry run prints the plan and calls the hooks
+tmux window per session with the registered launcher or `claude --resume`. A dry run prints the plan and calls the hooks
 with RECOVER_DRY_RUN=1; nothing of Core's own is executed. Restore never starts a tmux server
 and never touches the unit that owns it. That is a property of the plan builder, which emits
 only `new-window -d` commands for the sessions phase (see session_command()), each followed by a
@@ -246,8 +246,8 @@ def read_argv(pid: int) -> list[str]:
     return [a.decode(errors="replace") for a in raw.split(b"\0") if a]
 
 
-def read_ppid(pid: int) -> int | None:
-    """Parent pid of a live process, or None when the process is gone."""
+def read_ppid(pid: int, proc_start: str | int | None = None) -> int | None:
+    """Parent pid, rejecting stale registry entries when the pid has been reused."""
     try:
         stat = (proc_root() / str(pid) / "stat").read_text()
     except OSError:
@@ -255,6 +255,9 @@ def read_ppid(pid: int) -> int | None:
     # comm may contain spaces and parentheses; the fields after the last ')' are fixed.
     fields = stat.rsplit(")", 1)[-1].split()
     try:
+        # /proc/PID/stat field 22, counted from field 3 (state).
+        if proc_start is not None and str(proc_start) != fields[19]:
+            return None
         return int(fields[1])
     except (IndexError, ValueError):
         return None
@@ -283,6 +286,8 @@ def strip_prompt(argv: list[str]) -> list[str]:
         if i == 0:
             kept.append(Path(arg).name)
             continue
+        if arg == "--":
+            break
         if skip_value_of is not None and not arg.startswith("-"):
             if skip_value_of == "keep" or (skip_value_of == "keep-many" and _looks_like_path(arg)):
                 kept.append(arg)
@@ -329,42 +334,118 @@ def load_session_files() -> list[dict]:
     return records
 
 
-def _top_key(item: tuple[dict, dict]) -> tuple[int, int]:
-    rec, pane = item
-    return (0 if rec["pid"] == pane["pane_pid"] else 1, rec["pid"])
+def _pane_chain(rec: dict, roots: dict[int, dict]) -> list[int]:
+    """Link the live process to an actual pane through shell and launcher parents."""
+    pid = rec["pid"]
+    chain = []
+    for _ in range(10):
+        if pid <= 1 or pid in chain:
+            break
+        parent = read_ppid(pid, None if chain else rec.get("procStart"))
+        if parent is None:
+            break
+        chain.append(pid)
+        if pid in roots:
+            return chain
+        pid = parent
+    return []
+
+
+_LAUNCHER = re.compile(r"claude-[A-Za-z0-9][A-Za-z0-9_.-]*")
+
+
+def _launcher_for(chain: list[int], env: dict[str, str], claude_args: list[str]) -> dict:
+    """Keep the outer launcher's explicit choices, not defaults it gave its child."""
+    directory = hooks_dir() / "launchers"
+    if not directory.is_dir():
+        return {}
+
+    def profile(name: str, args: list[str]) -> dict:
+        try:
+            options = _launcher_options(args)
+        except ValueError:
+            # Keep identifying this session, but fail closed when building the plan.
+            options = None
+        return {"launcher": name, "launcher_args": options}
+
+    # Start at the pane. A wrapper may call another launcher internally.
+    for pid in reversed(chain[1:]):
+        args = read_argv(pid)
+        if not args:
+            continue
+        executable = Path(args[0])
+        if executable.name.lstrip("-") in ("bash", "sh", "zsh") and args[1:2] == ["-c"]:
+            # With sh -c '...' name args..., $0 identifies the named shell function.
+            if len(args) > 3 and _LAUNCHER.fullmatch(args[3]) and (directory / args[3]).is_file():
+                return profile(args[3], claude_args)
+            continue
+        if len(args) > 1 and re.fullmatch(r"bash|sh|zsh|python[0-9.]*|node", executable.name):
+            executable = Path(args[1])
+        if executable.is_absolute() and _LAUNCHER.fullmatch(executable.name):
+            try:
+                registered = directory / executable.name
+                if executable == registered or executable.samefile(registered):
+                    return profile(executable.name, args)
+            except OSError:
+                continue
+    name = env.get("CLAUDE_RECOVER_LAUNCHER", "")
+    if _LAUNCHER.fullmatch(name) and (directory / name).is_file():
+        return profile(name, claude_args)
+    return {}
+
+
+def _top_key(item: tuple[dict, list[int]]) -> tuple[int, int]:
+    rec, chain = item
+    return len(chain), rec["pid"]
 
 
 def collect_sessions(panes: list[dict], records: list[dict]) -> list[dict]:
-    """The top claude of each tmux pane: pid == pane_pid or ppid == pane_pid, one per pane."""
-    by_pane: dict[str, list[tuple[dict, dict]]] = {}
+    """Keep the nearest interactive Claude in each pane, including wrapped launches."""
+    roots = {p["pane_pid"]: p for p in panes}
+    targets = {f"{p['session_name']}:{p['window_id']}.{p['pane_id']}": pid for pid, p in roots.items()}
+    claimed = set()
+    by_pane: dict[int, list[tuple[dict, list[int]]]] = {}
     for rec in records:
-        pid = rec["pid"]
-        ppid = read_ppid(pid)
-        if ppid is None or "claude" not in " ".join(read_argv(pid)):
+        if rec.get("kind") == "sdk":
             continue
-        for pane in panes:
-            if pid == pane["pane_pid"] or ppid == pane["pane_pid"]:
-                by_pane.setdefault(pane["pane_id"], []).append((rec, pane))
+        chain = _pane_chain(rec, roots)
+        if chain and "claude" in " ".join(read_argv(rec["pid"])):
+            by_pane.setdefault(chain[-1], []).append((rec, chain))
+        elif (rec.get("kind") == "interactive" and rec.get("procStart") and
+              isinstance(rec.get("tmux"), str) and rec["tmux"] in targets and
+              read_ppid(rec["pid"], rec["procStart"]) is not None):
+            # A registry label alone cannot bind a session. It can expose a missing
+            # process link, so a partial snapshot must not supersede a complete one.
+            claimed.add(rec["tmux"])
+    missing = sorted(t for t in claimed if targets[t] not in by_pane)
+    if missing:
+        raise TmuxError(f"unresolved live Claude pane(s): {', '.join(missing)}")
     sessions = []
-    for items in by_pane.values():
+    # tmux lists panes in display order. Window ids are creation ids, not indices.
+    for root, pane in roots.items():
+        items = by_pane.get(root)
+        if not items:
+            continue
         chosen = [min(items, key=_top_key)]
-        for rec, pane in chosen:
+        for rec, chain in chosen:
             pid = rec["pid"]
             cwd = rec.get("cwd") or pane["pane_current_path"]
             cdir = Path(rec["_config_dir"])
+            env = read_environ(pid)
+            argv = read_argv(pid)
             sessions.append({
                 "sessionId": rec["sessionId"],
                 "pid": pid,
                 "cwd": cwd,
                 "config_dir": str(cdir),
                 "pane": pane,
-                "env": whitelist_env(read_environ(pid)),
-                "argv": strip_prompt(read_argv(pid)),
+                "env": whitelist_env(env),
+                **_launcher_for(chain, env, argv),
+                "argv": strip_prompt(argv),
                 "status": rec.get("status"),
                 "waitingFor": rec.get("waitingFor"),
                 "transcript": transcript_path(cdir, cwd, rec["sessionId"]),
             })
-    sessions.sort(key=lambda s: (s["pane"]["session_name"], s["pane"]["window_id"], s["pane"]["pane_id"]))
     return sessions
 
 
@@ -667,10 +748,44 @@ def decide_mounts(snap_mounts: list[dict], mounted: set[str], level: str, essent
     return out
 
 
+def _launcher_options(argv: list[str]) -> list[str]:
+    """Replay only the model and effort. The launcher rebuilds settings and credentials."""
+    opts = {}
+    for i, arg in enumerate(argv):
+        if arg == "--":
+            break
+        flag, eq, value = arg.partition("=")
+        if flag not in ("--model", "--effort"):
+            continue
+        if not eq:
+            value = argv[i + 1] if i + 1 < len(argv) else ""
+        if not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._:/@+-]*(?:\[1m\])?", value):
+            raise ValueError(f"invalid {flag} in launcher arguments")
+        opts[flag] = value
+    return [arg for pair in opts.items() for arg in pair]
+
+
+def _resume_launcher(sess: dict, default: str) -> tuple[str, list[str]]:
+    if "launcher" not in sess:
+        return default, []
+    launcher = sess["launcher"]
+    if not isinstance(launcher, str) or not _LAUNCHER.fullmatch(launcher):
+        raise ValueError("invalid launcher name")
+    path = hooks_dir() / "launchers" / launcher
+    if not path.is_file() or not os.access(path, os.X_OK):
+        raise ValueError(f"launcher unavailable: {path}")
+    args = sess.get("launcher_args")
+    if (not isinstance(args, list) or not all(isinstance(a, str) for a in args)
+            or _launcher_options(args) != args):
+        raise ValueError("invalid launcher arguments")
+    return str(path), args
+
+
 def session_command(sess: dict, name: str, prompt: str | None, config: dict) -> list[str]:
     env = sess.get("env") or {}
     assigns = [f"{k}={shlex.quote(env[k])}" for k in ENV_WHITELIST if k in env]
-    claude = [config["claude_bin"], "--resume", sess["sessionId"]] + ([prompt] if prompt else [])
+    binary, options = _resume_launcher(sess, config["claude_bin"])
+    claude = [binary, "--resume", sess["sessionId"], *options] + ([prompt] if prompt else [])
     inner = " ".join(["env", *assigns, *(shlex.quote(a) for a in claude)])
     shell = f"{inner}; echo EXITED; sleep 3600"
     return [config["tmux_bin"], "new-window", "-d", "-t", f"{config['tmux_session']}:",
@@ -698,6 +813,7 @@ def decide_sessions(snap_sessions: list[dict], alive: set[str], mounts: list[dic
         name = (sess.get("pane") or {}).get("window_name") or sid[:8]
         prompt = None
         detail = ""
+        command = []
         transcript = sess.get("transcript")
         if sid in alive:
             action, detail = "skip-alive", "the session is running"
@@ -709,9 +825,14 @@ def decide_sessions(snap_sessions: list[dict], alive: set[str], mounts: list[dic
             if config["mode"] == "continue" and sess.get("status") == "busy":
                 prompt = config["continue_prompt"]
             action = "resume" if prompt else "reopen"
+            try:
+                command = session_command(sess, name, prompt, config)
+            except ValueError as exc:
+                # Do not silently resume against another account or mark this boot complete.
+                action, detail, prompt = "skip-launcher", str(exc), None
+        status = "planned" if action in OPEN_ACTIONS else "skipped"
         entry = {"session_id": sid, "cwd": cwd, "name": name, "action": action,
-                 "command": session_command(sess, name, prompt, config) if action in OPEN_ACTIONS else [],
-                 "status": "planned" if action in OPEN_ACTIONS else "skipped",
+                 "command": command, "status": "failed" if action == "skip-launcher" else status,
                  "with_prompt": prompt is not None}
         if detail:
             entry["detail"] = detail
@@ -774,7 +895,7 @@ def alive_session_ids(wanted: set[str]) -> set[str]:
         if isinstance(started, (int, float)) and btime and started / 1000 < btime - 5:
             continue
         pid = rec["pid"]
-        if read_ppid(pid) is not None and "claude" in " ".join(read_argv(pid)):
+        if read_ppid(pid, rec.get("procStart")) is not None and "claude" in " ".join(read_argv(pid)):
             alive.add(rec["sessionId"])
     try:
         pane_pids = {p["pane_pid"] for p in list_panes()}
@@ -1239,7 +1360,8 @@ def cmd_status(args: argparse.Namespace) -> int:
     except (OSError, ValueError) as exc:
         return _fail(f"latest snapshot {snaps[-1].name} is unreadable: {exc}")
     try:
-        live_ids = {s["sessionId"] for s in live_sessions()}
+        live = live_sessions()
+        live_ids = {s["sessionId"] for s in live}
     except TmuxError as exc:
         return _fail(str(exc))
     snap_ids = {s["sessionId"] for s in latest["sessions"]} if latest else set()
@@ -1262,6 +1384,14 @@ def cmd_status(args: argparse.Namespace) -> int:
         return _fail("snapshot is empty while sessions are live")
     if snap_ids != live_ids:
         return _fail(f"sessionId sets differ: snapshot-only {sorted(snap_ids - live_ids)}, live-only {sorted(live_ids - snap_ids)}")
+    current = {row["sessionId"]: row for row in live}
+    for row in latest["sessions"]:
+        sid = row["sessionId"]
+        try:
+            if _resume_launcher(row, "claude") != _resume_launcher(current[sid], "claude"):
+                return _fail(f"launcher or options changed for {sid}")
+        except ValueError as exc:
+            return _fail(f"{sid}: {exc}")
     return 0
 
 
