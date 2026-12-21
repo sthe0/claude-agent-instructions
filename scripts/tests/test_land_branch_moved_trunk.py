@@ -131,6 +131,33 @@ def test_a_trunk_that_moves_after_the_fetch_ends_the_start_and_the_next_start_me
     assert gate.load_record(gate.git_common_dir(world.work), landed)["base_sha"] == moved_tip
 
 
+def test_a_failed_fetch_of_the_tip_is_refused_by_its_own_reason(world, capsys, monkeypatch):
+    """A fetch of the tip that fails is not a trunk that moved, even when the next fetch
+    would succeed: the landing says what failed, makes no second fetch, runs no gate and
+    pushes nothing, as before the continuation."""
+    sha = feature(world, {"CLAUDE.md": "new rules\n"})
+    tip = remote_main(world)
+    calls = []
+    real = gate.fetch_remote_tip
+
+    def fails_once(repo, remote, trunk):
+        calls.append(trunk)
+        if len(calls) == 1:
+            raise gate.GateError("git fetch failed: Could not resolve host: github.com")
+        return real(repo, remote, trunk)
+
+    monkeypatch.setattr(gate, "fetch_remote_tip", fails_once)
+    runner = Counting(stub_runner())
+
+    code, out, err = land(world, capsys, runner=runner)
+
+    assert code == 2
+    assert "NOT-LANDABLE: cannot fetch the remote tip: git fetch failed: Could not resolve host" in err
+    assert f"[land-branch] {land_branch.MOVED_TRUNK}" not in err
+    assert calls == ["main"] and runner.calls == 0
+    assert remote_main(world) == tip and git(world.work, "rev-parse", "feature") == sha
+
+
 def test_a_continued_landing_is_recorded_with_the_pushed_merge_as_head_and_the_fetched_tip_as_base(
     world, capsys, monkeypatch,
 ):
@@ -460,6 +487,12 @@ def test_check_prints_the_commands_of_the_merge_it_names(world, capsys):
     assert f"git push origin {merge}:main" in out
     assert f"git branch -f main {merge}" in out
     assert "git push origin feature:main" not in out
+
+    code, out, _ = _check(world, capsys, "--remote-only")
+
+    assert code == 0
+    assert f"git push origin {merge}:main" in out
+    assert "git branch -f main" not in out
 
 
 def test_check_says_no_fetch_was_made_on_the_refusal_it_decides_by_the_known_tip(

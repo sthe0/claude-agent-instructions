@@ -79,8 +79,10 @@ to opt out (e.g. a release branch cut from the landed tip must outlive it).
       --keep-branch skips ALL deletion steps (remote branch, worktree, local
       branch).
       Exit 0 on full success, 2 if refused (not landable), 3 if a
-      landing-critical git command failed partway (state is reported so it can
-      be finished manually).
+      landing-critical git command failed partway, or if the local trunk ref
+      moved, while the landing ran, to a commit the pushed one does not
+      contain: that ref is left where it is and a warning names the commit it
+      holds (state is reported so it can be finished manually).
 
       --session SID --stage N (stage repeatable; both or neither, else exit 2
       before any push) records the landing for the agentctl landed check of
@@ -728,8 +730,10 @@ def _move_local_trunk(repo_root, trunk, sha) -> tuple[bool, str]:
     The ref is read again here, right before the move: it may have changed while the
     gates ran, and it is moved only from a commit the pushed commit contains, so a
     local commit made on the trunk during the landing stays where a reference holds
-    it. `git branch -f` stays the moving command because git refuses a branch that a
-    working tree has checked out; `git update-ref` would move it under that tree."""
+    it. A ref that cannot be read is not checked: the move is attempted and git decides.
+    `git branch -f` stays the moving command so that a trunk checked out in a working
+    tree is still refused (see --remote-only); `git update-ref` would move it under
+    that tree."""
     held = _rev_parse(repo_root, trunk)
     if held is not None and not _is_ancestor(repo_root, held, sha):
         return False, (
@@ -784,7 +788,8 @@ def _do_land(repo_root, assessment: Assessment, smoke_timeout=gate.DEFAULT_TIMEO
             repo_root, assessment, remote_tip, smoke_timeout, smoke_waiver, runner, smoke_model
         )
     if refusal is not None:
-        if _trunk_moved_since(repo_root, assessment, remote_tip):
+        # A failed fetch has no tip to compare: it is refused by its own reason below.
+        if remote_tip is not None and _trunk_moved_since(repo_root, assessment, remote_tip):
             return _stopped_by_moved_trunk(assessment, remote_tip)
         if merged_line:
             refusal = (
