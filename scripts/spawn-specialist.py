@@ -22,6 +22,7 @@ Use --dry-run to print the assembled prompt and command without spawning.
 from __future__ import annotations
 
 import argparse
+from contextvars import ContextVar
 import atexit
 import datetime as dt
 import fnmatch
@@ -679,7 +680,14 @@ def composed_system_prompt_text(skill: Path) -> str:
     return text if shared is None else text + "\n\n---\n\n" + shared.read_text(encoding="utf-8")
 
 
+_INSPECTING = ContextVar("inspecting_handoff", default=False)
+
+
 def log_cost_entry(entry: dict) -> None:
+    if _INSPECTING.get():
+        if entry.get("event") == "refused" and re.fullmatch(r"[a-z0-9-]+", entry.get("reason", "")):
+            print(f"handoff-refusal: {entry['reason']}", file=sys.stderr)
+        return
     COST_LOG.parent.mkdir(parents=True, exist_ok=True)
     with COST_LOG.open("a", encoding="utf-8") as f:
         f.write(json.dumps(entry, ensure_ascii=False) + "\n")
@@ -1362,6 +1370,8 @@ def build_parser() -> argparse.ArgumentParser:
         "else claude. `opencode` spawns an `opencode run` child and is refused with a named reason, "
         "never replaced by a Claude child, when a precondition is missing.",
     )
+    p.add_argument("--handoff-preview", action="store_true",
+                   help="inspect the stage as JSON without creating files or starting a child")
     p.add_argument("--dry-run", action="store_true", help="print the prompt and the command that would run, then exit")
     return p
 
@@ -3525,6 +3535,17 @@ def assembled_prompt(argv: list[str]) -> str:
 
 def _main(argv: list[str] | None, prompt_only: bool) -> "int | str":
     args = build_parser().parse_args(argv)
+    if not args.handoff_preview:
+        return _launch(args, prompt_only)
+    args.dry_run = True
+    token = _INSPECTING.set(True)
+    try:
+        return _launch(args, prompt_only)
+    finally:
+        _INSPECTING.reset(token)
+
+
+def _launch(args, prompt_only: bool) -> "int | str":
 
     bound_host = os.environ.get("AGENTCTL_RUNTIME_HOST")
     if bound_host == "cursor":
@@ -3813,9 +3834,11 @@ def _main(argv: list[str] | None, prompt_only: bool) -> "int | str":
         from agentctl import cli as agentctl_cli
 
         try:
-            evidence_dir = load_or_create_evidence_dir(
-                args.session, args.stage_index, args.kind
-            )
+            if args.handoff_preview:
+                if args.kind == "developer":
+                    evidence_dir = str(agentctl_cli.evidence_dir_for(args.session, args.stage_index))
+            else:
+                evidence_dir = load_or_create_evidence_dir(args.session, args.stage_index, args.kind)
         except agentctl_cli.EvidenceDirError as exc:
             print(f"error: {exc}", file=sys.stderr)
             log_refused("evidence-dir-refused", {"kind": args.kind, "stage_index": args.stage_index})
@@ -3912,6 +3935,14 @@ def _main(argv: list[str] | None, prompt_only: bool) -> "int | str":
             topo_bundle += "\n\n" + check_scripts_brief_section(topo_check_scripts)
     push_rules = push_allow_rules(linked, args.stage_index, args.kind)
 
+    checkpoint = None
+    resume_note = ""
+    if resumed_state is not None and (args.handoff_preview or os.getenv("AGENTCTL_DISPATCH_PREFLIGHT") != "0"):
+        from agentctl import handoff
+        checkpoint = handoff.checkpoint(resumed_state, handoff_record, _session_plan(resumed_state))
+        if os.getenv("AGENTCTL_DISPATCH_PREFLIGHT") not in ("0", "report"):
+            resume_note = handoff.checkpoint_text(checkpoint)
+
     def brief(own_contour: bool) -> str:
         return assemble_prompt(
             args,
@@ -3927,7 +3958,7 @@ def _main(argv: list[str] | None, prompt_only: bool) -> "int | str":
             own_contour=own_contour,
             own_plan=own_plan_path(own_session) if own_contour else None,
             push_rules=push_rules,
-        )
+        ) + (resume_note if own_contour else "")
 
     try:
         prompt = brief(child_linked)
@@ -4056,6 +4087,32 @@ def _main(argv: list[str] | None, prompt_only: bool) -> "int | str":
             },
         )
         return 5
+
+    if args.handoff_preview:
+        from agentctl import handoff
+        from agentctl.store import FileStateStore
+        if engine_grants is None:
+            print("error: cannot bind the stage, executor and grant set", file=sys.stderr)
+            return 2
+        parent = FileStateStore(args.state_root).load(args.session)
+        try:
+            active = parent.stage(args.stage_index) if parent else None
+        except KeyError:
+            active = None
+        if not active or active.spawn_kind() != args.kind:
+            return 2
+        report = handoff.materialized(
+            args, stage=active, model=model, workdir=workdir,
+            permission_mode=permission_mode, settings=child_settings, add_dirs=add_dir_paths,
+            linked=child_linked, resumed=resumed is not None,
+            prompt_chars=len(prompt), ceiling_chars=ceiling_chars, under_opencode=under_opencode)
+        if own_plan_dir and not resumed:
+            report["add_dirs"] = ["<new child plan>" if p == str(own_plan_dir) else p
+                                  for p in report["add_dirs"]]
+        report["checkpoint"] = checkpoint
+        report["setting_sources"] = setting_sources
+        print(json.dumps(report, sort_keys=True))
+        return 0
 
     resource_grant_hook = child_linked and resource_grant_hook_enabled(constants=constants)
     if resource_grant_hook and not under_opencode:

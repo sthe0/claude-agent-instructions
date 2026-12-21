@@ -175,6 +175,8 @@ def project(state, *, rows=None, now=None, tier=None, model=None, check_minutes=
                       and floor <= effort.row_written_at(r) < now), key=effort.row_written_at)
     tier = tier or (effort._stage_tier(stage) if stage else effort._REVIEW_TIER)
     kind = (stage.spawn_kind() or "in-thread") if stage else "thinker"
+    if kind == "developer" and tier == "small" and state.runtime_host != "cursor":
+        tier = "medium"
     action = _estimate(history, state, stage, kind, tier, model, thr)
     review = None
     if stage and stage.needs_control() and gates.code_review_active(state):

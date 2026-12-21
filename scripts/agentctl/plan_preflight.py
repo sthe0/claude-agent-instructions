@@ -13,7 +13,7 @@ import shutil
 import subprocess
 from pathlib import Path
 
-from . import controls, gates, plan
+from . import controls, gates, handoff, plan
 from .state import SessionState, WeightClass
 
 
@@ -134,7 +134,26 @@ def inspect_candidate(store, state, doc, target, digest):
     venue = SessionState(session_id=state.session_id, task_id=state.task_id, repo_root=meta.repo_root,
                          delivery_worktree=meta.delivery_worktree)
     outputs = {name: s.index for s in doc.stages for name in (s.output_artifacts or ())}
+    mode = os.getenv("AGENTCTL_DISPATCH_PREFLIGHT")
+    inspect = mode != "0" and any(s.is_spawn() for s in doc.stages)
+    protected = handoff.protected_paths(meta.repo_root, meta.delivery_worktree) if inspect else None
+    entries = (plan.materialized_grant_entries(doc)
+               if inspect and any(s.branch and s.is_spawn() for s in doc.stages) else {})
+    if mode != "0" and state.parent_link:
+        scope = handoff.scope(state, doc, state.parent_link)
+        if scope and scope["reasons"]:
+            report["child_scope"] = scope
+            report["warnings"].append("check child self-approval before review: " + ", ".join(scope["reasons"]))
     for stage in doc.stages:
+        if stage.is_spawn() and inspect:
+            info = handoff.requirements(
+                stage, venue.resolve_check_venue("delivery"), coverage=stage.grants,
+                dropped=entries.get(str(stage.index), {}).get("dropped", ()),
+                protected=protected, planning=True)
+            # Already approved legacy plans can still require review.
+            level = "warnings" if accepted or mode == "report" else "blockers"
+            report[level].extend(f"stage {stage.index} {b}" for b in info["blockers"])
+            report["warnings"].extend(f"stage {stage.index} {w}" for w in info["warnings"])
         c = stage.criterion
         if not plan.runs_verify_command(c):
             continue

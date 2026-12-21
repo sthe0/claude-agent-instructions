@@ -115,6 +115,8 @@ Before settling on an approach, estimate cost and resources for **each candidate
 
 Savings that come from **skipping tests, docs, boundary error handling, or rollback paths are not real savings** — that's regression dressed up as optimization. Count those as cost the cheap option pays later, not cost it avoids.
 
+For a permission-sensitive handoff or a retry inspect `dispatch --preflight` with the proposed launch options. Separate privileged edits from the child assignment. Have an independent reviewer return the verdict to the authorized writer. Preserve the same approved stage and verified checkpoints on a continuation.
+
 Before spending another launch, inspect the [effort forecast](../../../docs/operations/coordination-pilot.md). Include review, checks, one correction, branch refresh and running jobs. Early signals prompt a coordinator check. Only actual gates require a decision.
 
 **First-time platform integration** (graph / orchestrator / CI / deploy / container runtime): estimate the **runtime-debug tail separately and large** — environment-specific failures surface only in real runs, with slow iterations (image builds, graph stages), and usually dominate the coding effort, which is a small fraction. And when an approach minimizes blast radius by importing from a neighbouring module or by "not touching" a large shared file, check it against the team's code-review norms (DRY, coupling, no cross-module private imports) **before** finalizing — an architecture reviewers reject gets reversed in review, and the rework exceeds the blast radius saved.

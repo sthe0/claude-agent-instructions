@@ -257,6 +257,9 @@ def build_argv(
     *,
     budget: str = "medium",
     complexity: str = "medium",
+    model: str | None = None,
+    handoff_preview: bool = False,
+    inspect_root: Path | None = None,
     effort: str = "medium",
     dry_run: bool = False,
     continue_worktree: str | None = None,
@@ -283,8 +286,8 @@ def build_argv(
         _CRITERION_FLAG.get(stage.criterion.criterion_type, "measurable"),
         "--budget",
         budget,
-        "--complexity",
-        complexity,
+        "--model" if model else "--complexity",
+        model or complexity,
         "--effort",
         effort,
     ]
@@ -312,8 +315,12 @@ def build_argv(
         argv.extend(["--project-settings", project_settings])
     for exempt in guard_exempt_paths or ():
         argv.extend(["--guard-exempt", exempt])
-    if dry_run:
+    if dry_run or handoff_preview:
         argv.append("--dry-run")
+    if handoff_preview:
+        argv.append("--handoff-preview")
+        if inspect_root is not None:
+            argv.extend(["--state-root", str(inspect_root)])
     return argv
 
 
@@ -357,6 +364,9 @@ def dispatch_stage(
     runner: Runner | None = None,
     budget: str = "medium",
     complexity: str = "medium",
+    model: str | None = None,
+    handoff_preview: bool = False,
+    inspect_root: Path | None = None,
     effort: str = "medium",
     dry_run: bool = False,
     continue_worktree: str | None = None,
@@ -381,6 +391,7 @@ def dispatch_stage(
         argv = build_argv(
             stage, plan_path, budget=budget, complexity=complexity, effort=effort,
             dry_run=dry_run, continue_worktree=continue_worktree,
+            model=model, handoff_preview=handoff_preview, inspect_root=inspect_root,
             constraints=norm_constraints, done_criterion=norm_done_criterion,
             runtime_host=runtime_host, project_settings=project_settings,
             session_id=session_id,
