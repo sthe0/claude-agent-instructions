@@ -3218,8 +3218,9 @@ class SessionState:
         ancestor", patch equivalence: no merge commit in `<ref>..<delivered>`
         (git cherry skips merges, so they fail closed) and `git cherry <ref>
         <delivered>` printing no `+` line — the rebase landing
-        (land-branch.py is fast-forward only, so a moved trunk forces a
-        rebase beforehand). When cherry reports a `+` line, or the range has a
+        (land-branch.py merges the trunk into the branch when the
+        trunk moved, so a landing needs no rebase beforehand). When
+        cherry reports a `+` line, or the range has a
         merge, a squash test runs: the patch-id of the combined diff
         `delivered_base..delivered_head` must equal the patch-id of some
         non-merge commit in `delivered_base..<ref>` (the frozen base, so the
