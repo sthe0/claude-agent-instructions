@@ -79,7 +79,9 @@ def _decide_call(event: str, data: dict, rows: list[oe.Row], plugin: frozenset[s
         oe.append_transcript(transcript, oe.transcript_records(event, {**data, "cwd": directory},
                                                                 payload["session_id"], plugin=plugin,
                                                                 servers=servers))
-    decision = oe.run_rows(oe.rows_for(rows, payload["hook_event_name"], payload.get("tool_name")), payload)
+    matched = oe.rows_for(rows, payload["hook_event_name"], payload.get("tool_name"))
+    decision = oe.run_rows(matched, payload)
+    decision.rows = [os.path.basename(row.script) for row in matched]
     if decision.deny and event == "tool.execute.before" and transcript is not None:
         oe.redact_transcript_call(transcript, data.get("id"))
     if event == "experimental.idle" and not decision.deny and transcript is not None:
@@ -109,7 +111,7 @@ def _decide(event: str, data: dict, rows: list[oe.Row], plugin: frozenset[str], 
 
 def _output(decision: oe.Decision, digest: str | None) -> dict:
     return {"decision": "deny" if decision.deny else "allow", "reason": decision.reason,
-            "script": decision.script, "context": decision.context, "digest": digest}
+            "script": decision.script, "context": decision.context, "digest": digest, "rows": decision.rows}
 
 
 def bridge_event(name: str, data: dict, roots: list[Path], *, environ=None) -> dict:

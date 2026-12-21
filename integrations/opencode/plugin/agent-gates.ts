@@ -437,7 +437,7 @@ function install(ctx, failures) {
       const reason = answer.failed ? refused("gate-setup", answer.failed) : answer.reason || refused("gate-setup", "the gate bridge answered no decision");
       // The full reason is recorded verbatim: a denial naming a child's own config path (E6's write-scope
       // refusal) must stay whole for a reader to match it against that exact path, not a 200-char prefix of it.
-      log({ at: "refusal", mechanism: "PreToolUse", id: input.id, tool, script: answer.script || "bridge", detail: String(reason) });
+      log({ at: "refusal", mechanism: "PreToolUse", id: input.id, tool, script: answer.script || "bridge", detail: String(reason), rows: answer.rows || [] });
       greps.delete(input.id);
       turnDown(input, reason);
       return;
@@ -447,7 +447,7 @@ function install(ctx, failures) {
     // afterwards, so this entry pairs with an unchanged target as often as a changed one. Logged for every tool,
     // not only the editor ids: a plugin-registered editor-shaped tool is gated here too, and without this entry
     // its allowed write cannot be told apart from a write that never met the gate.
-    log({ at: "allow", mechanism: "PreToolUse", id: input.id, tool });
+    log({ at: "allow", mechanism: "PreToolUse", id: input.id, tool, rows: answer.rows || [] });
     if (tool === "shell" && typeof input.input?.command === "string") {
       input.input.command = `export AGENTCTL_HARNESS_SESSION_ID=${quote(input.sessionID)}; ${input.input.command}`;
     }

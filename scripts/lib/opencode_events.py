@@ -1125,6 +1125,10 @@ class Decision:
     script: str = ""
     context: list[str] = field(default_factory=list)
     cls: str = ""
+    # The basenames of the rows loaded and matched for this call (rule 8, stage 21): set by the caller
+    # after `run_rows` returns, from the same matched list it ran, never recomputed from `combine()`'s
+    # own dropped fields -- so a property reading this needs no further observation than the record.
+    rows: list[str] = field(default_factory=list)
 
 
 def refusal(cls: str, detail: str) -> Decision:
