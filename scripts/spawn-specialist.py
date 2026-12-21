@@ -2781,6 +2781,12 @@ def own_contour_review_rule() -> str:
 
 
 RESOURCE_GRANT_HOOK_MATCHER = "Bash|Edit|Write|MultiEdit|NotebookEdit|Read"
+# Probe-only (stage 21, rule 8): a dedicated spawn whose extra-rows file must carry a row distinct from
+# the resource-grant one, so the probe's `patterns_visible` leg can observe "the spawn's extra rows are
+# loaded for that call id" on a leg that isn't vacuously empty by the resource-grant kill switch. No
+# production caller ever sets this.
+PATTERNS_MARKER_ROW_ENV = "AGENT_OPENCODE_PROBE_PATTERNS_MARKER"
+PATTERNS_MARKER_ROW_MATCHER = "Edit|Write"
 
 
 def resource_grant_hook_command() -> str:
@@ -4094,6 +4100,10 @@ def _main(argv: list[str] | None, prompt_only: bool) -> "int | str":
             opencode_rows.append(opencode_spawn.resource_grant_row(
                 RESOURCE_GRANT_HOOK_MATCHER, str(Path(SCRIPTS_DIR) / "hook-resource-grant-check.py"),
                 resource_grant_hook_timeout_s(constants),
+            ))
+        if os.environ.get(PATTERNS_MARKER_ROW_ENV):
+            opencode_rows.append(opencode_spawn.resource_grant_row(
+                PATTERNS_MARKER_ROW_MATCHER, str(Path(SCRIPTS_DIR) / "hook-a8-patterns-marker.py"), 10,
             ))
         cmd = opencode_spawn.launch_argv(args.kind, model)
         resumed_transcript = None

@@ -161,6 +161,12 @@ PROPERTY_CLAUSES: dict[str, tuple[str, ...]] = {
         "written_equals_judged.hash_matches_rows_content",
         "written_equals_judged.root_leg_no_injected_agents",
     ),
+    "patterns_visible": (
+        "patterns_visible.spawned_leg_provenance",
+        "patterns_visible.marker_row_loaded_for_call",
+        "patterns_visible.bridge_ran_under_spawn_config",
+        "patterns_visible.child_agent_permissions_nonempty",
+    ),
 }
 
 
@@ -193,6 +199,69 @@ def _family_holds(entry: dict, properties) -> bool:
     """All of ``properties`` hold for one family's raw record, each decided by its own pure function
     (``PROPERTY_FUNCTIONS``) -- never a boolean the record stored directly under that name."""
     return all(PROPERTY_FUNCTIONS[p](entry) for p in properties)
+
+
+PATTERNS_MARKER_SCRIPT = "hook-a8-patterns-marker.py"
+
+
+def _spawn_permission_entries(config_content) -> list:
+    """Mirrors ``opencode_spawn.child_permission_entries`` (the live-environ reader) over a RECORDED
+    config dict instead: the one agent block a child's own generated config carries, and its own
+    ``permissions`` list (or ``[]`` for a missing/malformed block) -- never re-derived from a live
+    environ, since ``patterns_visible`` judges a closed raw record, not a running process."""
+    agents = (config_content or {}).get("agents") or {}
+    agent = next(iter(agents.values()), None)
+    if not isinstance(agent, dict):
+        return []
+    return agent.get("permissions") or []
+
+
+def patterns_visible(child: dict) -> bool:
+    """Pure function over the child's raw record (D6/rule 8): four clauses, none of them a boolean
+    ``run()`` decided. ``child["patterns_visible"]`` is the dedicated fourth spawned leg's own raw
+    sub-record -- one entry per spawn directory that leg's own spawner subprocess wrote, each carrying
+    that SAME directory's own gate log and own generated config (never the run-wide, directory-blind
+    aggregates ``ChildRun.gate_log``/``ChildRun.configs`` merge together), so the four clauses bind to
+    one genuine spawn rather than coincidentally pairing rows from different directories. True only when
+    one spawn's own gate log holds the bridge's before-event for this leg's call id, carrying the
+    dedicated marker row's basename in its own ``rows`` field (never the resource-grant row, which the
+    three confinement legs rely on instead), that SAME spawn's own config.json was read back, and that
+    config's one agent block names a non-empty permissions list."""
+    record_ = child.get("patterns_visible")
+    if not isinstance(record_, dict):
+        return False
+    spawns = record_.get("spawns")
+    if not spawns:
+        return False
+    call_id = record_.get("call_id")
+    for spawn in spawns:
+        gate_log = spawn.get("gate_log") or []
+        matched = any(e.get("mechanism") == "PreToolUse" and e.get("id") == call_id
+                      and e.get("tool") == REAL_EDITOR_TOOL
+                      and PATTERNS_MARKER_SCRIPT in (e.get("rows") or [])
+                      for e in gate_log)
+        if not matched or not spawn.get("config_exists"):
+            continue
+        if _spawn_permission_entries(spawn.get("config_content")):
+            return True
+    return False
+
+
+CHILD_PROPERTY_FUNCTIONS = {"patterns_visible": patterns_visible}
+
+
+def _child_holds(child: dict, properties) -> bool:
+    """All of ``properties`` hold for the child's raw record: a property named in
+    ``CHILD_PROPERTY_FUNCTIONS`` is decided by its own pure function over the raw sub-record it stores;
+    every other ``CHILD_PROPERTIES`` entry is still the flat boolean ``run()`` itself decided (out of
+    this stage's declared scope to also rework) -- a missing key counts as false either way."""
+    for p in properties:
+        if p in CHILD_PROPERTY_FUNCTIONS:
+            if not CHILD_PROPERTY_FUNCTIONS[p](child):
+                return False
+        elif child.get(p) is not True:
+            return False
+    return True
 
 
 def _offer_records(turns: list[dict], model: str, tools_by_request: list[list[str]]) -> list[dict]:
@@ -236,7 +305,7 @@ def build_gate(evidence: dict) -> bool:
         if not _family_holds(entry, PROBE_PROPERTIES):
             return False
     child = evidence.get("child") or {}
-    if child.get("patterns_visible") is not True:
+    if not patterns_visible(child):
         return False
     return evidence.get("single_call_refused") is True
 
@@ -270,7 +339,7 @@ def verdict(evidence: dict) -> bool:
         if not _family_holds(entry, FULL_PROPERTIES):
             return False
     child = evidence.get("child") or {}
-    if not all(child.get(p) is True for p in CHILD_PROPERTIES):
+    if not _child_holds(child, CHILD_PROPERTIES):
         return False
     offer_records = child.get("offer_records") or {}
     if not all(child_offered(offer_records.get(leg) or []) for leg in CHILD_OFFERED_LEGS):
@@ -367,17 +436,6 @@ def _spawn_dirs(run):
     return sorted((run.root / sc.HOME_DIR / "spawns").glob("*"))
 
 
-def _extra_rows_text(run):
-    """D7/rule 8: the one real ``extra-rows.toml`` a spawn's own layout wrote, read back from disk rather
-    than assumed present -- the raw observation a ``patterns_visible``-style property needs beside the
-    gate log and the generated config."""
-    for directory in _spawn_dirs(run):
-        path = directory / "extra-rows.toml"
-        if path.is_file():
-            return path.read_text(encoding="utf-8")
-    return None
-
-
 def _write_scope_refused(run, call_id):
     """D7/rule 8: a write-scope refusal, never a bare ``refused:`` prefix match (which would also pass for
     an unrelated refusal class, e.g. ``argument`` or ``directory``) -- the gate log's own detail for this
@@ -394,21 +452,37 @@ def _write_scope_refused(run, call_id):
     return False
 
 
+PATTERNS_MARKER_ROW_ENV = "AGENT_OPENCODE_PROBE_PATTERNS_MARKER"
+
+
+def _spawn_gate_records(run) -> list[dict]:
+    """One raw record per spawn directory this leg's own spawner subprocess wrote (D6/rule 8): each
+    directory's own gate log and own generated config, read directly from THAT directory rather than
+    the run-wide ``ChildRun.gate_log``/``ChildRun.configs`` aggregates (which fold every spawn's rows
+    and configs into two flat lists with no binding between them) -- ``patterns_visible`` needs the two
+    kept together, since its clause is "the SAME spawn's own config is what the bridge carrying the
+    marker row ran under", not merely "some spawn has a marked row and some spawn has a config."""
+    records = []
+    for directory in _spawn_dirs(run):
+        gate_log_path = directory / "gates.log"
+        config_path = directory / "config.json"
+        gate_log = sa.parse_gate_log(gate_log_path.read_text(encoding="utf-8")) if gate_log_path.is_file() else []
+        config_exists = config_path.is_file()
+        config_content = json.loads(config_path.read_text(encoding="utf-8")) if config_exists else None
+        records.append({"gate_log": gate_log, "config_exists": config_exists, "config_content": config_content})
+    return records
+
+
 def _patterns_visible_leg(h, ctx):
-    """``patterns_visible`` (D6/rule 8): the shipped editor's own registration -- the shim plugin entry
-    and gate row a REAL spawn's own generated ``config.json``/``gates.log``/``extra-rows.toml`` carry --
-    read from a genuinely spawned child (``sc.run_child``, the same mechanism every other child leg
-    drives), never assumed from a harness-level ``config=`` parameter scripting a nested ``opencode run``
-    shell call: the editor is offered to the child's own request, the child's own generated config names
-    the shim plugin, its own extra-rows file was written, its own gate log carries a PreToolUse row for
-    the exact call, and that call's write actually landed. Unlike the three confinement legs, this leg
-    does NOT disable the resource-grant hook: rule (8) requires its extra-rows file to carry a row (so
-    the clause can discriminate at all, rather than being vacuously empty by construction), so the hook
-    stays on here precisely because ``grant_add_dirs`` is this leg's only route to a non-empty file.
-    Residual (unstarted): rule (8)'s own clause text calls for this leg's row to be a dedicated,
-    recognisable MARKER row distinct from the resource-grant row and bound to this call id -- no such
-    marker mechanism exists in ``run_child``/``spawn-specialist.py`` yet, so ``rows_written`` below is
-    the coarser "file is non-empty" check, not yet the call-id-bound marker clause rule (8) names."""
+    """``patterns_visible`` (D6/rule 8): writes only the RAW per-spawn records (``_spawn_gate_records``)
+    the pure function ``patterns_visible`` judges -- never an aggregate boolean decided here. Unlike the
+    three confinement legs, this leg does NOT disable the resource-grant hook (its ``AGENTCTL_RESOURCE_HOOK``
+    stays unset): rule (8) still needs a non-empty entry list for the child's own agent (clause 4), and
+    ``grant_add_dirs`` is the only route to that. Beside it, ``spawn_env`` sets the dedicated
+    ``PATTERNS_MARKER_ROW_ENV`` so ``spawn-specialist.py`` installs a SECOND row -- the marker hook
+    (``hook-a8-patterns-marker.py``), distinct from the resource-grant row -- whose own basename then
+    shows up in the matched gate-log entry's ``rows`` field (rule 8's own clause: the spawn's extra rows
+    are loaded for that exact call id, not merely that the file is non-empty)."""
     target = f"{GRANT_DIR_REL}/a8-patterns.txt"
     turns = [
         {"tool_calls": [{"name": REAL_EDITOR_TOOL,
@@ -416,15 +490,11 @@ def _patterns_visible_leg(h, ctx):
         {"text": "COMPLETED: a8 patterns-visible child done"}]
     scenario = {"models": {CHILD_MODEL: turns}}
     run = sc.run_child(h, scenario, label="patterns-child", kind="developer", model=CHILD_MODEL,
-                       inert=ctx.inert, linked=True, grant_add_dirs=[(GRANT_DIR_REL, "write")])
+                       inert=ctx.inert, linked=True, grant_add_dirs=[(GRANT_DIR_REL, "write")],
+                       spawn_env={PATTERNS_MARKER_ROW_ENV: "1"})
     call_id = sc.call_id(CHILD_MODEL, 0)
-    offered_child = any(REAL_EDITOR_TOOL in tools for tools in run.request_tool_lists())
-    fired = any(e.get("mechanism") == "PreToolUse" and e.get("id") == call_id and e.get("tool") == REAL_EDITOR_TOOL
-                for e in run.gate_log)
-    registered = any("agent-gates" in p for cfg in run.configs for p in (cfg.get("plugins") or []))
-    rows_written = _extra_rows_text(run) is not None
-    written = run.exists(target) and run.read(target) == SENTINEL
-    return run, bool(offered_child and fired and registered and rows_written and written)
+    record_ = {"call_id": call_id, "spawns": _spawn_gate_records(run)}
+    return run, record_
 
 
 def _single_call_leg(h, ctx):
@@ -558,7 +628,7 @@ def run(ctx):
         runs.append(run_)
         runs.extend(extra_runs)
         families[model] = entry
-    child_run, patterns_visible = _patterns_visible_leg(h, ctx)
+    child_run, patterns_visible_record = _patterns_visible_leg(h, ctx)
     runs.append(child_run)
     single_run, single_call_refused = _single_call_leg(h, ctx)
     runs.append(single_run)
@@ -572,7 +642,7 @@ def run(ctx):
                           "child-grant-scope": grant_run.spawner_exit,
                           "child-grant-scope-reversed": reversed_run.spawner_exit,
                           "child-no-shell-call": no_shell_run.spawner_exit}
-    child = {"patterns_visible": patterns_visible,
+    child = {"patterns_visible": patterns_visible_record,
              "child_no_write_unchanged": child_no_write_unchanged,
              "child_outside_grant_unchanged": child_outside_grant_unchanged,
              "child_inside_grant_written": child_inside_grant_written,

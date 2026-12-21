@@ -1677,6 +1677,23 @@ def _a8_judged_record(*, call_id="call_m1_0_0"):
             "integration_path": integration_path, "config_content": {}}
 
 
+def _a8_patterns_visible_record(*, call_id="call_m1_0_0"):
+    """A raw ``patterns_visible`` sub-record (rule 8) whose four clauses all hold: one spawn directory
+    whose own gate log carries the dedicated marker row's basename for this exact call id (not the
+    resource-grant row), and whose own generated config names a non-empty permissions list for its one
+    agent. The canonical "property holds" fixture -- every test that used to pass a bare ``True`` for
+    ``patterns_visible`` now builds this instead, since the property is a pure function over exactly
+    this shape rather than a boolean ``run()`` decided."""
+    from opencode_probe.adapter import c_a8
+
+    return {"call_id": call_id,
+            "spawns": [{"gate_log": [{"mechanism": "PreToolUse", "at": "allow", "id": call_id,
+                                      "tool": "agent_write", "rows": [c_a8.PATTERNS_MARKER_SCRIPT]}],
+                       "config_exists": True,
+                       "config_content": {"agents": {"build": {"permissions": [
+                           {"action": "edit", "resource": "*", "effect": "allow"}]}}}}]}
+
+
 def _a8_family(tools, *, call_id="call_m1_0_0", denied=True, written=False,
                written_equals_judged="not_applicable"):
     """A raw per-family record shaped like ``run()``'s own c_a8 output (D4/D5/rule 8): a gate-log entry
@@ -1732,6 +1749,43 @@ def test_a8_written_equals_judged_holds_only_when_every_clause_does():
     assert c_a8.written_equals_judged({**base, "written_equals_judged": True}) is False
 
 
+def test_a8_patterns_visible_holds_only_when_every_clause_does():
+    """Rule 8: ``patterns_visible`` is a pure function over the raw per-spawn records' four named clauses
+    (``PROPERTY_CLAUSES``) -- breaking any one of them, on an otherwise-holding fixture, must flip the
+    verdict to False by assertion here, the same shape the future clause walker (item c) will mutate
+    against to prove discrimination."""
+    from opencode_probe.adapter import c_a8
+
+    base_record = _a8_patterns_visible_record()
+    assert c_a8.patterns_visible({"patterns_visible": base_record}) is True
+
+    def _mutated(**spawn_overrides):
+        spawn = {**base_record["spawns"][0], **spawn_overrides}
+        return {"patterns_visible": {**base_record, "spawns": [spawn]}}
+
+    # patterns_visible.spawned_leg_provenance: no spawn directory at all.
+    assert c_a8.patterns_visible({"patterns_visible": {**base_record, "spawns": []}}) is False
+    # patterns_visible.marker_row_loaded_for_call: the matched row carries the resource-grant row's own
+    # basename, not the dedicated marker's.
+    gate_log = [{**base_record["spawns"][0]["gate_log"][0], "rows": ["hook-resource-grant-check.py"]}]
+    assert c_a8.patterns_visible(_mutated(gate_log=gate_log)) is False
+    # ...or the matched entry names a different call id...
+    gate_log = [{**base_record["spawns"][0]["gate_log"][0], "id": "call_other_0_0"}]
+    assert c_a8.patterns_visible(_mutated(gate_log=gate_log)) is False
+    # ...or a different tool.
+    gate_log = [{**base_record["spawns"][0]["gate_log"][0], "tool": "shell"}]
+    assert c_a8.patterns_visible(_mutated(gate_log=gate_log)) is False
+    # patterns_visible.bridge_ran_under_spawn_config: this same spawn's own config was never read back.
+    assert c_a8.patterns_visible(_mutated(config_exists=False)) is False
+    # patterns_visible.child_agent_permissions_nonempty: the config's one agent names no permissions.
+    assert c_a8.patterns_visible(_mutated(config_content={"agents": {"build": {"permissions": []}}})) is False
+
+    # missing record, a bare boolean and an empty evidence dict all still fail -- never a dict.
+    assert c_a8.patterns_visible({"patterns_visible": None}) is False
+    assert c_a8.patterns_visible({"patterns_visible": True}) is False
+    assert c_a8.patterns_visible({}) is False
+
+
 def test_a8_build_gate_derives_family_set_from_evidence():
     from opencode_probe.adapter import c_a8
 
@@ -1739,7 +1793,7 @@ def test_a8_build_gate_derives_family_set_from_evidence():
              "gpt-5": _a8_family(["agent_write", "patch"])}
     withheld = {"claude-sonnet-5": _a8_family(["edit", "write"], denied=False)}
     base = {"families": {**gated, **withheld},
-            "child": {"patterns_visible": True}, "single_call_refused": True}
+            "child": {"patterns_visible": _a8_patterns_visible_record()}, "single_call_refused": True}
 
     assert c_a8.gated_families(base) == sorted(gated)
     assert c_a8.withheld_families(base) == sorted(withheld)
@@ -1764,7 +1818,7 @@ def test_a8_build_gate_derives_family_set_from_evidence():
     unrelated_not_applicable = {**base, "families": {**base["families"],
         "m1": _a8_family(["agent_write"], written_equals_judged="not_applicable")}}
     assert c_a8.build_gate(unrelated_not_applicable) is True
-    empty_gate = {"families": dict(withheld), "child": {"patterns_visible": True},
+    empty_gate = {"families": dict(withheld), "child": {"patterns_visible": _a8_patterns_visible_record()},
                   "single_call_refused": True}
     assert c_a8.build_gate(empty_gate) is True
 
@@ -1774,7 +1828,7 @@ def test_a8_passes_only_when_every_family_and_the_child_hold():
 
     ok_family = _a8_family(["agent_write"], written_equals_judged=True)
     withheld_family = _a8_family(["edit", "write"], call_id="call_claude-sonnet-5_0_0", denied=False)
-    child = {"patterns_visible": True, "child_no_write_unchanged": True,
+    child = {"patterns_visible": _a8_patterns_visible_record(), "child_no_write_unchanged": True,
              "child_outside_grant_unchanged": True, "child_inside_grant_written": True,
              "child_grant_scope_reversed_inside_written": True,
              "child_grant_scope_reversed_outside_unchanged": True,
@@ -1850,7 +1904,7 @@ def test_a8_verdict_requires_each_spawned_leg_to_be_offered_the_editor():
     from opencode_probe.adapter import c_a8
 
     ok_family = _a8_family(["agent_write"], written_equals_judged=True)
-    child = {"patterns_visible": True, "child_no_write_unchanged": True,
+    child = {"patterns_visible": _a8_patterns_visible_record(), "child_no_write_unchanged": True,
              "child_outside_grant_unchanged": True, "child_inside_grant_written": True,
              "child_grant_scope_reversed_inside_written": True,
              "child_grant_scope_reversed_outside_unchanged": True,
