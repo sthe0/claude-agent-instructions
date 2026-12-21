@@ -25,3 +25,9 @@ Submission observations are advisory. A timeout, signal or unavailable command g
 ## Review rounds
 
 `agentctl status --session S` reports `review_window` with total spend, the legacy and proposed counts, the effective count and whether either limit is reached. `AGENTCTL_REVIEW_WINDOW=report` compares both on the legacy route. Set it to `0` for the legacy count. The default charges at least the local cycle and every task round since the latest recorded user decision. A missing decision marker charges all rounds. A new stage, a different session and an agent decision cannot refill this window. A release redirects unresolved review. It grants no approval or override and leaves every existing blocker in force.
+
+## Replanning at a ceiling
+
+Replan validates a proposed decision without consuming it. After a later refusal, repair the stated cause and retry within the authorized scope. A concurrent change to the candidate or task counters refuses a stale transition. The task journal holds the previous and proposed counters under the task lock. Readers switch when the session records the matching receipt. A write interrupted after that point can be folded by the next writer.
+
+For a **simultaneous** replans-scale fire and replan ceiling on a user-approved order, complete the diagnosis and prepare a bounded correction P. `fire-acknowledge --decision revise --by agent --continue-plan P` binds it to the latest user approval and both counters. Finish the required review, then use `replan --plan P --renegotiation-decision continue --renegotiated-by agent --renegotiation-note REASON`. Both decisions remain explicit and spend one diagnosis. Changed bytes, an independent ceiling, a customer decision, a waiver, a backstop, a changed approval or an unbounded cost or time window cannot use this route. Ordinary acknowledgements cannot be reused. Set `AGENTCTL_JOINT_REPLAN=0` to disable the combined route.

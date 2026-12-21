@@ -62,6 +62,7 @@ never drop one another; the visible file itself is replaced atomically
 """
 from __future__ import annotations
 
+import copy
 import hashlib
 import json
 import os
@@ -180,6 +181,9 @@ def _coerce(raw: str, task_id: str) -> dict:
         return _empty(task_id)
     if not isinstance(data, dict) or data.get("schema_version") not in READABLE_SCHEMA_VERSIONS:
         return _empty(task_id)
+    pending = data.get("pending_renegotiation")
+    if pending and _committed(pending, task_id):
+        data = pending["after"]
     totals = data.get("per_axis_totals") or {}
     return {
         "schema_version": SCHEMA_VERSION,
@@ -326,14 +330,9 @@ def reset(task_id: str, *, root: Path | None = None) -> dict:
     """Explicit renegotiation: zero this task's accumulator. Never called from
     `cmd_reset` (task-scoped, not session-scoped -- a session reset must not
     silently forgive a task's accumulated cross-session friction). Two
-    deliberate callers, both an explicit renegotiation regardless of which
-    command records it: the dedicated `task-reset` subcommand, and
-    `cmd_replan`'s `--renegotiation-decision continue|rescope` path (the
-    customer decision that clears the diagnosing_replan round-release
-    ceiling, GitHub #177) -- the latter also being the fix for GitHub #201's
-    unbounded REPLANS-scale re-fire, since effort.py's effective_deltas()
-    reads this same accumulator field against a static ceiling and never
-    resets it itself.
+    paths exist. The explicit task-reset uses this method. A renegotiated
+    replan prepares the new counters privately and installs them with the
+    accepted state in commit_renegotiation.
 
     The `SINCE_USER_AXES` survive: an agent's own continue decision is one of the
     callers, and zeroing the since-user counters there would let that decision
@@ -342,12 +341,76 @@ def reset(task_id: str, *, root: Path | None = None) -> dict:
     path = _path(task_id, root)
     with _FileLock(path):
         previous = _coerce(path.read_text(encoding="utf-8"), task_id) if path.exists() else _empty(task_id)
-        data = _empty(task_id)
-        for axis in SINCE_USER_AXES:
-            data["per_axis_totals"][axis] = previous["per_axis_totals"][axis]
-        data["agent_backstop_crossings"] = previous["agent_backstop_crossings"]
+        data = _reset_totals(previous)
         _write_atomic(path, data)
     return data
+
+
+def _reset_totals(previous: dict) -> dict:
+    data = _empty(previous["task_id"])
+    for axis in SINCE_USER_AXES:
+        data["per_axis_totals"][axis] = previous["per_axis_totals"][axis]
+    data["agent_backstop_crossings"] = list(previous["agent_backstop_crossings"])
+    return data
+
+
+def prepare_renegotiation(previous: dict, *, agent: bool, abandon: bool) -> dict:
+    """A private view for the remaining gates. No write before acceptance."""
+    data = copy.deepcopy(previous) if abandon else _reset_totals(previous)
+    if agent:
+        data["per_axis_totals"]["review_rounds"] = previous["per_axis_totals"]["review_rounds"]
+        data["review_decision_floor"] = previous["review_decision_floor"]
+        data["review_rounds_last_sha256"] = previous["review_rounds_last_sha256"]
+    else:
+        _clear_decision(data)
+    return data
+
+
+class StaleRenegotiation(Exception):
+    """The decision no longer names the task spend or plan being applied."""
+
+
+def _committed(pending: dict, task_id: str) -> bool:
+    """Recover a crash between replacing session state and folding its journal.
+
+    The session receipt is the commit point. An unreadable state is an error
+    here. Guessing which side won could forgive work or drop a disclosure.
+    """
+    from .store import safe_session_id
+    path = Path(pending["path"])
+    sid = pending["session"]
+    if path.name != safe_session_id(sid) + ".json" or path.is_symlink() or not path.is_file():
+        raise ValueError("unavailable session for a pending renegotiation")
+    state = json.loads(path.read_text(encoding="utf-8"))
+    if state.get("task_id") != task_id:
+        raise ValueError("task changed during a pending renegotiation")
+    return any(r.get("receipt") == pending["receipt"] for r in state.get("renegotiations", ()))
+
+
+def commit_renegotiation(before: dict, after: dict, *, session: str, receipt: str,
+                         state_path: Path | None, save) -> None:
+    """Publish one session decision and its counters while holding the task lock.
+
+    During the short two-file commit, readers see the old counters until the
+    session has the receipt. Every writer reads with _coerce under this same
+    lock, so the first subsequent write also folds an interrupted commit.
+    """
+    task_id = before["task_id"]
+    path = _path(task_id)
+    with _FileLock(path):
+        if get(task_id) != before:
+            raise StaleRenegotiation("task counters changed during validation")
+        if state_path is not None:
+            _write_atomic(path, {**before, "pending_renegotiation": {
+                "path": str(Path(state_path).absolute()), "session": session,
+                "receipt": receipt, "after": after}})
+        save()
+        try:
+            _write_atomic(path, after)
+        except OSError:
+            # The journal already exposes the committed counters to readers.
+            if state_path is None:
+                raise
 
 
 def crossing_key(crossing: dict) -> tuple | None:
@@ -417,6 +480,12 @@ def review_window(data: dict) -> int:
     return max(total - floor, totals["review_rounds_since_user_decision"])
 
 
+def _clear_decision(data: dict) -> None:
+    data["review_decision_floor"] = data["per_axis_totals"]["review_rounds"]
+    for axis in SINCE_USER_AXES:
+        data["per_axis_totals"][axis] = 0
+
+
 def clear_since_user_decision(
     task_id: str, *, session_id: str | None = None, now: float | str | None = None,
     root: Path | None = None,
@@ -429,9 +498,7 @@ def clear_since_user_decision(
     path = _path(task_id, root)
     with _FileLock(path):
         data = _coerce(path.read_text(encoding="utf-8"), task_id) if path.exists() else _empty(task_id)
-        data["review_decision_floor"] = data["per_axis_totals"]["review_rounds"]
-        for axis in SINCE_USER_AXES:
-            data["per_axis_totals"][axis] = 0
+        _clear_decision(data)
         if session_id and session_id not in data["session_ids_contributing"]:
             data["session_ids_contributing"].append(session_id)
         if now is not None:

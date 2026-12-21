@@ -11,6 +11,8 @@ replan proceed; a `--renegotiated-by` mismatching the order's customer_id is ref
 and `abandon` parks the session at BLOCKED without touching `--plan`."""
 from argparse import Namespace
 
+import pytest
+
 from agentctl import cli, task_accumulator
 from agentctl.config import Thresholds
 from agentctl.directive import DIRECTIVE_ESCALATE_TO_USER
@@ -278,3 +280,116 @@ def test_renegotiating_replan_clears_the_round_release_in_the_same_call(store, v
     assert d.ok is True, d.detail
     assert seen, "plan_review_blockers was not consulted"
     assert all(rounds == 0 and not active for rounds, active in seen), seen
+
+def _attempt(store, venue, sid):
+    return cli.cmd_replan(ns(
+        session=sid, plan=str(venue / "plan_two_stage_refined.toml"),
+        renegotiation_decision="continue", renegotiated_by="user", renegotiation_note="keep going",
+    ), store=store)
+
+
+def test_late_refusal_leaves_decision_and_all_counters_for_exact_retry(store, venued_fixtures_dir, monkeypatch):
+    from agentctl import cli_replan
+    sid = "rr-late"
+    _to_diagnosing(store, venued_fixtures_dir, sid)
+    _seed_to_threshold(sid)
+    task_accumulator.add(TASK, "review_rounds", 8, mirror_axis="review_rounds_since_user_decision")
+    before = task_accumulator.get(TASK)
+    with monkeypatch.context() as patch:
+        def refuse(ctx):
+            # Simulate a gate which has its own independent work to save.
+            ctx.store.save(ctx.state)
+            return cli_replan.Directive(False, ctx.state.node, "fix_plan", "missing evidence")
+        patch.setattr(cli_replan, "_replan_baseline_and_coverage_gates", refuse)
+        assert not _attempt(store, venued_fixtures_dir, sid).ok
+    assert task_accumulator.get(TASK) == before
+    assert not store.load(sid).renegotiations
+    assert _attempt(store, venued_fixtures_dir, sid).ok
+    assert len(store.load(sid).renegotiations) == 1
+    assert _replan_count() == 1
+    assert task_accumulator.get(TASK)["per_axis_totals"]["review_rounds_since_user_decision"] == 0
+    again = _attempt(store, venued_fixtures_dir, sid)
+    assert again.ok
+    assert len(store.load(sid).renegotiations) == 1
+    assert _replan_count() == 1
+
+
+def test_failed_session_write_does_not_consume_a_decision(store, venued_fixtures_dir, monkeypatch):
+    sid = "rr-disk"
+    _to_diagnosing(store, venued_fixtures_dir, sid)
+    _seed_to_threshold(sid)
+    before = task_accumulator.get(TASK)
+    save = store.save
+    with monkeypatch.context() as patch:
+        def fail(state):
+            if state.renegotiations:
+                raise OSError(28, "disk full")
+            return save(state)
+        patch.setattr(store, "save", fail)
+        with pytest.raises(OSError, match="disk full"):
+            _attempt(store, venued_fixtures_dir, sid)
+    assert not store.load(sid).renegotiations
+    assert task_accumulator.get(TASK) == before
+    assert _attempt(store, venued_fixtures_dir, sid).ok
+    assert _replan_count() == 1
+
+
+def test_concurrent_budget_change_is_never_zeroed_by_a_stale_decision(store, venued_fixtures_dir, monkeypatch):
+    from agentctl import cli_replan
+    sid = "rr-other"
+    _to_diagnosing(store, venued_fixtures_dir, sid)
+    thr = _seed_to_threshold(sid)
+    check = cli_replan._replan_closure_gates
+    def changed(ctx):
+        task_accumulator.add(TASK, "replan_count", 1, session_id="parallel")
+        return check(ctx)
+    monkeypatch.setattr(cli_replan, "_replan_closure_gates", changed)
+    d = _attempt(store, venued_fixtures_dir, sid)
+    assert not d.ok and d.action == "renegotiate"
+    assert _replan_count() == thr + 1
+    assert not store.load(sid).renegotiations
+    assert store.load(sid).node == Node.DIAGNOSING.value
+
+def test_interrupted_counter_write_recovers_from_receipt(store, venued_fixtures_dir, monkeypatch):
+    sid = "rr-interrupted"
+    _to_diagnosing(store, venued_fixtures_dir, sid)
+    thr = _seed_to_threshold(sid)
+    atomic = task_accumulator._write_atomic
+    observed = []
+
+    def interrupted(path, data):
+        if "pending_renegotiation" in data:
+            atomic(path, data)
+            observed.append(_replan_count())
+        else:
+            observed.append(_replan_count())
+            raise OSError(28, "disk full")
+
+    with monkeypatch.context() as patch:
+        patch.setattr(task_accumulator, "_write_atomic", interrupted)
+        assert _attempt(store, venued_fixtures_dir, sid).ok
+    assert observed == [thr, 1]
+    assert len(store.load(sid).renegotiations) == 1
+    assert _replan_count() == 1
+    task_accumulator.add(TASK, "replan_count", 1, session_id="parallel")
+    assert _replan_count() == 2
+    assert "pending_renegotiation" not in task_accumulator._path(TASK).read_text()
+
+
+def test_not_authorized_for_a_different_plan_during_validation(store, venued_fixtures_dir, monkeypatch, tmp_path):
+    from agentctl import cli_replan
+    sid = "rr-digest"
+    _to_diagnosing(store, venued_fixtures_dir, sid)
+    thr = _seed_to_threshold(sid)
+    plan = tmp_path / "plan_two_stage_refined.toml"
+    original = (venued_fixtures_dir / plan.name).read_text()
+    plan.write_text(original)
+    check = cli_replan._replan_closure_gates
+    def changed(ctx):
+        plan.write_text(original + "\n# concurrent edit\n")
+        return check(ctx)
+    monkeypatch.setattr(cli_replan, "_replan_closure_gates", changed)
+    d = _attempt(store, tmp_path, sid)
+    assert not d.ok and d.action == "renegotiate"
+    assert _replan_count() == thr
+    assert not store.load(sid).renegotiations

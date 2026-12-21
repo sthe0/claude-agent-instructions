@@ -1548,6 +1548,10 @@ def _record_effort_fire(state: SessionState, div: "effort.Divergence", *, now: f
     there is no remaining plan for the user to renegotiate."""
     fire = effort.record_fire(state, div, now=now, finished_work=finished_work)
     fire["difficulty_id_at_fire"] = _difficulty_id(state.difficulty)
+    if div.scale == effort.SCALE_REPLANS and not finished_work:
+        totals = task_accumulator.get(state.task_id)["per_axis_totals"]
+        if totals["replan_count"] >= Thresholds().effort_replan_absolute():
+            fire["concurrent_ceiling"] = [totals["replan_count"], totals["replans_since_user_decision"]]
     if div.scale in effort.RATIO_SCALES:
         key = _ledgered_order_key(state)
         if key is not None:
@@ -1748,6 +1752,11 @@ def _agent_replans_fire_route(state: SessionState) -> dict | None:
         return None
     return {
         "route": "agent_planning_difficulty_cycle",
+        **({"combined": "For this simultaneous ceiling, prepare the bounded correction first. "
+                        "Use fire-acknowledge --decision revise --by agent --continue-plan P, then "
+                        "replan --plan P --renegotiation-decision continue --renegotiated-by agent "
+                        "--renegotiation-note REASON."}
+           if last.get("concurrent_ceiling") and os.getenv("AGENTCTL_JOINT_REPLAN") != "0" else {}),
         "steps": ["declare", "investigate", "critique (differences_to_remove)", "normalize",
                   "fire-acknowledge --decision revise --by agent", "replan"],
     }
