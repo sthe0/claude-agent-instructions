@@ -38,7 +38,7 @@ import time
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
-from lib import config_root, hook_telemetry, session_title  # noqa: E402
+from lib import config_root, hook_telemetry  # noqa: E402
 
 SCRIPTS_DIR = Path(__file__).resolve().parent  # `python3 -m agentctl` runs from here
 
@@ -332,6 +332,8 @@ def main(argv: list[str] | None = None) -> int:
             return 0
 
     _stamp_prompt_ts(session_id, time.time())
+    from lib import session_title
+
     title = session_title.for_hook(payload, data)
     sys.stdout.write(session_title.output("UserPromptSubmit", title, build_message(session_id) + "\n"))
     return 0
