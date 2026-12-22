@@ -46,7 +46,7 @@ def _firings(path: Path):
 
 
 def _run(monkeypatch, tmp_path, capsys, child_result: str, resume_result: "str | None" = None,
-         child_is_error: bool = False, child_raw: "str | None" = None, prior_rows: tuple = ()):
+         child_is_error: bool = False, child_raw: "str | None" = None, prior_rows: tuple = (), extra_args=()):
     """``child_raw`` replaces the child's JSON payload with raw stdout; its transcript is then
     discovered under CHILD_SID's stem, the id a stem fallback would resume."""
     mod = _load()
@@ -92,6 +92,7 @@ def _run(monkeypatch, tmp_path, capsys, child_result: str, resume_result: "str |
         "spawn-specialist.py", "--kind", "developer", "--plan", str(plan),
         "--done-criterion", "done", "--criterion-type", "measurable",
         "--model", "haiku", "--effort", "medium",
+        *extra_args,
     ])
     mod.main()
     out = capsys.readouterr()
@@ -123,6 +124,20 @@ def test_usage_limit_note_says_wait_for_the_reset(monkeypatch, tmp_path, capsys)
     assert "(resets 4am (Europe/Moscow))" in head
     assert "only after the limit resets, not immediately" in head
     assert "partly modified the working tree" in head
+
+
+def test_marker_recovery_uses_the_callers_unspent_budget(monkeypatch, tmp_path, capsys):
+    monkeypatch.setenv(FLAG_ENV, "1")
+    result = _run(monkeypatch, tmp_path, capsys, "I finished.", resume_result="COMPLETED: done.\n",
+                  extra_args=("--max-budget-usd", "0.75"))
+    assert result["row"]["budget_usd_cap"] == "0.75"
+    assert [a[a.index("--max-budget-usd") + 1] for a in result["launches"]] == ["0.75", "0.25"]
+
+
+def test_marker_recovery_stops_when_the_caller_has_no_budget_left(monkeypatch, tmp_path, capsys):
+    monkeypatch.setenv(FLAG_ENV, "1")
+    result = _run(monkeypatch, tmp_path, capsys, "I finished.", extra_args=("--max-budget-usd", "0.50"))
+    assert not result["resumed"]
 
 
 def test_resume_recovers_marker(monkeypatch, tmp_path, capsys):

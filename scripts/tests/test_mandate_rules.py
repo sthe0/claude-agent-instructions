@@ -1213,7 +1213,9 @@ def test_the_rendered_item_norm_passes_the_engine_load_plan_and_submission_grade
     path = tmp_path / "plan.toml"
     path.write_text(item_norm(body="y" * 10_000), encoding="utf-8")
     doc = plan.load_plan(path, strict=True)
-    assert submission.submission_violations(doc, session_weight_class="substantive") == []
+    assert submission.submission_violations(
+        doc, session_weight_class="substantive", conditions_securing_required=True,
+    ) == []
 
 
 def test_the_item_norm_stage_knowledge_names_the_issue_title_and_body():
