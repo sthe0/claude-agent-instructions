@@ -406,14 +406,19 @@ def test_the_driver_records_the_issue_as_the_order_covered_by_the_item_stage(eng
     assert elements[0]["element"] == f"Core issue #{ISSUE} is resolved" and elements[0]["stage"] == driver.STAGE_INDEX, elements
 
 
-def test_the_driver_parent_session_reaches_stage_one_executing_with_live_gate_arming(engine_world, monkeypatch):
+@pytest.mark.parametrize("cursor_installed", [False, True])
+def test_the_driver_parent_session_reaches_stage_one_executing_with_live_gate_arming(
+        engine_world, monkeypatch, cursor_installed):
     # Keep this contract exercised even in a checkout with the securing switch off.
     monkeypatch.setenv("AGENTCTL_CONDITIONS_SECURING", "1")
     world = engine_world
-    # A systemd oneshot has neither the interactive harness id nor conftest's Cursor key.
+    # A systemd oneshot has no interactive harness id. The guarded Cursor CLI on PATH
+    # and a key file in HOME suffice for ambient detection at start, before classify.
     monkeypatch.setenv("HOME", str(world.home))
     for key in ("CLAUDE_CODE_SESSION_ID", "CURSOR_API_KEY", "AGENTCTL_RUNTIME_HOST"):
         monkeypatch.delenv(key, raising=False)
+    if cursor_installed:
+        (world.home / ".cursor_api_key").write_text("fixture-only\n")
     cycle = driver.Cycle(driver.Config(mandate_id=MANDATE_ID, repo=Path(world.repo)), driver.Seams(), CYCLE_ID, write=False)
     session = cycle.open_parent_session(ISSUE, world.item_dir / "norm.toml", world.worktree)
     state = world.parent(session)

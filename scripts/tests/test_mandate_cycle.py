@@ -1225,6 +1225,47 @@ def test_baseline_and_item_use_the_configured_full_suite_timeout(env, monkeypatc
     assert {a[a.index("--timeout") + 1] for a in commands} == {"5001"}
 
 
+@pytest.mark.parametrize("cpus", [2, 8, 16])
+@pytest.mark.parametrize("files", [None, ["scripts/tests/test_a.py"]])
+def test_nightly_pytest_has_the_suite_gates_cpu_aware_process_budget(tmp_path, monkeypatch, cpus, files):
+    from lib import suite_gate, test_slots
+
+    monkeypatch.setattr(test_slots, "available_cpus", lambda: cpus)
+    monkeypatch.setattr(test_slots, "configured", lambda: test_slots.limits_from_rows({}, {}))
+    monkeypatch.setattr(suite_gate, "configured_extra_tasks", lambda: 41)
+    expected = str(suite_gate.slot_holder_extra_tasks(test_slots.configured()))
+    report = tmp_path / "suite.xml"
+
+    def run(argv, **kwargs):
+        opts = argv[:argv.index("--")]
+        assert opts[opts.index("--own-tasks") + 1] == expected
+        assert opts[opts.index("--extra-tasks") + 1] == expected
+        report.write_text(junit(["ok"]))
+        return ok()
+
+    assert driver.suite_run(run, driver.DEFAULT_SUITE, tmp_path, report, 90, files=files).ran
+
+
+@pytest.mark.parametrize(("tag", "message", "trace"), [
+    ("failure", "RuntimeError: can't start new thread", ""),
+    ("error", "BlockingIOError: [Errno 11] Resource temporarily unavailable", ""),
+    ("failure", "assert result.returncode == 0", "Traceback:\nRuntimeError: can't start new thread"),
+])
+def test_process_exhaustion_cannot_shrink_the_passing_baseline(tmp_path, tag, message, trace):
+    report = tmp_path / "suite.xml"
+
+    def run(argv, **kwargs):
+        suite = ET.fromstring(junit(["good"]))
+        case = ET.SubElement(suite, "testcase", classname="scripts.tests.test_a", name="bad")
+        ET.SubElement(case, tag, message=message).text = trace
+        ET.ElementTree(suite).write(report)
+        return RunResult(1)
+
+    result = driver.suite_run(run, driver.DEFAULT_SUITE, tmp_path, report, 60)
+    assert not result.ran and not result.passed and "process" in result.problem
+    assert not driver.read_junit(report).passed
+
+
 def test_no_report_cannot_reuse_a_previous_items_xml(tmp_path):
     old = tmp_path / "item.xml"
     old.write_text(junit(["prior"]))

@@ -39,7 +39,7 @@ from xml.sax.saxutils import escape as xml_escape
 from agentctl import cost, dispatch, grants, inline_class, inline_git, mandate as rules, mandate_store as store, norm_handoff
 from agentctl.config import Thresholds
 from agentctl.dispatch import RunResult
-from lib import config_root, host_llm, judge_ledger, suite_gate, transcript_cost
+from lib import config_root, host_llm, judge_ledger, suite_gate, test_slots, transcript_cost
 from lib.runtime_models import HOST_CLAUDE, model_for
 from session_scope import registry as scopes
 
@@ -375,8 +375,13 @@ def read_junit(path: Path, worktree: "Path | None" = None) -> SuiteResult:
     except (OSError, ET.ParseError):
         return SuiteResult()
     roots = (str(worktree), os.path.realpath(worktree)) if worktree else ()
+    resource_errors = (*suite_gate.THREAD_ERROR_MARKERS, "BlockingIOError: [Errno 11] Resource temporarily unavailable")
     passed, seen = set(), set()
     for case in root.iter("testcase"):
+        for error in case.findall("failure") + case.findall("error"):
+            detail = f"{error.get('message', '')}\n{error.text or ''}"
+            if any(marker in detail for marker in resource_errors):
+                return SuiteResult(problem="pytest could not create processes or threads")
         ident = rules.canonical_test_id(f"{case.get('classname', '')}::{case.get('name', '')}", roots)
         seen.add(ident)
         if all(case.find(tag) is None for tag in ("failure", "error", "skipped")):
@@ -679,7 +684,10 @@ def suite_run(sh, suite, worktree: Path, junit: Path, timeout_s: int, files=None
     if files is not None and not files:
         return SuiteResult()
     targets = list(files) if files else [suite[-1]]
-    argv = ["bash", "scripts/cap-run.sh", "--timeout", str(timeout_s), "--", *suite[:-1], *targets,
+    # Share the landing suite's tree budget. Other sessions can grow during the slot wait.
+    budget = str(suite_gate.slot_holder_extra_tasks(test_slots.configured()))
+    argv = ["bash", "scripts/cap-run.sh", "--extra-tasks", budget, "--own-tasks", budget,
+            "--timeout", str(timeout_s), "--", *suite[:-1], *targets,
             f"--junitxml={junit}"]
     junit.parent.mkdir(parents=True, exist_ok=True)
     # check-item can revisit a directory. Only a completed invocation owns a usable report.
@@ -691,7 +699,7 @@ def suite_run(sh, suite, worktree: Path, junit: Path, timeout_s: int, files=None
             return SuiteResult(problem=f"pytest timed out after {timeout_s}s")
         return SuiteResult(problem=f"pytest did not finish (exit {done.returncode})")
     result = read_junit(junit, worktree)
-    return result if result.ran else SuiteResult(problem="missing or unreadable JUnit report")
+    return result if result.ran or result.problem else SuiteResult(problem="missing or unreadable JUnit report")
 
 
 def gates_run(sh, worktree: Path) -> "dict[str, int]":
@@ -803,7 +811,8 @@ def judge_item(
     baseline = read_junit(baseline_dir / BASELINE_XML)
     baseline_gates = read_json_file(baseline_dir / BASELINE_GATES)
     if not baseline.ran or not isinstance(baseline_gates, dict):
-        verdict.failures.append(("baseline", f"missing {BASELINE_XML if not baseline.ran else BASELINE_GATES}"))
+        detail = baseline.problem or f"missing {BASELINE_XML if not baseline.ran else BASELINE_GATES}"
+        verdict.failures.append(("baseline", detail))
         return verdict
     started = time.monotonic()
     result = suite_run(sh, suite, worktree, item_dir / "item.xml", timeout_s)
@@ -1385,12 +1394,13 @@ class Cycle:
         """The item's parent session, driven only through engine verbs up to stage 1 EXECUTING: the
         mandate approves the exact item norm, and the linked developer is that stage's child."""
         session = parent_session_id(self.id, number)
-        # A timer has no interactive harness id. Bind the same host as the cycle's judge.
+        # A timer has no interactive harness id. Bind at start, before a local Cursor
+        # installation can set a sticky host that classify cannot change.
         # OpenCode binds via its own ambient marker and is not a --host choice.
         host = host_llm.effective_host(HOST_CLAUDE)
         binding = ["--host", host] if host == HOST_CLAUDE else []
         steps = (
-            ("start", ["--task", f"mandate-{self.id}-{number}", "--goal", f"Core issue #{number} is resolved in {worktree}",
+            ("start", [*binding, "--task", f"mandate-{self.id}-{number}", "--goal", f"Core issue #{number} is resolved in {worktree}",
                        "--done-criterion", "the item's check-item exits 0"]),
             ("classify", [*binding, "--architectural", "--changed-lines", str(self.bound), "--wall-clock-min", "60"]),
             ("plan", []),
