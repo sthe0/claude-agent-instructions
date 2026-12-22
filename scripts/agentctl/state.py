@@ -1355,7 +1355,7 @@ PLAN_PRESENTATION_RENDERING_CAP_BYTES = 64 * 1024
 # pointer essence and a realistic delta essence (a three-stage changed-set plus
 # the widest plan's grants-delta) for the six widest real plans
 # (scripts/tests/fixtures/presentation-cap-basis.json):
-# the largest essence measured max_bytes 242798, chosen_cap 487424 the smallest
+# the largest essence measured max_bytes 242057, chosen_cap 487424 the smallest
 # multiple of 4096 at or above 2 * max_bytes — the same measured-margin form as
 # memory-index-max-bytes. The constant equals cap-basis.json's chosen_cap exactly
 # and is pinned there by test_presentation_caps.test_essence_cap_equals_measured_basis
@@ -1371,7 +1371,7 @@ PLAN_PRESENTATION_ESSENCE_CAP_BYTES = 487424
 # apart across locales — the localized text lives inside the manifest, not in the
 # line that names it. `kind` is one of MANIFEST_BLOCK_KINDS, `count` the number of
 # what the manifest holds (stages, order elements, entries, overrides).
-MANIFEST_BLOCK_KINDS = ("grants", "coverage", "generalizations", "overrides")
+MANIFEST_BLOCK_KINDS = ("grants", "coverage", "generalizations", "overrides", "stages")
 MANIFEST_POINTER_LINE_FMT = "[manifest] kind={kind} path={path} sha256={sha256} count={count}"
 
 # The locales the presentation generators carry a label vocabulary for. Unknown
@@ -1385,9 +1385,9 @@ PRESENTATION_LOCALES = ("en", "ru")
 def resolve_locale(value: str | None) -> str:
     return value if value in PRESENTATION_LOCALES else "en"
 
-# The per-stage essence floor line: the pointer-form essence must
-# carry one per stage, naming the stage's check — the floor the verbatim blocks
-# used to give the reader for free. `kind` names which criterion the floor
+# The first essence shows one line per stage. A delta shows the changed
+# stages and binds the complete list in the stages manifest.
+# `kind` names which criterion the floor
 # derives from ("verify_command" when the stage declares one, else
 # "done_criterion"); `len` is the character length and `digest` the first 12
 # hex of sha256 over the UTF-8 bytes of that check's whitespace-collapsed text
@@ -1396,8 +1396,8 @@ def resolve_locale(value: str | None) -> str:
 # deterministic over plan bytes.
 STAGE_FLOOR_LINE_FMT = "[stage-floor] stage={index} kind={kind} len={len} sha256={digest}"
 
-# The delta line a replan's pointer-form essence must carry (the changed-set is
-# signature-difference OR grant growth; every stage not in it is unchanged): a
+# The delta line begins with the baseline and unchanged count. Removed stages
+# and changes in effective grants follow when present. The prefix is a
 # locale-neutral machine token naming the superseded plan's digest (12 hex, the
 # same name form the grants manifest header uses) and the unchanged-stage count,
 # so the bytes the user is shown and the bytes the stamp verifies cannot drift

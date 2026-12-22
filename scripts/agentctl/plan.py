@@ -4283,55 +4283,58 @@ def _branch_hash_part(by_stage: dict) -> str:
     return repr(part) if part else ""
 
 
-def replan_changed_stages(old: "PlanDoc", new: "PlanDoc") -> tuple[set, set]:
-    """`(changed, grown)` stage-index sets for a replan of `new` against `old` —
-    the delta presentation's changed-set. A stage counts as CHANGED when its
-    `_structural_signature` tuple differs, when it is new (no index on the old
-    side), or when its effective grant set grew — the per-stage form of
-    `_grants_grew`, so a stage whose signature is byte-identical but whose
-    DERIVED grants widened (a rewritten verify_command, an added
-    output_artifact) is never folded into 'unchanged'. `grown` is the
-    grants-grown subset of `changed`, surfaced at pointer granularity in the
-    delta's grants manifest. Both maps are derived against `new`'s OWN venue,
-    for the same reason `_grants_grew` states: DR-E bakes the venue into its
-    rule literal, so per-venue derivation would read a relocation as growth."""
-    old_sig = _structural_signature(old)["stages"]
-    new_sig = _structural_signature(new)["stages"]
-    shared_venue = _venue_for(new)
-    head = _remote_head_for(old, new, venue=shared_venue)
-    old_eff = _effective_by_stage(old, venue=shared_venue, head=head)
-    new_eff = _effective_by_stage(new, venue=shared_venue, head=head)
-    changed: set = set()
-    grown: set = set()
-    for s in new.stages:
-        idx = s.index
-        if idx not in old_sig or old_sig[idx] != new_sig[idx]:
-            changed.add(idx)
-            continue
+def replan_stage_delta(old: "PlanDoc", new: "PlanDoc") -> dict:
+    """Compare the parsed stages for display, independently of reapproval policy.
+
+    A check, title or procedure can change without moving the structural
+    signature. Compare grants separately, even on a stage already marked as
+    changed. Both projections use one venue and head, as in _grants_grew.
+    """
+    prior = {s.index: s for s in old.stages}
+    venue = _venue_for(new)
+    head = _remote_head_for(old, new, venue=venue)
+    old_eff = _effective_by_stage(old, venue=venue, head=head)
+    new_eff = _effective_by_stage(new, venue=venue, head=head)
+    changed = {s.index for s in new.stages if s != prior.get(s.index)}
+    grown, reduced = set(), set()
+    for idx, new_g in new_eff.items():
         old_g = old_eff.get(idx, StageGrants())
-        new_g = new_eff[idx]
-        if new_g.effective_resources() - old_g.effective_resources():
-            changed.add(idx)
-            grown.add(idx)
-            continue
         new_rules, new_dirs = new_g.effective_tuple()
         old_rules, old_dirs = old_g.effective_tuple()
         if (new_rules - old_rules) or (new_dirs - old_dirs):
-            changed.add(idx)
             grown.add(idx)
-    return changed, grown
+        if new_g.effective_resources() - old_g.effective_resources():
+            grown.add(idx)
+        if (old_rules - new_rules or old_dirs - new_dirs
+                or old_g.effective_resources() - new_g.effective_resources()):
+            reduced.add(idx)
+    changed.update(grown, reduced)
+    return {
+        "changed_stages": sorted(changed),
+        "removed_stages": sorted(prior.keys() - new_eff.keys()),
+        "unchanged_count": len(new.stages) - len(changed),
+        "grants_expanded": sorted(grown),
+        "grants_reduced": sorted(reduced),
+        "grants_delta": _grant_additions(new, grown, old_eff, new_eff) if grown else None,
+    }
+
+
+def replan_changed_stages(old: "PlanDoc", new: "PlanDoc") -> tuple[set, set]:
+    """The current stages to show and the subset whose effective grants grew."""
+    delta = replan_stage_delta(old, new)
+    return set(delta["changed_stages"]), set(delta["grants_expanded"])
 
 
 def grants_delta_entries(old: "PlanDoc", new: "PlanDoc", grown: set) -> dict:
-    """`{stages: [{index, title, allow, dirs}]}` — the ADDED rules and add_dirs of
-    each grants-grown stage, the pointer-granularity payload the delta's grants
-    manifest carries in its grants-delta section. Entries are sorted for byte
-    determinism; a grown stage with no textual addition (a resources-only growth)
-    renders an empty `allow`/`dirs` pair and is still named by its stage line."""
-    shared_venue = _venue_for(new)
-    head = _remote_head_for(old, new, venue=shared_venue)
-    old_eff = _effective_by_stage(old, venue=shared_venue, head=head)
-    new_eff = _effective_by_stage(new, venue=shared_venue, head=head)
+    """Render additions for an explicit stage selection, e.g. for size calibration."""
+    venue = _venue_for(new)
+    head = _remote_head_for(old, new, venue=venue)
+    return _grant_additions(new, grown, _effective_by_stage(old, venue=venue, head=head),
+                            _effective_by_stage(new, venue=venue, head=head))
+
+
+def _grant_additions(new, grown, old_eff, new_eff):
+    """Reuse the exact grant projections that decided growth, including resource-only rows."""
     titles = {s.index: s.title for s in new.stages}
     stages = []
     for idx in sorted(grown):

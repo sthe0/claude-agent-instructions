@@ -20,6 +20,7 @@ from pathlib import Path
 from .state import (
     MANIFEST_BLOCK_KINDS,
     MANIFEST_POINTER_LINE_FMT,
+    REPLAN_DELTA_LINE_FMT,
     STAGE_FLOOR_LINE_FMT,
     resolve_locale,
 )
@@ -78,6 +79,30 @@ def stage_floor_lines(doc) -> list[str]:
         terms = round_floor(s)
         lines.append(f"{floor} {terms}" if terms else floor)
     return lines
+
+
+def presentation_floor(doc, delta=None):
+    """Keep the first presentation complete. Bind the full list of checks
+    on a replan and show only current rows that need a fresh decision."""
+    floors = stage_floor_lines(doc)
+    if not delta:
+        return floors, None, None
+    changed = set(delta["changed_stages"])
+    visible = []
+    register = []
+    for stage, floor in zip(doc.stages, floors, strict=True):
+        if stage.index in changed:
+            visible.append(floor)
+        register.extend((floor, _collapse(stage.title),
+                         stage.criterion.verify_command or stage.criterion.done_criterion, ""))
+    register.append(f"{MANIFEST_CLOSE_LINE} stages={len(floors)}")
+    entry = {"kind": "stages", "count": len(floors), "text": "\n".join(register) + "\n"}
+    line = REPLAN_DELTA_LINE_FMT.format(superseded=delta["superseded"][:12],
+                                       count=delta["unchanged_count"])
+    for name in ("removed_stages", "grants_expanded", "grants_reduced"):
+        if delta.get(name):
+            line += f" {name}=" + ",".join(map(str, delta[name]))
+    return visible, entry, line
 
 
 def compose_manifests(state, bag, doc, *, locale: str, plan_sha256: str):

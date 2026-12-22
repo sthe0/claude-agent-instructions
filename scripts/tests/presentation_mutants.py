@@ -62,7 +62,7 @@ MUTANTS = [
     {
         "name": "floor_dropped_from_pointer_essence",
         "file": "scripts/agentctl/cli_plan.py",
-        "anchor": "missing_floors = [line for line in floor_lines if line not in text]",
+        "anchor": "missing_floors = [line for line in floor_lines if line not in rendered]",
         "replacement": "missing_floors = []",
         "tests": ["scripts/tests/test_manifest_presentation.py::"
                   "test_essence_floor_survives_pointer_granularity"],
@@ -106,6 +106,30 @@ MUTANTS = [
                   "test_approve_regenerates_in_recorded_locale"],
     },
     # stage 4: the replan-delta presentation and the per-kind caps
+    {
+        "name": "delta_all_floors_inline",
+        "file": "scripts/agentctl/presentation_manifests.py",
+        "anchor": "    return visible, entry, line",
+        "replacement": "    return floors, entry, line",
+        "tests": ["scripts/tests/test_delta_presentation.py::"
+                  "test_replan_against_approved_plan_defaults_to_delta"],
+    },
+    {
+        "name": "delta_drops_stage_register",
+        "file": "scripts/agentctl/cli_plan.py",
+        "anchor": "        entries.append(register)",
+        "replacement": "        pass",
+        "tests": ["scripts/tests/test_delta_presentation.py::"
+                  "test_replan_against_approved_plan_defaults_to_delta"],
+    },
+    {
+        "name": "delta_hides_stage_edits",
+        "file": "scripts/agentctl/plan.py",
+        "anchor": "    changed = {s.index for s in new.stages if s != prior.get(s.index)}",
+        "replacement": "    changed = set()",
+        "tests": ["scripts/tests/test_delta_presentation.py::"
+                  "test_display_delta_includes_check_edits_without_grant_growth_and_grant_cuts"],
+    },
     {
         "name": "changed_set_signature_only",
         "file": "scripts/agentctl/plan.py",
