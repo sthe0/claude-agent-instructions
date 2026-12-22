@@ -378,13 +378,18 @@ def read_junit(path: Path, worktree: "Path | None" = None) -> SuiteResult:
     resource_errors = (*suite_gate.THREAD_ERROR_MARKERS, "BlockingIOError: [Errno 11] Resource temporarily unavailable")
     passed, seen = set(), set()
     for case in root.iter("testcase"):
-        for error in case.findall("failure") + case.findall("error"):
-            detail = f"{error.get('message', '')}\n{error.text or ''}"
-            if any(marker in detail for marker in resource_errors):
-                return SuiteResult(problem="pytest could not create processes or threads")
         ident = rules.canonical_test_id(f"{case.get('classname', '')}::{case.get('name', '')}", roots)
         seen.add(ident)
-        if all(case.find(tag) is None for tag in ("failure", "error", "skipped")):
+        green = True
+        for child in case:
+            if child.tag in ("failure", "error"):
+                detail = f"{child.get('message', '')}\n{child.text or ''}"
+                if any(marker in detail for marker in resource_errors):
+                    return SuiteResult(problem="pytest could not create processes or threads")
+                green = False
+            elif child.tag == "skipped":
+                green = False
+        if green:
             passed.add(ident)
     return SuiteResult(frozenset(passed), frozenset(seen), True)
 
