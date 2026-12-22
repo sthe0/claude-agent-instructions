@@ -1,10 +1,12 @@
-"""The disk watch: at most one alert a day while free space stays below the pressure threshold.
+"""The disk watch: at most one alert a day while free space stays below the pressure threshold,
+and an alert at once on a sharp fall or a critical remainder.
 
 Difficulty removed: the pressure pass recorded its readings locally and nobody read them, so a
-lasting shortage reached the machine's owner only by accident. The watch rides the same pass,
-dates the shortage from its log, and sends through the notifier seam with the four facts the
-owner needs to act on: how low and how long, what the cleanup already removed, what is largest,
-and what only a hand can free. Inert until the ``disk-watch`` key is true in the reaper opt-in.
+lasting shortage reached the machine's owner only by accident, and a day is too long to wait
+when space is going fast. The watch rides the same pass, dates the shortage from its log, and
+sends through the notifier seam with the four facts the owner needs to act on: how low and how
+long, what the cleanup already removed, what is largest, and what only a hand can free. Inert
+until the ``disk-watch`` key is true in the reaper opt-in.
 """
 from __future__ import annotations
 
@@ -20,6 +22,8 @@ from reaper import opt_in
 OPT_IN_KEY = "disk-watch"
 DAY = 24 * 3600.0
 HOUR = 3600.0
+CRITICAL = 2.0
+MINUTE = 60.0
 REPORT_RUN_GAP = 2 * 3600.0
 TOP = 3
 
@@ -210,15 +214,71 @@ def _start_report_run(report_dir: Path, state: dict, now: float) -> bool:
     return True
 
 
+def _kept_readings(state: dict, now: float, free: float) -> "list[list[float]]":
+    """The readings of the last hour, oldest first, with this pass's reading added."""
+    kept: "list[list[float]]" = []
+    for ts, share in state.get("hour_readings", []):
+        if now - ts <= HOUR:
+            kept.append([ts, share])
+    kept.append([now, free])
+    return kept
+
+
+def _peak(readings: "list[list[float]]") -> "tuple[float, float]":
+    """The newest of the highest readings: its time and its free share."""
+    peak_ts, peak_free = 0.0, 0.0
+    for ts, free in readings:
+        if free >= peak_free:
+            peak_ts, peak_free = ts, free
+    return peak_ts, peak_free
+
+
+def _fast_reason(state: dict, readings: "list[list[float]]", now: float,
+                 free: float) -> "tuple[str, str] | None":
+    """Why the pass speaks at once — ``critical`` or ``sharp`` — with the first line of its
+    message, or None when neither reading is met. The critical remainder comes first."""
+    if free < CRITICAL and "last_critical" not in state:
+        return "critical", f"free space: {free:.2f}% free, below the critical {CRITICAL:.0f}%"
+    peak_ts, peak_free = _peak(readings)
+    if peak_free <= 0:
+        return None
+    if free > peak_free / 2:
+        return None
+    minutes = max(1, int((now - peak_ts) / MINUTE))
+    plural = "" if minutes == 1 else "s"
+    return "sharp", (f"free space: {free:.2f}% free, at most half of the {peak_free:.2f}% "
+                     f"measured {minutes} minute{plural} earlier")
+
+
+def _send(state_path: Path, state: dict, deliver, text: str, now: float) -> bool:
+    """Try one delivery and record its outcome; whether it counted as sent."""
+    try:
+        delivery = deliver(text, cycle_id=f"disk-watch-{int(now)}")
+    except Exception as exc:
+        state["last_error"] = f"delivery failed: {type(exc).__name__}: {exc}"
+        _write_state(state_path, state)
+        return False
+    sent = delivery.ok and delivery.notifier != notifiers.FILE_NOTIFIER
+    if sent:
+        state["last_send"] = _iso(now)
+        state.pop("last_error", None)
+    else:
+        detail = f" ({delivery.detail})" if getattr(delivery, "detail", "") else ""
+        state["last_error"] = f"delivery not sent: notifier {delivery.notifier}{detail}"
+    _write_state(state_path, state)
+    return sent
+
+
 def _compose(now: float, free: float, threshold: float, start: float,
-             removal_log: Path, report_dir: Path, state: dict, launch_report=None) -> str:
-    """The four labelled parts, each degrading to a stated gap instead of silence."""
+             removal_log: Path, report_dir: Path, state: dict, launch_report=None,
+             first: "str | None" = None) -> str:
+    """The four labelled parts, each degrading to a stated gap instead of silence; ``first``
+    replaces the first line when the caller names the reason of the message itself."""
     hours = max(now - start, 0.0) / HOUR
-    parts = [
-        f"free space: {free:.1f}% free, below the {threshold:.1f}% threshold since "
-        f"{_iso(start)} UTC ({hours:.0f} h)",
-        _cleanup_part(removal_log, now),
-    ]
+    if first is None:
+        first = (f"free space: {free:.1f}% free, below the {threshold:.1f}% threshold since "
+                 f"{_iso(start)} UTC ({hours:.0f} h)")
+    parts = [first, _cleanup_part(removal_log, now)]
     report = _newest_report(report_dir)
     launch = launch_report if launch_report is not None else _start_report_run
     if report is None:
@@ -261,7 +321,8 @@ def check(now: float, free: float, threshold: float, *, state_path: Path,
           pressure_log: Path, removal_log: Path, report_dir: Path, deliver,
           opt_in_path: "Path | None" = None, launch_report=None) -> bool:
     """One observation of the watch: record the recovery, date the shortage, send at most one
-    message a day. Returns whether a delivery counted as sent (the file fallback never does).
+    message a day, and a message at once on a sharp fall or a critical remainder. Returns
+    whether a delivery counted as sent (the file fallback never does).
 
     ``launch_report`` replaces the default detached report launcher (tests inject a recorder);
     ``deliver`` receives ``(text, cycle_id=...)``.
@@ -269,9 +330,11 @@ def check(now: float, free: float, threshold: float, *, state_path: Path,
     if not opt_in.enabled(OPT_IN_KEY, opt_in_path):
         return False
     state = _read_state(state_path)
+    state["hour_readings"] = _kept_readings(state, now, free)
     if free >= threshold:
         state["last_at_or_above"] = _iso(now)
         state.pop("below_since", None)
+        state.pop("last_critical", None)
         _write_state(state_path, state)
         return False
     start = _epoch(state.get("below_since"))
@@ -280,6 +343,21 @@ def check(now: float, free: float, threshold: float, *, state_path: Path,
         start = _date_shortage(window, state, now)
         state["below_since"] = _iso(start)
         _write_state(state_path, state)
+    last_fast = _epoch(state.get("last_fast"))
+    if last_fast is None or now - last_fast >= HOUR:
+        reason = _fast_reason(state, state["hour_readings"], now, free)
+        if reason is not None:
+            state["last_fast"] = _iso(now)
+            _write_state(state_path, state)
+            kind, first = reason
+            text = _compose(now, free, threshold, start, removal_log, report_dir, state,
+                            launch_report, first=first)
+            sent = _send(state_path, state, deliver, text, now)
+            if sent and kind == "critical":
+                state["last_critical"] = _iso(now)
+                _write_state(state_path, state)
+            return sent
+    _write_state(state_path, state)
     last_send = _epoch(state.get("last_send"))
     if last_send is not None and now - last_send < DAY:
         return False
@@ -291,18 +369,4 @@ def check(now: float, free: float, threshold: float, *, state_path: Path,
     state["last_attempt"] = _iso(now)
     _write_state(state_path, state)
     text = _compose(now, free, threshold, start, removal_log, report_dir, state, launch_report)
-    try:
-        delivery = deliver(text, cycle_id=f"disk-watch-{int(now)}")
-    except Exception as exc:
-        state["last_error"] = f"delivery failed: {type(exc).__name__}: {exc}"
-        _write_state(state_path, state)
-        return False
-    sent = delivery.ok and delivery.notifier != notifiers.FILE_NOTIFIER
-    if sent:
-        state["last_send"] = _iso(now)
-        state.pop("last_error", None)
-    else:
-        detail = f" ({delivery.detail})" if getattr(delivery, "detail", "") else ""
-        state["last_error"] = f"delivery not sent: notifier {delivery.notifier}{detail}"
-    _write_state(state_path, state)
-    return sent
+    return _send(state_path, state, deliver, text, now)

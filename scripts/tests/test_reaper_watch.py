@@ -258,6 +258,147 @@ def test_file_fallback_is_a_failed_attempt(world):
     assert len(world.calls) == 2
 
 
+# ── the fast message: a sharp fall or a critical remainder ────────────────
+
+MINUTE = 60.0
+FALLS = [(9.68, 2.31, 49), (9.60, 1.72, 35), (9.94, 0.01, 37), (5.94, 0.00, 26), (8.48, 3.05, 58)]
+CRITICAL_LINE = "free space: 1.50% free, below the critical 2%"
+# Logged readings of 18 December 2026 (UTC): below 2% for hours, then 9.94%, gone twelve minutes later.
+DECEMBER_18 = [
+    ("2026-12-18T20:04:11+00:00", 1.94), ("2026-12-18T20:28:26+00:00", 1.91),
+    ("2026-12-18T21:14:01+00:00", 9.94), ("2026-12-18T21:26:03+00:00", 1.56),
+    ("2026-12-18T21:50:51+00:00", 0.01), ("2026-12-18T22:02:00+00:00", 3.23),
+    ("2026-12-18T22:13:03+00:00", 2.97),
+]
+
+
+def run_readings(world: World, readings) -> "list[float]":
+    """The watch on (time, free share) pairs, oldest first; the times of the messages sent."""
+    world.calls.clear()
+    for now, free in readings:
+        world.check(now, free)
+    return [int(cycle_id.rsplit("-", 1)[1]) for _, cycle_id in world.calls]
+
+
+def run_passes(world: World, shares, start: float = NOW) -> "list[float]":
+    """The watch on ``shares`` as passes a minute apart from ``start``."""
+    return run_readings(world, [(start + step * MINUTE, share)
+                                for step, share in enumerate(shares)])
+
+
+def level_then_fall(level: float, after: float, minutes: int) -> "list[float]":
+    """An hour at ``level``, then a straight fall to ``after`` in ``minutes`` passes."""
+    return [level] * 61 + [level + (after - level) * step / minutes
+                           for step in range(1, minutes + 1)]
+
+
+def minute_readings(logged) -> "list[tuple[float, float]]":
+    """Logged readings as passes a minute apart: every logged reading is a pass, and between
+    two the share moves in a straight line."""
+    readings: "list[tuple[float, float]]" = []
+    for (t0, f0), (t1, f1) in zip(logged, logged[1:]):
+        readings.append((t0, f0))
+        readings.extend((t0 + step * MINUTE, f0 + (f1 - f0) * step * MINUTE / (t1 - t0))
+                        for step in range(1, int((t1 - t0) // MINUTE) + 1))
+        if readings[-1][0] != t1:
+            readings.append((t1, f1))
+    return readings
+
+
+def first_line(world: World, call: int = 0) -> str:
+    return world.calls[call][0].splitlines()[0]
+
+
+@pytest.mark.parametrize("level, after, minutes", FALLS,
+                         ids=["29-october", "6-november", "18-december", "4-november", "11-november"])
+def test_a_sharp_fall_is_reported_within_two_minutes_of_the_halving(world, level, after, minutes):
+    world.opt_in()
+    times = run_passes(world, level_then_fall(level, after, minutes))
+    halved = NOW + (60 + minutes * level / (2 * (level - after))) * MINUTE
+    assert len(times) == 1
+    assert halved <= times[0] <= halved + 2 * MINUTE
+    assert f"at most half of the {level:.2f}%" in first_line(world)
+
+
+def test_the_fall_of_18_december_is_reported_eight_minutes_after_its_peak(world):
+    world.opt_in()
+    readings = minute_readings([(datetime.fromisoformat(ts).timestamp(), share)
+                                for ts, share in DECEMBER_18])
+    world.state(last_critical=iso(readings[0][0] - HOUR))
+    assert run_readings(world, readings) == [
+        datetime.fromisoformat("2026-12-18T21:22:01+00:00").timestamp()]
+    line = first_line(world)
+    assert line.startswith("free space: ")
+    assert line.endswith("at most half of the 9.94% measured 8 minutes earlier")
+
+
+def test_a_fall_below_two_percent_sends_one_critical_message_and_no_second_while_the_level_stays_low(
+        world):
+    world.opt_in()
+    assert run_passes(world, [5.0] * 61 + [1.5] * 200) == [NOW + 61 * MINUTE]
+    assert first_line(world) == CRITICAL_LINE
+
+
+def test_a_new_fall_below_two_percent_after_a_recovery_speaks_again(world):
+    world.opt_in()
+    assert run_passes(world, [5.0] * 61 + [1.5] + [15.0] * 61 + [1.5]) == [
+        NOW + 61 * MINUTE, NOW + 123 * MINUTE]
+    assert first_line(world, 1) == CRITICAL_LINE
+
+
+def test_a_fall_below_two_percent_that_is_also_a_halving_sends_the_critical_message_only(world):
+    world.opt_in()
+    assert run_passes(world, [9.0] * 61 + [1.5] * 120) == [NOW + 61 * MINUTE]
+    assert first_line(world) == CRITICAL_LINE
+
+
+def test_a_quiet_day_sends_no_fast_message(world):
+    world.opt_in()
+    assert run_passes(world, [9.0 - 4.0 * step / 1440 for step in range(1441)]) == []
+
+
+def test_no_second_fast_message_within_the_hour(world):
+    world.opt_in()
+    times = run_passes(world, level_then_fall(8.0, 0.0, 120) + [0.0] * 60)
+    assert len(times) == 2
+    assert times[1] - times[0] == HOUR
+    assert times[0] == NOW + 120 * MINUTE
+
+
+def test_a_failed_fast_delivery_is_retried_no_sooner_than_an_hour(world):
+    world.opt_in()
+    world.deliver = world.record_refused
+    assert run_passes(world, [9.0] * 61 + [4.0] * 60 + [2.0] * 5) == [
+        NOW + 61 * MINUTE, NOW + 121 * MINUTE]
+
+
+def test_a_highest_reading_of_zero_is_no_fall(world):
+    world.opt_in()
+    world.state(last_critical=iso(NOW - HOUR))
+    assert run_passes(world, [0.0] * 61) == []
+
+
+def test_the_daily_message_waits_a_day_after_a_fast_one(world):
+    world.opt_in()
+    fast_at = NOW + 61 * MINUTE
+    assert run_passes(world, [9.0] * 61 + [4.0] * 1500) == [fast_at, fast_at + DAY]
+    assert "below the 10.0% threshold" in first_line(world, 1)
+
+
+def test_a_sharp_fall_in_the_hour_after_a_daily_attempt_is_reported_at_once(world):
+    world.opt_in()
+    world.state(below_since=iso(NOW - 30 * HOUR), last_attempt=iso(NOW - 10 * MINUTE))
+    assert world.check(NOW, 9.0) is False
+    assert world.check(NOW + MINUTE, 4.0) is True
+    assert first_line(world).endswith("at most half of the 9.00% measured 1 minute earlier")
+
+
+def test_a_fall_from_above_the_threshold_is_reported(world):
+    world.opt_in()
+    assert run_passes(world, [20.0, 5.0]) == [NOW + MINUTE]
+    assert first_line(world).endswith("at most half of the 20.00% measured 1 minute earlier")
+
+
 # ── the four labelled parts ───────────────────────────────────────────────
 
 def test_cleanup_part_counts_outcome_rows(world):
