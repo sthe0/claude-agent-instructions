@@ -568,7 +568,7 @@ def test_record_landing_refuses_a_stage_no_git_landed_check_names(landed):
     state.final_check = []
     landed.store.save(state)
     d = record(landed)
-    assert not d.ok and "no git landed check names stage 1" in d.detail
+    assert not d.ok and "no git landed check and no final check of kind suite_record names stage 1" in d.detail
     assert record_events(landed) == []
 
 

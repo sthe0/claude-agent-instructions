@@ -1087,8 +1087,10 @@ def _landing_declaration_violations(doc) -> list[str]:
     `[meta] delivery_worktree` says the change is authored on a branch that still has to
     reach trunk. Such a plan must say so in one of two reviewed ways: a `kind = "landed"`
     check (stage or final_check) that proves the landing, or a `landing_waiver` naming why
-    this change lands nothing. Neither leaves landing unprovable and unexcused; both is the
-    same ambiguity `negative_control` + `negative_control_waiver` is — a waiver says no
+    this change lands nothing. A final check of the kind `suite_record` stands in the
+    place of the landed check: it reads a landing a stage recorded and the suite record
+    of that landing. Neither leaves landing unprovable and unexcused; both is the same
+    ambiguity `negative_control` + `negative_control_waiver` is — a waiver says no
     landing check applies, but one is present. The waiver is plan-time on purpose: it
     passes through plan review and approval before the work it excuses."""
     if not doc.meta.delivery_worktree:
@@ -1097,7 +1099,8 @@ def _landing_declaration_violations(doc) -> list[str]:
     landed = asserts_landing(doc.stages, doc.meta.final_check)
     if landed and waiver:
         return [
-            "[meta] declares both a kind = \"landed\" check and 'landing_waiver' — "
+            "[meta] declares both a landing check (kind = \"landed\" or a final check of "
+            "kind = \"suite_record\") and 'landing_waiver' — "
             "ambiguous: a waiver says no landing check applies, but one is present. "
             "Keep whichever is actually true and drop the other."
         ]
@@ -1106,7 +1109,8 @@ def _landing_declaration_violations(doc) -> list[str]:
     return [
         f"[meta] delivery_worktree {doc.meta.delivery_worktree!r} is set but the plan "
         f"declares no landing: add a kind = \"landed\" check (a stage criterion or a "
-        f"[[final_check]]) that proves the delivery reached trunk, or "
+        f"[[final_check]]) that proves the delivery reached trunk, or a [[final_check]] "
+        f"of kind = \"suite_record\" that reads the suite record of the landing, or "
         f"landing_waiver = \"<why this change lands nothing>\" in [meta]"
     ]
 

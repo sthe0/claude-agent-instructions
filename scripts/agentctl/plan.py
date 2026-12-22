@@ -191,6 +191,7 @@ from .state import (
     Stage,
     StageStatus,
     Subject,
+    SuiteRecordSpec,
     Supply,
     SUPPLY_DELIVERIES,
     asserts_landing,
@@ -573,6 +574,37 @@ def _parse_landed_spec(
                       provider=provider)
 
 
+def _parse_suite_record_spec(
+    raw_table: object,
+    *,
+    kind: str,
+    context: str,
+    stage_indices: set[int],
+) -> "SuiteRecordSpec | None":
+    """Validate and build the typed SuiteRecordSpec payload of a
+    `kind = "suite_record"` check; reject a `[*.suite_record]` table on a
+    check of another kind (never silently ignored). Returns None for a
+    non-suite_record check carrying no suite_record table."""
+    if kind != CheckKind.SUITE_RECORD.value:
+        if raw_table:
+            raise PlanError(
+                f"{context}: a [*.suite_record] table is only valid with "
+                f"kind = \"suite_record\" (this check is kind={kind!r}); "
+                f"drop the table or set the kind"
+            )
+        return None
+    if not isinstance(raw_table, dict) or not raw_table or "delivered_stage" not in raw_table:
+        raise PlanError(
+            f"{context}: kind = \"suite_record\" names no stage — "
+            "a [*.suite_record] table with delivered_stage is required")
+    delivered_stage = int(raw_table["delivered_stage"])
+    if delivered_stage not in stage_indices:
+        raise PlanError(
+            f"{context}: suite_record.delivered_stage {delivered_stage} "
+            "does not name an existing stage")
+    return SuiteRecordSpec(delivered_stage=delivered_stage)
+
+
 # The only two executor shapes the engine dispatches: in-thread, or a named spawn
 # kind matching a spawn-specialist.py --kind. Anything else (a typo, a free-text
 # description) must be rejected at submission — a silent default to in_thread
@@ -946,21 +978,32 @@ def optional_rest_violations(doc: PlanDoc) -> list[str]:
                     f"rests on an optional stage — declining them would leave it uncovered"
                 )
     for fi, fc in enumerate(doc.meta.final_check, 1):
-        if _final_check_rests_on_optional(doc, fi, by_index):
+        delivered_stage = _final_check_delivered_stage(fc)
+        if delivered_stage is not None and _final_check_rests_on_optional(doc, fi, by_index):
             out.append(
                 f"final_check {fi} (R8/O5): rests only on optional stage "
-                f"{fc.landed.delivered_stage} — declining it would leave the check unsatisfiable"
+                f"{delivered_stage} — declining it would leave the check unsatisfiable"
             )
     return out
+
+
+def _final_check_delivered_stage(check) -> "int | None":
+    """The stage whose landing a final check reads, for the two kinds that read
+    one (a landed check and a suite_record check); None for any other check."""
+    if check.kind == CheckKind.LANDED.value and check.landed is not None:
+        return check.landed.delivered_stage
+    if check.kind == CheckKind.SUITE_RECORD.value and check.suite_record is not None:
+        return check.suite_record.delivered_stage
+    return None
 
 
 def _final_check_rests_on_optional(doc: PlanDoc, number: int, by_index: dict) -> bool:
     if number < 1 or number > len(doc.meta.final_check):
         return False
-    landed = doc.meta.final_check[number - 1].landed
-    if landed is None:
+    delivered_stage = _final_check_delivered_stage(doc.meta.final_check[number - 1])
+    if delivered_stage is None:
         return False
-    delivered = by_index.get(landed.delivered_stage)
+    delivered = by_index.get(delivered_stage)
     return bool(delivered is not None and delivered.optional)
 
 
@@ -1972,13 +2015,14 @@ def check_venue_warnings(
     # check with no `verify_venue_at_final` WILL refuse the moment verify-final
     # re-runs it — the exact defect this schema-24 field exists to let a plan
     # opt out of. Fires only when the plan also asserts landing somewhere
-    # (a `kind = "landed"` stage or final_check): with no landed assertion the
-    # delivery venue has no declared reason to disappear, so warning would be
-    # noise. Deliberately advisory, never a blocker — `--keep-branch` lets a
-    # delivery venue legitimately survive landing, so the condition is a strong
-    # signal, not a proof. Restricted to measurable stages because verify-final
-    # re-runs a verify_command only for those (an acceptance-review stage's
-    # command never re-runs at final, so it cannot refuse there).
+    # (a `kind = "landed"` stage or final_check, or a `kind = "suite_record"`
+    # final_check): with no landed assertion the delivery venue has no declared
+    # reason to disappear, so warning would be noise. Deliberately advisory, never
+    # a blocker — `--keep-branch` lets a delivery venue legitimately survive
+    # landing, so the condition is a strong signal, not a proof. Restricted to
+    # measurable stages because verify-final re-runs a verify_command only for
+    # those (an acceptance-review stage's command never re-runs at final, so it
+    # cannot refuse there).
     if asserts_landing(stages, final_check):
         for s in stages or []:
             crit = s.criterion
@@ -2061,6 +2105,16 @@ def parse_plan(
             fc.get("landed"), kind=fc_kind, context=fc_ctx,
             stage_indices=_stage_index_domain, owner_index=None,
         )
+        fc_suite = _parse_suite_record_spec(
+            fc.get("suite_record"), kind=fc_kind, context=fc_ctx,
+            stage_indices=_stage_index_domain,
+        )
+        if fc_kind == CheckKind.SUITE_RECORD.value:
+            if fc.get("command") or "expected_exit" in fc:
+                carried = "command" if fc.get("command") else "expected_exit"
+                raise PlanError(
+                    f"{fc_ctx}: kind = \"suite_record\" must not carry {carried!r} "
+                    "— the engine reads its own records")
         if fc_kind == CheckKind.LANDED.value:
             if fc.get("command"):
                 raise PlanError(
@@ -2076,6 +2130,10 @@ def parse_plan(
             cmd = ""
             xc = 0
             venue = _parse_landed_venue(fc.get("venue"), fc_ctx)
+        elif fc_kind == CheckKind.SUITE_RECORD.value:
+            cmd = ""
+            xc = 0
+            venue = "repo_root"
         else:
             cmd = fc.get("command", "")
             if not cmd or not isinstance(cmd, str):
@@ -2087,16 +2145,16 @@ def parse_plan(
         cacheable = fc.get("cacheable", False)
         if not isinstance(cacheable, bool):
             raise PlanError(f"{fc_ctx} cacheable must be a boolean")
-        if cacheable and fc_kind == CheckKind.LANDED.value:
-            raise PlanError(f"{fc_ctx}: kind = \"landed\" must not carry 'cacheable' — it is never cached")
+        if cacheable and fc_kind in (CheckKind.LANDED.value, CheckKind.SUITE_RECORD.value):
+            raise PlanError(f"{fc_ctx}: kind = {fc_kind!r} must not carry 'cacheable' — it is never cached")
         verify_reads = _parse_verify_reads(fc, fc_ctx)
-        if verify_reads is not None and fc_kind == CheckKind.LANDED.value:
-            raise PlanError(f"{fc_ctx}: kind = \"landed\" must not carry 'verify_reads' — it is never cached")
+        if verify_reads is not None and fc_kind in (CheckKind.LANDED.value, CheckKind.SUITE_RECORD.value):
+            raise PlanError(f"{fc_ctx}: kind = {fc_kind!r} must not carry 'verify_reads' — it is never cached")
         final_checks.append(
             FinalCheck(
                 command=cmd, expected_exit=xc, label=str(fc.get("label", "")),
-                venue=venue, kind=fc_kind, landed=fc_landed, cacheable=cacheable,
-                verify_reads=verify_reads,
+                venue=venue, kind=fc_kind, landed=fc_landed, suite_record=fc_suite,
+                cacheable=cacheable, verify_reads=verify_reads,
             )
         )
 
@@ -2183,9 +2241,18 @@ def parse_plan(
         stage_ctx = f"stage {index}"
         crit_type = str(s.get("criterion_type", CriterionType.MEASURABLE.value))
         verify_kind = _parse_check_kind(s.get("verify_kind"), stage_ctx)
+        if verify_kind == CheckKind.SUITE_RECORD.value:
+            raise PlanError(
+                f"{stage_ctx}: verify_kind = \"suite_record\" is not a verify kind — "
+                "the check reads the engine's own records of a landing, "
+                "so it is valid only in a [[final_check]]")
         landed = _parse_landed_spec(
             s.get("landed"), kind=verify_kind, context=stage_ctx,
             stage_indices=_stage_index_domain, owner_index=index,
+        )
+        _parse_suite_record_spec(
+            s.get("suite_record"), kind=verify_kind, context=stage_ctx,
+            stage_indices=_stage_index_domain,
         )
         raw_vvaf = s.get("verify_venue_at_final")
         if verify_kind == CheckKind.LANDED.value:
@@ -3967,9 +4034,12 @@ def stage_norm_keys(stage) -> dict[str, str]:
 
 
 def _final_check_place(doc: PlanDoc) -> list:
+    # Each later field enters only when it is set, so that a plan which does not
+    # use it keeps the digest a stored baseline of it was made with.
     return [
         (fc.command, fc.expected_exit, fc.label,
          _normalize_string(fc.venue), _normalize_string(fc.kind), fc.landed,
+         *((("suite_record", fc.suite_record.delivered_stage),) if fc.suite_record else ()),
          *((("cacheable", True),) if fc.cacheable else ()),
          *((("verify_reads", tuple(fc.verify_reads)),) if fc.verify_reads is not None else ()))
         for fc in doc.meta.final_check
@@ -3984,7 +4054,8 @@ def final_check_digest(doc: PlanDoc) -> str:
 def _final_check_identity(check) -> tuple:
     """A final check's identity: what it verifies and where, not the command that does."""
     return (check.label, _normalize_string(check.kind), _normalize_string(check.venue),
-            check.expected_exit, check.landed)
+            check.expected_exit, check.landed,
+            *(("suite_record", check.suite_record.delivered_stage) if check.suite_record else ()))
 
 
 def acceptance_requirement_bindings(doc: PlanDoc) -> dict[str, str]:

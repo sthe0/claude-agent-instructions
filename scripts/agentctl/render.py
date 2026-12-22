@@ -307,6 +307,13 @@ def render_final_checks_md(doc: PlanDoc) -> list[str]:
                     f"- {label}**landed check:** stage {ls.delivered_stage}'s "
                     f"delivered commit must be contained in {ls.refs_phrase()}"
                 )
+            elif fc.kind == "suite_record" and fc.suite_record is not None:
+                lines.append(
+                    f"- {label}**suite-record check:** stage "
+                    f"{fc.suite_record.delivered_stage}'s landing must be "
+                    f"admitted by the suite record the suite gate keeps for "
+                    f"its landing commit"
+                )
             else:
                 cached = ", cacheable" if fc.cacheable else ""
                 if fc.verify_reads is not None:
