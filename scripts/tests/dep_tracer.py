@@ -1125,6 +1125,33 @@ def _read_child_logs(child_dir: str, root_abs: str, into: DepSet, own_pid: int) 
 
 # --- the pytest plugin ---------------------------------------------------------------------
 
+_PYTEST_CONFIGS = ("pytest.ini", ".pytest.ini", "pytest.toml", ".pytest.toml", "pyproject.toml", "tox.ini", "setup.cfg")
+
+
+def _config_inputs(directory: Path, root: Path, active) -> DepSet:
+    """Track configuration bytes and absence without parsing INI or TOML as Python."""
+    deps = DepSet()
+    paths = [str(active)] if active is not None else []
+    while True:
+        paths.extend(str(directory / name) for name in _PYTEST_CONFIGS)
+        if directory == root or directory.parent == directory:
+            break
+        directory = directory.parent
+    for path in dict.fromkeys(paths):
+        found = _repo_abs(path)
+        if found is None:
+            deps.reasons.add("tracer-error")
+            continue
+        digest = file_digest(found[0])
+        if digest.startswith("sha256:"):
+            deps.files[found[1]] = digest
+        elif digest == ABSENT and path != str(active):
+            deps.probes[found[1]] = ABSENT
+        else:
+            deps.reasons.add("tracer-error")
+    return deps
+
+
 def _make_plugin():
     import pytest
 
@@ -1139,6 +1166,7 @@ def _make_plugin():
             self.directory = Path(os.environ.get(DIR_ENV) or Path(self.root) / ".pytest_cache" / "core-dep-tracer")
             self.saved_env: dict[str, str | None] = {}
             self.traces = False
+            self.config_inputs: dict[Path, DepSet] = {}
 
         @pytest.hookimpl(trylast=True)
         def pytest_configure(self, config):
@@ -1237,16 +1265,19 @@ def _make_plugin():
             defs.update(self.dynamic_defs)
             return [self.fixture_sets[d] for d in defs if d in self.fixture_sets]
 
-        def _static_roots(self, item) -> list[str]:
+        def _static_roots(self, item, merged: DepSet) -> list[str]:
             roots = [str(item.path)]
-            inipath = getattr(item.config, "inipath", None)
-            if inipath is not None:
-                roots.append(str(inipath))
             directory = Path(item.path).parent
+            if directory not in self.config_inputs:
+                self.config_inputs[directory] = _config_inputs(
+                    directory, Path(self.root), getattr(item.config, "inipath", None))
+            merged.merge(self.config_inputs[directory])
             while True:
                 conftest = directory / "conftest.py"
                 if conftest.is_file():
                     roots.append(str(conftest))
+                elif found := _repo_abs(str(conftest)):
+                    merged.probes.setdefault(found[1], ABSENT)
                 if directory == Path(self.root) or directory.parent == directory:
                     break
                 directory = directory.parent
@@ -1277,7 +1308,7 @@ def _make_plugin():
                 merged.reasons.add("child-log-missing")
             if _idle_errors[0]:
                 merged.reasons.add("tracer-error")
-            merged.code.update(self._static_roots(item))
+            merged.code.update(self._static_roots(item, merged))
             located = (_repo_abs(c) for c in merged.code)
             code_files = {found[0] for found in located if found is not None and found[1] != "."}
             closure, reasons, absent = import_closure(code_files, extra=_extra_code)

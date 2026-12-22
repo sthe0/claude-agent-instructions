@@ -6,7 +6,7 @@ from __future__ import annotations
 
 import stat
 
-from agentctl import cli_final
+from agentctl import log_paths
 from test_host_launch import SITE_KEY, Rig, drive_one
 from test_resolve_solved_marker import _drive_to_resolved, _read_quality_rows
 from test_spawn_opencode import World, load_spawner, spawner_argv
@@ -73,7 +73,7 @@ def test_claude_quality_row_keeps_its_keys(store, monkeypatch, venued_fixtures_d
         monkeypatch.delenv(name, raising=False)
     done = _drive_to_resolved(store, "res-claude", str(venued_fixtures_dir / "plan_two_stage.toml"))
     assert done.ok is True
-    [row] = [r for r in _read_quality_rows(cli_final.TASK_QUALITY_LOG) if r["session"] == "res-claude"]
+    [row] = [r for r in _read_quality_rows(log_paths.TASK_QUALITY_LOG) if r["session"] == "res-claude"]
     assert set(row) == QUALITY_KEYS, "no `root_cost_usd`, no `tokens`: those belong to an OpenCode root's row"
     assert row["host"] == "claude" and row["total_cost_usd"] is None and row["models"] == []
     assert row["spawn_count"] == 0 and row["unpriced_spawns"] == 0

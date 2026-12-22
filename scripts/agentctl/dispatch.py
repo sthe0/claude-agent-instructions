@@ -179,7 +179,8 @@ class RunResult:
     timed_out: bool = False
 
 
-def subprocess_runner(argv: list[str], cwd: str | None = None, *, timeout: float | None = None) -> RunResult:
+def subprocess_runner(argv: list[str], cwd: str | None = None, *, timeout: float | None = None,
+                      env: dict[str, str] | None = None) -> RunResult:
     """`timeout=None` (the default) preserves the original unbounded behaviour for
     every existing caller. A caller that passes a bound gets a non-zero-returncode
     RunResult on expiry rather than a raised TimeoutExpired -- `timed_out` is left
@@ -187,7 +188,7 @@ def subprocess_runner(argv: list[str], cwd: str | None = None, *, timeout: float
     agentctl.advisor.subprocess_runner's own branch, a different runner with a
     different meaning for that flag)."""
     try:
-        proc = subprocess.run(argv, capture_output=True, text=True, cwd=cwd, timeout=timeout)
+        proc = subprocess.run(argv, capture_output=True, text=True, cwd=cwd, timeout=timeout, env=env)
     except subprocess.TimeoutExpired:
         return RunResult(-1, stdout="", stderr=f"subprocess_runner: timed out after {timeout}s")
     return RunResult(proc.returncode, proc.stdout, proc.stderr)
@@ -256,6 +257,10 @@ def build_argv(
     *,
     budget: str = "medium",
     complexity: str = "medium",
+    model: str | None = None,
+    handoff_preview: bool = False,
+    round_receipt: str | None = None,
+    inspect_root: Path | None = None,
     effort: str = "medium",
     dry_run: bool = False,
     continue_worktree: str | None = None,
@@ -282,8 +287,8 @@ def build_argv(
         _CRITERION_FLAG.get(stage.criterion.criterion_type, "measurable"),
         "--budget",
         budget,
-        "--complexity",
-        complexity,
+        "--model" if model else "--complexity",
+        model or complexity,
         "--effort",
         effort,
     ]
@@ -299,6 +304,8 @@ def build_argv(
     if session_id:
         argv.extend(["--session", session_id])
     argv.append("--plan-brief")
+    if round_receipt:
+        argv.extend(["--round-receipt", round_receipt])
     if continue_worktree:
         argv.extend(["--continue-worktree", continue_worktree])
     if constraints:
@@ -311,8 +318,12 @@ def build_argv(
         argv.extend(["--project-settings", project_settings])
     for exempt in guard_exempt_paths or ():
         argv.extend(["--guard-exempt", exempt])
-    if dry_run:
+    if dry_run or handoff_preview:
         argv.append("--dry-run")
+    if handoff_preview:
+        argv.append("--handoff-preview")
+        if inspect_root is not None:
+            argv.extend(["--state-root", str(inspect_root)])
     return argv
 
 
@@ -356,6 +367,10 @@ def dispatch_stage(
     runner: Runner | None = None,
     budget: str = "medium",
     complexity: str = "medium",
+    model: str | None = None,
+    handoff_preview: bool = False,
+    round_receipt: str | None = None,
+    inspect_root: Path | None = None,
     effort: str = "medium",
     dry_run: bool = False,
     continue_worktree: str | None = None,
@@ -380,6 +395,8 @@ def dispatch_stage(
         argv = build_argv(
             stage, plan_path, budget=budget, complexity=complexity, effort=effort,
             dry_run=dry_run, continue_worktree=continue_worktree,
+            model=model, handoff_preview=handoff_preview, inspect_root=inspect_root,
+            round_receipt=round_receipt,
             constraints=norm_constraints, done_criterion=norm_done_criterion,
             runtime_host=runtime_host, project_settings=project_settings,
             session_id=session_id,

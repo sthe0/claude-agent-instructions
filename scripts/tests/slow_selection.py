@@ -124,10 +124,21 @@ def selection_from_list(path: Path) -> Selection:
     return Selection(frozenset(line.strip() for line in lines if line.strip()), f"the paths listed in {path}")
 
 
-def item_node(item, root: Path = REPO_ROOT) -> "str | None":
-    try:
-        rel = Path(item.path).resolve().relative_to(root.resolve()).as_posix()
-    except ValueError:
+def item_node(item, root: Path = REPO_ROOT, *, paths=None) -> "str | None":
+    path = item.path
+    if paths is None or path not in paths:
+        # This normalizes a selector. A stat of an unrelated test module here must
+        # never enter the dependency set of every test that imports conftest.
+        with _untraced():
+            try:
+                rel = Path(path).resolve().relative_to(root.resolve()).as_posix()
+            except ValueError:
+                rel = None
+        if paths is not None:
+            paths[path] = rel
+    else:
+        rel = paths[path]
+    if rel is None:
         return None
     _, sep, rest = item.nodeid.partition("::")
     return f"{rel}::{rest}" if sep else rel
@@ -201,8 +212,9 @@ def pytest_collection_modifyitems(config, items):
 
     entries = load_registry()
     run_all = bool(config.getoption(RUN_SLOW_OPTION))
+    paths = {}
     for item in items:
-        entry = entry_for(item_node(item), entries)
+        entry = entry_for(item_node(item, paths=paths), entries)
         if entry is None:
             continue
         item.add_marker(pytest.mark.slow)

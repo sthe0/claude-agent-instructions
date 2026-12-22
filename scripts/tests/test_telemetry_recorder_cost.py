@@ -1,6 +1,4 @@
-"""The cost of the live recorder and the self-filling trigger: the command-path replay stays inside
-one deadline, a SessionEnd writes the end marker and starts a detached sync, and every sync (or
-sweep) delivers spools, records its own work, and answers the latency rule."""
+"""Commands and SessionEnd only append. Manual archive imports deliver spools and record latency."""
 from __future__ import annotations
 
 import fcntl
@@ -8,7 +6,6 @@ import importlib.util
 import io
 import json
 import os
-import sqlite3
 import subprocess
 import sys
 import time
@@ -20,9 +17,9 @@ import pytest
 
 import test_land_branch as lands
 from lib import config_root
-from lib.telemetry import emit, live, recorder, store, sync
+from lib.telemetry import emit, live, store, sync
 from telemetry_live_support import (
-    REAL_MAYBE_SWEEP, agentctl, db, events, no_background_sweep, query, spool_events, start)
+    agentctl, events, query, spool_events, start)
 
 SCRIPTS = Path(__file__).resolve().parent.parent
 REAL_CANON_STATE = sync._canon_state
@@ -48,7 +45,6 @@ def _live_env(monkeypatch):
     monkeypatch.delenv(sync.HARNESS_VERSION_ENV, raising=False)
     monkeypatch.setattr(sync, "_canon_state", lambda: ("canon-head", 0))
     monkeypatch.setattr(config_root, "projects_roots", lambda: [])
-    no_background_sweep(monkeypatch)
 
 
 def freeze(monkeypatch, when: datetime) -> None:
@@ -85,7 +81,7 @@ def deferred_rows() -> "list[dict]":
 
 @contextmanager
 def held(filename: str):
-    """Hold an flock in the spool dir (a spool's `<stem>.lock`, the sweep lock), as a competing process would."""
+    """Hold an flock in the spool dir, as a competing process would."""
     fd = os.open(live.spool_dir() / filename, os.O_RDWR | os.O_CREAT, 0o600)
     fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
     try:
@@ -102,7 +98,7 @@ def marks(session: str):
         conn.close()
 
 
-def test_replay_on_command_path_within_one_deadline(monkeypatch):
+def test_manual_replay_within_one_deadline(monkeypatch):
     # Replaying an absent spool returns before opening or migrating the record.
     assert store.transact(lambda conn: None)["committed"]
     live.emit_event("s1", "note", "telemetry:test", {})
@@ -110,13 +106,12 @@ def test_replay_on_command_path_within_one_deadline(monkeypatch):
     with monkeypatch.context() as locked_store, held("s1.lock"):
         locked_store.setattr(store, "DEADLINE_S", 0.3)
         began = time.monotonic()
-        locked = recorder.replay_on_command_path("s1")
+        locked = store.replay("s1")
         elapsed = time.monotonic() - began
     assert elapsed < 0.3 + 2.0
     assert locked["deferred"] is True and locked["drained"] is False
-    assert [e["fields"]["deferred"] for e in spool_events("s1") if e["kind"] == "recorder"] == [True]
 
-    free = recorder.replay_on_command_path("s1")
+    free = store.replay("s1")
     assert free["drained"] is True and free["inserted"] >= 1 and free["deferred"] is False
 
 
@@ -134,15 +129,16 @@ def _run_hook(monkeypatch, hook, payload) -> int:
 
 
 def test_session_end_hook_writes_end_marker(monkeypatch, capsys):
+    monkeypatch.setenv("AGENTCTL_TELEMETRY_AUTO_SYNC", "on")
     hook = _load_hook()
     started = []
-    monkeypatch.setattr(hook, "_start_sync", started.append)
+    monkeypatch.setattr(subprocess, "Popen", lambda *a, **kw: started.append(True))
 
     assert _run_hook(monkeypatch, hook, {"session_id": "s-end"}) == 0
     marker = live.end_marker_path("s-end")
     assert marker == config_root.telemetry_spool_dir() / "s-end.end" and marker.is_file()
     datetime.fromisoformat(marker.read_text(encoding="utf-8").strip())
-    assert started == ["s-end"]
+    assert started == []
     assert capsys.readouterr().out == ""
 
     for payload in ("not json", {"no": "session"}, {"session_id": "a/b"}):
@@ -150,54 +146,7 @@ def test_session_end_hook_writes_end_marker(monkeypatch, capsys):
     assert sorted(p.name for p in config_root.telemetry_spool_dir().glob("*.end")) == ["s-end.end"]
     monkeypatch.setenv(live.SWITCH_ENV, "off")
     assert _run_hook(monkeypatch, hook, {"session_id": "s-off"}) == 0
-    assert not live.end_marker_path("s-off").exists() and started == ["s-end"]
-
-
-def test_session_end_hook_starts_detached_sync_and_returns(monkeypatch):
-    hook = _load_hook()
-    launched = []
-
-    class _NeverFinishes:
-        def __init__(self, argv, **kwargs):
-            launched.append((argv, kwargs))
-
-    monkeypatch.setattr(hook.subprocess, "Popen", _NeverFinishes)
-    assert _run_hook(monkeypatch, hook, {"session_id": "s-end"}) == 0
-    (argv, kwargs), = launched
-    assert argv[1:] == [str(SCRIPTS / "telemetry.py"), "sync", "--session", "s-end"]
-    assert kwargs["start_new_session"] is True
-    assert kwargs["stdout"] == kwargs["stderr"] == kwargs["stdin"] == subprocess.DEVNULL
-
-
-def test_session_end_hook_process_returns_while_its_detached_sync_delivers():
-    live.emit_event("s-real", "note", "telemetry:test", {})
-    # The detached sync is another process and keeps the production 250 ms: bootstrap the
-    # record here, so its first write is not the cold create-and-migrate a loaded suite defers.
-    conn = store.open_record()
-    assert conn is not None
-    conn.close()
-    began = time.monotonic()
-    done = subprocess.run([sys.executable, str(SCRIPTS / "hook-telemetry-session-end.py")],
-                          input=json.dumps({"session_id": "s-real"}), capture_output=True, text=True, timeout=60)
-    assert done.returncode == 0 and done.stdout == "" and done.stderr == ""
-    assert time.monotonic() - began < 30
-    assert live.end_marker_path("s-real").is_file()
-
-    deadline = time.monotonic() + 120
-    while time.monotonic() < deadline and not _committed("s-real"):
-        time.sleep(0.3)
-    # A trigger.start that missed the 250 ms is kept, by design, in the reserved spool for the
-    # next sync to replay: either place proves the sync started for this session.
-    kept = [e for e in spool_events(sync.SYNC_SESSION) if e["kind"] == sync.TRIGGER_START]
-    assert [t["fields"]["session"] for t in triggers() + kept] == ["s-real"]
-    assert len(commits("s-real")) == 1 and len(events("s-real", kind="note")) == 1
-
-
-def _committed(session: str) -> bool:
-    try:
-        return bool(commits(session))
-    except sqlite3.OperationalError:
-        return False
+    assert not live.end_marker_path("s-off").exists() and started == []
 
 
 def test_session_end_hook_is_registered_by_the_installer_for_session_end_with_no_matcher():
@@ -286,7 +235,7 @@ def test_session_row_carries_core_head_dirty_flag_and_harness_version(tmp_path, 
     assert (later["core_head"], later["dirty"], later["harness_version"]) == (second_head, 1, "9.9.9")
 
 
-def test_killed_session_spool_replayed_at_next_session_end(monkeypatch):
+def test_manual_sync_delivers_a_killed_session_too(monkeypatch):
     now = at(10_000)
     freeze(monkeypatch, now)
     emit_at(monkeypatch, "killed", at(9_970), 2)
@@ -302,33 +251,26 @@ def test_killed_session_spool_replayed_at_next_session_end(monkeypatch):
     assert {c["fields"]["session"] for c in commits()} == {"killed", "next"}
 
 
-def test_next_command_sweeps_stale_spools_of_ended_sessions(tmp_path, monkeypatch):
-    root = tmp_path / "state"
-    started = []
-    for _ in range(2):
-        live.emit_event("old", "note", "telemetry:test", {})
-    end_marker("old")
-    monkeypatch.setattr(recorder, "maybe_sweep", REAL_MAYBE_SWEEP)
-    monkeypatch.setattr(recorder, "_spawn_sweep", lambda fd: started.append(fd))
+def test_command_appends_without_replay_scan_or_spawn(tmp_path, monkeypatch):
+    monkeypatch.setenv("AGENTCTL_TELEMETRY_AUTO_SYNC", "on")
+    live.emit_event("old", "note", "telemetry:test", {})
+    calls = []
+    for module, name in ((sync, "spool_stems"), (store, "replay"), (subprocess, "Popen")):
+        monkeypatch.setattr(module, name, lambda *a, **kw: calls.append(True))
+    start(tmp_path / "state", "s1")
+    assert [e for e in spool_events("s1") if e["kind"] == "command"]
+    assert calls == []
+    assert not store.record_path().exists()
 
-    start(root, "s1", "task-a")
-    assert len(started) == 1
-    agentctl(root, "status", "--session", "s1")
-    assert len(started) == 1
 
-    stamp = live.spool_dir() / recorder.SWEEP_STAMP
-    newer = emit.spool_path("newer")
-    live.emit_event("newer", "note", "telemetry:test", {})
-    later = stamp.stat().st_mtime + 5
-    os.utime(newer, (later, later))
-    with held(recorder.SWEEP_LOCK):  # a sweep still running
-        agentctl(root, "status", "--session", "s1")
-        assert len(started) == 1
-    agentctl(root, "status", "--session", "s1")
-    assert len(started) == 2
+def test_manual_sync_skips_a_busy_archive(monkeypatch):
+    from lib.telemetry.locks import lock
 
-    sync.run()
-    assert len(events("old", kind="note")) == 2 and len(events("newer", kind="note")) == 1
+    emit_at(monkeypatch, "waiting", at(1))
+    path = store.record_path()
+    with lock(path.with_name(path.name + ".sync.lock")) as held:
+        assert held and sync.run("waiting") == {"busy": True}
+    assert sync.run("waiting")["committed"] == ["waiting"]
 
 
 def test_live_ttl_used_only_without_end_marker(monkeypatch):

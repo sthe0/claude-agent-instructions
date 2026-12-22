@@ -225,6 +225,10 @@ def parse_transcripts(files: list[Path], classify: bool = False) -> dict:
     AskUserQuestion tool_use calls count as agent->user asks.
     """
     by_model_tokens: dict[str, Counter] = defaultdict(Counter)
+    from lib.opencode_cost import load_prices
+    prices = load_prices()
+    seen: set[str] = set()
+    unpriced = Counter()
     interactive_usd = 0.0
     user_prompts = interrupts = asks = corrections = 0
     corrections_unjudged = human_prompts = 0
@@ -238,9 +242,13 @@ def parse_transcripts(files: list[Path], classify: bool = False) -> dict:
             msg = d.get("message") if isinstance(d.get("message"), dict) else {}
             if typ == "assistant":
                 usage = msg.get("usage")
-                if usage:
-                    model = msg.get("model")
-                    interactive_usd += token_cost(usage, model)
+                if usage and transcript_cost.first_usage(msg, seen):
+                    model = msg.get("model") if isinstance(msg.get("model"), str) else None
+                    usd = transcript_cost.estimate(usage, model, prices)
+                    if usd is None:
+                        unpriced[model or "?"] += 1
+                    else:
+                        interactive_usd += usd
                     tok = by_model_tokens[model or "?"]
                     for k in ("input_tokens", "output_tokens",
                               "cache_creation_input_tokens", "cache_read_input_tokens"):
@@ -274,6 +282,7 @@ def parse_transcripts(files: list[Path], classify: bool = False) -> dict:
     return {
         "by_model_tokens": by_model_tokens,
         "interactive_usd": interactive_usd,
+        "unpriced_messages": dict(unpriced),
         "user_prompts": user_prompts,
         "interrupts": interrupts,
         "asks": asks,
@@ -298,13 +307,14 @@ def resolve_project(project: str) -> list[Path]:
 
 
 def budget_report(tr: dict, spawn_cost: float, spawn_note: str) -> str:
-    low, high = spawn_cost, spawn_cost + tr["interactive_usd"]
-    L = ["=== Full-budget estimate (low -> high) ==="]
-    L.append(f"  A. Spawns (claude -p)            {fmt_usd(spawn_cost):>10}   measured    {spawn_note}")
-    L.append(f"  B. Interactive main session      {fmt_usd(tr['interactive_usd']):>10}   estimated   token x price, {tr['n_files']} transcript(s)")
-    L.append(f"  C. Subagent (Agent tool)                 $?   partial     not isolated from main transcript")
-    L.append(f"  D. External compute (job orchestrators)  $?   n/a         robot compute, not captured")
-    L.append(f"  -> budget ~ {fmt_usd(low)} (measured) ... {fmt_usd(high)} (spawns + interactive est.); +C/+D unmeasured on top")
+    L = ["=== Spend by source ==="]
+    L.append(f"  Spawns with reported cost        {fmt_usd(spawn_cost):>10}   {spawn_note}")
+    L.append(f"  Priced transcript usage          {fmt_usd(tr['interactive_usd']):>10}   "
+             f"estimated across {tr['n_files']} transcript(s)")
+    if tr.get("unpriced_messages"):
+        names = ", ".join(f"{m} ({n})" for m, n in sorted(tr["unpriced_messages"].items()))
+        L.append(f"  Unpriced messages excluded from USD estimates — {names}")
+    L.append("  A dispatch may also appear in a transcript. These amounts can overlap.")
     L.append("")
     L.append("=== Token usage (interactive, by model) ===")
     for model, tok in sorted(tr["by_model_tokens"].items()):
@@ -361,7 +371,8 @@ def main(argv: list[str] | None = None) -> int:
                 sp = [e for e in spawns_all
                       if e.get("ts") and lo <= parse_ts(e["ts"]) <= hi]
                 spawn_cost = sum((e.get("cost_usd") or 0) for e in sp)
-                note = f"{len(sp)} spawn(s) in transcript time-span (window-matched, not tag-isolated)"
+                unknown = sum(e.get("cost_usd") is None for e in sp)
+                note = f"{len(sp)} spawn(s) in the time window, {unknown} without a price"
             except ValueError:
                 pass
         print(f"cost-report: project budget    transcripts: {tr['n_files']}    spawn-log: {args.log}"

@@ -114,7 +114,7 @@ def main() -> int:
     if not path.is_file():
         return 0
     try:
-        unmonitored = analyze(list(transcript_read.iter_transcript(path)))
+        unmonitored = analyze(transcript_read.iter_transcript(path))
         session_id = str(payload.get("session_id") or "")
         unmonitored = _unnudged(session_id, unmonitored)
     except Exception:

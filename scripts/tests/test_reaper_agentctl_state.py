@@ -12,6 +12,7 @@ import json
 import os
 import sys
 from pathlib import Path
+from types import SimpleNamespace
 
 import pytest
 
@@ -19,7 +20,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
 from reaper import registry, runner  # noqa: E402
 from reaper.builtin import agentctl_state as st  # noqa: E402
-from reaper.contract import KEEP, REMOVE, ReapContext, session_owned  # noqa: E402
+from reaper.contract import KEEP, REMOVE, ReapContext, Verdict, session_owned  # noqa: E402
 from session_scope.registry import ScopeRecord  # noqa: E402
 
 NOW = 2_000_000_000.0
@@ -110,6 +111,61 @@ def test_scan_proposes_only_the_old_unowned_classified_plain_file(state_dir):
 def test_scan_never_looks_at_a_name_outside_the_plain_session_pattern(state_dir):
     seen = {Path(v.path).name for v in st.scan(make_ctx(state_dir))}
     assert seen.isdisjoint(SUFFIX_DECOYS)
+
+
+@pytest.mark.parametrize("proposals", ["none", "sibling"])
+def test_veto_only_keeps_every_state_name_without_loading_disjoint_files(state_dir, monkeypatch, proposals):
+    ctx = make_ctx(state_dir)
+    ctx.due = False
+    sibling = state_dir.with_name("state-backup")
+    (state_dir / "alias.json").symlink_to(sibling)
+    ctx.veto_paths = () if proposals == "none" else (str(sibling),)
+    monkeypatch.setattr(st, "judge", lambda *args: pytest.fail("read disjoint session state"))
+    verdicts = st.scan(ctx)
+    assert st.WANTS_VETO_PATHS is True
+    assert {Path(v.path).name for v in verdicts} == {*EXPECTED_KEEPS, REMOVABLE, "alias.json"}
+    assert all(v.action == KEEP for v in verdicts)
+
+
+@pytest.mark.parametrize("case", ["due", "dry", "unknown", "parent", "same", "child", "alias"])
+def test_state_overlap_or_normal_scan_still_checks_the_files(state_dir, tmp_path, monkeypatch, case):
+    ctx = make_ctx(state_dir, dry_run=case == "dry")
+    ctx.due = case == "due"
+    ctx.veto_paths = {
+        "parent": (str(state_dir.parent),),
+        "same": (str(state_dir),),
+        "child": (str(state_dir / REMOVABLE),),
+        "alias": (str(state_dir / REMOVABLE),),
+        "unknown": None,
+    }.get(case, ())
+    if case == "alias":
+        alias = tmp_path / "linked-state"
+        alias.symlink_to(state_dir, target_is_directory=True)
+        monkeypatch.setattr(st, "state_dir", lambda: alias)
+    verdicts = st.scan(ctx)
+    assert {Path(v.path).name for v in verdicts if v.action == REMOVE} == {REMOVABLE}
+    assert {Path(v.path).name for v in verdicts if v.action == KEEP} == set(EXPECTED_KEEPS)
+
+
+def test_veto_only_still_protects_a_symlink_target_outside_the_state_directory(state_dir, tmp_path, monkeypatch):
+    protected, other = tmp_path / "linked", tmp_path / "other"
+    protected.touch()
+    other.touch()
+    (state_dir / "alias.json").symlink_to(protected)
+    removed = []
+    proposer = SimpleNamespace(
+        scan=lambda ctx: [Verdict(str(p), REMOVE, "candidate") for p in (protected, other)],
+        remove=lambda path, ctx: removed.append(path),
+    )
+    guard = registry.Reaper(st.NAME, "builtin", st.__file__, st)
+    source = registry.Reaper("other", "builtin", __file__, proposer)
+    monkeypatch.setattr(st, "judge", lambda *args: pytest.fail("read disjoint session state"))
+    runner.execute_pass(
+        [guard, source], make_ctx(state_dir), dry_run=False, force_run=False, only=None,
+        stamps=tmp_path / "stamps", log_path=tmp_path / "log", out=io.StringIO(), err=io.StringIO(),
+        pressured=frozenset({source.name}),
+    )
+    assert removed == [str(other)]
 
 
 def test_fresh_classified_file_is_kept_below_the_age_floor(state_dir):

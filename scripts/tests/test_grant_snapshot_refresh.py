@@ -58,6 +58,7 @@ def _write_plan_with_repo_root(fixtures_dir, tmp_path, repo_root: str, name: str
     tree `SCRIPTS_DIR` already points at and `baseline_for_workdir` correctly
     no-ops on. A distinct `repo_root` is what actually exercises the
     workdir-absolute expansion (finding S9 / 3b)."""
+    Path(repo_root).mkdir()
     text = (fixtures_dir / "plan_two_stage.toml").read_text()
     text = text.replace(
         'criterion_type = "measurable"\n',
@@ -527,8 +528,12 @@ def test_dispatch_transcript_uncovered_wins_over_contradicting_self_reported_rul
     denied_command = "python3 scripts/unlisted-tool.py 1>/tmp/out.txt 2>&1"
 
     calls = {"n": 0}
+    original = cli._grants.grant_covers_call
 
     def _stub(coverage, tool_name, tool_input):
+        # The handoff can check output edits before the two Bash checks.
+        if tool_name != "Bash" or tool_input.get("command") != denied_command:
+            return original(coverage, tool_name, tool_input)
         calls["n"] += 1
         return calls["n"] > 1
 

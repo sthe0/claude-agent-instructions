@@ -8,8 +8,10 @@ suite run is ``gate_speedup_control.py reuse-scenario``.
 """
 from __future__ import annotations
 
+import dataclasses
 import json
 import os
+import shutil
 import subprocess
 import sys
 import zlib
@@ -63,6 +65,59 @@ def test_pass_is_reused_while_nothing_it_depends_on_changed(store, tree):
     assert found[T1].candidate_sha == CAND
 
 
+def test_prepared_key_is_byte_compatible_with_old_rows(tree):
+    name = T1 + '["ü\\\\",試験]'
+    for deps in ([], deps_in(tree)[::-1], [(rs.FILE, 'a,"\\x', "test")]):
+        assert rs.compute_key(name, deps, environment()) == rs._sha(
+            ["result", name, sorted(deps), environment().digest])
+
+
+def test_adjacent_equal_deps_share_encoding_but_each_pass_has_its_own_key(store, tree, monkeypatch):
+    deps = deps_in(tree)
+    other = [(rs.FILE, "lib/a.py", "changed"), *deps[1:]]
+    inputs = {T1: [], T2: [], T1 + "[a]": deps, T2 + "[ü]": deps[::-1], T1 + "[b]": other}
+    intern = store._interned
+    calls = []
+
+    def count(row):
+        calls.append(tuple(row))
+        return intern(row)
+
+    monkeypatch.setattr(store, "_interned", count)
+    assert store.put(CAND, environment(), inputs) == len(inputs)
+    for name, row in inputs.items():
+        (key, _, blob, *rest), = store._rows(name)
+        assert key == rs.compute_key(name, row, environment())
+        assert store.stored_deps(blob) == sorted(row)
+    assert len(calls) == 3
+    assert set(hits(store, tree, inputs)) == set(inputs) - {T1 + "[b]"}
+    store.put(CAND, environment(), {T2: other})
+    assert len(calls) == 4  # encoding does not outlive its transaction
+
+
+def test_equal_blobs_share_validation_and_never_share_a_verdict(store, tree, monkeypatch):
+    deps = deps_in(tree)
+    store.put(CAND, environment(), {T1: deps, T2: deps})
+    store._db.execute("UPDATE result SET key=? WHERE test_id=?", (rs.compute_key(T1, deps, environment()), T2))
+    inflate = zlib.decompress
+    decoded = []
+
+    def count(blob):
+        decoded.append(1)
+        return inflate(blob)
+
+    monkeypatch.setattr(rs.zlib, "decompress", count)
+    assert set(hits(store, tree, (T1, T2))) == {T1}
+    assert len(decoded) == 1
+    monkeypatch.setattr(rs, "LOOKUP_CACHE_BYTES", 0)
+    assert set(hits(store, tree, (T1, T2))) == {T1}
+    assert len(decoded) == 3
+    visited = []
+    assert store.lookup([T1, T2], environment(), lambda k, p: visited.append(p) or "changed") == {}
+    assert visited == ["lib/a.py"] and len(decoded) == 4
+    assert set(hits(store, tree, (T1, T2))) == {T1}
+
+
 def test_test_without_a_stored_pass_is_not_a_hit(store, tree):
     store.put(CAND, environment(), {T1: deps_in(tree)})
     assert T2 not in hits(store, tree, (T1, T2))
@@ -89,6 +144,31 @@ def test_deleting_a_file_the_test_only_statted_changes_the_key(store, tree):
     assert T1 in hits(store, tree)
     (tree / "gone.txt").unlink()
     assert hits(store, tree) == {}
+
+
+def test_environment_index_filters_candidate_ids_and_preserves_old_runs(tmp_path, tree):
+    path = tmp_path / "store.sqlite"
+    first = environment()
+    second = environment({**FP, "git": "git version 2.45.0"})
+    absent = environment({**FP, "dists": []})
+    deps = deps_in(tree)
+    with rs.ResultStore(path) as store:
+        store.put("old", first, {T2: deps, T1: deps}, now=1)
+        store.put("new", second, {T2: deps}, now=2)
+        store._db.execute("DROP INDEX result_by_env_test")  # simulate an earlier writer
+    with rs.ResultStore(path, readonly=True) as reader:
+        assert reader.test_ids(second) == [T2]
+        assert hits(reader, tree, [T2], first)[T2].candidate_sha == "old"
+    with rs.ResultStore(path) as store:
+        columns = store._db.execute("PRAGMA index_info(result_by_env_test)").fetchall()
+        assert [row[2] for row in columns] == ["env", "test_id", "stored_at"]
+        assert store.test_ids() == store.test_ids(first) == [T1, T2]
+        assert store.test_ids(second) == [T2] and store.test_ids(absent) == []
+        assert [hit.candidate_sha for hit in hits(store, tree, [T1, T2], second).values()] == ["new"]
+        assert [r["candidate"] for r in store.rows_of(T2)] == ["new", "old"]
+        (tree / "lib" / "a.py").write_text("A = 2\n")
+        assert not hits(store, tree, store.test_ids(first), first)
+        assert not hits(store, tree, store.test_ids(second), second)
 
 
 def test_changed_interpreter_changes_the_key(monkeypatch, tree):
@@ -249,6 +329,82 @@ def test_a_failure_and_an_always_rerun_test_are_never_stored(tmp_path):
     assert settled.stored_results == 1 and settled.always_rerun_tests == 1 and settled.reuse_active
 
 
+def test_reuse_group_tracks_complete_inputs_across_hits_and_counts_only_actual_misses(tmp_path):
+    plan = plan_in(tmp_path)
+    traced(plan.tracer_dir, [T1, T2], always={T2})
+    def run(p, ids=(T2, T1), sha=CAND, **changes):
+        trial = dataclasses.replace(finished_run(tmp_path, ids, exit_code=0), sandbox_core_sha=sha, **changes)
+        return gate.settle_reuse(p, sha, trial)
+
+    cold = run(plan)
+    assert len(cold.reuse_group) == 24 and cold.reuse_misses == {"no_candidate": 1, "mandatory": 1}
+    assert run(plan, (T1, T2)).reuse_group == cold.reuse_group
+    assert run(plan, (T1,)).reuse_group != cold.reuse_group
+    assert run(plan, sha="d" * 40).reuse_group != cold.reuse_group
+    assert run(dataclasses.replace(plan, selected=True)).reuse_group != cold.reuse_group
+    other = dataclasses.replace(plan.environment, interpreter="other")
+    assert run(dataclasses.replace(plan, environment=other)).reuse_group != cold.reuse_group
+    assert not run(plan, timed_out=True).reuse_group and not run(plan, hermetic=False).reuse_group
+    assert run(dataclasses.replace(plan, candidates=frozenset([T1]))).reuse_misses["unmatched_key"] == 1
+    prediction = dataclasses.replace(plan, hits={T1: rs.Hit(CAND, "k")})
+    assert run(prediction).reuse_misses["executed_hit"] == 1
+    (tmp_path / "out.1").write_text(T1 + "\n")
+    warm = run(prediction, (T2,))
+    assert warm.reuse_group == cold.reuse_group and warm.reuse_misses == {"mandatory": 1}
+    assert warm.reused == {T1: CAND}
+
+
+def test_settle_streams_traces_and_keeps_the_last_occurrence(tmp_path, monkeypatch):
+    plan = plan_in(tmp_path)
+    ids = ["t::new", "t::blocked", "t::missing"]
+    traced(plan.tracer_dir, ids[:2], always={"t::new"})
+    # A worker can report an id more than once. Keep the final dependencies
+    # and remove a pass if its final trace cannot be reused.
+    rows = [
+        {"kind": "test", "id": node, "files": [], "listings": {"lib": "dir"},
+         "probes": {"later.py": "absent"}, "always_rerun": why}
+        for node, why in [("t::new", []), ("t::blocked", ["git-repo"]), ("t::foreign", [])]
+    ]
+    (plan.tracer_dir / "second.jsonl").write_text("".join(json.dumps(row) + "\n" for row in rows))
+    monkeypatch.setattr(rs._tracer(), "load_records", lambda *a, **kw: pytest.fail("loaded every trace"))
+    settled = gate.settle_reuse(plan, CAND, finished_run(tmp_path, ids, exit_code=0))
+    assert settled.stored_results == 1 and settled.always_rerun_tests == 1
+    assert settled.always_rerun_reasons == {"git-repo": 1}
+    with rs.ResultStore(plan.store) as opened:
+        assert opened.test_ids() == ["t::new"]
+        hits_ = opened.lookup(ids, environment(), lambda kind, path: {"lib": "dir", "later.py": "absent"}[path])
+        assert set(hits_) == {"t::new"}
+        assert opened.lookup(ids, environment(), lambda kind, path: "dir") == {}
+
+
+def test_staged_passes_retain_distinct_digests_after_spilling(tmp_path):
+    first = [(rs.PROBE, "maybe.py", "absent"), (rs.LISTING, "lib", "dir")]
+    second = [(rs.PROBE, "maybe.py", "sha256:aa"), (rs.LISTING, "lib", "dir")]
+    with rs.staged_passes(tmp_path, memory_bytes=1) as batch:
+        batch.add(T1, first)
+        batch.add(T2, second)
+        assert list(batch) == [T1, T2] and len(batch) == 2
+        assert batch[T1] == first
+        batch.add(T1, [])
+        assert batch[T1] == [] and batch[T2] == second
+        batch.discard(T1)
+        assert set(batch) == {T2}
+        with pytest.raises(KeyError):
+            batch[T1]
+    assert not list(tmp_path.iterdir())
+
+
+def test_broken_trace_never_publishes_an_earlier_pass(tmp_path):
+    plan = plan_in(tmp_path)
+    traced(plan.tracer_dir, [T1])
+    (plan.tracer_dir / "second.jsonl").write_text('{"kind":')
+    settled = gate.settle_reuse(plan, CAND, finished_run(tmp_path, [T1], exit_code=0))
+    assert settled.pytest_exit == 0 and not settled.stored_results
+    assert "JSONDecodeError" in settled.store_note
+    with rs.ResultStore(plan.store) as opened:
+        assert not opened.test_ids()
+
+
 def test_meta_round_trips_and_a_missing_name_is_none(tmp_path):
     with rs.ResultStore(tmp_path / "m.sqlite") as opened:
         assert opened.get_meta("nothing") is None
@@ -270,6 +426,37 @@ def test_a_run_that_was_not_hermetic_stores_nothing_and_says_so(tmp_path):
     settled = gate.settle_reuse(plan, CAND, finished_run(tmp_path, ["t::pass"], exit_code=0, hermetic=False))
     assert settled.stored_results == 0 and "not hermetic" in settled.store_note
     assert not plan.store.exists()
+
+
+@pytest.mark.parametrize("override", ["default", "explicit", "symlink", "hardlink", "private"])
+def test_extra_python_modules_cannot_supply_or_receive_shared_passes(tmp_path, monkeypatch, override):
+    common = tmp_path / "git"
+    monkeypatch.setattr(gate, "_common_dir", lambda repo: str(common))
+    monkeypatch.delenv(rs.STORE_ENV, raising=False)
+    shared = rs.store_path(common)
+    shared.parent.mkdir(parents=True)
+    shared.touch()
+    custom = tmp_path / "experiment.sqlite"
+    if override == "symlink":
+        custom.symlink_to(shared)
+    if override == "hardlink":
+        custom.hardlink_to(shared)
+    if override != "default":
+        monkeypatch.setenv(rs.STORE_ENV, str(shared if override == "explicit" else custom))
+    monkeypatch.setenv(gate.EXTRA_PYTHONPATH_ENV, str(tmp_path / "local-modules"))
+    lookups = []
+
+    def fingerprint(**kwargs):
+        lookups.append(True)
+        raise ValueError("experiment")
+
+    monkeypatch.setattr(rs, "current_environment", fingerprint)
+    plan, note = gate.plan_reuse(tmp_path, tmp_path / "sandbox", {}, tmp_path)
+    assert plan is None and "every test runs" in note
+    if override == "private":
+        assert lookups and "experiment" in note
+    else:
+        assert not lookups and gate.EXTRA_PYTHONPATH_ENV in note
 
 
 @pytest.mark.parametrize("error", [zlib.error("bad blob"), KeyError(7), json.JSONDecodeError("x", "", 0)])
@@ -339,6 +526,178 @@ def test_a_run_that_collected_nothing_and_left_nothing_out_proves_nothing(tmp_pa
     assert gate.observe(settled, CAND).reason
 
 
+def test_suite_uses_one_real_venv_launcher_for_aliases_without_masking_custom_tools(tmp_path, monkeypatch):
+    base = tmp_path / "system/bin"
+    venv = tmp_path / "env/bin"
+    stubs = tmp_path / "tools"
+    for folder in (base, venv, stubs):
+        folder.mkdir(parents=True)
+    for path in (base / "python3", venv / "pytest"):
+        path.touch()
+        path.chmod(0o755)
+    for name in ("python", "python3"):
+        (venv / name).symlink_to(base / "python3")
+    monkeypatch.setattr(sys, "base_prefix", str(base.parent))
+    monkeypatch.setattr(sys, "prefix", str(venv.parent))
+    monkeypatch.setattr(sys, "executable", str(venv / "python"))
+
+    def prepared(*dirs):
+        env = {"PATH": os.pathsep.join(map(str, dirs))}
+        rs.stabilize_suite_inputs(env)
+        return env
+
+    activated = prepared(venv, base)
+    assert prepared(base) == activated
+    assert shutil.which("python3", path=activated["PATH"]) == str(venv / "python3")
+    argv = gate.pytest_argv(tmp_path, (), 100)
+    assert argv[argv.index("-m") - 1] == str(venv / "python3")
+    key = rs.current_environment(FP, activated)
+    monkeypatch.setattr(sys, "executable", str(venv / "python3"))
+    assert rs.current_environment(FP, prepared(base)) == key
+    assert prepared(base, venv)["PATH"] == os.pathsep.join(map(str, (base, venv)))
+    for tool in ("python", "python3", "pytest"):
+        stub = stubs / tool
+        stub.symlink_to(base / "python3")
+        explicit = prepared(stubs, base)
+        assert explicit["PATH"] == os.pathsep.join(map(str, (stubs, base)))
+        assert rs.current_environment(FP, explicit) != key
+        stub.unlink()
+    (venv / "python3").unlink()
+    (venv / "python3").touch()
+    monkeypatch.setattr(sys, "executable", str(venv / "python"))
+    assert rs.suite_python() == str(venv / "python")
+    assert rs.current_environment(FP, activated) != key
+    assert prepared(base)["PATH"] == str(base)
+
+
+def test_sandbox_executes_with_stable_tools_and_keys_the_path_it_actually_uses(tmp_path):
+    root = tmp_path / "sandbox"
+    codex = tmp_path / ".codex"
+    releases = codex / "packages/app-server-daemon/releases"
+    first, older = (releases / v / "codex-path" for v in ("current", "old"))
+    bundled = tmp_path / "@openai/codex-linux-x64/vendor/platform/codex-path"
+    for folder in (first, older, bundled):
+        folder.mkdir(parents=True)
+        (folder / "rg").touch(mode=0o755)
+        (folder / "rg").chmod(0o755)
+    preferred = tmp_path / "test-stubs"
+    unrelated = tmp_path / "other/tmp/arg0/codex-arg0-private"
+    tools = tmp_path / "project-tools"
+
+    def prepared(*entries):
+        path = os.pathsep.join(map(str, entries))
+        caller = {"PATH": path, "LC_TERMINAL": "editor", "LC_TERMINAL_VERSION": "1", "LC_CTYPE": "C"}
+        env = gate.suite_env(root, "/user", root / "failed", (), rs.process_inputs(caller))
+        assert caller["PATH"] == path and caller["LC_TERMINAL"] == "editor"
+        return env
+
+    a = prepared(preferred, codex / "tmp/arg0-linux/codex-arg0A", first, older, bundled, unrelated, tools, preferred)
+    b = prepared(preferred, first, codex / "tmp/arg0/codex-arg0B", unrelated, tools, first)
+    assert a["PATH"] == b["PATH"] == os.pathsep.join(map(str, (preferred, first, unrelated, tools)))
+    assert "LC_TERMINAL" not in a and "LC_TERMINAL_VERSION" not in a and a["LC_CTYPE"] == "C"
+    fp = {"dists": [], "git": "git"}
+    key = rs.current_environment(fp, a)
+    assert key == rs.current_environment(fp, b)
+    other = prepared(tools, first, unrelated, preferred)
+    assert rs.current_environment(fp, a) != rs.current_environment(fp, other)
+    (first / "rg").unlink()
+    fallback = prepared(preferred, first, older, tools)
+    assert fallback["PATH"] == os.pathsep.join(map(str, (preferred, older, tools)))
+    # The key reflects the supplied child environment, even after a tool disappears.
+    assert key == rs.current_environment(fp, a)
+    assert key != rs.current_environment(fp, fallback)
+    assert prepared(bundled, older, preferred)["PATH"] == os.pathsep.join(map(str, (bundled, preferred)))
+    custom = tmp_path / "project/codex-path"
+    assert prepared(custom)["PATH"] == str(custom)
+
+
+def test_sandbox_uses_the_effective_locale_and_preserves_a_specific_lang_without_lc_all():
+    for value, expected in (("", "en_US.UTF-8"), ("C", "C")):
+        env = {"LANG": "en_US.UTF-8", "LC_ALL": value}
+        rs.stabilize_suite_inputs(env)
+        assert env["LANG"] == expected
+
+
+def test_identical_bundled_rg_survives_a_release_change_but_a_new_tool_or_search_order_does_not(
+        tmp_path, monkeypatch):
+    base = tmp_path / ".codex/packages/app-server-daemon/releases"
+    first, second = [base / version / "codex-path" for version in ("first", "second")]
+    for folder in (first, second):
+        folder.mkdir(parents=True)
+        (folder / "rg").write_bytes(b"\x7fELF-first")
+        (folder / "rg").chmod(0o755)
+        # A first read on a relatime mount changes atime even if the bytes stay put.
+        os.utime(folder / "rg", (1, 1))
+    preferred = tmp_path / "test-stubs"
+    prepared = []
+
+    def run(*dirs):
+        root = tmp_path / f"run-{len(prepared)}"
+        root.mkdir()
+        path = os.pathsep.join(map(str, dirs))
+        caller = {"PATH": path}
+        env = gate.suite_env(root, "/user", root / "failed", (), caller)
+        assert caller == {"PATH": path}
+        prepared.append(env)
+        tool = Path(shutil.which("rg", path=env["PATH"]))
+        assert tool.is_relative_to(root) and not tool.is_symlink()
+        return rs.current_environment(FP, env), tool
+
+    a, frozen = run(preferred, first, second)
+    b, _ = run(preferred, second, first)
+    assert a == b
+    c, _ = run(second, preferred)
+    assert c != a
+    (first / "rg").write_bytes(b"\x7fELF-other")
+    assert frozen.read_bytes() == b"\x7fELF-first"
+    assert rs.current_environment(FP, prepared[0]) == a
+    assert run(preferred, first)[0] != a
+    assert run(preferred, second)[0] == a
+    for name in rs.process_inputs(os.environ):
+        monkeypatch.delenv(name)
+    monkeypatch.setenv("PATH", os.pathsep.join(map(str, (preferred, second))))
+    monkeypatch.setattr(rs, "fingerprint", lambda env: FP)
+    assert rs.current_environment() == b
+
+
+@pytest.mark.parametrize("kind", ["sibling", "link", "wrapper", "occupied", "huge"])
+def test_unknown_bundles_and_existing_destinations_keep_the_original_path(tmp_path, kind):
+    src = tmp_path / "@openai/codex-linux-x64/vendor/platform/codex-path"
+    src.mkdir(parents=True)
+    tool = src / "rg"
+    tool.write_bytes(b"\x7fELF-first")
+    tool.chmod(0o755)
+    root = tmp_path / "private"
+    root.mkdir()
+    if kind == "sibling":
+        (src / "other").touch()
+    elif kind == "link":
+        tool.rename(tmp_path / "target")
+        tool.symlink_to(tmp_path / "target")
+    elif kind == "wrapper":
+        tool.write_bytes(b"#!/bin/sh\nexit 1\n")
+    elif kind == "huge":
+        with tool.open("ab") as out:
+            out.truncate(128 << 20)
+    else:
+        (root / "suite-rg").symlink_to(tmp_path, target_is_directory=True)
+    env = gate.suite_env(root, "/user", root / "failed", (), {"PATH": str(src)})
+    assert env["PATH"] == str(src)
+    assert not (tmp_path / "rg").exists()
+
+
+def test_isolated_process_inputs_are_bounded_and_only_their_digest_enters_the_key(tmp_path):
+    fp = {"dists": [], "git": "git"}
+    path = str(tmp_path / "empty-tools")
+    env = {"TZ": "UTC", "LC_CTYPE": "C", "PATH": path, "SESSION_EXAMPLE": "one"}
+    assert rs.process_inputs(env) == {"TZ": "UTC", "LC_CTYPE": "C", "PATH": path}
+    first = rs.current_environment(fp, env)
+    assert first == rs.current_environment(fp, {**env, "SESSION_EXAMPLE": "two"})
+    assert path not in repr(first)
+    for key in ("TZ", "LC_CTYPE", "PATH"):
+        assert first.digest != rs.current_environment(fp, {**env, key: "changed"}).digest
+
+
 def test_suite_env_forwards_only_the_opt_in_extra_pythonpath(tmp_path):
     base = {"PYTHONPATH": "/elsewhere", rs.STORE_ENV: "/x", gate.EXTRA_PYTHONPATH_ENV: "/extra"}
     env = gate.suite_env(tmp_path, "/u", tmp_path / "f", (), base)
@@ -350,6 +709,38 @@ def test_suite_env_forwards_only_the_opt_in_extra_pythonpath(tmp_path):
 
 # ── the plugin ────────────────────────────────────────────────────────────
 
+@pytest.mark.parametrize("mode", ["full", "untraced", "selected", "explicit", "shuffle", "keyword", "marker"])
+def test_only_a_traced_full_suite_runs_marked_cases_first_without_changing_coverage(tmp_path, monkeypatch, mode):
+    from types import SimpleNamespace
+
+    import result_reuse_plugin as plugin
+
+    ids = tmp_path / "ids"
+    ids.write_text("cached\nremoved\n")
+    monkeypatch.setenv(plugin.IDS_ENV, str(ids))
+    monkeypatch.setenv(plugin.OUT_ENV, str(tmp_path / "out"))
+    monkeypatch.setenv("CORE_DEP_TRACER", "0" if mode == "untraced" else "1")
+    monkeypatch.setenv("CORE_RESULT_REUSE_SELECTED", "1" if mode == "selected" else "0")
+    options = {"shuffle": {"--core-shuffle-seed": 0}, "keyword": {"keyword": "a"},
+               "marker": {"markexpr": "not slow"}}.get(mode, {})
+    dropped = []
+    config = SimpleNamespace(args=["scripts/tests/test_a.py"] if mode == "explicit" else ["scripts/tests"],
+                             getoption=options.get,
+                             hook=SimpleNamespace(pytest_deselected=lambda items: dropped.extend(items)))
+
+    def item(name, early=False):
+        mark = pytest.mark.core_trace_first.mark if early else None
+        return SimpleNamespace(nodeid=name, iter_markers=lambda: [mark] if mark else [],
+                               get_closest_marker=lambda key: mark if key == "core_trace_first" else None)
+
+    items = [item("a"), item("one", True), item("cached", True), item("b"), item("two", True)]
+    plugin.pytest_collection_modifyitems(config, items)
+    expected = ["one", "two", "a", "b"] if mode == "full" else ["a", "one", "b", "two"]
+    assert [i.nodeid for i in items] == expected
+    assert [i.nodeid for i in dropped] == ["cached"]
+    assert (tmp_path / f"out.{os.getpid()}").read_text() == "cached\n"
+
+
 def test_plugin_leaves_out_the_named_tests_and_writes_the_ones_it_left_out(tmp_path):
     (tmp_path / "test_x.py").write_text("def test_a(): pass\n\ndef test_b(): assert False\n")
     ids = tmp_path / "ids.txt"
@@ -357,8 +748,11 @@ def test_plugin_leaves_out_the_named_tests_and_writes_the_ones_it_left_out(tmp_p
     env = {**os.environ, "PYTHONPATH": str(TESTS), "CORE_RESULT_REUSE_IDS": str(ids),
            "CORE_RESULT_REUSE_OUT": str(tmp_path / "out"), "PYTEST_ADDOPTS": ""}
     env.pop("CORE_TEST_REPORT", None)
+    # With -c /dev/null pytest otherwise walks ancestors of the test up to
+    # the filesystem root, including the machine's shared temporary directory.
     proc = subprocess.run([sys.executable, "-m", "pytest", "-q", "-p", "result_reuse_plugin", "-p", "no:cacheprovider",
-                           "--rootdir", str(tmp_path), "-c", os.devnull, str(tmp_path / "test_x.py")],
+                           "--rootdir", str(tmp_path), "--confcutdir", str(tmp_path),
+                           "-c", os.devnull, str(tmp_path / "test_x.py")],
                           cwd=tmp_path, env=env, capture_output=True, text=True)
     assert proc.returncode == 0, proc.stdout
     assert "1 passed, 1 deselected" in proc.stdout
@@ -371,6 +765,7 @@ def test_plugin_does_nothing_without_the_gate_variables(tmp_path):
     env = {k: v for k, v in os.environ.items() if not k.startswith("CORE_RESULT")}
     env["PYTHONPATH"] = str(TESTS)
     proc = subprocess.run([sys.executable, "-m", "pytest", "-q", "-p", "result_reuse_plugin", "-p", "no:cacheprovider",
-                           "-c", os.devnull, "--rootdir", str(tmp_path), str(tmp_path / "test_x.py")],
+                           "--rootdir", str(tmp_path), "--confcutdir", str(tmp_path),
+                           "-c", os.devnull, str(tmp_path / "test_x.py")],
                           cwd=tmp_path, env=env, capture_output=True, text=True)
     assert proc.returncode == 0 and "1 passed" in proc.stdout and not list(tmp_path.glob("out.*"))

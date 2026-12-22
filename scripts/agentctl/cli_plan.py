@@ -39,22 +39,23 @@ from .plan import (
     changed_parts,
     check_venue_warnings,
     grants_sha256,
-    grants_delta_entries,
     load_order_draft,
     load_plan,
     load_plan_with_digest,
     parse_plan,
     understanding_digest,
     plan_has_any_grants,
-    replan_changed_stages,
+    replan_stage_delta,
     verify_command_reachability_blockers,
     cost_tier_floor_advisories,
     final_check_duplicate_warnings,
     verify_command_scope_warnings,
     whole_suite_warnings,
+    check_input_suggestions,
     dropped_grants_report,
 )
 from .render import (
+    plan_grants_directive,
     plan_render_stage_arg_type,
     plan_summary_text,
     render_plan_grants,
@@ -74,7 +75,6 @@ from .state import (
     ORDER_EXEMPT_SPAWNED,
     order_agree_marker,
     PLAN_PRESENTATION_ESSENCE_CAP_BYTES,
-    REPLAN_DELTA_LINE_FMT,
     PLAN_PRESENTATION_KIND_ESSENCE,
     PLAN_PRESENTATION_KIND_FULL,
     PLAN_PRESENTATION_KIND_ORDER,
@@ -130,6 +130,7 @@ from .cli_common import (
     _order_agreement_refusal,
 )
 from .cli_order import _order_draft_violations, _planning_estimate_refusal
+from .cli_session import closed_child_refusal
 
 
 def _loop_self_check(state: SessionState, thresholds: Thresholds) -> dict | None:
@@ -239,13 +240,8 @@ def _deliver_presentation_via_channel(state: SessionState, presentation, raw: by
     state_file = config_root.resolve_agentctl_state_file(state.session_id)
     if state_file is None:
         return
-    delivery.write_stamp(state_file, delivery.DeliveryStamp(
-        plan_path=presentation.plan_path,
-        plan_sha256=presentation.plan_sha256,
-        rendering_sha256=presentation.rendering_sha256,
-        verified_ts=time.time(),
-        source=delivery.SOURCE_CHANNEL,
-    ))
+    delivery.write_stamp(state_file, delivery.bound_stamp(
+        presentation, verified_ts=time.time(), source=delivery.SOURCE_CHANNEL))
 
 
 def _read_presented_rendering(args, state: SessionState, kind: str = "") -> tuple[bytes, str, Directive | None]:
@@ -279,21 +275,37 @@ def _read_presented_rendering(args, state: SessionState, kind: str = "") -> tupl
         return b"", "", Directive(False, state.node, "noop", "rendering file must be UTF-8 text")
 
 
+_BINDING_RANK = {
+    writer_pass.WRITER_OUTPUT: 0,
+    writer_pass.POST_WITNESS: 0,
+    # A refusal that a transcript holds outranks a transcript that cannot be read.
+    **dict.fromkeys(writer_pass.REFUSING_STRENGTHS, 1),
+    writer_pass.UNREADABLE: 2,
+}
+
+
 def _present_writer_gate(state: SessionState, text: str, kind: str) -> tuple[dict, Directive | None]:
     """`(writer_gate, refusal)`: the rendering's bytes must be bound to a tech-writer
-    witness in this session's transcript — the published-text hook's table
+    witness in this session's transcript or, for a linked child, in the transcript of the
+    conversation driving it — the published-text hook's table
     (hook-published-text-writer-gate.py `_decide_text`) minus its content-rule
     judge, which checks ticket-text publication rules, not a plan rendering.
-    Run last by every caller, so a rendering refused anyway costs no writer pass."""
+    Run last by every caller, so a rendering refused anyway costs no writer pass. A pass in
+    the driving conversation counts only for the bytes it is bound to."""
     writer_gate: dict
     if os.environ.get(writer_pass.OVERRIDE_ENV) == "0":
         writer_gate = {"outcome": "override"}
     else:
-        transcript_path = _present_plan_transcript(state.session_id)
-        if transcript_path is None:
+        own_path = _present_plan_transcript(state.session_id)
+        driving_path = engine_session_binding.driving_transcript_for_session(state.session_id)
+        paths = [path for path in (own_path, driving_path) if path is not None]
+        if not paths:
             writer_gate = {"outcome": "no_transcript"}
         else:
-            binding = writer_pass.bind(text, transcript_path)
+            bindings = [(path, writer_pass.bind(text, path)) for path in paths]
+            # The best verdict decides: a pass in either transcript passes the rendering.
+            transcript_path, binding = min(
+                bindings, key=lambda pair: _BINDING_RANK.get(pair[1].strength, 2))
             writer_gate = {
                 "outcome": "bound", "strength": binding.strength,
                 "evidence": binding.evidence, "transcript": str(transcript_path),
@@ -301,10 +313,11 @@ def _present_writer_gate(state: SessionState, text: str, kind: str) -> tuple[dic
             if binding.strength == writer_pass.UNREADABLE:
                 writer_gate["outcome"] = "unreadable"
             elif binding.strength in writer_pass.REFUSING_STRENGTHS:
+                transcripts = " nor in ".join(str(path) for path in paths)
                 return writer_gate, Directive(
                     False, state.node, "noop",
-                    f"rendering is not bound to a tech-writer witness in {transcript_path}: "
-                    f"{binding.strength} — run the tech-writer pass on these exact bytes "
+                    f"rendering is not bound to a tech-writer witness in {transcripts}: "
+                    f"{binding.strength} in {transcript_path} — run the tech-writer pass on these exact bytes "
                     "(Skill tech-writer, or spawn-specialist.py --kind tech-writer) and "
                     "rewrite the whole rendering file with Write after it — an Edit fragment "
                     f"never binds the whole body; {writer_pass.OVERRIDE_ENV}=0 overrides",
@@ -376,6 +389,7 @@ def _present_order(args, state: SessionState, *, store: StateStore) -> Directive
     if not path:
         return Directive(False, state.node, "noop",
                          "no order draft to present: order-submit a draft first")
+    initial_sha = _plan_file_sha256(path)
     try:
         doc, _ = load_order_draft(path)
     except (OSError, PlanError) as exc:
@@ -423,10 +437,13 @@ def _present_order(args, state: SessionState, *, store: StateStore) -> Directive
     writer_gate, refusal = _present_writer_gate(state, text, PLAN_PRESENTATION_KIND_ORDER)
     if refusal is not None:
         return refusal
+    if _plan_file_sha256(path) != initial_sha:
+        return Directive(False, state.node, "noop",
+                         "file changed during presentation checks, re-run present-plan")
     presentation = PlanPresentation(
         plan_path=path,
         kind=PLAN_PRESENTATION_KIND_ORDER,
-        plan_sha256=_plan_file_sha256(path),
+        plan_sha256=initial_sha,
         rendering_sha256=hashlib.sha256(raw).hexdigest(),
         rendering_text=text,
         presented_ts=time.time(),
@@ -434,6 +451,8 @@ def _present_order(args, state: SessionState, *, store: StateStore) -> Directive
     )
     _record_plan_presentation(state, presentation)
     state.log("present_plan", plan=path, kind=PLAN_PRESENTATION_KIND_ORDER,
+              plan_sha256=presentation.plan_sha256,
+              presentation_id=delivery.presentation_id(presentation),
               rendering_sha256=presentation.rendering_sha256,
               rejection_text=getattr(args, "rejection_text", None))
     store.save(state)
@@ -452,6 +471,7 @@ def _present_order(args, state: SessionState, *, store: StateStore) -> Directive
         "presentation receipt recorded (kind=order). Next: "
         + " Then, ".join(f"({i}) {step}" for i, step in enumerate(next_steps, 1)),
         data={
+            "presentation_id": delivery.presentation_id(presentation),
             "rendering_sha256": presentation.rendering_sha256,
             "understanding_sha256": presentation.understanding_sha256,
             "order_agree_marker": marker,
@@ -512,16 +532,6 @@ def _required_exemption_line(state: SessionState) -> str:
     if reason not in _ROOT_REPORTED_EXEMPTIONS or state.parent_link or _spawned_child(state):
         return ""
     return f"[order-exempt: {reason}]"
-
-
-def _arm_order_agreement(state: SessionState) -> str:
-    """Set the arming fields at classify and return the exemption reason. Classify is the only
-    writer, and each substantive classify re-evaluates arming against the environment as it
-    stands then."""
-    reason = _order_agreement_exemption(state)
-    state.order_agreement_armed = not reason
-    state.order_agreement_exemption = reason
-    return reason
 
 
 def cmd_classify(args, *, store: StateStore, runner: Runner | None = None) -> Directive:
@@ -611,7 +621,8 @@ def cmd_classify(args, *, store: StateStore, runner: Runner | None = None) -> Di
     exemption = ""
     if result.weight_class == WeightClass.SUBSTANTIVE.value:
         plugins.auto_activate_for(state)
-        exemption = _arm_order_agreement(state)
+        exemption = _order_agreement_exemption(state)
+        state.record_order_arming(exemption)
 
     store.save(state)
     d = Directive(True, state.node, action, detail, data={"reasons": result.reasons})
@@ -646,6 +657,9 @@ def cmd_plan(args, *, store: StateStore, runner: Runner | None = None) -> Direct
 
 def cmd_submit_plan(args, *, store: StateStore, runner: Runner | None = None) -> Directive:
     state = _require(store, args.session)
+    refused = closed_child_refusal(state)
+    if refused is not None:
+        return refused
     _fire_refusal = _judge_and_refuse(state, store, args, effort_segments.ACT_SUBMIT_PLAN, "submit_plan")
     if _fire_refusal is not None:
         return _fire_refusal
@@ -789,11 +803,21 @@ def cmd_submit_plan(args, *, store: StateStore, runner: Runner | None = None) ->
     state.plan_submitted_ts = time.time()
     state.log("submit_plan", plan=plan_path, verified=True, revised=resubmitting,
               plan_sha256=_submitted_plan_sha256)
+    submit_event = state.history[-1]
     if not _review_cycle_arrive(state, _submitted_plan_sha256) and resubmitting:
         fired = _evaluate_review_trigger(
             state, store, gates.plan_review_blockers(state, plan_path))
         if fired is not None:
             return fired
+    # Persist only typed outcomes on the event for these bytes. No command
+    # output enters history. Preflight can show these without running them.
+    observations = []
+    if state.weight_class == WeightClass.SUBSTANTIVE.value:
+        observations = observe_stage_checks(doc.stages, state.resolve_check_venue, runner)
+        submit_event["control_checks"] = [
+            {"stage": o.stage_index, "positive": o.label, "exit": o.returncode,
+             "negative": o.negative_control_label, "negative_exit": o.negative_control_returncode}
+            for o in observations]
     store.save(state)
     autonomy = _autonomy_directive_data(state, doc)
     override = _agent_review_override(state)
@@ -823,6 +847,7 @@ def cmd_submit_plan(args, *, store: StateStore, runner: Runner | None = None) ->
         verify_command_scope_warnings(doc.stages, doc.meta.final_check)
     )
     d.data["advisories"].extend(whole_suite_warnings(doc.stages, doc.meta.final_check))
+    d.data["advisories"].extend(check_input_suggestions(doc.stages, doc.meta.final_check))
     # Duplicate final_check lint (issue #141) — warn when a final_check command
     # is byte-identical (whitespace-normalized) to a stage verify_command; that
     # pair makes verify-final run the command twice with no intervening state
@@ -860,17 +885,7 @@ def cmd_submit_plan(args, *, store: StateStore, runner: Runner | None = None) ->
     )
     if grounding_warnings:
         d.data["advisories"].extend(grounding_warnings)
-    # Predsubmit check-run observation (C.2) — actually RUNS each stage's
-    # verify_command in its declared venue, warn-only, same advisories channel.
-    # Substantive-only, mirroring the reachability-blocker gate above: a
-    # non-substantive plan carries no verify_command discipline through this
-    # cycle at all, so there is nothing here for it to observe.
-    if state.weight_class == WeightClass.SUBSTANTIVE.value:
-        d.data.setdefault("advisories", []).extend(
-            format_observations(
-                observe_stage_checks(doc.stages, state.resolve_check_venue, runner)
-            )
-        )
+    d.data.setdefault("advisories", []).extend(format_observations(observations))
     if gates.plan_presentation_active(state):
         # A NUDGE, not the enforcement — the hash-bound gate in gates.
         # plan_presentation_blockers (checked at `approve`) is what actually
@@ -883,6 +898,25 @@ def cmd_submit_plan(args, *, store: StateStore, runner: Runner | None = None) ->
             "`approve` will refuse without a bound presentation + delivery proof"
         )
     return d
+
+
+def cmd_plan_grants(args, *, store=None, runner=None) -> Directive:
+    """Render the plan's per-stage grant set on demand — a read-only PROJECTION,
+    never written to disk, mirroring `cmd_plan_render`'s pattern exactly. `--format
+    json` returns a machine-readable per-stage breakdown (declared/derived/dropped,
+    each with provenance) plus the plan's `grants_sha256` — the same digest
+    `present-plan`/`approve` bind — for a caller that wants to script against it
+    rather than read prose.
+
+    A spawn stage whose child settings the spawn would refuse (see
+    `grant_shadow`) makes the projection not-ok — one line per problem,
+    worded as the spawn-time refusal — while a mixed-spelling advisory only
+    adds an `advisory:` line."""
+    doc = load_plan(args.plan)
+    fmt = getattr(args, "format", "compact") or "compact"
+    problems = grant_shadow.plan_grant_shadow_problems(doc)
+    advisories = grant_shadow.mixed_spelling_advisories(doc)
+    return plan_grants_directive(doc, fmt, problems, advisories)
 
 
 def cmd_plan_generalizations(args, *, store=None, runner=None) -> Directive:
@@ -942,8 +976,8 @@ def _replan_delta(store, state, doc, plan_sha: str):
     """The delta context for presenting a replan against a plan already approved
     in this order's boundary, or `(None, None)` on the first presentation of the
     order's plan (no approved baseline, or the baseline IS this plan version —
-    never a delta then). The changed-set is structural-signifference OR grant
-    growth (`plan.replan_changed_stages`); the grants-grown stages are surfaced
+    never a delta then). The changed set covers the parsed stages and their
+    effective grants. Stages receiving additional grants are surfaced
     at pointer granularity through the grants manifest's grants-delta section.
     The superseded digest is a RECORDED input, mirroring the locale pattern:
     reused from the prior essence receipt of this same plan version so the
@@ -963,34 +997,28 @@ def _replan_delta(store, state, doc, plan_sha: str):
             "plan-version snapshot, and the approved snapshot no longer hashes "
             "to it) — re-submit that version or present with --blocks verbatim",
         )
-    changed, grown = replan_changed_stages(old_doc, doc)
-    grants_delta = grants_delta_entries(old_doc, doc, grown) if grown else None
-    return {
-        "superseded": superseded,
-        "changed_stages": sorted(changed),
-        "unchanged_count": len(doc.stages) - len(changed),
-        "grants_delta": grants_delta,
-    }, None
+    return {"superseded": superseded, **replan_stage_delta(old_doc, doc)}, None
 
 
-def _pointer_form_essence(store, state, bag, target: str, text: str, locale: str, delta=None):
+def _delta_summary(delta):
+    """Give the planner the compact change list before it writes the final prose."""
+    return {key: value for key, value in delta.items() if key != "grants_delta"}
+
+
+def _pointer_form_essence(state, bag, doc, plan_sha, text, locale, delta=None):
     """The pointer-form essence checks: write the four engine-generated blocks as
     hash-bound manifest files under the session's evidence area, require one
-    pointer line per manifest plus one floor line per stage in the rendering,
+    pointer line per manifest plus one floor line per visible stage,
     and regenerate-and-compare every manifest at stamp — a stale or tampered
     file can never be stamped. A replan's DELTA (`delta`, from _replan_delta)
     re-renders the grants manifest with its grants-delta section and requires
     the delta line naming the superseded digest and the unchanged-stage count.
-    Returns (manifest bindings, remote head) on success, or a refusal Directive.
+    A preview (text is None) returns the same machine lines without a receipt.
+    Returns (manifest bindings, remote head) on success, or a Directive.
     The verbatim checks stay in the caller for `--blocks verbatim` and for
     sessions with the presentation gate off."""
     from . import presentation_manifests
 
-    try:
-        doc = load_plan(target)
-    except (OSError, PlanError):
-        return None, None  # surfaced already by the exemption/anchor checks above
-    plan_sha = _plan_file_sha256(target)
     entries, head = presentation_manifests.compose_manifests(
         state, bag, doc, locale=locale, plan_sha256=plan_sha)
     if delta and delta.get("grants_delta"):
@@ -1002,6 +1030,9 @@ def _pointer_form_essence(store, state, bag, target: str, text: str, locale: str
                     doc, locale, plan_sha, grants_delta=grants_delta)
                 entries[i] = {"kind": "grants", "text": delta_text,
                               "count": entry["count"]}
+    floor_lines, register, delta_line = presentation_manifests.presentation_floor(doc, delta)
+    if register:
+        entries.append(register)
     bindings, problems = presentation_manifests.bind_manifests(
         state.session_id, entries, locale, plan_sha)
     if problems:
@@ -1010,23 +1041,35 @@ def _pointer_form_essence(store, state, bag, target: str, text: str, locale: str
                          data={"manifest_problems": problems})
     pointer_lines = [presentation_manifests.pointer_line(
                         b["kind"], b["path"], b["sha256"], b["count"]) for b in bindings]
-    floor_lines = presentation_manifests.stage_floor_lines(doc)
-    delta_line = (REPLAN_DELTA_LINE_FMT.format(superseded=delta["superseded"][:12],
-                                               count=delta["unchanged_count"])
-                  if delta else None)
-    missing_pointers = [line for line in pointer_lines if line not in text]
-    missing_floors = [line for line in floor_lines if line not in text]
-    missing_delta = [delta_line] if delta_line and delta_line not in text else []
-    if missing_pointers or missing_floors or missing_delta:
+    required = {"pointer_lines": pointer_lines, "floor_lines": floor_lines,
+                "delta_line": delta_line}
+    if delta:
+        required["replan_delta"] = _delta_summary(delta)
+    if text is None:
+        return Directive(
+            True, state.node, "inspect",
+            "Essence lines prepared. No receipt issued. Include the returned lines once in "
+            "the reviewed rendering and register it with --rendering-file.",
+            data={**required, "plan_sha256": plan_sha, "stage_count": len(doc.stages),
+                  "exemption_line": _required_exemption_line(state)},
+        )
+    rendered = {line.strip() for line in text.splitlines()}
+    missing_pointers = [line for line in pointer_lines if line not in rendered]
+    missing_floors = [line for line in floor_lines if line not in rendered]
+    missing_delta = [delta_line] if delta_line and delta_line not in rendered else []
+    supplied = {line for line in rendered if line.startswith(("[stage-floor] ", "[replan-delta] "))}
+    stale = supplied.difference(floor_lines, [delta_line])
+    if missing_pointers or missing_floors or missing_delta or stale:
         return Directive(
             False, state.node, "noop",
-            "essence rendering omits the manifest pointer lines and/or the "
-            "per-stage floor lines" + (" and/or the replan-delta line" if delta else "")
-            + "; stamping nothing — paste these lines into "
-            "it verbatim and re-run: "
+            ("Replace stale stage-floor or replan-delta lines with the returned lines. " if stale else "")
+            + ("Summarize only the changed stages, removals and grant changes. "
+               "The stages manifest lists all checks. " if delta else "")
+            + "Check the manifest pointer lines and per-stage floor lines"
+            + (" and the replan-delta line" if delta else "")
+            + ". Nothing stamped. Include these missing lines verbatim: "
             + "; ".join(missing_pointers + missing_floors + missing_delta),
-            data={"pointer_lines": pointer_lines, "floor_lines": floor_lines,
-                  "delta_line": delta_line,
+            data={**required,
                   "missing_pointer_lines": missing_pointers,
                   "missing_floor_lines": missing_floors,
                   "missing_delta_line": missing_delta},
@@ -1049,7 +1092,19 @@ def cmd_present_plan(args, *, store: StateStore, runner: Runner | None = None) -
     hand-enumerate stages itself.
     """
     state = _require(store, args.session)
-    _book_and_judge(state, store, args, effort_segments.ACT_PRESENT_PLAN)
+    refused = closed_child_refusal(state)
+    if refused is not None:
+        return refused
+    preview = getattr(args, "emit_lines", False)
+    if preview:
+        if (args.kind != PLAN_PRESENTATION_KIND_ESSENCE or getattr(args, "emit_skeleton", False)
+                or getattr(args, "rendering_file", None) or getattr(args, "blocks", None) == "verbatim"
+                or not gates.plan_presentation_active(state)):
+            return Directive(False, state.node, "noop",
+                             "--emit-lines requires an active pointer essence without "
+                             "--rendering-file or --emit-skeleton")
+    else:
+        _book_and_judge(state, store, args, effort_segments.ACT_PRESENT_PLAN)
     if getattr(args, "kind", None) == PLAN_PRESENTATION_KIND_ORDER:
         return _present_order(args, state, store=store)
     if not state.plan_path:
@@ -1086,6 +1141,7 @@ def cmd_present_plan(args, *, store: StateStore, runner: Runner | None = None) -
             f"essence/full always present state.plan_path ({state.plan_path!r})",
         )
     target = explicit_plan or state.plan_path
+    initial_sha = _plan_file_sha256(target)
     # The dialogue locale this rendering was made for (unknown/omitted -> "en"),
     # threaded into the pointer-form generators and recorded on the receipt for
     # every kind; pointer_bindings/pointer_head stay empty unless the essence's
@@ -1122,9 +1178,12 @@ def cmd_present_plan(args, *, store: StateStore, runner: Runner | None = None) -
                 False, state.node, "noop", "cannot present replan_diff",
                 data={"blockers": prblock},
             )
-    raw, text, refusal = _read_presented_rendering(args, state, kind)
-    if refusal is not None:
-        return refusal
+    if preview:
+        text = None
+    else:
+        raw, text, refusal = _read_presented_rendering(args, state, kind)
+        if refusal is not None:
+            return refusal
 
     if kind == PLAN_PRESENTATION_KIND_FULL:
         # Completeness is MECHANIZABLE (every stage anchor present) — enforce it.
@@ -1166,7 +1225,7 @@ def cmd_present_plan(args, *, store: StateStore, runner: Runner | None = None) -
 
     if kind == PLAN_PRESENTATION_KIND_ESSENCE:
         line = _required_exemption_line(state)
-        if line and line not in text:
+        if line and not preview and line not in text:
             return Directive(
                 False, state.node, "noop",
                 f"essence rendering omits the exemption line {line}; stamping nothing — "
@@ -1211,7 +1270,7 @@ def cmd_present_plan(args, *, store: StateStore, runner: Runner | None = None) -
                 )
         # The four engine-generated blocks leave the essence in the pointer form
         # (default): hash-bound manifest files under the session's evidence
-        # area, one pointer line each plus one floor line per stage, verified
+        # area, one pointer line each plus one floor line per visible stage, verified
         # regenerate-and-compare at stamp. `--blocks verbatim` keeps today's
         # byte-identical inline containment checks for plans that fit the cap;
         # with the presentation gate off, both modes fall back to the verbatim
@@ -1224,14 +1283,25 @@ def cmd_present_plan(args, *, store: StateStore, runner: Runner | None = None) -
             )
         try:
             _grants_doc = load_plan(target)
-        except (OSError, PlanError):
-            _grants_doc = None  # surfaced already by the coverage/anchor checks above
+        except (OSError, PlanError) as exc:
+            if gates.plan_presentation_active(state):
+                return Directive(False, state.node, "noop", f"cannot load plan: {exc}")
+            # The inactive gate accepts a text receipt even for a partial plan.
+            # There is no parsed grants projection to bind in that case.
+            _grants_doc = None
+        if blocks_mode == "verbatim" and _grants_doc and gates.plan_presentation_active(state):
+            from .presentation_manifests import round_floor
+            missing = [line for s in _grants_doc.stages if (line := round_floor(s)) and line not in text]
+            if missing:
+                return Directive(False, state.node, "noop", "include the approved round limits and stop conditions",
+                                 data={"floor_lines": missing})
         if blocks_mode == "pointer" and gates.plan_presentation_active(state):
-            delta, delta_refusal = _replan_delta(store, state, _grants_doc,
-                                                 _plan_file_sha256(target))
+            delta, delta_refusal = _replan_delta(store, state, _grants_doc, initial_sha)
             if delta_refusal is not None:
                 return delta_refusal
-            result = _pointer_form_essence(store, state, bag, target, text, locale, delta)
+            result = _pointer_form_essence(state, bag, _grants_doc, initial_sha, text, locale, delta)
+            if preview and _plan_file_sha256(target) != initial_sha:
+                return Directive(False, state.node, "noop", "plan changed while preparing essence lines")
             if isinstance(result, Directive):
                 return result
             pointer_bindings, pointer_head = result
@@ -1310,10 +1380,13 @@ def cmd_present_plan(args, *, store: StateStore, runner: Runner | None = None) -
     def _with_writer_gate(directive: Directive) -> Directive:
         return _attach_writer_gate(directive, writer_gate)
 
+    if _plan_file_sha256(target) != initial_sha:
+        return Directive(False, state.node, "noop",
+                         "file changed during presentation checks, re-run present-plan")
     presentation = PlanPresentation(
         plan_path=target,
         kind=kind,
-        plan_sha256=_plan_file_sha256(target),
+        plan_sha256=initial_sha,
         rendering_sha256=hashlib.sha256(raw).hexdigest(),
         rendering_text=text,
         presented_ts=time.time(),
@@ -1324,12 +1397,27 @@ def cmd_present_plan(args, *, store: StateStore, runner: Runner | None = None) -
         superseded_sha256=delta["superseded"] if delta else None,
     )
     _record_plan_presentation(state, presentation)
+    protected_decisions = []
+    if (kind == PLAN_PRESENTATION_KIND_ESSENCE and state.node == Node.PLAN_READY.value
+            and gates.plan_presentation_active(state)
+            and os.environ.get("AGENTCTL_DELIVERY_PREFLIGHT") != "0"):
+        from .cli_approval import presentation_blockers
+        problems = presentation_blockers(state, store)
+        protected_decisions = gates.protected_grant_blockers(state, target)
+        if _plan_file_sha256(target) != initial_sha:
+            problems.append("file changed during approval checks")
+        if problems:
+            return Directive(False, state.node, "fix_plan",
+                             "cannot present essence before approval blockers are resolved",
+                             data={"blockers": problems, "protected_decisions": protected_decisions})
     # D9 capture: what the user said when sending a PRIOR presentation of this plan
     # back (a correction or rejection) — the one thing present_plan's own receipt
     # never had anywhere to record, since the text belongs to the user's reply, not
     # to the rendering being stamped now. Optional and free-text; its absence (the
     # ordinary case — a first presentation, or a clean approval) is not a refusal.
     state.log("present_plan", plan=target, kind=kind,
+              plan_sha256=presentation.plan_sha256,
+              presentation_id=delivery.presentation_id(presentation),
               rendering_sha256=presentation.rendering_sha256,
               rejection_text=getattr(args, "rejection_text", None))
     _deliver_presentation_via_channel(state, presentation, raw)
@@ -1356,21 +1444,19 @@ def cmd_present_plan(args, *, store: StateStore, runner: Runner | None = None) -
             + " Then, ".join(f"({i}) {step}" for i, step in enumerate(next_steps, 1))
         )
         data = {
+            "presentation_id": delivery.presentation_id(presentation),
             "rendering_sha256": presentation.rendering_sha256,
             "plan_sha256": presentation.plan_sha256,
             "show_full_plan_marker": SHOW_FULL_PLAN_MARKER,
+            "approval_binding": f"--presentation-id {delivery.presentation_id(presentation)}",
             "next_steps": next_steps,
             "closing_arming": figures,
         }
+        if protected_decisions:
+            data["protected_decisions"] = protected_decisions
+            detail += " Include each protected action as a separate user decision before approval."
         if delta:
-            # the replan's changed-set, handed to the coordinator so the delta
-            # rendering can show the CHANGED stages in full (the unchanged ones
-            # stay at pointer granularity: floor lines + manifest pointers)
-            data["replan_delta"] = {
-                "superseded": delta["superseded"],
-                "changed_stages": delta["changed_stages"],
-                "unchanged_count": delta["unchanged_count"],
-            }
+            data["replan_delta"] = _delta_summary(delta)
         override = _agent_review_override(state)
         if override is not None:
             data["agent_review_override"] = override
@@ -1395,6 +1481,7 @@ def cmd_present_plan(args, *, store: StateStore, runner: Runner | None = None) -
             + " Then, ".join(f"({i}) {step}" for i, step in enumerate(next_steps, 1))
         )
         data = {
+            "presentation_id": delivery.presentation_id(presentation),
             "rendering_sha256": presentation.rendering_sha256,
             "plan_sha256": presentation.plan_sha256,
             "authorize_replan_marker": AUTHORIZE_REPLAN_MARKER,
@@ -1441,6 +1528,9 @@ def cmd_confirm_delivery(args, *, store: StateStore, runner: Runner | None = Non
     approval would apply to every non-substantive replan on such a machine.
     """
     state = _require(store, args.session)
+    refused = closed_child_refusal(state)
+    if refused is not None:
+        return refused
     kind = getattr(args, "kind", None) or PLAN_PRESENTATION_KIND_ESSENCE
     if kind not in PLAN_PRESENTATION_KINDS:
         return Directive(
@@ -1494,18 +1584,25 @@ def cmd_confirm_delivery(args, *, store: StateStore, runner: Runner | None = Non
             "cannot resolve this session's state file — nowhere to write the "
             "delivery stamp sidecar",
         )
-    stamp = delivery.DeliveryStamp(
-        plan_path=receipt.plan_path,
-        plan_sha256=receipt.plan_sha256,
-        rendering_sha256=receipt.rendering_sha256,
-        verified_ts=time.time(),
-        source=delivery.SOURCE_OVERRIDE,
-        by=by,
-        note=note,
-        escape_reason=escape_reason,
-    )
-    delivery.write_stamp(state_file, stamp)
-    state.log("confirm_delivery", by=by, note=note, escape_reason=escape_reason, kind=kind)
+    prior = delivery.read_stamp(state_file, kind=kind)
+    pid = delivery.presentation_id(receipt)
+    same = (prior is not None and prior.presentation_id == pid and delivery.matches(prior, receipt)
+            and prior.source == delivery.SOURCE_OVERRIDE and prior.by == by
+            and prior.note == note and prior.escape_reason == escape_reason)
+    if same:
+        if any(h.get("event") == "confirm_delivery" and h.get("presentation_id") == pid
+               and h.get("verified_ts") == prior.verified_ts for h in state.history):
+            return Directive(True, state.node, "continue", "delivery override already recorded",
+                             data={"replayed": True, "presentation_id": pid})
+        # The proof landed but saving history failed. Keep the original answer boundary.
+        stamp = prior
+    else:
+        stamp = delivery.bound_stamp(
+            receipt, verified_ts=time.time(), source=delivery.SOURCE_OVERRIDE,
+            by=by, note=note, escape_reason=escape_reason)
+        delivery.write_stamp(state_file, stamp)
+    state.log("confirm_delivery", by=by, note=note, escape_reason=escape_reason, kind=kind,
+              presentation_id=pid, verified_ts=stamp.verified_ts)
     store.save(state)
     return Directive(
         True, state.node, "continue",
@@ -1639,6 +1736,9 @@ def register(sub, add):
     sp.add_argument("--emit-skeleton", dest="emit_skeleton", action="store_true",
                     help="print the [stage N] anchor scaffold for a `full` rendering; "
                          "stamps nothing")
+    sp.add_argument("--emit-lines", action="store_true",
+                    help="prepare the pointer essence manifests and return the required "
+                         "lines and replan summary before writing prose, without stamping")
     sp.add_argument("--rejection-text", dest="rejection_text", default=None,
                     help="what the user said when sending a PRIOR presentation of this "
                          "plan back (a correction or rejection), captured for history "
@@ -1648,7 +1748,8 @@ def register(sub, add):
                     help="essence form for the four engine-generated blocks: "
                          "pointer (default) writes them as hash-bound manifest "
                          "files under the session's evidence area and requires "
-                         "one pointer line each plus one floor line per stage; "
+                         "one pointer line each plus one floor line per stage "
+                         "(changed stages only on a replan, all checks in the stages manifest); "
                          "verbatim keeps today's byte-identical inline blocks "
                          "for plans that fit the rendering cap")
     sp.add_argument("--locale", default=None,

@@ -5,7 +5,7 @@ verification logs and artifacts) and a busy machine's volume fills with director
 that ended long ago, while nothing reclaims them.
 
 Candidates are the top-level entries of two stores: the engine's evidence store, found through the
-engine's own resolver (`agentctl.cli_common._evidence_session_dir`, so `AGENTCTL_EVIDENCE_ROOT` and
+engine's own resolver (`agentctl.evidence_paths._evidence_session_dir`, so `AGENTCTL_EVIDENCE_ROOT` and
 `XDG_STATE_HOME` decide), and `agent-reviews` under the same XDG state root. An entry is removed only
 when every clause below holds; a failing clause keeps it with its own slug (`REASONS`).
 
@@ -37,11 +37,15 @@ The two store roots are the pressure paths (`runner --on-pressure`): a pressure 
 reaper due before its throttle, under the same rules.
 
 `summary()` prints one `store=` line per existing store (removable, kept and untied counts and
-bytes) and one `reason=` line per keep reason; the reason counts add up to the stores' kept counts.
+bytes) and one `reason=` line per keep reason. Ordinary session and automatic pressure scans
+skip size-only walks of entries the session evidence already protects, even at critical pressure.
+The summary and kept snapshot flag those entries as unmeasured. Dry runs and explicit overrides
+still measure them.
 """
 from __future__ import annotations
 
 import dataclasses
+import functools
 import json
 import os
 import re
@@ -77,6 +81,7 @@ REASONS = (
     liveness.OS_ERROR, OPT_IN_OFF,
 )
 UNTIED_TAG = "tied=0"
+UNMEASURED = liveness.UNMEASURED
 
 
 @dataclasses.dataclass(frozen=True)
@@ -107,12 +112,23 @@ class World:
     sweep: liveness.HolderSweep
     mounts: "frozenset[str] | None"
 
+    @functools.cached_property
+    def children_by_parent(self) -> dict[str, list[str]]:
+        """Index reverse links once per state snapshot. Each removal builds a fresh World."""
+        children: dict[str, list[str]] = {}
+        for sid, state in self.states.items():
+            link = state.get("parent_link") if state is not None else None
+            parent = link.get("parent_session") if isinstance(link, dict) else None
+            if isinstance(parent, str):
+                children.setdefault(safe_session_id(parent), []).append(sid)
+        return children
+
 
 def _evidence_root() -> "str | None":
     """The engine's evidence store, from its own resolver; None when it resolves to none (a scratch root)."""
     try:
-        from agentctl import cli_common
-        return str(cli_common._evidence_session_dir("probe", "x").parent.parent)
+        from agentctl import evidence_paths
+        return str(evidence_paths._evidence_session_dir("probe", "x").parent.parent)
     except Exception:
         return None
 
@@ -158,7 +174,15 @@ def _read_state(path: Path) -> "dict | None":
         data = json.loads(path.read_text(encoding="utf-8"))
     except (OSError, ValueError):
         return None
-    return data if isinstance(data, dict) else None
+    if not isinstance(data, dict):
+        return None
+    # Keep only the fields needed for lineage and activity. Holding the full
+    # histories of thousands of sessions defeats the purpose of the sweep.
+    # A parent link can carry a large context. Preserve malformed links so
+    # _parent_of still refuses to treat the session as a root.
+    if isinstance(link := data.get("parent_link"), dict):
+        data["parent_link"] = {"parent_session": link.get("parent_session")}
+    return {key: data[key] for key in ("node", "parent_link", "effort_child_runs") if key in data}
 
 
 def _read_states(state_dir: Path) -> "dict[str, dict | None]":
@@ -184,14 +208,9 @@ def _parent_of(data: dict) -> "tuple[str | None, bool]":
     return safe_session_id(parent), True
 
 
-def _children_of(member: str, data: dict, states: "dict[str, dict | None]") -> "tuple[set[str], bool]":
+def _children_of(member: str, data: dict, world: World) -> "tuple[set[str], bool]":
     """``(sessions spawned by member, well formed)``: by `parent_link` in any state and by the member's own runs."""
-    found = {
-        sid for sid, other in states.items()
-        if other is not None and isinstance(other.get("parent_link"), dict)
-        and isinstance(other["parent_link"].get("parent_session"), str)
-        and safe_session_id(other["parent_link"]["parent_session"]) == member
-    }
+    found = set(world.children_by_parent.get(member, ()))
     runs = data.get("effort_child_runs")
     if runs is None:
         return found, True
@@ -235,7 +254,7 @@ def _lineage(entry: str, world: World) -> Lineage:
             tree.unreadable = f"{member}: state unreadable"
             return tree
         tree.members.add(member)
-        kids, well_formed = _children_of(member, data, world.states)
+        kids, well_formed = _children_of(member, data, world)
         if not well_formed:
             tree.unreadable = f"{member}: malformed effort_child_runs"
             return tree
@@ -299,6 +318,8 @@ def _judge(path: str, store: Store, ctx: ReapContext, world: World) -> "tuple[li
     tied = name in world.states
 
     def keep(slug: str, detail: str) -> "tuple[liveness.Judgment, bool]":
+        if ctx.may_defer_kept_size or (ctx.automatic_pressure_scan and not ctx.dry_run):
+            return liveness.Judgment(KEEP, slug, f"{detail} ({UNMEASURED})"), tied
         return liveness.Judgment(KEEP, slug, detail, _size(path, store)), tied
 
     if world.retention_problem or world.retention_days is None:
@@ -363,6 +384,10 @@ def remove(path: str, ctx: ReapContext) -> bool:
     return True
 
 
+def snapshot_extra(verdicts: "list[Verdict]") -> dict:
+    return liveness.kept_size_fields(verdicts)
+
+
 def summary(verdicts: "list[Verdict]") -> str:
     stores = [s.base for s in _stores()]
     counts = {
@@ -391,4 +416,6 @@ def summary(verdicts: "list[Verdict]") -> str:
         for base, c in counts.items()
     ]
     lines.extend(f"{NAME} reason={slug} count={n} bytes={b}" for slug, (n, b) in reasons.items() if n)
+    for key, value in snapshot_extra(verdicts).items():
+        lines.append(f"{NAME} {key}={value}")
     return "\n".join(lines)

@@ -15,7 +15,7 @@ locator's family, killed by ``test_plan_dashboard_attention.py``.
 ``test_plan_dashboard_mutation_catalogue.py`` runs every MUTATIONS row in a subprocess and asserts
 the model tests go red, every other TUI_MUTATIONS row likewise against the console tests, and the
 ``tui_app`` row against the pilot file where textual is importable; to add a mutation, add a row
-here and that test covers it. By hand:
+here and its exact detector to KILLERS. By hand:
 ``PLAN_DASHBOARD_MUTATION=<name> PYTHONPATH=scripts/tests:scripts python3 -m pytest -q -rf
 -p no:cacheprovider -p plan_dashboard_mutations scripts/tests/test_plan_dashboard_model.py``.
 """
@@ -978,3 +978,123 @@ def pytest_configure(config):
 
 def pytest_terminal_summary(terminalreporter):
     terminalreporter.write_line(f"plan-dashboard mutation: {applied + ' applied' if applied else 'none'}")
+
+
+# Exact calls that fail with the named mutations, including parameter ids.
+def rewritten_files():
+    """Only the model family participates in the gate catalogue."""
+    return sorted({"scripts/" + module.replace(".", "/") + ".py" for module, _, _ in MUTATIONS.values()})
+
+
+def named_tests():
+    return [f"scripts/tests/test_plan_dashboard_model.py::{KILLERS[name]}" for name in MUTATIONS]
+
+
+KILLERS = {
+    "model-all-hides-unlinked-spawns": "test_all_lists_an_unlinked_spawn_because_no_root_shows_its_work",
+    "model-attribution-by-time": "test_spawn_rows_are_attributed_by_stage_then_plan_then_time_and_foreign_rows_are_excluded",
+    "model-cache-unlocked": "test_cache_advance_runs_under_the_cache_lock_and_threads_agree",
+    "model-child-index-no-bound": "test_the_child_index_since_skips_older_uncached_files_and_widens_lazily",
+    "model-child-index-rereads": "test_the_child_index_rereads_only_a_changed_state_file",
+    "model-child-reads-parent-transcript": "test_a_linked_child_is_priced_from_its_own_transcript_only",
+    "model-detail-writes": "test_collect_detail_and_cli_write_nothing_under_the_agent_home",
+    "model-drops-unreadable": "test_a_windowed_listing_holds_each_window_and_what_is_active_now",
+    "model-estimate-unflagged": "test_estimate_flags_mark_inferred_values_only",
+    "model-ignores-selection": "test_default_selection_shows_only_active_and_idle",
+    "model-ignores-window": "test_each_liveness_value_follows_its_rule",
+    "model-ledger-foreign-plan": "test_spawn_rows_are_attributed_by_stage_then_plan_then_time_and_foreign_rows_are_excluded",
+    "model-ledger-foreign-session": "test_spawn_rows_are_attributed_by_stage_then_plan_then_time_and_foreign_rows_are_excluded",
+    "model-lists-children": "test_out_of_window_parent_of_an_in_window_child_is_read_and_others_are_not",
+    "model-lists-unlinked-spawns": "test_an_unlinked_spawn_and_its_child_stay_out_of_the_default_listing",
+    "model-locks": "test_collect_detail_and_cli_write_nothing_under_the_agent_home",
+    "model-nested-spawn-zero": "test_nested_windows_report_spawn_as_not_attributed_not_as_zero",
+    "model-open-window-now": "test_phase_windows_come_from_the_history",
+    "model-retry-single-read": "test_a_file_unreadable_once_is_read_again",
+    "model-retry-without-pause": "test_the_second_read_of_a_torn_file_waits_for_the_writer",
+    "model-root-after-resolve-kept": "test_json_detail_carries_the_totals_once_per_task_and_counts_the_root",
+    "model-root-before-first-kept": "test_json_detail_carries_the_totals_once_per_task_and_counts_the_root",
+    "model-root-missing-zero": "test_no_transcript_gives_a_null_root_cost_never_zero",
+    "model-sidecar-kept": "test_sidecar_files_are_not_tasks",
+    "model-transcript-reread": "test_second_detail_opens_no_transcript_and_an_append_is_read_incrementally",
+    "model-windows-keep-idle": "test_a_windowed_listing_holds_each_window_and_what_is_active_now",
+    "model-windows-unknown-hide-idle": "test_default_selection_shows_only_active_and_idle",
+    "model-writes-state": "test_collect_detail_and_cli_write_nothing_under_the_agent_home",
+    "order-ignores-transcript": "test_a_fresh_transcript_moves_a_task_with_an_old_last_activity_above_a_newer_one",
+    "tui-chat-ask-dropped": "test_chat_lines_show_a_tool_name_and_an_asked_question_with_its_options",
+    "tui-columns-task-not-first": "test_overview_row_cells",
+    "tui-confinement-blind": "test_textual_importers_sees_every_import_form_and_nothing_else",
+    "tui-estimate-unmarked": "test_overview_row_cells",
+    "tui-ignores-now": "test_overview_row_cells",
+    "tui-jump-bound-ignored": "test_a_task_jumps_through_any_bound_session_that_has_a_window[subject0-tried0]",
+    "tui-jump-ignored": "test_g_requests_a_jump_once_on_every_tab",
+    "tui-jump-no-return-hint": "test_jump_runs_the_plugin_argv_without_a_shell_under_a_bound_and_names_the_way_back",
+    "tui-jump-no-timeout": "test_jump_runs_the_plugin_argv_without_a_shell_under_a_bound_and_names_the_way_back",
+    "tui-jump-session-ignored": "test_a_session_row_jumps_with_its_own_harness_id_and_a_task_with_its_bound_one",
+    "tui-jump-shell": "test_jump_runs_the_plugin_argv_without_a_shell_under_a_bound_and_names_the_way_back",
+    "tui-keys-ignored": "test_cursor_keys_move_and_clamp[keys0-1]",
+    "tui-overview-blank": "test_overview_row_cells",
+    "tui-root-transcript-unmarked": "test_the_totals_line_marks_a_root_priced_from_a_transcript_and_says_not_counted_without_one",
+    "tui-session-rows-dropped": "test_session_rows_are_sorted_by_their_transcripts_mtime",
+    "tui-waiting-idle-counted": "test_the_header_counts_rows_that_need_the_user_and_not_idle_ones",
+    "tui-waiting-uncounted": "test_the_header_counts_rows_that_need_the_user_and_not_idle_ones",
+    "tui-waiting-unmarked": "test_overview_row_cells",
+    "tui-writes-state": "test_the_console_view_writes_nothing",
+    "tui-app-all-counter-partial": "test_the_all_mode_counter_counts_the_live_set_like_live_mode",
+    "tui-app-all-no-feedback": "test_a_toggle_names_the_load_at_once_and_then_the_mode_and_count",
+    "tui-app-all-overlay-eager": "test_all_mode_reads_the_marks_of_the_rows_in_view_only_and_each_once_per_change",
+    "tui-app-all-overlay-no-cache": "test_all_mode_reads_the_marks_of_the_rows_in_view_only_and_each_once_per_change",
+    "tui-app-all-overlay-no-rescan": "test_all_mode_reads_the_marks_of_the_rows_in_view_only_and_each_once_per_change",
+    "tui-app-attention-error-blanks": "test_a_failing_attention_or_chat_read_keeps_the_task_table_and_names_the_error[read_attention]",
+    "tui-app-callback-after-exit": "test_a_read_that_ends_after_the_app_exited_raises_nothing",
+    "tui-app-chat-absent": "test_the_mark_and_the_chat_follow_a_transcript_that_grows_after_a_tick",
+    "tui-app-chat-keys-swallowed": "test_j_k_up_and_down_scroll_the_chat_and_leave_the_task_cursor",
+    "tui-app-chat-late-apply": "test_a_chat_answer_for_another_task_is_not_shown_on_the_open_chat_tab",
+    "tui-app-chat-out-of-order": "test_a_chat_read_that_ends_after_a_newer_one_is_dropped",
+    "tui-app-chat-read-always": "test_the_chat_is_read_only_while_the_chat_tab_is_open",
+    "tui-app-chat-stale": "test_opening_another_task_shows_no_chat_of_the_previous_one_while_its_own_loads",
+    "tui-app-chat-waits-reload": "test_the_chat_shows_within_two_seconds_though_the_reload_is_still_running",
+    "tui-app-detail-keys-swallowed": "test_j_k_right_and_left_drive_the_tree",
+    "tui-app-detail-out-of-order": "test_a_detail_read_that_ends_after_a_newer_one_is_dropped",
+    "tui-app-detail-unfocused": "test_the_detail_tree_opens_collapsed_with_focus_on_the_tree_by_enter",
+    "tui-app-expand-global": "test_the_tree_state_of_one_task_is_not_carried_to_another",
+    "tui-app-jump-unbound": "test_g_on_the_tasks_tab_jumps_to_the_task_under_the_cursor_and_names_the_way_back",
+    "tui-app-loading-title-overwritten": "test_the_loading_title_survives_a_reload_issued_before_the_toggle",
+    "tui-app-mark-unread-blank": "test_all_mode_reads_the_marks_of_the_rows_in_view_only_and_each_once_per_change",
+    "tui-app-mode-unshown": "test_a_toggle_names_the_load_at_once_and_then_the_mode_and_count",
+    "tui-app-no-refresh": "test_the_view_reads_again_once_the_interval_has_passed",
+    "tui-app-quit-waits-load": "test_q_returns_to_the_shell_within_two_seconds_while_a_reload_is_still_running",
+    "tui-app-rows-unstyled": "test_rows_carry_the_waiting_mark_style_and_the_header_count",
+    "tui-app-screen-scrolls": "test_no_tab_scrolls_the_screen_and_the_tabs_row_sits_below_the_header[detail-size0]",
+    "tui-app-table-waits-overlay": "test_the_table_and_its_title_show_before_the_waiting_marks_are_read",
+    "tui-app-tick-cancels-read": "test_ticks_leave_the_reads_in_flight_alone_and_each_lands_once_released",
+    "tui-app-tree-expanded": "test_the_detail_tree_opens_collapsed_with_focus_on_the_tree_by_enter",
+    "tui-app-tree-no-placeholder": "test_another_task_shows_loading_in_the_tree_at_once_and_none_of_the_previous_one",
+    "tui-app-tree-state-forgotten": "test_a_refresh_keeps_what_the_user_opened_and_the_cursor_though_the_label_changes",
+    "tui-app-tree-waits-reload": "test_the_detail_tree_fills_while_the_reload_is_still_running",
+    "tui-app-writes-state": "test_the_tree_pilot_runs_inside_the_read_only_guard",
+    "tui-jump-writes-state": "test_g_on_the_tasks_tab_jumps_to_the_task_under_the_cursor_and_names_the_way_back",
+    "web-bind-open": "test_check_bind_refuses_a_non_loopback_address[0.0.0.0]",
+    "web-events-every-tick": "test_the_first_event_arrives_on_connect_and_an_unchanged_state_sends_no_second_one",
+    "web-head-streams": "test_head_returns_the_headers_without_a_body_and_never_streams",
+    "web-host-open": "test_a_foreign_or_missing_host_is_refused_on_every_route[evil.example]",
+    "web-method-open": "test_a_refused_write_closes_the_connection_so_its_body_is_not_parsed_as_a_request",
+    "web-writes-state": "test_page_is_served_and_the_server_is_bound_to_loopback_only",
+    "web-attention-error-applied": "test_a_failed_attention_fetch_leaves_the_overlay_already_shown",
+    "web-attention-no-initial-fetch": "test_a_fresh_page_asks_for_the_attention_overlay_when_its_event_source_opens_and_marks_the_waiting_rows",
+    "web-chat-ask-dropped": "test_a_session_row_shows_its_name_or_id_and_dashes_and_its_click_opens_only_the_chat",
+    "web-chat-not-cleared-on-switch": "test_opening_another_row_clears_the_chat_and_shows_that_rows_even_when_both_chats_are_equal",
+    "web-chat-poll-absent": "test_opening_the_panel_fetches_the_chat_and_a_poll_one_interval_later_shows_a_new_entry",
+    "web-chat-poll-never-stops": "test_closing_the_panel_stops_the_chat_poll",
+    "web-chat-shown-not-reset": "test_opening_another_row_clears_the_chat_and_shows_that_rows_even_when_both_chats_are_equal",
+    "web-chat-stale": "test_a_chat_answer_that_arrives_after_another_row_was_opened_is_dropped[fetch]",
+    "web-colours-absent": "test_liveness_stays_in_the_row_text_and_each_row_takes_its_liveness_background",
+    "web-contrast-low": "test_every_text_colour_meets_wcag_aa_on_every_background_of_its_theme[dark]",
+    "web-detail-no-close": "test_esc_and_the_close_control_each_close_the_panel_and_return_focus_to_its_row[esc]",
+    "web-detail-offscreen": "test_the_rule_for_the_panel_pins_it_to_the_viewport_and_bounds_its_height",
+    "web-detail-unscrollable": "test_the_rule_for_the_panel_pins_it_to_the_viewport_and_bounds_its_height",
+    "web-row-click-dead": "test_a_row_click_opens_the_hidden_panel_filled_with_that_task_focused_and_the_row_selected",
+    "web-session-rows-dropped": "test_a_fresh_page_asks_for_the_attention_overlay_when_its_event_source_opens_and_marks_the_waiting_rows",
+    "web-task-name-dropped": "test_a_task_row_starts_with_the_task_name_and_shows_only_the_first_eight_characters_of_the_session_id",
+    "web-waiting-idle-counted": "test_a_fresh_page_asks_for_the_attention_overlay_when_its_event_source_opens_and_marks_the_waiting_rows",
+    "web-waiting-unmarked": "test_a_fresh_page_asks_for_the_attention_overlay_when_its_event_source_opens_and_marks_the_waiting_rows",
+}

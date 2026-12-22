@@ -39,7 +39,7 @@ def _refresh_timeout() -> int:
 
 
 def refresh_policy_ledger(
-    days: int, *, ledger_path: "str | Path | None" = None
+    days: int, *, ledger_path: "str | Path | None" = None, until: str | None = None
 ) -> "tuple[bool, str]":
     """Shell out to `policy-scorecard.py --ledger-only`, refreshing the
     on-disk ledger in place. Returns (ok, message) and never raises — a
@@ -49,6 +49,8 @@ def refresh_policy_ledger(
     cmd = [sys.executable, str(POLICY_SCORECARD), "--ledger-only", "--days", str(days)]
     if ledger_path is not None:
         cmd += ["--ledger", str(ledger_path)]
+    if until is not None:
+        cmd += ["--telemetry-until", until]
     try:
         result = subprocess.run(cmd, capture_output=True, text=True, timeout=_refresh_timeout())
     except (OSError, subprocess.TimeoutExpired) as exc:

@@ -211,7 +211,7 @@ def machine(tmp_path, monkeypatch):
 def write_quality_row(machine: Machine, cost_surface: "dict | None" = None) -> dict:
     """One quality row as `resolve` assembles it for an OpenCode root: the host stamp, then the
     reader's cost, tokens and models, through the real writer."""
-    from agentctl import cli_final
+    from agentctl import cli_final, log_paths
 
     state = machine.root_state()
     surface = cost_surface or {}
@@ -220,7 +220,7 @@ def write_quality_row(machine: Machine, cost_surface: "dict | None" = None) -> d
         "weight_class": "SUBSTANTIVE", "total_cost_usd": surface.get("total_cost_usd"),
         "spawn_count": surface.get("spawn_count", 0), "unpriced_spawns": surface.get("unpriced_spawns", 0),
         **cli_final._host_stamp_fields(state), **cli_final.opencode_usage_fields(state)})
-    return json.loads(cli_final.TASK_QUALITY_LOG.read_text(encoding="utf-8").splitlines()[-1])
+    return json.loads(log_paths.TASK_QUALITY_LOG.read_text(encoding="utf-8").splitlines()[-1])
 
 
 def telemetry_row(session: str = SESSION) -> sqlite3.Row:
@@ -248,6 +248,22 @@ def resync(session: str = SESSION) -> sqlite3.Row:
         conn.close()
 
 
+def test_cost_reader_finds_the_launched_store_without_importing_the_launcher(tmp_path, monkeypatch):
+    from lib import catalogue_key, opencode_launch
+
+    integration = tmp_path / "integration with spaces"
+    monkeypatch.setenv("AGENT_OPENCODE_HOME", str(integration))
+    monkeypatch.setenv("XDG_DATA_HOME", str(tmp_path / "plain"))
+    expected = Path(opencode_launch.xdg_roots(integration)["XDG_DATA_HOME"])
+    assert opencode_cost.integration_data_home() == expected == integration / "data"
+
+    # Shared fixtures import cost accounting. A launch dependency would put
+    # the probe harness's home files into every mutation catalogue's key.
+    imports = catalogue_key.import_closure(SCRIPTS.parent, "scripts/lib/opencode_cost.py")
+    assert "scripts/lib/opencode_launch.py" not in imports
+    assert "scripts/opencode_probe/isolated.py" not in imports
+
+
 def test_missing_cost_is_unknown_not_zero(machine, tmp_path):
     machine.bind(via="harness")
     drive_one(SITE_KEY, "claude", machine)
@@ -268,7 +284,7 @@ def test_missing_cost_is_unknown_not_zero(machine, tmp_path):
 
 
 def test_root_quality_row_unknown_cost_null(machine):
-    from agentctl import cli_final
+    from agentctl import cli_final, log_paths
 
     machine.write_root()
     row = write_quality_row(machine)
@@ -280,7 +296,7 @@ def test_root_quality_row_unknown_cost_null(machine):
     assert row["tokens"] == TOKENS_SUMMED
 
     cli_final._write_quality_row({"session": "plain", "total_cost_usd": None})
-    assert json.loads(cli_final.TASK_QUALITY_LOG.read_text(encoding="utf-8").splitlines()[-1])[
+    assert json.loads(log_paths.TASK_QUALITY_LOG.read_text(encoding="utf-8").splitlines()[-1])[
         "total_cost_usd"] is None
 
 
@@ -341,14 +357,14 @@ def run_report(machine: Machine, quality: Path) -> dict:
 
 
 def _root_rows_reach_host_comparison(machine, missing):
-    from agentctl import cli_final
+    from agentctl import log_paths
 
     machine.p6_missing(*missing)
     machine.write_root()
     build_store(machine.data, costs=None)
     row = write_quality_row(machine)
 
-    report = run_report(machine, cli_final.TASK_QUALITY_LOG)
+    report = run_report(machine, log_paths.TASK_QUALITY_LOG)
     assert list(report["groups"]) == ["opencode"]
     group = report["groups"]["opencode"]
     assert group["tasks"] == 1
@@ -728,13 +744,13 @@ def test_task_cost_sums_root_and_spawn_parts():
 
 
 def test_opencode_root_and_spawn_costs_reach_host_comparison(machine):
-    from agentctl import cli_final
+    from agentctl import log_paths
 
     machine.write_root()
     build_store(machine.data)
     write_quality_row(machine, {"total_cost_usd": 1.0, "spawn_count": 1})
 
-    figures = run_report(machine, cli_final.TASK_QUALITY_LOG)["groups"]["opencode"]["by_weight"]["SUBSTANTIVE"]
+    figures = run_report(machine, log_paths.TASK_QUALITY_LOG)["groups"]["opencode"]["by_weight"]["SUBSTANTIVE"]
     assert figures["total_cost_usd"] == pytest.approx(1.75)
     assert (figures["cost_tasks"], figures["cost_unknown_tasks"]) == (1, 0)
 
@@ -743,7 +759,7 @@ def test_opencode_root_and_spawn_costs_reach_host_comparison(machine):
 
 
 def test_resolve_of_an_opencode_session_writes_the_root_figures(machine, store, monkeypatch, venued_fixtures_dir):
-    from agentctl import cli_final
+    from agentctl import log_paths
     from test_resolve_solved_marker import _drive_to_resolved, _read_quality_rows
 
     monkeypatch.setenv("AGENTCTL_RUNTIME_HOST", "opencode")
@@ -759,7 +775,7 @@ def test_resolve_of_an_opencode_session_writes_the_root_figures(machine, store, 
     state = store.load("res-oc")
     assert state.runtime_host == "opencode" and [b["root_session_id"] for b in state.host_binds] == [ROOT_ID]
 
-    [row] = [r for r in _read_quality_rows(cli_final.TASK_QUALITY_LOG) if r["session"] == "res-oc"]
+    [row] = [r for r in _read_quality_rows(log_paths.TASK_QUALITY_LOG) if r["session"] == "res-oc"]
     assert row["root_cost_usd"] == pytest.approx(sum(STORED_COSTS))
     assert row["tokens"] == TOKENS_SUMMED and row["models"] == FIRST_USE_MODELS
     assert row["total_cost_usd"] is None

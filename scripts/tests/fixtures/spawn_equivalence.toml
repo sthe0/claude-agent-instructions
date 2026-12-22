@@ -57,6 +57,12 @@ opencode = "deny entries of the kind's agent block, per action"
 observe = { config_has = { where = "agent", action = "edit", effect = "deny" } }
 
 [[item]]
+claude = "--allowedTools"
+status = "mapped"
+opencode = "the same allow rules through the channel the harness consults at permission-check time (this build loads --settings permissions but never consults them); the OpenCode host carries them as the kind's agent-block allow entries, the same counterpart as --settings.permissions.allow"
+observe = { config_has = { where = "agent", action = "shell", effect = "allow" } }
+
+[[item]]
 claude = "--disallowedTools"
 status = "mapped"
 opencode = "every action not allowed is denied: the top-level rule `* *` deny"

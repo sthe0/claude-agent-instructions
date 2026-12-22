@@ -174,6 +174,9 @@ class Rig:
         self.specs: dict = {}
         monkeypatch.setattr(drv, "spawn_pair", self.spawn)
         monkeypatch.setattr(drv, "run_agentctl", engine.run)
+        # The scripted session has no state in the default store; the real rule would read
+        # the machine's own.
+        monkeypatch.setattr(drv, "reviewer_workdir", lambda session, cwd: (cwd, None))
 
     @property
     def sha(self) -> str:
@@ -899,7 +902,9 @@ def test_td16_the_stage1_bundle_carries_every_token_the_driver_parses(drv, make_
 def test_td17_every_agentctl_call_targets_the_plan_argument_not_the_session_plan(
         make_env, make_rig, tmp_path, monkeypatch):
     env = make_env()
-    other = _write(tmp_path / "other.toml", {**_data(), "meta": {**_data()["meta"], "goal": "another goal"}})
+    data = _data()
+    data["meta"].update(goal="another goal", weight_class="small_change", repo_root=str(tmp_path))
+    other = _write(tmp_path / "other.toml", data)
     monkeypatch.chdir(tmp_path)
     rig = make_rig(RealEngine(tmp_path / "state", monkeypatch), other)
     rc, out = rig.run(plan="other.toml")
@@ -939,3 +944,169 @@ def test_td17_the_driver_never_passes_a_regression_command(make_rig):
     rig.specs = {"a": {"verdict": "revise"}}
     rig.run()
     assert all("--regression-command" not in argv for argv, _ in rig.engine.calls)
+
+
+def test_only_requested_review_work_is_priced_before_launch(real):
+    env, rig = real
+    rc, out = rig.run("--parallel", "1")
+    assert rc == 0 and rig.spawns
+    labels = [line.split()[0] for line in out if line.strip()]
+    assert labels.index("TOPO-FORECAST:") < labels.index("TOPO-PAIR:")
+    prices = [int(line.split("jobs=")[1].split()[0])
+              for line in out if line.startswith("TOPO-FORECAST:")]
+    assert sum(prices) == len(rig.spawned())
+    launches = list(rig.spawned())
+    rc, out = rig.run("--parallel", "1")
+    assert rc == 3 and rig.spawned() == launches  # every pair is current
+    assert not any(line.startswith("TOPO-FORECAST:") for line in out)
+
+
+def test_preflight_batches_syntax_control_and_submission_errors_before_spending(real, tmp_path, monkeypatch):
+    env, rig = real
+    marker = tmp_path / "must-not-run"
+    data = _data()
+    data["stage"][0].update(verify_command=f"touch {marker}", negative_control=f"touch {marker}")
+    data["stage"][1]["verify_command"] = "if true; then"
+    data["final_check"][0]["command"] = "echo )"
+    _write(env.plan, data)
+    monkeypatch.setenv("BASH_ENV", str(tmp_path / "startup"))
+    (tmp_path / "startup").write_text(f"touch {marker}")
+    monkeypatch.setenv("AGENTCTL_ADVISOR", "1")
+    before = env.store.path(SID).read_bytes()
+    rc, lines = rig.run()
+    assert rc == 2 and not rig.spawned()
+    text = "\n".join(lines)
+    assert "negative_control" in text and "stage 2" in text and "final_check 1" in text
+    assert "weight_class" in text
+    assert not marker.exists() and env.store.path(SID).read_bytes() == before
+
+
+def test_preflight_report_is_bound_to_candidate_and_skips_future_artifacts(real, tmp_path):
+    env, rig = real
+    data = _data()
+    data["meta"]["repo_root"] = str(tmp_path)
+    data["stage"][0].update(output_artifacts=["out/will-exist.py"],
+                           verify_command="python3 out/will-exist.py", negative_control="python3 out/will-exist.py --bad")
+    _write(env.plan, data)
+    before = env.store.path(SID).read_bytes()
+    result = rig.engine.run(["plan-review-walk", "--session", SID, "--target", str(env.plan),
+                             "--preflight", "--format", "json"], {})
+    report = result["data"]["preflight"]
+    assert report["plan_sha256"] == rig.sha
+    assert any("out/will-exist.py" in m for m in report["pending"])
+    assert not any("out/will-exist.py" in m for m in report["blockers"])
+    assert env.store.path(SID).read_bytes() == before
+    assert not rig.spawns
+
+
+def test_protected_handoff_is_advisory_in_the_pilot_and_strict_only_when_enabled(real, tmp_path, monkeypatch):
+    env, rig = real
+    data = _data()
+    data["meta"]["repo_root"] = str(tmp_path)
+    data["stage"][0].update(executor="spawn:developer", output_artifacts=[".gitattributes"])
+    candidate = _write(tmp_path / "proposed.toml", data)
+    monkeypatch.delenv("AGENTCTL_DISPATCH_PREFLIGHT", raising=False)
+    for mode, expected in ((None, "warnings"), ("report", "warnings"), ("1", "blockers"), ("0", None)):
+        if mode is not None:
+            monkeypatch.setenv("AGENTCTL_DISPATCH_PREFLIGHT", mode)
+        result = rig.engine.run(["plan-review-walk", "--session", SID, "--target", str(candidate),
+                                 "--preflight", "--format", "json"], {})
+        report = result["data"]["preflight"]
+        for level in ("warnings", "blockers"):
+            assert any("protected output" in w for w in report[level]) == (level == expected)
+    # A legacy, verified path may need another review even with enforcement on.
+    monkeypatch.setenv("AGENTCTL_DISPATCH_PREFLIGHT", "1")
+    _write(env.plan, data)
+    legacy = rig.engine.run(["plan-review-walk", "--session", SID, "--target", str(env.plan),
+                             "--preflight", "--format", "json"], {})["data"]["preflight"]
+    assert any("protected output" in w for w in legacy["warnings"])
+    assert not any("protected output" in w for w in legacy["blockers"])
+    assert not rig.spawns
+
+
+def test_preflight_rejects_changed_plan_before_next_paid_review(real, monkeypatch):
+    env, rig = real
+    spawn = rig.spawn
+
+    def change_after_first(argv):
+        result = spawn(argv)
+        if len(rig.spawns) == 1:
+            env.plan.write_text(env.plan.read_text() + "\n# concurrent edit\n")
+        return result
+
+    monkeypatch.setattr(rig.drv, "spawn_pair", change_after_first)
+    rc, lines = rig.run("--parallel", "1")
+    assert rc == 2 and len(rig.spawned()) == 1
+    assert any("changed" in line for line in lines)
+
+
+def test_unsubmitted_incomplete_target_is_refused_before_any_review(real, tmp_path):
+    env, rig = real
+    target = _write(tmp_path / "new.toml", _data())
+    rc, lines = rig.run(plan=target)
+    assert rc == 2 and not rig.spawned()
+    assert any("weight_class" in line for line in lines)
+    assert not env.state().plan_pair_reviews
+
+
+def test_preflight_report_mode_is_advisory_for_new_submission_problems(real, tmp_path, monkeypatch):
+    env, rig = real
+    target = _write(tmp_path / "new.toml", _data())
+    monkeypatch.setenv("AGENTCTL_PLAN_PREFLIGHT", "report")
+    rc, lines = rig.run(plan=target)
+    assert rc == 0 and rig.spawned()
+    assert any("weight_class" in line for line in lines)
+
+def test_preflight_names_missing_negative_inputs_but_never_turns_them_into_evidence(real, tmp_path):
+    env, rig = real
+    data = _data()
+    data["meta"]["repo_root"] = str(tmp_path)
+    data["stage"][0].update(verify_command="echo ok", negative_control="python3 tests/missing_check.py")
+    data["stage"][1].update(verify_command="echo done", negative_control="exit 1")
+    _write(env.plan, data)
+    result = rig.engine.run(["plan-review-walk", "--session", SID, "--target", str(env.plan),
+                             "--preflight", "--format", "json"], {})
+    report = result["data"]["preflight"]
+    assert any("negative_control" in w and "tests/missing_check.py" in w for w in report["warnings"])
+    assert any("stage 2" in w and "unconditional" in w for w in report["warnings"])
+    assert not report["submit_observations"] and not rig.spawns
+
+
+def test_preflight_repair_fields_and_repeat_command_are_bound_to_this_version(real, tmp_path):
+    env, rig = real
+    data = _data()
+    data["stage"][1].update(verify_command="true", negative_control="true")
+    data["final_check"][0]["command"] = "if true; then"
+    p = _write(tmp_path / "candidate ; draft.toml", data)
+    original = env.store.path(SID).read_bytes()
+    result = rig.engine.run(["plan-review-walk", "--session", SID, "--target", str(p),
+                             "--preflight", "--format", "json"], {})
+    assert result["action"] == "fix_plan"
+    report = result["data"]["preflight"]
+    repairs = report["repairs"]
+    assert len(repairs) == len(report["blockers"])
+    assert all(r["field"] and r["expected"] for r in repairs)
+    fields = {r["field"] for r in repairs}
+    assert {"stage 2 negative_control", "final_check 1 command"}.issubset(fields)
+    cmd = report["recheck_argv"]
+    assert cmd[:2] == ["agentctl", "plan-review-walk"] and str(p) in cmd
+    assert rig.engine.run(cmd[1:], {})["data"]["preflight"]["repairs"] == repairs
+    p.write_text(p.read_text() + "\n# other edit\n")
+    stale = rig.engine.run(cmd[1:], {})
+    assert not stale["ok"] and "changed" in stale["detail"]
+    assert "preflight" not in stale["data"]
+    assert not rig.spawns and env.store.path(SID).read_bytes() == original
+
+
+def test_explicit_artifact_edge_calls_for_a_real_consumer_check_even_without_shell_path(real):
+    env, rig = real
+    data = _data()
+    data["stage"][0].update(output_artifacts=["items.json"])
+    data["stage"][2]["supplies"][0].update(delivery="artifact", artifact="items.json")
+    _write(env.plan, data)
+    result = rig.engine.run(["plan-review-walk", "--session", SID, "--target", str(env.plan),
+                             "--preflight", "--format", "json"], {})
+    report = result["data"]["preflight"]
+    assert any("stage 3" in p and "stage 1" in p and "items.json" in p and "version" in p
+               for p in report["pending"])
+    assert not rig.spawns

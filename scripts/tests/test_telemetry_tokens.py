@@ -655,3 +655,117 @@ def test_snapshot_skips_transcript_vanished_after_listing(world, monkeypatch, tm
     live = {f["live"] for f in manifest["files"]}
     assert str(kept) in live and str(gone) not in live and str(at_copy) not in live
     assert sorted(manifest["vanished"]) == sorted(result["vanished"])
+
+
+# --- a transcript source deleted after its last committed read ---------------------------------
+
+def test_check_tokens_counts_source_deleted_after_read(world, capsys):
+    open_task("s", "task-del", 0)
+    path = world.transcript("s", [usage(1, "m1", "s", inp=7, out=3)])
+    tokens.collect()
+    path.unlink()
+    rc, out = check(capsys, "--task", "task-del")
+    assert rc == 0 and out["conserved"], out
+    assert out["deleted_sources"] == [{"session": "s", "sources": [str(path)], "rows": 1, "input_tokens": 7,
+                                       "cache_write_tokens": 0, "cache_read_tokens": 0, "output_tokens": 3}]
+    assert out["gaps"][tokens.DELETED_SOURCE_LOSS] == ["s"]
+
+
+def test_check_tokens_lists_deleted_source_sums(world, capsys):
+    open_task("s", "task-sums", 0)
+    path = world.transcript("s", [usage(1, "m1", "s", inp=7, out=3, write=5, read=9)])
+    tokens.collect()
+    path.unlink()
+    rc, out = check(capsys, "--task", "task-sums")
+    assert rc == 0
+    loss = out["deleted_sources"][0]
+    assert loss["session"] == "s" and loss["rows"] == 1
+    assert (loss["input_tokens"], loss["cache_write_tokens"], loss["cache_read_tokens"],
+            loss["output_tokens"]) == (7, 5, 9, 3)
+
+
+def test_check_tokens_stays_strict_for_present_sources(world, capsys):
+    key = open_task("s", "task-strict", 0)
+    put("sessions", {"session_id": "t", "task_origin": key[0], "task_id": key[1], "task_epoch": key[2]})
+    present = world.transcript("s", [usage(1, "m1", "s", inp=4)])
+    gone = world.transcript("t", [usage(1, "m2", "t", inp=6)])
+    tokens.collect()
+    gone.unlink()
+    world.add(present, usage(2, "m3", "s", inp=8))
+    rc, out = check(capsys, "--task", "task-strict")
+    assert rc == 0 and out["conserved"], out
+    assert out["deleted_sources"][0]["session"] == "t" and out["deleted_sources"][0]["input_tokens"] == 6
+    assert [g["transcript"] for g in out["gaps"]["grown_since_read"]] == [str(present)]
+    write_record("UPDATE import_offsets SET byte_offset = 0 WHERE source = ? AND consumer = 'tokens'", str(present))
+    rc, out = check(capsys, "--task", "task-strict")
+    assert rc == 1 and not out["conserved"], out
+    assert [loss["session"] for loss in out["deleted_sources"]] == ["t"]
+
+
+def test_check_tokens_deleted_loss_requires_committed_offset(world, capsys):
+    open_task("s", "task-off", 0)
+    path = world.transcript("s", [usage(1, "m1", "s", inp=7)])
+    tokens.collect()
+    write_record("UPDATE import_offsets SET read_outcome = 'deferred' WHERE source = ? AND consumer = 'tokens'",
+                 str(path))
+    path.unlink()
+    rc, out = check(capsys, "--task", "task-off")
+    assert rc == 1 and not out["conserved"], out
+    assert out["deleted_sources"] == []
+
+
+def test_check_tokens_deleted_loss_skips_re_read_copies(world, capsys):
+    key = open_task("a", "task-cp", 0)
+    put("sessions", {"session_id": "b", "task_origin": key[0], "task_id": key[1], "task_epoch": key[2]})
+    gone = world.transcript("a", [usage(5, "m1", "a", inp=10)])
+    kept = world.transcript("b", [usage(5, "m1", "a", inp=10), user(6, "b"), usage(7, "m2", "b", inp=7)])
+    tokens.collect()
+    gone.unlink()
+    rc, out = check(capsys, "--task", "task-cp")
+    assert rc == 0 and out["conserved"], out
+    assert out["expected"]["input_tokens"] == out["actual"]["input_tokens"] == 17
+    assert out["deleted_sources"] == [{"session": "a", "sources": [str(gone)], "rows": 0, "input_tokens": 0,
+                                       "cache_write_tokens": 0, "cache_read_tokens": 0, "output_tokens": 0}]
+
+
+def _present_sibling_regressed(world) -> tuple:
+    """A session whose subagent transcript's committed byte_offset regressed to zero: its rows
+    fall outside the winners, so the comparison stays strict for them."""
+    open_task("s", "task-sib", 0)
+    own = world.transcript("s", [usage(1, "m1", "s", inp=7, out=3)])
+    sub = subagent(world, "s", "part", [usage(2, "m2", "s", inp=6, out=2)])
+    tokens.collect()
+    write_record("UPDATE import_offsets SET byte_offset = 0 WHERE source = ? AND consumer = 'tokens'", str(sub))
+    return own, sub
+
+
+def test_check_tokens_deleted_loss_stays_strict_for_a_present_sibling(world, capsys):
+    own, _ = _present_sibling_regressed(world)
+    own.unlink()
+    rc, out = check(capsys, "--task", "task-sib")
+    assert rc == 1 and not out["conserved"], out
+    assert [loss["session"] for loss in out["deleted_sources"]] == ["s"]
+    assert out["deleted_sources"][0]["sources"] == [str(own)]
+    assert out["deleted_sources"][0]["rows"] == 1 and out["deleted_sources"][0]["input_tokens"] == 7
+    assert (out["expected"]["input_tokens"], out["actual"]["input_tokens"]) == (7, 13)
+
+
+def test_check_tokens_present_sibling_regression_stays_strict_without_deletion(world, capsys):
+    _present_sibling_regressed(world)
+    rc, out = check(capsys, "--task", "task-sib")
+    assert rc == 1 and not out["conserved"], out
+    assert out["deleted_sources"] == []
+
+
+def test_check_tokens_deleted_sources_listed_with_paths_sorted(world, capsys):
+    open_task("s", "task-sorted", 0)
+    zeta = subagent(world, "s", "zeta", [usage(1, "m2", "s", inp=4)])
+    alpha = subagent(world, "s", "alpha", [usage(1, "m1", "s", inp=3)])
+    tokens.collect()
+    zeta.unlink()
+    alpha.unlink()
+    rc, out = check(capsys, "--task", "task-sorted")
+    assert rc == 0 and out["conserved"], out
+    loss = out["deleted_sources"][0]
+    assert loss["session"] == "s" and loss["sources"] == [str(alpha), str(zeta)]
+    assert (loss["rows"], loss["input_tokens"]) == (2, 7)

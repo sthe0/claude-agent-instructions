@@ -35,6 +35,7 @@ import hashlib
 import importlib.util
 import json
 import os
+import shlex
 import subprocess
 import sys
 import time
@@ -44,7 +45,7 @@ from types import SimpleNamespace
 
 import pytest
 
-from agentctl import answer_ledger, cli, delivery, delivery_channel, gates, runtime_host
+from agentctl import answer_ledger, checkrun, cli, delivery, delivery_channel, gates, grounding, runtime_host
 from agentctl.state import (
     CHALLENGE_DISMISSED,
     CONCERN_OPEN,
@@ -66,6 +67,8 @@ from agentctl.store import FileStateStore
 from conftest import declare_venue
 from lib import config_root, hook_wiring, opencode_events
 from order_agreement_mutants import ENV, MUTANTS, apply_active_mutant
+from order_agreement_mutation_control import KILLERS as _KILLERS
+from plan_site_fixture import GROUNDED_SOURCE
 from test_meta_order import _COVERAGE, _FINAL_CHECK, _PLAN
 from test_order_phase import (
     RENDERING, _LINES, _delivered_transcript, _draft, _present, _review, _submit, run_hook,
@@ -84,6 +87,50 @@ def _planted_mutant(monkeypatch):
     apply_active_mutant(monkeypatch)
 
 
+def _sample_stage_runner(venue, run):
+    """Keep the two advisory failures in _PLAN without starting pytest in an empty venue."""
+    prefix = f"cd {shlex.quote(str(venue))} && "
+    configs = {"pytest.ini", ".pytest.ini", "pytest.toml", ".pytest.toml", "pyproject.toml", "tox.ini", "setup.cfg"}
+
+    def observe(argv):
+        if argv == ["bash", "-c", prefix + "false"]:
+            return checkrun.RunResult(1)
+        if argv == ["bash", "-c", prefix + "pytest -q"] and not any(
+            p.suffix == ".py" or p.name in configs or p.is_symlink() for p in venue.rglob("*")
+        ):
+            return checkrun.RunResult(5, "no tests ran\n")
+        return run(argv)
+
+    return observe
+
+
+@pytest.fixture(autouse=True)
+def _empty_stage_observations(tmp_path, monkeypatch):
+    # Injecting a runner at cmd_submit_plan would also replace the plan advisor.
+    default = checkrun._default_runner
+    monkeypatch.setattr(checkrun, "_default_runner", lambda timeout_s: _sample_stage_runner(tmp_path, default(timeout_s)))
+
+
+def test_sample_stage_runner_only_models_the_empty_plan_venue(tmp_path):
+    venue = tmp_path / "empty venue"
+    venue.mkdir()
+    prefix = ["bash", "-c"]
+    check = prefix + [f"cd {shlex.quote(str(venue))} && pytest -q"]
+    observe = _sample_stage_runner(venue, lambda argv: checkrun.RunResult(17, argv[-1]))
+    assert observe(check).returncode == 5
+    assert observe(prefix + [f"cd {shlex.quote(str(venue))} && false"]).returncode == 1
+    assert observe(prefix + ["pytest -q"]).returncode == 17
+    assert observe(prefix + [check[-1] + " -x"]).returncode == 17
+    assert observe(prefix + [f"cd {shlex.quote(str(tmp_path))} && pytest -q"]).returncode == 17
+    for name in ("test_sample.py", "conftest.py", "pyproject.toml", ".pytest.ini"):
+        path = venue / name
+        path.touch()
+        assert observe(check).returncode == 17
+        path.unlink()
+    (venue / "linked").symlink_to(tmp_path / "elsewhere")
+    assert observe(check).returncode == 17
+
+
 def ns(**kw) -> Namespace:
     return Namespace(**kw)
 
@@ -93,7 +140,20 @@ def home(tmp_path, monkeypatch):
     monkeypatch.setenv("CLAUDE_CONFIG_DIR", str(tmp_path))
     monkeypatch.delenv("CLAUDE_AGENT_HOME", raising=False)
     monkeypatch.delenv("AGENT_RECURSION_DEPTH", raising=False)
+    # _PLAN cites one real regularity. Exercise the normal reader and resolver
+    # with that source without depending on every unrelated global leaf.
+    leaves = tmp_path / "leaves"
+    rel = Path("regularities") / (GROUNDED_SOURCE.removeprefix("regularity:") + ".md")
+    (leaves / rel).parent.mkdir(parents=True)
+    (leaves / rel).write_bytes((grounding.engine_leaves_root() / rel).read_bytes())
+    monkeypatch.setattr(grounding, "engine_leaves_root", lambda: leaves)
     return tmp_path
+
+
+def test_sample_plan_source_resolves_in_the_agreement_fixture(home):
+    corpus = grounding.load_ground_corpus(grounding.engine_leaves_root())
+    assert len(corpus.items) == 1
+    assert grounding.source_problems(GROUNDED_SOURCE, corpus) == []
 
 
 @pytest.fixture
@@ -471,6 +531,31 @@ def test_order_agree_anchors_on_a_hook_stamp(ostore, home, armed_env, tmp_path):
 
     assert d.ok, d.detail
     assert ostore.load(SESSION).order_agreement.anchor == ORDER_AGREEMENT_ANCHOR_STAMP
+
+
+def test_repeat_confirm_and_agree_do_not_move_answer_boundary_or_duplicate_arming(
+        ostore, home, armed_env, tmp_path):
+    _agreed(ostore, home, tmp_path)
+    state = ostore.load(SESSION)
+    anchor = delivery.read_stamp(_state_file(home), kind="order")
+    _confirm_delivery(ostore)
+    assert delivery.read_stamp(_state_file(home), kind="order") == anchor
+    result = _agree(ostore)
+    assert result.ok and result.data["replayed"]
+    assert ostore.load(SESSION).to_dict() == state.to_dict()
+
+
+def test_marked_order_ask_requires_current_rendering_before_user_answers(
+        ostore, home, armed_env, tmp_path):
+    from test_plan_delivery_gate_presentation import _is_deny
+    path = _presented(ostore, tmp_path)
+    ask = {"tool_name": "AskUserQuestion", "session_id": SESSION,
+           "tool_input": {"questions": [{"question": "q", "options": [
+               {"label": f"Yes {_marker_of(path)}"}, {"label": "No"}]}]}}
+    assert not _is_deny(run_hook(ask, home))
+    assert _present(ostore, tmp_path).ok  # identical bytes, new presentation
+    assert _is_deny(run_hook(ask, home))
+    assert not _agree(ostore).ok
 
 
 def test_order_agree_refuses_a_stamp_of_another_rendering(ostore, home, armed_env, tmp_path):
@@ -1313,24 +1398,6 @@ def test_non_test_sources_never_read_the_mutant_variable():
 
 # --- the negative control: each planted defect is caught ---------------------------------
 
-_KILLERS = {
-    "agree_without_ask": "test_order_agree_refuses_without_a_recorded_answer",
-    "divergence_ignored": "test_submit_plan_refuses_a_diverging_understanding",
-    "challenge_not_recorded": "test_blocking_understanding_concern_is_recorded_as_a_challenge",
-    "understanding_routes_order_token": "test_a_challenged_understanding_concern_does_not_hold_the_plan_review",
-    "reraise_unmatched": "test_a_reraise_of_an_open_challenge_opens_nothing",
-    "explicit_host_arms": "test_classify_does_not_arm_on_an_explicit_host_flag",
-    "depth_flag_exempts": "test_classify_arms_despite_a_recursion_depth_flag",
-    "headless_channel_ignored": "test_classify_exempts_with_a_reason",
-    "exemption_report_unchecked": "test_essence_of_an_exempt_root_refuses_without_the_exemption_line",
-    "exemption_asks_children": "test_essence_of_a_linked_child_needs_no_exemption_line",
-    "exemption_over_asks": "test_essence_of_an_armed_root_needs_no_exemption_line",
-    "challenge_token_marker_blind": "test_a_marked_understanding_concern_opens_a_challenge",
-    "challenge_after_downgrade":
-        "test_a_post_pass_understanding_concern_opens_a_challenge_that_blocks_the_gate",
-}
-
-
 def _kill(mutant: str) -> None:
     assert mutant in MUTANTS, f"{mutant} is not in the mutant table"
     env = {**os.environ, ENV: mutant}
@@ -1348,6 +1415,7 @@ def test_the_killer_table_names_every_agreement_mutant():
     assert set(_KILLERS) <= set(MUTANTS)
 
 
+@pytest.mark.core_trace_first
 @pytest.mark.skipif(bool(os.environ.get(ENV)), reason="the file is already running under a mutant")
 @pytest.mark.parametrize("mutant", sorted(_KILLERS))
 def test_agreement_mutant_is_killed(mutant):

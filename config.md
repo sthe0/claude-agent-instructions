@@ -56,8 +56,8 @@ Keys and values for the coordination machinery; edit values here, refer to them 
 | `suite-gate-keep-max-mb` | `2048` | Size in MB the suite gate's kept store (baselines, failing runs' evidence, registered stores) is trimmed to after each run, least recently used first. |
 | `suite-gate-catalogue-max-age-h` | `24` | Hours a stored mutation-catalogue pass may be reused by the suite gate; an older pass runs again, and the retention sweep drops it first. |
 | `suite-gate-failure-evidence-runs` | `3` | Newest failing gate runs whose evidence (log, JUnit XML, failure list, core tree) is evicted last, oldest first, and only when nothing else is left and the store still exceeds `suite-gate-keep-max-mb`. |
-| `test-slots-total` | `12` | Machine-wide pytest-xdist worker slots shared by every parallel test run (`scripts/lib/test_slots.py`); a run waits in a queue when they are taken. |
-| `test-slots-per-run` | `12` | Most worker slots one parallel test run takes; an explicit `-n` above it is capped. |
+| `test-slots-total` | `auto` | Shared pytest-xdist worker slots. `auto` uses two thirds of available CPUs, rounded down with a minimum of one. A positive integer overrides the fraction up to the available CPUs. |
+| `test-slots-per-run` | `auto` | Worker slots per run, including explicit `-n`. `auto` uses one third of available CPUs, rounded down with a minimum of one. A positive integer overrides the fraction up to the shared limit. |
 | `test-slots-dir` | `/tmp/core-test-slots-<uid>` | Fixed per-user directory of the slot lock files; never derived from HOME or TMPDIR. |
 | `test-slots-max-wait-s` | `14400` | Longest a parallel test run waits in the slot queue; past it the run fails to start (the suite gate: UNAVAILABLE) naming the holders. |
 | `memory-leaf-max-bytes` | `74000` | Byte size above which `self-diagnose.py` flags a difficulty/v1 leaf `oversized-leaf`. |
@@ -72,7 +72,8 @@ Keys and values for the coordination machinery; edit values here, refer to them 
 | `resource-grant-judge-timeout-s` | `15` | Seconds the opaque-code judge may run; at most `resource-grant-hook-timeout-s` minus 5. |
 | `resource-estimate-drift-repeat` | `2` | Distinct tasks in which one executor kind's resource request must under-estimate before self-diagnosis proposes an edit to that kind's skill. |
 | `time-profile-half-life-days` | `7` | Half-life in days of the session age weight in `agent-report.py time-profile`; a session this old counts half as much as one that just ended. |
-| `telemetry-prune-retention-days` | `70` | Age in days beyond which `telemetry.py prune` deletes sync and decision rows of the telemetry record; per-task aggregate rows are never pruned. |
+| `telemetry-prune-retention-days` | `70` | Age in days beyond which `telemetry.py prune` deletes the telemetry record's rows of every kind the per-kind map does not list; per-task aggregate rows are never pruned. |
+| `telemetry-prune-kind-days` | `gate=14, decision=14` | Per-kind retention overrides of `telemetry.py prune`, `kind=days, kind=days`; a kind absent from this row keeps `telemetry-prune-retention-days` and is reported as unmapped in the prune result. |
 | `telemetry-abandon-window-days` | `7` | Days of silence after which an unresolved task counts as ended in `improvement-scan.py substrate`, so a difficulty it left open weighs as never closed. |
 | `substrate-mass-threshold` | `28` | Difficulty mass per functional place at or above which `improvement-scan.py substrate` reports the place as a substrate-adequacy finding. |
 

@@ -7,7 +7,9 @@
 #   - the catalogue module and its static import closure;
 #   - the in-suite test files and the files of the tests that must kill the mutants (module.named_tests()),
 #     with their static import closure;
+#   - pytest configuration, shared conftest files and their static imports.
 #   - the repository files any of those files names by a literal path.
+#   - optional explicit inputs, including the import closures of Python helpers.
 # An unregistered catalogue always runs, and a catalogue pass is reused for at most 24 hours.
 #
 # Adding a catalogue: give its module `rewritten_files()` and `named_tests()` (repository-relative; the gate
@@ -53,3 +55,27 @@ tests = [
 name = "reaper"
 module = "scripts/tests/reaper_mutation_control.py"
 tests = ["scripts/tests/test_reaper_runner.py::test_every_catalogue_mutant_is_killed_and_the_control_is_green"]
+
+[[catalogue]]
+name = "order-base-review"
+module = "scripts/tests/order_agreement_mutants.py"
+tests = ["scripts/tests/test_order_base_review.py::test_agreement_mutant_is_killed"]
+inputs = ["scripts/tests/conftest.py", "scripts/tests/slow_tests.toml", "config.md",
+          "scripts/tests/dep_tracer_site/sitecustomize.py", "permissions/global.json"]
+
+[[catalogue]]
+name = "order-agreement"
+module = "scripts/tests/order_agreement_mutation_control.py"
+tests = ["scripts/tests/test_order_agreement.py::test_agreement_mutant_is_killed"]
+inputs = ["scripts/tests/conftest.py", "scripts/tests/slow_tests.toml", "config.md",
+          "scripts/tests/dep_tracer_site/sitecustomize.py", "scripts/tests/order_agreement_mutants.py",
+          "scripts/hook-ask-answer-record.py",
+          "memory-global/leaves/regularities/a-controls-defects-surface-only-when-it-is-executed.md",
+          "permissions/global.json"]
+
+[[catalogue]]
+name = "dashboard-model"
+module = "scripts/tests/plan_dashboard_mutations.py"
+tests = ["scripts/tests/test_plan_dashboard_mutation_catalogue.py::test_a_mutation_turns_a_model_test_red"]
+inputs = ["scripts/tests/conftest.py", "scripts/tests/slow_tests.toml", "config.md",
+          "scripts/tests/dep_tracer_site/sitecustomize.py", "scripts/plan-dashboard.py"]

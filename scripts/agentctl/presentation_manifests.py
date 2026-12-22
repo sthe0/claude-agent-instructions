@@ -20,6 +20,7 @@ from pathlib import Path
 from .state import (
     MANIFEST_BLOCK_KINDS,
     MANIFEST_POINTER_LINE_FMT,
+    REPLAN_DELTA_LINE_FMT,
     STAGE_FLOOR_LINE_FMT,
     resolve_locale,
 )
@@ -50,17 +51,58 @@ def pointer_line(kind: str, path: str, sha256: str, count: int) -> str:
     return MANIFEST_POINTER_LINE_FMT.format(kind=kind, path=path, sha256=sha256, count=count)
 
 
+def round_floor(s) -> str:
+    rule = getattr(s, "pr_rounds", None)
+    if not rule:
+        return ""
+    return f"[pr-rounds] stage={s.index} target={rule.target} limit={rule.limit} stop={rule.stop}"
+
+
 def stage_floor_lines(doc) -> list[str]:
     """One floor line per stage — the floor the verbatim blocks used to give the
     reader for free, preserved at pointer granularity: every stage named, its
-    check named (`check` = the verify_command when the stage has one, else the
-    done criterion, whitespace-collapsed to one line)."""
+    check named by digest. The check is the stage's verify_command when it has
+    one, else its done criterion; `kind` names which, `len` is the character
+    length and `sha256` the first 12 hex of sha256 over the UTF-8 bytes of the
+    check's whitespace-collapsed text — the same 12-hex name form the manifest
+    filenames and the replan delta line use (the manifest pointer lines carry
+    the full 64-hex digest)."""
+    import hashlib
+
     lines = []
     for s in doc.stages:
-        check = s.criterion.verify_command or s.criterion.done_criterion
-        lines.append(STAGE_FLOOR_LINE_FMT.format(index=s.index,
-                                                 check=" ".join(check.split())))
+        kind = "verify_command" if s.criterion.verify_command else "done_criterion"
+        check = _collapse(s.criterion.verify_command or s.criterion.done_criterion)
+        floor = STAGE_FLOOR_LINE_FMT.format(
+            index=s.index, kind=kind, len=len(check),
+            digest=hashlib.sha256(check.encode("utf-8")).hexdigest()[:12])
+        terms = round_floor(s)
+        lines.append(f"{floor} {terms}" if terms else floor)
     return lines
+
+
+def presentation_floor(doc, delta=None):
+    """Keep the first presentation complete. Bind the full list of checks
+    on a replan and show only current rows that need a fresh decision."""
+    floors = stage_floor_lines(doc)
+    if not delta:
+        return floors, None, None
+    changed = set(delta["changed_stages"])
+    visible = []
+    register = []
+    for stage, floor in zip(doc.stages, floors, strict=True):
+        if stage.index in changed:
+            visible.append(floor)
+        register.extend((floor, _collapse(stage.title),
+                         stage.criterion.verify_command or stage.criterion.done_criterion, ""))
+    register.append(f"{MANIFEST_CLOSE_LINE} stages={len(floors)}")
+    entry = {"kind": "stages", "count": len(floors), "text": "\n".join(register) + "\n"}
+    line = REPLAN_DELTA_LINE_FMT.format(superseded=delta["superseded"][:12],
+                                       count=delta["unchanged_count"])
+    for name in ("removed_stages", "grants_expanded", "grants_reduced"):
+        if delta.get(name):
+            line += f" {name}=" + ",".join(map(str, delta[name]))
+    return visible, entry, line
 
 
 def compose_manifests(state, bag, doc, *, locale: str, plan_sha256: str):

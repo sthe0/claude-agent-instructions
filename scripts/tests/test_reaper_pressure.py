@@ -52,12 +52,12 @@ class PressureEnv:
             deadletter_dir=self.tmp / "deadletter", **kw,
         )
 
-    def run(self, fakes, *, dry_run=False, now=NOW, threshold=THRESHOLD):
+    def run(self, fakes, *, dry_run=False, now=NOW, threshold=THRESHOLD, duration=0):
         out, err = io.StringIO(), io.StringIO()
         runner.execute_pressure(
             [f.reaper for f in fakes], self.ctx(dry_run=dry_run, now=now),
             threshold=threshold, stamps=self.stamps, log_path=self.log,
-            pressure_log=self.pressure_log, out=out, err=err,
+            pressure_log=self.pressure_log, out=out, err=err, clock=lambda: now + duration,
         )
         return out.getvalue(), err.getvalue()
 
@@ -286,6 +286,7 @@ def test_a_failed_scan_cancels_a_pressured_removal(env):
     env.free[str(env.tmp)] = 3.0
     env.run([a, broken])
     assert a.removed == []
+    assert env.readings([a], now=NOW + 10 * MINUTE)[0].status == "due"
 
 
 def test_a_pressure_pass_writes_no_throttle_stamp(env):
@@ -311,11 +312,54 @@ def test_a_second_pass_inside_the_cooldown_does_not_run(env):
 
 
 def test_a_pass_after_the_cooldown_runs_again(env):
-    a = pressured_fake("a", [], env.tmp)
+    a = pressured_fake("a", [rm(env.item)], env.tmp)
     env.free[str(env.tmp)] = 3.0
     env.run([a], now=NOW)
     env.run([a], now=NOW + runner.PRESSURE_COOLDOWN_MIN * MINUTE)
     assert a.scans == 2
+
+
+def test_cooldown_starts_when_the_pass_finishes(env):
+    a = pressured_fake("a", [rm(env.item)], env.tmp)
+    env.free[str(env.tmp)] = 5.0
+    env.run([a], duration=25 * MINUTE)
+    assert env.readings([a], now=NOW + 34 * MINUTE)[0].status == "cooldown"
+    assert env.readings([a], now=NOW + 35 * MINUTE)[0].status == "due"
+
+
+def test_empty_passes_back_off_from_completion_then_a_removal_resets_the_delay(env):
+    env.free[str(env.tmp)] = 5.0
+    a = pressured_fake("a", [], env.tmp)
+    start = NOW
+    for delay in (30, 60, 120, 120):
+        env.run([a], now=start, duration=15 * MINUTE)
+        start += (15 + delay) * MINUTE
+        assert env.readings([a], now=start - 1)[0].status == "cooldown"
+        assert env.readings([a], now=start)[0].status == "due"
+    assert a.scans == 4
+    a = pressured_fake("a", [rm(env.item)], env.tmp)
+    env.run([a], now=start)
+    assert env.readings([a], now=start + 10 * MINUTE)[0].status == "due"
+
+
+@pytest.mark.parametrize("before,after", [(5.0, 4.0), (2.1, 2.0), (1.0, 1.0)])
+def test_a_drop_or_critical_free_space_restores_the_minimum_delay(env, before, after):
+    a = pressured_fake("a", [], env.tmp)
+    env.free[str(env.tmp)] = before
+    env.run([a])
+    env.free[str(env.tmp)] = after
+    assert env.readings([a], now=NOW + 9 * MINUTE)[0].status == "cooldown"
+    assert env.readings([a], now=NOW + 10 * MINUTE)[0].status == "due"
+
+
+@pytest.mark.parametrize("data", ["{", "null", "[]", '{"finished":0,"free":6,"empty_passes":3}'])
+def test_incomplete_or_stale_backoff_falls_back_to_the_numeric_cooldown(env, data):
+    a = pressured_fake("a", [], env.tmp)
+    env.free[str(env.tmp)] = 5.0
+    env.run([a])
+    (env.stamps / "a.pressure.json").write_text(data)
+    assert env.readings([a], now=NOW + 9 * MINUTE)[0].status == "cooldown"
+    assert env.readings([a], now=NOW + 10 * MINUTE)[0].status == "due"
 
 
 def test_an_ok_reading_runs_nothing_and_writes_nothing(env):
@@ -361,6 +405,56 @@ class LastResortPair:
     @property
     def fakes(self):
         return [self.a, self.b]
+
+
+@pytest.mark.parametrize("free, options, cli, automatic, expected", [
+    (3.0, {}, False, True, 3.0),
+    (2.0, {}, False, True, None),
+    (1.0, {}, False, True, None),
+    (0.0, {}, False, True, None),
+    (3.0, {"force": True}, False, False, None),
+    (3.0, {"only": "a"}, False, False, None),
+    (3.0, {"threshold_source": "flag"}, False, False, None),
+    (3.0, {}, True, False, None),
+])
+def test_only_routine_noncritical_scans_can_defer_a_measurement(env, free, options, cli, automatic, expected):
+    a = pressured_fake("a", [], env.tmp)
+    env.free[str(env.tmp)] = free
+    seen = []
+
+    def scan(ctx):
+        seen.append(("scan", ctx.automatic_pressure_scan, ctx.routine_pressure_free_percent, ctx.may_defer_kept_size))
+        return [rm(env.item)]
+
+    def remove(path, ctx):
+        seen.append(("remove", ctx.automatic_pressure_scan, ctx.routine_pressure_free_percent))
+
+    a.reaper.module.scan = scan
+    a.reaper.module.remove = remove
+    runner.execute_pressure(
+        [a.reaper], env.ctx(param_sources={"a": {"key": "cli" if cli else "table"}}),
+        threshold=THRESHOLD, stamps=env.stamps, log_path=env.log, pressure_log=env.pressure_log,
+        out=io.StringIO(), err=io.StringIO(), **options,
+    )
+    assert seen == [("scan", automatic, expected, expected is not None), ("remove", False, None)]
+    timing = env.pressure_records()[0]["timings"]["a"]
+    assert timing["scan_s"] >= 0 and timing["remove_s"] >= 0
+
+
+@pytest.mark.parametrize("after, expected", [(2.5, 2.5), (1.9, None)])
+def test_last_resort_uses_the_second_reading_and_veto_scans_get_no_hint(env, after, expected):
+    pair = LastResortPair(env, freed_by_b=after)
+    seen = []
+
+    def scan(ctx):
+        seen.append((ctx.automatic_pressure_scan, ctx.routine_pressure_free_percent))
+        return []
+
+    pair.a.reaper.module.scan = scan
+    env.run(pair.fakes)
+    assert seen == [(False, None), (True, expected)]
+    env.run(pair.fakes, dry_run=True, now=NOW + 24 * 3600)
+    assert seen[-1] == (False, None)
 
 
 def test_a_last_resort_reaper_runs_after_the_ordinary_ones(env):

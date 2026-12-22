@@ -89,6 +89,7 @@ from reaper import liveness, opt_in
 from reaper.contract import KEEP, REMOVE, ReapContext, RemovalRefused, Verdict
 
 NAME = "git-worktrees"
+WANTS_VETO_PATHS = True
 THROTTLE_HOURS = 24.0
 MIN_AGE_HOURS = 24.0
 REPORT_AGE_HOURS = 7 * 24.0
@@ -545,10 +546,19 @@ def scan(ctx: ReapContext) -> "list[Verdict]":
         return []
     repo = worktrees[0].path
     roots = temp_roots()
+    veto_paths = ctx.veto_paths if not ctx.due and not ctx.dry_run else None
     verdicts: "list[Verdict]" = []
     for wt in worktrees[1:]:
         try:
-            verdicts.append(_tag_unbacked(repo, wt, _evaluate(wt, ctx, roots, repo)))
+            if veto_paths is not None:
+                # Keep by default, including if a symlink moves after the
+                # proposal snapshot. Judge every possible overlap in full.
+                real = os.path.realpath(wt.path)
+                if not any(os.path.commonpath((real, p)) in (real, p) for p in veto_paths):
+                    verdicts.append(Verdict(wt.path, KEEP, "outside proposed removals"))
+                    continue
+            verdict = _evaluate(wt, ctx, roots, repo)
+            verdicts.append(verdict if veto_paths is not None else _tag_unbacked(repo, wt, verdict))
         except Exception as exc:
             verdicts.append(Verdict(wt.path, KEEP, f"error: {type(exc).__name__}: {exc}"))
     return verdicts

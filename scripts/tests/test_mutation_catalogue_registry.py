@@ -10,8 +10,13 @@ from __future__ import annotations
 import ast
 import fnmatch
 import importlib
+import multiprocessing
+import os
+import subprocess
 import sys
 import tomllib
+from concurrent.futures import ProcessPoolExecutor
+from functools import lru_cache
 from pathlib import Path
 
 import pytest
@@ -30,14 +35,43 @@ def module_of(entry: dict):
     return importlib.import_module(Path(entry["module"]).stem)
 
 
+@pytest.mark.parametrize("name", ["reaper", "mandate", "rx", "smoke_gate", "suite_gate"])
+def test_serial_mutation_children_use_builtin_pytest_plugins_and_keep_the_selected_ids(name, tmp_path, monkeypatch):
+    module = importlib.import_module(name + "_mutation_control")
+    monkeypatch.delenv("PYTEST_DISABLE_PLUGIN_AUTOLOAD", raising=False)
+    monkeypatch.setenv("PYTEST_ADDOPTS", "-n auto")
+    selected = ("tests/test_sample.py::test_a", "tests/test_sample.py::test_b")
+    report = tmp_path / "report.xml"
+
+    def run(argv, *, cwd, env, **kwargs):
+        assert env["PYTEST_DISABLE_PLUGIN_AUTOLOAD"] == "1" and "PYTEST_ADDOPTS" not in env
+        assert env[name.upper() + "_MUTATION_CHILD"] == "1"
+        assert "no:xdist" in argv and cwd == tmp_path
+        assert argv[-3:] == [f"--junitxml={report}", *selected]
+        return subprocess.CompletedProcess(argv, 1)
+
+    monkeypatch.setattr(module.subprocess, "run", run)
+    assert module._run_child(tmp_path, selected, report) == 1
+    assert "PYTEST_DISABLE_PLUGIN_AUTOLOAD" not in os.environ and os.environ["PYTEST_ADDOPTS"] == "-n auto"
+
+
+@lru_cache(maxsize=128)
+def _definitions(source: str) -> frozenset[str]:
+    return frozenset(n.name for n in ast.walk(ast.parse(source))
+                     if isinstance(n, (ast.FunctionDef, ast.AsyncFunctionDef)))
+
+
 def defined_in(file: Path, name: str) -> bool:
-    return any(isinstance(n, (ast.FunctionDef, ast.AsyncFunctionDef)) and n.name == name
-               for n in ast.walk(ast.parse(file.read_text(encoding="utf-8"))))
+    return name in _definitions(file.read_text(encoding="utf-8"))
 
 
 @pytest.fixture(scope="module")
 def registry():
-    return ck.load(REPO, {})
+    # The registry scans tens of thousands of paths. Run that scan in its own
+    # interpreter so the worker's later imports of catalogue_key do not inherit
+    # its filesystem probes. The tracer still follows the child for this test.
+    with ProcessPoolExecutor(max_workers=1, mp_context=multiprocessing.get_context("spawn")) as pool:
+        return pool.submit(ck.load, REPO, {}).result()
 
 
 def test_every_entry_is_resolved_by_the_gate(registry):
@@ -79,11 +113,10 @@ EXEMPT = {
     "resource_grant_mutation_control.py": "runs its own mutants and does not report rewritten files or killing tests",
     "telemetry_mutation_control.py": "runs its own mutants and does not report rewritten files or killing tests",
     "claude_recover_mutants.py": "a mutant list read by its test, not a catalogue module with a control",
-    "order_agreement_mutants.py": "a mutant list read by its test, not a catalogue module with a control",
     "presentation_mutants.py": "a mutant list read by its control module (presentation_mutation_control.py), not a catalogue module with a control",
-    "plan_dashboard_mutations.py": "a mutant list read by its test, not a catalogue module with a control",
     "time_profile_mutants.py": "a mutant list read by its test, not a catalogue module with a control",
     "test_claude_recover_mutants.py": "an in-suite test file",
+    "test_close_child_mutants.py": "an in-suite test file",
     "test_shell_tokens_mutations.py": "an in-suite test file",
     "test_text_rule_judge_mutations.py": "an in-suite test file",
     "test_time_profile_mutants.py": "an in-suite test file",
@@ -108,10 +141,43 @@ def test_the_set_is_the_declared_files_and_no_more(entry, registry):
     subject = next(s for s in registry.subjects if s.name == entry["name"])
     module = module_of(entry)
     assert subject.rewritten == set(module.rewritten_files())
+    assert set(entry.get("inputs", [])) <= subject.paths
+    assert {"scripts/tests/conftest.py", "scripts/tests/_xdist_auto.py"} <= subject.paths
     assert subject.paths == (subject.rewritten | subject.module_closure | subject.named_closure | subject.literal)
     assert {entry["module"], *(t.partition("::")[0] for t in entry["tests"]),
             *(t.partition("::")[0] for t in module.named_tests())} <= subject.paths
     assert all((REPO / path).is_file() for path in subject.literal)
+
+
+def test_reaper_catalogue_tracks_evidence_resolution_without_cli_handlers(registry):
+    subject = next(s for s in registry.subjects if s.name == "reaper")
+    assert not {"scripts/agentctl/cli_common.py", "scripts/agentctl/pane_title.py"} & subject.paths
+    assert {
+        "scripts/agentctl/evidence_paths.py", "scripts/agentctl/exempt_paths.py",
+        "scripts/agentctl/grants.py", "scripts/agentctl/store.py",
+    } <= subject.paths
+
+
+def test_presentation_catalogue_tracks_the_measured_cap(registry):
+    subject = next(s for s in registry.subjects if s.name == "presentation")
+    assert "scripts/tests/fixtures/presentation-cap-basis.json" in subject.paths
+
+
+def test_agreement_catalogue_covers_the_sample_source_and_refuses_opaque_children(registry):
+    from order_agreement_mutation_control import KILLERS
+    from plan_site_fixture import GROUNDED_SOURCE
+
+    subject = registry.find("scripts/tests/test_order_agreement.py::test_agreement_mutant_is_killed[explicit_host_arms]")
+    assert subject.name == "order-agreement"
+    assert {node.partition("::")[2] for node in subject.named} == set(KILLERS.values())
+    source = "memory-global/leaves/regularities/" + GROUNDED_SOURCE.split(":")[1] + ".md"
+    hook = "scripts/hook-ask-answer-record.py"
+    assert {source, hook, "scripts/tests/order_agreement_mutants.py", "scripts/tests/plan_site_fixture.py"} <= subject.paths
+    trace = dict(files={source: "digest", hook: "digest"}, listings={"scripts/tests": "digest"},
+                 always_rerun=["repo-wide-listing"])
+    assert subject.permits_trace(trace)
+    assert not subject.permits_trace(dict(trace, files={"memory-global/leaves/unrelated.md": "digest"}))
+    assert not subject.permits_trace(dict(trace, always_rerun=["repo-wide-listing", "non-python-subprocess"]))
 
 
 def test_a_file_named_by_literal_path_joins_the_set_and_a_directory_does_not(tmp_path):

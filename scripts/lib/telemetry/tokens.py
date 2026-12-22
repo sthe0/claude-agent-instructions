@@ -37,21 +37,27 @@ HOOK_SCAN_LINES = 200
 
 # --- what the collector reads ---------------------------------------------------------------
 
+def _owning_session(path: Path) -> tuple:
+    """(owning session, is an Agent-tool subagent) of a transcript path: a `subagents/` child
+    belongs to its grandparent session, every other transcript to its stem."""
+    subagent = path.parent.name == "subagents"
+    return (path.parent.parent.name if subagent else path.stem), subagent
+
+
 def transcripts(sessions=None) -> "list[tuple[Path, str, bool]]":
     """(path, owning session, is an Agent-tool subagent) of every transcript, or of `sessions`'."""
     found = []
     frozen = snapshot.active()
     if frozen is not None:
         for path in frozen.live_paths(snapshot.TRANSCRIPT):
-            subagent = path.parent.name == "subagents"
-            session = path.parent.parent.name if subagent else path.stem
+            session, subagent = _owning_session(path)
             if sessions is None or session in sessions:
                 found.append((path, session, subagent))
         return found
     for root in config_root.projects_roots():
         for stem in ("*",) if sessions is None else sessions:
-            own = [(p, p.stem, False) for p in sorted(root.glob(f"*/{stem}.jsonl"))]
-            subs = [(p, p.parent.parent.name, True) for p in sorted(root.glob(f"*/{stem}/subagents/*.jsonl"))]
+            own = [(p, *_owning_session(p)) for p in sorted(root.glob(f"*/{stem}.jsonl"))]
+            subs = [(p, *_owning_session(p)) for p in sorted(root.glob(f"*/{stem}/subagents/*.jsonl"))]
             found.extend(own + subs)
     return found
 
@@ -464,6 +470,48 @@ def _task_sessions(conn, epochs: set) -> set:
     return sessions
 
 
+DELETED_SOURCE_LOSS = "source_deleted_after_read"
+
+
+def _deleted_source_losses(conn, epochs: set, sessions: set, vanished: list, best: dict) -> list:
+    """Per-session rows of the task's transcript sources deleted after their last committed read,
+    counted under the named loss: the record is the only memory of them, so their token_usage rows
+    - those the re-read loop's winners do not already represent - are added to the comparison's
+    expected side instead of falling silently out of it. Bounded to absent sources of listed
+    sessions with a committed offset (a record synced without its projects tree counts its
+    absent sources as lost - a known limitation, machine scoping is its own stage); a source
+    that still exists keeps the strict comparison, and one deleted mid-scan stays under
+    `vanished`. Only the deleted sources' own rows count: a present sibling of the same session
+    keeps the strict comparison for its rows."""
+    groups = {}
+    marks = ",".join("?" for _ in epochs)
+    for (source,) in conn.execute("SELECT DISTINCT source FROM import_offsets WHERE consumer = ? "
+                                   "ORDER BY source", (CONSUMER,)):
+        if Path(source).exists() or source in vanished:
+            continue
+        if conn.execute("SELECT 1 FROM import_offsets WHERE source = ? AND consumer = ? "
+                        "AND read_outcome = 'committed' LIMIT 1", (source, CONSUMER)).fetchone() is None:
+            continue
+        session = _owning_session(Path(source))[0]
+        if session in sessions:
+            groups.setdefault(session, []).append(source)
+    out = []
+    for session, sources in groups.items():
+        loss = {"session": session, "sources": sources, "rows": 0, **dict.fromkeys(TOKEN_COLUMNS, 0)}
+        source_marks = ",".join("?" for _ in sources)
+        for row in conn.execute(f"SELECT message_id, {', '.join(TOKEN_COLUMNS)} FROM token_usage "
+                                 f"WHERE session_id = ? AND task_epoch IN ({marks}) "
+                                 f"AND transcript IN ({source_marks})", (session, *epochs, *sources)):
+            message_id, *values = row
+            if message_id in best:
+                continue
+            loss["rows"] += 1
+            for column, value in zip(TOKEN_COLUMNS, values):
+                loss[column] += value
+        out.append(loss)
+    return out
+
+
 def _judge_events(conn, keys: list) -> list:
     ids = set()
     for key in keys:
@@ -490,16 +538,19 @@ def _add(total: dict, counts: dict) -> None:
 
 def check_task(conn, task_id: str, require_spawn: bool = False, require_compaction: bool = False) -> dict:
     """Conservation of one task's tokens: the (role, phase) cells of its token rows against the
-    message ids whose winning line, read up to each transcript's tokens offset, falls in its epochs."""
+    message ids whose winning line, read up to each transcript's tokens offset, falls in its epochs
+    (a source deleted after its last committed read contributes its rows to expected under the
+    named loss source_deleted_after_read, listed per session in deleted_sources)."""
     keys = [tuple(r) for r in conn.execute("SELECT origin, task_id, epoch FROM tasks WHERE task_id = ?", (task_id,))]
     if not keys:
         return {"ok": False, "usage_error": f"no task {task_id!r} in the record"}
     epochs = {key[2] for key in keys}
     who = _Attribution(conn)
     gaps = {"no_open_epoch": [], "owned_by_another_task": [], "grown_since_read": [], "missing_judge_call": [],
-            "unexpected_judge_rows": [], "judge_rows_without_usage": 0}
+            "unexpected_judge_rows": [], "judge_rows_without_usage": 0, DELETED_SOURCE_LOSS: []}
     best, vanished = {}, []
-    for path, session, _ in transcripts(sorted(_task_sessions(conn, epochs))):
+    task_sessions = sorted(_task_sessions(conn, epochs))
+    for path, session, _ in transcripts(task_sessions):
         offset = _offset_row(conn, path)
         limit = offset["byte_offset"] if offset else 0
         try:
@@ -528,6 +579,10 @@ def check_task(conn, task_id: str, require_spawn: bool = False, require_compacti
             gaps["no_open_epoch"].append({"message_id": message_id, "session_id": session})
         elif key[2] in epochs:
             _add(expected, counts)
+    deleted_sources = _deleted_source_losses(conn, epochs, set(task_sessions), vanished, best)
+    for loss in deleted_sources:
+        _add(expected, loss)
+    gaps[DELETED_SOURCE_LOSS] = [loss["session"] for loss in deleted_sources]
     marks = ",".join("?" for _ in epochs)
     cells = {f"{r[0]}/{r[1]}": dict(zip(TOKEN_COLUMNS, r[2:])) for r in conn.execute(
         f"SELECT role, phase, {', '.join(f'SUM({c})' for c in TOKEN_COLUMNS)} FROM token_usage "
@@ -563,7 +618,7 @@ def check_task(conn, task_id: str, require_spawn: bool = False, require_compacti
     return {"ok": ok, "task_id": task_id, "epochs": sorted(epochs), "conserved": conserved, "expected": expected,
             "actual": actual, "cells": cells, "judge_usage": judge, "judge_calls": len(judge_events),
             "unexpected_judge_count": len(gaps["unexpected_judge_rows"]), "births": births,
-            "missing_births": missing_births, "gaps": gaps, "vanished": vanished}
+            "missing_births": missing_births, "gaps": gaps, "vanished": vanished, "deleted_sources": deleted_sources}
 
 
 def _attempt_problem(path: Path, offset) -> "str | None":

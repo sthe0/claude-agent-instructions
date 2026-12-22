@@ -153,6 +153,7 @@ from __future__ import annotations
 import dataclasses
 import datetime
 import hashlib
+import json
 import os
 import re
 import shlex
@@ -172,6 +173,7 @@ from .script_effects import StageEffectDeclaration
 from .state import (
     Actor,
     Amendment,
+    PRRounds,
     CheckKind,
     CheckVenue,
     Confidence,
@@ -283,6 +285,22 @@ class PlanDoc:
     # list as written and is filled by `parse_plan` for EVERY stage index (empty
     # tuple when the stage declares no `depends_on`).
     raw_depends_on: dict[int, tuple[int, ...]] = field(default_factory=dict)
+
+
+def is_substantive(doc: PlanDoc) -> bool:
+    """Use the plan's declared weight for grounding and submission.
+
+    The loader also uses the plan's own class for _validate_substantive_stage.
+    Allowing session weight to override it here would split the two checks.
+    A substantive session requires a declaration via submission._undeclared_weight_class.
+    Venue declaration and command reachability are separate checks on the session.
+
+    Normalization treats "substantive " as substantive. The loader's .lower()
+    preserves whitespace, so submission._malformed_weight_class must reject
+    such declarations to keep the two checks in agreement on accepted plans.
+    """
+    wc = doc.meta.weight_class
+    return wc is not None and _normalize_string(wc) == "substantive"
 
 
 class PlanError(Exception):
@@ -734,6 +752,18 @@ def _parse_resource_requests(raw: object) -> "list[ResourceRequest]":
             allow=tuple(allow), add_dirs=tuple(dirs), defects=tuple(defects),
         ))
     return out
+
+
+def _parse_rounds(raw, context, verify, negative, criterion_type):
+    if (not isinstance(raw, dict) or set(raw) != {"target", "limit", "stop"}
+            or type(raw.get("limit")) is not int or raw["limit"] < 1
+            or not all(isinstance(raw[k], str) and raw[k].strip() and raw[k].isprintable()
+                       for k in ("target", "stop"))):
+        raise PlanError(f"{context}: pr_rounds needs a target, a positive integer limit and a stop condition")
+    if (criterion_type != CriterionType.MEASURABLE.value or not (verify or "").strip()
+            or not (negative or "").strip() or verify.strip() == negative.strip()):
+        raise PlanError(f"{context}: pr_rounds needs fixed measurable positive and negative checks")
+    return PRRounds(raw["target"].strip(), raw["limit"], raw["stop"].strip())
 
 
 def _parse_renorms(raw: object, context: str) -> list[str]:
@@ -1239,6 +1269,35 @@ def whole_suite_warnings(stages, final_check=None) -> list[str]:
                 f"check; verify_reads is meant for targeted checks, since a check that "
                 f"reads the whole repository is not narrowed by a path list."
             )
+    return warnings
+
+
+def check_input_suggestions(stages, final_check=None) -> list[str]:
+    """Draft reviewable TOML for simple targeted checks. Never change the signed plan."""
+    from .shared_pytest import selection
+
+    warnings = []
+    checks = [(f"stage {s.index}", c.verify_command, c.expected_exit, c.verify_reads, False)
+              for s in stages if (c := s.criterion).verify_kind != CheckKind.LANDED.value]
+    checks += [(f"final_check {i}", c.command, c.expected_exit, c.verify_reads, not c.cacheable)
+               for i, c in enumerate(final_check or (), 1) if c.kind != CheckKind.LANDED.value]
+    for where, command, expected, reads, suggest_cache in checks:
+        if not command or expected != 0 or (reads is not None and not suggest_cache):
+            continue
+        selected = selection(command, syntax_only=True)
+        if selected is None:
+            continue
+        draft = []
+        if reads is None:
+            inputs = [*selected.files, "scripts/tests/conftest.py", "scripts/tests/slow_tests.toml", "config.md"]
+            draft.append(f"verify_reads = {json.dumps(inputs)}")
+        if suggest_cache:
+            draft.append("cacheable = true")
+        warnings.append(
+            f"check inputs for {where} — only for a deterministic check independent of git history, "
+            "time, external state and services. Review imported code, helpers, fixtures and data, "
+            "add every missing input before using this draft.\n" + "\n".join(draft)
+        )
     return warnings
 
 
@@ -2271,12 +2330,17 @@ def parse_plan(
                 effects=_parse_stage_effects(s.get("effects"), stage_ctx),
                 optional=raw_optional,
                 lazy=raw_lazy,
+                pr_rounds=(_parse_rounds(s["pr_rounds"], stage_ctx, verify_command, negative_control, crit_type)
+                           if "pr_rounds" in s else None),
                 backlog_issue=raw_backlog_issue,
                 amendments=_parse_amendments(s.get("amendments"), stage_ctx),
                 branch=_parse_branch(s.get("branch"), stage_ctx, strict=strict) or meta.branch,
             )
         )
 
+    series = [s.pr_rounds.target for s in stages if s.pr_rounds]
+    if len(series) != len(set(series)):
+        raise PlanError("pr_rounds target must identify a single stage in the plan")
     indices = [s.index for s in stages]
     if len(set(indices)) != len(indices):
         raise PlanError(f"duplicate stage indices: {indices}")
@@ -2341,14 +2405,23 @@ def load_plan_with_digest(
     if not p.exists():
         raise PlanError(f"plan file not found: {p}")
     data = p.read_bytes()
+    doc = parse_plan_bytes(data, p, strict=strict, strict_executor=strict_executor,
+                           base_dir=base_dir, root=root, read=read)
+    digest = hashlib.sha256(data).hexdigest()
+    return doc, data, digest
+
+
+def parse_plan_bytes(
+    data: bytes, p: Path, *, strict: bool = True, strict_executor: bool | None = None,
+    base_dir: str | Path | None = None, root: str | Path | None = None, read=None,
+) -> PlanDoc:
+    """Parse an index in memory with exactly the same reference rules as a file."""
     try:
         raw = tomllib.loads(data.decode("utf-8"))
     except tomllib.TOMLDecodeError as exc:
         raise PlanError(f"malformed TOML in plan file {p}: {exc}") from exc
     raw = _resolve_plan_refs(raw, p, base_dir, root, read)
-    doc = parse_plan(raw, strict=strict, strict_executor=strict_executor)
-    digest = hashlib.sha256(data).hexdigest()
-    return doc, data, digest
+    return parse_plan(raw, strict=strict, strict_executor=strict_executor)
 
 
 def load_order_draft(
@@ -2808,6 +2881,7 @@ def _structural_signature(doc: PlanDoc) -> dict:
                 *effects_place(s),
                 *optional_place(s),
                 *lazy_place(s),
+                *round_place(s),
             )
             for s in doc.stages
         },
@@ -2819,6 +2893,11 @@ def optional_place(stage) -> tuple:
     element for an optional stage, EMPTY for every other stage, so a plan that declares no
     optional stage keeps the exact key it had before the field existed."""
     return ((("optional", stage.backlog_issue),),) if stage.optional else ()
+
+
+def round_place(stage) -> tuple:
+    series = getattr(stage, "pr_rounds", None)
+    return (("pr_rounds", series.target, series.limit, series.stop),) if series else ()
 
 
 def lazy_place(stage) -> tuple:
@@ -2922,7 +3001,10 @@ def procedure_place(stage) -> tuple:
     `_prose` is computed live between two documents and never persisted, so a tag costs
     nothing there, while retagging `verify_venue_at_final` in the two KEYS would flip
     every already-disposed question of every live session."""
-    return () if not stage.means.procedure else (("procedure", stage.means.procedure),)
+    # A bounded repetition is part of the procedure a reviewer must see.
+    # This tagged splice enters approved norm, carry, question and replan keys.
+    text = (("procedure", stage.means.procedure),) if stage.means.procedure else ()
+    return text + round_place(stage)
 
 
 def grants_place(stage) -> tuple:
@@ -3093,7 +3175,7 @@ _ELEMENT_FIELDS: dict[str, tuple[str, ...] | None] = {
     "knowledge": ("knowledge", "subject.knowledge_refs"),
     "means": ("means.means",),
     "method": ("means.method",),
-    "procedure": ("means.procedure",),
+    "procedure": ("means.procedure", "pr_rounds.target", "pr_rounds.limit", "pr_rounds.stop"),
     "executor": ("actor.executor",),
     "capability": ("actor.capability_required",),
     "criterion": ("criterion.criterion_type", "criterion.done_criterion",
@@ -3120,6 +3202,9 @@ _ELEMENT_FIELDS: dict[str, tuple[str, ...] | None] = {
 # declared the field (or declared its default) keeps the digest it had before the field
 # existed — the declared-only rule the whole-stage payload follows.
 _ELIDED_WHEN_DEFAULT: dict[str, tuple[tuple, ...]] = {
+    "pr_rounds.target": ((None,),),
+    "pr_rounds.limit": ((None,),),
+    "pr_rounds.stop": ((None,),),
     "criterion.landed.provider": ((None,), ("git",)),
     "criterion.verify_reads": ((None,),),
 }
@@ -4198,55 +4283,58 @@ def _branch_hash_part(by_stage: dict) -> str:
     return repr(part) if part else ""
 
 
-def replan_changed_stages(old: "PlanDoc", new: "PlanDoc") -> tuple[set, set]:
-    """`(changed, grown)` stage-index sets for a replan of `new` against `old` —
-    the delta presentation's changed-set. A stage counts as CHANGED when its
-    `_structural_signature` tuple differs, when it is new (no index on the old
-    side), or when its effective grant set grew — the per-stage form of
-    `_grants_grew`, so a stage whose signature is byte-identical but whose
-    DERIVED grants widened (a rewritten verify_command, an added
-    output_artifact) is never folded into 'unchanged'. `grown` is the
-    grants-grown subset of `changed`, surfaced at pointer granularity in the
-    delta's grants manifest. Both maps are derived against `new`'s OWN venue,
-    for the same reason `_grants_grew` states: DR-E bakes the venue into its
-    rule literal, so per-venue derivation would read a relocation as growth."""
-    old_sig = _structural_signature(old)["stages"]
-    new_sig = _structural_signature(new)["stages"]
-    shared_venue = _venue_for(new)
-    head = _remote_head_for(old, new, venue=shared_venue)
-    old_eff = _effective_by_stage(old, venue=shared_venue, head=head)
-    new_eff = _effective_by_stage(new, venue=shared_venue, head=head)
-    changed: set = set()
-    grown: set = set()
-    for s in new.stages:
-        idx = s.index
-        if idx not in old_sig or old_sig[idx] != new_sig[idx]:
-            changed.add(idx)
-            continue
+def replan_stage_delta(old: "PlanDoc", new: "PlanDoc") -> dict:
+    """Compare the parsed stages for display, independently of reapproval policy.
+
+    A check, title or procedure can change without moving the structural
+    signature. Compare grants separately, even on a stage already marked as
+    changed. Both projections use one venue and head, as in _grants_grew.
+    """
+    prior = {s.index: s for s in old.stages}
+    venue = _venue_for(new)
+    head = _remote_head_for(old, new, venue=venue)
+    old_eff = _effective_by_stage(old, venue=venue, head=head)
+    new_eff = _effective_by_stage(new, venue=venue, head=head)
+    changed = {s.index for s in new.stages if s != prior.get(s.index)}
+    grown, reduced = set(), set()
+    for idx, new_g in new_eff.items():
         old_g = old_eff.get(idx, StageGrants())
-        new_g = new_eff[idx]
-        if new_g.effective_resources() - old_g.effective_resources():
-            changed.add(idx)
-            grown.add(idx)
-            continue
         new_rules, new_dirs = new_g.effective_tuple()
         old_rules, old_dirs = old_g.effective_tuple()
         if (new_rules - old_rules) or (new_dirs - old_dirs):
-            changed.add(idx)
             grown.add(idx)
-    return changed, grown
+        if new_g.effective_resources() - old_g.effective_resources():
+            grown.add(idx)
+        if (old_rules - new_rules or old_dirs - new_dirs
+                or old_g.effective_resources() - new_g.effective_resources()):
+            reduced.add(idx)
+    changed.update(grown, reduced)
+    return {
+        "changed_stages": sorted(changed),
+        "removed_stages": sorted(prior.keys() - new_eff.keys()),
+        "unchanged_count": len(new.stages) - len(changed),
+        "grants_expanded": sorted(grown),
+        "grants_reduced": sorted(reduced),
+        "grants_delta": _grant_additions(new, grown, old_eff, new_eff) if grown else None,
+    }
+
+
+def replan_changed_stages(old: "PlanDoc", new: "PlanDoc") -> tuple[set, set]:
+    """The current stages to show and the subset whose effective grants grew."""
+    delta = replan_stage_delta(old, new)
+    return set(delta["changed_stages"]), set(delta["grants_expanded"])
 
 
 def grants_delta_entries(old: "PlanDoc", new: "PlanDoc", grown: set) -> dict:
-    """`{stages: [{index, title, allow, dirs}]}` — the ADDED rules and add_dirs of
-    each grants-grown stage, the pointer-granularity payload the delta's grants
-    manifest carries in its grants-delta section. Entries are sorted for byte
-    determinism; a grown stage with no textual addition (a resources-only growth)
-    renders an empty `allow`/`dirs` pair and is still named by its stage line."""
-    shared_venue = _venue_for(new)
-    head = _remote_head_for(old, new, venue=shared_venue)
-    old_eff = _effective_by_stage(old, venue=shared_venue, head=head)
-    new_eff = _effective_by_stage(new, venue=shared_venue, head=head)
+    """Render additions for an explicit stage selection, e.g. for size calibration."""
+    venue = _venue_for(new)
+    head = _remote_head_for(old, new, venue=venue)
+    return _grant_additions(new, grown, _effective_by_stage(old, venue=venue, head=head),
+                            _effective_by_stage(new, venue=venue, head=head))
+
+
+def _grant_additions(new, grown, old_eff, new_eff):
+    """Reuse the exact grant projections that decided growth, including resource-only rows."""
     titles = {s.index: s.title for s in new.stages}
     stages = []
     for idx in sorted(grown):
@@ -4753,6 +4841,9 @@ STAGE_LEAF_CLASS: dict[str, str] = {
     "effects.resolver": "I",
     "optional": "I",
     "lazy": "I",
+    "pr_rounds.target": "I",
+    "pr_rounds.limit": "I",
+    "pr_rounds.stop": "I",
     "backlog_issue": "I",
     "amendments.date": "B",
     "amendments.text": "B",

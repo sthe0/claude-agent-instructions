@@ -36,6 +36,7 @@ re-run, a debugger) between scan and removal is kept.
 """
 from __future__ import annotations
 
+import functools
 import os
 from pathlib import Path
 
@@ -84,6 +85,10 @@ def _keep(path: Path, slug: str, detail: str, size: int = 0) -> Verdict:
     return Verdict(str(path), KEEP, f"{slug}: {detail}", size=size)
 
 
+def _snapshot(root: Path) -> tuple[int, frozenset[str], liveness.HolderSweep]:
+    return os.lstat(root).st_dev, liveness.read_mount_points(), liveness.sweep_holders()
+
+
 def scan(ctx: ReapContext) -> "list[Verdict]":
     root = runs_dir()
     try:
@@ -91,6 +96,9 @@ def scan(ctx: ReapContext) -> "list[Verdict]":
     except OSError as exc:
         return [Verdict(str(root), KEEP, f"{STATE_PROBLEM}: {type(exc).__name__}")]
     verdicts: "list[Verdict]" = []
+    # All candidates share one runs dir. Scope the cache to this scan, and
+    # avoid reading /proc at all if no marked root reaches the liveness check.
+    snapshot = functools.lru_cache(maxsize=1)(_snapshot)
     for name in names:
         if not name.startswith("root."):
             continue
@@ -102,23 +110,23 @@ def scan(ctx: ReapContext) -> "list[Verdict]":
         if not (path / MARKER).is_file():
             verdicts.append(_keep(path, NO_MARKER, "no probe-run marker; not a probe root"))
             continue
-        verdicts.append(_judge(path, ctx))
+        verdicts.append(_judge(path, ctx, snapshot, defer_kept_size=ctx.may_defer_kept_size))
     return verdicts
 
 
-def _judge(path: Path, ctx: ReapContext) -> Verdict:
+def _judge(path: Path, ctx: ReapContext, snapshot=_snapshot, *, defer_kept_size: bool = False) -> Verdict:
     """One candidate root; the first clause that fails decides the keep reason."""
     days, problem = _retention(ctx)
     if days is None:
         return _keep(path, problem, f"{RETENTION_KEY} must be an integer of at least {RETENTION_FLOOR_DAYS} days")
     try:
-        root_dev = os.lstat(path.parent).st_dev
-        mounts = liveness.read_mount_points()
+        root_dev, mounts, sweep = snapshot(path.parent)
     except OSError as exc:
         return _keep(path, liveness.OS_ERROR, f"{type(exc).__name__}: {exc}")
     judgment = liveness.judge_residue(
         str(path), root_dev=root_dev, now=ctx.now, floor_s=days * 86400.0,
-        sweep=liveness.sweep_holders(), mounts=mounts, owned=ctx.owned_path,
+        sweep=sweep, mounts=mounts, owned=ctx.owned_path,
+        defer_kept_size=defer_kept_size,
     )
     if judgment.action == REMOVE:
         if not ctx.dry_run and not opt_in.enabled(NAME):
@@ -126,6 +134,10 @@ def _judge(path: Path, ctx: ReapContext) -> Verdict:
             return Verdict(str(path), KEEP, reason, tags=(f"reason={OPT_IN_OFF}",), size=judgment.size)
         return Verdict(str(path), REMOVE, judgment.detail, size=judgment.size)
     return Verdict(str(path), KEEP, judgment.detail, tags=(f"reason={judgment.slug}",), size=judgment.size)
+
+
+def snapshot_extra(verdicts: "list[Verdict]") -> "dict[str, int]":
+    return liveness.kept_size_fields(verdicts)
 
 
 def pressure_paths(ctx: ReapContext) -> "list[str]":

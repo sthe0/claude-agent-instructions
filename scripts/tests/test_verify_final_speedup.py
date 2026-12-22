@@ -329,6 +329,36 @@ def test_r5_parallel_one_is_serial(store, monkeypatch):
     assert len(runner.bash_calls) == 2
 
 
+def test_final_timings_keep_scheduler_queue_and_execution_separate(store, monkeypatch):
+    _two_checks(store, "phases")
+    runner = _Runner(delay=0.05)
+    _real_runner(monkeypatch, runner, parallel=1, budget=8)
+    assert _verify(store, "phases", None).ok
+    first, second = [c["timings"] for c in _events(store, "phases", "verify_final_check")]
+    assert second["schedule_s"] >= first["execution_s"] >= 0.045
+    assert second["decision_s"] > first["decision_s"]
+    assert second["execution_s"] == second["shell_s"]
+    assert "slot_wait_s" not in second
+    run = _events(store, "phases", "verify_final_run")[-1]
+    phases = run["timings"]
+    assert phases["plan_s"] >= phases["lookup_s"] >= 0
+    assert 0 <= phases["identity_s"] <= phases["plan_s"]
+    assert phases["run_s"] >= 0.09 and phases["record_s"] >= 0
+    assert run["duration_s"] + 0.001 >= second["decision_s"]
+
+
+def test_negative_control_carries_a_reason_instead_of_attempting_shared_reuse(store, monkeypatch):
+    state = _verifying(store, "control", ["pytest scripts/tests/test_something.py"])
+    state.stages[0].criterion.negative_control = "false"
+    store.save(state)
+    runner = _Runner()
+    _real_runner(monkeypatch, runner, parallel=1, budget=8)
+    assert _verify(store, "control", None).ok
+    event = _events(store, "control", "verify_final_check")[0]
+    assert event["pytest_reuse"] == {"fallback": "negative_control"}
+    assert event["decision"] == "miss" and len(runner.bash_calls) == 1
+
+
 def test_r5_injected_runner_is_always_serial(store, monkeypatch):
     _two_checks(store, "r5-inject")
     monkeypatch.setenv("AGENTCTL_VERIFY_FINAL_PARALLEL", "4")
@@ -435,6 +465,19 @@ def test_r5_failures_keep_check_order_when_completion_order_differs(store, monke
 ])
 def test_r5_pytest_weight_is_its_n_value(command, cpus, weight):
     assert check_cache.pytest_weight(command, cpus) == weight
+
+
+def test_scheduler_uses_the_same_cpu_share_for_implicit_parallelism(monkeypatch):
+    monkeypatch.delenv(check_cache.CPU_BUDGET_ENV, raising=False)
+    monkeypatch.setattr(check_cache.test_slots, "available_cpus", lambda: 9)
+    monkeypatch.setattr(check_cache.os, "getloadavg", lambda: (1.0, 1.0, 1.0))
+    assert check_cache.scheduling_limits() == (9, 3, 3)
+    for cmd in ("pytest", "python3 -m pytest scripts/tests/ -q", "pytest scripts/tests -k fast"):
+        assert check_cache.pytest_weight(cmd, 9, suite_workers=3) == 3
+    for cmd in ("pytest -n0 scripts/tests", "pytest scripts/tests/test_x.py", "pytest --co scripts/tests"):
+        assert check_cache.pytest_weight(cmd, 9, suite_workers=3) == 1
+    monkeypatch.setattr(check_cache.os, "getloadavg", lambda: (12.0, 1.0, 1.0))
+    assert check_cache.scheduling_limits() == (9, 0, 3)
 
 
 def test_r5_cap_and_budget_resolution():

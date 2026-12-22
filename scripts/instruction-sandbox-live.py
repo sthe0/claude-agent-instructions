@@ -275,15 +275,18 @@ PROBE_DIR_PARENT = "/dev/shm"
 
 
 def build_child_env(caller_env: dict, root: Path, *, offline: bool = False) -> tuple[dict, str]:
-    """The offline child inherits its executable path, temporary directory, locale and recursion depth.
+    """The offline child inherits its executable path, locale and recursion depth.
 
     For the opt-in provider check, return (child env, credential status). `caller_env` must be the caller's
     UNMODIFIED environment: `_lend_auth` finds the credentials through
     `harness_config_root()`, i.e. the real CLAUDE_CONFIG_DIR, before any
     sandbox override is applied."""
     if offline:
-        inherited = ("PATH", "TMPDIR", "LANG", "LC_ALL", "AGENT_RECURSION_DEPTH")
+        inherited = ("PATH", "LANG", "LC_ALL", "AGENT_RECURSION_DEPTH")
         env = {k: caller_env[k] for k in inherited if k in caller_env}
+        # Both live probes start the real maintenance hooks. Their scratchpad
+        # and pytest searches must stay out of the caller's session temp root.
+        env["TMPDIR"] = tempfile.mkdtemp(prefix="cli-tmp.", dir=root)
         env.update(ANTHROPIC_API_KEY="smoke-fixture", CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC="1")
         status = "offline"
     else:
@@ -567,7 +570,11 @@ def main(argv: list[str] | None = None) -> int:
         print("--provider-live requires --model", file=sys.stderr)
         return EXIT_USAGE
     model = args.model or DEFAULT_MODEL
-    env, status = build_child_env(dict(os.environ), root, offline=offline)
+    try:
+        env, status = build_child_env(dict(os.environ), root, offline=offline)
+    except OSError as exc:
+        print(f"UNAVAILABLE sandbox environment: {exc}")
+        return EXIT_UNAVAILABLE
     if not offline and status not in host_llm.AUTHENTICATED_TOKEN_STATUSES:
         print(f"credential status: {status}", file=sys.stderr)
         print("UNAVAILABLE auth")

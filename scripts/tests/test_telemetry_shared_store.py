@@ -354,7 +354,7 @@ def test_row_after_bound_with_writer_marker_fails(world, tmp_path, capsys):
 
 STAMPING_WRITERS = {"lib/telemetry/emit.py", "lib/judge_ledger.py"}
 NON_RECORD_APPENDERS = {"lib/telemetry/live.py", "lib/hook_telemetry.py", "lib/memory_retrieval_ledger.py",
-                        "agentctl/cli_common.py"}
+                        "lib/telemetry/meter/activity.py", "agentctl/cli_common.py", "land-branch.py"}
 
 
 def test_every_live_writer_stamps_writer_marker(world, monkeypatch):

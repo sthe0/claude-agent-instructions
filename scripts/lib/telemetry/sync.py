@@ -8,9 +8,8 @@ replayed session, the rows the events imply (session, task, contour, artifacts) 
 work as events under the reserved source key `telemetry:sync`, through `store.insert_rows`, never
 into a visited spool: `trigger.start` when it begins, `sync.commit` per spool it replayed,
 `sync.deferred` past the retry budget, and `sync.end` as its last act (the trigger it answers and
-the longest write transaction it held). A spool still deferred is then retried by a detached
-process of its own (`run_retry`) until it commits, another sync replays it, or RETRY_CEILING_S
-after the trigger, so it is not left to the next unrelated trigger. A row `insert_rows` could not place goes to the reserved
+the longest write transaction it held). Deferred spools wait for the next manual import.
+Rows that could not be inserted go to the reserved
 spool `telemetry:sync.jsonl`, which the next sync replays first; none is lost.
 
 A spool is eligible (its session counts as ended) when it has an end marker, or has none and its
@@ -22,12 +21,10 @@ Hot-path rule: git, the harness version and transcripts are read here, never in 
 """
 from __future__ import annotations
 
-import fcntl
 import hashlib
 import json
 import os
 import subprocess
-import sys
 import time
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
@@ -35,6 +32,7 @@ from pathlib import Path
 from lib import config_root, opencode_cost
 from lib.runtime_models import HOST_OPENCODE
 from lib.telemetry import cause, emit, live, store, tables
+from lib.telemetry.locks import lock
 
 LATENCY_S = 600.0
 # A deferred spool is retried until the latency bound of the session that started the sync, less
@@ -51,8 +49,7 @@ TRIGGER_START = "trigger.start"
 SYNC_COMMIT = "sync.commit"
 SYNC_DEFERRED = "sync.deferred"
 SYNC_END = "sync.end"
-RETRY_CEILING_S = 3600.0
-RETRY_LOCK_SUFFIX = ".retry-lock"
+RETRY_CEILING_S = 3600.0  # Classification window for archived deferrals.
 WAITING_PER_SYNC = 50
 CURSOR_KEY = "materialize_cursor"
 # meta key prefix of a waiting session's last-tried mark (see materialize)
@@ -899,8 +896,16 @@ def _replay_all(stems: "list[str]", deadline: float, on_replayed) -> dict:
 
 
 def run(session: "str | None" = None, budget_s: "float | None" = None) -> dict:
-    """One sync. `session` names the session whose SessionEnd started it (kind session_end);
-    otherwise it is a sweep. Returns {kind, visited, committed, deferred, unattached}."""
+    """Explicit archive import. Other invocations leave the input for the lock owner."""
+    path = store.record_path()
+    emit.ensure_private_dir(path.parent)
+    with lock(path.with_name(path.name + ".sync.lock")) as acquired:
+        if not acquired:
+            return {"busy": True}
+        return _import_archive(session, budget_s)
+
+
+def _import_archive(session, budget_s):
     deadline = _monotonic() + (BUDGET_S if budget_s is None else budget_s)
     kind = "session_end" if session else "sweep"
     store.reset_lock_hold()
@@ -913,13 +918,14 @@ def run(session: "str | None" = None, budget_s: "float | None" = None) -> dict:
     skipped = {NO_TIME_ROWS: 0}
     if conn is not None:
         try:
-            for stem in spool_stems():
+            candidates = spool_stems()
+            for stem in candidates:
                 if stem == session or unreplayed_bytes(conn, stem) > 0:
                     stems.append(stem)
-            for stem in spool_stems():
+            for stem in candidates:
                 if stem in stems or not is_eligible(stem, begun):
                     continue
-                end, _, commit = latency_marks(conn, stem, skipped)
+                end, _, commit = latency_marks(conn, stem, skipped, trigger_starts=[])
                 if end is not None and end <= begun and commit is None:
                     stems.append(stem)
         finally:
@@ -928,7 +934,7 @@ def run(session: "str | None" = None, budget_s: "float | None" = None) -> dict:
         stems.append(session)
     stems = sorted(stems, key=lambda s: s != session)
 
-    committed, deferred, retried = [], [], []
+    committed, deferred = [], []
     runner = store.CheckpointRunner()
     runner.start_if_active()
 
@@ -953,14 +959,11 @@ def run(session: "str | None" = None, budget_s: "float | None" = None) -> dict:
         filed = _materialize_recording_failure([s for s in stems if s not in deferred])
         from lib.telemetry import tokens
         collected = tokens.collect([s for s in stems if s != SYNC_SESSION])
-        for stem in deferred:
-            _spawn_retry(stem, begun, session)
-            retried.append(stem)
     finally:
         passes = runner.stop()
-        _write_sync_end(begun, kind, committed=len(committed), deferred=len(deferred), retries=len(retried),
+        _write_sync_end(begun, kind, committed=len(committed), deferred=len(deferred), retries=0,
                         checkpoint_passes=passes)
-    return {"kind": kind, "visited": stems, "committed": committed, "deferred": deferred, "retried": retried,
+    return {"kind": kind, "visited": stems, "committed": committed, "deferred": deferred, "retried": [],
             "unattached": filed["unattached"], "tokens": collected, NO_TIME_ROWS: skipped[NO_TIME_ROWS],
             "checkpoint_passes": passes}
 
@@ -982,7 +985,7 @@ def _commit_due(stem: str, inserted: int, begun: datetime, session: "str | None"
         return True
     conn = store.open_record()
     try:
-        end, _, commit = latency_marks(conn, stem, skipped) if conn is not None else (None, None, None)
+        end, _, commit = latency_marks(conn, stem, skipped, trigger_starts=[]) if conn is not None else (None, None, None)
     finally:
         if conn is not None:
             conn.close()
@@ -1010,95 +1013,3 @@ def _write_sync_end(begun: datetime, kind: str, **counts) -> None:
 
 
 # --- the retry of a spool still deferred after the budget -------------------------------
-
-def _popen_detached(args: "list[str]") -> None:
-    """Start `args` in its own session with every descriptor closed, so the child inherits no lock
-    (a sweep's SWEEP_LOCK in particular, which would block every later sweep for the retry's life)."""
-    subprocess.Popen(args, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
-                     start_new_session=True, close_fds=True, cwd=str(CORE_ROOT / "scripts"))
-
-
-def _spawn_retry(stem: str, begun: datetime, session: "str | None") -> None:
-    args = [sys.executable, str(CORE_ROOT / "scripts" / "telemetry.py"), "sync", "--retry-deferred", stem,
-            "--parent-begun", _iso(begun)]
-    if session:
-        args += ["--parent-session", session]
-    try:
-        _popen_detached(args)
-    except OSError:
-        pass
-
-
-def _retry_lock_path(stem: str) -> Path:
-    return live.spool_dir() / (stem + RETRY_LOCK_SUFFIX)
-
-
-def _replayed_elsewhere(stem: str) -> bool:
-    conn = store.open_record()
-    if conn is None:
-        return False
-    try:
-        return unreplayed_bytes(conn, stem) == 0
-    finally:
-        conn.close()
-
-
-def run_retry(stem: str, parent_begun: str, parent_session: "str | None" = None) -> dict:
-    """Retry one spool a sync left deferred, in a process of its own. It answers the parent's
-    trigger: T (`parent_begun`) is its begun time and S its session, so it writes no trigger.start
-    (that row would become T1 of sessions it never replays). One retrier per stem: without the
-    stem's retry lock it exits at once and writes nothing. Holding it, it retries with backoff
-    capped at BACKOFF_MAX_S until the spool replays (sync.commit under the parent's rule, then the
-    stem's materialize), until another sync replayed it (no bytes left), or until RETRY_CEILING_S
-    after T; it then writes its own sync.end carrying T."""
-    begun = parse_time(parent_begun)
-    if begun is None:
-        return {"kind": "retry", "stem": stem, "outcome": "bad_parent_begun"}
-    try:
-        emit.ensure_private_dir(live.spool_dir())
-        fd = os.open(_retry_lock_path(stem), os.O_RDWR | os.O_CREAT, emit.PRIVATE_FILE_MODE)
-    except OSError:
-        return {"kind": "retry", "stem": stem, "outcome": "no_lock_file"}
-    try:
-        try:
-            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
-        except OSError:
-            return {"kind": "retry", "stem": stem, "outcome": "held_elsewhere"}
-        return _retry_holding_lock(stem, begun, parent_session)
-    finally:
-        os.close(fd)
-
-
-def _retry_holding_lock(stem: str, begun: datetime, session: "str | None") -> dict:
-    store.reset_lock_hold()
-    runner = store.CheckpointRunner()
-    runner.start_if_active()
-    skipped = {NO_TIME_ROWS: 0}
-    ceiling = begun + timedelta(seconds=RETRY_CEILING_S)
-    outcome, inserted, attempts, committed = "ceiling", 0, 0, False
-    wait = BACKOFF_FIRST_S
-    try:
-        while True:
-            attempts += 1
-            replayed = store.replay(stem)
-            inserted += replayed["inserted"]
-            if not replayed["deferred"] and replayed["drained"] and not replayed["failed"]:
-                if _commit_due(stem, inserted, begun, session, skipped):
-                    _write_own(SYNC_COMMIT, {"session": stem, "rows_inserted": inserted, "retry": True})
-                    committed = True
-                _materialize_recording_failure([stem])
-                outcome = "replayed"
-                break
-            if _replayed_elsewhere(stem):
-                outcome = "replayed_elsewhere"
-                break
-            if _now() + timedelta(seconds=wait) > ceiling:
-                break
-            _sleep(wait)
-            wait = min(wait * 2, BACKOFF_MAX_S)
-    finally:
-        passes = runner.stop()
-        _write_sync_end(begun, "retry", committed=int(committed), attempts=attempts,
-                        checkpoint_passes=passes)
-    return {"kind": "retry", "stem": stem, "outcome": outcome, "attempts": attempts, "committed": committed,
-            "inserted": inserted}

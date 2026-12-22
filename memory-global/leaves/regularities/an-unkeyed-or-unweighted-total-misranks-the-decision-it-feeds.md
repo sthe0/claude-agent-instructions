@@ -4,9 +4,9 @@ description: A measurement counted in a unit other than the decision's (raw toke
 type: reference
 schema: regularity/v1
 generality: 2
-induced_from: [2026-08-20-transcript-token-accounting-must-be-price-weighted, 2026-06-29-cost-tracking-three-levels-attribution, 2026-07-03-quality-regression-tracking-instrument]
+induced_from: [2026-08-20-transcript-token-accounting-must-be-price-weighted, 2026-06-29-cost-tracking-three-levels-attribution, 2026-07-03-quality-regression-tracking-instrument, de614-round6-replan-pair-telemetry]
 created: 2026-10-27
-last_verified: 2026-10-27
+last_verified: 2026-12-16
 ---
 # A measurement counted in a unit other than the decision's (raw tokens for a cost decision), counting events more than once, or lacking a key to the thing decided about ranks the alternatives differently from the decision's real unit, however accurate its totals
 
@@ -27,3 +27,4 @@ A decision observed to rank its alternatives identically under the unweighted an
 - [[2026-08-20-transcript-token-accounting-must-be-price-weighted]] - duplicate usage rows and unweighted token counts inverted the ranking of remedies.
 - [[2026-06-29-cost-tracking-three-levels-attribution]] - cost records not keyed by stage or plan could not be folded upward.
 - [[2026-07-03-quality-regression-tracking-instrument]] - quality ratings with no link to the instruction revision could not name a commit range to blame.
+- [[de614-round6-replan-pair-telemetry]] - a replan counter keyed to what moved while the budget decision was about planning corrections: a pre-agreed round's pair receipts crossed the absolute ceiling and re-fired the scale; totals accurate, ceiling decision wrong.

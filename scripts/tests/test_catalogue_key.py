@@ -57,6 +57,88 @@ def registry(tree):
     return ck.load(tree, {}, declared=lambda core, module: DECLARED)
 
 
+def test_source_summaries_are_shared_only_within_one_registry(tree, monkeypatch):
+    calls = []
+    parse = ck._tree_of
+
+    def counted(core, rel):
+        calls.append(rel)
+        return parse(core, rel)
+
+    monkeypatch.setattr(ck, "_tree_of", counted)
+    declared = lambda *_: ([REWRITTEN], [NAMED, NAMED])
+    assert HELPER in ck.load(tree, declared=declared).find(CAT).paths
+    assert len(calls) == len(set(calls))
+    (tree / MODULE).write_text("from lib import target\n")
+    assert HELPER not in ck.load(tree, declared=declared).find(CAT).paths
+    assert calls.count(MODULE) == 2
+
+
+def test_extra_inputs_and_imports_are_mandatory_when_declared(tree):
+    with (tree / ck.REGISTRY_PATH).open("a") as out:
+        out.write('inputs = ["scripts/tests/conftest.py", "config.md"]\n')
+    load = lambda: ck.load(tree, {}, declared=lambda *_: DECLARED).find(CAT)
+    assert load() is None
+    (tree / "config.md").write_text("settings")
+    (tree / "scripts/tests/conftest.py").write_text("from lib import unrelated")
+    assert {"scripts/tests/conftest.py", "config.md", UNRELATED} <= load().paths
+    (tree / "scripts/tests/conftest.py").write_text("from )")
+    assert load() is None
+
+
+def test_child_pytest_catalogue_holds_directory_names_and_refuses_unaccounted_reads(tree, store):
+    with (tree / ck.REGISTRY_PATH).open("a") as out:
+        out.write(f'inputs = ["{HELPER}"]\n')
+    registry = ck.load(tree, {}, declared=lambda *_: DECLARED)
+    subject = registry.find(CAT)
+    report = dict(always_rerun=["repo-wide-listing"], files={HELPER: "sha256:d"}, listings={".": "digest"})
+    assert subject.permits_trace(report)
+    assert not subject.permits_trace(dict(report, files={"permissions/global.json": "sha256:1"}))
+    assert not subject.permits_trace(dict(report, listings={"unknown": "digest"}))
+    assert not subject.permits_trace(dict(report, always_rerun=["git-repo"]))
+    assert not subject.permits_trace(dict(report, always_rerun=["tracer-error"]))
+    resolve = rs.tree_resolver(tree)
+    store.put(CAND, environment(), {CAT: []}, registry=registry, clean_tree=resolve)
+    assert CAT in store.lookup([CAT], environment(), resolve, registry)
+    (tree / "pytest.ini").touch()
+    assert CAT not in store.lookup([CAT], environment(), resolve, registry)
+
+
+def test_missing_paths_in_child_pytest_need_a_guard_in_the_key(tree, store):
+    with (tree / ck.REGISTRY_PATH).open("a") as out:
+        out.write(f'inputs = ["{HELPER}"]\n')
+    (tree / "data").mkdir()
+    registry = ck.load(tree, {}, declared=lambda *_: DECLARED)
+    subject = registry.find(CAT)
+    report = dict(always_rerun=[], files={}, listings={}, probes={})
+    for kind in ("files", "probes"):
+        assert not subject.permits_trace({**report, kind: {"data/missing.json": "absent"}})
+        assert subject.permits_trace({**report, kind: {"scripts/lib/missing.py": "absent"}})
+    assert not subject.permits_trace(dict(report, probes={"data/flag": "sha256:x"}))
+    assert not subject.permits_trace(dict(report, files={"__pycache__": "absent"}))
+    resolve = rs.tree_resolver(tree)
+    store.put(CAND, environment(), {CAT: []}, registry=registry, clean_tree=resolve)
+    assert CAT in store.lookup([CAT], environment(), resolve, registry)
+    (tree / "scripts/lib/missing.py").touch()
+    assert CAT not in store.lookup([CAT], environment(), rs.tree_resolver(tree), registry)
+
+
+@pytest.mark.parametrize("marker", ["__init__.py", "pyvenv.cfg", "conda-meta/history"])
+def test_child_pytest_discovery_marker_changes_the_key(tree, store, marker):
+    with (tree / ck.REGISTRY_PATH).open("a") as out:
+        out.write(f'inputs = ["{HELPER}"]\n')
+    (tree / "data").mkdir()
+    registry = ck.load(tree, {}, declared=lambda *_: DECLARED)
+    rel = f"data/{marker}"
+    report = dict(always_rerun=[], files={}, listings={}, probes={rel: "absent"})
+    assert registry.find(CAT).permits_trace(report)
+    store.put(CAND, environment(), {CAT: []}, registry=registry, clean_tree=rs.tree_resolver(tree))
+    assert CAT in store.lookup([CAT], environment(), rs.tree_resolver(tree), registry)
+    (tree / rel).parent.mkdir(exist_ok=True)
+    (tree / rel).touch()
+    assert CAT not in store.lookup([CAT], environment(), rs.tree_resolver(tree), registry)
+
+
 @pytest.fixture
 def store(tmp_path):
     with rs.ResultStore(tmp_path / "s" / "results.sqlite") as opened:
@@ -82,6 +164,36 @@ def test_an_edit_outside_the_declared_set_keeps_the_catalogue_pass(store, tree, 
     stored(store, tree, registry)
     (tree / UNRELATED).write_text("U = 2\n")
     assert CAT in lookup(store, tree, registry)
+
+
+@pytest.mark.parametrize("path", ["conftest.py", "scripts/conftest.py", "scripts/tests/conftest.py",
+                                  "pytest.ini", "scripts/tests/pyproject.toml", "pytest.toml", "scripts/.pytest.toml"])
+def test_implicit_pytest_configuration_invalidates_a_catalogue_without_extra_inputs(store, tree, path):
+    def load():
+        return ck.load(tree, {}, declared=lambda *_: DECLARED)
+
+    config = tree / path
+    config.write_text("# first\n")
+    stored(store, tree, load())
+    assert CAT in lookup(store, tree, load())
+    config.write_text("# second\n")
+    assert CAT not in lookup(store, tree, load())
+    config.unlink()
+    assert CAT not in lookup(store, tree, load())
+
+
+def test_a_new_conftest_and_its_imports_change_the_catalogue_key(store, tree, registry):
+    stored(store, tree, registry)
+    fixture = tree / "scripts/tests/conftest.py"
+    fixture.write_text("from lib import unrelated\n")
+    current = ck.load(tree, {}, declared=lambda *_: DECLARED)
+    assert CAT not in lookup(store, tree, current)
+    stored(store, tree, current)
+    assert CAT in lookup(store, tree, current)
+    (tree / UNRELATED).write_text("U = 2\n")
+    assert CAT not in lookup(store, tree, current)
+    fixture.write_text("from )")
+    assert ck.load(tree, {}, declared=lambda *_: DECLARED).find(CAT) is None
 
 
 @pytest.mark.parametrize("edited", [REWRITTEN, MODULE, HELPER, NAMED_IMPORT, LITERAL, "scripts/tests/test_named.py",

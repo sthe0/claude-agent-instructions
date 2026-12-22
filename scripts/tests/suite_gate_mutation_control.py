@@ -276,10 +276,15 @@ CATALOGUE: "dict[str, Mutant]" = {
         LIB,
         "        shutil.rmtree(root, ignore_errors=True)",
         "        pass",
+        _ids("test_remove_sandbox_only_touches_a_sandbox_directly_under_its_parent"),
+    ),
+    "suite-owned-sandbox-removed": Mutant(
+        "scripts/lib/gate_retention.py",
+        "                _remove_sandbox(root, owner)",
+        "                pass",
         _ids(
             "test_the_sandbox_is_removed_after_a_run",
             "test_the_sandbox_is_removed_when_the_runner_raises",
-            "test_remove_sandbox_only_touches_a_sandbox_directly_under_its_parent",
         ),
     ),
     "suite-prepush-refuses-unbound": Mutant(
@@ -415,16 +420,13 @@ CATALOGUE: "dict[str, Mutant]" = {
         "repo_root, assessment.branch_sha, assessment.branch_sha, runner=runner,",
         _ids("test_suite_gate_gets_the_fetched_remote_tip", module=LAND_TESTS),
     ),
-    "suite-land-ancestry-refuses": Mutant(
+    "suite-land-merges-the-moved-trunk": Mutant(
         LAND,
-        "        if not gate.is_ancestor(repo_root, tip, sha):",
-        "        if False:",
+        "    if gate.is_ancestor(repo_root, tip, sha):",
+        "    if True:",
         (
-            *_ids("test_a_remote_tip_the_branch_lacks_is_refused_before_any_suite_run", module=LAND_TESTS),
-            *_ids(
-                "test_a_remote_tip_the_branch_lacks_is_refused_before_any_launch",
-                module=SMOKE_LAND_TESTS,
-            ),
+            *_ids("test_a_remote_tip_the_branch_lacks_is_merged_before_the_suite_judges_the_merge", module=LAND_TESTS),
+            *_ids("test_a_remote_tip_the_branch_lacks_is_merged_before_the_smoke", module=SMOKE_LAND_TESTS),
         ),
     ),
     "suite-hook-runs-suite-gate": Mutant(
@@ -484,7 +486,8 @@ def _junit_status(xml_path: Path) -> "dict[tuple[str, str], list[str]]":
 
 def _run_child(subject: Path, ids: "tuple[str, ...]", xml_path: Path) -> int:
     env = dict(os.environ)
-    env.update(PYTHONPATH=str(subject), SUITE_GATE_MUTATION_CHILD="1", PYTHONDONTWRITEBYTECODE="1")
+    env.update(PYTHONPATH=str(subject), SUITE_GATE_MUTATION_CHILD="1", PYTHONDONTWRITEBYTECODE="1",
+               PYTEST_DISABLE_PLUGIN_AUTOLOAD="1")
     env.pop("PYTEST_ADDOPTS", None)
     command = [
         sys.executable, "-m", "pytest", "-p", "no:xdist", "-p", "no:cacheprovider", "-q", "--tb=no",

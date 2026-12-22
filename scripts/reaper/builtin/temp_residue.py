@@ -20,6 +20,11 @@ not owned by a live session, no mount or nested repository inside, idle past
 `IDLE_FLOOR_SECONDS`); everything else is kept with a slug and a reason. The floor is this
 module's constant: tests move it or `ctx.now`, no environment variable or config key does.
 
+An ordinary scan can keep a recent instruction sandbox by the root alone. Its
+own mtime and ctime participate in the full tree maximum. Descending into a
+running suite could only make that maximum newer. The snapshot marks skipped
+sizes. Candidates for removal still undergo the full proof twice.
+
 One exemption from the nested-repository clause, for kind `instruction-sandbox` only: the
 sandbox script makes `<candidate>/core` a `git clone --shared`, so every sandbox holds a `.git`.
 That clone is judged to hold nothing of value when `disposable_shared_clone` proves, with a
@@ -82,6 +87,7 @@ PATTERNS = {
 OPT_IN_OFF = "opt-in-off-would-remove"
 NOT_A_CANDIDATE = "not-a-candidate"
 SKIPPED_TAG = "helpers_skipped="
+UNMEASURED = liveness.UNMEASURED
 REASONS = (
     liveness.IDLE_FLOOR, liveness.HELD, liveness.SESSION_OWNED, liveness.FOREIGN_OWNER,
     liveness.NOT_A_DIRECTORY, liveness.MOUNT_INSIDE, liveness.NESTED_GIT,
@@ -325,11 +331,13 @@ def disposable_shared_clone(candidate: str, git_entries: "list[str]") -> bool:
 
 
 def _judge(path: str, source: Source, ctx: ReapContext,
-           sweep: liveness.HolderSweep, mounts: "frozenset[str] | None") -> liveness.Judgment:
+           sweep: liveness.HolderSweep, mounts: "frozenset[str] | None", *,
+           defer_kept_size: bool = False) -> liveness.Judgment:
     return liveness.judge_residue(
         path, root_dev=source.dev, now=ctx.now, floor_s=IDLE_FLOOR_SECONDS, sweep=sweep,
         mounts=mounts, owned=ctx.owned_path,
         git_exemption=disposable_shared_clone if source.kind == SANDBOX_KIND else None,
+        defer_kept_size=defer_kept_size,
     )
 
 
@@ -355,10 +363,11 @@ def scan(ctx: ReapContext) -> "list[Verdict]":
     enabled = opt_in.enabled(NAME)
     mounts = _mounts()
     sweep = liveness.sweep_holders()
-    return [
-        _verdict(source.kind, path, _judge(path, source, ctx, sweep, mounts), ctx, enabled, sweep.helpers_skipped)
-        for source, path in candidates
-    ]
+    verdicts = []
+    for source, path in candidates:
+        judgment = _judge(path, source, ctx, sweep, mounts, defer_kept_size=ctx.may_defer_kept_size)
+        verdicts.append(_verdict(source.kind, path, judgment, ctx, enabled, sweep.helpers_skipped))
+    return verdicts
 
 
 def remove(path: str, ctx: ReapContext) -> bool:
@@ -376,9 +385,11 @@ def remove(path: str, ctx: ReapContext) -> bool:
 
 
 def snapshot_extra(verdicts: "list[Verdict]") -> "dict[str, int]":
-    """Fields the runner adds to the kept snapshot: how many unreadable system helpers the sweep skipped."""
+    """Report unreadable helpers and directories kept without measuring their contents."""
     skipped = [int(tag[len(SKIPPED_TAG):]) for v in verdicts for tag in v.tags if tag.startswith(SKIPPED_TAG)]
-    return {"unreadable_helpers_skipped": max(skipped, default=0)}
+    extra = {"unreadable_helpers_skipped": max(skipped, default=0)}
+    extra.update(liveness.kept_size_fields(verdicts))
+    return extra
 
 
 def dry_run_notes(verdicts: "list[Verdict]") -> "list[str]":

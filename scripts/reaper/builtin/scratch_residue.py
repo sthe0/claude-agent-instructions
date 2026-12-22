@@ -115,22 +115,25 @@ def _subdirs(parent: str, dev: int, budget: Budget, prefix: str = "") -> "list[s
     """Real directories directly under ``parent``, on ``dev``; empty once the budget is spent."""
     if budget.spent():
         return []
+    out = []
     try:
-        names = sorted(os.listdir(parent))
+        with os.scandir(parent) as entries:
+            for entry in entries:
+                if prefix and not entry.name.startswith(prefix):
+                    continue
+                try:
+                    # Most non-session entries can be rejected from d_type.
+                    # Still check the device and mode of every directory.
+                    if not entry.is_dir(follow_symlinks=False):
+                        continue
+                    st = entry.stat(follow_symlinks=False)
+                except OSError:
+                    continue
+                if stat.S_ISDIR(st.st_mode) and st.st_dev == dev:
+                    out.append(entry.path)
     except OSError:
         return []
-    if prefix:
-        names = [name for name in names if name.startswith(prefix)]
-    out = []
-    for name in names:
-        path = os.path.join(parent, name)
-        try:
-            st = os.lstat(path)
-        except OSError:
-            continue
-        if stat.S_ISDIR(st.st_mode) and st.st_dev == dev:
-            out.append(path)
-    return out
+    return sorted(out)
 
 
 def _scratchpads(budget: Budget) -> "list[tuple[str, str]]":
@@ -193,7 +196,8 @@ def _sources(budget: Budget) -> "list[tuple[str, str, str | None, int]]":
 
 
 def _judge(path: str, kind: str, session: "str | None", dev: int, ctx: ReapContext, floor_s: float,
-           sweep: liveness.HolderSweep, mounts: "frozenset[str] | None") -> liveness.Judgment:
+           sweep: liveness.HolderSweep, mounts: "frozenset[str] | None", *,
+           defer_kept_size: bool = False) -> liveness.Judgment:
     def owned(candidate: str) -> bool:
         return ctx.owned_path(candidate) or (session is not None and ctx.owned_session(session))
 
@@ -204,6 +208,7 @@ def _judge(path: str, kind: str, session: "str | None", dev: int, ctx: ReapConte
     if stat.S_ISDIR(st.st_mode):
         return liveness.judge_residue(
             path, root_dev=dev, now=ctx.now, floor_s=floor_s, sweep=sweep, mounts=mounts, owned=owned,
+            defer_kept_size=defer_kept_size,
         )
     return liveness.judge_file(path, now=ctx.now, floor_s=floor_s, sweep=sweep, owned=owned)
 
@@ -228,7 +233,8 @@ def scan(ctx: ReapContext) -> "list[Verdict]":
                     tags=tags + (f"reason={problem}",),
                 ))
                 continue
-            judgment = _judge(path, kind, session, dev, ctx, floor_s, sweep, mounts)
+            judgment = _judge(path, kind, session, dev, ctx, floor_s, sweep, mounts,
+                              defer_kept_size=ctx.may_defer_kept_size)
             if judgment.action == REMOVE:
                 if not ctx.dry_run and not enabled:
                     reason = (f"{OPT_IN_OFF}: {judgment.detail}; set {NAME} = true in the machine's"
@@ -242,6 +248,10 @@ def scan(ctx: ReapContext) -> "list[Verdict]":
                     size=judgment.size,
                 ))
     return verdicts
+
+
+def snapshot_extra(verdicts: "list[Verdict]") -> "dict[str, int]":
+    return liveness.kept_size_fields(verdicts)
 
 
 def _source_of(path: str) -> "tuple[str, str | None, int] | None":

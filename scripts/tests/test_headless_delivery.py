@@ -265,7 +265,7 @@ def test_session_written_channel_stamp_refused(store, tmp_path, root):
     receipt = store.load(SID).plan_presentations[-1]
     delivery.write_stamp(store.path(SID), delivery.DeliveryStamp(
         plan_path=receipt.plan_path, plan_sha256=receipt.plan_sha256,
-        rendering_sha256=receipt.rendering_sha256, verified_ts=1.0, source="channel"))
+        rendering_sha256=receipt.rendering_sha256, verified_ts=receipt.presented_ts + 1.0, source="channel"))
     d = approve(store)
     assert d.ok is False
     assert any("no answered channel delivery" in b for b in d.data["blockers"])

@@ -15,11 +15,10 @@ user prompt and keeps the engine the default control path:
 
 Besides auto-start (idempotent `start --if-absent`; never classify — weight is a cognitive
 call the gate still enforces), this hook stamps three keys into the live session's state file
-on every prompt — a raw JSON patch, not a dataclass round-trip, so a stray/legacy state file
-can never fail to load here: `last_user_prompt_ts` (time.time()), which backs the
-plan-delivery gate (hook-plan-delivery-gate.py) — compared against `plan_submitted_ts` at node
-PLAN_READY, it tells whether the plan was submitted THIS turn (the user cannot have seen it
-yet) — plus `user_prompt_count` and `effort_actuals['active_minutes']`, the two
+on every prompt. The typed engine handles live states. A locked atomic JSON patch
+preserves unknown fields when only a raw dictionary is available. The keys are
+`last_user_prompt_ts` (the plan-delivery gate compares it against `plan_submitted_ts`),
+`user_prompt_count` and `effort_actuals['active_minutes']`, the two
 hook-stamped effort-divergence actuals (see `_stamp_prompt_ts`).
 
 Both mutations are best-effort: any failure is swallowed so a hook crash can never wedge the
@@ -140,10 +139,8 @@ def _stamp_prompt_ts(session_id: str, now: float) -> None:
     """Best-effort: stamp this turn's boundary and accumulate the two prompt-derived
     effort actuals in the session's state file.
 
-    A raw JSON patch (read dict, set keys, write back) — mirrors _load_state's raw-dict
-    style rather than a SessionState round-trip, so a legacy/partial state file still gets
-    the stamp instead of failing to load. Silent on any error: a missed stamp only means
-    the plan-delivery gate fails open (allow) this turn, never a hard failure.
+    Try the typed engine first. Fall back to a raw patch for legacy or partial
+    files and incomplete checkouts. A missed stamp must never block the prompt.
 
     Three keys, one write, because they share one observable — the prompt boundary:
       * `last_user_prompt_ts` backs the plan-delivery gate (unchanged);
@@ -153,8 +150,7 @@ def _stamp_prompt_ts(session_id: str, now: float) -> None:
         overwritten, IS that boundary — no second timestamp field is needed. A first
         prompt (no prior stamp) contributes 0 rather than a guess, and so does a gap that ends
         while the session is BLOCKED.
-    All three accumulate on RAW dict values with defensive coercion: effort.py's typed
-    view is not importable from a hook that must survive a broken checkout."""
+    The raw fallback coerces each value defensively."""
     if not session_id:
         return
     p = config_root.resolve_agentctl_state_file(session_id)
@@ -169,38 +165,40 @@ def _stamp_prompt_ts(session_id: str, now: float) -> None:
     except Exception:
         pass
     try:
-        data = json.loads(p.read_text(encoding="utf-8"))
-        if not isinstance(data, dict):
-            return
-        previous = data.get("last_user_prompt_ts")
-        data["last_user_prompt_ts"] = now
+        from lib.state_file import edit_legacy_state  # noqa: PLC0415
 
-        count = data.get("user_prompt_count")
-        data["user_prompt_count"] = (
-            int(count) if isinstance(count, (int, float)) else 0
-        ) + 1
-
-        # A BLOCKED session waits for a decision, so the gap is not work on the norm; the raw
-        # state read is why the node is compared as the literal Node.BLOCKED value.
-        if isinstance(previous, (int, float)) and now > previous and data.get("node") != "BLOCKED":
-            covered = _covered_gap_seconds(data, p.parent, session_id, previous, now)
-            uncovered = (now - previous) - covered
-            cap = _active_minutes_cap()
-            elapsed = min(max(0.0, uncovered) / 60.0, cap)
-            if covered > 0:
-                _note_gap_loss(data, previous, now, cap, elapsed)
-            actuals = data.get("effort_actuals")
-            if not isinstance(actuals, dict):
-                actuals = {}
-            booked = actuals.get("active_minutes")
-            actuals["active_minutes"] = (
-                float(booked) if isinstance(booked, (int, float)) else 0.0
-            ) + elapsed
-            data["effort_actuals"] = actuals
-
-        p.write_text(json.dumps(data), encoding="utf-8")
+        with edit_legacy_state(p) as data:
+            _stamp_raw(data, p.parent, session_id, now)
     except Exception:
         pass
+
+
+def _stamp_raw(data: dict, state_dir: Path, session_id: str, now: float) -> None:
+    previous = data.get("last_user_prompt_ts")
+    data["last_user_prompt_ts"] = now
+
+    count = data.get("user_prompt_count")
+    data["user_prompt_count"] = (
+        int(count) if isinstance(count, (int, float)) else 0
+    ) + 1
+
+    # A BLOCKED session waits for a decision, so the gap is not work on the norm; the raw
+    # state read is why the node is compared as the literal Node.BLOCKED value.
+    if isinstance(previous, (int, float)) and now > previous and data.get("node") != "BLOCKED":
+        covered = _covered_gap_seconds(data, state_dir, session_id, previous, now)
+        uncovered = (now - previous) - covered
+        cap = _active_minutes_cap()
+        elapsed = min(max(0.0, uncovered) / 60.0, cap)
+        if covered > 0:
+            _note_gap_loss(data, previous, now, cap, elapsed)
+        actuals = data.get("effort_actuals")
+        if not isinstance(actuals, dict):
+            actuals = {}
+        booked = actuals.get("active_minutes")
+        actuals["active_minutes"] = (
+            float(booked) if isinstance(booked, (int, float)) else 0.0
+        ) + elapsed
+        data["effort_actuals"] = actuals
 
 
 def _task_slug(prompt: str) -> str:
@@ -263,6 +261,14 @@ def build_message(session_id: str) -> str:
     weight = data.get("weight_class")
     task = data.get("task_id")
 
+    if node == "CLOSED":
+        closure = next((e for e in reversed(data.get("history", [])) if e.get("event") == "close_child"), None)
+        sibling = f" Session `{closure['superseded_by']}` continues the task." if closure else ""
+        return (
+            f"[engine-start] Prior task '{task}' is closed (node=CLOSED): `agentctl close-child` "
+            f"closed this child.{sibling} No engine verb moves a closed session."
+        )
+
     closed = node in _CLOSED_NODES or (weight == "CHAT" and node == "ROUTED")
     if closed:
         return (
@@ -290,9 +296,32 @@ def main(argv: list[str] | None = None) -> int:
         # still nudge on an empty prompt? No — nothing to steer; stay silent.
         return 0
 
+    try:
+        from lib.scheduled_auth import check
+        waiting = check(payload, time.time())
+    except Exception:
+        waiting = None
+    if waiting:
+        print(json.dumps(waiting))
+        return 0
+
+    # A long-lived session can outlast the collector after host memory pressure.
+    # No prompt or session data enters the profile-wide liveness check.
+    try:
+        from lib.telemetry.meter.wake import ensure_running
+        ensure_running(automatic=True)
+    except Exception:
+        pass
+
     # Engine is the default control path: if no session exists yet, create one now
     # (idempotent, best-effort) so the agent never has to remember `agentctl start`.
-    if session_id and _load_state(session_id) is None:
+    data = _load_state(session_id)
+    if data is not None and data.get("node") == "CLOSED":
+        # No stamp: it would write the closed child's state file, kept as close-child wrote it.
+        print(build_message(session_id))
+        return 0
+
+    if session_id and data is None:
         if _autostart(session_id, prompt):
             _stamp_prompt_ts(session_id, time.time())
             print(

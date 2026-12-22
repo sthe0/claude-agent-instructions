@@ -149,9 +149,22 @@ Two modes:
 python3 scripts/improvement-scan.py telemetry --emit-evidence <evidence.json> --days <window>
 ```
 
-Scan mode reads the policy ledger and spawn rows since the last cursor position (an
-mtime-gated `LedgerCursor`, so a rerun only rescans sessions that grew) and emits an evidence
-bundle of candidate friction patterns. The ledger refresh that precedes the scan is bounded at
+Scan mode uses a half-open interval ending at the scan start or the ISO time
+given with `--until`. The policy ledger keeps the whole-session statistics and a
+separate dated slice for detectors. Only recorded engine transitions count as replans.
+Repeated message IDs contribute usage once across the main and child transcripts.
+Unpriced model tokens have their own buckets and contribute to token totals only.
+The evidence bundle reports the number of unpriced messages in the window.
+
+Interface findings count distinct plan and unit pairs in the bound engine session.
+An override cancels the last finding. For older records without a severity, the
+same review and concern must have a matching blocking disposition in engine history
+within five seconds. Unresolved old entries are excluded. The scan reads the
+escalation ledger once. Changes to detector results, transcript mtime or window
+length invalidate the cursor. Use a new cursor for a full replay. A stale
+whole-session total cannot substitute for missing dated evidence during a degraded run.
+
+The ledger refresh is bounded at
 900 s (a catch-up refresh after a long gap rescans hundreds of sessions); set
 `IMPROVEMENT_SCAN_REFRESH_TIMEOUT_S` to a positive integer to override. A refresh that fails or
 exceeds the bound still makes the run DEGRADED (exit 1). The `--emit-evidence` and report outputs

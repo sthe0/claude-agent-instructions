@@ -19,7 +19,8 @@ from pathlib import Path
 from lib import leaf_forms
 from lib import principle_provenance as pp
 
-from .submission import is_substantive
+from .plan import is_substantive
+from .state import SessionState, StageStatus
 
 # kind -> (corpus area, frontmatter schema)
 GROUND_KINDS = {
@@ -50,6 +51,32 @@ def engine_leaves_root() -> Path:
 
 def engine_adr_dir() -> Path:
     return Path(__file__).resolve().parents[2] / "docs" / "adr"
+
+
+def exempt_stages(state: SessionState | None, baseline, new) -> frozenset[int]:
+    """Keep a passed stage exempt while its principle matches the baseline.
+    With no baseline every passed stage is exempt. With no state none is."""
+    if state is None:
+        return frozenset()
+    passed = {s.index for s in state.stages
+              if s.outcome.status == StageStatus.PASSED.value}
+    if baseline is None:
+        return frozenset(passed)
+    old = {s.index: s.principle for s in baseline.stages}
+    return frozenset(s.index for s in new.stages
+                     if s.index in passed and s.index in old and s.principle == old[s.index])
+
+
+def corpus_inputs(doc) -> dict:
+    meta = doc.meta
+    project = Path(meta.repo_root) / ".claude" / "agent-memory" if meta.repo_root else None
+    staged = Path(meta.delivery_worktree) / "memory-global" / "leaves" if meta.delivery_worktree else None
+    return {
+        "global_leaves": engine_leaves_root(),
+        "project_root": project if project is not None and project.is_dir() else None,
+        "staged_leaves": staged if staged is not None and staged.is_dir() else None,
+        "task_id": meta.task_id or None,
+    }
 
 
 def schema_of(text: str) -> str:

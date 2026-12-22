@@ -1157,8 +1157,14 @@ def claude_items() -> set[str]:
     for golden in sorted(GOLDEN.glob("*.cmd")):
         text = golden.read_text(encoding="utf-8")
         items |= {token for token in re.findall(r"(?<![\w'\"-])(--?[A-Za-z][\w-]*)", text.split("--settings", 1)[0])}
-        items |= {token for token in re.findall(r"(?<![\w'\"-])(--?[A-Za-z][\w-]*)", text.split("}}'", 1)[1])}
-        raw = re.search(r"--settings '(.*?)' --disallowedTools", text).group(1)
+        # The --allowedTools argument is a rule list whose commands carry their own flags
+        # (shasum -a, python3 -m); keep the flag itself but drop its argument before reading
+        # the flags off the command line.
+        after_settings = re.sub(r" --allowedTools '[^']*'", " --allowedTools", text.split("}}'", 1)[1])
+        items |= {token for token in re.findall(r"(?<![\w'\"-])(--?[A-Za-z][\w-]*)", after_settings)}
+        # The settings JSON ends at the first tool-list flag that follows it: --allowedTools when the
+        # spawn carries allow rules through the CLI grant channel, else --disallowedTools directly.
+        raw = re.search(r"--settings '(.*?)' --(?:allowed|disallowed)Tools", text).group(1)
         settings = json.loads(re.sub(r'(?<!")<WINDOW>(?!")', "0", raw))
         items.add("--settings")
         items |= {f"--settings.{key}" for key in settings if key != "permissions"}

@@ -66,7 +66,7 @@ import sys
 import time
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Any, Callable
+from typing import Any, Callable, Iterable
 
 # Make the sibling shared detector and lib/ importable whether this hook is run
 # directly (scripts/ on sys.path[0]) or loaded via importlib in tests.
@@ -457,6 +457,8 @@ def resolution_turn_blockers(ctx: TurnContext) -> list[str]:
 
     Fires ONLY under the full conjunction, all read from the frozen context:
       - a readable agentctl SessionState exists (absent -> fail open, never fire);
+      - the session is not at CLOSED: a child closed by `agentctl close-child`
+        owes no resolution, its task having ended with the RESOLVED sibling;
       - weight_class is SUBSTANTIVE (CHAT / SMALL_CHANGE never resolve this way);
       - a plan is submitted AND every stage's outcome is PASSED
         (all_stages_passed(): False for an empty plan or any unpassed stage);
@@ -468,6 +470,8 @@ def resolution_turn_blockers(ctx: TurnContext) -> list[str]:
     """
     state = ctx.agentctl_state
     if state is None:
+        return []
+    if getattr(state, "node", None) == "CLOSED":
         return []
     # weight_class is persisted as the plain WeightClass value string.
     if getattr(state, "weight_class", None) != "SUBSTANTIVE":
@@ -571,7 +575,6 @@ def _state_dir() -> Path:
 # transcript_read.py for why it lives in an importable module. `_user_text` is
 # role-agnostic on purpose: the same `type=="text"` extraction is what the
 # human's prompt and this turn's assistant prose both need.
-_iter_transcript = transcript_read.iter_transcript
 _user_text = transcript_read.message_text
 
 
@@ -591,51 +594,53 @@ def _invocations_in(msg: dict) -> set[str]:
     return out
 
 
-def analyze(entries: list[dict]) -> tuple[str, set[str], list[dict]]:
-    """Return (last_user_text, invocations_after_it, turn_entries) for the current
-    turn.
+@dataclass(frozen=True)
+class _Turn:
+    user_text: str
+    assistant_text: str
+    invocations: frozenset[str]
+    closure_sought: bool
+    long_job_launched: bool
+    autowake_armed: bool
 
-    The current turn is delimited by the last user entry that carries human
-    text; assistant messages after it are this turn's response. `turn_entries` is
-    that response slice, handed to the shared closure detector by the shell.
+
+def _latest_turn(newest_first: Iterable[dict]) -> _Turn | None:
+    """Stop at the last human prompt, ignoring user-role tool results.
+
+    Keep only the prose and facts used by the guardians. Each tool predicate
+    asks whether any call qualifies, so it can be folded one entry at a time.
     """
-    last_user_idx = -1
-    last_user_text = ""
-    for i, entry in enumerate(entries):
-        msg = entry.get("message")
-        if not isinstance(msg, dict) or msg.get("role") != "user":
-            continue
-        text = _user_text(msg)
-        if text.strip():
-            last_user_idx = i
-            last_user_text = text
-
-    if last_user_idx < 0:
-        return "", set(), []
-
-    turn_entries = entries[last_user_idx + 1:]
-    invocations: set[str] = set()
-    for entry in turn_entries:
-        msg = entry.get("message")
-        if not isinstance(msg, dict) or msg.get("role") != "assistant":
-            continue
-        invocations |= _invocations_in(msg)
-    return last_user_text, invocations, turn_entries
-
-
-def _assistant_text_of(turn_entries: list[dict]) -> str:
-    """Concatenate the human-facing text blocks of this turn's assistant messages
-    (mirrors how analyze() walks turn_entries). Fed to the outage-escalation
-    detector by the shell so the guardian stays pure."""
     parts: list[str] = []
-    for entry in turn_entries:
+    invocations: set[str] = set()
+    closure = launched = armed = False
+    for entry in newest_first:
         msg = entry.get("message")
-        if not isinstance(msg, dict) or msg.get("role") != "assistant":
+        if not isinstance(msg, dict):
             continue
-        text = _user_text(msg)  # same type=="text" extraction works for either role
-        if text:
-            parts.append(text)
-    return "\n".join(parts)
+        role = msg.get("role")
+        if role == "user":
+            text = _user_text(msg)
+            if text.strip():
+                return _Turn(
+                    user_text=text,
+                    assistant_text="\n".join(reversed(parts)),
+                    invocations=frozenset(invocations),
+                    closure_sought=closure,
+                    long_job_launched=launched,
+                    autowake_armed=armed,
+                )
+        if role == "assistant":
+            invocations.update(_invocations_in(msg))
+            if text := _user_text(msg):
+                parts.append(text)
+        # Shared timer detectors also accept a top-level assistant type.
+        if role == "assistant" or entry.get("type") == "assistant":
+            closure = closure or _closure_sought([entry])
+            launched = launched or any(
+                _detect_long_job(c) for c in _iter_bash_commands([entry])
+            )
+            armed = armed or _waiter_armed([entry])
+    return None
 
 
 def _difficulty_declared(state) -> bool:
@@ -736,14 +741,10 @@ def build_context(
         return None
 
     try:
-        entries = list(_iter_transcript(path))
+        turn = _latest_turn(transcript_read.iter_transcript_reverse(path))
     except OSError:
         return None
-    if not entries:
-        return None
-
-    last_user_text, invocations, turn_entries = analyze(entries)
-    if not last_user_text:
+    if turn is None:
         return None
 
     session_id = payload.get("session_id")
@@ -751,7 +752,8 @@ def build_context(
         session_id = None
     session_key = session_id or transcript_path
     agentctl_state = _load_agentctl_state(session_id)
-    assistant_text = _assistant_text_of(turn_entries)
+    last_user_text = turn.user_text
+    assistant_text = turn.assistant_text
 
     skipped: list[str] = []
 
@@ -872,15 +874,13 @@ def build_context(
 
     return TurnContext(
         last_user_text=last_user_text,
-        invocations=frozenset(invocations),
+        invocations=turn.invocations,
         transcript_path=transcript_path,
         session_key=session_key,
         agentctl_state=agentctl_state,
-        closure_sought=_closure_sought(turn_entries),
-        long_job_launched=any(
-            _detect_long_job(c) for c in _iter_bash_commands(turn_entries)
-        ),
-        autowake_armed=_waiter_armed(turn_entries),
+        closure_sought=turn.closure_sought,
+        long_job_launched=turn.long_job_launched,
+        autowake_armed=turn.autowake_armed,
         outage_escalation_sought=outage_escalation_sought,
         difficulty_declared=_difficulty_declared(agentctl_state),
         self_improvement_feedback=self_improvement_feedback,

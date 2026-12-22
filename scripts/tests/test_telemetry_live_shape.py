@@ -168,6 +168,7 @@ def test_act_key_normalization_is_one_function_used_by_recorder_importer_report(
     monkeypatch.setattr(live, "act_key", lambda verb: real(verb) + "#one-function")
 
     start(world.tmp / "engine-root", "S1", "task-a")
+    assert store.replay("S1")["drained"]
     assert "cli:start#one-function" in {e["source_key"] for e in events("S1", "command")}, "recorder"
 
     world.state("H", [{"ts": at(1), "event": "start"}, {"ts": at(2), "event": "record_result"}])
@@ -209,6 +210,69 @@ def test_stored_rows_of_either_spelling_read_without_rebuild(world):
         conn.close()
     assert result["matched"] == 2 and result["missing"] == []
     assert {r[0] for r in query("SELECT source_key FROM events WHERE kind = 'command'")} == before
+
+
+# --- a live drive row covers the step acts of its window ------------------------------------------
+
+def test_check_events_skips_acts_covered_by_a_drive_row(world):
+    acts_task(world,
+              [{"event": "partition", "ts": at(10)},
+               {"event": "partition", "ts": at(11.5)}],
+              [(12.0, "cli:drive")])
+    conn = open_test_record()
+    try:
+        result = report.check_events(conn, "t1", command_keys=frozenset({"cli:partition"}))
+    finally:
+        conn.close()
+    assert [a["time_ms"] for a in result["missing"]] == [(EPOCH_2026 + 10) * 1000], \
+        "the act inside the drive row's window is that drive's step, not a separate act; the act outside every window remains one"
+    assert [a["time_ms"] for a in result["covered"]] == [(EPOCH_2026 + 11.5) * 1000], \
+        "the covered act is reported under covered, not silently dropped"
+
+
+# --- a containing live command row covers the acts it absorbed -----------------------------------
+
+def _containing_task(world, task_id, history, live_rows, gate_lines=()):
+    """A task with the given engine history, live command rows (seconds, key, duration_s) and
+    gate-log lines; returns check_events' report for it."""
+    task(task_id)
+    world.state(f"s-{task_id}", history, task=task_id)
+    for seconds, source_key, duration in live_rows:
+        record_event(f"s-{task_id}", "command", seconds, {"duration_s": duration}, source_key)
+    for gate_obj in gate_lines:
+        world.add(world.gate, gate_obj)
+    conn = open_test_record()
+    try:
+        return report.check_events(conn, task_id)
+    finally:
+        conn.close()
+
+
+def test_check_events_covers_an_act_inside_a_containing_command_row(world):
+    result = _containing_task(world, "tc1", [{"event": "normalize", "ts": at(10.5)}],
+                              [(12.0, "cli:replan", 3.0)])
+    assert result["missing"] == [] and result["ok"], \
+        "a history act a containing replan row already performed is not a loss"
+    assert [(a["act"], a["time_ms"]) for a in result["covered"]] == \
+        [("cli:normalize", (EPOCH_2026 + 10.5) * 1000)], "the absorbed act is reported under covered"
+
+    result = _containing_task(world, "tc2", [{"event": "normalize", "ts": at(30)}],
+                              [(12.0, "cli:replan", 3.0)])
+    assert [(a["act"], a["time_ms"]) for a in result["missing"]] == \
+        [("cli:normalize", (EPOCH_2026 + 30) * 1000)] and result["covered"] == [], \
+        "an act outside every covering window still fails the check"
+
+    result = _containing_task(world, "tc3", [{"event": "normalize", "ts": at(10.5)}],
+                              [(12.0, "cli:replan", 3.0), (11.0, "cli:normalize", 0.5)])
+    assert result["matched"] == 1 and result["covered"] == [] and result["missing"] == [], \
+        "an act inside another command's window whose own row exists still matches that own row"
+
+    result = _containing_task(world, "tc4", [], [(12.0, "cli:replan", 3.0)],
+                              gate_lines=[{"ts": at(10.5), "session": "s-tc4",
+                                           "gate": "plan_review", "passed": True}])
+    assert [(a["act"], a["time_ms"]) for a in result["missing"]] == \
+        [("gate:plan_review", (EPOCH_2026 + 10.5) * 1000)] and result["covered"] == [], \
+        "a gate act unmatched inside a command window is never covered, so a lost gate row still fails"
 
 
 # --- judge usage ---------------------------------------------------------------------------------
@@ -1070,12 +1134,6 @@ def test_min_judged_below_one_refused(world, tmp_path, floor):
     assert exit_code(latency_argv(tmp_path, "--min-judged-after-landing", str(landing), "--min-judged", floor)) == 2
 
 
-@pytest.mark.parametrize("extra", [["--session", "s-1"], ["--stale"], ["--budget", "5"]])
-def test_retry_deferred_refuses_options_it_ignores(world, extra):
-    argv = ["sync", "--retry-deferred", "s-r", "--parent-begun", at(0), *extra]
-    assert exit_code(argv) == 2
-
-
 def test_min_judged_after_landing_passes_at_floor(world):
     judged_sessions()
     met = judge(floor=(1000, 2))
@@ -1302,7 +1360,6 @@ def test_verb_leaving_through_system_exit_zero_after_save_writes_no_error_row(tm
         raise SystemExit(0)
 
     monkeypatch.setitem(cli.COMMANDS, "start", saves_then_exits)
-    monkeypatch.setattr(recorder, "maybe_sweep", lambda session: False)
     with pytest.raises(SystemExit) as stop:
         cli.main(["--state-root", str(tmp_path / "state"), "start", "--session", INTERRUPTED_SESSION,
                   "--task", "t", "--goal", "g", "--done-criterion", "d", "--criterion-type", "measurable"])

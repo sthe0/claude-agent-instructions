@@ -327,25 +327,19 @@ def test_plan_submitted_ts_none_allows_no_stamp(tmp_path):
     assert _stamp(tmp_path, "s13") is None
 
 
-def test_missing_transcript_allows_no_stamp(tmp_path):
-    # last_user_prompt_ts (110) > plan_submitted_ts (100): the plan was submitted
-    # an EARLIER turn, so the same-turn state fallback passes and this isolates
-    # the DELIVERY-side fail-open (no transcript -> delivered_texts=None -> allow).
+def test_marked_ask_requires_transcript_or_proof(tmp_path):
     write_full_state(tmp_path, "s14", last_user_prompt_ts=110.0,
                      plan_presentations=[make_receipt(RENDERING, presented_ts=100.0)])
     proc = run_hook(ask_payload("s14", transcript_path=None), tmp_path)  # no transcript_path at all
-    assert not _is_deny(proc)
+    assert _is_deny(proc)
     assert _stamp(tmp_path, "s14") is None
 
 
-def test_unreadable_transcript_allows_no_stamp(tmp_path):
-    # Earlier-turn submission (see test_missing_transcript_allows_no_stamp): the
-    # same-turn fallback passes; an unreadable transcript then fails open on the
-    # delivery check without stamping.
+def test_marked_ask_denied_on_unreadable_transcript_without_proof(tmp_path):
     write_full_state(tmp_path, "s15", last_user_prompt_ts=110.0,
                      plan_presentations=[make_receipt(RENDERING, presented_ts=100.0)])
     proc = run_hook(ask_payload("s15", tmp_path / "absent.jsonl"), tmp_path)
-    assert not _is_deny(proc)
+    assert _is_deny(proc)
     assert _stamp(tmp_path, "s15") is None
 
 
@@ -370,16 +364,35 @@ def test_degraded_unparsable_delivery_timestamp_allows_and_stamps(tmp_path):
     assert _stamp(tmp_path, "s17") is not None
 
 
-def test_write_stamp_raising_still_allows_no_traceback(tmp_path, monkeypatch):
+def test_write_stamp_raising_blocks_only_marked_ask_no_traceback(tmp_path, monkeypatch):
     write_full_state(tmp_path, "s18", plan_presentations=[make_receipt(RENDERING, presented_ts=100.0)])
     t = write_transcript(tmp_path / "t.jsonl", [user_prompt_entry(90.0), text_only_entry(105.0, RENDERING), user_prompt_entry(110.0)])
     # Make the sidecar target an unwritable directory so write_stamp's own
     # os.replace/mkstemp raises -- the hook must still exit 0/no traceback,
-    # never let a stamp-write failure escalate into a DENY or a crash.
+    # postpone a marked ask so a real answer cannot be lost.
     state_file = tmp_path / "agentctl" / "state" / "s18.json"
     sidecar = delivery_mod.stamp_path_for(state_file)
     sidecar.mkdir(parents=True)  # a directory in the way of the sidecar file write
     proc = run_hook(ask_payload("s18", t), tmp_path)
     assert proc.returncode == 0
     assert proc.stderr == "" or "Traceback" not in proc.stderr
-    assert not _is_deny(proc)
+    assert _is_deny(proc) and "save" in proc.stdout
+    from test_plan_delivery_gate_judge import run_hook_answering
+    ordinary = ask_payload("s18", t, with_marker=False, question="Which color?")
+    assert not _is_deny(run_hook_answering(ordinary, tmp_path, "NO"))
+
+
+def test_exact_proof_survives_missing_transcript_but_never_moves_to_a_new_receipt(tmp_path):
+    receipt = make_receipt(RENDERING, presented_ts=100.0)
+    path = tmp_path / "agentctl" / "state" / "replay.json"
+    stamp = delivery_mod.bound_stamp(
+        receipt, verified_ts=103.0, source=delivery_mod.SOURCE_OVERRIDE,
+        by="customer", note="direct", escape_reason=delivery_mod.ESCAPE_DELIVERED_OUT_OF_BAND)
+    delivery_mod.write_stamp(path, stamp)
+    payload = ask_payload("replay", tmp_path / "absent")
+    for remote, allowed in ((None, True), ("f" * 40, False)):
+        receipt.remote_head = remote
+        write_full_state(tmp_path, "replay", plan_presentations=[receipt], last_user_prompt_ts=110.0)
+        proc = run_hook(payload, tmp_path)
+        assert _is_deny(proc) is not allowed
+        assert _stamp(tmp_path, "replay") == stamp

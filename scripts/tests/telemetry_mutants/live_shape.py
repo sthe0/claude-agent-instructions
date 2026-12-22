@@ -1,8 +1,9 @@
 """Mutants of the record's fit to live source shapes: time readers and empty imported times, the
 one act-key function, the session a report run is charged to, judge usage in the ledger and its
 coverage check, the import from a frozen source snapshot (lib/telemetry/snapshot.py), and the
-command row of a verb interrupted after its state save, check-events' named known losses, and
-check-reconcile's comparison of a scratch import with the live record.
+command row of a verb interrupted after its state save, check-events' named known losses and the
+step acts a live drive row already covers, and check-reconcile's comparison of a scratch import
+with the live record.
 
 Each mutant is `{name, file, anchor, replacement, tests}`: `anchor` occurs exactly once in
 `file` (a path under the repo root), `replacement` keeps the module importable, `tests` are
@@ -220,6 +221,15 @@ MUTANTS = [
     {"name": "known_loss_entry_excuses_many", "file": _REPORT,
      "anchor": "            unused.remove(loss)\n", "replacement": "            pass\n",
      "tests": [_T + "test_known_loss_entry_excuses_one_act"]},
+    # check-events: a live command row covers the step acts of its window
+    {"name": "engine_acts_counting_drive_steps", "file": _REPORT,
+     "anchor": "            covered.append(act)\n",
+     "replacement": "            missing.append(act)\n",
+     "tests": [_T + "test_check_events_skips_acts_covered_by_a_drive_row"]},
+    {"name": "covering_windows_drive_only", "file": _REPORT,
+     "anchor": "    covering_keys = agentctl_command_keys() if covering_keys is None else covering_keys\n",
+     "replacement": "    covering_keys = frozenset({live.act_key(\"drive\")})\n",
+     "tests": [_T + "test_check_events_covers_an_act_inside_a_containing_command_row"]},
     # check-reconcile: a scratch import of a snapshot against the live record
     {"name": "check_reconcile_passes_missing_row", "file": _RECONCILE,
      "anchor": "    failed = unchecked or any(kind.missing for kind in kinds.values())\n",

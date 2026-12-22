@@ -81,6 +81,7 @@ def age(path: Path, hours: float) -> None:
 def repo(tmp_path, monkeypatch) -> Repo:
     root = tmp_path.resolve() / "world"
     root.mkdir()
+    monkeypatch.chdir(root)
     monkeypatch.setenv("GIT_CONFIG_GLOBAL", "/dev/null")
     monkeypatch.setenv("GIT_CONFIG_NOSYSTEM", "1")
     for who in ("AUTHOR", "COMMITTER"):
@@ -422,6 +423,43 @@ def test_scan_that_is_not_due_writes_no_dead_letter(repo):
     ctx = make_ctx(repo, due=False)
     gw.scan(ctx)
     assert not ctx.deadletter_dir.exists()
+
+
+def test_veto_scan_protects_disjoint_worktrees_without_checking_status_or_backups(repo, monkeypatch):
+    a = repo.add_worktree("a", branch="feat-a")
+    b = repo.add_worktree("ab", branch="feat-ab")
+    for path in (a, b):
+        age(path, 48)
+    calls = []
+    real_evaluate = gw._evaluate
+
+    def evaluate(wt, *args):
+        calls.append(wt.path)
+        return real_evaluate(wt, *args)
+
+    monkeypatch.setattr(gw, "_evaluate", evaluate)
+    monkeypatch.setattr(gw, "_tag_unbacked", lambda *args: pytest.fail("unused backup report"))
+    ctx = make_ctx(repo, due=False)
+    ctx.veto_paths = ()
+    assert {v.path: v.action for v in gw.scan(ctx)} == {str(a): KEEP, str(b): KEEP}
+    assert calls == []
+    for proposed in (a, a / "child"):
+        calls.clear()
+        ctx.veto_paths = (str(proposed),)
+        assert {v.path: v.action for v in gw.scan(ctx)} == {str(a): REMOVE, str(b): KEEP}
+        assert calls == [str(a)]
+    calls.clear()
+    ctx.veto_paths = (str(repo.worktrees),)
+    assert {v.path: v.action for v in gw.scan(ctx)} == {str(a): REMOVE, str(b): REMOVE}
+    assert set(calls) == {str(a), str(b)}
+
+
+def test_due_or_dry_worktree_scan_never_uses_a_veto_shortcut(repo):
+    wt = repo.add_worktree("landed", branch="feat-landed")
+    age(wt, 48)
+    for ctx in (make_ctx(repo), make_ctx(repo, due=False, dry_run=True)):
+        ctx.veto_paths = ()
+        assert {v.path: v.action for v in gw.scan(ctx)} == {str(wt): REMOVE}
 
 
 # ── remove guards ─────────────────────────────────────────────────────────

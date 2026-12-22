@@ -1,3 +1,34 @@
+[sites."scripts/agentctl/cli_dispatch.py::_dispatch::re.search"]
+class = "structural"
+ground = "Reads a fixed handoff-refusal label and its machine-generated reason code from the launcher's preview."
+hits = 1
+reviewed_by = "developer"
+
+[sites."scripts/agentctl/handoff.py::_command::re.match"]
+class = "structural"
+ground = "Identifies a leading command name for display and omits the arguments of a permission rule."
+hits = 1
+reviewed_by = "developer"
+
+[sites."scripts/agentctl/plan_edit.py::_batch::difflib.unified_diff"]
+class = "structural"
+ground = "Shows changed lines in the edit preview. The plan parser and the plan comparison decide validity and scope."
+hits = 1
+reviewed_by = "developer"
+
+[sites."scripts/agentctl/pr_round.py::_request::re.fullmatch"]
+class = "structural"
+ground = "Checks the length and alphabet of a full commit identifier and the permitted characters of a literal test selector."
+hits = 2
+hit_classes = ["structural", "structural"]
+reviewed_by = "developer"
+
+[sites."scripts/spawn-specialist.py::log_cost_entry::re.fullmatch"]
+class = "structural"
+ground = "Restricts preview diagnostics to machine-generated reason codes without copying command arguments."
+hits = 1
+reviewed_by = "developer"
+
 [sites."scripts/lib/shell_write_scope.py::<module>::re.compile"]
 class = "structural"
 ground = "Compiles shell patterns for variable assignments, name-binding commands, and tilde-plus or tilde-minus path components."
@@ -3135,9 +3166,21 @@ reviewed_by = "coordinator"
 
 [sites."scripts/lib/writer_rules.py::<module>::re.compile"]
 class = "structural"
-ground = "_ITEM_RE, _LIST_ITEM_RE, _NUMERIC_CELL_RE and _LINK_RE compile markdown shapes: the '<n>. **title**' numbered-bold item of SKILL.md rules, a bullet or ordinal list-item prefix, a numeric table cell, and an inline link ']()'."
-hits = 4
-hit_classes = ["structural", "structural", "structural", "structural"]
+ground = "_ITEM_RE, _LIST_ITEM_RE, _NUMERIC_CELL_RE, _LINK_RE and _HEADING_RE compile markdown shapes: the '<n>. **title**' numbered-bold item of SKILL.md rules, a bullet or ordinal list-item prefix, a numeric table cell, an inline link ']()' and a heading line."
+hits = 5
+hit_classes = ["structural", "structural", "structural", "structural", "structural"]
+reviewed_by = "coordinator"
+
+[sites."scripts/lib/writer_rules.py::_is_heading::pattern.match"]
+class = "structural"
+ground = "_HEADING_RE.match tells whether a body line is a markdown heading, a fixed character shape; it fixes where the opening of a record ends, a count that only nominates say-16 for judge_published_text_rules, which decides fail-open."
+hits = 1
+reviewed_by = "coordinator"
+
+[sites."scripts/lib/writer_rules.py::_numbers::re.findall"]
+class = "structural"
+ground = "findall over _NUMBER lists the number strings a line bears, a fixed character shape; how many of them a prose line shares with a table row just above it only nominates say-16 for judge_published_text_rules, which decides fail-open."
+hits = 1
 reviewed_by = "coordinator"
 
 [sites."scripts/lib/writer_rules.py::_ungrounded_figures::pattern.search"]
@@ -3238,7 +3281,33 @@ reviewed_by = "coordinator"
 
 [sites."scripts/claude-recover.py::<module>::re.compile"]
 class = "structural"
-ground = "_BOOT_ID_RE fixes the character set of a kernel boot id used as a state-directory name (path-safety syntax)."
+ground = "_BOOT_ID_RE defines the allowed characters for a boot directory name. _LAUNCHER defines the claude- prefix and allowed characters for a registered launcher name."
+hits = 2
+hit_classes = ["structural", "structural"]
+reviewed_by = "coordinator"
+
+[sites."scripts/claude-recover.py::_launcher_for::pattern.fullmatch"]
+class = "structural"
+ground = "_LAUNCHER checks the name supplied as shell $0, an executable basename or the CLAUDE_RECOVER_LAUNCHER marker before looking up a local registration."
+hits = 3
+hit_classes = ["structural", "structural", "structural"]
+reviewed_by = "coordinator"
+
+[sites."scripts/claude-recover.py::_launcher_for::re.fullmatch"]
+class = "structural"
+ground = "Recognizes shell, Python and Node interpreter basenames to locate the wrapper path in argv[1]."
+hits = 1
+reviewed_by = "coordinator"
+
+[sites."scripts/claude-recover.py::_launcher_options::re.fullmatch"]
+class = "structural"
+ground = "Checks the character set and optional [1m] suffix of --model and --effort values before preserving them as launcher arguments."
+hits = 1
+reviewed_by = "coordinator"
+
+[sites."scripts/claude-recover.py::_resume_launcher::pattern.fullmatch"]
+class = "structural"
+ground = "_LAUNCHER validates the saved name as a single file name before resolving it under the launcher directory."
 hits = 1
 reviewed_by = "coordinator"
 
@@ -3413,6 +3482,12 @@ hits = 2
 hit_classes = ["structural", "structural"]
 reviewed_by = "coordinator"
 
+[sites."scripts/agentctl/check_cache.py::_data_rule::re.fullmatch"]
+class = "structural"
+ground = "Checks the directory prefix, path components and file extension of a documentation data file eligible for a cache probe."
+hits = 1
+reviewed_by = "developer"
+
 [sites."scripts/agentctl/check_cache.py::_glob_regex::re.compile"]
 class = "structural"
 ground = "Compiles a verify_reads path glob into a regex; glob syntax over repo-relative paths, no free-text meaning."
@@ -3482,6 +3557,25 @@ class = "structural"
 ground = "Detects the fixed 'Refusal: grant-widening' label line in a block the engine itself printed."
 hits = 1
 hit_classes = ["structural"]
+reviewed_by = "developer"
+
+[sites."scripts/agentctl/shared_pytest.py::<module>::re.compile"]
+class = "structural"
+ground = "Compiles the allowed syntax for a Python test file under scripts/tests and optional pytest node names."
+hits = 1
+reviewed_by = "developer"
+
+[sites."scripts/agentctl/shared_pytest.py::selection::pattern.fullmatch"]
+class = "structural"
+ground = "Matches a complete pytest selector and captures the path of its test file."
+hits = 1
+reviewed_by = "developer"
+
+[sites."scripts/agentctl/shared_pytest.py::selection::re.fullmatch"]
+class = "structural"
+ground = "Restricts the characters in the command before tokenization and in the argument passed to pytest -k."
+hits = 2
+hit_classes = ["structural", "structural"]
 reviewed_by = "developer"
 
 [sites."scripts/agentctl/segment_resolver.py::<module>::re.compile"]
@@ -3564,6 +3658,20 @@ reviewed_by = "developer"
 [sites."scripts/lib/telemetry/align.py::registry_matches::re.search"]
 class = "structural"
 ground = "Finds whether a fixed registry id or one of its declared source keys occurs as a whole token in an aligned critique; an exact identifier lookup (re.escape of the key between token boundaries), not a judgement of meaning. A row gets an observed mechanism only when exactly one id is named, otherwise it stays unknown."
+hits = 1
+hit_classes = ["structural"]
+reviewed_by = "developer"
+
+[sites."scripts/lib/telemetry/gate_index.py::<module>::re.compile"]
+class = "structural"
+ground = "Compiles the fixed JSON syntax of the session key and an unescaped string value in the gate log."
+hits = 1
+hit_classes = ["structural"]
+reviewed_by = "developer"
+
+[sites."scripts/lib/telemetry/gate_index.py::_sessions::pattern.findall"]
+class = "structural"
+ground = "Collects session identifiers for a byte-range index. Escaped rows use the JSON decoder and each selected row is checked against its exact top-level session identifier."
 hits = 1
 hit_classes = ["structural"]
 reviewed_by = "developer"

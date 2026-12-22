@@ -5,8 +5,8 @@ from __future__ import annotations
 
 import os
 import time
-from . import advisor, cost, effort, effort_segments, gates, runtime_host
-from .checkrun import NEGATIVE_CONTROL_REFUSED_EXIT_CODES
+from . import advisor, cost, effort, effort_segments, gates, pr_round, runtime_host
+from .checkrun import control_launch_error
 from .config import Thresholds
 from .directive import Directive
 from .dispatch import Runner, subprocess_runner
@@ -252,14 +252,18 @@ def cmd_record_landing(args, *, store: StateStore, runner: Runner | None = None)
 
 
 def cmd_record_result(args, *, store: StateStore, runner: Runner | None = None) -> Directive:
-    directive = _record_result(args, store=store, runner=runner)
+    state = _require(store, args.session)
+    with pr_round.claim(store, state) as blocked:
+        if blocked:
+            return blocked
+        directive = _record_result(args, store=store, runner=runner, state=state)
     judge_on_parent(args.session, effort_segments.ACT_DESCENDANT_RECORD_RESULT, store=store,
                     rows=_cost_rows(args))
     return directive
 
 
-def _record_result(args, *, store: StateStore, runner: Runner | None = None) -> Directive:
-    state = _require(store, args.session)
+def _record_result(args, *, store: StateStore, runner: Runner | None = None, state=None) -> Directive:
+    state = state or _require(store, args.session)
     stage = state.active_stage()
     if stage is None:
         return Directive(False, state.node, "next_stage", "no active stage to record")
@@ -274,6 +278,14 @@ def _record_result(args, *, store: StateStore, runner: Runner | None = None) -> 
     # Before any mutation: a refused PASS leaves the state file exactly as it was, so
     # the obligation is read from the files' bytes on the retry as on this call.
     if args.status == "passed":
+        receipt = getattr(args, "round_receipt", None)
+        if stage.pr_rounds and (not receipt or not pr_round.bound(state, stage, receipt)):
+            return Directive(False, state.node, "inspect_round",
+                             "record-result needs the current --round-receipt and the approved stage")
+        if (stage.pr_rounds and stage.needs_control() and gates.code_review_active(state)
+                and (not getattr(args, "code_ref", None) or not pr_round.review_is_current(state, stage, receipt))):
+            return Directive(False, state.node, "spawn_code_review",
+                             "review the latest round with its --round-receipt and current --code-ref")
         renorm_block = gates.pending_renorm_stage_blockers(state, stage.index)
         if renorm_block:
             return Directive(
@@ -460,16 +472,22 @@ def _record_result(args, *, store: StateStore, runner: Runner | None = None) -> 
             # two fields, so an unchanged tree + an edited control used to replay
             # a stale cache hit straight past the (now different) control.
             venue_snapshot = _VenueSnapshot()
-            tree_identity = _venue_tree_identity(cwd, runner, venue_snapshot) if has_check else None
+            # A round ledger is an input outside the venue tree.
+            tree_identity = (_venue_tree_identity(cwd, runner, venue_snapshot)
+                             if has_check and not stage.pr_rounds else None)
             identity = (
                 f"{tree_identity}:{_check_definition_digest(crit)}"
                 if tree_identity is not None else None
             )
             cache_hit = _cached_check_hit(stage, identity)
+            check_start = time.monotonic()
             if cache_hit:
                 ok, result = True, None
             else:
-                ok, result = _verify_command_result(stage, runner, cwd=cwd)
+                stats = {} if identity is not None else None
+                ok, result = _verify_command_result(stage, runner, cwd=cwd, pytest_stats=stats)
+                if stats:
+                    state.log("stage_pytest_reuse", stage=stage.index, **stats)
             if not ok:
                 passed = False
                 note = (
@@ -496,7 +514,7 @@ def _record_result(args, *, store: StateStore, runner: Runner | None = None) -> 
                 neg_matched, neg_result = _run_check(
                     crit.negative_control, crit.expected_exit, runner, cwd=cwd,
                 )
-                if neg_result.returncode in NEGATIVE_CONTROL_REFUSED_EXIT_CODES:
+                if error := control_launch_error(neg_result.returncode, neg_result.timed_out):
                     # The control command itself never ran (typo, missing binary) —
                     # a fact about the exit code alone, not a judgment on whether the
                     # bad input was caught. Refuse like an unresolvable venue: never
@@ -506,8 +524,7 @@ def _record_result(args, *, store: StateStore, runner: Runner | None = None) -> 
                     return Directive(
                         False, state.node, "fix_control",
                         f"stage {stage.index} negative_control refused: exit "
-                        f"{neg_result.returncode} (command not found or not "
-                        f"executable): {crit.negative_control}",
+                        f"{neg_result.returncode} ({error}): {crit.negative_control}",
                     )
                 if neg_matched:
                     passed = False
@@ -548,6 +565,12 @@ def _record_result(args, *, store: StateStore, runner: Runner | None = None) -> 
                     stage.outcome.checked_tree_identity = identity
                     stage.outcome.checked_tree_sha = venue_snapshot.tree
                     stage.outcome.checked_tree_ok = True
+
+            if (passed and has_check and not cache_hit
+                    and os.getenv("AGENTCTL_EFFORT_FORECAST") != "0"):
+                state.log("stage_check_duration", stage=stage.index,
+                          definition=_check_definition_digest(crit), venue=crit.verify_venue,
+                          seconds=round(time.monotonic() - check_start, 3))
 
     # Cheap-judge COGNITION + PURE gate (runs AFTER the mechanical check above, so
     # a check the command itself contradicts never spends a judge call).
@@ -666,7 +689,13 @@ def _record_result(args, *, store: StateStore, runner: Runner | None = None) -> 
             stage.criterion.observation = observation
         state.current_stage = None
         state.pending_renorms = gates.open_renorms(state)
-        state.log("record_result", stage=stage.index, status="passed")
+        if stage.pr_rounds:
+            fresh = _require(store, args.session)
+            if not pr_round.bound(fresh, fresh.active_stage(), receipt):
+                return Directive(False, fresh.node, "inspect_round",
+                                 "the approved plan or round changed while checking the result")
+        state.log("record_result", stage=stage.index, status="passed",
+                  **({"round_receipt": receipt} if stage.pr_rounds else {}))
         _settle_stage_arming(state, stage, effort_segments.ACT_PASSING_RECORD_RESULT, _utcnow())
         store.save(state)
         if state.all_stages_settled():
@@ -755,6 +784,7 @@ def register(sub, add):
                          f"AskUserQuestion, asked after the latest record-landing of any stage, "
                          f"whose chosen option carries {CONTENT_WAIVER_ASK_MARKER!r}")
     sp = add("record-result"); sp.add_argument("--session", required=True)
+    sp.add_argument("--round-receipt", help="current pr-round receipt once the stop condition holds")
     sp.add_argument("--status", choices=["passed", "failed"], required=True)
     sp.add_argument("--actual", default="")
     sp.add_argument("--control", default=None,

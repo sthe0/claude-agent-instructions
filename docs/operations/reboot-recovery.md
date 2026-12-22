@@ -1,12 +1,12 @@
 # Reboot recovery
 
-After a virtual machine reboots, its mounts are gone and every tmux session with a running `claude` is closed. `claude-recover` brings the machine back: it re-establishes the mounts, frees disk space if it is short, and reopens each interrupted session with `claude --resume`.
+After a virtual machine reboots, `claude-recover` re-establishes mounts, frees disk space if necessary and reopens interrupted Claude sessions with `--resume`.
 
 ## How it works
 
 Recovery rests on one fact: a reboot destroys the very state needed to restore from. So the state is saved **before** the reboot, continuously.
 
-- **Snapshot.** A `systemd --user` timer runs `claude-recover snapshot` every minute. The snapshot records each live `claude` session (id, working directory, arguments with the prompt stripped, a whitelist of environment variables) and the FUSE mounts. It is written under the state directory, tagged with the boot id.
+- **Snapshot.** A `systemd --user` timer runs `claude-recover snapshot` every minute. The snapshot records the nearest interactive Claude in each pane, in tmux display order. It follows shell and launcher parents, checks the process start time when available and excludes nested SDK sessions. A live registry entry with a matching start time and pane label but no verifiable parent chain prevents a partial snapshot from replacing the last good one.
 - **Restore.** `claude-recover` (the default action is `restore`) picks the newest snapshot that belongs to a **different** boot, then runs five phases: `disk-pre`, `mounts`, `compose`, `disk-post`, `sessions`. A session is reopened only if it is not already running and its transcript still exists.
 - **Boot trigger.** `claude-recover.service` runs `restore --auto` once per boot, after `ccgram.service` by default. `--auto` opens sessions and then waits for the user's command; it never answers a pending question.
 - **No double restore.** A `done-<boot_id>` marker stops a second automatic run in the same boot. A restore that skipped sessions (no tmux session, deadline reached) writes no marker.
@@ -20,7 +20,36 @@ claude-recover --dry-run            # print the plan, change nothing
 claude-recover status               # snapshot age, snapshot vs live sessions
 claude-recover status --check-fresh 180   # exit 0 when the snapshot is fresh and matches live sessions
 claude-recover restore --dry-run --any-boot --format json   # idempotency check on a live system
+claude-recover restore --dry-run --simulate-reboot --format json   # inspect the proposed launch commands
 ```
+
+## Restoring a launcher profile
+
+Register each trusted launcher locally with an executable or a symlink under
+`~/.config/claude/recover.d/launchers/` (or `$CLAUDE_RECOVER_HOOKS_DIR/launchers/`).
+For example, to register an installed wrapper named `claude-work`, run
+
+```bash
+mkdir -p -m 700 ~/.config/claude/recover.d/launchers
+ln -s ~/.local/bin/claude-work ~/.config/claude/recover.d/launchers/claude-work
+```
+
+For a shell function, place an executable script of the same name there that sources
+the launcher definitions and forwards `"$@"` to the function. Named functions from
+`claude-launchers.sh` set `CLAUDE_RECOVER_LAUNCHER` for their invocation. Source the
+updated definitions in existing shells before launching new sessions. A registered
+outer wrapper takes precedence over any profile it calls internally.
+
+The snapshot stores the registered name and explicit `--model` and `--effort` choices.
+The wrapper supplies its own defaults and recreates temporary settings and credentials.
+Recovery builds the command from the local registration and the session id. It never
+replays a shell program or the full argument list. Older snapshots and unregistered
+launches retain the usual `claude --resume` command.
+
+If a recorded launcher is missing, non-executable or has invalid options, the plan
+reports `skip-launcher` for that session. Other sessions can reopen. The failed run
+leaves the boot eligible for retry. `status --check-fresh` also verifies that the
+recorded launcher and options match the live session.
 
 ## Install
 

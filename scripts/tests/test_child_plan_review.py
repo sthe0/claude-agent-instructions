@@ -71,6 +71,7 @@ def _driver():
     module = importlib.util.module_from_spec(spec)
     sys.modules[spec.name] = module
     spec.loader.exec_module(module)
+    module.reviewer_workdir = lambda session, cwd: (cwd, None)
     return module
 
 

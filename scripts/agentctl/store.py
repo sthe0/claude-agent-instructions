@@ -7,15 +7,17 @@ touching the state machine or classification logic.
 """
 from __future__ import annotations
 
+import contextlib
+import contextvars
 import datetime as dt
 import os
-import tempfile
 from pathlib import Path
 from typing import Protocol
 
 from lib import config_root
+from lib.state_file import replace_state
 
-from .state import SessionState
+from .state import Node, SessionState
 
 DEFAULT_ROOT = config_root.agentctl_state_dir()
 
@@ -42,6 +44,36 @@ def stamp_new_history(state: SessionState, now: dt.datetime | None = None) -> No
     for event in state.history[start:]:
         event.setdefault("ts", stamp)
     state._loaded_history_len = len(state.history)
+
+
+class ClosedChildSave(Exception):
+    """A save over a record that is closed on disk, whatever the node of the state in
+    memory: a state read before its session was closed is as old as the closure, so the
+    record on disk alone decides. No command but `reset --force` writes over a closed
+    record, so its closure record stays the last word on the session."""
+
+    def __init__(self, state: SessionState):
+        """`state` is the closed record on disk, not the state of the refused save."""
+        super().__init__(
+            f"session '{state.session_id}' was closed by `agentctl close-child`; "
+            "no command moves a closed session, and only `reset --force` discards it")
+        self.session_id = state.session_id
+        self.state = state
+
+
+_replacing_closed = contextvars.ContextVar("agentctl_replacing_closed_record", default=False)
+
+
+@contextlib.contextmanager
+def replacing_closed_record():
+    """While the block runs, `FileStateStore.save` may write over a record that is closed
+    on disk. `reset --force` is the one command that saves inside it: it discards a
+    session's record by design, a closed one as any other."""
+    token = _replacing_closed.set(True)
+    try:
+        yield
+    finally:
+        _replacing_closed.reset(token)
 
 
 class StateStore(Protocol):
@@ -76,20 +108,12 @@ class FileStateStore:
 
     def save(self, state: SessionState) -> None:
         state.check_invariants()
+        if not _replacing_closed.get():
+            on_disk = self.load(state.session_id)
+            if on_disk is not None and on_disk.node == Node.CLOSED.value:
+                raise ClosedChildSave(on_disk)
         stamp_new_history(state)
         self.root.mkdir(parents=True, exist_ok=True)
-        # Truncate-then-write lost the only good copy on ENOSPC (2026-10-23).
-        fd, tmp = tempfile.mkstemp(dir=self.root, prefix=f"{_safe(state.session_id)}.",
-                                   suffix=".tmp")
-        try:
-            umask = os.umask(0)
-            os.umask(umask)
-            os.fchmod(fd, 0o666 & ~umask)
-            with os.fdopen(fd, "w", encoding="utf-8") as f:
-                f.write(state.to_json())
-                f.flush()
-                os.fsync(f.fileno())
-            os.replace(tmp, self.path(state.session_id))
-        except BaseException:
-            Path(tmp).unlink(missing_ok=True)
-            raise
+        umask = os.umask(0)
+        os.umask(umask)
+        replace_state(self.path(state.session_id), state.to_json(), 0o666 & ~umask)

@@ -239,9 +239,8 @@ def _drive_to_executing(store, sid, plan, *, record_pass=True) -> None:
     assert store.load(sid).node == Node.EXECUTING.value
 
 
-def test_replay_release_stays_active_after_replan(store, venued_fixtures_dir, tmp_path, gate_on):
-    """Approve and a real replan zero plan_review_rounds; review_rounds is not reset by
-    either, so a valve that has fired stays fired across them."""
+def test_user_approval_opens_one_shared_window_and_replan_cannot_refill_it(store, venued_fixtures_dir, tmp_path, gate_on):
+    """A user decision restarts the task window. A replan within it does not."""
     sid = "rv-replan"
     plan = _plan(venued_fixtures_dir, tmp_path)
     _to_plan_ready(store, sid, plan)
@@ -256,7 +255,9 @@ def test_replay_release_stays_active_after_replan(store, venued_fixtures_dir, tm
     after_approve = store.load(sid)
     assert after_approve.plan_review_rounds == 0
     assert after_approve.review_rounds >= thr
-    assert gates.plan_review_round_release_active(after_approve)
+    window = cli.cmd_status(ns(session=sid), store=store).data["review_window"]
+    assert window["effective"] == 0 and window["legacy"] >= thr
+    assert not window["release"]
 
     refined = _refined_plan(venued_fixtures_dir, tmp_path)
     cli.cmd_plan_review(ns(session=sid, verdict="pass", reviewer="thinker", concerns=None,
@@ -267,7 +268,10 @@ def test_replay_release_stays_active_after_replan(store, venued_fixtures_dir, tm
     after_replan = store.load(sid)
     assert after_replan.plan_review_rounds == 0
     assert after_replan.review_rounds >= thr
-    assert gates.plan_review_round_release_active(after_replan)
+    window = cli.cmd_status(ns(session=sid), store=store).data["review_window"]
+    assert window["effective"] == 1 and not window["release"]
+    _start(store, "rv-again")
+    assert cli.cmd_status(ns(session="rv-again"), store=store).data["review_window"]["effective"] == 1
 
 
 # --- replay: ts on history events ---------------------------------------------------
@@ -468,3 +472,41 @@ def test_no_rule_of_three_wording_in_engine_sources():
     offenders = [p.name for p in sorted(AGENTCTL_DIR.glob("*.py"))
                  if any(s in p.read_text(encoding="utf-8") for s in spellings)]
     assert offenders == []
+
+@pytest.mark.parametrize("mode,active", [("0", True), ("report", True), ("on", False)])
+def test_review_window_keeps_local_and_combined_limits(store, monkeypatch, mode, active):
+    from agentctl.cli_common import _require, _clear_since_user_decision
+    monkeypatch.setenv("AGENTCTL_REVIEW_WINDOW", mode)
+    sid = "rv-mixed"
+    _start(store, sid)
+    task = store.load(sid).task_id
+    task_accumulator.add(task, "review_rounds", 9, mirror_axis="review_rounds_since_user_decision")
+    state = _require(store, sid)
+    _clear_since_user_decision(state, "agent")
+    assert gates.plan_review_round_release_active(_require(store, sid))
+    _clear_since_user_decision(state, "user")
+    task_accumulator.add(task, "review_rounds", 2, mirror_axis="review_rounds_since_user_decision")
+    state = _require(store, sid)
+    assert state.review_rounds == 11
+    assert gates.plan_review_round_release_active(state) is active
+    status = cli.cmd_status(ns(session=sid), store=store).data["review_window"]
+    assert status["candidate"] == 2 and status["legacy"] == 11
+    assert status["release"] is active
+    state.code_review_rounds = 2
+    state.plugins["premise"] = {"enumerate_pass": 1}
+    assert gates.cross_axis_friction_release_active(state)
+    state.plan_review_rounds = 5
+    assert gates.plan_review_round_release_active(state)
+    assert "review_window" not in state.to_dict()
+
+
+def test_no_forgiveness_for_legacy_totals_and_partial_writes(store):
+    from agentctl.cli_common import _require, _clear_since_user_decision
+    _start(store, "rv-old")
+    state = _require(store, "rv-old")
+    task_accumulator.add(state.task_id, "review_rounds", 11)
+    assert gates.plan_review_round_release_active(_require(store, "rv-old"))
+    _clear_since_user_decision(state, "user")
+    # An older writer failed to increment the since-user mirror.
+    task_accumulator.add(state.task_id, "review_rounds", 5)
+    assert gates.plan_review_round_release_active(_require(store, "rv-old"))

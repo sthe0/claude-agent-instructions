@@ -10,19 +10,30 @@ are not split per stage. See scripts/cost-report.py for the whole-session estima
 from __future__ import annotations
 
 import json
+import os
 from datetime import datetime
 from pathlib import Path
 
-COST_LOG = Path.home() / ".local" / "log" / "claude-spawn-costs.jsonl"
+
+def default_log() -> Path:
+    """Keep subprocesses of a test on its ledger, unless it supplied a private HOME."""
+    home = Path.home()
+    if (os.environ.get("PYTEST_CURRENT_TEST") and os.environ.get("AGENTCTL_TEST_COST_LOG")
+            and os.environ.get("AGENTCTL_TEST_COST_HOME") == str(home)):
+        return Path(os.environ["AGENTCTL_TEST_COST_LOG"])
+    return home / ".local" / "log" / "claude-spawn-costs.jsonl"
 
 
-def read_rows(log_path: Path | str = COST_LOG) -> list[dict]:
+COST_LOG = default_log()
+
+
+def read_rows(log_path: Path | str | None = None) -> list[dict]:
     """Read all rows from the cost log.
 
     Returns [] if the file is absent or unreadable. Skips individual lines that
     are not valid JSON (malformed writes, truncated flushes) without aborting.
     """
-    path = Path(log_path)
+    path = COST_LOG if log_path is None else Path(log_path)
     if not path.exists():
         return []
     rows: list[dict] = []

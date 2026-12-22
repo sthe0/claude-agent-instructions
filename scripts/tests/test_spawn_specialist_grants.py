@@ -969,11 +969,7 @@ pytestmark_git = pytest.mark.skipif(
 
 @pytestmark_git
 def test_mutation_control_is_collected_and_discriminates():
-    # Wall-clock ~2.9 min: forty-four subjects at ~4.0 s each, measured 2026-09-30.
-    control_path = Path(__file__).resolve().parent / "gc_mutation_control.py"
-    spec = importlib.util.spec_from_file_location("gc_mutation_control", control_path)
-    control = importlib.util.module_from_spec(spec)
-    spec.loader.exec_module(control)
+    import gc_mutation_control as control
     assert control.main() == 0
 
 

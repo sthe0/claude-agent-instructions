@@ -8,6 +8,7 @@ this file starts goes through `scripts/cap-run.sh`.
 """
 from __future__ import annotations
 
+import importlib.metadata
 import importlib.util
 import os
 import signal
@@ -189,7 +190,7 @@ def _no_xdist_environment(monkeypatch):
 def _slots_granted(monkeypatch, tmp_path_factory):
     # The fan-out decision is pinned here; the slot limiter it calls is pinned in
     # test_test_slots.py. A mini suite run below takes real slots, from a private directory.
-    monkeypatch.setattr(_xdist_auto, "_take_slots", lambda config, want: want)
+    monkeypatch.setattr(_xdist_auto, "_take_slots", lambda config, want, **kw: want)
     monkeypatch.setenv("CORE_TEST_SLOTS_DIR", str(tmp_path_factory.mktemp("slots")))
     monkeypatch.delenv("CORE_TEST_SLOTS_HELD", raising=False)
 
@@ -232,6 +233,23 @@ class FakeConfig:
         if default is _UNSET:
             raise ValueError(f"no option named {name!r}")
         return default
+
+
+def test_auto_parallel_uses_the_smaller_grant_but_explicit_counts_wait(monkeypatch):
+    requests = []
+
+    def take(config, want, *, adaptive=False):
+        requests.append((want, adaptive))
+        return 3 if adaptive else want
+
+    monkeypatch.setattr(_xdist_auto, "_take_slots", take)
+    auto = FakeConfig(auto_workers=4)
+    explicit = FakeConfig(argv=("-n", "4"), numprocesses=4, tx=["popen"] * 4)
+    pytest_configure(auto)
+    pytest_configure(explicit)
+    assert requests == [(4, True), (4, False)]
+    assert auto.option.numprocesses == 3 and auto.option.tx == ["popen"] * 3
+    assert explicit.option.numprocesses == 4 and explicit.option.tx == ["popen"] * 4
 
 
 class FakeReporter:
@@ -505,6 +523,8 @@ def pytest_sessionstart(session):
     if not hasattr(session.config, "workerinput"):
         with open(os.path.join({results!r}, "controller.txt"), "w") as f:
             f.write(str(os.getpid()))
+        with open(os.path.join({results!r}, "slots.txt"), "w") as f:
+            f.write(os.environ.get("CORE_TEST_SLOTS_HELD", ""))
 """
 
 _MINI_TESTS = """\
@@ -530,6 +550,14 @@ def _run_mini_suite(root, extra_env=None, extra_args=()):
     )
     (suite / "test_mini.py").write_text(_MINI_TESTS.format(results=str(results)))
     env = _clean_env(PYTEST_XDIST_AUTO_NUM_WORKERS="3", **(extra_env or {}))
+    if env.get("PYTEST_DISABLE_PLUGIN_AUTOLOAD") and "no:xdist" not in extra_args:
+        extra_args = ("-p", "xdist.plugin", *extra_args)
+    elif not env.get("PYTEST_DISABLE_PLUGIN_AUTOLOAD"):
+        # Exercise xdist's actual entry point within the task cap. Unrelated
+        # site plugins can start native thread pools in every worker at exit.
+        ignore = [arg for p in importlib.metadata.entry_points(group="pytest11")
+                  if p.name != "xdist" for arg in ("-p", "no:" + p.name)]
+        extra_args = (*ignore, *extra_args)
     proc = _cap_run(
         150, 120, sys.executable, "-m", "pytest", str(suite), "-q", "-p", "no:cacheprovider",
         *extra_args, cwd=str(root), env=env, wait=150,
@@ -545,14 +573,37 @@ def _run_mini_suite(root, extra_env=None, extra_args=()):
 
 @needs_nonroot
 @needs_xdist
-def test_real_run_fans_out_to_exactly_the_requested_workers_under_the_controller(tmp_path):
+def test_real_run_fans_out_within_the_worker_budget_under_the_controller(tmp_path):
+    from lib import test_slots
+
+    workers = min(3, test_slots.configured().per_run)
     proc, controller, rows = _run_mini_suite(tmp_path)
     assert proc.returncode == 0, _describe(proc)
     assert len(rows) == 12, _describe(proc)
-    assert len({r[0] for r in rows}) == 3, _describe(proc)
+    if workers == 1:
+        assert {int(r[0]) for r in rows} == {controller}, _describe(proc)
+        assert "auto-parallel:" not in proc.stdout, _describe(proc)
+        return
+    assert len({r[0] for r in rows}) == workers, _describe(proc)
     assert {int(r[1]) for r in rows} == {controller}, _describe(proc)
-    assert {r[2].strip() for r in rows} == {"gw0", "gw1", "gw2"}, _describe(proc)
-    assert "auto-parallel: 3 workers" in proc.stdout, _describe(proc)
+    assert {r[2].strip() for r in rows} == {f"gw{i}" for i in range(workers)}, _describe(proc)
+    assert f"auto-parallel: {workers} workers" in proc.stdout, _describe(proc)
+
+
+@needs_nonroot
+@needs_xdist
+def test_explicit_plugin_and_n_auto_honor_the_worker_limit(tmp_path):
+    from lib import test_slots
+
+    workers = min(2, test_slots.configured().per_run)
+    proc, controller, rows = _run_mini_suite(
+        tmp_path, extra_env={"PYTEST_DISABLE_PLUGIN_AUTOLOAD": "1"},
+        extra_args=("-n", "auto", "--maxprocesses", "2"),
+    )
+    assert proc.returncode == 0 and len(rows) == 12, _describe(proc)
+    assert (tmp_path / "results" / "slots.txt").read_text() == str(workers), _describe(proc)
+    assert {int(r[1]) for r in rows} == {controller}, _describe(proc)
+    assert {r[2].strip() for r in rows} == {f"gw{i}" for i in range(workers)}, _describe(proc)
 
 
 @needs_nonroot

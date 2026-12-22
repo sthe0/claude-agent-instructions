@@ -354,16 +354,24 @@ def _resolution_window(events) -> list[dict]:
     return [_window("resolution", "resolution", start, min(ends) if ends else None)]
 
 
-def _slice_root(windows, usage_rows, events, resolved) -> None:
+def _closing_event(state: dict) -> "str | None":
+    """The history event after which the task's own root usage ends: `resolve` for a RESOLVED
+    session, `close_child` for a linked child closed by `agentctl close-child`; None while
+    the task is open."""
+    node = state.get("node")
+    return {"RESOLVED": "resolve", "CLOSED": "close_child"}.get(node)
+
+
+def _slice_root(windows, usage_rows, events, closing_event) -> None:
     first = events[0][0] if events else None
-    resolve_at = max((m for m, e in events if e.get("event") == "resolve"), default=None) if resolved else None
+    closing_at = max((m for m, e in events if e.get("event") == closing_event), default=None) if closing_event else None
     unattributed = windows[-1]
     for row in usage_rows:
         moment = row.ts
         if moment is None:
             unattributed["_root"] += row.usd
             continue
-        if (first is not None and moment < first) or (resolve_at is not None and moment > resolve_at):
+        if (first is not None and moment < first) or (closing_at is not None and moment > closing_at):
             continue
         holding = [w for w in windows[:-1] if _holds(w, moment)]
         target = max(holding, key=lambda w: w["_start"]) if holding else unattributed
@@ -408,7 +416,7 @@ def phases(state: dict, spawn_rows: list[dict], usage_rows: list | None) -> list
             target["spawn_cost_usd"] += row["cost_usd"]
         target["spawn_count"] += 1
     if usage_rows is not None:
-        _slice_root(windows, usage_rows, events, state.get("node") == "RESOLVED")
+        _slice_root(windows, usage_rows, events, _closing_event(state))
     return [_finish(w, usage_rows is not None) for w in windows]
 
 
@@ -453,6 +461,8 @@ def _age_band(age: dt.timedelta, window: dt.timedelta) -> str:
 def _liveness(state: dict, last: dt.datetime, now: dt.datetime, window: dt.timedelta) -> str:
     if state.get("node") == "RESOLVED":
         return "resolved"
+    if state.get("node") == "CLOSED":
+        return "closed"
     if state.get("node") == "CLASSIFIED" and not state.get("weight_class") and not state.get("plan_path"):
         return "stub"
     live_run = any(

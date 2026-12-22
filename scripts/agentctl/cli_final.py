@@ -10,6 +10,7 @@ from . import (
     effort,
     enumerate_sidecar,
     gates,
+    log_paths,
     plugins,
     solved_marker,
     task_accumulator,
@@ -18,6 +19,7 @@ from . import (
     delivery_channel,
     plan_resources,
 )
+from lib.telemetry.meter import activity
 from .config import Thresholds
 from .directive import Directive
 from .dispatch import Runner, subprocess_runner
@@ -42,9 +44,9 @@ import json
 import os
 import shlex
 import subprocess
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from pathlib import Path
-from lib import ask_evidence, host_stamp, opencode_cost, transcript_turns
+from lib import ask_evidence, engine_session_binding, host_stamp, opencode_cost, transcript_turns
 from lib.runtime_models import HOST_OPENCODE
 from .cli_common import (
     REPO_ROOT,
@@ -78,13 +80,6 @@ from .cli_common import (
     RESOLUTION_ASK_BLOCKER_PREFIX,
     _linked_children,
 )
-
-
-# Per-task quality ledger (quality-regression-tracking): one row per resolved
-# task, stamped with the instructions-repo HEAD so a quality drop can be
-# correlated back to an instruction-commit range. Same fixed-path/append-only
-# idiom as ~/.local/log/claude-spawn-costs.jsonl (spawn-specialist.py).
-TASK_QUALITY_LOG = Path.home() / ".local" / "log" / "claude-task-quality.jsonl"
 
 
 _GIT_HEAD_TIMEOUT_S = 5
@@ -198,11 +193,12 @@ def opencode_usage_fields(state) -> dict:
 
 
 def _write_quality_row(row: dict) -> None:
-    """Append one task-quality row to TASK_QUALITY_LOG. Fail-open like _log_gate:
-    an I/O error never blocks the resolve transition that already happened."""
+    """Append the resolved task's quality and instructions revision to the ledger.
+    An I/O error never blocks the resolve transition that already happened."""
     try:
-        TASK_QUALITY_LOG.parent.mkdir(parents=True, exist_ok=True)
-        with TASK_QUALITY_LOG.open("a", encoding="utf-8") as f:
+        path = log_paths.TASK_QUALITY_LOG
+        path.parent.mkdir(parents=True, exist_ok=True)
+        with path.open("a", encoding="utf-8") as f:
             f.write(json.dumps(row, ensure_ascii=False) + "\n")
     except OSError:
         pass
@@ -351,6 +347,9 @@ class _FinalEntry:
     ok: bool = True
     error: str = ""
     log_note: str = ""
+    pytest_stats: dict = field(default_factory=dict)
+    timings: dict = field(default_factory=dict)
+    has_control: bool = False
 
     def failure(self) -> str:
         if self.spec is None:
@@ -370,19 +369,23 @@ def _write_fail_log(session_id: str, e: _FinalEntry, stdout: str, stderr: str) -
 
 def _log_final_events(
     state: SessionState, entries: list[_FinalEntry], *, outcome: str, started: float, peak: int,
+    phases: dict,
 ) -> None:
     counts = {check_cache.HIT: 0, check_cache.NARROWED: 0, check_cache.DEDUP: 0, check_cache.MISS: 0}
     for e in entries:
         if not e.decision:
             continue
         counts[e.decision] = counts.get(e.decision, 0) + 1
+        activity.verification(state, e)
         state.log(
             "verify_final_check", check=e.check_id, venue=e.venue, decision=e.decision,
             reason=e.reason, duration_s=round(e.duration_s, 3), exit=e.exit_code,
+            timings=e.timings,
+            **({"pytest_reuse": e.pytest_stats} if e.pytest_stats else {}),
         )
     state.log(
         "verify_final_run", outcome=outcome, duration_s=round(time.monotonic() - started, 3),
-        counts=counts, parallelism=peak,
+        counts=counts, parallelism=peak, timings={k: round(v, 6) for k, v in phases.items()},
     )
 
 
@@ -413,22 +416,27 @@ def _evaluate_final_checks_in(
     snapshots: dict[str, _VenueSnapshot],
 ) -> tuple[list[str], Directive | None]:
     started = time.monotonic()
+    phases = {"identity_s": 0.0, "lookup_s": 0.0, "run_s": 0.0, "record_s": 0.0}
     entries: list[_FinalEntry] = []
     tree_ids: dict[str, str | None] = {}
+    data_rules = check_cache.verified_data_rules(state.history)
 
     def tree_of(cwd: str | None) -> tuple[str | None, str | None]:
         """(tree identity, raw tree sha) of a venue, computed once per venue directory."""
         venue = cwd or str(REPO_ROOT)
         if venue not in tree_ids:
+            before = time.monotonic()
             snapshots[venue] = _VenueSnapshot(keep_objects=True)
             tree_ids[venue] = _venue_tree_identity(cwd, runner, snapshots[venue])
+            phases["identity_s"] += time.monotonic() - before
         return tree_ids[venue], snapshots[venue].tree
 
     def refuse(check_id: str, cwd: str | None, message: str) -> tuple[list[str], Directive]:
         entries.append(_FinalEntry(
             check_id, cwd or str(REPO_ROOT), "", decision=check_cache.MISS, reason="refused",
         ))
-        _log_final_events(state, entries, outcome="refused", started=started, peak=0)
+        phases["plan_s"] = time.monotonic() - started
+        _log_final_events(state, entries, outcome="refused", started=started, peak=0, phases=phases)
         return [], _diagnose_venue_refusal(state, store, message)
 
     def landed_entry(check_id: str, spec, failure: str) -> tuple[_FinalEntry | None, str | None]:
@@ -441,7 +449,7 @@ def _evaluate_final_checks_in(
         return _FinalEntry(
             check_id, str(REPO_ROOT), "", decision=check_cache.MISS, reason="landed",
             duration_s=time.monotonic() - t0, exit_code=result.returncode, ok=ok,
-            landed_failure=failure,
+            landed_failure=failure, timings={"decision_s": round(time.monotonic() - started, 6)},
         ), None
 
     stage_commands = {
@@ -468,7 +476,9 @@ def _evaluate_final_checks_in(
         cwd, refusal = _resolve_final_or_refuse(state, crit)
         if refusal:
             return refuse(check_id, cwd, f"stage {stage.index} verify_command refused: {refusal}")
-        tree_id, tree_sha = tree_of(cwd)
+        # A series has additional inputs in the session ledger. No tree
+        # identity can prove the fixed check saw the same round or tests.
+        tree_id, tree_sha = (None, None) if stage.pr_rounds else tree_of(cwd)
         definition = _check_definition_digest(crit)
         identity = f"{tree_id}:{definition}" if tree_id is not None else None
         outcome = stage.outcome
@@ -482,10 +492,12 @@ def _evaluate_final_checks_in(
         entries.append(_FinalEntry(
             check_id, cwd or str(REPO_ROOT), f"stage {stage.index}", cwd=cwd,
             fail_tail=f"({crit.verify_command})",
+            has_control=bool(crit.negative_control),
             spec=check_cache.CheckSpec(
                 check_id, crit.verify_command, crit.expected_exit, cwd or str(REPO_ROOT), tree_id,
-                cacheable=True, outcome_hit=_cached_check_hit(stage, identity),
+                cacheable=not stage.pr_rounds, outcome_hit=_cached_check_hit(stage, identity),
                 reads=crit.verify_reads, tree_sha=tree_sha, outcome_base_tree=outcome_base,
+                verified_data=None if crit.negative_control else data_rules,
             ),
         ))
     for number, fc in enumerate(state.final_check, 1):
@@ -511,6 +523,7 @@ def _evaluate_final_checks_in(
                 check_id, fc.command, fc.expected_exit, cwd or str(REPO_ROOT), tree_id,
                 cacheable=fc.cacheable or fc.command in stage_commands,
                 reads=fc.verify_reads, tree_sha=tree_sha,
+                verified_data=data_rules,
             ),
         ))
 
@@ -520,30 +533,61 @@ def _evaluate_final_checks_in(
             return None
         return _GitTreeProbe(snapshot)
 
+    lookup_start = time.monotonic()
     decided = {d.spec.id: d for d in check_cache.narrow_misses(
         check_cache.decide([e.spec for e in entries if e.spec is not None], state.check_cache),
         state.check_cache, probe_for,
     )}
+    phases["lookup_s"] = time.monotonic() - lookup_start
     to_run = [e for e in entries if e.spec is not None and decided[e.spec.id].decision == check_cache.MISS]
+    decision_at = round(time.monotonic() - started, 6)
 
     def run_one(e: _FinalEntry):
         t0 = time.monotonic()
-        ok, result = _run_check(e.spec.command, e.spec.expected_exit, runner, cwd=e.cwd)
-        return ok, result.returncode, time.monotonic() - t0, "", result.stdout, result.stderr
+        e.timings["schedule_s"] = round(t0 - submitted, 6)
+        eligible = (e.spec.cacheable and e.spec.key is not None and not e.has_control
+                    and not decided[e.spec.id].reason.startswith(check_cache.DATA_SHADOW))
+        if runner is None and "pytest" in e.spec.command:
+            if not eligible:
+                e.pytest_stats["fallback"] = (
+                    "negative_control" if e.has_control else "not_cacheable" if not e.spec.cacheable
+                    else "identity_unavailable" if e.spec.key is None else "data_shadow"
+                )
+            elif e.spec.expected_exit != 0:
+                e.pytest_stats["fallback"] = "nonzero_expected"
+        try:
+            ok, result = _run_check(e.spec.command, e.spec.expected_exit, runner, cwd=e.cwd,
+                                    pytest_stats=e.pytest_stats if eligible else None, timings=e.timings)
+        finally:
+            finished = time.monotonic()
+            e.duration_s = finished - t0
+            e.timings["decision_s"] = round(finished - started, 6)
+            if "shell_s" in e.timings:
+                # Time in a shell without an observed slot wait. It can include
+                # other work performed concurrently with a nested controller.
+                active = max(0.0, e.timings["shell_s"] - e.timings.get("slot_wait_s", 0))
+                e.timings["execution_s"] = round(e.timings.get("execution_s", 0) + active, 6)
+            elif runner is not None:
+                e.timings["execution_s"] = round(e.duration_s, 6)
+        return ok, result.returncode, "", result.stdout, result.stderr
 
     def raised(exc: Exception):
-        return False, None, 0.0, f"{type(exc).__name__}: {exc}", "", ""
+        return False, None, f"{type(exc).__name__}: {exc}", "", ""
 
-    cap, budget, cpus = 1, 0, 1
+    cap, budget, cpus, suite_workers = 1, 0, 1, 1
     if runner is None and len(to_run) > 1:
         cap = check_cache.resolve_cap(Thresholds().verify_final_parallel_max())
         if cap > 1:
-            cpus, load1 = check_cache.system_probe()
-            budget = check_cache.resolve_budget(cpus, load1)
+            cpus, budget, suite_workers = check_cache.scheduling_limits()
+    submitted = time.monotonic()
+    phases["plan_s"] = submitted - started
     results, peak = check_cache.run_bounded(
-        [check_cache.Job(check_cache.pytest_weight(e.spec.command, cpus), (lambda e=e: run_one(e))) for e in to_run],
+        [check_cache.Job(check_cache.pytest_weight(e.spec.command, cpus, suite_workers=suite_workers),
+                         (lambda e=e: run_one(e))) for e in to_run],
         cap=cap, budget=budget, on_error=raised,
     )
+    recorded = time.monotonic()
+    phases["run_s"] = recorded - submitted
     ran = {e.check_id: r for e, r in zip(to_run, results)}
 
     by_id = {e.check_id: e for e in entries}
@@ -553,9 +597,10 @@ def _evaluate_final_checks_in(
             continue
         d = decided[e.spec.id]
         e.decision, e.reason = d.decision, d.reason
+        e.timings.setdefault("decision_s", decision_at)
         if d.decision == check_cache.MISS:
-            e.ok, e.exit_code, e.duration_s, e.error, stdout, stderr = ran[e.check_id]
-            if e.error:
+            e.ok, e.exit_code, e.error, stdout, stderr = ran[e.check_id]
+            if e.error and not e.reason.startswith(check_cache.DATA_SHADOW):
                 e.reason = f"raised: {e.error}"
             elif not e.ok and (stdout or stderr):
                 e.log_note = _write_fail_log(state.session_id, e, stdout, stderr)
@@ -570,19 +615,22 @@ def _evaluate_final_checks_in(
                 state.check_cache, e.spec.key, at=now, label=e.label,
                 tree=e.spec.tree_sha, definition=e.spec.definition, derived=True,
                 reads=e.spec.reads,
+                data_rule=e.reason[len(check_cache.DATA_HIT):] if e.reason.startswith(check_cache.DATA_HIT) else "",
             )
         elif d.decision == check_cache.HIT:
             e.exit_code = None
         else:
             earlier = by_id[d.same_as]
+            e.timings["decision_s"] = earlier.timings.get("decision_s", decision_at)
             if d.same_as in ran:
-                e.ok, e.exit_code, _, e.error, _, _ = ran[d.same_as]
+                e.ok, e.exit_code, e.error, _, _ = ran[d.same_as]
             else:
                 e.ok, e.exit_code, e.error = earlier.ok, earlier.exit_code, earlier.error
             e.log_note = earlier.log_note
     failures = [e.failure() for e in entries if not e.ok]
+    phases["record_s"] = time.monotonic() - recorded
     _log_final_events(
-        state, entries, outcome="failed" if failures else "passed", started=started, peak=peak,
+        state, entries, outcome="failed" if failures else "passed", started=started, peak=peak, phases=phases,
     )
     return failures, None
 
@@ -696,7 +744,9 @@ def _resolution_ask_gate(state: SessionState, args, *, channel_ok: bool = True) 
     the gate, and the reason given when --resolution-ask-unverifiable stood in for an
     unreadable transcript — so a bypass is never silent. `channel_ok` is False while
     another resolve blocker stands, so the headless channel is asked only about a
-    resolve that can otherwise succeed."""
+    resolve that can otherwise succeed. A linked child's answer is also read in the
+    transcript of the conversation driving it, and counts there only under the marker
+    `[resolution-ask:<the child's engine session id>]`."""
     env = os.environ.get("AGENTCTL_RESOLUTION_ASK_GATE")
     record = {"override": env if env in ("0", "1") else None, "unverifiable": None}
     if not gates.resolution_ask_gate_active(state):
@@ -717,10 +767,18 @@ def _resolution_ask_gate(state: SessionState, args, *, channel_ok: bool = True) 
             return [], record
         return [prefix + "the resolution question was delivered through the headless "
                          "channel but it gave no `confirm` answer"], record
-    path = _present_plan_transcript(state.session_id)
-    scan = ask_evidence.ask_after_event(path, RESOLUTION_ASK_MARKER, verified_at)
     given = getattr(args, "resolution_ask_unverifiable", None)
-    if scan is None:
+    escape_note = ("" if given is None else
+                   " (--resolution-ask-unverifiable is refused: the transcript is readable)")
+    own_path = _present_plan_transcript(state.session_id)
+    driving_path = engine_session_binding.driving_transcript_for_session(state.session_id)
+    scans = [(own_path, RESOLUTION_ASK_MARKER, "this session's transcript")]
+    if driving_path is not None and driving_path != own_path:
+        scans.append((driving_path, f"[resolution-ask:{state.session_id}]",
+                      "the transcript of the conversation driving this linked child"))
+    found = [(path, marker, where, ask_evidence.ask_after_event(path, marker, verified_at))
+             for path, marker, where in scans]
+    if all(scan is None for _path, _marker, _where, scan in found):
         reason = (given or "").strip()
         if reason:
             record["unverifiable"] = reason
@@ -729,39 +787,49 @@ def _resolution_ask_gate(state: SessionState, args, *, channel_ok: bool = True) 
                          "so the resolution ask cannot be verified"
                          + (" — --resolution-ask-unverifiable must be non-empty" if given is not None
                             else " — pass --resolution-ask-unverifiable '<why the transcript is unavailable>'")], record
+    blockers_by_transcript = [_marked_ask_blockers(path, scan, marker, verified_at, escape_note, where)
+                              for path, marker, where, scan in found]
+    if any(not blockers for blockers in blockers_by_transcript):
+        return [], record
+    return [prefix + blocker for blockers in blockers_by_transcript for blocker in blockers], record
+
+
+def _marked_ask_blockers(path, scan, marker: str, verified_at, escape_note: str, where: str) -> list[str]:
+    """Why the transcript at ``path`` holds no answered ask carrying ``marker`` after
+    ``verified_at``; empty when it holds one. ``scan`` is None when it cannot be read."""
+    if scan is None:
+        return [f"cannot locate or read {where}, so the resolution ask cannot be verified there"]
     marked = scan.marked
-    escape_note = ("" if given is None else
-                   " (--resolution-ask-unverifiable is refused: the transcript is readable)")
     if not marked:
-        return [prefix + f"no AskUserQuestion carrying the marker {RESOLUTION_ASK_MARKER!r} in an "
-                         "option label or description was found in this session's transcript — "
-                         "ask the resolution question (with the 1-5 rating) after verify-final"
-                         + escape_note], record
+        return [f"no AskUserQuestion carrying the marker {marker!r} in an "
+                f"option label or description was found in {where} — "
+                "ask the resolution question (with the 1-5 rating) after verify-final"
+                + escape_note]
     after = [ask.answered for ask in scan.after]
     if not after and any(ask.ts is None for ask in marked):
-        return [prefix + f"a {RESOLUTION_ASK_MARKER!r} ask has a missing or unparsable timestamp "
-                         "in the transcript, so its order against verify-final cannot be "
-                         "established — ask the resolution question again; "
-                         + RESOLUTION_ASK_RULE_HINT + escape_note], record
+        return [f"a {marker!r} ask has a missing or unparsable timestamp "
+                "in the transcript, so its order against verify-final cannot be "
+                "established — ask the resolution question again; "
+                + RESOLUTION_ASK_RULE_HINT + escape_note]
     if not after:
         misplaced_after = [
             inp for inp, ts, _ in transcript_turns.ask_user_question_calls(path)
             if ts is not None and ts > verified_at
-            and not transcript_turns.has_marker_option(inp, RESOLUTION_ASK_MARKER)
-            and transcript_turns.has_marker_in_question_text(inp, RESOLUTION_ASK_MARKER)
+            and not transcript_turns.has_marker_option(inp, marker)
+            and transcript_turns.has_marker_in_question_text(inp, marker)
         ]
         if misplaced_after:
-            return [prefix + f"the {RESOLUTION_ASK_MARKER!r} marker appears in the question "
-                             "text of an ask after verify-final, but it must be in an option "
-                             "label or description — re-ask with the marker placed inside an "
-                             "option; " + RESOLUTION_ASK_RULE_HINT + escape_note], record
-        return [prefix + f"the {RESOLUTION_ASK_MARKER!r} ask predates the latest verify-final — "
-                         "ask the resolution question again now that final verification has passed; "
-                         + RESOLUTION_ASK_RULE_HINT + escape_note], record
+            return [f"the {marker!r} marker appears in the question "
+                    "text of an ask after verify-final, but it must be in an option "
+                    "label or description — re-ask with the marker placed inside an "
+                    "option; " + RESOLUTION_ASK_RULE_HINT + escape_note]
+        return [f"the {marker!r} ask predates the latest verify-final — "
+                "ask the resolution question again now that final verification has passed; "
+                + RESOLUTION_ASK_RULE_HINT + escape_note]
     if not any(after):
-        return [prefix + f"the {RESOLUTION_ASK_MARKER!r} ask after verify-final has not been "
-                         "answered — resolve only after the user answers it" + escape_note], record
-    return [], record
+        return [f"the {marker!r} ask after verify-final has not been "
+                "answered — resolve only after the user answers it" + escape_note]
+    return []
 
 
 def cmd_verify_final(args, *, store: StateStore, runner: Runner | None = None) -> Directive:
@@ -916,6 +984,10 @@ def cmd_verify_final(args, *, store: StateStore, runner: Runner | None = None) -
 
 def cmd_resolve(args, *, store: StateStore, runner: Runner | None = None) -> Directive:
     state = _require(store, args.session)
+    if state.node == Node.CLOSED.value:
+        return Directive(False, state.node, "noop",
+                         "resolve does not run for a closed session: its task ended with the "
+                         "RESOLVED sibling named by `agentctl close-child`")
     # plugin gates fold into resolve (not verify_final) so a plugin can let the
     # session reach RESOLUTION — where its publish-directive fires — yet still
     # block the final resolve until its sub-condition is met.

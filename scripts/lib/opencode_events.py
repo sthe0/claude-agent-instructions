@@ -236,6 +236,13 @@ def child_integration_dir() -> Path:
     return Path(override) if override else integration_dir()
 
 
+def xdg_roots(integration: Path) -> dict[str, str]:
+    """The launcher's directories, also used to locate the store for cost accounting."""
+    base = Path(integration)
+    return {"XDG_CONFIG_HOME": str(base / "config"), "XDG_DATA_HOME": str(base / "data"),
+            "XDG_STATE_HOME": str(base / "xdg-state"), "XDG_CACHE_HOME": str(base / "cache")}
+
+
 def transcripts_dir(directory: Path) -> Path:
     return Path(directory) / "state" / "transcripts"
 

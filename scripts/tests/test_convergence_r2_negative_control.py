@@ -292,6 +292,23 @@ def test_negative_control_runs_in_same_venue_as_positive_check(store):
 
 # --- 5c: a refused control (exit 126/127) is neither a pass nor a fail --------
 
+def test_stopped_negative_controls_never_prove_failure_on_the_intended_input(store):
+    for sid, exit_code, timeout in [("signal", -9, False), ("timeout", 124, True)]:
+        _measurable_session(store, sid, verify_command="check-good", negative_control="check-bad")
+        base = _Runner()
+
+        def run(argv, **kwargs):
+            if argv[:2] == ["bash", "-c"] and "check-bad" in argv[2]:
+                return RunResult(exit_code, "", "", timed_out=timeout)
+            return base(argv, **kwargs)
+
+        d = cli.cmd_record_result(
+            ns(session=sid, status="passed", actual="ran", control=None,
+               observation="pytest printed 12 passed, 0 failed"), store=store, runner=run)
+        assert not d.ok and d.action == "fix_control"
+        assert not store.load(sid).stages[0].outcome.checked_tree_ok
+
+
 def test_negative_control_refused_exit_127_is_fix_control_not_scored(store):
     _measurable_session(store, "t5c", verify_command="verify-cmd", negative_control="typo-cmd")
     runner = _Runner(exit_codes={"typo-cmd": 127})
