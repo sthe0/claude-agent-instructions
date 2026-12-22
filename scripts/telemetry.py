@@ -182,7 +182,7 @@ def _snapshot_sources(args) -> int:
 def _check_reconcile(args) -> int:
     from lib.telemetry import reconcile
     try:
-        code, result = reconcile.check(args.scratch, args.sources)
+        code, result = reconcile.check(args.scratch, args.sources, retention_days=args.retention_days)
     except reconcile.ReconcileInputError as err:
         print(f"check-reconcile: {err}", file=sys.stderr)
         return 2
@@ -393,6 +393,8 @@ def main(argv=None) -> int:
     rec = sub.add_parser("check-reconcile", help="check a scratch import of a snapshot against the live record")
     rec.add_argument("--scratch", required=True, help="the scratch record an import --sources DIR built")
     rec.add_argument("--sources", required=True, help="the snapshot-sources directory it imported")
+    rec.add_argument("--retention-days", type=int, default=None,
+                     help="override the retention window the pruned-row carve-out reads")
     rebuild_cmd = sub.add_parser("rebuild", help="rebuild a corrupt record from the spools and the sources")
     rebuild_cmd.add_argument("--transcripts", action="store_true")
     prune_cmd = sub.add_parser("prune", help="delete the retention-expired rows of every kind past its window")

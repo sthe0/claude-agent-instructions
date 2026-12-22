@@ -287,6 +287,13 @@ SCALE_MEASUREMENT_KEY = "test"
 SCALE_MEASUREMENT_LOSS = "scale_measurement:test"
 SCALE_MEASUREMENT_WINDOW = ("2026-11-01T00:00:00.000000+00:00", "2026-11-01T01:23:20.000000+00:00")
 SCALE_MEASUREMENT_ROWS = 5481
+# A judge runner of another task, run from a fork of this code older than the writer marker, wrote
+# these rows into the live record under source key "judge:method_statement". Like the scale
+# measurement, they are a counted loss pinned to exactly those rows, never a rule for the key.
+FOREIGN_JUDGE_KEY = "judge:method_statement"
+FOREIGN_JUDGE_LOSS = "foreign_judge_residual:judge:method_statement"
+FOREIGN_JUDGE_WINDOW = ("2026-12-08T07:58:10.864006+00:00", "2026-12-14T20:02:39.119172+00:00")
+FOREIGN_JUDGE_ROWS = 333
 
 
 def _foreign_hook_name(source_key: str, layer, mechanism) -> "str | None":
@@ -344,17 +351,31 @@ def _scale_measurement_rows(group: dict, out: dict) -> None:
         out["excused"][SCALE_MEASUREMENT_LOSS] = group["count"]
 
 
+def _foreign_judge_rows(group: dict, out: dict) -> None:
+    """The pinned residual holds only while every row lies in its window, both edges inclusive,
+    and no row is added above the pinned count."""
+    window = tuple(sync.parse_time(t) for t in FOREIGN_JUDGE_WINDOW)
+    rows = tuple(sync.parse_time(group[key]) for key in ("earliest", "latest"))
+    if None in rows or rows[0] < window[0] or rows[1] > window[1]:
+        out["failures"].append(_failure("outside_pinned_window", FOREIGN_JUDGE_KEY, False, group["latest"], False))
+    elif group["count"] > FOREIGN_JUDGE_ROWS:
+        out["failures"].append(_failure("above_pinned_count", FOREIGN_JUDGE_KEY, False, group["latest"], False))
+    else:
+        out["excused"][FOREIGN_JUDGE_LOSS] = group["count"]
+
+
 def classify_unresolved(conn, unresolved: dict, bound=None) -> dict:
     """The live rows of `unresolved` source keys, by class, in this order: a row its writer
     flagged as a test run (the structural `test` field, never the key) is read by _test_run_rows;
     a row of another layer's hook resolves as foreign_hook, named per layer; the pinned scale
-    measurement is its counted loss; every other row fails as unresolved. One scan of the record
-    groups the rows; the test-run rows take a second."""
+    measurement is its counted loss, and the pinned judge rows of another task's runner are
+    theirs; every other row fails as unresolved. One scan of the record groups the rows; the
+    test-run rows take a second."""
     out = {"failures": [], "excused": {}, FOREIGN_HOOK: {}}
     if not unresolved:
         return out
     keys = set(unresolved)
-    test_run_keys, plain, scale = set(), {}, None
+    test_run_keys, plain, scale, foreign = set(), {}, None, None
     for source_key, test, layer, mechanism, marked, count, earliest, latest in conn.execute(
             "SELECT source_key, json_extract(fields, '$.test'), json_extract(fields, '$.layer'), "
             "json_extract(fields, '$.mechanism'), json_extract(fields, '$.writer_marker') IS NOT NULL, "
@@ -375,6 +396,12 @@ def classify_unresolved(conn, unresolved: dict, bound=None) -> dict:
             scale["earliest"] = earliest if scale["earliest"] is None else min(scale["earliest"], earliest)
             scale["latest"] = _later(scale["latest"], latest)
             continue
+        if source_key == FOREIGN_JUDGE_KEY and test is None and layer is None:
+            foreign = foreign or {"count": 0, "earliest": None, "latest": None}
+            foreign["count"] += count
+            foreign["earliest"] = earliest if foreign["earliest"] is None else min(foreign["earliest"], earliest)
+            foreign["latest"] = _later(foreign["latest"], latest)
+            continue
         latest_so_far, marked_any = plain.get(source_key, (None, False))
         plain[source_key] = (_later(latest_so_far, latest), marked_any or bool(marked))
     if test_run_keys:
@@ -383,6 +410,8 @@ def classify_unresolved(conn, unresolved: dict, bound=None) -> dict:
         out["failures"].append(_failure("unresolved", source_key, False, latest, marked_any))
     if scale is not None:
         _scale_measurement_rows(scale, out)
+    if foreign is not None:
+        _foreign_judge_rows(foreign, out)
     return out
 
 

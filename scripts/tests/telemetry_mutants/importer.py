@@ -264,4 +264,8 @@ MUTANTS = [
      "anchor": 'judge_ledger_path=ledgers["judge"],',
      "replacement": "judge_ledger_path=None,",
      "tests": [_FROZEN_LEDGERS]},
+    {"name": "import_skips_wal_truncate_pace", "file": _IMPORTER,
+     "anchor": "        run.last_checkpoint = _clock()\n        store.truncate_wal()",
+     "replacement": "        run.last_checkpoint = _clock()",
+     "tests": [_I + "test_import_truncates_its_wal_on_the_batch_pace"]},
 ]
