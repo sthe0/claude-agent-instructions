@@ -39,10 +39,9 @@ if (( UNINSTALL )); then
   exit 0
 fi
 
-# The unit's PATH is ordered by priority: the interpreter's directory first, so the cycle runs
-# under the same python3 (and its site-packages) this shell resolves, then the other tools, then
-# the usual fallbacks -- each directory once. ExecStart names that interpreter outright, so the
-# one binary that matters never depends on PATH order.
+# An optional Claude-only selector precedes the tool paths. Put this shell's Python directory
+# first among the tools, then the other tools and the usual fallbacks, each directory once.
+# ExecStart also pins the absolute interpreter path.
 path_dirs=()
 add_dir() {
   local d
@@ -50,6 +49,9 @@ add_dir() {
   path_dirs+=("$1")
 }
 PYTHON3=""
+if [[ -f "$ENV_DIR/launcher" ]]; then
+  add_dir "$HOME/claude-agent-instructions/scripts/mandate_cycle/launcher"
+fi
 for bin in python3 gh git claude; do
   p="$(command -v "$bin" 2>/dev/null || true)"
   if [[ -n "$p" && "$p" == /* ]]; then

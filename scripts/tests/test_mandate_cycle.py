@@ -390,6 +390,7 @@ def test_dry_run_lists_what_would_happen_and_writes_nothing(env):
     assert report["gate"] == {"may_start": True, "reasons": []}
     assert report["mandate"]["synthetic"] is False
     assert report["would_take"] == [2, 1]
+    assert report["plan_check"] == {"checked": [2, 1], "problems": []}
     assert report["would_triage"] == [3]
     by_issue = {c["issue"]: c for c in report["candidates"]}
     assert by_issue[1]["eligible"] and by_issue[1]["auto_ok_source"] == "user"
@@ -407,7 +408,69 @@ def test_dry_run_issues_only_read_commands(env):
     env.main("run", "--dry-run", "--json")
     assert {tuple(c[:3]) for c in env.world.calls} <= {
         ("gh", "repo", "view"), ("gh", "issue", "list"), ("gh", "pr", "list"),
+        ("git", "rev-parse", "origin/main"),
     }
+
+
+@pytest.mark.parametrize("damage", ["unmarked", "malformed"])
+def test_plan_check_catches_a_bad_second_plan_before_any_suite_or_spawn(env, monkeypatch, damage):
+    env.grant()
+    eligible(env, 1)
+    eligible(env, 2)
+    env.plugin()
+    monkeypatch.setenv("AGENTCTL_CONDITIONS_SECURING", "1")
+    render = rules.item_norm_toml
+
+    def broken(**kwargs):
+        text = render(**kwargs)
+        if kwargs["issue"] != 2:
+            return text
+        if damage == "malformed":
+            return "broken ["
+        return text.replace("[probe:", "[lost:")
+
+    monkeypatch.setattr(rules, "item_norm_toml", broken)
+    before = mandate_files()
+    rc, out = env.main("run", "--dry-run", "--json")
+    report = json.loads(out)
+    assert rc == 0 and report["gate"]["may_start"]
+    assert report["would_take"] == [] and report["plan_check"]["checked"] == [1, 2]
+    [problem] = report["plan_check"]["problems"]
+    assert "#2" in problem
+    if damage == "unmarked":
+        assert "not secured" in problem
+    assert mandate_files() == before and not store.load_mandate(ID).breaker_open
+
+    assert env.cycle() == driver.EXIT_ERROR
+    assert not env.world.calls_with("git", "worktree", "add")
+    assert not env.world.calls_with("bash", "scripts/cap-run.sh")
+    assert not env.spawner.calls and not env.judge.prompts and not item_rows()
+    assert not events("item-taken")
+    assert store.load_mandate(ID).breaker_open
+    assert events("plan-check-failed")[0]["detail"]["problems"] == [problem]
+    key = only_cycle_id()
+    row = store.read_cycle_records(ID)[key]
+    assert row["status"] == "plan-rejected" and not row["taken"]
+    assert problem in (store.mandate_dir(ID) / "digests" / f"{key}.md").read_text()
+
+
+def test_checked_plans_and_baseline_share_one_revision_even_when_origin_moves(env, monkeypatch):
+    env.grant()
+    eligible(env, 1)
+    eligible(env, 2)
+    before = env.world.run
+
+    def drift(argv, **kwargs):
+        if argv[:3] == ["git", "worktree", "add"]:
+            env.world.base = "a" * 40
+        return before(argv, **kwargs)
+
+    monkeypatch.setattr(env.world, "run", drift)
+    assert env.cycle() == 0
+    adds = env.world.calls_with("git", "worktree", "add")
+    assert [a[-1] for a in adds] == [BASE_SHA] * 3
+    assert len(env.world.calls_with("git", "rev-parse", "origin/main")) == 1
+    assert [i["outcome"] for i in item_rows()] == ["pr-opened"] * 2
 
 
 def test_dry_run_without_a_mandate_is_synthetic_and_would_take_nothing(env):
@@ -469,6 +532,20 @@ def test_a_refused_start_sends_a_notice_through_the_digest_notifier(env):
     assert notice["detail"]["unblock"] == ["paused: agentctl mandate-resume --by <you>"]
     assert list(store.read_cycle_records(ID).values())[0]["notice"] == "sent"
     assert list((store.mandate_dir(ID) / "notices").glob("*.md"))
+
+
+def test_a_repeated_refusal_reports_the_streak_and_cause_without_running_any_item(env):
+    sent = paused_with_a_chat_notifier(env)
+    store.open_breaker(ID, "item plan rejected for #1", now=env.clock())
+    store.append_cycle_row(ID, {"cycle_id": "prior", "status": "ok", "taken": [1],
+                                "ended_at": "2026-01-01T04:30:00Z"})
+    assert env.cycle() == 0
+    env.clock.advance(days=1)
+    assert env.cycle() == 0
+    text = sent.read_text()
+    assert "Consecutive refused starts: 2" in text
+    assert "2026-01-01T04:30:00Z" in text and "item plan rejected for #1" in text
+    assert not env.world.calls and not env.spawner.calls
 
 
 def test_a_second_refusal_the_same_day_is_suppressed(env):
@@ -1077,6 +1154,76 @@ def test_a_failure_that_passes_on_its_single_rerun_does_not_fail_the_item(env):
     env.world.suites["rerun.xml"] = (["t2"], [])
     env.cycle()
     assert item_rows()[0]["outcome"] == "pr-opened"
+
+
+def test_baseline_timeout_reports_the_bound_and_never_uses_partial_xml(env, monkeypatch):
+    env.grant(cycle_minutes_cap=15, item_minutes_cap=10)
+    eligible(env)
+    before = env.world.run
+
+    def timeout_after_xml(argv, **kwargs):
+        result = before(argv, **kwargs)
+        if argv[:2] == ["bash", "scripts/cap-run.sh"]:
+            # A timeout can leave parseable but incomplete results.
+            assert 0 < int(argv[argv.index("--timeout") + 1]) <= 900
+            return RunResult(124)
+        return result
+
+    monkeypatch.setattr(env.world, "run", timeout_after_xml)
+    assert env.cycle() == 0
+    assert not item_rows() and not env.spawner.calls
+    [red] = events("baseline-red")
+    assert not red["detail"]["ran"] and "timed out" in red["detail"]["problem"]
+    text = (store.mandate_dir(ID) / "digests" / f"{only_cycle_id()}.md").read_text()
+    assert "timed out" in text and "900s" in text
+
+
+def test_baseline_and_item_use_the_configured_full_suite_timeout(env, monkeypatch):
+    from lib import suite_gate
+    env.grant()
+    eligible(env)
+    monkeypatch.setattr(suite_gate, "configured_timeout_s", lambda: 5001)
+    assert env.cycle() == 0
+    commands = env.world.calls_with("bash", "scripts/cap-run.sh")
+    assert len(commands) >= 2
+    assert {a[a.index("--timeout") + 1] for a in commands} == {"5001"}
+
+
+def test_no_report_cannot_reuse_a_previous_items_xml(tmp_path):
+    old = tmp_path / "item.xml"
+    old.write_text(junit(["prior"]))
+    result = driver.suite_run(lambda *args, **kwargs: ok(), driver.DEFAULT_SUITE, tmp_path, old, 60)
+    assert not result.ran and not result.passed
+    assert "report" in result.problem
+
+
+@pytest.mark.parametrize("code", [-1, 2, 124, 137])
+def test_an_interrupted_suite_discards_even_a_readable_report(tmp_path, code):
+    report = tmp_path / "item.xml"
+
+    def interrupted(*args, **kwargs):
+        report.write_text(junit(["prior"]))
+        return RunResult(code)
+
+    result = driver.suite_run(interrupted, driver.DEFAULT_SUITE, tmp_path, report, 60)
+    assert result.problem and not result.ran and not result.passed
+    assert not report.exists()
+
+
+def test_a_timed_out_item_cannot_pass_by_rerunning_part_of_the_suite(env, monkeypatch):
+    env.grant()
+    before = env.world.run
+
+    def timeout_after_xml(argv, **kwargs):
+        result = before(argv, **kwargs)
+        if argv[:2] == ["bash", "scripts/cap-run.sh"]:
+            return RunResult(124)
+        return result
+
+    monkeypatch.setattr(env.world, "run", timeout_after_xml)
+    verdict = judge(env)
+    assert not verdict.green and "timed out" in verdict.evidence()
+    assert len(env.world.calls_with("bash", "scripts/cap-run.sh")) == 1
 
 
 def test_a_red_baseline_takes_nothing_still_triages_and_opens_no_breaker(env):
@@ -2170,6 +2317,44 @@ def test_write_env_writes_only_the_env_file(box):
     assert systemctl_calls(box) == []
 
 
+def test_the_service_can_choose_a_local_claude_launcher_without_changing_the_call(box):
+    home = box["home"]
+    config = home / ".config" / "agent-debt-cycle"
+    selector = config / "launcher"
+    local = home / ".local" / "bin"
+    local.mkdir(parents=True)
+    (home / "claude-agent-instructions").symlink_to(INSTALLER.parents[1])
+    assert install(box, "--write-env").returncode == 0
+    ordinary = (config / "env").read_text()
+    assert "mandate_cycle/launcher" not in ordinary
+    for name in ("claude", "claude-special"):
+        binary = local / name
+        binary.write_text('#!/bin/bash\nprintf "%s\\n" "${0##*/}" "$CLAUDE_CONFIG_DIR" "$@"\ncommand -v claude\n')
+        binary.chmod(0o700)
+    selector.write_text("claude-special\n")
+    assert install(box, "--write-env").returncode == 0
+    env = dict(line.split("=", 1) for line in (config / "env").read_text().splitlines())
+    env.update(HOME=str(home), CLAUDE_CONFIG_DIR="/isolated/judge")
+    assert shutil.which("claude", path=env["PATH"]) == str(home / "claude-agent-instructions/scripts/mandate_cycle/launcher/claude")
+    args = ["-p", "--settings", "one file", "--max-budget-usd", "15", "--model", "sonnet"]
+
+    def call():
+        return subprocess.run(["claude", *args], env=env, text=True, capture_output=True, timeout=5)
+
+    for name in ("claude-special", "claude"):
+        selector.write_text(name + "\n")
+        result = call()
+        assert result.returncode == 0, result.stderr
+        *actual, resolved = result.stdout.splitlines()
+        assert actual == [name, "/isolated/judge", *args]
+        assert "mandate_cycle/launcher" not in resolved
+    for invalid in ("", "claude-absent", "claude-special\nclaude", "claude;exit 0", "claude-../bad", "sh"):
+        selector.write_text(invalid)
+        result = call()
+        assert result.returncode != 0 and not result.stdout
+    assert systemctl_calls(box) == []
+
+
 def test_uninstall_disables_the_timer_and_removes_both_units(box):
     assert install(box).returncode == 0
     box["log"].unlink()
@@ -2612,6 +2797,25 @@ def test_a_parent_session_open_failure_is_a_spawn_error_and_opens_the_breaker(en
     mandate = store.load_mandate(ID)
     assert mandate.breaker_open and mandate.breaker_reason == "failed:spawn-error on #1"
     assert env.world.engine_verbs() == OPEN_VERBS[:5]
+
+
+def test_engine_plan_problems_survive_the_generic_refusal_in_the_item_and_digest(env, monkeypatch):
+    env.grant()
+    eligible(env)
+    original = env.world.engine
+
+    def reject(verb, flags):
+        if verb == "submit-plan":
+            return RunResult(1, json.dumps({"ok": False, "detail": "plan failed verification",
+                                            "data": {"problems": ["stage 1 missing a condition"]}}))
+        return original(verb, flags)
+
+    monkeypatch.setattr(env.world, "engine", reject)
+    env.cycle()
+    row = only_row(outcome="failed", failure_kind="spawn-error")
+    assert "stage 1 missing a condition" in row["detail"]
+    digest = store.mandate_dir(ID) / "digests" / f"{only_cycle_id()}.md"
+    assert "stage 1 missing a condition" in digest.read_text()
 
 
 def test_an_approve_refusal_after_the_gate_closed_ends_as_a_limit_without_the_breaker(env):

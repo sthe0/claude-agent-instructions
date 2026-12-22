@@ -9,7 +9,7 @@ an item overran, whether a diff touches the constitution) is a pure function in
 `agentctl.mandate`; persistence is `agentctl.mandate_store`. This module only sequences them.
 
 What a cycle does, in order, under the cycle lock:
-  gate -> reap leftovers of a killed cycle -> fetch -> baseline suite on origin/main ->
+  gate -> reap leftovers of a killed cycle -> fetch -> check item plans -> baseline suite on origin/main ->
   take up to max_items eligible issues (fix) -> triage unlabelled issues with what budget is
   left -> deliver the digest -> record.
 
@@ -39,7 +39,7 @@ from xml.sax.saxutils import escape as xml_escape
 from agentctl import cost, dispatch, grants, inline_class, inline_git, mandate as rules, mandate_store as store, norm_handoff
 from agentctl.config import Thresholds
 from agentctl.dispatch import RunResult
-from lib import config_root, host_llm, judge_ledger, transcript_cost
+from lib import config_root, host_llm, judge_ledger, suite_gate, transcript_cost
 from lib.runtime_models import HOST_CLAUDE, model_for
 from session_scope import registry as scopes
 
@@ -62,7 +62,7 @@ JUDGE_FLAT_CHARGE_USD = 0.5
 JUDGE_TIMEOUT_S = 300
 MANDATE_JUDGE = "mandate_cycle_judge"
 GH_LIST_LIMIT = 500
-SUITE_TIMEOUT_S = 3600
+GATE_SCRIPT_TIMEOUT_S = 3600
 REAP_TIMEOUT_S = 30
 HEARTBEAT_S = 60.0
 SUMMARY_CHARS = 3000
@@ -362,6 +362,7 @@ class SuiteResult:
     passed: frozenset = frozenset()
     seen: frozenset = frozenset()
     ran: bool = False
+    problem: str = ""
 
 
 def read_junit(path: Path, worktree: "Path | None" = None) -> SuiteResult:
@@ -595,6 +596,12 @@ class ParentSessionError(DriverError):
         self.verb = verb
 
 
+class ItemPlan(NamedTuple):
+    """The exact text checked before the baseline, and its inputs for engine approval."""
+    text: str
+    inputs: dict
+
+
 class SpawnWindow(NamedTuple):
     """Where a spawn begins: the cost ledger's length and the clock, which bound the ledger rows and
     transcripts that belong to it."""
@@ -671,13 +678,21 @@ def suite_run(sh, suite, worktree: Path, junit: Path, timeout_s: int, files=None
     argv = ["bash", "scripts/cap-run.sh", "--timeout", str(timeout_s), "--", *suite[:-1], *targets,
             f"--junitxml={junit}"]
     junit.parent.mkdir(parents=True, exist_ok=True)
-    sh(argv, cwd=worktree, timeout=timeout_s + 120)
-    return read_junit(junit, worktree)
+    # check-item can revisit a directory. Only a completed invocation owns a usable report.
+    junit.unlink(missing_ok=True)
+    done = sh(argv, cwd=worktree, timeout=timeout_s + 120)
+    if done.returncode not in (0, 1):  # pytest 1 is a completed run with test failures.
+        junit.unlink(missing_ok=True)
+        if done.returncode in (124, -1):
+            return SuiteResult(problem=f"pytest timed out after {timeout_s}s")
+        return SuiteResult(problem=f"pytest did not finish (exit {done.returncode})")
+    result = read_junit(junit, worktree)
+    return result if result.ran else SuiteResult(problem="missing or unreadable JUnit report")
 
 
 def gates_run(sh, worktree: Path) -> "dict[str, int]":
     return {
-        script: sh([sys.executable, script], cwd=worktree, timeout=SUITE_TIMEOUT_S).returncode
+        script: sh([sys.executable, script], cwd=worktree, timeout=GATE_SCRIPT_TIMEOUT_S).returncode
         for script in GATE_SCRIPTS
     }
 
@@ -786,8 +801,13 @@ def judge_item(
     if not baseline.ran or not isinstance(baseline_gates, dict):
         verdict.failures.append(("baseline", f"missing {BASELINE_XML if not baseline.ran else BASELINE_GATES}"))
         return verdict
+    started = time.monotonic()
     result = suite_run(sh, suite, worktree, item_dir / "item.xml", timeout_s)
     verdict.ran_suite = True
+    if result.problem:
+        verdict.failures.append(("tests", result.problem))
+        return verdict
+    timeout_s = max(1, timeout_s - int(time.monotonic() - started))
     failing, excused = rules.split_failures(
         baseline.passed, baseline.seen, result.passed, result.seen, rules.diff_path_groups(verdict.diff_lines),
     )
@@ -796,6 +816,9 @@ def judge_item(
     if failing:
         rerun = suite_run(sh, suite, worktree, item_dir / "rerun.xml", timeout_s, files=rerun_targets(failing, worktree))
         green = rules.passes_after_rerun(baseline.passed, result.passed, rerun.passed, excused)
+        if rerun.problem:
+            verdict.failures.append(("tests", rerun.problem))
+            return verdict
     verdict.gate_codes = gates_run(sh, worktree)
     verdict.regressed_gates = [
         g for g, code in verdict.gate_codes.items() if code != 0 and baseline_gates.get(g, 1) == 0
@@ -828,7 +851,7 @@ def check_item(item_dir: str, head: "str | None") -> int:
     verdict = judge_item(
         real_run, inputs, mandate=mandate, item_dir=directory,
         baseline_dir=store.cycle_dir(mandate.id, inputs["cycle_id"]), suite=DEFAULT_SUITE,
-        timeout_s=SUITE_TIMEOUT_S, basis=lambda: child_basis_of(parent, real_child_state), head=head,
+        timeout_s=suite_gate.configured_timeout_s(), basis=lambda: child_basis_of(parent, real_child_state), head=head,
     )
     if verdict.green:
         print("check-item: green")
@@ -870,6 +893,8 @@ class Cycle:
         self.skipped: "list[dict]" = []
         self.limits: "list[dict]" = []
         self.open_prs: "list[dict]" = []
+        self.plan_problems: list[str] = []
+        self.baseline_problem = ""
         self.baseline_gates: "dict[str, int]" = {}
         self._beat: "Heartbeat | None" = None
         self._child: "str | None" = None
@@ -1032,18 +1057,52 @@ class Cycle:
             return []
         return sorted(remote - {pr.get("headRefName") for pr in prs})
 
-    def baseline(self) -> "tuple[SuiteResult, dict[str, int]]":
+    def prepare_plans(self, mandate, numbers, board) -> dict[int, ItemPlan]:
+        """Check each selected plan in memory. The engine still runs all its own checks."""
+        from agentctl import config, plan, submission
+
+        if not numbers:
+            return {}
+        base = self.git_out(self.cfg.repo, ["git", "rev-parse", f"{REMOTE}/{TRUNK}"]).strip()
+        securing = config.conditions_securing_enabled()
+        plans = {}
+        for number in numbers:
+            raw = board[number]
+            args = {
+                "issue": number, "cycle_id": self.id, "base_sha": base, "bound": self.bound,
+                "title": neutralize_marker(str(raw.get("title") or "")),
+                "body": neutralize_marker(str(raw.get("body") or "")),
+                "worktree": str(self.cfg.temp_root / f"{self.id}-{number}"), "repo": str(self.cfg.repo),
+                "item_dir": str(store.cycle_dir(self.mid, self.id) / "items" / str(number)),
+            }
+            text = rules.item_norm_toml(mandate=mandate, **args)
+            try:
+                doc = plan.parse_plan(tomllib.loads(text), strict=True)
+                problems = submission.submission_violations(
+                    doc, session_weight_class="substantive", conditions_securing_required=securing,
+                )
+            except (tomllib.TOMLDecodeError, plan.PlanError) as exc:
+                problems = [str(exc)]
+            if problems:
+                self.plan_problems.append(f"#{number} " + " ".join(problems[0].split())[:REASON_CHARS])
+            else:
+                plans[number] = ItemPlan(text, {**args, "mandate_id": mandate.id})
+        return plans
+
+    def baseline(self, base: str) -> "tuple[SuiteResult, dict[str, int]]":
         """The suite and gate scripts on origin/main, stored in the cycle directory: check-item reads
         them there."""
         worktree = self.cfg.temp_root / f"{self.id}-baseline"
-        add = self.sh(["git", "worktree", "add", "--detach", str(worktree), f"{REMOTE}/{TRUNK}"], cwd=self.cfg.repo)
+        add = self.sh(["git", "worktree", "add", "--detach", str(worktree), base], cwd=self.cfg.repo)
         if add.returncode != 0:
             raise DriverError(f"baseline worktree: {tail(add.stderr)}")
         try:
             cycle_dir = store.cycle_dir(self.mid, self.id)
             cycle_dir.mkdir(parents=True, exist_ok=True)
-            timeout = min(SUITE_TIMEOUT_S, max(60, int(self._remaining_seconds(None))))
+            timeout = min(suite_gate.configured_timeout_s(), max(1, int(self._remaining_seconds(None))))
             suite = suite_run(self.sh, self.cfg.suite, worktree, cycle_dir / BASELINE_XML, timeout)
+            if suite.problem:
+                return suite, {}
             stored = cycle_dir / BASELINE_XML
             if stored.is_file():
                 roots = (str(worktree), os.path.realpath(worktree))
@@ -1267,15 +1326,16 @@ class Cycle:
             "rounds": 0, "asks": [], "salvage_patch": None, "diff_files": [],
         }
 
-    def take_item(self, mandate, number: int, raw: dict) -> dict:
+    def take_item(self, mandate, prepared: ItemPlan) -> dict:
+        number = prepared.inputs["issue"]
         started = self.now()
         branch = branch_for(number, started)
-        item_dir = store.cycle_dir(self.mid, self.id) / "items" / str(number)
-        worktree = self.cfg.temp_root / f"{self.id}-{number}"
+        item_dir = Path(prepared.inputs["item_dir"])
+        worktree = Path(prepared.inputs["worktree"])
         row = self.new_row(number, branch)
         self._child, self._nested_charged, self._item_base = None, set(), None
         try:
-            self._work_item(row, mandate, number, raw, branch, item_dir, worktree, started)
+            self._work_item(row, mandate, prepared, branch, item_dir, worktree, started)
         except DriverError as exc:
             row.update(outcome="failed", failure_kind=KIND_INFRA, detail=str(exc))
         finally:
@@ -1301,7 +1361,7 @@ class Cycle:
             out = None
         if done.returncode != 0 or not isinstance(out, dict) or out.get("ok") is not True:
             data = out.get("data") if isinstance(out, dict) else None
-            blockers = (data or {}).get("blockers") if isinstance(data, dict) else None
+            blockers = (data.get("blockers") or data.get("problems")) if isinstance(data, dict) else None
             said = out.get("detail") if isinstance(out, dict) else None
             detail = "; ".join(str(b) for b in blockers or []) or str(said or tail(done.stderr or done.stdout, REASON_CHARS))
             raise ParentSessionError(verb, detail)
@@ -1358,7 +1418,7 @@ class Cycle:
         return judge_item(
             self.sh, run.inputs, mandate=run.mandate, item_dir=run.item_dir,
             baseline_dir=store.cycle_dir(self.mid, self.id), suite=self.cfg.suite,
-            timeout_s=min(SUITE_TIMEOUT_S, max(60, int(self._remaining_seconds(run.started, run.mandate)))),
+            timeout_s=min(suite_gate.configured_timeout_s(), max(1, int(self._remaining_seconds(run.started, run.mandate)))),
             basis=lambda: child_basis_of(run.parent, self.seams.child_state),
         )
 
@@ -1554,9 +1614,10 @@ class Cycle:
             return f"The change does not address the issue. The issue asks: {asks or '(not stated)'}\n{tail(reply, REASON_CHARS)}"
         return tail(reply, REASON_CHARS) or "the review did not accept"
 
-    def _work_item(self, row, mandate, number, raw, branch, item_dir, worktree, started) -> None:
-        title, body = neutralize_marker(str(raw.get("title") or "")), neutralize_marker(str(raw.get("body") or ""))
-        base = self.git_out(self.cfg.repo, ["git", "rev-parse", f"{REMOTE}/{TRUNK}"]).strip()
+    def _work_item(self, row, mandate, prepared, branch, item_dir, worktree, started) -> None:
+        norm_text, inputs = prepared
+        number, base = inputs["issue"], inputs["base_sha"]
+        title, body = inputs["title"], inputs["body"]
         add = self.sh(["git", "worktree", "add", "-b", branch, str(worktree), base], cwd=self.cfg.repo)
         if add.returncode != 0:
             raise DriverError(f"worktree add: {tail(add.stderr)}")
@@ -1564,13 +1625,8 @@ class Cycle:
         parent = parent_session_id(self.id, number)
         self.register_scope(parent, worktree)
         item_dir.mkdir(parents=True, exist_ok=True)
-        norm_args = {
-            "issue": number, "title": title, "body": body, "cycle_id": self.id, "base_sha": base,
-            "bound": self.bound, "worktree": str(worktree), "repo": str(self.cfg.repo), "item_dir": str(item_dir),
-        }
-        norm, norm_text = item_dir / NORM_FILE, rules.item_norm_toml(mandate=mandate, **norm_args)
+        norm = item_dir / NORM_FILE
         norm.write_text(norm_text, encoding="utf-8")
-        inputs = {**norm_args, "mandate_id": mandate.id}
         (item_dir / INPUTS_FILE).write_text(json.dumps(inputs), encoding="utf-8")
         self.event("item-taken", {"cycle_id": self.id, "issue": number, "item_dir": str(item_dir), "worktree": str(worktree)})
         run = ItemRun(row, mandate, number, title, body, branch, item_dir, worktree, started, base, parent, inputs)
@@ -1726,6 +1782,8 @@ class Cycle:
             if row.get("marker") == EXCEEDS_MARKER:
                 kind = f" ({EXCEEDS_MARKER})"
             items.append(f"- #{row['issue']}: {row['outcome']}{kind}{link} -- ${row.get('cost_usd') or 0:.2f}")
+            if (row.get("detail") or "").startswith("engine submit-plan:"):
+                items.append("  " + " ".join(row["detail"].split())[:REASON_CHARS])
             if row.get("excused_count"):
                 ids = ", ".join(row.get("excused_tests") or [])
                 more = row["excused_count"] - len(row.get("excused_tests") or [])
@@ -1765,6 +1823,11 @@ class Cycle:
             f"mandate `{self.mid}` -- status **{status}** -- spend 24h ${spend.day_usd:.2f}, 7d ${spend.week_usd:.2f}",
             f"Mandate expires {mandate.expires_at}. Kill switch: `agentctl mandate-stop`.",
         ]
+        if self.baseline_problem:
+            lines.append(f"Baseline failed: {self.baseline_problem}. No item was taken.")
+        if self.plan_problems:
+            lines.append("Plan check failed before the baseline. No item was taken.")
+            lines.extend(f"- {p}" for p in self.plan_problems)
         left = rules.parse_ts(mandate.expires_at, strict=True) - self.now()
         if left <= timedelta(days=rules.EXPIRY_WARN_DAYS):
             lines.append(
@@ -1820,22 +1883,25 @@ def dry_run(cfg: Config, seams: Seams) -> dict:
     synthetic = mandate is None
     shown = mandate or synthetic_mandate(now)
     gate = rules.gate(mandate, now, store.spend_now(cfg.mandate_id, now) if not synthetic else rules.SpendWindows())
-    owner, _raw, issues, pr_refs = cycle.load_board()
+    owner, raw, issues, pr_refs = cycle.load_board()
     candidates = cycle.evaluate(shown, owner, issues, pr_refs)
     domain = [c for c in candidates if set(c.labels) & set(rules.DOMAIN_LABELS)]
     take = rules.select_take(candidates, max_items=shown.max_items, rank=rank_from_board(cfg.board_path))
+    cycle.prepare_plans(shown, take, raw)
     return {
         "mandate": {
             "id": shown.id, "synthetic": synthetic, "max_items": shown.max_items,
             "veto_window_hours": shown.veto_window_hours, "expires_at": shown.expires_at,
         },
         "gate": {"may_start": gate.may_start, "reasons": list(gate.reasons)},
+        "activity": rules.cycle_activity(list(store.read_cycle_records(cfg.mandate_id).values())),
+        "plan_check": {"checked": take, "problems": cycle.plan_problems},
         "candidates": [
             {"issue": c.issue, "labels": list(c.labels), "eligible": c.eligible, "reason": c.reason,
              "auto_ok_source": c.auto_ok_source}
             for c in domain
         ],
-        "would_take": take if gate.may_start else [],
+        "would_take": take if gate.may_start and not cycle.plan_problems else [],
         "would_triage": [i["number"] for i in rules.triage_candidates(issues, owner=owner, labels_cfg=shown.labels)],
     }
 
@@ -1918,12 +1984,18 @@ def _notify_refusal(cycle: Cycle, gate, mandate) -> None:
     if not rules.refusal_notice_due(reasons, events, now):
         store.append_cycle_row(mid, {"cycle_id": cycle.id, "notice": "suppressed"}, now=now)
         return
-    since = rules.blocked_since(list(store.read_cycle_records(mid).values()), events, reasons)
+    records = list(store.read_cycle_records(mid).values())
+    since = rules.blocked_since(records, events, reasons)
+    activity = rules.cycle_activity(records)
+    cause = mandate.breaker_reason if mandate and mandate.breaker_open else None
     unblock = rules.unblock_commands(reasons, mandate, now, _budget_clears_at(cycle, mandate, reasons))
     text = "\n".join([
         f"# Background debt cycle {cycle.id}: start refused",
         f"mandate `{mid}` -- reasons: {', '.join(reasons)}",
         f"Blocked since {rules.format_ts(since) if since else 'unknown'}.",
+        f"Consecutive refused starts: {activity['consecutive_refusals']}.",
+        f"Last cycle to take an item ended at {activity['last_item_cycle_end'] or 'unknown'}.",
+        *([f"Breaker reason: {cause}"] if cause else []),
         *[f"- {line}" for line in unblock],
     ]) + "\n"
     delivery = notifiers.deliver(
@@ -1951,9 +2023,15 @@ def _cycle_body(cycle: Cycle, mandate) -> str:
     take = rules.select_take(candidates, max_items=mandate.max_items, rank=rank_from_board(cfg.board_path))
     status = "ok"
     if take:
-        baseline, _ = cycle.baseline()
+        plans = cycle.prepare_plans(mandate, take, raw_by_number)
+        if cycle.plan_problems:
+            cycle.event("plan-check-failed", {"cycle_id": cycle.id, "problems": cycle.plan_problems})
+            cycle.trip("plan check failed before baseline: " + cycle.plan_problems[0])
+            return "plan-rejected"
+        baseline, _ = cycle.baseline(plans[take[0]].inputs["base_sha"])
         if not baseline.passed:
-            cycle.event("baseline-red", {"ran": baseline.ran})
+            cycle.baseline_problem = baseline.problem or "no passing test in the JUnit report"
+            cycle.event("baseline-red", {"ran": baseline.ran, "problem": cycle.baseline_problem})
             status, take = "baseline-red", []
     for number in take:
         gate, mandate = cycle.current_gate()
@@ -1961,7 +2039,7 @@ def _cycle_body(cycle: Cycle, mandate) -> str:
             cycle.note_limit(gate.reasons, "item", number)
             cycle.record_item({**cycle.new_row(number, None), "outcome": "limit", "reasons": list(gate.reasons)})
             break
-        row = cycle.take_item(mandate, number, raw_by_number[number])
+        row = cycle.take_item(mandate, plans[number])
         cycle.record_item(row)
         if row.get("outcome") == "limit" and row.get("reasons") == [rules.ACCOUNT_LIMIT_REASON]:
             status = STATUS_ACCOUNT_LIMIT

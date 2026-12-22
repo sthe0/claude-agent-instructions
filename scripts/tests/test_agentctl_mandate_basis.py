@@ -146,7 +146,7 @@ def world(tmp_path, monkeypatch):
 LIVE_ARMED_KNOBS = (
     "AGENTCTL_PREMISE", "AGENTCTL_CODE_REVIEW",
     "AGENTCTL_STAGE_REVIEW", "AGENTCTL_ACCEPTANCE", "AGENTCTL_LANDING_GATE", "AGENTCTL_RESOLUTION_ASK_GATE",
-    "AGENTCTL_WORKSPACE_CLEANUP",
+    "AGENTCTL_WORKSPACE_CLEANUP", "AGENTCTL_CONDITIONS_SECURING",
 )
 
 
@@ -406,12 +406,15 @@ def test_the_driver_records_the_issue_as_the_order_covered_by_the_item_stage(eng
     assert elements[0]["element"] == f"Core issue #{ISSUE} is resolved" and elements[0]["stage"] == driver.STAGE_INDEX, elements
 
 
-def test_the_driver_parent_session_reaches_stage_one_executing_with_live_gate_arming(engine_world):
+def test_the_driver_parent_session_reaches_stage_one_executing_with_live_gate_arming(engine_world, monkeypatch):
+    # Keep this contract exercised even in a checkout with the securing switch off.
+    monkeypatch.setenv("AGENTCTL_CONDITIONS_SECURING", "1")
     world = engine_world
     cycle = driver.Cycle(driver.Config(mandate_id=MANDATE_ID, repo=Path(world.repo)), driver.Seams(), CYCLE_ID, write=False)
     session = cycle.open_parent_session(ISSUE, world.item_dir / "norm.toml", world.worktree)
     state = world.parent(session)
     assert state.node == "EXECUTING" and state.current_stage == driver.STAGE_INDEX, state.node
+    assert state.conditions_securing_required is True
     assert "premise" in state.plugins, state.plugins
     approvals = [h for h in state.history if h.get("event") == "approve"]
     assert approvals and approvals[-1].get("by") == APPROVER and approvals[-1].get("basis") == "mandate", approvals

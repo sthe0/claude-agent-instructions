@@ -38,7 +38,7 @@ An issue whose latest attempt failed item-locally is not taken again: its candid
 
 1. **Gate.** Expired, paused, breaker open, daily or weekly budget spent, or cycle wall-clock exhausted: the cycle logs a `limit` event with the reasons and exits `0`, with no digest. A second cycle while the lock is held exits `3` and records nothing.
 2. **Reap.** Dead mandate scope records, worktrees under the temp root and local `mandate/*` branches nobody has checked out are removed. Remote `mandate/*` branches with no PR are *reported* in the digest, never deleted.
-3. **Baseline.** The test suite and the two gate scripts run once on `origin/main`. A red baseline takes no item (the cycle still triages) and does not open the breaker.
+3. **Plan check and baseline.** The driver validates every selected plan with the configured submission rules before running tests. A rejected template opens the breaker with status `plan-rejected`. The driver reuses the checked plans and the same base revision for the baseline and items. Each plan still goes through engine submission. A red baseline takes no item, still allows triage and leaves the breaker closed. Full pytest runs use `suite-gate-timeout-s` within the remaining cycle and item time. Interrupted runs and missing reports cannot count as completed tests. The digest includes the reason when a baseline fails.
 4. **Fix, oldest eligible first** (the planning board's rank, when one exists). Each item runs as an *ordinary task* of the engine (see "An item is an ordinary task" below): worktree and branch, a parent engine session, a `linked` developer child, then one judgement, `mandate-cycle.py check-item --item-dir <dir>`. When it is green, the driver pushes the exact commit that passed (by sha, to the `mandate/<issue>-<date>` branch; a worktree that moved since fails the item as `state-tampered`), runs `gh pr create --base main` and comments on the issue linking the PR. The gate is re-evaluated before the next item.
 5. **Triage.** Unlabelled owner-authored domain issues are judged in batches of ten, oldest first. A verdict is logged as a label row *before* `gh issue edit` applies it, and a short comment explains it and how to veto. Nothing is posted unless the org-neutral check of the comment is clean.
 6. **Digest.** The items with outcomes, cost and PR links; the labels the cycle applied; what was triaged and how to veto it (`no-auto`); triage comments the org-neutral check held back; limits hit (daily, weekly, cycle minutes); overruns; open mandate pull requests; remote `mandate/*` branches with no PR; issues declined, each with its reason; issues not retried because they failed before; the mandate's expiry date, the breaker state and reason, and the kill switch `agentctl mandate-stop`. A cycle the gate refuses at the start writes no digest. It goes through the notifier and a copy is always written to `digests/<cycle_id>.md`. When the mandate expires within 3 days, the digest opens with an expiry warning and the `mandate-extend` command.
@@ -112,7 +112,9 @@ python3 scripts/mandate-cycle.py notify-test --json   # {"ok": ..., "notifier": 
 python3 scripts/mandate-cycle.py run --dry-run --json
 ```
 
-Reads the forge and the board and prints the gate, every domain issue with its eligibility and reason, and what a cycle would take and triage. It spawns nothing, runs no test, creates no label and writes nothing (with no mandate it evaluates a synthetic one, and `would_take` is empty because the gate says `no-mandate`).
+Reads the forge and the board and prints the gate, every domain issue with its eligibility and reason, and what a cycle would take and triage. The plan preview (`plan_check.checked`, `plan_check.problems`) uses the local `origin/main` even while the mandate is blocked. A blocked gate or a plan problem leaves `would_take` empty. The preview runs no test or specialist, creates no label and writes nothing. Without a mandate it evaluates a synthetic one.
+
+Both the preview and `mandate-status` report `activity.consecutive_refusals` and `activity.last_item_cycle_end`. Refusal notices include these values and the stored breaker reason when available.
 
 ## Installing the timer
 
@@ -122,7 +124,9 @@ bash scripts/install-mandate-timer.sh --write-env  # only ~/.config/agent-debt-c
 bash scripts/install-mandate-timer.sh --uninstall  # disable and remove the units
 ```
 
-Run it from the canonical checkout: the unit's `ExecStart` is `%h/claude-agent-instructions/scripts/mandate-cycle.py run`, and its output is appended to `~/.local/log/agent-debt-cycle.log`. The env file carries `PATH` and, when set in the installing shell, `CLAUDE_AGENT_HOME`, `CLAUDE_CONFIG_DIR` and `GH_CONFIG_DIR`. It never carries a token; the cycle reads credentials from the `gh` config dir. `Persistent=false`: a night the machine was off is skipped, not caught up.
+Run it from the canonical checkout. The unit runs `%h/claude-agent-instructions/scripts/mandate-cycle.py run` and appends output to `~/.local/log/agent-debt-cycle.log`. The env file carries `PATH` and, when set in the installing shell, `CLAUDE_AGENT_HOME`, `CLAUDE_CONFIG_DIR` and `GH_CONFIG_DIR`. The cycle reads credentials from the `gh` config directory. The timer skips missed nights (`Persistent=false`).
+
+To select a Claude-compatible wrapper for the service, put its basename (`claude` or `claude-*`) from `~/.local/bin` in `~/.config/agent-debt-cycle/launcher`. Run the installer with `--write-env` once after creating or removing that file. While present, each invocation reads the name and forwards arguments and stdin unchanged. Use a wrapper that preserves the isolated judge profile, worker settings, JSON output and budget flags. An invalid or missing executable fails the call. The default installation uses the ordinary Claude command. The mandate tracks Core's cost estimates, which may differ from the provider's bill.
 
 ## What a failed item looks like
 

@@ -373,6 +373,17 @@ def refusal_notice_due(reasons: Iterable[str], events: Iterable[Mapping], now: d
     return True
 
 
+def cycle_activity(cycle_rows: Sequence[Mapping]) -> dict:
+    """Count complete starts in the folded records, independent of notice retries."""
+    refused = 0
+    for row in reversed(cycle_rows):
+        if row.get("status") != "refused":
+            break
+        refused += 1
+    last = next((r.get("ended_at") for r in reversed(cycle_rows) if r.get("taken")), None)
+    return {"consecutive_refusals": refused, "last_item_cycle_end": last}
+
+
 def blocked_since(
     cycle_rows: Sequence[Mapping], events: Iterable[Mapping], reasons: Iterable[str],
 ) -> "datetime | None":
@@ -1042,8 +1053,8 @@ def item_norm_toml(*, mandate, issue, title, body, cycle_id, base_sha, bound, wo
         field("method", f"(I1) Change only what the issue requires, only inside the worktree, and leave the change uncommitted: the cycle commits after its own check. A change over {bound} production lines is made under the child's own plan, approved on the parent norm, whose final check is this stage's verify_command."),
         field("procedure", f"1. Read the issue and the code it names. 2. Classify the change; write a plan when it is over {bound} lines. {small_path_text(bound)} 3. Edit and test inside the worktree with targeted pytest. 4. Run the item check once, at the end, with exactly the command line of this stage; after a red, fix and run it once more. 5. Return COMPLETED."),
         field("preconditions", f"(I1) The cycle created the worktree at {base_sha} and stored the suite baseline of cycle {cycle_id}."),
-        field("conditions", f"(I1) Work only inside {worktree}; no commit, no push, no git grant; the mandate's caps bound spend and time."),
-        'invariants = "(I1) Files outside the worktree stay unchanged; the suite shows no regression against the cycle baseline; repo text stays English-only."',
+        field("conditions", f"(I1) The item's history includes the cycle's baseline revision. [probe: git merge-base HEAD {base_sha} => {base_sha}]"),
+        field("invariants", f"(I1) Work only inside {worktree}. No commit, no push, no git grant. The mandate's caps bound spend and time. Files outside the worktree stay unchanged. The suite shows no regression against the cycle baseline. Repo text stays English-only."),
         'capability_required = "(I1) Development in this repository\'s languages and test framework."',
         "",
         "[stage.grants]",
