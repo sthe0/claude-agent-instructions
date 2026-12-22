@@ -326,9 +326,17 @@ def test_resource_signal_excludes_payload_and_does_not_open_archive(profile, mon
     directive = SimpleNamespace(ok=True, node="APPROVED", action="run", detail="DO_NOT_COPY")
     activity.command(activity.start(), args, "s", state, directive)
     activity.verification(state, SimpleNamespace(check_id="check1", decision="hit", duration_s=2,
-                           pytest_stats={"reused": 4, "ran": 9, "predicted": 20, "discrepancies": 1}))
+                           pytest_stats={"reused": 4, "ran": 9, "predicted": 20, "discrepancies": 1,
+                                         "mode": "isolated", "reuse_group": "a" * 24,
+                                         "reuse_misses": {"mandatory": 3, "no_candidate": 6, "DO_NOT_COPY": 1}}))
     [file] = db.root().glob("activity-*.jsonl")
     assert b"DO_NOT_COPY" not in file.read_bytes()
+    check = json.loads(file.read_text().strip().splitlines()[-1])
+    assert check["reuse_status"] == "isolated" and check["reuse_group"] == "a" * 24
+    assert check["reuse_misses"] == {"mandatory": 3, "no_candidate": 6}
+    assert activity._reuse_fields("DO_NOT_COPY", {"mandatory": "DO_NOT_COPY"}, fallback="DO_NOT_COPY") == {
+        "reuse_status": "other"}
+    assert activity._reuse_fields("", None, fallback="dirty") == {"reuse_status": "dirty"}
     assert file.stat().st_mode & 0o777 == 0o600
     collect.collect()
     assert rows("SELECT session,engine,task,node FROM jobs WHERE kind='command'") == [("s", "engine", "task1", "APPROVED")]
@@ -346,8 +354,12 @@ def test_job_and_git_record_deduplicate_the_same_suite(profile, monkeypatch, tmp
     started = "2026-02-04T11:00:00Z"
     run = suite_gate.SuiteRun(0, (), "sha", timeout_started_at=started, reuse_active=True,
                               cpu_s=11, duration_s=4, ran_tests=("x",), reused={"y": "abc"},
-                              reused_test_s=33.5, slots_held=3, slot_wait_s=44)
+                              reused_test_s=33.5, slots_held=3, slot_wait_s=44,
+                              reuse_group="b" * 24, reuse_misses={"unmatched_key": 1})
     activity.suite(run)
+    [file] = db.root().glob("activity-*.jsonl")
+    event = json.loads(file.read_text())
+    assert event["reuse_group"] == "b" * 24 and event["reuse_misses"] == {"unmatched_key": 1}
     record = tmp_path / "suite.json"
     record.write_text(json.dumps({"sandbox_core_sha": "sha", "pytest_exit": 0, "duration_s": 4,
                                   **suite_gate.cost_fields(run), **suite_gate.reuse_fields(run)}))

@@ -8,6 +8,7 @@ suite run is ``gate_speedup_control.py reuse-scenario``.
 """
 from __future__ import annotations
 
+import dataclasses
 import json
 import os
 import shutil
@@ -328,6 +329,31 @@ def test_a_failure_and_an_always_rerun_test_are_never_stored(tmp_path):
     assert settled.stored_results == 1 and settled.always_rerun_tests == 1 and settled.reuse_active
 
 
+def test_reuse_group_tracks_complete_inputs_across_hits_and_counts_only_actual_misses(tmp_path):
+    plan = plan_in(tmp_path)
+    traced(plan.tracer_dir, [T1, T2], always={T2})
+    def run(p, ids=(T2, T1), sha=CAND, **changes):
+        trial = dataclasses.replace(finished_run(tmp_path, ids, exit_code=0), sandbox_core_sha=sha, **changes)
+        return gate.settle_reuse(p, sha, trial)
+
+    cold = run(plan)
+    assert len(cold.reuse_group) == 24 and cold.reuse_misses == {"no_candidate": 1, "mandatory": 1}
+    assert run(plan, (T1, T2)).reuse_group == cold.reuse_group
+    assert run(plan, (T1,)).reuse_group != cold.reuse_group
+    assert run(plan, sha="d" * 40).reuse_group != cold.reuse_group
+    assert run(dataclasses.replace(plan, selected=True)).reuse_group != cold.reuse_group
+    other = dataclasses.replace(plan.environment, interpreter="other")
+    assert run(dataclasses.replace(plan, environment=other)).reuse_group != cold.reuse_group
+    assert not run(plan, timed_out=True).reuse_group and not run(plan, hermetic=False).reuse_group
+    assert run(dataclasses.replace(plan, candidates=frozenset([T1]))).reuse_misses["unmatched_key"] == 1
+    prediction = dataclasses.replace(plan, hits={T1: rs.Hit(CAND, "k")})
+    assert run(prediction).reuse_misses["executed_hit"] == 1
+    (tmp_path / "out.1").write_text(T1 + "\n")
+    warm = run(prediction, (T2,))
+    assert warm.reuse_group == cold.reuse_group and warm.reuse_misses == {"mandatory": 1}
+    assert warm.reused == {T1: CAND}
+
+
 def test_settle_streams_traces_and_keeps_the_last_occurrence(tmp_path, monkeypatch):
     plan = plan_in(tmp_path)
     ids = ["t::new", "t::blocked", "t::missing"]
@@ -500,6 +526,50 @@ def test_a_run_that_collected_nothing_and_left_nothing_out_proves_nothing(tmp_pa
     assert gate.observe(settled, CAND).reason
 
 
+def test_suite_uses_one_real_venv_launcher_for_aliases_without_masking_custom_tools(tmp_path, monkeypatch):
+    base = tmp_path / "system/bin"
+    venv = tmp_path / "env/bin"
+    stubs = tmp_path / "tools"
+    for folder in (base, venv, stubs):
+        folder.mkdir(parents=True)
+    for path in (base / "python3", venv / "pytest"):
+        path.touch()
+        path.chmod(0o755)
+    for name in ("python", "python3"):
+        (venv / name).symlink_to(base / "python3")
+    monkeypatch.setattr(sys, "base_prefix", str(base.parent))
+    monkeypatch.setattr(sys, "prefix", str(venv.parent))
+    monkeypatch.setattr(sys, "executable", str(venv / "python"))
+
+    def prepared(*dirs):
+        env = {"PATH": os.pathsep.join(map(str, dirs))}
+        rs.stabilize_suite_inputs(env)
+        return env
+
+    activated = prepared(venv, base)
+    assert prepared(base) == activated
+    assert shutil.which("python3", path=activated["PATH"]) == str(venv / "python3")
+    argv = gate.pytest_argv(tmp_path, (), 100)
+    assert argv[argv.index("-m") - 1] == str(venv / "python3")
+    key = rs.current_environment(FP, activated)
+    monkeypatch.setattr(sys, "executable", str(venv / "python3"))
+    assert rs.current_environment(FP, prepared(base)) == key
+    assert prepared(base, venv)["PATH"] == os.pathsep.join(map(str, (base, venv)))
+    for tool in ("python", "python3", "pytest"):
+        stub = stubs / tool
+        stub.symlink_to(base / "python3")
+        explicit = prepared(stubs, base)
+        assert explicit["PATH"] == os.pathsep.join(map(str, (stubs, base)))
+        assert rs.current_environment(FP, explicit) != key
+        stub.unlink()
+    (venv / "python3").unlink()
+    (venv / "python3").touch()
+    monkeypatch.setattr(sys, "executable", str(venv / "python"))
+    assert rs.suite_python() == str(venv / "python")
+    assert rs.current_environment(FP, activated) != key
+    assert prepared(base)["PATH"] == str(base)
+
+
 def test_sandbox_executes_with_stable_tools_and_keys_the_path_it_actually_uses(tmp_path):
     root = tmp_path / "sandbox"
     codex = tmp_path / ".codex"
@@ -638,6 +708,38 @@ def test_suite_env_forwards_only_the_opt_in_extra_pythonpath(tmp_path):
 
 
 # ── the plugin ────────────────────────────────────────────────────────────
+
+@pytest.mark.parametrize("mode", ["full", "untraced", "selected", "explicit", "shuffle", "keyword", "marker"])
+def test_only_a_traced_full_suite_runs_marked_cases_first_without_changing_coverage(tmp_path, monkeypatch, mode):
+    from types import SimpleNamespace
+
+    import result_reuse_plugin as plugin
+
+    ids = tmp_path / "ids"
+    ids.write_text("cached\nremoved\n")
+    monkeypatch.setenv(plugin.IDS_ENV, str(ids))
+    monkeypatch.setenv(plugin.OUT_ENV, str(tmp_path / "out"))
+    monkeypatch.setenv("CORE_DEP_TRACER", "0" if mode == "untraced" else "1")
+    monkeypatch.setenv("CORE_RESULT_REUSE_SELECTED", "1" if mode == "selected" else "0")
+    options = {"shuffle": {"--core-shuffle-seed": 0}, "keyword": {"keyword": "a"},
+               "marker": {"markexpr": "not slow"}}.get(mode, {})
+    dropped = []
+    config = SimpleNamespace(args=["scripts/tests/test_a.py"] if mode == "explicit" else ["scripts/tests"],
+                             getoption=options.get,
+                             hook=SimpleNamespace(pytest_deselected=lambda items: dropped.extend(items)))
+
+    def item(name, early=False):
+        mark = pytest.mark.core_trace_first.mark if early else None
+        return SimpleNamespace(nodeid=name, iter_markers=lambda: [mark] if mark else [],
+                               get_closest_marker=lambda key: mark if key == "core_trace_first" else None)
+
+    items = [item("a"), item("one", True), item("cached", True), item("b"), item("two", True)]
+    plugin.pytest_collection_modifyitems(config, items)
+    expected = ["one", "two", "a", "b"] if mode == "full" else ["a", "one", "b", "two"]
+    assert [i.nodeid for i in items] == expected
+    assert [i.nodeid for i in dropped] == ["cached"]
+    assert (tmp_path / f"out.{os.getpid()}").read_text() == "cached\n"
+
 
 def test_plugin_leaves_out_the_named_tests_and_writes_the_ones_it_left_out(tmp_path):
     (tmp_path / "test_x.py").write_text("def test_a(): pass\n\ndef test_b(): assert False\n")

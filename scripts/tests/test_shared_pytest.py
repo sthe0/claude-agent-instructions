@@ -237,7 +237,7 @@ def test_incomplete_or_contradictory_evidence_can_never_be_a_green_suite(repo, s
     assert code == 2 and report["status"] == "unavailable" and "failed" not in report
 
 
-def test_only_opted_in_whole_suite_uses_full_store_and_checks_head_again(repo, suite, monkeypatch):
+def test_explicit_shadow_leaves_whole_suite_alone_and_isolated_rechecks_head(repo, suite, monkeypatch):
     command = "python3 -m pytest scripts/tests/ -q --tb=no"
     assert checks.try_check(command, str(repo), {}, pytest.fail) is None
     monkeypatch.setenv(checks.MODE_ENV, "isolated")
@@ -248,3 +248,111 @@ def test_only_opted_in_whole_suite_uses_full_store_and_checks_head_again(repo, s
     monkeypatch.setattr(checks, "_clean_commit", lambda path: next(commits))
     assert checks.verify_suite(repo)[0] == 2
     assert list(commits) == []
+
+
+def _auto(monkeypatch):
+    monkeypatch.delenv(checks.MODE_ENV, raising=False)
+    for name in checks._AUTO_CONFLICTS:
+        monkeypatch.delenv(name, raising=False)
+
+
+def test_auto_routes_a_plain_whole_suite_and_keeps_file_checks_in_shadow(repo, suite, monkeypatch):
+    from types import SimpleNamespace
+
+    command = f"cd {shlex.quote(str(repo))} && python3 -m pytest scripts/tests/ -q"
+    crit = SimpleNamespace(verify_command=command, expected_exit=0, negative_control="", negative_control_waiver="")
+
+    def keys():
+        return cli_common._check_definition_digest(crit), check_cache.check_key("v", "tree", command, 0)
+
+    local = keys()
+    local_file = check_cache.check_key("v", "tree", COMMAND, 0)
+    _auto(monkeypatch)
+    assert all(a != b for a, b in zip(local, keys()))
+    assert check_cache.check_key("v", "tree", COMMAND, 0) == local_file
+    stats = {}
+    ok, result = cli_common._run_check(command, 0, None, str(repo), pytest_stats=stats)
+    assert ok and result.returncode == 0
+    assert stats["mode"] == "isolated" and stats["scope"] == "suite" and stats["ran"] == 1
+    seed(repo)
+    stats = {}
+    assert checks.try_check(COMMAND, str(repo), stats, lambda prefix: RunResult(1)).returncode == 1
+    assert stats["mode"] == "shadow"
+    monkeypatch.setenv(checks.MODE_ENV, "shadow")
+    assert keys() == local
+    assert checks.try_check(command, str(repo), {}, pytest.fail) is None
+
+
+@pytest.mark.parametrize("reason", ["dirty", "blocked", "isolation_unavailable", "environment",
+                                    "different_repository", "unsupported_command"])
+def test_auto_never_substitutes_an_ineligible_suite(repo, suite, monkeypatch, reason):
+    _auto(monkeypatch)
+    command = "python3 -m pytest scripts/tests -q"
+    if reason == "dirty":
+        monkeypatch.setattr(checks, "_clean_commit", lambda path: None)
+    elif reason == "blocked":
+        marker = repo / ".git/suite-gate/selected-reuse.blocked"
+        marker.parent.mkdir()
+        marker.touch()
+    elif reason == "isolation_unavailable":
+        monkeypatch.setattr(gate, "hermetic_unavailable", lambda: "unsupported")
+    elif reason == "environment":
+        monkeypatch.setenv("PYTHONPATH", "/custom/modules")
+    elif reason == "different_repository":
+        monkeypatch.setattr(checks, "REPO", repo / "other")
+    else:
+        command += " && python3 custom.py"
+    stats, calls = {}, []
+    monkeypatch.setattr(cli_common, "subprocess_runner", lambda argv: calls.append(argv) or RunResult(1))
+    ok, _ = cli_common._run_check(command, 0, None, str(repo), pytest_stats=stats)
+    assert not ok and stats["fallback"] == reason
+    assert calls == [["bash", "-c", f"cd {shlex.quote(str(repo))} && {command}"]]
+
+
+@pytest.mark.parametrize("name,value", [
+    ("AGENTCTL_CAP_BASIS", "custom.json"), ("AGENTCTL_CAP_BASIS", ""),
+    ("PYTHONWARNINGS", "error"), ("PYTHONHASHSEED", "123"), ("PYTHONUSERBASE", "/extra"),
+    ("PLAN_DASHBOARD_REQUIRE_NODE", "1"), ("HOOK_CONTRACT_BASE_REF", "HEAD~2"),
+    ("ORDER_AGREEMENT_MUTANT", "skip"), ("CLAUDE_RECOVER_MUTANTS", "1"),
+    ("HOST_LLM_SITES_REGEN", "1"), ("COVERAGE_PROCESS_START", ".coveragerc"),
+    ("PYTEST_XDIST_AUTO_NUM_WORKERS", "2"), ("AGENT_OPENCODE_PROBE_STATE", "probe.json"),
+    ("ARC_LAND_PR_SH", "/local/dry-run"), ("SYNC_SCRIPT", "/local/old-sync"),
+    ("E2E_JUDGE_STUB_DIR", "none"), ("PLAN_CONVERT_ACCEPT_PLAN", "input.toml"),
+    ("HOST_LAUNCH_REGEN", "1"), ("CORE_TESTS_LAUNCH_LOG", "/local/launches"),
+    ("CORE_RESULT_REUSE_SELECTED", "1"), ("CORE_DEP_TRACER_ROOT", "/source"),
+    ("CORE_RESULT_REUSE_OUT", "out"), ("PYTHONINTMAXSTRDIGITS", "640"),
+    ("PYTHONDEVMODE", "1"), ("PYTHONUTF8", "0"), ("PYTHONIOENCODING", "ascii"),
+])
+def test_auto_preserves_test_overrides_and_never_uses_an_isolated_green(repo, suite, monkeypatch, name, value):
+    _auto(monkeypatch)
+    command = "python3 -m pytest scripts/tests -q"
+    key = check_cache.check_key("v", "tree", command, 0)
+    monkeypatch.setenv(name, value)
+    assert check_cache.check_key("v", "tree", command, 0) != key
+    stats, calls = {}, []
+    monkeypatch.setattr(cli_common, "subprocess_runner", lambda argv: calls.append(argv) or RunResult(1))
+    ok, result = cli_common._run_check(command, 0, None, str(repo), pytest_stats=stats)
+    assert not ok and result.returncode == 1 and stats["fallback"] == "environment"
+    assert calls == [["bash", "-c", f"cd {shlex.quote(str(repo))} && {command}"]]
+
+
+def test_auto_partitions_session_greens_when_a_wrapper_takes_precedence(repo, suite, monkeypatch):
+    _auto(monkeypatch)
+    command = "python3 -m pytest scripts/tests -q"
+    key = check_cache.check_key("v", "tree", command, 0)
+    wrapper = repo / "python3"
+    wrapper.write_text("#!/bin/sh\nexit 1\n")
+    wrapper.chmod(0o700)
+    monkeypatch.setenv("PATH", str(repo) + os.pathsep + os.environ["PATH"])
+    assert check_cache.check_key("v", "tree", command, 0) != key
+    stats = {}
+    assert checks.try_check(command, str(repo), stats, pytest.fail) is None
+    assert stats["fallback"] == "unsupported_command"
+
+
+def test_auto_does_not_retry_incomplete_suite_evidence_in_the_shell(repo, suite, monkeypatch):
+    _auto(monkeypatch)
+    suite(timed_out=True)
+    monkeypatch.setattr(cli_common, "subprocess_runner", pytest.fail)
+    ok, result = cli_common._run_check("python3 -m pytest scripts/tests", 0, None, str(repo), pytest_stats={})
+    assert not ok and result.returncode == 2

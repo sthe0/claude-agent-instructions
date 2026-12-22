@@ -114,7 +114,8 @@ SHARED_BRANCH_RE = re.compile(
 BRANCH_HYGIENE_HINT = (
     "Also — a working branch is cleanly landable into trunk: run "
     "`python3 scripts/land-branch.py --check` to preview, then land and "
-    "delete it (ref-only ff; trunk-push needs explicit confirmation) before "
+    "delete it (a trunk that moved is merged by the landing, never rebased; "
+    "trunk-push needs explicit confirmation) before "
     "the resolution AskUserQuestion — never bundle landing into that ask. "
     "Don't leave the branch hanging. Full landing discipline: "
     "memory-global/leaves/landing-discipline.md."
@@ -134,8 +135,8 @@ DIRECT_PUSH_NO_PR_HINT = (
     "rights to it with no distinct human reviewer gating merge. Per "
     "memory-global/leaves/landing-discipline.md (\"review-gated is defined "
     "by a distinct human reviewer, not surface type\"), land by DIRECT push "
-    "/ fast-forward (`python3 scripts/land-branch.py`) — do NOT propose or "
-    "open a PR here. A PR in this repo is the "
+    "(`python3 scripts/land-branch.py`, which merges a trunk that moved) — "
+    "do NOT propose or open a PR here. A PR in this repo is the "
     "[[capability-before-offload]] anti-pattern: an extra merge click "
     "offloaded onto the user when you already hold the rights and no one "
     "else must review."
@@ -176,7 +177,7 @@ _LANDING_DISCIPLINE_JUDGE_MIN_CALL_S = 7
 
 _LANDING_DISCIPLINE_DENY_REASON = (
     "this ask's menu appears to propose a pull-request / merge-review "
-    "delivery path, but this repo requires direct push/fast-forward into "
+    "delivery path, but this repo requires a direct push into "
     "trunk with no distinct human reviewer gating merge (per "
     "memory-global/leaves/landing-discipline.md). Rework the option(s) to "
     "land by direct push (`python3 scripts/land-branch.py`) instead of "

@@ -45,57 +45,18 @@ character, so no amount of care avoids it. Genuinely missing CONTENT (a
 dropped word/line) still fails both tiers and still denies — normalization
 tolerates reformatting, not omission.
 
-PERMISSION IS NOT PROOF. The hook ALLOWS on every genuinely missing
-observable (no live session, unreadable state, wrong node, absent/unparsable
-transcript, inactive session, the AGENTCTL_PLAN_PRESENTATION=0 kill switch) —
-a live turn must not wedge on a transient read error, and the user is
-waiting. But it may CERTIFY (write a delivery stamp) only what it positively
-observed. `gate_decision` therefore returns delivery_verified as a THIRD,
-separate value from the allow/deny verdict: a fail-open ALLOW must never
-stamp, or the gate becomes theatre — it would certify delivery precisely in
-the cases where it could not observe it, and cmd_approve would trust that
-certificate. main() stamps iff delivery_verified is True; the pure core never
-touches agentctl.delivery itself.
+The three reserved markers identify the requested action, never a user's
+decision. For a live gate, check the exact presentation and persist proof
+BEFORE forwarding its marked question. A confirmed delivery may be reused
+only for the same presentation. A storage failure can then be retried
+without losing an answer. AGENTCTL_DELIVERY_PREFLIGHT=0 restores permissive
+handling of missing evidence by the hook. The engine still requires proof.
 
-THIS COSTS SOMETHING DOWNSTREAM, and both halves of the trade must be named
-together or a later reader "fixes" only the one they see: since Stage 2 made
-cmd_approve REQUIRE a stamp, a fail-open ALLOW here (transcript unreadable,
-etc.) no longer just permits the ask — it also means no stamp gets written,
-so `agentctl approve` will later REFUSE for lack of delivery proof. The
-escape is `agentctl confirm-delivery --by <you> --note <why> --escape-reason
-<one of delivery.DELIVERY_ESCAPE_REASONS>` — typed so escapes are countable
-rather than an archive of free-text notes nobody aggregates. The posture
-is deliberately split: fail OPEN on the live turn (cheap to retry), fail
-CLOSED on recording approval (the irreversible act) — and that inversion only
-works because the escape stays reachable.
-
-SCOPE: the classifier (agentctl.advisor.judge_approval_ask, invoked from
-decide()) governs the DENY verdict and nothing else. It decides whether the
-receipt/freshness/delivery/marker checks below may deny THIS ask — they apply
-only to an ask it identifies as the plan-approval ask, not to every
-AskUserQuestion at node PLAN_READY. A second coordinator-supplied "this is the
-approval ask" marker was considered and rejected, for the same reason
-SHOW_FULL_PLAN_MARKER alone cannot serve this role: the coordinator supplies
-it, so it proves only that the coordinator SAID this is the approval ask,
-never that it IS one. The classifier is a fail-open model judgment over the
-ask's own text instead: on any absent/slow/malformed call it resolves to "not
-the approval ask", so an unavailable classifier can only widen what is
-ALLOWED, never deny a question the user needed answered — the irreversible act
-it protects (recording approval) stays fail-CLOSED one layer down, since
-cmd_approve refuses without a delivery stamp regardless of what this hook
-allowed through. Escape: AGENTCTL_PLAN_PRESENTATION=0.
-
-THE CERTIFICATE IS NOT THE CLASSIFIER'S TO WITHHOLD. Whether the registered
-rendering landed in the transcript is a fact about the transcript; it has
-nothing to do with which ask is in flight, and _delivery_observed reads it
-without asking the classifier anything. It therefore runs ABOVE the
-is_approval_ask short-circuit in gate_decision, and its result rides out on
-the fail-open allow too. Coupling the two cost a live session an approval:
-the judge timed out, the classifier failed open to "not the approval ask",
-the old code returned from that branch before the delivery loop ran, no stamp
-was written, and cmd_approve then refused a delivery that had in fact landed
-— a fail-open classifier that can only WIDEN the verdict was, through the
-certificate, denying downstream.
+Unmarked questions keep the semantic classifier at PLAN_READY. If that
+classifier is unavailable, unrelated questions pass through. The hook can
+still observe an essence independently of classification. Post-approval
+observation of ordinary questions never blocks. Unbound and unreadable
+sessions have no enforceable gate here.
 
 DENY is signaled with the PreToolUse permissionDecision JSON on stdout:
   {"hookSpecificOutput": {"hookEventName": "PreToolUse",
@@ -158,8 +119,9 @@ GATED_NODE = "PLAN_READY"
 # Nodes at which a presented essence can be re-presented before a replan (the
 # premise gate refuses present-plan only after its blockers clear, and a changed
 # plan must be re-presented BEFORE replan, while the node is still APPROVED...
-# DIAGNOSING). There the hook only OBSERVES and stamps; it never denies — every
-# DENY stays confined to GATED_NODE. cmd_replan has no node precondition, so
+# DIAGNOSING). Outside GATED_NODE ordinary asks are observation-only.
+# Explicit replan and order markers have their own presentation. A replan
+# has no node precondition, so
 # the set is listed, not derived.
 STAMP_NODES = (GATED_NODE, "APPROVED", "PARTITIONED", "EXECUTING", "VERIFYING", "DIAGNOSING")
 
@@ -260,23 +222,11 @@ def _load_session_state(path: Path) -> _SessionState | None:
 
 
 def _receipt_stale_reason(state: _SessionState) -> str | None:
-    """Delegate staleness to gates.plan_presentation_blockers rather than
-    re-implementing the sha256 comparison — but filtered to RECEIPT-side
-    reasons only. Every delivery-side reason gates.py emits contains the
-    substring "delivery" ("no delivery proof recorded", "delivery proof is
-    stale", "delivery override requires...", "delivery stamp source is...");
-    neither receipt-side reason does ("no plan presentation recorded", "plan
-    presentation is stale"). This hook is delivery proof's SOLE PRODUCER —
-    plan_presentation_blockers will report "no delivery proof recorded" on
-    every first call, before this hook has ever verified anything, and that
-    must not be mistaken for a receipt problem; the substring filter is what
-    keeps the two from colliding. Only called when a receipt is already known
-    to exist, so the "no plan presentation recorded" reason can never surface
-    here in practice."""
-    for reason in _gates.plan_presentation_blockers(state, state.plan_path):
-        if "delivery" not in reason:
-            return reason
-    return None
+    """Check receipt binding without probing a proof we have yet to publish."""
+    receipt = _gates._plan_presentation_for(state, _KIND_ESSENCE)
+    if receipt is None:
+        return _NO_RECEIPT_REASON
+    return _gates._receipt_binding_blocker(receipt, state.plan_path, "plan presentation", state)
 
 
 def _has_show_full_plan_option(tool_input: dict) -> bool:
@@ -447,58 +397,45 @@ def deny_with(reason: str) -> None:
     }))
 
 
+def _preflight() -> bool:
+    return os.environ.get("AGENTCTL_DELIVERY_PREFLIGHT") != "0"
+
+
+def _marked_kind(tool_input: dict) -> str:
+    if has_marker_option(tool_input, ORDER_AGREE_MARKER_PREFIX):
+        return _KIND_ORDER
+    if has_marker_option(tool_input, AUTHORIZE_REPLAN_MARKER):
+        return _KIND_REPLAN_DIFF
+    return _KIND_ESSENCE if _has_show_full_plan_option(tool_input) else ""
+
+
 def _already_stamped(state_file: Path, receipt: _PlanPresentation) -> bool:
-    stamp = _delivery.read_stamp(state_file)
-    return (
-        stamp is not None
-        and stamp.plan_sha256 == receipt.plan_sha256
-        and stamp.rendering_sha256 == receipt.rendering_sha256
-    )
+    return _delivery.matches(_delivery.read_stamp(state_file, kind=receipt.kind), receipt)
 
 
-def _stamp_delivery(state_file: Path, receipt: _PlanPresentation) -> None:
-    """Write the hook's positive-verification stamp — the ONLY call site
-    allowed to create a source="hook" DeliveryStamp, and only ever reached
-    when gate_decision returned delivery_verified=True. Hashes are copied
-    FROM the receipt actually verified, never recomputed here: recomputing
-    would open a TOCTOU seam (a plan edited between the staleness check and
-    this write would stamp a hash never actually checked against delivery).
-    cmd_approve re-derives and re-compares at read time regardless, so a plan
-    edited after the stamp still invalidates it — the stamp only has to
-    record honestly what this hook saw. Failures are swallowed: a stamp that
-    cannot be written must degrade to a later refusal-with-escape
-    (confirm-delivery), never to a crash on an otherwise-legitimate ALLOW."""
+def _stamp_delivery(state_file: Path, receipt: _PlanPresentation) -> bool:
+    """Certify only an observation. Verify that the exact proof can be read back."""
     try:
-        _delivery.write_stamp(
-            state_file,
-            _delivery.DeliveryStamp(
-                plan_path=receipt.plan_path,
-                plan_sha256=receipt.plan_sha256,
-                rendering_sha256=receipt.rendering_sha256,
-                verified_ts=time.time(),
-                source=_delivery.SOURCE_HOOK,
-            ),
-        )
+        # A concurrent re-presentation must not lose its newer proof.
+        current = _load_session_state(state_file)
+        if current is None or _gates._plan_presentation_for(current, receipt.kind) != receipt:
+            return False
+        if (_already_stamped(state_file, receipt)
+                and not _gates._delivery_stamp_blocker(current, receipt, None)):
+            return True  # preserve an existing human or channel confirmation
+        _delivery.write_stamp(state_file, _delivery.bound_stamp(
+            receipt, verified_ts=time.time(), source=_delivery.SOURCE_HOOK))
+        return _already_stamped(state_file, receipt)
     except Exception:
-        pass
+        return False
 
 
 def decide(payload: dict) -> tuple[str, str, Path | None, _PlanPresentation | None]:
     """Returns (decision, reason, state_file_path, receipt-to-stamp).
 
-    Every early exit before gate_decision returns a silent ("allow", "") and
-    never calls entered(), so a payload that resolved no session is
-    indistinguishable, on the ledger, from one at PLAN_READY with no plan yet.
-    The receipt is present iff gate_decision verified delivery.
-
-    Opened as the very first statement, before latest_turn_start below ever
-    touches the transcript — mirroring hook-turn-end-gate.py's build_context,
-    not hook-deferring-disposition-gate.py's decide (which opens its budget
-    after payload parsing, because extracting ask_text from an already-parsed
-    tool_input is no file I/O). Here, both latest_turn_start (before the judge
-    call) and delivered_final_texts (after it) are unbounded transcript reads,
-    so the deadline must be live for the very first one or it quietly spends
-    part of its own headroom before the budget ever knows the clock started."""
+    Open the budget before reading the session and transcript. A matching
+    existing proof wins as well as a fresh observation, without re-stamping.
+    """
     budget = judge_budget.JudgeBudget(
         _APPROVAL_ASK_JUDGE_BUDGET_S, _APPROVAL_ASK_JUDGE_MIN_CALL_S, clock=time.monotonic
     )
@@ -518,9 +455,13 @@ def decide(payload: dict) -> tuple[str, str, Path | None, _PlanPresentation | No
     ask_judged: dict[str, bool] = {}
     for candidate in candidates or [harness]:
         result = _decide_session(payload, candidate, budget, ask_judged)
-        if result[3] is not None:
+        if result[3] is not None or ask_judged.get("proved"):
             return result
-        first = first or result
+        # A missing or unrelated recent session must not hide an older live
+        # marked action. A later positive match still wins.
+        if (first is None or (_preflight() and _marked_kind(payload.get("tool_input") or {})
+                              and result[0] == "deny" and first[0] != "deny")):
+            first = result
     assert first is not None
     return first
 
@@ -572,143 +513,83 @@ def _decide_session(
         return "allow", "", sp, None
     node, plan_ts, prompt_ts = fields
 
-    # Memoized so the essence block (unconditional on this ask carrying any
-    # marker) and the replan-authorization block below (which only ever runs
-    # past its own marker check) can each call this without a session that
-    # trips both guards paying for two state loads.
-    _state_loaded = False
-    _state_value: _SessionState | None = None
+    tool_input = payload.get("tool_input") or {}
+    kind = _marked_kind(tool_input)
+    other = kind in (_KIND_ORDER, _KIND_REPLAN_DIFF)
+    if not other and (node not in STAMP_NODES or plan_ts is None):
+        return "allow", "", sp, None
+    if kind == _KIND_ESSENCE and _preflight() and node != GATED_NODE:
+        # A previous task's delivery cannot answer a newer plan approval.
+        return "allow", "", sp, None
 
-    def _state() -> _SessionState | None:
-        nonlocal _state_loaded, _state_value
-        if not _state_loaded:
-            _state_value = _load_session_state(sp)
-            _state_loaded = True
-        return _state_value
+    raw = payload.get("transcript_path")
+    path = Path(raw) if isinstance(raw, str) and raw else None
+    turn = latest_turn_start(path) if path and node == GATED_NODE and plan_ts is not None else None
+    if node == GATED_NODE and plan_ts is not None and _same_turn_denied(plan_ts, prompt_ts, turn):
+        return "deny", _SAME_TURN_REASON, sp, None
+    state = _load_session_state(sp)
+    if state is None or (not other and not _gates.plan_presentation_active(state)):
+        return "allow", "", sp, None
 
-    turn_start_ts = None
-    transcript_path = payload.get("transcript_path")
-    if isinstance(transcript_path, str) and transcript_path:
-        turn_start_ts = latest_turn_start(Path(transcript_path))
+    guarded = bool(kind and _preflight() and (
+        (kind == _KIND_ESSENCE and node == GATED_NODE)
+        or (kind == _KIND_REPLAN_DIFF and _gates.replan_authorization_active(state))
+        or (kind == _KIND_ORDER and (state.order_draft_path or _gates.order_agreement_active(state)))))
+    receipt = _gates._plan_presentation_for(state, kind or _KIND_ESSENCE)
+    if guarded or other:
+        reason = _marked_problem(state, receipt, kind, tool_input)
+        if reason:
+            return ("deny", reason, sp, None) if guarded else ("allow", "", sp, None)
+        assert receipt is not None
+        prior = _delivery.read_stamp(sp, kind=kind)
+        if (_delivery.matches(prior, receipt)
+                and not _gates._delivery_stamp_blocker(state, receipt, None)):
+            ask_judged["proved"] = True
+            return "allow", "", sp, None
+        texts = delivered_final_texts(path, since=receipt.presented_ts) if path else None
+        if _delivery_observed(receipt, None, texts):
+            return "allow", "", sp, receipt
+        if guarded:
+            reason = _NOT_DELIVERED_REASON.replace("the essence", "the " + kind)
+            if texts is None:
+                reason = "delivery transcript unavailable, retry verification before asking. " + reason
+            return "deny", reason, sp, None
+        return "allow", "", sp, None
 
-    presentation_active = False
-    receipt: _PlanPresentation | None = None
-    receipt_stale_reason: str | None = None
-    delivered_texts: list[tuple[str, float | None]] | None = None
-    has_marker = False
-    is_approval_ask = False
-    replan_receipt_to_stamp: _PlanPresentation | None = None
-
-    # Only do the heavier state/transcript work when the same-turn check's
-    # own cheap fields say this is even potentially a gated ask — mirrors two
-    # of the pure core's three early-outs (node != GATED_NODE, no plan yet),
-    # so such an ask never pays for a second state load or a transcript
-    # re-scan. The third early-out (same-turn) is honoured separately below,
-    # via same_turn_denied, and skips only the judge call: gate_decision's
-    # same-turn deny fires before it ever looks at presentation_active or
-    # receipt, so a same-turn ask's judge call would otherwise buy nothing but
-    # a verdict gate_decision discards.
-    if node in STAMP_NODES and plan_ts is not None:
-        observe_only = node != GATED_NODE
-        same_turn_denied = not observe_only and _same_turn_denied(plan_ts, prompt_ts, turn_start_ts)
-        state = _state()
-        if state is not None:
-            presentation_active = _gates.plan_presentation_active(state)
-            if presentation_active:
-                # An ask carrying an [order-agree:<digest>] option is the
-                # order-agreement question by construction, never the
-                # plan-approval ask: the essence receipt (and its staleness)
-                # does not bind it, and the judge is not consulted. Without
-                # this, a plan edited after its essence was shown denied the
-                # order ask with "plan presentation is stale" although no
-                # plan approval was being asked for.
-                is_order_ask = has_marker_option(
-                    payload.get("tool_input") or {}, ORDER_AGREE_MARKER_PREFIX,
-                )
-                if not same_turn_denied and not observe_only and not is_order_ask:
-                    if "verdict" not in ask_judged:
-                        ask_judged["verdict"] = _judge_approval_ask(payload, budget)
-                    is_approval_ask = ask_judged["verdict"]
-                receipt = _gates._plan_presentation_for(state, _KIND_ESSENCE)
-                if observe_only and receipt is not None and _already_stamped(sp, receipt):
-                    receipt = None  # an ordinary ask after approval: no scan, no write
-                if receipt is not None:
-                    receipt_stale_reason = _receipt_stale_reason(state)
-                    has_marker = _has_show_full_plan_option(payload.get("tool_input") or {})
-                    if isinstance(transcript_path, str) and transcript_path:
-                        delivered_texts = delivered_final_texts(Path(transcript_path))
-
-    # Replan-authorization certificate — a SIBLING to the essence block above,
-    # not nested inside it: a replan can be proposed from any session node
-    # (EXECUTING, DIAGNOSING, VERIFYING, ...), not only PLAN_READY. The pure,
-    # I/O-free marker check is evaluated FIRST and short-circuits every
-    # ordinary ask (every ask without this marker, which is nearly all of
-    # them) before any state load or transcript scan — see the module
-    # docstring's cost-guard note and test_replan_authorization.py's
-    # cost-invariant case for what this buys.
-    if has_marker_option(payload.get("tool_input") or {}, AUTHORIZE_REPLAN_MARKER):
-        replan_state = _state()
-        if replan_state is not None:
-            replan_receipt = _gates._plan_presentation_for(replan_state, _KIND_REPLAN_DIFF)
-            if replan_receipt is not None:
-                replan_stale = _gates._receipt_binding_blocker(
-                    replan_receipt, replan_receipt.plan_path, "replan-diff presentation",
-                    replan_state,
-                )
-                if replan_stale is None:
-                    if delivered_texts is None and isinstance(transcript_path, str) and transcript_path:
-                        delivered_texts = delivered_final_texts(Path(transcript_path))
-                    if _delivery_observed(replan_receipt, None, delivered_texts):
-                        replan_receipt_to_stamp = replan_receipt
-
-    order_receipt_to_stamp: _PlanPresentation | None = None
-    if has_marker_option(payload.get("tool_input") or {}, ORDER_AGREE_MARKER_PREFIX):
-        order_state = _state()
-        if order_state is not None:
-            order_receipt_to_stamp = _order_receipt_verified(
-                order_state, payload.get("tool_input") or {}, delivered_texts, transcript_path,
-            )
-
-    decision, reason, delivery_verified = gate_decision(
-        node, plan_ts, prompt_ts, turn_start_ts,
-        presentation_active=presentation_active,
-        receipt=receipt,
-        receipt_stale_reason=receipt_stale_reason,
-        delivered_texts=delivered_texts,
-        has_show_full_plan_option=has_marker,
-        is_approval_ask=is_approval_ask,
-    )
-    essence_receipt_to_stamp = receipt if delivery_verified else None
-    # A marked ask certifies the presentation its marker names; an unmarked ask
-    # certifies the essence. The order and replan receipts are only ever set when
-    # the ask carries their marker, while a delivered essence stays verifiable
-    # forever, so the essence must come last.
-    return decision, reason, sp, (
-        order_receipt_to_stamp or replan_receipt_to_stamp or essence_receipt_to_stamp
-    )
+    # Post-approval observation of ordinary asks needs neither judge nor
+    # another transcript scan after the receipt has been certified.
+    observe_only = node != GATED_NODE
+    if observe_only and (receipt is None or _already_stamped(sp, receipt)):
+        return "allow", "", sp, None
+    if not observe_only and "verdict" not in ask_judged:
+        ask_judged["verdict"] = _judge_approval_ask(payload, budget)
+    stale = _receipt_stale_reason(state) if receipt else None
+    texts = (delivered_final_texts(path, since=receipt.presented_ts)
+             if path and receipt and not stale else None)
+    decision, reason, verified = gate_decision(
+        node, plan_ts, prompt_ts, turn, presentation_active=True,
+        receipt=receipt, receipt_stale_reason=stale, delivered_texts=texts,
+        has_show_full_plan_option=kind == _KIND_ESSENCE,
+        is_approval_ask=not observe_only and ask_judged["verdict"])
+    return decision, reason, sp, receipt if verified else None
 
 
-def _order_receipt_verified(
-    state: _SessionState,
-    tool_input: dict,
-    delivered_texts: list[tuple[str, float | None]] | None,
-    transcript_path: object,
-) -> _PlanPresentation | None:
-    """The order receipt to stamp, or None. A sibling of the essence and replan-diff
-    certificates, keyed by the ask's own marker: it must carry the `[order-agree:<digest>]`
-    marker of the very understanding the receipt is bound to, the receipt must still be
-    current for the submitted draft, and its rendering must have landed as a completed
-    turn's final text after it was registered. Never denies — only certifies."""
-    receipt = _gates._plan_presentation_for(state, _KIND_ORDER)
-    if receipt is None or not receipt.understanding_sha256:
-        return None
-    if not has_marker_option(tool_input, order_agree_marker(receipt.understanding_sha256)):
-        return None
-    if _gates.order_presentation_stale_reason(state, receipt) is not None:
-        return None
-    if delivered_texts is None and isinstance(transcript_path, str) and transcript_path:
-        delivered_texts = delivered_final_texts(Path(transcript_path))
-    return receipt if _delivery_observed(receipt, None, delivered_texts) else None
+def _marked_problem(state: _SessionState, receipt: _PlanPresentation | None,
+                    kind: str, tool_input: dict) -> str | None:
+    if receipt is None:
+        if kind == _KIND_ESSENCE:
+            return _NO_RECEIPT_REASON
+        return f"no {kind} presentation recorded, run present-plan --kind {kind} before asking"
+    if kind == _KIND_ORDER:
+        digest = receipt.understanding_sha256
+        if not digest or not has_marker_option(tool_input, order_agree_marker(digest)):
+            return "order-agree marker does not match the presented understanding"
+        return _gates.order_presentation_stale_reason(state, receipt)
+    if kind == _KIND_REPLAN_DIFF:
+        return _gates._receipt_binding_blocker(
+            receipt, receipt.plan_path, "replan-diff presentation", state)
+    return _receipt_stale_reason(state) or "; ".join(
+        _gates.grants_approval_blockers(state, state.plan_path)) or None
 
 
 def main() -> int:
@@ -725,19 +606,19 @@ def main() -> int:
 
     try:
         decision, reason, sp, verified_receipt = decide(payload)
-        # has_directive means "printed a directive", as in the sibling hooks.
-        # The allow-path delivery stamp has no counterpart in it: an allow
-        # that stamps and one that does not both report False, since neither
-        # printed.
+        if decision == "allow" and verified_receipt is not None:
+            assert sp is not None
+            if (not _stamp_delivery(sp, verified_receipt) and _preflight()
+                    and _marked_kind(payload.get("tool_input") or {})):
+                decision = "deny"
+                reason = ("could not save delivery proof or the presentation changed. "
+                          "Check storage and retry the same ask for the current rendering.")
         has_directive = decision == "deny"
         judge_ledger.final(has_directive=has_directive)
         emit_ok = True
         try:
             if has_directive:
                 deny_with(reason)
-            elif verified_receipt is not None:
-                assert sp is not None  # verified_receipt is only ever set alongside sp
-                _stamp_delivery(sp, verified_receipt)
         except Exception:
             emit_ok = False
         judge_ledger.emitted(ok=emit_ok, had_directive=has_directive)

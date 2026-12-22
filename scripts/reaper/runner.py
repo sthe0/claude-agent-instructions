@@ -98,7 +98,7 @@ from typing import Callable, Iterator, Sequence, TextIO
 
 from agentctl import config as agentctl_config
 from lib import config_root
-from reaper import liveness, opt_in, registry
+from reaper import liveness, opt_in, registry, watch
 from reaper.contract import KEEP, REMOVE, ReapContext, RemovalRefused, Verdict, session_sources_problem
 from session_scope import registry as scope_registry
 
@@ -554,9 +554,11 @@ def execute_pass(
             if needs_proposals(reaper):
                 veto_paths = tuple(os.path.realpath(v.path) for name, items in scanned.items()
                                    if name in due for v in items if v.action == REMOVE)
+            free = (routine_free or {}).get(reaper.name)
             scan_ctx = dataclasses.replace(
                 ctx, due=reaper.name in due,
-                routine_pressure_free_percent=(routine_free or {}).get(reaper.name),
+                automatic_pressure_scan=free is not None,
+                routine_pressure_free_percent=free if free is not None and free > PRESSURE_CRITICAL_PERCENT else None,
                 scheduled_scan=not manual,
                 veto_paths=veto_paths,
             )
@@ -713,6 +715,19 @@ def execute_pressure(
     for reading in readings:
         if ctx.dry_run or reading.status != "ok":
             print(reading.line(threshold), file=out if ctx.dry_run else err)
+    parent = pressure_log.parent
+    routine = (not ctx.dry_run and not force and only is None and threshold_source == "config"
+               and all("cli" not in sources.values() for sources in ctx.param_sources.values()))
+    if routine and readings:
+        try:
+            watch.check(ctx.now, min(r.free for r in readings), threshold,
+                        state_path=parent / "disk-watch.json", pressure_log=pressure_log,
+                        removal_log=log_path, report_dir=parent / "disk-usage",
+                        opt_in_path=parent / "opt-in.toml",
+                        deliver=watch.deliver_now(pressure_log))
+        except Exception as exc:
+            watch.note_failure(parent / "disk-watch.json", exc)
+            print(f"reaper: disk watch failed: {type(exc).__name__}: {exc}", file=err)
     due = frozenset(r.name for r in readings if r.status == "due" and only in (None, r.name))
     if not due:
         return
@@ -723,8 +738,6 @@ def execute_pressure(
     errors_before = observe["errors"]
     current_free = {r.name: r.free for r in readings}
     timings: "dict[str, dict[str, float]]" = {}
-    routine = (not ctx.dry_run and not force and only is None and threshold_source == "config"
-               and all("cli" not in sources.values() for sources in ctx.param_sources.values()))
 
     def run(pressured: "frozenset[str]") -> int:
         return execute_pass(
@@ -732,8 +745,7 @@ def execute_pressure(
             dry_run=ctx.dry_run, force_run=False, only=None,
             stamps=stamps, log_path=log_path, out=out, err=err,
             skipped_modules=skipped_modules, pressured=pressured, kept_dir=kept_dir, observe=observe,
-            routine_free={name: current_free[name] for name in pressured
-                          if routine and current_free[name] > PRESSURE_CRITICAL_PERCENT},
+            routine_free={name: current_free[name] for name in pressured} if routine else None,
             timings=timings,
         )
 

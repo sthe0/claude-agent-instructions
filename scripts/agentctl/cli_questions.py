@@ -18,6 +18,8 @@ from .plan import (
     stage_norm_keys,
 )
 from .store import StateStore
+from .directive import Directive
+from . import cli_session
 import sys
 from .cli_common import _with_advisories, _require, _bound_stage_key
 
@@ -28,6 +30,12 @@ def _question_bag(store: StateStore, session_id: str):
     verbs' `if bag is None` guard."""
     state = _require(store, session_id)
     return state, state.plugins.get("premise")
+
+
+def _closed_child(store: StateStore, session_id: str) -> Directive | None:
+    """The refusal of a command that would record a question or an order element in the
+    bag of a closed child; None for any other session."""
+    return cli_session.closed_child_refusal(_require(store, session_id))
 
 
 def _bound_order_stage_key(
@@ -156,6 +164,8 @@ def cmd_question_raise(args, *, store: StateStore, runner: Runner | None = None)
     `question-dispose`/`question-rebind` carry the flag for (#48(b)): without it a
     question about a stage that exists only in the correction could never be
     raised."""
+    if (refused := _closed_child(store, args.session)) is not None:
+        return refused
     state, bag = _question_bag(store, args.session)
     if bag is None:
         return Directive(False, state.node, "noop", "plugin 'premise' is not active")
@@ -206,6 +216,8 @@ def cmd_question_research(args, *, store: StateStore, runner: Runner | None = No
     disposing, because 'research precedes escalation' is only evidenced by two
     independently-logged acts. Sets own_research; does not disposition. Writes no
     disposed_at_key (only dispose/rebind may)."""
+    if (refused := _closed_child(store, args.session)) is not None:
+        return refused
     state, bag = _question_bag(store, args.session)
     if bag is None:
         return Directive(False, state.node, "noop", "plugin 'premise' is not active")
@@ -244,6 +256,8 @@ def cmd_question_dispose(args, *, store: StateStore, runner: Runner | None = Non
     `state.plan_path` so every pre-existing invocation is byte-identical — see
     `_bound_stage_key`. An empty `--plan` is rejected rather than silently falling
     back, mirroring the (since retired) `question-enumerate --plan`'s `0fc6313` fix (#48(b))."""
+    if (refused := _closed_child(store, args.session)) is not None:
+        return refused
     state, bag = _question_bag(store, args.session)
     if bag is None:
         return Directive(False, state.node, "noop", "plugin 'premise' is not active")
@@ -303,6 +317,8 @@ def cmd_question_rebind(args, *, store: StateStore, runner: Runner | None = None
     corrected one — the very deadlock this verb exists to make unreachable
     (#48(b), the enumeration channel's `752969e`/`0fc6313` fix mirrored here). An
     empty `--plan` is rejected rather than silently falling back."""
+    if (refused := _closed_child(store, args.session)) is not None:
+        return refused
     state, bag = _question_bag(store, args.session)
     if bag is None:
         return Directive(False, state.node, "noop", "plugin 'premise' is not active")
@@ -330,6 +346,8 @@ def cmd_question_retire(args, *, store: StateStore, runner: Runner | None = None
     """Retire a question whose target stage no longer exists — the route out of the
     dangling-edge blocker (rule 2). Sets disposition='retired' + reason; writes NO
     disposed_at_key (retired is not key-bound — it has walked away from the target)."""
+    if (refused := _closed_child(store, args.session)) is not None:
+        return refused
     state, bag = _question_bag(store, args.session)
     if bag is None:
         return Directive(False, state.node, "noop", "plugin 'premise' is not active")
@@ -403,6 +421,8 @@ def cmd_order_raise(args, *, store: StateStore, runner: Runner | None = None) ->
     the element to 'raised'. state.log stamps the act, and that timestamp is what
     evidences enumeration-before-plan: an element first raised after submit-plan was
     read off the plan, not off the order."""
+    if (refused := _closed_child(store, args.session)) is not None:
+        return refused
     state, bag = _question_bag(store, args.session)
     if bag is None:
         return Directive(False, state.node, "noop", "plugin 'premise' is not active")
@@ -425,6 +445,8 @@ def cmd_order_dispose(args, *, store: StateStore, runner: Runner | None = None) 
     authority: premise.validate_order_elements at the plan_approval gate is the
     control, and it re-checks both (the dangling-stage case is only decidable there,
     against the plan actually submitted)."""
+    if (refused := _closed_child(store, args.session)) is not None:
+        return refused
     state, bag = _question_bag(store, args.session)
     if bag is None:
         return Directive(False, state.node, "noop", "plugin 'premise' is not active")
@@ -511,6 +533,8 @@ def cmd_question_candidate_dispose(args, *, store: StateStore, runner: Runner | 
     missing or does not resolve to an existing bag['questions'] entry —
     premise.validate_question_candidates enforces the same resolvability at the
     plan_approval gate; this command owns the CLI-level fast-fail."""
+    if (refused := _closed_child(store, args.session)) is not None:
+        return refused
     state, bag = _question_bag(store, args.session)
     if bag is None:
         return Directive(False, state.node, "noop", "plugin 'premise' is not active")

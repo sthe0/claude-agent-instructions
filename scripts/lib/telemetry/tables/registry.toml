@@ -1,4 +1,4 @@
-version = 6
+version = 9
 
 [[members]]
 name = "cli:accept"
@@ -1570,3 +1570,27 @@ part_of = []
 place = "planning"
 source_keys = ["judge:conditions_restatement"]
 calling_modules = ["scripts/agentctl/conditions.py"]
+
+[[members]]
+name = "cli:pr-round"
+since = 7
+kind = "elementary"
+part_of = []
+place = "execution"
+source_keys = ["cli:pr-round"]
+
+[[members]]
+name = "cli:plan-edit"
+since = 8
+kind = "elementary"
+part_of = []
+place = "planning"
+source_keys = ["cli:plan-edit"]
+
+[[members]]
+name = "cli:close-child"
+since = 9
+kind = "elementary"
+part_of = []
+place = "execution"
+source_keys = ["cli:close-child"]

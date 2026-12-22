@@ -138,6 +138,9 @@ class Node(str, Enum):
     RESOLVED = "RESOLVED"
     BLOCKED = "BLOCKED"
     DIAGNOSING = "DIAGNOSING"  # difficulty cycle active: declare -> investigate -> critique -> replan
+    # A linked child closed by `close-child` before it settled its stage. Closed is not
+    # resolved: no stage or resolution requirement holds at this node, and no edge leaves it.
+    CLOSED = "CLOSED"
 
 
 # Nodes at or past EXECUTING on the spawn path — once here, a SPAWN route must
@@ -1354,15 +1357,16 @@ PLAN_PRESENTATION_RENDERING_CAP_BYTES = 64 * 1024
 # shape included). Measured basis: scripts/measure-essence-shapes.py rendered the
 # pointer essence and a realistic delta essence (a three-stage changed-set plus
 # the widest plan's grants-delta) for the six widest real plans
-# (/home/the0/claude-agent-instructions-planview-redesign.inputs/cap-basis.json):
-# the largest essence measured max_bytes 291986, chosen_cap 585728 the smallest
+# (scripts/tests/fixtures/presentation-cap-basis.json):
+# the largest essence measured max_bytes 242057, chosen_cap 487424 the smallest
 # multiple of 4096 at or above 2 * max_bytes — the same measured-margin form as
 # memory-index-max-bytes. The constant equals cap-basis.json's chosen_cap exactly
 # and is pinned there by test_presentation_caps.test_essence_cap_equals_measured_basis
 # (import-and-compare, so the number can never drift from its basis). Essence
-# carries pointer lines and per-stage floor lines where the full kind carries
-# whole stages — the essence cap is the measured chosen_cap, not a hand-pick.
-PLAN_PRESENTATION_ESSENCE_CAP_BYTES = 585728
+# carries pointer lines and per-stage floor lines — each stage's check named by
+# its fingerprint (STAGE_FLOOR_LINE_FMT), not quoted — where the full kind carries
+# whole stages; the essence cap is the measured chosen_cap, not a hand-pick.
+PLAN_PRESENTATION_ESSENCE_CAP_BYTES = 487424
 
 # The pointer line an essence carries per engine-generated block in the pointer
 # form of presentation: a machine binding, deliberately locale-NEUTRAL
@@ -1370,7 +1374,7 @@ PLAN_PRESENTATION_ESSENCE_CAP_BYTES = 585728
 # apart across locales — the localized text lives inside the manifest, not in the
 # line that names it. `kind` is one of MANIFEST_BLOCK_KINDS, `count` the number of
 # what the manifest holds (stages, order elements, entries, overrides).
-MANIFEST_BLOCK_KINDS = ("grants", "coverage", "generalizations", "overrides")
+MANIFEST_BLOCK_KINDS = ("grants", "coverage", "generalizations", "overrides", "stages")
 MANIFEST_POINTER_LINE_FMT = "[manifest] kind={kind} path={path} sha256={sha256} count={count}"
 
 # The locales the presentation generators carry a label vocabulary for. Unknown
@@ -1384,14 +1388,19 @@ PRESENTATION_LOCALES = ("en", "ru")
 def resolve_locale(value: str | None) -> str:
     return value if value in PRESENTATION_LOCALES else "en"
 
-# The per-stage essence floor line: the pointer-form essence must
-# carry one per stage, naming the stage's check — the floor the verbatim blocks
-# used to give the reader for free. `check` is the stage's verify_command when it
-# has one, else its done criterion, whitespace-collapsed to one line.
-STAGE_FLOOR_LINE_FMT = "[stage-floor] stage={index} check={check}"
+# The first essence shows one line per stage. A delta shows the changed
+# stages and binds the complete list in the stages manifest.
+# `kind` names which criterion the floor
+# derives from ("verify_command" when the stage declares one, else
+# "done_criterion"); `len` is the character length and `digest` the first 12
+# hex of sha256 over the UTF-8 bytes of that check's whitespace-collapsed text
+# — the same 12-hex name form the manifest filenames and the replan delta line
+# use (the manifest pointer lines carry the full 64-hex digest). Pure ASCII,
+# deterministic over plan bytes.
+STAGE_FLOOR_LINE_FMT = "[stage-floor] stage={index} kind={kind} len={len} sha256={digest}"
 
-# The delta line a replan's pointer-form essence must carry (the changed-set is
-# signature-difference OR grant growth; every stage not in it is unchanged): a
+# The delta line begins with the baseline and unchanged count. Removed stages
+# and changes in effective grants follow when present. The prefix is a
 # locale-neutral machine token naming the superseded plan's digest (12 hex, the
 # same name form the grants manifest header uses) and the unchanged-stage count,
 # so the bytes the user is shown and the bytes the stamp verifies cannot drift
@@ -2443,6 +2452,14 @@ class Amendment:
     reason: str
 
 
+@dataclass(frozen=True)
+class PRRounds:
+    """The immutable bounds of a review series. Inputs go in session history."""
+    target: str
+    limit: int
+    stop: str
+
+
 @dataclass
 class Stage:
     index: int
@@ -2525,6 +2542,7 @@ class Stage:
     # None derives no commit/push resource and reports a dropped entry; None on every plan
     # authored before this field.
     branch: str | None = None
+    pr_rounds: PRRounds | None = None
 
     @property
     def depends_on(self) -> list[int]:
@@ -2580,6 +2598,7 @@ class Stage:
                 optional=bool(d.get("optional", False)),
                 backlog_issue=d.get("backlog_issue"),
                 lazy=bool(d.get("lazy", False)),
+                pr_rounds=PRRounds(**d["pr_rounds"]) if d.get("pr_rounds") else None,
                 amendments=[Amendment(**a) for a in d.get("amendments", [])],
                 branch=d.get("branch"),
             )
@@ -2731,8 +2750,9 @@ class SessionState:
     # mirrored from task_accumulator's `review_rounds` axis whenever cli.py loads the
     # session (`_require`) and after each increment. The accumulator, not this field,
     # is the source of truth: gates.py stays pure and reads only this mirror, as
-    # max(plan_review_rounds, review_rounds). 0 on legacy states (absent key ->
-    # dataclass default via from_dict's cls(**data)).
+    # a conservative fallback. CLI commands also attach review_window_rounds
+    # for the live decision window. Like _loaded_history_len it is transient.
+    # Older worktrees read the same JSON without a new top-level key.
     review_rounds: int = 0
     # sha256 of the plan bytes whose review last advanced plan_review_rounds on the
     # post-approval path (schema 30). The counted UNIT is a plan VERSION, not a recorded
@@ -3144,6 +3164,8 @@ class SessionState:
                 raise InvariantError("node=RESOLVED requires resolution.passed")
             if any(not is_settled(s) for s in self.stages):
                 raise InvariantError("node=RESOLVED requires every stage PASSED or SKIPPED")
+        if self.node == Node.CLOSED.value and not isinstance(self.parent_link, dict):
+            raise InvariantError("node=CLOSED requires a parent_link: only a linked child is closed")
         if self.route == Route.SPAWN.value and self.weight_class != WeightClass.SUBSTANTIVE.value:
             raise InvariantError("route=SPAWN requires weight_class=SUBSTANTIVE")
         if (
@@ -3213,8 +3235,9 @@ class SessionState:
         ancestor", patch equivalence: no merge commit in `<ref>..<delivered>`
         (git cherry skips merges, so they fail closed) and `git cherry <ref>
         <delivered>` printing no `+` line — the rebase landing
-        (land-branch.py is fast-forward only, so a moved trunk forces a
-        rebase beforehand). When cherry reports a `+` line, or the range has a
+        (land-branch.py merges the trunk into the branch when the
+        trunk moved, so a landing needs no rebase beforehand). When
+        cherry reports a `+` line, or the range has a
         merge, a squash test runs: the patch-id of the combined diff
         `delivered_base..delivered_head` must equal the patch-id of some
         non-merge commit in `delivered_base..<ref>` (the frozen base, so the
@@ -3377,6 +3400,11 @@ class SessionState:
         return bool(self.stages) and all(is_settled(s) for s in self.stages)
 
     all_stages_passed = all_stages_settled  # legacy name; means "settled" (PASSED or SKIPPED)
+
+    def record_order_arming(self, exemption: str) -> None:
+        """Replace both fields together on each substantive classification."""
+        self.order_agreement_armed = not exemption
+        self.order_agreement_exemption = exemption
 
     def log(self, event: str, **fields) -> None:
         self.history.append({"event": event, **fields})

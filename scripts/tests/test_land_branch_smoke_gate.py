@@ -253,14 +253,17 @@ def test_a_stored_record_bound_to_another_base_is_not_trusted(world, capsys):
     assert gate.load_record(gate.git_common_dir(world.work), sha)["base_sha"] == world.base
 
 
-def test_a_remote_tip_the_branch_lacks_is_refused_before_any_launch(world, capsys):
-    feature(world, {"CLAUDE.md": "new rules\n"})
+def test_a_remote_tip_the_branch_lacks_is_merged_before_the_smoke(world, capsys):
+    sha = feature(world, {"CLAUDE.md": "new rules\n"})
     tip = world.advance_remote()
-    runner = Counting()
-    code, _, err = land(world, capsys, runner=runner)
-    assert code == 2 and runner.calls == 0
-    assert "is not an ancestor of 'feature'" in err
-    assert remote_main(world) == tip
+    runner = Counting(stub_runner())
+    code, out, err = land(world, capsys, runner=runner)
+    assert code == 0, err
+    landed = remote_main(world)
+    assert runner.calls == 1 and landed not in (sha, tip)
+    assert smoke_lines(out)[0].startswith(f"SMOKE: admitted {gate.short(landed)} (PASS; ran)")
+    stored = gate.load_record(gate.git_common_dir(world.work), landed)
+    assert stored["candidate_sha"] == landed and stored["base_sha"] == tip
 
 
 def test_a_repository_without_the_sandbox_is_not_gated(world, capsys):

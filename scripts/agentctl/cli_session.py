@@ -21,7 +21,7 @@ from .dispatch import Runner
 from .plan import PlanError, load_plan
 from .render import build_site_prompt
 from .state import CriterionType, Node, SessionState
-from .store import StateStore
+from .store import StateStore, replacing_closed_record
 from .cli_common import (
     EvidenceDirError,
     _evidence_session_dir,
@@ -35,9 +35,25 @@ from .cli_common import (
 )
 
 
+def closed_child_refusal(state: SessionState) -> Directive | None:
+    """The answer of a command that would save the state of a closed child; None for
+    every other session, a session without a record included. A closed child's record
+    is kept as the closure left it."""
+    if state is None or state.node != Node.CLOSED.value:
+        return None
+    return Directive(
+        False, state.node, "noop",
+        f"session '{state.session_id}' was closed by `agentctl close-child`; "
+        "no command moves a closed session, and only `reset --force` discards it",
+    )
+
+
 def cmd_start(args, *, store: StateStore, runner: Runner | None = None) -> Directive:
+    existing = store.load(args.session)
+    refused = closed_child_refusal(existing)
+    if refused is not None:
+        return refused
     if getattr(args, "if_absent", False):
-        existing = store.load(args.session)
         if existing is not None and existing.node != Node.RESOLVED.value:
             return Directive(
                 True, existing.node, "continue",
@@ -77,10 +93,15 @@ def cmd_reset(args, *, store: StateStore, runner: Runner | None = None) -> Direc
     `effort-replan-absolute` reopens a recorded user decision; the count it reads lives
     in the cross-session accumulator precisely because this command discards state."""
     prior = store.load(args.session)
+    forced = getattr(args, "force", False)
+    if prior is not None and not forced:
+        refused = closed_child_refusal(prior)
+        if refused is not None:
+            return refused
     if (
         prior is not None
         and prior.node not in (Node.RESOLVED.value, Node.ROUTED.value, Node.BLOCKED.value)
-        and not getattr(args, "force", False)
+        and not forced
     ):
         return Directive(
             False, prior.node, "noop",
@@ -152,7 +173,11 @@ def cmd_reset(args, *, store: StateStore, runner: Runner | None = None) -> Direc
             "resolved_reentry", reason=reopen_reason,
             user_decision=reopen_decision or None, prior_reopens=reentry_count,
         )
-    store.save(new)
+    if forced:
+        with replacing_closed_record():
+            store.save(new)
+    else:
+        store.save(new)
     # Hygiene, not a security boundary (delivery.delete_stamp's own docstring):
     # a stale stamp cannot silently clear a later task's gate since the gate
     # binds on plan_sha256/rendering_sha256 and a reset task starts with no
@@ -192,6 +217,9 @@ def cmd_plugin_activate(args, *, store: StateStore, runner: Runner | None = None
     specific kwargs (e.g. --tracker-key) are stashed in the seeded bag. Idempotent
     — safe to re-run on resume; merges new kwargs into the existing bag."""
     state = _require(store, args.session)
+    refused = closed_child_refusal(state)
+    if refused is not None:
+        return refused
     name = args.plugin
     if name not in plugins.REGISTRY:
         return Directive(
@@ -216,6 +244,9 @@ def cmd_plugin_deactivate(args, *, store: StateStore, runner: Runner | None = No
     auto-retire (terminal) is the normal path; this is for a lapsed trigger or a
     user change of mind. Archives the bag for audit."""
     state = _require(store, args.session)
+    refused = closed_child_refusal(state)
+    if refused is not None:
+        return refused
     ok = plugins.deactivate(state, args.plugin)
     state.log("plugin_deactivate", plugin=args.plugin, was_active=ok)
     store.save(state)
@@ -241,6 +272,9 @@ def cmd_plugin_record(args, *, store: StateStore, runner: Runner | None = None) 
     every other stage's. Omitting --stage keeps the plain phase key, unchanged
     for every other caller of this command (plan/result/status/searched/…)."""
     state = _require(store, args.session)
+    refused = closed_child_refusal(state)
+    if refused is not None:
+        return refused
     bag = state.plugins.get(args.plugin)
     if bag is None:
         return Directive(False, state.node, "noop", f"plugin {args.plugin!r} is not active")
@@ -339,6 +373,9 @@ def cmd_ledger_add(args, *, store: StateStore, runner: Runner | None = None) -> 
     --premise/--basis filled in: UPSERT, last write wins. Fires no plugin event —
     recording a claim must not re-trigger the resolve nudge."""
     state = _require(store, args.session)
+    refused = closed_child_refusal(state)
+    if refused is not None:
+        return refused
     bag = state.plugins.get("ledger")
     if bag is None:
         return Directive(False, state.node, "noop", "plugin 'ledger' is not active")
@@ -394,6 +431,9 @@ def cmd_ledger_candidate(args, *, store: StateStore, runner: Runner | None = Non
     candidate is done via ledger-dispose, not by re-raising it. Fires no plugin
     event."""
     state = _require(store, args.session)
+    refused = closed_child_refusal(state)
+    if refused is not None:
+        return refused
     bag = state.plugins.get("ledger")
     if bag is None:
         return Directive(False, state.node, "noop", "plugin 'ledger' is not active")
@@ -428,6 +468,9 @@ def cmd_ledger_dispose(args, *, store: StateStore, runner: Runner | None = None)
     anyway — the gate still owns whether the --claim id is real/load-bearing,
     this command only owns whether the required flag was passed at all."""
     state = _require(store, args.session)
+    refused = closed_child_refusal(state)
+    if refused is not None:
+        return refused
     bag = state.plugins.get("ledger")
     if bag is None:
         return Directive(False, state.node, "noop", "plugin 'ledger' is not active")

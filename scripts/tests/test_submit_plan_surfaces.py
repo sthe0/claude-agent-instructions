@@ -350,3 +350,24 @@ def test_duplicate_warn_is_not_a_blocker(tmp_path):
     assert d.ok is True
     assert d.marker == "PLAN-READY"
     assert not d.data.get("problems")
+
+
+def test_preflight_returns_submit_observations_only_for_the_exact_plan_without_rerunning(tmp_path):
+    mark = tmp_path / "count"
+    d, store = _submit(tmp_path, verify=f"echo one >> {mark}")
+    assert d.ok, d
+    target = tmp_path / "plan.toml"
+
+    def report():
+        args = ns(session="surf", target=str(target), preflight=True, format="json")
+        before = store.path("surf").read_bytes()
+        result = cli.cmd_plan_review_walk(args, store=store)
+        assert before == store.path("surf").read_bytes()
+        return result.data["preflight"]
+
+    observed, = report()["submit_observations"]
+    assert observed["stage"] == 1 and observed["negative"] == "discriminates"
+    assert observed["negative_exit"] == 1 and observed["exit"] == 0
+    target.write_text(target.read_text() + "\n# edit\n")
+    assert report()["submit_observations"] == []
+    assert mark.read_text() == "one\n"

@@ -8,8 +8,8 @@ present-plan can demand:
       manifest pointer line per block the plan has plus one stage-floor line
       per stage, the required lines of the pointer-form gate (the manifest
       bodies live in the hash-bound files, not the rendering);
-  delta_essence   — the same shape after a replan: the pointer and floor
-      lines, the replan-delta line, a realistic three-stage changed-set
+  delta_essence   — the same shape after a replan: the stage register pointer,
+      the changed floors, the replan-delta line, a three-stage changed-set
       rendered in full (the largest stages by rendered bytes), and the
       grants manifest re-rendered with a grants-delta section (the widest
       plan's grants-delta) so the grants pointer line carries the
@@ -45,7 +45,6 @@ DEFAULT_OUT = Path(
     "/home/the0/claude-agent-instructions-planview-redesign.inputs/cap-basis.json")
 
 MEASURE_SESSION = "01234567-0000-4000-8000-measure0001"
-DELTA_LINE_FMT = "[replan-delta] superseded={superseded} unchanged={count}"
 # The widest plans carry their meta done_criterion as a hash-bound parts ref
 # whose .parts tree ships with the plan source, not in the measurement inputs;
 # the placeholder below substitutes it at raw-TOML level (2 kB, an upper
@@ -109,7 +108,8 @@ def measure(plan_path: Path) -> dict:
     doc = _load_doc(plan_path)
     plan_sha = hashlib.sha256(raw).hexdigest()
 
-    grown = sorted(s.index for s in doc.stages)[:3]
+    changed = sorted(doc.stages, key=lambda s: -len(render_stage_fields(doc, s.index).encode()))[:3]
+    grown = sorted(s.index for s in changed)
     grants_delta = grants_delta_entries(doc, doc, set(grown))
     grants_delta["superseded"] = plan_sha
 
@@ -119,12 +119,17 @@ def measure(plan_path: Path) -> dict:
     pointer_essence = "\n".join([plan_path.name] + pointer_lines + floor_lines)
 
     delta_texts = _manifest_texts(doc, plan_sha, grants_delta=grants_delta)
+    visible, register, delta_line = presentation_manifests.presentation_floor(doc, {
+        "superseded": plan_sha, "changed_stages": grown, "grants_expanded": grown,
+        "unchanged_count": len(doc.stages) - len(changed),
+    })
     delta_pointer_lines = _pointer_lines(delta_texts, plan_sha)
-    changed = sorted(doc.stages, key=lambda s: -len(render_stage_fields(doc, s.index)))[:3]
+    path = presentation_manifests.manifest_path(MEASURE_SESSION, plan_sha, register["kind"], "en")
+    delta_pointer_lines.append(presentation_manifests.pointer_line(
+        register["kind"], str(path), hashlib.sha256(register["text"].encode()).hexdigest(),
+        register["count"]))
     changed_full = [render_stage_fields(doc, s.index) for s in changed]
-    delta_line = DELTA_LINE_FMT.format(superseded=plan_sha[:12],
-                                       count=len(doc.stages) - len(changed))
-    delta_essence = "\n".join([plan_path.name] + delta_pointer_lines + floor_lines
+    delta_essence = "\n".join([plan_path.name] + delta_pointer_lines + visible
                               + [delta_line] + changed_full)
 
     return {

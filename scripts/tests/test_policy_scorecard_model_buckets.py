@@ -120,6 +120,51 @@ def _spawns(ps, **per_model) -> dict:
     return d
 
 
+def test_usage_is_per_message_across_streams_and_children_without_losing_tools(ps, tmp_path):
+    p = tmp_path / "proj" / "mixed.jsonl"
+    row = _assistant_usage(_ts(1), "glm-5.3", output_tokens=300)
+    row["message"].update(id="m1")
+    chunk = dict(row, message=dict(row["message"], content=[
+        {"type": "tool_use", "name": "Agent", "input": {}},
+        {"type": "tool_use", "name": "Read"}]))
+    priced = _assistant_usage(_ts(1), "claude-sonnet", input_tokens=1_000_000)
+    priced["message"]["id"] = "m2"
+    _write_transcript(p, [row, chunk, priced])
+    _write_transcript(p.parent / "mixed/subagents/a.jsonl", [row, priced, priced])
+    scanned = ps._scan_session(p)
+    assert scanned["main_read_bash"] == 1
+    assert scanned["agent_spawns"]["inherit_opus"] == 0
+    assert scanned["unpriced_model_tokens"]["glm-5.3"]["out"] == 300
+    assert scanned["model_tokens"]["opus"]["out"] == 0
+    assert scanned["cost_usd"] == ps.PRICING["sonnet"]["input"]
+    assert ps._row_tokens(scanned) == 1_000_300
+    assert "unpriced" in ps.scorecard({"mixed": scanned}, 7, None).lower()
+
+
+def test_only_dated_history_transitions_and_window_usage_are_telemetry(ps, tmp_path, monkeypatch):
+    monkeypatch.setenv("CLAUDE_AGENT_HOME", str(tmp_path))
+    monkeypatch.setenv("CLAUDE_CONFIG_DIR", str(tmp_path))
+    state = tmp_path / "agentctl/state/e.json"
+    state.parent.mkdir(parents=True)
+    state.write_text(json.dumps({"session_id": "e", "history": [
+        {"event": "replan", "ts": _ts(9)}, {"event": "replan", "ts": _ts(1)},
+        {"event": "replan_refused", "ts": _ts(1)}, {"event": "replan"}]}))
+    ps.scan_evidence.engine_session_binding.record_drive("alias", "e", dt.datetime.now(dt.timezone.utc))
+    p = tmp_path / "proj" / "alias.jsonl"
+    rows = [_assistant_usage(_ts(d), "opus", output_tokens=1_000_000) for d in (10, 1)]
+    for row in rows:
+        row["message"]["content"] = [{"type": "text", "text": "REPLAN: proposed"}]
+    _write_transcript(p, rows)
+    now = dt.datetime.now(dt.timezone.utc)
+    r = ps._scan_session(p, window=(now - dt.timedelta(days=7), now))
+    assert r["effectiveness"]["replans"] == 3
+    assert r["telemetry"]["effectiveness"]["replans"] == 1
+    assert r["telemetry"]["cost_usd"] == ps.PRICING["opus"]["output"]
+    assert r["cost_usd"] == r["telemetry"]["cost_usd"] * 2
+    state.unlink()
+    assert ps._scan_session(p)["effectiveness"]["replans"] is None
+
+
 # ------------------------------------------------------------ (a)-(c) registry
 
 def test_a_model_keys_derive_from_the_price_table(ps):
@@ -385,3 +430,27 @@ def test_i_a_row_carrying_no_priced_by_at_all_counts_as_stale(ps):
     assert "priced_by" not in rows["s1"]
     report = ps.scorecard(rows, 7, None)
     assert "**1** ledger row(s) priced by an older rate table" in report
+
+
+def test_sliding_telemetry_cache_reuses_until_an_event_expires_or_child_changes(ps, tmp_path, monkeypatch):
+    end = dt.datetime.now(dt.timezone.utc)
+    start = end - dt.timedelta(days=7)
+    f = tmp_path / "projects/project/window.jsonl"
+    messages = [_assistant_usage(ts.isoformat(), "opus", output_tokens=1_000_000)
+                for ts in (start + dt.timedelta(seconds=5), end - dt.timedelta(hours=2), end)]
+    _write_transcript(f, messages)
+    rate = ps.PRICING["opus"]["output"]
+
+    def sample(offset):
+        rows, scanned, _ = ps.upsert(7, None, until=end + dt.timedelta(seconds=offset))
+        return scanned, rows["window"]["telemetry"]["cost_usd"]
+
+    assert sample(0) == (1, 2 * rate)
+    assert sample(1) == (1, 3 * rate)
+    assert sample(6) == (1, 2 * rate)
+    original = ps._iter_jsonl
+    monkeypatch.setattr(ps, "_iter_jsonl", lambda p: pytest.fail("warm scan opened a transcript"))
+    assert sample(7) == (0, 2 * rate)
+    monkeypatch.setattr(ps, "_iter_jsonl", original)
+    _write_transcript(f.parent / "window/subagents/child.jsonl", messages[1:2])
+    assert sample(7) == (1, 3 * rate)

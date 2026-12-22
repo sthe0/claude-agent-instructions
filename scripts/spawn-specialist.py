@@ -22,6 +22,7 @@ Use --dry-run to print the assembled prompt and command without spawning.
 from __future__ import annotations
 
 import argparse
+from contextvars import ContextVar
 import atexit
 import datetime as dt
 import fnmatch
@@ -679,7 +680,14 @@ def composed_system_prompt_text(skill: Path) -> str:
     return text if shared is None else text + "\n\n---\n\n" + shared.read_text(encoding="utf-8")
 
 
+_INSPECTING = ContextVar("inspecting_handoff", default=False)
+
+
 def log_cost_entry(entry: dict) -> None:
+    if _INSPECTING.get():
+        if entry.get("event") == "refused" and re.fullmatch(r"[a-z0-9-]+", entry.get("reason", "")):
+            print(f"handoff-refusal: {entry['reason']}", file=sys.stderr)
+        return
     COST_LOG.parent.mkdir(parents=True, exist_ok=True)
     with COST_LOG.open("a", encoding="utf-8") as f:
         f.write(json.dumps(entry, ensure_ascii=False) + "\n")
@@ -1362,6 +1370,9 @@ def build_parser() -> argparse.ArgumentParser:
         "else claude. `opencode` spawns an `opencode run` child and is refused with a named reason, "
         "never replaced by a Claude child, when a precondition is missing.",
     )
+    p.add_argument("--round-receipt", help="bind a dispatched review stage to its current inputs")
+    p.add_argument("--handoff-preview", action="store_true",
+                   help="inspect the stage as JSON without creating files or starting a child")
     p.add_argument("--dry-run", action="store_true", help="print the prompt and the command that would run, then exit")
     return p
 
@@ -2917,7 +2928,8 @@ def resumable_child_session(
     started.
 
     Resumable only when this spawn runs in the workdir it ran in, its engine session is
-    not RESOLVED, its transcript is under that workdir's project directory, and either
+    neither RESOLVED nor CLOSED (closed by `close-child` as superseded), its transcript is
+    under that workdir's project directory, and either
     the norm it adopted is the stage's current norm (`norm_digest`) or it escalated
     exactly that adopted norm to this parent stage (`Difficulty.escalated_to`) and the
     parent has since fixed it. Any other changed norm mints a fresh session: the engine
@@ -2934,7 +2946,7 @@ def resumable_child_session(
         state = store.load(session)
     except Exception:
         return None
-    if state is not None and state.node == Node.RESOLVED.value:
+    if state is not None and state.node in (Node.RESOLVED.value, Node.CLOSED.value):
         return None
     link = state.parent_link if state is not None else None
     if link is not None and link.get("norm_digest") != norm_digest:
@@ -3525,6 +3537,17 @@ def assembled_prompt(argv: list[str]) -> str:
 
 def _main(argv: list[str] | None, prompt_only: bool) -> "int | str":
     args = build_parser().parse_args(argv)
+    if not args.handoff_preview:
+        return _launch(args, prompt_only)
+    args.dry_run = True
+    token = _INSPECTING.set(True)
+    try:
+        return _launch(args, prompt_only)
+    finally:
+        _INSPECTING.reset(token)
+
+
+def _launch(args, prompt_only: bool) -> "int | str":
 
     bound_host = os.environ.get("AGENTCTL_RUNTIME_HOST")
     if bound_host == "cursor":
@@ -3813,9 +3836,11 @@ def _main(argv: list[str] | None, prompt_only: bool) -> "int | str":
         from agentctl import cli as agentctl_cli
 
         try:
-            evidence_dir = load_or_create_evidence_dir(
-                args.session, args.stage_index, args.kind
-            )
+            if args.handoff_preview:
+                if args.kind == "developer":
+                    evidence_dir = str(agentctl_cli.evidence_dir_for(args.session, args.stage_index))
+            else:
+                evidence_dir = load_or_create_evidence_dir(args.session, args.stage_index, args.kind)
         except agentctl_cli.EvidenceDirError as exc:
             print(f"error: {exc}", file=sys.stderr)
             log_refused("evidence-dir-refused", {"kind": args.kind, "stage_index": args.stage_index})
@@ -3912,6 +3937,28 @@ def _main(argv: list[str] | None, prompt_only: bool) -> "int | str":
             topo_bundle += "\n\n" + check_scripts_brief_section(topo_check_scripts)
     push_rules = push_allow_rules(linked, args.stage_index, args.kind)
 
+    series_input = ""
+    if args.round_receipt:
+        from agentctl import pr_round
+        from agentctl.store import FileStateStore
+        parent = FileStateStore(args.state_root).load(args.session) if args.session else None
+        current = parent.active_stage() if parent else None
+        if not (current and current.index == args.stage_index and current.spawn_kind() == args.kind
+                and pr_round.bound(parent, current, args.round_receipt)):
+            print("error: stale review round or wrong stage", file=sys.stderr)
+            log_refused("round-mismatch", {"kind": args.kind, "stage_index": args.stage_index})
+            return 2
+        series_input = pr_round.brief(parent, current)
+    checkpoint = None
+    resume_note = ""
+    if resumed_state is not None:
+        from agentctl import handoff
+        handoff_mode = handoff.preflight_mode()
+        if args.handoff_preview or handoff_mode == "1":
+            checkpoint = handoff.checkpoint(resumed_state, handoff_record, _session_plan(resumed_state))
+            if handoff_mode == "1":
+                resume_note = handoff.checkpoint_text(checkpoint)
+
     def brief(own_contour: bool) -> str:
         return assemble_prompt(
             args,
@@ -3927,7 +3974,7 @@ def _main(argv: list[str] | None, prompt_only: bool) -> "int | str":
             own_contour=own_contour,
             own_plan=own_plan_path(own_session) if own_contour else None,
             push_rules=push_rules,
-        )
+        ) + series_input + (resume_note if own_contour else "")
 
     try:
         prompt = brief(child_linked)
@@ -3998,7 +4045,7 @@ def _main(argv: list[str] | None, prompt_only: bool) -> "int | str":
         except Exception as exc:
             print(f"warning: norm handoff not written, spawning unlinked: {exc}", file=sys.stderr)
             handoff_record, child_linked, own_session, resumed_transcript = None, False, None, None
-            own_plan_dir = None
+            handoff_env_value, own_plan_dir = None, None
             add_dir_argv = head_add_dir_argv + grant_add_dir_argv
             add_dir_paths = _paths_from_add_dir_argv(add_dir_argv)
             prompt = brief(False)
@@ -4056,6 +4103,32 @@ def _main(argv: list[str] | None, prompt_only: bool) -> "int | str":
             },
         )
         return 5
+
+    if args.handoff_preview:
+        from agentctl import handoff
+        from agentctl.store import FileStateStore
+        if engine_grants is None:
+            print("error: cannot bind the stage, executor and grant set", file=sys.stderr)
+            return 2
+        parent = FileStateStore(args.state_root).load(args.session)
+        try:
+            active = parent.stage(args.stage_index) if parent else None
+        except KeyError:
+            active = None
+        if not active or active.spawn_kind() != args.kind:
+            return 2
+        report = handoff.materialized(
+            args, stage=active, model=model, workdir=workdir,
+            permission_mode=permission_mode, settings=child_settings, add_dirs=add_dir_paths,
+            linked=child_linked, resumed=resumed is not None,
+            prompt_chars=len(prompt), ceiling_chars=ceiling_chars, under_opencode=under_opencode)
+        if own_plan_dir and not resumed:
+            report["add_dirs"] = ["<new child plan>" if p == str(own_plan_dir) else p
+                                  for p in report["add_dirs"]]
+        report["checkpoint"] = checkpoint
+        report["setting_sources"] = setting_sources
+        print(json.dumps(report, sort_keys=True))
+        return 0
 
     resource_grant_hook = child_linked and resource_grant_hook_enabled(constants=constants)
     if resource_grant_hook and not under_opencode:

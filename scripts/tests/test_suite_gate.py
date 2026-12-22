@@ -1431,6 +1431,59 @@ def test_du_measures_a_directory(tmp_path):
     assert gate.disk_mb(tmp_path) >= 3 and gate.disk_mb(tmp_path / "missing") is None
 
 
+def test_disk_peak_uses_one_stop_budget_and_keeps_the_last_success(monkeypatch, tmp_path):
+    entered, finish = threading.Event(), threading.Event()
+    budgets = []
+
+    def scan(path, *, timeout_s):
+        budgets.append(timeout_s)
+        if len(budgets) == 1:
+            return 7
+        entered.set()
+        finish.wait(10)
+        return None
+
+    monkeypatch.setattr(gate, "disk_mb", scan)
+    monkeypatch.setattr(gate, "DISK_BUDGET_S", 0.15)
+    disk = gate.DiskPeak(tmp_path, interval_s=0.01)
+    try:
+        with disk:
+            assert entered.wait(5)
+        assert disk.incomplete and disk.peak_mb == 7
+        assert not finish.is_set() and disk._thread.is_alive()
+    finally:
+        finish.set()
+        disk._thread.join(5)
+    assert not disk._thread.is_alive() and budgets == [0.15, 0.15]
+
+
+def test_disk_peak_reaps_a_slow_final_du_and_preserves_a_successful_verdict(monkeypatch, tmp_path):
+    du = tmp_path / "du"
+    pid = tmp_path / "pid"
+    du.write_text("#!/bin/sh\necho 12\n")
+    du.chmod(0o700)
+    monkeypatch.setenv("PATH", str(tmp_path))
+    monkeypatch.setattr(gate, "DISK_BUDGET_S", 0.5)
+    with gate.DiskPeak(tmp_path, interval_s=3600) as disk:
+        du.write_text('#!/bin/sh\necho $$ > "$2/pid"\nexec /bin/sleep 30\n')
+    disk._thread.join(5)
+    assert not disk._thread.is_alive() and disk.incomplete
+    with pytest.raises(ProcessLookupError):
+        os.kill(int(pid.read_text()), 0)
+    run = gate.SuiteRun(0, (), SHA_A, peak_disk_mb=disk.peak_mb, disk_sample_incomplete=disk.incomplete)
+    assert gate.cost_fields(run)["disk_sample_incomplete"] and gate.cost_fields(run)["peak_disk_mb"] == 12
+    assert gate.observe(run, SHA_A) == gate.Observation()
+
+
+def test_partial_or_missing_du_does_not_supply_a_peak(monkeypatch, tmp_path):
+    monkeypatch.setenv("PATH", str(tmp_path))
+    with gate.DiskPeak(tmp_path, interval_s=3600) as disk:
+        du = tmp_path / "du"
+        du.write_text("#!/bin/sh\necho 111\nexit 1\n")
+        du.chmod(0o700)
+    assert disk.incomplete and disk.peak_mb is None
+
+
 def test_iso_instant_keeps_milliseconds():
     assert gate.iso_instant(1762992000.25) == "2025-11-13T00:00:00.250Z"
 

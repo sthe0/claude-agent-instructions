@@ -1228,7 +1228,17 @@ def test_every_catalogue_mutant_is_killed_and_the_control_is_green():
     with pool_workers(workers) as count, ThreadPoolExecutor(max_workers=count) as pool:
         survivors = dict(zip(names, pool.map(control.run_mutant, names)))
     assert survivors == {name: control.KILLED for name in names}
-    assert control.run_control() == 0
+    assert control.run_control(control.CATALOGUE) == 0
+
+
+@pytest.mark.skipif(os.environ.get("REAPER_MUTATION_CHILD") == "1", reason="running inside a mutant subprocess")
+def test_reopen_evidence_mutant_is_killed_and_the_control_is_green():
+    import reaper_mutation_control as control
+
+    assert control.REOPEN_MUTANTS and control.CATALOGUE.keys().isdisjoint(control.REOPEN_MUTANTS)
+    for name in control.REOPEN_MUTANTS:
+        assert control.run_mutant(name) == control.KILLED, name
+    assert control.run_control(control.REOPEN_MUTANTS) == 0
 
 
 # ── explicit-invocation controls (--pressure-threshold, --on-pressure --only/--force-run, --param) ─────

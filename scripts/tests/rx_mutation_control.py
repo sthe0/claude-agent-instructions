@@ -130,18 +130,20 @@ CATALOGUE: "dict[str, Mutant]" = {
     ),
     "agent-continue-keeps-backstop": Mutant(
         CLI,
-        "    if (by or \"\").strip().casefold() == AGENT_ACTOR:\n        return\n"
-        "    task_accumulator.clear_since_user_decision(",
-        "    task_accumulator.clear_since_user_decision(",
-        _ids(
-            "test_agent_fire_acknowledge_leaves_the_since_user_counters",
-            "test_agent_renegotiation_continue_leaves_the_since_user_counters",
-        ),
+        '    if (by or "").strip().casefold() == AGENT_ACTOR:\n        return\n'
+        "    record = task_accumulator.clear_since_user_decision(",
+        "    record = task_accumulator.clear_since_user_decision(",
+        _ids("test_agent_fire_acknowledge_leaves_the_since_user_counters"),
+    ),
+    "agent-renegotiation-keeps-backstop": Mutant(
+        TASK_ACCUMULATOR,
+        '    if agent:\n        data["per_axis_totals"]["review_rounds"]',
+        '    if False:\n        data["per_axis_totals"]["review_rounds"]',
+        _ids("test_agent_renegotiation_continue_leaves_the_since_user_counters"),
     ),
     "user-decision-resets-backstop": Mutant(
-        CLI,
-        "    task_accumulator.clear_since_user_decision(\n"
-        "        state.task_id, session_id=state.session_id, now=_utcnow())\n",
+        TASK_ACCUMULATOR,
+        '    for axis in SINCE_USER_AXES:\n        data["per_axis_totals"][axis] = 0\n',
         "    return\n",
         _ids(
             "test_user_approval_zeroes_the_since_user_counters",
@@ -204,15 +206,15 @@ CATALOGUE: "dict[str, Mutant]" = {
     ),
     "backstop-crossing-record-reset": Mutant(
         TASK_ACCUMULATOR,
-        '        data["agent_backstop_crossings"] = previous["agent_backstop_crossings"]\n',
+        '    data["agent_backstop_crossings"] = list(previous["agent_backstop_crossings"])\n',
         "",
         _ids("test_backstop_crossing_record_survives_the_accumulator_reset"),
     ),
     "backstop-crossing-record-user-cleared": Mutant(
         TASK_ACCUMULATOR,
-        "        for axis in SINCE_USER_AXES:\n            data[\"per_axis_totals\"][axis] = 0\n",
-        "        for axis in SINCE_USER_AXES:\n            data[\"per_axis_totals\"][axis] = 0\n"
-        "        data[\"agent_backstop_crossings\"] = []\n",
+        "    for axis in SINCE_USER_AXES:\n        data[\"per_axis_totals\"][axis] = 0\n",
+        "    for axis in SINCE_USER_AXES:\n        data[\"per_axis_totals\"][axis] = 0\n"
+        "    data[\"agent_backstop_crossings\"] = []\n",
         _ids("test_backstop_crossing_is_disclosed_after_the_session_is_reset_and_a_user_decision"),
     ),
     "backstop-crossings-not-cleared-at-resolve": Mutant(
@@ -270,10 +272,16 @@ CATALOGUE: "dict[str, Mutant]" = {
     ),
     "backstop-renegotiation-crossing-unsaved": Mutant(
         CLI,
-        "        # lands with it: a later gate below may still refuse this replan.\n"
-        "        store.save(state)\n",
-        "        # lands with it: a later gate below may still refuse this replan.\n",
-        _ids("test_renegotiation_crossing_is_kept_when_a_later_gate_refuses_the_replan"),
+        '        state.log(**pending.crossing)\n',
+        "",
+        _ids("test_renegotiation_crossing_is_spent_only_after_the_last_replan_gate"),
+    ),
+    "premature-renegotiation": Mutant(
+        CLI,
+        '        if decision == "abandon":\n            _accept_renegotiation(ctx, digest)\n',
+        '        _accept_renegotiation(ctx, digest)\n        _save_replan(ctx)\n'
+        '        if decision == "abandon":\n',
+        _ids("test_renegotiation_crossing_is_spent_only_after_the_last_replan_gate"),
     ),
     "backstop-crossing-skips-later-checks": Mutant(
         CLI,
@@ -293,8 +301,8 @@ CATALOGUE: "dict[str, Mutant]" = {
     ),
     "since-user-replans-increment": Mutant(
         CLI,
-        '        mirror_axis="replans_since_user_decision",\n',
-        "",
+        '    _charge(ctx, "replan_count", 1, mirror="replans_since_user_decision")\n',
+        '    _charge(ctx, "replan_count", 1)\n',
         _ids("test_a_replan_advances_the_since_user_replan_counter_with_the_task_total"),
     ),
     "since-user-rounds-increment": Mutant(

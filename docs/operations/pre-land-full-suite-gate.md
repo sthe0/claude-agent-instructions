@@ -25,6 +25,12 @@ Outcomes follow the smoke gate: PASS, FAIL, UNAVAILABLE. UNAVAILABLE (a timeout,
 
 The record also says what the run cost: `cpu_s` (CPU of the run's process tree), `peak_disk_mb` (largest size of the sandbox, sampled every minute), `slot_wait_s` and `slots_held`, the instants `queued_at`, `slots_acquired_at` and `timeout_started_at`, the `pytest_argv` it ran, and whether it was `hermetic` (with `hermetic_reason` when not). The verdict part: `new_failures` (the confirmed ids), `unconfirmed`, `unfinished` and `reruns` (per id: `first_run` `failed` or `unfinished`, `failed_rounds`, `result` `confirmed` or `unconfirmed`). Beside it lie `<sha>.log`, `<sha>.junit.xml` and `<sha>.tests.jsonl` (one line per collected test and per test phase, keyed by pytest node id; `scripts/tests/_test_report.py`).
 
+A disk scan has five seconds. At exit, waiting for a scan already in progress
+and starting the final scan share one five-second budget. A timeout or failed
+scan sets `disk_sample_incomplete`. The peak is the maximum of the completed
+measurements, or null if none succeeded. Disk sampling does not decide the
+test verdict or change sandbox cleanup.
+
 ## The flaky list
 
 A test that fails once and passes twice is a flake, and no one learns of it from a gate that simply admits the landing. `scripts/lib/flake_list.py` keeps the trace in two places:
@@ -32,7 +38,7 @@ A test that fails once and passes twice is a flake, and no one learns of it from
 - the **journal**, machine-local: `<git common dir>/suite-gate/flaky-pending.jsonl` (the file `SUITE_GATE_FLAKY_JOURNAL` names, when set). The gate appends one line per unconfirmed id (id, candidate, tip, date; a unique entry id). Appending is best effort: a journal that cannot be written is reported and never changes the verdict. The gate never writes `scripts/tests/flaky.toml`.
 - the **list**, `scripts/tests/flaky.toml`: one line `"<id>" = { count, first_seen, last_seen }` per test under `[flaky]`. Listing gives no extra treatment: a listed test that fails both reruns still blocks. The landing prints each listed entry whose `count` reached 3 (`REVIEW_COUNT`), so a person decides to fix or delete it.
 
-`land-branch.py`, once the branch contains the remote tip and before the gate, folds the journal into the list: the entries whose ids no commit in the remote trunk carries yet become one separate commit on top of the branch, `tests: record flaky tests` (an unlisted id is added with the journal's count and first and last seen dates; a listed id's `count` is raised by the journal's count), with a `Flake-Entries:` trailer naming the folded entry ids. The suite gate then judges that commit, and it is what lands. An entry the remote trunk already carries is dropped from the journal on the next landing, so folding is idempotent. A journal that cannot be read is reported and does not hold the landing.
+`land-branch.py`, once the candidate contains the remote tip (the tip is merged into the candidate when the branch lacks it) and before the gate, folds the journal into the list: the entries whose ids no commit in the remote trunk carries yet become one separate commit on top of the candidate, `tests: record flaky tests` (an unlisted id is added with the journal's count and first and last seen dates; a listed id's `count` is raised by the journal's count), with a `Flake-Entries:` trailer naming the folded entry ids. The suite gate then judges that commit, and it is what lands. An entry the remote trunk already carries is dropped from the journal on the next landing, so folding is idempotent. A journal that cannot be read is reported and does not hold the landing.
 
 ## Worker slots
 
@@ -74,6 +80,23 @@ Use one invocation per job to release capacity between jobs. A controller that
 clears the environment and opens a separate mount or PID namespace must relay
 the grant to its child and respect it when choosing workers.
 
+For a foreground check known to finish quickly, opt in to a hard deadline.
+
+```sh
+python3 scripts/lib/test_slots.py pytest --short-timeout-s 30 -- -n0 scripts/tests/test_result_store.py -k interpreter
+python3 scripts/lib/test_slots.py run --slots 1 --short-timeout-s 20 -- python3 -m compileall -q scripts/lib
+```
+
+The deadline applies even on an empty queue. It starts at execution, accepts
+2 to 30 seconds, and reserves the final second for TERM before a forced stop
+by the system `timeout` utility. Use only for a single worker and foreground
+children in the same process group. A request waiting for at least three slots
+can lend the last idle slot while still holding its place. Only one such job
+can borrow at once. If other jobs finish unexpectedly the older request can
+wait for the remaining short deadline. Exclusive runs, older queue owners
+and pools with different limits offer no such access. Omit the option for
+ordinary scheduling. Unbounded jobs never opt in based on past speed.
+
 For direct pytest in older linked worktrees, install the optional pytest11 plugin
 with `~/.venv/bin/python scripts/lib/install_worktree_limits.py` from the main
 checkout. It builds offline and binds to this Git common directory. It checks
@@ -108,7 +131,8 @@ The runner exits 125 when it itself fails (namespaces refused, a mount refused, 
 ## Selected pytest checks in agentctl
 
 For plain file checks in this repository, `record-result` and `verify-final`
-default to `AGENTCTL_SHARED_PYTEST=shadow`. A read-only lookup in the gate store
+use shadow comparison in the default `AGENTCTL_SHARED_PYTEST=auto` mode.
+A read-only lookup in the gate store
 predicts passes. The original command still runs. When pytest produces a report,
 `stage_pytest_reuse` and the `pytest_reuse` field of `verify_final_check` record
 counts for collected tests, predictions and discrepancies. A discrepancy creates
@@ -154,6 +178,16 @@ blocked reuse or missing isolation makes explicit verification unavailable.
 The JSON `metrics` include tests run, reused and stored, mandatory rerun reasons,
 and seconds spent building, waiting for slots and running tests.
 
+The optional local resource meter and verification metrics include a short
+`reuse_group` digest of the candidate commit, environment, suite or selected
+scope and sorted IDs of both executed and reused tests. Group matching suite
+events across sessions to spot repeated work. A check event can describe the
+same execution, so do not sum both. The digest never authorizes reuse.
+`reuse_misses` counts mandatory reruns, tests without a candidate, candidates
+with no valid key (including expiry), and hits executed despite a prediction.
+The meter only adds these counts, the digest and bounded status labels to its
+local activity log. Test names, commands and exception text stay out of it.
+
 The store indexes the environment digest, test ID and recording time. A full
 run reads candidate IDs for its own environment before loading dependency
 lists. The first writable open adds the index to an existing store in place.
@@ -161,9 +195,20 @@ Within one write transaction, consecutive identical dependency lists share
 their serialized and compressed bytes. Each test keeps its own key and result.
 Collection, dependency checks and the age limits for catalogue results still apply.
 
+In a traced full run, the reuse plugin schedules remaining cases marked
+`core_trace_first` before the other tests. This lets the agreement mutation
+checks run before unrelated reads accumulate in each worker. The tracer still
+records every dependency. Any unexplained read or external command prevents
+reuse. Selected runs, explicit filters and seeded shuffles keep their order.
+
 Isolated checks inherit the executable search path, user name, time zone and
 locale. The cache key includes a digest of those inputs and the interpreter
-path. The suite sandbox drops temporary Codex launch directories, duplicate
+path. For a virtual environment with matching local `python` and `python3`
+aliases, both the fingerprint and pytest run with that environment's `python3`.
+When an absolute search path exposes only the matching base `python3` and
+neither `python` nor `pytest`, the sandbox puts the venv containing pytest
+first. An explicitly positioned venv or a custom launcher keeps its position.
+The suite sandbox drops temporary Codex launch directories, duplicate
 search entries and terminal identifiers. It applies `LC_ALL` to `LANG` when set
 and keeps the first usable bundled `rg` in search order. When that Codex
 directory holds just one regular executable ELF file of at most 32 MiB,
@@ -182,12 +227,24 @@ without changing any distribution version. Explicit verification declines this
 override. The gate runs all tests in this case. Experiments that need reuse
 must supply their own `CORE_RESULT_STORE` outside the shared results directory.
 
-With `AGENTCTL_SHARED_PYTEST=isolated`, agentctl also recognizes the plain
-`python3 -m pytest scripts/tests -q` form. Only presentation flags and an
-optional leading `cd` to the exact absolute venue are allowed for that form.
-An explicit worker count, arbitrary shell clause, custom script or selection
-keeps its original execution path. The default `shadow` mode leaves full
-commands untouched. Use the explicit command to request isolation from a wrapper.
+In `auto` and `isolated`, a cacheable full check such as
+`python3 -m pytest scripts/tests -q` can reuse the full store. The command
+must ask for success, with no negative control. Only presentation flags and
+an optional leading `cd` to the exact absolute venue are allowed. The checkout
+must be clean and share the engine's Git directory. Python or pytest
+overrides, custom test inputs such as `AGENTCTL_CAP_BASIS` and `SYNC_SCRIPT`,
+opt-in tests, golden regeneration, mutation controls, an explicit worker
+count, shell clauses and wrappers keep the ordinary command path in `auto`.
+When adding an environment variable that selects tests, fixtures or external
+programs, cover it in `shared_pytest._auto_overridden` and its regression
+tests so isolation cannot silently drop the input. The launcher and environment are checked
+before looking up a session green. An interrupted or inconsistent isolated
+suite fails verification without launching a second full run.
+
+Set `AGENTCTL_SHARED_PYTEST=shadow` to restore ordinary full commands with
+file predictions, or `off` to disable both. The automatic and explicit
+isolated modes have distinct session cache keys. For a wrapper that needs
+the list of failed tests, use the explicit `suite-gate.py verify` command.
 
 ## What is exempt
 
@@ -195,7 +252,7 @@ A landing that changes only `.md` files under `memory-global/` or `docs/` is exe
 
 ## Landing
 
-`land-branch.py` fetches the remote tip once and checks that the candidate contains it, folds the flaky journal (§ The flaky list), then runs the suite gate, then the smoke gate, and pushes only when both admit. The suite line (`SUITE: ADMITTED …`, `SUITE: exempt (memory/docs-only): <files>` or `SUITE: not required …`) is printed before the smoke line and the push report; a refusal or a gate error exits 2 with `NOT-LANDABLE: suite gate: …` and nothing is pushed. `--suite-waiver "<reason>"` and `--suite-timeout <seconds>` pass through to the run (default 7200 s per run, counted from when the run holds its worker slots; config key `suite-gate-timeout-s`). `--check` additionally prints a `SUITE-STATUS:` line from local state and never runs the suite.
+`land-branch.py` fetches the remote tip once and merges it into the candidate when the candidate lacks it (a merge that conflicts stops the landing: nothing is merged or pushed), folds the flaky journal (§ The flaky list), then runs the suite gate, then the smoke gate, and pushes only when both admit. The suite line (`SUITE: ADMITTED …`, `SUITE: exempt (memory/docs-only): <files>` or `SUITE: not required …`) is printed before the smoke line and the push report; a refusal or a gate error exits 2 with `NOT-LANDABLE: suite gate: …` and nothing is pushed. `--suite-waiver "<reason>"` and `--suite-timeout <seconds>` pass through to the run (default 7200 s per run, counted from when the run holds its worker slots; config key `suite-gate-timeout-s`). `--check` additionally prints a `SUITE-STATUS:` line from local state and never runs the suite.
 
 ## The hook
 

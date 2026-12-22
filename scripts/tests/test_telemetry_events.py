@@ -15,7 +15,7 @@ from types import SimpleNamespace
 import pytest
 
 import test_land_branch as lands
-from agentctl import advisor, cli_common, runtime_host
+from agentctl import advisor, log_paths, runtime_host
 from agentctl.directive import Directive
 from agentctl.state import SessionState
 from lib import config_root, hook_telemetry, judge_ledger
@@ -125,7 +125,7 @@ def test_every_command_transition_gate_and_hook_decision_has_one_event_row(root)
     transitions = events("s1", kind="transition")
     assert [(t["fields"]["command"], t["fields"]["from"], t["fields"]["to"]) for t in transitions] == moved
 
-    gate_ids = _ledger_ids(cli_common.GATE_LOG)
+    gate_ids = _ledger_ids(log_paths.GATE_LOG)
     gate_events = events("s1", kind="gate")
     assert len(gate_ids) >= 1 and len(gate_events) == len(gate_ids)
     assert sorted(e["backref_id"] for e in gate_events) == sorted(gate_ids)
@@ -163,14 +163,14 @@ def test_decision_row_holds_back_reference_and_no_payload_column(tmp_path):
 def test_gate_event_holds_r2_fields_and_gate_log_offset(root):
     _flow(root)
 
-    lines = cli_common.GATE_LOG.read_bytes().splitlines(keepends=True)
+    lines = log_paths.GATE_LOG.read_bytes().splitlines(keepends=True)
     rows = [json.loads(line) for line in lines]
     gate_events = events("s1", kind="gate")
     assert len(gate_events) == len(rows)
     by_ref = {e["backref_id"]: e for e in gate_events}
     offset = 0
     for line, row in zip(lines, rows):
-        event = by_ref[store.imported_row_id(str(cli_common.GATE_LOG), offset, hashlib.sha256(line).hexdigest())]
+        event = by_ref[store.imported_row_id(str(log_paths.GATE_LOG), offset, hashlib.sha256(line).hexdigest())]
         offset += len(line)
         assert event["source_key"] == f"gate:{row['gate']}"
         assert {k: v for k, v in event["fields"].items()

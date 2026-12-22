@@ -288,6 +288,11 @@ if grep -q 'TEST_TEAM_VAR=ya-pool-active' "$CLAUDE_ENV_RECORDED"; then
 else
   fail "non-dry claude-team: TEST_TEAM_VAR not in claude env (recorded: $(grep TEST "$CLAUDE_ENV_RECORDED" || echo none))"
 fi
+if grep -qx 'CLAUDE_RECOVER_LAUNCHER=claude-team' "$CLAUDE_ENV_RECORDED"; then
+  ok "named Claude launch records its profile for recovery"
+else
+  fail "named Claude launch lost its recovery profile"
+fi
 
 # Confirm default profile does NOT leak team vars
 reset_logs
@@ -296,6 +301,11 @@ if grep -q 'TEST_TEAM_VAR' "$CLAUDE_ENV_RECORDED"; then
   fail "default profile should not expose TEST_TEAM_VAR"
 else
   ok "default profile: no TEST_TEAM_VAR leakage"
+fi
+if grep -qx 'CLAUDE_RECOVER_LAUNCHER=claude-team' "$CLAUDE_ENV_RECORDED"; then
+  fail "named recovery profile leaked into the next launch"
+else
+  ok "default launch does not inherit the previous recovery profile"
 fi
 
 # ═══════════════════════════════════════════════════════════════════════════

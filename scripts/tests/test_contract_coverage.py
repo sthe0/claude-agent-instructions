@@ -43,7 +43,7 @@ from agentctl.plan import (
 )
 from agentctl.script_effects import StageEffectDeclaration
 from agentctl.state import (
-    Actor, Amendment, Criterion, LandedSpec, Means, Outcome, Principle, Stage, Subject, Supply,
+    Actor, Amendment, Criterion, LandedSpec, Means, Outcome, Principle, PRRounds, Stage, Subject, Supply,
 )
 from agentctl.submission import (
     _ORDER_PARTS, _SUBSTANTIVE_META_FIELDS, _SUBSTANTIVE_SUBMISSION_FIELDS,
@@ -601,6 +601,7 @@ def _stage(index=2, **over):
                              confidence="high", refutation="r"),
         conditions="cond", preconditions="pre", knowledge="know",
         supplies=[Supply(on=1, element="result", artifact="x")],
+        pr_rounds=PRRounds("review-3", 3, "no remaining issues"),
         amendments=[Amendment(date="2026-10-17", text="t", reason="why")],
         output_artifacts=["out/path.py"], outcome=Outcome(), control=None,
         grants=StageGrants(
@@ -640,6 +641,9 @@ def _set(obj, dotted, value):
     so that one case is handled by replacing the element in place via
     `dataclasses.replace` rather than mutating it."""
     parts = dotted.split(".")
+    if parts[0] == "pr_rounds":
+        obj.pr_rounds = dataclasses.replace(obj.pr_rounds, **{parts[1]: value})
+        return
     for part in parts[:-1]:
         if isinstance(obj, list):
             obj = obj[0]
@@ -743,6 +747,9 @@ _STAGE_LEAF_COVERAGE: dict[str, frozenset[str]] = {
     "ephemeral_artifacts_waiver": frozenset({"apply_refined", "diff_plans"}),
     "optional": frozenset({"apply_refined", "diff_plans"}),
     "lazy": frozenset({"apply_refined", "diff_plans"}),
+    "pr_rounds.limit": frozenset(_CD),
+    "pr_rounds.target": frozenset(_CD),
+    "pr_rounds.stop": frozenset(_CD),
     "backlog_issue": frozenset({"apply_refined"}),
     "branch": frozenset({"apply_refined", "diff_plans"}),
     "amendments.date": frozenset({"apply_refined"}),

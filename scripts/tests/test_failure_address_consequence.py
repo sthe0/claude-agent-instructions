@@ -12,18 +12,18 @@ import subprocess
 from argparse import Namespace
 from copy import deepcopy
 from dataclasses import fields as dc_fields
-from dataclasses import is_dataclass
+from dataclasses import is_dataclass, replace
 from pathlib import Path
 from types import SimpleNamespace
 
 import pytest
 
-from agentctl import cli, gates
+from agentctl import cli, gates, log_paths
 from agentctl.dispatch import RunResult
 from agentctl.plan import PlanError, load_plan
 from agentctl.stage_norm import StageNorm
 from agentctl.state import (
-    SCHEMA_VERSION, Actor, Criterion, LandedSpec, Means, Node, Principle, SessionState,
+    SCHEMA_VERSION, Actor, Criterion, LandedSpec, Means, Node, Principle, PRRounds, SessionState,
     Stage, StageStatus, Subject, Supply,
 )
 from conftest import STAGE_OBSERVATIONS, patch_cli_name
@@ -748,6 +748,7 @@ def _populated_stage():
         control="control",
         optional=True,
         backlog_issue="backlog-issue",
+        pr_rounds=PRRounds("review-3", 3, "no remaining issues"),
         branch="own-branch",
     )
 
@@ -775,6 +776,9 @@ def _get_leaf(root, path):
 
 
 def _set_leaf(root, path, value):
+    if path[0] == "pr_rounds":
+        root.pr_rounds = replace(root.pr_rounds, **{path[1]: value})
+        return
     parent = root
     for key in path[:-1]:
         parent = _step(parent, key)
@@ -826,7 +830,8 @@ def test_apply_refined_stage_fields_covers_every_norm_field():
             left_stale.append(path)
 
     for path in (("title",), ("actor", "capability_required"), ("principle", "statement"),
-                 ("output_artifacts", 0)):
+                 ("output_artifacts", 0), ("pr_rounds", "limit"), ("pr_rounds", "stop"),
+                 ("pr_rounds", "target")):
         assert path in norm_read, f"the walk no longer finds {path} norm-bearing"
     assert not left_stale, (
         f"BEHAVIOUR: _apply_refined_stage_fields leaves norm-read leaves stale: {left_stale}")
@@ -975,7 +980,7 @@ def test_child_subplan_verifies_and_resolves_with_a_parent_obligation_open(
 
 def test_verify_final_refusal_is_logged_as_a_gate(store, plans, norms, tmp_path, monkeypatch):
     gate_log = tmp_path / "gates.jsonl"
-    patch_cli_name(monkeypatch, "GATE_LOG", gate_log)
+    monkeypatch.setattr(log_paths, "GATE_LOG", gate_log)
     f = _norm_file(norms)
     _start(store, "d2", plans("base"))
     _pass(store, "d2", 1)

@@ -30,11 +30,10 @@ from . import (
     effort,
     effort_continuation,
     effort_segments,
-    exempt_paths,
     gates,
-    grants as _grants,
     grounding,
     grounding_gate,
+    log_paths,
     mandate_store,
     norm_handoff,
     order_approvals,
@@ -53,6 +52,8 @@ from . import config as agentctl_config
 from .config import Thresholds
 from .directive import Directive, DIRECTIVE_ESCALATE_TO_USER
 from .dispatch import Runner, subprocess_runner
+from .evidence_paths import EVIDENCE_ROOT_ENV, LAUNCH_STATE_HOME_ENV, EvidenceDirError, _evidence_session_dir
+from .grounding import corpus_inputs as _grounding_inputs, exempt_stages as _grounding_exempt_stages
 from .machine import transition
 from .render import render_plan_generalizations
 from .plan import (
@@ -100,9 +101,6 @@ from .store import FileStateStore, StateStore, safe_session_id as _safe_session_
 
 
 REPO_ROOT = Path(__file__).resolve().parent.parent.parent
-
-
-GATE_LOG = config_root.agentctl_gate_log()
 
 
 _VALID_QUALITY_RATINGS = (1, 2, 3, 4, 5)
@@ -1430,18 +1428,18 @@ def _judge_act(state: SessionState, act: str, *, store: StateStore | None,
     return fire
 
 
-def _book_and_judge(state: SessionState, store: StateStore, args, act: str) -> dict | None:
+def _book_and_judge(state: SessionState, store: StateStore, args, act: str, *, rows=None) -> dict | None:
     """Refresh the ledger at `act` and judge; a raised fire is saved even if the act goes no further."""
-    _refresh_spend(state, store, _cost_rows(args), state.plan_path)
+    _refresh_spend(state, store, _cost_rows(args) if rows is None else rows, state.plan_path)
     fire = _judge_act(state, act, store=store)
     if fire is not None:
         store.save(state)
     return fire
 
 
-def _judge_and_refuse(state: SessionState, store: StateStore, args, act: str, what: str) -> Directive | None:
+def _judge_and_refuse(state: SessionState, store: StateStore, args, act: str, what: str, *, rows=None) -> Directive | None:
     """`_book_and_judge`, then the open-fire gate: the refusal to return, or None to proceed."""
-    _book_and_judge(state, store, args, act)
+    _book_and_judge(state, store, args, act, rows=rows)
     efblock = gates.effort_fire_blockers(state)
     _log_gate(state, "effort_fire", efblock, passed=not efblock)
     if not efblock:
@@ -1455,18 +1453,26 @@ def judge_on_parent(session_id: str, act: str, *, store: StateStore, rows: list[
                     now: float | None = None) -> None:
     """A linked descendant's act judges its parent's live segment on what it booked. Runs after
     the child's own save and lock release; a busy parent lock leaves this act unjudged on the
-    parent's side, for the next one. Fails open: the child's act has already happened."""
+    parent's side, for the next one. A parent that has no record or is closed is not judged.
+    Fails open: the child's act has already happened."""
     try:
         child = store.load(session_id)
+        if child is not None and child.node == Node.CLOSED.value:
+            return
         link = child.parent_link if child is not None else None
         parent_id = link.get("parent_session") if isinstance(link, dict) else None
         if not parent_id:
+            return
+        # The lock is a file beside the parent's record, so a parent that is absent or closed
+        # is left before the lock is taken.
+        parent = store.load(parent_id)
+        if parent is None or parent.node == Node.CLOSED.value:
             return
         with _state_lock(store, parent_id) as locked:
             if not locked:
                 return
             parent = store.load(parent_id)
-            if parent is None:
+            if parent is None or parent.node == Node.CLOSED.value:
                 return
             if act == effort_segments.ACT_DESCENDANT_STAMP:
                 _stamp_refresh(parent, store, now if now is not None else _utcnow())
@@ -1550,6 +1556,10 @@ def _record_effort_fire(state: SessionState, div: "effort.Divergence", *, now: f
     there is no remaining plan for the user to renegotiate."""
     fire = effort.record_fire(state, div, now=now, finished_work=finished_work)
     fire["difficulty_id_at_fire"] = _difficulty_id(state.difficulty)
+    if div.scale == effort.SCALE_REPLANS and not finished_work:
+        totals = task_accumulator.get(state.task_id)["per_axis_totals"]
+        if totals["replan_count"] >= Thresholds().effort_replan_absolute():
+            fire["concurrent_ceiling"] = [totals["replan_count"], totals["replans_since_user_decision"]]
     if div.scale in effort.RATIO_SCALES:
         key = _ledgered_order_key(state)
         if key is not None:
@@ -1750,6 +1760,11 @@ def _agent_replans_fire_route(state: SessionState) -> dict | None:
         return None
     return {
         "route": "agent_planning_difficulty_cycle",
+        **({"combined": "For this simultaneous ceiling, prepare the bounded correction first. "
+                        "Use fire-acknowledge --decision revise --by agent --continue-plan P, then "
+                        "replan --plan P --renegotiation-decision continue --renegotiated-by agent "
+                        "--renegotiation-note REASON."}
+           if last.get("concurrent_ceiling") and os.getenv("AGENTCTL_JOINT_REPLAN") != "0" else {}),
         "steps": ["declare", "investigate", "critique (differences_to_remove)", "normalize",
                   "fire-acknowledge --decision revise --by agent", "replan"],
     }
@@ -2043,33 +2058,6 @@ def _frozen_edge_stages(state: SessionState, baseline, new) -> frozenset[int]:
                      and s.supplies == old[s.index])
 
 
-def _grounding_exempt_stages(state: SessionState, baseline, new) -> frozenset[int]:
-    """PASSED stages whose `[stage.principle]` `new` leaves as `baseline` had it: finished
-    work is not re-judged, an edited principle is. With no baseline every PASSED stage is
-    exempt; with no state none is."""
-    if state is None:
-        return frozenset()
-    passed = {s.index for s in state.stages
-              if s.outcome.status == StageStatus.PASSED.value}
-    if baseline is None:
-        return frozenset(passed)
-    old = {s.index: s.principle for s in baseline.stages}
-    return frozenset(s.index for s in new.stages
-                     if s.index in passed and s.index in old and s.principle == old[s.index])
-
-
-def _grounding_inputs(doc) -> dict:
-    meta = doc.meta
-    project = Path(meta.repo_root) / ".claude" / "agent-memory" if meta.repo_root else None
-    staged = Path(meta.delivery_worktree) / "memory-global" / "leaves" if meta.delivery_worktree else None
-    return {
-        "global_leaves": grounding.engine_leaves_root(),
-        "project_root": project if project is not None and project.is_dir() else None,
-        "staged_leaves": staged if staged is not None and staged.is_dir() else None,
-        "task_id": meta.task_id or None,
-    }
-
-
 def _generalizations_block(doc, locale: str = "en") -> str:
     corpus = grounding.load_ground_corpus(**_grounding_inputs(doc))
     return render_plan_generalizations(doc, corpus, locale)
@@ -2279,6 +2267,7 @@ def _apply_refined_stage_fields(cur, refined) -> None:
     cur.supplies = list(refined.supplies)
     cur.optional = refined.optional
     cur.lazy = refined.lazy
+    cur.pr_rounds = refined.pr_rounds
     cur.backlog_issue = refined.backlog_issue
     cur.branch = refined.branch
     cur.amendments = list(refined.amendments)
@@ -2347,9 +2336,8 @@ def _log_gate(state: SessionState, gate: str, blockers: list[str], *, passed: bo
     """Append one {ts, session, node, gate, blockers, passed} line to GATE_LOG.
 
     Fail-open: any I/O error is swallowed so telemetry never blocks a gate
-    transition. Mirrors cost.py's tolerant append-only JSONL-ledger idiom. Reads
-    GATE_LOG as a module global (not a captured default) so tests can monkeypatch
-    cli.GATE_LOG and have this pick it up on the next call.
+    transition. Mirrors cost.py's tolerant append-only JSONL-ledger idiom.
+    Read log_paths.GATE_LOG on each call so a fixture can redirect the next write.
 
     Each call writes one line whether the gate passed or refused: escalation_orphans,
     frozen_stage and renorm_final are called on every evaluation too, so a gate's
@@ -2377,7 +2365,7 @@ def _log_gate(state: SessionState, gate: str, blockers: list[str], *, passed: bo
         "blockers": list(blockers),
         "passed": passed,
     }
-    backref = _append_jsonl(GATE_LOG, row)
+    backref = _append_jsonl(log_paths.GATE_LOG, row)
     try:
         live.emit_event(state.session_id, "gate", f"gate:{gate}", {
             "session": state.session_id, "verb": live.current_verb(), "gate": gate,
@@ -2575,7 +2563,8 @@ def _submission_problems(doc, runner: Runner | None, weight_class: str | None,
                          frozen_edge_stages: frozenset[int] = frozenset(), *,
                          state: SessionState | None = None, baseline=None,
                          warnings: list[str] | None = None, plan_path=None,
-                         conditions_securing_required: bool = False) -> list[str]:
+                         conditions_securing_required: bool = False,
+                         deterministic_only: bool = False) -> list[str]:
     """The submission seam's REFUSING channel, with its judge resolved the way the advice
     channel's is — one place per channel, so no seam re-derives the enabled rule.
 
@@ -2591,7 +2580,7 @@ def _submission_problems(doc, runner: Runner | None, weight_class: str | None,
     every violation the plan's own bytes support and drops only the one that needed a
     judge, which is the direction that judge already fails in."""
     try:
-        enabled = advisor.resolve_enabled(weight_class)
+        enabled = not deterministic_only and advisor.resolve_enabled(weight_class)
     except Exception:
         enabled = False
     violations = submission_violations(
@@ -2833,8 +2822,9 @@ def _check_definition_digest(crit) -> str:
     field existed) simply stops matching, so it degrades to a cache miss (one
     extra re-run) rather than a crash or a silent wrong hit."""
     digest = hashlib.sha256()
-    if "pytest" in (crit.verify_command or "") and os.environ.get("AGENTCTL_SHARED_PYTEST") == "isolated":
-        digest.update(b"isolated-pytest-v2\x00")
+    if "pytest" in (crit.verify_command or ""):
+        from . import shared_pytest
+        digest.update(shared_pytest.cache_tag(crit.verify_command))
     for part in (
         crit.verify_command or "",
         str(crit.expected_exit),
@@ -2995,21 +2985,45 @@ def _landed_check_result(
     return result.returncode == 0, None, result
 
 
+def _mirror_review_window(state: SessionState, record: dict) -> None:
+    """Refresh after reading or changing the task. This derived value lives
+    for one command only. Older worktrees reject new top-level state keys."""
+    state.review_rounds = record["per_axis_totals"]["review_rounds"]
+    state.review_window_rounds = (
+        state.review_rounds if os.getenv("AGENTCTL_REVIEW_WINDOW") in {"0", "report"}
+        else task_accumulator.review_window(record))
+
+
+def _review_window_data(state: SessionState) -> dict:
+    record = task_accumulator.get(state.task_id)
+    _mirror_review_window(state, record)
+    return {
+        "legacy": max(state.plan_review_rounds, state.review_rounds),
+        "candidate": max(state.plan_review_rounds, task_accumulator.review_window(record)),
+        "effective": gates._PLAN_REVIEW_ROUND_COUNTER.value(state),
+        "total": state.review_rounds,
+        "release": _plan_review_release_active(state),
+    }
+
+
 def _require(store: StateStore, session_id: str) -> SessionState:
     state = store.load(session_id)
     if state is None:
         raise KeyError(f"no session {session_id!r}")
-    state.review_rounds = task_accumulator.get(state.task_id)["per_axis_totals"]["review_rounds"]
+    _mirror_review_window(state, task_accumulator.get(state.task_id))
     return state
 
 
-def _clear_since_user_decision(state: SessionState, by: str) -> None:
+def _clear_since_user_decision(state: SessionState, by: str, *, renew_plan: bool = True) -> None:
     """A decision the user (not the agent) took restarts the agent self-decision
     backstops: the counters they read are 'since the last user decision'."""
     if (by or "").strip().casefold() == AGENT_ACTOR:
         return
-    task_accumulator.clear_since_user_decision(
-        state.task_id, session_id=state.session_id, now=_utcnow())
+    record = task_accumulator.clear_since_user_decision(
+        state.task_id, session_id=state.session_id, now=_utcnow(), renew_plan=renew_plan)
+    _mirror_review_window(state, record)
+    if renew_plan:
+        _sync_release_anchor(state)
 
 
 def _replan_class_data(state: SessionState) -> dict:
@@ -3140,7 +3154,8 @@ def _note_round_release(state, review_blockers, store: StateStore) -> dict | Non
     anchored = _sync_release_anchor(state)
     already_logged = any(
         e.get("event") == "plan_review_round_release" and e.get("rounds") == rounds
-        for e in state.history
+        and e.get("review_rounds", rounds) == state.review_rounds
+        for e in reversed(state.history)
     )
     if not already_logged:
         state.log("plan_review_round_release", rounds=rounds, review_rounds=state.review_rounds,
@@ -3300,44 +3315,6 @@ def _open_norm_mismatch(
         marker="OVERCOME-DIFFICULTY",
         data={**base, "norm_mismatch": mismatch},
     )
-
-
-EVIDENCE_ROOT_ENV = "AGENTCTL_EVIDENCE_ROOT"
-# The state home an OpenCode session's launcher recorded before it moved XDG_STATE_HOME into the integration
-# directory (lib.opencode_events.LAUNCH_STATE_HOME_ENV is the same name).
-LAUNCH_STATE_HOME_ENV = "AGENTCTL_LAUNCH_STATE_HOME"
-
-
-class EvidenceDirError(Exception):
-    """Raised when the durable per-stage evidence directory cannot be resolved —
-    it would fall under an OS-temp scratch root (exempt_paths.scratch_roots()), or
-    grants.validate_add_dir refuses it outright. No fallback search: the caller
-    fails loudly rather than silently degrading to a directory nobody granted."""
-
-
-def _evidence_session_dir(session_id: str, leaf: str) -> Path:
-    """`<evidence root>/<session>/<leaf>/` under the root and refusals evidence_dir_for
-    documents; shared with the verify-final failure logs."""
-    override = os.environ.get(EVIDENCE_ROOT_ENV)
-    if override:
-        root = Path(override)
-        skip_scratch_check = True
-    else:
-        state_home = next((value for value in (os.environ.get(LAUNCH_STATE_HOME_ENV), os.environ.get("XDG_STATE_HOME"))
-                           if value and Path(value).is_absolute()), None)
-        root = (Path(state_home) if state_home else Path.home() / ".local" / "state") / "agentctl-evidence"
-        skip_scratch_check = False
-    path = root / _safe_session_id(session_id) / leaf
-    if not skip_scratch_check and exempt_paths.under_scratch_root(str(path)):
-        raise EvidenceDirError(
-            f"evidence directory {path} resolves under an OS-temp scratch root — "
-            f"set ${EVIDENCE_ROOT_ENV}, ${LAUNCH_STATE_HOME_ENV} or $XDG_STATE_HOME to a durable location"
-        )
-    try:
-        _grants.validate_add_dir(str(path), "write")
-    except _grants.GrantValidationError as exc:
-        raise EvidenceDirError(f"evidence directory {path} refused: {exc}") from exc
-    return path
 
 
 def _cost_rows(args) -> list[dict]:
@@ -3636,7 +3613,7 @@ _SESSION_COMMANDS = (
     "order-raise", "order-dispose", "order-submit", "order-agree", "order-challenge-dismiss",
     "order-list", "classify", "plan",
     "plan-render", "plan-grants", "plan-generalizations", "plan-resources", "plan-digest", "plan-externalize",
-    "plan-seal", "plan-convert", "plan-convert-live", "submit-plan", "present-plan", "confirm-delivery", "plan-review",
+    "plan-seal", "plan-edit", "pr-round", "plan-convert", "plan-convert-live", "submit-plan", "present-plan", "confirm-delivery", "plan-review",
     "plan-review-delta", "plan-review-walk", "plan-review-compose", "plan-review-pair-history",
     "risk-accept", "accept-protected-grant", "stage-review", "code-review", "accept", "approve",
     "partition", "partition-units", "next-stage", "dispatch", "resolve-permission", "stage-grants", "evidence-dir", "grant-stats",
@@ -3644,6 +3621,7 @@ _SESSION_COMMANDS = (
     "investigate", "critique", "normalize", "difficulty-open", "difficulty-close",
     "verify-final", "resolve", "reject",
     "replan", "fire-acknowledge", "check-coverage", "effort-check", "block", "unblock", "status", "children",
+    "close-child",
     "adopt-escalation", "drive", "close", "push-subplan", "pop-subplan", "task-reset",
     "mandate-grant", "mandate-limits", "mandate-extend", "mandate-resume", "mandate-retry", "mandate-stop",
     "mandate-status", "workspace-register",
@@ -3652,6 +3630,7 @@ _SESSION_COMMANDS = (
 
 # (dest, subcommands that declare it)
 _RESOLVE_ROWS: tuple[tuple[str, tuple[str, ...]], ...] = (
+    ("edits", ("plan-edit",)),
     ("goal", ("start", "reset")),
     ("done_criterion", ("start", "reset")),
     ("note", ("plugin-record", "confirm-delivery", "plan-review", "stage-review", "code-review",
@@ -3704,8 +3683,18 @@ _RESOLVE_ROWS: tuple[tuple[str, tuple[str, ...]], ...] = (
 
 # (dest, subcommands that declare it, why '@' means nothing here)
 _DO_NOT_WRAP_ROWS: tuple[tuple[str, tuple[str, ...], str], ...] = (
+    ("expect_sha256", ("plan-edit", "plan-review-walk"), "source digest"),
+    ("presentation_id", ("approve",), "delivery receipt identifier"),
+    ("round_receipt", ("code-review", "record-result"), "round digest"),
+    ("model", ("dispatch",), "model identifier"),
+    ("continue_plan", ("fire-acknowledge",), "candidate plan path"),
+    ("files", ("pr-round",), "repository paths"),
+    ("tests", ("pr-round",), "test identifiers"),
+    ("previous", ("pr-round",), "previous receipt digest or first"),
+    ("head", ("pr-round",), "review revision identifier"),
     ("state_root", (_ROOT,), "directory path the state store is rooted at"),
     ("session", _SESSION_COMMANDS, "session id — the slug state is keyed by"),
+    ("superseded_by", ("close-child",), "session id of the sibling that superseded the child"),
     ("task", ("start", "reset", "push-subplan", "task-reset"), "task slug, not a description"),
     ("child", ("adopt-escalation",), "session id of the linked child"),
     ("criterion_type", ("start", "reset"), "one of two fixed verification kinds"),
@@ -3732,7 +3721,7 @@ _DO_NOT_WRAP_ROWS: tuple[tuple[str, tuple[str, ...], str], ...] = (
      "structured control address matched against controls.MATERIALITY_GRAMMARS — a "
      "grammar-bound name, never the prose --control of record-result/close"),
     ("plan", ("plan-render", "plan-grants", "plan-generalizations", "plan-resources", "plan-digest", "plan-externalize",
-              "plan-seal", "plan-convert", "plan-review-delta", "submit-plan", "replan", "drive",
+              "plan-seal", "plan-edit", "plan-convert", "plan-review-delta", "submit-plan", "replan", "drive",
               "push-subplan", "question-enumerate", "question-enumerate-worker",
               "question-enumerate-escape", "question-dispose",
               "question-rebind", "question-raise", "present-plan", "order-dispose",
@@ -3894,6 +3883,7 @@ class _BindingStore(FileStateStore):
         super().__init__(None)
         self._harness = harness
         self._session = _safe_session_id(session)
+        self.switched = False
 
     def save(self, state) -> None:
         if _safe_session_id(state.session_id) == self._session:
@@ -3903,8 +3893,9 @@ class _BindingStore(FileStateStore):
         if _safe_session_id(state.session_id) != self._session:
             return
         try:
-            engine_session_binding.record_drive(
-                self._harness, state.session_id, dt.datetime.now(dt.timezone.utc))
+            if engine_session_binding.record_drive(
+                    self._harness, state.session_id, dt.datetime.now(dt.timezone.utc)):
+                self.switched = True
         except Exception:
             pass  # an unwritten binding leaves the gate on the previously most recent one (the harness id if none)
 
@@ -3925,6 +3916,10 @@ def _fire_plugins(args, store: StateStore, directive: Directive) -> None:
     (a blocked resolve must still surface its publish nudge). A plugin-less session
     skips entirely (no reload, no behavior change). Plugin faults never crash the
     engine."""
+    if args.command == "dispatch" and getattr(args, "preflight", False):
+        # A structured read is never a dispatched child. Even saving an
+        # unchanged observer bag would bind a different harness session.
+        return
     event = plugins.event_for(args.command)
     if event is None:
         return
@@ -3933,8 +3928,9 @@ def _fire_plugins(args, store: StateStore, directive: Directive) -> None:
         return
     try:
         state = store.load(session)
-        if state is None or not plugins.active(state):
+        if state is None or state.node == Node.CLOSED.value or not plugins.active(state):
             return
+        _mirror_review_window(state, task_accumulator.get(state.task_id))
         plugins.fire(event, state, directive)
         store.save(state)
     except Exception as exc:  # observability without aborting the directive

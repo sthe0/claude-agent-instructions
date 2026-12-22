@@ -182,7 +182,7 @@ def _no_marked_answer_refusal(what: str, marker: str, ledger_read: "answer_ledge
 def _order_agreement_anchor(state: SessionState, receipt, state_file: Path) -> "tuple[float, str] | str":
     """`(time, anchor kind)` from the delivery stamp of the order receipt's own rendering, or the
     refusal text. A sidecar holding another rendering's stamp anchors nothing."""
-    stamp = delivery.read_stamp(state_file)
+    stamp = delivery.read_stamp(state_file, kind=receipt.kind)
     if stamp is not None and stamp.rendering_sha256 != receipt.rendering_sha256:
         return (
             "the delivery stamp on record belongs to another rendering than the order "
@@ -237,6 +237,13 @@ def cmd_order_agree(args, *, store: StateStore, runner: Runner | None = None) ->
     if not answered:
         return refuse(_no_marked_answer_refusal("agreeing the order", marker, ledger_read, since))
     previous = state.order_agreement
+    if (previous and previous.understanding_sha256 == digest and previous.draft_path == path
+            and previous.anchor == anchor and previous.anchor_at == since
+            and previous.rendering_sha256 == receipt.rendering_sha256
+            and not any(c.status == CHALLENGE_OPEN for c in state.order_challenges)):
+        # The same answer cannot buy a new arming or erase elapsed effort.
+        return Directive(True, state.node, "continue", "order agreement already recorded",
+                         data={"understanding_sha256": digest, "anchor": anchor, "replayed": True})
     agreement = OrderAgreement(
         understanding_sha256=digest, parts=understanding_parts(doc), draft_path=path,
         at=time.time(), note=(getattr(args, "note", "") or "").strip(), anchor=anchor,
@@ -250,7 +257,8 @@ def cmd_order_agree(args, *, store: StateStore, runner: Runner | None = None) ->
         for challenge in state.order_challenges:
             if challenge.status == CHALLENGE_OPEN:
                 challenge.status = CHALLENGE_REAGREED
-    state.log("order_agree", understanding_sha256=digest, anchor=anchor, draft=path)
+    state.log("order_agree", understanding_sha256=digest, anchor=anchor, draft=path,
+              presentation_id=delivery.presentation_id(receipt))
     store.save(state)
     return Directive(
         True, state.node, "continue",

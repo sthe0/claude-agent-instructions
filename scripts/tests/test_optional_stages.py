@@ -841,7 +841,7 @@ ALLOWED_SINGLE_STAGE_SITES: "dict[tuple[str, str], str]" = {
         "`args.status == \"passed\"` is the incoming result's own verdict on the one stage "
         "being recorded (--status passed|failed), not a read of the plan's stage statuses"
     ),
-    ("agentctl/cli_common.py", "_grounding_exempt_stages"): (
+    ("agentctl/grounding.py", "exempt_stages"): (
         "asks which stages carry a recorded PASS whose principle the grounding check must not "
         "re-judge; a SKIPPED stage has no recorded pass, so PASSED is the exact set"
     ),
@@ -899,6 +899,10 @@ ALLOWED_SINGLE_STAGE_SITES: "dict[tuple[str, str], str]" = {
         "same pending-set question as _replan_pending_indices, asked inline while carrying "
         "norm targets across a replan; a SKIPPED stage is likewise counted as pending. "
         "KNOWN GAP shared with that helper, same Core issue, remove both entries together"
+    ),
+    ("agentctl/handoff.py", "checkpoint"): (
+        "a resume brief names only previously delivered work. A SKIPPED stage produced no "
+        "verified result the child can reuse"
     ),
     ("agentctl/carry_forward.py", "_Ctx.settled_rows"): (
         "asks which stages hold a delivered verdict whose review row may survive an agreed "

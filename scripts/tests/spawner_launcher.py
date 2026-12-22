@@ -129,13 +129,18 @@ def guard_namespace(namespace: dict) -> None:
 
 
 class _SpawnerLoader(importlib.machinery.SourceFileLoader):
-    """Loads the spawner with the guard appended to its own code, so no frame of this file is on the
-    stack while any module body runs (the dependency tracer attributes a module body to the nearest
-    repository frame, and a wrapper around `exec_module` would own every module the suite loads)."""
+    """Only customize compilation. Importlib reads the source and executes the module in
+    the importing caller's context. A read in this shared fixture would make every later
+    test on the worker depend on the spawner, including tests which never load it."""
 
-    def get_code(self, fullname):
-        return self.source_to_code(self.get_data(self.path) + _GUARD_SUFFIX.format(module=__name__).encode(),
-                                   self.path)
+    def path_stats(self, path):
+        # SourceLoader skips both reading and writing .pyc when stats are unavailable.
+        # The guarded test module must never share bytecode with the real spawner.
+        raise OSError("the test spawner is compiled from source only")
+
+    def source_to_code(self, data, path, *, _optimize=-1):
+        guarded = data + _GUARD_SUFFIX.format(module=__name__).encode()
+        return super().source_to_code(guarded, path, _optimize=_optimize)
 
 
 def install() -> None:

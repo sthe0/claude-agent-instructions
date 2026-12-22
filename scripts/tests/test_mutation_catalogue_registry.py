@@ -116,6 +116,7 @@ EXEMPT = {
     "presentation_mutants.py": "a mutant list read by its control module (presentation_mutation_control.py), not a catalogue module with a control",
     "time_profile_mutants.py": "a mutant list read by its test, not a catalogue module with a control",
     "test_claude_recover_mutants.py": "an in-suite test file",
+    "test_close_child_mutants.py": "an in-suite test file",
     "test_shell_tokens_mutations.py": "an in-suite test file",
     "test_text_rule_judge_mutations.py": "an in-suite test file",
     "test_time_profile_mutants.py": "an in-suite test file",
@@ -146,6 +147,37 @@ def test_the_set_is_the_declared_files_and_no_more(entry, registry):
     assert {entry["module"], *(t.partition("::")[0] for t in entry["tests"]),
             *(t.partition("::")[0] for t in module.named_tests())} <= subject.paths
     assert all((REPO / path).is_file() for path in subject.literal)
+
+
+def test_reaper_catalogue_tracks_evidence_resolution_without_cli_handlers(registry):
+    subject = next(s for s in registry.subjects if s.name == "reaper")
+    assert not {"scripts/agentctl/cli_common.py", "scripts/agentctl/pane_title.py"} & subject.paths
+    assert {
+        "scripts/agentctl/evidence_paths.py", "scripts/agentctl/exempt_paths.py",
+        "scripts/agentctl/grants.py", "scripts/agentctl/store.py",
+    } <= subject.paths
+
+
+def test_presentation_catalogue_tracks_the_measured_cap(registry):
+    subject = next(s for s in registry.subjects if s.name == "presentation")
+    assert "scripts/tests/fixtures/presentation-cap-basis.json" in subject.paths
+
+
+def test_agreement_catalogue_covers_the_sample_source_and_refuses_opaque_children(registry):
+    from order_agreement_mutation_control import KILLERS
+    from plan_site_fixture import GROUNDED_SOURCE
+
+    subject = registry.find("scripts/tests/test_order_agreement.py::test_agreement_mutant_is_killed[explicit_host_arms]")
+    assert subject.name == "order-agreement"
+    assert {node.partition("::")[2] for node in subject.named} == set(KILLERS.values())
+    source = "memory-global/leaves/regularities/" + GROUNDED_SOURCE.split(":")[1] + ".md"
+    hook = "scripts/hook-ask-answer-record.py"
+    assert {source, hook, "scripts/tests/order_agreement_mutants.py", "scripts/tests/plan_site_fixture.py"} <= subject.paths
+    trace = dict(files={source: "digest", hook: "digest"}, listings={"scripts/tests": "digest"},
+                 always_rerun=["repo-wide-listing"])
+    assert subject.permits_trace(trace)
+    assert not subject.permits_trace(dict(trace, files={"memory-global/leaves/unrelated.md": "digest"}))
+    assert not subject.permits_trace(dict(trace, always_rerun=["repo-wide-listing", "non-python-subprocess"]))
 
 
 def test_a_file_named_by_literal_path_joins_the_set_and_a_directory_does_not(tmp_path):

@@ -28,8 +28,11 @@ from . import (
     grants as _grants,
     order_approvals,
     plan_convert,
+    plan_edit,
+    brief,
     plan_refs,
     plan_resources,
+    pr_round,
     cli_session,
     cli_questions,
     cli_order,
@@ -49,9 +52,9 @@ from .config import Thresholds
 from .directive import Directive
 from .dispatch import subprocess_runner
 from .plan import load_plan, load_plan_with_digest, plan_meta_digest, plan_stage_digests
-from .render import cmd_plan_grants, cmd_plan_render
+from .render import cmd_plan_render
 from .state import canonical_normalization_destination, PARENT_DIFFICULTY_ENV, PermissionRequest
-from .store import FileStateStore
+from .store import ClosedChildSave, FileStateStore
 # Re-exported: read as agentctl.cli.<name> by scripts/agentctl/plan_convert.py, scripts/mandate_cycle/driver.py, scripts/spawn-specialist.py, 43 test files.
 from .cli_common import (
     REPO_ROOT,
@@ -101,6 +104,7 @@ from .cli_common import (
 )
 from .cli_common import _BindingStore, _fire_plugins, _inject_default_session, _is_followed_by_gate
 from .cli_session import (
+    closed_child_refusal,
     cmd_start,
     cmd_reset,
     cmd_plugin_activate,
@@ -136,6 +140,7 @@ from .cli_plan import (
     cmd_plan,
     cmd_submit_plan,
     cmd_present_plan,
+    cmd_plan_grants,
     cmd_plan_generalizations,
     cmd_confirm_delivery,
 )
@@ -238,6 +243,7 @@ from .cli_control import (
     cmd_pop_subplan,
     cmd_drive,
     cmd_close,
+    cmd_close_child,
 )
 from .cli_mandate import (
     cmd_task_reset,
@@ -314,6 +320,8 @@ COMMANDS = {
     "workspace-register": cmd_workspace_register,
     "grant-stats": cmd_grant_stats,
     "record-result": cmd_record_result,
+    "plan-edit": plan_edit.cmd_plan_edit,
+    "pr-round": pr_round.cmd_pr_round,
     "record-landing": cmd_record_landing,
     "declare": cmd_declare,
     "investigate": cmd_investigate,
@@ -335,6 +343,7 @@ COMMANDS = {
     "adopt-escalation": cmd_adopt_escalation,
     "drive": cmd_drive,
     "close": cmd_close,
+    "close-child": cmd_close_child,
     "push-subplan": cmd_push_subplan,
     "pop-subplan": cmd_pop_subplan,
     "task-reset": cmd_task_reset,
@@ -370,6 +379,8 @@ def build_parser(allow_abbrev: bool = True) -> argparse.ArgumentParser:
     cli_approval.register(sub, add)
     cli_dispatch.register(sub, add)
     cli_results.register(sub, add)
+    plan_edit.register(sub, add)
+    pr_round.register(sub, add)
     cli_difficulty.register(sub, add)
     cli_final.register(sub, add)
     cli_replan.register(sub, add)
@@ -429,10 +440,12 @@ def _track_saves(store) -> dict:
 
 def main(argv: list[str] | None = None, *, allow_abbrev: bool = True) -> int:
     harness = harness_session_id()
-    raw = _inject_default_session(
-        list(sys.argv[1:] if argv is None else argv), harness
-    )
+    supplied = list(sys.argv[1:] if argv is None else argv)
+    raw = _inject_default_session(supplied, harness)
     args = build_parser(allow_abbrev).parse_args(raw)
+    if (args.command == "status" and args.brief and len(raw) != len(supplied)
+            and not args.state_root):
+        args.session = brief.bound_session(harness)
     resolve_arg_text(args)
     session = getattr(args, "session", None)
     binds = bool(harness and session and not args.state_root)
@@ -443,16 +456,20 @@ def main(argv: list[str] | None = None, *, allow_abbrev: bool = True) -> int:
     fn = COMMANDS[args.command]
     previous_handlers = _install_interrupt_handlers()
     saves = _track_saves(store)
+    prior = brief.before(args, store)
     recording = None
     measure = activity.start()
     try:
         recording = recorder.begin(args.command, session, store)
         try:
             directive = fn(args, store=store)
+        except ClosedChildSave as exc:
+            directive = closed_child_refusal(exc.state)
         except Exception as exc:  # surface as a failed directive, not a traceback
             directive = Directive(False, "(error)", "error", str(exc))
         else:
             _fire_plugins(args, store, directive)
+        brief.remember(args, store, prior, saves.get("state"), directive)
         recorder.finish(recording, args, store, directive)
         activity.command(measure, args, harness, saves.get("state"), directive)
     except Interrupted as stop:
@@ -462,6 +479,10 @@ def main(argv: list[str] | None = None, *, allow_abbrev: bool = True) -> int:
         return 128 + stop.signum
     finally:
         _restore_handlers(previous_handlers)
+    if binds and (store.switched or (args.command == "resolve" and directive.ok)):
+        saved = saves.get("state")
+        if saved and saved.session_id == session and isinstance(directive.data, dict):
+            directive.data.update(brief.parallel_tasks(store, harness, saved))
     if harness and session and session != harness and not _is_followed_by_gate(harness, session):
         print(
             f"agentctl: warning: --session {session!r} differs from "

@@ -338,7 +338,7 @@ AGENTCTL_USER_AUTHORITY_VERBS = frozenset({
     "difficulty-close", "partition",
     "partition-units", "order-submit", "order-agree", "order-challenge-dismiss", "next-stage", "adopt-escalation", "plugin-activate", "plugin-deactivate",
     "plugin-record", "mandate-grant", "mandate-limits", "mandate-extend", "mandate-resume",
-    "mandate-retry", "plan-convert-live",
+    "mandate-retry", "plan-convert-live", "plan-edit", "pr-round", "close-child",
 })
 
 

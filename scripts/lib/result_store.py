@@ -138,9 +138,41 @@ def current_interpreter() -> str:
     return f"{sys.implementation.name} {'.'.join(str(part) for part in tuple(sys.version_info))}"
 
 
+def suite_python() -> str:
+    """Run isolated pytest and its fingerprint with the same venv-local Python."""
+    exe = Path(sys.executable)
+    if sys.prefix != sys.base_prefix and exe.name == "python" and exe.parent == Path(sys.prefix) / "bin":
+        sibling = exe.with_name("python3")
+        try:
+            if sibling.samefile(exe):
+                return str(sibling)
+        except OSError:
+            pass
+    return sys.executable
+
+
+def _activate_suite_python(entries: list[str]) -> None:
+    """Handle a venv launcher in an unactivated shell with only the base Python on PATH."""
+    binary = Path(suite_python())
+    directory = binary.parent
+    if (sys.prefix == sys.base_prefix or binary.name != "python3" or directory != Path(sys.prefix) / "bin"
+            or str(directory) in entries or not entries or not all(os.path.isabs(p) for p in entries)):
+        return
+    path = os.pathsep.join(entries)
+    base = Path(sys.base_prefix) / "bin/python3"
+    if (shutil.which("python3", path=path) != str(base)
+            or any(shutil.which(name, path=path) for name in ("python", "pytest"))):
+        return
+    try:
+        if binary.samefile(base) and os.access(directory / "pytest", os.X_OK):
+            entries.insert(0, str(directory))
+    except OSError:
+        pass
+
+
 def fingerprint(env: Mapping[str, str] | None = None, timeout_s: int = 120) -> dict:
     """``{"dists": [[name, version], ...], "git": "git version ..."}`` as a child under ``env`` sees them."""
-    proc = subprocess.run([sys.executable, "-P", "-c", FINGERPRINT_CODE], capture_output=True, text=True,
+    proc = subprocess.run([suite_python(), "-P", "-c", FINGERPRINT_CODE], capture_output=True, text=True,
                           env=dict(os.environ if env is None else env), timeout=timeout_s)
     if proc.returncode != 0:
         raise RuntimeError(f"cannot fingerprint the environment: {proc.stderr.strip()[-300:]}")
@@ -228,6 +260,7 @@ def stabilize_suite_inputs(env: dict[str, str], *, sandbox: Path | None = None) 
             if sandbox is not None:
                 raw = _stage_rg(p, sandbox)
         entries.append(raw)
+    _activate_suite_python(entries)
     if entries:
         env["PATH"] = os.pathsep.join(entries)
 
@@ -259,7 +292,7 @@ def current_environment(fingerprint_: Mapping | None = None, env: Mapping[str, s
     if fingerprint_ is None or env is not None:
         scope = process_inputs(os.environ if env is None else env)
         _key_rg(scope, env)
-        dists += (("isolated-inputs-v1", _sha([sys.executable, scope])),)
+        dists += (("isolated-inputs-v1", _sha([suite_python(), scope])),)
     return Environment(current_interpreter(), dists, str(found["git"]))
 
 

@@ -420,16 +420,13 @@ CATALOGUE: "dict[str, Mutant]" = {
         "repo_root, assessment.branch_sha, assessment.branch_sha, runner=runner,",
         _ids("test_suite_gate_gets_the_fetched_remote_tip", module=LAND_TESTS),
     ),
-    "suite-land-ancestry-refuses": Mutant(
+    "suite-land-merges-the-moved-trunk": Mutant(
         LAND,
-        "        if not gate.is_ancestor(repo_root, tip, sha):",
-        "        if False:",
+        "    if gate.is_ancestor(repo_root, tip, sha):",
+        "    if True:",
         (
-            *_ids("test_a_remote_tip_the_branch_lacks_is_refused_before_any_suite_run", module=LAND_TESTS),
-            *_ids(
-                "test_a_remote_tip_the_branch_lacks_is_refused_before_any_launch",
-                module=SMOKE_LAND_TESTS,
-            ),
+            *_ids("test_a_remote_tip_the_branch_lacks_is_merged_before_the_suite_judges_the_merge", module=LAND_TESTS),
+            *_ids("test_a_remote_tip_the_branch_lacks_is_merged_before_the_smoke", module=SMOKE_LAND_TESTS),
         ),
     ),
     "suite-hook-runs-suite-gate": Mutant(

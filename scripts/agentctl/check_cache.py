@@ -34,8 +34,9 @@ MISS = "miss"
 
 def check_key(venue: str, tree_identity: str, command: str, expected_exit: int) -> str:
     digest = hashlib.sha256()
-    if "pytest" in command and os.environ.get("AGENTCTL_SHARED_PYTEST") == "isolated":
-        digest.update(b"isolated-pytest-v2\x00")
+    if "pytest" in command:
+        from . import shared_pytest
+        digest.update(shared_pytest.cache_tag(command))
     for part in (venue, tree_identity, command, str(expected_exit)):
         digest.update(part.encode("utf-8"))
         digest.update(b"\x00")

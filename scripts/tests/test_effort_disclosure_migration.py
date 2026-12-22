@@ -7,7 +7,7 @@ from argparse import Namespace
 
 import pytest
 
-from agentctl import cli_common, cli_final, effort, gates
+from agentctl import cli_common, effort, gates, log_paths
 from agentctl import effort_segments as seg
 from agentctl.store import FileStateStore
 from test_effort_armings_approvals import (
@@ -41,7 +41,7 @@ def resolve(eng, sid="s"):
 
 
 def quality_rows():
-    path = cli_final.TASK_QUALITY_LOG
+    path = log_paths.TASK_QUALITY_LOG
     if not path.exists():
         return []
     return [json.loads(line) for line in path.read_text(encoding="utf-8").splitlines() if line.strip()]

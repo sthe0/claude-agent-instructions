@@ -1030,6 +1030,70 @@ def test_approve_proceeds_with_receipt_and_matching_delivery_stamp(
     assert d.node == Node.APPROVED.value
 
 
+def _approval_case(store, fixtures_dir, tmp_path):
+    sid = "bound-approval"
+    plan = _declared_venue_plan(fixtures_dir, tmp_path)
+    _to_plan_ready(store, sid, plan)
+    assert cli.cmd_plan_review(
+        ns(session=sid, verdict="pass", reviewer="thinker", concerns=None, note="",
+           target=None, plan_digest=_sha256_file(plan)), store=store).ok
+    return sid, plan, _write_rendering(tmp_path, "essence text", plan_path=plan)
+
+
+def test_user_approval_key_is_an_exact_replay_not_an_escape(home_store, fixtures_dir, tmp_path, gate_on):
+    sid, plan, rendering = _approval_case(home_store, fixtures_dir, tmp_path)
+    d = _present_essence(home_store, sid, rendering)
+    assert d.ok
+    pid = d.data["presentation_id"]
+    def approve(by="user", key=pid, skipped=None):
+        return cli.cmd_approve(ns(session=sid, by=by, presentation_id=key, skip_optional=skipped),
+                               store=home_store)
+    assert not approve().ok
+    assert cli.cmd_confirm_delivery(
+        ns(session=sid, by="customer", note="direct", escape_reason=delivery.ESCAPE_DELIVERED_OUT_OF_BAND),
+        store=home_store).ok
+    assert not approve(key="obsolete").ok
+    assert not approve(by="agent").ok
+    assert approve().ok
+    saved = home_store.load(sid).to_dict()
+    assert approve().data["replayed"]
+    assert not approve(by="delegate").ok
+    assert not approve(skipped=[1]).ok
+    assert not approve(key="old").ok
+    with open(plan, "a") as out:
+        out.write("\n# fresh request\n")
+    assert not approve().ok
+    assert home_store.load(sid).to_dict() == saved
+
+
+def test_before_show_rejects_approval_blockers_without_changing_session(
+        home_store, fixtures_dir, tmp_path, gate_on, monkeypatch):
+    sid, _, rendering = _approval_case(home_store, fixtures_dir, tmp_path)
+    before = home_store.load(sid).to_dict()
+    monkeypatch.setattr(gates, "protected_grant_blockers", lambda *_: ["protected path"])
+    from agentctl import plugins
+    monkeypatch.setattr(plugins, "plugin_gate_blockers",
+                        lambda _, gate: ["plugin mismatch"] if gate == "plan_approval" else [])
+    d = _present_essence(home_store, sid, rendering)
+    assert not d.ok and "plugin mismatch" in d.data["blockers"]
+    assert "protected path" not in d.data["blockers"]
+    assert d.data["protected_decisions"] == ["protected path"]
+    assert home_store.load(sid).to_dict() == before
+
+
+def test_change_during_writer_cannot_rebind_receipt(home_store, fixtures_dir, tmp_path, gate_on, monkeypatch):
+    from agentctl import cli_plan
+    sid, plan, rendering = _approval_case(home_store, fixtures_dir, tmp_path)
+    def moved(*args, **kwargs):
+        with open(plan, "a") as out:
+            out.write("\n# changed while rendering\n")
+        return {}, None
+    monkeypatch.setattr(cli_plan, "_present_writer_gate", moved)
+    d = _present_essence(home_store, sid, rendering)
+    assert not d.ok and "changed" in d.detail
+    assert not home_store.load(sid).plan_presentations
+
+
 def test_essence_receipt_without_delivery_stamp_still_blocks_approve(
     home_store, fixtures_dir, tmp_path, gate_on
 ):

@@ -74,6 +74,7 @@ ORDER_FIELDS = dict(
 
 @pytest.fixture(autouse=True)
 def mutant(monkeypatch):
+    monkeypatch.setattr(drv, "reviewer_workdir", lambda session, cwd: (cwd, None))
     return apply_active_mutant(monkeypatch)
 
 
