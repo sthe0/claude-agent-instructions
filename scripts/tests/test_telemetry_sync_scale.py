@@ -502,6 +502,60 @@ def test_sync_end_max_lock_hold_excludes_the_wait_on_the_writer_lock(live_env, m
     assert end["fields"]["max_lock_hold_ms"] == 0.0
 
 
+class _EveryBeginWaits:
+    """A connection whose every BEGIN IMMEDIATE advances the fake clock by 4 s before it runs,
+    as it would while a second writer holds the write lock; `waited` counts those BEGINs."""
+
+    def __init__(self, conn, clock, waited):
+        object.__setattr__(self, "_conn", conn)
+        object.__setattr__(self, "_clock", clock)
+        object.__setattr__(self, "_waited", waited)
+
+    def __getattr__(self, name):
+        return getattr(object.__getattribute__(self, "_conn"), name)
+
+    def __setattr__(self, name, value):
+        setattr(object.__getattribute__(self, "_conn"), name, value)
+
+    def execute(self, sql, *args):
+        if sql.strip().upper().startswith("BEGIN"):
+            clock = object.__getattribute__(self, "_clock")
+            clock[0] += 4.0
+            object.__getattribute__(self, "_waited")[0] += 1
+        return object.__getattribute__(self, "_conn").execute(sql, *args)
+
+
+def test_sync_end_reports_the_queue_wait_beside_the_hold(live_env, monkeypatch):
+    """The wait that stays outside max_lock_hold_ms is not lost: the same simulated 4 s wait
+    on a second writer, summed over the sync's transactions, is the sync's queue_wait_ms on
+    the same row. A sync that ran long behind a queue is read as a long wait beside a short
+    hold."""
+    clock = [0.0]
+    waited = [0]
+    seen = {}
+    real_queue_wait = store.queue_wait_ms
+
+    def counted():
+        seen["begins"] = waited[0]
+        return real_queue_wait()
+
+    with monkeypatch.context() as patch:
+        patch.setattr(store, "_hold_clock", lambda: clock[0])
+        patch.setattr(store, "_hold", {"began": None, "max_ms": 0.0})
+        patch.setattr(store, "_wait", {"ms": 0.0})
+        patch.setattr(store, "queue_wait_ms", counted)
+        _emit("s-queue-wait")
+        real_connect = sqlite3.connect
+        patch.setattr(sqlite3, "connect",
+                      lambda *a, **k: _EveryBeginWaits(real_connect(*a, **k), clock, waited))
+        sync.run("s-queue-wait")
+
+    [end] = _own(sync.SYNC_END)
+    fields = end["fields"]
+    assert seen["begins"] > 0 and fields["queue_wait_ms"] == 4000.0 * seen["begins"], (fields, seen)
+    assert fields["max_lock_hold_ms"] == 0.0, fields
+
+
 def test_writable_connections_bound_the_checkpoint_pass():
     """Every writable connection (the command path, the merge, a scratch record) opens through
     store._connect_writable, which carries WAL_AUTOCHECKPOINT_PAGES in PRAGMA wal_autocheckpoint
