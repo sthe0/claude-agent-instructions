@@ -397,7 +397,7 @@ class Layout:
 
 
 BEFORE, AFTER = "before", "after"
-CHILD_DENIED_TURN, CHILD_ALLOWED_TURN = 1, 4
+CHILD_DENIED_TURN, CHILD_ALLOWED_TURN = 0, 3
 ROOT_DENIED_TAG, ROOT_ALLOWED_TAG = "root-denied", "root-allowed"
 ORDER_FINAL_TAG = "order-final"
 ESSENCE_FINAL_TAG = "essence-final"
@@ -546,25 +546,25 @@ def child_turns(layout: Layout) -> list[dict]:
 GROUNDING_JUDGE_CALLS = STAGES.count("[stage.principle]")
 LINK_REPLY = {"text": '{"defects": [], "reason": "the link holds"}'}
 ACCEPTANCE_REPLY = {"text": "YES\nthe observation names the file and the text it holds"}
-APPROVAL_ASK_REPLY = {"text": "YES"}
 MARKER_REPLY = {"text": "MARKER: COMPLETED\nDIGEST: the child edited its allowed file\nPLAN: NONE"}
 
 
 def judge_turns(tier: str) -> list[dict]:
-    """What the single-call judges of a tier are answered, in the order the run reaches them. The medium
-    tier serves the grounding judges (one call per stage principle's link) and then the acceptance review;
-    the low tier serves the question that asks whether an ask approves a plan, and, after the child's own
-    turns, the extraction of the child's terminal marker."""
+    """Script the grounding and acceptance replies on the medium tier.
+
+    The marked plan question needs no approval judge. A low-tier reply here would reach the child
+    in place of its first edit. The marker extractor gets its reply after the child's turns.
+    """
     if tier == "medium":
         return [LINK_REPLY] * GROUNDING_JUDGE_CALLS + [ACCEPTANCE_REPLY]
-    return [APPROVAL_ASK_REPLY]
+    return []
 
 
 def build_scenario(layout: Layout) -> dict:
     """One ordered track per tier's stub model id; every caller picks its model by tier, so a row's expected
     model is its tier's id. The root has the high tier to itself. The medium tier is the single-call judges'.
-    The low tier holds the approval-ask judge's turn (reached before the spawn) and then the child's turns,
-    so the child and that judge never share a position in time."""
+    The low tier opens with the child's turns and ends with the marker extraction's reply, so no judge
+    shares a position in time with the child."""
     return {"composed": str(layout.composed_essence),
             "models": {TIER_MODEL[ROOT_TIER]: root_turns(layout),
                        TIER_MODEL["medium"]: judge_turns("medium"),

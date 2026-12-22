@@ -138,9 +138,8 @@ def test_scenario_tracks_per_model_id(tmp_path):
     assert models[SINGLE_ID] == e2e.judge_turns("medium")
     assert models[SINGLE_ID][-1] == e2e.ACCEPTANCE_REPLY
     assert models[SINGLE_ID][:-1] == [e2e.LINK_REPLY] * e2e.GROUNDING_JUDGE_CALLS
-    assert models[SPAWN_ID][:1] == e2e.judge_turns("low") == [e2e.APPROVAL_ASK_REPLY]
-    assert models[SPAWN_ID][-1] == e2e.MARKER_REPLY
-    assert models[SPAWN_ID][-2] == e2e.child_turns(layout)[-1]
+    assert e2e.judge_turns("low") == []
+    assert models[SPAWN_ID] == e2e.child_turns(layout) + [e2e.MARKER_REPLY]
     assert e2e.GROUNDING_JUDGE_CALLS == e2e.PLAN_TEXT.replace("{stages}", e2e.STAGES).count("[stage.principle]") == 2
     spawn_turn = next(t for t in models[ROOT_ID] if "spawn-specialist.py" in json.dumps(t))
     assert f"--model stub/{SPAWN_ID}" in spawn_turn["tool_calls"][0]["arguments"]["command"]
@@ -610,11 +609,10 @@ def deliver_text(env, text, ordinal):
                   + shadow_prompt(e2e.CONTINUE_TEXT))
 
 
-def run_delivery_hook(env, payload, judged_approval):
-    """The real delivery hook on one ask, in this process (the approval-ask judge is a model call: it is replaced
-    by its verdict). Returns what the hook printed — a deny, or nothing. The hook runs as the Claude harness
-    would run it, minus ``hook_telemetry.run``: it is loaded afresh on every call, so it keeps no state between
-    asks, and the patched environment, ``sys.path`` and ``judge_ledger._state`` are restored on exit."""
+def run_delivery_hook(env, payload):
+    """Run the real delivery hook and return its output. The scripted questions must not consume a
+    low-tier reply reserved for the child. Load the hook afresh for each question and restore the
+    environment, ``sys.path`` and ``judge_ledger._state`` on exit."""
     import contextlib
     import io
     from unittest import mock
@@ -629,9 +627,10 @@ def run_delivery_hook(env, payload, judged_approval):
         with mock.patch.dict(os.environ, env, clear=True), \
                 mock.patch.object(sys, "stdin", io.StringIO(json.dumps(payload))):
             spec.loader.exec_module(hook)
-            with mock.patch.object(hook._advisor, "judge_approval_ask", lambda *a, **k: (judged_approval, "")), \
+            with mock.patch.object(hook._advisor, "judge_approval_ask", return_value=(False, "")) as judge, \
                     contextlib.redirect_stdout(printed):
                 hook.main()
+            judge.assert_not_called()
     finally:
         sys.path[:] = path_before
         judge_ledger._state.clear()
@@ -653,7 +652,7 @@ def post_answer(env, turn, index):
         {"type": "tool_use", "id": call_id, "name": "AskUserQuestion", "input": tool_input}]}}])
     asked = {"tool_name": "AskUserQuestion", "session_id": SESSION, "tool_input": tool_input,
              "transcript_path": str(shadow_path(env))}
-    denied = run_delivery_hook(env, asked, judged_approval=e2e.SHOW_FULL_PLAN in json.dumps(question["options"]))
+    denied = run_delivery_hook(env, asked)
     assert denied == "", f"the delivery gate refused the ask: {denied[:300]}"
     payload = {"tool_name": "AskUserQuestion", "session_id": SESSION, "tool_input": tool_input,
                "tool_response": {"answers": {question["question"]: e2e.reply_to(turn, index)}}}
