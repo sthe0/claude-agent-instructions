@@ -11,6 +11,7 @@ import termios
 import pytest
 
 from mandate_cycle import driver, prs
+from model_cli_path import path_with_arc_stub
 
 
 def pull(n, issue, **extra):
@@ -135,7 +136,7 @@ def test_login_greeting_is_private_and_never_breaks_the_shell(tmp_path, interact
     binary.write_text('#!/bin/sh\necho "$1" >> "$HOME/calls"\nexit 1\n')
     binary.chmod(0o700)
     script = Path(prs.__file__).with_name("ssh-greeting.sh")
-    settings = dict(HOME=str(tmp_path), PATH=os.defpath, SSH_TTY="/dev/pts/1", SSH_CONNECTION="login",
+    settings = dict(HOME=str(tmp_path), PATH=path_with_arc_stub(), SSH_TTY="/dev/pts/1", SSH_CONNECTION="login",
                     GREETING=str(script))
     settings.update(env)
     master, slave = pty.openpty()
