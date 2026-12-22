@@ -123,3 +123,9 @@ Set `AGENTCTL_AUTH_WAIT=0` in the hook environment to disable waiting. A missing
 Remaining figures use the last booked spend, carried cost and live reservations. Null means unknown. A refusal label is advisory and tied to the same state and plan files. The label records the command, action and marker only. Read the original directive for the full cause. A new state write, including a prompt stamp, can invalidate the label. The summary never authorizes a transition.
 
 A root GLM session receives this summary from the existing SessionStart hook after compaction. `AGENTCTL_COMPACT_BRIEF=0` disables injection, `1` enables it for other root models too. Retrieval, selection and formatting are deterministic. The hook never chooses a substitute model, changes effort or executes a suggested command.
+
+### Parallel tasks in one conversation
+
+When a command switches the active task or resolves it, check `parallel_tasks` in the reply. The same reminder appears in `status --brief` and in the root summary after compaction. On resume the hook returns just the task reminder if there is one. It lists up to four other open substantive tasks bound to this conversation in the current profile, with pending verification and acceptance first. `more` counts additional tasks.
+
+Use `status --brief --session ID` to inspect a task without switching. For a settled plan in `VERIFYING`, check whether delivery is still due and then follow that plan's final checks. Leave a blocked task parked until its condition changes. Each task retains its own approvals and evidence. Set `AGENTCTL_PARALLEL_REMINDER=0` to suppress these reminders.

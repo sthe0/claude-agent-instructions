@@ -69,21 +69,24 @@ def _read(path: Path) -> list[dict]:
     return [e for e in entries if isinstance(e, dict) and isinstance(e.get("session"), str)]
 
 
-def record_drive(harness_session: str, engine_session: str, now: dt.datetime) -> None:
-    """Bind ``engine_session`` to ``harness_session`` as its most recently driven one."""
+def record_drive(harness_session: str, engine_session: str, now: dt.datetime) -> bool:
+    """Record the drive. Report a switch only after the new binding is durable."""
     if not harness_session or not engine_session:
-        return
+        return False
     engine = config_root.sanitize_session_id(engine_session)
     path = _binding_path(harness_session)
     path.parent.mkdir(parents=True, exist_ok=True)
     with open(path.with_suffix(".lock"), "a") as lock:
         fcntl.flock(lock, fcntl.LOCK_EX)
-        entries = [e for e in _read(path) if e["session"] != engine]
+        entries = _read(path)
+        switched = bool(entries and entries[-1]["session"] != engine)
+        entries = [e for e in entries if e["session"] != engine]
         entries.append({"session": engine, "ts": now.isoformat(timespec="seconds")})
         tmp = path.with_suffix(f".tmp{os.getpid()}")
         try:
             tmp.write_text(json.dumps({"driven": entries}), encoding="utf-8")
             os.replace(tmp, path)
+            return switched
         except BaseException:
             tmp.unlink(missing_ok=True)
             raise

@@ -14,9 +14,9 @@ from pathlib import Path
 
 import pytest
 
-from agentctl import cli, plugins_premise
-from agentctl.plan import _structural_signature, load_plan, replan_changed_stages
-from agentctl.state import PLAN_PRESENTATION_KIND_ESSENCE, REPLAN_DELTA_LINE_FMT
+from agentctl import cli, plugins_premise, presentation_manifests
+from agentctl.plan import _structural_signature, load_plan, replan_changed_stages, replan_stage_delta
+from agentctl.state import PLAN_PRESENTATION_KIND_ESSENCE, REPLAN_DELTA_LINE_FMT, SessionState
 from conftest import declare_venue
 from test_manifest_approve_gate import (
     _bag, _blockers, _cover, _receipt, _rendering, _to_plan_ready,
@@ -141,9 +141,19 @@ def test_replan_against_approved_plan_defaults_to_delta(store, tmp_path,
     d = _present(store, "dp1", rendering)
     assert d.ok is True, d.detail
     delta = d.data.get("replan_delta")
-    assert delta == {"superseded": v1, "changed_stages": [2], "unchanged_count": 1}
+    assert delta == {"superseded": v1, "changed_stages": [2], "unchanged_count": 1,
+                     "grants_expanded": [2], "grants_reduced": [], "removed_stages": []}
     receipt = _receipt(store, "dp1")
     assert receipt.superseded_sha256 == v1
+    expected = presentation_manifests.stage_floor_lines(load_plan(plan))
+    assert [line for line in receipt.rendering_text.splitlines()
+            if line.startswith("[stage-floor]")] == expected[1:]
+    register = next(m for m in receipt.manifests if m["kind"] == "stages")
+    assert register["count"] == 2 and register["sha256"] == _sha(register["path"])
+    text = Path(register["path"]).read_text()
+    assert all(floor in text for floor in expected)
+    assert "Scaffold module" in text and "python -c 'import mod' exits 0" in text
+    assert "Scaffold module" not in receipt.rendering_text
     # the delta line the rendering had to carry names both machine facts
     assert REPLAN_DELTA_LINE_FMT.format(superseded=v1[:12], count=1) \
         in receipt.rendering_text
@@ -159,6 +169,121 @@ def test_first_presentation_is_never_delta(store, fixtures_dir, tmp_path,
     assert d.ok is True, d.detail
     assert "replan_delta" not in (d.data or {})
     assert _receipt(store, "dp2").superseded_sha256 is None
+
+
+def _preview(store, sid, **kwargs):
+    return cli.cmd_present_plan(ns(session=sid, kind="essence", emit_lines=True, **kwargs),
+                                store=store)
+
+
+def test_partial_plan_allows_only_a_text_receipt_with_presentation_off(store, tmp_path, monkeypatch):
+    plan = tmp_path / "partial.toml"
+    plan.write_text("index = 1\n")
+    sid = "partial"
+    store.save(SessionState(session_id=sid, task_id="demo", weight_class="SUBSTANTIVE",
+                            plan_path=str(plan), plan_verified=True))
+    args = ns(session=sid, kind="essence",
+              rendering_file=_rendering(tmp_path, "Partial plan", "partial.txt"))
+    monkeypatch.setenv("AGENTCTL_PLAN_PRESENTATION", "1")
+    for result in (_preview(store, sid), cli.cmd_present_plan(args, store=store)):
+        assert not result.ok and "cannot load plan" in result.detail
+    assert not store.load(sid).plan_presentations
+    monkeypatch.setenv("AGENTCTL_PLAN_PRESENTATION", "0")
+    assert not _preview(store, sid).ok
+    assert cli.cmd_present_plan(args, store=store).ok
+    receipt, = store.load(sid).plan_presentations
+    assert receipt.grants_sha256 is None and not receipt.manifests
+
+
+def test_preview_reuses_delta_lines_without_a_receipt_or_delivery(home_store, tmp_path,
+                                                                armed_presentation, channel):
+    plan, _ = _delta_ready(home_store, "preview", tmp_path)
+    state = home_store.path("preview")
+    before = state.read_bytes()
+    d = _preview(home_store, "preview")
+    assert d.ok and d.action == "inspect", d
+    data = d.data
+    assert data["stage_count"] == 2 and data["plan_sha256"] == _sha(plan)
+    assert data["replan_delta"]["changed_stages"] == [2]
+    assert data["replan_delta"]["grants_expanded"] == [2]
+    assert len(data["floor_lines"]) == 1
+    assert state.read_bytes() == before and not (channel / "saved").exists()
+    assert not _preview(home_store, "preview", rendering_file="unused").ok
+    assert not _preview(home_store, "preview", blocks="verbatim").ok
+    assert not _preview(home_store, "preview", emit_skeleton=True).ok
+    lines = [*data["pointer_lines"], *data["floor_lines"], data["delta_line"]]
+    rendering = _rendering(tmp_path, "Changed stage 2.\n" + "\n".join(lines), "preview.txt")
+    result = cli.cmd_present_plan(ns(session="preview", kind="essence", rendering_file=rendering),
+                                   store=home_store)
+    assert result.ok and result.data["replan_delta"] == data["replan_delta"]
+    assert len(home_store.load("preview").plan_presentations) == 1
+    assert _blockers(home_store, "preview") == []
+    entry = next(m for m in _receipt(home_store, "preview").manifests if m["kind"] == "stages")
+    Path(entry["path"]).write_text("replaced")
+    assert any("stages manifest" in b for b in _blockers(home_store, "preview"))
+    assert not cli.cmd_approve(ns(session="preview", by="user"), store=home_store).ok
+
+
+def test_delta_refuses_missing_changed_check_and_extraneous_old_floors(store, tmp_path,
+                                                                     armed_presentation):
+    plan, _ = _delta_ready(store, "missing", tmp_path)
+    floors = presentation_manifests.stage_floor_lines(load_plan(plan))
+    data = _preview(store, "missing").data
+    required = [*data["pointer_lines"], data["delta_line"]]
+    for extra in ([], floors, [floors[1], "[stage-floor] stage=1 check=legacy"],
+                  [floors[1], "[replan-delta] superseded=stale unchanged=100"]):
+        rendering = _rendering(tmp_path, "\n".join([*required, *extra]), "missing.txt")
+        d = cli.cmd_present_plan(ns(session="missing", kind="essence", rendering_file=rendering),
+                                 store=store)
+        assert not d.ok and d.data["floor_lines"] == [floors[1]]
+        assert d.data["replan_delta"]["unchanged_count"] == 1
+    assert not store.load("missing").plan_presentations
+
+
+def test_no_current_check_changed_when_only_a_stage_is_removed(store, tmp_path,
+                                                               armed_presentation):
+    plan, _ = _delta_ready(store, "removed", tmp_path)
+    reduced = PLAN_V1.rsplit("[[stage]]", 1)[0].replace("both stages PASSED", "module ready")
+    Path(plan).write_text(declare_venue(reduced, tmp_path))
+    data = _preview(store, "removed").data
+    assert data["floor_lines"] == []
+    assert data["replan_delta"]["changed_stages"] == []
+    assert data["replan_delta"]["removed_stages"] == [2]
+    assert "unchanged=1 removed_stages=2" in data["delta_line"]
+    assert _present(store, "removed", _rendering(tmp_path, "Stage 2 removed.", "removed.txt")).ok
+
+
+def test_display_delta_includes_check_edits_without_grant_growth_and_grant_cuts(tmp_path):
+    base = load_plan(_write_plan(tmp_path, PLAN_V2, "base.toml"))
+    modified = load_plan(_write_plan(tmp_path, PLAN_V1, "modified.toml"))
+    modified.stages[0].title += " updated"
+    delta = replan_stage_delta(base, modified)
+    assert delta["changed_stages"] == [1, 2]
+    assert delta["grants_reduced"] == [2] and not delta["grants_expanded"]
+    old = load_plan(_write_plan(tmp_path, PLAN_V1, "oldcheck.toml"))
+    new = load_plan(_write_plan(tmp_path, PLAN_V1, "newcheck.toml"))
+    old.stages[0].criterion.verify_command = "python3 -m pytest -q"
+    new.stages[0].criterion.verify_command = None
+    assert replan_changed_stages(old, new) == ({1}, set())
+
+
+def test_large_replan_shows_one_floor_and_keeps_all_checks_in_the_register(tmp_path):
+    import copy
+    old = load_plan(_write_plan(tmp_path, PLAN_V1))
+    template = old.stages[0]
+    old.stages[:] = [copy.deepcopy(template) for _ in range(44)]
+    for i, stage in enumerate(old.stages, 1):
+        stage.index = i if i < 30 else i + 1
+        stage.criterion.verify_command = "echo " + ("data " * 400)
+    new = copy.deepcopy(old)
+    new.stages[18].criterion.verify_command = "echo changed"
+    delta = {"superseded": "a" * 64, **replan_stage_delta(old, new)}
+    floors, entry, line = presentation_manifests.presentation_floor(new, delta)
+    assert len(floors) == 1 and floors[0].startswith("[stage-floor] stage=19 ")
+    assert len(floors[0]) < 120 and "unchanged=43" in line
+    assert entry["count"] == 44 and entry["text"].count("[stage-floor]") == 44
+    assert "echo changed" in entry["text"] and "stage=45 " in entry["text"]
+    assert "data " not in str(floors) and "data " not in line
 
 
 def test_changed_set_includes_grants_grown_stage(tmp_path):
@@ -209,7 +334,7 @@ def test_delta_names_superseded_digest_and_unchanged_count(store, tmp_path,
     assert second.ok is False
     assert "replan-delta" in second.detail
     delta_line = (second.data or {}).get("delta_line")
-    assert delta_line == REPLAN_DELTA_LINE_FMT.format(superseded=v1[:12], count=1)
+    assert delta_line == REPLAN_DELTA_LINE_FMT.format(superseded=v1[:12], count=1) + " grants_expanded=2"
     assert "superseded=%s" % v1[:12] in delta_line
     assert "unchanged=1" in delta_line
     d = _present(store, "dp5", rendering)
@@ -240,7 +365,7 @@ def test_delta_receipt_is_essence_kind_and_gates_approve(home_store, tmp_path,
     # and the delta receipt gates the REAL approve-side containment: the
     # premise plugin re-hashes the grants-delta manifest on disk and the
     # coverage manifest regenerates from the live bag, all against an
-    # essence-kind receipt — no fifth manifest shape, no new approve-side code
+    # essence-kind receipt, including the complete stage register
     assert _blockers(home_store, "dp6") == []
     d3 = cli.cmd_approve(ns(session="dp6", by="user"), store=home_store)
     assert d3.ok is True, d3.detail

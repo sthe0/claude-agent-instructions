@@ -24,9 +24,9 @@ from test_manifest_approve_gate import (
     _cover, _rendering, _to_plan_ready, armed_presentation, ns,
 )
 
-# The six plans used to set the cap in e4175c7c were measured with
-# scripts/measure-essence-shapes.py. The fixture retains their byte counts
-# and replaces the source names with labels after measurement.
+# Re-measure the six plans from e4175c7c with scripts/measure-essence-shapes.py
+# whenever the required lines change. The fixture keeps their byte counts
+# in size order and replaces source names with labels after measurement.
 CAP_BASIS_PATH = Path(os.environ.get(
     "AGENTCTL_CAP_BASIS", Path(__file__).parent / "fixtures/presentation-cap-basis.json"))
 

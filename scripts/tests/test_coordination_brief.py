@@ -205,3 +205,132 @@ def test_compact_does_not_render_foreign_child_or_corrupt_state(profile, monkeyp
     monkeypatch.setattr(sys, "stdin", io.StringIO(json.dumps(data)))
     h.compact_summary()
     assert profile.path(SID).read_text() == "{}"
+
+
+def _bind(profile, *ids):
+    for sid in ids:
+        engine_session_binding.record_drive("outer", sid, dt.datetime.now(dt.timezone.utc))
+
+
+@pytest.fixture
+def parallel(profile, monkeypatch):
+    import agentctl.store as stores
+    monkeypatch.setattr(stores, "DEFAULT_ROOT", profile.root)
+    monkeypatch.setenv("CLAUDE_CODE_SESSION_ID", "outer")
+    for name in ("AGENTCTL_PARALLEL_REMINDER", "AGENTCTL_OWN_SESSION",
+                 "AGENTCTL_NORM_HANDOFF", "AGENT_RECURSION_DEPTH"):
+        monkeypatch.delenv(name, raising=False)
+    ready = profile.load(SID)
+    ready.host_binds = [{"root_session_id": "outer"}]
+    profile.save(ready)
+    ready.session_id, ready.task_id, ready.node = "delivery", "stage-checks", "VERIFYING"
+    ready.current_stage = None
+    ready.stages[0].outcome.status = "PASSED"
+    ready.stages[1].optional = True
+    ready.stages[1].outcome.status = "SKIPPED"
+    profile.save(ready)
+    profile.save(SessionState("parked", "private task details", node="BLOCKED",
+                              weight_class="SUBSTANTIVE"))
+    _bind(profile, "delivery", "parked", SID)
+    return profile
+
+
+def test_parallel_brief_prioritizes_pending_delivery_and_preserves_bindings(parallel, capsys):
+    paths = [parallel.path(sid) for sid in ("delivery", "parked", SID)]
+    paths.append(engine_session_binding._binding_path("outer"))
+    before = [p.read_bytes() for p in paths]
+    assert cli.main(["status", "--brief"]) == 0
+    data = json.loads(capsys.readouterr().out)["data"]
+    tasks = data["parallel_tasks"]
+    assert data["session"] == SID and tasks["more"] == 0
+    assert [r["session"] for r in tasks["items"]] == ["delivery", "parked"]
+    assert "verify-final" in tasks["items"][0]["next"]
+    assert "parked" in tasks["items"][1]["next"]
+    assert "private" not in json.dumps(tasks)
+    assert [p.read_bytes() for p in paths] == before
+    assert cli.main(["--state-root", str(parallel.root), "status", "--brief", "--session", SID]) == 0
+    assert "parallel_tasks" not in json.loads(capsys.readouterr().out)["data"]
+
+
+def test_parallel_reminder_on_switch_once_and_with_no_authority(parallel, capsys, monkeypatch):
+    _bind(parallel, "delivery")
+    prior = parallel.path("delivery").read_bytes()
+
+    def save(args, *, store):
+        state = store.load(args.session)
+        store.save(state)
+        store.save(state)
+        return Directive(True, state.node, "inspect", "unchanged")
+
+    monkeypatch.setitem(cli.COMMANDS, "next-stage", save)
+    for switched in (True, False):
+        assert cli.main(["next-stage", "--session", SID]) == 0
+        out = json.loads(capsys.readouterr().out)
+        assert out["action"] == "inspect" and out["detail"] == "unchanged"
+        assert ("parallel_tasks" in out["data"]) is switched
+        assert engine_session_binding.resolve("outer") == SID
+        assert parallel.path("delivery").read_bytes() == prior
+
+
+@pytest.mark.parametrize("source", ["compact", "resume"])
+def test_resume_and_compaction_keep_other_tasks_separate(parallel, source, monkeypatch, capsys):
+    payload = {"hook_event_name": "SessionStart", "session_id": "outer", "source": source}
+    h = _load_hook()
+
+    def run(**extra):
+        monkeypatch.setattr(sys, "stdin", io.StringIO(json.dumps(payload | extra)))
+        h.compact_summary()
+        return capsys.readouterr().out
+
+    out = json.loads(run().splitlines()[-1])
+    assert out["session"] == SID and out["parallel_tasks"]["items"][0]["session"] == "delivery"
+    assert ("stage" in out) == (source == "compact")
+    assert not run(agent_id="child")
+    monkeypatch.setenv("AGENTCTL_PARALLEL_REMINDER", "0")
+    assert "parallel_tasks" not in run()
+    monkeypatch.delenv("AGENTCTL_PARALLEL_REMINDER")
+    monkeypatch.setenv("AGENTCTL_COMPACT_BRIEF", "0")
+    assert not run()
+
+
+def test_parallel_tasks_ignore_foreign_resolved_broken_and_child_states(parallel, monkeypatch):
+    from agentctl.brief import parallel_tasks
+    closed = parallel.load("delivery")
+    closed.resolution.passed = True
+    closed.node = "RESOLVED"
+    parallel.save(closed)
+    other = parallel.load("parked")
+    other.host_binds = [{"root_session_id": "someone-else"}]
+    parallel.save(other)
+    parallel.save(SessionState("child", "task", weight_class="SUBSTANTIVE",
+                               parent_link={"parent_session": SID}))
+    parallel.path("broken").write_text("{")
+    parallel.save(SessionState("chat", "task", weight_class="CHAT"))
+    parallel.save(SessionState("unbound", "task", weight_class="SUBSTANTIVE", node="RESOLUTION"))
+    _bind(parallel, "missing", "broken", "child", "chat", SID)
+    active = parallel.load(SID)
+    assert not parallel_tasks(parallel, "outer", active)
+    _bind(parallel, "unbound", SID)
+    assert parallel_tasks(parallel, "outer", active)["parallel_tasks"]["items"][0]["node"] == "RESOLUTION"
+    assert not parallel_tasks(parallel, "other", active)
+    assert not parallel_tasks(parallel, "outer", parallel.load("child"))
+    monkeypatch.setenv("AGENTCTL_NORM_HANDOFF", "1")
+    assert not parallel_tasks(parallel, "outer", active)
+
+
+def test_many_parallel_tasks_keep_closing_work_visible_after_resolution(parallel):
+    from agentctl.brief import compact
+    for n in range(7):
+        parallel.save(SessionState(f"task-{n}", "task", weight_class="SUBSTANTIVE", node="PLANNING"))
+        _bind(parallel, f"task-{n}")
+    closed = parallel.load("delivery")
+    closed.session_id = "closed"
+    closed.resolution.passed = True
+    closed.node = "RESOLVED"
+    parallel.save(closed)
+    _bind(parallel, "closed")
+    out = compact({"hook_event_name": "SessionStart", "source": "compact", "session_id": "outer"})
+    assert out["node"] == "RESOLVED"
+    assert out["parallel_tasks"]["items"][0]["session"] == "delivery"
+    assert len(out["parallel_tasks"]["items"]) == 4 and out["parallel_tasks"]["more"] == 6
+    assert len(json.dumps(out)) < 1200
