@@ -533,6 +533,31 @@ def test_order_agree_anchors_on_a_hook_stamp(ostore, home, armed_env, tmp_path):
     assert ostore.load(SESSION).order_agreement.anchor == ORDER_AGREEMENT_ANCHOR_STAMP
 
 
+def test_repeat_confirm_and_agree_do_not_move_answer_boundary_or_duplicate_arming(
+        ostore, home, armed_env, tmp_path):
+    _agreed(ostore, home, tmp_path)
+    state = ostore.load(SESSION)
+    anchor = delivery.read_stamp(_state_file(home), kind="order")
+    _confirm_delivery(ostore)
+    assert delivery.read_stamp(_state_file(home), kind="order") == anchor
+    result = _agree(ostore)
+    assert result.ok and result.data["replayed"]
+    assert ostore.load(SESSION).to_dict() == state.to_dict()
+
+
+def test_marked_order_ask_requires_current_rendering_before_user_answers(
+        ostore, home, armed_env, tmp_path):
+    from test_plan_delivery_gate_presentation import _is_deny
+    path = _presented(ostore, tmp_path)
+    ask = {"tool_name": "AskUserQuestion", "session_id": SESSION,
+           "tool_input": {"questions": [{"question": "q", "options": [
+               {"label": f"Yes {_marker_of(path)}"}, {"label": "No"}]}]}}
+    assert not _is_deny(run_hook(ask, home))
+    assert _present(ostore, tmp_path).ok  # identical bytes, new presentation
+    assert _is_deny(run_hook(ask, home))
+    assert not _agree(ostore).ok
+
+
 def test_order_agree_refuses_a_stamp_of_another_rendering(ostore, home, armed_env, tmp_path):
     path = _presented(ostore, tmp_path)
     assert _present(ostore, tmp_path, text=RENDERING + "\nAnd one more sentence.\n").ok

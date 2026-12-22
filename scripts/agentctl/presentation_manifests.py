@@ -50,6 +50,13 @@ def pointer_line(kind: str, path: str, sha256: str, count: int) -> str:
     return MANIFEST_POINTER_LINE_FMT.format(kind=kind, path=path, sha256=sha256, count=count)
 
 
+def round_floor(s) -> str:
+    rule = getattr(s, "pr_rounds", None)
+    if not rule:
+        return ""
+    return f"[pr-rounds] stage={s.index} target={rule.target} limit={rule.limit} stop={rule.stop}"
+
+
 def stage_floor_lines(doc) -> list[str]:
     """One floor line per stage — the floor the verbatim blocks used to give the
     reader for free, preserved at pointer granularity: every stage named, its
@@ -58,8 +65,9 @@ def stage_floor_lines(doc) -> list[str]:
     lines = []
     for s in doc.stages:
         check = s.criterion.verify_command or s.criterion.done_criterion
-        lines.append(STAGE_FLOOR_LINE_FMT.format(index=s.index,
-                                                 check=" ".join(check.split())))
+        floor = STAGE_FLOOR_LINE_FMT.format(index=s.index, check=" ".join(check.split()))
+        terms = round_floor(s)
+        lines.append(f"{floor} {terms}" if terms else floor)
     return lines
 
 

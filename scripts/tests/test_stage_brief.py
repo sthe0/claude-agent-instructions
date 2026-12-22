@@ -42,6 +42,7 @@ from agentctl.state import (
     LandedSpec,
     Means,
     Principle,
+    PRRounds,
     Stage,
     Subject,
     Supply,
@@ -268,6 +269,7 @@ def test_render_stage_brief_covers_every_populated_field(tmp_path):
             path="EFFECTS_PATH_V", sha256="EFFECTS_SHA256_V", resolver="EFFECTS_RESOLVER_V",
         )],
         optional=True,
+        pr_rounds=PRRounds("ROUND_TARGET_V", 37, "ROUND_STOP_V"),
         backlog_issue="BACKLOG_ISSUE_V",
     )
     meta = PlanMeta(
@@ -295,6 +297,7 @@ def test_render_stage_brief_covers_every_populated_field(tmp_path):
         "GRANTS_RULE_V", "GRANTS_ADDDIR_V",
         "EFFECTS_PATH_V", "EFFECTS_SHA256_V", "EFFECTS_RESOLVER_V",
         "**Optional:** yes", "BACKLOG_ISSUE_V",
+        "ROUND_TARGET_V", "at most 37", "ROUND_STOP_V",
         "TASK_ID_V", "GOAL_V", "OVERALL_DONE_CRITERION_V", "OVERALL_CRITERION_TYPE_V",
         "WEIGHT_CLASS_V", "EXTERNAL_RESEARCH_V", "REPO_ROOT_V", "DELIVERY_WORKTREE_V",
         "FC_LABEL_V",
@@ -318,6 +321,7 @@ def test_render_stage_brief_covers_every_populated_field(tmp_path):
         (Stage, "actor"), (Stage, "criterion"), (Stage, "principle"),
         (Stage, "conditions"), (Stage, "supplies"), (Stage, "output_artifacts"),
         (Stage, "ephemeral_artifacts_waiver"),
+        (Stage, "pr_rounds"), (PRRounds, "target"), (PRRounds, "limit"), (PRRounds, "stop"),
         (Stage, "renorms"),  # excluded: an engine obligation, stated by the stage's own method
         (Stage, "outcome"),  # excluded: engine execution history
         (Stage, "amendments"),  # excluded: a retrospective log, shown only by plan-render
@@ -373,7 +377,7 @@ def test_render_stage_brief_covers_every_populated_field(tmp_path):
         (LandedSpec, "provider"),  # excluded: the brief names the check by label, not its VCS
     }
     declared = set()
-    for cls in (Stage, Subject, Means, Actor, Criterion, Principle, Supply, PlanMeta,
+    for cls in (Stage, Subject, Means, Actor, Criterion, Principle, PRRounds, Supply, PlanMeta,
                 FinalCheck, LandedSpec):
         for f in dataclasses.fields(cls):
             declared.add((cls, f.name))

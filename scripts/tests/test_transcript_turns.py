@@ -347,3 +347,32 @@ def test_scans_stay_bounded_on_a_many_block_transcript(tmp_path):
     assert payload["calls"] == [
         [{"questions": [{"question": "q", "options": [{"label": "y"}]}]}, 205.0, True]]
     assert payload["vm_hwm_kib"] < 96 * 1024
+
+def test_delivery_tail_requires_both_boundaries_and_retains_the_crossing_turn(tmp_path):
+    from lib import transcript_turns as turns
+    t = write_transcript(tmp_path / "long.jsonl", [
+        user_prompt_entry(1.), text_only_entry(5., "old"),
+        user_prompt_entry(10.), text_only_entry(11., "line" * 100000),
+        queued_command_entry(12.), text_only_entry(13., "next"),
+        user_prompt_entry(14.), text_only_entry(15., "still open")])
+    assert latest_turn_start(t) == 14.
+    assert delivered_final_texts(t, since=10.5) == [("line" * 100000, 11.), ("next", 13.)]
+    assert delivered_final_texts(t, since=14.5) == []
+    assert turns.delivered_final_texts(t, since=0) == delivered_final_texts(t)
+
+
+def test_late_ask_does_not_parse_unrelated_history_or_certify_a_tool_preface(tmp_path, monkeypatch):
+    from lib import transcript_turns as turns
+    tool = text_only_entry(104., "earlier")
+    tool["message"]["content"].append({"type": "tool_use", "name": "Read"})
+    t = write_transcript(tmp_path / "many.jsonl",
+                         [user_prompt_entry(float(i)) for i in range(90)] +
+                         [user_prompt_entry(100.), text_only_entry(102., "earlier"), tool,
+                          user_prompt_entry(110.), text_only_entry(111., "still open")])
+    t.write_bytes(t.read_bytes() + b"\n{bad json\n")
+    calls = []
+    check = turns._is_real_user_prompt
+    monkeypatch.setattr(turns, "_is_real_user_prompt", lambda e: calls.append(1) or check(e))
+    assert latest_turn_start(t) == 110.
+    assert delivered_final_texts(t, since=101.) == []
+    assert len(calls) <= 8

@@ -728,6 +728,33 @@ def test_form_estimate_nuance_in_single_call(monkeypatch, tmp_path):
     assert advisor._TEXT_RULES_FORM_NUANCE not in prompt
 
 
+def test_form_record_nuance_in_single_call(monkeypatch, tmp_path):
+    from lib import writer_rules
+    from tests.form_fixtures import COMPACT_RECORD_BODY, RECORD_BODY_BODY, RECORD_OPENING_BODY
+
+    for body in (RECORD_OPENING_BODY, RECORD_BODY_BODY):
+        calls: list = []
+        _bound_text_decision(monkeypatch, tmp_path, body, _runner("NO\n", calls=calls))
+        assert len(calls) == 1
+        prompt = calls[0][2]
+        assert advisor._TEXT_RULES_RECORD_NUANCE in prompt
+        assert "### say-16" in prompt
+        assert advisor._TEXT_RULES_FORM_NUANCE not in prompt
+        assert advisor._TEXT_RULES_ESTIMATE_NUANCE not in prompt
+    # a YES on an opening line denies under say-16; the compact record makes no call at all
+    opening_line = dict(writer_rules.find_all_candidates(RECORD_OPENING_BODY))["say-16"][0]
+    (decision, reason), kinds = _bound_text_decision(
+        monkeypatch, tmp_path, RECORD_OPENING_BODY, _runner(f'YES\nRULE say-16: "{opening_line}"\n'),
+    )
+    assert decision == "deny" and "say-16" in reason
+    assert kinds == ["TEXT_RULE_JUDGE_DENY"]
+    (tmp_path / "advisories.jsonl").unlink()
+    calls = []
+    result, kinds = _bound_text_decision(monkeypatch, tmp_path, COMPACT_RECORD_BODY, _runner("YES\n", calls=calls))
+    assert result == ("allow", "")
+    assert calls == [] and kinds == []
+
+
 def test_form_long_prose_makes_no_call(monkeypatch, tmp_path):
     from tests.form_fixtures import PROSE_BODY
 

@@ -251,14 +251,16 @@ def test_build_argv_omits_continue_worktree_when_unset():
     assert argv_default == argv_explicit_none  # byte-identical to pre-flag behaviour
 
 
-def test_cmd_dispatch_continues_worktree_for_dependent_spawn_stage(store, venued_fixtures_dir):
+def test_cmd_dispatch_continues_worktree_for_dependent_spawn_stage(store, venued_fixtures_dir, tmp_path):
     """Stage 2 of plan_two_stage.toml depends_on [1] and both stages are
     spawn:developer — cmd_dispatch must thread --continue-worktree for stage 2
     (naming the shared delivery worktree) but never for independent stage 1."""
     sid = "cont1"
     _to_executing(store, sid, venued_fixtures_dir)  # stage 1 now ACTIVE
     state = store.load(sid)
-    state.delivery_worktree = "/repo/.claude/worktrees/demo-two-stage"
+    delivery = tmp_path / "repo/.claude/worktrees/demo-two-stage"
+    delivery.mkdir(parents=True)
+    state.delivery_worktree = str(delivery)
     store.save(state)
 
     seen_argv = []
@@ -281,7 +283,7 @@ def test_cmd_dispatch_continues_worktree_for_dependent_spawn_stage(store, venued
     argv2 = seen_argv[1]
     assert "--continue-worktree" in argv2
     idx = argv2.index("--continue-worktree")
-    assert argv2[idx + 1] == "/repo/.claude/worktrees/demo-two-stage"
+    assert argv2[idx + 1] == str(delivery)
 
 
 def test_cmd_dispatch_omits_continue_worktree_without_delivery_worktree_or_repo_root(store, venued_fixtures_dir):

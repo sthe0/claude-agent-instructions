@@ -51,7 +51,7 @@ SPAWNER_FILES = ("spawn-specialist.py", "spawn-cursor-specialist.py")
 SPAWNER_CLI_CALL = "spawn_cli_for"
 
 KNOWN_SITES = {
-    "scripts/spawn-specialist.py:_main",
+    "scripts/spawn-specialist.py:_launch",
     "scripts/plan-review-topological.py:spawn_pair",
     "scripts/agentctl/dispatch.py:build_argv",
     "scripts/spawn-cursor-specialist.py:main",
@@ -573,7 +573,7 @@ def _generic_judges() -> dict:
 
 def drivers() -> dict:
     table = {
-        "scripts/spawn-specialist.py:_main": drive_spawn_specialist,
+        "scripts/spawn-specialist.py:_launch": drive_spawn_specialist,
         "scripts/spawn-cursor-specialist.py:main": drive_cursor,
         "scripts/agentctl/dispatch.py:build_argv": drive_dispatch_build_argv,
         "scripts/plan-review-topological.py:spawn_pair": drive_topo_spawn_pair,

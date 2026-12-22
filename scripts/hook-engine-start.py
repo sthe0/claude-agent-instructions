@@ -296,6 +296,15 @@ def main(argv: list[str] | None = None) -> int:
         # still nudge on an empty prompt? No — nothing to steer; stay silent.
         return 0
 
+    try:
+        from lib.scheduled_auth import check
+        waiting = check(payload, time.time())
+    except Exception:
+        waiting = None
+    if waiting:
+        print(json.dumps(waiting))
+        return 0
+
     # A long-lived session can outlast the collector after host memory pressure.
     # No prompt or session data enters the profile-wide liveness check.
     try:

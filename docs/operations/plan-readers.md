@@ -36,6 +36,7 @@ to be exactly that set.
 | `scripts/agentctl/order_approvals.py`:`record_approval` | not a plan | Reads the order-approval ledger (JSON); the plan appears only as a digest argument. |
 | `scripts/agentctl/plan.py`:`load_plan` | resolves | The loader: resolves references through `plan_refs.resolve_refs`. |
 | `scripts/agentctl/plan.py`:`load_plan_with_digest` | resolves | The loader that also returns the index bytes' digest from the same read. |
+| `scripts/agentctl/plan.py`:`parse_plan_bytes` | resolves | Parses an in-memory buffer using the index path for reference resolution, including proposed edits before writing. |
 | `scripts/agentctl/plan_convert.py`:`cmd_plan_convert_live` | index-only | Reads the registered plan's index bytes: their sha256 must equal the accepted digest before anything is converted, and the bytes go to the object store as the old version. The converter refuses a source that already holds a reference, so the index bytes are the whole plan. |
 | `scripts/agentctl/plan_refs.py`:`plan_digest` | resolves | Reports the root digest, every reference and each stage closure digest from the resolved plan. |
 | `scripts/agentctl/plan_refs.py`:`plan_externalize` | resolves | Reads the index, resolves it, moves one field into a file and reseals. |
@@ -44,6 +45,7 @@ to be exactly that set.
 | `scripts/agentctl/presentation_manifests.py`:`bind_manifests` | not a plan | Reads and writes the presentation manifests under the session's evidence directory, keyed by the plan digest only through their filenames; `plan_sha256` arrives as a recorded value and no plan file is read. |
 | `scripts/agentctl/render.py`:`_load_site_source` | resolves | Resolves the plan through `plan_refs.resolve_refs` and keeps the verified bytes of the index and of every referenced file; the index bytes become the whole-plan review's digest object (`objects/<plan_sha256>`). |
 | `scripts/agentctl/render.py`:`non_plan_brief_text` | not a plan | Reads a `--plan` file that already failed to load as a typed plan — a plain brief — and returns its text, refusing one past `NON_PLAN_BRIEF_MAX_CHARS`. |
+| `scripts/agentctl/task_accumulator.py`:`clear_since_user_decision` | not a plan | Reads the task ledger to advance the review window after a user decision. |
 | `scripts/check-exception-set-enumeration.py`:`_field_sentences` | index-only | A report-only line scanner over the index text (it needs line numbers); it never changes an exit code. A field held in a referenced file is not scanned. |
 | `scripts/hook-state-gate.py`:`diagnosing_plan_write_ok` | not a plan | Reads the session state (JSON) to decide whether a plan write is allowed. |
 | `scripts/lib/suite_gate.py`:`settle_reuse` | not a plan | Reads the pytest report and the tracer's per-test files of a suite run; the `plan` it takes is the run's reuse plan (which stored results to leave out), not a plan file. |
@@ -133,6 +135,7 @@ enumerator finds and says why each one is routed or exempt. A test
 
 | Site | Disposition | Why |
 |---|---|---|
+| `scripts/agentctl/brief.py`:`_review` | routed through plan_digest_equivalent | Identifies the accepted plan in the short status including a converted equivalent. Review scope is reported separately. |
 | `scripts/agentctl/cli_review.py`:`_count_plan_review_round` | routed through plan_digest_equivalent | Decides whether a review round was already counted for this plan version by comparing the recorded counted digest with the current one. |
 | `scripts/agentctl/cli_review.py`:`cmd_accept` | routed through plan_digest_equivalent | Refuses to bind an acceptance to a plan file that is not the accepted version: the file's digest against the accepted plan digest. |
 | `scripts/agentctl/gates.py`:`acceptance_staleness` | routed through plan_digest_equivalent | Compares the digest a review without bindings was recorded against with the digest accepted now. |
@@ -150,6 +153,14 @@ enumerator finds and says why each one is routed or exempt. A test
 | `scripts/agentctl/carry_forward.py`:`_Ctx._was_current` | not a binding | A shortcut: a pair record whose stored digest equals the old version's digest is current. A miss (for example after `plan-convert-live`) falls through to the content-derived binding comparison, which does not depend on the root digest. |
 | `scripts/agentctl/gates.py`:`_pair_staleness` | not a binding | The same shortcut for a legacy pair record against the plan file's digest; a miss falls through to the content-derived binding comparison, which does not depend on the root digest. |
 | `scripts/agentctl/cli_replan.py`:`_refresh_approved_grant_snapshot` | not a binding | Re-hashes the approved snapshot to refresh the recorded snapshot hash; the snapshot is a copy the engine wrote. |
+| `scripts/agentctl/cli_approval.py`:`_approval_identity` | not a binding | A response or replay belongs to the exact bytes presented and the accepted version. Converting a file cannot transfer that response. |
+| `scripts/agentctl/cli_approval.py`:`cmd_approve` | not a binding | Checks handoff from presentation to approval against the same bytes at approval time. |
+| `scripts/agentctl/cli_replan.py`:`_accept_renegotiation` | not a binding | The pending decision covers one candidate. A different file cannot consume that decision. |
+| `scripts/agentctl/forecast.py`:`_estimate` | not a binding | Filters historical prices for an estimate. It grants no approval or review credit. |
+| `scripts/agentctl/plan_preflight.py`:`_last_observations` | not a binding | Submission observations describe the precise bytes probed. A new version needs fresh observations. |
+| `scripts/agentctl/plan_preflight.py`:`inspect_candidate` | not a binding | Only the current accepted index receives legacy baseline advice. No submission is accepted here. |
+| `scripts/agentctl/pr_round.py`:`_approved` | not a binding | Round inputs require the current accepted index itself. Live conversion updates that digest. |
+| `scripts/agentctl/pr_round.py`:`bound` | not a binding | Round receipts reference the accepted bytes and grants recorded at issue. A converted index needs a fresh round. |
 | `scripts/agentctl/cli_approval.py`:`_stamp_accepted_plan_digest` | not a binding | Writes the accepted digest from the file's bytes; `plan-convert-live` writes the converted root the same way. |
 | `scripts/agentctl/cli_plan.py`:`cmd_present_plan` | not a binding | Binds a new receipt to the digest of the plan as it is now; the receipt is created here, not compared. |
 | `scripts/agentctl/cli_plan.py`:`_pointer_form_essence` | not a binding | Computes the plan file's digest and binds the newly written manifests and the receipt to it; they are created here, not compared against a recorded digest (the stale-manifest refusal compares regenerated manifest bytes with a file the engine itself wrote). |
@@ -165,7 +176,6 @@ enumerator finds and says why each one is routed or exempt. A test
 | `scripts/agentctl/gates.py`:`_file_sha256` | not a binding | The hashing helper itself. |
 | `scripts/agentctl/gates.py`:`file_norm_digest` | not a binding | Hashes a norm file, not a plan. |
 | `scripts/agentctl/delivery.py`:`has_answered_channel_delivery` | not a binding | Compares the plan digest a channel stamp was written for with the one in the engine's own recorded channel-delivery event; both are recorded, neither is a plan file's current digest. |
-| `scripts/agentctl/gates.py`:`_delivery_stamp_blocker` | not a binding | Compares a delivery stamp with its receipt; both are recorded, neither is a plan file's current digest. |
 | `scripts/agentctl/plan_convert.py`:`cmd_plan_convert_live` | not a binding | Requires the plan file's digest to equal the accepted digest exactly before converting; after a conversion the two are different forms, and this check runs against the form on disk. |
 | `scripts/agentctl/plan_store.py`:`_intact` | not a binding | Re-hashes a stored object against its own name. |
 | `scripts/lib/disk_report.py`:`sha256_file` | not a binding | Hashes the report tool's own files and naming tables to record them in the report; it binds no record to a plan version. |
@@ -173,7 +183,6 @@ enumerator finds and says why each one is routed or exempt. A test
 | `scripts/opencode_probe/isolated.py`:`home_stand_in_digests` | not a binding | Hashes the files of the probe's stand-in home directory before and after a run to show the run left them unchanged; no plan is involved. |
 | `scripts/opencode_probe/mechanisms/c_p8.py`:`_digest` | not a binding | Hashes a file of the probe's own sandbox to show a mechanism left it untouched; no plan is involved. |
 | `scripts/opencode_probe/userconfig.py`:`digest_tree` | not a binding | Hashes the user's OpenCode config files to show the probe did not modify them; no plan is involved. |
-| `scripts/hook-plan-delivery-gate.py`:`_already_stamped` | not a binding | Compares a stamp's receipt digest with the receipt, both recorded. |
 | `scripts/plan-review-topological.py`:`Driver.launch` | not a binding | Recomputes the root digest the reviewer attests: the sha256 of the index bytes. A positive control of the enumerator. |
 | `scripts/spawn-specialist.py`:`load_review_doc` | not a binding | Computes the digest a `--review-topo` reviewer attests: the loader's index digest for a plan, the sha256 of the file's bytes for an order draft; it compares nothing. |
 | `scripts/plan-review-topological.py`:`select_cost_row` | audit only | Picks a cost-ledger row for a pair by the plan digest it was recorded under; a miss means no cost estimate. |

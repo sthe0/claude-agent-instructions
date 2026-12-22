@@ -204,11 +204,77 @@ def _build_grounded() -> str:
     return assemble(_grounding_tail(with_checks=True))
 
 
+# The record pair mirrors the text that drew rule say-16: a titled record whose title
+# section runs through several paragraphs before any figure, and a long record whose
+# prose repeats the numbers of the table right above it. The opening fixture carries no
+# digit and no table. Both keep their few figure lines under the estimate and grounding
+# thresholds and their tables in the lead with a unit in every numeric header, so the
+# tail, header, estimate and grounding pickers stay silent on them.
+_RECORD_TITLE = "# Comparison of two cache stores"
+_RECORD_LEAD = (
+    "The second store carries the measured load on one host of the smallest class, so the "
+    "comparison can run on it without asking for more resources."
+)
+_RECORD_ROWS = (
+    "| First | 12 | 34 | 56 |",
+    "| Second | 78 | 90 | 11 |",
+    "| Third | 21 | 43 | 65 |",
+)
+# prose lines two lines below their row (row, blank line, prose) that repeat two of its numbers
+_RECORD_RESTATING = {
+    0: "The first variant answered within 12 ms and held 34 GB of memory.",
+    2: "The third variant answered within 21 ms and held 43 GB of memory.",
+}
+# two lines below its row too, but it holds a figure that row does not
+_RECORD_DERIVATION = "Both answers together come to 96 ms, a figure that no row of the table holds."
+
+
+def _record_sections(count: int, start: int) -> list[str]:
+    lines: list[str] = []
+    for n, letter in enumerate("ABCDEFGHIJ"[:count]):
+        lines += [f"## Part {letter}", "", _paragraph(start + n * 9, 9), ""]
+    return lines
+
+
+def _build_record_opening(paragraphs: int, sections: int = 5) -> str:
+    lead = [_RECORD_TITLE, ""]
+    for k in range(paragraphs):
+        lead += [_paragraph(k * 9, 9), ""]
+    return "\n".join(lead + _record_sections(sections, 100)) + "\n"
+
+
+def _build_untitled_opening() -> str:
+    # the paragraphs that precede a record's first heading are not its opening: only the
+    # first paragraph is
+    lead = [_RECORD_LEAD, ""]
+    for k in range(4):
+        lead += [_paragraph(k * 9, 9), ""]
+    return "\n".join(lead + [_RECORD_TITLE, ""] + _record_sections(7, 100)) + "\n"
+
+
+def _build_record_body(restating: bool) -> str:
+    lead = [_RECORD_TITLE, "", _RECORD_LEAD, "", "## Resources", "",
+            "| Variant | Wait, ms | Memory, GB | Keys, count |", "|---|---|---|---|"]
+    if restating:
+        lead += [_RECORD_ROWS[0], "", _RECORD_RESTATING[0],
+                 _RECORD_ROWS[1], "", _RECORD_DERIVATION,
+                 _RECORD_ROWS[2], "", _RECORD_RESTATING[2], ""]
+    else:
+        lead += list(_RECORD_ROWS) + ["", _RECORD_DERIVATION, ""]
+    # nine prose sections push the body past RECORD_MIN_BODY_CHARS with every table in the lead
+    return "\n".join(lead + _record_sections(9, 200)) + "\n"
+
+
 TELEGRAPHIC_BODY = _build_telegraphic()
 ESTIMATE_BODY = _build_estimate()
 PROSE_BODY = _build_prose()
 GROUNDING_BODY = _build_grounding()
 GROUNDED_BODY = _build_grounded()
+RECORD_OPENING_BODY = _build_record_opening(4)
+RECORD_BODY_BODY = _build_record_body(True)
+COMPACT_RECORD_BODY = _build_record_body(False)
+ONE_PARAGRAPH_OPENING_BODY = _build_record_opening(1, 7)
+UNTITLED_OPENING_BODY = _build_untitled_opening()
 
 
 def _always_true(*_args, **_kwargs) -> bool:
@@ -226,14 +292,17 @@ PICKER_FIXTURE = {
     "_header_candidates": "TELEGRAPHIC_BODY",
     "_estimate_candidates": "ESTIMATE_BODY",
     "_grounding_candidates": "GROUNDING_BODY",
+    "_record_opening_candidates": "RECORD_OPENING_BODY",
+    "_record_body_candidates": "RECORD_BODY_BODY",
 }
 FORM_BLINDS: dict[str, tuple[str, object, tuple[str, ...]]] = {
     "length": ("FORM_MIN_BODY_CHARS", 10**9,
-               ("_tail_candidates", "_header_candidates", "_estimate_candidates", "_grounding_candidates")),
+               ("_tail_candidates", "_header_candidates", "_estimate_candidates", "_grounding_candidates",
+                "_record_opening_candidates", "_record_body_candidates")),
     "tail-start": ("FORM_TAIL_START", 1.01, ("_tail_candidates",)),
     "estimate-tail-start": ("FORM_TAIL_START", 1.01, ("_estimate_candidates",)),
     "share": ("FORM_TAIL_SHARE", 1.01, ("_tail_candidates",)),
-    "table-row": ("_is_table_row", _never, ("_tail_candidates", "_header_candidates")),
+    "table-row": ("_is_table_row", _never, ("_tail_candidates", "_header_candidates", "_record_body_candidates")),
     "list-item": ("_is_list_item", _never, ("_tail_candidates",)),
     "header-marker": ("_header_has_marker", _always_true, ("_header_candidates",)),
     "numeric-cell": ("_is_numeric_cell", _never, ("_header_candidates",)),
@@ -241,4 +310,10 @@ FORM_BLINDS: dict[str, tuple[str, object, tuple[str, ...]]] = {
     "estimate-lead": ("_lead_has_table_row", _always_true, ("_estimate_candidates",)),
     "grounding-count": ("GROUNDING_MIN_UNGROUNDED", 10**9, ("_grounding_candidates",)),
     "grounding-window": ("GROUNDING_WINDOW_LINES", 10**6, ("_grounding_candidates",)),
+    "record-opening-chars": ("RECORD_MAX_OPENING_CHARS", 10**9, ("_record_opening_candidates",)),
+    "record-opening-blocks": ("RECORD_MIN_OPENING_BLOCKS", 10**9, ("_record_opening_candidates",)),
+    "heading-marker": ("_is_heading", _never, ("_record_opening_candidates",)),
+    "record-body-chars": ("RECORD_MIN_BODY_CHARS", 10**9, ("_record_body_candidates",)),
+    "record-window": ("RESTATEMENT_WINDOW_LINES", 1, ("_record_body_candidates",)),
+    "record-numbers": ("RESTATEMENT_MIN_NUMBERS", 10**9, ("_record_body_candidates",)),
 }

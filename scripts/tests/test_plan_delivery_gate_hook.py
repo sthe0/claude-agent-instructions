@@ -635,7 +635,7 @@ def test_no_scan_or_stamp_when_receipt_already_stamped(tmp_path, monkeypatch):
     state_file = tmp_path / "agentctl" / "state" / "r6.json"
     _delivery_mod.write_stamp(state_file, _delivery_mod.DeliveryStamp(
         plan_path="/plan.toml", plan_sha256="a" * 64, rendering_sha256="b" * 64,
-        verified_ts=1.0, source=_delivery_mod.SOURCE_HOOK,
+        verified_ts=106.0, source=_delivery_mod.SOURCE_HOOK,
     ))
     t = _delivered_transcript(tmp_path)
     (decision, _r, _sp, to_stamp), scans = _decide_in_process(mod, monkeypatch, tmp_path, "r6", t)
@@ -669,7 +669,7 @@ def test_no_judge_call_outside_plan_ready(tmp_path):
         stub.write_text(f"#!/bin/sh\ntouch {marker}\necho YES\n")
         stub.chmod(0o755)
         env = {"PATH": path_with_arc_stub(str(bin_dir)), "HOME": str(tmp_path), "CLAUDE_CONFIG_DIR": str(tmp_path)}
-        payload = pres.ask_payload(sid, _delivered_transcript(tmp_path))
+        payload = pres.ask_payload(sid, _delivered_transcript(tmp_path), with_marker=False)
         return subprocess.run([sys.executable, str(HOOK)], input=json.dumps(payload),
                               capture_output=True, text=True, env=env)
 

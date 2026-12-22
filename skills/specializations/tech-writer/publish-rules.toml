@@ -152,6 +152,14 @@ status = "judge-form"
 reason = "Needs the quantity question and its named axes; a picker nominates a long body with many unit-bearing figures and no table in its lead."
 
 [[rule]]
+id = "say-16"
+section = "say"
+number = 16
+fingerprint = "A published record is short and runs in a fixed order: answer, figures, limits"
+status = "judge-form"
+reason = "Needs the answer the record exists to give; a picker nominates an opening longer than a paragraph before any table, or prose that repeats the numbers of a table just above it."
+
+[[rule]]
 id = "how-1"
 section = "how"
 number = 1

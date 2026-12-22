@@ -476,7 +476,9 @@ def _evaluate_final_checks_in(
         cwd, refusal = _resolve_final_or_refuse(state, crit)
         if refusal:
             return refuse(check_id, cwd, f"stage {stage.index} verify_command refused: {refusal}")
-        tree_id, tree_sha = tree_of(cwd)
+        # A series has additional inputs in the session ledger. No tree
+        # identity can prove the fixed check saw the same round or tests.
+        tree_id, tree_sha = (None, None) if stage.pr_rounds else tree_of(cwd)
         definition = _check_definition_digest(crit)
         identity = f"{tree_id}:{definition}" if tree_id is not None else None
         outcome = stage.outcome
@@ -493,7 +495,7 @@ def _evaluate_final_checks_in(
             has_control=bool(crit.negative_control),
             spec=check_cache.CheckSpec(
                 check_id, crit.verify_command, crit.expected_exit, cwd or str(REPO_ROOT), tree_id,
-                cacheable=True, outcome_hit=_cached_check_hit(stage, identity),
+                cacheable=not stage.pr_rounds, outcome_hit=_cached_check_hit(stage, identity),
                 reads=crit.verify_reads, tree_sha=tree_sha, outcome_base_tree=outcome_base,
                 verified_data=None if crit.negative_control else data_rules,
             ),
