@@ -3,40 +3,40 @@
     {
       "name": "plan-01",
       "bytes": 3881,
-      "pointer_essence_bytes": 1251,
-      "delta_essence_bytes": 4103
+      "pointer_essence_bytes": 1032,
+      "delta_essence_bytes": 3884
     },
     {
       "name": "plan-02",
       "bytes": 825907,
-      "pointer_essence_bytes": 51376,
-      "delta_essence_bytes": 291986
+      "pointer_essence_bytes": 2188,
+      "delta_essence_bytes": 242798
     },
     {
       "name": "plan-03",
       "bytes": 839821,
-      "pointer_essence_bytes": 67821,
-      "delta_essence_bytes": 229777
+      "pointer_essence_bytes": 3601,
+      "delta_essence_bytes": 165557
     },
     {
       "name": "plan-04",
       "bytes": 841952,
-      "pointer_essence_bytes": 66124,
-      "delta_essence_bytes": 228080
+      "pointer_essence_bytes": 3600,
+      "delta_essence_bytes": 165556
     },
     {
       "name": "plan-05",
       "bytes": 850030,
-      "pointer_essence_bytes": 66074,
-      "delta_essence_bytes": 228030
+      "pointer_essence_bytes": 3601,
+      "delta_essence_bytes": 165557
     },
     {
       "name": "plan-06",
       "bytes": 850066,
-      "pointer_essence_bytes": 66110,
-      "delta_essence_bytes": 228108
+      "pointer_essence_bytes": 3601,
+      "delta_essence_bytes": 165599
     }
   ],
-  "max_bytes": 291986,
-  "chosen_cap": 585728
+  "max_bytes": 242798,
+  "chosen_cap": 487424
 }

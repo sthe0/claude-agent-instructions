@@ -50,6 +50,16 @@ MUTANTS = [
                   "test_receipt_records_presenting_locale_default_en"],
     },
     {
+        "name": "floor_fingerprint_reverted_to_text",
+        "file": "scripts/agentctl/presentation_manifests.py",
+        "anchor": "        floor = STAGE_FLOOR_LINE_FMT.format(\n"
+                  "            index=s.index, kind=kind, len=len(check),\n"
+                  "            digest=hashlib.sha256(check.encode(\"utf-8\")).hexdigest()[:12])",
+        "replacement": "        floor = check",
+        "tests": ["scripts/tests/test_manifest_presentation.py::"
+                  "test_floor_lines_are_fingerprints_not_quotations"],
+    },
+    {
         "name": "floor_dropped_from_pointer_essence",
         "file": "scripts/agentctl/cli_plan.py",
         "anchor": "missing_floors = [line for line in floor_lines if line not in text]",
@@ -134,7 +144,7 @@ MUTANTS = [
     {
         "name": "cap_constant_ignores_basis",
         "file": "scripts/agentctl/state.py",
-        "anchor": "PLAN_PRESENTATION_ESSENCE_CAP_BYTES = 585728",
+        "anchor": "PLAN_PRESENTATION_ESSENCE_CAP_BYTES = 487424",
         "replacement": "PLAN_PRESENTATION_ESSENCE_CAP_BYTES = 65536",
         "tests": ["scripts/tests/test_presentation_caps.py::"
                   "test_essence_cap_equals_measured_basis"],

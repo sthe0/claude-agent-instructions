@@ -1355,14 +1355,15 @@ PLAN_PRESENTATION_RENDERING_CAP_BYTES = 64 * 1024
 # pointer essence and a realistic delta essence (a three-stage changed-set plus
 # the widest plan's grants-delta) for the six widest real plans
 # (scripts/tests/fixtures/presentation-cap-basis.json):
-# the largest essence measured max_bytes 291986, chosen_cap 585728 the smallest
+# the largest essence measured max_bytes 242798, chosen_cap 487424 the smallest
 # multiple of 4096 at or above 2 * max_bytes — the same measured-margin form as
 # memory-index-max-bytes. The constant equals cap-basis.json's chosen_cap exactly
 # and is pinned there by test_presentation_caps.test_essence_cap_equals_measured_basis
 # (import-and-compare, so the number can never drift from its basis). Essence
-# carries pointer lines and per-stage floor lines where the full kind carries
-# whole stages — the essence cap is the measured chosen_cap, not a hand-pick.
-PLAN_PRESENTATION_ESSENCE_CAP_BYTES = 585728
+# carries pointer lines and per-stage floor lines — each stage's check named by
+# its fingerprint (STAGE_FLOOR_LINE_FMT), not quoted — where the full kind carries
+# whole stages; the essence cap is the measured chosen_cap, not a hand-pick.
+PLAN_PRESENTATION_ESSENCE_CAP_BYTES = 487424
 
 # The pointer line an essence carries per engine-generated block in the pointer
 # form of presentation: a machine binding, deliberately locale-NEUTRAL
@@ -1386,9 +1387,14 @@ def resolve_locale(value: str | None) -> str:
 
 # The per-stage essence floor line: the pointer-form essence must
 # carry one per stage, naming the stage's check — the floor the verbatim blocks
-# used to give the reader for free. `check` is the stage's verify_command when it
-# has one, else its done criterion, whitespace-collapsed to one line.
-STAGE_FLOOR_LINE_FMT = "[stage-floor] stage={index} check={check}"
+# used to give the reader for free. `kind` names which criterion the floor
+# derives from ("verify_command" when the stage declares one, else
+# "done_criterion"); `len` is the character length and `digest` the first 12
+# hex of sha256 over the UTF-8 bytes of that check's whitespace-collapsed text
+# — the same 12-hex name form the manifest filenames and the replan delta line
+# use (the manifest pointer lines carry the full 64-hex digest). Pure ASCII,
+# deterministic over plan bytes.
+STAGE_FLOOR_LINE_FMT = "[stage-floor] stage={index} kind={kind} len={len} sha256={digest}"
 
 # The delta line a replan's pointer-form essence must carry (the changed-set is
 # signature-difference OR grant growth; every stage not in it is unchanged): a

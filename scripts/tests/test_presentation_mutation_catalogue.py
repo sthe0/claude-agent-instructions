@@ -19,6 +19,7 @@ EXPECTED_MUTANTS = (
     "delta_offered_on_first_presentation",
     "essence_cap_bound_to_full_kind",
     "floor_dropped_from_pointer_essence",
+    "floor_fingerprint_reverted_to_text",
     "grants_delta_needs_present_turn_context",
     "legacy_receipt_takes_pointer_path",
     "locale_not_recorded_on_receipt",
