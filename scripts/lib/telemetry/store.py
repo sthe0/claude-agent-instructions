@@ -129,12 +129,24 @@ def _set_busy(conn: sqlite3.Connection, ms: int) -> None:
 # it at its start and reports it on its sync.end.
 _hold_clock = time.monotonic
 _hold = {"began": None, "max_ms": 0.0}
+# The time this process's BEGIN IMMEDIATE statements spent waiting for another writer's lock
+# since reset_lock_hold(): each is timed from its request (stamped by _acquire) to its return
+# (the busy wait SQLite spends inside the statement), summed over the window's transactions.
+_wait = {"ms": 0.0, "requested": None}
+
+
+def _acquire(conn: sqlite3.Connection, deadline: _Deadline) -> None:
+    """Begin a write transaction through _begin, stamping first when the lock was requested:
+    _begin books the wait from that stamp to BEGIN IMMEDIATE's return."""
+    _wait["requested"] = _hold_clock()
+    _begin(conn, deadline)
 
 
 def _begin(conn: sqlite3.Connection, deadline: _Deadline) -> None:
     _set_busy(conn, deadline.busy_ms())
     conn.execute("BEGIN IMMEDIATE")
     _hold["began"] = _hold_clock()
+    _wait["ms"] += (_hold["began"] - _wait["requested"]) * 1000.0
 
 
 def _end_hold() -> None:
@@ -161,10 +173,19 @@ def max_lock_hold_ms() -> float:
     return round(_hold["max_ms"], 3)
 
 
+def queue_wait_ms() -> float:
+    """The time BEGIN IMMEDIATE spent waiting for another writer's lock since the last
+    reset_lock_hold(), in milliseconds, summed over the window's transactions. This is the
+    load-dependent part of a sync's write time: unlike max_lock_hold_ms it depends on the other
+    writers, so no bound judges it; a sync reports it beside the hold on its sync.end."""
+    return round(_wait["ms"], 3)
+
+
 def reset_lock_hold() -> None:
     """Start a new measuring window: each sync resets it, so its sync.end carries its own longest
-    write transaction, not an earlier sync's in the same process."""
+    write transaction and its own queue wait, not an earlier sync's in the same process."""
     _hold["max_ms"] = 0.0
+    _wait["ms"] = 0.0
 
 
 # --- the checkpoint pass outside the write transaction ---------------------------------
@@ -399,7 +420,7 @@ def _bootstrap(conn: sqlite3.Connection, record: Path, deadline: _Deadline) -> N
         conn.execute("SELECT 1 FROM meta WHERE key = ?", (key,)).fetchone() for key in ("origin", "fts5"))
     if not pending and settled:
         return
-    _begin(conn, deadline)
+    _acquire(conn, deadline)
     try:
         conn.execute("CREATE TABLE IF NOT EXISTS schema_migrations "
                      "(number INTEGER PRIMARY KEY, name TEXT NOT NULL, applied_at TEXT NOT NULL)")
@@ -571,7 +592,7 @@ def insert_rows(table: str, rows, deadline_s: "float | None" = None) -> dict:
         try:
             columns = _table_columns(conn, table)
             prepared = [_prepare_row(table, row, columns) for row in rows]
-            _begin(conn, deadline)
+            _acquire(conn, deadline)
             try:
                 for row in prepared:
                     _insert_prepared(conn, table, row)
@@ -655,7 +676,7 @@ def insert_rows_with_offset(rows, offset: dict, deadline_s: "float | None" = Non
             prepared = []
             for table, row in rows:
                 prepared.append((table, _prepare_row(table, row, _table_columns(conn, table))))
-            _begin(conn, deadline)
+            _acquire(conn, deadline)
             try:
                 _write_read_offset(conn, offset)
                 for table, row in prepared:
@@ -697,7 +718,7 @@ def record_read_attempt(source: str, generation: str, consumer: str, read_size: 
     def run():
         conn = _open(deadline)
         try:
-            _begin(conn, deadline)
+            _acquire(conn, deadline)
             try:
                 conn.execute(_READ_ATTEMPT_UPSERT, (source, generation, consumer, _EMPTY_SHA256, read_size, read_outcome))
                 _commit(conn)
@@ -723,7 +744,7 @@ def transact(work, deadline_s: "float | None" = None) -> dict:
     def run():
         conn = _open(deadline)
         try:
-            _begin(conn, deadline)
+            _acquire(conn, deadline)
             try:
                 outcome["value"] = work(conn)
                 _commit(conn)
@@ -1194,7 +1215,7 @@ def _apply_prefix(conn, spool, generation, new_offset, lines, origin, deadline) 
             torn += 1
         else:
             events.append(event)
-    _begin(conn, deadline)
+    _acquire(conn, deadline)
     try:
         inserted = superseded = 0
         for event in events:

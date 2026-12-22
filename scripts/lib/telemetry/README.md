@@ -151,6 +151,16 @@ coupling the pacing bounds (no multi-second pass I/O inside a sync's write phase
 `sync.end` carries `checkpoint_passes`, the passes the runner made (at least one on a
 healthy record).
 
+**What `queue_wait_ms` measures.** The load-dependent part of a sync's write time: the time
+its BEGIN IMMEDIATE statements spent waiting for another writer's lock
+(`store.queue_wait_ms()`, summed over the sync's transactions and reset with the hold at each
+sync's start, reported on the same `sync.end`). The two numbers answer different questions.
+`max_lock_hold_ms` is the work a sync does inside the lock, and the 5000 ms acceptance bound
+judges it. `queue_wait_ms` is the queue before that work: it grows with the other writers
+running at the same time, no bound judges it, and the 600 s outcome rule decides whether a
+sync took too long. A sync that ran long behind a queue shows a long wait beside a short
+hold; a long hold is the sync's own work and is a defect to bound.
+
 **Export, merge and round trip** (`portability.py`). `telemetry.py export --out F [--with-text]`
 writes a gzip JSON-lines file, created 0600, from the record opened read-only: a header (origin,
 `taken_at`, every enumeration table's version, the fixture revision, per-table counts), then one
