@@ -1179,6 +1179,13 @@ def _child_project_gate(args, workdir: str, user_only: "str | None") -> "tuple[i
     return 2, None
 
 
+def positive_budget(value: str) -> float:
+    amount = float(value)
+    if not math.isfinite(amount) or amount <= 0:
+        raise argparse.ArgumentTypeError("expected a finite positive budget")
+    return amount
+
+
 def build_parser() -> argparse.ArgumentParser:
     p = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     p.add_argument("--kind", required=True, help="specialization name (must exist at ~/.claude/skills/<kind>/SKILL.md); 'manager' is the empty specialization: a vanilla child with no role SKILL.md and no appended marker protocol, returning RESOLVED/INVESTIGATION/LOOP_DETECTED/PERMISSION-REQUEST")
@@ -1195,6 +1202,8 @@ def build_parser() -> argparse.ArgumentParser:
                    help="scope / do-not-touch / deadlines; '@<path>' reads them from a file")
     p.add_argument("--context-dossier", type=Path, help="path to a file with the conversation-context digest")
     p.add_argument("--budget", choices=("small", "medium", "large"), default="medium", help="budget tier from config.md (kind=developer floors small->medium: the static prefix alone ~$1)")
+    p.add_argument("--max-budget-usd", type=positive_budget,
+                   help="lower the Claude spend ceiling for this invocation to the caller's remaining budget")
     p.add_argument("--project-permissions", type=Path, help="project-scope permissions.json to also include in the digest")
     p.add_argument(
         "--project-settings",
@@ -3629,12 +3638,11 @@ def _launch(args, prompt_only: bool) -> "int | str":
         )
         args.budget = "medium"
 
-    # The tier value is now a telemetry LABEL (recorded on the spawn-costs row,
-    # used for the soft-warn), NOT the applied kill-cap. The cap passed to
-    # `claude -p --max-budget-usd` is the single global runaway ceiling, so the
-    # kill fires only on a true runaway, not on legitimate large work.
+    # Tiers are telemetry labels. Callers with a spending limit can tighten the global ceiling.
     tier_label_usd = budget_value(args.budget, constants)
     cap = runaway_ceiling(constants)
+    if args.max_budget_usd is not None and args.max_budget_usd < float(cap):
+        cap = str(args.max_budget_usd)
 
     if args.workdir is not None and not args.workdir.is_dir():
         print(f"error: --workdir does not exist or is not a directory: {args.workdir}", file=sys.stderr)
@@ -4387,9 +4395,13 @@ def _launch(args, prompt_only: bool) -> "int | str":
     resume_spent_usd = 0.0
     resumed_marker: "str | None" = None
     resume_session = resumable_session(payload)
-    if recovery and parsed_marker is None and child_outcome == CHILD_ANSWERED and resume_session:
+    resume_budget = float(RESUME_BUDGET_USD)
+    if args.max_budget_usd is not None:
+        resume_budget = min(resume_budget, float(cap) - float(cost_usd or 0.0))
+    if recovery and parsed_marker is None and child_outcome == CHILD_ANSWERED and resume_session and resume_budget > 0:
         resume = _resume_for_marker(
             resume_session, env, workdir, model, resume_carried_args,
+            budget_usd=str(resume_budget),
             opencode_cmd=opencode_spawn.resume_argv(args.kind, model, resume_session) if under_opencode else None,
         )
         if resume.result_text.strip():

@@ -264,12 +264,14 @@ class Spawner:
 class Judge:
     def __init__(self):
         self.prompts: "list[str]" = []
+        self.allowances = []
         self.usd = 0.4
         self.verdict = "auto-ok"
         self.text = None
 
-    def __call__(self, prompt):
+    def __call__(self, prompt, *, max_budget_usd=None):
         self.prompts.append(prompt)
+        self.allowances.append(max_budget_usd)
         if self.text is not None:
             return self.text, self.usd
         numbers = [int(n) for n in re.findall(r'<issue number="(\d+)">', prompt)]
@@ -753,6 +755,40 @@ def test_a_pull_request_row_carries_every_field_and_its_measured_cost_and_durati
     assert row["branch"].startswith("mandate/1-")
 
 
+@pytest.mark.parametrize("item,day,week,first", [(15, 30, 120, 15), (15, 4, 120, 4), (15, 30, 5, 5)])
+def test_each_spawn_gets_only_the_unspent_allowance(env, item, day, week, first):
+    env.grant(item_usd_cap=item, daily_usd=day, weekly_usd=week)
+    eligible(env)
+
+    def developer(argv, cwd):
+        env.add_cost(1.25, env.plan_of(argv))
+        return driver.SpawnResult(0, "COMPLETED:\nok\n")
+
+    env.spawner.developer = developer
+    env.cycle()
+    assert item_rows()[0]["outcome"] == "pr-opened"
+    commands = [call["argv"] for call in env.spawner.calls]
+    assert [float(a[a.index("--max-budget-usd") + 1]) for a in commands] == [first, first - 1.25]
+
+
+@pytest.mark.parametrize("limit,reason", [
+    ("item_usd_cap", "item-usd-cap"), ("daily_usd", "daily-budget"), ("weekly_usd", "weekly-budget"),
+])
+def test_no_paid_review_when_development_used_the_last_dollar(env, limit, reason):
+    env.grant(**{limit: 2})
+    eligible(env)
+
+    def developer(argv, cwd):
+        env.add_cost(2, env.plan_of(argv))
+        return driver.SpawnResult(0, "COMPLETED:\nok\n")
+
+    env.spawner.developer = developer
+    env.cycle()
+    only_row(outcome="limit", reasons=[reason], pr_url=None)
+    assert not env.spawner.of("code-reviewer") and not env.world.calls_with("git", "push")
+    assert not store.load_mandate(ID).breaker_open
+
+
 def test_a_check_failed_row_says_which_gates_ran_and_has_no_pull_request(env):
     env.grant()
     eligible(env, 1)
@@ -849,11 +885,11 @@ def test_the_weekly_budget_stops_the_next_item_with_a_limit_event(env):
     eligible(env, 1, day=1)
     eligible(env, 2, day=2)
 
-    def developer(argv, cwd):
+    def reviewer(argv, cwd):
         env.add_cost(6.0, env.plan_of(argv))
-        return driver.SpawnResult(0, "COMPLETED:\nok\n")
+        return driver.SpawnResult(0, ACCEPT_REPLY)
 
-    env.spawner.developer = developer
+    env.spawner.reviewer = reviewer
     env.cycle()
     assert [(r["issue"], r["outcome"]) for r in item_rows()] == [(1, "pr-opened"), (2, "limit")]
     assert events("limit")[-1]["detail"]["reasons"] == ["weekly-budget"]
@@ -950,7 +986,7 @@ def test_a_cycle_fixes_before_it_triages(env):
     order = []
     env.spawner.developer = lambda argv, cwd: (order.append("fix"), driver.SpawnResult(0, "COMPLETED:\nok\n"))[1]
     original_judge = env.judge
-    env.judge = lambda prompt: (order.append("triage"), original_judge(prompt))[1]
+    env.judge = lambda prompt, **kw: (order.append("triage"), original_judge(prompt, **kw))[1]
     env.cycle()
     assert order == ["fix", "triage"]
 
@@ -1774,11 +1810,11 @@ def test_the_gate_is_re_evaluated_before_each_item(env):
     eligible(env, 1, day=1)
     eligible(env, 2, day=2)
 
-    def developer(argv, cwd):
+    def reviewer(argv, cwd):
         env.add_cost(6.0, env.plan_of(argv))
-        return driver.SpawnResult(0, "COMPLETED:\nok\n")
+        return driver.SpawnResult(0, ACCEPT_REPLY)
 
-    env.spawner.developer = developer
+    env.spawner.reviewer = reviewer
     env.cycle()
     assert [(r["issue"], r["outcome"]) for r in item_rows()] == [(1, "pr-opened"), (2, "limit")]
     assert len(env.spawner.of("developer")) == 1
@@ -1844,6 +1880,7 @@ def test_triage_stops_when_a_judge_call_exhausts_the_budget(env):
     env.judge.usd = 1.5
     env.cycle()
     assert len(env.judge.prompts) == 1
+    assert env.judge.allowances == [1.0]
     assert events("limit")[-1]["detail"]["phase"] == "triage"
 
 
@@ -1872,7 +1909,7 @@ def test_a_judge_that_raises_is_charged_a_flat_amount_and_labels_nothing(env):
     env.grant()
     env.world.issues.append(raw_issue(1, labels=("backlog",)))
 
-    def judge(prompt):
+    def judge(prompt, *, max_budget_usd):
         raise RuntimeError("unavailable")
 
     env.judge = judge
@@ -3626,8 +3663,10 @@ def test_a_contour_incomplete_resume_is_stopped_by_the_item_spend_cap(env):
     advancing_developer(env, spend=1.0, minutes=1)
     env.cycle()
     row = item_rows()[0]
-    assert row["outcome"] == "overrun" and "item-usd-cap" in row["overrun_reasons"]
-    assert row.get("rounds", 0) == 0 and len(env.spawner.of("developer")) > Thresholds().effort_replan_absolute()
+    assert row["outcome"] == "limit" and row["reasons"] == ["item-usd-cap"]
+    calls = [c["argv"] for c in env.spawner.of("developer")]
+    assert row.get("rounds", 0) == 0 and len(calls) > Thresholds().effort_replan_absolute()
+    assert [float(a[a.index("--max-budget-usd") + 1]) for a in calls] == list(range(8, 0, -1))
 
 
 def test_a_reject_after_a_contour_resume_still_consumes_a_round(env):

@@ -410,11 +410,16 @@ def test_the_driver_parent_session_reaches_stage_one_executing_with_live_gate_ar
     # Keep this contract exercised even in a checkout with the securing switch off.
     monkeypatch.setenv("AGENTCTL_CONDITIONS_SECURING", "1")
     world = engine_world
+    # A systemd oneshot has neither the interactive harness id nor conftest's Cursor key.
+    monkeypatch.setenv("HOME", str(world.home))
+    for key in ("CLAUDE_CODE_SESSION_ID", "CURSOR_API_KEY", "AGENTCTL_RUNTIME_HOST"):
+        monkeypatch.delenv(key, raising=False)
     cycle = driver.Cycle(driver.Config(mandate_id=MANDATE_ID, repo=Path(world.repo)), driver.Seams(), CYCLE_ID, write=False)
     session = cycle.open_parent_session(ISSUE, world.item_dir / "norm.toml", world.worktree)
     state = world.parent(session)
     assert state.node == "EXECUTING" and state.current_stage == driver.STAGE_INDEX, state.node
     assert state.conditions_securing_required is True
+    assert state.runtime_host == "claude"
     assert "premise" in state.plugins, state.plugins
     approvals = [h for h in state.history if h.get("event") == "approve"]
     assert approvals and approvals[-1].get("by") == APPROVER and approvals[-1].get("basis") == "mandate", approvals

@@ -180,12 +180,15 @@ def real_spawn(argv, cwd, timeout_s) -> SpawnResult:
         return SpawnResult(-9, out or "", err or "", killed=True)
 
 
-def real_judge(prompt: str) -> "tuple[str, float]":
+def real_judge(prompt: str, *, max_budget_usd: float | None = None) -> "tuple[str, float]":
     """One isolated single-turn sonnet call, mirrored to the judge ledger with its usage; returns
     (text, cost in USD)."""
     host = host_llm.effective_host(HOST_CLAUDE)
     argv = host_llm.build_launch_argv(
         host, "sonnet" if host == HOST_CLAUDE else model_for(host, "medium"), lean=True, structured_output=True)
+    if host == HOST_CLAUDE and max_budget_usd is not None:
+        # Keep -p first for the launcher and the JSON request last for unwrap_structured.
+        argv[2:2] = ["--max-budget-usd", str(max_budget_usd)]
     judge_ledger.begin_attributed_call(MANDATE_JUDGE)
     judge_ledger.started(MANDATE_JUDGE)
     start = time.monotonic()
@@ -934,10 +937,11 @@ class Cycle:
         if self.write:
             store.append_event(self.mid, name, detail, by=by, now=self.now())
 
-    def current_gate(self) -> "tuple[rules.GateResult, rules.Mandate | None]":
+    def current_gate(self, *, spend=None) -> "tuple[rules.GateResult, rules.Mandate | None]":
         mandate = store.load_mandate(self.mid)
         now = self.now()
-        spend = store.spend_now(self.mid, now)
+        if spend is None:
+            spend = store.spend_now(self.mid, now)
         return rules.gate(mandate, now, spend, self.elapsed_minutes()), mandate
 
     def trip(self, reason: str) -> None:
@@ -1187,7 +1191,16 @@ class Cycle:
         mandate state or the item has overrun (the row then already says so). `run` names the
         linked child's item: its session is learned before the cost is read, so the child's own
         nested spawns are charged in the same round."""
-        rows_before = self.item_cost(item_dir)[1]
+        # Count nested charges before reading the rolling windows. Each new invocation,
+        # including a review or another round, inherits only the remaining headroom.
+        spent, rows_before = self.item_cost(item_dir)
+        remaining = rules.remaining_budgets(mandate, store.spend_now(self.mid, self.now()), spent)
+        exhausted = [reason for reason, usd in remaining.items() if usd <= 0]
+        if exhausted:
+            self.note_limit(exhausted, "spawn", row["issue"])
+            row.update(outcome="limit", reasons=exhausted)
+            return None
+        argv = [*argv, "--max-budget-usd", str(min(remaining.values()))]
         window = self.spawn_window()
         before = store.state_fingerprint(self.mid)
         seconds, bound_by = self.time_bound(started, mandate)
@@ -1371,10 +1384,14 @@ class Cycle:
         """The item's parent session, driven only through engine verbs up to stage 1 EXECUTING: the
         mandate approves the exact item norm, and the linked developer is that stage's child."""
         session = parent_session_id(self.id, number)
+        # A timer has no interactive harness id. Bind the same host as the cycle's judge.
+        # OpenCode binds via its own ambient marker and is not a --host choice.
+        host = host_llm.effective_host(HOST_CLAUDE)
+        binding = ["--host", host] if host == HOST_CLAUDE else []
         steps = (
             ("start", ["--task", f"mandate-{self.id}-{number}", "--goal", f"Core issue #{number} is resolved in {worktree}",
                        "--done-criterion", "the item's check-item exits 0"]),
-            ("classify", ["--architectural", "--changed-lines", str(self.bound), "--wall-clock-min", "60"]),
+            ("classify", [*binding, "--architectural", "--changed-lines", str(self.bound), "--wall-clock-min", "60"]),
             ("plan", []),
             ("order-raise", ["--id", "issue", "--element", f"Core issue #{number} is resolved"]),
             ("submit-plan", ["--plan", str(norm)]),
@@ -1729,7 +1746,8 @@ class Cycle:
         pending = [i for i in rules.triage_candidates(issues, owner=owner, labels_cfg=mandate.labels)]
         batches = [pending[i:i + TRIAGE_BATCH] for i in range(0, len(pending), TRIAGE_BATCH)]
         for batch in batches:
-            gate, mandate = self.current_gate()
+            spend = store.spend_now(self.mid, self.now())
+            gate, mandate = self.current_gate(spend=spend)
             if not gate.may_start:
                 self.note_limit(gate.reasons, "triage")
                 return
@@ -1741,7 +1759,8 @@ class Cycle:
             )
             judge_argv = ["judge", "triage", *(f"#{n}" for n in sorted(numbers))]
             try:
-                text, usd = self.seams.judge(triage_prompt(blocks))
+                budget = min(rules.remaining_budgets(mandate, spend).values())
+                text, usd = self.seams.judge(triage_prompt(blocks), max_budget_usd=budget)
                 self._log_command(judge_argv, self.cfg.repo, 0)
             except Exception as exc:
                 text, usd = "", JUDGE_FLAT_CHARGE_USD

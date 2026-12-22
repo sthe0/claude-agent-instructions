@@ -322,6 +322,17 @@ def compute_spend(
     return SpendWindows(day_usd=day, week_usd=week)
 
 
+def remaining_budgets(mandate: Mandate, spend: SpendWindows, item_usd: float | None = None) -> dict[str, float]:
+    """Unspent amounts before a paid call. Triage has no current item."""
+    remaining = {
+        "daily-budget": mandate.daily_usd - spend.day_usd,
+        "weekly-budget": mandate.weekly_usd - spend.week_usd,
+    }
+    if item_usd is not None:
+        remaining["item-usd-cap"] = mandate.item_usd_cap - item_usd
+    return remaining
+
+
 @dataclass(frozen=True)
 class GateResult:
     may_start: bool
