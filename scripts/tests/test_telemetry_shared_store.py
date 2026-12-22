@@ -9,6 +9,7 @@ import contextlib
 import io
 import json
 import subprocess
+import uuid
 from datetime import timedelta
 from pathlib import Path
 
@@ -291,6 +292,49 @@ def test_scale_measurement_count_above_pinned_fails(monkeypatch):
     scale_row(_window_seconds(0) + 2)
     rc, payload = check_version()
     assert rc == 1 and classes(payload) == [("above_pinned_count", report.SCALE_MEASUREMENT_KEY)]
+
+
+# --- the pinned judge rows another task's runner left in the record ------------------------------
+
+def _judge_row(moment: str) -> None:
+    """A live judge row of the pinned key at the ISO `moment`, carrying no test, layer or
+    writer-marker field."""
+    event_id = str(uuid.uuid4())
+    put("events", {"event_id": event_id, "session_id": "unknown", "kind": "judge",
+                   "source_key": report.FOREIGN_JUDGE_KEY, "provenance": "live", "time": moment,
+                   "fields": "{}"})
+
+
+def _moments_after(moment: str, seconds: float) -> str:
+    return (sync.parse_time(moment) + timedelta(seconds=seconds)).isoformat()
+
+
+def test_foreign_judge_window_edges_hold_and_a_row_past_them_fails():
+    first, last = report.FOREIGN_JUDGE_WINDOW
+    _judge_row(first)
+    _judge_row(last)
+    rc, payload = check_version()
+    assert rc == 0 and payload["excused"][report.FOREIGN_JUDGE_LOSS] == 2
+    _judge_row(_moments_after(last, 1))
+    rc, payload = check_version()
+    assert rc == 1 and classes(payload) == [("outside_pinned_window", report.FOREIGN_JUDGE_KEY)]
+
+
+def test_foreign_judge_before_window_fails():
+    _judge_row(_moments_after(report.FOREIGN_JUDGE_WINDOW[0], -1))
+    rc, payload = check_version()
+    assert rc == 1 and classes(payload) == [("outside_pinned_window", report.FOREIGN_JUDGE_KEY)]
+
+
+def test_foreign_judge_count_above_pinned_fails(monkeypatch):
+    monkeypatch.setattr(report, "FOREIGN_JUDGE_ROWS", 2)
+    first = report.FOREIGN_JUDGE_WINDOW[0]
+    _judge_row(_moments_after(first, 1))
+    _judge_row(_moments_after(first, 2))
+    assert check_version()[0] == 0
+    _judge_row(_moments_after(first, 3))
+    rc, payload = check_version()
+    assert rc == 1 and classes(payload) == [("above_pinned_count", report.FOREIGN_JUDGE_KEY)]
 
 
 # --- (c) the session a report run is charged to ---------------------------------------------------
