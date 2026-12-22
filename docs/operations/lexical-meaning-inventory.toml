@@ -829,6 +829,30 @@ ground = "re.search reads the trailing `#N` issue number from a project-board it
 hits = 1
 reviewed_by = "developer"
 
+[sites."scripts/mandate_cycle/prs.py::<module>::re.compile"]
+class = "structural"
+ground = "BRANCH compiles the mandate/<issue>-<YYYYMMDD> branch format that branch_for emits."
+hits = 1
+reviewed_by = "coordinator"
+
+[sites."scripts/mandate_cycle/prs.py::open_prs::pattern.fullmatch"]
+class = "structural"
+ground = "BRANCH.fullmatch extracts the numeric issue from a branch that follows the cycle's naming convention."
+hits = 1
+reviewed_by = "coordinator"
+
+[sites."scripts/mandate_cycle/prs.py::open_prs::re.fullmatch"]
+class = "structural"
+ground = "Checks the HTTPS pull request link and its numeric suffix against the PR number before printing it."
+hits = 1
+reviewed_by = "coordinator"
+
+[sites."scripts/mandate_cycle/prs.py::render::re.sub"]
+class = "structural"
+ground = "Removes the fixed Desired: label at the start of the displayed title. The original title remains in JSON."
+hits = 1
+reviewed_by = "coordinator"
+
 [sites."scripts/agentctl/plan.py::plan_coverage_entries::pattern.match"]
 class = "structural"
 ground = "grammar.pattern.match matches a coverage control name against the engine's own control-name grammars, to read which stage the control names."
