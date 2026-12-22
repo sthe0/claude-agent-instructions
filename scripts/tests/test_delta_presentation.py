@@ -16,7 +16,7 @@ import pytest
 
 from agentctl import cli, plugins_premise, presentation_manifests
 from agentctl.plan import _structural_signature, load_plan, replan_changed_stages, replan_stage_delta
-from agentctl.state import PLAN_PRESENTATION_KIND_ESSENCE, REPLAN_DELTA_LINE_FMT
+from agentctl.state import PLAN_PRESENTATION_KIND_ESSENCE, REPLAN_DELTA_LINE_FMT, SessionState
 from conftest import declare_venue
 from test_manifest_approve_gate import (
     _bag, _blockers, _cover, _receipt, _rendering, _to_plan_ready,
@@ -174,6 +174,25 @@ def test_first_presentation_is_never_delta(store, fixtures_dir, tmp_path,
 def _preview(store, sid, **kwargs):
     return cli.cmd_present_plan(ns(session=sid, kind="essence", emit_lines=True, **kwargs),
                                 store=store)
+
+
+def test_partial_plan_allows_only_a_text_receipt_with_presentation_off(store, tmp_path, monkeypatch):
+    plan = tmp_path / "partial.toml"
+    plan.write_text("index = 1\n")
+    sid = "partial"
+    store.save(SessionState(session_id=sid, task_id="demo", weight_class="SUBSTANTIVE",
+                            plan_path=str(plan), plan_verified=True))
+    args = ns(session=sid, kind="essence",
+              rendering_file=_rendering(tmp_path, "Partial plan", "partial.txt"))
+    monkeypatch.setenv("AGENTCTL_PLAN_PRESENTATION", "1")
+    for result in (_preview(store, sid), cli.cmd_present_plan(args, store=store)):
+        assert not result.ok and "cannot load plan" in result.detail
+    assert not store.load(sid).plan_presentations
+    monkeypatch.setenv("AGENTCTL_PLAN_PRESENTATION", "0")
+    assert not _preview(store, sid).ok
+    assert cli.cmd_present_plan(args, store=store).ok
+    receipt, = store.load(sid).plan_presentations
+    assert receipt.grants_sha256 is None and not receipt.manifests
 
 
 def test_preview_reuses_delta_lines_without_a_receipt_or_delivery(home_store, tmp_path,

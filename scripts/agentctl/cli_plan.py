@@ -1260,7 +1260,11 @@ def cmd_present_plan(args, *, store: StateStore, runner: Runner | None = None) -
         try:
             _grants_doc = load_plan(target)
         except (OSError, PlanError) as exc:
-            return Directive(False, state.node, "noop", f"cannot load plan: {exc}")
+            if gates.plan_presentation_active(state):
+                return Directive(False, state.node, "noop", f"cannot load plan: {exc}")
+            # The inactive gate accepts a text receipt even for a partial plan.
+            # There is no parsed grants projection to bind in that case.
+            _grants_doc = None
         if blocks_mode == "verbatim" and _grants_doc and gates.plan_presentation_active(state):
             from .presentation_manifests import round_floor
             missing = [line for s in _grants_doc.stages if (line := round_floor(s)) and line not in text]
