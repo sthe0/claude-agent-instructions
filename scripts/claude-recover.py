@@ -923,14 +923,10 @@ def arc_registry_path() -> Path:
 def read_arc_registry(path: Path) -> list[dict]:
     """The mounts of the arc registry in the order of the file: `Mount:` and `Store:` pairs, which
     sit indented inside `MountPoints { }` blocks. A mount line that no store line follows names
-    nothing that can be mounted; a file that cannot be read registers nothing."""
+    nothing that can be mounted. A file that cannot be read raises the error of the read."""
     pairs: list[dict] = []
     mount = None
-    try:
-        lines = path.read_text().splitlines()
-    except OSError:
-        return pairs
-    for line in lines:
+    for line in path.read_text().splitlines():
         key = _REGISTRY_LINE.match(line)
         if key is None:
             continue
@@ -1633,7 +1629,11 @@ def cmd_restore_mounts_only(args: argparse.Namespace) -> int:
         print(f"claude-recover: --mounts-only cannot be combined with {', '.join(given)}", file=sys.stderr)
         return 2
     registry_path = arc_registry_path()
-    registry = read_arc_registry(registry_path)
+    try:
+        registry = read_arc_registry(registry_path)
+    except OSError as exc:
+        print(f"claude-recover: cannot read the registry {registry_path}: {exc}", file=sys.stderr)
+        return 1
     hook_files = list_hooks(hooks_dir())
     config = run_config(args, hook_files)
     plan = build_mounts_only_plan(registry_path, registry, measure_disk(), config)

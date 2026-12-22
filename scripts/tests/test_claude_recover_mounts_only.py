@@ -220,6 +220,20 @@ def test_the_run_leaves_the_registry_as_it_was(mw):
     assert mw.registry.read_bytes() == before
 
 
+def test_a_registry_that_cannot_be_read_is_an_error_and_nothing_is_mounted(mw):
+    absent = mw.root / "arc" / "absent"
+    res = mw.mounts_only(expect=1, CLAUDE_RECOVER_ARC_REGISTRY=str(absent))
+    assert "cannot read the registry" in res.stderr and str(absent) in res.stderr
+    assert mw.calls() == []
+
+
+def test_an_empty_registry_mounts_nothing_and_says_so(mw):
+    mw.registry.write_text("")
+    plan = mw.mounts_plan()
+    assert plan["mounts"] == [] and plan["warnings"] == [f"no mounts are registered in {mw.registry}"]
+    assert mw.calls() == ["hook mounts dry=0 level=warn"] and plan["summary"]["failed"] == 0
+
+
 def test_a_second_restore_is_refused_while_the_first_one_holds_the_lock(mw):
     mw.state.mkdir()
     with open(mw.state / "restore.lock", "w") as held:

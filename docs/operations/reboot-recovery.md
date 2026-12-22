@@ -30,7 +30,7 @@ claude-recover restore --mounts-only --dry-run   # print the plan for the regist
 
 Mounts can fall without a reboot, for example when the disk filled up completely. `claude-recover restore --mounts-only` mounts them again and needs no snapshot: it reads the mounts registered in the arc registry, checks each mount directory and runs the mounts phase alone. A mount that is already mounted, one whose entry no longer answers, one whose store directory is gone and one held back for low disk space (under 10 GiB, unless it is essential) is named in the plan with its reason and is not mounted. The rest are mounted in registry order, essential mounts first when free space is low. After the mounts phase the command checks every planned mount again: one that is still not mounted is reported as `hook-failed` together with the output of the mounts hook or the reason the check found, and the command exits 1. `--dry-run` prints the plan and mounts nothing.
 
-The command reads no snapshot, plans no cleanup and opens no session. It refuses to run together with `--snapshot`, `--mode`, `--simulate-reboot`, `--any-boot` and `--auto`.
+The command reads no snapshot, plans no cleanup and opens no session. A registry file that cannot be read, a missing one included, is an error: the command names the file and exits 1. An empty registry mounts nothing, says so and exits 0. The command refuses to run together with `--snapshot`, `--mode`, `--simulate-reboot`, `--any-boot` and `--auto`.
 
 ## Restoring a launcher profile
 
