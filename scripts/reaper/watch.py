@@ -215,11 +215,16 @@ def _start_report_run(report_dir: Path, state: dict, now: float) -> bool:
 
 
 def _kept_readings(state: dict, now: float, free: float) -> "list[list[float]]":
-    """The readings of the last hour, oldest first, with this pass's reading added."""
+    """The readings of the last hour, oldest first, with this pass's reading added. A list
+    with a reading of the wrong shape is dropped whole: one damaged entry must not stop
+    every pass."""
     kept: "list[list[float]]" = []
-    for ts, share in state.get("hour_readings", []):
-        if now - ts <= HOUR:
-            kept.append([ts, share])
+    try:
+        for ts, share in state.get("hour_readings", []):
+            if now - ts <= HOUR:
+                kept.append([float(ts), float(share)])
+    except (TypeError, ValueError):
+        kept = []
     kept.append([now, free])
     return kept
 

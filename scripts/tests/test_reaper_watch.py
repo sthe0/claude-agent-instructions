@@ -399,6 +399,19 @@ def test_a_fall_from_above_the_threshold_is_reported(world):
     assert first_line(world).endswith("at most half of the 20.00% measured 1 minute earlier")
 
 
+@pytest.mark.parametrize("damaged", [
+    [[NOW - MINUTE], "damaged"], [[NOW - MINUTE, "nine"]], {"peak": 9.0}],
+    ids=["short-entry", "unreadable-share", "object"])
+def test_a_damaged_reading_list_does_not_stop_the_watch(world, damaged):
+    world.opt_in()
+    world.state(hour_readings=damaged, last_critical=iso(NOW))
+    assert world.check(NOW, 20.0) is False
+    assert "last_critical" not in world.read_state()
+    assert world.read_state()["hour_readings"] == [[NOW, 20.0]]
+    world.state(hour_readings=damaged)
+    assert run_passes(world, [9.0, 4.0]) == [NOW + MINUTE]
+
+
 # ── the four labelled parts ───────────────────────────────────────────────
 
 def test_cleanup_part_counts_outcome_rows(world):
