@@ -22,7 +22,15 @@ claude-recover status               # snapshot age, snapshot vs live sessions
 claude-recover status --check-fresh 180   # exit 0 when the snapshot is fresh and matches live sessions
 claude-recover restore --dry-run --any-boot --format json   # idempotency check on a live system
 claude-recover restore --dry-run --simulate-reboot --format json   # inspect the proposed launch commands
+claude-recover restore --mounts-only            # mount the registered mounts again; needs no snapshot
+claude-recover restore --mounts-only --dry-run   # print the plan for the registered mounts, mount nothing
 ```
+
+## Mounting the registered mounts again
+
+Mounts can fall without a reboot, for example when the disk filled up completely. `claude-recover restore --mounts-only` mounts them again and needs no snapshot: it reads the mounts registered in the arc registry, checks each mount directory and runs the mounts phase alone. A mount that is already mounted, one whose entry no longer answers, one whose store directory is gone and one held back for low disk space (under 10 GiB, unless it is essential) is named in the plan with its reason and is not mounted. The rest are mounted in registry order, essential mounts first when free space is low. After the mounts phase the command checks every planned mount again: one that is still not mounted is reported as `hook-failed` together with the output of the mounts hook or the reason the check found, and the command exits 1. `--dry-run` prints the plan and mounts nothing.
+
+The command reads no snapshot, plans no cleanup and opens no session. A registry file that cannot be read, a missing one included, is an error: the command names the file and exits 1. An empty registry mounts nothing, says so and exits 0. The command refuses to run together with `--snapshot`, `--mode`, `--simulate-reboot`, `--any-boot` and `--auto`.
 
 ## Restoring a launcher profile
 
@@ -84,4 +92,4 @@ Executable files in `~/.config/claude/recover.d/<NN>-*.sh` run in every phase wi
 
 ## Tests
 
-`scripts/tests/test_claude_recover.py` and `claude_recover_mutants.py` (each invariant has a mutant that the tests must kill), plus `test_install_claude_recover_systemd.py` and `test_claude_launchers_recover.py`.
+`scripts/tests/test_claude_recover.py` and `test_claude_recover_mounts_only.py`, plus `claude_recover_mutants.py` (each invariant has a mutant that the tests must kill), `test_install_claude_recover_systemd.py` and `test_claude_launchers_recover.py`.

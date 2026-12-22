@@ -13,6 +13,7 @@ Usage:
                                                snapshot's session ids and launchers match the live ones
     claude-recover.py select [--any-boot]      print the snapshot a restore would use
     claude-recover.py [restore] [--dry-run] …  rebuild the pre-crash state (the default command)
+    claude-recover.py restore --mounts-only    mount the registered mounts again; reads no snapshot
 
 State: $CLAUDE_RECOVER_STATE_DIR (default ~/.local/state/claude-recover):
     snapshots/<boot_id>/<UTC ts>.json   one directory per boot, 50 newest kept per boot,
@@ -35,6 +36,10 @@ only `new-window -d` commands for the sessions phase (see session_command()), ea
 a window naming command (see pin_window_name()); tmux_run itself runs
 whatever argv it is given.
 
+`restore --mounts-only` needs no snapshot: when the mounts have fallen without a reboot it runs
+the mounts phase alone, on the mounts registered in the arc registry (read_arc_registry). It
+opens no session and plans no disk cleanup.
+
 Hook contract: env RECOVER_PHASE (disk-pre|mounts|compose|disk-post), RECOVER_DRY_RUN (0|1),
 RECOVER_PLAN (JSON of the plan; the mounts hook mounts exactly the entries with
 action=mount), RECOVER_LOG, RECOVER_DISK_LEVEL (ok|warn|hard). Exit 0 = done, 10 = nothing to
@@ -44,7 +49,7 @@ do, anything else = the phase failed. After the mounts phase every target is re-
 Test seams (all optional): TMUX_BIN, DF_BIN, MOUNTPOINT_BIN, PROC_ROOT,
 CLAUDE_RECOVER_STATE_DIR, CLAUDE_RECOVER_CONFIG_DIRS (os.pathsep-separated),
 CLAUDE_RECOVER_NOW (epoch seconds), CLAUDE_RECOVER_BOOT_ID, CLAUDE_RECOVER_HOOKS_DIR,
-CLAUDE_RECOVER_ESSENTIAL_FILE, CLAUDE_RECOVER_TMUX_SESSION, CLAUDE_RECOVER_MODE,
+CLAUDE_RECOVER_ARC_REGISTRY, CLAUDE_RECOVER_TMUX_SESSION, CLAUDE_RECOVER_MODE,
 CLAUDE_RECOVER_CLAUDE_BIN, CLAUDE_RECOVER_CONTINUE_PROMPT,
 CLAUDE_RECOVER_{DEADLINE_S,TMUX_WAIT_S,SESSION_PAUSE_S,RETRY_PAUSE_S,MIN_MEM_GIB,
 LOG_MAX_BYTES}, HOME.
@@ -66,10 +71,13 @@ import shutil
 import subprocess
 import sys
 import tempfile
+import threading
 import time
 from collections import Counter
+from collections.abc import Callable
 from datetime import datetime, timezone
 from pathlib import Path
+from typing import IO
 
 SNAPSHOT_VERSION = 1
 KEEP_PER_BOOT = 50
@@ -730,6 +738,11 @@ def _under(path: str, root: str) -> bool:
     return path == root or path.startswith(root + "/")
 
 
+def held_back_for_disk(level: str, is_essential: bool) -> bool:
+    """Below DISK_HARD_GIB only the essential mounts are mounted."""
+    return level == "hard" and not is_essential
+
+
 def decide_mounts(snap_mounts: list[dict], mounted: set[str], level: str, essential: list[str]) -> list[dict]:
     out = []
     for m in snap_mounts:
@@ -737,7 +750,7 @@ def decide_mounts(snap_mounts: list[dict], mounted: set[str], level: str, essent
         is_essential = target.rstrip("/") in essential
         if target in mounted:
             action = "skip-mounted"
-        elif level == "hard" and not is_essential:
+        elif held_back_for_disk(level, is_essential):
             action = "skip-hard-disk"
         else:
             action = "mount"
@@ -892,6 +905,108 @@ def is_mounted(path: str) -> bool:
 
 def mounted_set(targets: list[str]) -> set[str]:
     return {t for t in targets if is_mounted(t)}
+
+
+# --- restore: registered mounts (`restore --mounts-only`) --------------------------------
+
+# A mount whose daemon died can hold a statvfs call for good; the command must not wait with it.
+PROBE_TIMEOUT_S = 5.0
+MOUNTS_ONLY_REFUSED = ("--snapshot", "--mode", "--simulate-reboot", "--any-boot", "--auto")
+_REGISTRY_LINE = re.compile(r'^\s*(Mount|Store):\s*"([^"]*)"')
+
+
+def arc_registry_path() -> Path:
+    override = os.environ.get("CLAUDE_RECOVER_ARC_REGISTRY")
+    return Path(override) if override else Path(home_dir()) / ".arc" / "mount-points"
+
+
+def read_arc_registry(path: Path) -> list[dict]:
+    """The mounts of the arc registry in the order of the file: `Mount:` and `Store:` pairs, which
+    sit indented inside `MountPoints { }` blocks. A mount line that no store line follows names
+    nothing that can be mounted. A file that cannot be read raises the error of the read."""
+    pairs: list[dict] = []
+    mount = None
+    for line in path.read_text().splitlines():
+        key = _REGISTRY_LINE.match(line)
+        if key is None:
+            continue
+        if key[1] == "Mount":
+            mount = key[2]
+        elif mount is not None:
+            pairs.append({"mount": mount, "store": key[2]})
+            mount = None
+    return pairs
+
+
+def statvfs_probe(path: str) -> str | None:
+    """The error statvfs reports for a mounted path, or None when the mount answers."""
+    try:
+        os.statvfs(path)
+    except OSError as exc:
+        return str(exc)
+    return None
+
+
+def probe_mount(path: str) -> str | None:
+    """Why the mount at `path` cannot be used, or None when it answers the probe. The probe runs
+    in a thread of its own, so a mount that never answers costs no more than PROBE_TIMEOUT_S."""
+    answer: list[str | None] = []
+    worker = threading.Thread(target=lambda: answer.append(statvfs_probe(path)), daemon=True)
+    worker.start()
+    worker.join(PROBE_TIMEOUT_S)
+    if worker.is_alive():
+        return f"probe did not answer within {PROBE_TIMEOUT_S:g} seconds"
+    return answer[0]
+
+
+def decide_registered_mounts(registry: list[dict], level: str, essential: list[str]) -> list[dict]:
+    """One entry per registered mount, whose action is the decision for it. A mount that is still
+    listed is probed first: a mount whose daemon died stays listed, and it is no mount."""
+    out = []
+    for reg in registry:
+        target = reg["mount"]
+        is_essential = target.rstrip("/") in essential
+        reason = ""
+        if is_mounted(target):
+            silent = probe_mount(target)
+            action = "already-mounted" if silent is None else "dead-entry"
+            reason = f"fallen though listed: {silent}" if silent else ""
+        elif not Path(reg["store"]).is_dir():
+            action, reason = "store-gone", f"store directory {reg['store']} does not exist"
+        elif held_back_for_disk(level, is_essential):
+            action = "low-space"
+            reason = f"free space is below {DISK_HARD_GIB} GiB; {DISK_HARD_GIB} GiB are needed to mount it"
+        else:
+            action = "mount"
+            if Path(target).is_dir() and any(Path(target).iterdir()):
+                reason = "its directory holds files; the mount goes over them"
+        entry = {"target": target, "store": reg["store"], "essential": is_essential, "action": action,
+                 "status": "planned" if action == "mount" else "skipped"}
+        if reason:
+            entry["reason"] = reason
+        out.append(entry)
+    if level != "ok":
+        out.sort(key=lambda e: not e["essential"])
+    return out
+
+
+def build_mounts_only_plan(registry_path: Path, registry: list[dict], disk: dict, config: dict) -> dict:
+    """The plan of `restore --mounts-only`: the mounts phase alone, on the registered mounts."""
+    warnings = list(config["warnings"])
+    if not registry:
+        warnings.append(f"no mounts are registered in {registry_path}")
+    return {
+        "dry_run": config["dry_run"],
+        "registry": str(registry_path),
+        "phases": ["mounts"],
+        "disk": {**disk, "initial_level": disk["level"], "actions": []},
+        "mounts": decide_registered_mounts(registry, disk["level"], config["essential"]),
+        "sessions": [],
+        "hooks": config["hooks"],
+        "hook_runs": [],
+        "warnings": warnings,
+        "summary": {},
+    }
 
 
 def alive_session_ids(wanted: set[str]) -> set[str]:
@@ -1150,6 +1265,28 @@ class Restorer:
             self.log(f"mount {entry['target']}: {entry['action']} -> {entry['status']}",
                      "WARNING" if entry["status"] == "failed" else "INFO")
 
+    def mount_registered(self) -> None:
+        """The mounts phase of a plan built from the registry: one hook pass and nothing else."""
+        pending = sum(1 for m in self.plan["mounts"] if m["action"] == "mount")
+        self.run_hooks("mounts", MOUNT_TIMEOUT_S * max(1, pending) + 60)
+
+    def read_back_registered_mounts(self) -> None:
+        """After the hooks: a planned mount is listed and answers the probe, or it has failed."""
+        said = "\n".join(r["output"].strip() for r in self.plan["hook_runs"]
+                         if r["phase"] == "mounts" and r["output"].strip())
+        for entry in self.plan["mounts"]:
+            if entry["action"] != "mount":
+                continue
+            silent = (None if is_mounted(entry["target"])
+                       else "not listed as mounted after the mounts phase")
+            silent = silent or probe_mount(entry["target"])
+            if silent is None:
+                entry["status"] = "done"
+            else:
+                entry.update(action="hook-failed", status="failed", reason=said or silent)
+            self.log(f"mount {entry['target']}: {entry['action']} -> {entry['status']}",
+                     "WARNING" if entry["status"] == "failed" else "INFO")
+
     def phase_sessions(self) -> None:
         pending = [s for s in self.plan["sessions"] if s["action"] in OPEN_ACTIONS]
         if self.dry_run or not pending:
@@ -1231,10 +1368,16 @@ def confirm_block(plan: dict) -> str:
 
 
 def render_text(plan: dict) -> str:
-    out = [f"claude-recover {'dry-run' if plan['dry_run'] else 'restore'} "
-           f"(mode={plan['mode']}{', simulated reboot' if plan['simulate_reboot'] else ''})",
-           f"snapshot: {plan['snapshot']} (boot {plan['snapshot_boot_id']}; now {plan['current_boot_id']})"]
+    run = 'dry-run' if plan['dry_run'] else 'restore'
     d = plan["disk"]
+    if "registry" in plan:
+        measured = f"{d['free_gib']:.1f} GiB free ({d['free_pct']:.1f}%)"
+        out = [f"claude-recover {run} --mounts-only",
+               f"registry: {plan['registry']} ({len(plan['mounts'])} registered mounts); "
+               f"{measured}, level={d['initial_level']}"]
+    else:
+        out = [f"claude-recover {run} (mode={plan['mode']}{', simulated reboot' if plan['simulate_reboot'] else ''})",
+               f"snapshot: {plan['snapshot']} (boot {plan['snapshot_boot_id']}; now {plan['current_boot_id']})"]
     runs = plan["hook_runs"]
 
     def hook_lines(phase):
@@ -1249,25 +1392,30 @@ def render_text(plan: dict) -> str:
                 note = f" ({a['detail']})" if a.get("detail") else ""
                 out.append(f"  [{a['class']}] {a['cmd']}: {a['status']}{note}")
 
-    out.append(f"phase disk-pre: {d['free_gib']:.1f} GiB free ({d['free_pct']:.1f}%), "
-               f"level={d['initial_level']}")
-    actions("disk-pre")
-    hook_lines("disk-pre")
-    out.append("phase mounts:")
-    for m in plan["mounts"]:
-        out.append(f"  {m['action']:<15} {m['target']}{' [essential]' if m['essential'] else ''}: {m['status']}")
-    hook_lines("mounts")
-    out.append("phase compose:")
-    hook_lines("compose")
-    out.append(f"phase disk-post: level={d['level']}")
-    actions("disk-post")
-    hook_lines("disk-post")
-    out.append("phase sessions:")
-    for s in plan["sessions"]:
-        note = f" ({s['detail']})" if s.get("detail") else ""
-        out.append(f"  {s['action']:<18} {s['name']} {s['session_id']} {s['cwd']}: {s['status']}{note}")
-        if s["command"]:
-            out.append(f"      {shlex.join(s['command'])}")
+    for phase in plan["phases"]:
+        if phase == "disk-pre":
+            out.append(f"phase disk-pre: {d['free_gib']:.1f} GiB free ({d['free_pct']:.1f}%), "
+                       f"level={d['initial_level']}")
+            actions(phase)
+        elif phase == "disk-post":
+            out.append(f"phase disk-post: level={d['level']}")
+            actions(phase)
+        elif phase == "mounts":
+            out.append("phase mounts:")
+            for m in plan["mounts"]:
+                note = f" ({m['reason']})" if m.get("reason") else ""
+                out.append(f"  {m['action']:<15} {m['target']}{' [essential]' if m['essential'] else ''}: "
+                           f"{m['status']}{note}")
+        elif phase == "compose":
+            out.append("phase compose:")
+        else:
+            out.append("phase sessions:")
+            for s in plan["sessions"]:
+                note = f" ({s['detail']})" if s.get("detail") else ""
+                out.append(f"  {s['action']:<18} {s['name']} {s['session_id']} {s['cwd']}: {s['status']}{note}")
+                if s["command"]:
+                    out.append(f"      {shlex.join(s['command'])}")
+        hook_lines(phase)
     out.extend(f"warning: {w}" for w in plan["warnings"])
     sm = plan["summary"]
     out.append(f"summary: mounts {sm.get('mounts')}, sessions {sm.get('sessions')}, "
@@ -1413,13 +1561,23 @@ def cmd_select(args: argparse.Namespace) -> int:
     return 0
 
 
-def _restore_config(args: argparse.Namespace, snap_path: Path, hook_files: list[Path]) -> dict:
+def run_config(args: argparse.Namespace, hook_files: list[Path]) -> dict:
+    """What a restore run takes from its flags and its hooks, whatever its plan is built from."""
     warnings = []
     if not hook_files:
         warnings.append(f"no recover.d hooks in {hooks_dir()}: mounts are not restored and disk cleanup "
                         "beyond docker is skipped")
     return {
         "dry_run": args.dry_run,
+        "essential": read_essential(hooks_dir() / "essential-mounts.txt"),
+        "hooks": [h.name for h in hook_files],
+        "warnings": warnings,
+    }
+
+
+def _restore_config(args: argparse.Namespace, snap_path: Path, hook_files: list[Path]) -> dict:
+    return {
+        **run_config(args, hook_files),
         "snapshot_path": str(snap_path),
         "current_boot_id": current_boot_id(),
         "mode": args.mode,
@@ -1429,9 +1587,6 @@ def _restore_config(args: argparse.Namespace, snap_path: Path, hook_files: list[
         "claude_bin": os.environ.get("CLAUDE_RECOVER_CLAUDE_BIN", "claude"),
         "continue_prompt": os.environ.get("CLAUDE_RECOVER_CONTINUE_PROMPT", DEFAULT_CONTINUE_PROMPT),
         "transcript_exists": os.path.exists,
-        "essential": read_essential(hooks_dir() / "essential-mounts.txt"),
-        "hooks": [h.name for h in hook_files],
-        "warnings": warnings,
     }
 
 
@@ -1439,7 +1594,78 @@ def _emit(plan: dict, fmt: str) -> None:
     print(json.dumps(plan, indent=2) if fmt == "json" else render_text(plan))
 
 
+def take_restore_lock(sd: Path) -> IO | None:
+    """The restore lock of the state directory, to be closed when the run ends; None while another
+    restore holds it."""
+    _guard_not_fuse(sd)
+    mkdir_private(sd)
+    lock = open(sd / "restore.lock", "w")
+    try:
+        fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except OSError:
+        lock.close()
+        print("claude-recover: another restore is running", file=sys.stderr)
+        return None
+    return lock
+
+
+def dry_run_plan(plan: dict, snapshot: dict, config: dict, args: argparse.Namespace,
+                 hook_files: list[Path], run: Callable[[Restorer], None]) -> bool:
+    """Run and print a dry run from a scratch directory; False when this is not a dry run."""
+    if args.dry_run:
+        with tempfile.TemporaryDirectory(prefix="claude-recover-dry-") as tmp:
+            scratch = Path(tmp)
+            run(Restorer(plan, snapshot, config, args, RunLog(None, False), scratch / "plan.json",
+                         scratch / "hooks.log", hook_files))
+            plan["summary"] = summarize(plan, 0.0)
+        _emit(plan, args.format)
+        return True
+    return False
+
+
+def cmd_restore_mounts_only(args: argparse.Namespace) -> int:
+    given = [flag for flag in MOUNTS_ONLY_REFUSED if getattr(args, flag[2:].replace("-", "_"))]
+    if given:
+        print(f"claude-recover: --mounts-only cannot be combined with {', '.join(given)}", file=sys.stderr)
+        return 2
+    registry_path = arc_registry_path()
+    try:
+        registry = read_arc_registry(registry_path)
+    except OSError as exc:
+        print(f"claude-recover: cannot read the registry {registry_path}: {exc}", file=sys.stderr)
+        return 1
+    hook_files = list_hooks(hooks_dir())
+    config = run_config(args, hook_files)
+    plan = build_mounts_only_plan(registry_path, registry, measure_disk(), config)
+    if dry_run_plan(plan, {}, config, args, hook_files, Restorer.mount_registered):
+        return 0
+    sd = state_dir()
+    lock = take_restore_lock(sd)
+    if lock is None:
+        return 1
+    try:
+        started = time.monotonic()
+        log = RunLog(sd / "recover.log", False)
+        log(f"restore start: --mounts-only registry={registry_path}")
+        plan_file, hook_log = sd / "restore-plan.json", sd / "hooks.log"
+        restorer = Restorer(plan, {}, config, args, log, plan_file, hook_log, hook_files)
+        restorer.mount_registered()
+        restorer.read_back_registered_mounts()
+        plan["summary"] = summarize(plan, time.monotonic() - started)
+        restorer.write_plan()
+        for w in plan["warnings"]:
+            log(w, "WARNING")
+        log(f"restore done: {json.dumps(plan['summary'], sort_keys=True)}")
+        _emit(plan, args.format)
+        return 1 if plan["summary"]["failed"] else 0
+    finally:
+        lock.close()
+
+
 def cmd_restore(args: argparse.Namespace) -> int:
+    if args.mounts_only:
+        return cmd_restore_mounts_only(args)
+    args.mode = args.mode or "open"
     if args.simulate_reboot and not args.dry_run:
         print("claude-recover: --simulate-reboot is only allowed with --dry-run", file=sys.stderr)
         return 2
@@ -1458,6 +1684,8 @@ def cmd_restore(args: argparse.Namespace) -> int:
         snap_path = select_snapshot(sd, boot_id, any_boot=args.any_boot or args.simulate_reboot)
         if snap_path is None:
             print("claude-recover: no snapshot to restore from", file=sys.stderr)
+            print("claude-recover: to mount the registered mounts without a snapshot, run: "
+                  "claude-recover restore --mounts-only", file=sys.stderr)
             return 0 if args.auto else 1
     try:
         snapshot = read_snapshot(snap_path)
@@ -1482,22 +1710,11 @@ def cmd_restore(args: argparse.Namespace) -> int:
         live["alive"] = alive_session_ids({s["sessionId"] for s in snapshot.get("sessions", [])})
     plan = build_plan(snapshot, live, measure_disk(), config)
 
-    if args.dry_run:
-        with tempfile.TemporaryDirectory(prefix="claude-recover-dry-") as tmp:
-            scratch = Path(tmp)
-            Restorer(plan, snapshot, config, args, RunLog(None, False), scratch / "plan.json",
-                     scratch / "hooks.log", hook_files).run()
-            plan["summary"] = summarize(plan, 0.0)
-        _emit(plan, args.format)
+    if dry_run_plan(plan, snapshot, config, args, hook_files, Restorer.run):
         return 0
 
-    _guard_not_fuse(sd)
-    mkdir_private(sd)
-    lock = open(sd / "restore.lock", "w")
-    try:
-        fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
-    except OSError:
-        print("claude-recover: another restore is running", file=sys.stderr)
+    lock = take_restore_lock(sd)
+    if lock is None:
         return 0 if args.auto else 1
     try:
         log_path = sd / "recover.log"
@@ -1543,8 +1760,12 @@ def build_parser() -> argparse.ArgumentParser:
                                             "(the default command)")
     p_rest.add_argument("--dry-run", action="store_true",
                         help="print the plan; run nothing (hooks are called with RECOVER_DRY_RUN=1)")
+    p_rest.add_argument("--mounts-only", action="store_true",
+                        help="mount the registered mounts again; reads no snapshot, opens no session, "
+                             "plans no disk cleanup; not together with --snapshot, --mode, "
+                             "--simulate-reboot, --any-boot or --auto")
     p_rest.add_argument("--snapshot", metavar="PATH", help="restore from this snapshot file")
-    p_rest.add_argument("--mode", choices=("open", "continue"), default="open",
+    p_rest.add_argument("--mode", choices=("open", "continue"),
                         help="open: reopen sessions and wait (default); continue: also send a "
                              "prompt to sessions that were busy")
     p_rest.add_argument("--simulate-reboot", action="store_true",

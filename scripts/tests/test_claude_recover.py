@@ -587,10 +587,14 @@ echo "hook $RECOVER_PHASE dry=$RECOVER_DRY_RUN level=$RECOVER_DISK_LEVEL" >> "$F
 if [ "$RECOVER_PHASE" = mounts ] && [ "$RECOVER_DRY_RUN" = 0 ]; then
   n=$(cat "$HOOK_COUNT" 2>/dev/null || echo 0); n=$((n + 1)); echo $n > "$HOOK_COUNT"
   if [ "$n" -le "${HOOK_FAIL_FIRST:-0}" ]; then echo "network down" >&2; exit 1; fi
-  python3 - "$RECOVER_PLAN" <<'PY'
+  python3 - "$RECOVER_PLAN" <<'PY' || exit 1
 import json, os, sys
+fail_for = os.environ.get("HOOK_FAILS_FOR")
 for m in json.load(open(sys.argv[1]))["mounts"]:
     if m["action"] == "mount":
+        if m["target"] == fail_for:
+            print("the store is unreadable:", m["target"], file=sys.stderr)
+            sys.exit(1)
         open(os.environ["FAKE_LOG"], "a").write("mount " + m["target"] + "\\n")
         open(os.environ["MOUNTED_FILE"], "a").write(m["target"] + "\\n")
 PY
