@@ -16,6 +16,7 @@ import tomllib
 from pathlib import Path
 
 from lib import config_root
+from session_scope import registry as scope_registry
 
 
 def opt_in_path() -> Path:
@@ -46,3 +47,31 @@ def params(name: str, path: "Path | None" = None) -> "dict[str, object]":
         return {}
     entry = table.get(name) if isinstance(table, dict) else None
     return dict(entry) if isinstance(entry, dict) else {}
+
+
+KEEP_KEY = "keep_sessions"
+_ID_CHARS = frozenset("abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789_-")
+
+
+def keep_sessions(path: "Path | None" = None) -> "list[str] | None":
+    """The machine's keep list: session ids that no reaper may remove, in the scope
+    registry's ``_safe`` form; None means no list is usable, so every session is kept.
+
+    The key is a top-level array of the opt-in file, before its first table. None —
+    keep everything — is returned when the key is absent (a machine without the list
+    removes nothing until the list exists), when the file cannot be read or parsed,
+    or when the value is not a list whose every element is a string of the id
+    characters A-Z a-z 0-9 ``_`` and ``-``. No reaper caches this across a scan."""
+    try:
+        data = _load(path)
+    except (OSError, ValueError):
+        return None
+    raw = data.get(KEEP_KEY)
+    if not isinstance(raw, list):
+        return None
+    ids: "list[str] | None" = []
+    for element in raw:
+        if not isinstance(element, str) or not element or any(c not in _ID_CHARS for c in element):
+            return None
+        ids.append(scope_registry._safe(element))
+    return ids

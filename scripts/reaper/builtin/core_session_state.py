@@ -64,6 +64,7 @@ RETENTION_KEY = "retention_days"
 RETENTION_FLOOR_DAYS = 3
 RESOLVED_NODE = "RESOLVED"
 REVIEWS_DIR = "agent-reviews"
+SESSION_EVIDENCE_UNFINISHED = "session-evidence-unfinished"
 
 NOT_A_CANDIDATE = "not-a-candidate"
 NO_SESSION = "no-session"
@@ -332,7 +333,11 @@ def _judge(path: str, store: Store, ctx: ReapContext, world: World) -> "tuple[li
         return keep(LINEAGE_UNREADABLE, tree.unreadable)
     root_state = world.states[tree.root] or {}
     if root_state.get("node") != RESOLVED_NODE:
-        return keep(NOT_RESOLVED, f"lineage root {tree.root} is at {root_state.get('node')!r}")
+        # The `session-evidence-unfinished` reaper judges unfinished entries by their own
+        # retention (a RESOLVED entry is kept here above); when it is enabled its verdict
+        # decides the entry, so this veto is emitted only while that key is off.
+        if not opt_in.enabled(SESSION_EVIDENCE_UNFINISHED):
+            return keep(NOT_RESOLVED, f"lineage root {tree.root} is at {root_state.get('node')!r}")
     idle = ctx.now - tree.newest
     if idle < retention_s:
         return keep(RETENTION, f"lineage idle {idle / 86400.0:.1f}d, under the {world.retention_days}d retention")
