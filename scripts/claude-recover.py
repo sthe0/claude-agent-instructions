@@ -31,8 +31,8 @@ first four call the machine-local hooks ~/.config/claude/recover.d/<NN>-*.sh; th
 tmux window per session with the registered launcher or `claude --resume`. A dry run prints the plan and calls the hooks
 with RECOVER_DRY_RUN=1; nothing of Core's own is executed. Restore never starts a tmux server
 and never touches the unit that owns it. That is a property of the plan builder, which emits
-only `new-window -d` commands for the sessions phase (see session_command()), each followed by a
-`rename-window` that pins the snapshot name (see pin_window_name()); tmux_run itself runs
+only `new-window -d` commands for the sessions phase (see session_command()), each followed by
+a window naming command (see pin_window_name()); tmux_run itself runs
 whatever argv it is given.
 
 Hook contract: env RECOVER_PHASE (disk-pre|mounts|compose|disk-post), RECOVER_DRY_RUN (0|1),
@@ -794,12 +794,21 @@ def session_command(sess: dict, name: str, prompt: str | None, config: dict) -> 
 
 
 def pin_window_name(window_id: str, name: str) -> tuple[int, str]:
-    """Keep the snapshot name on a reopened window. `-n` alone does not hold: a machine's
+    """Keep a meaningful snapshot name on a reopened window. `-n` alone does not hold: a machine's
     tmux.conf may turn automatic-rename back on in an after-new-window hook, and then the name
     follows the pane title, which a resumed claude overwrites. rename-window turns
     automatic-rename off for that one window."""
     if not window_id.startswith("@"):
         return 1, f"new-window printed no window id ({window_id!r})"
+    # A pinned placeholder would mask the title that Claude restores a moment later.
+    # Let the user's existing tmux format follow that pane, even when -n disabled it.
+    try:
+        from agentctl.config import task_title_enabled
+        from lib.session_title import placeholder
+        if placeholder(name) and task_title_enabled():
+            return tmux_run(["set-option", "-w", "-t", window_id, "automatic-rename", "on"])
+    except ImportError:
+        pass  # A standalone copy retains the original snapshot policy.
     return tmux_run(["rename-window", "-t", window_id, name])
 
 
