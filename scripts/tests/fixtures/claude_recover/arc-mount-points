@@ -1,0 +1,12 @@
+MountPoints {
+  Mount: "/home/u/task-mounts/main"
+  Store: "/home/u/.arc/stores/_home_u_task-mounts_main"
+}
+MountPoints {
+  Mount: "/place/vartmp/scratch-123/tree"
+  Store: "/home/u/.arc/stores/_place_vartmp_scratch-123_tree"
+}
+MountPoints {
+  Mount: "/home/u/task-mounts/ticket"
+  Store: "/home/u/.arc/stores/_home_u_task-mounts_ticket"
+}

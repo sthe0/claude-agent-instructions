@@ -3281,9 +3281,9 @@ reviewed_by = "coordinator"
 
 [sites."scripts/claude-recover.py::<module>::re.compile"]
 class = "structural"
-ground = "_BOOT_ID_RE defines the allowed characters for a boot directory name. _LAUNCHER defines the claude- prefix and allowed characters for a registered launcher name."
-hits = 2
-hit_classes = ["structural", "structural"]
+ground = "_BOOT_ID_RE defines the allowed characters for a boot directory name. _LAUNCHER defines the claude- prefix and allowed characters for a registered launcher name. _REGISTRY_LINE reads a Mount: or Store: line of the arc registry file (fixed file format)."
+hits = 3
+hit_classes = ["structural", "structural", "structural"]
 reviewed_by = "coordinator"
 
 [sites."scripts/claude-recover.py::_launcher_for::pattern.fullmatch"]
@@ -3326,6 +3326,12 @@ reviewed_by = "coordinator"
 [sites."scripts/claude-recover.py::cmd_snapshot::pattern.match"]
 class = "structural"
 ground = "_BOOT_ID_RE.match refuses a boot id outside the safe path character set before snapshot uses it as a directory name."
+hits = 1
+reviewed_by = "coordinator"
+
+[sites."scripts/claude-recover.py::read_arc_registry::pattern.match"]
+class = "structural"
+ground = "_REGISTRY_LINE.match reads the key and the quoted value of a Mount: or Store: line of the arc registry file; the mount and store paths are taken as written."
 hits = 1
 reviewed_by = "coordinator"
 
