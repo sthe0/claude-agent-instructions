@@ -1084,6 +1084,25 @@ def test_engine_start_hook_says_the_closed_child_is_closed(world, monkeypatch, c
     assert stamped == []
 
 
+def test_closed_child_cannot_name_the_driving_pane(world, monkeypatch):
+    from lib import engine_session_binding, session_title
+
+    store = FileStateStore(world)
+    parent = _session("parent-1")
+    child = _session("child-a", parent="parent-1", stages=[_stage()])
+    parent.task_title, child.task_title = "Root task", "Superseded child"
+    parent.weight_class = child.weight_class = WeightClass.SUBSTANTIVE.value
+    write_closure(child, "sib-1")
+    store.save(parent)
+    store.save(child)
+    before = store.path("child-a").read_bytes()
+    monkeypatch.setattr("agentctl.pane_title.read_env", lambda: {"TMUX_PANE": "%7", "AGENTCTL_TASK_TITLE": "1"})
+    assert session_title._task_title("parent-1", None, resuming=True) == "Root task"
+    engine_session_binding.record_drive("parent-1", "child-a", dt.datetime.now(dt.timezone.utc))
+    assert session_title._task_title("parent-1", None, resuming=True) is None
+    assert store.path("child-a").read_bytes() == before
+
+
 def test_dashboard_shows_a_closed_child_as_closed(world):
     from plan_dashboard import model
 
@@ -1364,6 +1383,7 @@ CLASSIFICATION = {
     # readers, changed by this stage or shown unchanged by a test
     "scripts/reaper/liveness.py": ("reader", "counts a session state as the holder of its roots while its node is neither RESOLVED nor CLOSED", "test_liveness_does_not_count_a_closed_child_as_a_holder"),
     "scripts/hook-engine-start.py": ("reader", "the start hook says from its node whether the session's task is closed or live", "test_engine_start_hook_says_the_closed_child_is_closed"),
+    "scripts/lib/session_title.py": ("reader", "a closed child cannot supply a title for its driving pane", "test_closed_child_cannot_name_the_driving_pane"),
     "scripts/plan_dashboard/model.py": ("reader", "the dashboard reads a session's node for its liveness and for the end of its root usage", "test_dashboard_shows_a_closed_child_as_closed"),
     "scripts/lib/telemetry/importer.py": ("reader", "ends a task epoch only at a history entry that resolves the task; a closure entry is not one", "test_telemetry_does_not_read_a_closure_as_a_resolution"),
     "scripts/inline-size-calibrate.py": ("reader", "counts a session's landing only when its node is RESOLVED", "test_inline_size_calibrate_leaves_a_closed_child_out"),
