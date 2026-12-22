@@ -724,6 +724,10 @@ The whole-plan claim enumeration cross-check (`advisor.enumerate_claims`, behind
 
 `classify --title '<2–5 words naming the task, in the dialogue language>'` records `state.task_title` (shown by `status`) and runs `tmux select-pane -t $TMUX_PANE -T '✳ <title>'`, so the iTerm tab and the ccgram Telegram topic follow the task. The code is [`pane_title.py`](pane_title.py).
 
+Claude also sends its own title to the terminal on each turn. The [title helper](../lib/session_title.py) checks for an automatic placeholder such as `Task` or `Задача` when a top-level CLI session resumes or receives a prompt. It reads at most the last 64 KiB of that session’s transcript. A short transcript with no title is eligible on resume. A missing record in a truncated tail leaves the title alone.
+
+The existing SessionStart and UserPromptSubmit hooks return the owning task’s validated title in `hookSpecificOutput.sessionTitle`. Claude persists it as a custom title. A name from `--name` or `/rename`, a previous hook title and a meaningful generated name all take precedence. Diagnostic context stays in `additionalContext` when a hook sets the name. The hooks never send terminal input or edit the transcript.
+
 **Ownership.** Only a top-level interactive session owns its pane. `pane_title.owns_pane(env, state, constants)` is true iff `TMUX_PANE` is non-empty, the session has no `parent_link` and `recursion_depth == 0`, `AGENT_RECURSION_DEPTH` is unset or `0`, `PYTEST_CURRENT_TEST` is unset, and the switch is on. `TMUX_PANE` alone proves nothing: every child process inherits it (`spawn-specialist.build_child_env` keeps it), so a spawned specialist would otherwise retitle its parent's pane.
 
 **Refusal.** In an owned pane a non-chat `classify` without `--title` is refused before any transition, log or save (`ok=false`, node unchanged). A malformed title (more than one line, blank after stripping control characters, or over 48 characters) is refused the same way whether or not the pane is owned, so a recorded title is always well-formed. `--chat` never needs and never applies a title.

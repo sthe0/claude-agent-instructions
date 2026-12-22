@@ -1010,6 +1010,21 @@ def test_each_reopened_window_gets_its_snapshot_name_pinned(rw):
     assert not any("not pinned" in s.get("detail", "") for s in plan["sessions"])
 
 
+@pytest.mark.parametrize(("name", "enabled", "follow"), [
+    ("Задача", "1", True), ("Untitled", "1", True),
+    ("Задача", "0", False), ("Compare indices", "1", False),
+])
+def test_window_follows_the_pane_only_for_placeholders(monkeypatch, name, enabled, follow):
+    module = load_module()
+    monkeypatch.setenv("AGENTCTL_TASK_TITLE", enabled)
+    calls = []
+    monkeypatch.setattr(module, "tmux_run", lambda argv: (0, calls.append(argv)))
+    assert module.pin_window_name("@31", name)[0] == 0
+    expected = (["set-option", "-w", "-t", "@31", "automatic-rename", "on"] if follow
+                else ["rename-window", "-t", "@31", name])
+    assert calls == [expected]
+
+
 def test_phase_order_in_a_real_run(rw):
     rw.reboot()
     rw.plan()
