@@ -44,6 +44,7 @@ from lib.runtime_models import HOST_CLAUDE, model_for
 from session_scope import registry as scopes
 
 from . import notifiers
+from . import prs as nightly_prs
 
 SCRIPTS_DIR = Path(__file__).resolve().parents[1]
 REPO_ROOT = SCRIPTS_DIR.parent
@@ -52,7 +53,7 @@ ORG_NEUTRAL_CLI = SCRIPTS_DIR / "check-org-neutral.py"
 
 REMOTE = "origin"
 TRUNK = "main"
-BRANCH_PREFIX = "mandate/"
+BRANCH_PREFIX = nightly_prs.BRANCH_PREFIX
 SESSION_PREFIX = "mandate-"
 THIS_STEP_MARKER = "**<<this step>>**"
 
@@ -2169,6 +2170,8 @@ def build_parser() -> argparse.ArgumentParser:
     run = sub.add_parser("run", help="run one cycle (or show what one would do with --dry-run)")
     run.add_argument("--dry-run", action="store_true", help="read-only: list what would be taken and triaged")
     run.add_argument("--json", action="store_true")
+    queue = sub.add_parser("prs", help="list open nightly pull requests on GitHub without starting a cycle")
+    queue.add_argument("--json", action="store_true")
     test = sub.add_parser("notify-test", help="deliver a test digest and report which notifier carried it")
     test.add_argument("--json", action="store_true")
     redo = sub.add_parser("redeliver-digest", help="re-send the stored digest of a cycle whose delivery failed")
@@ -2185,6 +2188,8 @@ def main(argv: "list[str] | None" = None, *, seams: "Seams | None" = None, cfg: 
     if args.command == "check-item":
         return check_item(args.item_dir, args.head)
     cfg = cfg or Config()
+    if args.command == "prs":
+        return nightly_prs.show(cfg.repo, args.json)
     cfg.mandate_id = rules.require_slug(args.mandate_id, "mandate id")
     seams = seams or Seams()
     if args.command == "notify-test":

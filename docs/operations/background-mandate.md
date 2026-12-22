@@ -107,6 +107,29 @@ python3 scripts/mandate-cycle.py notify-test --json   # {"ok": ..., "notifier": 
 
 `counts_as_delivered` is false for the `file` notifier. Exit `1` means the chosen notifier did not deliver.
 
+## Reviewing open nightly PRs
+
+Run `scripts/mandate-cycle.py prs` for the open PRs from this checkout's GitHub repository, oldest first. Add `--json` for an array. This read works even if the mandate has expired or the timer is stopped. It never starts a cycle, changes a PR or runs a model.
+
+The command queries every page of open PRs. It selects the repository's own `mandate/<issue>-<YYYYMMDD>` branches, including PRs whose titles have changed. The text shows the PR number, opening date (UTC), issue, title and link. A draft or a conflict reported by GitHub carries a tag. An unmarked PR may still be awaiting a mergeability check or human review.
+
+To make the same command available as `nightly-prs` from any directory, link the standalone entry point into a directory on your PATH.
+
+```sh
+mkdir -p "$HOME/.local/bin"
+ln -s "$HOME/claude-agent-instructions/scripts/mandate_cycle/prs.py" "$HOME/.local/bin/nightly-prs"
+```
+
+For a private greeting, add the following to the login profile read by your SSH shell (normally `~/.profile` for Bash when it has no earlier login file).
+
+```sh
+if [ -r "$HOME/claude-agent-instructions/scripts/mandate_cycle/ssh-greeting.sh" ]; then
+    . "$HOME/claude-agent-instructions/scripts/mandate_cycle/ssh-greeting.sh"
+fi
+```
+
+This prints a compact list once per interactive SSH login. It skips nested tmux and screen shells, noninteractive commands and redirected output. GitHub has two seconds to answer. A failed query shows a retry hint and leaves the shell available. Run `nightly-prs` to refresh with a longer timeout. Remove the profile block to disable the greeting.
+
 ## Dry run
 
 ```
