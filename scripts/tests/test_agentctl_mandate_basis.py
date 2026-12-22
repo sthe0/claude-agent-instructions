@@ -19,6 +19,7 @@ from __future__ import annotations
 import contextlib
 import hashlib
 import json
+import sys
 from argparse import Namespace
 from dataclasses import replace
 from datetime import timedelta
@@ -423,10 +424,14 @@ def _assert_timer_parent(world, monkeypatch, *, cursor_installed):
     for key in ("CLAUDE_CODE_SESSION_ID", "CURSOR_API_KEY", "AGENTCTL_RUNTIME_HOST"):
         monkeypatch.delenv(key, raising=False)
     if cursor_installed:
-        from agentctl import runtime_host
-
         (world.home / ".cursor_api_key").write_text("fixture-only\n")
-        assert runtime_host.detect_host() == "cursor"
+        # host_llm resolves the key file at import time. Probe in a fresh process
+        # with the same HOME as the engine commands the driver will run.
+        probe = driver.real_run(
+            [sys.executable, "-c", "from agentctl.runtime_host import detect_host; print(detect_host())"],
+            cwd=Path(world.repo) / "scripts", timeout=30,
+        )
+        assert probe.returncode == 0 and probe.stdout.strip() == "cursor", probe
     cycle = driver.Cycle(driver.Config(mandate_id=MANDATE_ID, repo=Path(world.repo)), driver.Seams(), CYCLE_ID, write=False)
     session = cycle.open_parent_session(ISSUE, world.item_dir / "norm.toml", world.worktree)
     state = world.parent(session)
