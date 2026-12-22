@@ -5,6 +5,7 @@
 
 [flaky]
 "scripts/tests/test_agentctl_mandate_basis.py::test_a_linked_child_plan_carrying_the_item_check_self_approves_on_parent_norm" = { count = 1, first_seen = "2026-12-11T03:08:55Z", last_seen = "2026-12-11T03:08:55Z" }
+"scripts/tests/test_cap_run_own_tasks.py::test_runaway_stopped_within_overshoot" = { count = 1, first_seen = "2026-12-22T12:48:41Z", last_seen = "2026-12-22T12:48:41Z" }
 "scripts/tests/test_child_contour_e2e.py::test_linked_child_reaches_executing_without_root_writes" = { count = 1, first_seen = "2026-12-11T03:08:55Z", last_seen = "2026-12-11T03:08:55Z" }
 "scripts/tests/test_crutch_inventory.py::test_repo_test_tree_is_outside_the_enumeration_domain[tracked]" = { count = 1, first_seen = "2026-12-11T03:08:55Z", last_seen = "2026-12-11T03:08:55Z" }
 "scripts/tests/test_dep_tracer.py::test_a_tracer_failure_is_a_rerun_record_not_an_internal_error" = { count = 4, first_seen = "2026-11-15T13:08:33Z", last_seen = "2026-11-15T23:39:44Z" }

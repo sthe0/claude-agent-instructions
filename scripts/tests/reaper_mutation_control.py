@@ -71,6 +71,9 @@ SCRATCH_RESIDUE = "reaper/builtin/scratch_residue.py"
 T_SR = "tests/test_reaper_scratch_residue.py"
 WATCH = "reaper/watch.py"
 T_WATCH = "tests/test_reaper_watch.py"
+SHARP_FALL_IDS = tuple(
+    f"test_a_sharp_fall_is_reported_within_two_minutes_of_the_halving[{day}]"
+    for day in ("29-october", "6-november", "18-december", "4-november", "11-november"))
 
 TIMER_SCRIPT = "install-reaper-timer.sh"
 OPT_IN = "reaper/opt_in.py"
@@ -1522,6 +1525,36 @@ CATALOGUE: "dict[str, Mutant]" = {
         '            watch.note_failure(parent / "disk-watch.json", exc)\n',
         _ids(T_WATCH, "test_unwritable_state_path_leaves_the_pass_completed",
              "test_watch_error_recorded_in_state_and_on_stderr"),
+    ),
+    "watch-fast-sharp-blind": Mutant(
+        WATCH, "    if free > peak_free / 2:\n", "    if True:\n",
+        _ids(T_WATCH, *SHARP_FALL_IDS, "test_the_fall_of_18_december_is_reported_eight_minutes_after_its_peak"),
+    ),
+    "watch-fast-critical-blind": Mutant(
+        WATCH, '    if free < CRITICAL and "last_critical" not in state:\n', "    if False:\n",
+        _ids(T_WATCH,
+             "test_a_fall_below_two_percent_sends_one_critical_message_and_no_second_while_the_level_stays_low",
+             "test_a_new_fall_below_two_percent_after_a_recovery_speaks_again",
+             "test_a_fall_below_two_percent_that_is_also_a_halving_sends_the_critical_message_only"),
+    ),
+    "watch-fast-recent-peak-ignored": Mutant(
+        WATCH, "    for ts, free in readings:\n", "    for ts, free in readings[:-30]:\n",
+        _ids(T_WATCH, "test_the_fall_of_18_december_is_reported_eight_minutes_after_its_peak"),
+    ),
+    "watch-fast-reading-not-kept": Mutant(
+        WATCH, "    kept.append([now, free])\n", "    pass\n",
+        _ids(T_WATCH, *SHARP_FALL_IDS, "test_the_fall_of_18_december_is_reported_eight_minutes_after_its_peak"),
+    ),
+    "watch-fast-critical-unmarked": Mutant(
+        WATCH, '        state["last_critical"] = _iso(now)\n', "        pass\n",
+        _ids(T_WATCH,
+             "test_a_fall_below_two_percent_sends_one_critical_message_and_no_second_while_the_level_stays_low"),
+    ),
+    "watch-fast-daily-hour-shared": Mutant(
+        WATCH, '    last_fast = _epoch(state.get("last_fast"))\n',
+        '    last_fast = _epoch(state.get("last_fast")) or _epoch(state.get("last_attempt"))\n',
+        _ids(T_WATCH,
+             "test_a_sharp_fall_in_the_hour_after_a_daily_attempt_is_reported_at_once"),
     ),
     "watch-call-site-dropped": Mutant(
         RUNNER, "    if routine and readings:\n", "    if False and readings:\n",
