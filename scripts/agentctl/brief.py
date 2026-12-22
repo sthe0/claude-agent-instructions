@@ -14,6 +14,7 @@ from lib import config_root, engine_session_binding
 from lib.state_file import replace_state
 
 from . import forecast, gates, plan
+from .state import Node
 from .store import FileStateStore
 
 # These transitions can be refused without saving the state. Remember only
@@ -195,12 +196,13 @@ def _next(state, stage, pending, review):
     }.get(state.node, "Inspect full status.")
 
 
-def build(store, state):
+def build(store, state, *, harness=None):
     stage = state.active_stage()
     pending, review = _pending(state), _review(state)
     estimate = forecast.data(state).get("forecast") or {}
     skipped = [s.index for s in state.stages if s.outcome.status == "SKIPPED"]
     return {
+        **parallel_tasks(store, harness, state),
         "session": state.session_id, "task": _short(state.task_id, 90), "node": state.node,
         "goal": _short(state.goal or state.task_title, 240),
         "done": _short(state.overall_done_criterion, 200),
@@ -235,11 +237,68 @@ def bound_session(harness):
         return harness
 
 
+def parallel_tasks(store, harness, current):
+    """Keep other open root tasks visible without selecting one or reading other profiles.
+
+    Only inspect the states in this conversation's binding. A broken or stale
+    sibling must never prevent the primary task from returning its directive.
+    """
+    if (not harness or _child() or current.parent_link
+            or os.environ.get("AGENT_RECURSION_DEPTH", "0") not in {"", "0"}
+            or os.environ.get("AGENTCTL_PARALLEL_REMINDER") == "0"):
+        return {}
+    try:
+        if store.root != config_root.agentctl_state_dir():
+            return {}
+        sessions = engine_session_binding.driven_sessions(harness)
+    except Exception:
+        return {}
+    if current.session_id not in sessions:
+        return {}
+    rows = []
+    for sid in sessions:
+        if (sid == current.session_id or sid != config_root.sanitize_session_id(sid)
+                or len(sid) > 128):
+            continue
+        try:
+            peer = store.load(sid)
+            if (not peer or peer.session_id != sid or peer.parent_link
+                    or peer.weight_class != "SUBSTANTIVE" or peer.node == "RESOLVED"
+                    or peer.resolution.passed):
+                continue
+            owner = next((b["root_session_id"] for b in reversed(peer.host_binds)
+                          if b.get("root_session_id")), None)
+            if owner and owner != harness:
+                continue
+            node = Node(peer.node)
+            action = "Inspect status before resuming."
+            if node == Node.VERIFYING and peer.all_stages_settled():
+                action = "Check landing and verify-final before closing."
+            elif node == Node.RESOLUTION:
+                action = "Check outstanding acceptance."
+            elif node == Node.BLOCKED:
+                action = "Keep parked until the blocker changes."
+            rows.append({"session": sid, "task": _token(peer.task_id),
+                         "node": node.value, "next": action})
+        except Exception:
+            continue
+    if not rows:
+        return {}
+    # Keep binding recency within each group. A pending delivery comes first.
+    priority = {"VERIFYING": 0, "RESOLUTION": 1, "BLOCKED": 3}
+    rows.sort(key=lambda r: priority.get(r["node"], 2))
+    return {"parallel_tasks": {
+        "items": rows[:4], "more": max(0, len(rows) - 4),
+        "note": "Separate tasks. Inspect with status --brief --session ID. "
+                "Keep approvals and evidence separate.",
+    }}
+
+
 def compact(payload):
     """Render a bound root session only, with no fallback to another profile."""
     mode = os.getenv("AGENTCTL_COMPACT_BRIEF")
     if (mode == "0" or _child() or payload.get("hook_event_name") != "SessionStart"
-            or payload.get("source") != "compact" or payload.get("agent_id")):
+            or payload.get("source") not in ("compact", "resume") or payload.get("agent_id")):
         return None
     if mode != "1":
         from lib.scheduled_auth import _glm
@@ -248,9 +307,14 @@ def compact(payload):
     harness = payload.get("session_id")
     if not harness:
         return None
+    if payload["source"] == "resume" and len(engine_session_binding.driven_sessions(harness)) < 2:
+        return None
     sid = bound_session(harness)
     store = FileStateStore(config_root.agentctl_state_dir())
     state = store.load(sid)
-    if not state or state.session_id != sid or state.parent_link or state.node == "RESOLVED":
+    if not state or state.session_id != sid or state.parent_link:
         return None
-    return build(store, state)
+    if state.node == "RESOLVED" or payload["source"] == "resume":
+        other = parallel_tasks(store, harness, state)
+        return {"session": sid, "node": state.node, **other} if other else None
+    return build(store, state, harness=harness)

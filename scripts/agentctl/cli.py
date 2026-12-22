@@ -474,6 +474,10 @@ def main(argv: list[str] | None = None, *, allow_abbrev: bool = True) -> int:
         return 128 + stop.signum
     finally:
         _restore_handlers(previous_handlers)
+    if binds and (store.switched or (args.command == "resolve" and directive.ok)):
+        saved = saves.get("state")
+        if saved and saved.session_id == session and isinstance(directive.data, dict):
+            directive.data.update(brief.parallel_tasks(store, harness, saved))
     if harness and session and session != harness and not _is_followed_by_gate(harness, session):
         print(
             f"agentctl: warning: --session {session!r} differs from "

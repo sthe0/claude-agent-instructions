@@ -3873,6 +3873,7 @@ class _BindingStore(FileStateStore):
         super().__init__(None)
         self._harness = harness
         self._session = _safe_session_id(session)
+        self.switched = False
 
     def save(self, state) -> None:
         if _safe_session_id(state.session_id) == self._session:
@@ -3882,8 +3883,9 @@ class _BindingStore(FileStateStore):
         if _safe_session_id(state.session_id) != self._session:
             return
         try:
-            engine_session_binding.record_drive(
-                self._harness, state.session_id, dt.datetime.now(dt.timezone.utc))
+            if engine_session_binding.record_drive(
+                    self._harness, state.session_id, dt.datetime.now(dt.timezone.utc)):
+                self.switched = True
         except Exception:
             pass  # an unwritten binding leaves the gate on the previously most recent one (the harness id if none)
 

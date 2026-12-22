@@ -165,8 +165,10 @@ def cmd_status(args, *, store: StateStore, runner: Runner | None = None) -> Dire
         return Directive(True, "(none)", "start", "no session state; run start")
     if getattr(args, "brief", False):
         from .brief import build
+        from lib.engine_session_binding import harness_session_id
+        harness = None if getattr(args, "state_root", None) else harness_session_id()
         return Directive(True, state.node, "inspect", "Current coordination summary. Read-only.",
-                         data=build(store, state))
+                         data=build(store, state, harness=harness))
     parent = (state.parent_link or {}).get("parent_session")
     escalations = _escalation_rows(state, parent, _load_or_none(store, parent)) if parent else []
     return Directive(

@@ -484,7 +484,7 @@ def compact_summary() -> None:
         if sys.stdin.isatty():
             return
         payload = json.load(sys.stdin)
-        if payload.get("source") != "compact":
+        if payload.get("source") not in ("compact", "resume"):
             return
         from agentctl.brief import compact
         data = compact(payload)
