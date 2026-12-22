@@ -14,6 +14,7 @@ from lib import config_root, engine_session_binding
 from lib.state_file import replace_state
 
 from . import forecast, gates, plan
+from .state import Node
 from .store import FileStateStore
 
 # These transitions can be refused without saving the state. Remember only
@@ -71,7 +72,9 @@ def remember(args, store, prior, saved, directive):
                                  or saved.node != directive.node):
             return
         state = saved if saved is not None else store.load(args.session)
-        if not state or state.session_id != args.session or state.node != directive.node:
+        # A closed child's state directory takes no new file.
+        if (not state or state.session_id != args.session or state.node != directive.node
+                or state.node == Node.CLOSED.value):
             return
         path = _sidecar(state_path)
         path.parent.mkdir(mode=0o700, exist_ok=True)

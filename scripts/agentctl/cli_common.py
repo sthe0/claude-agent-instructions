@@ -1453,7 +1453,8 @@ def judge_on_parent(session_id: str, act: str, *, store: StateStore, rows: list[
                     now: float | None = None) -> None:
     """A linked descendant's act judges its parent's live segment on what it booked. Runs after
     the child's own save and lock release; a busy parent lock leaves this act unjudged on the
-    parent's side, for the next one. Fails open: the child's act has already happened."""
+    parent's side, for the next one. A parent that has no record or is closed is not judged.
+    Fails open: the child's act has already happened."""
     try:
         child = store.load(session_id)
         if child is not None and child.node == Node.CLOSED.value:
@@ -1462,11 +1463,16 @@ def judge_on_parent(session_id: str, act: str, *, store: StateStore, rows: list[
         parent_id = link.get("parent_session") if isinstance(link, dict) else None
         if not parent_id:
             return
+        # The lock is a file beside the parent's record, so a parent that is absent or closed
+        # is left before the lock is taken.
+        parent = store.load(parent_id)
+        if parent is None or parent.node == Node.CLOSED.value:
+            return
         with _state_lock(store, parent_id) as locked:
             if not locked:
                 return
             parent = store.load(parent_id)
-            if parent is None:
+            if parent is None or parent.node == Node.CLOSED.value:
                 return
             if act == effort_segments.ACT_DESCENDANT_STAMP:
                 _stamp_refresh(parent, store, now if now is not None else _utcnow())

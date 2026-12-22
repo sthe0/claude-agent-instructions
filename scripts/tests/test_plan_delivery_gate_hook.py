@@ -483,7 +483,7 @@ from agentctl import delivery as _delivery_mod  # noqa: E402
 from agentctl.state import Node  # noqa: E402
 
 NON_PLAN_READY_STAMP_NODES = ("APPROVED", "PARTITIONED", "EXECUTING", "VERIFYING", "DIAGNOSING")
-_NOT_STAMP_NODES = ("RESOLVED", "CLASSIFIED", "ROUTED", "PLANNING", "RESOLUTION", "BLOCKED")
+_NOT_STAMP_NODES = ("RESOLVED", "CLASSIFIED", "ROUTED", "PLANNING", "RESOLUTION", "BLOCKED", "CLOSED")
 
 
 def _delivered_transcript(tmp_path: Path, delivered_ts: float = 105.0, text: str = pres.RENDERING) -> Path:

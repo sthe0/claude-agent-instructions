@@ -938,7 +938,7 @@ CATALOGUE: "dict[str, Mutant]" = {
              "test_holders_exits_three_when_a_path_is_held_and_names_who"),
     ),
     "holders-engine-resolved-held": Mutant(
-        LIVENESS, "        if node == RESOLVED_NODE:\n            continue\n", "        if False:\n            continue\n",
+        LIVENESS, "        if node in (RESOLVED_NODE, CLOSED_NODE):\n            continue\n", "        if False:\n            continue\n",
         _ids(T_HOLDERS, "test_a_resolved_engine_task_holds_nothing"),
     ),
     "holders-process-ignored": Mutant(

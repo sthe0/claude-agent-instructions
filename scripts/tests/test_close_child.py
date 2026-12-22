@@ -25,8 +25,8 @@ import pytest
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
 from agentctl import (  # noqa: E402
-    cli, cli_plan, cli_questions, cli_results, cli_review, cli_session, delivery, delivery_channel,
-    machine, norm_handoff, plugins, premise,
+    cli, cli_common, cli_plan, cli_questions, cli_results, cli_review, cli_session, delivery,
+    delivery_channel, machine, norm_handoff, plugins, premise,
 )
 from agentctl.state import (
     CheckKind, FinalCheck, InvariantError, LandedSpec, Node, PlanPresentation, SessionState,
@@ -410,6 +410,8 @@ COMMAND_ARGUMENTS: dict[str, dict[str, str]] = {
     "drive": {},
     "close": {},
     "plan-resources": {},
+    "plan-edit": {"plan": str(STAGE_PLAN), "expect_sha256": "0" * 64, "edits": "[]"},
+    "pr-round": {},
 }
 #: Commands whose function a run with the argument of the table still does not reach.
 #: `workspace-register` takes a positional path, which `_run` cannot pass.
@@ -480,6 +482,11 @@ def _landing_runner(argv: "list[str]", *_args, **_kwargs) -> SimpleNamespace:
 def _files(root: Path) -> "dict[str, bytes]":
     """Every file of a directory with its bytes."""
     return {entry.name: entry.read_bytes() for entry in root.iterdir()}
+
+
+def _files_but(root: Path, session: str) -> "dict[str, bytes]":
+    """Every file of a directory but those named for `session`, whose own act moves them."""
+    return {name: data for name, data in _files(root).items() if not name.startswith(session)}
 
 
 def _count_refused_saves(monkeypatch) -> "dict[str, int]":
@@ -606,7 +613,11 @@ def test_no_command_moves_a_closed_child(world, monkeypatch, settled):
 #: the command records, or a file is written beside the state before the save. Both lines
 #: are kept. The command's refusal answers before the command books anything, takes a lock
 #: or writes; the guard of the store is the line for every writer, with or without a
-#: refusal of its own, and it is what stops a writer whose own refusal is gone.
+#: refusal of its own, and it is what stops a writer whose own refusal is gone. `pr-round`
+#: refuses before it writes too and is not named here: it takes the session's lock, a file
+#: in the state directory, before it reads the state, so the store's refusal alone does not
+#: keep a closed child's directory as it was; its refusal has a test of its own in
+#: `test_close_child_mutants.py`.
 WRITERS = (
     "start",
     "plugin-activate",
@@ -693,6 +704,65 @@ def test_command_reaching_its_save_changes_no_file_of_a_closed_child(world, monk
 
     assert _files(world) == before, f"{command} changed the closed child"
     assert _refuses_closed_child(refused), refused
+
+
+def test_a_refused_command_leaves_no_last_refusal_for_a_closed_child(world):
+    """A command refused for a closed child leaves no last-refusal sidecar in the child's
+    state directory: the directory holds the files the closure left and no entry more."""
+    _armed_child_file(world, settled=False)
+    before = _files(world)
+
+    refused = _run(world, "submit-plan", session="child-a", **COMMAND_ARGUMENTS["submit-plan"])
+
+    assert _refuses_closed_child(refused), refused
+    assert sorted(entry.name for entry in world.iterdir()) == sorted(before)
+
+
+#: A stamp given to the prompt of a linked child in the two tests of the judge below.
+GRANDCHILD_STAMP = 1_700_000_000.5
+
+
+def test_an_act_of_a_child_of_a_closed_child_adds_no_file_beside_its_record(world):
+    """The prompt stamp of a linked child is judged on its parent's segment under the parent's
+    lock, and the lock is a file beside the parent's state. For a parent that is a closed child
+    the stamp moves the child's own files only: every other file of the state directory is as
+    it was, the closed record among them."""
+    store = _refusal_world(world)
+    store.save(_session("grandchild-1", parent="child-a", stages=[_stage()]))
+    closed = _refused(world, "child-a")
+    assert closed["ok"], closed
+    before = _files_but(world, "grandchild-1")
+
+    cli_common.stamp_and_judge("grandchild-1", GRANDCHILD_STAMP, store=store)
+
+    assert store.load("grandchild-1").last_user_prompt_ts == GRANDCHILD_STAMP
+    assert _files_but(world, "grandchild-1") == before
+
+
+@pytest.mark.parametrize("closed_before_the_lock", [False, True])
+def test_a_parent_closed_before_the_judge_takes_its_lock_is_not_judged(world, monkeypatch,
+                                                                        closed_before_the_lock):
+    """`close-child` takes no lock, so it can close a parent between the judge's read of its
+    record and the taking of its lock. The record is read again under the lock, and a parent
+    closed meanwhile is not judged; a parent left open meanwhile is judged."""
+    store = _refusal_world(world)
+    store.save(_session("grandchild-1", parent="child-a", stages=[_stage()]))
+    lock = cli_common._state_lock
+
+    def lock_taken(state_store, session_id, *args, **kwargs):
+        if closed_before_the_lock and session_id == "child-a":
+            closed = _refused(world, "child-a")
+            assert closed["ok"], closed
+        return lock(state_store, session_id, *args, **kwargs)
+
+    judged = []
+    monkeypatch.setattr(cli_common, "_state_lock", lock_taken)
+    monkeypatch.setattr(cli_common, "_judge_act",
+                        lambda state, *args, **kwargs: judged.append(state.session_id))
+
+    cli_common.stamp_and_judge("grandchild-1", GRANDCHILD_STAMP, store=store)
+
+    assert ("child-a" in judged) is not closed_before_the_lock
 
 
 def test_confirm_delivery_leaves_no_stamp_for_a_closed_child(world):
@@ -1289,7 +1359,7 @@ NAMED_READERS = (
 OWN_SESSION = "reads the node or parent link only of the session a command or hook was called for"
 WORDS_ONLY = "the term names something other than a stored session's node"
 
-#: path -> (kind: reader, cleaner or neither; why; the test that shows a reader, when one exists).
+#: path -> (kind: reader, cleaner or neither; why; the test that shows the reason, when one exists).
 CLASSIFICATION = {
     # readers, changed by this stage or shown unchanged by a test
     "scripts/reaper/liveness.py": ("reader", "counts a session state as the holder of its roots while its node is neither RESOLVED nor CLOSED", "test_liveness_does_not_count_a_closed_child_as_a_holder"),
@@ -1298,12 +1368,12 @@ CLASSIFICATION = {
     "scripts/lib/telemetry/importer.py": ("reader", "ends a task epoch only at a history entry that resolves the task; a closure entry is not one", "test_telemetry_does_not_read_a_closure_as_a_resolution"),
     "scripts/inline-size-calibrate.py": ("reader", "counts a session's landing only when its node is RESOLVED", "test_inline_size_calibrate_leaves_a_closed_child_out"),
     "scripts/agentctl/cli_control.py": ("reader", "children lists each linked child's node; drive, block and close read the named session's own node", "test_children_listing_names_a_closed_child"),
+    "scripts/agentctl/cli_common.py": ("reader", "lists a parent's children by their parent link alone; judge_on_parent follows a child's link to its parent and locks no parent that is closed", "test_an_act_of_a_child_of_a_closed_child_adds_no_file_beside_its_record"),
     "scripts/hook-state-gate.py": ("reader", "the edit gate denies a closed child with a reason that names the closure, and reports no closed child as the owner of a plan", "test_a_closed_child_owns_no_plan"),
     "scripts/hook-turn-end-gate.py": ("reader", "the turn-end hook asks for `verify-final` from a session whose stages are settled and whose resolution gate is open; a closed child is asked for nothing", "test_turn_end_hook_asks_nothing_of_a_closed_child"),
     "scripts/spawn-specialist.py": ("reader", "resumes the child last spawned for a stage while its node is neither RESOLVED nor CLOSED", "test_spawner_does_not_resume_a_closed_child"),
     # readers that need no change: how a closed child appears to each
     "scripts/agentctl/child_runs.py": ("reader", "finds a dispatch's linked children by their parent link alone, so a closed child stays a child run", None),
-    "scripts/agentctl/cli_common.py": ("reader", "lists a parent's children by their parent link alone, judge_on_parent follows a child's link to its parent", None),
     "scripts/agentctl/cli_dispatch.py": ("reader", "reads the spawned child's parent link to tell a child escalation from a root one", None),
     "scripts/agentctl/cli_final.py": ("reader", "resolve refuses a closed session before any resolution gate runs; its children listing reads escalations, not nodes", "test_resolve_does_not_run_for_a_closed_child"),
     "scripts/agentctl/gates.py": ("reader", "lists the un-adopted escalations of a parent's linked children, leaving out a closed child's", "test_a_closed_child_adds_no_escalation_orphan"),
@@ -1318,8 +1388,15 @@ CLASSIFICATION = {
     # cleaners
     "scripts/reaper/builtin/core_session_state.py": ("cleaner", "judges a state file's residue by the lineage root's node and never writes engine state", "test_cleaners_keep_a_closed_child_record_by_their_own_rules"),
     "scripts/reaper/builtin/agentctl_state.py": ("cleaner", "removes only a state file that stayed at CLASSIFIED; a closed one is kept", "test_cleaners_keep_a_closed_child_record_by_their_own_rules"),
-    "scripts/agentctl/cli_results.py": ("neither", OWN_SESSION),
     # neither
+    "scripts/agentctl/cli_results.py": ("neither", OWN_SESSION),
+    "scripts/agentctl/brief.py": (
+        "neither", OWN_SESSION + "; the refusal it remembers goes to a record under `.last-refusal` "
+        "in the state directory, and a closed child gets none", "test_a_refused_command_leaves_no_last_refusal_for_a_closed_child"),
+    "scripts/agentctl/handoff.py": ("neither", OWN_SESSION),
+    "scripts/agentctl/plan_edit.py": ("neither", OWN_SESSION),
+    "scripts/agentctl/plan_preflight.py": ("neither", OWN_SESSION),
+    "scripts/agentctl/pr_round.py": ("neither", OWN_SESSION),
     "scripts/agentctl/advisor.py": ("neither", WORDS_ONLY + ": a directive's node"),
     "scripts/agentctl/cli_questions.py": ("neither", OWN_SESSION),
     "scripts/agentctl/cli_review.py": ("neither", OWN_SESSION),
@@ -1370,6 +1447,7 @@ CLASSIFICATION = {
     "scripts/lib/hook_wiring.py": ("neither", WORDS_ONLY + ": a settings rule"),
     "scripts/lib/host_llm.py": ("neither", "reads a state file only for its runtime host"),
     "scripts/lib/host_stamp.py": ("neither", "reads a state file only for its task id"),
+    "scripts/lib/scan_evidence.py": ("neither", "reads state files only for their history and concern ledger"),
     "scripts/lib/planner_plan_check.py": ("neither", WORDS_ONLY + ": a reply marker"),
     "scripts/lib/telemetry/profile_check.py": ("neither", "compares telemetry aggregates; reads no state file"),
     "scripts/lib/telemetry/report.py": ("neither", "reads state files only for the timings of recorded commands"),
@@ -1381,6 +1459,7 @@ CLASSIFICATION = {
     "scripts/lib/writer_pass.py": ("neither", WORDS_ONLY + ": a docstring"),
     "scripts/opencode_probe/child/shared_c.py": ("neither", "points the probe at a state root; reads no node"),
     "scripts/plan-dashboard.py": ("neither", "prints what plan_dashboard.model already read"),
+    "scripts/policy-scorecard.py": ("neither", "reads a state file only for its modification time"),
     "scripts/plan_dashboard/attention.py": ("neither", "reads transcripts; its state is the transcript's own"),
     "scripts/plan_dashboard/tui.py": ("neither", "renders rows plan_dashboard.model already read"),
     "scripts/self_diagnose_store.py": ("neither", "keeps its own findings store"),
@@ -1432,6 +1511,15 @@ def test_manual_command_table_has_a_row_for_close_child():
 
     assert "close-child" in rows
     assert [name for name in rows if name not in cli.COMMANDS] == []
+
+
+def test_a_grant_that_lets_a_spawned_child_run_close_child_is_refused():
+    """A permission rule naming `close-child` is refused by the validator of granted
+    rules: closing another session's record is the user's session's call alone."""
+    from agentctl import grants
+
+    with pytest.raises(grants.GrantValidationError, match="user-authority verb 'close-child'"):
+        grants.validate_rule(f"Bash(python3 {SCRIPTS / 'agentctl-cli.py'} close-child:*)")
 
 
 def test_start_hook_reads_no_closed_node_below_its_own_branch():

@@ -18,6 +18,7 @@ from pathlib import Path
 
 from . import effort_segments as segments, forecast, gates, handoff, plan
 from .cli_common import _cost_rows, _effort_now, _refresh_spend, _require, _state_lock
+from .cli_session import closed_child_refusal
 from .config import Thresholds
 from .directive import Directive
 from .state import Node, StageStatus
@@ -223,6 +224,8 @@ def cmd_pr_round(args, *, store, runner=None):
         return Directive(True, state.node, "preview", "review series",
                          data={"policy": asdict(stage.pr_rounds), "round": latest(state, stage),
                                "previous": rows[-1]["receipt"] if rows else "first"})
+    if (refused := closed_child_refusal(_require(store, args.session))) is not None:
+        return refused
     with _state_lock(store, safe_session_id(args.session)) as held:
         if not held:
             return Directive(False, "", "noop", "session busy. Retry when idle")

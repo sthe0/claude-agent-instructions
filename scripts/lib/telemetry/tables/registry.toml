@@ -1,4 +1,4 @@
-version = 8
+version = 9
 
 [[members]]
 name = "cli:accept"
@@ -1586,3 +1586,11 @@ kind = "elementary"
 part_of = []
 place = "planning"
 source_keys = ["cli:plan-edit"]
+
+[[members]]
+name = "cli:close-child"
+since = 9
+kind = "elementary"
+part_of = []
+place = "execution"
+source_keys = ["cli:close-child"]

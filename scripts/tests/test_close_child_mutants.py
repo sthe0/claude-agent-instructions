@@ -12,6 +12,14 @@ each mutant changes the lines of one command or lookup in the copy and puts them
   removed as well, the test of that command turns red; without its refusal alone, the
   command reaches a save that the store refuses, and `present-plan` and `confirm-delivery`
   write their stamp first, the one only through a delivery channel that answers;
+* `pr-round` (`agentctl/pr_round.py`): the lock it takes before it reads the state is a
+  file of the state directory, so without its refusal the table test finds that file in a
+  closed child's directory;
+* the judge of a linked child's act (`agentctl/cli_common.py`, `judge_on_parent`): the lock it
+  takes on the child's parent is a file of the state directory too, so without the read of the
+  parent's record that comes first, the test of an act of a child of a closed child finds that
+  file in the closed child's directory; and without the condition on the record that is read
+  again under the lock, the judge runs for a parent closed while the lock was being taken;
 * the store's refusal of a save over a closed record (`agentctl/store.py`): without it the
   four commands that reach their save, a state read before the closure and a resumed child
   closed after its load are saved over the closed record;
@@ -65,6 +73,19 @@ START_REFUSAL = (
     "    if refused is not None:\n"
     "        return refused\n"
 )
+PR_ROUND_REFUSAL = (
+    "    if (refused := closed_child_refusal(_require(store, args.session))) is not None:\n"
+    "        return refused\n"
+)
+#: The read of the parent's record that precedes the lock of the parent, with the comment
+#: that tells it from the read under the lock.
+PARENT_READ = (
+    "        # The lock is a file beside the parent's record, so a parent that is absent or closed\n"
+    "        # is left before the lock is taken.\n"
+    "        parent = store.load(parent_id)\n"
+    "        if parent is None or parent.node == Node.CLOSED.value:\n"
+    "            return\n"
+)
 #: command -> (file, function, the refusal's lines)
 WRITER_CHANGES = {
     "start": ("agentctl/cli_session.py", "cmd_start", START_REFUSAL),
@@ -85,6 +106,20 @@ STORE_GUARD = (
     "                raise ClosedChildSave(on_disk)\n"
 )
 TABLE_TEST = "test_no_command_moves_a_closed_child"
+PARENT_TEST = "test_an_act_of_a_child_of_a_closed_child_adds_no_file_beside_its_record"
+#: The condition on the parent's record that is read again under the lock, and the same
+#: condition without its clause for a closed parent.
+PARENT_RECHECK = (
+    "            parent = store.load(parent_id)\n"
+    "            if parent is None or parent.node == Node.CLOSED.value:\n"
+    "                return\n"
+)
+PARENT_RECHECK_OPEN_ONLY = (
+    "            parent = store.load(parent_id)\n"
+    "            if parent is None:\n"
+    "                return\n"
+)
+RACE_TEST = "test_a_parent_closed_before_the_judge_takes_its_lock_is_not_judged"
 WRITER_TEST = "test_writer_refuses_a_closed_child"
 ARM_TEST = "test_without_its_own_refusal_the_store_stops_the_writer"
 STAMP_WRITER_TEST = "test_without_its_own_refusal_a_stamp_writer_writes_only_its_stamp"
@@ -261,6 +296,35 @@ def test_without_its_refusal_start_answers_for_a_closed_child(scratch, if_absent
         failed = _failed(scratch, _node(COMMAND_TESTS, test))
 
     assert failed == {test}
+
+
+def test_without_its_refusal_pr_round_locks_the_state_directory_of_a_closed_child(scratch):
+    """`pr-round` takes the session's lock before it reads the state, and the lock is a file
+    in the state directory: only the command's own refusal keeps it out of a closed child's."""
+    with _without(scratch, ("agentctl/pr_round.py", "cmd_pr_round", PR_ROUND_REFUSAL)):
+        failed = _failed(scratch, _node(COMMAND_TESTS, TABLE_TEST))
+
+    assert failed == {f"{TABLE_TEST}[False]", f"{TABLE_TEST}[True]"}
+
+
+def test_without_the_read_before_the_lock_the_judge_locks_a_closed_parent(scratch):
+    """The judge of a linked child's act takes the lock of the child's parent, and the lock
+    is a file in the state directory: only the read of the parent's record that comes
+    first keeps it out of a closed child's."""
+    with _without(scratch, ("agentctl/cli_common.py", "judge_on_parent", PARENT_READ)):
+        failed = _failed(scratch, _node(COMMAND_TESTS, PARENT_TEST))
+
+    assert failed == {PARENT_TEST}
+
+
+def test_without_the_condition_under_the_lock_a_parent_closed_meanwhile_is_judged(scratch):
+    """The record of the parent is read again under the lock: only the condition on that read
+    keeps the judge from a parent that was closed while the lock was being taken."""
+    with _without(scratch, ("agentctl/cli_common.py", "judge_on_parent", PARENT_RECHECK),
+                  PARENT_RECHECK_OPEN_ONLY):
+        failed = _failed(scratch, _node(COMMAND_TESTS, RACE_TEST))
+
+    assert failed == {f"{RACE_TEST}[True]"}
 
 
 @pytest.mark.parametrize(
