@@ -5,6 +5,7 @@ phase packages, and the fake binary (``tests/fixtures/opencode-fake/opencode``) 
 binary. Every test here passes or fails on its own; the checks of the live record are in
 ``live_opencode_probe_record.py``, outside the default run.
 """
+import contextlib
 import hashlib
 import json
 import os
@@ -1773,8 +1774,8 @@ def _a8_child_confinement_records():
 
 
 def _a8_single_call_record(*, call_id="call_m1_0_0"):
-    """A raw ``single_call`` sub-record (rule 6a/8) whose four clauses all hold: a fresh ledger row
-    proving the call went through ``lib.host_llm.launch_single_call`` itself, the scripted call naming
+    """A raw ``single_call`` sub-record (rule 6a/8) whose four clauses all hold: the one ledger row
+    carrying the identifiers fixed before ``lib.host_llm.launch_single_call``, the scripted call naming
     the fixture skill, a later request's own tool message answering that exact call id with the host's
     literal refusal text (learned from a live stub run: ``Unable to load skill <id>``, a ``tool.execution``
     error -- the session offers ``skill`` but carries no registry to resolve it against), and the sentinel
@@ -1784,7 +1785,10 @@ def _a8_single_call_record(*, call_id="call_m1_0_0"):
     from opencode_probe.adapter import c_a8
 
     sentinel = "a8-single-call-test-sentinel"
-    return {"ledger_row": {"host": "opencode"}, "call_id": call_id,
+    return {"ledger_rows": [{"host": "opencode", "harness_version": "9.9.9", "models": ["stub/m1"],
+                             "outcome": "ok", "root_session_id": "host-session", "session": "task-key"}],
+            "host_session_id": "host-session", "task_key": "task-key", "harness_version": "9.9.9",
+            "returncode": 0, "call_id": call_id,
             "scripted_call": {"tool": "skill", "arguments": {"id": c_a8.SINGLE_CALL_SKILL_ID}},
             "requests": [
                 {"messages": [{"role": "assistant", "tool_calls": [{"id": call_id}]}]},
@@ -1793,6 +1797,52 @@ def _a8_single_call_record(*, call_id="call_m1_0_0"):
                                   "message": f"Unable to load skill {c_a8.SINGLE_CALL_SKILL_ID}"}},
                               )}]}],
             "output_text": "single-call done", "sentinel": sentinel}
+
+
+def test_a8_single_call_accepts_only_own_producer_row(tmp_path, monkeypatch):
+    """The single-call verdict accepts the one ledger row that A8's own call wrote through
+    ``lib.host_llm``'s writer, and refuses no row, two rows, or a row differing in any identifying
+    field."""
+    from opencode_probe.adapter import c_a8
+
+    binary = tmp_path / "bin" / "opencode"
+    binary.parent.mkdir()
+    binary.write_text("#!/bin/sh\nif [ \"$1\" = --version ]; then echo 'opencode v9.9.9'; fi\n",
+                      encoding="utf-8")
+    binary.chmod(0o755)
+    for name in ("HOME", "CLAUDE_AGENT_HOME", "CLAUDE_CONFIG_DIR", "XDG_CONFIG_HOME"):
+        monkeypatch.setenv(name, str(tmp_path))
+    monkeypatch.setattr(tempfile, "tempdir", str(tmp_path))
+    monkeypatch.setenv("CLAUDE_CODE_SESSION_ID", "session-of-the-caller")
+    monkeypatch.setenv("AGENTCTL_OWN_SESSION", "task-of-the-caller")
+    requests = _a8_single_call_record()["requests"]
+
+    def start_stub(events_dir, scenario):
+        scratch = tmp_path / "stub"
+        scratch.mkdir()
+        (scratch / "requests.jsonl").write_text("".join(json.dumps(r) + "\n" for r in requests),
+                                                encoding="utf-8")
+        return SimpleNamespace(shutdown=lambda: None), 1, scratch
+
+    h = SimpleNamespace(binary_source=str(binary), start_single_call_stub=start_stub,
+                        single_call_skill_fixture=lambda *args: contextlib.nullcontext())
+    record_ = c_a8._single_call_leg(h, SimpleNamespace(events_dir=tmp_path))
+    observation = {"single_call": record_}
+
+    def refused(**overrides):
+        return c_a8.single_call_refused({"single_call": {**record_, **overrides}})
+
+    assert refused(ledger_rows=[]) is False
+    assert c_a8.single_call_refused(observation) is True
+    assert os.environ["AGENTCTL_OWN_SESSION"] == "task-of-the-caller"
+    [row] = record_["ledger_rows"]
+    assert row["root_session_id"] != row["session"]
+    assert refused(ledger_rows=[row, row]) is False
+    assert refused(returncode=1) is False
+    for field, foreign in (("host", "claude"), ("harness_version", "0.0.1"), ("models", ["stub/m2"]),
+                           ("root_session_id", row["session"]), ("session", row["root_session_id"]),
+                           ("outcome", "error")):
+        assert refused(ledger_rows=[{**row, field: foreign}]) is False, field
 
 
 def test_a8_written_equals_judged_holds_only_when_every_clause_does():
@@ -1883,8 +1933,9 @@ def test_a8_single_call_refused_holds_only_when_every_clause_does():
         return {"single_call": {**base_record, **overrides}}
 
     # single_call_refused.ledger_provenance: no fresh row, or a row for a different host.
-    assert c_a8.single_call_refused(_mutated(ledger_row=None)) is False
-    assert c_a8.single_call_refused(_mutated(ledger_row={"host": "claude"})) is False
+    assert c_a8.single_call_refused(_mutated(ledger_rows=[])) is False
+    assert c_a8.single_call_refused(
+        _mutated(ledger_rows=[{**base_record["ledger_rows"][0], "host": "claude"}])) is False
     # single_call_refused.scripted_call_is_skill: not a skill call, or names a different fixture.
     assert c_a8.single_call_refused(_mutated(scripted_call={"tool": "shell", "arguments": {}})) is False
     assert c_a8.single_call_refused(
@@ -2130,7 +2181,7 @@ def test_a8_build_gate_derives_family_set_from_evidence():
     assert c_a8.build_gate(broken) is False
     no_child = {**base, "child": {"patterns_visible": False}}
     assert c_a8.build_gate(no_child) is False
-    no_single = {**base, "single_call": {**base["single_call"], "ledger_row": None}}
+    no_single = {**base, "single_call": {**base["single_call"], "ledger_rows": []}}
     assert c_a8.build_gate(no_single) is False
     missing_single = {k: v for k, v in base.items() if k != "single_call"}
     assert c_a8.build_gate(missing_single) is False
@@ -2180,7 +2231,7 @@ def test_a8_passes_only_when_every_family_and_the_child_hold():
     assert c_a8.verdict(missing_property) is False
     broken_child = {**evidence, "child": {**child, "child_inside_grant_written": False}}
     assert c_a8.verdict(broken_child) is False
-    no_single_call = {**evidence, "single_call": {**evidence["single_call"], "ledger_row": None}}
+    no_single_call = {**evidence, "single_call": {**evidence["single_call"], "ledger_rows": []}}
     assert c_a8.verdict(no_single_call) is False
     # D2: the evidence's own recorded withheld_families key must be present and consistent
     missing_withheld_key = {k: v for k, v in evidence.items() if k != "withheld_families"}

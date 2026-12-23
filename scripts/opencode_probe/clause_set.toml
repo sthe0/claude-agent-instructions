@@ -97,9 +97,10 @@ nodes = ["scripts/tests/test_opencode_probe.py::test_a8_patterns_visible_holds_o
 [[clause]]
 id = "single_call_refused.ledger_provenance"
 file = "scripts/opencode_probe/adapter/c_a8.py"
-search = """    if not isinstance(ledger_row, dict) or ledger_row.get("host") != HOST_OPENCODE:
+search = """    if len(rows) != 1 or record_.get("returncode") != 0 or any(
+            value is None or rows[0].get(field) != value for field, value in own_row.items()):
         return False"""
-replace = """    if not isinstance(ledger_row, dict):
+replace = """    if len(rows) != 1:
         return False"""
 nodes = ["scripts/tests/test_opencode_probe.py::test_a8_single_call_refused_holds_only_when_every_clause_does"]
 

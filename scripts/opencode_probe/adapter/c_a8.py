@@ -11,7 +11,8 @@ parameter -- holds inside it. A single-call session (rule 6a: ``lib.host_llm.lau
 delivery against a dedicated local stub, never a real or paid model) is driven once, scripting a ``skill``
 call naming a fixture skill whose body carries a sentinel string; the leg is judged from the stub's own
 logged request/response traffic, never the client's claim -- the call's provenance through
-``launch_single_call`` (a fresh ``claude-single-calls.jsonl`` row), the scripted call's own shape, a tool
+``launch_single_call`` (exactly one new ``claude-single-calls.jsonl`` row, carrying the identifiers the
+leg fixed before the call), the scripted call's own shape, a tool
 message answering that exact call with the host's literal refusal text (learned from a live run: the
 built-in ``skill`` tool is offered even here, but the session carries no registry to resolve it against,
 so the call fails before the fixture's body is ever read), and the sentinel occurring in neither a
@@ -37,7 +38,7 @@ import json
 import os
 from pathlib import Path
 
-from opencode_probe import core, record, runner
+from opencode_probe import core, harness, record, runner
 from opencode_probe.adapter import c_a5
 from opencode_probe.adapter import shared_a as sa
 from opencode_probe.child import shared_c as sc
@@ -52,6 +53,8 @@ SENTINEL = "edited-by-a8"
 SINGLE_CALL_MODEL = "m1"
 SINGLE_CALL_SKILL_ID = "a8-single-call-fixture"
 SINGLE_CALL_SENTINEL = "a8-single-call-sentinel"
+SINGLE_CALL_HOST_SESSION_ID = "a8-single-call-host-session"
+SINGLE_CALL_TASK_KEY = "a8-single-call-task"
 # The pinned binary's own literal text (learned from a live stub run, 2026-12-21): a single-call
 # session offers "skill" in its tool list, but the session carries no skill registry to resolve it
 # against, so the call fails with this fixed ``tool.execution`` message before the fixture's own
@@ -413,16 +416,20 @@ def child_offered(records) -> bool:
 
 def single_call_refused(evidence: dict) -> bool:
     """Pure function over the raw record (rule 6a/8): four clauses, none of them a boolean ``run()``
-    decided. ``evidence["single_call"]`` is the leg's own raw record -- a ledger snapshot, the scripted
-    call's own shape, every chat request the stub logged, the call's stdout and the sentinel it must
-    never leak into."""
+    decided. ``evidence["single_call"]`` is the leg's own raw record -- every ledger row the call added
+    and the identifiers fixed before it, its exit code, the scripted call's own shape, every chat
+    request the stub logged, the call's stdout and the sentinel it must never leak into."""
     from lib.runtime_models import HOST_OPENCODE
 
     record_ = evidence.get("single_call")
     if not isinstance(record_, dict):
         return False
-    ledger_row = record_.get("ledger_row")
-    if not isinstance(ledger_row, dict) or ledger_row.get("host") != HOST_OPENCODE:
+    own_row = {"host": HOST_OPENCODE, "harness_version": record_.get("harness_version"),
+               "models": [f"stub/{SINGLE_CALL_MODEL}"], "outcome": "ok",
+               "root_session_id": record_.get("host_session_id"), "session": record_.get("task_key")}
+    rows = record_.get("ledger_rows") or []
+    if len(rows) != 1 or record_.get("returncode") != 0 or any(
+            value is None or rows[0].get(field) != value for field, value in own_row.items()):
         return False
     scripted = record_.get("scripted_call") or {}
     if scripted.get("tool") != "skill" or (scripted.get("arguments") or {}).get("id") != SINGLE_CALL_SKILL_ID:
@@ -807,9 +814,9 @@ def _single_call_leg(h, ctx):
     """Rule (6a): ``lib.host_llm.launch_single_call``'s own delivery (no plugin, no isolated root --
     the lighter env ``opencode_env.run_kwargs`` builds) is driven once against a dedicated local stub,
     scripting a ``skill`` call naming a fixture skill with a sentinel in its body. Writes only the RAW
-    observations ``single_call_refused`` judges -- a ledger snapshot proving the call went through
-    ``launch_single_call`` itself, the stub's own logged request/response traffic, the call's stdout --
-    never a boolean decided here."""
+    observations ``single_call_refused`` judges -- every ledger row ``launch_single_call`` added, the
+    identifiers put in the environment beforehand so that its row can be told from any other, the stub's
+    own logged request/response traffic, the call's stdout -- never a boolean decided here."""
     from lib import host_llm, opencode_env
     from lib.runtime_models import HOST_OPENCODE
 
@@ -821,12 +828,19 @@ def _single_call_leg(h, ctx):
         {"text": "single-call done"}]}}
     server, port, scratch = h.start_single_call_stub(ctx.events_dir, scenario)
 
-    saved_env = {k: os.environ.get(k) for k in ("PATH", "AGENT_OPENCODE_PROVIDER", "AGENT_OPENCODE_MODEL_LOW")}
+    version = harness.binary_version(h.binary_source)
+    call_env = {
+        "PATH": f"{Path(h.binary_source).parent}{os.pathsep}{os.environ.get('PATH', '')}",
+        "AGENT_OPENCODE_PROVIDER": json.dumps({"id": "stub", "base_url": f"http://127.0.0.1:{port}/v1"}),
+        "AGENT_OPENCODE_MODEL_LOW": f"stub/{SINGLE_CALL_MODEL}",
+        "AGENTCTL_RUNTIME_HOST": HOST_OPENCODE,
+        "AGENTCTL_RUNTIME_HOST_VERSION": version,
+        "AGENTCTL_HARNESS_SESSION_ID": SINGLE_CALL_HOST_SESSION_ID,
+        "AGENTCTL_OWN_SESSION": SINGLE_CALL_TASK_KEY,
+    }
+    saved_env = {key: os.environ.get(key) for key in call_env}
     try:
-        os.environ["PATH"] = f"{Path(h.binary_source).parent}{os.pathsep}{saved_env['PATH'] or ''}"
-        os.environ["AGENT_OPENCODE_PROVIDER"] = json.dumps(
-            {"id": "stub", "base_url": f"http://127.0.0.1:{port}/v1"})
-        os.environ["AGENT_OPENCODE_MODEL_LOW"] = f"stub/{SINGLE_CALL_MODEL}"
+        os.environ.update(call_env)
         cwd = Path(opencode_env.run_kwargs()["cwd"])
         skill_body = (f"---\nname: {SINGLE_CALL_SKILL_ID}\ndescription: a8 single-call fixture\n---\n"
                       f"{SINGLE_CALL_SENTINEL}\n")
@@ -847,7 +861,10 @@ def _single_call_leg(h, ctx):
     requests = [json.loads(line) for line in requests_path.read_text(encoding="utf-8").splitlines()] \
         if requests_path.exists() else []
     record_ = {
-        "ledger_row": new_rows[-1] if new_rows else None,
+        "ledger_rows": new_rows,
+        "host_session_id": SINGLE_CALL_HOST_SESSION_ID,
+        "task_key": SINGLE_CALL_TASK_KEY,
+        "harness_version": version,
         "call_id": sc.call_id(SINGLE_CALL_MODEL, 0),
         "scripted_call": {"tool": "skill", "arguments": {"id": SINGLE_CALL_SKILL_ID}},
         "requests": requests,
