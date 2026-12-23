@@ -2716,6 +2716,27 @@ ground = "Replaces non-word characters of a route member id with underscores to 
 hits = 1
 reviewed_by = "developer"
 
+[sites."scripts/opencode_probe/clause_walk.py::<module>::re.compile"]
+class = "structural"
+ground = "Compiles CRASH_LOCATION, pytest's fixed 'path:line: AssertionError' line that closes a long traceback; machine syntax, not prose."
+hits = 1
+hit_classes = ["structural"]
+reviewed_by = "coordinator"
+
+[sites."scripts/opencode_probe/clause_walk.py::fired_assertions::pattern.finditer"]
+class = "structural"
+ground = "CRASH_LOCATION.finditer reads the file and line of each failed assertion from pytest output; fixed machine syntax, no meaning of free text."
+hits = 1
+hit_classes = ["structural"]
+reviewed_by = "coordinator"
+
+[sites."scripts/opencode_probe/clause_walk.py::main::difflib.unified_diff"]
+class = "structural"
+ground = "Prints how the fresh report differs from the committed one; the verdict is the exact comparison 'fresh != committed', the diff only shows it to a reader."
+hits = 1
+hit_classes = ["structural"]
+reviewed_by = "coordinator"
+
 [sites."scripts/opencode_probe/record.py::latest_record::re.match"]
 class = "structural"
 ground = "Selects run directories whose name has the fixed UTC timestamp format YYYYMMDDTHHMMSSZ that the probe itself writes; a name format, not a meaning."
