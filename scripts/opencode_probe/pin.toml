@@ -8,9 +8,9 @@ record_sha256 = "35e54c6155390f26ae35997dddc3724969bf130054f9032c7032f1ab1eb10da
 
 [last_pass.child]
 version = "2.3.2"
-suite_sha256 = "63faa94a94f6f934c790cabadf715bf1618143e21d3158487ef619836eb7baf0"
-run = "20261203T123437Z"
-record_sha256 = "b2c3de30ead5b2a7357107a85b7ffe86419bb3f7921bc797c604dd1ff3c4fcff"
+suite_sha256 = "092485ffae8bc7094ce69a9ac561646b4d55a48990d28525e1f60d8539576a5b"
+run = "20261223T065220Z"
+record_sha256 = "f4d8de631a63b74f88d2ffdca4df02976701789621eddf5e51a183bc1b512150"
 
 [last_pass.mechanisms]
 version = "2.3.2"

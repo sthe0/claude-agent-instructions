@@ -249,7 +249,9 @@ def test_spend_counts_an_unreadable_timestamp_in_both_windows():
 
 def test_spend_ignores_refused_rows_and_non_numeric_cost():
     rows = [row(5.0, 1, event="refused"), row("5", 1), row(True, 1), row(None, 1)]
+    rows.extend(row(value, 1) for value in (float("nan"), float("inf"), -1, 10**400))
     assert m.compute_spend(rows, [], MANDATE_DIR, NOW) == m.SpendWindows(0.0, 0.0)
+    assert m.item_cost_rows(rows, MANDATE_DIR) == (0.0, 0)
 
 
 # --- issues ---------------------------------------------------------------------------

@@ -415,7 +415,11 @@ def test_the_driver_binds_claude_before_a_local_cursor_installation_can_claim_th
     _assert_timer_parent(engine_world, monkeypatch, cursor_installed=True)
 
 
-def _assert_timer_parent(world, monkeypatch, *, cursor_installed):
+def test_the_driver_binds_opencode_for_the_entire_parent_stage(engine_world, monkeypatch):
+    _assert_timer_parent(engine_world, monkeypatch, cursor_installed=True, host="opencode")
+
+
+def _assert_timer_parent(world, monkeypatch, *, cursor_installed, host="claude"):
     # Keep this contract exercised even in a checkout with the securing switch off.
     monkeypatch.setenv("AGENTCTL_CONDITIONS_SECURING", "1")
     # A systemd oneshot has no interactive harness id. The guarded Cursor CLI on PATH
@@ -433,11 +437,12 @@ def _assert_timer_parent(world, monkeypatch, *, cursor_installed):
         )
         assert probe.returncode == 0 and probe.stdout.strip() == "cursor", probe
     cycle = driver.Cycle(driver.Config(mandate_id=MANDATE_ID, repo=Path(world.repo)), driver.Seams(), CYCLE_ID, write=False)
-    session = cycle.open_parent_session(ISSUE, world.item_dir / "norm.toml", world.worktree)
+    with driver.runtime.activated(driver.runtime.Runtime(host)):
+        session = cycle.open_parent_session(ISSUE, world.item_dir / "norm.toml", world.worktree)
     state = world.parent(session)
     assert state.node == "EXECUTING" and state.current_stage == driver.STAGE_INDEX, state.node
     assert state.conditions_securing_required is True
-    assert state.runtime_host == "claude"
+    assert state.runtime_host == host
     assert "premise" in state.plugins, state.plugins
     approvals = [h for h in state.history if h.get("event") == "approve"]
     assert approvals and approvals[-1].get("by") == APPROVER and approvals[-1].get("basis") == "mandate", approvals

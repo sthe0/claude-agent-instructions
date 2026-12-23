@@ -259,6 +259,14 @@ def _under(path: str, directory: str) -> bool:
     return posixpath.normpath(path).startswith(prefix)
 
 
+def priced(amount) -> bool:
+    """Only finite non-negative charges can enter an item or a rolling window."""
+    try:
+        return type(amount) in (int, float) and 0 <= float(amount) < float("inf")
+    except OverflowError:
+        return False
+
+
 def _spend_amounts(
     cost_rows: Iterable[Mapping],
     events: Iterable[Mapping],
@@ -270,7 +278,7 @@ def _spend_amounts(
             continue
         plan_path = row.get("plan_path")
         cost = row.get("cost_usd")
-        if not isinstance(plan_path, str) or isinstance(cost, bool) or not isinstance(cost, (int, float)):
+        if not isinstance(plan_path, str) or not priced(cost):
             continue
         if _under(plan_path, mandate_dir):
             amounts.append((row.get("ts"), float(cost)))
@@ -278,7 +286,7 @@ def _spend_amounts(
         if event.get("event") not in EVENT_COST_KINDS:
             continue
         cost = (event.get("detail") or {}).get("cost_usd")
-        if isinstance(cost, bool) or not isinstance(cost, (int, float)):
+        if not priced(cost):
             continue
         amounts.append((event.get("ts"), float(cost)))
     return amounts
@@ -291,7 +299,7 @@ def item_cost_rows(cost_rows: Iterable[Mapping], item_dir: str) -> "tuple[float,
         if row.get("event") == "refused":
             continue
         plan_path, cost = row.get("plan_path"), row.get("cost_usd")
-        if not isinstance(plan_path, str) or isinstance(cost, bool) or not isinstance(cost, (int, float)):
+        if not isinstance(plan_path, str) or not priced(cost):
             continue
         if _under(plan_path, item_dir):
             total, count = total + float(cost), count + 1

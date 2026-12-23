@@ -778,6 +778,7 @@ def log_opencode_refusal(args: argparse.Namespace, refusal, environ: "Mapping[st
         "event": "refused",
         "reason": refusal.reason(),
         "kind": args.kind,
+        "plan_path": str(args.plan) if getattr(args, "plan", None) else None,
         "code": refusal.code,
         "detail": refusal.detail,
         "outcome": "refused",
@@ -1203,7 +1204,7 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--context-dossier", type=Path, help="path to a file with the conversation-context digest")
     p.add_argument("--budget", choices=("small", "medium", "large"), default="medium", help="budget tier from config.md (kind=developer floors small->medium: the static prefix alone ~$1)")
     p.add_argument("--max-budget-usd", type=positive_budget,
-                   help="lower the Claude spend ceiling for this invocation to the caller's remaining budget")
+                   help="lower this invocation's spend ceiling to the caller's remaining budget")
     p.add_argument("--project-permissions", type=Path, help="project-scope permissions.json to also include in the digest")
     p.add_argument(
         "--project-settings",
@@ -3077,6 +3078,7 @@ def _final_result_payload(text: str) -> "dict | None":
 
 def communicate_until_final_result(
     proc: subprocess.Popen, prompt: str, grace_s: float,
+    *, limit: opencode_cost.SpendLimit | None = None, timeout_s: float | None = None,
 ) -> "tuple[str, str, bool, dict | None]":
     """`(stdout, stderr, reaped, final_result)` of a child fed `prompt` on stdin. Unlike
     `Popen.communicate`, which returns only when every pipe reaches EOF -- a pipe any
@@ -3084,7 +3086,8 @@ def communicate_until_final_result(
     result line has been read and the child has exited or `grace_s` has passed; a child
     still alive then is reaped with its whole process group (`reaped`). `final_result`
     is that line parsed, None when the child printed none; a child that prints no final
-    result is waited for as `communicate` does."""
+    result is waited for as `communicate` does. For a metered OpenCode stream,
+    a spend stop replaces final-result detection and has no grace period."""
     if getattr(proc, "stdout", None) is None:
         # A process without a stdout pipe cannot be read incrementally.
         stdout_text, stderr_text = proc.communicate(input=prompt)
@@ -3109,6 +3112,10 @@ def communicate_until_final_result(
     def read_stdout() -> None:
         for line in proc.stdout:
             out_chunks.append(line)
+            if limit is not None:
+                if limit.observe(line):
+                    final_seen.set()
+                continue
             if not final_seen.is_set() and line.rstrip().endswith("}"):
                 payload = _final_result_payload(line)
                 if payload is not None:
@@ -3124,12 +3131,16 @@ def communicate_until_final_result(
     err_reader = threading.Thread(target=read_stderr, daemon=True)
     for thread in (feeder, out_reader, err_reader):
         thread.start()
+    deadline = None if timeout_s is None else time.monotonic() + timeout_s
     while out_reader.is_alive() and not final_seen.is_set():
+        if deadline is not None and time.monotonic() >= deadline:
+            proc_tree.kill_tree(proc)
+            raise subprocess.TimeoutExpired(proc.args, timeout_s)
         out_reader.join(timeout=0.05)
     reaped = False
     if final_seen.is_set():
         try:
-            proc.wait(timeout=grace_s)
+            proc.wait(timeout=0 if limit is not None else grace_s)
         except subprocess.TimeoutExpired:
             proc_tree.kill_tree(proc)
             reaped = True
@@ -3138,6 +3149,13 @@ def communicate_until_final_result(
             proc_tree.kill_tree(proc)
             out_reader.join(timeout=_PIPE_DRAIN_S)
         err_reader.join(timeout=_PIPE_DRAIN_S)
+    elif deadline is not None:
+        # A marker retry can close stdout while the client or a descendant
+        # still holds stderr. Keep the retry's original wall-clock deadline.
+        proc.wait(timeout=max(0.0, deadline - time.monotonic()))
+        err_reader.join(timeout=max(0.0, deadline - time.monotonic()))
+        if err_reader.is_alive():
+            raise subprocess.TimeoutExpired(proc.args, timeout_s)
     else:
         err_reader.join()
         proc.wait()
@@ -3466,6 +3484,7 @@ def _resume_for_marker(
     carried_args: Sequence[str] = (),
     timeout_s: float = RESUME_TIMEOUT_S, budget_usd: str = RESUME_BUDGET_USD,
     opencode_cmd: "Sequence[str] | None" = None,
+    limit: opencode_cost.SpendLimit | None = None,
 ) -> ResumeOutcome:
     """Resume a marker-less child once and ask it only for its return marker.
 
@@ -3488,7 +3507,12 @@ def _resume_for_marker(
     )
     stdout = ""
     try:
-        stdout, _ = proc.communicate(input=RESUME_FOR_MARKER_PROMPT, timeout=timeout_s)
+        if limit is None:
+            stdout, _ = proc.communicate(input=RESUME_FOR_MARKER_PROMPT, timeout=timeout_s)
+        else:
+            stdout, _, _, _ = communicate_until_final_result(
+                proc, RESUME_FOR_MARKER_PROMPT, 0, limit=limit, timeout_s=timeout_s,
+            )
     except subprocess.TimeoutExpired:
         pass
     finally:
@@ -3499,6 +3523,9 @@ def _resume_for_marker(
     if isinstance(payload, dict):
         text = payload.get("result") or ""
         cost = payload.get("cost_usd") or payload.get("total_cost_usd")
+    if limit is not None:
+        cost = opencode_cost.call_usage(stdout, home=opencode_cost.data_home(env)).cost
+        limit.reconcile(cost)
     return ResumeOutcome(text, proc.returncode, duration_ms, cost)
 
 
@@ -4312,11 +4339,13 @@ def _launch(args, prompt_only: bool) -> "int | str":
     child_session_id: "str | None" = None
     reaped_after_result = False
     final_result: "dict | None" = None
+    limit = (opencode_cost.SpendLimit(float(cap), model)
+             if under_opencode and args.max_budget_usd is not None else None)
     try:
         if not under_opencode:
             announcer.start()
         stdout_str, stderr_str, reaped_after_result, final_result = communicate_until_final_result(
-            proc, prompt, final_result_grace
+            proc, prompt, final_result_grace, limit=limit,
         )
         if not under_opencode:
             announcer.join(timeout=11.0)
@@ -4361,14 +4390,21 @@ def _launch(args, prompt_only: bool) -> "int | str":
         result_text = payload.get("result") or payload.get("output") or completed.stdout
         cost_usd = payload.get("cost_usd") or payload.get("total_cost_usd")
     opencode_usage = None
-    if under_opencode:
+    if limit is not None:
+        # A reviewer may have no engine binding. Only this process writes its private
+        # store, and the event stream identifies the precise session to charge.
+        opencode_usage = opencode_cost.call_usage(stdout_str, home=layout.xdg["XDG_DATA_HOME"])
+        cost_usd = opencode_usage.cost
+        limit.reconcile(cost_usd)
+    elif under_opencode:
         opencode_usage = opencode_cost.spawn_usage(
             own_session, _spawner_session_field(args.session).get("spawner_session"),
             home=layout.xdg["XDG_DATA_HOME"],
         )
         cost_usd = opencode_usage.cost
 
-    extraction = _build_extraction(result_text, args.kind)
+    with opencode_cost.meter_calls(limit):
+        extraction = None if limit and limit.reason else _build_extraction(result_text, args.kind)
     forwarded, ok, parsed_marker = check_planner_return(
         result_text, args.kind, extraction=extraction
     )
@@ -4397,15 +4433,18 @@ def _launch(args, prompt_only: bool) -> "int | str":
     resume_session = resumable_session(payload)
     resume_budget = float(RESUME_BUDGET_USD)
     if args.max_budget_usd is not None:
-        resume_budget = min(resume_budget, float(cap) - float(cost_usd or 0.0))
+        spent = limit.total if limit else cost_usd
+        resume_budget = 0 if limit and limit.reason else min(resume_budget, float(cap) - float(spent or 0.0))
     if recovery and parsed_marker is None and child_outcome == CHILD_ANSWERED and resume_session and resume_budget > 0:
         resume = _resume_for_marker(
             resume_session, env, workdir, model, resume_carried_args,
             budget_usd=str(resume_budget),
             opencode_cmd=opencode_spawn.resume_argv(args.kind, model, resume_session) if under_opencode else None,
+            limit=limit,
         )
-        if resume.result_text.strip():
-            resume_extraction = _build_extraction(resume.result_text, args.kind)
+        if resume.result_text.strip() and not (limit and limit.reason):
+            with opencode_cost.meter_calls(limit):
+                resume_extraction = _build_extraction(resume.result_text, args.kind)
             r_forwarded, r_ok, resumed_marker = check_planner_return(
                 resume.result_text, args.kind, extraction=resume_extraction
             )
@@ -4423,6 +4462,12 @@ def _launch(args, prompt_only: bool) -> "int | str":
     session_total_usd = cost_usd
     if cost_usd is not None:
         cost_usd = max(0.0, cost_usd - session_total_already_logged(child_session_id))
+    if limit is not None:
+        cost_usd = limit.total
+        if limit.reason:
+            # A marker already in the pipe cannot authorize another stage after a stop.
+            forwarded = f"CHILD_EXHAUSTED: OpenCode spend stop ({limit.reason})."
+            child_outcome, completed.returncode, ok = CHILD_EXHAUSTED, 1, False
     if usage_limit_hit or resume is not None:
         fix_firings.append(
             "A", "firing", "usage_limit" if usage_limit_hit else "resume",
@@ -4466,6 +4511,7 @@ def _launch(args, prompt_only: bool) -> "int | str":
         "kind": args.kind,
         "budget_tier": args.budget,
         "budget_usd_cap": cap,
+        **({"budget_stop": limit.reason, "auxiliary_usd": limit.auxiliary_usd} if limit else {}),
         "effort": args.effort,
         "depth": depth_next,
         "cost_usd": cost_usd,

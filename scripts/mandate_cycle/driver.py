@@ -43,7 +43,7 @@ from lib import config_root, host_llm, judge_ledger, suite_gate, test_slots, tra
 from lib.runtime_models import HOST_CLAUDE, model_for
 from session_scope import registry as scopes
 
-from . import notifiers
+from . import notifiers, runtime
 from . import prs as nightly_prs
 
 SCRIPTS_DIR = Path(__file__).resolve().parents[1]
@@ -149,8 +149,10 @@ class SpawnResult:
 
 def real_run(argv, cwd=None, timeout=None, stdin=None) -> RunResult:
     try:
+        engine = len(argv) > 1 and str(argv[1]) == str(ENGINE_CLI)
         proc = subprocess.run(
             list(argv), cwd=cwd, input=stdin, capture_output=True, text=True, timeout=timeout,
+            env=None if engine else runtime.tool_env(),
         )
         return RunResult(proc.returncode, proc.stdout, proc.stderr)
     except subprocess.TimeoutExpired:
@@ -181,9 +183,8 @@ def real_spawn(argv, cwd, timeout_s) -> SpawnResult:
         return SpawnResult(-9, out or "", err or "", killed=True)
 
 
-def real_judge(prompt: str, *, max_budget_usd: float | None = None) -> "tuple[str, float]":
-    """One isolated single-turn sonnet call, mirrored to the judge ledger with its usage; returns
-    (text, cost in USD)."""
+def real_judge(prompt: str, *, max_budget_usd: float | None = None) -> "tuple[str, float | None]":
+    """Run one isolated call and return the verdict and the client's measured spend."""
     host = host_llm.effective_host(HOST_CLAUDE)
     argv = host_llm.build_launch_argv(
         host, "sonnet" if host == HOST_CLAUDE else model_for(host, "medium"), lean=True, structured_output=True)
@@ -205,16 +206,13 @@ def real_judge(prompt: str, *, max_budget_usd: float | None = None) -> "tuple[st
                       usage_reason=usage_reason)
     if proc.returncode != 0:
         raise DriverError(f"judge exited {proc.returncode}: {proc.stderr.strip()[:200]}")
-    if host != HOST_CLAUDE:
-        return reply, JUDGE_FLAT_CHARGE_USD
-    try:
-        data = json.loads(proc.stdout)
-        text = data["result"]
-    except (ValueError, KeyError, TypeError):
-        raise DriverError("judge output is not the expected JSON envelope") from None
-    spent = data.get("total_cost_usd")
-    usd = float(spent) if isinstance(spent, (int, float)) and not isinstance(spent, bool) else JUDGE_FLAT_CHARGE_USD
-    return str(text), usd
+    spent = proc.cost_usd
+    if host == HOST_CLAUDE:
+        if usage_reason == "unparsed":
+            raise DriverError("judge output is not the expected JSON envelope")
+        if spent is None:
+            spent = JUDGE_FLAT_CHARGE_USD
+    return reply, spent
 
 
 def real_child_state(session: str) -> "dict | None":
@@ -328,6 +326,11 @@ class Config:
     plugin_root: "Path | None" = None
     suite: "tuple[str, ...]" = DEFAULT_SUITE
     heartbeat_s: float = HEARTBEAT_S
+    client: dict | None = None
+
+    @property
+    def requires_receipt(self) -> bool:
+        return runtime.requires_receipt(self.client)
 
 
 # --- small pure helpers ---------------------------------------------------------------
@@ -1161,15 +1164,18 @@ class Cycle:
 
     # ---- one item
 
-    def item_cost(self, item_dir: Path) -> "tuple[float, int]":
+    def item_cost(self, item_dir: Path, rows=None) -> "tuple[float, int]":
         """(USD, ledger rows) of the item: rows whose plan lies in the item directory plus the rows the
         linked child spawned from its own plan, each charged once to the mandate windows as an event."""
-        rows = cost.read_rows(cost.COST_LOG)
+        if rows is None:
+            rows = cost.read_rows(cost.COST_LOG)
         usd, count = rules.item_cost_rows(rows, str(item_dir))
         for nested in nested_spawn_rows(rows, self._child):
             if rules.item_cost_rows([nested], str(item_dir))[1]:
                 continue
-            charged = float(nested.get("cost_usd") or 0.0)
+            if not rules.priced(nested.get("cost_usd")):
+                continue
+            charged = float(nested["cost_usd"])
             usd, count = usd + charged, count + 1
             key = str(nested.get("child_session_id") or nested.get("transcript_path") or nested.get("ts"))
             if key not in self._nested_charged:
@@ -1215,7 +1221,10 @@ class Cycle:
             self.note_limit(exhausted, "spawn", row["issue"])
             row.update(outcome="limit", reasons=exhausted)
             return None
-        argv = [*argv, "--max-budget-usd", str(min(remaining.values()))]
+        allowance = min(remaining.values())
+        argv = [*argv, "--max-budget-usd", str(allowance)]
+        if self.cfg.client:
+            argv += ["--runtime-host", self.cfg.client["runtime"]]
         window = self.spawn_window()
         before = store.state_fingerprint(self.mid)
         seconds, bound_by = self.time_bound(started, mandate)
@@ -1225,9 +1234,53 @@ class Cycle:
         if self.tampered(before):
             row.update(outcome="failed", failure_kind="state-tampered")
             return None
-        if self.overrun(row, mandate, item_dir, started, result, rows_before, bound_by, worktree=worktree, window=window):
+        charges = None
+        if self.cfg.requires_receipt:
+            rows = cost.read_rows(cost.COST_LOG)
+            charges = self.item_cost(item_dir, rows)
+            if self.spend_stop(row, argv, rows[window.ledger_rows:], result, charges[0], spent, allowance, remaining):
+                return None
+        if self.overrun(row, mandate, item_dir, started, result, rows_before, bound_by,
+                        worktree=worktree, window=window, charges=charges):
             return None
         return result
+
+    def spend_stop(self, row, argv, fresh, result, total, spent, allowance, remaining) -> bool:
+        """Check the OpenCode dispatch before accepting a marker or starting another role.
+
+        Include nested calls once. Unrelated sessions append to the same log, so a change
+        in its length alone is not evidence that the dispatched role recorded a price.
+        """
+        plan = str(argv[argv.index("--plan") + 1])
+        receipts = [r for r in fresh if r.get("plan_path") == plan]
+        own = [r for r in receipts if r.get("event") != "refused"]
+        nested = nested_spawn_rows(fresh, self._child)
+        if result.returncode and not result.killed and receipts and not own and not nested:
+            row.update(outcome="failed", failure_kind=KIND_INFRA,
+                       detail=f"Runtime refused the launch ({receipts[-1].get('code')}). No model call.")
+            return True
+        used = total - spent
+        unknown = not own or any(not rules.priced(r.get("cost_usd")) for r in [*own, *nested])
+        if unknown:
+            # A killed client has no Claude transcript. Reserve just this dispatch's
+            # remaining allowance, accounting for charges the ledger already holds.
+            reserve = max(0.0, allowance - used)
+            self.event("overrun-charge", {"issue": row["issue"], "cost_usd": reserve, "reason": "unknown-cost"})
+            row.update(cost_usd=total + reserve, reserved_usd=reserve)
+            if result.killed:
+                row.update(outcome="overrun", overrun_reasons=["unknown-cost"])
+            else:
+                row.update(outcome="failed", failure_kind=KIND_INFRA,
+                           detail="OpenCode did not record a price. Check the provider and opencode-prices.toml.")
+            return True
+        if result.killed:
+            return False
+        if used >= allowance or any(r.get("budget_stop") for r in own):
+            reasons = [name for name, value in remaining.items() if used >= value] or ["max-budget-usd"]
+            self.note_limit(reasons, "spawn", row["issue"])
+            row.update(outcome="overrun", overrun_reasons=reasons, cost_usd=total)
+            return True
+        return False
 
     def spawn_window(self) -> SpawnWindow:
         return SpawnWindow(len(cost.read_rows(cost.COST_LOG)), self.now().timestamp())
@@ -1289,9 +1342,9 @@ class Cycle:
     def overrun(
         self, row: dict, mandate, item_dir: Path, started: datetime, spawn: "SpawnResult | None",
         rows_before: int, bound_by: str = ITEM_CAP, worktree: "Path | None" = None,
-        window: "SpawnWindow | None" = None,
+        window: "SpawnWindow | None" = None, charges: "tuple[float, int] | None" = None,
     ) -> bool:
-        usd, count = self.item_cost(item_dir)
+        usd, count = charges if charges is not None else self.item_cost(item_dir)
         elapsed = (self.now() - started).total_seconds() / 60.0
         verdict = rules.check_overrun(
             usd, elapsed, usd_cap=mandate.item_usd_cap, minutes_cap=mandate.item_minutes_cap,
@@ -1511,6 +1564,8 @@ class Cycle:
     def spawn_records(self, run: "ItemRun", window: SpawnWindow, plan_path: str, spawner) -> "list[dict]":
         """The transcript of the spawn that just returned: the one its own ledger row names, else the
         fresh one the child resumed or ended last; a nested spawn's transcript is never the answer."""
+        if self.cfg.requires_receipt:
+            return []  # OpenCode has no Claude transcript. Never attribute a nearby session's errors.
         rows = list(cost.read_rows(cost.COST_LOG))
         mine = [
             r for r in rows[window.ledger_rows:]
@@ -1774,15 +1829,24 @@ class Cycle:
                 for n in sorted(numbers)
             )
             judge_argv = ["judge", "triage", *(f"#{n}" for n in sorted(numbers))]
+            budget = min(rules.remaining_budgets(mandate, spend).values())
+            if self.cfg.requires_receipt:
+                budget = min(budget, mandate.item_usd_cap)
             try:
-                budget = min(rules.remaining_budgets(mandate, spend).values())
                 text, usd = self.seams.judge(triage_prompt(blocks), max_budget_usd=budget)
                 self._log_command(judge_argv, self.cfg.repo, 0)
             except Exception as exc:
-                text, usd = "", JUDGE_FLAT_CHARGE_USD
+                text, usd = "", None if self.cfg.requires_receipt else JUDGE_FLAT_CHARGE_USD
                 self._log_command(judge_argv, self.cfg.repo, 1)
                 self.event("triage-skipped", {"issues": sorted(numbers), "reason": f"judge-error: {type(exc).__name__}"})
+            if not rules.priced(usd):
+                self.event("judge-cost", {"cost_usd": budget, "issues": sorted(numbers), "reason": "unknown-cost"})
+                self.trip("Triage cost unknown. Check the provider and opencode-prices.toml.")
+                return
             self.event("judge-cost", {"cost_usd": usd, "issues": sorted(numbers)})
+            if self.cfg.requires_receipt and usd >= budget:
+                self.note_limit(["max-budget-usd"], "triage")
+                return
             verdicts = parse_verdicts(text, numbers)
             for number in sorted(numbers):
                 if number not in verdicts:
@@ -1817,7 +1881,9 @@ class Cycle:
             if row.get("marker") == EXCEEDS_MARKER:
                 kind = f" ({EXCEEDS_MARKER})"
             items.append(f"- #{row['issue']}: {row['outcome']}{kind}{link} -- ${row.get('cost_usd') or 0:.2f}")
-            if (row.get("detail") or "").startswith("engine submit-plan:"):
+            if "reserved_usd" in row:
+                items.append(f"  Unknown cost. Reserved ${row['reserved_usd']:.2f} of the reported amount.")
+            if (row.get("detail") or "").startswith(("engine submit-plan:", "Runtime refused", "OpenCode did")):
                 items.append("  " + " ".join(row["detail"].split())[:REASON_CHARS])
             if row.get("excused_count"):
                 ids = ", ".join(row.get("excused_tests") or [])
@@ -1860,6 +1926,11 @@ class Cycle:
         ]
         if self.baseline_problem:
             lines.append(f"Baseline failed: {self.baseline_problem}. No item was taken.")
+        if self.cfg.client:
+            client = self.cfg.client
+            lines.append(f"Runtime: {client['runtime']} ({client.get('model') or client.get('launcher')}).")
+            if not client["ok"]:
+                lines.append(f"Runtime preflight failed: {client['reason']}. No item was taken.")
         if self.plan_problems:
             lines.append("Plan check failed before the baseline. No item was taken.")
             lines.extend(f"- {p}" for p in self.plan_problems)
@@ -1929,6 +2000,7 @@ def dry_run(cfg: Config, seams: Seams) -> dict:
             "veto_window_hours": shown.veto_window_hours, "expires_at": shown.expires_at,
         },
         "gate": {"may_start": gate.may_start, "reasons": list(gate.reasons)},
+        "client": cfg.client,
         "activity": rules.cycle_activity(list(store.read_cycle_records(cfg.mandate_id).values())),
         "plan_check": {"checked": take, "problems": cycle.plan_problems},
         "candidates": [
@@ -1936,8 +2008,9 @@ def dry_run(cfg: Config, seams: Seams) -> dict:
              "auto_ok_source": c.auto_ok_source}
             for c in domain
         ],
-        "would_take": take if gate.may_start and not cycle.plan_problems else [],
-        "would_triage": [i["number"] for i in rules.triage_candidates(issues, owner=owner, labels_cfg=shown.labels)],
+        "would_take": take if gate.may_start and not cycle.plan_problems and (not cfg.client or cfg.client["ok"]) else [],
+        "would_triage": [i["number"] for i in rules.triage_candidates(issues, owner=owner, labels_cfg=shown.labels)
+                         if not cfg.client or cfg.client["ok"]],
     }
 
 
@@ -1971,12 +2044,15 @@ def _locked_cycle(cfg: Config, seams: Seams) -> int:
         return EXIT_OK
     cycle.event("cycle-start", {
         "cycle_id": cycle.id, "repo": str(cfg.repo), "worktree_root": str(cfg.temp_root),
+        "client": cfg.client,
     })
     store.append_cycle_row(mid, {
         "cycle_id": cycle.id, "started_at": rules.format_ts(cycle.started), "status": "running",
     }, now=cycle.now())
     status = "ok"
     try:
+        if cfg.client and not cfg.client["ok"]:
+            raise DriverError(f"runtime preflight: {cfg.client['reason']}: {cfg.client['detail']}")
         status = _cycle_body(cycle, mandate)
     except DriverError as exc:
         status = "gh-unavailable" if isinstance(exc, GhUnavailable) else "error"
@@ -2085,6 +2161,8 @@ def _cycle_body(cycle: Cycle, mandate) -> str:
     gate, mandate = cycle.current_gate()
     if status != STATUS_ACCOUNT_LIMIT and gate.may_start:
         cycle.triage(mandate, owner, issues, raw_by_number)
+        if cycle.breaker_open():
+            return "breaker"
     return status
 
 
@@ -2185,6 +2263,9 @@ def build_parser() -> argparse.ArgumentParser:
     run = sub.add_parser("run", help="run one cycle (or show what one would do with --dry-run)")
     run.add_argument("--dry-run", action="store_true", help="read-only: list what would be taken and triaged")
     run.add_argument("--json", action="store_true")
+    client = sub.add_parser("runtime-check", help="check the configured client locally without running a cycle")
+    client.add_argument("--config", type=Path, help="check a proposed runtime.toml without switching the service")
+    client.add_argument("--json", action="store_true")
     queue = sub.add_parser("prs", help="list open nightly pull requests on GitHub without starting a cycle")
     queue.add_argument("--json", action="store_true")
     test = sub.add_parser("notify-test", help="deliver a test digest and report which notifier carried it")
@@ -2206,11 +2287,28 @@ def main(argv: "list[str] | None" = None, *, seams: "Seams | None" = None, cfg: 
     if args.command == "prs":
         return nightly_prs.show(cfg.repo, args.json)
     cfg.mandate_id = rules.require_slug(args.mandate_id, "mandate id")
+    if args.command == "runtime-check" or (args.command == "run" and seams is None):
+        try:
+            client = runtime.load(args.config if args.command == "runtime-check" else None)
+        except runtime.ConfigurationError as exc:
+            problem = {"ok": False, "reason": "invalid-config", "detail": str(exc)}
+            print(json.dumps(problem) if args.json else str(exc))
+            return EXIT_ERROR
+        with runtime.activated(client):
+            cfg.client = runtime.preflight(client)
+            if args.command == "runtime-check":
+                print(json.dumps(cfg.client, indent=None if args.json else 2, sort_keys=True))
+                return EXIT_OK if cfg.client["ok"] else EXIT_ERROR
+            return _run(args, cfg, Seams())
     seams = seams or Seams()
     if args.command == "notify-test":
         return notify_test(cfg, args.json)
     if args.command == "redeliver-digest":
         return redeliver_digest(cfg, seams, args.cycle, args.json)
+    return _run(args, cfg, seams)
+
+
+def _run(args, cfg: Config, seams: Seams) -> int:
     if args.dry_run:
         try:
             report = dry_run(cfg, seams)
