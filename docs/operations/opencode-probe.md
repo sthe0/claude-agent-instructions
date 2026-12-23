@@ -42,6 +42,10 @@ python3 scripts/opencode-probe.py subject-coverage --since <rev> --until <rev>
 
 **What a result from inside does not prove.** Checks made inside, such as `vcs-clean` and `ledgers-untouched`, see only the box: they cannot show that the user's real files stayed unchanged. Compare those from outside, before and after. Files outside the four hidden places are still readable inside, so the box is not a secrecy boundary for them.
 
+## The clause walk
+
+`scripts/opencode_probe/clause_walk.py` breaks each clause of `clause_set.toml` in a private copy of the checkout and expects the clause's named tests to fail on an assertion in their own file. `--report <file>` compares the fresh account with the committed file and fails when they differ. Only `--write-report` writes that file. Commands quoted in older evidence reports use `--report` alone, from when it wrote the file; add `--write-report` to regenerate it.
+
 ## Upgrade
 
 An upgrade is a deliberate act, never a side effect of installing a newer binary. To move to a new OpenCode version: install the binary, run every phase against it, read each failing case before pinning (a changed mechanism may need a gate change or a documented open limit), pin the passing records, regenerate the parity header with `hook-parity.py probe-header`, and run `hook-parity.py check --layer core --strict`. A mechanism that fired but cannot refuse is a result to record; it is never edited into a pass.

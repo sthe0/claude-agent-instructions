@@ -105,6 +105,18 @@ def test_clause_walk_rejects_an_ambiguous_assertion(tmp_path, monkeypatch, capsy
     assert _walk(monkeypatch, clause_set, report, "--write-report") == 0
 
 
+def test_clause_walk_rejects_an_assertion_fired_outside_the_named_test(tmp_path, monkeypatch, capsys):
+    root, clause_set = _walked_repo(tmp_path, monkeypatch, ONE_ASSERT)
+    guarded = "def answer():\n    return True\n\n\ndef verdict():\n    assert answer() is True\n    return True\n"
+    (root / "subject.py").write_text(guarded, encoding="utf-8")
+    clause_set.write_text(clause_set.read_text(encoding="utf-8").replace(
+        'search = "return True"', 'search = "def answer():\\n    return True"').replace(
+        'replace = "return False"', 'replace = "def answer():\\n    return False"'), encoding="utf-8")
+
+    assert _walk(monkeypatch, clause_set, tmp_path / "report.md", "--write-report") == 1
+    assert "c.one: the assertion that fired is not in the named test's file: subject.py" in capsys.readouterr().err
+
+
 def test_check_coverage_passes_when_set_ids_match_declared_exactly():
     declared = clause_walk.declared_clause_ids()
     clauses = [{"id": cid} for cid in declared]

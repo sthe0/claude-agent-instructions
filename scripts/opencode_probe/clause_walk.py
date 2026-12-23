@@ -18,7 +18,7 @@ clause the test means to check).
 
 The report names each fired assertion by its function and source text and carries nothing that
 differs between runs. An assertion whose text appears twice in that function cannot be named that way
-and fails its clause.
+and fails its clause, as does an assertion outside the files of the clause's own ``nodes``.
 
 ``--report`` names the committed account, which the fresh one must equal; only ``--write-report``
 writes it. Exit code is the real gate: 0 only when that holds, every clause discriminates (and, if
@@ -130,11 +130,15 @@ def assertion_at(tree: Path, relative: str, line: int) -> str:
     return f"{name}\nassert {fired[0]}"
 
 
-def fired_assertions(tree: Path, output: str) -> list[str]:
-    fired = [assertion_at(tree, found["path"], int(found["line"])) for found in CRASH_LOCATION.finditer(output)]
-    if not fired:
+def fired_assertions(tree: Path, output: str, nodes: list[str]) -> list[str]:
+    test_files = {node.split("::", 1)[0] for node in nodes}
+    locations = [(found["path"], int(found["line"])) for found in CRASH_LOCATION.finditer(output)]
+    if not locations:
         raise UnnamedAssertion("the failure names no source line of its assertion")
-    return fired
+    for path, _ in locations:
+        if path not in test_files:
+            raise UnnamedAssertion(f"the assertion that fired is not in the named test's file: {path}")
+    return [assertion_at(tree, path, line) for path, line in locations]
 
 
 def apply_mutation(entry: dict, tree: Path) -> tuple[Path, str]:
@@ -167,7 +171,7 @@ def walk_clause(entry: dict, tree: Path, timeout_s: int, assertion_only: bool) -
                                         "incidental exception)"}
         return {**result, "ok": True, "reason": "discriminates"}
     try:
-        fired = fired_assertions(tree, result["output"])
+        fired = fired_assertions(tree, result["output"], entry["nodes"])
     except UnnamedAssertion as unnamed:
         return {**result, "reason": str(unnamed)}
     return {**result, "ok": True, "reason": "discriminates by assertion", "fired": fired}
