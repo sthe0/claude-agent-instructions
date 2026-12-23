@@ -24,6 +24,7 @@ forwards none.
   plan-review-topological.py (--session <sid> | --own) --plan <plan.toml>
       [--complexity low|medium|high | --model <m>] [--dry-run] [--early-stop]
       [--parallel <k>] [--pairs <p,...>] [--ledger <path>]
+      [--expect-sha256 <digest>] [--retry-revise]
 
 Own mode (`--own`, a linked child's contour): the session is the one
 `AGENTCTL_OWN_SESSION` names, which must be set and non-empty; `--session` is optional
@@ -33,7 +34,7 @@ spawns are the same unlinked read-only thinkers. The mode is chosen by the flag 
 never by the environment: `AGENTCTL_OWN_SESSION` set without `--own` is a usage error,
 so a child cannot reach base mode.
 
-Output lines: TOPO-PAIR, TOPO-REFUSED, TOPO-CURRENT, TOPO-WAITING, TOPO-DRY,
+Output lines: TOPO-PAIR, TOPO-REFUSED, TOPO-CURRENT, TOPO-BLOCKED, TOPO-WAITING, TOPO-DRY,
 TOPO-HISTORY-UNAVAILABLE (the history verb failed; the pair is reviewed without it),
 TOPO-SUMMARY, COMPOSE. Before its first reviewer the driver runs the engine's submission
 check on every plan that is not an order draft, in a dry run as in a real run, and refuses a
@@ -599,6 +600,8 @@ class Driver:
         self.draft = is_order_draft(plan_path)
         self.agreed: "str | None" = None
         self.checked_sha: str | None = None
+        self.expected_sha = getattr(args, "expect_sha256", None)
+        self.retry_revise = getattr(args, "retry_revise", False)
         self.review_prior: dict | None = None
 
     def engine(self, argv: list[str]) -> dict:
@@ -646,6 +649,9 @@ class Driver:
             return draft_walk()
         mode = self.env.get("AGENTCTL_PLAN_PREFLIGHT", "on")
         flags = ["--preflight"] if mode != "0" and self.checked_sha is None else []
+        expected = self.checked_sha or self.expected_sha
+        if expected:
+            flags.extend(["--expect-sha256", expected])
         directive = self.agentctl("plan-review-walk", "--format", "json", *flags)
         report = (directive.get("data") or {}).get("preflight")
         if report:
@@ -699,7 +705,8 @@ class Driver:
             self.refuse(pair, refusal)
             return None
         sha = hashlib.sha256(Path(self.plan_path).read_bytes()).hexdigest()
-        if self.checked_sha is not None and sha != self.checked_sha:
+        expected = self.checked_sha or self.expected_sha
+        if expected is not None and sha != expected:
             self.refuse(pair, "plan changed since preflight. Restart the walk on the edited version.")
             return None
         if history_path is not None:
@@ -740,6 +747,19 @@ class Driver:
         elif parsed.verdict == "revise":
             self.level_revise = True
 
+    def needs_review(self, row: dict) -> bool:
+        # The engine returns "revise" only while the blocking verdict still
+        # binds to this unit or pair. A changed input is reported as stale:*.
+        if row["status"] in SATISFIED:
+            emit(f"TOPO-CURRENT: pair={row['pair']}")
+            return False
+        if row["status"] == "revise" and not self.retry_revise:
+            emit(f"TOPO-BLOCKED: pair={row['pair']} existing revise. "
+                 "Resolve the findings or use --retry-revise for a fresh assessment.")
+            self.level_revise = True
+            return False
+        return True
+
     def run_level(self, rows: list[dict]) -> None:
         units: list[dict] = []
         pairs: list[dict] = []
@@ -749,9 +769,9 @@ class Driver:
                 continue
             if pair in self.spawned:
                 continue
-            if row["status"] in SATISFIED:
-                emit(f"TOPO-CURRENT: pair={pair}")
-            elif row.get("kind") == "unit":
+            if not self.needs_review(row):
+                continue
+            if row.get("kind") == "unit":
                 units.append(row)
             else:
                 pairs.append(row)
@@ -759,10 +779,11 @@ class Driver:
         self.run_batch(units)
         if units and pairs:
             self.refresh_readiness(pairs)
+            pairs = [row for row in pairs if self.needs_review(row)]
         self.run_batch(self.ready_rows(pairs))
 
     def ready_rows(self, rows: list[dict]) -> list[dict]:
-        """The rows to spawn now: every open row by default, only the ready ones under
+        """The rows to spawn now: every selected row by default, only the ready ones under
         --early-stop (a row named with --pairs is reviewed either way)."""
         batch = []
         for row in rows:
@@ -808,9 +829,11 @@ class Driver:
                 pair = row["pair"]
                 if self.named is not None and pair not in self.named:
                     continue
-                if row["status"] in SATISFIED:
-                    emit(f"TOPO-CURRENT: pair={pair}")
-                    continue
+                if not self.needs_review(row):
+                    if row["status"] != "revise":
+                        continue
+                    # Keep the existing read-only history and size preview.
+                    emit("  Preview below applies only with --retry-revise.")
                 history_path = self.history_file(row)
                 refusal = self.size_refusal(pair, history_path)
                 if refusal is not None:
@@ -850,7 +873,9 @@ class Driver:
     def compose(self) -> str:
         if self.draft:
             return self.compose_draft()
-        directive = self.agentctl("plan-review-compose")
+        expected = self.checked_sha or self.expected_sha
+        flags = ["--expect-sha256", expected] if expected else []
+        directive = self.agentctl("plan-review-compose", *flags)
         if directive.get("ok"):
             emit("COMPOSE: pass")
             return "pass"
@@ -876,6 +901,10 @@ class Driver:
             self.cleanup_history()
 
     def _run(self, parser: argparse.ArgumentParser) -> int:
+        if self.expected_sha is not None:
+            if hashlib.sha256(Path(self.plan_path).read_bytes()).hexdigest() != self.expected_sha:
+                print("error: plan changed since review selection. Inspect the new delta.", file=sys.stderr)
+                return 2
         self.workdir, refusal = reviewer_workdir(self.workdir_session, os.getcwd())
         if refusal is not None and not self.args.dry_run:
             print(f"error: {refusal}", file=sys.stderr)
@@ -959,13 +988,16 @@ def build_parser() -> argparse.ArgumentParser:
                    help="list per-level commands and each pair's prompt size; spawn nothing")
     stop = p.add_mutually_exclusive_group()
     stop.add_argument("--early-stop", action="store_true",
-                      help="stop after a level containing a revise or a refusal (default: review every open pair)")
+                      help="stop after a level containing a revise or a refusal (default: review all missing and stale pairs)")
     stop.add_argument("--no-early-stop", action="store_true",
-                   help="accepted no-op alias: reviewing every open pair is the default")
+                   help="accepted no-op alias for the default walk")
     p.add_argument("--parallel", type=int, default=None,
                    help="concurrent spawns within one level (default: the level's batch width, "
                         "capped by review-parallel-max; 1 is sequential)")
     p.add_argument("--pairs", default=None, help="comma list of pair ids to review, in walk order")
+    p.add_argument("--expect-sha256", help="bind this run to the plan-review-delta --brief digest")
+    p.add_argument("--retry-revise", action="store_true",
+                   help="request a fresh verdict even on unchanged, blocking revise records")
     p.add_argument("--view-root", default=None,
                    help="directory the per-pair view directories are built under "
                         "(default: the topo-units root)")

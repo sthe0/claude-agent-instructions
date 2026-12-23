@@ -1707,14 +1707,15 @@ def cmd_plan_review_delta(args, *, store: StateStore, runner: Runner | None = No
             "no plan to diff: submit a plan first, or pass --plan <plan.toml>",
         )
     try:
-        doc = load_plan(target)
+        doc, _, digest = load_plan_with_digest(target)
     except (OSError, PlanError) as e:
         return Directive(False, state.node, "noop", f"{target} failed to load: {e}")
     whole_plan_needed, stage_indices, consumer_of = gates.plan_review_delta_detail(state, doc)
+    brief = getattr(args, "brief", False)
     stages = sorted(stage_indices)
     pairs = gates.pairs_hint_for(_carried_view(store, state, target), doc, target)
     if whole_plan_needed:
-        md = render_plan_md(doc)
+        md = "" if brief else render_plan_md(doc)
         detail = (
             f"whole-plan review needed for {target}: its meta/order changed since "
             "the last whole-plan review, or none has been recorded yet; the topological "
@@ -1722,7 +1723,7 @@ def cmd_plan_review_delta(args, *, store: StateStore, runner: Runner | None = No
             "plan-review-compose)"
         )
     elif stages:
-        md = render_stages_md(doc, stages)
+        md = "" if brief else render_stages_md(doc, stages)
         detail = f"stage-scoped review needed for stage(s) {stages} in {target}"
         if consumer_of:
             named = "; ".join(
@@ -1733,10 +1734,18 @@ def cmd_plan_review_delta(args, *, store: StateStore, runner: Runner | None = No
     else:
         md = ""
         detail = f"no review gap: every part of {target} is covered by its current review"
-    if pairs:
+    if pairs and not brief:
         detail += f"; walk-stale pairs — run: plan-review-topological.py --pairs {','.join(pairs)}"
     data = {"markdown": md, "whole_plan": whole_plan_needed, "stages": stages, "pairs": pairs,
             "consumer_of": {str(c): consumer_of[c] for c in sorted(consumer_of)}}
+    if brief:
+        # A compact selection hint is never a review or a waiver of existing blockers.
+        data.pop("markdown")
+        data["plan_sha256"] = digest
+        if not whole_plan_needed and not stages:
+            detail = "No changed sections. Check outstanding verdicts before acceptance."
+        if pairs:
+            detail += f" Affected review units and pairs: {', '.join(pairs)}."
     baseline, _ = _review_baseline(store, state)
     if baseline is not None:
         change = change_tier(baseline, doc)
@@ -1899,6 +1908,11 @@ def cmd_plan_review_compose(args, *, store: StateStore, runner: Runner | None = 
         return Directive(False, state.node, "noop", "no plan to compose: submit a plan first, or pass --target <plan.toml>")
     try:
         doc, _, live = load_plan_with_digest(target)
+        expected = getattr(args, "expect_sha256", None)
+        if expected is not None and live != expected:
+            return Directive(False, state.node, "inspect",
+                             "candidate changed. Inspect the new version before composing.",
+                             data={"plan_sha256": live})
         pairs = review_ids(doc)
     except (OSError, PlanError) as e:
         return Directive(False, state.node, "noop", f"{target} cannot be composed: {e}")
@@ -2276,6 +2290,8 @@ def register(sub, add):
                          "exits 0, is refused as evidence. Ignored on every other "
                          "verdict/situation.")
     sp = add("plan-review-delta"); sp.add_argument("--session", required=True)
+    sp.add_argument("--brief", action="store_true",
+                    help="return the review scope and plan digest without rendering plan text")
     sp.add_argument("--plan", default=None,
                     help="plan file to diff against recorded reviews (defaults to the "
                          "session's current plan_path)")
@@ -2295,6 +2311,7 @@ def register(sub, add):
     sp.add_argument("--pair", required=True,
                     help="the review pair id (as listed by plan-review-walk)")
     sp = add("plan-review-compose"); sp.add_argument("--session", required=True)
+    sp.add_argument("--expect-sha256", help="refuse if the plan changed since review selection")
     sp.add_argument("--target", default=None,
                     help="plan file to compose a whole-plan pass for (defaults to the "
                          "session's current plan_path; pass the NEW plan at replan time)")

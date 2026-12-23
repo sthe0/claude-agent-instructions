@@ -2,7 +2,7 @@
 mutation-derived enumerator over the four functions that decide whether a stage-field
 edit is seen by any part of the replan/carry-forward/question-invalidation machinery.
 
-Part A ties the planner's authoring contract (SKILL.md + policy.md) to submission.py's
+Part A ties the planner's authoring contract (SKILL.md + format.md + policy.md) to submission.py's
 own three field tables — the same guard test_rejected_shapes.py gives the SUBMISSION
 seam's refusal behavior, aimed instead at the DOCUMENTATION an author reads before ever
 reaching that seam. Part A′ then pins the naming predicate Part A is built on, over
@@ -59,18 +59,19 @@ ROOT = Path(__file__).resolve().parents[2]
 def _contract_text() -> str:
     skill = (ROOT / "skills" / "specializations" / "planner" / "SKILL.md").read_text()
     policy = (ROOT / "skills" / "specializations" / "planner" / "policy.md").read_text()
-    return skill + "\n" + policy
+    fields = (ROOT / "skills/specializations/planner/format.md").read_text()
+    return "\n".join((skill, fields, policy))
 
 
 #: A markdown list-item line — top-level `- `/`N. ` or an indented sub-bullet. Every
-#: genuine field explanation in SKILL.md/policy.md takes this shape (a glossary
+#: genuine field explanation in SKILL.md/format.md/policy.md takes this shape (a glossary
 #: bullet or a numbered Plan-format item); a label mentioned only in running prose
 #: that is not itself a list item is exactly the coincidental case the review flagged
 #: (`method`/`goal`/`coverage`/... as ordinary English, or an unrelated identifier).
 _LIST_ITEM_RE = re.compile(r"^\s*(?:-\s+|\d+\.\s+)")
 
 #: An em dash separates a NAMING position from the rationale that follows it, and one
-#: list item may hold SEVERAL — `SKILL.md`'s "Knowledge & preconditions" bullet names
+#: list item may hold SEVERAL — `format.md`'s "Knowledge & preconditions" bullet names
 #: `knowledge`, then `preconditions`, then `material_refs` / `knowledge_refs`, each in
 #: front of its own dash. Splitting at the FIRST dash only (the prior shape) credited
 #: the first and gave the rest zero, so eight assertions here were green solely because
@@ -507,7 +508,7 @@ def test_every_stage_submission_field_is_named_in_the_planner_contract(label):
     assert _label_documented(label, _contract_text()), (
         f"{label!r} is a substantive-stage submission requirement "
         f"(submission._SUBSTANTIVE_SUBMISSION_FIELDS) with no mention in the planner's "
-        f"own authoring contract — an author following SKILL.md/policy.md alone would "
+        f"own authoring contract — an author following SKILL.md/format.md/policy.md alone would "
         f"never learn the seam refuses a plan omitting it"
     )
 
@@ -548,7 +549,7 @@ def test_the_material_refs_knowledge_refs_overlap_smell_is_documented():
     TWO DIFFERENCES FROM THE PER-LABEL ASSERTIONS, both deliberate and neither hidden:
 
     REACH. Two list items satisfy this — `policy.md`'s "A symbol named in both … is a
-    smell" bullet and `SKILL.md`'s "Knowledge & preconditions" item — so deleting either
+    smell" bullet and `format.md`'s "Knowledge & preconditions" item — so deleting either
     ONE alone leaves this green. That is a weaker reach than a per-label assertion, whose
     label typically hangs on a single glossary bullet, and it is the right reach for the
     claim being made: what must hold is that THE CONTRACT documents the convention, not

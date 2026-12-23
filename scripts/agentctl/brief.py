@@ -167,12 +167,12 @@ def _next(state, stage, pending, review):
     if review["version"] == "unavailable":
         return "Check the plan and its pinned inputs with plan-digest."
     if review["version"] == "changed":
-        return "Inspect plan-review-delta. Reconcile this version before execution."
+        return "Inspect plan-review-delta --brief. Reconcile this version before execution."
     if "order" in pending:
         return "Check order-list and the outstanding order agreement."
     if state.node in ("PLANNING", "PLAN_READY"):
         if review.get("whole") or review.get("stages"):
-            return "Inspect plan-review-delta before another review or presentation."
+            return "Inspect plan-review-delta --brief before another review or presentation."
         if "approval" in pending:
             return "Check current review and delivery evidence before requesting approval."
         return "Run plan-review-walk --preflight on the candidate before review."

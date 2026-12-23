@@ -26,12 +26,12 @@ from pathlib import Path
 import pytest
 from test_plan_review_topo import SID, Env, _data, _sha, _write, make_env  # noqa: F401
 
-from agentctl import cli, plan
+from agentctl import cli, gates, plan
 from agentctl.render import render_pair_review_bundle
 from lib import planner_plan_check
 
 SCRIPTS = Path(__file__).resolve().parent.parent
-SATISFIED = ("current", "override")
+SATISFIED = gates.PAIR_SATISFIED
 PAIR_LINE = re.compile(
     r"^TOPO-PAIR: pair=(?P<pair>\S+) verdict=(?P<verdict>\S+) digest=(?P<digest>[0-9a-f]{64}) "
     r"cost_usd=(?P<cost>\S+) duration_ms=(?P<duration>\S+) pulls=(?P<pulls>\S+) "
@@ -1110,3 +1110,107 @@ def test_explicit_artifact_edge_calls_for_a_real_consumer_check_even_without_she
     assert any("stage 3" in p and "stage 1" in p and "items.json" in p and "version" in p
                for p in report["pending"])
     assert not rig.spawns
+
+
+def test_incremental_walk_keeps_unresolved_revise_and_reviews_only_new_or_stale(make_rig):
+    engine = FakeEngine([["a", "b", "c"], ["d", "e", "f"]],
+                        status={"a": "revise", "b": "override", "c": "held",
+                                "d": "current", "e": "stale:service_iface"})
+    rig = make_rig(engine)
+    rc, lines = rig.run("--parallel", "1")
+    assert rc == 1 and rig.spawned() == ["e", "f"]
+    assert any(line.startswith("TOPO-BLOCKED: pair=a") for line in lines)
+    assert "COMPOSE: blocked a" in lines and engine.status["a"] == "revise"
+    rc, lines = rig.run()
+    assert rc == 1 and rig.spawned() == ["e", "f"]
+    assert "COMPOSE: blocked a" in lines
+    engine.status["a"] = "stale:unit"
+    rc, lines = rig.run()
+    assert rc == 0 and rig.spawned() == ["e", "f", "a"]
+    assert "COMPOSE: pass" in lines
+
+
+def test_revise_is_blocking_in_dry_scoped_and_early_modes_with_explicit_retry(make_rig):
+    engine = FakeEngine([["a"], ["b"]], status={"a": "revise"})
+    rig = make_rig(engine)
+    rc, lines = rig.run("--pairs", "a", "--dry-run")
+    assert rc == 0 and not rig.spawned()
+    assert any("Preview below applies only with --retry-revise" in line for line in lines)
+    assert any(line.startswith("TOPO-BLOCKED: pair=a") for line in lines)
+    assert rig.run("--early-stop")[0] == 1 and not rig.spawned()
+    rc, lines = rig.run("--pairs", "a")
+    assert rc == 1 and not rig.spawned() and "COMPOSE: pass" not in lines
+    rc, lines = rig.run("--pairs", "a", "--retry-revise")
+    assert rc == 0 and rig.spawned() == ["a"] and "COMPOSE: pass" not in lines
+    assert rig.run()[0] == 0 and rig.spawned() == ["a", "b"]
+
+
+def test_refresh_does_not_repeat_a_pair_settled_while_units_were_running(make_rig):
+    engine = FakeEngine([["unit:base", "a"]], prereqs={"a": ["unit:base"]})
+    rig = make_rig(engine)
+    original = engine.run
+
+    def assign_kind(*args):
+        reply = original(*args)
+        if args[0][0] == "plan-review-walk":
+            reply["data"]["levels"][0][0]["kind"] = "unit"
+        return reply
+
+    rig.drv.run_agentctl = assign_kind
+    rig.specs = {"unit:base": {"on_spawn": lambda pair: engine.status.update(a="current")}}
+    rc, lines = rig.run()
+    assert rc == 0 and rig.spawned() == ["unit:base"] and "COMPOSE: pass" in lines
+
+
+def test_brief_delta_drives_one_version_and_composition_checks_the_whole_plan(real):
+    env, rig = real
+    cmd = ["plan-review-delta", "--session", SID, "--plan", str(env.plan)]
+    before = env.store.path(SID).read_bytes()
+    full = rig.engine.run(cmd, {})
+    brief = rig.engine.run(cmd + ["--brief"], {})
+    assert brief["ok"] and "markdown" not in brief["data"]
+    assert full["data"]["markdown"] and brief["data"]["plan_sha256"] == rig.sha
+    for key in ("whole_plan", "stages", "consumer_of", "pairs"):
+        assert brief["data"][key] == full["data"][key]
+    assert len(json.dumps(brief)) < len(json.dumps(full))
+    assert env.store.path(SID).read_bytes() == before
+    assert rig.run("--expect-sha256", "0" * 64)[0] == 2
+    assert not rig.spawns and env.store.path(SID).read_bytes() == before
+    rc, lines = rig.run("--expect-sha256", rig.sha)
+    assert rc == 0 and "COMPOSE: pass" in lines
+    assert all(flag(argv, "--expect-sha256") == rig.sha
+               for verb in ("plan-review-walk", "plan-review-compose")
+               for argv in rig.engine.verbs(verb))
+    current = env.store.path(SID).read_bytes()
+    old = rig.sha
+    env.plan.write_text(env.plan.read_text() + "\n# edit after review\n")
+    stale = rig.engine.run(["plan-review-compose", "--session", SID, "--target", str(env.plan),
+                            "--expect-sha256", old], {})
+    assert not stale["ok"] and stale["data"]["plan_sha256"] == rig.sha
+    assert env.store.path(SID).read_bytes() == current
+
+
+def test_incremental_recheck_after_supplier_edit_and_full_composition(real):
+    env, rig = real
+    cmd = ["plan-review-delta", "--session", SID, "--plan", str(env.plan)]
+    initial = rig.engine.run(cmd + ["--brief"], {})["data"]
+    rc, lines = rig.run("--expect-sha256", initial["plan_sha256"])
+    assert rc == 0 and "COMPOSE: pass" in lines
+    previous = set(rig.spawned())
+    env.edit(lambda d: d["stage"][0].update(expected_result_image="new contract"))
+    assert rig.run("--expect-sha256", initial["plan_sha256"])[0] == 2
+    assert len(rig.spawned()) == len(previous)
+    new = rig.engine.run(cmd + ["--brief"], {})["data"]
+    full = rig.engine.run(cmd, {})["data"]
+    assert full["stages"] == new["stages"] and full["consumer_of"] == new["consumer_of"]
+    assert "markdown" not in new and full["markdown"]
+    assert "unit:1" in new["pairs"] and "3-1" in new["pairs"]
+    rc, lines = rig.run("--expect-sha256", new["plan_sha256"])
+    assert rc == 0 and "COMPOSE: pass" in lines
+    repeated = rig.spawned()[len(previous):]
+    assert set(repeated) == set(new["pairs"]) < previous
+    assert all(env.status(pair) in SATISFIED for pair in previous)
+    assert env.state().plan_review.plan_sha256 == rig.sha
+    before = len(rig.spawned())
+    assert rig.run("--expect-sha256", new["plan_sha256"])[0] == 3
+    assert len(rig.spawned()) == before
