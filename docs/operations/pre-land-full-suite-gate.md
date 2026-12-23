@@ -42,7 +42,32 @@ A test that fails once and passes twice is a flake, and no one learns of it from
 
 ## Worker slots
 
-Both slot settings default to `auto`. Each new run checks CPU affinity and the tightest visible CPU quota. Two thirds of available CPUs form the shared pool and one third is the per-run maximum, both rounded down to at least one. With 12 CPUs the limits are 8 and 4, with 6 they are 4 and 2. Positive integers can override either fraction within the available capacity. `python3 scripts/lib/test_slots.py held --json` reports both effective limits and the current holders.
+Both slot settings default to `auto`. Each new run checks CPU affinity and the tightest visible CPU quota. Two thirds of available CPUs form the shared pool and one third is the per-run maximum, both rounded down to at least one. With 12 CPUs the limits are 8 and 4, with 6 they are 4 and 2. Positive integers can override either fraction within the available capacity.
+
+The queue groups work by session. Set `CORE_TEST_OWNER` to the same stable
+task name in controllers that dispatch work across sessions. Otherwise the
+limiter uses the host session ID, tmux pane or working directory. Only a
+digest is written to the pool. When a task has more workers than a queued
+neighbour, or a tie after its last grant, it yields one turn. The displaced
+request keeps its place. An exclusive request fences off later arrivals.
+The kernel releases the ticket lock on process death. The next scheduler
+discards abandoned tickets. Old clients share the same slot and queue
+locks, although a client without a ticket cannot participate in turn taking.
+
+For an automatic pool, the scheduler samples Linux CPU steal on demand at
+least 15 seconds apart. If two successive intervals both lose at least 10%
+of CPU time to the hypervisor, it discounts the smaller loss, capped at 50%,
+before recalculating the automatic limits. On 16 CPUs a sustained 20% changes
+10/5 to 8/4. The next low reading restores the normal limits. Missing, reset
+or stale counters (over 120 seconds) disable the discount. There is no
+background sampler. Existing holders keep their grants. A fixed request
+can run alone if it exceeds the temporarily reduced capacity.
+
+`python3 scripts/lib/test_slots.py held --json` reports base limits,
+`effective_total`, `effective_per_run`, sustained `steal_pct`, current
+holders and pending requests with owner digests, sizes and wait times.
+The opt-in local meter also records the owner digest and, for suites,
+the revision, purpose and whether reuse was requested.
 
 A full run takes up to `test-slots-per-run` worker slots of the machine-wide `test-slots-total` (`scripts/lib/test_slots.py`) before pytest starts, waiting in a queue while other runs hold them, and runs with as many xdist workers as it holds; its timeout starts once it holds them. While it waits it prints the holders' pids every minute; after `test-slots-max-wait-s` (14400 s) it gives up and the run is UNAVAILABLE, naming them. pytest inherits the slot descriptors, so a gate killed mid-run leaves the slots held until its pytest tree exits. The reruns of new failures are serial and take no slot. Every other parallel `pytest` of `scripts/tests` takes slots the same way, so a gate and an interactive run share the limit. pytest runs under `scripts/cap-run.sh`. That script caps the user's machine-wide thread count at its count on entry plus a headroom, so a run started later spends from the headroom of the runs already going. For this reason a run that holds slots gets the per-run headroom (`fanout-cap-extra-tasks`, read from config) once for every full share the slot holders together can run, `ceil(test-slots-total / test-slots-per-run)`; threads grow with workers, and runs that hold no slot are not counted. `python3 scripts/lib/test_slots.py held` shows who holds which slot.
 
@@ -90,12 +115,14 @@ python3 scripts/lib/test_slots.py run --slots 1 --short-timeout-s 20 -- python3 
 The deadline applies even on an empty queue. It starts at execution, accepts
 2 to 30 seconds, and reserves the final second for TERM before a forced stop
 by the system `timeout` utility. Use only for a single worker and foreground
-children in the same process group. A request waiting for at least three slots
-can lend the last idle slot while still holding its place. Only one such job
-can borrow at once. If other jobs finish unexpectedly the older request can
-wait for the remaining short deadline. Exclusive runs, older queue owners
-and pools with different limits offer no such access. Omit the option for
-ordinary scheduling. Unbounded jobs never opt in based on past speed.
+children in the same process group. If another session is queued and a new
+automatic grant of three or more would fill the pool, it leaves one slot
+available. With no backlog the entire pool can be used. A bounded check can
+take one turn ahead of a pending request, including the first free slot when
+all workers were busy. It cannot displace a running worker, jump an exclusive
+request or borrow from a different pool size. The previous last-slot lending
+protocol remains available for older clients. Omit the option for ordinary
+scheduling. Unbounded jobs never opt in based on past speed.
 
 For direct pytest in older linked worktrees, install the optional pytest11 plugin
 with `~/.venv/bin/python scripts/lib/install_worktree_limits.py` from the main

@@ -9,8 +9,9 @@ in a queue when they are taken.
 A slot is an ``flock`` on ``slot-<i>`` in a directory at a fixed per-user path (config key
 ``test-slots-dir``; never derived from HOME or TMPDIR, which the suite gate redirects for its
 sandbox). Slots are held by open file descriptors, so the kernel frees them when the holder
-dies; no stale-lock cleanup exists. Only the queue owner can offer its last idle slot
-to one explicitly time-bounded check. Other waiters never split a reservation.
+dies. Each waiting request announces itself with a locked ticket. The queue lock
+serializes the choice of owner and the grant. Earlier clients use the same lock
+and slots. Only a check with a hard deadline can borrow the last idle slot.
 
 A process started inside a run that already holds slots never acquires again: the run says so
 in ``CORE_TEST_SLOTS_HELD``, and an ancestor holding a slot (seen in /proc/locks) counts too,
@@ -36,16 +37,22 @@ A run waits at most ``test-slots-max-wait-s`` for its slots, then ``acquire`` ra
 from __future__ import annotations
 
 import argparse
+import collections
 import contextlib
+import dataclasses
 import fcntl
+import hashlib
 import importlib.util
 import json
 import os
+import re
+import shlex
 import shutil
 import signal
 import stat
 import subprocess
 import sys
+import tempfile
 import time
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -61,6 +68,7 @@ AUTO_REDUCE_AFTER_S = 300.0
 AUTO_REDUCE_TWO_AFTER_S = 600.0
 
 HELD_ENV = "CORE_TEST_SLOTS_HELD"
+OWNER_ENV = "CORE_TEST_OWNER"
 DIR_ENV = "CORE_TEST_SLOTS_DIR"
 WAIT_PROBE_ENV = "CORE_VERIFY_WAIT_PROBE"
 SLOT_PREFIX = "slot-"
@@ -69,6 +77,9 @@ SHORT_LEASE = "short-lease"
 SHORT_MAX_S = 30
 POLL_S = 0.25
 PROC_LOCKS = "/proc/locks"
+SAMPLE_INTERVAL_S = 15
+SAMPLE_EXPIRY_S = 120
+STEAL_THRESHOLD = 0.10
 
 ACQUIRED, INHERITED = "acquired", "inherited"
 
@@ -79,6 +90,8 @@ class Limits:
     per_run: int
     directory: Path
     max_wait_s: int = DEFAULT_MAX_WAIT_S
+    auto_cpus: int = field(default=0, compare=False)
+    auto_share: bool = field(default=False, compare=False)
 
 
 class SlotWaitExpired(Exception):
@@ -182,6 +195,8 @@ def limits_from_rows(rows: dict, environ: dict) -> Limits:
         per_run=per_run,
         directory=Path(raw_dir.replace("<uid>", str(os.getuid()))),
         max_wait_s=_positive(rows.get(MAX_WAIT_KEY), DEFAULT_MAX_WAIT_S),
+        auto_cpus=0 if _positive(rows.get(TOTAL_KEY), 0) else cpus,
+        auto_share=not _positive(rows.get(PER_RUN_KEY), 0),
     )
 
 
@@ -348,13 +363,13 @@ def _try_lock(fd: int) -> bool:
     return True
 
 
-def _available(directory: Path, total: int) -> int:
-    """Count remaining capacity, including locks above a smaller checkout's limit.
+def _occupied(directory: Path) -> collections.Counter:
+    """Count locks by owner, including locks above a smaller checkout's limit.
 
     Probe by flock to see locks outside this process's PID namespace. A released slot can only add
     capacity during the scan. Empty files from past runs count for nothing.
     """
-    occupied = 0
+    occupied = collections.Counter()
     with os.scandir(directory) as entries:
         for entry in entries:
             if not (entry.name.startswith(SLOT_PREFIX) and entry.name[len(SLOT_PREFIX):].isdigit()):
@@ -362,12 +377,184 @@ def _available(directory: Path, total: int) -> int:
             fd = _open_lock_file(Path(entry.path))
             try:
                 if not _try_lock(fd):
-                    occupied += 1
-                    if occupied >= total:
-                        return 0
+                    # The PID stays on line one for older observers. Legacy
+                    # reservations count even when there is no owner tag.
+                    lines = os.pread(fd, 96, 0).splitlines()
+                    owner = lines[1].decode("ascii", "ignore") if len(lines) > 1 else ""
+                    occupied[owner] += 1
             finally:
                 os.close(fd)
-    return total - occupied
+    return occupied
+
+
+def _available(directory: Path, total: int) -> int:
+    return max(0, total - sum(_occupied(directory).values()))
+
+
+def owner_id(env=None) -> str:
+    """Keep the same task together across processes without exposing session IDs."""
+    env = os.environ if env is None else env
+    hosts = ("CLAUDE_CODE_SESSION_ID", "AGENTCTL_HARNESS_SESSION_ID")
+    if env.get("AGENTCTL_RUNTIME_HOST") == "opencode":
+        hosts = hosts[::-1]
+    for key in (OWNER_ENV, *hosts, "AGENTCTL_OWN_SESSION", "CODEX_THREAD_ID", "OPENCODE_SESSION_ID", "TMUX_PANE"):
+        if env.get(key):
+            identity = (key, env[key])
+            break
+    else:
+        try:
+            identity = ("cwd", os.getcwd())
+        except OSError:
+            identity = ("sid", str(os.getsid(0)))
+    return hashlib.sha256(os.fsencode("\0".join(identity))).hexdigest()[:16]
+
+
+@dataclass(frozen=True, order=True)
+class _Request:
+    start_us: int
+    nonce: str
+    pid: int
+    owner: str
+    want: int
+    total: int
+    kind: str
+
+
+_TICKET = re.compile(r"wait-v1-(\d+)-([0-9a-f]{16})-(\d+)-([0-9a-f]{16})-(\d+)-(\d+)-(normal|auto|short|exclusive)")
+
+
+@contextlib.contextmanager
+def _waiting(directory: Path, owner: str, want: int, total: int, kind: str):
+    """Publish a locked inode. A killed waiter loses its place by closing the fd."""
+    fd, tmp = tempfile.mkstemp(dir=directory, prefix=".enter-")
+    path = Path(tmp)
+    try:
+        fcntl.flock(fd, fcntl.LOCK_EX)
+        ticket = _Request(int(time.monotonic() * 1_000_000), os.urandom(8).hex(), os.getpid(), owner, want, total, kind)
+        name = "wait-v1-" + "-".join(map(str, dataclasses.astuple(ticket)))
+        path = path.rename(directory / name)
+        yield ticket
+    finally:
+        try:
+            path.unlink(missing_ok=True)
+        finally:
+            os.close(fd)
+
+
+def _pending(directory: Path, *, prune: bool = False) -> list[_Request]:
+    waiting = []
+    with os.scandir(directory) as entries:
+        for entry in entries:
+            match = _TICKET.fullmatch(entry.name)
+            if not match or not entry.is_file(follow_symlinks=False):
+                continue
+            try:
+                fd = os.open(entry.path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+            except FileNotFoundError:
+                continue
+            try:
+                # Only the queue owner removes abandoned tickets. A concurrent
+                # probe on a dead ticket can delay pruning by one poll.
+                if _try_lock(fd):
+                    if prune:
+                        Path(entry.path).unlink(missing_ok=True)
+                    continue
+                start, nonce, pid, owner, want, total, kind = match.groups()
+                waiting.append(_Request(int(start), nonce, int(pid), owner, int(want), int(total), kind))
+            finally:
+                os.close(fd)
+    return sorted(waiting)
+
+
+def _next(waiting: list[_Request], occupied: collections.Counter, state: dict) -> _Request:
+    """Allow one turn for a neighbour and one bounded check per head, never across an exclusive."""
+    first = waiting[0]
+    if first.kind in ("exclusive", "short"):
+        return first
+    protected = first.nonce == state.get("protected")
+    other = None
+    for task in waiting[1:]:
+        if task.kind == "exclusive":
+            break
+        if task.kind == "short":
+            if task.total == first.total and first.nonce != state.get("short_for"):
+                return task
+            continue
+        if protected or task.owner == first.owner or other is not None:
+            continue
+        if occupied[task.owner] < occupied[first.owner] or (
+                state.get("last") == first.owner and occupied[task.owner] == occupied[first.owner]):
+            other = task
+    return other or first
+
+
+def _cpu_ticks() -> tuple[int, int] | None:
+    try:
+        with open("/proc/stat", "rb") as stream:
+            values = list(map(int, stream.readline().split()[1:9]))
+        return sum(values), values[7]
+    except (OSError, ValueError, IndexError):
+        return None
+
+
+def _steal(samples: list, now: float) -> float:
+    """Require two consecutive intervals under pressure, ignoring stale or reset counters."""
+    if len(samples) != 3 or not 0 <= now - samples[-1][0] <= SAMPLE_EXPIRY_S:
+        return 0.0
+    rates = []
+    for (t, total, lost), (u, end, stolen) in zip(samples, samples[1:]):
+        if not (SAMPLE_INTERVAL_S <= u - t <= SAMPLE_EXPIRY_S and end > total
+                and 0 <= stolen - lost <= end - total):
+            return 0.0
+        rates.append((stolen - lost) / (end - total))
+    return min(rates)
+
+
+def _state(fd: int) -> dict:
+    try:
+        data = json.loads(os.pread(fd, 1024, 0) or b"{}")
+        samples = data.get("samples", [])
+        if isinstance(samples, list) and len(samples) <= 3 and all(
+                isinstance(s, list) and len(s) == 3 and
+                all(type(n) in (float, int) and 0 <= n < 2**80 for n in s) for s in samples):
+            return data
+    except (ValueError, AttributeError, OSError):
+        pass
+    return {}
+
+
+def _save(fd: int, state: dict) -> None:
+    # These are advisory hints. Actual capacity is determined only by live locks.
+    try:
+        raw = json.dumps(state, separators=(",", ":")).encode()
+        if os.pwrite(fd, raw, 0) == len(raw):
+            os.ftruncate(fd, len(raw))
+    except OSError:
+        pass
+
+
+def _pressure(fd: int, state: dict, now: float) -> float:
+    """One sample per interval under the queue lock, with no background process."""
+    samples = state.get("samples", [])
+    if samples and not 0 <= now - samples[-1][0] <= SAMPLE_EXPIRY_S:
+        samples = []
+    if not samples or now - samples[-1][0] >= SAMPLE_INTERVAL_S:
+        ticks = _cpu_ticks()
+        samples = [*samples[-2:], [now, *ticks]] if ticks else []
+        state["samples"] = samples
+        _save(fd, state)
+    return _steal(samples, now)
+
+
+def _budget(limits: Limits, steal: float) -> tuple[int, int]:
+    if not limits.auto_cpus or steal < STEAL_THRESHOLD:
+        return limits.total, limits.per_run
+    # Leave an explicit reservation intact. For auto scale both fractions
+    # together, with a floor at half of the CPU count visible to this process.
+    cpus = max(1, int(limits.auto_cpus * (1 - min(steal, 0.5))))
+    total = max(1, min(limits.total, 2 * cpus // 3))
+    share = max(1, min(limits.per_run, cpus // 3)) if limits.auto_share else limits.per_run
+    return total, min(share, total)
 
 
 @dataclass
@@ -422,7 +609,7 @@ def pool_workers(want: int):
         yield 1
         return
     limits = configured()
-    with acquire(want, limits=limits) as holder:
+    with acquire(want, limits=limits, adaptive=True) as holder:
         # A scrubbed subprocess may still have an ancestor sharing its reservation.
         yield holder.count if holder.source == ACQUIRED else 1
 
@@ -515,13 +702,101 @@ class _Wait:
         time.sleep(self.poll_s)
 
 
+def _take(directory: Path, total: int, count: int) -> list[tuple[str, int]]:
+    """Reserve a whole grant. Never wait with a partial allocation."""
+    taken = []
+    try:
+        for i in range(total):
+            name = f"{SLOT_PREFIX}{i}"
+            fd = _open_lock_file(directory / name)
+            try:
+                if _try_lock(fd):
+                    taken.append((name, fd))
+                    fd = None
+            finally:
+                if fd is not None:
+                    os.close(fd)
+            if len(taken) == count:
+                result, taken = taken, []
+                return result
+        return []
+    finally:
+        for _, fd in taken:
+            os.close(fd)
+
+
+def _grant(ticket: _Request, limits: Limits, busy: int, loss: float, waited: float,
+           contended: bool = False) -> tuple[int, bool]:
+    """Return a possible grant and whether an older short client can borrow one slot."""
+    total, per_run = _budget(limits, loss)
+    if ticket.kind == "exclusive":
+        total = limits.total
+    want = min(ticket.want, per_run) if ticket.kind == "auto" else ticket.want
+    # A fixed request can still run by itself if the effective budget shrank.
+    free = max(total, want) - busy
+    if free >= want:
+        # Leave one worker immediately available to a short check under
+        # cross-session contention. With no backlog the whole pool is usable.
+        if (contended and busy and ticket.kind == "auto" and limits.auto_cpus and limits.auto_share
+                and free == want and want >= 3):
+            return want - 1, False
+        return want, False
+    if ticket.kind == "auto" and want >= 4:
+        if ((free == want - 1 and waited >= AUTO_REDUCE_AFTER_S)
+                or (free == want - 2 and waited >= AUTO_REDUCE_TWO_AFTER_S)):
+            return free, False
+    offer = free == 1 and want >= 3 and ticket.kind != "exclusive" and total == limits.total
+    return 0, offer
+
+
+def _dispatch(directory: Path, queue_fd: int, limits: Limits, ticket: _Request,
+              wait: _Wait, lease: int | None) -> list[tuple[str, int]]:
+    """One scheduler polls capacity. Others sleep until the selected owner changes."""
+    locked = False
+    while True:
+        if not locked:
+            if not _try_lock(queue_fd):
+                # Only older queue owners without a ticket need the window protocol.
+                if ticket.kind == "short" and len(_pending(directory)) == 1:
+                    borrowed = _borrow_last(directory, limits.total, lease)
+                    if borrowed:
+                        return [borrowed]
+                wait.tick()
+                continue
+            locked = True
+            state = _state(queue_fd)
+        waiting = _pending(directory, prune=True)
+        if ticket not in waiting:
+            raise OSError("test slot queue ticket disappeared")
+        occupied = _occupied(directory)
+        now = time.monotonic()
+        loss = _pressure(queue_fd, state, now) if limits.auto_cpus else 0.0
+        if _next(waiting, occupied, state) != ticket:
+            fcntl.flock(queue_fd, fcntl.LOCK_UN)
+            locked = False
+            wait.tick()
+            continue
+        contended = any(t.owner != ticket.owner and t.kind != "exclusive" for t in waiting)
+        count, offer = _grant(ticket, limits, sum(occupied.values()), loss, now - wait.started, contended)
+        if count:
+            taken = _take(directory, limits.total, count)
+            if taken:
+                skipped = waiting[0].nonce if ticket != waiting[0] else None
+                state.update(last=ticket.owner, protected=skipped,
+                             short_for=skipped if ticket.kind == "short" else None)
+                _save(queue_fd, state)
+                return taken
+        with _offer_last(directory, limits.total) if offer else contextlib.nullcontext():
+            wait.tick()
+
+
 def acquire(want: int, *, limits: Limits | None = None, poll_s: float = POLL_S,
             on_wait=None, report_s: float = WAIT_REPORT_S, clock=time.time,
             exclusive: bool = False, adaptive: bool = False, _short_lease: int | None = None) -> Holder:
     """Hold ``min(want, per_run, total)`` slots, waiting in the queue until they are free.
 
-    An automatic runner that can use the actual grant may opt in to starting
-    one or two slots short after a sustained wait, with at least half its share.
+    An automatic runner can use a smaller grant under sustained CPU steal,
+    to leave a slot for a bounded check or after a prolonged wait.
     A process that already runs under slots (``inherited``) gets a holder of that count that
     holds nothing. ``on_wait`` is called with the current holders when the run starts to wait
     and every ``report_s`` after; past ``limits.max_wait_s`` it raises ``SlotWaitExpired``.
@@ -535,58 +810,26 @@ def acquire(want: int, *, limits: Limits | None = None, poll_s: float = POLL_S,
         return Holder(already, INHERITED, queued_at, queued_at)
     want = max(1, min(want, limits.total)) if exclusive else share(want, limits)
     directory = _private_dir(limits.directory)
-    queue_fd = _open_lock_file(directory / QUEUE_FILE)
-    fds: list[int] = []
-    names: list[str] = []
+    owner = owner_id()
+    kind = ("exclusive" if exclusive else "short" if _short_lease is not None and want == 1
+            else "auto" if adaptive else "normal")
     wait = _Wait(directory, limits.max_wait_s, poll_s, on_wait, report_s)
+    taken = []
+    queue_fd = _open_lock_file(directory / QUEUE_FILE)
     try:
-        while not _try_lock(queue_fd):
-            if _short_lease is not None and want == 1 and not exclusive:
-                borrowed = _borrow_last(directory, limits.total, _short_lease)
-                if borrowed:
-                    name, fd = borrowed
-                    names.append(name)
-                    fds.append(fd)
-                    break
-            wait.tick()
-        while not fds and (free := _available(directory, limits.total)) < want:
-            # Serial controllers can strand two or three slots. Probe once
-            # per poll and always prefer the largest grant that fits.
-            if adaptive and want >= 4:
-                waited = time.monotonic() - wait.started
-                if ((free == want - 1 and waited >= AUTO_REDUCE_AFTER_S)
-                        or (free == want - 2 and waited >= AUTO_REDUCE_TWO_AFTER_S)):
-                    want = free
-                    break
-            if free == 1 and want >= 3 and not exclusive:
-                with _offer_last(directory, limits.total):
-                    wait.tick()
-            else:
-                wait.tick()
-        while True:
-            for i in range(limits.total):
-                name = f"{SLOT_PREFIX}{i}"
-                if len(fds) == want or name in names:
-                    continue
-                fd = _open_lock_file(directory / name)
-                if _try_lock(fd):
-                    fds.append(fd)
-                    names.append(name)
-                else:
-                    os.close(fd)
-            if len(fds) == want:
-                break
-            wait.tick()
+        with _waiting(directory, owner, want, limits.total, kind) as ticket:
+            taken = _dispatch(directory, queue_fd, limits, ticket, wait, _short_lease)
+            for _, fd in taken:
+                os.ftruncate(fd, 0)
+                os.write(fd, f"{os.getpid()}\n{owner}\n".encode())
     except BaseException:
-        for fd in fds:
+        for _, fd in taken:
             os.close(fd)
         raise
     finally:
         os.close(queue_fd)
-    for fd in fds:
-        os.ftruncate(fd, 0)
-        os.write(fd, f"{os.getpid()}\n".encode())
-    holder = Holder(want, ACQUIRED, queued_at, clock(), tuple(names), fds)
+    holder = Holder(len(taken), ACQUIRED, queued_at, clock(),
+                    tuple(name for name, _ in taken), [fd for _, fd in taken])
     # Only a new reservation reports. A nested pytest may inherit the same
     # reservation from this module's run/pytest CLI or from an outer controller.
     report_slot_wait(holder.wait_s)
@@ -603,17 +846,56 @@ def describe_wait(want: int, limits: Limits, holders: list[tuple[str, int]],
 
 # ── CLI ───────────────────────────────────────────────────────────────────
 
+def _snapshot(directory: Path, limits: Limits) -> dict:
+    """Best-effort observation. Never create or rewrite pool files."""
+    now = time.monotonic()
+    waiting, loss = [], 0.0
+    try:
+        waiting = _pending(directory)
+        fd = os.open(directory / QUEUE_FILE, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+        try:
+            loss = _steal(_state(fd).get("samples", []), now)
+        finally:
+            os.close(fd)
+    except OSError:
+        pass
+    total, per_run = _budget(limits, loss)
+    return {"effective_total": total, "effective_per_run": per_run, "steal_pct": round(loss * 100, 2),
+            "waiting": [{"pid": t.pid, "owner": t.owner, "kind": t.kind, "slots": t.want,
+                         "wait_s": round(max(0.0, now - t.start_us / 1e6), 2)} for t in waiting]}
+
+
+def _holder_owner(path: Path) -> str:
+    try:
+        fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+        try:
+            owner = os.pread(fd, 96, 0).splitlines()[1].decode("ascii", "ignore")
+            return owner if re.fullmatch(r"[a-f0-9]{16}", owner) else ""
+        finally:
+            os.close(fd)
+    except (OSError, IndexError):
+        return ""
+
+
 def _cmd_held(args: argparse.Namespace) -> int:
     limits = configured()
     directory = Path(args.dir) if args.dir else limits.directory
     rows = held(directory)
+    snapshot = _snapshot(directory, limits)
     if args.json:
         print(json.dumps({"dir": str(directory), "total": limits.total, "per_run": limits.per_run, "held": len(rows),
-                          "holders": [{"slot": s, "pid": p} for s, p in rows]}))
+                          "holders": [{"slot": s, "pid": p, "owner": _holder_owner(directory / s)}
+                                      for s, p in rows], **snapshot}))
         return 0
     print(f"{len(rows)} of {limits.total} slots held in {directory}")
+    if snapshot["effective_total"] != limits.total:
+        print(f"  effective {snapshot['effective_total']} slots, {snapshot['effective_per_run']} per auto run"
+              f" (sustained CPU steal {snapshot['steal_pct']}%)")
     for slot, pid in rows:
         print(f"  {slot} pid {pid}")
+    for task in snapshot["waiting"]:
+        print(f"  waiting {task['wait_s']}s pid {task['pid']} owner {task['owner']} "
+              f"{task['kind']} {task['slots']} slots")
     return 0
 
 
@@ -654,8 +936,8 @@ def _run_dispatch(args: argparse.Namespace) -> int:
     limits = None
     if args.all or args.dir is not None or args.max_wait is not None:
         base = configured() if args.all else configured(Path(__file__).resolve().parents[2] / "config.md")
-        limits = Limits(base.total, base.per_run, Path(args.dir) if args.dir is not None else base.directory,
-                        args.max_wait if args.max_wait is not None else base.max_wait_s)
+        limits = dataclasses.replace(base, directory=Path(args.dir) if args.dir is not None else base.directory,
+                                     max_wait_s=args.max_wait if args.max_wait is not None else base.max_wait_s)
     if args.all:
         return _cmd_run(args, limits)
     return _launch(args.argv, args.slots, pytest=False, short_timeout_s=args.short_timeout_s, limits=limits)
@@ -672,8 +954,10 @@ def _launch(argv: list[str], requested: int | None, *, pytest: bool,
     sys.path.insert(0, str(scripts))
     limits = limits or configured(scripts.parent / "config.md")
     want = 1 if os.environ.get("PYTEST_XDIST_WORKER") else share(requested or limits.per_run, limits)
+    adaptive = requested is None
     if pytest:
         want = _pytest_request(argv, want)
+        adaptive = pytest_auto(argv, default=adaptive)
     with contextlib.ExitStack() as stack:
         lease = None
         if short_timeout_s is not None:
@@ -684,8 +968,9 @@ def _launch(argv: list[str], requested: int | None, *, pytest: bool,
             lease = _open_lock_file(_private_dir(limits.directory) / SHORT_LEASE)
             stack.callback(os.close, lease)
         try:
-            holder = stack.enter_context(acquire(want, limits=limits, _short_lease=lease, on_wait=lambda held: print(
-                describe_wait(want, limits, held), file=sys.stderr, flush=True)))
+            holder = stack.enter_context(acquire(
+                want, limits=limits, _short_lease=lease, adaptive=adaptive,
+                on_wait=lambda held: print(describe_wait(want, limits, held), file=sys.stderr, flush=True)))
         except SlotWaitExpired as expired:
             print(str(expired), file=sys.stderr)
             return 2
@@ -706,8 +991,10 @@ def _launch(argv: list[str], requested: int | None, *, pytest: bool,
         os.execvpe(argv[0], argv, env)
 
 
-def _pytest_request(argv: list[str], want: int) -> int:
+def _worker_options(argv):
     for i, flag in enumerate(argv):
+        if flag == "--":
+            break
         if flag in ("-n", "--numprocesses", "--maxprocesses"):
             value = argv[i + 1] if i + 1 < len(argv) else ""
         elif flag.startswith(("--maxprocesses=", "--numprocesses=")):
@@ -716,6 +1003,23 @@ def _pytest_request(argv: list[str], want: int) -> int:
             value = flag[2:]
         else:
             continue
+        yield flag.startswith("--maxprocesses"), value
+
+
+def pytest_auto(argv, *, default: bool) -> bool:
+    """xdist expands -n auto to an integer before pytest_configure."""
+    try:
+        opts = shlex.split(os.environ.get("PYTEST_ADDOPTS", ""))
+    except ValueError:
+        return False
+    for maximum, value in _worker_options([*opts, *argv]):
+        if not maximum:
+            default = value in ("auto", "logical")
+    return default
+
+
+def _pytest_request(argv: list[str], want: int) -> int:
+    for _, value in _worker_options(argv):
         if value.isascii() and value.isdigit():
             want = min(want, max(1, int(value)))
     return want

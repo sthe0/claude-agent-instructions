@@ -34,7 +34,7 @@ def limit(config, root: Path) -> None:
     auto = sys.modules.get("_xdist_auto")
     if auto is not None and Path(auto.__file__).resolve() != root / "scripts/tests/_xdist_auto.py":
         auto = None
-    if getattr(auto, "ADAPTIVE_SLOTS", False):
+    if getattr(auto, "FAIR_SLOTS", False):
         return
     from . import test_slots as slots
 
@@ -51,11 +51,16 @@ def limit(config, root: Path) -> None:
         requested = explicit
     if not isinstance(requested, int) or requested <= 1:
         return
-    limits = slots.limits_from_rows({}, os.environ)
+    # A previous adaptive hook would have used this checkout's own config,
+    # including a private directory or a smaller explicit share.
+    limits = (slots.configured(root / "config.md") if getattr(auto, "ADAPTIVE_SLOTS", False)
+              else slots.limits_from_rows({}, os.environ))
     cap = min(requested, config.getoption("maxprocesses", None) or requested)
     want = 1 if os.environ.get("PYTEST_XDIST_WORKER") else slots.share(cap, limits)
+    args = getattr(getattr(config, "invocation_params", None), "args", ())
+    adaptive = slots.pytest_auto(args, default=explicit is None)
     try:
-        holder = slots.acquire(want, limits=limits, adaptive=explicit is None, on_wait=lambda held: print(
+        holder = slots.acquire(want, limits=limits, adaptive=adaptive, on_wait=lambda held: print(
             slots.describe_wait(want, limits, held), file=sys.stderr, flush=True))
     except slots.SlotWaitExpired as exc:
         raise pytest.UsageError(str(exc)) from exc

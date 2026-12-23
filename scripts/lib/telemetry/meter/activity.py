@@ -51,6 +51,9 @@ def emit(kind, **fields):
     try:
         if not enabled():
             return
+        if kind in ("pytest", "suite"):
+            from lib.test_slots import owner_id
+            fields["slot_owner"] = owner_id()
         now = datetime.now(timezone.utc)
         path = directory() / ("activity-" + now.strftime("%Y%m%d") + ".jsonl")
         row = dict(id=uuid.uuid4().hex, kind=kind, ts_ms=time.time_ns() // 1_000_000, **fields)

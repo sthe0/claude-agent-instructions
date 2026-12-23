@@ -6,6 +6,7 @@ operation itself so an old controller can still check its pinned configuration.
 """
 from __future__ import annotations
 
+import dataclasses
 import functools
 import os
 import sys
@@ -30,8 +31,8 @@ def _adapt(module) -> None:
         if old.directory != budget.directory:
             return original(want, limits=old, **options)
         total = min(old.total, budget.total)
-        current = test_slots.Limits(total, min(old.per_run, budget.per_run, total),
-                                   old.directory, old.max_wait_s)
+        current = dataclasses.replace(budget, total=total, per_run=min(old.per_run, budget.per_run, total),
+                                      max_wait_s=old.max_wait_s)
         try:
             return test_slots.acquire(want, limits=current, **options)
         except test_slots.SlotWaitExpired as exc:

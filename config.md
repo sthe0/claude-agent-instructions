@@ -56,8 +56,8 @@ Keys and values for the coordination machinery; edit values here, refer to them 
 | `suite-gate-keep-max-mb` | `2048` | Size in MB the suite gate's kept store (baselines, failing runs' evidence, registered stores) is trimmed to after each run, least recently used first. |
 | `suite-gate-catalogue-max-age-h` | `24` | Hours a stored mutation-catalogue pass may be reused by the suite gate; an older pass runs again, and the retention sweep drops it first. |
 | `suite-gate-failure-evidence-runs` | `3` | Newest failing gate runs whose evidence (log, JUnit XML, failure list, core tree) is evicted last, oldest first, and only when nothing else is left and the store still exceeds `suite-gate-keep-max-mb`. |
-| `test-slots-total` | `auto` | Shared pytest-xdist worker slots. `auto` uses two thirds of available CPUs, rounded down with a minimum of one. A positive integer overrides the fraction up to the available CPUs. |
-| `test-slots-per-run` | `auto` | Worker slots per run, including explicit `-n`. `auto` uses one third of available CPUs, rounded down with a minimum of one. A positive integer overrides the fraction up to the shared limit. |
+| `test-slots-total` | `auto` | Shared pytest-xdist worker slots. `auto` uses two thirds of available CPUs after accounting for sustained CPU steal, rounded down with a minimum of one. A positive integer fixes the budget up to the available CPUs. |
+| `test-slots-per-run` | `auto` | Worker slots per run, including explicit `-n`. `auto` starts at one third of available CPUs, rounded down with a minimum of one. Automatic runs can receive fewer workers under contention. A positive integer overrides the fraction up to the shared limit. |
 | `test-slots-dir` | `/tmp/core-test-slots-<uid>` | Fixed per-user directory of the slot lock files; never derived from HOME or TMPDIR. |
 | `test-slots-max-wait-s` | `14400` | Longest a parallel test run waits in the slot queue; past it the run fails to start (the suite gate: UNAVAILABLE) naming the holders. |
 | `memory-leaf-max-bytes` | `74000` | Byte size above which `self-diagnose.py` flags a difficulty/v1 leaf `oversized-leaf`. |

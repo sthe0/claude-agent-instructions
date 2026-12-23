@@ -40,7 +40,8 @@ _MODE_FLAGS = (
 )
 
 _FANNED_OUT = "_xdist_auto_workers"
-ADAPTIVE_SLOTS = True  # the optional venv plugin can defer to this checkout
+ADAPTIVE_SLOTS = True  # older venv plugins can defer to this checkout
+FAIR_SLOTS = True
 
 
 def _is_dist_flag(arg: str) -> bool:
@@ -139,6 +140,7 @@ def _take_slots(config, want: int, *, adaptive: bool = False) -> int:
     from lib import test_slots
 
     limits = test_slots.configured()
+    adaptive = test_slots.pytest_auto(config.invocation_params.args, default=adaptive)
     try:
         holder = test_slots.acquire(
             want, limits=limits, adaptive=adaptive,
