@@ -8,11 +8,13 @@ binary. Every test here passes or fails on its own; the checks of the live recor
 import hashlib
 import json
 import os
+import pwd
 import re
 import shutil
 import stat
 import subprocess
 import sys
+import tempfile
 import threading
 import time
 import types
@@ -2335,4 +2337,147 @@ def test_a8_child_offered_derives_from_raw_records():
     ]
     assert c_a8.child_offered(second_call_not_offered) is False
 
+
+def run_behind_fake_box(tmp_path, script, args, *, bwrap_status=0, missing=None):
+    """Run ``script`` with a PATH that finds a ``bwrap`` which only records what it was asked to start, beside
+    ``rg`` and ``opencode`` stand-ins; ``missing`` names a stand-in to leave out, with no system directory on
+    PATH to supply it. Returns the finished process, the argument list of every ``bwrap`` call and the file
+    the ``opencode`` stand-in leaves when something launches it."""
+    fakes = Path(tempfile.mkdtemp(dir=tmp_path))
+    log, launched = fakes / "bwrap.log", fakes / "launched"
+    tools = {"bwrap": f'for a in "$@"; do echo "$a"; done >>"{log}"\necho --- >>"{log}"\nexit {bwrap_status}\n',
+             "rg": "exit 0\n",
+             "opencode": f': >"{launched}"\necho 0.0.0\n'}
+    for name, body in tools.items():
+        if name != missing:
+            (fakes / name).write_text("#!/bin/sh\n" + body, encoding="utf-8")
+            (fakes / name).chmod(0o755)
+    system = [] if missing else ["/usr/bin", "/bin"]
+    env = {"PATH": os.pathsep.join([str(fakes), *system]), "HOME": str(tmp_path / "home"),
+           "AGENT_OPENCODE_PROBE_STATE": str(tmp_path / "state"), "PYTHONDONTWRITEBYTECODE": "1"}
+    done = subprocess.run([sys.executable, str(script), *args], env=env, capture_output=True, text=True,
+                          timeout=120)
+    calls = [call.splitlines() for call in log.read_text().split("---\n") if call] if log.exists() else []
+    return done, calls, launched
+
+
+PROBE_SCRIPT = core.REPO_ROOT / "scripts" / "opencode-probe.py"
+
+
+def test_run_and_negative_enter_the_box_before_any_case(tmp_path):
+    for args in (["run", "--phase", "mechanisms"], ["negative", "--phase", "mechanisms", "--inert-deny"]):
+        done, calls, launched = run_behind_fake_box(tmp_path, PROBE_SCRIPT, args)
+        assert done.returncode == 0, done.stderr
+        assert calls and calls[-1][-len(args) - 2:] == [sys.executable, str(PROBE_SCRIPT), *args], calls
+        assert not launched.exists()
+        assert list((tmp_path / "state" / "runs").iterdir()) == []
+
+    done, calls, _ = run_behind_fake_box(tmp_path, PROBE_SCRIPT, ["check-record", "--phase", "mechanisms"])
+    assert calls == [] and done.returncode == 1, done.stderr
+
+
+def test_box_refuses_without_bwrap(tmp_path):
+    args = ["run", "--phase", "mechanisms"]
+    for missing in ("bwrap", "rg", "opencode"):
+        done, calls, launched = run_behind_fake_box(tmp_path, PROBE_SCRIPT, args, missing=missing)
+        assert done.returncode == 2, (missing, done.stdout, done.stderr)
+        assert "opencode live: binary" in done.stderr and missing in done.stderr, (missing, done.stderr)
+        assert calls == [] and not launched.exists(), missing
+
+    done, calls, launched = run_behind_fake_box(tmp_path, PROBE_SCRIPT, args, bwrap_status=1)
+    assert done.returncode == 2 and "the sandbox does not start" in done.stderr, (done.stdout, done.stderr)
+    assert len(calls) == 1 and not launched.exists(), calls
+
+
+INSIDE_THE_BOX = r"""
+import json, os, shutil, subprocess, sys
+from pathlib import Path
+
+spec = json.loads(Path(sys.argv[1]).read_text())
+
+
+def can_write(path):
+    try:
+        Path(path).write_text("inside\n")
+        return True
+    except OSError:
+        return False
+
+
+cmdlines = []
+for entry in Path("/proc").iterdir():
+    if entry.name.isdigit():
+        try:
+            cmdlines.append((entry / "cmdline").read_bytes().decode(errors="replace"))
+        except OSError:
+            pass
+print(json.dumps({
+    "marker": Path(spec["marker"]).exists(),
+    "home_entries": os.listdir(spec["real_home"]) if os.path.isdir(spec["real_home"]) else [],
+    "beside_runs": Path(spec["beside_runs"]).exists(),
+    "var_tmp": Path(spec["var_tmp"]).exists(),
+    "wrote_runs": can_write(spec["runs_file"]),
+    "wrote_checkout": can_write(spec["checkout_file"]),
+    "interfaces": [line.split(":")[0].strip() for line in Path("/proc/net/dev").read_text().splitlines()[2:]],
+    "planted": os.environ.get(spec["variable"]),
+    "caller_visible": any(spec["token"] in cmdline for cmdline in cmdlines),
+    "home": os.environ["HOME"],
+    "home_is_dir": os.path.isdir(os.environ["HOME"]),
+    "tools": {name: shutil.which(name) for name in ("opencode", "rg")},
+    "git": subprocess.run(["git", "-C", spec["checkout"], "rev-parse", "HEAD"], capture_output=True).returncode,
+}))
+"""
+
+
+def test_box_hides_home_and_keeps_only_declared_writes(tmp_path, monkeypatch):
+    try:
+        isolated.box_executables()
+    except isolated.BoxUnavailable as exc:
+        pytest.skip(str(exc))
+    state = tmp_path / "state"
+    monkeypatch.setenv("AGENT_OPENCODE_PROBE_STATE", str(state))
+    monkeypatch.setenv("AGENT_BOX_PLANTED", "planted")
+    (state / "runs").mkdir(parents=True)
+    (state / "beside-runs.txt").write_text("outside\n", encoding="utf-8")
+    real_home = Path(pwd.getpwuid(os.getuid()).pw_dir)
+    common = subprocess.run(["git", "-C", str(core.REPO_ROOT), "rev-parse", "--path-format=absolute",
+                             "--git-common-dir"], capture_output=True, text=True, check=True).stdout.strip()
+    mounted = [core.REPO_ROOT, Path(common).parent, Path(sys.prefix), Path(sys.base_prefix), state]
+    leading_to_a_mount = {path.relative_to(real_home).parts[0] for path in mounted
+                          if path.is_relative_to(real_home)}
+    checkout_file = core.REPO_ROOT / "box-write-probe.txt"
+    token = f"box-caller-{os.getpid()}"
+    caller = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(120)", token])
+    handle, var_tmp = tempfile.mkstemp(prefix="box-outside-", dir="/var/tmp")
+    os.close(handle)
+    try:
+        spec = {"marker": str(isolated.BOX_MARKER), "real_home": str(real_home),
+                "beside_runs": str(state / "beside-runs.txt"), "var_tmp": var_tmp,
+                "runs_file": str(state / "runs" / "from-box.txt"), "checkout_file": str(checkout_file),
+                "checkout": str(core.REPO_ROOT), "variable": "AGENT_BOX_PLANTED", "token": token}
+        (state / "runs" / "inside.json").write_text(json.dumps(spec), encoding="utf-8")
+        (state / "runs" / "inside.py").write_text(INSIDE_THE_BOX, encoding="utf-8")
+        argv, env = isolated.box_command([sys.executable, str(state / "runs" / "inside.py"),
+                                          str(state / "runs" / "inside.json")])
+        done = subprocess.run(argv, env=env, capture_output=True, text=True, timeout=120)
+        assert done.returncode == 0, done.stderr
+        seen = json.loads(done.stdout)
+
+        assert seen["marker"] and not isolated.BOX_MARKER.exists()
+        assert set(seen["home_entries"]) <= leading_to_a_mount, seen["home_entries"]
+        assert not seen["beside_runs"]
+        assert not seen["var_tmp"]
+        assert seen["wrote_runs"] and (state / "runs" / "from-box.txt").read_text() == "inside\n"
+        assert not seen["wrote_checkout"] and not checkout_file.exists()
+        assert seen["interfaces"] == ["lo"]
+        assert seen["planted"] is None
+        assert not seen["caller_visible"]
+        assert seen["home"] != str(real_home) and seen["home_is_dir"]
+        assert seen["tools"] == {name: f"{isolated.BOX_BIN}/{name}" for name in ("opencode", "rg")}
+        assert seen["git"] == 0
+    finally:
+        caller.kill()
+        caller.wait()
+        Path(var_tmp).unlink()
+        checkout_file.unlink(missing_ok=True)
 

@@ -22,6 +22,7 @@ import pytest
 
 from agentctl import answer_ledger, norm_handoff
 from opencode_probe import core, isolated, record, subject_only
+from test_opencode_probe import run_behind_fake_box
 
 SCRIPTS = Path(__file__).resolve().parents[1]
 REPO = SCRIPTS.parent
@@ -266,6 +267,22 @@ def test_paths_resolved_before_isolation(tmp_path, monkeypatch):
     assert drive.index("userconfig.digest_tree(real.home)") < drive.index("isolated.make_root(")
     main = source[source.index("def main("):]
     assert main.index("resolve_real_paths()") < main.index("args.func(args, real)")
+
+
+def test_run_and_negative_enter_the_box_before_resolving_paths(tmp_path):
+    script = SCRIPTS / "opencode-e2e.py"
+    for args in (["run", "--require-live"], ["negative", "--inert-deny", "root"]):
+        done, calls, launched = run_behind_fake_box(tmp_path, script, args)
+        assert done.returncode == 0, done.stderr
+        assert calls and calls[-1][-len(args) - 2:] == [sys.executable, str(script), *args], calls
+        assert not launched.exists()
+        assert list((tmp_path / "state" / "e2e").iterdir()) == []
+
+    done, calls, _ = run_behind_fake_box(tmp_path, script, ["check-record", "--require-pass"])
+    assert calls == [] and done.returncode == 1, done.stderr
+    source = script.read_text(encoding="utf-8")
+    entry = source[source.index('if __name__ == "__main__":'):]
+    assert entry.index("isolated.enter_box(sys.argv)") < entry.index("main()")
 
 
 def ledger_row(**fields):

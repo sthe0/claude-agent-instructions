@@ -1,4 +1,10 @@
-"""The isolated-run rule: every OpenCode run's environment lives under one fresh root R.
+"""The isolation rules of the live commands: a sandbox around the whole command, and inside it one
+fresh root R for every OpenCode run's environment.
+
+``enter_box`` restarts a ``run`` or ``negative`` command inside ``bwrap``, where the system is
+read-only, the user's directories are empty, only the state subdirectories of
+``WRITABLE_STATE_DIRS`` reach outside, there is no network and the environment is built from
+scratch. ``docs/operations/opencode-probe.md`` states what that does and does not prove.
 
 R is created directly under ``<state>/runs/`` with a ``probe-run`` marker; a runs/ entry
 without ``record.json`` is no record, so ``check-record`` never reads R. HOME, the agent
@@ -31,8 +37,92 @@ CREATED_ROOTS: list[Path] = []
 KEPT_FROM_CALLER = ("PATH", "LANG", "LC_ALL", "TERM", "TMPDIR", "AGENT_OPENCODE_PROBE_STATE")
 
 
+BOXED_COMMANDS = ("run", "negative")
+# Only the box can put a file directly in the root-owned /run, so it says "already inside".
+BOX_MARKER = Path("/run/opencode-probe-box")
+BOX_BIN = "/run/opencode-probe/bin"
+BOX_HOME = "/run/opencode-probe/home"
+HIDDEN_DIRS = ("/home", "/tmp", "/run", "/var/tmp")
+WRITABLE_STATE_DIRS = ("runs", "negative", "e2e")
+LOCALE_KEYS = ("LANG", "LC_ALL", "TERM")
+
+
+class BoxUnavailable(Exception):
+    """The sandbox cannot be built or started; nothing runs outside it instead."""
+
+
 class ScratchNotInEffect(Exception):
     """The isolated environment did not take effect; the case is ``unobserved``."""
+
+
+def box_executables() -> dict[str, str]:
+    """The real files of ``bwrap``, ``rg`` and ``opencode`` (``AGENT_OPENCODE_BIN`` or PATH)."""
+    spelled = {"bwrap": "bwrap", "rg": "rg", "opencode": os.environ.get("AGENT_OPENCODE_BIN") or "opencode"}
+    found = {}
+    for name, command in spelled.items():
+        path = shutil.which(command)
+        if path is None:
+            raise BoxUnavailable(f"opencode live: binary {command} ({name}) is not an executable file")
+        found[name] = os.path.realpath(path)
+    return found
+
+
+def _checkouts() -> list[str]:
+    """The checkout running the command and the one holding its Git common directory."""
+    repo = str(core.REPO_ROOT)
+    done = subprocess.run(["git", "-C", repo, "rev-parse", "--path-format=absolute", "--git-common-dir"],
+                          capture_output=True, text=True)
+    if done.returncode != 0:
+        return [repo]
+    common = Path(done.stdout.strip())
+    return [repo, str(common.parent if common.name == ".git" else common)]
+
+
+def box_command(command: list[str]) -> tuple[list[str], dict[str, str]]:
+    """The argv and environment that run ``command`` inside the box, under ``scripts/cap-run.sh``."""
+    tools = box_executables()
+    state = core.state_dir().resolve()
+    writable = [state / name for name in WRITABLE_STATE_DIRS]
+    for path in writable:
+        path.mkdir(parents=True, exist_ok=True)
+    argv = [str(core.REPO_ROOT / "scripts" / "cap-run.sh"), "--", tools["bwrap"],
+            "--die-with-parent", "--unshare-net", "--unshare-pid", "--unshare-ipc",
+            "--ro-bind", "/", "/", "--proc", "/proc", "--dev", "/dev"]
+    # bwrap applies mounts in order: the empty directories must precede what is mounted back into them.
+    for hidden in HIDDEN_DIRS:
+        argv += ["--tmpfs", os.path.realpath(hidden)]
+    for path in [*_checkouts(), sys.prefix, sys.base_prefix]:
+        argv += ["--ro-bind", path, path]
+    for name in ("opencode", "rg"):
+        argv += ["--ro-bind", tools[name], f"{BOX_BIN}/{name}"]
+    for path in writable:
+        argv += ["--bind", str(path), str(path)]
+    argv += ["--ro-bind", "/dev/null", str(BOX_MARKER), "--dir", BOX_HOME,
+             "--chdir", str(core.REPO_ROOT), "--", *command]
+    env = {key: os.environ[key] for key in LOCALE_KEYS if key in os.environ}
+    env.update({"PATH": os.pathsep.join([BOX_BIN, f"{sys.prefix}/bin", "/usr/local/bin", "/usr/bin", "/bin"]),
+                "HOME": BOX_HOME, "TMPDIR": "/tmp", "PYTHONDONTWRITEBYTECODE": "1",
+                "AGENT_OPENCODE_BIN": f"{BOX_BIN}/opencode", "AGENT_OPENCODE_PROBE_STATE": str(state)})
+    return argv, env
+
+
+def enter_box(argv: list[str]) -> int | None:
+    """Replace this process (``argv`` is its ``sys.argv``) with the same command inside the box when
+    it names a boxed command and is outside. Returns None when there is nothing to box, and the exit
+    code 2, with the reason on stderr, when the box cannot start."""
+    if len(argv) < 2 or argv[1] not in BOXED_COMMANDS or BOX_MARKER.exists():
+        return None
+    command = [sys.executable, os.path.realpath(argv[0]), *argv[1:]]
+    try:
+        boxed, env = box_command(command)
+        trial = subprocess.run([*boxed[:-len(command)], "/bin/true"], env=env, capture_output=True, text=True)
+        if trial.returncode != 0:
+            raise BoxUnavailable(f"the sandbox does not start (exit {trial.returncode}): "
+                                 f"{trial.stderr.strip()[-300:]}")
+        os.execve(boxed[0], boxed, env)
+    except (BoxUnavailable, OSError) as exc:
+        print(f"opencode box: {exc}", file=sys.stderr)
+        return 2
 
 
 def make_root(state: Path | None = None) -> Path:

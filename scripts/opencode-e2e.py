@@ -1626,4 +1626,4 @@ def main(argv=None) -> int:
 
 
 if __name__ == "__main__":
-    sys.exit(main())
+    sys.exit(isolated.enter_box(sys.argv) or main())
