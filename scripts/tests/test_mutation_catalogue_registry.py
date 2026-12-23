@@ -117,6 +117,7 @@ EXEMPT = {
     "time_profile_mutants.py": "a mutant list read by its test, not a catalogue module with a control",
     "test_claude_recover_mutants.py": "an in-suite test file",
     "test_close_child_mutants.py": "an in-suite test file",
+    "test_final_check_suite_record_mutants.py": "an in-suite test file",
     "test_shell_tokens_mutations.py": "an in-suite test file",
     "test_text_rule_judge_mutations.py": "an in-suite test file",
     "test_time_profile_mutants.py": "an in-suite test file",
