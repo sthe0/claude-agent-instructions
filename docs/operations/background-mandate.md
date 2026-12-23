@@ -131,7 +131,9 @@ if [ -r "$HOME/claude-agent-instructions/scripts/mandate_cycle/ssh-greeting.sh" 
 fi
 ```
 
-This prints a compact list once per interactive SSH login. It skips nested tmux and screen shells, noninteractive commands and redirected output. GitHub has two seconds to answer. A failed query shows a retry hint and leaves the shell available. Run `nightly-prs` to refresh with a longer timeout. Remove the profile block to disable the greeting.
+The SSH greeting (`nightly-prs --motd`) shows up to five open nightly PRs, newest first by creation time, and the total open count. Run `nightly-prs` without arguments for the full list, oldest first. `nightly-prs --json` also returns every open nightly PR.
+
+The greeting runs once per interactive SSH login. It skips nested tmux and screen shells, noninteractive commands and redirected output. GitHub has two seconds to answer. A failed query shows a retry hint and leaves the shell available. Remove the profile block to disable the greeting.
 
 ## Dry run
 

@@ -121,6 +121,35 @@ def test_greeting_is_bounded_and_compact(monkeypatch, capsys):
     assert calls[0][1]["timeout"] <= 2
 
 
+def test_greeting_limits_only_the_display_after_filtering_all_pages(monkeypatch, capsys):
+    newest = pull(10, 1, created_at="2026-08-15T12:00:00Z")
+    mock_api(monkeypatch,
+             [pull(40, 4), pull(60, 6), pull(90, 9, fork=True), pull(30, 3)],
+             [pull(20, 2), pull(50, 5), pull(70, 7), newest, pull(80, 8, state="CLOSED"), newest])
+
+    def listed(args):
+        assert prs.main(args) == 0
+        text = capsys.readouterr().out
+        return text, [int(line.split()[0][1:]) for line in text.splitlines() if line.startswith("#")]
+
+    header, numbers = listed(["--motd"])
+    assert numbers == [10, 70, 60, 50, 40]
+    assert "5 of 7" in header and "nightly-prs" in header and header.count("/pull/") == 5
+    expected = [10, 20, 30, 40, 50, 60, 70]
+    full, numbers = listed([])
+    assert numbers == expected and full.count("/pull/") == len(expected)
+    assert prs.main(["--json"]) == 0
+    assert [row["number"] for row in json.loads(capsys.readouterr().out)] == expected
+
+
+@pytest.mark.parametrize("count", [0, 3, 5])
+def test_greeting_shows_every_pr_when_the_queue_fits(monkeypatch, capsys, count):
+    mock_api(monkeypatch, [pull(n, n) for n in range(1, count + 1)])
+    assert prs.main(["--motd"]) == 0
+    text = capsys.readouterr().out
+    assert text.count("/pull/") == count and f"({count})" in text
+
+
 @pytest.mark.parametrize(("interactive", "tty", "env", "show"), [
     (True, True, {}, True),
     (True, True, {"SSH_CONNECTION": ""}, False),

@@ -15,6 +15,7 @@ import textwrap
 
 
 ROOT = Path(__file__).resolve().parents[2]
+MOTD_LIMIT = 5
 BRANCH_PREFIX = "mandate/"
 BRANCH = re.compile(re.escape(BRANCH_PREFIX) + r"([1-9][0-9]*)-[0-9]{8}")
 QUERY = """query($owner: String!, $repo: String!, $endCursor: String) {
@@ -65,7 +66,11 @@ def open_prs(repo: Path, *, timeout: int) -> list[dict]:
 
 
 def render(rows: list[dict], *, motd: bool) -> str:
-    lines = [f"Open nightly PRs ({len(rows)})" + ("    Refresh with nightly-prs" if motd else "")]
+    total = len(rows)
+    if motd:
+        rows = sorted(rows, key=lambda row: (row["created_at"], row["number"]), reverse=True)[:MOTD_LIMIT]
+    count = f"latest {len(rows)} of {total}" if len(rows) < total else str(total)
+    lines = [f"Open nightly PRs ({count})" + ("    Run nightly-prs for the full list" if motd else "")]
     width = shutil.get_terminal_size().columns
     for row in rows:
         issue = row["issue"]
@@ -97,7 +102,8 @@ def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     mode = parser.add_mutually_exclusive_group()
     mode.add_argument("--json", action="store_true", help="print a JSON array")
-    mode.add_argument("--motd", action="store_true", help="short SSH greeting with a two-second GitHub timeout")
+    mode.add_argument("--motd", action="store_true",
+                      help=f"show the {MOTD_LIMIT} newest open PRs with a two-second GitHub timeout")
     args = parser.parse_args(argv)
     return show(ROOT, args.json, motd=args.motd)
 
