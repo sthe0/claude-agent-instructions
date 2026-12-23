@@ -692,7 +692,8 @@ REGISTRY_INTRO = (
     "the spawners excluded); the other columns are `host_llm.SINGLE_CALL_SITES`. `denying` is computed\n"
     "from `consumer`: a hook consumer by the event of its `integrations/opencode/parity.toml` row, an\n"
     "engine consumer always, an advisory or diagnostic one never. Under OpenCode a denying site that\n"
-    "cannot launch refuses and writes a `refused` ledger row; an exempt site is skipped with its reason."
+    "cannot launch refuses and writes a `refused` ledger row. An exempt site is a hand-run one with a\n"
+    "single host, named in its reason; a Claude-only one is skipped under OpenCode."
 )
 REGISTRY_HEADER = (
     "| site | denying | consumer | legacy_host | exempt | timeout |\n"

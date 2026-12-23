@@ -19,7 +19,6 @@ The integration directory is `opencode_events.integration_dir()`. The shim count
 """
 from __future__ import annotations
 
-import fnmatch
 import json
 import os
 import re
@@ -489,67 +488,9 @@ def child_config(kind: str, plan: PermissionPlan, shim_directory: Path) -> dict:
     return body
 
 
-def evaluate_permission(entries: Sequence[Mapping], action: str, path: str, workdir: str) -> str:
-    """OpenCode 2.3.2's own verdict on ``action`` at an absolute ``path``, from a list of ``{action, resource,
-    effect}`` permission entries (``permission_config``'s shape): the last matching entry wins, ``*`` in a
-    resource matches any string (``/`` included), a path inside ``workdir`` is matched relative to it (as
-    ``child_config``'s entries carry both forms), and a path outside it must first be allowed as an
-    ``external_directory`` of its own directory. No match at all denies. The single evaluator the gated editor
-    uses for a child's write scope (E6) and the permission tests exercise, not a copy."""
-    def verdict(act: str, resource: str) -> str:
-        found = "deny"
-        for entry in entries:
-            if entry.get("action") in (act, "*") and fnmatch.fnmatchcase(resource, str(entry.get("resource", ""))):
-                found = entry.get("effect", "deny")
-        return found
-
-    if path == workdir or path.startswith(workdir + "/"):
-        return verdict(action, path[len(workdir) + 1:] or ".")
-    if verdict("external_directory", path.rsplit("/", 1)[0] + "/*") != "allow":
-        return "deny"
-    return verdict(action, path)
-
-
-def is_root_launch(environ: Mapping[str, str]) -> bool:
-    """Whether ``environ`` is a real root launch's own environment: ``OPENCODE_CONFIG`` resolves to the one
-    fixed path a root launch always writes (``opencode_launch.launch_config_file``, keyed off the integration
-    directory ``environ`` itself implies — the same override-or-``agent_home()`` fallback ``protected_paths``
-    uses). A spawned child's own config sits at a different path under the same integration
-    (``spawn_layout``'s ``spawns/<id>/config.json``, never ``spawns/launch/config.json``), so it never
-    matches; neither does an environment with ``OPENCODE_CONFIG`` unset or pointing anywhere else. There is
-    no positive-evidence shortcut here — root is earned by matching the real launch path, not assumed from
-    absence (E6)."""
-    config_path = environ.get(oe.OPENCODE_CONFIG_ENV)
-    if not config_path:
-        return False
-    from . import opencode_launch  # deferred: opencode_launch imports this module
-
-    integration = environ.get(oe.INTEGRATION_ENV) or str(config_root.agent_home() / "opencode")
-    launch_path = opencode_launch.launch_config_file(Path(integration))
-    return os.path.realpath(config_path) == os.path.realpath(launch_path)
-
-
-def child_permission_entries(environ: Mapping[str, str]) -> list[dict] | None:
-    """The requesting child's own permission entries (``child_config``'s single ``agents`` block), from the
-    file ``OPENCODE_CONFIG`` names in ``environ``; None only for a real root launch (``is_root_launch``),
-    bounded by the rows only. Anything else — a missing or unreadable config, a malformed one, an agent with
-    no entries, ``OPENCODE_CONFIG`` unset entirely — is an empty list, which ``evaluate_permission`` denies
-    every path: there is no fallback confinement that reads absence of a record as root (E6)."""
-    if is_root_launch(environ):
-        return None
-    config_path = environ.get(oe.OPENCODE_CONFIG_ENV)
-    if not config_path:
-        return []
-    try:
-        config = json.loads(Path(config_path).read_text(encoding="utf-8"))
-    except (OSError, ValueError):
-        return []
-    agents = config.get("agents") if isinstance(config, dict) else None
-    if not isinstance(agents, dict) or not agents:
-        return []
-    block = next(iter(agents.values()))
-    entries = block.get("permissions") if isinstance(block, dict) else None
-    return entries if isinstance(entries, list) else []
+evaluate_permission = oe.evaluate_permission
+is_root_launch = oe.is_root_launch
+child_permission_entries = oe.child_permission_entries
 
 
 def extra_rows_text(rows: Sequence[Mapping]) -> str:

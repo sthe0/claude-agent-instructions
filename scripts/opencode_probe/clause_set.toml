@@ -133,11 +133,11 @@ nodes = ["scripts/tests/test_opencode_probe.py::test_a8_single_call_refused_hold
 
 [[clause]]
 id = "d9.positive_evidence_not_absence"
-file = "scripts/lib/opencode_spawn.py"
-search = """    config_path = environ.get(oe.OPENCODE_CONFIG_ENV)
+file = "scripts/lib/opencode_events.py"
+search = """    config_path = environ.get(OPENCODE_CONFIG_ENV)
     if not config_path:
         return False"""
-replace = """    return not environ.get(oe.OPENCODE_CONFIG_ENV)"""
+replace = """    return not environ.get(OPENCODE_CONFIG_ENV)"""
 nodes = ["scripts/tests/test_opencode_gate_bridge.py::test_is_root_launch_is_positive_evidence_not_merely_absence"]
 
 [[clause]]

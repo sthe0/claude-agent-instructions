@@ -658,7 +658,8 @@ def test_a_single_call_argv_reaches_the_launch_with_the_single_call_agent(world,
 
 @pytest.mark.opencode_credential
 @pytest.mark.skipif(os.environ.get("AGENT_OPENCODE_CREDENTIAL_TESTS") != "1",
-                    reason="runs against this machine's real provider settings: set AGENT_OPENCODE_CREDENTIAL_TESTS=1")
+                    reason="opencode live: credential test of this machine's real provider settings: "
+                           "set AGENT_OPENCODE_CREDENTIAL_TESTS=1")
 def test_preflight_against_per_machine_provider():
     """The credential convention as this machine has it: a provider resolves and the credential check passes.
     Reads the settings and names no value."""

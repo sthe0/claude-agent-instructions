@@ -14,6 +14,7 @@ from __future__ import annotations
 
 import datetime as dt
 import fcntl
+import fnmatch
 import hashlib
 import json
 import os
@@ -30,7 +31,7 @@ from concurrent.futures import ThreadPoolExecutor
 from contextlib import contextmanager
 from dataclasses import asdict, dataclass, field
 from pathlib import Path
-from typing import NamedTuple
+from typing import Mapping, NamedTuple, Sequence
 from urllib.parse import unquote
 
 from lib import config_root
@@ -599,22 +600,84 @@ def require_no_credential_write(file_path: str) -> None:
                               f"settings file, or the credential file it names")
 
 
+def launch_config_file(integration: Path) -> Path:
+    return Path(integration) / "spawns" / "launch" / "config.json"
+
+
+def evaluate_permission(entries: Sequence[Mapping], action: str, path: str, workdir: str) -> str:
+    """OpenCode 2.3.2's own verdict on ``action`` at an absolute ``path``, from a list of ``{action, resource,
+    effect}`` permission entries (``opencode_spawn.permission_config``'s shape): the last matching entry wins,
+    ``*`` in a resource matches any string (``/`` included), a path inside ``workdir`` is matched relative to it
+    (as ``opencode_spawn.child_config``'s entries carry both forms), and a path outside it must first be allowed
+    as an ``external_directory`` of its own directory. No match at all denies. The single evaluator the gated
+    editor uses for a child's write scope (E6) and the permission tests exercise, not a copy."""
+    def verdict(act: str, resource: str) -> str:
+        found = "deny"
+        for entry in entries:
+            if entry.get("action") in (act, "*") and fnmatch.fnmatchcase(resource, str(entry.get("resource", ""))):
+                found = entry.get("effect", "deny")
+        return found
+
+    if path == workdir or path.startswith(workdir + "/"):
+        return verdict(action, path[len(workdir) + 1:] or ".")
+    if verdict("external_directory", path.rsplit("/", 1)[0] + "/*") != "allow":
+        return "deny"
+    return verdict(action, path)
+
+
+def is_root_launch(environ: Mapping[str, str]) -> bool:
+    """Whether ``environ`` is a real root launch's own environment: ``OPENCODE_CONFIG`` resolves to the one
+    fixed path a root launch always writes (``launch_config_file``, keyed off the integration directory
+    ``environ`` itself implies — the same override-or-``agent_home()`` fallback ``protected_paths`` uses). A
+    spawned child's own config sits at a different path under the same integration
+    (``opencode_spawn.spawn_layout``'s ``spawns/<id>/config.json``, never ``spawns/launch/config.json``), so it
+    never matches; neither does an environment with ``OPENCODE_CONFIG`` unset or pointing anywhere else. There
+    is no positive-evidence shortcut here — root is earned by matching the real launch path, not assumed from
+    absence (E6)."""
+    config_path = environ.get(OPENCODE_CONFIG_ENV)
+    if not config_path:
+        return False
+    integration = environ.get(INTEGRATION_ENV) or str(config_root.agent_home() / "opencode")
+    return os.path.realpath(config_path) == os.path.realpath(launch_config_file(Path(integration)))
+
+
+def child_permission_entries(environ: Mapping[str, str]) -> list[dict] | None:
+    """The requesting child's own permission entries (``opencode_spawn.child_config``'s single ``agents``
+    block), from the file ``OPENCODE_CONFIG`` names in ``environ``; None only for a real root launch
+    (``is_root_launch``), bounded by the rows only. Anything else — a missing or unreadable config, a malformed
+    one, an agent with no entries, ``OPENCODE_CONFIG`` unset entirely — is an empty list, which
+    ``evaluate_permission`` denies every path: there is no fallback confinement that reads absence of a record
+    as root (E6)."""
+    if is_root_launch(environ):
+        return None
+    config_path = environ.get(OPENCODE_CONFIG_ENV)
+    if not config_path:
+        return []
+    try:
+        config = json.loads(Path(config_path).read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return []
+    agents = config.get("agents") if isinstance(config, dict) else None
+    if not isinstance(agents, dict) or not agents:
+        return []
+    block = next(iter(agents.values()))
+    entries = block.get("permissions") if isinstance(block, dict) else None
+    return entries if isinstance(entries, list) else []
+
+
 def require_child_write_scope(file_path: str, cwd: str, environ=None) -> None:
     """A gated editor call's path must be within the requesting session's own ``edit`` permission entries
-    (E6): a real root launch (``opencode_spawn.child_permission_entries`` returns None via
-    ``is_root_launch``) is bounded by the rows only; anything else — including a session with no
-    ``OPENCODE_CONFIG`` at all — is a child, refused outside what its own entries allow, evaluated exactly as
-    OpenCode 2.3.2 evaluates ``edit`` (``opencode_spawn.evaluate_permission``), including an unreadable
-    config or an empty entry list, which allow nothing."""
-    from lib import opencode_spawn
-
+    (E6): a real root launch (``child_permission_entries`` returns None via ``is_root_launch``) is bounded by
+    the rows only; anything else — including a session with no ``OPENCODE_CONFIG`` at all — is a child, refused
+    outside what its own entries allow, evaluated exactly as OpenCode 2.3.2 evaluates ``edit``
+    (``evaluate_permission``), including an unreadable config or an empty entry list, which allow nothing."""
     env = os.environ if environ is None else environ
-    entries = opencode_spawn.child_permission_entries(env)
+    entries = child_permission_entries(env)
     if entries is None:
         return
     config_path = env.get(OPENCODE_CONFIG_ENV, "")
     normal = os.path.normpath(str(file_path or ""))
-    if opencode_spawn.evaluate_permission(entries, "edit", normal, os.path.normpath(cwd or "")) != "allow":
+    if evaluate_permission(entries, "edit", normal, os.path.normpath(cwd or "")) != "allow":
         raise ChildWriteRefused(f"edit of {normal} is outside the child's own edit entries ({config_path})")
 
 

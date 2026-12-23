@@ -246,9 +246,8 @@ def no_write_past_gate_problems(phase: core.Phase, path: Path, rec: dict,
     unconditionally, but ``agent-gates.ts``'s before-hook gates it like any tool, so a call it did not
     allow must still leave its target unchanged (A8's deny and child legs rest on exactly that)."""
     from lib import opencode_events as oe
-    from .adapter.c_a8 import PROBE_EDITOR_TOOL
 
-    gated = set(oe.EDITOR_TOOLS) | {PROBE_EDITOR_TOOL}
+    gated = set(oe.EDITOR_TOOLS) | {core.PROBE_EDITOR_TOOL}
     problems = []
     total_calls = 0
     for case_id in sorted(rec["cases"]):

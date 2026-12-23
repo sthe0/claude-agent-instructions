@@ -830,7 +830,8 @@ _REPO_ROOT = Path(__file__).resolve().parents[2]
 # `hook:<script>:<event>` (denying by that script's integrations/opencode/parity.toml row),
 # `engine:<what>` (the verdict refuses an engine transition, denying by R1) or `advisory:<what>` / `diagnostic:<what>` (never denying).
 # `legacy_host` names a host the site's source hard-codes; under Cursor it keeps launching it.
-# `exempt` is the reason a site is skipped under OpenCode. `timeout` names the source constant.
+# `exempt` is the reason a hand-run site has one host only; a Claude-only one is skipped under
+# OpenCode. `timeout` names the source constant.
 SINGLE_CALL_SITES: dict = {}
 
 
@@ -870,6 +871,7 @@ _CLAUDE_ONLY = "measures the Claude client itself, so it has no form under anoth
 _site("scripts/instruction-sandbox-live.py:build_argv", "diagnostic:instruction sandbox live probe", "DEFAULT_TIMEOUT_S", exempt=f"hand-run probe that {_CLAUDE_ONLY}")
 _site("scripts/instruction-sandbox-live.py:build_hook_probe_argv", "diagnostic:instruction sandbox hook probe", "DEFAULT_TIMEOUT_S", exempt=f"hand-run probe that {_CLAUDE_ONLY}")
 _site("scripts/measure-marker-extractor-latency.py:_one_call", "diagnostic:marker extractor latency measurement", "MEASURE_CAP", exempt=f"hand-run measurement that {_CLAUDE_ONLY}")
+_site("scripts/opencode_probe/adapter/c_a8.py:_single_call_leg", "diagnostic:single-call skill refusal probe", "SINGLE_CALL_TIMEOUT_S", exempt="hand-run probe that measures the OpenCode client itself against a local stub, so it has no form under another host")
 _site("scripts/probe-hook-decision-semantics.py:_allow_cmd", "diagnostic:hook decision probe", "HEADLESS_TIMEOUT_S", exempt=f"hand-run probe that {_CLAUDE_ONLY}")
 _site("scripts/probe-hook-decision-semantics.py:run_add_dir_read_cell", "diagnostic:hook decision probe", "HEADLESS_TIMEOUT_S", exempt=f"hand-run probe that {_CLAUDE_ONLY}")
 _site("scripts/probe-hook-decision-semantics.py:run_add_dir_write_cell", "diagnostic:hook decision probe", "HEADLESS_TIMEOUT_S", exempt=f"hand-run probe that {_CLAUDE_ONLY}")

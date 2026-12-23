@@ -180,6 +180,10 @@ enumerator finds and says why each one is routed or exempt. A test
 | `scripts/lib/disk_report.py`:`sha256_file` | not a binding | Hashes the report tool's own files and naming tables to record them in the report; it binds no record to a plan version. |
 | `scripts/opencode_probe/record.py`:`file_sha256` | not a binding | Hashes a probe record file so the pin of a passing run can be checked against its bytes; it binds no record to a plan version. |
 | `scripts/opencode_probe/isolated.py`:`home_stand_in_digests` | not a binding | Hashes the files of the probe's stand-in home directory before and after a run to show the run left them unchanged; no plan is involved. |
+| `scripts/opencode_probe/stub.py`:`_file_sha256` | not a binding | Hashes the target file of the stub's scripted edit; no plan is involved. |
+| `scripts/opencode_probe/stub.py`:`StubState.script_editor_calls` | not a binding | Records the target file's hash before the scripted editor call; it compares nothing. |
+| `scripts/opencode_probe/stub.py`:`StubState.resolve_editor_calls` | not a binding | Records the target file's hash after the scripted editor call; it compares nothing. |
+| `scripts/opencode-e2e.py`:`compose_essence` | not a binding | Computes the digest of the drive's own throwaway plan for the presentation manifests; it compares nothing. |
 | `scripts/opencode_probe/mechanisms/c_p8.py`:`_digest` | not a binding | Hashes a file of the probe's own sandbox to show a mechanism left it untouched; no plan is involved. |
 | `scripts/opencode_probe/userconfig.py`:`digest_tree` | not a binding | Hashes the user's OpenCode config files to show the probe did not modify them; no plan is involved. |
 | `scripts/plan-review-topological.py`:`Driver.launch` | not a binding | Recomputes the root digest the reviewer attests: the sha256 of the index bytes. A positive control of the enumerator. |

@@ -55,10 +55,7 @@ def view_dir(integration: Path) -> Path:
     return Path(integration) / "config-dir"
 
 
-def launch_config_file(integration: Path) -> Path:
-    return Path(integration) / "spawns" / "launch" / "config.json"
-
-
+launch_config_file = oe.launch_config_file
 xdg_roots = oe.xdg_roots
 
 

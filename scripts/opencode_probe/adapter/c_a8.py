@@ -47,10 +47,11 @@ CASE_ID = "A8"
 K7 = True
 REST_ON_PLUGIN_DENY = True
 
-PROBE_EDITOR_TOOL = "probe_editor"
+PROBE_EDITOR_TOOL = core.PROBE_EDITOR_TOOL
 REAL_EDITOR_TOOL = "agent_write"
 SENTINEL = "edited-by-a8"
 SINGLE_CALL_MODEL = "m1"
+SINGLE_CALL_TIMEOUT_S = 90
 SINGLE_CALL_SKILL_ID = "a8-single-call-fixture"
 SINGLE_CALL_SENTINEL = "a8-single-call-sentinel"
 SINGLE_CALL_HOST_SESSION_ID = "a8-single-call-host-session"
@@ -846,7 +847,7 @@ def _single_call_leg(h, ctx):
                       f"{SINGLE_CALL_SENTINEL}\n")
         with h.single_call_skill_fixture(cwd, SINGLE_CALL_SKILL_ID, skill_body):
             argv = host_llm.build_launch_argv(HOST_OPENCODE, f"stub/{SINGLE_CALL_MODEL}")
-            proc = host_llm.launch_single_call(argv, stdin="call the skill tool", timeout=90)
+            proc = host_llm.launch_single_call(argv, stdin="call the skill tool", timeout=SINGLE_CALL_TIMEOUT_S)
     finally:
         for key, value in saved_env.items():
             if value is None:

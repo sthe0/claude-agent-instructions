@@ -19,6 +19,7 @@ PROBE_DIR = Path(__file__).resolve().parent
 REPO_ROOT = PROBE_DIR.parent.parent
 PIN_NAME = "pin.toml"
 DEFAULT_OPENCODE_BIN = Path.home() / ".opencode" / "bin" / "opencode"
+PROBE_EDITOR_TOOL = "probe_editor"
 
 
 class InternalError(Exception):

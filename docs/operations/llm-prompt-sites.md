@@ -86,7 +86,8 @@ from it. The site set is the one the AST of `scripts/**/*.py` yields (tests, the
 the spawners excluded); the other columns are `host_llm.SINGLE_CALL_SITES`. `denying` is computed
 from `consumer`: a hook consumer by the event of its `integrations/opencode/parity.toml` row, an
 engine consumer always, an advisory or diagnostic one never. Under OpenCode a denying site that
-cannot launch refuses and writes a `refused` ledger row; an exempt site is skipped with its reason.
+cannot launch refuses and writes a `refused` ledger row. An exempt site is a hand-run one with a
+single host, named in its reason; a Claude-only one is skipped under OpenCode.
 
 | site | denying | consumer | legacy_host | exempt | timeout |
 |---|---|---|---|---|---|
@@ -117,6 +118,7 @@ cannot launch refuses and writes a `refused` ledger row; an exempt site is skipp
 | `scripts/lib/marker_extract.py`:`extract` | yes | engine:return marker extraction (lib/marker_extract.py) | - | - | `_EXTRACT_TIMEOUT_S` |
 | `scripts/mandate_cycle/driver.py`:`real_judge` | yes | engine:mandate cycle verdict (mandate_cycle/driver.py) | claude | - | `JUDGE_TIMEOUT_S` |
 | `scripts/measure-marker-extractor-latency.py`:`_one_call` | no | diagnostic:marker extractor latency measurement | - | hand-run measurement that measures the Claude client itself, so it has no form under another host | `MEASURE_CAP` |
+| `scripts/opencode_probe/adapter/c_a8.py`:`_single_call_leg` | no | diagnostic:single-call skill refusal probe | - | hand-run probe that measures the OpenCode client itself against a local stub, so it has no form under another host | `SINGLE_CALL_TIMEOUT_S` |
 | `scripts/probe-hook-decision-semantics.py`:`_allow_cmd` | no | diagnostic:hook decision probe | - | hand-run probe that measures the Claude client itself, so it has no form under another host | `HEADLESS_TIMEOUT_S` |
 | `scripts/probe-hook-decision-semantics.py`:`run_add_dir_read_cell` | no | diagnostic:hook decision probe | - | hand-run probe that measures the Claude client itself, so it has no form under another host | `HEADLESS_TIMEOUT_S` |
 | `scripts/probe-hook-decision-semantics.py`:`run_add_dir_write_cell` | no | diagnostic:hook decision probe | - | hand-run probe that measures the Claude client itself, so it has no form under another host | `HEADLESS_TIMEOUT_S` |
