@@ -29,7 +29,9 @@ Exit status is always 0.
 from __future__ import annotations
 
 import argparse
+import contextlib
 import datetime as dt
+import io
 import json
 import os
 import re
@@ -40,7 +42,7 @@ from pathlib import Path
 
 SCRIPTS_DIR = Path(__file__).resolve().parent
 sys.path.insert(0, str(SCRIPTS_DIR))
-from lib import hook_telemetry  # noqa: E402
+from lib import hook_telemetry, session_title  # noqa: E402
 
 try:
     import self_diagnose_store as store
@@ -479,13 +481,16 @@ CHECKS = [
 ]
 
 
-def compact_summary() -> None:
+def compact_summary() -> str | None:
+    """Keep resume naming independent of the model and of the optional brief."""
+    title = None
     try:
         if sys.stdin.isatty():
-            return
+            return None
         payload = json.load(sys.stdin)
         if payload.get("source") not in ("compact", "resume"):
-            return
+            return None
+        title = session_title.for_hook(payload)
         from agentctl.brief import compact
         data = compact(payload)
         if data:
@@ -495,6 +500,7 @@ def compact_summary() -> None:
             print(line.replace("<", "\\u003c").replace(">", "\\u003e"))
     except Exception:
         pass
+    return title
 
 
 def main(argv: "list[str] | None" = None) -> int:
@@ -503,9 +509,18 @@ def main(argv: "list[str] | None" = None) -> int:
     parser.add_argument("--force-run", action="store_true", help="ignore the throttle without consuming it")
     args = parser.parse_args(argv)
 
+    # Claude accepts one JSON object. The brief and any curator offer share its context.
+    with contextlib.redirect_stdout(io.StringIO()) as context:
+        title = _run(args)
+    sys.stdout.write(session_title.output("SessionStart", title, context.getvalue()))
+    return 0
+
+
+def _run(args: argparse.Namespace) -> str | None:
+    title = None
     if not args.dry_run:
         if not args.force_run:
-            compact_summary()
+            title = compact_summary()
         try:
             from lib.telemetry.meter.wake import ensure_running
             ensure_running(automatic=True)
@@ -520,7 +535,7 @@ def main(argv: "list[str] | None" = None) -> int:
             check(run, stamp)
         except Exception:
             pass
-    return 0
+    return title
 
 
 if __name__ == "__main__":

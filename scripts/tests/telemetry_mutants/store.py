@@ -17,6 +17,7 @@ _CATALOGUE_TESTS = "scripts/tests/test_telemetry_mutation_catalogue.py::"
 _SYNC_FILE = "scripts/lib/telemetry/sync.py"
 _SQL_10_FILE = "scripts/lib/telemetry/migrations/010_event_lookup_indexes.sql"
 _SCALE_TESTS = "scripts/tests/test_telemetry_sync_scale.py::"
+_I_TESTS = "scripts/tests/test_telemetry_importer.py::"
 
 _EXACTLY_ONCE = _STORE_TESTS + "test_replay_is_exactly_once_under_retried_concurrent_and_interrupted_delivery"
 _LOCK_DEADLINE = _STORE_TESTS + "test_lock_wait_and_busy_wait_share_one_deadline_then_deferred"
@@ -179,4 +180,8 @@ MUTANTS = [
      "replacement": '"value = meta.value", (CURSOR_KEY, rotated[-1]))',
      "tests": [_SCALE_TESTS + "test_rotation_visits_every_waiting_session_within_ceil_n_over_cap_calls",
                _SCALE_TESTS + "test_rotation_advances_when_a_task_row_arrives_before_every_call"]},
+    {"name": "truncate_wal_reports_busy_as_success", "file": _STORE_FILE,
+     "anchor": "            return row[0] == 0\n",
+     "replacement": "            return True\n",
+     "tests": [_I_TESTS + "test_truncate_wal_bounds_the_record_despite_an_open_reader"]},
 ]

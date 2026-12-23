@@ -587,10 +587,14 @@ echo "hook $RECOVER_PHASE dry=$RECOVER_DRY_RUN level=$RECOVER_DISK_LEVEL" >> "$F
 if [ "$RECOVER_PHASE" = mounts ] && [ "$RECOVER_DRY_RUN" = 0 ]; then
   n=$(cat "$HOOK_COUNT" 2>/dev/null || echo 0); n=$((n + 1)); echo $n > "$HOOK_COUNT"
   if [ "$n" -le "${HOOK_FAIL_FIRST:-0}" ]; then echo "network down" >&2; exit 1; fi
-  python3 - "$RECOVER_PLAN" <<'PY'
+  python3 - "$RECOVER_PLAN" <<'PY' || exit 1
 import json, os, sys
+fail_for = os.environ.get("HOOK_FAILS_FOR")
 for m in json.load(open(sys.argv[1]))["mounts"]:
     if m["action"] == "mount":
+        if m["target"] == fail_for:
+            print("the store is unreadable:", m["target"], file=sys.stderr)
+            sys.exit(1)
         open(os.environ["FAKE_LOG"], "a").write("mount " + m["target"] + "\\n")
         open(os.environ["MOUNTED_FILE"], "a").write(m["target"] + "\\n")
 PY
@@ -1008,6 +1012,21 @@ def test_each_reopened_window_gets_its_snapshot_name_pinned(rw):
     names = {s["name"] for s in plan["sessions"]}
     assert {c.split(" ", 4)[4] for c in renames} == names
     assert not any("not pinned" in s.get("detail", "") for s in plan["sessions"])
+
+
+@pytest.mark.parametrize(("name", "enabled", "follow"), [
+    ("Задача", "1", True), ("Untitled", "1", True),
+    ("Задача", "0", False), ("Compare indices", "1", False),
+])
+def test_window_follows_the_pane_only_for_placeholders(monkeypatch, name, enabled, follow):
+    module = load_module()
+    monkeypatch.setenv("AGENTCTL_TASK_TITLE", enabled)
+    calls = []
+    monkeypatch.setattr(module, "tmux_run", lambda argv: (0, calls.append(argv)))
+    assert module.pin_window_name("@31", name)[0] == 0
+    expected = (["set-option", "-w", "-t", "@31", "automatic-rename", "on"] if follow
+                else ["rename-window", "-t", "@31", name])
+    assert calls == [expected]
 
 
 def test_phase_order_in_a_real_run(rw):

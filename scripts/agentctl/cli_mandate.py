@@ -37,6 +37,7 @@ def _mandate_view(mandate: mandate_rules.Mandate, now: dt.datetime) -> dict:
         "spend": {"day_usd": spend.day_usd, "week_usd": spend.week_usd},
         "may_start": verdict_.may_start,
         "refusals": list(verdict_.reasons),
+        "activity": mandate_rules.cycle_activity(list(mandate_store.read_cycle_records(mandate.id).values())),
         "cycle_running": held,
         "cycle_pid": pid,
     }
