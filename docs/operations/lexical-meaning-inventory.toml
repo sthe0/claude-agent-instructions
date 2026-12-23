@@ -2750,7 +2750,7 @@ reviewed_by = "coordinator"
 
 [sites."scripts/opencode_probe/clause_walk.py::main::difflib.unified_diff"]
 class = "structural"
-ground = "Prints how the fresh report differs from the committed one; the verdict is the exact comparison 'fresh != committed', the diff only shows it to a reader."
+ground = "Prints how the fresh report differs from the committed one; the exact comparison 'fresh != committed' decides whether the reports agree, and nothing reads the diff but a person."
 hits = 1
 hit_classes = ["structural"]
 reviewed_by = "coordinator"
