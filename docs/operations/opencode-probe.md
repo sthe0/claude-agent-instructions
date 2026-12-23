@@ -26,6 +26,22 @@ python3 scripts/opencode-probe.py subject-coverage --since <rev> --until <rev>
 
 `run` writes a record and `check-record` verifies the latest one against the current tree (add `--require-pass` to fail on any case that is not a pass; add `--require-no-write-past-gate` to fail when a gated-editor call the gate did not allow left its target's bytes changed, read from each case's raw event log — covering `EDITOR_TOOLS` and the probe plugin's `probe_editor`, which the same before-hook gates). `pin` needs `--record` and writes `last_pass` only from a fully accepted record. `negative` needs `--inert-deny` and runs a phase with the plugin's refusals made inert: a case that still passes without the refusals proves nothing, so the negative run must fail where the real run passes. `subject-coverage` needs a revision range, `--since` and `--until`, and fails when a subject file changed in that range is covered by no phase.
 
+## The box around a live command
+
+`opencode-probe.py run` and `negative`, and `opencode-e2e.py run` and `negative`, restart themselves inside a `bwrap` box before any case starts and before any user path is resolved. `check-record`, `pin`, `user-config` and `subject-coverage` stay outside, so do the inner `essence` and `stub` commands of a drive that already started. Importing either script never enters the box.
+
+**Hidden.** `/home`, `/tmp`, `/run` and the directory `/var/tmp` resolves to are empty temporary file systems. The user's OpenCode configuration, store, ledgers, credentials and agent state do not exist inside.
+
+**Mounted back, read-only, at the same paths:** the checkout that runs the command, the checkout holding its Git common directory, and the running Python environment. The `opencode` executable (`AGENT_OPENCODE_BIN`, else PATH) and `rg` are mounted into the box's own `bin`. The rest of the system is read-only.
+
+**Writable from outside:** only `runs`, `negative` and `e2e` under the probe state directory, at the same paths, so records and evidence keep the names the pin and the readers use. Nothing else in that directory is visible.
+
+**Also:** no network, separate process and IPC namespaces, the box dies with its parent, HOME is a directory inside the box, and the environment is built from a fixed list instead of inherited. The command runs under `scripts/cap-run.sh` with its default time and task limits. A marker directly in `/run`, which only the box can create, tells a command it is already inside; no environment variable does.
+
+**Needs:** executable `bwrap`, `rg` and `opencode`. When one is missing, or the box does not start, the command prints `opencode box: <reason>` and exits 2. It never runs unboxed, and no option turns the box off.
+
+**What a result from inside does not prove.** Checks made inside, such as `vcs-clean` and `ledgers-untouched`, see only the box: they cannot show that the user's real files stayed unchanged. Compare those from outside, before and after. Files outside the four hidden places are still readable inside, so the box is not a secrecy boundary for them.
+
 ## Upgrade
 
 An upgrade is a deliberate act, never a side effect of installing a newer binary. To move to a new OpenCode version: install the binary, run every phase against it, read each failing case before pinning (a changed mechanism may need a gate change or a documented open limit), pin the passing records, regenerate the parity header with `hook-parity.py probe-header`, and run `hook-parity.py check --layer core --strict`. A mechanism that fired but cannot refuse is a result to record; it is never edited into a pass.
