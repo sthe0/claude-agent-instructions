@@ -256,6 +256,65 @@ def _auto(monkeypatch):
         monkeypatch.delenv(name, raising=False)
 
 
+@pytest.mark.parametrize("later", ["b" * 40, None])
+def test_auto_suite_superseded_in_candidate_lock_never_falls_through_to_local_pytest(repo, suite, monkeypatch, later):
+    _auto(monkeypatch)
+    commits = iter(["a" * 40, later])
+    monkeypatch.setattr(checks, "_clean_commit", lambda path: next(commits))
+    monkeypatch.setattr(gate, "default_runner", lambda *a, **k: pytest.fail("stale isolated run"))
+    monkeypatch.setattr(cli_common, "subprocess_runner", lambda *a: pytest.fail("untraced fallback"))
+    stats = {}
+    ok, run = cli_common._run_check("python3 -m pytest scripts/tests", 0, None, str(repo), pytest_stats=stats)
+    assert not ok and run.returncode == 2 and "changed" in run.stderr
+    assert stats["fallback"] == "changed_while_waiting" and list(commits) == []
+
+
+def test_midtask_checks_committed_head_and_keeps_raw_failures(repo, suite, monkeypatch, capsys):
+    head = "b" * 40
+    _auto(monkeypatch)
+    monkeypatch.setattr(checks, "_auto_overridden", lambda: False)
+    monkeypatch.setattr(gate.shared, "resolve_commit", lambda path, ref: head)
+    monkeypatch.setattr(checks, "_clean_commit", lambda path: None)
+    assert checks.verify_suite(repo)[0] == 2
+    suite(reuse={"another": "c" * 40})
+    assert checks.midtask_suite(repo, head) == 0
+    assert "ran 1, reused 1" in capsys.readouterr().out
+    suite(failed=(NODE,), outcome="failed", code=1)
+    assert checks.midtask_suite(repo, head) == 1
+    assert "FAILURE: " + NODE in capsys.readouterr().out
+    suite(outcome="failed", phase="setup", code=1)
+    assert checks.midtask_suite(repo, head) == 2
+    assert checks.midtask_suite(repo, "a" * 40) == 2
+    assert not list((repo / ".git/suite-gate").rglob("*.json"))
+
+
+def test_midtask_keeps_the_known_red_exception_narrow(repo, monkeypatch, capsys):
+    head = "a" * 40
+    _auto(monkeypatch)
+    monkeypatch.setattr(checks, "_auto_overridden", lambda: False)
+    failed = ["scripts/tests/test_self_diagnose.py::test_old"]
+    monkeypatch.setattr(checks, "verify_suite", lambda *a, **k: (
+        1, dict(sha=head, metrics=dict(ran=2, reused=0), failed=failed)))
+    assert checks.midtask_suite(repo, head) == 0
+    assert "known-red" in capsys.readouterr().out
+    failed.append("scripts/tests/test_self_diagnose_other.py::test_new")
+    assert checks.midtask_suite(repo, head) == 1
+
+
+def test_midtask_only_falls_back_before_launch(repo, suite, monkeypatch):
+    head = "a" * 40
+    _auto(monkeypatch)
+    monkeypatch.setattr(checks, "_auto_overridden", lambda: False)
+    monkeypatch.setattr(gate.shared, "resolve_commit", lambda *a: head)
+    monkeypatch.setattr(gate, "hermetic_unavailable", lambda: "no namespaces")
+    assert checks.midtask_suite(repo, head) == 75
+    monkeypatch.setattr(gate, "hermetic_unavailable", lambda: "")
+    suite(timed_out=True)
+    assert checks.midtask_suite(repo, head) == 2
+    monkeypatch.setenv("PYTEST_ADDOPTS", "-k something")
+    assert checks.midtask_suite(repo, head) == 75
+
+
 def test_auto_routes_a_plain_whole_suite_and_keeps_file_checks_in_shadow(repo, suite, monkeypatch):
     from types import SimpleNamespace
 

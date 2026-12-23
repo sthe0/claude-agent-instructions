@@ -7,7 +7,9 @@
       installed distributions, git) are unchanged (scripts/lib/result_store.py; store under
       <git common dir>/suite-gate/results, or the file CORE_RESULT_STORE names). The record lists every
       collected test with its source, ran or reused. --no-reuse runs every test, untraced, and stores
-      nothing. Fetch the remote tip (unless --remote-sha names it), build the sandbox of the candidate commit
+      nothing. Concurrent ordinary runs can share a new isolated PASS for the same candidate and base.
+      For intermediate commits use verify or scripts/tests/run-midtask-suite.sh.
+      Fetch the remote tip (unless --remote-sha names it), build the sandbox of the candidate commit
       and run the whole suite in it. A failure the tip's own run also has does not count; a failure
       absent from it, and every test the run collected but never finished, is rerun in two fresh
       serial runs and counts when it fails in either; a test that passes both no longer holds the
@@ -91,12 +93,15 @@ def _print_record(record: dict) -> None:
 def cmd_run(args: argparse.Namespace) -> int:
     repo = _repo(args)
     candidate = shared.resolve_commit(repo, args.ref)
+    if args.no_reuse:
+        print("suite-gate: --no-reuse requires fresh execution. For intermediate revisions use "
+              "suite-gate.py verify or scripts/tests/run-midtask-suite.sh.", file=sys.stderr)
     tip_reader = None if args.remote_sha is not None else (
         lambda: shared.fetch_remote_tip(repo, args.remote, args.trunk))
     decision = gate.evaluate_landing(
         repo, candidate, _tip(args, repo), timeout_s=args.timeout, waiver=args.waiver, reuse=False,
         runner=args.runner, clock=args.clock, sandbox_parent=args.sandbox_parent, tip_reader=tip_reader,
-        reuse_results=not args.no_reuse,
+        reuse_results=not args.no_reuse, join=not args.no_reuse and args.timeout is None,
     )
     if decision.record_path is not None:
         _print_record(shared.read_record(decision.record_path))
@@ -171,7 +176,8 @@ def build_parser() -> argparse.ArgumentParser:
     run.add_argument("--waiver", metavar="REASON", default=None,
                      help="admit an UNAVAILABLE run, recording REASON")
     run.add_argument("--no-reuse", action="store_true",
-                     help="run every test, untraced: no stored pass is reused and none is stored")
+                     help="require a fresh untraced suite, e.g. for an isolation control. "
+                          "For iteration use verify or scripts/tests/run-midtask-suite.sh")
     run.set_defaults(func=cmd_run)
 
     verify = sub.add_parser("verify", help="run the isolated suite with shared test results and print JSON")

@@ -345,6 +345,21 @@ def test_resource_signal_excludes_payload_and_does_not_open_archive(profile, mon
     assert not (db.root().parent / "telemetry.sqlite").exists()
 
 
+def test_suite_records_revision_and_reason_but_no_free_form_input(monkeypatch):
+    from lib.telemetry.meter import activity
+    from lib import suite_gate
+
+    events = []
+    monkeypatch.setattr(activity, "enabled", lambda: True)
+    monkeypatch.setattr(activity, "emit", lambda kind, **k: events.append(k))
+    activity.suite(suite_gate.SuiteRun(0, (), "c" * 40), purpose="midtask", reuse_requested=True)
+    assert events[0]["revision"] == "c" * 40 and events[0]["purpose"] == "midtask"
+    assert events[0]["reuse_requested"]
+    activity.suite(suite_gate.SuiteRun(0, (), "untrusted"), purpose="untrusted", reuse_requested=False)
+    assert events[1]["revision"] is None and events[1]["purpose"] == "external"
+    assert not events[1]["reuse_requested"] and "untrusted" not in repr(events)
+
+
 def test_job_and_git_record_deduplicate_the_same_suite(profile, monkeypatch, tmp_path):
     from lib.telemetry.meter import activity
     from lib import suite_gate

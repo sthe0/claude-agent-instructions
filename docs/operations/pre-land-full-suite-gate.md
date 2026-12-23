@@ -64,7 +64,7 @@ older, higher limit still count toward the current budget. To test an older
 checkout, change into it and run
 `python3 /path/to/main/scripts/lib/test_slots.py pytest -- -n auto scripts/tests`.
 The launcher uses the main checkout's budget and runs the older checkout's tests.
-The same launcher backs `scripts/tests/run-midtask-suite.sh`.
+This launcher also runs the fallback clone for a mid-task check.
 
 Start temporary controllers that use the slot protocol from the current main checkout:
 
@@ -152,6 +152,24 @@ negative controls, compound shell commands and unsupported options take the
 ordinary command path. The gate's serial failure confirmations always run fresh.
 
 ## Reusing test results in a full verification check
+
+Start with the affected tests during iteration. When the whole suite is needed,
+`bash scripts/tests/run-midtask-suite.sh` checks committed HEAD even if local
+edits exist. It consults the shared isolated result store and prints the counts
+of executed and reused tests. The existing exception for failures in
+`scripts/tests/test_self_diagnose.py` applies only to this convenience script.
+Explicit environment overrides or unavailable isolation select its local
+clone path before execution. A failed, incomplete or superseded isolated run
+never starts a second suite. The intermediate check watches HEAD when it
+reports waiting for slots and checks again immediately before pytest and
+after it finishes. A superseded revision gives no green result.
+
+Landing checks stay pinned to the requested commit. Two overlapping ordinary
+`suite-gate.py run` calls can share a new isolated PASS published for the same
+commit and base while the second waits. A later serial `run` still executes.
+Explicit `--no-reuse` requests and isolation controls still run fresh. Keep
+these for steps that require them. Never use an intermediate result in place
+of the required landing record.
 
 Run `python3 scripts/suite-gate.py verify` in a clean Core checkout when a
 verification script needs the current list of failing tests. Use `-C DIR` to

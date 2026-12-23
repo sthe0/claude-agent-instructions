@@ -1628,6 +1628,44 @@ def test_cli_run_admits_a_clean_candidate_and_ends_with_the_record(world, capsys
     assert lines[-1] == f"RECORD: {shared.record_path(world.common, gate.RECORD_DIR, cand)}"
 
 
+@pytest.mark.parametrize("kind", ["concurrent", "serial", "touch", "cold", "waived", "other_base", "unhidden"])
+def test_only_concurrent_ordinary_requests_share_a_new_bound_pass(world, monkeypatch, kind):
+    from contextlib import contextmanager
+
+    monkeypatch.delenv(gate.result_store.STORE_ENV, raising=False)
+    monkeypatch.delenv(gate.EXTRA_PYTHONPATH_ENV, raising=False)
+    candidate = world.code_commit()
+    stored = dict(make_record(candidate, world.base), hermetic=True,
+                  candidate_failures=[], baseline_failures=[], baseline_cache="none",
+                  unconfirmed=[], log="", duration_s=1, build_s=1)
+    if kind == "waived":
+        stored.update(status=gate.UNAVAILABLE, waiver=WAIVER, unavailable_reason="lost")
+    if kind == "other_base":
+        stored["base_sha"] = SHA_A
+    if kind == "unhidden":
+        stored["hermetic"] = False
+    if kind in ("serial", "touch"):
+        world.store(stored)
+    lock = gate.candidate_lock
+
+    @contextmanager
+    def published(common, sha):
+        with lock(common, sha):
+            if kind == "touch":
+                shared.record_path(common, gate.RECORD_DIR, sha).touch()
+            elif kind != "serial":
+                world.store(stored)
+            yield
+
+    monkeypatch.setattr(gate, "candidate_lock", published)
+    runner = FakeRunner({candidate: ()})
+    args = ["run", "-C", str(world.work), "--remote-sha", world.base]
+    if kind == "cold":
+        args.append("--no-reuse")
+    assert _cli().main(args, runner=runner, sandbox_parent=str(world.sandbox)) == 0
+    assert runner.shas() == ([] if kind == "concurrent" else [candidate])
+
+
 def test_cli_run_refuses_a_new_failure_and_names_it(world, capsys):
     cli = _cli()
     cand = world.code_commit()

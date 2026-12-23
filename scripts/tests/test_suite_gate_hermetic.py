@@ -131,6 +131,38 @@ def test_only_one_slot_stays_held_while_writing_the_results(source, sandbox, mon
     assert test_slots.held(directory) == []
 
 
+def test_superseded_worktree_check_returns_slots_before_reuse_or_pytest(source, sandbox, calls, monkeypatch):
+    from lib import test_slots
+
+    directory = Path(os.environ[test_slots.DIR_ENV])
+    budget = test_slots.Limits(2, 2, directory)
+    monkeypatch.setattr(gate, "hermetic_unavailable", lambda: "")
+    monkeypatch.setattr(gate, "_hold_slots", lambda *a: (test_slots.acquire(2, limits=budget), None))
+    monkeypatch.setattr(gate, "plan_reuse", lambda *a, **kw: pytest.fail("stale lookup"))
+
+    def stale():
+        assert test_slots._available(directory, 2) == 0
+        return False
+
+    run = gate.default_runner(source, SHA, sandbox, select=(), timeout_s=50, still_current=stale)
+    assert run.pytest_exit is None and "changed" in run.detail
+    assert test_slots._available(directory, 2) == 2 and not calls
+
+
+def test_superseded_iteration_with_no_free_slot_withdraws_on_wait(source, sandbox, calls, monkeypatch):
+    from lib import test_slots
+
+    directory = Path(os.environ[test_slots.DIR_ENV])
+    budget = test_slots.Limits(2, 2, directory, 5)
+    monkeypatch.setattr(gate, "hermetic_unavailable", lambda: "")
+    monkeypatch.setattr(test_slots, "configured", lambda: budget)
+    with test_slots.acquire(2, limits=budget):
+        run = gate.default_runner(source, SHA, sandbox, select=(), timeout_s=50, still_current=lambda: False)
+        assert run.pytest_exit is None and "changed" in run.detail and not calls
+        assert not run.slots_unavailable and not list(directory.glob("wait-v1-*"))
+        assert test_slots._available(directory, 2) == 0
+
+
 def test_pytest_runs_behind_cap_run_then_the_hermetic_runner(source, sandbox, calls, monkeypatch):
     monkeypatch.setattr(gate, "hermetic_unavailable", lambda: "")
     run = gate.default_runner(source, SHA, sandbox, select=(), timeout_s=50)
