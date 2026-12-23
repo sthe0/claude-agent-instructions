@@ -853,6 +853,30 @@ ground = "Removes the fixed Desired: label at the start of the displayed title. 
 hits = 1
 reviewed_by = "coordinator"
 
+[sites."scripts/mandate_cycle/runtime.py::<module>::re.compile"]
+class = "structural"
+ground = "MODEL_ID compiles the provider/model identifier syntax for OpenCode."
+hits = 1
+reviewed_by = "coordinator"
+
+[sites."scripts/mandate_cycle/runtime.py::load::pattern.fullmatch"]
+class = "structural"
+ground = "MODEL_ID.fullmatch checks the shape of the optional model identifier in runtime.toml."
+hits = 1
+reviewed_by = "coordinator"
+
+[sites."scripts/mandate_cycle/runtime.py::load::re.fullmatch"]
+class = "structural"
+ground = "The executable basename must match the Claude selector's grammar. Paths and shell arguments are invalid."
+hits = 1
+reviewed_by = "coordinator"
+
+[sites."scripts/mandate_cycle/runtime.py::preflight::pattern.fullmatch"]
+class = "structural"
+ground = "MODEL_ID.fullmatch validates the resolved medium-tier identifier, including identifiers supplied by the Core profile."
+hits = 1
+reviewed_by = "coordinator"
+
 [sites."scripts/agentctl/plan.py::plan_coverage_entries::pattern.match"]
 class = "structural"
 ground = "grammar.pattern.match matches a coverage control name against the engine's own control-name grammars, to read which stage the control names."
