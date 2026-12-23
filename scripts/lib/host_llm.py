@@ -1024,8 +1024,13 @@ def launch_single_call(argv, *, stdin=None, timeout) -> subprocess.CompletedProc
     result (returncode 127), which its own fail-open default reads."""
     host = host_of_binary(argv[0])
     site = _calling_site()
+    limit = None
     if host == HOST_OPENCODE:
-        from . import opencode_env
+        from . import opencode_cost, opencode_env
+
+        limit = opencode_cost.active_limit.get()
+        if limit and limit.reason:
+            return subprocess.CompletedProcess(argv, 1, "", f"OpenCode spend stop: {limit.reason}")
 
         problem = opencode_env.not_ready()
         if problem:
@@ -1047,14 +1052,17 @@ def launch_single_call(argv, *, stdin=None, timeout) -> subprocess.CompletedProc
         proc = subprocess.run(argv, input=stdin, capture_output=True, text=True, timeout=timeout,
                               **run_kwargs)
     except subprocess.TimeoutExpired:
+        if limit:
+            limit.add_call(None)
         _write_ledger(site, host, argv, OUTCOME_TIMEOUT)
         raise
     if host == HOST_OPENCODE:
-        from . import opencode_cost
-
         cost_usd = opencode_cost.call_usage(proc.stdout, home=opencode_cost.data_home(run_kwargs["env"])).cost
+        if limit:
+            limit.add_call(cost_usd)
     else:
         cost_usd = _cost_usd(argv, proc.stdout)
     _write_ledger(site, host, argv, OUTCOME_OK if proc.returncode == 0 else OUTCOME_ERROR, cost_usd=cost_usd)
+    proc.cost_usd = cost_usd
     proc.run_kwargs = run_kwargs
     return proc

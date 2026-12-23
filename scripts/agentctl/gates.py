@@ -277,7 +277,8 @@ def resolution_ask_gate_active(state: SessionState) -> bool:
 
 
 def plan_asserts_landing(state: SessionState) -> bool:
-    """Whether some stage or final_check of the session's plan is a landed check."""
+    """Whether some stage or final_check of the session's plan asserts a landing: a landed
+    check, or a final check of the kind `suite_record`."""
     return asserts_landing(state.stages, state.final_check)
 
 
@@ -3845,6 +3846,12 @@ def _landed_sort_key(landed) -> tuple:
     return (landed.target, landed.remote, landed.delivered_stage, landed.provider)
 
 
+def _suite_record_stage(spec) -> int:
+    """The stage a `suite_record` check reads, or -1 for a check of any other
+    kind: always an int, so that it orders inside a `sorted(...)`-built tuple."""
+    return -1 if spec is None else spec.delivered_stage
+
+
 def _refs_projection(subject) -> tuple:
     """The subject's two structural ref projections (material_refs/knowledge_refs) as
     ONE surface component — or the EMPTY tuple when the stage declares neither, so a
@@ -3944,6 +3951,7 @@ def _operative_surface(doc) -> tuple:
             _normalize_string(fc.venue),
             _normalize_string(fc.kind),
             _landed_sort_key(fc.landed),
+            _suite_record_stage(fc.suite_record),
         )
         for fc in doc.meta.final_check
     )
@@ -4347,7 +4355,8 @@ def _final_check_surface(meta) -> tuple:
     whether the SET of checks was re-selected, here it is whether the [meta] block was
     edited at all, and re-ordering the plan's final checks is an edit."""
     return tuple(
-        (fc.command, fc.expected_exit, fc.venue, fc.kind, _landed_sort_key(fc.landed))
+        (fc.command, fc.expected_exit, fc.venue, fc.kind, _landed_sort_key(fc.landed),
+         _suite_record_stage(fc.suite_record))
         for fc in meta.final_check
     )
 

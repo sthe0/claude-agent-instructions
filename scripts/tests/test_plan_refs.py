@@ -737,7 +737,9 @@ def test_the_field_tables_cover_exactly_the_keys_the_plan_schema_reads():
     from agentctl.state import Order
 
     # `s.get("derived")` in plan.py reads a grant-entry table, not a [[stage]] key.
-    stage_keys = _keys_read_by_parse_plan("s") - {"derived"}
+    # `s.get("suite_record")` reads a stage's table only to refuse it there; no stage
+    # may carry the key, so the field tables leave it out.
+    stage_keys = _keys_read_by_parse_plan("s") - {"derived", "suite_record"}
     meta_keys = _keys_read_by_parse_plan("m")
     order_keys = {f.name for f in dataclasses.fields(Order)} - {"malformed", "requirements_dropped"}
     for kind, schema in (("stage", stage_keys), ("meta", meta_keys), ("order", order_keys)):

@@ -17,10 +17,13 @@ not summed into the root that launched it.
 from __future__ import annotations
 
 import json
+import math
 import os
 import sqlite3
 import tomllib
-from dataclasses import dataclass
+from contextlib import contextmanager
+from contextvars import ContextVar
+from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Iterable, Mapping, Sequence
 
@@ -167,22 +170,31 @@ def _model_spelling(raw) -> str | None:
     return model
 
 
-def _price_of(row: sqlite3.Row, prices: Mapping) -> float | None:
+def _amount(value) -> bool:
+    try:
+        return type(value) in (float, int) and value >= 0 and math.isfinite(value)
+    except OverflowError:
+        return False
+
+
+def _price_of(row: sqlite3.Row | Mapping, prices: Mapping) -> float | None:
     """The cost of a row from its token counts and the machine's price row of its model."""
     model = _model_id(row["model"])
     price = prices.get(model) if model else None
     if not isinstance(price, dict):
         return None
     total = 0.0
-    for field, column in TOKEN_FIELDS.items():
+    for token, column in TOKEN_FIELDS.items():
         count = row[column]
-        if count is None:
+        if not _amount(count):
             return None
-        rate = price.get(PRICE_FIELDS[field])
-        if count and not isinstance(rate, (int, float)):
+        rate = price.get(PRICE_FIELDS[token])
+        if not count:
+            continue
+        if not _amount(rate):
             return None
-        total += count * (rate or 0) / _MILLION
-    return total
+        total += float(count) * rate / _MILLION
+    return total if _amount(total) else None
 
 
 def _cost(rows: Sequence[sqlite3.Row], prices: Mapping, tokens_known: bool) -> float | None:
@@ -191,7 +203,7 @@ def _cost(rows: Sequence[sqlite3.Row], prices: Mapping, tokens_known: bool) -> f
     total = 0.0
     for row in rows:
         stored = row["cost"]
-        if isinstance(stored, (int, float)) and stored > 0:
+        if _amount(stored) and stored > 0:
             total += stored
             continue
         priced = _price_of(row, prices) if tokens_known else None
@@ -199,6 +211,78 @@ def _cost(rows: Sequence[sqlite3.Row], prices: Mapping, tokens_known: bool) -> f
             return UNKNOWN_COST
         total += priced
     return total
+
+
+@dataclass
+class SpendLimit:
+    """Track a caller's explicit allowance on OpenCode, which has no CLI dollar flag.
+
+    Streamed steps are deltas. The store includes the whole session, including title
+    generation and any resume. Auxiliary calls such as marker extraction run separately.
+    """
+    cap: float
+    model: str
+    prices: Mapping = field(default_factory=load_prices)
+    session_usd: float = 0.0
+    auxiliary_usd: float = 0.0
+    reason: str | None = None
+
+    @property
+    def total(self) -> float | None:
+        return None if self.reason == "unknown-cost" else self.session_usd + self.auxiliary_usd
+
+    def reconcile(self, cost: float | None) -> None:
+        if not _amount(cost):
+            self.reason = "unknown-cost"
+            return
+        self.session_usd = max(self.session_usd, cost)
+        if self.reason is None and self.session_usd + self.auxiliary_usd >= self.cap:
+            self.reason = "max-budget-usd"
+
+    def add_call(self, cost: float | None) -> None:
+        if not _amount(cost):
+            self.reason = "unknown-cost"
+            return
+        self.auxiliary_usd += cost
+        self.reconcile(self.session_usd)
+
+    def observe(self, line: str) -> bool:
+        """Stop on the first unpriced or limit-reaching completed step."""
+        try:
+            event = json.loads(line)
+        except ValueError:
+            return False
+        if not isinstance(event, dict) or event.get("type") != "step_finish":
+            return False
+        part = event.get("part")
+        if not isinstance(part, dict):
+            self.reason = "unknown-cost"
+            return True
+        amount = part.get("cost")
+        if amount is None or (_amount(amount) and amount == 0):
+            tokens = part.get("tokens")
+            tokens = tokens if isinstance(tokens, dict) else {}
+            cache = tokens.get("cache")
+            cache = cache if isinstance(cache, dict) else {}
+            counts = {**tokens, "cache_read": cache.get("read"), "cache_write": cache.get("write")}
+            row = {column: counts.get(key) for key, column in TOKEN_FIELDS.items()}
+            row["model"] = self.model.partition("/")[2]
+            amount = _price_of(row, self.prices)
+        self.reconcile(self.session_usd + amount if _amount(amount) else None)
+        return self.reason is not None
+
+
+active_limit: ContextVar[SpendLimit | None] = ContextVar("opencode_spend_limit", default=None)
+
+
+@contextmanager
+def meter_calls(limit: SpendLimit | None):
+    """Attribute only the helper calls of the current spawn, including any retries."""
+    token = active_limit.set(limit)
+    try:
+        yield
+    finally:
+        active_limit.reset(token)
 
 
 def _tokens(rows: Sequence[sqlite3.Row]) -> dict:
@@ -314,6 +398,7 @@ def call_usage(stdout: str | None, *, home: Path | str, missing: Iterable[str] |
 
 
 __all__ = [
+    "SpendLimit", "active_limit", "meter_calls",
     "UNKNOWN_COST", "UNKNOWN", "Usage", "data_home", "load_prices", "p6_missing", "session_id_from_events",
     "usage_of", "root_session_ids", "root_usage", "spawn_session_ids", "spawn_usage", "call_usage",
 ]

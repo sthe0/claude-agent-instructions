@@ -38,12 +38,14 @@ An issue whose latest attempt failed item-locally is not taken again: its candid
 
 1. **Gate.** Expired, paused, breaker open, daily or weekly budget spent, or cycle wall-clock exhausted: the cycle logs a `limit` event with the reasons and exits `0`, with no digest. A second cycle while the lock is held exits `3` and records nothing.
 2. **Reap.** Dead mandate scope records, worktrees under the temp root and local `mandate/*` branches nobody has checked out are removed. Remote `mandate/*` branches with no PR are *reported* in the digest, never deleted.
-3. **Baseline.** The test suite and the two gate scripts run once on `origin/main`. A red baseline takes no item (the cycle still triages) and does not open the breaker.
+3. **Plan check and baseline.** The driver validates every selected plan with the configured submission rules before running tests. A rejected template opens the breaker with status `plan-rejected`. The driver reuses the checked plans and the same base revision for the baseline and items. Each plan still goes through engine submission. A red baseline takes no item, still allows triage and leaves the breaker closed. Full pytest runs use `suite-gate-timeout-s` within the remaining cycle and item time. Baseline, item and rerun commands use the landing suite's CPU-based process budget with `cap-run.sh --own-tasks`. On Linux this accounts for concurrent sessions as their thread counts change. The driver rejects interrupted runs, missing reports and reports showing process or thread exhaustion. The digest includes the reason when a baseline fails.
 4. **Fix, oldest eligible first** (the planning board's rank, when one exists). Each item runs as an *ordinary task* of the engine (see "An item is an ordinary task" below): worktree and branch, a parent engine session, a `linked` developer child, then one judgement, `mandate-cycle.py check-item --item-dir <dir>`. When it is green, the driver pushes the exact commit that passed (by sha, to the `mandate/<issue>-<date>` branch; a worktree that moved since fails the item as `state-tampered`), runs `gh pr create --base main` and comments on the issue linking the PR. The gate is re-evaluated before the next item.
 5. **Triage.** Unlabelled owner-authored domain issues are judged in batches of ten, oldest first. A verdict is logged as a label row *before* `gh issue edit` applies it, and a short comment explains it and how to veto. Nothing is posted unless the org-neutral check of the comment is clean.
 6. **Digest.** The items with outcomes, cost and PR links; the labels the cycle applied; what was triaged and how to veto it (`no-auto`); triage comments the org-neutral check held back; limits hit (daily, weekly, cycle minutes); overruns; open mandate pull requests; remote `mandate/*` branches with no PR; issues declined, each with its reason; issues not retried because they failed before; the mandate's expiry date, the breaker state and reason, and the kill switch `agentctl mandate-stop`. A cycle the gate refuses at the start writes no digest. It goes through the notifier and a copy is always written to `digests/<cycle_id>.md`. When the mandate expires within 3 days, the digest opens with an expiry warning and the `mandate-extend` command.
 
 ### An item is an ordinary task
+
+The timer chooses its [own client](#choosing-the-nightly-client) once per cycle. It clears inherited session identities and binds the same host for the parent engine, its linked developer, independent reviewer and triage. The driver supplies `--host claude` at both `start` and `classify` for Claude Code. OpenCode uses the Core host marker. An installed Cursor client cannot take over either path. Tests and Git commands run outside the session binding.
 
 The driver opens a parent engine session for the item: `start`, `classify`, `plan`, then `submit-plan` of the generated *item norm* (`norm.toml` in the item directory) and `approve --by mandate:<id>`. The mandate approves exactly that norm, bound to the running cycle: the cycle's repo is the repo the engine runs from, and the item's worktree is the one the cycle recorded as taken for that issue and directory. It skips only the presentation, grants-approval and plan-review blockers (`mandate_approval_problems` in `scripts/agentctl/mandate.py`). The developer is spawned as a `linked` child of the parent's stage 1 (ADR-0010), so it runs its own engine contour and its spawn spend (a nested thinker, say) is charged to the item and to the 24h/7d windows through `nested-spawn-cost` events.
 
@@ -58,10 +60,12 @@ A failed round is rejected with `agentctl reject --by mandate:<id>` and the chil
 
 What the child is told and how it is priced:
 
-- **The issue text.** The item norm's `knowledge` field carries `Issue #<n>: <title>` and the issue body (cut as `item_norm_toml` cuts them), and states that `check-item` is run once by the cycle, not by the child. The review spawn writes three plain lines as its final verdict, and its skill's own closing lines (approve or changes-requested, `Not checked`, the return marker) may follow them: `ISSUE-ASKS: <what the issue asks>`, `ADDRESSES-ISSUE: yes|no` and `VERDICT: accept|reject`. The driver reads whole key lines only, ignoring case, backticks, bold (also around the value), a list-item prefix and CRLF. The last `VERDICT` line wins, and the `ADDRESSES-ISSUE` line read is the last one before it, so a `yes` after the verdict is not read; an `ADDRESSES-ISSUE: no` or `VERDICT: reject` line anywhere in the reply still rejects, so a quoted `yes` or `accept` after the reviewer's own `no` or `reject` cannot overturn it. An issue line quoted back by the reviewer cannot count: `neutralize_marker` prefixes every line of the issue title and body that could be read as one of the three keys with `> ` before the text reaches any brief. Only `yes` together with `accept` opens the PR, and a `no` is a rejection carrying the issue's ask as its evidence.
+- **The issue text.** The item norm's `knowledge` field carries `Issue #<n>: <title>` and the issue body (cut as `item_norm_toml` cuts them), and tells the child to run targeted tests during development and `check-item` at the end. The cycle independently checks the proposed tree before publication. The review spawn writes three plain lines as its final verdict, and its skill's own closing lines (approve or changes-requested, `Not checked`, the return marker) may follow them: `ISSUE-ASKS: <what the issue asks>`, `ADDRESSES-ISSUE: yes|no` and `VERDICT: accept|reject`. The driver reads whole key lines only, ignoring case, backticks, bold (also around the value), a list-item prefix and CRLF. The last `VERDICT` line wins, and the `ADDRESSES-ISSUE` line read is the last one before it, so a `yes` after the verdict is not read; an `ADDRESSES-ISSUE: no` or `VERDICT: reject` line anywhere in the reply still rejects, so a quoted `yes` or `accept` after the reviewer's own `no` or `reject` cannot overturn it. An issue line quoted back by the reviewer cannot count: `neutralize_marker` prefixes every line of the issue title and body that could be read as one of the three keys with `> ` before the text reaches any brief. Only `yes` together with `accept` opens the PR, and a `no` is a rejection carrying the issue's ask as its evidence.
 - **A task id of its own.** A spawned specialist session is started with the task `<slug>-<first 8 of its session id>`, so two spawns from one prompt do not share one task accumulator.
 - **The small-change contour path.** The child's brief names `classify --changed-lines <n>` → `next-stage` → edit → `record-result --status passed` → `verify-final`, and tells it to return `COMPLETED:` only at `RESOLUTION`. A `COMPLETED:` from any earlier node is a `contour-incomplete` ask: the child is resumed with a reminder and the item's round counter does not move (a spawn or minute cap still stops the item). A rejected small-change child works its difficulty from the item norm's done criterion and closes it with `replan` without `--plan`.
-- **Caps.** The per-item cap is `item_minutes_cap` = 200 minutes; `agentctl mandate-limits --by user` changes it, or any other named limit, on the standing mandate without a new grant. A spawn killed without a cost row is charged the usage its transcript shows, and the whole per-item USD cap only when no transcript can be read.
+- **Spend.** Each worker or reviewer receives the smallest remaining allowance across the item and both rolling windows. Prior rounds and nested spawns count. The specialist ceiling can lower this further. Claude Code receives its native `--max-budget-usd`. OpenCode checks completed steps and reconciles the session store and separate marker calls. The last in-flight response can exceed the remaining amount. These are Core estimates, which may differ from the provider bill.
+- **Missing prices.** OpenCode needs a reported cost or matching rates in `opencode-prices.toml` in the Core profile. An unknown step stops the worker. Before accepting a result the driver checks for a price from that dispatch. A missing price reserves the remaining allowance and blocks further paid work through the breaker. A recorded refusal before launch costs zero. An interrupted worker with no receipt reserves the remaining allowance as an overrun. Triage checks both rolling windows. Each OpenCode batch also uses the item ceiling, records its measured cost and applies no labels if the cost is unknown or reaches its limit.
+- **Caps.** The default `item_minutes_cap` is 200 minutes. Use `agentctl mandate-limits --by user` to change it or any other named limit on the standing mandate. For a killed Claude worker with no cost row the cycle charges the usage its transcript shows, or the whole item cap if no usage can be read.
 
 `check-item` runs, in order: the constitution check on the diff; the bound rule (production lines changed against `small-change-max-lines`, counted as in `scripts/agentctl/inline_class.py`; an over-bound diff passes only when the child's last approval stands on the parent norm); the org-neutral check of the added lines (the commit messages and the PR text are checked by the driver itself, after the commit and before the push); the suite compared to the cycle's stored baseline (one rerun of failing ids; a baseline-passed test id the item's own run never saw is *excused* when it maps to a module the diff touches, a rename counting both its old and new path as one module, and that whole module has no new failure -- one not-passing id that was not already not-passing on the baseline voids the excuse, and an id in an untouched module still fails); the gate scripts compared to the baseline. The item norm's negative control re-runs it with `--head <base_sha>` and expects red. An independent `code-reviewer` spawn must still say `VERDICT: accept`.
 
@@ -106,13 +110,40 @@ python3 scripts/mandate-cycle.py notify-test --json   # {"ok": ..., "notifier": 
 
 `counts_as_delivered` is false for the `file` notifier. Exit `1` means the chosen notifier did not deliver.
 
+## Reviewing open nightly PRs
+
+Run `scripts/mandate-cycle.py prs` for the open PRs from this checkout's GitHub repository, oldest first. Add `--json` for an array. This read works even if the mandate has expired or the timer is stopped. It never starts a cycle, changes a PR or runs a model.
+
+The command queries every page of open PRs. It selects the repository's own `mandate/<issue>-<YYYYMMDD>` branches, including PRs whose titles have changed. The text shows the PR number, opening date (UTC), issue, title and link. A draft or a conflict reported by GitHub carries a tag. An unmarked PR may still be awaiting a mergeability check or human review.
+
+To make the same command available as `nightly-prs` from any directory, link the standalone entry point into a directory on your PATH.
+
+```sh
+mkdir -p "$HOME/.local/bin"
+ln -s "$HOME/claude-agent-instructions/scripts/mandate_cycle/prs.py" "$HOME/.local/bin/nightly-prs"
+```
+
+For a private greeting, add the following to the login profile read by your SSH shell (normally `~/.profile` for Bash when it has no earlier login file).
+
+```sh
+if [ -r "$HOME/claude-agent-instructions/scripts/mandate_cycle/ssh-greeting.sh" ]; then
+    . "$HOME/claude-agent-instructions/scripts/mandate_cycle/ssh-greeting.sh"
+fi
+```
+
+The SSH greeting (`nightly-prs --motd`) shows up to five open nightly PRs, newest first by creation time, and the total open count. Run `nightly-prs` without arguments for the full list, oldest first. `nightly-prs --json` also returns every open nightly PR.
+
+The greeting runs once per interactive SSH login. It skips nested tmux and screen shells, noninteractive commands and redirected output. GitHub has two seconds to answer. A failed query shows a retry hint and leaves the shell available. Remove the profile block to disable the greeting.
+
 ## Dry run
 
 ```
 python3 scripts/mandate-cycle.py run --dry-run --json
 ```
 
-Reads the forge and the board and prints the gate, every domain issue with its eligibility and reason, and what a cycle would take and triage. It spawns nothing, runs no test, creates no label and writes nothing (with no mandate it evaluates a synthetic one, and `would_take` is empty because the gate says `no-mandate`).
+The preview reads the forge and board and reports the gate, client readiness, eligibility and proposed actions. The plan preview (`plan_check.checked`, `plan_check.problems`) uses the local `origin/main` even while the mandate is blocked. A blocked gate or plan problem leaves `would_take` empty. An unavailable client leaves both `would_take` and `would_triage` empty. The preview runs no tests or specialists, creates no labels and writes no cycle state. Without a mandate it evaluates a synthetic one.
+
+Both the preview and `mandate-status` report `activity.consecutive_refusals` and `activity.last_item_cycle_end`. Refusal notices include these values and the stored breaker reason when available.
 
 ## Installing the timer
 
@@ -122,7 +153,36 @@ bash scripts/install-mandate-timer.sh --write-env  # only ~/.config/agent-debt-c
 bash scripts/install-mandate-timer.sh --uninstall  # disable and remove the units
 ```
 
-Run it from the canonical checkout: the unit's `ExecStart` is `%h/claude-agent-instructions/scripts/mandate-cycle.py run`, and its output is appended to `~/.local/log/agent-debt-cycle.log`. The env file carries `PATH` and, when set in the installing shell, `CLAUDE_AGENT_HOME`, `CLAUDE_CONFIG_DIR` and `GH_CONFIG_DIR`. It never carries a token; the cycle reads credentials from the `gh` config dir. `Persistent=false`: a night the machine was off is skipped, not caught up.
+Run it from the canonical checkout. The unit runs `%h/claude-agent-instructions/scripts/mandate-cycle.py run` and appends output to `~/.local/log/agent-debt-cycle.log`. The env file carries `PATH` and, when set in the installing shell, `CLAUDE_AGENT_HOME`, `CLAUDE_CONFIG_DIR` and `GH_CONFIG_DIR`. The cycle reads credentials from the `gh` config directory. The timer skips missed nights (`Persistent=false`).
+
+## Choosing the nightly client
+
+Place one of the following configurations in `~/.config/agent-debt-cycle/runtime.toml`. A running cycle keeps its selection. The next invocation reads the new file without reinstalling the timer. A malformed configuration or unavailable client stops the cycle before baseline checks or board changes. There is no automatic failover.
+
+For a Claude Code wrapper, use its basename in `~/.local/bin`. It must preserve the isolated judge profile, worker settings, stdin, JSON output and budget flags.
+
+```toml
+runtime = "claude"
+launcher = "claude-personal-codex"
+```
+
+Omit `launcher` for plain `claude` on PATH. If `runtime.toml` is absent, the old one-line `~/.config/agent-debt-cycle/launcher` still selects a wrapper. Without either file the default is plain Claude Code.
+
+For native [OpenCode](opencode-host.md), keep the Core profile and its engine state (usually `~/.claude-agent`) when removing the Claude Code binary. Install the pinned OpenCode and the gate shim, check the [child probe and pinned mechanisms record](opencode-probe.md) (P6 must confirm the store and schema), and configure [provider access](opencode-credentials.md) in the service environment. The driver checks PATH and then `~/.opencode/bin`. It uses the medium tier in `opencode.local.toml` for the worker, reviewer and triage. The optional `model` overrides that tier for this cycle. Configure the low tier for marker extraction.
+
+```toml
+runtime = "opencode"
+# model = "provider/model"
+```
+
+To test a switch, save the proposed file alongside the active one as `runtime.opencode.toml`. Run these checks with the same profile, PATH and credential references as the service.
+
+```sh
+python3 scripts/mandate-cycle.py runtime-check --json
+python3 scripts/mandate-cycle.py runtime-check --config ~/.config/agent-debt-cycle/runtime.opencode.toml --json
+```
+
+These checks make no model call. They establish local readiness only. The OpenCode result includes `local_price_rows` for the medium and low tiers. A missing row requires cost data from the provider. Check the provider account, rates and quota separately. After a successful check, save the previous configuration and replace `runtime.toml` with the checked file. To revert, restore the previous file or remove the new one if you used the legacy launcher. Changing clients leaves the timer and mandate unchanged.
 
 ## What a failed item looks like
 

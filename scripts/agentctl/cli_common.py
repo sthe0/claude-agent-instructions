@@ -18,6 +18,7 @@ from contextlib import contextmanager
 from dataclasses import asdict, fields, replace
 from pathlib import Path
 from lib import argv_text, config_root, engine_session_binding, fix_firings, hook_telemetry
+from lib import landing_gate, suite_gate
 try:
     from lib.telemetry import live
 except Exception:  # telemetry must never stop the engine from starting
@@ -2983,6 +2984,41 @@ def _landed_check_result(
             f"git could not answer (exit {LANDED_GIT_ERROR_EXIT})"
         ), result
     return result.returncode == 0, None, result
+
+
+def _suite_record_check_result(
+    state: SessionState, spec
+) -> tuple[str | None, str | None]:
+    """Evaluate one `kind = "suite_record"` check: read, from the engine's own
+    records, the suite record the suite gate keeps for the landing commit of
+    stage `spec.delivered_stage`'s recorded landing, and leave whether that
+    record vouches for the landing to the gate's own rule, `record_admits`.
+    Returns (verdict, refusal); a refusal means the check refused (never a
+    FAILED) and the verdict is None, a green check's verdict is the record's
+    admission summary and carries its verdict in the event's `reason` field."""
+    try:
+        stage = state.stage(spec.delivered_stage)
+    except KeyError:
+        return None, f"stage {spec.delivered_stage} does not exist"
+    outcome = stage.outcome
+    if not (outcome.landed_head and outcome.landed_base):
+        return None, (
+            f"stage {spec.delivered_stage} has no recorded landing — "
+            "record the landing (record-landing) before the final verification")
+    common_dir = landing_gate.git_common_dir(state.repo_root)
+    try:
+        record = suite_gate.candidate_record(common_dir, outcome.landed_head)
+    except landing_gate.RecordError as exc:
+        return None, f"the suite record of the landing is unreadable: {exc}"
+    if record is None:
+        return None, (
+            f"no suite record for the landing commit {outcome.landed_head[:12]} — "
+            "the suite gate has not run the suite on that commit")
+    tip = outcome.landed_base
+    admitted, reason = suite_gate.record_admits(record, outcome.landed_head, tip)
+    if not admitted:
+        return None, f"the suite record does not admit the landing: {reason}"
+    return suite_gate.admission_summary(record), None
 
 
 def _mirror_review_window(state: SessionState, record: dict) -> None:

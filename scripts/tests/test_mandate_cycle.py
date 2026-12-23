@@ -264,12 +264,14 @@ class Spawner:
 class Judge:
     def __init__(self):
         self.prompts: "list[str]" = []
+        self.allowances = []
         self.usd = 0.4
         self.verdict = "auto-ok"
         self.text = None
 
-    def __call__(self, prompt):
+    def __call__(self, prompt, *, max_budget_usd=None):
         self.prompts.append(prompt)
+        self.allowances.append(max_budget_usd)
         if self.text is not None:
             return self.text, self.usd
         numbers = [int(n) for n in re.findall(r'<issue number="(\d+)">', prompt)]
@@ -390,6 +392,7 @@ def test_dry_run_lists_what_would_happen_and_writes_nothing(env):
     assert report["gate"] == {"may_start": True, "reasons": []}
     assert report["mandate"]["synthetic"] is False
     assert report["would_take"] == [2, 1]
+    assert report["plan_check"] == {"checked": [2, 1], "problems": []}
     assert report["would_triage"] == [3]
     by_issue = {c["issue"]: c for c in report["candidates"]}
     assert by_issue[1]["eligible"] and by_issue[1]["auto_ok_source"] == "user"
@@ -407,7 +410,69 @@ def test_dry_run_issues_only_read_commands(env):
     env.main("run", "--dry-run", "--json")
     assert {tuple(c[:3]) for c in env.world.calls} <= {
         ("gh", "repo", "view"), ("gh", "issue", "list"), ("gh", "pr", "list"),
+        ("git", "rev-parse", "origin/main"),
     }
+
+
+@pytest.mark.parametrize("damage", ["unmarked", "malformed"])
+def test_plan_check_catches_a_bad_second_plan_before_any_suite_or_spawn(env, monkeypatch, damage):
+    env.grant()
+    eligible(env, 1)
+    eligible(env, 2)
+    env.plugin()
+    monkeypatch.setenv("AGENTCTL_CONDITIONS_SECURING", "1")
+    render = rules.item_norm_toml
+
+    def broken(**kwargs):
+        text = render(**kwargs)
+        if kwargs["issue"] != 2:
+            return text
+        if damage == "malformed":
+            return "broken ["
+        return text.replace("[probe:", "[lost:")
+
+    monkeypatch.setattr(rules, "item_norm_toml", broken)
+    before = mandate_files()
+    rc, out = env.main("run", "--dry-run", "--json")
+    report = json.loads(out)
+    assert rc == 0 and report["gate"]["may_start"]
+    assert report["would_take"] == [] and report["plan_check"]["checked"] == [1, 2]
+    [problem] = report["plan_check"]["problems"]
+    assert "#2" in problem
+    if damage == "unmarked":
+        assert "not secured" in problem
+    assert mandate_files() == before and not store.load_mandate(ID).breaker_open
+
+    assert env.cycle() == driver.EXIT_ERROR
+    assert not env.world.calls_with("git", "worktree", "add")
+    assert not env.world.calls_with("bash", "scripts/cap-run.sh")
+    assert not env.spawner.calls and not env.judge.prompts and not item_rows()
+    assert not events("item-taken")
+    assert store.load_mandate(ID).breaker_open
+    assert events("plan-check-failed")[0]["detail"]["problems"] == [problem]
+    key = only_cycle_id()
+    row = store.read_cycle_records(ID)[key]
+    assert row["status"] == "plan-rejected" and not row["taken"]
+    assert problem in (store.mandate_dir(ID) / "digests" / f"{key}.md").read_text()
+
+
+def test_checked_plans_and_baseline_share_one_revision_even_when_origin_moves(env, monkeypatch):
+    env.grant()
+    eligible(env, 1)
+    eligible(env, 2)
+    before = env.world.run
+
+    def drift(argv, **kwargs):
+        if argv[:3] == ["git", "worktree", "add"]:
+            env.world.base = "a" * 40
+        return before(argv, **kwargs)
+
+    monkeypatch.setattr(env.world, "run", drift)
+    assert env.cycle() == 0
+    adds = env.world.calls_with("git", "worktree", "add")
+    assert [a[-1] for a in adds] == [BASE_SHA] * 3
+    assert len(env.world.calls_with("git", "rev-parse", "origin/main")) == 1
+    assert [i["outcome"] for i in item_rows()] == ["pr-opened"] * 2
 
 
 def test_dry_run_without_a_mandate_is_synthetic_and_would_take_nothing(env):
@@ -469,6 +534,20 @@ def test_a_refused_start_sends_a_notice_through_the_digest_notifier(env):
     assert notice["detail"]["unblock"] == ["paused: agentctl mandate-resume --by <you>"]
     assert list(store.read_cycle_records(ID).values())[0]["notice"] == "sent"
     assert list((store.mandate_dir(ID) / "notices").glob("*.md"))
+
+
+def test_a_repeated_refusal_reports_the_streak_and_cause_without_running_any_item(env):
+    sent = paused_with_a_chat_notifier(env)
+    store.open_breaker(ID, "item plan rejected for #1", now=env.clock())
+    store.append_cycle_row(ID, {"cycle_id": "prior", "status": "ok", "taken": [1],
+                                "ended_at": "2026-01-01T04:30:00Z"})
+    assert env.cycle() == 0
+    env.clock.advance(days=1)
+    assert env.cycle() == 0
+    text = sent.read_text()
+    assert "Consecutive refused starts: 2" in text
+    assert "2026-01-01T04:30:00Z" in text and "item plan rejected for #1" in text
+    assert not env.world.calls and not env.spawner.calls
 
 
 def test_a_second_refusal_the_same_day_is_suppressed(env):
@@ -676,6 +755,40 @@ def test_a_pull_request_row_carries_every_field_and_its_measured_cost_and_durati
     assert row["branch"].startswith("mandate/1-")
 
 
+@pytest.mark.parametrize("item,day,week,first", [(15, 30, 120, 15), (15, 4, 120, 4), (15, 30, 5, 5)])
+def test_each_spawn_gets_only_the_unspent_allowance(env, item, day, week, first):
+    env.grant(item_usd_cap=item, daily_usd=day, weekly_usd=week)
+    eligible(env)
+
+    def developer(argv, cwd):
+        env.add_cost(1.25, env.plan_of(argv))
+        return driver.SpawnResult(0, "COMPLETED:\nok\n")
+
+    env.spawner.developer = developer
+    env.cycle()
+    assert item_rows()[0]["outcome"] == "pr-opened"
+    commands = [call["argv"] for call in env.spawner.calls]
+    assert [float(a[a.index("--max-budget-usd") + 1]) for a in commands] == [first, first - 1.25]
+
+
+@pytest.mark.parametrize("limit,reason", [
+    ("item_usd_cap", "item-usd-cap"), ("daily_usd", "daily-budget"), ("weekly_usd", "weekly-budget"),
+])
+def test_no_paid_review_when_development_used_the_last_dollar(env, limit, reason):
+    env.grant(**{limit: 2})
+    eligible(env)
+
+    def developer(argv, cwd):
+        env.add_cost(2, env.plan_of(argv))
+        return driver.SpawnResult(0, "COMPLETED:\nok\n")
+
+    env.spawner.developer = developer
+    env.cycle()
+    only_row(outcome="limit", reasons=[reason], pr_url=None)
+    assert not env.spawner.of("code-reviewer") and not env.world.calls_with("git", "push")
+    assert not store.load_mandate(ID).breaker_open
+
+
 def test_a_check_failed_row_says_which_gates_ran_and_has_no_pull_request(env):
     env.grant()
     eligible(env, 1)
@@ -772,11 +885,11 @@ def test_the_weekly_budget_stops_the_next_item_with_a_limit_event(env):
     eligible(env, 1, day=1)
     eligible(env, 2, day=2)
 
-    def developer(argv, cwd):
+    def reviewer(argv, cwd):
         env.add_cost(6.0, env.plan_of(argv))
-        return driver.SpawnResult(0, "COMPLETED:\nok\n")
+        return driver.SpawnResult(0, ACCEPT_REPLY)
 
-    env.spawner.developer = developer
+    env.spawner.reviewer = reviewer
     env.cycle()
     assert [(r["issue"], r["outcome"]) for r in item_rows()] == [(1, "pr-opened"), (2, "limit")]
     assert events("limit")[-1]["detail"]["reasons"] == ["weekly-budget"]
@@ -873,7 +986,7 @@ def test_a_cycle_fixes_before_it_triages(env):
     order = []
     env.spawner.developer = lambda argv, cwd: (order.append("fix"), driver.SpawnResult(0, "COMPLETED:\nok\n"))[1]
     original_judge = env.judge
-    env.judge = lambda prompt: (order.append("triage"), original_judge(prompt))[1]
+    env.judge = lambda prompt, **kw: (order.append("triage"), original_judge(prompt, **kw))[1]
     env.cycle()
     assert order == ["fix", "triage"]
 
@@ -1077,6 +1190,117 @@ def test_a_failure_that_passes_on_its_single_rerun_does_not_fail_the_item(env):
     env.world.suites["rerun.xml"] = (["t2"], [])
     env.cycle()
     assert item_rows()[0]["outcome"] == "pr-opened"
+
+
+def test_baseline_timeout_reports_the_bound_and_never_uses_partial_xml(env, monkeypatch):
+    env.grant(cycle_minutes_cap=15, item_minutes_cap=10)
+    eligible(env)
+    before = env.world.run
+
+    def timeout_after_xml(argv, **kwargs):
+        result = before(argv, **kwargs)
+        if argv[:2] == ["bash", "scripts/cap-run.sh"]:
+            # A timeout can leave parseable but incomplete results.
+            assert 0 < int(argv[argv.index("--timeout") + 1]) <= 900
+            return RunResult(124)
+        return result
+
+    monkeypatch.setattr(env.world, "run", timeout_after_xml)
+    assert env.cycle() == 0
+    assert not item_rows() and not env.spawner.calls
+    [red] = events("baseline-red")
+    assert not red["detail"]["ran"] and "timed out" in red["detail"]["problem"]
+    text = (store.mandate_dir(ID) / "digests" / f"{only_cycle_id()}.md").read_text()
+    assert "timed out" in text and "900s" in text
+
+
+def test_baseline_and_item_use_the_configured_full_suite_timeout(env, monkeypatch):
+    from lib import suite_gate
+    env.grant()
+    eligible(env)
+    monkeypatch.setattr(suite_gate, "configured_timeout_s", lambda: 5001)
+    assert env.cycle() == 0
+    commands = env.world.calls_with("bash", "scripts/cap-run.sh")
+    assert len(commands) >= 2
+    assert {a[a.index("--timeout") + 1] for a in commands} == {"5001"}
+
+
+@pytest.mark.parametrize("cpus", [2, 8, 16])
+@pytest.mark.parametrize("files", [None, ["scripts/tests/test_a.py"]])
+def test_nightly_pytest_has_the_suite_gates_cpu_aware_process_budget(tmp_path, monkeypatch, cpus, files):
+    from lib import suite_gate, test_slots
+
+    monkeypatch.setattr(test_slots, "available_cpus", lambda: cpus)
+    monkeypatch.setattr(test_slots, "configured", lambda: test_slots.limits_from_rows({}, {}))
+    monkeypatch.setattr(suite_gate, "configured_extra_tasks", lambda: 41)
+    expected = str(suite_gate.slot_holder_extra_tasks(test_slots.configured()))
+    report = tmp_path / "suite.xml"
+
+    def run(argv, **kwargs):
+        opts = argv[:argv.index("--")]
+        assert opts[opts.index("--own-tasks") + 1] == expected
+        assert opts[opts.index("--extra-tasks") + 1] == expected
+        report.write_text(junit(["ok"]))
+        return ok()
+
+    assert driver.suite_run(run, driver.DEFAULT_SUITE, tmp_path, report, 90, files=files).ran
+
+
+@pytest.mark.parametrize(("tag", "message", "trace"), [
+    ("failure", "RuntimeError: can't start new thread", ""),
+    ("error", "BlockingIOError: [Errno 11] Resource temporarily unavailable", ""),
+    ("failure", "assert result.returncode == 0", "Traceback:\nRuntimeError: can't start new thread"),
+])
+def test_process_exhaustion_cannot_shrink_the_passing_baseline(tmp_path, tag, message, trace):
+    report = tmp_path / "suite.xml"
+
+    def run(argv, **kwargs):
+        suite = ET.fromstring(junit(["good"]))
+        case = ET.SubElement(suite, "testcase", classname="scripts.tests.test_a", name="bad")
+        ET.SubElement(case, tag, message=message).text = trace
+        ET.ElementTree(suite).write(report)
+        return RunResult(1)
+
+    result = driver.suite_run(run, driver.DEFAULT_SUITE, tmp_path, report, 60)
+    assert not result.ran and not result.passed and "process" in result.problem
+    assert not driver.read_junit(report).passed
+
+
+def test_no_report_cannot_reuse_a_previous_items_xml(tmp_path):
+    old = tmp_path / "item.xml"
+    old.write_text(junit(["prior"]))
+    result = driver.suite_run(lambda *args, **kwargs: ok(), driver.DEFAULT_SUITE, tmp_path, old, 60)
+    assert not result.ran and not result.passed
+    assert "report" in result.problem
+
+
+@pytest.mark.parametrize("code", [-1, 2, 124, 137])
+def test_an_interrupted_suite_discards_even_a_readable_report(tmp_path, code):
+    report = tmp_path / "item.xml"
+
+    def interrupted(*args, **kwargs):
+        report.write_text(junit(["prior"]))
+        return RunResult(code)
+
+    result = driver.suite_run(interrupted, driver.DEFAULT_SUITE, tmp_path, report, 60)
+    assert result.problem and not result.ran and not result.passed
+    assert not report.exists()
+
+
+def test_a_timed_out_item_cannot_pass_by_rerunning_part_of_the_suite(env, monkeypatch):
+    env.grant()
+    before = env.world.run
+
+    def timeout_after_xml(argv, **kwargs):
+        result = before(argv, **kwargs)
+        if argv[:2] == ["bash", "scripts/cap-run.sh"]:
+            return RunResult(124)
+        return result
+
+    monkeypatch.setattr(env.world, "run", timeout_after_xml)
+    verdict = judge(env)
+    assert not verdict.green and "timed out" in verdict.evidence()
+    assert len(env.world.calls_with("bash", "scripts/cap-run.sh")) == 1
 
 
 def test_a_red_baseline_takes_nothing_still_triages_and_opens_no_breaker(env):
@@ -1627,11 +1851,11 @@ def test_the_gate_is_re_evaluated_before_each_item(env):
     eligible(env, 1, day=1)
     eligible(env, 2, day=2)
 
-    def developer(argv, cwd):
+    def reviewer(argv, cwd):
         env.add_cost(6.0, env.plan_of(argv))
-        return driver.SpawnResult(0, "COMPLETED:\nok\n")
+        return driver.SpawnResult(0, ACCEPT_REPLY)
 
-    env.spawner.developer = developer
+    env.spawner.reviewer = reviewer
     env.cycle()
     assert [(r["issue"], r["outcome"]) for r in item_rows()] == [(1, "pr-opened"), (2, "limit")]
     assert len(env.spawner.of("developer")) == 1
@@ -1697,6 +1921,7 @@ def test_triage_stops_when_a_judge_call_exhausts_the_budget(env):
     env.judge.usd = 1.5
     env.cycle()
     assert len(env.judge.prompts) == 1
+    assert env.judge.allowances == [1.0]
     assert events("limit")[-1]["detail"]["phase"] == "triage"
 
 
@@ -1725,7 +1950,7 @@ def test_a_judge_that_raises_is_charged_a_flat_amount_and_labels_nothing(env):
     env.grant()
     env.world.issues.append(raw_issue(1, labels=("backlog",)))
 
-    def judge(prompt):
+    def judge(prompt, *, max_budget_usd):
         raise RuntimeError("unavailable")
 
     env.judge = judge
@@ -2167,6 +2392,44 @@ def test_write_env_writes_only_the_env_file(box):
     assert result.returncode == 0, result.stderr
     assert (box["home"] / ".config" / "agent-debt-cycle" / "env").is_file()
     assert not box["units"].exists()
+    assert systemctl_calls(box) == []
+
+
+def test_the_service_can_choose_a_local_claude_launcher_without_changing_the_call(box):
+    home = box["home"]
+    config = home / ".config" / "agent-debt-cycle"
+    selector = config / "launcher"
+    local = home / ".local" / "bin"
+    local.mkdir(parents=True)
+    (home / "claude-agent-instructions").symlink_to(INSTALLER.parents[1])
+    assert install(box, "--write-env").returncode == 0
+    ordinary = (config / "env").read_text()
+    assert "mandate_cycle/launcher" not in ordinary
+    for name in ("claude", "claude-special"):
+        binary = local / name
+        binary.write_text('#!/bin/bash\nprintf "%s\\n" "${0##*/}" "$CLAUDE_CONFIG_DIR" "$@"\ncommand -v claude\n')
+        binary.chmod(0o700)
+    selector.write_text("claude-special\n")
+    assert install(box, "--write-env").returncode == 0
+    env = dict(line.split("=", 1) for line in (config / "env").read_text().splitlines())
+    env.update(HOME=str(home), CLAUDE_CONFIG_DIR="/isolated/judge")
+    assert shutil.which("claude", path=env["PATH"]) == str(home / "claude-agent-instructions/scripts/mandate_cycle/launcher/claude")
+    args = ["-p", "--settings", "one file", "--max-budget-usd", "15", "--model", "sonnet"]
+
+    def call():
+        return subprocess.run(["claude", *args], env=env, text=True, capture_output=True, timeout=5)
+
+    for name in ("claude-special", "claude"):
+        selector.write_text(name + "\n")
+        result = call()
+        assert result.returncode == 0, result.stderr
+        *actual, resolved = result.stdout.splitlines()
+        assert actual == [name, "/isolated/judge", *args]
+        assert "mandate_cycle/launcher" not in resolved
+    for invalid in ("", "claude-absent", "claude-special\nclaude", "claude;exit 0", "claude-../bad", "sh"):
+        selector.write_text(invalid)
+        result = call()
+        assert result.returncode != 0 and not result.stdout
     assert systemctl_calls(box) == []
 
 
@@ -2612,6 +2875,25 @@ def test_a_parent_session_open_failure_is_a_spawn_error_and_opens_the_breaker(en
     mandate = store.load_mandate(ID)
     assert mandate.breaker_open and mandate.breaker_reason == "failed:spawn-error on #1"
     assert env.world.engine_verbs() == OPEN_VERBS[:5]
+
+
+def test_engine_plan_problems_survive_the_generic_refusal_in_the_item_and_digest(env, monkeypatch):
+    env.grant()
+    eligible(env)
+    original = env.world.engine
+
+    def reject(verb, flags):
+        if verb == "submit-plan":
+            return RunResult(1, json.dumps({"ok": False, "detail": "plan failed verification",
+                                            "data": {"problems": ["stage 1 missing a condition"]}}))
+        return original(verb, flags)
+
+    monkeypatch.setattr(env.world, "engine", reject)
+    env.cycle()
+    row = only_row(outcome="failed", failure_kind="spawn-error")
+    assert "stage 1 missing a condition" in row["detail"]
+    digest = store.mandate_dir(ID) / "digests" / f"{only_cycle_id()}.md"
+    assert "stage 1 missing a condition" in digest.read_text()
 
 
 def test_an_approve_refusal_after_the_gate_closed_ends_as_a_limit_without_the_breaker(env):
@@ -3422,8 +3704,10 @@ def test_a_contour_incomplete_resume_is_stopped_by_the_item_spend_cap(env):
     advancing_developer(env, spend=1.0, minutes=1)
     env.cycle()
     row = item_rows()[0]
-    assert row["outcome"] == "overrun" and "item-usd-cap" in row["overrun_reasons"]
-    assert row.get("rounds", 0) == 0 and len(env.spawner.of("developer")) > Thresholds().effort_replan_absolute()
+    assert row["outcome"] == "limit" and row["reasons"] == ["item-usd-cap"]
+    calls = [c["argv"] for c in env.spawner.of("developer")]
+    assert row.get("rounds", 0) == 0 and len(calls) > Thresholds().effort_replan_absolute()
+    assert [float(a[a.index("--max-budget-usd") + 1]) for a in calls] == list(range(8, 0, -1))
 
 
 def test_a_reject_after_a_contour_resume_still_consumes_a_round(env):
@@ -3566,3 +3850,142 @@ def test_a_rejected_small_path_child_works_its_difficulty_and_replans_without_a_
 
     assert replanned.ok and replanned.action == "next_stage"
     assert driver.real_child_state(CHILD)["node"] == "VERIFYING"
+
+
+# --- unattended client selection and the OpenCode spend boundary
+
+OC_CLIENT = {"ok": True, "runtime": "opencode", "model": "fixture/medium"}
+
+
+def test_missing_client_stops_before_board_writes_or_a_baseline(env):
+    env.grant()
+    eligible(env)
+    problem = {**OC_CLIENT, "ok": False, "reason": "no-probe-record", "detail": "child check required"}
+    assert env.cycle(client=problem) == driver.EXIT_ERROR
+    assert not env.spawner.calls and not env.judge.prompts and not env.world.calls
+    assert not item_rows()
+    assert "no-probe-record" in str(events("cycle-error"))
+    assert not store.load_mandate(ID).breaker_open
+
+
+@pytest.mark.parametrize("role", ["developer", "code-reviewer"])
+def test_open_code_missing_price_halts_and_reserves_only_the_remaining_allowance(env, role):
+    env.grant(daily_usd=3, item_usd_cap=15)
+    eligible(env)
+    env.world.issues.append(raw_issue(2, labels=("backlog",)))
+
+    def develop(argv, cwd):
+        assert argv[argv.index("--runtime-host") + 1] == "opencode"
+        env.add_cost(None if role == "developer" else 1.25, env.plan_of(argv))
+        return driver.SpawnResult(0, "COMPLETED:\nOK\n")
+
+    def review(argv, cwd):
+        assert argv[argv.index("--runtime-host") + 1] == "opencode"
+        env.add_cost(None, env.plan_of(argv))
+        return driver.SpawnResult(0, review_reply())
+
+    env.spawner.developer, env.spawner.reviewer = develop, review
+    assert env.cycle(client=OC_CLIENT) == 0
+    only_row(outcome="failed", failure_kind="infra", cost_usd=3)
+    assert store.load_mandate(ID).breaker_open
+    assert store.spend_now(ID, env.clock()).day_usd == 3
+    assert not env.judge.prompts and not env.world.calls_with("git", "push")
+    assert len(env.spawner.of("code-reviewer")) == (role == "code-reviewer")
+    [charge] = events("overrun-charge")
+    assert charge["detail"]["cost_usd"] == (3 if role == "developer" else 1.75)
+
+
+def test_open_code_no_cost_receipt_cannot_authorize_push(env):
+    env.grant()
+    eligible(env)
+    env.cycle(client=OC_CLIENT)
+    only_row(outcome="failed", failure_kind="infra", cost_usd=15)
+    assert not env.world.calls_with("git", "push") and not env.spawner.of("code-reviewer")
+
+
+def test_open_code_triage_without_a_price_neither_labels_nor_retries(env):
+    env.grant(daily_usd=1.5)
+    env.world.issues = [raw_issue(i, labels=("backlog",)) for i in range(1, driver.TRIAGE_BATCH + 2)]
+    env.judge.usd = None
+    assert env.cycle(client=OC_CLIENT) == 0
+    assert len(env.judge.prompts) == 1
+    assert store.load_mandate(ID).breaker_open
+    assert not env.world.calls_with("gh", "issue", "edit")
+    assert store.spend_now(ID, env.clock()).day_usd == 1.5
+    assert store.read_cycle_records(ID)[only_cycle_id()]["status"] == "breaker"
+
+
+def test_open_code_reviews_only_with_the_remaining_budget_and_charges_the_judge(env):
+    env.grant(daily_usd=3, item_usd_cap=15)
+    eligible(env)
+    env.world.issues.append(raw_issue(2, labels=("backlog",)))
+    env.judge.usd = 0.1
+
+    def develop(argv, cwd):
+        env.add_cost(97, "/unrelated/plan.md")
+        env.add_cost(1.25, env.plan_of(argv))
+        return driver.SpawnResult(0, "COMPLETED:\nOK\n")
+
+    def review(argv, cwd):
+        env.add_cost(0.5, env.plan_of(argv))
+        return driver.SpawnResult(0, review_reply())
+
+    env.spawner.developer, env.spawner.reviewer = develop, review
+    assert env.cycle(client=OC_CLIENT) == 0
+    only_row(outcome="pr-opened", review="accept", cost_usd=1.75)
+    commands = [call["argv"] for call in env.spawner.calls]
+    assert [flag(a, "--runtime-host") for a in commands] == ["opencode", "opencode"]
+    assert [float(flag(a, "--max-budget-usd")) for a in commands] == [3, 1.75]
+    assert store.spend_now(ID, env.clock()).day_usd == pytest.approx(1.85)
+    assert not events("overrun-charge") and not store.load_mandate(ID).breaker_open
+
+
+@pytest.mark.parametrize("price", [2, 2.5])
+def test_open_code_step_reaching_the_limit_stops_even_with_a_completion_marker(env, price):
+    env.grant(daily_usd=2)
+    eligible(env)
+
+    def develop(argv, cwd):
+        env.add_cost(price, env.plan_of(argv))
+        return driver.SpawnResult(0, "COMPLETED:\nOK\n")
+
+    env.spawner.developer = develop
+    assert env.cycle(client=OC_CLIENT) == 0
+    only_row(outcome="overrun", cost_usd=price)
+    assert not env.spawner.of("code-reviewer") and not env.judge.prompts
+    assert not events("overrun-charge") and store.spend_now(ID, env.clock()).day_usd == price
+
+
+def test_open_code_refusal_before_launch_costs_nothing_and_opens_the_breaker(env):
+    env.grant()
+    eligible(env)
+
+    def refused(argv, cwd):
+        entry = {"ts": rules.format_ts(env.clock()), "plan_path": env.plan_of(argv), "kind": "developer",
+                 "event": "refused", "code": "unmapped-grant", "cost_usd": None}
+        with (env.tmp / "costs.jsonl").open("a") as out:
+            out.write(json.dumps(entry) + "\n")
+        return driver.SpawnResult(1, "", "unmapped-grant")
+
+    env.spawner.developer = refused
+    assert env.cycle(client=OC_CLIENT) == 0
+    row = only_row(outcome="failed", failure_kind="infra", cost_usd=0)
+    assert "unmapped-grant" in row["detail"]
+    assert store.load_mandate(ID).breaker_open and not events("overrun-charge")
+    assert not env.spawner.of("code-reviewer")
+
+
+def test_open_code_unknown_cost_after_a_kill_reserves_only_the_remaining_day(env):
+    env.grant(daily_usd=2)
+    eligible(env)
+
+    def killed(argv, cwd):
+        env.add_cost(12.0, "/other-session/brief.md")
+        return driver.SpawnResult(-9, killed=True)
+
+    env.spawner.developer = killed
+    assert env.cycle(client=OC_CLIENT) == 0
+    row = only_row(outcome="overrun", cost_usd=2)
+    assert "unknown-cost" in row["overrun_reasons"]
+    assert store.spend_now(ID, env.clock()).day_usd == 2
+    assert not env.spawner.of("code-reviewer")

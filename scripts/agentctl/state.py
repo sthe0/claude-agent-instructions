@@ -209,6 +209,7 @@ class CheckVenue(str, Enum):
 class CheckKind(str, Enum):
     SHELL = "shell"
     LANDED = "landed"
+    SUITE_RECORD = "suite_record"
 
 
 # The exit code the landed-check synthesizer reserves for "git could not answer
@@ -255,13 +256,37 @@ class LandedSpec:
         return cls(**{k: v for k, v in d.items() if k in known})
 
 
+@dataclass(repr=False)
+class SuiteRecordSpec:
+    """The declarative payload of a `kind = "suite_record"` check: assert that
+    the landing stage `delivered_stage` recorded (`record-landing`) is admitted
+    by the suite record the suite gate keeps for its landing commit. The check
+    carries no author shell and reads only the engine's own records."""
+    delivered_stage: int
+
+    def __repr__(self) -> str:
+        return f"SuiteRecordSpec(delivered_stage={self.delivered_stage!r})"
+
+    @classmethod
+    def from_dict(cls, d: dict) -> "SuiteRecordSpec":
+        """Rebuild a SuiteRecordSpec from its JSON dict, ignoring unknown keys —
+        mirrors LandedSpec.from_dict's tolerant-reconstruction template."""
+        known = {f.name for f in fields(cls)}
+        return cls(**{k: v for k, v in d.items() if k in known})
+
+
 def asserts_landing(stages, final_check) -> bool:
-    """Whether any stage or final_check is a `kind = "landed"` check — the one
-    definition of "this plan asserts landing", shared by the check-venue
-    survivability lint, the submission rule and the resolve landing gate."""
+    """Whether any stage or final_check is a check that asserts a landing: a `kind =
+    "landed"` check, or a final check of the kind `suite_record`, which reads the landing
+    a stage recorded and the suite record of it. The one definition of "this plan asserts
+    landing", shared by the check-venue survivability lint, the submission rule and the
+    resolve landing gate."""
     return any(
         s.criterion.verify_kind == CheckKind.LANDED.value for s in stages or []
-    ) or any(fc.kind == CheckKind.LANDED.value for fc in final_check or [])
+    ) or any(
+        fc.kind in (CheckKind.LANDED.value, CheckKind.SUITE_RECORD.value)
+        for fc in final_check or []
+    )
 
 
 def landed_containment_script(git: str, commit: str, refs: str, merge_base: str, err: int) -> str:
@@ -1972,6 +1997,9 @@ class FinalCheck:
     # the engine synthesizes the check rather than running an author command.
     kind: str = "shell"
     landed: "LandedSpec | None" = None
+    # A suite_record FinalCheck also carries command = "" — the engine reads
+    # its own records of a landing, never an author command.
+    suite_record: "SuiteRecordSpec | None" = None
     # verify-final may serve this check from the session green-check cache. Always
     # true in effect for a command byte-identical to a stage verify_command; this
     # flag extends it to any other command the author vouches is a pure function of
@@ -1983,10 +2011,16 @@ class FinalCheck:
     @classmethod
     def from_dict(cls, d: dict) -> "FinalCheck":
         """Rebuild a FinalCheck from its JSON dict — see Criterion.from_dict
-        for why the nested `landed` table needs explicit reconstruction."""
+        for why the nested `landed`/`suite_record` tables need explicit
+        reconstruction."""
         d = dict(d)
         landed = d.pop("landed", None)
-        return cls(landed=LandedSpec.from_dict(landed) if landed else None, **d)
+        suite_record = d.pop("suite_record", None)
+        return cls(
+            landed=LandedSpec.from_dict(landed) if landed else None,
+            suite_record=SuiteRecordSpec.from_dict(suite_record) if suite_record else None,
+            **d,
+        )
 
 
 @dataclass

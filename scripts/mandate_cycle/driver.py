@@ -9,7 +9,7 @@ an item overran, whether a diff touches the constitution) is a pure function in
 `agentctl.mandate`; persistence is `agentctl.mandate_store`. This module only sequences them.
 
 What a cycle does, in order, under the cycle lock:
-  gate -> reap leftovers of a killed cycle -> fetch -> baseline suite on origin/main ->
+  gate -> reap leftovers of a killed cycle -> fetch -> check item plans -> baseline suite on origin/main ->
   take up to max_items eligible issues (fix) -> triage unlabelled issues with what budget is
   left -> deliver the digest -> record.
 
@@ -39,11 +39,12 @@ from xml.sax.saxutils import escape as xml_escape
 from agentctl import cost, dispatch, grants, inline_class, inline_git, mandate as rules, mandate_store as store, norm_handoff
 from agentctl.config import Thresholds
 from agentctl.dispatch import RunResult
-from lib import config_root, host_llm, judge_ledger, transcript_cost
+from lib import config_root, host_llm, judge_ledger, suite_gate, test_slots, transcript_cost
 from lib.runtime_models import HOST_CLAUDE, model_for
 from session_scope import registry as scopes
 
-from . import notifiers
+from . import notifiers, runtime
+from . import prs as nightly_prs
 
 SCRIPTS_DIR = Path(__file__).resolve().parents[1]
 REPO_ROOT = SCRIPTS_DIR.parent
@@ -52,7 +53,7 @@ ORG_NEUTRAL_CLI = SCRIPTS_DIR / "check-org-neutral.py"
 
 REMOTE = "origin"
 TRUNK = "main"
-BRANCH_PREFIX = "mandate/"
+BRANCH_PREFIX = nightly_prs.BRANCH_PREFIX
 SESSION_PREFIX = "mandate-"
 THIS_STEP_MARKER = "**<<this step>>**"
 
@@ -62,7 +63,7 @@ JUDGE_FLAT_CHARGE_USD = 0.5
 JUDGE_TIMEOUT_S = 300
 MANDATE_JUDGE = "mandate_cycle_judge"
 GH_LIST_LIMIT = 500
-SUITE_TIMEOUT_S = 3600
+GATE_SCRIPT_TIMEOUT_S = 3600
 REAP_TIMEOUT_S = 30
 HEARTBEAT_S = 60.0
 SUMMARY_CHARS = 3000
@@ -148,8 +149,10 @@ class SpawnResult:
 
 def real_run(argv, cwd=None, timeout=None, stdin=None) -> RunResult:
     try:
+        engine = len(argv) > 1 and str(argv[1]) == str(ENGINE_CLI)
         proc = subprocess.run(
             list(argv), cwd=cwd, input=stdin, capture_output=True, text=True, timeout=timeout,
+            env=None if engine else runtime.tool_env(),
         )
         return RunResult(proc.returncode, proc.stdout, proc.stderr)
     except subprocess.TimeoutExpired:
@@ -180,12 +183,14 @@ def real_spawn(argv, cwd, timeout_s) -> SpawnResult:
         return SpawnResult(-9, out or "", err or "", killed=True)
 
 
-def real_judge(prompt: str) -> "tuple[str, float]":
-    """One isolated single-turn sonnet call, mirrored to the judge ledger with its usage; returns
-    (text, cost in USD)."""
+def real_judge(prompt: str, *, max_budget_usd: float | None = None) -> "tuple[str, float | None]":
+    """Run one isolated call and return the verdict and the client's measured spend."""
     host = host_llm.effective_host(HOST_CLAUDE)
     argv = host_llm.build_launch_argv(
         host, "sonnet" if host == HOST_CLAUDE else model_for(host, "medium"), lean=True, structured_output=True)
+    if host == HOST_CLAUDE and max_budget_usd is not None:
+        # Keep -p first for the launcher and the JSON request last for unwrap_structured.
+        argv[2:2] = ["--max-budget-usd", str(max_budget_usd)]
     judge_ledger.begin_attributed_call(MANDATE_JUDGE)
     judge_ledger.started(MANDATE_JUDGE)
     start = time.monotonic()
@@ -201,16 +206,13 @@ def real_judge(prompt: str) -> "tuple[str, float]":
                       usage_reason=usage_reason)
     if proc.returncode != 0:
         raise DriverError(f"judge exited {proc.returncode}: {proc.stderr.strip()[:200]}")
-    if host != HOST_CLAUDE:
-        return reply, JUDGE_FLAT_CHARGE_USD
-    try:
-        data = json.loads(proc.stdout)
-        text = data["result"]
-    except (ValueError, KeyError, TypeError):
-        raise DriverError("judge output is not the expected JSON envelope") from None
-    spent = data.get("total_cost_usd")
-    usd = float(spent) if isinstance(spent, (int, float)) and not isinstance(spent, bool) else JUDGE_FLAT_CHARGE_USD
-    return str(text), usd
+    spent = proc.cost_usd
+    if host == HOST_CLAUDE:
+        if usage_reason == "unparsed":
+            raise DriverError("judge output is not the expected JSON envelope")
+        if spent is None:
+            spent = JUDGE_FLAT_CHARGE_USD
+    return reply, spent
 
 
 def real_child_state(session: str) -> "dict | None":
@@ -324,6 +326,11 @@ class Config:
     plugin_root: "Path | None" = None
     suite: "tuple[str, ...]" = DEFAULT_SUITE
     heartbeat_s: float = HEARTBEAT_S
+    client: dict | None = None
+
+    @property
+    def requires_receipt(self) -> bool:
+        return runtime.requires_receipt(self.client)
 
 
 # --- small pure helpers ---------------------------------------------------------------
@@ -362,6 +369,7 @@ class SuiteResult:
     passed: frozenset = frozenset()
     seen: frozenset = frozenset()
     ran: bool = False
+    problem: str = ""
 
 
 def read_junit(path: Path, worktree: "Path | None" = None) -> SuiteResult:
@@ -370,11 +378,21 @@ def read_junit(path: Path, worktree: "Path | None" = None) -> SuiteResult:
     except (OSError, ET.ParseError):
         return SuiteResult()
     roots = (str(worktree), os.path.realpath(worktree)) if worktree else ()
+    resource_errors = (*suite_gate.THREAD_ERROR_MARKERS, "BlockingIOError: [Errno 11] Resource temporarily unavailable")
     passed, seen = set(), set()
     for case in root.iter("testcase"):
         ident = rules.canonical_test_id(f"{case.get('classname', '')}::{case.get('name', '')}", roots)
         seen.add(ident)
-        if all(case.find(tag) is None for tag in ("failure", "error", "skipped")):
+        green = True
+        for child in case:
+            if child.tag in ("failure", "error"):
+                detail = f"{child.get('message', '')}\n{child.text or ''}"
+                if any(marker in detail for marker in resource_errors):
+                    return SuiteResult(problem="pytest could not create processes or threads")
+                green = False
+            elif child.tag == "skipped":
+                green = False
+        if green:
             passed.add(ident)
     return SuiteResult(frozenset(passed), frozenset(seen), True)
 
@@ -595,6 +613,12 @@ class ParentSessionError(DriverError):
         self.verb = verb
 
 
+class ItemPlan(NamedTuple):
+    """The exact text checked before the baseline, and its inputs for engine approval."""
+    text: str
+    inputs: dict
+
+
 class SpawnWindow(NamedTuple):
     """Where a spawn begins: the cost ledger's length and the clock, which bound the ledger rows and
     transcripts that belong to it."""
@@ -668,16 +692,27 @@ def suite_run(sh, suite, worktree: Path, junit: Path, timeout_s: int, files=None
     if files is not None and not files:
         return SuiteResult()
     targets = list(files) if files else [suite[-1]]
-    argv = ["bash", "scripts/cap-run.sh", "--timeout", str(timeout_s), "--", *suite[:-1], *targets,
+    # Share the landing suite's tree budget. Other sessions can grow during the slot wait.
+    budget = str(suite_gate.slot_holder_extra_tasks(test_slots.configured()))
+    argv = ["bash", "scripts/cap-run.sh", "--extra-tasks", budget, "--own-tasks", budget,
+            "--timeout", str(timeout_s), "--", *suite[:-1], *targets,
             f"--junitxml={junit}"]
     junit.parent.mkdir(parents=True, exist_ok=True)
-    sh(argv, cwd=worktree, timeout=timeout_s + 120)
-    return read_junit(junit, worktree)
+    # check-item can revisit a directory. Only a completed invocation owns a usable report.
+    junit.unlink(missing_ok=True)
+    done = sh(argv, cwd=worktree, timeout=timeout_s + 120)
+    if done.returncode not in (0, 1):  # pytest 1 is a completed run with test failures.
+        junit.unlink(missing_ok=True)
+        if done.returncode in (124, -1):
+            return SuiteResult(problem=f"pytest timed out after {timeout_s}s")
+        return SuiteResult(problem=f"pytest did not finish (exit {done.returncode})")
+    result = read_junit(junit, worktree)
+    return result if result.ran or result.problem else SuiteResult(problem="missing or unreadable JUnit report")
 
 
 def gates_run(sh, worktree: Path) -> "dict[str, int]":
     return {
-        script: sh([sys.executable, script], cwd=worktree, timeout=SUITE_TIMEOUT_S).returncode
+        script: sh([sys.executable, script], cwd=worktree, timeout=GATE_SCRIPT_TIMEOUT_S).returncode
         for script in GATE_SCRIPTS
     }
 
@@ -784,10 +819,16 @@ def judge_item(
     baseline = read_junit(baseline_dir / BASELINE_XML)
     baseline_gates = read_json_file(baseline_dir / BASELINE_GATES)
     if not baseline.ran or not isinstance(baseline_gates, dict):
-        verdict.failures.append(("baseline", f"missing {BASELINE_XML if not baseline.ran else BASELINE_GATES}"))
+        detail = baseline.problem or f"missing {BASELINE_XML if not baseline.ran else BASELINE_GATES}"
+        verdict.failures.append(("baseline", detail))
         return verdict
+    started = time.monotonic()
     result = suite_run(sh, suite, worktree, item_dir / "item.xml", timeout_s)
     verdict.ran_suite = True
+    if result.problem:
+        verdict.failures.append(("tests", result.problem))
+        return verdict
+    timeout_s = max(1, timeout_s - int(time.monotonic() - started))
     failing, excused = rules.split_failures(
         baseline.passed, baseline.seen, result.passed, result.seen, rules.diff_path_groups(verdict.diff_lines),
     )
@@ -796,6 +837,9 @@ def judge_item(
     if failing:
         rerun = suite_run(sh, suite, worktree, item_dir / "rerun.xml", timeout_s, files=rerun_targets(failing, worktree))
         green = rules.passes_after_rerun(baseline.passed, result.passed, rerun.passed, excused)
+        if rerun.problem:
+            verdict.failures.append(("tests", rerun.problem))
+            return verdict
     verdict.gate_codes = gates_run(sh, worktree)
     verdict.regressed_gates = [
         g for g, code in verdict.gate_codes.items() if code != 0 and baseline_gates.get(g, 1) == 0
@@ -828,7 +872,7 @@ def check_item(item_dir: str, head: "str | None") -> int:
     verdict = judge_item(
         real_run, inputs, mandate=mandate, item_dir=directory,
         baseline_dir=store.cycle_dir(mandate.id, inputs["cycle_id"]), suite=DEFAULT_SUITE,
-        timeout_s=SUITE_TIMEOUT_S, basis=lambda: child_basis_of(parent, real_child_state), head=head,
+        timeout_s=suite_gate.configured_timeout_s(), basis=lambda: child_basis_of(parent, real_child_state), head=head,
     )
     if verdict.green:
         print("check-item: green")
@@ -870,6 +914,8 @@ class Cycle:
         self.skipped: "list[dict]" = []
         self.limits: "list[dict]" = []
         self.open_prs: "list[dict]" = []
+        self.plan_problems: list[str] = []
+        self.baseline_problem = ""
         self.baseline_gates: "dict[str, int]" = {}
         self._beat: "Heartbeat | None" = None
         self._child: "str | None" = None
@@ -909,10 +955,11 @@ class Cycle:
         if self.write:
             store.append_event(self.mid, name, detail, by=by, now=self.now())
 
-    def current_gate(self) -> "tuple[rules.GateResult, rules.Mandate | None]":
+    def current_gate(self, *, spend=None) -> "tuple[rules.GateResult, rules.Mandate | None]":
         mandate = store.load_mandate(self.mid)
         now = self.now()
-        spend = store.spend_now(self.mid, now)
+        if spend is None:
+            spend = store.spend_now(self.mid, now)
         return rules.gate(mandate, now, spend, self.elapsed_minutes()), mandate
 
     def trip(self, reason: str) -> None:
@@ -1032,18 +1079,52 @@ class Cycle:
             return []
         return sorted(remote - {pr.get("headRefName") for pr in prs})
 
-    def baseline(self) -> "tuple[SuiteResult, dict[str, int]]":
+    def prepare_plans(self, mandate, numbers, board) -> dict[int, ItemPlan]:
+        """Check each selected plan in memory. The engine still runs all its own checks."""
+        from agentctl import config, plan, submission
+
+        if not numbers:
+            return {}
+        base = self.git_out(self.cfg.repo, ["git", "rev-parse", f"{REMOTE}/{TRUNK}"]).strip()
+        securing = config.conditions_securing_enabled()
+        plans = {}
+        for number in numbers:
+            raw = board[number]
+            args = {
+                "issue": number, "cycle_id": self.id, "base_sha": base, "bound": self.bound,
+                "title": neutralize_marker(str(raw.get("title") or "")),
+                "body": neutralize_marker(str(raw.get("body") or "")),
+                "worktree": str(self.cfg.temp_root / f"{self.id}-{number}"), "repo": str(self.cfg.repo),
+                "item_dir": str(store.cycle_dir(self.mid, self.id) / "items" / str(number)),
+            }
+            text = rules.item_norm_toml(mandate=mandate, **args)
+            try:
+                doc = plan.parse_plan(tomllib.loads(text), strict=True)
+                problems = submission.submission_violations(
+                    doc, session_weight_class="substantive", conditions_securing_required=securing,
+                )
+            except (tomllib.TOMLDecodeError, plan.PlanError) as exc:
+                problems = [str(exc)]
+            if problems:
+                self.plan_problems.append(f"#{number} " + " ".join(problems[0].split())[:REASON_CHARS])
+            else:
+                plans[number] = ItemPlan(text, {**args, "mandate_id": mandate.id})
+        return plans
+
+    def baseline(self, base: str) -> "tuple[SuiteResult, dict[str, int]]":
         """The suite and gate scripts on origin/main, stored in the cycle directory: check-item reads
         them there."""
         worktree = self.cfg.temp_root / f"{self.id}-baseline"
-        add = self.sh(["git", "worktree", "add", "--detach", str(worktree), f"{REMOTE}/{TRUNK}"], cwd=self.cfg.repo)
+        add = self.sh(["git", "worktree", "add", "--detach", str(worktree), base], cwd=self.cfg.repo)
         if add.returncode != 0:
             raise DriverError(f"baseline worktree: {tail(add.stderr)}")
         try:
             cycle_dir = store.cycle_dir(self.mid, self.id)
             cycle_dir.mkdir(parents=True, exist_ok=True)
-            timeout = min(SUITE_TIMEOUT_S, max(60, int(self._remaining_seconds(None))))
+            timeout = min(suite_gate.configured_timeout_s(), max(1, int(self._remaining_seconds(None))))
             suite = suite_run(self.sh, self.cfg.suite, worktree, cycle_dir / BASELINE_XML, timeout)
+            if suite.problem:
+                return suite, {}
             stored = cycle_dir / BASELINE_XML
             if stored.is_file():
                 roots = (str(worktree), os.path.realpath(worktree))
@@ -1083,15 +1164,18 @@ class Cycle:
 
     # ---- one item
 
-    def item_cost(self, item_dir: Path) -> "tuple[float, int]":
+    def item_cost(self, item_dir: Path, rows=None) -> "tuple[float, int]":
         """(USD, ledger rows) of the item: rows whose plan lies in the item directory plus the rows the
         linked child spawned from its own plan, each charged once to the mandate windows as an event."""
-        rows = cost.read_rows(cost.COST_LOG)
+        if rows is None:
+            rows = cost.read_rows(cost.COST_LOG)
         usd, count = rules.item_cost_rows(rows, str(item_dir))
         for nested in nested_spawn_rows(rows, self._child):
             if rules.item_cost_rows([nested], str(item_dir))[1]:
                 continue
-            charged = float(nested.get("cost_usd") or 0.0)
+            if not rules.priced(nested.get("cost_usd")):
+                continue
+            charged = float(nested["cost_usd"])
             usd, count = usd + charged, count + 1
             key = str(nested.get("child_session_id") or nested.get("transcript_path") or nested.get("ts"))
             if key not in self._nested_charged:
@@ -1128,7 +1212,19 @@ class Cycle:
         mandate state or the item has overrun (the row then already says so). `run` names the
         linked child's item: its session is learned before the cost is read, so the child's own
         nested spawns are charged in the same round."""
-        rows_before = self.item_cost(item_dir)[1]
+        # Count nested charges before reading the rolling windows. Each new invocation,
+        # including a review or another round, inherits only the remaining headroom.
+        spent, rows_before = self.item_cost(item_dir)
+        remaining = rules.remaining_budgets(mandate, store.spend_now(self.mid, self.now()), spent)
+        exhausted = [reason for reason, usd in remaining.items() if usd <= 0]
+        if exhausted:
+            self.note_limit(exhausted, "spawn", row["issue"])
+            row.update(outcome="limit", reasons=exhausted)
+            return None
+        allowance = min(remaining.values())
+        argv = [*argv, "--max-budget-usd", str(allowance)]
+        if self.cfg.client:
+            argv += ["--runtime-host", self.cfg.client["runtime"]]
         window = self.spawn_window()
         before = store.state_fingerprint(self.mid)
         seconds, bound_by = self.time_bound(started, mandate)
@@ -1138,9 +1234,53 @@ class Cycle:
         if self.tampered(before):
             row.update(outcome="failed", failure_kind="state-tampered")
             return None
-        if self.overrun(row, mandate, item_dir, started, result, rows_before, bound_by, worktree=worktree, window=window):
+        charges = None
+        if self.cfg.requires_receipt:
+            rows = cost.read_rows(cost.COST_LOG)
+            charges = self.item_cost(item_dir, rows)
+            if self.spend_stop(row, argv, rows[window.ledger_rows:], result, charges[0], spent, allowance, remaining):
+                return None
+        if self.overrun(row, mandate, item_dir, started, result, rows_before, bound_by,
+                        worktree=worktree, window=window, charges=charges):
             return None
         return result
+
+    def spend_stop(self, row, argv, fresh, result, total, spent, allowance, remaining) -> bool:
+        """Check the OpenCode dispatch before accepting a marker or starting another role.
+
+        Include nested calls once. Unrelated sessions append to the same log, so a change
+        in its length alone is not evidence that the dispatched role recorded a price.
+        """
+        plan = str(argv[argv.index("--plan") + 1])
+        receipts = [r for r in fresh if r.get("plan_path") == plan]
+        own = [r for r in receipts if r.get("event") != "refused"]
+        nested = nested_spawn_rows(fresh, self._child)
+        if result.returncode and not result.killed and receipts and not own and not nested:
+            row.update(outcome="failed", failure_kind=KIND_INFRA,
+                       detail=f"Runtime refused the launch ({receipts[-1].get('code')}). No model call.")
+            return True
+        used = total - spent
+        unknown = not own or any(not rules.priced(r.get("cost_usd")) for r in [*own, *nested])
+        if unknown:
+            # A killed client has no Claude transcript. Reserve just this dispatch's
+            # remaining allowance, accounting for charges the ledger already holds.
+            reserve = max(0.0, allowance - used)
+            self.event("overrun-charge", {"issue": row["issue"], "cost_usd": reserve, "reason": "unknown-cost"})
+            row.update(cost_usd=total + reserve, reserved_usd=reserve)
+            if result.killed:
+                row.update(outcome="overrun", overrun_reasons=["unknown-cost"])
+            else:
+                row.update(outcome="failed", failure_kind=KIND_INFRA,
+                           detail="OpenCode did not record a price. Check the provider and opencode-prices.toml.")
+            return True
+        if result.killed:
+            return False
+        if used >= allowance or any(r.get("budget_stop") for r in own):
+            reasons = [name for name, value in remaining.items() if used >= value] or ["max-budget-usd"]
+            self.note_limit(reasons, "spawn", row["issue"])
+            row.update(outcome="overrun", overrun_reasons=reasons, cost_usd=total)
+            return True
+        return False
 
     def spawn_window(self) -> SpawnWindow:
         return SpawnWindow(len(cost.read_rows(cost.COST_LOG)), self.now().timestamp())
@@ -1202,9 +1342,9 @@ class Cycle:
     def overrun(
         self, row: dict, mandate, item_dir: Path, started: datetime, spawn: "SpawnResult | None",
         rows_before: int, bound_by: str = ITEM_CAP, worktree: "Path | None" = None,
-        window: "SpawnWindow | None" = None,
+        window: "SpawnWindow | None" = None, charges: "tuple[float, int] | None" = None,
     ) -> bool:
-        usd, count = self.item_cost(item_dir)
+        usd, count = charges if charges is not None else self.item_cost(item_dir)
         elapsed = (self.now() - started).total_seconds() / 60.0
         verdict = rules.check_overrun(
             usd, elapsed, usd_cap=mandate.item_usd_cap, minutes_cap=mandate.item_minutes_cap,
@@ -1267,15 +1407,16 @@ class Cycle:
             "rounds": 0, "asks": [], "salvage_patch": None, "diff_files": [],
         }
 
-    def take_item(self, mandate, number: int, raw: dict) -> dict:
+    def take_item(self, mandate, prepared: ItemPlan) -> dict:
+        number = prepared.inputs["issue"]
         started = self.now()
         branch = branch_for(number, started)
-        item_dir = store.cycle_dir(self.mid, self.id) / "items" / str(number)
-        worktree = self.cfg.temp_root / f"{self.id}-{number}"
+        item_dir = Path(prepared.inputs["item_dir"])
+        worktree = Path(prepared.inputs["worktree"])
         row = self.new_row(number, branch)
         self._child, self._nested_charged, self._item_base = None, set(), None
         try:
-            self._work_item(row, mandate, number, raw, branch, item_dir, worktree, started)
+            self._work_item(row, mandate, prepared, branch, item_dir, worktree, started)
         except DriverError as exc:
             row.update(outcome="failed", failure_kind=KIND_INFRA, detail=str(exc))
         finally:
@@ -1301,7 +1442,7 @@ class Cycle:
             out = None
         if done.returncode != 0 or not isinstance(out, dict) or out.get("ok") is not True:
             data = out.get("data") if isinstance(out, dict) else None
-            blockers = (data or {}).get("blockers") if isinstance(data, dict) else None
+            blockers = (data.get("blockers") or data.get("problems")) if isinstance(data, dict) else None
             said = out.get("detail") if isinstance(out, dict) else None
             detail = "; ".join(str(b) for b in blockers or []) or str(said or tail(done.stderr or done.stdout, REASON_CHARS))
             raise ParentSessionError(verb, detail)
@@ -1311,10 +1452,15 @@ class Cycle:
         """The item's parent session, driven only through engine verbs up to stage 1 EXECUTING: the
         mandate approves the exact item norm, and the linked developer is that stage's child."""
         session = parent_session_id(self.id, number)
+        # A timer has no interactive harness id. Bind at start, before a local Cursor
+        # installation can set a sticky host that classify cannot change.
+        # OpenCode binds via its own ambient marker and is not a --host choice.
+        host = host_llm.effective_host(HOST_CLAUDE)
+        binding = ["--host", host] if host == HOST_CLAUDE else []
         steps = (
-            ("start", ["--task", f"mandate-{self.id}-{number}", "--goal", f"Core issue #{number} is resolved in {worktree}",
+            ("start", [*binding, "--task", f"mandate-{self.id}-{number}", "--goal", f"Core issue #{number} is resolved in {worktree}",
                        "--done-criterion", "the item's check-item exits 0"]),
-            ("classify", ["--architectural", "--changed-lines", str(self.bound), "--wall-clock-min", "60"]),
+            ("classify", [*binding, "--architectural", "--changed-lines", str(self.bound), "--wall-clock-min", "60"]),
             ("plan", []),
             ("order-raise", ["--id", "issue", "--element", f"Core issue #{number} is resolved"]),
             ("submit-plan", ["--plan", str(norm)]),
@@ -1358,7 +1504,7 @@ class Cycle:
         return judge_item(
             self.sh, run.inputs, mandate=run.mandate, item_dir=run.item_dir,
             baseline_dir=store.cycle_dir(self.mid, self.id), suite=self.cfg.suite,
-            timeout_s=min(SUITE_TIMEOUT_S, max(60, int(self._remaining_seconds(run.started, run.mandate)))),
+            timeout_s=min(suite_gate.configured_timeout_s(), max(1, int(self._remaining_seconds(run.started, run.mandate)))),
             basis=lambda: child_basis_of(run.parent, self.seams.child_state),
         )
 
@@ -1418,6 +1564,8 @@ class Cycle:
     def spawn_records(self, run: "ItemRun", window: SpawnWindow, plan_path: str, spawner) -> "list[dict]":
         """The transcript of the spawn that just returned: the one its own ledger row names, else the
         fresh one the child resumed or ended last; a nested spawn's transcript is never the answer."""
+        if self.cfg.requires_receipt:
+            return []  # OpenCode has no Claude transcript. Never attribute a nearby session's errors.
         rows = list(cost.read_rows(cost.COST_LOG))
         mine = [
             r for r in rows[window.ledger_rows:]
@@ -1554,9 +1702,10 @@ class Cycle:
             return f"The change does not address the issue. The issue asks: {asks or '(not stated)'}\n{tail(reply, REASON_CHARS)}"
         return tail(reply, REASON_CHARS) or "the review did not accept"
 
-    def _work_item(self, row, mandate, number, raw, branch, item_dir, worktree, started) -> None:
-        title, body = neutralize_marker(str(raw.get("title") or "")), neutralize_marker(str(raw.get("body") or ""))
-        base = self.git_out(self.cfg.repo, ["git", "rev-parse", f"{REMOTE}/{TRUNK}"]).strip()
+    def _work_item(self, row, mandate, prepared, branch, item_dir, worktree, started) -> None:
+        norm_text, inputs = prepared
+        number, base = inputs["issue"], inputs["base_sha"]
+        title, body = inputs["title"], inputs["body"]
         add = self.sh(["git", "worktree", "add", "-b", branch, str(worktree), base], cwd=self.cfg.repo)
         if add.returncode != 0:
             raise DriverError(f"worktree add: {tail(add.stderr)}")
@@ -1564,13 +1713,8 @@ class Cycle:
         parent = parent_session_id(self.id, number)
         self.register_scope(parent, worktree)
         item_dir.mkdir(parents=True, exist_ok=True)
-        norm_args = {
-            "issue": number, "title": title, "body": body, "cycle_id": self.id, "base_sha": base,
-            "bound": self.bound, "worktree": str(worktree), "repo": str(self.cfg.repo), "item_dir": str(item_dir),
-        }
-        norm, norm_text = item_dir / NORM_FILE, rules.item_norm_toml(mandate=mandate, **norm_args)
+        norm = item_dir / NORM_FILE
         norm.write_text(norm_text, encoding="utf-8")
-        inputs = {**norm_args, "mandate_id": mandate.id}
         (item_dir / INPUTS_FILE).write_text(json.dumps(inputs), encoding="utf-8")
         self.event("item-taken", {"cycle_id": self.id, "issue": number, "item_dir": str(item_dir), "worktree": str(worktree)})
         run = ItemRun(row, mandate, number, title, body, branch, item_dir, worktree, started, base, parent, inputs)
@@ -1673,7 +1817,8 @@ class Cycle:
         pending = [i for i in rules.triage_candidates(issues, owner=owner, labels_cfg=mandate.labels)]
         batches = [pending[i:i + TRIAGE_BATCH] for i in range(0, len(pending), TRIAGE_BATCH)]
         for batch in batches:
-            gate, mandate = self.current_gate()
+            spend = store.spend_now(self.mid, self.now())
+            gate, mandate = self.current_gate(spend=spend)
             if not gate.may_start:
                 self.note_limit(gate.reasons, "triage")
                 return
@@ -1684,14 +1829,24 @@ class Cycle:
                 for n in sorted(numbers)
             )
             judge_argv = ["judge", "triage", *(f"#{n}" for n in sorted(numbers))]
+            budget = min(rules.remaining_budgets(mandate, spend).values())
+            if self.cfg.requires_receipt:
+                budget = min(budget, mandate.item_usd_cap)
             try:
-                text, usd = self.seams.judge(triage_prompt(blocks))
+                text, usd = self.seams.judge(triage_prompt(blocks), max_budget_usd=budget)
                 self._log_command(judge_argv, self.cfg.repo, 0)
             except Exception as exc:
-                text, usd = "", JUDGE_FLAT_CHARGE_USD
+                text, usd = "", None if self.cfg.requires_receipt else JUDGE_FLAT_CHARGE_USD
                 self._log_command(judge_argv, self.cfg.repo, 1)
                 self.event("triage-skipped", {"issues": sorted(numbers), "reason": f"judge-error: {type(exc).__name__}"})
+            if not rules.priced(usd):
+                self.event("judge-cost", {"cost_usd": budget, "issues": sorted(numbers), "reason": "unknown-cost"})
+                self.trip("Triage cost unknown. Check the provider and opencode-prices.toml.")
+                return
             self.event("judge-cost", {"cost_usd": usd, "issues": sorted(numbers)})
+            if self.cfg.requires_receipt and usd >= budget:
+                self.note_limit(["max-budget-usd"], "triage")
+                return
             verdicts = parse_verdicts(text, numbers)
             for number in sorted(numbers):
                 if number not in verdicts:
@@ -1726,6 +1881,10 @@ class Cycle:
             if row.get("marker") == EXCEEDS_MARKER:
                 kind = f" ({EXCEEDS_MARKER})"
             items.append(f"- #{row['issue']}: {row['outcome']}{kind}{link} -- ${row.get('cost_usd') or 0:.2f}")
+            if "reserved_usd" in row:
+                items.append(f"  Unknown cost. Reserved ${row['reserved_usd']:.2f} of the reported amount.")
+            if (row.get("detail") or "").startswith(("engine submit-plan:", "Runtime refused", "OpenCode did")):
+                items.append("  " + " ".join(row["detail"].split())[:REASON_CHARS])
             if row.get("excused_count"):
                 ids = ", ".join(row.get("excused_tests") or [])
                 more = row["excused_count"] - len(row.get("excused_tests") or [])
@@ -1765,6 +1924,16 @@ class Cycle:
             f"mandate `{self.mid}` -- status **{status}** -- spend 24h ${spend.day_usd:.2f}, 7d ${spend.week_usd:.2f}",
             f"Mandate expires {mandate.expires_at}. Kill switch: `agentctl mandate-stop`.",
         ]
+        if self.baseline_problem:
+            lines.append(f"Baseline failed: {self.baseline_problem}. No item was taken.")
+        if self.cfg.client:
+            client = self.cfg.client
+            lines.append(f"Runtime: {client['runtime']} ({client.get('model') or client.get('launcher')}).")
+            if not client["ok"]:
+                lines.append(f"Runtime preflight failed: {client['reason']}. No item was taken.")
+        if self.plan_problems:
+            lines.append("Plan check failed before the baseline. No item was taken.")
+            lines.extend(f"- {p}" for p in self.plan_problems)
         left = rules.parse_ts(mandate.expires_at, strict=True) - self.now()
         if left <= timedelta(days=rules.EXPIRY_WARN_DAYS):
             lines.append(
@@ -1820,23 +1989,28 @@ def dry_run(cfg: Config, seams: Seams) -> dict:
     synthetic = mandate is None
     shown = mandate or synthetic_mandate(now)
     gate = rules.gate(mandate, now, store.spend_now(cfg.mandate_id, now) if not synthetic else rules.SpendWindows())
-    owner, _raw, issues, pr_refs = cycle.load_board()
+    owner, raw, issues, pr_refs = cycle.load_board()
     candidates = cycle.evaluate(shown, owner, issues, pr_refs)
     domain = [c for c in candidates if set(c.labels) & set(rules.DOMAIN_LABELS)]
     take = rules.select_take(candidates, max_items=shown.max_items, rank=rank_from_board(cfg.board_path))
+    cycle.prepare_plans(shown, take, raw)
     return {
         "mandate": {
             "id": shown.id, "synthetic": synthetic, "max_items": shown.max_items,
             "veto_window_hours": shown.veto_window_hours, "expires_at": shown.expires_at,
         },
         "gate": {"may_start": gate.may_start, "reasons": list(gate.reasons)},
+        "client": cfg.client,
+        "activity": rules.cycle_activity(list(store.read_cycle_records(cfg.mandate_id).values())),
+        "plan_check": {"checked": take, "problems": cycle.plan_problems},
         "candidates": [
             {"issue": c.issue, "labels": list(c.labels), "eligible": c.eligible, "reason": c.reason,
              "auto_ok_source": c.auto_ok_source}
             for c in domain
         ],
-        "would_take": take if gate.may_start else [],
-        "would_triage": [i["number"] for i in rules.triage_candidates(issues, owner=owner, labels_cfg=shown.labels)],
+        "would_take": take if gate.may_start and not cycle.plan_problems and (not cfg.client or cfg.client["ok"]) else [],
+        "would_triage": [i["number"] for i in rules.triage_candidates(issues, owner=owner, labels_cfg=shown.labels)
+                         if not cfg.client or cfg.client["ok"]],
     }
 
 
@@ -1870,12 +2044,15 @@ def _locked_cycle(cfg: Config, seams: Seams) -> int:
         return EXIT_OK
     cycle.event("cycle-start", {
         "cycle_id": cycle.id, "repo": str(cfg.repo), "worktree_root": str(cfg.temp_root),
+        "client": cfg.client,
     })
     store.append_cycle_row(mid, {
         "cycle_id": cycle.id, "started_at": rules.format_ts(cycle.started), "status": "running",
     }, now=cycle.now())
     status = "ok"
     try:
+        if cfg.client and not cfg.client["ok"]:
+            raise DriverError(f"runtime preflight: {cfg.client['reason']}: {cfg.client['detail']}")
         status = _cycle_body(cycle, mandate)
     except DriverError as exc:
         status = "gh-unavailable" if isinstance(exc, GhUnavailable) else "error"
@@ -1918,12 +2095,18 @@ def _notify_refusal(cycle: Cycle, gate, mandate) -> None:
     if not rules.refusal_notice_due(reasons, events, now):
         store.append_cycle_row(mid, {"cycle_id": cycle.id, "notice": "suppressed"}, now=now)
         return
-    since = rules.blocked_since(list(store.read_cycle_records(mid).values()), events, reasons)
+    records = list(store.read_cycle_records(mid).values())
+    since = rules.blocked_since(records, events, reasons)
+    activity = rules.cycle_activity(records)
+    cause = mandate.breaker_reason if mandate and mandate.breaker_open else None
     unblock = rules.unblock_commands(reasons, mandate, now, _budget_clears_at(cycle, mandate, reasons))
     text = "\n".join([
         f"# Background debt cycle {cycle.id}: start refused",
         f"mandate `{mid}` -- reasons: {', '.join(reasons)}",
         f"Blocked since {rules.format_ts(since) if since else 'unknown'}.",
+        f"Consecutive refused starts: {activity['consecutive_refusals']}.",
+        f"Last cycle to take an item ended at {activity['last_item_cycle_end'] or 'unknown'}.",
+        *([f"Breaker reason: {cause}"] if cause else []),
         *[f"- {line}" for line in unblock],
     ]) + "\n"
     delivery = notifiers.deliver(
@@ -1951,9 +2134,15 @@ def _cycle_body(cycle: Cycle, mandate) -> str:
     take = rules.select_take(candidates, max_items=mandate.max_items, rank=rank_from_board(cfg.board_path))
     status = "ok"
     if take:
-        baseline, _ = cycle.baseline()
+        plans = cycle.prepare_plans(mandate, take, raw_by_number)
+        if cycle.plan_problems:
+            cycle.event("plan-check-failed", {"cycle_id": cycle.id, "problems": cycle.plan_problems})
+            cycle.trip("plan check failed before baseline: " + cycle.plan_problems[0])
+            return "plan-rejected"
+        baseline, _ = cycle.baseline(plans[take[0]].inputs["base_sha"])
         if not baseline.passed:
-            cycle.event("baseline-red", {"ran": baseline.ran})
+            cycle.baseline_problem = baseline.problem or "no passing test in the JUnit report"
+            cycle.event("baseline-red", {"ran": baseline.ran, "problem": cycle.baseline_problem})
             status, take = "baseline-red", []
     for number in take:
         gate, mandate = cycle.current_gate()
@@ -1961,7 +2150,7 @@ def _cycle_body(cycle: Cycle, mandate) -> str:
             cycle.note_limit(gate.reasons, "item", number)
             cycle.record_item({**cycle.new_row(number, None), "outcome": "limit", "reasons": list(gate.reasons)})
             break
-        row = cycle.take_item(mandate, number, raw_by_number[number])
+        row = cycle.take_item(mandate, plans[number])
         cycle.record_item(row)
         if row.get("outcome") == "limit" and row.get("reasons") == [rules.ACCOUNT_LIMIT_REASON]:
             status = STATUS_ACCOUNT_LIMIT
@@ -1972,6 +2161,8 @@ def _cycle_body(cycle: Cycle, mandate) -> str:
     gate, mandate = cycle.current_gate()
     if status != STATUS_ACCOUNT_LIMIT and gate.may_start:
         cycle.triage(mandate, owner, issues, raw_by_number)
+        if cycle.breaker_open():
+            return "breaker"
     return status
 
 
@@ -2072,6 +2263,11 @@ def build_parser() -> argparse.ArgumentParser:
     run = sub.add_parser("run", help="run one cycle (or show what one would do with --dry-run)")
     run.add_argument("--dry-run", action="store_true", help="read-only: list what would be taken and triaged")
     run.add_argument("--json", action="store_true")
+    client = sub.add_parser("runtime-check", help="check the configured client locally without running a cycle")
+    client.add_argument("--config", type=Path, help="check a proposed runtime.toml without switching the service")
+    client.add_argument("--json", action="store_true")
+    queue = sub.add_parser("prs", help="list open nightly pull requests on GitHub without starting a cycle")
+    queue.add_argument("--json", action="store_true")
     test = sub.add_parser("notify-test", help="deliver a test digest and report which notifier carried it")
     test.add_argument("--json", action="store_true")
     redo = sub.add_parser("redeliver-digest", help="re-send the stored digest of a cycle whose delivery failed")
@@ -2088,12 +2284,31 @@ def main(argv: "list[str] | None" = None, *, seams: "Seams | None" = None, cfg: 
     if args.command == "check-item":
         return check_item(args.item_dir, args.head)
     cfg = cfg or Config()
+    if args.command == "prs":
+        return nightly_prs.show(cfg.repo, args.json)
     cfg.mandate_id = rules.require_slug(args.mandate_id, "mandate id")
+    if args.command == "runtime-check" or (args.command == "run" and seams is None):
+        try:
+            client = runtime.load(args.config if args.command == "runtime-check" else None)
+        except runtime.ConfigurationError as exc:
+            problem = {"ok": False, "reason": "invalid-config", "detail": str(exc)}
+            print(json.dumps(problem) if args.json else str(exc))
+            return EXIT_ERROR
+        with runtime.activated(client):
+            cfg.client = runtime.preflight(client)
+            if args.command == "runtime-check":
+                print(json.dumps(cfg.client, indent=None if args.json else 2, sort_keys=True))
+                return EXIT_OK if cfg.client["ok"] else EXIT_ERROR
+            return _run(args, cfg, Seams())
     seams = seams or Seams()
     if args.command == "notify-test":
         return notify_test(cfg, args.json)
     if args.command == "redeliver-digest":
         return redeliver_digest(cfg, seams, args.cycle, args.json)
+    return _run(args, cfg, seams)
+
+
+def _run(args, cfg: Config, seams: Seams) -> int:
     if args.dry_run:
         try:
             report = dry_run(cfg, seams)

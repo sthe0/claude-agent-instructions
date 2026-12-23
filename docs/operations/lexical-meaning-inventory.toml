@@ -829,6 +829,54 @@ ground = "re.search reads the trailing `#N` issue number from a project-board it
 hits = 1
 reviewed_by = "developer"
 
+[sites."scripts/mandate_cycle/prs.py::<module>::re.compile"]
+class = "structural"
+ground = "BRANCH compiles the mandate/<issue>-<YYYYMMDD> branch format that branch_for emits."
+hits = 1
+reviewed_by = "coordinator"
+
+[sites."scripts/mandate_cycle/prs.py::open_prs::pattern.fullmatch"]
+class = "structural"
+ground = "BRANCH.fullmatch extracts the numeric issue from a branch that follows the cycle's naming convention."
+hits = 1
+reviewed_by = "coordinator"
+
+[sites."scripts/mandate_cycle/prs.py::open_prs::re.fullmatch"]
+class = "structural"
+ground = "Checks the HTTPS pull request link and its numeric suffix against the PR number before printing it."
+hits = 1
+reviewed_by = "coordinator"
+
+[sites."scripts/mandate_cycle/prs.py::render::re.sub"]
+class = "structural"
+ground = "Removes the fixed Desired: label at the start of the displayed title. The original title remains in JSON."
+hits = 1
+reviewed_by = "coordinator"
+
+[sites."scripts/mandate_cycle/runtime.py::<module>::re.compile"]
+class = "structural"
+ground = "MODEL_ID compiles the provider/model identifier syntax for OpenCode."
+hits = 1
+reviewed_by = "coordinator"
+
+[sites."scripts/mandate_cycle/runtime.py::load::pattern.fullmatch"]
+class = "structural"
+ground = "MODEL_ID.fullmatch checks the shape of the optional model identifier in runtime.toml."
+hits = 1
+reviewed_by = "coordinator"
+
+[sites."scripts/mandate_cycle/runtime.py::load::re.fullmatch"]
+class = "structural"
+ground = "The executable basename must match the Claude selector's grammar. Paths and shell arguments are invalid."
+hits = 1
+reviewed_by = "coordinator"
+
+[sites."scripts/mandate_cycle/runtime.py::preflight::pattern.fullmatch"]
+class = "structural"
+ground = "MODEL_ID.fullmatch validates the resolved medium-tier identifier, including identifiers supplied by the Core profile."
+hits = 1
+reviewed_by = "coordinator"
+
 [sites."scripts/agentctl/plan.py::plan_coverage_entries::pattern.match"]
 class = "structural"
 ground = "grammar.pattern.match matches a coverage control name against the engine's own control-name grammars, to read which stage the control names."
@@ -3281,9 +3329,9 @@ reviewed_by = "coordinator"
 
 [sites."scripts/claude-recover.py::<module>::re.compile"]
 class = "structural"
-ground = "_BOOT_ID_RE defines the allowed characters for a boot directory name. _LAUNCHER defines the claude- prefix and allowed characters for a registered launcher name."
-hits = 2
-hit_classes = ["structural", "structural"]
+ground = "_BOOT_ID_RE defines the allowed characters for a boot directory name. _LAUNCHER defines the claude- prefix and allowed characters for a registered launcher name. _REGISTRY_LINE reads a Mount: or Store: line of the arc registry file (fixed file format)."
+hits = 3
+hit_classes = ["structural", "structural", "structural"]
 reviewed_by = "coordinator"
 
 [sites."scripts/claude-recover.py::_launcher_for::pattern.fullmatch"]
@@ -3326,6 +3374,12 @@ reviewed_by = "coordinator"
 [sites."scripts/claude-recover.py::cmd_snapshot::pattern.match"]
 class = "structural"
 ground = "_BOOT_ID_RE.match refuses a boot id outside the safe path character set before snapshot uses it as a directory name."
+hits = 1
+reviewed_by = "coordinator"
+
+[sites."scripts/claude-recover.py::read_arc_registry::pattern.match"]
+class = "structural"
+ground = "_REGISTRY_LINE.match reads the key and the quoted value of a Mount: or Store: line of the arc registry file; the mount and store paths are taken as written."
 hits = 1
 reviewed_by = "coordinator"
 

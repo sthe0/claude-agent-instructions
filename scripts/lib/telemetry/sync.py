@@ -1007,8 +1007,16 @@ def _write_sync_end(begun: datetime, kind: str, **counts) -> None:
     sync's COMMIT fsyncs serialize on the disk, and that disk-I/O coupling is what the pacing
     bounds — no multi-second pass I/O inside a sync's write phase. The row also carries
     `checkpoint_passes`, the passes the runner made during this sync (at least one on a healthy
-    record: stop() always runs one final pass)."""
-    fields = {"kind": kind, "trigger_start": _iso(begun), "max_lock_hold_ms": store.max_lock_hold_ms(), **counts}
+    record: stop() always runs one final pass).
+
+    The same row carries `queue_wait_ms`: the time this sync's BEGIN IMMEDIATE statements spent
+    waiting for another writer's lock (store.queue_wait_ms(), summed over the sync's
+    transactions, each measured from the BEGIN's request to its return). It is the
+    load-dependent part of the sync's write time: no bound judges it, the 600 s outcome rule
+    does — a sync that ran long behind a queue shows a long wait beside a short hold, not a
+    long hold."""
+    fields = {"kind": kind, "trigger_start": _iso(begun), "max_lock_hold_ms": store.max_lock_hold_ms(),
+              "queue_wait_ms": store.queue_wait_ms(), **counts}
     _write_own(SYNC_END, fields)
 
 

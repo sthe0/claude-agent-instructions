@@ -341,6 +341,22 @@ def test_status_reports_the_gate_and_the_spend_windows(env):
     assert out["data"]["may_start"] is True
 
 
+def test_status_counts_refused_starts_not_notices_and_resets_after_a_run(env):
+    grant(env)
+    store.append_cycle_row(ID, {"cycle_id": "first", "status": "ok", "taken": [7],
+                                "ended_at": "2026-01-02T03:04:05Z"})
+    for key in ("second", "third"):
+        store.append_cycle_row(ID, {"cycle_id": key, "status": "refused"})
+        store.append_cycle_row(ID, {"cycle_id": key, "notice": "sent"})
+    _, out = env.run("mandate-status")
+    activity = out["data"]["activity"]
+    assert activity["consecutive_refusals"] == 2
+    assert activity["last_item_cycle_end"] == "2026-01-02T03:04:05Z"
+    store.append_cycle_row(ID, {"cycle_id": "fourth", "status": "ok", "taken": []})
+    _, out = env.run("mandate-status")
+    assert out["data"]["activity"]["consecutive_refusals"] == 0
+
+
 def test_status_refuses_once_the_daily_budget_is_spent(env):
     grant(env, "--daily-usd", "10")
     write_cost(env, 10.0)

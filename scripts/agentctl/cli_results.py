@@ -91,7 +91,11 @@ def _freeze_delivered_head(state: SessionState, stage, runner: Runner | None) ->
     writes the field, everyone else only reads it (SessionState.render_landed_command).
     `delivered_base` (merge-base of HEAD and the landed spec's `<remote>/<target>`) is
     stamped next to it: the lower bound of the range whose `Task:` trailer the check proves.
-    A changed head clears the landing `record-landing` recorded for the old one.
+    A changed head clears the landing `record-landing` recorded for the old one —
+    the reason the freeze also runs for a stage that only a final check of kind
+    `suite_record` names: with no landed spec it stops after the head. A stage a
+    provider other than git lands keeps its token as the delivered head, and a
+    changed token clears the landing the same way.
     Fails open: an unresolvable venue or a git error leaves whatever was
     already stamped (if anything) untouched, rather than clobbering it."""
     cwd = state.resolve_check_venue(stage.criterion.verify_venue)
@@ -99,7 +103,10 @@ def _freeze_delivered_head(state: SessionState, stage, runner: Runner | None) ->
         return
     spec = _landed_spec_for_stage(state, stage.index)
     if spec is not None and spec.provider != "git":
+        previous_token = stage.outcome.delivered_head
         _freeze_provider_token(stage, spec.provider, cwd)
+        if _suite_record_reads_landing(state, stage.index) and stage.outcome.delivered_head != previous_token:
+            _clear_recorded_landing(stage)
         return
     run = runner or subprocess_runner
     result = run(["git", "-C", cwd, "rev-parse", "HEAD"])
@@ -109,9 +116,7 @@ def _freeze_delivered_head(state: SessionState, stage, runner: Runner | None) ->
     previous_head = stage.outcome.delivered_head
     stage.outcome.delivered_head = head
     if head != previous_head:
-        stage.outcome.landed_head = None
-        stage.outcome.landed_base = None
-        stage.outcome.landed_content_waiver = None
+        _clear_recorded_landing(stage)
     if spec is None or (head == previous_head and stage.outcome.delivered_base):
         return
     # The base is frozen with the head: a re-record on an unchanged head keeps the base
@@ -122,6 +127,15 @@ def _freeze_delivered_head(state: SessionState, stage, runner: Runner | None) ->
     base = run(["git", "-C", cwd, "merge-base", "HEAD", f"{spec.remote}/{spec.target}"])
     if base.returncode == 0 and base.stdout.strip() and base.stdout.strip() != head:
         stage.outcome.delivered_base = base.stdout.strip()
+
+
+def _clear_recorded_landing(stage) -> None:
+    """Forget the landing `record-landing` recorded for a stage: it belongs to
+    the head, or the provider's token, the stage delivered then, never to a
+    later delivery."""
+    stage.outcome.landed_head = None
+    stage.outcome.landed_base = None
+    stage.outcome.landed_content_waiver = None
 
 
 def _freeze_provider_token(stage, provider: str, venue: str) -> None:
@@ -155,12 +169,25 @@ def _landed_spec_for_stage(state: SessionState, stage_index: int):
 
 
 def _needs_delivered_head_freeze(state: SessionState, stage_index: int) -> bool:
-    """True when SOME landed check in this plan names `stage_index` as its
-    `delivered_stage`. Freezing is the only case that matters; skipping it
-    otherwise keeps every plan with no landed check byte-identical to before
-    (no runner call record-result did not already make) — the regression an
-    unconditional freeze would otherwise introduce for every ordinary stage."""
-    return _landed_spec_for_stage(state, stage_index) is not None
+    """True when a landed check or a final check of kind `suite_record` names
+    `stage_index` as its `delivered_stage`. Freezing is the only case that
+    matters; skipping it otherwise keeps every plan with neither kind
+    byte-identical to before (no runner call record-result did not already
+    make) — the regression an unconditional freeze would otherwise introduce
+    for every ordinary stage. A stage that only a check of that kind names is
+    frozen for its recorded landing: the freeze clears the landing when the
+    stage delivers a new head, so no final verification passes on the suite
+    record of commits the stage no longer delivers."""
+    return (_landed_spec_for_stage(state, stage_index) is not None
+            or _suite_record_reads_landing(state, stage_index))
+
+
+def _suite_record_reads_landing(state: SessionState, stage_index: int) -> bool:
+    """True when a final check of kind `suite_record` names `stage_index` as the
+    stage whose recorded landing it reads."""
+    return any(fc.kind == CheckKind.SUITE_RECORD.value and fc.suite_record
+               and fc.suite_record.delivered_stage == stage_index
+               for fc in state.final_check)
 
 
 def _content_waiver_blocker(state: SessionState, stage_index: int) -> str | None:
@@ -201,7 +228,9 @@ def cmd_record_landing(args, *, store: StateStore, runner: Runner | None = None)
     """Record the landing of stage `--stage`: `--head` is the trunk tip the landing
     pushed, `--base` the trunk tip the delivery was rebased onto. The git landed check
     then proves the delivery from that range (SessionState.render_landed_command) before
-    its frozen-head path. Every call resets the content waiver to `--accept-content-loss`
+    its frozen-head path; a final check of kind `suite_record` reads the same record to
+    look up the suite record of `--head`. Each of the two opens this command for the
+    stage it names. Every call resets the content waiver to `--accept-content-loss`
     (or None) and logs a stamped `record_landing` event; a refusal changes nothing."""
     state = _require(store, args.session)
 
@@ -213,8 +242,10 @@ def cmd_record_landing(args, *, store: StateStore, runner: Runner | None = None)
     except KeyError:
         return refuse(f"stage {args.stage} does not exist")
     spec = _landed_spec_for_stage(state, args.stage)
-    if spec is None or spec.provider != "git":
-        return refuse(f"no git landed check names stage {args.stage} as its delivered_stage")
+    if ((spec is None or spec.provider != "git")
+            and not _suite_record_reads_landing(state, args.stage)):
+        return refuse(f"no git landed check and no final check of kind suite_record "
+                      f"names stage {args.stage} as its delivered_stage")
     if not state.repo_root:
         return refuse("[meta].repo_root is not set")
     reason = getattr(args, "accept_content_loss", None)
@@ -405,10 +436,10 @@ def _record_result(args, *, store: StateStore, runner: Runner | None = None, sta
     # Delivered-head freeze: stamp what commit this stage delivered BEFORE any
     # verification below dispatches — a landed check self-referencing this same
     # stage must find its own frozen head already present (see
-    # _freeze_delivered_head). Only when some landed check in the plan actually
-    # names this stage as its delivered_stage (_needs_delivered_head_freeze) —
-    # a plan with no landed check makes no extra runner call, unchanged from
-    # before schema 23.
+    # _freeze_delivered_head). Only when a landed check or a final check of
+    # kind `suite_record` names this stage as its delivered_stage
+    # (_needs_delivered_head_freeze) — a plan with neither makes no extra
+    # runner call, unchanged from before schema 23.
     if _needs_delivered_head_freeze(state, stage.index):
         _freeze_delivered_head(state, stage, runner)
 

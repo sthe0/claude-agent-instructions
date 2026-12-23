@@ -332,7 +332,10 @@ def main(argv: list[str] | None = None) -> int:
             return 0
 
     _stamp_prompt_ts(session_id, time.time())
-    print(build_message(session_id))
+    from lib import session_title
+
+    title = session_title.for_hook(payload, data)
+    sys.stdout.write(session_title.output("UserPromptSubmit", title, build_message(session_id) + "\n"))
     return 0
 
 
