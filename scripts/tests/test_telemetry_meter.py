@@ -345,9 +345,24 @@ def test_resource_signal_excludes_payload_and_does_not_open_archive(profile, mon
     assert not (db.root().parent / "telemetry.sqlite").exists()
 
 
-def test_job_and_git_record_deduplicate_the_same_suite(profile, monkeypatch, tmp_path):
+def test_suite_records_revision_and_reason_but_no_free_form_input(monkeypatch):
     from lib.telemetry.meter import activity
     from lib import suite_gate
+
+    events = []
+    monkeypatch.setattr(activity, "enabled", lambda: True)
+    monkeypatch.setattr(activity, "emit", lambda kind, **k: events.append(k))
+    activity.suite(suite_gate.SuiteRun(0, (), "c" * 40), purpose="midtask", reuse_requested=True)
+    assert events[0]["revision"] == "c" * 40 and events[0]["purpose"] == "midtask"
+    assert events[0]["reuse_requested"]
+    activity.suite(suite_gate.SuiteRun(0, (), "untrusted"), purpose="untrusted", reuse_requested=False)
+    assert events[1]["revision"] is None and events[1]["purpose"] == "external"
+    assert not events[1]["reuse_requested"] and "untrusted" not in repr(events)
+
+
+def test_job_and_git_record_deduplicate_the_same_suite(profile, monkeypatch, tmp_path):
+    from lib.telemetry.meter import activity
+    from lib import suite_gate, test_slots
 
     collect.collect(initialize=True)
     monkeypatch.setattr(activity, "enabled", lambda: True)
@@ -356,9 +371,11 @@ def test_job_and_git_record_deduplicate_the_same_suite(profile, monkeypatch, tmp
                               cpu_s=11, duration_s=4, ran_tests=("x",), reused={"y": "abc"},
                               reused_test_s=33.5, slots_held=3, slot_wait_s=44,
                               reuse_group="b" * 24, reuse_misses={"unmatched_key": 1})
+    monkeypatch.setenv("CORE_TEST_OWNER", "raw-group-name")
     activity.suite(run)
     [file] = db.root().glob("activity-*.jsonl")
     event = json.loads(file.read_text())
+    assert event["slot_owner"] == test_slots.owner_id() and "raw-group-name" not in file.read_text()
     assert event["reuse_group"] == "b" * 24 and event["reuse_misses"] == {"unmatched_key": 1}
     record = tmp_path / "suite.json"
     record.write_text(json.dumps({"sandbox_core_sha": "sha", "pytest_exit": 0, "duration_s": 4,

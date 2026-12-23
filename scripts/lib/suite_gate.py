@@ -866,8 +866,12 @@ class DiskPeak:
             raise self._error
 
 
-def _hold_slots(xdist_ok: bool, select: Sequence[str],
-                slots: int | None = None) -> tuple[test_slots.Holder | None, int | None]:
+class _CheckoutChanged(Exception):
+    """The intermediate revision became obsolete before pytest could start."""
+
+
+def _hold_slots(xdist_ok: bool, select: Sequence[str], slots: int | None = None,
+                still_current: Callable[[], bool] | None = None) -> tuple[test_slots.Holder | None, int | None]:
     """Worker slots for a full parallel run (waiting in the machine-wide queue) and its cap-run.sh headroom.
 
     A serial run takes no slots, and a run without slots of its own keeps cap-run.sh's default headroom.
@@ -877,9 +881,14 @@ def _hold_slots(xdist_ok: bool, select: Sequence[str],
         return None, None
     limits = test_slots.configured()
     want = slots or os.cpu_count() or 1
-    holder = test_slots.acquire(
-        want, limits=limits, adaptive=slots is None,
-        on_wait=lambda holders: print(test_slots.describe_wait(want, limits, holders), file=sys.stderr, flush=True))
+
+    def report(holders):
+        # Check at the existing report cadence, never on every capacity poll.
+        if still_current is not None and not still_current():
+            raise _CheckoutChanged
+        print(test_slots.describe_wait(want, limits, holders), file=sys.stderr, flush=True)
+
+    holder = test_slots.acquire(want, limits=limits, adaptive=slots is None, on_wait=report)
     return holder, slot_holder_extra_tasks(limits) if holder.source == test_slots.ACQUIRED else None
 
 
@@ -1240,7 +1249,8 @@ def reuse_fields(run: SuiteRun) -> dict:
 def default_runner(repo: Path, sha: str, root: Path, *, select: Sequence[str], timeout_s: int,
                    hide: bool = True, extra_pytest_args: Sequence[str] = (),
                    slots: int | None = None, reuse_results: bool = True,
-                   check_files: Sequence[str] = ()) -> SuiteRun:
+                   check_files: Sequence[str] = (),
+                   still_current: Callable[[], bool] | None = None, purpose: str = "external") -> SuiteRun:
     """Build the sandbox of ``sha`` under ``root`` (once), then run pytest in it.
 
     ``extra_pytest_args`` end pytest's argv (the gate passes none); ``slots`` is the worker slots a
@@ -1248,7 +1258,8 @@ def default_runner(repo: Path, sha: str, root: Path, *, select: Sequence[str], t
 
     ``reuse_results`` (a full run only): trace what each test reads, leave out the tests whose stored
     pass still holds (``result_store``) and store this run's passes; off, the run is as it was before
-    the store existed.
+    the store existed. A check of a moving worktree can supply ``still_current``
+    to discard an obsolete request during and after the slot wait. Pinned gate runs omit it.
 
     ``hide`` runs pytest with the live repository and agent homes hidden and no network; where the
     namespaces are unavailable (or ``hide`` is off) it runs without, and the run says so."""
@@ -1296,12 +1307,19 @@ def default_runner(repo: Path, sha: str, root: Path, *, select: Sequence[str], t
         env["AGENTCTL_SLOW_TESTS"] = "all"
     env[REPORT_ENV] = str(report)
     plan, store_note = None, ""
+    queued = time.monotonic()
     try:
-        holder, extra_tasks = _hold_slots(xdist_ok, select, slots)
+        holder, extra_tasks = _hold_slots(xdist_ok, select, slots, still_current)
+    except _CheckoutChanged:
+        return SuiteRun(None, (), core_sha, build_ok=False, detail="checkout changed in the slot queue",
+                        build_s=build_s, slot_wait_s=time.monotonic() - queued)
     except test_slots.SlotWaitExpired as exc:
         return SuiteRun(None, (), core_sha, build_s=build_s, xdist_ok=xdist_ok, slots_unavailable=str(exc),
                         slot_wait_s=exc.waited_s)
     try:
+        if still_current is not None and not still_current():
+            return SuiteRun(None, (), core_sha, build_ok=False, detail="checkout changed in the slot queue",
+                            build_s=build_s, slot_wait_s=holder.wait_s if holder else 0.0)
         # Resolve against the latest committed store after the slot queue, so
         # waiters see the preceding run's passes and expiry is checked at start.
         if reuse_results and not hermetic_reason and (not select or check_files):
@@ -1346,7 +1364,7 @@ def default_runner(repo: Path, sha: str, root: Path, *, select: Sequence[str], t
         )
         settled = settle_reuse(plan, sha, finished) if plan is not None else finished
         from lib.telemetry.meter import activity
-        activity.suite(settled)
+        activity.suite(settled, purpose=purpose, reuse_requested=reuse_results)
         return settled
     finally:
         if holder is not None:
@@ -1366,7 +1384,7 @@ def run_tree(repo: Path, sha: str, extra_pytest_args: Sequence[str], junit_path:
     gate_retention.sweep_dead_sandboxes(sandbox_parent, SANDBOX_PREFIX)
     with gate_retention.sandbox(sandbox_parent, SANDBOX_PREFIX) as root:
         run = default_runner(repo, sha, root, select=(), timeout_s=timeout_s,
-                             extra_pytest_args=extra_pytest_args, slots=slots, reuse_results=False)
+                             extra_pytest_args=extra_pytest_args, slots=slots, reuse_results=False, purpose="control")
         junit_path.parent.mkdir(parents=True, exist_ok=True)
         report_copy = junit_path.with_name(junit_path.stem + ".tests.jsonl")
         kept = {}
@@ -1640,11 +1658,21 @@ def _build_record(execution: Execution, verdict: Verdict, candidate_sha: str, ti
     }
 
 
+def _publication(path: Path) -> tuple[int, int] | None:
+    """Records are published by atomic replacement under the candidate lock."""
+    try:
+        info = path.stat()
+    except FileNotFoundError:
+        return None
+    return info.st_dev, info.st_ino
+
+
 def run_suite(repo: str | Path, candidate_sha: str, tip: str, *, runner: Runner | None = None,
               timeout_s: int | None = None, waiver: str | None = None, reuse: bool = False,
               clock: Callable[[], str] | None = None,
               sandbox_parent: str | Path | None = None,
-              tip_reader: Callable[[], str] | None = None, reuse_results: bool = True) -> SuiteOutcome:
+              tip_reader: Callable[[], str] | None = None, reuse_results: bool = True,
+              join: bool = False) -> SuiteOutcome:
     """Run the suite on the candidate, subtract the tip's baseline, rerun what is new, write the record.
 
     Raises ``GateError`` before any record exists (not a descendant of the tip, git failure).
@@ -1658,7 +1686,13 @@ def run_suite(repo: str | Path, candidate_sha: str, tip: str, *, runner: Runner 
     if refusal:
         raise GateError(refusal, refused=True)
     repo = Path(repo)
-    run = runner or (default_runner if reuse_results else functools.partial(default_runner, reuse_results=False))
+
+    def landing_run(repo, sha, root, *, select, timeout_s):
+        purpose = "rerun" if select else "candidate" if sha == candidate_sha else "baseline"
+        return default_runner(repo, sha, root, select=select, timeout_s=timeout_s,
+                              reuse_results=reuse_results, purpose=purpose)
+
+    run = runner or landing_run
     limit = timeout_s or configured_timeout_s()
     now = clock or shared.utc_now
     sandbox_parent = sandbox_parent or SANDBOX_PARENT
@@ -1669,11 +1703,21 @@ def run_suite(repo: str | Path, candidate_sha: str, tip: str, *, runner: Runner 
             refused=True,
         )
     common_dir = shared.git_common_dir(repo)
+    path = shared.record_path(common_dir, RECORD_DIR, candidate_sha)
+    # Concurrent requests for the same landing may share one new PASS.
+    # A serial 'run' still runs, including after an earlier waived failure.
+    join = (join and reuse_results and waiver is None and not os.environ.get(result_store.STORE_ENV)
+            and not os.environ.get(EXTRA_PYTHONPATH_ENV))
+    before = _publication(path) if join else None
     with candidate_lock(common_dir, candidate_sha):
-        if reuse:
+        if reuse or (join and _publication(path) != before):
             stored = candidate_record(common_dir, candidate_sha)
-            if stored is not None and record_admits(stored, candidate_sha, tip)[0]:
-                path = shared.record_path(common_dir, RECORD_DIR, candidate_sha)
+            if (stored is not None and record_admits(stored, candidate_sha, tip)[0]
+                    and (reuse or (stored.get("status") == PASS and stored.get("hermetic") is True
+                                   and stored.get("waiver") is None))):
+                if not reuse:
+                    print("suite-gate: using the PASS published while waiting for this candidate and base",
+                          file=sys.stderr, flush=True)
                 return SuiteOutcome(stored, path, _record_decision(True, admission_summary(stored), path, stored))
         execution = _execute(repo, candidate_sha, tip, common_dir, run, limit, now, sandbox_parent, tip_reader)
         # Publish while holding the same lock the next reader takes. Releasing
@@ -1725,7 +1769,8 @@ def evaluate_landing(repo: str | Path, candidate_sha: str, tip: str, *, runner: 
                      timeout_s: int | None = None, waiver: str | None = None, reuse: bool = True,
                      clock: Callable[[], str] | None = None,
                      sandbox_parent: str | Path | None = None,
-                     tip_reader: Callable[[], str] | None = None, reuse_results: bool = True) -> LandingDecision:
+                     tip_reader: Callable[[], str] | None = None, reuse_results: bool = True,
+                     join: bool = False) -> LandingDecision:
     """The landing decision for the candidate: reuse a bound admitting record, else run the suite."""
     try:
         scoped = _scope_decision(repo, tip, candidate_sha)
@@ -1733,6 +1778,6 @@ def evaluate_landing(repo: str | Path, candidate_sha: str, tip: str, *, runner: 
             return scoped
         return run_suite(repo, candidate_sha, tip, runner=runner, timeout_s=timeout_s, waiver=waiver,
                          reuse=reuse, clock=clock, sandbox_parent=sandbox_parent,
-                         tip_reader=tip_reader, reuse_results=reuse_results).decision
+                         tip_reader=tip_reader, reuse_results=reuse_results, join=join).decision
     except GateError as exc:
         return _decision(False, REFUSED, f"cannot decide: {exc}")

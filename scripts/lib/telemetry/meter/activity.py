@@ -51,6 +51,9 @@ def emit(kind, **fields):
     try:
         if not enabled():
             return
+        if kind in ("pytest", "suite"):
+            from lib.test_slots import owner_id
+            fields["slot_owner"] = owner_id()
         now = datetime.now(timezone.utc)
         path = directory() / ("activity-" + now.strftime("%Y%m%d") + ".jsonl")
         row = dict(id=uuid.uuid4().hex, kind=kind, ts_ms=time.time_ns() // 1_000_000, **fields)
@@ -205,11 +208,16 @@ def suite_id(sha, started_at):
     return "suite-" + hashlib.sha256(f"{sha}/{started_at}".encode()).hexdigest()
 
 
-def suite(run):
+def suite(run, *, purpose="external", reuse_requested=None):
     try:
         if not enabled():
             return
+        sha = run.sandbox_core_sha
+        revision = sha if len(sha) in (40, 64) and all(c in "0123456789abcdef" for c in sha) else None
+        if purpose not in ("candidate", "baseline", "rerun", "verify", "midtask", "selection", "control"):
+            purpose = "external"
         emit("suite", run_id=suite_id(run.sandbox_core_sha, run.timeout_started_at),
+             revision=revision, purpose=purpose, reuse_requested=reuse_requested is True,
              session=session(), name="pytest", outcome="timeout" if run.timed_out else str(run.pytest_exit),
              duration_s=run.duration_s, cpu_s=run.cpu_s, child_rss_mib=_usage()[3],
              wait_s=run.slot_wait_s, slots=run.slots_held, disk_mib=run.peak_disk_mb,

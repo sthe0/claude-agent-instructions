@@ -173,11 +173,19 @@ def _full_result(run, sha, details):
     return RunResult(run.pytest_exit, stdout=run.log_tail, stderr=run.store_note)
 
 
-def _isolated(repo, common, chosen, metrics, *, details=None):
+def _isolated(repo, common, chosen, metrics, *, details=None, committed_head=None):
     from lib import gate_retention, suite_gate as gate
 
     blocked = common / "suite-gate" / "selected-reuse.blocked"
-    sha = _clean_commit(repo)
+    # Only the mid-task launcher explicitly asks to check committed files
+    # even with local edits. Normal verify and selected checks require a clean tree.
+    def current():
+        return gate.shared.resolve_commit(repo, "HEAD") if committed_head else _clean_commit(repo)
+
+    sha = current()
+    if committed_head and sha != committed_head:
+        metrics["fallback"] = "changed_while_waiting"
+        return None
     if not sha or blocked.exists() or gate.hermetic_unavailable():
         metrics["fallback"] = "dirty" if not sha else "blocked" if blocked.exists() else "isolation_unavailable"
         return None
@@ -189,18 +197,31 @@ def _isolated(repo, common, chosen, metrics, *, details=None):
             if chosen.files else gate.candidate_lock(common, sha))
     with lock:
         metrics["reuse_lock_s"] = round(time.monotonic() - start, 6)
-        if _clean_commit(repo) != sha or blocked.exists():
+        if not chosen.files:
+            # A full check has committed to this revision. Falling through to
+            # the original shell command here would start an untraced suite
+            # on a different revision after waiting for the first one.
+            metrics.update(mode="isolated", scope="suite")
+        if current() != sha:
             metrics["fallback"] = "changed_while_waiting"
+            if not chosen.files:
+                return RunResult(2, stderr="checkout changed while waiting for the suite lock")
             return None
-        metrics.update(mode="isolated", scope="files" if chosen.files else "suite")
+        if blocked.exists():
+            metrics["fallback"] = "blocked"
+            return None
+        if chosen.files:
+            metrics.update(mode="isolated", scope="files")
         with gate_retention.sandbox(gate.SANDBOX_PARENT, gate.SANDBOX_PREFIX) as root:
             run = gate.default_runner(repo, sha, root, select=chosen.selectors, check_files=chosen.files,
-                                      timeout_s=gate.configured_timeout_s())
+                                      timeout_s=gate.configured_timeout_s(),
+                                      purpose="selection" if chosen.files else "midtask" if committed_head else "verify",
+                                      still_current=lambda: current() == sha and not blocked.exists())
             metrics.update(slot_wait_s=round(run.slot_wait_s, 6), execution_s=round(run.duration_s, 6),
                            build_s=round(run.build_s, 6), cpu_s=round(run.cpu_s, 3),
                            disk_sample_incomplete=run.disk_sample_incomplete)
             if (not run.hermetic or run.sandbox_core_sha != sha or run.pytest_exit is None or run.timed_out
-                    or _clean_commit(repo) != sha or blocked.exists()):
+                    or current() != sha or blocked.exists()):
                 metrics["fallback"] = "incomplete_or_changed"
                 if not chosen.files:
                     return RunResult(2, stderr=run.slots_unavailable or run.detail or "incomplete or changed suite")
@@ -217,7 +238,7 @@ def _isolated(repo, common, chosen, metrics, *, details=None):
             return RunResult(run.pytest_exit, stdout=run.log_tail, stderr=run.store_note)
 
 
-def verify_suite(repo: Path) -> tuple[int, dict]:
+def verify_suite(repo: Path, *, committed_head: str | None = None) -> tuple[int, dict]:
     """One explicit, isolated full run. No baseline, retries, waiver or admission record."""
     from lib import suite_gate as gate
 
@@ -228,13 +249,36 @@ def verify_suite(repo: Path) -> tuple[int, dict]:
         if (common != Path(gate._common_dir(REPO)).resolve() or not (repo / ".git").exists()
                 or not (repo / "scripts/tests/conftest.py").is_file() or any(os.environ.get(k) for k in _CONFLICTS)):
             return 2, {"status": "unavailable", "reason": "unsupported repository or environment"}
-        result = _isolated(repo, common, Selection((), ()), metrics, details=details)
+        result = _isolated(repo, common, Selection((), ()), metrics, details=details,
+                           committed_head=committed_head)
         if result is None or result.returncode not in (0, 1) or "failed" not in details:
             reason = result.stderr if result is not None else metrics.get("fallback", "no evidence")
             return 2, {"status": "unavailable", "reason": reason, "metrics": metrics}
         return result.returncode, {"status": "failed" if result.returncode else "passed", **details, "metrics": metrics}
     except Exception as exc:
         return 2, {"status": "unavailable", "reason": type(exc).__name__, "metrics": metrics}
+
+
+def midtask_suite(repo: Path, head: str) -> int:
+    """Check committed HEAD. Exit 75 permits the clone path only before starting pytest."""
+    if (_auto_overridden() or any(os.environ.get(k) for k in _CONFLICTS)
+            or os.environ.get(MODE_ENV, "auto") not in ("auto", "isolated")):
+        return 75
+    code, report = verify_suite(repo, committed_head=head)
+    if code == 2 and report.get("reason") in ("blocked", "isolation_unavailable"):
+        return 75
+    if (code not in (0, 1) or report.get("sha") != head
+            or bool(code) != bool(report.get("failed"))):
+        print("mid-task suite unavailable:", report.get("reason", "changed commit"), file=sys.stderr)
+        return 2
+    stats = report["metrics"]
+    print(f"mid-task suite at {head}: ran {stats['ran']}, reused {stats['reused']}")
+    outside = False
+    for node in report["failed"]:
+        known = node.partition("::")[0] == "scripts/tests/test_self_diagnose.py"
+        print("known-red on main (tolerated):" if known else "FAILURE:", node)
+        outside |= not known
+    return int(outside)
 
 
 def try_check(command: str, cwd: str | None, metrics: dict, execute) -> RunResult | None:

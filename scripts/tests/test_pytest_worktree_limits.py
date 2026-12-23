@@ -87,6 +87,26 @@ def test_legacy_auto_parallel_can_start_two_short_but_explicit_workers_must_wait
         assert not cleanups and test_slots.HELD_ENV not in os.environ
 
 
+def test_bridge_defers_only_when_checkout_has_fair_scheduling(tmp_path, monkeypatch):
+    auto = SimpleNamespace(__file__=tmp_path / "scripts/tests/_xdist_auto.py", ADAPTIVE_SLOTS=True)
+    (tmp_path / "config.md").write_text("| `test-slots-per-run` | `3` |\n")
+    monkeypatch.setitem(sys.modules, "_xdist_auto", auto)
+    monkeypatch.delenv(test_slots.HELD_ENV, raising=False)
+    monkeypatch.delenv("PYTEST_XDIST_WORKER", raising=False)
+    monkeypatch.setenv(test_slots.DIR_ENV, str(tmp_path / "slots"))
+    monkeypatch.setattr(test_slots, "available_cpus", lambda: 12)
+    option = SimpleNamespace(numprocesses=9)
+    cleanups = []
+    config = SimpleNamespace(option=option, getoption=lambda k, d: getattr(option, k, d), add_cleanup=cleanups.append)
+    bridge.limit(config, tmp_path)
+    assert option.numprocesses == 3 and os.environ[test_slots.HELD_ENV] == "3"
+    cleanups.pop()()
+    auto.FAIR_SLOTS = True
+    option.numprocesses = 9
+    bridge.limit(config, tmp_path)
+    assert option.numprocesses == 9 and not cleanups and test_slots.HELD_ENV not in os.environ
+
+
 def _legacy_api():
     fields = ("DEFAULT_DIR", "SLOT_PREFIX", "QUEUE_FILE", "HELD_ENV", "DIR_ENV", "ACQUIRED", "INHERITED")
     return SimpleNamespace(**{key: getattr(test_slots, key) for key in fields}, DEFAULT_TOTAL=12,

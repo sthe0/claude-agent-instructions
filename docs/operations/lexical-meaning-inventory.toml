@@ -316,6 +316,24 @@ ground = "Splits the scrub array body into its upper-case environment variable n
 hits = 1
 reviewed_by = "developer"
 
+[sites."scripts/lib/test_slots.py::<module>::re.compile"]
+class = "structural"
+ground = "Compiles the versioned file name format for slot requests, with numeric fields, hex identifiers and a fixed set of scheduling modes."
+hits = 1
+reviewed_by = "developer"
+
+[sites."scripts/lib/test_slots.py::_pending::pattern.fullmatch"]
+class = "structural"
+ground = "Reads a complete slot ticket name from the private queue directory and extracts its scheduling fields. The file lock determines liveness."
+hits = 1
+reviewed_by = "developer"
+
+[sites."scripts/lib/test_slots.py::_holder_owner::re.fullmatch"]
+class = "structural"
+ground = "Limits the owner identifier printed by the status command to exactly sixteen lowercase hex digits."
+hits = 1
+reviewed_by = "developer"
+
 [sites."scripts/agentctl/cli_dispatch.py::_parse_resource_line::pattern.match"]
 class = "structural"
 ground = "_RESOURCE_LINE_RE.match reads the 'Resource:' label line of a marker body, a fixed label syntax."
