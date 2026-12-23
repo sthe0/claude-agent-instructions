@@ -1900,14 +1900,14 @@ def test_a8_patterns_visible_holds_only_when_every_clause_does():
     assert c_a8.patterns_visible({"patterns_visible": {**base_record, "spawns": []}}) is False
     # patterns_visible.marker_row_loaded_for_call: the matched row carries the resource-grant row's own
     # basename, not the dedicated marker's.
-    gate_log = [{**base_record["spawns"][0]["gate_log"][0], "rows": ["hook-resource-grant-check.py"]}]
-    assert c_a8.patterns_visible(_mutated(gate_log=gate_log)) is False
+    another_row = [{**base_record["spawns"][0]["gate_log"][0], "rows": ["hook-resource-grant-check.py"]}]
+    assert c_a8.patterns_visible(_mutated(gate_log=another_row)) is False
     # ...or the matched entry names a different call id...
-    gate_log = [{**base_record["spawns"][0]["gate_log"][0], "id": "call_other_0_0"}]
-    assert c_a8.patterns_visible(_mutated(gate_log=gate_log)) is False
+    another_call = [{**base_record["spawns"][0]["gate_log"][0], "id": "call_other_0_0"}]
+    assert c_a8.patterns_visible(_mutated(gate_log=another_call)) is False
     # ...or a different tool.
-    gate_log = [{**base_record["spawns"][0]["gate_log"][0], "tool": "shell"}]
-    assert c_a8.patterns_visible(_mutated(gate_log=gate_log)) is False
+    another_tool = [{**base_record["spawns"][0]["gate_log"][0], "tool": "shell"}]
+    assert c_a8.patterns_visible(_mutated(gate_log=another_tool)) is False
     # patterns_visible.bridge_ran_under_spawn_config: this same spawn's own config was never read back.
     assert c_a8.patterns_visible(_mutated(config_exists=False)) is False
     # patterns_visible.child_agent_permissions_nonempty: the config's one agent names no permissions.
