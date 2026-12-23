@@ -6,6 +6,7 @@ from __future__ import annotations
 import json
 import subprocess
 import sys
+from pathlib import Path
 
 from opencode_probe import clause_walk
 from opencode_probe.adapter import c_a8
@@ -66,7 +67,7 @@ def test_verdict():
     assert baseline["here"] == working
     assert mutated["here"] == working.replace("return True", "return False")
     assert not baseline["untracked"]
-    assert baseline["cwd"] != str(root) and not clause_walk.Path(baseline["cwd"]).exists()
+    assert baseline["cwd"] != str(root) and not Path(baseline["cwd"]).exists()
 
 
 def test_clause_walk_compares_fresh_evidence_without_republishing(tmp_path, monkeypatch):
