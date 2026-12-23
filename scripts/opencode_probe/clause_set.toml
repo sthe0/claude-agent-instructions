@@ -3,8 +3,8 @@
 # this file's `id`s are exactly that set -- neither more nor fewer.
 #
 # Each entry names a single, minimal mutation of its own `file`: `search` must occur exactly once:
-# `clause_walk.py` replaces it with `replace`, reruns `nodes` (bare pytest ids), reverts the file, and
-# grades the run. The run must fail (discrimination), and the failure must be assertion-shaped --
+# `clause_walk.py` replaces it with `replace` in a disposable copy of the tracked files, reruns `nodes`
+# (bare pytest ids) there, reverts the copy, and grades the run. The run must fail (discrimination), and the failure must be assertion-shaped --
 # a traceback line beginning `assert` or `AssertionError`, not some other exception a deleted guard
 # incidentally raises (assertion-only grading).
 #
