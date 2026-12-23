@@ -3850,3 +3850,142 @@ def test_a_rejected_small_path_child_works_its_difficulty_and_replans_without_a_
 
     assert replanned.ok and replanned.action == "next_stage"
     assert driver.real_child_state(CHILD)["node"] == "VERIFYING"
+
+
+# --- unattended client selection and the OpenCode spend boundary
+
+OC_CLIENT = {"ok": True, "runtime": "opencode", "model": "fixture/medium"}
+
+
+def test_missing_client_stops_before_board_writes_or_a_baseline(env):
+    env.grant()
+    eligible(env)
+    problem = {**OC_CLIENT, "ok": False, "reason": "no-probe-record", "detail": "child check required"}
+    assert env.cycle(client=problem) == driver.EXIT_ERROR
+    assert not env.spawner.calls and not env.judge.prompts and not env.world.calls
+    assert not item_rows()
+    assert "no-probe-record" in str(events("cycle-error"))
+    assert not store.load_mandate(ID).breaker_open
+
+
+@pytest.mark.parametrize("role", ["developer", "code-reviewer"])
+def test_open_code_missing_price_halts_and_reserves_only_the_remaining_allowance(env, role):
+    env.grant(daily_usd=3, item_usd_cap=15)
+    eligible(env)
+    env.world.issues.append(raw_issue(2, labels=("backlog",)))
+
+    def develop(argv, cwd):
+        assert argv[argv.index("--runtime-host") + 1] == "opencode"
+        env.add_cost(None if role == "developer" else 1.25, env.plan_of(argv))
+        return driver.SpawnResult(0, "COMPLETED:\nOK\n")
+
+    def review(argv, cwd):
+        assert argv[argv.index("--runtime-host") + 1] == "opencode"
+        env.add_cost(None, env.plan_of(argv))
+        return driver.SpawnResult(0, review_reply())
+
+    env.spawner.developer, env.spawner.reviewer = develop, review
+    assert env.cycle(client=OC_CLIENT) == 0
+    only_row(outcome="failed", failure_kind="infra", cost_usd=3)
+    assert store.load_mandate(ID).breaker_open
+    assert store.spend_now(ID, env.clock()).day_usd == 3
+    assert not env.judge.prompts and not env.world.calls_with("git", "push")
+    assert len(env.spawner.of("code-reviewer")) == (role == "code-reviewer")
+    [charge] = events("overrun-charge")
+    assert charge["detail"]["cost_usd"] == (3 if role == "developer" else 1.75)
+
+
+def test_open_code_no_cost_receipt_cannot_authorize_push(env):
+    env.grant()
+    eligible(env)
+    env.cycle(client=OC_CLIENT)
+    only_row(outcome="failed", failure_kind="infra", cost_usd=15)
+    assert not env.world.calls_with("git", "push") and not env.spawner.of("code-reviewer")
+
+
+def test_open_code_triage_without_a_price_neither_labels_nor_retries(env):
+    env.grant(daily_usd=1.5)
+    env.world.issues = [raw_issue(i, labels=("backlog",)) for i in range(1, driver.TRIAGE_BATCH + 2)]
+    env.judge.usd = None
+    assert env.cycle(client=OC_CLIENT) == 0
+    assert len(env.judge.prompts) == 1
+    assert store.load_mandate(ID).breaker_open
+    assert not env.world.calls_with("gh", "issue", "edit")
+    assert store.spend_now(ID, env.clock()).day_usd == 1.5
+    assert store.read_cycle_records(ID)[only_cycle_id()]["status"] == "breaker"
+
+
+def test_open_code_reviews_only_with_the_remaining_budget_and_charges_the_judge(env):
+    env.grant(daily_usd=3, item_usd_cap=15)
+    eligible(env)
+    env.world.issues.append(raw_issue(2, labels=("backlog",)))
+    env.judge.usd = 0.1
+
+    def develop(argv, cwd):
+        env.add_cost(97, "/unrelated/plan.md")
+        env.add_cost(1.25, env.plan_of(argv))
+        return driver.SpawnResult(0, "COMPLETED:\nOK\n")
+
+    def review(argv, cwd):
+        env.add_cost(0.5, env.plan_of(argv))
+        return driver.SpawnResult(0, review_reply())
+
+    env.spawner.developer, env.spawner.reviewer = develop, review
+    assert env.cycle(client=OC_CLIENT) == 0
+    only_row(outcome="pr-opened", review="accept", cost_usd=1.75)
+    commands = [call["argv"] for call in env.spawner.calls]
+    assert [flag(a, "--runtime-host") for a in commands] == ["opencode", "opencode"]
+    assert [float(flag(a, "--max-budget-usd")) for a in commands] == [3, 1.75]
+    assert store.spend_now(ID, env.clock()).day_usd == pytest.approx(1.85)
+    assert not events("overrun-charge") and not store.load_mandate(ID).breaker_open
+
+
+@pytest.mark.parametrize("price", [2, 2.5])
+def test_open_code_step_reaching_the_limit_stops_even_with_a_completion_marker(env, price):
+    env.grant(daily_usd=2)
+    eligible(env)
+
+    def develop(argv, cwd):
+        env.add_cost(price, env.plan_of(argv))
+        return driver.SpawnResult(0, "COMPLETED:\nOK\n")
+
+    env.spawner.developer = develop
+    assert env.cycle(client=OC_CLIENT) == 0
+    only_row(outcome="overrun", cost_usd=price)
+    assert not env.spawner.of("code-reviewer") and not env.judge.prompts
+    assert not events("overrun-charge") and store.spend_now(ID, env.clock()).day_usd == price
+
+
+def test_open_code_refusal_before_launch_costs_nothing_and_opens_the_breaker(env):
+    env.grant()
+    eligible(env)
+
+    def refused(argv, cwd):
+        entry = {"ts": rules.format_ts(env.clock()), "plan_path": env.plan_of(argv), "kind": "developer",
+                 "event": "refused", "code": "unmapped-grant", "cost_usd": None}
+        with (env.tmp / "costs.jsonl").open("a") as out:
+            out.write(json.dumps(entry) + "\n")
+        return driver.SpawnResult(1, "", "unmapped-grant")
+
+    env.spawner.developer = refused
+    assert env.cycle(client=OC_CLIENT) == 0
+    row = only_row(outcome="failed", failure_kind="infra", cost_usd=0)
+    assert "unmapped-grant" in row["detail"]
+    assert store.load_mandate(ID).breaker_open and not events("overrun-charge")
+    assert not env.spawner.of("code-reviewer")
+
+
+def test_open_code_unknown_cost_after_a_kill_reserves_only_the_remaining_day(env):
+    env.grant(daily_usd=2)
+    eligible(env)
+
+    def killed(argv, cwd):
+        env.add_cost(12.0, "/other-session/brief.md")
+        return driver.SpawnResult(-9, killed=True)
+
+    env.spawner.developer = killed
+    assert env.cycle(client=OC_CLIENT) == 0
+    row = only_row(outcome="overrun", cost_usd=2)
+    assert "unknown-cost" in row["overrun_reasons"]
+    assert store.spend_now(ID, env.clock()).day_usd == 2
+    assert not env.spawner.of("code-reviewer")

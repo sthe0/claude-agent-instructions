@@ -249,6 +249,24 @@ def test_spawn_under_opencode_launches_opencode_no_claude(world):
     assert seen["config"]["agents"]["specialist-developer"]["permissions"]
 
 
+def test_unpriced_step_stops_the_process_before_a_second_step_or_marker_extraction(world):
+    stand_in = world.bin / "opencode"
+    stand_in.write_text(stand_in.read_text() + """
+import time
+print(json.dumps({"type": "step_finish", "sessionID": "ses_fake", "part": {"cost": 0}}), flush=True)
+time.sleep(10)
+(Path(os.environ["FAKE_RECORD"]) / "extra-step").touch()
+""")
+    done = world.spawn("developer", "--max-budget-usd", "1")
+    assert done.returncode != 0 and done.stdout.startswith("CHILD_EXHAUSTED:")
+    assert "COMPLETED" not in done.stdout and not world.claude_launched()
+    assert not (world.records / "extra-step").exists()
+    assert not (world.records / ("single-call-" + OPENCODE_RECORD)).exists()
+    [receipt] = world.ledger()
+    assert receipt["cost_usd"] is None and receipt["budget_stop"] == "unknown-cost"
+    assert receipt["return_marker"] == "CHILD_EXHAUSTED"
+
+
 def test_spawn_row_names_the_extractor_model_of_the_host_that_extracted(world):
     done = world.spawn("developer")
     assert done.returncode == 0, done.stderr[-600:]
@@ -401,6 +419,7 @@ def test_refused_spawn_row_written(tmp_path):
     assert row["outcome"] == "refused" and row["denying"] is True
     assert row["cost_usd"] is None and row["models"] is None
     assert row["spawner_session"] == "spawner-1"
+    assert row["plan_path"] == str(scratch.plan)
     assert row["host"] == "opencode"
     assert {"harness_version", "root_session_id"} <= set(row), sorted(row)
 
