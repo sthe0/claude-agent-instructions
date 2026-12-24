@@ -431,3 +431,48 @@ def test_each_attempt_of_a_start_that_names_no_branch_lands_the_branch_checked_o
     commit = _of_kind(lines, "pushed")[0]["commit"]
     assert pushed == [f"[land-branch] pushed {branch} -> origin/main ({commit})"]
     assert lines[-1]["exit_code"] == 0
+
+
+def test_a_start_made_with_the_supervisor_on_a_detached_head_that_names_no_branch_is_refused(world):
+    """Nothing is checked out that the start could land. Left to the attempts, each of them
+    would read the checkout again and land a branch checked out after the start, so the launcher
+    refuses the start with the line the landing itself gives, and writes no record."""
+    _git("checkout", "--quiet", "--detach", cwd=world.clone)
+
+    result = netns_process.run(
+        [sys.executable, str(TOOL), "-C", str(world.clone), "--supervise"],
+        env={**os.environ, **GIT_ENV, STATE: str(world.state)},
+        capture_output=True, text=True, timeout=180,
+    )
+
+    assert result.returncode == 2, result.stderr
+    assert result.stderr.strip() == "NOT-LANDABLE: detached HEAD: cannot infer branch (pass --branch explicitly)"
+    assert RECORD_LINE.search(result.stdout) is None
+    assert not world.state.exists() or not any(world.state.iterdir())
+
+
+def test_a_start_made_with_the_supervisor_outside_a_repository_is_refused(tmp_path):
+    """The launcher refuses the start before a supervisor starts, though the start names a
+    branch, and writes no record. The branch has a name of this start's own and its two files
+    are removed as in `launch`: a start that is not refused starts a supervisor that writes
+    them."""
+    plain = tmp_path / "plain"
+    plain.mkdir()
+    branch = f"outside-{uuid4().hex[:8]}"
+    state_file = Path(f"/tmp/land-{branch}.state")
+    try:
+        result = netns_process.run(
+            [sys.executable, str(TOOL), "-C", str(plain), "--supervise", "--branch", branch],
+            env={**os.environ, **GIT_ENV, STATE: str(tmp_path / "state")},
+            capture_output=True, text=True, timeout=180,
+        )
+        if result.returncode != 2:
+            _wait_for_the_supervisor(state_file)
+    finally:
+        state_file.unlink(missing_ok=True)
+        state_file.with_suffix(".log").unlink(missing_ok=True)
+
+    assert result.returncode == 2, result.stderr
+    assert result.stderr.strip() == f"[land-branch] not a git repository: {plain}"
+    assert RECORD_LINE.search(result.stdout) is None
+    assert not (tmp_path / "state").exists() or not any((tmp_path / "state").iterdir())

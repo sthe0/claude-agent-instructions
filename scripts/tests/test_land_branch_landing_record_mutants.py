@@ -114,6 +114,10 @@ SUPERVISED_DEFAULT_TEST = (
     "test_a_start_in_the_form_with_the_supervisor_that_names_no_branch_removes_the_remote_branch")
 SUPERVISED_ONE_BRANCH_TEST = (
     "test_each_attempt_of_a_start_that_names_no_branch_lands_the_branch_checked_out_at_the_start")
+SUPERVISED_DETACHED_TEST = (
+    "test_a_start_made_with_the_supervisor_on_a_detached_head_that_names_no_branch_is_refused")
+SUPERVISED_NO_REPOSITORY_TEST = (
+    "test_a_start_made_with_the_supervisor_outside_a_repository_is_refused")
 TWO_ATTEMPTS_TEST = "test_each_attempt_holds_its_own_measurement_and_the_pushed_commit_its_parents"
 LOW_READING_TEST = "test_the_free_space_reading_made_to_fall_below_a_figure_is_written_as_read"
 
@@ -187,15 +191,23 @@ MUTANTS = {
         "                rc = _end_start(record, rc, None, args.stage, branch_to_remove)\n"),
     "branch removed after the handover of the form with the supervisor": (
         SUPERVISED_HANDED_TEST, (TOOL, "_supervise_main",
-                                 "    branch_to_remove = (None if args.keep_branch or landed is None\n"),
-        "    branch_to_remove = (None if True\n"),
+                                 "    branch_to_remove = None if args.keep_branch else (args.repo_dir, args.remote, landed)\n"),
+        "    branch_to_remove = None\n"),
     "branch found from the checkout removed after the handover": (
         SUPERVISED_DEFAULT_TEST, (TOOL, "_supervise_main",
-                                  "    landed = args.branch or _resolve_branch(args.repo_dir, None)[0]\n"),
-        "    landed = args.branch\n"),
+                                 "    branch_to_remove = None if args.keep_branch else (args.repo_dir, args.remote, landed)\n"),
+        "    branch_to_remove = (args.repo_dir, args.remote, landed) if args.branch else None\n"),
     "branch checked out at the start given to each attempt": (
         SUPERVISED_ONE_BRANCH_TEST, (TOOL, "_landing_argv", "    elif branch is not None:\n"),
         "    elif None:\n"),
+    "start on a detached HEAD refused on the code of a landing": (
+        SUPERVISED_DETACHED_TEST, (TOOL, "_supervise_main",
+                                  '        print(f"NOT-LANDABLE: {refusal}", file=sys.stderr)\n        return 2\n'),
+        '        print(f"NOT-LANDABLE: {refusal}", file=sys.stderr)\n        return 0\n'),
+    "start outside a repository refused by the launcher": (
+        SUPERVISED_NO_REPOSITORY_TEST, (TOOL, "_supervise_main",
+                                       "    if _repository_root(args.repo_dir) is None:\n        return 2\n"),
+        ""),
 }
 
 
