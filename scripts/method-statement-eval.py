@@ -645,7 +645,7 @@ def whole_readings(results: dict, kind: str, set_path=None) -> dict:
         if not all(_trial_holds(kind, dict(zip(_TRIAL_KEYS, trial))) for trial in zip(*vectors)):
             raise Unmet(f"the reading of {i} holds a trial that no reply gives")
     never_asked = _never_asked(rows)
-    if results.get("unasked", 0) != never_asked:
+    if results.get("unasked") != never_asked:
         raise Unmet(f"the result counts {results.get('unasked')} trial(s) never asked, its readings {never_asked}")
     if set_path is not None:
         if results.get("set_sha256") != sha256_file(Path(set_path)):

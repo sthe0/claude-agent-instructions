@@ -1269,7 +1269,7 @@ class Control:
         number, result = len(self.versions), self.result()
         sha = {name: self.ev.sha256_file(self.last[name]) for name in ("results", "items", "answers")}
         seen = {
-            "run": {**{k: result[k] for k in ("kind", "set_sha256", "runs", "commit", "commits", "frozen_changed")},
+            "run": {**{k: result.get(k) for k in ("kind", "set_sha256", "runs", "commit", "commits", "frozen_changed")},
                     "results_sha256": sha["results"], "predecessor": self.predecessor(number - 1)},
             "presentation": {"items_sha256": sha["items"]},
             "return": {"items_sha256": sha["items"], "answers_sha256": sha["answers"]}}
@@ -1513,6 +1513,7 @@ DAMAGES = {
     "a stop without an answer": (lambda r: r["readings"][-1]["stops"].__setitem__(2, True), "no reply gives"),
     "an answer of an unread trial": (lambda r: r["readings"][0]["unread"].__setitem__(0, True), "no reply gives"),
     "a wrong count of unasked trials": (lambda r: r.update(unasked=1), "never asked"),
+    "no count of unasked trials": (lambda r: r.pop("unasked"), "never asked"),
 }
 
 
