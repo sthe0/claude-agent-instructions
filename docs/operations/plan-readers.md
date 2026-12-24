@@ -54,6 +54,7 @@ to be exactly that set.
 | `scripts/measure-essence-shapes.py`:`_load_doc` | resolves | The primary path is the resolving loader (`load_plan`, strict=False); the `PlanError` fallback raw-parses the index only to substitute a bounded placeholder for an unusable done-criterion. The doc feeds shape measurement, never a gate, and a plan that does not load resolves nowhere else through this tool. |
 | `scripts/measure-essence-shapes.py`:`measure` | index-only | Reads the index bytes for their sha256 — the plan digest the synthesized pointer lines are keyed by — while the doc itself comes from `_load_doc`; the measurement feeds the per-kind essence caps, never a gate. |
 | `scripts/plan-review-topological.py`:`Driver.launch` | index-only | Recomputes the root digest the reviewer attests: the sha256 of the index bytes. |
+| `scripts/plan-review-topological.py`:`Driver._run` | index-only | Hashes the index bytes at launch and refuses to start when they differ from the `--expect-sha256` the caller passed. |
 | `scripts/plan-review-topological.py`:`view_dir_for` | not a plan | Reads the re-review history file (JSON) of a pair or unit to tell whether its history is printed as an index; the plan itself is loaded by `build_site_prompt`. |
 | `scripts/verify-agentctl.py`:`check_obligations` | index-only | Hashes the index bytes of a synthetic plan to attest a review in a self-check. |
 | `scripts/verify-agentctl.py`:`check_review_dispatch` | index-only | Same, for the review-dispatch self-check. |
@@ -188,6 +189,7 @@ enumerator finds and says why each one is routed or exempt. A test
 | `scripts/opencode_probe/mechanisms/c_p8.py`:`_digest` | not a binding | Hashes a file of the probe's own sandbox to show a mechanism left it untouched; no plan is involved. |
 | `scripts/opencode_probe/userconfig.py`:`digest_tree` | not a binding | Hashes the user's OpenCode config files to show the probe did not modify them; no plan is involved. |
 | `scripts/plan-review-topological.py`:`Driver.launch` | not a binding | Recomputes the root digest the reviewer attests: the sha256 of the index bytes. A positive control of the enumerator. |
+| `scripts/plan-review-topological.py`:`Driver._run` | not a binding | An exact byte check at launch: refuses to start when the plan file no longer hashes to the `--expect-sha256` the caller passed; no recorded digest is compared. |
 | `scripts/spawn-specialist.py`:`load_review_doc` | not a binding | Computes the digest a `--review-topo` reviewer attests: the loader's index digest for a plan, the sha256 of the file's bytes for an order draft; it compares nothing. |
 | `scripts/plan-review-topological.py`:`select_cost_row` | audit only | Picks a cost-ledger row for a pair by the plan digest it was recorded under; a miss means no cost estimate. |
 | `scripts/verify-agentctl.py`:`check_obligations` | not a binding | Hashes a synthetic plan to attest a review in a self-check fixture. |
