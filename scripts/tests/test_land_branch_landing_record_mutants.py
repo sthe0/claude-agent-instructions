@@ -110,6 +110,8 @@ NO_STATE_DIRECTORY_TEST = "test_a_start_that_names_no_state_directory_writes_und
 SUPERVISED_TEST = "test_a_start_in_the_form_with_the_supervisor_writes_one_record_and_the_launcher_names_it_last"
 SUPERVISED_HANDED_TEST = (
     "test_the_record_of_a_start_in_the_form_with_the_supervisor_is_handed_to_the_engine_and_the_branch_is_removed")
+SUPERVISED_DEFAULT_TEST = (
+    "test_a_start_in_the_form_with_the_supervisor_that_names_no_branch_removes_the_remote_branch")
 TWO_ATTEMPTS_TEST = "test_each_attempt_holds_its_own_measurement_and_the_pushed_commit_its_parents"
 LOW_READING_TEST = "test_the_free_space_reading_made_to_fall_below_a_figure_is_written_as_read"
 
@@ -185,6 +187,10 @@ MUTANTS = {
         SUPERVISED_HANDED_TEST, (TOOL, "_supervise_main",
                                  "    branch_to_remove = (None if args.keep_branch or landed is None\n"),
         "    branch_to_remove = (None if True\n"),
+    "branch found from the checkout removed after the handover": (
+        SUPERVISED_DEFAULT_TEST, (TOOL, "_supervise_main",
+                                  "    landed = args.branch or _resolve_branch(args.repo_dir, None)[0]\n"),
+        "    landed = args.branch\n"),
 }
 
 
