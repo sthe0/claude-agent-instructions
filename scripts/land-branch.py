@@ -1073,6 +1073,11 @@ def _supervise_main(args) -> int:
     attempts = max(1, args.supervise_attempts)
     retry_sleep_s = max(0, args.supervise_retry_sleep)
     log_path.touch()
+    # Resolved before the record and the attempts, so that the steps between the last attempt
+    # and the last line of the record are writes alone.
+    landed = args.branch or _resolve_branch(args.repo_dir, None)[0]
+    branch_to_remove = (None if args.keep_branch or landed is None
+                        else (args.repo_dir, args.remote, landed))
 
     record = landing_record.Record(landing_record.new_path(branch))
     record.append("start", time=landing_record.now(), options=vars(args))
@@ -1096,10 +1101,7 @@ def _supervise_main(args) -> int:
             try:
                 rc = _run_supervised(argv, state_path, log_path, attempts, retry_sleep_s,
                                      record=record, repo_dir=args.repo_dir)
-                landed = args.branch or _resolve_branch(args.repo_dir, None)[0]
-                rc = _end_start(record, rc, args.session, args.stage,
-                                None if args.keep_branch or landed is None
-                                else (args.repo_dir, args.remote, landed))
+                rc = _end_start(record, rc, args.session, args.stage, branch_to_remove)
             except BaseException:
                 rc = 1
             os._exit(rc)

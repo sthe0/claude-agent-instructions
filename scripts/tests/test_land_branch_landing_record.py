@@ -82,20 +82,29 @@ def start(world, *arguments, env=None):
     )
 
 
-def launch(world, *arguments, env=None):
-    """The launcher of the form with the supervisor; returns once the supervisor has ended."""
+def launch(world, branch, *arguments, env=None):
+    """The launcher of the form with the supervisor, on the branch of the clone and of the
+    origin renamed to `branch`; returns once the supervisor has ended. The supervisor writes
+    its status into a file named after the branch, so a name of the test's own and the removal
+    of a file an earlier start left keep the wait on the supervisor of this launch alone."""
+    _git("branch", "-m", "feature", branch, cwd=world.clone)
+    _git("branch", "-m", "feature", branch, cwd=world.origin)
+    state_file = Path(f"/tmp/land-{branch}.state")
+    state_file.unlink(missing_ok=True)
     result = netns_process.run(
         [sys.executable, str(TOOL), "-C", str(world.clone), "--supervise",
-         "--supervise-retry-sleep", "1", *arguments],
+         "--supervise-retry-sleep", "1", "--branch", branch, *arguments],
         env={**os.environ, **GIT_ENV, STATE: str(world.state), **(env or {})},
         capture_output=True, text=True, timeout=180,
     )
-    _wait_for_the_supervisor(world)
+    _wait_for_the_supervisor(state_file)
     return result
 
 
-def _wait_for_the_supervisor(world):
-    state_file = Path("/tmp/land-feature.state")
+def _wait_for_the_supervisor(state_file: Path):
+    """Wait until the supervisor has written a status that ends its work and has ended: the
+    handover of the record and the removal of the branch come after that status and before
+    its end."""
     deadline = time.monotonic() + 180
     while time.monotonic() < deadline:
         match = re.search(r"status=(\w+) supervisor_pid=(\d+)", state_file.read_text() if state_file.exists() else "")
@@ -325,13 +334,13 @@ def test_the_real_engine_that_knows_no_record_argument_records_nothing_and_keeps
 
 
 def test_a_start_in_the_form_with_the_supervisor_writes_one_record_and_the_launcher_names_it_last(world):
-    result = launch(world, "--branch", "feature")
+    result = launch(world, "named-last")
 
     assert result.returncode == 0, result.stderr
     path, lines = _record_of(result)
     assert result.stdout.strip().splitlines()[-1] == f"[land-branch] landing record {path}"
     assert [line["kind"] for line in lines] == ["start", "attempt_start", "pushed", "attempt_end", "end"]
-    assert any(line.startswith("[land-branch] pushed feature -> origin/main (")
+    assert any(line.startswith("[land-branch] pushed named-last -> origin/main (")
                for line in _of_kind(lines, "attempt_end")[0]["lines"])
     assert lines[0]["options"]["supervise"] is True and lines[-1]["exit_code"] == 0
 
@@ -348,7 +357,7 @@ def test_each_attempt_holds_its_own_measurement_and_the_pushed_commit_its_parent
                       f"echo 100 > {shlex.quote(str(world.root / 'space'))}")
     moved = _git("rev-parse", "later", cwd=other).stdout.strip()
 
-    result = launch(world, "--branch", "feature", env={FREE_SPACE_SEAM: str(world.root / "space")})
+    result = launch(world, "measured", env={FREE_SPACE_SEAM: str(world.root / "space")})
 
     assert result.returncode == 0, result.stderr
     _, lines = _record_of(result)
@@ -359,3 +368,17 @@ def test_each_attempt_holds_its_own_measurement_and_the_pushed_commit_its_parent
     pushed = _of_kind(lines, "pushed")[0]
     assert sorted(pushed["parents"]) == sorted([world.sha, moved]) and pushed["trunk_tip"] == moved
     assert lines[-1]["exit_code"] == 0
+
+
+def test_the_record_of_a_start_in_the_form_with_the_supervisor_is_handed_to_the_engine_and_the_branch_is_removed(world):
+    engine = _engine_stand_in(world)
+    _git("checkout", "--quiet", "-b", "aside", cwd=world.clone)
+
+    result = launch(world, "handed", "--session", "sid", "--stage", "2", "--stage", "1", env=engine)
+
+    assert result.returncode == 0, result.stderr
+    path, lines = _record_of(result)
+    assert [line["kind"] for line in lines] == ["start", "attempt_start", "pushed", "attempt_end", "end"]
+    assert [call[0][call[0].index("--stage") + 1] for call in _calls(world)] == ["2", "1"]
+    assert all(call[1] == _digest(path) for call in _calls(world))
+    assert "handed" not in _remote_branches(world) + _git("branch", "--list", cwd=world.clone).stdout

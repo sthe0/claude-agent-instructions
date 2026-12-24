@@ -11,9 +11,8 @@ The copy is made once per session and each mutant changes the lines of one piece
 and puts them back. Every mutant asserts its anchor was found, so a mutant that matches nothing
 is an error, not a pass.
 
-Two tests of this file decide the last two sentences of the fourth requirement of the order:
-the proof that the namespace holds a process started through the helper, and the reading that
-every start of the landing tool in the tests of the tool goes through that helper.
+Two tests of this file decide that the namespace holds a process started through the helper,
+and that every start of the landing tool in the tests of the tool goes through that helper.
 """
 from __future__ import annotations
 
@@ -109,6 +108,8 @@ HANDED_TEST = "test_the_record_is_handed_to_the_engine_once_for_each_stage_and_t
 NOT_TAKEN_TEST = "test_a_record_the_engine_does_not_take_keeps_the_branch_and_prints_the_command"
 NO_STATE_DIRECTORY_TEST = "test_a_start_that_names_no_state_directory_writes_under_the_one_of_the_user"
 SUPERVISED_TEST = "test_a_start_in_the_form_with_the_supervisor_writes_one_record_and_the_launcher_names_it_last"
+SUPERVISED_HANDED_TEST = (
+    "test_the_record_of_a_start_in_the_form_with_the_supervisor_is_handed_to_the_engine_and_the_branch_is_removed")
 TWO_ATTEMPTS_TEST = "test_each_attempt_holds_its_own_measurement_and_the_pushed_commit_its_parents"
 LOW_READING_TEST = "test_the_free_space_reading_made_to_fall_below_a_figure_is_written_as_read"
 
@@ -176,6 +177,14 @@ MUTANTS = {
         SUPERVISED_TEST, (TOOL, "_run_supervised",
                           "                          exit_code=rc, lines=output.splitlines())\n"),
         "                          exit_code=rc, lines=[])\n"),
+    "handover of the form with the supervisor": (
+        SUPERVISED_HANDED_TEST, (TOOL, "_supervise_main",
+                                 "                rc = _end_start(record, rc, args.session, args.stage, branch_to_remove)\n"),
+        "                rc = _end_start(record, rc, None, args.stage, branch_to_remove)\n"),
+    "branch removed after the handover of the form with the supervisor": (
+        SUPERVISED_HANDED_TEST, (TOOL, "_supervise_main",
+                                 "    branch_to_remove = (None if args.keep_branch or landed is None\n"),
+        "    branch_to_remove = (None if True\n"),
 }
 
 
