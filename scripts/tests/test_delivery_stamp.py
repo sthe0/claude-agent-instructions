@@ -274,3 +274,50 @@ def test_present_plan_advisory_absent_when_gate_off(store, venued_fixtures_dir, 
     d = cli.cmd_submit_plan(ns(session=sid, plan=plan), store=store)
     assert d.ok is True
     assert not any("present-plan" in a for a in d.data.get("advisories", []))
+
+def test_actions_keep_distinct_proofs_and_repeated_observation_keeps_answer_anchor(tmp_path):
+    from dataclasses import replace
+    from agentctl.state import PlanPresentation
+    state_file = tmp_path / "one.json"
+    first = PlanPresentation("/p", "order", "a", "b", "text", 10.)
+    other = replace(first, kind="essence")
+    def record(receipt, ts):
+        delivery.write_stamp(state_file, delivery.bound_stamp(
+            receipt, verified_ts=ts, source=delivery.SOURCE_HOOK))
+    record(first, 11.)
+    record(other, 12.)
+    record(first, 13.)
+    stamp = delivery.read_stamp(state_file, kind=first.kind)
+    assert delivery.matches(stamp, first) and stamp.verified_ts == 11.
+    assert delivery.matches(delivery.read_stamp(state_file, kind="essence"), other)
+    assert not delivery.matches(stamp, other)
+    for change in (dict(plan_path="/p2"), dict(presented_ts=14.), dict(grants_sha256="wider"),
+                   dict(rendering_sha256="edited"), dict(remote_head="moved"), dict(plan_sha256="new")):
+        assert not delivery.matches(stamp, replace(first, **change))
+    delivery.delete_stamp(state_file)
+    assert delivery.read_stamp(state_file, kind="order") is None
+
+
+def test_newer_receipt_of_the_same_kind_alone_replaces_the_old_proof(tmp_path):
+    from dataclasses import replace
+    from agentctl.state import PlanPresentation
+    path = tmp_path / "one.json"
+    old = PlanPresentation("/p", "essence", "a", "b", "text", 10.)
+    new = replace(old, plan_sha256="next", presented_ts=20.)
+    for r in (old, new):
+        delivery.write_stamp(path, delivery.bound_stamp(
+            r, source=delivery.SOURCE_HOOK, verified_ts=r.presented_ts + 1))
+    proof = delivery.read_stamp(path, kind="essence")
+    assert delivery.matches(proof, new) and not delivery.matches(proof, old)
+
+
+def test_legacy_proof_cannot_verify_a_later_show_or_malformed_anchor(tmp_path):
+    from agentctl.state import PlanPresentation
+    path = tmp_path / "session.json"
+    shown = PlanPresentation("/p", "essence", "a", "b", "text", 20.)
+    stamp = delivery.DeliveryStamp("/p", "a", "b", 15., delivery.SOURCE_HOOK)
+    assert not delivery.matches(stamp, shown)
+    for value in (None, float("nan"), "10", False, {}):
+        stamp.verified_ts = value
+        delivery.write_stamp(path, stamp)
+        assert delivery.read_stamp(path) is None

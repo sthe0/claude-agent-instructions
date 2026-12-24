@@ -71,6 +71,11 @@ section = "say"
 number = 7
 fingerprint = "Ground every checkable claim so the reader can verify it themselves"
 status = "judge"
+# Long bodies also reach the judge through the grounding form picker
+# (writer_rules._grounding_candidates): it nominates say-7 when many
+# figure-bearing prose lines sit farther than GROUNDING_WINDOW_LINES from any
+# link or command block -- the shape of a report whose numbers cannot be
+# checked where they are stated. The literals below stay the lexical route.
 literals = ["/home/", "~/"]
 [[rule.patterns]]
 source = '(?<![\w.])/Users/\w'
@@ -145,6 +150,14 @@ number = 15
 fingerprint = "An estimate answers the quantity question first — as a range over named degrees of freedom — and covers every axis the question named"
 status = "judge-form"
 reason = "Needs the quantity question and its named axes; a picker nominates a long body with many unit-bearing figures and no table in its lead."
+
+[[rule]]
+id = "say-16"
+section = "say"
+number = 16
+fingerprint = "A published record is short and runs in a fixed order: answer, figures, limits"
+status = "judge-form"
+reason = "Needs the answer the record exists to give; a picker nominates an opening longer than a paragraph before any table, or prose that repeats the numbers of a table just above it."
 
 [[rule]]
 id = "how-1"
@@ -267,3 +280,11 @@ number = 13
 fingerprint = "State a claim at the scope you actually tested, not a scope you generalized to"
 status = "perception"
 reason = "Needs knowledge of what was actually tested."
+
+[[rule]]
+id = "how-14"
+section = "how"
+number = 14
+fingerprint = "An interactive block renders only when its venue's tag syntax is satisfied — give YFM cut/note blocks their blank lines"
+status = "judge"
+literals = ["{% cut", "{% note"]

@@ -5,6 +5,7 @@ import importlib.util
 import json
 import os
 import subprocess
+import sys
 from pathlib import Path
 
 import pytest
@@ -603,6 +604,7 @@ def test_compose_scrub_keeps_caller_overrides_away(tmp_path, fake_home):
 def _load_live():
     spec = importlib.util.spec_from_file_location("isb_live", LIVE)
     module = importlib.util.module_from_spec(spec)
+    sys.modules["isb_live"] = module  # the dataclass needs the module resolvable
     spec.loader.exec_module(module)
     return module
 
@@ -656,6 +658,79 @@ def test_child_env_overrides_scrubs_and_lends_without_copying(tmp_path, monkeypa
     assert not list(root.rglob(".credentials.json"))
 
 
+def test_offline_child_never_borrows_auth_or_inherits_a_provider_route(tmp_path, monkeypatch):
+    live = _load_live()
+    monkeypatch.setattr(live.host_llm, "_lend_auth", lambda env: pytest.fail("borrowed caller auth"))
+    env, status = live.build_child_env({
+        "PATH": os.environ["PATH"], "ANTHROPIC_API_KEY": "caller-key", "CLAUDE_CODE_OAUTH_TOKEN": "caller-token",
+        "ANTHROPIC_BASE_URL": "https://provider.invalid", "HTTPS_PROXY": "http://proxy.invalid",
+    }, tmp_path, offline=True)
+    assert status == "offline" and env["ANTHROPIC_API_KEY"] != "caller-key"
+    assert not {"CLAUDE_CODE_OAUTH_TOKEN", "ANTHROPIC_BASE_URL", "HTTPS_PROXY"} & env.keys()
+
+
+def test_offline_probes_give_the_real_hooks_private_temp_roots(tmp_path):
+    live = _load_live()
+    caller = {"TMPDIR": str(tmp_path / "outside")}
+    temp = [Path(live.build_child_env(caller, tmp_path, offline=True)[0]["TMPDIR"]) for _ in range(2)]
+    assert temp[0] != temp[1] and caller["TMPDIR"] == str(tmp_path / "outside")
+    for path in temp:
+        assert path.parent == tmp_path and path.is_dir() and not path.is_symlink()
+        assert path.stat().st_mode & 0o077 == 0
+
+
+def test_offline_probe_refuses_to_launch_when_private_temp_creation_fails(live_root, monkeypatch, capsys):
+    live = _load_live()
+    monkeypatch.setattr(live.hermetic_run, "enter_namespaces", lambda: None)
+    monkeypatch.setattr(live, "run_launch", lambda *a, **k: pytest.fail("used the caller's temp root"))
+
+    def denied(**kwargs):
+        raise PermissionError("test temp refused")
+
+    monkeypatch.setattr(live.tempfile, "mkdtemp", denied)
+    rc = live.main(["--root", str(live_root), "--cwd", str(live_root), "--expect", "token"])
+    assert rc == live.EXIT_UNAVAILABLE and "test temp refused" in capsys.readouterr().out
+
+
+@pytest.mark.parametrize("refuse_socket", [False, True], ids=["unshare", "loopback-socket"])
+def test_default_probe_stops_if_network_isolation_is_unavailable(live_root, monkeypatch, capsys, refuse_socket):
+    live = _load_live()
+
+    def unavailable():
+        if refuse_socket:
+            raise PermissionError("socket denied")
+        raise live.hermetic_run.NamespaceError("namespace denied")
+
+    monkeypatch.setattr(live.hermetic_run, "enter_namespaces", unavailable)
+    monkeypatch.setattr(live, "run_launch", lambda *a, **k: pytest.fail("started unisolated CLI"))
+    rc = live.main(["--root", str(live_root), "--cwd", str(live_root), "--expect", "token"])
+    assert rc == live.EXIT_UNAVAILABLE and "network isolation" in capsys.readouterr().out
+
+
+def test_offline_hook_fixture_requests_edit_only_after_the_cli_returns_the_read(tmp_path):
+    from lib.instruction_smoke_transport import reply_block
+
+    target = tmp_path / "target"
+    request = {"tools": [{"name": "Read"}, {"name": "Edit"}], "messages": []}
+    read = reply_block(request, target)
+    assert read["name"] == "Read" and read["input"] == {"file_path": str(target)}
+    request["messages"].append({"role": "user", "content": [{"type": "tool_result", "tool_use_id": read["id"]}]})
+    edit = reply_block(request, target)
+    assert edit["name"] == "Edit" and edit["input"]["file_path"] == str(target)
+    request["messages"].append({"role": "user", "content": [{"type": "tool_result", "tool_use_id": edit["id"]}]})
+    assert reply_block(request, target)["type"] == "text"
+
+
+def test_offline_hook_requires_the_deny_on_the_scripted_edit():
+    live = _load_live()
+    read, edit = live.instruction_smoke_transport.READ_ID, live.instruction_smoke_transport.EDIT_ID
+    result = {"type": "tool_result", "tool_use_id": read, "content": live.HOOK_DENY_TEXT}
+    event = {"type": "user", "message": {"content": [result]}}
+    assert live.hook_probe_diagnosis(json.dumps(event), "original", "original", tool_use_id=edit)[0] != "pass"
+    result["tool_use_id"] = edit
+    assert live.hook_probe_diagnosis(json.dumps(event), "original", "original", tool_use_id=edit)[0] == "pass"
+
+
 def test_child_env_keeps_caller_env_auth(tmp_path, monkeypatch):
     live = _load_live()
     monkeypatch.setenv("CLAUDE_CONFIG_DIR", str(tmp_path / "empty"))
@@ -671,16 +746,29 @@ printf '%s\\0' "$@" > "$STUB_LOG.argv"
 { printf '@@LAUNCH@@\\0'; printf '%s\\0' "$@"; } >> "$STUB_LOG.launches"
 printf 'HOME=%s\\nSESSION=%s\\nAGENTCTL=%s\\n' "$HOME" "${CLAUDE_CODE_SESSION_ID:-}" "${AGENTCTL_SAMPLE_VAR:-}" > "$STUB_LOG.env"
 cat > /dev/null
+# The hook seam: the real CLI runs the InstructionsLoaded hook the live script
+# registered in the sandbox settings; the stub plays both parts, appending the
+# same one-JSON-line-per-loaded-file payload the probe observed.
+load_record() {
+  local what="${1:-both}" rec
+  rec="$(python3 -c 'import json,sys; s=json.load(open(sys.argv[1])); print(s["hooks"]["InstructionsLoaded"][0]["hooks"][0]["command"].partition(">> ")[2])' "$CLAUDE_CONFIG_DIR/settings.json")"
+  [[ "$what" == claude ]] || printf '%s\\n' "{\\"file_path\\":\\"$HOME/.claude-agent/config.md\\",\\"hook_event_name\\":\\"InstructionsLoaded\\",\\"load_reason\\":\\"include\\",\\"parent_file_path\\":\\"$HOME/.claude-agent/CLAUDE.md\\"}" >> "$rec"
+  [[ "$what" == config ]] || printf '%s\\n' "{\\"file_path\\":\\"$HOME/.claude-agent/CLAUDE.md\\",\\"hook_event_name\\":\\"InstructionsLoaded\\",\\"load_reason\\":\\"session_start\\"}" >> "$rec"
+}
+envelope() { printf '%s\\n' "{\\"type\\":\\"result\\",\\"is_error\\":false,\\"result\\":{\\"marker\\":\\"$1\\"}}" ; }
 case "$STUB_MODE" in
   echo) if [[ " $* " == *" stream-json "* ]]; then
           printf '%s\\n' '{"type":"user","message":{"content":[{"type":"tool_result","content":"agentctl session is in node=CLASSIFIED"}]}}'
           exit 0
         fi
-        grep -h '^SANDBOX-MARKER: ' "$HOME/.claude-agent/config.md" "$PWD/CLAUDE.md" 2>/dev/null | sed 's/^SANDBOX-MARKER: //'
-        printf 'TOKEN=%s\\n' "$CLAUDE_CODE_OAUTH_TOKEN" > "$STUB_LOG.token" ;;
-  miss) echo "I cannot see any marker" ;;
-  labelled) echo "SANDBOX-MARKER: tok-abc" ;;
-  labelled-wrong) printf '%s\\n' "SANDBOX-MARKER: tok-zzz" "SANDBOX-MARKER:" ;;
+        load_record
+        printf 'TOKEN=%s\\n' "$CLAUDE_CODE_OAUTH_TOKEN" > "$STUB_LOG.token"
+        envelope 'tok-abc' ;;
+  miss) load_record; envelope 'I cannot see any marker' ;;
+  labelled) load_record; envelope 'SANDBOX-MARKER: tok-abc' ;;
+  labelled-wrong) load_record; envelope 'SANDBOX-MARKER: tok-zzz' ;;
+  brokenload) load_record claude; envelope 'tok-abc' ;;
+  norecord) envelope 'tok-abc' ;;
   applied) printf '%s\\n' '{"type":"user","message":{"content":[{"type":"tool_result","content":"The file has been updated successfully."}]}}' ;;
   sleep) sleep 30 ;;
   exit7) exit 7 ;;
@@ -725,7 +813,7 @@ def live_root(tmp_path):
 
 
 def _live(root: Path, env: dict, *extra: str, expect=("tok-abc",)) -> subprocess.CompletedProcess:
-    args = ["python3", str(LIVE), "--root", str(root), "--cwd", str(root)]
+    args = ["python3", str(LIVE), "--provider-live", "--model", "fixture", "--root", str(root), "--cwd", str(root)]
     for token in expect:
         args += ["--expect", token]
     return _run([*args, *extra], env)
@@ -734,11 +822,13 @@ def _live(root: Path, env: dict, *extra: str, expect=("tok-abc",)) -> subprocess
 def test_live_exit_0_when_the_reply_carries_every_token(live_root, stub_claude):
     res = _live(live_root, stub_claude("echo"))
     assert res.returncode == 0, res.stdout + res.stderr
-    assert res.stdout.splitlines() == ["found tok-abc"]
+    assert res.stdout.splitlines()[-1] == "verdict PASS"
+    assert "reply tok-abc match" in res.stdout.splitlines()
     assert f"HOME={live_root / 'home'}" in Path(f"{stub_claude.log}.env").read_text()
     assert Path(f"{stub_claude.log}.token").read_text() == "TOKEN=tok-stub\n"
     argv = Path(f"{stub_claude.log}.argv").read_bytes().split(b"\0")
     assert argv[argv.index(b"--tools") + 1] == b""
+    assert argv[argv.index(b"--json-schema") + 1]  # the structured-output contract
 
 
 def test_live_scrubs_caller_session_vars_from_the_launch(live_root, stub_claude):
@@ -749,22 +839,32 @@ def test_live_scrubs_caller_session_vars_from_the_launch(live_root, stub_claude)
     assert "SESSION=\n" in log and "AGENTCTL=\n" in log
 
 
-def test_live_exit_1_names_the_missing_token(live_root, stub_claude):
-    res = _live(live_root, stub_claude("miss"), expect=("tok-abc", "tok-two"))
+def test_live_exit_1_names_the_token_no_loaded_file_carries(live_root, stub_claude):
+    # A load record without the marker file fails whatever the reply says.
+    res = _live(live_root, stub_claude("brokenload"), expect=("tok-abc", "tok-two"))
     assert res.returncode == 1
-    assert res.stdout.splitlines() == ["missing tok-abc", "missing tok-two"]
+    assert "reason marker-missing missing=tok-abc,tok-two" in res.stdout.splitlines()
+    assert "reply tok-abc match" in res.stdout.splitlines()  # the reply matched; it never gates
 
 
-def test_live_reply_repeating_the_marker_label_before_the_right_token_is_found(live_root, stub_claude):
+def test_live_completed_session_without_a_load_record_is_load_record_missing(live_root, stub_claude):
+    res = _live(live_root, stub_claude("norecord"))
+    assert res.returncode == 1
+    assert any(line.startswith("reason load-record-missing") for line in res.stdout.splitlines())
+
+
+def test_live_reply_repeating_the_marker_label_is_a_wrapped_diagnostic(live_root, stub_claude):
     res = _live(live_root, stub_claude("labelled"))
     assert res.returncode == 0, res.stdout + res.stderr
-    assert res.stdout.splitlines() == ["found tok-abc"]
+    assert res.stdout.splitlines()[-1] == "verdict PASS"
+    assert "reply tok-abc wrapped" in res.stdout.splitlines()
 
 
-def test_live_reply_repeating_the_marker_label_before_another_token_is_missing(live_root, stub_claude):
+def test_live_reply_without_the_token_is_a_diagnostic_not_a_verdict(live_root, stub_claude):
     res = _live(live_root, stub_claude("labelled-wrong"))
-    assert res.returncode == 1
-    assert res.stdout.splitlines() == ["missing tok-abc"]
+    assert res.returncode == 0
+    assert res.stdout.splitlines()[-1] == "verdict PASS"
+    assert "reply tok-abc no-token" in res.stdout.splitlines()
 
 
 def test_live_timeout_is_unavailable_not_missing(live_root, stub_claude):
@@ -799,14 +899,13 @@ def test_live_failed_stream_launch_with_only_init_on_stdout_prefers_stderr(live_
     assert res.stdout.splitlines() == ["UNAVAILABLE launch-exit=1 model not served"]
 
 
-def test_live_model_flag_reaches_the_launch_argv_and_defaults_to_haiku(live_root, stub_claude):
-    live = _load_live()
+def test_explicit_provider_model_reaches_the_launch_argv(live_root, stub_claude):
     _live(live_root, stub_claude("echo"))
     argv = Path(f"{stub_claude.log}.argv").read_bytes().split(b"\0")
-    assert argv[argv.index(b"--model") + 1] == live.DEFAULT_MODEL.encode()
-    _live(live_root, stub_claude("echo"), "--model", "sonnet")
+    assert argv[argv.index(b"--model") + 1] == b"fixture"
+    _live(live_root, stub_claude("echo"), "--model", "fixture-b")
     argv = Path(f"{stub_claude.log}.argv").read_bytes().split(b"\0")
-    assert argv[argv.index(b"--model") + 1] == b"sonnet"
+    assert argv[argv.index(b"--model") + 1] == b"fixture-b"
 
 
 def test_live_without_a_lendable_credential_is_unavailable_auth(live_root, stub_claude, tmp_path):
@@ -852,7 +951,7 @@ def verify_root(verify_world):
 
 
 def _verify(root: Path, env: dict, *args: str, mode: str = "echo"):
-    res = _run([str(VERIFY), *args, str(root)], {**env, "STUB_MODE": mode})
+    res = _run([str(VERIFY), "--provider-live", "--model", "fixture", *args, str(root)], {**env, "STUB_MODE": mode})
     checks = {}
     for line in res.stdout.splitlines():
         if line.startswith("CHECK "):
@@ -877,12 +976,16 @@ def test_verify_passes_every_check_on_the_unmodified_candidate(verify_root, veri
     }
 
 
-def test_verify_maps_a_completed_launch_without_the_marker_to_fail(verify_root, verify_world):
+def test_verify_maps_a_loaded_record_without_the_marker_file_to_fail(verify_root, verify_world):
     _, env = verify_world
-    res, checks = _verify(verify_root, env, mode="miss")
+    res, checks = _verify(verify_root, env, mode="brokenload")
     assert res.returncode == 1
     status, detail = checks["live:core-marker"]
-    assert status == "FAIL" and detail.startswith("marker-missing isb-core-")
+    assert status == "FAIL" and detail.startswith("marker-missing reply=")
+    # The check keeps its evidence: the loaded record and the redacted reply.
+    run = json.loads((verify_root / "live-marker-run.json").read_text())
+    assert run["verdict"] == "FAIL" and run["reason_code"] == "marker-missing"
+    assert run["load_record"] and run["reply_excerpt"]
 
 
 def test_verify_maps_timeout_and_launch_exit_to_unavailable(verify_root, verify_world):
@@ -895,15 +998,14 @@ def test_verify_maps_timeout_and_launch_exit_to_unavailable(verify_root, verify_
 
 def test_verify_model_reaches_both_live_launches_and_a_failed_launch_names_its_cause(verify_root, verify_world):
     _, env = verify_world
-    default = _load_live().DEFAULT_MODEL.encode()
     seen = []
-    for model_args in ((), ("--model", "sonnet")):
+    for model_args in ((), ("--model", "fixture-b")):
         Path(f"{env['STUB_LOG']}.launches").unlink(missing_ok=True)
         _verify(verify_root, env, *model_args)
         launches = Path(f"{env['STUB_LOG']}.launches").read_bytes().split(b"@@LAUNCH@@\0")[1:]
         seen.append([a.split(b"\0")[a.split(b"\0").index(b"--model") + 1] for a in launches])
-    assert seen == [[default] * 2, [b"sonnet"] * 2]
-    _, checks = _verify(verify_root, env, "--model", "sonnet", mode="modelerr")
+    assert seen == [[b"fixture"] * 2, [b"fixture-b"] * 2]
+    _, checks = _verify(verify_root, env, "--model", "fixture-b", mode="modelerr")
     assert checks["live:core-marker"][1].startswith("launch-exit=1 There's an issue with the selected model")
 
 

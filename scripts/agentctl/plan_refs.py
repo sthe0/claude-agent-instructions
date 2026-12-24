@@ -38,7 +38,7 @@ NON_STRING_FIELDS: dict[str, frozenset[str]] = {
     "stage": frozenset({
         "index", "depends_on", "material_refs", "knowledge_refs", "guard_exempt_paths",
         "expected_exit", "landed", "principle", "supplies", "output_artifacts", "renorms",
-        "grants", "effects", "optional", "amendments", "branch", "lazy",
+        "grants", "effects", "optional", "amendments", "branch", "lazy", "pr_rounds",
         "binding_conditions", "declared_size", "size_flags", "expected_minutes",
     }),
     "meta": frozenset({"order", "assumption", "branch", "resource_request"}),

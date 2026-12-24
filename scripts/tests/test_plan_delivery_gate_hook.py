@@ -11,6 +11,7 @@ from __future__ import annotations
 
 import importlib.util
 import json
+import os
 import subprocess
 import sys
 from datetime import datetime, timezone
@@ -482,7 +483,7 @@ from agentctl import delivery as _delivery_mod  # noqa: E402
 from agentctl.state import Node  # noqa: E402
 
 NON_PLAN_READY_STAMP_NODES = ("APPROVED", "PARTITIONED", "EXECUTING", "VERIFYING", "DIAGNOSING")
-_NOT_STAMP_NODES = ("RESOLVED", "CLASSIFIED", "ROUTED", "PLANNING", "RESOLUTION", "BLOCKED")
+_NOT_STAMP_NODES = ("RESOLVED", "CLASSIFIED", "ROUTED", "PLANNING", "RESOLUTION", "BLOCKED", "CLOSED")
 
 
 def _delivered_transcript(tmp_path: Path, delivered_ts: float = 105.0, text: str = pres.RENDERING) -> Path:
@@ -506,6 +507,48 @@ def test_stamp_written_at_replan_capable_node_on_verified_essence(tmp_path):
     assert stamp is not None
     assert stamp.source == _delivery_mod.SOURCE_HOOK
     assert (stamp.plan_sha256, stamp.rendering_sha256) == ("a" * 64, "b" * 64)
+
+
+def _bridge_transcript(tmp_path: Path, session: str, events: list[tuple[str, dict]]) -> Path:
+    bridge = Path(__file__).resolve().parent.parent / "opencode-gate-bridge.py"
+    env = {**os.environ, "AGENT_OPENCODE_HOME": str(tmp_path / "oc"), "CLAUDE_CONFIG_DIR": str(tmp_path / "bridge-home"),
+           "OPENCODE_DISABLE_PROJECT_CONFIG": "1"}
+    for key in ("CLAUDE_CODE_SESSION_ID", "AGENTCTL_OWN_SESSION", "AGENTCTL_HARNESS_SESSION_ID", "AGENTCTL_RUNTIME_HOST",
+                "AGENT_GATE_EXTRA_ROWS", "CLAUDE_AGENT_HOME", "OPENCODE_CONFIG_PROJECT_DISABLE"):
+        env.pop(key, None)
+    for name, data in events:
+        proc = subprocess.run([sys.executable, str(bridge), "event", name], input=json.dumps({"cwd": str(tmp_path), **data}),
+                              capture_output=True, text=True, env=env, cwd=tmp_path, timeout=300)
+        assert proc.returncode == 0, proc.stderr
+    return tmp_path / "oc" / "state" / "transcripts" / f"{session}.jsonl"
+
+
+def test_bridge_written_transcript_delivers_essence(tmp_path):
+    _state_with_receipt(tmp_path, "r1b", "APPROVED")
+    prompt = {"sessionID": "ses_b", "prompt": {"text": "go"}}
+    text = {"sessionID": "ses_b", "assistantMessageID": "msg_1", "ordinal": 0, "text": pres.RENDERING}
+    transcript = _bridge_transcript(tmp_path, "ses_b", [("session.prompt", prompt), ("session.text.ended", text),
+                                                        ("session.prompt", prompt)])
+    proc = pres.run_hook(pres.ask_payload("r1b", transcript, with_marker=False), tmp_path)
+    assert not pres._is_deny(proc)
+    stamp = pres._stamp(tmp_path, "r1b")
+    assert stamp is not None and stamp.source == _delivery_mod.SOURCE_HOOK
+    (tmp_path / "silent").mkdir()
+    silent = _bridge_transcript(tmp_path / "silent", "ses_b", [("session.prompt", prompt), ("session.prompt", prompt)])
+    _state_with_receipt(tmp_path, "r1c", "APPROVED")
+    proc = pres.run_hook(pres.ask_payload("r1c", silent, with_marker=False), tmp_path)
+    assert not pres._is_deny(proc) and pres._stamp(tmp_path, "r1c") is None
+
+
+def test_bridge_written_text_followed_by_a_tool_call_gets_no_stamp(tmp_path):
+    _state_with_receipt(tmp_path, "r1d", "APPROVED")
+    prompt = {"sessionID": "ses_b", "prompt": {"text": "go"}}
+    text = {"sessionID": "ses_b", "assistantMessageID": "msg_1", "ordinal": 0, "text": pres.RENDERING}
+    call = {"sessionID": "ses_b", "id": "call_1", "tool": "read", "input": {"path": str(tmp_path / "x")}}
+    transcript = _bridge_transcript(tmp_path, "ses_b", [("session.prompt", prompt), ("session.text.ended", text),
+                                                        ("tool.execute.before", call), ("session.prompt", prompt)])
+    proc = pres.run_hook(pres.ask_payload("r1d", transcript, with_marker=False), tmp_path)
+    assert not pres._is_deny(proc) and pres._stamp(tmp_path, "r1d") is None
 
 
 def test_stamp_still_written_at_plan_ready(tmp_path):
@@ -592,7 +635,7 @@ def test_no_scan_or_stamp_when_receipt_already_stamped(tmp_path, monkeypatch):
     state_file = tmp_path / "agentctl" / "state" / "r6.json"
     _delivery_mod.write_stamp(state_file, _delivery_mod.DeliveryStamp(
         plan_path="/plan.toml", plan_sha256="a" * 64, rendering_sha256="b" * 64,
-        verified_ts=1.0, source=_delivery_mod.SOURCE_HOOK,
+        verified_ts=106.0, source=_delivery_mod.SOURCE_HOOK,
     ))
     t = _delivered_transcript(tmp_path)
     (decision, _r, _sp, to_stamp), scans = _decide_in_process(mod, monkeypatch, tmp_path, "r6", t)
@@ -626,7 +669,7 @@ def test_no_judge_call_outside_plan_ready(tmp_path):
         stub.write_text(f"#!/bin/sh\ntouch {marker}\necho YES\n")
         stub.chmod(0o755)
         env = {"PATH": path_with_arc_stub(str(bin_dir)), "HOME": str(tmp_path), "CLAUDE_CONFIG_DIR": str(tmp_path)}
-        payload = pres.ask_payload(sid, _delivered_transcript(tmp_path))
+        payload = pres.ask_payload(sid, _delivered_transcript(tmp_path), with_marker=False)
         return subprocess.run([sys.executable, str(HOOK)], input=json.dumps(payload),
                               capture_output=True, text=True, env=env)
 

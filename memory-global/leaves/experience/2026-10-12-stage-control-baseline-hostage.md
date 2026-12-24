@@ -1,12 +1,12 @@
 ---
 name: 2026-10-12-stage-control-baseline-hostage
-description: Whole-suite, whole-tree and registry-wide assertions that go red on a change-independent failure, an unrelated commit or untracked parallel work, so a correct delivery cannot pass and the control is blamed on the wrong owner.
+description: Whole-suite, whole-tree and registry-wide assertions that go red on a change-independent failure, an unrelated commit or untracked parallel work, so a correct delivery cannot pass and the control is blamed on the wrong owner — and the mask-side mirror: a per-test masked gate narrower than its own result image's suite-green claim, which passes same-package collateral damage unnoticed.
 type: reference
 schema: difficulty/v1
 generality: 0
 resolution_confirmed_by_user: "fedor (AskUserQuestion: 'Да — решено')"
 created: 2026-10-12
-last_verified: 2026-10-23
+last_verified: 2026-12-09
 generalized_into: [a-shared-resource-moves-under-others-action]
 ---
 
@@ -73,10 +73,16 @@ Split out of [2026-06-29-agentctl-verify-venue-worktree-needs-substantive-replan
 ### 2026-10-23 — experience-principle-link: clean-checks and landing over a moving shared trunk and memory store
 - Where it arose: Core experience/principle provenance link, stages 7-9 (merge, landing, project tier)
 - Working plan: /home/the0/.claude-agent/plans/experience-principle-link.toml
-## Common core & variations
-**Common:** the control asserts equality on a quantity that changes independently of the delivered change (time, unrelated commits, parallel work)
 
-**Variations:** here the independent driver is elapsed wall-clock of the observed live session itself, excluded at one comparison step but not at the next
+### 2026-12-09 — MASK-SIDE MIRROR: the per-test mask leaves the result image's own "suite otherwise green" clause undecided (de614 quota-window)
+- Where it arose: the de614 quota-window task (artifactquota windows held only around guarded writes), stage 1 — the session-scoped external-work registry in worker/internal/retrieval. The spawned stage child (edcb2844) returned REPLAN at its approval gate: its plan review's blocking concern demanded the unfiltered package-suite run INSIDE the stage verify_command while the parent norm froze the masked per-test form — the norm itself carried the defect.
+- Working plan: /home/the0/.claude-agent/plans/de614-quota-window.toml
+- What this context adds: the mask-side mirror of instance 7 on the same suite-scope axis. Instance 7 scoped a stage gate to the stage's own tests to stop unrelated reds hostage-failing a green stage; this instance is the uncovered cost of that scoping when the result image claims wider: the stage's expected_result_image asserted "the package suite is otherwise green", but the masked verify (each new test alone through --test-filter, per-test counters) decided only the named tests — same-package collateral damage (an existing compaction test on a registry-less session breaking under the new store.compact guard while TestExternalWorkCompactionRefusedWhileActive passes alone on its own session) would pass the gate unnoticed, the wide clause resting on executor discipline or on a verify-final final_check that cannot attribute a late red to a stage that closed green. Durable rule: a stage verify_command must machine-decide EVERY "otherwise green"-shaped clause of its own result image — an unfiltered run of the package the delivery touches, pinned by BASELINE COUNTERS (suite good count from a pre-change probe; no "bad" key in the finished line — ya make -tt prints no zero counters, so any bad occurrence means a nonzero count), never absolute whole-suite greenness (that re-opens the hostage direction, instances 7/12/22) and never deferred to verify-final. Check-authoring corollary: a control's red-side byte form is probed, not assumed — the first proposed bad-leg (`! grep -q '"bad":{"[^"]":[1-9]}'`) assumed an object-shaped counter and would fail silent on a number-shaped `"bad":1`; the adopted bare `"bad"` key reddens on either shape and is grounded by the green-side probe bytes. The fix landed as a refinement replan (verify_command is prose-tier): stages 1-3 each gained the unfiltered package leg after the masked loop, no grant changes.
+
+## Common core & variations
+**Common:** the scope a stage control DECIDES must match the scope its stage's result image CLAIMS, and must not extend past what the delivery owns. Too wide: an absolute whole-suite, whole-tree or registry-wide assertion goes red on a change-independent failure, an unrelated commit or untracked parallel work (instances 5/7/12/22/24). Too narrow: a per-test masked gate decides only the named tests while the result image additionally claims the package suite is otherwise green — the claim rests on executor discipline, not on the control (2026-12-09). The synthesis for a stage that claims suite-green of a package it touches: an unfiltered package run pinned by baseline counters.
+
+**Variations:** what the independent driver is — elapsed wall-clock of the observed live session itself, excluded at one comparison step but not at the next (2026-10-13); the red-side byte form of the counter a bad-leg greps, assumed rather than probed (2026-12-09).
 
 ## Cost
 Not costed separately: the contexts keep the cost recorded in [2026-06-29-agentctl-verify-venue-worktree-needs-substantive-replan](2026-06-29-agentctl-verify-venue-worktree-needs-substantive-replan.md).

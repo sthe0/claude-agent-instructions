@@ -13,6 +13,7 @@ from . import (
     method_statement,
     protected_actions,
     sub_plan,
+    pr_round,
     carry_forward,
     order_approvals,
     plan_store,
@@ -89,6 +90,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from .config import Thresholds
 from . import effort_segments
+from .cli_session import closed_child_refusal
 from .cli_common import (
     _book_and_judge,
     _note_mandated_review,
@@ -111,6 +113,7 @@ from .cli_common import (
     _log_gate,
     _run_check,
     _require,
+    _mirror_review_window,
     _clear_since_user_decision,
     _note_round_release,
     _evaluate_review_trigger,
@@ -362,7 +365,7 @@ def _count_review_round(state: SessionState, plan_sha256: str, *, thinker_record
         state.task_id, "review_rounds", 1, session_id=state.session_id, now=_utcnow(),
         mirror_axis="review_rounds_since_user_decision", **digest,
     )
-    state.review_rounds = totals["per_axis_totals"]["review_rounds"]
+    _mirror_review_window(state, totals)
     _sync_release_anchor(state)
 
 
@@ -436,9 +439,10 @@ def _condition4_ledger_rows(
             "concern": concern,
             "concern_sha256": hashlib.sha256(concern.encode("utf-8")).hexdigest(),
             "outcome": outcome,
+            "effective": gates.EFFECTIVE_BLOCKING,
         }
-        for concern in concerns
-        if concern.lstrip().startswith(marker)
+        for i, concern in enumerate(concerns)
+        if concern.lstrip().startswith(marker) and gates.concern_is_blocking(review, i)
     ]
 
 
@@ -1168,7 +1172,8 @@ def _cmd_order_review(args, state: SessionState, *, store: StateStore,
     state.order_reviews.append(review)
     question_ids = _record_review_questions(state, ORDER_REVIEW_SCOPE, question_texts)
     if review.verdict == gates._PLAN_REVIEW_OVERRIDE:
-        _clear_since_user_decision(state, reviewer)
+        # A decision on the order review does not settle a plan review.
+        _clear_since_user_decision(state, reviewer, renew_plan=False)
     state.log("order_review", target=target, verdict=review.verdict, reviewer=reviewer,
               understanding_sha256=review.understanding_sha256)
     store.save(state)
@@ -1259,6 +1264,9 @@ def cmd_plan_review(args, *, store: StateStore, runner: Runner | None = None, me
     leaves an un-overridden grounding defect or a method-statement defect standing. `method_runner` is
     the method-statement judge's own runner, apart from `runner` (the grounding judge's)."""
     state = _require(store, args.session)
+    refused = closed_child_refusal(state)
+    if refused is not None:
+        return refused
     warnings: list[str] = []
     refusal = _grounding_pass_refusal(args, state, store, runner, warnings)
     if refusal is None:
@@ -1806,14 +1814,15 @@ def cmd_plan_review_delta(args, *, store: StateStore, runner: Runner | None = No
             "no plan to diff: submit a plan first, or pass --plan <plan.toml>",
         )
     try:
-        doc = load_plan(target)
+        doc, _, digest = load_plan_with_digest(target)
     except (OSError, PlanError) as e:
         return Directive(False, state.node, "noop", f"{target} failed to load: {e}")
     whole_plan_needed, stage_indices, consumer_of = gates.plan_review_delta_detail(state, doc)
+    brief = getattr(args, "brief", False)
     stages = sorted(stage_indices)
     pairs = gates.pairs_hint_for(_carried_view(store, state, target), doc, target)
     if whole_plan_needed:
-        md = render_plan_md(doc, state.root_conditions.get("decisions") or ())
+        md = "" if brief else render_plan_md(doc, state.root_conditions.get("decisions") or ())
         detail = (
             f"whole-plan review needed for {target}: its meta/order changed since "
             "the last whole-plan review, or none has been recorded yet; the topological "
@@ -1821,7 +1830,7 @@ def cmd_plan_review_delta(args, *, store: StateStore, runner: Runner | None = No
             "plan-review-compose)"
         )
     elif stages:
-        md = render_stages_md(doc, stages)
+        md = "" if brief else render_stages_md(doc, stages)
         detail = f"stage-scoped review needed for stage(s) {stages} in {target}"
         if consumer_of:
             named = "; ".join(
@@ -1832,10 +1841,18 @@ def cmd_plan_review_delta(args, *, store: StateStore, runner: Runner | None = No
     else:
         md = ""
         detail = f"no review gap: every part of {target} is covered by its current review"
-    if pairs:
+    if pairs and not brief:
         detail += f"; walk-stale pairs — run: plan-review-topological.py --pairs {','.join(pairs)}"
     data = {"markdown": md, "whole_plan": whole_plan_needed, "stages": stages, "pairs": pairs,
             "consumer_of": {str(c): consumer_of[c] for c in sorted(consumer_of)}}
+    if brief:
+        # A compact selection hint is never a review or a waiver of existing blockers.
+        data.pop("markdown")
+        data["plan_sha256"] = digest
+        if not whole_plan_needed and not stages:
+            detail = "No changed sections. Check outstanding verdicts before acceptance."
+        if pairs:
+            detail += f" Affected review units and pairs: {', '.join(pairs)}."
     baseline, _ = _review_baseline(store, state)
     if baseline is not None:
         change = change_tier(baseline, doc)
@@ -1931,7 +1948,12 @@ def cmd_plan_review_walk(args, *, store: StateStore, runner: Runner | None = Non
     if not target:
         return Directive(False, state.node, "noop", "no plan to walk: submit a plan first, or pass --target <plan.toml>")
     try:
-        doc = load_plan(target)
+        doc, _, digest = load_plan_with_digest(target)
+        expected = getattr(args, "expect_sha256", None)
+        if expected is not None and digest != expected:
+            return Directive(False, state.node, "inspect",
+                             "candidate changed. Inspect the new version before repeating the walk.",
+                             data={"plan_sha256": digest})
         view = _carried_view(store, state, target)
         rows = gates.pair_walk(view, doc, target)
     except (OSError, PlanError) as e:
@@ -1956,6 +1978,16 @@ def cmd_plan_review_walk(args, *, store: StateStore, runner: Runner | None = Non
         "discharges": gates.pair_discharged_stages(view, doc, target),
         "levels": levels,
     }
+    if getattr(args, "preflight", False):
+        from .plan_preflight import inspect_candidate
+        from .forecast import review_prior
+        report = inspect_candidate(store, state, doc, target, digest)
+        report.update(review_prior(state))
+        walk["preflight"] = report
+        if report["blockers"]:
+            return Directive(False, state.node, "fix_plan",
+                             "Correct the candidate before review. Repeat plan-review-walk --preflight.",
+                             data=walk)
     if getattr(args, "format", "text") == "json":
         return Directive(True, state.node, "inspect", json.dumps(walk, indent=2), data=walk)
     lines = [f"review units and pairs of {target} (base before service; readiness is advisory):"]
@@ -1983,6 +2015,11 @@ def cmd_plan_review_compose(args, *, store: StateStore, runner: Runner | None = 
         return Directive(False, state.node, "noop", "no plan to compose: submit a plan first, or pass --target <plan.toml>")
     try:
         doc, _, live = load_plan_with_digest(target)
+        expected = getattr(args, "expect_sha256", None)
+        if expected is not None and live != expected:
+            return Directive(False, state.node, "inspect",
+                             "candidate changed. Inspect the new version before composing.",
+                             data={"plan_sha256": live})
         pairs = review_ids(doc)
     except (OSError, PlanError) as e:
         return Directive(False, state.node, "noop", f"{target} cannot be composed: {e}")
@@ -2112,6 +2149,13 @@ def cmd_code_review(args, *, store: StateStore, runner: Runner | None = None) ->
     stays pure), so gates.code_review_blockers can reject a drift when record-result
     later supplies a different --code-ref."""
     state = _require(store, args.session)
+    with pr_round.claim(store, state) as blocked:
+        if blocked:
+            return blocked
+        return _record_review_for_active_stage(state, args, store)
+
+
+def _record_review_for_active_stage(state, args, store):
     stage = state.active_stage()
     if stage is None:
         return Directive(False, state.node, "next_stage", "no active stage to review")
@@ -2122,6 +2166,10 @@ def cmd_code_review(args, *, store: StateStore, runner: Runner | None = None) ->
             "only to developer-produced code",
         )
     code_ref = getattr(args, "code_ref", None) or None
+    receipt = getattr(args, "round_receipt", None)
+    if stage.pr_rounds and (not receipt or not code_ref or not pr_round.bound(state, stage, receipt)):
+        return Directive(False, state.node, "inspect_round",
+                         "review needs --code-ref and the current --round-receipt")
     not_checked = getattr(args, "not_checked", None) or ""
     if args.verdict == gates.CODE_REVIEW_VERDICTS[0] and not not_checked:
         # CODE_REVIEW_VERDICTS[0] is "pass" — an approving verdict with no stated
@@ -2150,7 +2198,8 @@ def cmd_code_review(args, *, store: StateStore, runner: Runner | None = None) ->
         ),
     )
     state.log("code_review", stage=stage.index, verdict=args.verdict,
-              reviewer=getattr(args, "reviewer", "") or "", not_checked=not_checked)
+              reviewer=getattr(args, "reviewer", "") or "", not_checked=not_checked,
+              **({"round_receipt": receipt} if stage.pr_rounds else {}))
     store.save(state)
     return Directive(
         True, state.node, "continue",
@@ -2352,10 +2401,15 @@ def register(sub, add):
                          "exits 0, is refused as evidence. Ignored on every other "
                          "verdict/situation.")
     sp = add("plan-review-delta"); sp.add_argument("--session", required=True)
+    sp.add_argument("--brief", action="store_true",
+                    help="return the review scope and plan digest without rendering plan text")
     sp.add_argument("--plan", default=None,
                     help="plan file to diff against recorded reviews (defaults to the "
                          "session's current plan_path)")
     sp = add("plan-review-walk"); sp.add_argument("--session", required=True)
+    sp.add_argument("--expect-sha256", help="refuse if the candidate changed since the previous walk")
+    sp.add_argument("--preflight", action="store_true",
+                    help="collect submission, command and handoff problems without running checks or judges")
     sp.add_argument("--target", default=None,
                     help="plan file to walk (defaults to the session's current plan_path); "
                          "every digest, pair and depth is computed from it")
@@ -2368,6 +2422,7 @@ def register(sub, add):
     sp.add_argument("--pair", required=True,
                     help="the review pair id (as listed by plan-review-walk)")
     sp = add("plan-review-compose"); sp.add_argument("--session", required=True)
+    sp.add_argument("--expect-sha256", help="refuse if the plan changed since review selection")
     sp.add_argument("--target", default=None,
                     help="plan file to compose a whole-plan pass for (defaults to the "
                          "session's current plan_path; pass the NEW plan at replan time)")
@@ -2406,6 +2461,7 @@ def register(sub, add):
                     help="the observation being reviewed (defaults to the stage's current "
                          "observation); binds the verdict to these exact bytes")
     sp = add("code-review"); sp.add_argument("--session", required=True)
+    sp.add_argument("--round-receipt", help="current pr-round receipt for a bounded review series")
     sp.add_argument("--verdict", choices=list(gates.CODE_REVIEW_VERDICTS), required=True,
                     help="pass = clears the code-review gate; revise = blocks; override = "
                          "user's explicit deadlock escape (requires --reviewer and --note)")

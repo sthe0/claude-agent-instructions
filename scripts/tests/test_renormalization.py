@@ -191,12 +191,12 @@ def _write_plan(path: Path, **over) -> str:
 
 
 def _judge(verdict: str):
-    def run(argv, timeout=None):
+    def run(argv, timeout=None, stdin=""):
         return RunResult(0, verdict + "\n", "")
     return run
 
 
-def _judge_unavailable(argv, timeout=None):
+def _judge_unavailable(argv, timeout=None, stdin=""):
     """The judge cannot be reached — the shape a missing/failing `claude -p` takes."""
     return RunResult(1, "", "no such model")
 
@@ -349,8 +349,8 @@ def test_a_distinct_procedure_never_reaches_the_judge(store, tmp_path):
 
     asked: list[str] = []
 
-    def counting_judge(argv, timeout=None):
-        asked.extend(argv)
+    def counting_judge(argv, timeout=None, stdin=""):
+        asked.append(stdin)
         return RunResult(0, "SAME\n", "")
 
     d = _submit(store, plan, counting_judge)
@@ -670,6 +670,7 @@ _STAGE_RESIDUAL_COVERAGE = {
     "outcome.cost_usd": "outside: the mutable execution RECORD, same reason",
     "outcome.duration_ms": "outside: the mutable execution RECORD, same reason",
     "outcome.spawn_count": "outside: the mutable execution RECORD, same reason",
+    "outcome.unpriced_spawns": "outside: the mutable execution RECORD, same reason",
     "outcome.delivered_head": "outside: the mutable execution RECORD, same reason",
     "outcome.delivered_base": "outside: the mutable execution RECORD, same reason",
     "outcome.landed_head": "outside: the mutable execution RECORD, same reason",
@@ -718,6 +719,9 @@ _STAGE_RESIDUAL_COVERAGE = {
     "means.means": "stage_question_key",
     "means.method": "stage_question_key",
     "means.procedure": "the one field the transplant sets — the residual's subject",
+    "pr_rounds.target": "stage_question_key via procedure_place, outside the sequence transplant",
+    "pr_rounds.limit": "stage_question_key via procedure_place, outside the sequence transplant",
+    "pr_rounds.stop": "stage_question_key via procedure_place, outside the sequence transplant",
     "actor.executor": "stage_question_key",
     "actor.capability_required": "stage_question_key",
     "actor.cost_tier": "the residual's own splice — outside stage_question_key because "

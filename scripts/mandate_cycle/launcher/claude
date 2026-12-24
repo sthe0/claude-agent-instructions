@@ -1,0 +1,23 @@
+#!/usr/bin/env bash
+# Only on the service PATH when its owner opts in. Keep the Claude CLI contract
+# (including the judge's isolated config, settings, stdin and budget flags).
+set -euo pipefail
+config="$HOME/.config/agent-debt-cycle/launcher"
+name="${AGENT_MANDATE_CLAUDE_LAUNCHER-}"
+if [[ -z "$name" ]]; then name="$(<"$config")"; fi
+if [[ ! "$name" =~ ^claude(-[a-zA-Z0-9][a-zA-Z0-9._-]*)?$ ]]; then
+  echo "Expected a single Claude launcher name in $config" >&2
+  exit 64
+fi
+binary="$HOME/.local/bin/$name"
+if [[ ! -f "$binary" || ! -x "$binary" || "$binary" -ef "$0" ]]; then
+  echo "Unavailable or recursive Claude launcher: $binary" >&2
+  exit 126
+fi
+
+# The wrapper itself may call claude. Do not send it back through this selector.
+selector="${BASH_SOURCE[0]%/*}"
+path=":$PATH:"
+path="${path//:"$selector":/:}"
+export PATH="${path:1:-1}" CLAUDE_MANDATE_LAUNCHER="$name"
+exec "$binary" "$@"

@@ -16,8 +16,7 @@ Claims, each pinned in the direction that could fail:
   draft's verdict with scope `order` and the reviewer's transcript.
 
 Each clause is pinned by a planted defect in `order_agreement_mutants`;
-`test_agreement_mutant_is_killed` re-runs this file under every one and asserts pytest exit 1
-with the intended clause test among the failures. Code a mutant replaces is reached through
+`test_agreement_mutant_is_killed` runs the intended clause test under every one and checks its failure report. Code a mutant replaces is reached through
 its module, never a by-name import.
 """
 from __future__ import annotations
@@ -33,6 +32,9 @@ import sys
 from pathlib import Path
 
 import pytest
+import spawner_launcher
+from mutant_cases import run_cases
+from order_agreement_mutants import BASE_REVIEW_KILLERS as KILLERS
 from order_agreement_mutants import ENV, MUTANTS, apply_active_mutant, script_module
 from test_order_phase import _draft
 from test_plan_review_topo import _data, _write
@@ -72,6 +74,7 @@ ORDER_FIELDS = dict(
 
 @pytest.fixture(autouse=True)
 def mutant(monkeypatch):
+    monkeypatch.setattr(drv, "reviewer_workdir", lambda session, cwd: (cwd, None))
     return apply_active_mutant(monkeypatch)
 
 
@@ -425,7 +428,7 @@ def test_driver_dry_run_of_an_order_draft_lists_unit_base_and_refuses_nothing(
     (tmp_path / "skills" / "thinker").symlink_to(SCRIPTS.parent / "skills" / "specializations" / "thinker")
     env.update(CLAUDE_CONFIG_DIR=str(tmp_path), AGENTCTL_TOPO_UNITS_DIR=str(tmp_path / "topo"))
     run = subprocess.run(
-        [sys.executable, str(SCRIPTS / "plan-review-topological.py"), "--session", "s",
+        [sys.executable, spawner_launcher.topo_driver_launcher(), "--session", "s",
          "--plan", str(draft), "--dry-run"],
         cwd=SCRIPTS, capture_output=True, text=True, env=env, timeout=120)
     assert run.returncode == 0, run.stdout[-800:] + run.stderr[-800:]
@@ -433,34 +436,11 @@ def test_driver_dry_run_of_an_order_draft_lists_unit_base_and_refuses_nothing(
     assert "TOPO-REFUSED" not in run.stdout
 
 
-KILLERS = {
-    "driver_agreement_unread": "test_driver_run_hands_the_status_digest_to_unit_base_and_every_base_pair",
-    "rejected_proposal_filtered": "test_pair_section_lists_a_rejected_proposal_against_any_requirement",
-    "unit_base_omits_proposals": "test_unit_base_bundle_inlines_activity_difficulty_place_requirements_proposals_constraints",
-    "draft_walk_empty": "test_driver_walks_exactly_unit_base_for_a_draft",
-    "agreed_label_unconditional": "test_label_appears_only_when_the_passed_digest_equals_the_plans",
-    "agreed_digest_not_forwarded": "test_driver_forwards_the_agreement_digest_to_the_unit_base_spawn",
-    "pair_digest_not_forwarded": "test_driver_forwards_the_agreement_digest_to_every_base_pair_spawn",
-    "spawner_digest_dropped":
-        "test_spawner_prompt_for_a_draft_unit_base_carries_the_label_for_the_agreed_digest",
-    "spawner_refuses_draft": "test_spawner_loads_an_order_draft_and_a_plan",
-    "draft_recorded_as_topo": "test_driver_settle_of_a_draft_review_records_it_under_scope_order",
-    "draft_coverage_rendered": "test_unit_base_bundle_of_a_draft_says_coverage_does_not_apply",
-    "agreed_forwarded_on_draft":
-        "test_driver_run_of_a_draft_hands_no_digest_even_when_status_has_an_agreement",
-    "pair_proposal_clause_omitted": "test_pair_condition_three_asks_that_no_rejected_proposal_is_realized",
-    "adopted_proposal_unfiltered":
-        "test_pair_section_lists_the_proposals_of_its_own_edge_only",
-}
+def test_all_base_review_detectors_pass_without_mutation():
+    run_cases(THIS_FILE, ENV, "", KILLERS.values())
 
 
 @pytest.mark.parametrize("name", sorted(KILLERS))
 def test_agreement_mutant_is_killed(name):
     assert name in MUTANTS
-    run = subprocess.run(
-        [sys.executable, "-m", "pytest", str(THIS_FILE), "-q", "-p", "no:cacheprovider", "-rf",
-         "-k", "not test_agreement_mutant_is_killed"],
-        cwd=SCRIPTS, capture_output=True, text=True, env={**os.environ, ENV: name}, timeout=300,
-    )
-    assert run.returncode == 1, run.stdout[-1500:] + run.stderr[-500:]
-    assert f"::{KILLERS[name]}" in run.stdout, run.stdout[-1500:]
+    run_cases(THIS_FILE, ENV, name, [KILLERS[name]])

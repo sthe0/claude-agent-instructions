@@ -2,7 +2,7 @@
 mutation-derived enumerator over the four functions that decide whether a stage-field
 edit is seen by any part of the replan/carry-forward/question-invalidation machinery.
 
-Part A ties the planner's authoring contract (SKILL.md + policy.md) to submission.py's
+Part A ties the planner's authoring contract (SKILL.md + format.md + policy.md) to submission.py's
 own three field tables — the same guard test_rejected_shapes.py gives the SUBMISSION
 seam's refusal behavior, aimed instead at the DOCUMENTATION an author reads before ever
 reaching that seam. Part A′ then pins the naming predicate Part A is built on, over
@@ -43,7 +43,7 @@ from agentctl.plan import (
 )
 from agentctl.script_effects import StageEffectDeclaration
 from agentctl.state import (
-    Actor, Amendment, Criterion, LandedSpec, Means, Outcome, Principle, Stage, Subject, Supply,
+    Actor, Amendment, Criterion, LandedSpec, Means, Outcome, Principle, PRRounds, Stage, Subject, Supply,
 )
 from agentctl.submission import (
     _ORDER_PARTS, _SUBSTANTIVE_META_FIELDS, _SUBSTANTIVE_SUBMISSION_FIELDS,
@@ -59,18 +59,19 @@ ROOT = Path(__file__).resolve().parents[2]
 def _contract_text() -> str:
     skill = (ROOT / "skills" / "specializations" / "planner" / "SKILL.md").read_text()
     policy = (ROOT / "skills" / "specializations" / "planner" / "policy.md").read_text()
-    return skill + "\n" + policy
+    fields = (ROOT / "skills/specializations/planner/format.md").read_text()
+    return "\n".join((skill, fields, policy))
 
 
 #: A markdown list-item line — top-level `- `/`N. ` or an indented sub-bullet. Every
-#: genuine field explanation in SKILL.md/policy.md takes this shape (a glossary
+#: genuine field explanation in SKILL.md/format.md/policy.md takes this shape (a glossary
 #: bullet or a numbered Plan-format item); a label mentioned only in running prose
 #: that is not itself a list item is exactly the coincidental case the review flagged
 #: (`method`/`goal`/`coverage`/... as ordinary English, or an unrelated identifier).
 _LIST_ITEM_RE = re.compile(r"^\s*(?:-\s+|\d+\.\s+)")
 
 #: An em dash separates a NAMING position from the rationale that follows it, and one
-#: list item may hold SEVERAL — `SKILL.md`'s "Knowledge & preconditions" bullet names
+#: list item may hold SEVERAL — `format.md`'s "Knowledge & preconditions" bullet names
 #: `knowledge`, then `preconditions`, then `material_refs` / `knowledge_refs`, each in
 #: front of its own dash. Splitting at the FIRST dash only (the prior shape) credited
 #: the first and gave the rest zero, so eight assertions here were green solely because
@@ -507,7 +508,7 @@ def test_every_stage_submission_field_is_named_in_the_planner_contract(label):
     assert _label_documented(label, _contract_text()), (
         f"{label!r} is a substantive-stage submission requirement "
         f"(submission._SUBSTANTIVE_SUBMISSION_FIELDS) with no mention in the planner's "
-        f"own authoring contract — an author following SKILL.md/policy.md alone would "
+        f"own authoring contract — an author following SKILL.md/format.md/policy.md alone would "
         f"never learn the seam refuses a plan omitting it"
     )
 
@@ -548,7 +549,7 @@ def test_the_material_refs_knowledge_refs_overlap_smell_is_documented():
     TWO DIFFERENCES FROM THE PER-LABEL ASSERTIONS, both deliberate and neither hidden:
 
     REACH. Two list items satisfy this — `policy.md`'s "A symbol named in both … is a
-    smell" bullet and `SKILL.md`'s "Knowledge & preconditions" item — so deleting either
+    smell" bullet and `format.md`'s "Knowledge & preconditions" item — so deleting either
     ONE alone leaves this green. That is a weaker reach than a per-label assertion, whose
     label typically hangs on a single glossary bullet, and it is the right reach for the
     claim being made: what must hold is that THE CONTRACT documents the convention, not
@@ -602,6 +603,7 @@ def _stage(index=2, **over):
         conditions="cond", preconditions="pre", knowledge="know",
         binding_conditions=[{"id": "b1", "text": "t", "set_by": "user"}],
         supplies=[Supply(on=1, element="result", artifact="x")],
+        pr_rounds=PRRounds("review-3", 3, "no remaining issues"),
         amendments=[Amendment(date="2026-10-17", text="t", reason="why")],
         output_artifacts=["out/path.py"], outcome=Outcome(), control=None,
         grants=StageGrants(
@@ -641,6 +643,9 @@ def _set(obj, dotted, value):
     so that one case is handled by replacing the element in place via
     `dataclasses.replace` rather than mutating it."""
     parts = dotted.split(".")
+    if parts[0] == "pr_rounds":
+        obj.pr_rounds = dataclasses.replace(obj.pr_rounds, **{parts[1]: value})
+        return
     for part in parts[:-1]:
         if isinstance(obj, list):
             obj = obj[0]
@@ -700,7 +705,7 @@ _CD = ("carry_key", "apply_refined", "diff_plans", "question_key")
 #:    the live stage tracks the plan file once the file is re-read.
 #:  - `principle.*` is read by `StageNorm` and the question key, not by carry_key,
 #:    so `_apply_refined_stage_fields` copies it only because the norm reads it.
-#:  - The stage-description fields (schema 64). This map is for the stage `_stage()` builds,
+#:  - The stage-description fields (schema 65). This map is for the stage `_stage()` builds,
 #:    with `place` unset (old form): `place` is the new-form mark and every function reads it;
 #:    `binding_conditions`, `binding_conditions_stated`, `declared_size`, `size_flags` and
 #:    `expected_minutes` are, on such a stage, copied by `_apply_refined_stage_fields` and read
@@ -753,6 +758,9 @@ _STAGE_LEAF_COVERAGE: dict[str, frozenset[str]] = {
     "ephemeral_artifacts_waiver": frozenset({"apply_refined", "diff_plans"}),
     "optional": frozenset({"apply_refined", "diff_plans"}),
     "lazy": frozenset({"apply_refined", "diff_plans"}),
+    "pr_rounds.limit": frozenset(_CD),
+    "pr_rounds.target": frozenset(_CD),
+    "pr_rounds.stop": frozenset(_CD),
     "backlog_issue": frozenset({"apply_refined"}),
     "branch": frozenset({"apply_refined", "diff_plans"}),
     "place": frozenset(_CD),
@@ -772,6 +780,7 @@ _STAGE_LEAF_COVERAGE: dict[str, frozenset[str]] = {
     "outcome.cost_usd": frozenset(),
     "outcome.duration_ms": frozenset(),
     "outcome.spawn_count": frozenset(),
+    "outcome.unpriced_spawns": frozenset(),
     "outcome.delivered_head": frozenset(),
     "outcome.delivered_base": frozenset(),
     "outcome.landed_head": frozenset(),

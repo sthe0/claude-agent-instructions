@@ -22,6 +22,7 @@ import errno
 import hashlib
 import json
 import os
+import re
 import shutil
 import sys
 import tempfile
@@ -33,7 +34,12 @@ from lib import kind_baselines, principle_provenance
 from lib.spawn_ceiling import dispatch_prompt_ceiling_chars
 
 from . import gates, grants as _grants, plan_refs, plan_store, protected_actions, sub_plan
-from .config import PlanLimitError, plan_field_inline_limit, plan_size_limits
+from .config import (
+    PlanLimitError,
+    plan_field_inline_limit,
+    plan_size_limits,
+    review_history_inline_limit,
+)
 from .directive import Directive
 from .plan import (
     CONDITION_MARKERS,
@@ -399,6 +405,13 @@ def render_final_checks_md(doc: PlanDoc) -> list[str]:
                     f"- {label}**landed check:** stage {ls.delivered_stage}'s "
                     f"delivered commit must be contained in {ls.refs_phrase()}"
                 )
+            elif fc.kind == "suite_record" and fc.suite_record is not None:
+                lines.append(
+                    f"- {label}**suite-record check:** stage "
+                    f"{fc.suite_record.delivered_stage}'s landing must be "
+                    f"admitted by the suite record the suite gate keeps for "
+                    f"its landing commit"
+                )
             else:
                 cached = ", cacheable" if fc.cacheable else ""
                 if fc.verify_reads is not None:
@@ -419,6 +432,14 @@ def _optional_lines(s) -> list[str]:
     ]
 
 
+def _round_lines(s) -> list[str]:
+    rule = getattr(s, "pr_rounds", None)
+    if not rule:
+        return []
+    return [f"- **PR rounds** {rule.target} · at most {rule.limit}. Stop when {rule.stop}. "
+            "Keep the approved files, checks, permissions and budget. Record each input with pr-round."]
+
+
 def _lazy_lines(s) -> list[str]:
     """The lazy-stage marker, empty for a stage not marked lazy."""
     return ["- **Lazy:** yes — a sub-plan unfolds it; its budget then is the planning fallback"] if s.lazy else []
@@ -437,7 +458,7 @@ def render_plan_md(doc: PlanDoc, condition_decisions=()) -> str:
         lines.append("")
         lines.append(f"- **Executor:** {s.actor.executor}")
         lines.extend(_optional_lines(s))
-        lines.extend(_lazy_lines(s))
+        lines.extend(_lazy_lines(s) + _round_lines(s))
         if s.actor.capability_required:
             lines.append(f"- **Capability required:** {s.actor.capability_required}")
         if s.subject.material:
@@ -624,7 +645,7 @@ def _stage_field_lines(
     lines.append("")
     lines.append(f"- **Executor:** {s.actor.executor}")
     lines.extend(_optional_lines(s))
-    lines.extend(_lazy_lines(s))
+    lines.extend(_lazy_lines(s) + _round_lines(s))
     if s.actor.capability_required:
         lines.append(f"- **Capability required:** {s.actor.capability_required}")
     if s.actor.cost_tier:
@@ -786,18 +807,23 @@ def unit_base_text(doc: PlanDoc, condition_decisions=()) -> str:
     return _lines_text(_meta_node_lines(doc, condition_decisions) + render_final_checks_md(doc))
 
 
-def row_part_text(doc: PlanDoc, review_id: str) -> str:
-    """The text of every node a unit or pair review judges — the base unit's own
-    fields, the full stage fields of a stage node — for diffing two plan versions; a
-    node the plan lacks contributes nothing."""
+def _row_part_chunks(doc: PlanDoc, review_id: str) -> list[tuple[str, str]]:
+    """`(part label, text)` of every node a unit or pair review judges, in review order."""
     nodes = (unit_node(review_id),) if is_unit_id(review_id) else split_pair_id(review_id)
     chunks = []
     for node in nodes:
         if node == PAIR_BASE_NODE:
-            chunks.append(unit_base_text(doc))
+            chunks.append(("order/meta", unit_base_text(doc)))
         elif any(s.index == node for s in doc.stages):
-            chunks.append(render_stage_fields(doc, int(node)))
-    return "\n".join(chunks)
+            chunks.append((f"stage {node}", render_stage_fields(doc, int(node))))
+    return chunks
+
+
+def row_part_text(doc: PlanDoc, review_id: str) -> str:
+    """The text of every node a unit or pair review judges — the base unit's own
+    fields, the full stage fields of a stage node — for diffing two plan versions; a
+    node the plan lacks contributes nothing."""
+    return "\n".join(text for _, text in _row_part_chunks(doc, review_id))
 
 
 def row_diff(old: PlanDoc, new: PlanDoc, review_id: str) -> str:
@@ -1103,46 +1129,243 @@ def _prior_review_section(history: dict, noun: str = "pair") -> list[str]:
     sections of a re-review bundle, from the `plan-review-pair-history` payload."""
     lines = [f"## Prior review of this {noun}", ""]
     for position, record in enumerate(history["records"], start=1):
-        reviewer, recorded = record["reviewer_verdict"], record["effective_verdict"]
-        verdicts = f"`{reviewer}`" if reviewer == recorded else f"`{reviewer}` (recorded as `{recorded}`)"
-        lines.append(f"Review {position} (record {record['record_seq']}): verdict {verdicts}")
+        lines.append(_review_record_heading(position, record))
         for concern in record["concerns"]:
-            if not concern["id"]:
-                lines.append(f"- (not in the concern ledger) {concern['text']}")
-                continue
-            marks = f"{concern['severity']} (effective: {concern['effective_severity']})"
-            if concern["unresolved"]:
-                marks += " — UNRESOLVED BLOCKER"
-            lines.append(f"- `{concern['id']}` — {marks} — parts: {', '.join(concern['parts'])}")
-            lines.append(f"  {concern['text']}")
+            lines.extend(_concern_lines(concern))
         if not record["concerns"]:
             lines.append("- no concerns")
         lines.append("")
-    lines.append("## Changed since the prior verdict")
-    lines.append("")
-    changed = history["changed_parts_since_last"]
-    lines.append(
-        f"Parts of this {noun} changed since the last review: " + ", ".join(f"`{p}`" for p in changed)
-        if changed else "Nothing changed since the prior verdict."
-    )
-    lines.append("")
+    lines.extend(_changed_parts_lines(history, noun))
     diff = history.get("prior_diff")
     if diff is not None:
-        lines.append(f"## What changed in this {noun} since the prior verdict")
-        lines.append("")
-        if not diff["available"]:
-            lines.append(
-                f"The prior version is unavailable, so there is no diff: judge the {noun} whole."
-            )
-        elif not diff["text"]:
-            lines.append(f"The text of this {noun}'s parts reads the same as in the prior version.")
-        else:
+        lines.extend(_diff_heading_lines(noun))
+        if diff["available"] and diff["text"]:
             lines.extend(["```diff", diff["text"], "```"])
+        else:
+            lines.append(_no_diff_line(diff, noun))
         lines.append("")
     return lines
 
 
-def _protocol_lines(history: "dict | None", noun: str) -> list[str]:
+def _review_record_heading(position: int, record: dict) -> str:
+    reviewer, recorded = record["reviewer_verdict"], record["effective_verdict"]
+    verdicts = f"`{reviewer}`" if reviewer == recorded else f"`{reviewer}` (recorded as `{recorded}`)"
+    return f"Review {position} (record {record['record_seq']}): verdict {verdicts}"
+
+
+def _concern_lines(concern: dict) -> list[str]:
+    if not concern["id"]:
+        return [f"- (not in the concern ledger) {concern['text']}"]
+    marks = f"{concern['severity']} (effective: {concern['effective_severity']})"
+    if concern["unresolved"]:
+        marks += " — UNRESOLVED BLOCKER"
+    return [f"- `{concern['id']}` — {marks} — parts: {', '.join(concern['parts'])}",
+            f"  {concern['text']}"]
+
+
+def _changed_parts_lines(history: dict, noun: str) -> list[str]:
+    changed = history["changed_parts_since_last"]
+    return [
+        "## Changed since the prior verdict",
+        "",
+        f"Parts of this {noun} changed since the last review: " + ", ".join(f"`{p}`" for p in changed)
+        if changed else "Nothing changed since the prior verdict.",
+        "",
+    ]
+
+
+def _diff_heading_lines(noun: str) -> list[str]:
+    return [f"## What changed in this {noun} since the prior verdict", ""]
+
+
+def _no_diff_line(diff: dict, noun: str) -> str:
+    if not diff["available"]:
+        return f"The prior version is unavailable, so there is no diff: judge the {noun} whole."
+    return f"The text of this {noun}'s parts reads the same as in the prior version."
+
+
+# --- A re-review history too long to print: the prompt carries an index built by code, and
+# the history itself sits in files of the review's view directory, read on demand. ---------
+
+HISTORY_VIEW_DIR = "history"
+PRIOR_REVIEWS_FILE = f"{HISTORY_VIEW_DIR}/prior-reviews.md"
+
+_FIELD_LINE = re.compile(r"^- \*\*([^*]+?):?\*\*")
+_HEADING_LINE = re.compile(r"^#{1,6} (.+)$")
+_STAGE_HEADING = re.compile(r"^## Stage (\d+):")
+_HUNK_HEADER = re.compile(r"^@@ -\d+(?:,\d+)? \+(\d+)(?:,(\d+))? @@")
+
+
+@dataclass(frozen=True)
+class HistorySection:
+    """The re-review history section of a review prompt and the view files it names
+    (view-relative path -> text); no files when the history is printed inline."""
+    lines: list[str]
+    files: dict[str, str]
+
+    @property
+    def indexed(self) -> bool:
+        return bool(self.files)
+
+
+def _section_opened_by(line: str) -> "str | None":
+    """The section a rendered plan line opens: a top-level `- **Field:**` bullet or a heading."""
+    found = _FIELD_LINE.match(line) or _HEADING_LINE.match(line)
+    return found.group(1) if found else None
+
+
+def _row_line_labels(doc: PlanDoc, review_id: str) -> list[tuple[str, str]]:
+    """`(part, section)` of every line of `row_part_text(doc, review_id).splitlines()`."""
+    chunks = _row_part_chunks(doc, review_id)
+    labels: list[tuple[str, str]] = []
+    for position, (part, text) in enumerate(chunks):
+        piece = text if position == len(chunks) - 1 else text + "\n"
+        section = "(heading)"
+        for line in piece.splitlines():
+            section = _section_opened_by(line) or section
+            labels.append((part, section))
+    return labels
+
+
+def diff_segments(diff_text: str, doc: PlanDoc, review_id: str) -> "list[tuple[tuple[str, str], list[str]]] | None":
+    """`diff_text` (a `row_diff` against `doc`) cut into contiguous runs of lines, each
+    tagged `(part, section)` by the changed line of `doc` it carries — a removed line by the
+    section it sits in, or the one it opens. Context lines join the change they surround,
+    so a run holds at least one changed line. Joined, the runs are `diff_text`. None when
+    the diff does not apply to `doc` (the plan changed after the diff was taken)."""
+    new_lines = row_part_text(doc, review_id).splitlines()
+    labels = _row_line_labels(doc, review_id)
+    tagged: list[tuple["tuple[str, str] | None", str]] = []
+    cursor, run, here = 0, None, None
+    for number, line in enumerate(diff_text.split("\n")):
+        hunk = _HUNK_HEADER.match(line)
+        if number < 2 or hunk:
+            if hunk:
+                start, count = int(hunk.group(1)), hunk.group(2)
+                cursor = start if count == "0" else start - 1
+                run, here = None, (labels[cursor - 1] if 0 < cursor <= len(labels) else None)
+            tagged.append((None, line))
+            continue
+        if line[:1] in (" ", "+"):
+            if cursor >= len(new_lines) or new_lines[cursor] != line[1:]:
+                return None
+            here = labels[cursor]
+            cursor += 1
+            if line[:1] == "+":
+                run = here
+        elif line[:1] == "-":
+            if here is None:
+                here = labels[min(cursor, len(labels) - 1)] if labels else ("(removed)", "(removed)")
+            opened = _section_opened_by(line[1:])
+            if opened is not None:
+                stage = _STAGE_HEADING.match(line[1:])
+                here = (f"stage {stage.group(1)}" if stage else here[0], opened)
+            run = here
+        else:
+            return None
+        tagged.append((run, line))
+    runs: list[tuple[tuple[str, str], list[str]]] = []
+    headers: list[str] = []
+    for label, line in tagged:
+        if label is None:
+            headers.append(line)
+        elif runs and runs[-1][0] == label:
+            runs[-1][1].extend([*headers, line])
+            headers = []
+        else:
+            runs.append((label, [*headers, line]))
+            headers = []
+    if headers:
+        runs.append((("(diff)", "(header)"), headers))
+    return runs
+
+
+def _slug(text: str) -> str:
+    return re.sub(r"[^a-z0-9]+", "-", text.lower()).strip("-")[:40] or "part"
+
+
+def _indexed_diff(diff_text: str, doc: PlanDoc, review_id: str,
+                  view_dir: "Path | str") -> tuple[list[str], dict[str, str]]:
+    segments = diff_segments(diff_text, doc, review_id) or [
+        (("(whole diff)", "(the plan changed after the diff was taken)"), diff_text.split("\n"))]
+    lines = [
+        f"The diff since the prior verdict is {len(diff_text)} chars, too long to print here. It "
+        "is cut into the view files below, one per run of changed lines of one part and field, in "
+        "diff order: read together they are the whole diff.",
+        "",
+        "| Part | Field | Lines added | Lines removed | File |",
+        "|---|---|---|---|---|",
+    ]
+    files: dict[str, str] = {}
+    for number, ((part, section), run) in enumerate(segments, start=1):
+        body = run[2:] if number == 1 else run
+        added = sum(1 for line in body if line.startswith("+"))
+        removed = sum(1 for line in body if line.startswith("-"))
+        name = f"{HISTORY_VIEW_DIR}/diff-{number:03d}-{_slug(part)}-{_slug(section)}.diff"
+        files[name] = "\n".join(run) + "\n"
+        lines.append(f"| {part} | {section} | {added} | {removed} | `{Path(view_dir) / name}` |")
+    return lines, files
+
+
+def _indexed_records(history: dict, noun: str, view_dir: "Path | str") -> tuple[list[str], dict[str, str]]:
+    lines = [f"## Prior review of this {noun}", ""]
+    filed: list[str] = []
+    for position, record in enumerate(history["records"], start=1):
+        heading = _review_record_heading(position, record)
+        inline = [c for c in record["concerns"] if c["unresolved"]]
+        rest = [c for c in record["concerns"] if not c["unresolved"]]
+        lines.append(f"{heading} — {len(inline)} concern(s) inline, {len(rest)} in the file")
+        for concern in inline:
+            lines.extend(_concern_lines(concern))
+        lines.append("")
+        if rest:
+            filed.append(heading)
+            for concern in rest:
+                filed.extend(_concern_lines(concern))
+            filed.append("")
+    if not filed:
+        return lines, {}
+    lines[2:2] = [
+        "Every concern that is still an unresolved blocker is printed below in full; the other "
+        f"concerns of these reviews are in `{Path(view_dir) / PRIOR_REVIEWS_FILE}`.",
+        "",
+    ]
+    return lines, {PRIOR_REVIEWS_FILE: _lines_text(filed)}
+
+
+def review_history_section(
+    history: dict, doc: PlanDoc, review_id: str, noun: str, view_dir: "Path | str",
+    limit: "int | None",
+) -> HistorySection:
+    """The history section of a re-review prompt. Printed whole (`_prior_review_section`)
+    while it is at most `limit` characters (None: no limit); over it, the prior reviews
+    keep each unresolved blocker inline and file the rest, and the diff becomes an index of
+    view files under `view_dir`. `doc` is the plan itself, never a pointerized view."""
+    inline = _prior_review_section(history, noun)
+    if limit is None or len("\n".join(inline)) <= limit:
+        return HistorySection(inline, {})
+    lines, files = _indexed_records(history, noun, view_dir)
+    lines.extend(_changed_parts_lines(history, noun))
+    diff = history.get("prior_diff")
+    if diff is not None:
+        lines.extend(_diff_heading_lines(noun))
+        if diff["available"] and diff["text"]:
+            index, diff_files = _indexed_diff(diff["text"], doc, review_id, view_dir)
+            lines.extend(index)
+            files.update(diff_files)
+        else:
+            lines.append(_no_diff_line(diff, noun))
+        lines.append("")
+    return HistorySection(lines, files)
+
+
+def _history_lines(history: "dict | None", section: "HistorySection | None", noun: str) -> list[str]:
+    if history is None:
+        return []
+    return list(section.lines) if section is not None else _prior_review_section(history, noun)
+
+
+def _protocol_lines(history: "dict | None", noun: str, history_indexed: bool = False) -> list[str]:
     """The `## Review protocol` section and the closing marker line shared by
     the pair and the unit bundle; `noun` is `pair` or `unit`. Every marker is
     sourced from `plan` (`REVIEW_MARKER`, `VERDICT_MARKER`, `PLAN_DIGEST_MARKER`,
@@ -1188,6 +1411,12 @@ def _protocol_lines(history: "dict | None", noun: str) -> list[str]:
             f"`order:`) leading the concern or right after its marker: `{SEVERITY_BLOCKING}: "
             f"{CONDITION_MARKERS[0]} stage:3 <concern>`."
         )
+    if history_indexed:
+        lines.append(
+            f"  - The history of this {noun} is an index: the live plan parts this prompt shows "
+            "or names are complete and are what you judge. The history files it lists only help "
+            "you locate what changed and what was raised before; open the ones your question needs."
+        )
     lines.append(
         f"- after the concerns, a line `{CUSTOMER_QUESTIONS_MARKER}` followed by one "
         f"`{CUSTOMER_QUESTION_MARKER} <question>` line per question only the customer can "
@@ -1207,6 +1436,7 @@ def render_pair_review_bundle(
     doc: PlanDoc, pair_id: str, *, plan_sha256: str, view_dir: "Path | str",
     history: "dict | None" = None, agreed_understanding: "str | None" = None,
     understanding_doc: "PlanDoc | None" = None, condition_decisions=(),
+    history_section: "HistorySection | None" = None,
 ) -> str:
     """The `--review-topo` starting prompt for one reliance edge: the order
     context, the base's full node file, the service's declared product
@@ -1215,6 +1445,8 @@ def render_pair_review_bundle(
     review and the parts changed since it, the plan digest line and the
     review protocol/checklist. `history` is the `plan-review-pair-history`
     data payload; without it the bundle is the first-review rendering.
+    `history_section` (`review_history_section`) replaces the history printed
+    whole.
 
     Every marker string in the protocol section is sourced from
     `plan.REVIEW_MARKER` / `plan.VERDICT_MARKER` / `plan.PLAN_DIGEST_MARKER`
@@ -1298,15 +1530,14 @@ def render_pair_review_bundle(
         )
     lines.append("")
 
-    if history is not None:
-        lines.extend(_prior_review_section(history))
+    lines.extend(_history_lines(history, history_section, "pair"))
 
     lines.extend(_grounding_verdict_section(doc))
     lines.extend(_method_rule_section(doc, order_node=base == PAIR_BASE_NODE))
     lines.append(f"{PLAN_DIGEST_MARKER} {plan_sha256}")
     lines.append("")
 
-    lines.extend(_protocol_lines(history, "pair"))
+    lines.extend(_protocol_lines(history, "pair", bool(history_section and history_section.indexed)))
     lines.append("Conditions:")
     for marker, text in zip(CONDITION_MARKERS, _pair_conditions(doc, base, service)):
         lines.append(f"- `{marker}` {text}")
@@ -1496,6 +1727,7 @@ def stage_description_site_remarks(doc: PlanDoc, stage_index: int, *, runner=Non
 def render_unit_review_bundle(
     doc: PlanDoc, unit: str, *, plan_sha256: str, history: "dict | None" = None,
     agreed_understanding: "str | None" = None, condition_decisions=(),
+    history_section: "HistorySection | None" = None,
 ) -> str:
     """The `--review-topo` starting prompt for one UNIT: every field of the
     node, inlined, and its full edge set; nothing else is read. `unit:base`
@@ -1535,15 +1767,14 @@ def render_unit_review_bundle(
     lines.append("3. Check the other conditions below, then reply per the protocol.")
     lines.append("")
 
-    if history is not None:
-        lines.extend(_prior_review_section(history, "unit"))
+    lines.extend(_history_lines(history, history_section, "unit"))
 
     lines.extend(_grounding_verdict_section(doc))
     lines.extend(_method_rule_section(doc, order_node=node == PAIR_BASE_NODE))
     lines.append(f"{PLAN_DIGEST_MARKER} {plan_sha256}")
     lines.append("")
 
-    lines.extend(_protocol_lines(history, "unit"))
+    lines.extend(_protocol_lines(history, "unit", bool(history_section and history_section.indexed)))
     lines.append("Conditions:")
     for marker, text in zip(CONDITION_MARKERS, _unit_conditions(doc, node)):
         lines.append(f"- `{marker}` {text}")
@@ -2019,7 +2250,10 @@ def build_site_prompt(
     Every kind but `topo-unit` and `enumerate-node` (which print every field of one node
     and read nothing) builds a view directory under `view_root` (default: the topo units
     root): the node files, `objects/<sha256>` for every file the shown nodes were
-    resolved from and for every field printed as a pointer, and `MANIFEST.json`.
+    resolved from and for every field printed as a pointer, and `MANIFEST.json`. A
+    re-review `history` longer than `review-history-inline-max-chars` is printed as an
+    index and its files join the view (`review_history_section`); a `topo-unit` then gets
+    a view holding those files alone.
     `materialize=False` computes the same prompt and view path without writing.
     `with_view=False` is for a caller that grants the model no directory and has no prompt
     ceiling (the two dispatch kinds only): the text carries no view header, no file listing
@@ -2029,7 +2263,7 @@ def build_site_prompt(
     for its model to read the stages from.
 
     `condition_decisions` are the decisions the level that set the order's binding conditions
-    recorded (`cli_common.condition_decisions_of_session`): a condition shows the text and version
+    recorded (`condition_sites.condition_decisions_of_session`): a condition shows the text and version
     they leave it with, so a reviewer judges the condition as it now stands. They change what is
     printed and nothing the digests hash (a digest binds the plan's own bytes).
 
@@ -2041,13 +2275,32 @@ def build_site_prompt(
         raise ValueError(f"with_view=False is for {', '.join(_NO_VIEW_KINDS)} only, not {kind!r}")
     source = _load_site_source(plan_path)
     doc = source.doc
+    history_limit = review_history_inline_limit()
+
+    def history_section(review_id: str, noun: str, view_dir: Path) -> "HistorySection | None":
+        if history is None:
+            return None
+        return review_history_section(history, doc, review_id, noun, view_dir, history_limit)
 
     if kind == "topo-unit":
         node = parse_unit(doc, unit or "")
-        text = render_unit_review_bundle(
-            doc, unit, plan_sha256=source.plan_sha256, history=history,
-            agreed_understanding=agreed_understanding, condition_decisions=condition_decisions)
-        return SitePrompt(text, (), frozenset({"meta" if node == PAIR_BASE_NODE else int(node)}))
+        shown = frozenset({"meta" if node == PAIR_BASE_NODE else int(node)})
+
+        def render_unit(view_dir: Path) -> tuple[str, "HistorySection | None"]:
+            section = history_section(unit, "unit", view_dir)
+            return render_unit_review_bundle(
+                doc, unit, plan_sha256=source.plan_sha256, history=history,
+                agreed_understanding=agreed_understanding, condition_decisions=condition_decisions,
+                history_section=section), section
+
+        text, section = render_unit(Path("<view>"))
+        if section is None or not section.indexed:
+            return SitePrompt(text, (), shown)
+        files = _site_files(section.files, {})
+        view_dir = _publish_site_view(view_root, source.plan_sha256,
+                                      f"{kind}-{unit.replace(':', '-')}", files, materialize)
+        return SitePrompt(render_unit(view_dir)[0], (str(view_dir),), shown, view_dir,
+                          tuple(sorted(files)))
     if kind == "enumerate-node":
         if stage is None:
             return SitePrompt(unit_base_text(doc, condition_decisions), (), frozenset({"meta"}))
@@ -2086,12 +2339,15 @@ def build_site_prompt(
         view_nodes = shown | {int(service)}
 
         def render(view_dir: Path) -> tuple[str, dict[str, str]]:
+            section = history_section(pair, "pair", view_dir)
             bundle = render_pair_review_bundle(
                 shown_doc, pair, plan_sha256=source.plan_sha256, view_dir=view_dir,
                 history=history, agreed_understanding=agreed_understanding,
-                understanding_doc=doc, condition_decisions=condition_decisions)
+                understanding_doc=doc, condition_decisions=condition_decisions,
+                history_section=section)
             return ("\n".join([*header(view_dir), bundle]),
-                    {node_file_name(service): node_file_text(shown_doc, service)})
+                    {node_file_name(service): node_file_text(shown_doc, service),
+                     **(section.files if section is not None else {})})
     else:
         shown = frozenset({"meta"})
         view_nodes = shown | {stage_node.index for stage_node in doc.stages}
@@ -2145,14 +2401,23 @@ def build_site_prompt(
         return SitePrompt(render(placeholder)[0], (), shown)
     first_text, node_files = render(placeholder)
     files = view_files(first_text, node_files)
-    root = Path(view_root) if view_root is not None else _default_view_root()
-    name = (f"site-{source.plan_sha256[:16]}-{label}-"
-            f"{hashlib.sha256(_site_manifest(files).encode('utf-8')).hexdigest()[:12]}")
-    view_dir = root / name
-    if materialize:
-        _materialize_site_view(root, name, files)
+    view_dir = _publish_site_view(view_root, source.plan_sha256, label, files, materialize)
     text, _ = render(view_dir)
     return SitePrompt(text, (str(view_dir),), shown, view_dir, tuple(sorted(files)))
+
+
+def _publish_site_view(
+    view_root: "str | Path | None", plan_sha256: str, label: str, files: dict[str, bytes],
+    materialize: bool,
+) -> Path:
+    """The view directory holding `files`, named by the plan, the site and the files'
+    manifest; written (and verified) only when `materialize`."""
+    root = Path(view_root) if view_root is not None else _default_view_root()
+    name = (f"site-{plan_sha256[:16]}-{label}-"
+            f"{hashlib.sha256(_site_manifest(files).encode('utf-8')).hexdigest()[:12]}")
+    if materialize:
+        _materialize_site_view(root, name, files)
+    return root / name
 
 
 def _default_view_root() -> Path:
@@ -2219,7 +2484,7 @@ def render_subplans(doc: PlanDoc, state, store=None) -> str:
         out += _subplan_stage_lines(stages, read_current(owner, children), plan_rows, label,
                                     lambda index: sub_plan.estimate_copy(owner, index))
         for child in children:
-            if child.session_id in seen:
+            if child.session_id in seen or sub_plan.is_closed(child):
                 continue
             seen.add(child.session_id)
             out += owner_lines(child, child.stages, plan_rows_of(child.plan_path),
@@ -2347,7 +2612,7 @@ def _subplan_stage_lines(stages, record_of, plan_rows: dict, label: str,
     return lines
 
 
-def render_plan_grants(doc: PlanDoc, fmt: str = "compact") -> str:
+def render_plan_grants(doc: PlanDoc, fmt: str = "compact", locale: str = "en") -> str:
     """Render the plan's per-stage grant set — declared (plan-authored, in
     `[stage.grants]`) plus derived (mechanically proposed by
     `grants.derive_stage_grants` from the stage's OTHER fields) — as a
@@ -2367,7 +2632,22 @@ def render_plan_grants(doc: PlanDoc, fmt: str = "compact") -> str:
     applied without diffing `KIND_BASELINES` by eye. `fmt="full"`: every
     entry verbatim, including DR-V/DR-E, plus each dropped entry with its
     refusal reason. A machine-readable form (`--format json`) is not produced
-    here — `cmd_plan_grants` builds that directly from `StageGrants.to_dict()`."""
+    here — `plan_grants_directive` builds that directly from `StageGrants.to_dict()`.
+
+    `locale` selects the LABEL vocabulary only (state.PRESENTATION_LOCALES;
+    unknown values collapse to "en", en byte-identical to the pre-locale
+    output): every machine token — rules, add_dir paths, DR-provenance tags,
+    stage indexes, digests — is byte-identical across locales."""
+    from .state import resolve_locale
+    locale = resolve_locale(locale)
+    labels = {
+        "en": {"stage": "Stage {i} ({title}):", "declared_allow": "declared allow",
+               "declared_dirs": "declared add_dirs", "derived": " derived",
+               "dropped": "dropped={n}", "none": "(no grants)"},
+        "ru": {"stage": "Шаг {i} ({title}):", "declared_allow": "заявленные allow",
+               "declared_dirs": "заявленные add_dirs", "derived": " производных",
+               "dropped": "отклонено={n}", "none": "(без грантов)"},
+    }[locale]
     venue = _venue_for(doc)
     lines: list[str] = []
     head = _remote_head_for(doc, venue=venue)
@@ -2384,11 +2664,11 @@ def render_plan_grants(doc: PlanDoc, fmt: str = "compact") -> str:
         protected = [_protected_hit_text(rule, entry_id)
                      for rule, entry_id in protected_actions.stage_protected_hits(declared, derived)]
         if fmt == "full":
-            lines.append(f"Stage {s.index} ({s.title}):")
+            lines.append(labels["stage"].format(i=s.index, title=s.title))
             if declared_rules:
-                lines.append(f"  declared allow: {', '.join(declared_rules)}")
+                lines.append(f"  {labels['declared_allow']}: {', '.join(declared_rules)}")
             if declared_dirs:
-                lines.append(f"  declared add_dirs: {', '.join(declared_dirs)}")
+                lines.append(f"  {labels['declared_dirs']}: {', '.join(declared_dirs)}")
             if dr_v:
                 lines.append(f"  DR-V (verify_command): {', '.join(dr_v)}")
             if dr_o:
@@ -2406,13 +2686,13 @@ def render_plan_grants(doc: PlanDoc, fmt: str = "compact") -> str:
             if note:
                 lines.append(f"  {note}")
             if not (declared_rules or declared_dirs or dr_v or dr_o or dr_e or dr_r or dr_p):
-                lines.append("  (no grants)")
+                lines.append(f"  {labels['none']}")
         else:
-            parts = [f"Stage {s.index} ({s.title}):"]
+            parts = [labels["stage"].format(i=s.index, title=s.title)]
             if declared_rules:
-                parts.append("declared allow=[" + ", ".join(declared_rules) + "]")
+                parts.append(labels["declared_allow"] + "=[" + ", ".join(declared_rules) + "]")
             if declared_dirs:
-                parts.append("declared add_dirs=[" + ", ".join(declared_dirs) + "]")
+                parts.append(labels["declared_dirs"] + "=[" + ", ".join(declared_dirs) + "]")
             if dr_o:
                 parts.append("DR-O=[" + ", ".join(dr_o) + "]")
             if dr_r:
@@ -2420,11 +2700,11 @@ def render_plan_grants(doc: PlanDoc, fmt: str = "compact") -> str:
             if dr_p:
                 parts.append("DR-P=[" + ", ".join(dr_p) + "]")
             if dr_v:
-                parts.append(f"DR-V={len(dr_v)} derived")
+                parts.append(f"DR-V={len(dr_v)}" + labels["derived"])
             if dr_e:
-                parts.append(f"DR-E={len(dr_e)} derived")
+                parts.append(f"DR-E={len(dr_e)}" + labels["derived"])
             if dropped:
-                parts.append(f"dropped={len(dropped)}")
+                parts.append(labels["dropped"].format(n=len(dropped)))
             parts.extend(f"[{text}]" for text in protected)
             if note:
                 parts.append(f"[{note}]")
@@ -2433,13 +2713,154 @@ def render_plan_grants(doc: PlanDoc, fmt: str = "compact") -> str:
                 digest = kind_baselines.kind_baseline_sha256(kind)
                 parts.append(f"kind_baseline={kind}:{digest[:12]}…")
             if len(parts) == 1:
-                parts.append("(no grants)")
+                parts.append(labels["none"])
             lines.append(" ".join(parts))
     return "\n".join(lines).rstrip() + "\n"
 
 
+_PROCEDURE_STEP_RE = re.compile(r"\((\d+)\)\s*")
+
+
+def _procedure_steps(stage) -> list[tuple[int, str]]:
+    """The executor's numbered procedure as (step number, text) pairs — the
+    sequence `means.procedure` proposes, parsed only to pair each declared grant
+    with the step that uses it. Never a judgement: a procedure without numbered
+    steps yields an empty list and every grant pairs as unpaired."""
+    text = getattr(stage.means, "procedure", "") or ""
+    marks = list(_PROCEDURE_STEP_RE.finditer(text))
+    return [
+        (int(m.group(1)), text[m.end(): marks[i + 1].start() if i + 1 < len(marks) else len(text)].strip())
+        for i, m in enumerate(marks)
+    ]
+
+
+def _rule_fragment(rule: str) -> str:
+    """The distinctive fragment of an allow rule — its inner spec before the
+    first ':' — used only to FIND the procedure step that names it. A rule whose
+    fragment appears in no step pairs as unpaired; the rule itself is always
+    rendered verbatim."""
+    inner = rule[rule.find("(") + 1: rule.rfind(")")] if "(" in rule and ")" in rule else rule
+    return inner.split(":", 1)[0]
+
+
+def _pair_rule_to_step(rule: str, steps: list[tuple[int, str]]) -> int | None:
+    fragment = _rule_fragment(rule)
+    for number, text in steps:
+        if fragment and fragment in text:
+            return number
+    return None
+
+
+GRANTS_MANIFEST_LABELS = {
+    "en": {"header": "Grants manifest (for approval)",
+           "stage": "[stage {i}] {title}", "declared": "declared",
+           "unpaired": "(no step names this grant)", "close": "[manifest-close]",
+           "stages": "stages", "allow": "allow", "dirs": "add_dirs",
+           "derived": "derived", "dropped": "dropped"},
+    "ru": {"header": "Манифест грантов (на утверждение)",
+           "stage": "[stage {i}] {title}", "declared": "заявленный",
+           "unpaired": "(ни один шаг не называет этот грант)", "close": "[manifest-close]",
+           "stages": "stages", "allow": "allow", "dirs": "add_dirs",
+           "derived": "derived", "dropped": "dropped"},
+}
+# The grants-delta section a replan's grants manifest carries: locale-neutral
+# machine tokens only (the `[grants-delta]` anchors, the superseded digest, the
+# grown entries verbatim), so the manifest's bytes cannot drift across locales.
+GRANTS_DELTA_ANNOT = "[grants-delta]"
+
+
+def render_grants_manifest(doc: PlanDoc, locale: str = "en", plan_sha256: str = "",
+                           grants_delta: "dict | None" = None) -> tuple[str, str | None]:
+    """The grants block in manifest form — what the pointer-form essence points
+    at instead of carrying inline: per-stage sections, each declared grant
+    paired to the procedure step that names it, every derived entry verbatim,
+    the remote head embedded and a closing counts line. Deterministic over
+    (plan bytes via plan_sha256, venue, head, locale); the compact projection
+    is NOT duplicated here (it stays derivable via plan-grants). Returns
+    (manifest text, remote head).
+
+    `grants_delta` ({superseded, stages: [{index, allow, dirs}]}, all entries the
+    ADDED rules/dirs of the grown stages) carries the replan's grants-delta
+    section — the pointer-granularity surface for a stage whose grant set grew:
+    the header names the superseded digest and one `[grants-delta]` group per
+    grown stage lists what widened. Still deterministic over (plan, superseded
+    digest, venue, head, locale) — the caller resolves the superseded plan from
+    its RECORDED digest, never a present-turn context, so re-presenting the
+    same plan version regenerates byte-identical manifest bytes."""
+    from .state import resolve_locale
+    locale = resolve_locale(locale)
+    labels = GRANTS_MANIFEST_LABELS[locale]
+    venue = _venue_for(doc)
+    head = _remote_head_for(doc, venue=venue)
+    superseded = (grants_delta or {}).get("superseded") or ""
+    header = (f"{labels['header']}: plan={plan_sha256[:12]} remote_head={head or '(none)'} "
+              f"locale={locale}")
+    if superseded:
+        header += f" superseded={superseded[:12]}"
+    lines = [header]
+    total_allow = total_dirs = total_derived = total_dropped = 0
+    for s in doc.stages:
+        declared, derived, dropped = _stage_declared_and_derived_grants(s, venue, head)
+        steps = _procedure_steps(s)
+        stage_allow = len(declared.allow)
+        stage_dirs = len(declared.add_dirs)
+        derived_allow = [r for r in derived.allow if r.provenance in
+                         ("derived:DR-V", "derived:DR-O", "derived:DR-E")]
+        derived_dirs = [a for a in derived.add_dirs if a.provenance == "derived:DR-R"]
+        if not (stage_allow or stage_dirs or derived.allow or derived.add_dirs or dropped):
+            continue
+        lines.append(labels["stage"].format(i=s.index, title=s.title))
+        for rule in declared.allow:
+            step = _pair_rule_to_step(rule.rule, steps)
+            lines.append(f"  procedure step {step}: {rule.rule} ({labels['declared']})"
+                         if step is not None else
+                         f"  {rule.rule} ({labels['declared']}; {labels['unpaired']})")
+        for entry in declared.add_dirs:
+            step = _pair_rule_to_step(entry.path, steps)
+            lines.append(f"  procedure step {step}: {entry.path}:{entry.mode} "
+                         f"({labels['declared']})" if step is not None else
+                         f"  {entry.path}:{entry.mode} ({labels['declared']}; {labels['unpaired']})")
+        for rule in derived.allow:
+            lines.append(f"  {rule.provenance}: {rule.rule}")
+        for entry in derived.add_dirs:
+            lines.append(f"  {entry.provenance}: {entry.path}:{entry.mode}")
+        for d in dropped:
+            lines.append(f"  dropped: {d['entry']} ({d['reason']})")
+        total_allow += stage_allow
+        total_dirs += stage_dirs
+        total_derived += len(derived_allow) + len(derived_dirs)
+        total_dropped += len(dropped)
+    lines.append(f"{labels['close']} {labels['stages']}={len(doc.stages)} "
+                 f"{labels['allow']}={total_allow} {labels['dirs']}={total_dirs} "
+                 f"{labels['derived']}={total_derived} {labels['dropped']}={total_dropped}"
+                 + (f" grown={_grants_delta_count(grants_delta)}" if grants_delta else ""))
+    if grants_delta:
+        lines.append(f"{GRANTS_DELTA_ANNOT} superseded={superseded[:12]}")
+        stage_titles = {s.index: s.title for s in doc.stages}
+        for entry in grants_delta.get("stages", []):
+            added = list(entry.get("allow", [])) + list(entry.get("dirs", []))
+            lines.append(f"{GRANTS_DELTA_ANNOT} stage {entry.get('index')} "
+                         f"({stage_titles.get(entry.get('index'), '')}) grew +{len(added)}")
+            lines.extend(f"  + {item}" for item in entry.get("allow", []))
+            lines.extend(f"  + {item}" for item in entry.get("dirs", []))
+    return "\n".join(lines) + "\n", head
+
+
+def _grants_delta_count(grants_delta: "dict | None") -> int:
+    return sum(len(e.get("allow", [])) + len(e.get("dirs", []))
+               for e in (grants_delta or {}).get("stages", []))
+
+
 GENERALIZATIONS_HEADER = "New generalizations (for approval):"
 EMPTY_GENERALIZATIONS_LINE = "- none: no leaf stamped with this plan's task id is staged"
+# The same block's label vocabulary per locale (state.PRESENTATION_LOCALES):
+# header and empty-line prose only — the `- area:slug — statement` line shape
+# and every slug/statement byte are locale-neutral by construction.
+GENERALIZATIONS_LABELS = {
+    "en": (GENERALIZATIONS_HEADER, EMPTY_GENERALIZATIONS_LINE),
+    "ru": ("Новые обобщения (на утверждение):",
+           "- нет: ни один лист со штампом task id этого плана не сгенерирован"),
+}
 # area of a generalization leaf -> the section holding its statement
 _STATEMENT_SECTION = {"regularity": "Regularity", "principle": "Principle"}
 
@@ -2465,17 +2886,21 @@ def generalization_line(leaf) -> str:
     return f"- {prefix}{leaf.area}:{leaf.slug} — {statement}"
 
 
-def render_plan_generalizations(doc: PlanDoc, corpus) -> str:
+def render_plan_generalizations(doc: PlanDoc, corpus, locale: str = "en") -> str:
     """The generalizations the plan introduces, generated from the corpus the submission seam
     loads (staged leaves included) and never hand-maintained: present-plan requires this
-    block's text inside an essence, so an introduced leaf cannot be left out of the approval."""
+    block's text inside an essence, so an introduced leaf cannot be left out of the approval.
+    `locale` selects the header/empty-line vocabulary only (en byte-identical to
+    the pre-locale output); slug, area and statement bytes never vary by locale."""
     from . import grounding  # local: grounding -> submission -> render is a cycle at import time
+    from .state import resolve_locale
 
     # cited is matched by bare slug: a same-slug leaf of another area or tier counts as cited too
     cited = {ref.slug
              for stage in doc.stages if stage.principle is not None
              for ref in grounding.parse_ground_refs(stage.principle.source)[0]}
-    lines = [GENERALIZATIONS_HEADER]
+    header, empty_line = GENERALIZATIONS_LABELS[resolve_locale(locale)]
+    lines = [header]
     for leaf in generalization_candidates(corpus.items, doc.meta.task_id, cited):
         line = generalization_line(leaf)
         order_derived = principle_provenance.field_value(leaf.text, principle_provenance.ORDER_DERIVED)
@@ -2486,28 +2911,12 @@ def render_plan_generalizations(doc: PlanDoc, corpus) -> str:
             if quote:
                 lines.append("  order quote: " + quote.replace("\n", "\n    "))
     if len(lines) == 1:
-        lines.append(EMPTY_GENERALIZATIONS_LINE)
+        lines.append(empty_line)
     return "\n".join(lines) + "\n"
 
 
-def cmd_plan_grants(args, *, store=None, runner=None) -> Directive:
-    """Render the plan's per-stage grant set on demand — a read-only PROJECTION,
-    never written to disk, mirroring `cmd_plan_render`'s pattern exactly. `--format
-    json` returns a machine-readable per-stage breakdown (declared/derived/dropped,
-    each with provenance) plus the plan's `grants_sha256` — the same digest
-    `present-plan`/`approve` bind — for a caller that wants to script against it
-    rather than read prose.
-
-    A spawn stage whose child settings the spawn would refuse (see
-    `grant_shadow`) makes the projection not-ok — one line per problem,
-    worded as the spawn-time refusal — while a mixed-spelling advisory only
-    adds an `advisory:` line."""
-    from . import grant_shadow
-
-    doc = load_plan(args.plan)
-    fmt = getattr(args, "format", "compact") or "compact"
-    problems = grant_shadow.plan_grant_shadow_problems(doc)
-    advisories = grant_shadow.mixed_spelling_advisories(doc)
+def plan_grants_directive(doc: PlanDoc, fmt: str, problems: list[str], advisories: list[str]) -> Directive:
+    """Format the result of the authoring check supplied by the plan-grants command."""
     ok = not problems
     if fmt == "json":
         venue = _venue_for(doc)
@@ -2608,7 +3017,7 @@ def _root_condition_decisions(session: "str | None", store) -> list:
     """The decisions the level that set the order's binding conditions recorded, as `session`
     sees them, so the rendering the user reads shows a changed condition as it stands now. A
     render with no session, or whose session has no state, is the plan file as written."""
-    from .cli_common import condition_decisions_of_session
+    from .condition_sites import condition_decisions_of_session
 
     return condition_decisions_of_session(session, store)
 

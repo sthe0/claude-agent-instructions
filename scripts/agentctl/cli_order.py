@@ -43,6 +43,7 @@ from .cli_common import (
     _effort_fire_route, _effort_return, _effort_return_blockers, _enter_effort_diagnosis, _fire_return_step,
     _order_draft_customer_id, _renew_order_agreement, _require, _understanding_cycle_refusal,
 )
+from .cli_session import closed_child_refusal
 
 LEAVES_ROOT = REPO_ROOT / "memory-global" / "leaves"
 SEARCH_TIERS = ("experience", "regularities", "principles", "system-knowledge")
@@ -366,7 +367,7 @@ def _no_marked_answer_refusal(what: str, marker: str, ledger_read: "answer_ledge
 def _order_agreement_anchor(state: SessionState, receipt, state_file: Path) -> "tuple[float, str] | str":
     """`(time, anchor kind)` from the delivery stamp of the order receipt's own rendering, or the
     refusal text. A sidecar holding another rendering's stamp anchors nothing."""
-    stamp = delivery.read_stamp(state_file)
+    stamp = delivery.read_stamp(state_file, kind=receipt.kind)
     if stamp is not None and stamp.rendering_sha256 != receipt.rendering_sha256:
         return (
             "the delivery stamp on record belongs to another rendering than the order "
@@ -411,17 +412,26 @@ def cmd_order_agree(args, *, store: StateStore, runner: Runner | None = None) ->
             "and the executor side, and submit it again"
         )
     grounds = state.order_draft_reagreement or None
+    receipt = gates._plan_presentation_for(state, PLAN_PRESENTATION_KIND_ORDER)
+    previous = state.order_agreement
+    presented_as_recorded = (
+        previous is not None and receipt is not None
+        and previous.understanding_sha256 == digest and previous.draft_path == path
+        and previous.rendering_sha256 == receipt.rendering_sha256
+        and not any(c.status == CHALLENGE_OPEN for c in state.order_challenges))
+    groundless = None
     if grounds is None and _reagreement_due(state, doc):
-        return refuse("cannot record the agreement: " + _REAGREEMENT_DUE + "; this draft was submitted "
-                      "with none, so submit it again with the four grounds and present the rendering "
-                      "that carries them")
+        groundless = refuse("cannot record the agreement: " + _REAGREEMENT_DUE + "; this draft was submitted "
+                            "with none, so submit it again with the four grounds and present the rendering "
+                            "that carries them")
+        if not presented_as_recorded:
+            return groundless
     decisions = _parse_binding_decisions(args, order)
     if isinstance(decisions, str):
         return refuse("cannot record the agreement: " + decisions)
     no_estimate = _planning_estimate_refusal(state, doc, agreeing=True)
     if no_estimate is not None:
         return refuse("cannot record the agreement: " + no_estimate)
-    receipt = gates._plan_presentation_for(state, PLAN_PRESENTATION_KIND_ORDER)
     if receipt is None:
         return refuse("no order presentation recorded: present-plan --kind order first")
     stale = gates.order_presentation_stale_reason(state, receipt)
@@ -441,7 +451,17 @@ def cmd_order_agree(args, *, store: StateStore, runner: Runner | None = None) ->
     fire_refusal = _understanding_fire_refusal(state, store, args, effort_segments.ACT_ORDER_AGREE)
     if fire_refusal is not None:
         return fire_refusal
-    previous = state.order_agreement
+    if presented_as_recorded and previous.anchor == anchor and previous.anchor_at == since:
+        # The same answer cannot buy a new arming or erase elapsed effort.
+        if is_two_sided(order) and _differs_from_recorded(previous, args, decisions):
+            return refuse(
+                "this answer is already recorded with another correction or other decisions on the "
+                "binding conditions, and nothing was changed: to record different ones, present the "
+                "order again and take the user's fresh marked answer")
+        return Directive(True, state.node, "continue", "order agreement already recorded",
+                         data={"understanding_sha256": digest, "anchor": anchor, "replayed": True})
+    if groundless is not None:
+        return groundless
     agreement = OrderAgreement(
         understanding_sha256=digest, parts=understanding_parts(doc), draft_path=path,
         at=time.time(), note=(getattr(args, "note", "") or "").strip(), anchor=anchor,
@@ -470,7 +490,8 @@ def cmd_order_agree(args, *, store: StateStore, runner: Runner | None = None) ->
         for challenge in state.order_challenges:
             if challenge.status == CHALLENGE_OPEN:
                 challenge.status = CHALLENGE_REAGREED
-    state.log("order_agree", understanding_sha256=digest, anchor=anchor, draft=path)
+    state.log("order_agree", understanding_sha256=digest, anchor=anchor, draft=path,
+              presentation_id=delivery.presentation_id(receipt))
     store.save(state)
     return Directive(
         True, state.node, "continue",
@@ -568,6 +589,14 @@ def _agreed_binding_decisions(decisions: list[dict]) -> list[dict]:
     return decisions
 
 
+def _differs_from_recorded(previous: OrderAgreement, args, decisions: list[dict]) -> bool:
+    """Whether a repeated `order-agree` carries a correction or decisions the recorded agreement
+    does not hold; a repeat that names no correction asks for no change of the recorded one."""
+    correction = _agreed_correction(args)
+    return (bool(correction) and correction != previous.correction
+            or _agreed_binding_decisions(decisions) != previous.binding_decisions)
+
+
 # Pass-through kept as a module attribute so the agree_without_ask mutant can replace it.
 def _agreement_ask_answered(state_file: Path, since: float, marker: str):
     """The evidence test of `order-agree`: a marked user answer in the ledger since `since`."""
@@ -610,6 +639,9 @@ def cmd_order_search(args, *, store: StateStore, runner: Runner | None = None) -
     returned in the session state, so an order's none type entry can name the search that found
     no record. Changes no production file: it writes engine state and the search's own ledger."""
     state = _require(store, args.session)
+    closed = closed_child_refusal(state)
+    if closed is not None:
+        return closed
 
     def refuse(msg: str) -> Directive:
         return Directive(False, state.node, "noop", msg)

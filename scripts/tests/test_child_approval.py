@@ -588,3 +588,16 @@ def test_declaring_parent_norm_moves_the_order_keys(tmp_path):
     assert b.meta.order.parent_norm == NOT_A_DIGEST
     assert order_digest(a) != order_digest(b)
     assert _order_place_digest(a) != _order_place_digest(b)
+
+
+def test_preview_computes_same_boundary_as_linked_submit_without_saving(child):
+    from agentctl import handoff, plan
+    d, path = _linked_submit(child, final_checks=((PARENT_CHECK, 1),))
+    _assert_named(d, "parent-check-dropped")
+    state = child.state()
+    before = child.store.path(state.session_id).read_bytes()
+    doc = plan.load_plan(state.plan_path)
+    info = handoff.checkpoint(state, state.parent_link, doc)
+    assert info["scope"]["reasons"] == _autonomy(d)["reasons"]
+    assert "parent-check-dropped" in handoff.checkpoint_text(info)
+    assert child.store.path(state.session_id).read_bytes() == before

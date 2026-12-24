@@ -44,6 +44,31 @@ def _sel():
     return slow_selection
 
 
+def test_collection_traces_registry_but_not_unrelated_node_paths():
+    # Install real tracing in a disposable interpreter. The conftest import closure is
+    # common to all tests, so one leaked path here would invalidate every cached pass.
+    code = """
+from pathlib import Path
+from types import SimpleNamespace
+import dep_tracer as tr
+import slow_selection as slow
+path = Path('test_cost.py').resolve()
+tr.install(slow.REPO_ROOT)
+tr._idle_sink = True
+items = [SimpleNamespace(path=path, nodeid=f'test_cost.py::test_{i}') for i in range(2)]
+slow.pytest_collection_modifyitems(SimpleNamespace(getoption=lambda opt: True), items)
+tr._idle_sink = False
+deps = tr._import_time[slow.__file__]
+assert slow.REGISTRY_PATH.relative_to(slow.REPO_ROOT).as_posix() in deps.files, deps.files
+assert path.relative_to(slow.REPO_ROOT).as_posix() not in deps.probes, deps.probes
+"""
+    # Collection runs before any test scope. An inherited child scope from
+    # sitecustomize would attribute the registry read to the running test.
+    env = {k: v for k, v in os.environ.items() if not k.startswith("CORE_DEP_TRACER")}
+    proc = subprocess.run([sys.executable, "-c", code], cwd=TESTS_DIR, env=env, capture_output=True, text=True)
+    assert proc.returncode == 0, proc.stderr
+
+
 def _clean_env(**extra: str) -> "dict[str, str]":
     env = {k: v for k, v in os.environ.items()
            if not k.startswith(("AGENTCTL_SLOW_", "GIT_", "PYTEST_"))}

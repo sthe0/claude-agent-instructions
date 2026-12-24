@@ -20,6 +20,8 @@ from __future__ import annotations
 import argparse
 import dataclasses
 import importlib.util
+import json
+import os
 import re
 import subprocess
 import sys
@@ -27,6 +29,7 @@ from pathlib import Path
 
 import pytest
 
+import collection_keywords
 from agentctl.dispatch import build_argv
 from agentctl.grants import AddDirGrant, RuleGrant, StageGrants
 from agentctl.plan import PlanDoc, PlanMeta, load_plan
@@ -39,8 +42,10 @@ from agentctl.state import (
     LandedSpec,
     Means,
     Principle,
+    PRRounds,
     Stage,
     Subject,
+    SuiteRecordSpec,
     Supply,
 )
 
@@ -265,6 +270,7 @@ def test_render_stage_brief_covers_every_populated_field(tmp_path):
             path="EFFECTS_PATH_V", sha256="EFFECTS_SHA256_V", resolver="EFFECTS_RESOLVER_V",
         )],
         optional=True,
+        pr_rounds=PRRounds("ROUND_TARGET_V", 37, "ROUND_STOP_V"),
         backlog_issue="BACKLOG_ISSUE_V",
     )
     meta = PlanMeta(
@@ -292,6 +298,7 @@ def test_render_stage_brief_covers_every_populated_field(tmp_path):
         "GRANTS_RULE_V", "GRANTS_ADDDIR_V",
         "EFFECTS_PATH_V", "EFFECTS_SHA256_V", "EFFECTS_RESOLVER_V",
         "**Optional:** yes", "BACKLOG_ISSUE_V",
+        "ROUND_TARGET_V", "at most 37", "ROUND_STOP_V",
         "TASK_ID_V", "GOAL_V", "OVERALL_DONE_CRITERION_V", "OVERALL_CRITERION_TYPE_V",
         "WEIGHT_CLASS_V", "EXTERNAL_RESEARCH_V", "REPO_ROOT_V", "DELIVERY_WORKTREE_V",
         "FC_LABEL_V",
@@ -315,6 +322,7 @@ def test_render_stage_brief_covers_every_populated_field(tmp_path):
         (Stage, "actor"), (Stage, "criterion"), (Stage, "principle"),
         (Stage, "conditions"), (Stage, "supplies"), (Stage, "output_artifacts"),
         (Stage, "ephemeral_artifacts_waiver"),
+        (Stage, "pr_rounds"), (PRRounds, "target"), (PRRounds, "limit"), (PRRounds, "stop"),
         (Stage, "renorms"),  # excluded: an engine obligation, stated by the stage's own method
         (Stage, "outcome"),  # excluded: engine execution history
         (Stage, "amendments"),  # excluded: a retrospective log, shown only by plan-render
@@ -323,7 +331,7 @@ def test_render_stage_brief_covers_every_populated_field(tmp_path):
         (Stage, "branch"), (PlanMeta, "branch"),
         (Stage, "lazy"),  # excluded: a planning-mode mark shown by plan-render, not stage material
         # NOT rendered at this commit, and not a deliberate exclusion: the stage-description
-        # fields (schema 64) reach the stage-description review and the sub-plan presentation
+        # fields (schema 65) reach the stage-description review and the sub-plan presentation
         # but `_stage_field_lines` prints none of them, so an executor's brief of a new-form
         # stage carries no place, binding condition or size. Listed so the drift check stays
         # exact; a later change that renders them moves them into `must_appear`.
@@ -370,6 +378,7 @@ def test_render_stage_brief_covers_every_populated_field(tmp_path):
         (FinalCheck, "venue"),  # excluded: labels-only method
         (FinalCheck, "kind"),  # excluded except as the unlabelled-check fallback (see label test)
         (FinalCheck, "landed"),  # excluded: labels-only method
+        (FinalCheck, "suite_record"),  # excluded: labels-only method
         (FinalCheck, "cacheable"),  # excluded: labels-only method
         (FinalCheck, "verify_reads"),  # excluded: labels-only method
         # LandedSpec is reachable only through Criterion.landed and FinalCheck.landed,
@@ -378,10 +387,14 @@ def test_render_stage_brief_covers_every_populated_field(tmp_path):
         # test, which asserts three field values by name and so cannot notice a fourth.
         (LandedSpec, "target"), (LandedSpec, "remote"), (LandedSpec, "delivered_stage"),
         (LandedSpec, "provider"),  # excluded: the brief names the check by label, not its VCS
+        # SuiteRecordSpec is reachable only through FinalCheck.suite_record, excluded
+        # above. It is walked for the same reason as LandedSpec: a field added to
+        # it must not escape this drift check.
+        (SuiteRecordSpec, "delivered_stage"),
     }
     declared = set()
-    for cls in (Stage, Subject, Means, Actor, Criterion, Principle, Supply, PlanMeta,
-                FinalCheck, LandedSpec):
+    for cls in (Stage, Subject, Means, Actor, Criterion, Principle, PRRounds, Supply, PlanMeta,
+                FinalCheck, LandedSpec, SuiteRecordSpec):
         for f in dataclasses.fields(cls):
             declared.add((cls, f.name))
     missing = declared - checked
@@ -1242,8 +1255,8 @@ def test_oversized_prompt_never_reaches_the_launch_site(
 # `-k 'a or b or c'` reports green so long as ANY term matches something, so a
 # keyword silently misspelled in a later rename removes its own share of
 # coverage while the run as a whole keeps passing. Checked here by
-# COLLECTION, one keyword at a time, never inferred from a green run of the
-# six-term selection as a whole.
+# COLLECTION. The same collected items are matched against each individual
+# keyword with pytest's own matcher, including marks and parent node names.
 
 _VERIFY_COMMAND_KEYWORDS = (
     "stage_brief",
@@ -1257,45 +1270,38 @@ _VERIFY_COMMAND_KEYWORDS = (
 _REPO_ROOT = Path(__file__).resolve().parents[2]
 
 
-def _collected_node_ids(keyword: str) -> list[str]:
-    """Every test node id a real `--collect-only -k <keyword>` selects under
-    scripts/tests — a subprocess, not a parse of a green run's summary line,
-    since a green run's exit code cannot tell an empty disjunction term from
-    a populated one."""
+def _keyword_counts(items) -> dict[str, int]:
+    """Only collect again when the outer selection lacks at least one witness."""
+    missing = "_no_such_keyword_ef6cab3ff6"
+    counts = collection_keywords.counts(items, (*_VERIFY_COMMAND_KEYWORDS, missing))
+    assert counts.pop(missing) == 0
+    if all(counts.values()):
+        return counts
+    env = {k: v for k, v in os.environ.items() if k not in ("PYTEST_ADDOPTS", "CORE_TEST_REPORT")}
     result = subprocess.run(
-        [sys.executable, "-m", "pytest", "scripts/tests", "-q", "--collect-only", "-k", keyword],
-        cwd=_REPO_ROOT,
-        capture_output=True,
-        text=True,
+        [sys.executable, collection_keywords.__file__, *_VERIFY_COMMAND_KEYWORDS, missing],
+        cwd=_REPO_ROOT, env=env, capture_output=True, text=True, timeout=300,
     )
-    return [line for line in result.stdout.splitlines() if "::test_" in line]
+    assert result.returncode == 0, result.stdout[-2000:] + result.stderr[-1000:]
+    counts = json.loads(result.stdout.split("KEYWORDS=")[-1].splitlines()[0])
+    assert counts.pop(missing) == 0
+    return counts
 
 
-def test_stage_brief_and_plan_brief_keywords_collect_at_least_one_test():
-    """The two LOAD-BEARING terms of the verify command's `-k` selection —
-    both collected zero tests before this stage's work landed, because the
-    tests they name are the ones this stage itself writes. Both are satisfied
-    INSIDE this module: `stage_brief` matches by this file's own module name
-    (`test_stage_brief`), `plan_brief` matches
-    `test_build_argv_always_appends_plan_brief_flag` above. Recorded per
-    keyword so a future reader sees which term proves what."""
-    counts = {kw: len(_collected_node_ids(kw)) for kw in ("stage_brief", "plan_brief")}
-    for kw, n in counts.items():
-        assert n >= 1, f"load-bearing keyword {kw!r} collects zero tests: {counts}"
-    print(f"\nload-bearing keyword coverage: {counts}")
+def _check_keyword_counts(counts):
+    for keyword in _VERIFY_COMMAND_KEYWORDS:
+        assert counts.get(keyword, 0) > 0, f"keyword {keyword!r} collects zero tests: {counts}"
 
 
-def test_verify_command_keyword_selection_is_non_vacuous_term_by_term():
-    """All six terms of the verify command's own `-k` selection. The other
-    four (`prompt_continuity`, `dispatch_semantics`, `dispatch_cwd`,
-    `spawn_specialist_compose`) are regression guards against a later rename
-    — each already collects tests today, in its own sibling module
-    (test_spawn_prompt_continuity.py, test_dispatch_semantics.py,
-    test_dispatch_cwd.py, test_spawn_specialist_compose.py)."""
-    counts = {kw: len(_collected_node_ids(kw)) for kw in _VERIFY_COMMAND_KEYWORDS}
-    for kw, n in counts.items():
-        assert n >= 1, (
-            f"keyword {kw!r} in the verify command's -k selection collects zero tests: {counts}"
-        )
-    print(f"\nverify-command keyword coverage: {counts}")
+def test_a_misspelled_term_fails_even_when_the_others_collect():
+    counts = dict.fromkeys(_VERIFY_COMMAND_KEYWORDS, 1)
+    counts["plan_brief"] = 0
+    with pytest.raises(AssertionError, match="plan_brief"):
+        _check_keyword_counts(counts)
 
+
+def test_verify_command_keyword_selection_is_non_vacuous_term_by_term(request):
+    """Both brief keywords and all four sibling-module guards must each match."""
+    counts = _keyword_counts(request.session.items)
+    _check_keyword_counts(counts)
+    print(f"verify-command keyword coverage: {counts}")

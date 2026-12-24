@@ -64,9 +64,9 @@ _KIND_FILES: dict[str, tuple[str, ...]] = {
     "developer": ("skills/specializations/developer/SKILL.md",),
     "code-reviewer": ("skills/specializations/code-reviewer/SKILL.md",),
     "thinker": ("skills/specializations/thinker/SKILL.md",),
-    "planner": (
-        "skills/specializations/planner/SKILL.md",
-        "skills/specializations/planner/policy.md",
+    "planner": tuple(
+        str(path.relative_to(REPO_ROOT))
+        for path in sorted((REPO_ROOT / "skills/specializations/planner").glob("*.md"))
     ),
     "tech-writer": ("skills/specializations/tech-writer/SKILL.md",),
     "curator": ("skills/specializations/curator/SKILL.md",),

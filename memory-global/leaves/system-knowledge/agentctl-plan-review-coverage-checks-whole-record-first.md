@@ -3,7 +3,7 @@ name: agentctl-plan-review-coverage-checks-whole-record-first
 description: agentctl's plan_review_blockers_coverage gate checks the single whole-plan state.plan_review record FIRST, unconditionally — a stage-scoped override/pass recorded via --scope stage:N is structurally unreachable until the whole record's path+digest binds to the live plan, so re-recording at stage scope alone never clears the gate when the whole record is stale — which a tier 0-2 edit no longer causes, since carry-forward re-binds the whole record to the new version; it stays stale after a tier 3-4 edit or with no snapshot of the old version.
 type: reference
 created: 2026-10-06
-last_verified: 2026-10-06
+last_verified: 2026-12-05
 ---
 
 ## Difficulty
@@ -60,6 +60,13 @@ dump `state.plan_review` (whole) from the raw state JSON
 (`~/.claude-agent/agentctl/state/<session>.json`) and check its `plan_path`/`plan_sha256`
 against the target plan's own sha256 — if they don't match, the fix is a whole-scope
 review, not another stage-scoped one.
+
+Empirical confirmation (2026-12-05, disk-guard-remainder v5→v6, a tier-3 refinement):
+`plan-review-delta` reported only `stage:7` as changed, yet bare `replan` refused with
+`record_scope_args: []` — no scopes offered, whole-plan demanded — until a whole-plan
+thinker review was recorded against the new plan's live digest. A tier-3 replan carries
+no review records forward (`carry_forward.py MAX_CARRIED_TIER = 2`), so the whole-plan
+record is owed on the new bytes even when the delta names a single stage.
 
 **After clearing `plan_review_blockers`, `replan` can still hit a second, separate gate** —
 `plan_approval` premises: a stale per-stage `order-list` coverage disposition (content

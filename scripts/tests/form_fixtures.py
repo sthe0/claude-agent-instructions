@@ -138,9 +138,143 @@ def _build_prose() -> str:
     return "\n".join(lines) + "\n"
 
 
+# The grounding pair mirrors the incident that produced the picker: a long report
+# whose figures sit in prose with no link or command near them, and its fixed
+# twin where every block of figures is followed by a check line with a link.
+# Sentences avoid unit words right after digits and avoid links in the findings,
+# so the estimate picker stays silent and the only nomination is the grounding one.
+_GROUNDING_SENTENCES = (
+    "The router accepted {a} calls per second at the weekly peak of {c}, against the {b} average.",
+    "The executor answered within {a} to {b} seconds, so one slot turns over about {c} times per minute.",
+    "The pool held {a} of {b} slots busy on average, the weekly maximum was {c}.",
+    "The journal grew to {a}, with the admission threshold at {b}.",
+    "The cache reused {a} of {b} stored decisions over the week.",
+    "Quota use reached {a} of {b} points before the weekend.",
+    "The service opened {a} connections against the user limit of {b}.",
+    "Errors stayed at {a} per second while accepted traffic ran at {b}.",
+    "Storage climbed by {a} across the week and now sits at {b}.",
+    "The pod held {a} vCPU and {b} GiB of memory throughout the run.",
+)
+_GROUNDING_NUMBERS = (
+    ("0.034", "1.6", "2"),
+    ("0.122", "13", "60"),
+    ("9", "100", "448"),
+    ("29.6", "8.6", "71"),
+    ("15", "7.7", "128"),
+    ("200", "1.47", "2.5"),
+    ("0.16", "0.029", "5"),
+    ("30", "69", "80"),
+    ("418", "349", "402"),
+    ("12", "77", "900"),
+)
+_GROUNDING_CHECK = ("*Check:* the [chart for this block](https://example.invalid/chart) "
+                    "confirms the three figures above.")
+_GROUNDING_SOURCES = [
+    "## Sources",
+    "",
+    "The [project dashboard](https://example.invalid/dash) and the command below "
+    "reproduce the figures above:",
+    "",
+    "```bash",
+    "metrics-client values demo --selectors name=demo_requests",
+    "```",
+    "",
+]
+
+
+def _grounding_tail(with_checks: bool) -> list[str]:
+    lines = ["## Findings", ""]
+    for cycle in range(7):
+        for i, template in enumerate(_GROUNDING_SENTENCES):
+            a, b, c = _GROUNDING_NUMBERS[(i + cycle * 3) % len(_GROUNDING_NUMBERS)]
+            lines.append(template.format(a=a, b=b, c=c))
+            if (i + 1) % 3 == 0:
+                lines.append("")
+                if with_checks:
+                    lines.append(_GROUNDING_CHECK)
+                    lines.append("")
+    return lines + _GROUNDING_SOURCES
+
+
+def _build_grounding() -> str:
+    return assemble(_grounding_tail(with_checks=False))
+
+
+def _build_grounded() -> str:
+    return assemble(_grounding_tail(with_checks=True))
+
+
+# The record pair mirrors the text that drew rule say-16: a titled record whose title
+# section runs through several paragraphs before any figure, and a long record whose
+# prose repeats the numbers of the table right above it. The opening fixture carries no
+# digit and no table. Both keep their few figure lines under the estimate and grounding
+# thresholds and their tables in the lead with a unit in every numeric header, so the
+# tail, header, estimate and grounding pickers stay silent on them.
+_RECORD_TITLE = "# Comparison of two cache stores"
+_RECORD_LEAD = (
+    "The second store carries the measured load on one host of the smallest class, so the "
+    "comparison can run on it without asking for more resources."
+)
+_RECORD_ROWS = (
+    "| First | 12 | 34 | 56 |",
+    "| Second | 78 | 90 | 11 |",
+    "| Third | 21 | 43 | 65 |",
+)
+# prose lines two lines below their row (row, blank line, prose) that repeat two of its numbers
+_RECORD_RESTATING = {
+    0: "The first variant answered within 12 ms and held 34 GB of memory.",
+    2: "The third variant answered within 21 ms and held 43 GB of memory.",
+}
+# two lines below its row too, but it holds a figure that row does not
+_RECORD_DERIVATION = "Both answers together come to 96 ms, a figure that no row of the table holds."
+
+
+def _record_sections(count: int, start: int) -> list[str]:
+    lines: list[str] = []
+    for n, letter in enumerate("ABCDEFGHIJ"[:count]):
+        lines += [f"## Part {letter}", "", _paragraph(start + n * 9, 9), ""]
+    return lines
+
+
+def _build_record_opening(paragraphs: int, sections: int = 5) -> str:
+    lead = [_RECORD_TITLE, ""]
+    for k in range(paragraphs):
+        lead += [_paragraph(k * 9, 9), ""]
+    return "\n".join(lead + _record_sections(sections, 100)) + "\n"
+
+
+def _build_untitled_opening() -> str:
+    # the paragraphs that precede a record's first heading are not its opening: only the
+    # first paragraph is
+    lead = [_RECORD_LEAD, ""]
+    for k in range(4):
+        lead += [_paragraph(k * 9, 9), ""]
+    return "\n".join(lead + [_RECORD_TITLE, ""] + _record_sections(7, 100)) + "\n"
+
+
+def _build_record_body(restating: bool) -> str:
+    lead = [_RECORD_TITLE, "", _RECORD_LEAD, "", "## Resources", "",
+            "| Variant | Wait, ms | Memory, GB | Keys, count |", "|---|---|---|---|"]
+    if restating:
+        lead += [_RECORD_ROWS[0], "", _RECORD_RESTATING[0],
+                 _RECORD_ROWS[1], "", _RECORD_DERIVATION,
+                 _RECORD_ROWS[2], "", _RECORD_RESTATING[2], ""]
+    else:
+        lead += list(_RECORD_ROWS) + ["", _RECORD_DERIVATION, ""]
+    # nine prose sections push the body past RECORD_MIN_BODY_CHARS with every table in the lead
+    return "\n".join(lead + _record_sections(9, 200)) + "\n"
+
+
 TELEGRAPHIC_BODY = _build_telegraphic()
 ESTIMATE_BODY = _build_estimate()
 PROSE_BODY = _build_prose()
+GROUNDING_BODY = _build_grounding()
+GROUNDED_BODY = _build_grounded()
+RECORD_OPENING_BODY = _build_record_opening(4)
+RECORD_BODY_BODY = _build_record_body(True)
+COMPACT_RECORD_BODY = _build_record_body(False)
+ONE_PARAGRAPH_OPENING_BODY = _build_record_opening(1, 7)
+UNTITLED_OPENING_BODY = _build_untitled_opening()
 
 
 def _always_true(*_args, **_kwargs) -> bool:
@@ -157,16 +291,29 @@ PICKER_FIXTURE = {
     "_tail_candidates": "TELEGRAPHIC_BODY",
     "_header_candidates": "TELEGRAPHIC_BODY",
     "_estimate_candidates": "ESTIMATE_BODY",
+    "_grounding_candidates": "GROUNDING_BODY",
+    "_record_opening_candidates": "RECORD_OPENING_BODY",
+    "_record_body_candidates": "RECORD_BODY_BODY",
 }
 FORM_BLINDS: dict[str, tuple[str, object, tuple[str, ...]]] = {
-    "length": ("FORM_MIN_BODY_CHARS", 10**9, ("_tail_candidates", "_header_candidates", "_estimate_candidates")),
+    "length": ("FORM_MIN_BODY_CHARS", 10**9,
+               ("_tail_candidates", "_header_candidates", "_estimate_candidates", "_grounding_candidates",
+                "_record_opening_candidates", "_record_body_candidates")),
     "tail-start": ("FORM_TAIL_START", 1.01, ("_tail_candidates",)),
     "estimate-tail-start": ("FORM_TAIL_START", 1.01, ("_estimate_candidates",)),
     "share": ("FORM_TAIL_SHARE", 1.01, ("_tail_candidates",)),
-    "table-row": ("_is_table_row", _never, ("_tail_candidates", "_header_candidates")),
+    "table-row": ("_is_table_row", _never, ("_tail_candidates", "_header_candidates", "_record_body_candidates")),
     "list-item": ("_is_list_item", _never, ("_tail_candidates",)),
     "header-marker": ("_header_has_marker", _always_true, ("_header_candidates",)),
     "numeric-cell": ("_is_numeric_cell", _never, ("_header_candidates",)),
     "estimate-count": ("ESTIMATE_MIN_UNIT_NUMBERS", 10**9, ("_estimate_candidates",)),
     "estimate-lead": ("_lead_has_table_row", _always_true, ("_estimate_candidates",)),
+    "grounding-count": ("GROUNDING_MIN_UNGROUNDED", 10**9, ("_grounding_candidates",)),
+    "grounding-window": ("GROUNDING_WINDOW_LINES", 10**6, ("_grounding_candidates",)),
+    "record-opening-chars": ("RECORD_MAX_OPENING_CHARS", 10**9, ("_record_opening_candidates",)),
+    "record-opening-blocks": ("RECORD_MIN_OPENING_BLOCKS", 10**9, ("_record_opening_candidates",)),
+    "heading-marker": ("_is_heading", _never, ("_record_opening_candidates",)),
+    "record-body-chars": ("RECORD_MIN_BODY_CHARS", 10**9, ("_record_body_candidates",)),
+    "record-window": ("RESTATEMENT_WINDOW_LINES", 1, ("_record_body_candidates",)),
+    "record-numbers": ("RESTATEMENT_MIN_NUMBERS", 10**9, ("_record_body_candidates",)),
 }

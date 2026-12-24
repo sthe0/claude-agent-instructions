@@ -39,10 +39,28 @@ if LAUNCH_LOG_ENV not in os.environ:
 if os.environ.get("PATH", "").split(os.pathsep)[:1] != [ARC_STUB_DIR]:
     os.environ["PATH"] = path_with_arc_stub(system=os.environ.get("PATH", ""))
 
+import spawner_launcher  # noqa: E402
+
+spawner_launcher.install()
+
+from agentctl import cost as _cost  # noqa: E402
+
+# Protect imports that bind the default before function fixtures run. Each worker
+# keeps its own scratch ledger. The function fixture also reaches child processes.
+_collection_costs = tempfile.TemporaryDirectory(prefix="core-tests-costs-")
+_cost.COST_LOG = Path(_collection_costs.name) / "costs.jsonl"
+
 from agentctl.store import FileStateStore  # noqa: E402
 from lib import host_llm, judge_ledger  # noqa: E402
 import _core_shuffle  # noqa: E402
 import _test_report  # noqa: E402
+import dep_tracer  # noqa: E402
+from lib.telemetry.meter import activity as _activity  # noqa: E402
+
+# A top-level invocation is a job. Workers and nested runs are part of it.
+_meter_start = _activity.start() if _own_launch_log and "CORE_TEST_REPORT" not in os.environ else None
+_meter_ran = 0
+
 from _xdist_auto import pytest_configure, pytest_terminal_summary  # noqa: E402,F401
 from slow_selection import pytest_addoption, pytest_collection_modifyitems  # noqa: E402,F401
 
@@ -82,15 +100,34 @@ class _NoSkipGuard:
             session.exitstatus = pytest.ExitCode.TESTS_FAILED
 
 
+class _OpencodeCredentialMarker:
+    """Registers the marker of the test that reads this machine's real provider settings; it is skipped
+    unless AGENT_OPENCODE_CREDENTIAL_TESTS=1."""
+
+    def pytest_configure(self, config):
+        config.addinivalue_line(
+            "markers", "opencode_credential: reads this machine's real OpenCode provider settings "
+                       "(runs only with AGENT_OPENCODE_CREDENTIAL_TESTS=1)")
+
+
 def pytest_addhooks(pluginmanager):
     # This conftest's pytest_addoption must stay slow_selection's own function
     # (test_slow_selection pins that), so the no-skip option rides on a separate plugin;
     # pytest_addoption is historic, so a plugin registered here still adds its option.
     if not pluginmanager.has_plugin("telemetry-no-skip"):
         pluginmanager.register(_NoSkipGuard(), "telemetry-no-skip")
+    if not pluginmanager.has_plugin("opencode-credential-marker"):
+        pluginmanager.register(_OpencodeCredentialMarker(), "opencode-credential-marker")
     _test_report.register(pluginmanager)
     if not pluginmanager.has_plugin("core-shuffle"):
         pluginmanager.register(_core_shuffle, "core-shuffle")
+    dep_tracer.register(pluginmanager)
+
+
+@pytest.hookimpl(specname="pytest_configure")
+def pytest_register_trace_first(config):
+    config.addinivalue_line(
+        "markers", "core_trace_first: run early in a traced full suite to limit unrelated worker reads")
 
 
 @pytest.hookimpl(specname="pytest_collection_modifyitems")
@@ -151,6 +188,13 @@ def pytest_runtest_makereport(item, call):
         report.longrepr = f"{LAUNCH_MARKER} in {item.nodeid}:\n" + "\n".join(new)
 
 
+def pytest_runtest_logreport(report):
+    """Count executed test bodies on the controller, including failures and excluding skips."""
+    global _meter_ran
+    if _meter_start is not None and report.when == "call" and not report.skipped:
+        _meter_ran += 1
+
+
 def pytest_sessionfinish(session, exitstatus):
     """On the controller, fail the run for every launch a guard logged, including one from a
     child that dropped PYTEST_CURRENT_TEST and so names no test."""
@@ -168,6 +212,10 @@ def pytest_sessionfinish(session, exitstatus):
             session.exitstatus = pytest.ExitCode.TESTS_FAILED
     if _own_launch_log:
         Path(_own_launch_log).unlink(missing_ok=True)
+    if _meter_start is not None:
+        slots, wait = getattr(session.config, "_meter_slots", (None, None))
+        _activity.finish(_meter_start, "pytest", name="pytest", session=_activity.session(),
+                         outcome=str(int(session.exitstatus)), ran=_meter_ran, slots=slots, wait_s=wait)
 
 
 # The plan-level places a SUBSTANTIVE plan owes the submission seam, as TOML an author
@@ -242,23 +290,49 @@ def _isolate_decision_log(tmp_path, monkeypatch):
     monkeypatch.setenv("AGENTCTL_DECISION_LOG", str(tmp_path / "decision-log.jsonl"))
 
 
+@pytest.fixture
+def _service_dir(tmp_path_factory):
+    """A private sibling of tmp_path. Numbered mktemp scans every preceding test."""
+    return Path(tempfile.mkdtemp(prefix="services-", dir=tmp_path_factory.getbasetemp()))
+
+
 @pytest.fixture(autouse=True)
-def _isolate_telemetry(tmp_path_factory, monkeypatch):
+def _isolate_cost_log(_service_dir, monkeypatch):
+    """A plan refresh must never parse the operator's entire spawn history."""
+    from agentctl import cost
+
+    log = _service_dir / "costs.jsonl"
+    monkeypatch.setattr(cost, "COST_LOG", log)
+    monkeypatch.setenv("AGENTCTL_TEST_COST_LOG", str(log))
+    monkeypatch.setenv("AGENTCTL_TEST_COST_HOME", str(Path.home()))
+
+
+@pytest.fixture(autouse=True)
+def _isolate_telemetry(_service_dir, monkeypatch):
     """The telemetry record and its spool (lib/telemetry) live under the config root; no
     test may open the live record or append to a live spool. The env vars reach the hook
     and CLI subprocesses a test spawns. The directory sits outside the test's own tmp_path,
-    which some tests snapshot to prove a command wrote nothing there."""
-    record_dir = tmp_path_factory.mktemp("telemetry-record")
+    which some tests snapshot to prove a command wrote nothing there.
+
+    An in-process store call gets a 30 s deadline instead of the production 0.25 s, so a
+    test on a loaded machine does not lose its write to the fail-open timeout. Subprocesses
+    a test spawns keep the production deadline."""
+    from lib.telemetry import store
+
+    monkeypatch.setattr(store, "DEADLINE_S", 30.0)
+    record_dir = _service_dir / "telemetry-record"
+    record_dir.mkdir()
     monkeypatch.setenv("AGENTCTL_TELEMETRY_DB", str(record_dir / "telemetry.sqlite"))
     monkeypatch.setenv("AGENTCTL_TELEMETRY_SPOOL", str(record_dir / "spool"))
     monkeypatch.delenv("AGENTCTL_TELEMETRY_FAULT", raising=False)
 
 
 @pytest.fixture(autouse=True)
-def _isolate_flaky_journal(tmp_path_factory, monkeypatch):
+def _isolate_flaky_journal(_service_dir, monkeypatch):
     """A suite-gate run that sees an unconfirmed failure appends to the flaky journal; no test may
     append to the operator's journal, whether the default one or one SUITE_GATE_FLAKY_JOURNAL names."""
-    journal_dir = tmp_path_factory.mktemp("flaky-journal")
+    journal_dir = _service_dir / "flaky-journal"
+    journal_dir.mkdir()
     monkeypatch.setenv("SUITE_GATE_FLAKY_JOURNAL", str(journal_dir / "flaky-pending.jsonl"))
 
 
@@ -288,7 +362,7 @@ def _isolate_edit_ledger(tmp_path, monkeypatch):
 
 
 @pytest.fixture(autouse=True)
-def _parent_session_outside_any_project(tmp_path_factory, monkeypatch):
+def _parent_session_outside_any_project(_service_dir, monkeypatch):
     """spawn-specialist refuses a child outside every project when its parent runs in a
     project that registers hooks. Pin the parent to an empty directory (outside the test's
     own tmp_path, which tests list) so no spawn test depends on whether the real
@@ -296,16 +370,25 @@ def _parent_session_outside_any_project(tmp_path_factory, monkeypatch):
     refusal set their own parent. A test that clears CLAUDE_PROJECT_DIR does not fall back
     to the real session's transcript: `_default_claude_runtime_host` replaces the session
     id with one that names no transcript."""
-    monkeypatch.setenv("CLAUDE_PROJECT_DIR", str(tmp_path_factory.mktemp("parent-outside-any-project")))
+    parent = _service_dir / "parent-outside-any-project"
+    parent.mkdir()
+    monkeypatch.setenv("CLAUDE_PROJECT_DIR", str(parent))
+
+
+@pytest.fixture
+def config_root_check_armed(monkeypatch):
+    """Run spawn-specialist's real config-root check in this test's in-process spawners
+    (the suite guards it off: spawner_launcher.install())."""
+    monkeypatch.setattr(spawner_launcher, "ARMED", True)
 
 
 @pytest.fixture(autouse=True)
 def _isolate_task_quality_ledger(tmp_path, monkeypatch):
     """The scorecard aggregates the real ledger into degradation flags, so a
     test resolve must never append to it."""
-    from agentctl import cli_final
+    from agentctl import log_paths
     log = tmp_path / "task-quality.jsonl"
-    monkeypatch.setattr(cli_final, "TASK_QUALITY_LOG", log)
+    monkeypatch.setattr(log_paths, "TASK_QUALITY_LOG", log)
 
 
 def patch_cli_name(monkeypatch, name, value):
@@ -321,12 +404,11 @@ def patch_cli_name(monkeypatch, name, value):
 @pytest.fixture(autouse=True)
 def _isolate_gate_log(tmp_path, monkeypatch):
     """policy-scorecard reads the gate log as production telemetry, so no test may append
-    to the real one. The env var reaches subprocesses; GATE_LOG is bound at import in
-    cli_common, which reads it."""
-    from agentctl import cli_common
+    to the real one. The environment variable also reaches subprocesses."""
+    from agentctl import log_paths
     log = tmp_path / "gate-log.jsonl"
     monkeypatch.setenv("AGENTCTL_GATE_LOG", str(log))
-    monkeypatch.setattr(cli_common, "GATE_LOG", log)
+    monkeypatch.setattr(log_paths, "GATE_LOG", log)
 
 
 @pytest.fixture(autouse=True)
@@ -788,7 +870,8 @@ def _no_reported_order_exemption_by_default(request, monkeypatch):
     The modules that own the exemption opt out and set the state they exercise."""
     if request.module.__name__ in _OWNS_ORDER_AGREEMENT_EXEMPTION:
         return
-    from agentctl import cli_plan, gates
+    from agentctl import gates
+    from agentctl.state import SessionState
 
     # Arming itself must not follow the machine either: where the answer hook is wired (an
     # installed machine, the suite gate's sandbox home) every substantive session the suite
@@ -798,14 +881,14 @@ def _no_reported_order_exemption_by_default(request, monkeypatch):
     if request.module.__name__ != "test_ask_answer_record_hook":
         monkeypatch.setattr(gates, "answer_hook_registered", lambda: False)
 
-    arm = cli_plan._arm_order_agreement
+    # Patch the state write without importing command handlers into every test's cache key.
+    record = SessionState.record_order_arming
 
-    def arm_without_reported_exemption(state):
-        reason = arm(state)
+    def arm_without_reported_exemption(state, exemption):
+        record(state, exemption)
         state.order_agreement_exemption = ""
-        return reason
 
-    monkeypatch.setattr(cli_plan, "_arm_order_agreement", arm_without_reported_exemption)
+    monkeypatch.setattr(SessionState, "record_order_arming", arm_without_reported_exemption)
 
 
 @pytest.fixture(autouse=True)
@@ -852,20 +935,20 @@ def _no_real_keychain_lookup_by_default(monkeypatch):
 
 
 @pytest.fixture(autouse=True)
-def _evidence_root_isolated_by_default(tmp_path_factory, monkeypatch):
+def _evidence_root_isolated_by_default(_service_dir, monkeypatch):
     """Default $AGENTCTL_EVIDENCE_ROOT (agentctl.cli.evidence_dir_for's
     test-only override) to a fresh directory for the suite at large, so no
     test ever creates or resolves under the REAL default evidence root just
     by calling `cmd_evidence_dir`/`cmd_dispatch`/a developer spawn without
     itself asking for evidence-dir behaviour.
 
-    `tmp_path_factory.mktemp` rather than a given test's own `tmp_path`: it
-    is a sibling of every test's own `tmp_path`, so no Edit(//<tmp_path>/**)
+    It is outside the test's own `tmp_path`, so no Edit(//<tmp_path>/**)
     baseline deny for that tree shadows a write grant synthesized for an
     evidence dir nested underneath it.
 
     Does not touch $AGENTCTL_SCRATCH_ROOTS; `_hermetic_scratch_roots` owns it."""
-    root = tmp_path_factory.mktemp("evidence-root")
+    root = _service_dir / "evidence-root"
+    root.mkdir()
     monkeypatch.setenv("AGENTCTL_EVIDENCE_ROOT", str(root))
 
 
@@ -955,7 +1038,9 @@ def venued_fixtures_dir(tmp_path, tmp_path_factory):
     dst = tmp_path_factory.mktemp("venued-fixtures")
     for entry in src.iterdir():
         target = dst / entry.name
-        if entry.is_file() and entry.suffix == ".toml":
+        # A stat here is a traced dependency of this shared fixture. Non-TOML
+        # entries only need their names to make links, regardless of type.
+        if entry.suffix == ".toml" and entry.is_file():
             text = entry.read_text(encoding="utf-8")
             try:
                 is_plan = "meta" in tomllib.loads(text)

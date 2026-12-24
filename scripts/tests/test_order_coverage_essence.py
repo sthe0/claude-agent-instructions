@@ -21,12 +21,15 @@ from __future__ import annotations
 from argparse import Namespace
 from pathlib import Path
 
+import hashlib
+
 import pytest
 
-from agentctl import cli, plugins_premise, premise
+from agentctl import cli, plugins_premise, premise, presentation_manifests
 from agentctl.plan import load_plan
 from agentctl.render import render_plan_grants
 from agentctl.state import PLAN_PRESENTATION_KIND_ESSENCE
+from test_manifest_presentation import _present as _present_pointer_form
 
 _PLAN = str(Path(__file__).resolve().parent / "fixtures" / "plan_two_stage.toml")
 
@@ -91,6 +94,8 @@ def _grants_block() -> str:
 
 
 def _present(store, sid, text, tmp_path, name="essence.md"):
+    """Single-shot: the refusal shape itself is this file's subject, so the
+    pointer-form retry loop lives in _present_with_pointer_lines instead."""
     p = tmp_path / name
     p.write_text(text + "\n\n" + _grants_block(), encoding="utf-8")
     return cli.cmd_present_plan(
@@ -100,13 +105,29 @@ def _present(store, sid, text, tmp_path, name="essence.md"):
     )
 
 
+def _present_with_pointer_lines(store, sid, text, tmp_path, name="essence.md"):
+    """Present the way the coordinator does under the pointer form: a rendering
+    missing the pointer/floor lines is refused once with the lines handed back
+    verbatim (content-derived, never hand-written); pasting them in and
+    re-running stamps."""
+    p = tmp_path / name
+    p.write_text(text + "\n\n" + _grants_block(), encoding="utf-8")
+    return _present_pointer_form(store, sid, str(p))
+
+
+def _manifest_path_of(pointer_line: str) -> Path:
+    return Path(pointer_line.split("path=", 1)[1].split(" sha256=", 1)[0])
+
+
 def _blockers(store, sid) -> list[str]:
     state = store.load(sid)
     return plugins_premise.premise_blockers(state, state.plugins["premise"])
 
 
 def _coverage_blockers(store, sid) -> list[str]:
-    return [b for b in _blockers(store, sid) if "scope-coverage block" in b]
+    return [b for b in _blockers(store, sid)
+            if "scope-coverage block" in b
+            or "no longer matches the live order bag" in b]
 
 
 # --- the pure containment helper, both directions -------------------------------
@@ -157,10 +178,13 @@ def test_present_plan_refuses_an_essence_without_the_block_and_stamps_nothing(
     d = _present(store, sid, "A summary of the plan with no scope block.\n", tmp_path)
     assert d.ok is False and d.action == "noop"
     assert store.load(sid).plan_presentations == []
-    # the block is handed back verbatim, so the coordinator pastes rather than
+    # the block is handed back through its hash-bound manifest — the pointer
+    # line the coordinator pastes — so the coordinator pastes rather than
     # composes a second rendering of its own
-    assert d.data["coverage_block"] == _block(store, sid)
-    assert d.data["missing_lines"] == _block(store, sid).splitlines()
+    coverage_line = next(l for l in d.data["pointer_lines"]
+                         if l.startswith("[manifest] kind=coverage "))
+    assert coverage_line in d.data["missing_pointer_lines"]
+    assert _block(store, sid) in _manifest_path_of(coverage_line).read_text(encoding="utf-8")
 
 
 def test_present_plan_stamps_an_essence_that_embeds_the_block(store, tmp_path, armed):
@@ -171,43 +195,67 @@ def test_present_plan_stamps_an_essence_that_embeds_the_block(store, tmp_path, a
     _mark_enumerated(store, sid)
 
     block = _block(store, sid)
-    d = _present(store, sid, f"## Essence\n\nprose first.\n\n{block}\n\nand after.\n", tmp_path)
+    d = _present_with_pointer_lines(
+        store, sid, f"## Essence\n\nprose first.\n\n{block}\n\nand after.\n", tmp_path)
     assert d.ok is True
     [receipt] = store.load(sid).plan_presentations
     assert receipt.kind == PLAN_PRESENTATION_KIND_ESSENCE
     assert _coverage_blockers(store, sid) == []
 
 
-def test_the_stage_count_rides_the_block_header(store, tmp_path, armed):
-    """Element C: the plan's SIZE reaches the user through the same block, not a
-    second mechanism — and the fast-fail therefore enforces it too."""
+def test_the_stage_count_rides_the_floor_lines_and_the_manifest_header(store, tmp_path, armed):
+    """Element C: the plan's SIZE reaches the user through the same presentation,
+    not a second mechanism — under the pointer form one floor line per stage and
+    the coverage manifest's stage-count header — and the fast-fail therefore
+    enforces the floor lines too. (This fixture's plan declares no grants, so no
+    grants manifest exists to carry the count; the block-header form of the same
+    element is pinned by test_order_list_md_is_what_the_essence_must_carry below.)"""
     sid = _plan_ready(store)
     _order(store, sid, id="O1", element="the gate", as_="covered", stage=1)
-    block_lines = _block(store, sid).splitlines()
-    header = block_lines[0]
-    assert header.startswith("[scope] plan has 2 stage(s);")
+    _mark_enumerated(store, sid)
 
-    d = _present(store, sid, "- covered: the gate -> stage 1\n", tmp_path)
+    floors = presentation_manifests.stage_floor_lines(load_plan(_PLAN))
+    d = _present(store, sid, "an essence with no pointer lines\n", tmp_path)
     assert d.ok is False
-    # Every block line the rendering doesn't already carry — the header, plus (when
-    # a background enumeration launch is still outstanding, cmd_submit_plan's own
-    # detached launch) the in-flight disclosure line coverage_block appends.
-    assert d.data["missing_lines"] == [
-        line for line in block_lines
-        if line.strip() and line.strip() != "- covered: the gate -> stage 1"
-    ]
+    assert d.data["missing_floor_lines"] == floors
+    coverage_line = next(l for l in d.data["pointer_lines"]
+                         if l.startswith("[manifest] kind=coverage "))
+    assert "plan has 2 stage(s)" in _manifest_path_of(coverage_line).read_text(encoding="utf-8")
+    # paste the pointer lines but NOT the per-stage floor lines: the refusal
+    # names exactly the floor lines for both stages — the size rides them
+    p = tmp_path / "essence-nofloors.md"
+    p.write_text("prose\n" + "\n".join(d.data["pointer_lines"]) + "\n", encoding="utf-8")
+    d = cli.cmd_present_plan(
+        ns(session=sid, kind=PLAN_PRESENTATION_KIND_ESSENCE,
+           rendering_file=str(p), emit_skeleton=False),
+        store=store,
+    )
+    assert d.ok is False
+    assert d.data["missing_floor_lines"] == floors
 
 
 def test_present_plan_refuses_an_essence_when_the_order_bag_is_empty(store, tmp_path, armed):
-    """An empty bag still has a block (the header), so the essence still has to
-    carry it — and the header then says 0 elements, which is exactly the state
-    `validate_order_elements` blocks approve on."""
+    """An empty bag never reaches the presentation checks: the premise gate
+    blocks it first (`validate_order_elements` refuses an empty order once a
+    plan exists — the same state it blocks approve on), so the essence is
+    refused before anything is stamped. The coverage manifest an empty bag
+    composes still names its zero elements in the header, which is exactly
+    the state `validate_order_elements` blocks on."""
     sid = _plan_ready(store)
     d = _present(store, sid, "no scope block here\n", tmp_path)
     assert d.ok is False
+    assert "premise blockers stand" in d.detail
+    assert store.load(sid).plan_presentations == []
+    state = store.load(sid)
+    bag = state.plugins["premise"]
+    doc = load_plan(state.plan_path)
+    entries, _head = presentation_manifests.compose_manifests(
+        state, bag, doc, locale="en",
+        plan_sha256=hashlib.sha256(Path(state.plan_path).read_bytes()).hexdigest())
+    [coverage] = [e for e in entries if e["kind"] == "coverage"]
     # Only the header's own content is this test's concern; a background
     # enumeration launch may still add its own disclosure line as a later one.
-    assert d.data["coverage_block"].splitlines()[0] == (
+    assert coverage["text"].splitlines()[0] == (
         "[scope] plan has 2 stage(s); order: 0 element(s) — 0 covered, 0 cut")
 
 
@@ -217,20 +265,29 @@ def test_gate_goes_red_when_an_element_is_cut_after_presenting(store, tmp_path, 
     sid = _plan_ready(store)
     _order(store, sid, id="O1", element="the gate", as_="covered", stage=1)
     _mark_enumerated(store, sid)
-    assert _present(store, sid, _block(store, sid), tmp_path).ok is True
+    assert _present_with_pointer_lines(store, sid, _block(store, sid), tmp_path).ok is True
     assert _coverage_blockers(store, sid) == []
 
     # The plan bytes are untouched, so the receipt's plan_sha256 binding still
     # holds — only the live order bag moved. This is the window the fast-fail
-    # cannot see and the gate exists for.
+    # cannot see and the gate exists for: the coverage manifest regenerated
+    # from current state no longer hashes to the binding.
     cli.cmd_order_dispose(
         ns(session=sid, id="O1", as_="cut", reason="dropped after the essence was shown"),
         store=store)
     [blocker] = _coverage_blockers(store, sid)
     assert "present-plan --kind essence" in blocker
-    assert "- cut: the gate — dropped after the essence was shown" in blocker
+    assert "no longer matches the live order bag" in blocker
+    # the cut is what moved the bag: it is in the live block the regenerated
+    # manifest is built from
+    assert "- cut: the gate — dropped after the essence was shown" in _block(store, sid)
 
-    assert _present(store, sid, _block(store, sid), tmp_path, name="essence2.md").ok is True
+    # the re-present route works: the old manifest files name this plan version,
+    # so they are removed first (exactly what the stamp's stale-file refusal says)
+    for m in store.load(sid).plan_presentations[-1].manifests:
+        Path(m["path"]).unlink()
+    assert _present_with_pointer_lines(store, sid, _block(store, sid), tmp_path,
+                                       name="essence2.md").ok is True
     assert _coverage_blockers(store, sid) == []
 
 
@@ -238,11 +295,14 @@ def test_gate_goes_red_when_a_new_element_is_raised_after_presenting(store, tmp_
     sid = _plan_ready(store)
     _order(store, sid, id="O1", element="the gate", as_="covered", stage=1)
     _mark_enumerated(store, sid)
-    assert _present(store, sid, _block(store, sid), tmp_path).ok is True
+    assert _present_with_pointer_lines(store, sid, _block(store, sid), tmp_path).ok is True
 
     _order(store, sid, id="O2", element="the norm sentence", as_="covered", stage=2)
     [blocker] = _coverage_blockers(store, sid)
-    assert "order: 2 element(s)" in blocker
+    assert "no longer matches the live order bag" in blocker
+    # the raise is what moved the bag: the live block the regenerated manifest
+    # is built from now counts two elements
+    assert "order: 2 element(s)" in _block(store, sid)
 
 
 # --- both silence guards --------------------------------------------------------
@@ -270,13 +330,21 @@ def test_silent_when_no_essence_receipt_exists(store, armed):
 
 
 def test_silent_when_the_premise_plugin_is_not_armed(store, tmp_path, monkeypatch):
-    """No order bag exists, so an arbitrary essence still stamps — the pre-existing
-    behaviour every other present-plan test relies on."""
+    """No order bag exists, so no coverage manifest is demanded of the essence
+    either — the pre-existing behaviour every other present-plan test relies
+    on, asserted here through the pointer form the coordinator runs."""
     monkeypatch.setenv("AGENTCTL_PREMISE", "0")
     monkeypatch.setenv("AGENTCTL_PLAN_PRESENTATION", "1")
     sid = _plan_ready(store)
     assert store.load(sid).plugins.get("premise") is None
-    assert _present(store, sid, "Summary of the plan.\n", tmp_path).ok is True
+    d = _present(store, sid, "Summary of the plan.\n", tmp_path)
+    assert d.ok is False
+    # the refusal hands back grants/floor lines only: the premise plugin owns
+    # the coverage block, and it is not armed
+    assert not any(l.startswith("[manifest] kind=coverage ")
+                   for l in d.data["pointer_lines"])
+    assert _present_with_pointer_lines(
+        store, sid, "Summary of the plan.\n", tmp_path).ok is True
 
 
 # --- the block the gate checks IS the one order-list prints ---------------------

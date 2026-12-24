@@ -42,9 +42,7 @@ def judge_enabled(weight_class) -> bool:
 def exempt_stages(state, plan, baseline) -> frozenset[int]:
     """PASSED stages whose principle `plan` leaves as `baseline` had it: finished work is not judged again,
     an edited principle is. One function for submission and plan-review alike."""
-    from . import cli  # local: cli is this module's only caller and imports it
-
-    return cli._grounding_exempt_stages(state, baseline, plan)
+    return grounding.exempt_stages(state, baseline=baseline, new=plan)
 
 
 def judged_stage(stage, exempt) -> bool:
@@ -192,12 +190,10 @@ def plan_problems(doc, exempt, *, runner, enabled, warnings=None, only=None, tod
     """The grounding judge's problems for the stages outside `exempt` (and, when `only` is given, that one
     stage). The given rule always runs; the model part only when `enabled`. A stage whose source does not
     resolve is left to the structural check, which names it."""
-    from . import cli
-
     warnings = [] if warnings is None else warnings
     if not grounding.is_substantive(doc):
         return []
-    inputs = cli._grounding_inputs(doc)
+    inputs = grounding.corpus_inputs(doc)
     if not Path(inputs["global_leaves"]).is_dir():
         return []
     corpus = grounding.load_ground_corpus(**inputs)
@@ -228,11 +224,9 @@ def _verdict_line(stage, outcome) -> str:
 
 
 def _verdict_lines(doc, exempt, runner) -> list[str]:
-    from . import cli
-
     if not grounding.is_substantive(doc):
         return []
-    inputs = cli._grounding_inputs(doc)
+    inputs = grounding.corpus_inputs(doc)
     if not Path(inputs["global_leaves"]).is_dir():
         return []
     corpus = grounding.load_ground_corpus(**inputs)
@@ -272,16 +266,29 @@ def review_pass_blockers(doc, exempt, *, runner, weight_class, warnings, only=No
 # --- the essence -------------------------------------------------------------------------------------
 
 
-def overrides_block(doc) -> str:
+OVERRIDES_LABELS = {
+    # `locale` selects the header/empty-line vocabulary only; the `- stage N:
+    # reason (source: ...)` line shape is locale-neutral by construction.
+    "en": (OVERRIDES_HEADER, NO_OVERRIDES_LINE),
+    "ru": ("Переопределения укоренения (на утверждение):",
+           "- нет: ни один шаг не сохраняет источник, который суд укоренения счёл дефектным"),
+}
+
+
+def overrides_block(doc, locale: str = "en") -> str:
     """Every grounding override of the plan with its reason, generated from the plan and never
-    hand-maintained: present-plan requires this block's text inside an essence."""
-    lines = [OVERRIDES_HEADER]
+    hand-maintained: present-plan requires this block's text inside an essence. `locale`
+    selects the header/empty-line vocabulary only (state.PRESENTATION_LOCALES; unknown
+    values collapse to "en", en byte-identical to the pre-locale output)."""
+    from .state import resolve_locale
+    header, empty_line = OVERRIDES_LABELS[resolve_locale(locale)]
+    lines = [header]
     for stage in doc.stages:
         reason = stage_override(stage)
         if reason is not None:
             lines.append(f"- stage {stage.index}: {reason} (source: {stage.principle.source})")
     if len(lines) == 1:
-        lines.append(NO_OVERRIDES_LINE)
+        lines.append(empty_line)
     return "\n".join(lines) + "\n"
 
 

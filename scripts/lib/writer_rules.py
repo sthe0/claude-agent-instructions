@@ -14,9 +14,15 @@ model judge's time and never decides that a rule was violated.
 shape of a long body rather than of its words (status ``judge-form``). The code
 decides only countable facts -- body length, the share of table-row and list-item
 lines in the tail, whether a numeric table column has a header that names a unit,
-how many unit-bearing numbers a body holds and whether the lead holds a table row.
-Whether the text is in fact telegraphic, unit-less or a buried estimate is the
-judge's verdict, never the picker's.
+how many unit-bearing numbers a body holds and whether the lead holds a table row,
+how many figure-bearing lines sit farther than a window from any link or command
+block. Whether the text is in fact telegraphic, unit-less, a buried estimate or an
+ungrounded claim is the judge's verdict, never the picker's.
+
+The record pickers do the same for a published record that buries its answer: they
+decide only how long the opening is before any table and whether a prose line near
+a table repeats that table's numbers. Whether the opening delays the answer, and
+whether a paragraph only restates a table row, is the judge's verdict.
 """
 from __future__ import annotations
 
@@ -44,6 +50,13 @@ FORM_MIN_BODY_CHARS = 6000
 FORM_TAIL_START = 0.25
 FORM_TAIL_SHARE = 0.5
 ESTIMATE_MIN_UNIT_NUMBERS = 10
+GROUNDING_WINDOW_LINES = 5
+GROUNDING_MIN_UNGROUNDED = 21
+RECORD_MAX_OPENING_CHARS = 800
+RECORD_MIN_OPENING_BLOCKS = 2
+RECORD_MIN_BODY_CHARS = 8000
+RESTATEMENT_WINDOW_LINES = 2
+RESTATEMENT_MIN_NUMBERS = 2
 
 # General Russian and English count, money, time and size words. They only nominate:
 # a missing word costs at most one spurious judge call.
@@ -57,7 +70,9 @@ UNIT_WORDS = (
 
 _NUMBER = r"[<>≤≥~≈+\-−]?\d+(?:[ .,]\d+)*"
 _LIST_ITEM_RE = re.compile(r"^\s*(?:[-*+]|\d+[.)])\s")
+_HEADING_RE = re.compile(r"^\s{0,3}#{1,6}\s")
 _NUMERIC_CELL_RE = re.compile(r"\s*" + _NUMBER + r"\s*%?\s*")
+_LINK_RE = re.compile(r"\]\([^)\s]+\)")
 
 
 @dataclass(frozen=True)
@@ -346,22 +361,163 @@ def _estimate_candidates(body: str) -> list[tuple[str, list[str]]]:
     return [("say-15", hits[:_MAX_HIT_LINES])] if hits else []
 
 
-def find_form_candidates(body: str) -> list[tuple[str, list[str]]]:
-    """``judge-form`` rules whose structural handle occurs in a long ``body``.
+def _ungrounded_figures(body: str) -> list[int]:
+    """Indices of prose figure lines with no link or fence within ``GROUNDING_WINDOW_LINES``.
 
-    Header hits come first, then tail, then estimate. Candidate generation only, like
-    ``find_candidates``: every hit is a verbatim line of ``body`` and says a rule is
-    worth asking a judge about, never that it was violated.
-
-    Calibration: tail 36%, header 7%, estimate 5% of 137 repo prose bodies (measured at 77612698 plus this change).
+    A figure line is a line outside fenced blocks that bears a number; a ground
+    line is a line with a markdown link or a fence marker. Grounds packed into a
+    distant fold leave the figures ungrounded; grounds interleaved with the
+    claims leave few.
     """
-    return _header_candidates(body) + _tail_candidates(body) + _estimate_candidates(body)
+    lines = body.splitlines()
+    is_ground: list[bool] = []
+    is_figure: list[bool] = []
+    in_fence = False
+    for ln in lines:
+        fence = ln.strip().startswith("```")
+        if fence:
+            in_fence = not in_fence
+        is_ground.append(fence or _LINK_RE.search(ln) is not None)
+        is_figure.append(not fence and not in_fence and re.search(_NUMBER, ln) is not None)
+    out: list[int] = []
+    for i, fig in enumerate(is_figure):
+        if not fig:
+            continue
+        lo, hi = max(0, i - GROUNDING_WINDOW_LINES), min(len(lines), i + GROUNDING_WINDOW_LINES + 1)
+        if not any(is_ground[j] for j in range(lo, hi)):
+            out.append(i)
+    return out
+
+
+def _grounding_candidates(body: str) -> list[tuple[str, list[str]]]:
+    """say-7 form nomination for a long body whose figures sit far from any ground.
+
+    The rule's lexical route (a local path spelled in the body) stays in
+    ``find_candidates``; this picker adds the shape the literals miss -- many
+    figures with no link or command block near them.
+    """
+    if not _form_gate(body):
+        return []
+    ungrounded = _ungrounded_figures(body)
+    if len(ungrounded) < GROUNDING_MIN_UNGROUNDED:
+        return []
+    lines = body.splitlines()
+    hits = [_hit(lines[i]) for i in _spread(ungrounded, _MAX_HIT_LINES)]
+    return [("say-7", hits)] if hits else []
+
+
+def _is_heading(line: str) -> bool:
+    return _HEADING_RE.match(line) is not None
+
+
+def _numbers(text: str) -> set[str]:
+    """The number strings ``text`` bears, spaces dropped so that ``3 902`` equals ``3902``."""
+    return {n.replace(" ", "") for n in re.findall(_NUMBER, text)}
+
+
+def _opening_lines(lines: list[str]) -> list[str]:
+    """The opening of ``lines``: what a reader meets before the second heading or the first table row.
+
+    A body that starts with a heading is read by its title section, the lines
+    under the first heading; any other body, by its first paragraph alone. A
+    table row ends the opening, because the figures have then reached the reader.
+    """
+    heads = [i for i, ln in enumerate(lines) if _is_heading(ln)]
+    first_text = next((i for i, ln in enumerate(lines) if ln.strip()), len(lines))
+    start, end = 0, len(lines)
+    if heads and heads[0] == first_text:
+        start = first_text + 1
+        if len(heads) > 1:
+            end = heads[1]
+    else:
+        end = next((i for i in range(first_text + 1, len(lines)) if not lines[i].strip()), len(lines))
+    row = next((i for i in range(start, end) if _is_table_row(lines[i])), end)
+    return lines[start:min(end, row)]
+
+
+def _paragraphs(lines: list[str]) -> int:
+    """The paragraphs of ``lines``: runs of non-blank lines separated by blank ones."""
+    return sum(1 for prev, ln in zip([""] + lines[:-1], lines) if ln.strip() and not prev.strip())
+
+
+def _restating_lines(lines: list[str]) -> list[int]:
+    """Indices of prose lines that repeat numbers of a table row just above them.
+
+    A prose line is neither blank, a table row, a list item nor a heading. Only
+    rows within ``RESTATEMENT_WINDOW_LINES`` above the line count, and the line
+    has to repeat at least ``RESTATEMENT_MIN_NUMBERS`` of their numbers: a line
+    that derives a figure the table does not hold repeats little.
+    """
+    out: list[int] = []
+    rows: list[int] = []
+    for i, ln in enumerate(lines):
+        if _is_table_row(ln):
+            rows.append(i)
+            continue
+        if not ln.strip() or _is_list_item(ln) or _is_heading(ln):
+            continue
+        near = [_numbers(lines[j]) for j in rows if 0 < i - j <= RESTATEMENT_WINDOW_LINES]
+        if near and len(_numbers(ln) & set().union(*near)) >= RESTATEMENT_MIN_NUMBERS:
+            out.append(i)
+    return out
+
+
+def _record_opening_candidates(body: str) -> list[tuple[str, list[str]]]:
+    """say-16 form nomination for a record whose opening runs past a paragraph.
+
+    Only the length of the opening is countable: past ``RECORD_MAX_OPENING_CHARS``
+    in at least ``RECORD_MIN_OPENING_BLOCKS`` paragraphs. One long paragraph is
+    the ordinary introduction of a document and stays silent. Whether the extra
+    paragraphs are definitions or remarks about the document, rather than the
+    answer itself, is the judge's verdict.
+    """
+    if not _form_gate(body):
+        return []
+    opening = _opening_lines(body.splitlines())
+    filled = [ln for ln in opening if ln.strip()]
+    if len("\n".join(filled)) <= RECORD_MAX_OPENING_CHARS or _paragraphs(opening) < RECORD_MIN_OPENING_BLOCKS:
+        return []
+    return [("say-16", [_hit(ln) for ln in _spread(filled, _MAX_HIT_LINES)])]
+
+
+def _record_body_candidates(body: str) -> list[tuple[str, list[str]]]:
+    """say-16 form nomination for a long record whose prose repeats its tables."""
+    if not _form_gate(body) or len(body) < RECORD_MIN_BODY_CHARS:
+        return []
+    lines = body.splitlines()
+    hits = [_hit(lines[i]) for i in _spread(_restating_lines(lines), _MAX_HIT_LINES)]
+    return [("say-16", hits)] if hits else []
+
+
+def _merge_rule_ids(found: list[tuple[str, list[str]]]) -> dict[str, list[str]]:
+    """Hits of equal rule ids joined in order of first appearance, duplicates dropped."""
+    merged: dict[str, list[str]] = {}
+    for rule_id, hits in found:
+        known = merged.setdefault(rule_id, [])
+        known += [h for h in hits if h not in known]
+    return merged
+
+
+def find_form_candidates(body: str) -> list[tuple[str, list[str]]]:
+    """Rules nominated by the shape of a long ``body`` rather than by its words.
+
+    Header hits come first, then tail, estimate, grounding, then the two record
+    pickers. The first three nominate ``judge-form`` rules; the grounding picker
+    adds a form route to the ``judge`` rule say-7 alongside its lexical one; the
+    record pickers nominate the ``judge-form`` rule say-16, each by its own
+    shape. Candidate generation only, like ``find_candidates``: every hit is a
+    verbatim line of ``body`` and says a rule is worth asking a judge about,
+    never that it was violated.
+
+    Calibration: tail 32%, header 7%, estimate 7%, grounding 37%, opening 8%, record 1% of 169 repo prose bodies (measured at 58a9459b plus this change).
+    """
+    found = (_header_candidates(body) + _tail_candidates(body) + _estimate_candidates(body)
+             + _grounding_candidates(body) + _record_opening_candidates(body)
+             + _record_body_candidates(body))
+    return list(_merge_rule_ids(found).items())
 
 
 def find_all_candidates(body: str) -> list[tuple[str, list[str]]]:
     """``find_candidates`` plus ``find_form_candidates``, equal rule ids merged."""
-    merged: dict[str, list[str]] = {}
-    for rule_id, hits in find_candidates(body) + find_form_candidates(body):
-        merged.setdefault(rule_id, [])
-        merged[rule_id] += [h for h in hits if h not in merged[rule_id]]
+    merged = _merge_rule_ids(find_candidates(body) + find_form_candidates(body))
     return [(rule_id, hits[:_MAX_HIT_LINES]) for rule_id, hits in merged.items()]

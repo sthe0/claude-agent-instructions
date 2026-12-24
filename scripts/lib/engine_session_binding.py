@@ -15,7 +15,8 @@ read, never trusted.
 
 The same records answer the reverse question, which conversation transcript belongs to an
 engine session (``transcript_for_session``): the delivery proof and the writer gate read the
-transcript of the conversation that ran the session.
+transcript of the conversation that ran the session. ``driving_transcript_for_session`` names
+the second transcript a linked child's gates read, that of the conversation which drives it.
 """
 from __future__ import annotations
 
@@ -28,6 +29,25 @@ from pathlib import Path
 from lib import config_root
 
 BINDINGS_DIRNAME = "engine-session-bindings"
+
+# The environment variables that carry the harness conversation id, in precedence order:
+# Claude Code sets the first; a host without it passes the second.
+HARNESS_SESSION_ENVS = ("CLAUDE_CODE_SESSION_ID", "AGENTCTL_HARNESS_SESSION_ID")
+
+
+def harness_session_id(environ=None) -> str | None:
+    """The harness conversation id of this process, or None when no host supplied one.
+
+    Under the OpenCode runtime marker the order is reversed: the gate shim exports the id of
+    the OpenCode session it runs in, and a Claude id inherited from a parent shell must not
+    outrank it."""
+    env = os.environ if environ is None else environ
+    names = HARNESS_SESSION_ENVS[::-1] if env.get("AGENTCTL_RUNTIME_HOST") == "opencode" else HARNESS_SESSION_ENVS
+    for name in names:
+        value = env.get(name)
+        if value:
+            return value
+    return None
 
 
 def _bindings_dir() -> Path:
@@ -49,21 +69,24 @@ def _read(path: Path) -> list[dict]:
     return [e for e in entries if isinstance(e, dict) and isinstance(e.get("session"), str)]
 
 
-def record_drive(harness_session: str, engine_session: str, now: dt.datetime) -> None:
-    """Bind ``engine_session`` to ``harness_session`` as its most recently driven one."""
+def record_drive(harness_session: str, engine_session: str, now: dt.datetime) -> bool:
+    """Record the drive. Report a switch only after the new binding is durable."""
     if not harness_session or not engine_session:
-        return
+        return False
     engine = config_root.sanitize_session_id(engine_session)
     path = _binding_path(harness_session)
     path.parent.mkdir(parents=True, exist_ok=True)
     with open(path.with_suffix(".lock"), "a") as lock:
         fcntl.flock(lock, fcntl.LOCK_EX)
-        entries = [e for e in _read(path) if e["session"] != engine]
+        entries = _read(path)
+        switched = bool(entries and entries[-1]["session"] != engine)
+        entries = [e for e in entries if e["session"] != engine]
         entries.append({"session": engine, "ts": now.isoformat(timespec="seconds")})
         tmp = path.with_suffix(f".tmp{os.getpid()}")
         try:
             tmp.write_text(json.dumps({"driven": entries}), encoding="utf-8")
             os.replace(tmp, path)
+            return switched
         except BaseException:
             tmp.unlink(missing_ok=True)
             raise
@@ -109,14 +132,29 @@ def harness_index() -> dict[str, list[str]]:
 
 
 def _is_linked_child(session: str) -> bool:
+    return _parent_link(session) is not None
+
+
+def _parent_link(session: str) -> dict | None:
+    """The ``parent_link`` record of linked child ``session``, or None."""
     path = config_root.resolve_agentctl_state_file(session)
     if path is None:
-        return False
+        return None
     try:
         data = json.loads(path.read_text(encoding="utf-8"))
     except (OSError, ValueError):
-        return False
-    return isinstance(data, dict) and isinstance(data.get("parent_link"), dict)
+        return None
+    link = data.get("parent_link") if isinstance(data, dict) else None
+    return link if isinstance(link, dict) else None
+
+
+def _shadow_transcripts(name: str) -> list[Path]:
+    """The OpenCode shadow transcript of conversation ``name``, written by the gate bridge
+    under ``state/transcripts/`` of the integration directory."""
+    from lib import opencode_events
+
+    path = opencode_events.shadow_transcript_path(opencode_events.integration_dir(), name)
+    return [path] if path.is_file() else []
 
 
 def transcript_for_session(session: str) -> Path | None:
@@ -128,14 +166,43 @@ def transcript_for_session(session: str) -> Path | None:
     from a new conversation works. A linked child's harness id equals its engine id by
     construction, and its parent drives it with verbs of its own (approve, resolve) from a
     transcript that may be newer, so a linked child looks only at its own transcript; the
-    parent pointer in its state is never followed. Derived, never supplied: the gated actor
-    must not choose which transcript is checked."""
+    conversation that drives it is read apart, through ``driving_transcript_for_session``.
+    Derived, never supplied: the gated actor must not choose which transcript is checked."""
     if not session:
         return None
-    found: list[Path] = []
     names = [session] if _is_linked_child(session) else [session, *harness_sessions_driving(session)]
+    return _newest_transcript(names)
+
+
+def driving_transcript_for_session(session: str) -> Path | None:
+    """The newest transcript of the conversation that drives linked child ``session``, or
+    None for any other session.
+
+    A conversation drives a linked child when the bindings of the child name it beside the
+    child's own conversation, or, when they name none of which a transcript is found,
+    when the bindings of the parent session that the child's ``parent_link`` names tie it
+    to that parent. Every
+    candidate is a session id taken from a binding, never the newest file of a directory."""
+    link = _parent_link(session) if session else None
+    if link is None:
+        return None
+    own = [name for name in harness_sessions_driving(session) if name != session]
+    found = _newest_transcript(own)
+    if found is not None:
+        return found
+    parent = link.get("parent_session")
+    if not isinstance(parent, str):
+        return None
+    # The second way also when the first names conversations of which no transcript exists.
+    parents = [name for name in harness_sessions_driving(parent) if name != session]
+    return _newest_transcript(parents)
+
+
+def _newest_transcript(names: list[str]) -> Path | None:
+    found: list[Path] = []
     for name in dict.fromkeys(names):
         found.extend(config_root.iter_transcripts(f"*/{name}.jsonl"))
+        found.extend(_shadow_transcripts(name))
     if not found:
         return None
     return max(found, key=lambda p: p.stat().st_mtime)

@@ -286,6 +286,7 @@ _WRAPPER_RESOLVE = frozenset({"done_criterion", "constraints"})
 
 _WRAPPER_DO_NOT_WRAP: dict[str, dict[str, str]] = {
     "spawn-specialist.py": {
+        "round_receipt": "current review round digest",
         "kind": "specialization name — an id from a fixed catalog (SKILL.md directory names), not prose",
         "model": "model alias/id (e.g. sonnet, opus) — a token, not prose",
         "continue_worktree": "a worktree path — a filesystem reference, not prose",

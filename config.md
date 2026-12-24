@@ -9,7 +9,7 @@ Keys and values for the coordination machinery; edit values here, refer to them 
 | `budget-small-usd` | `1.00` | Expected-size telemetry label for small specialist work; not a kill-cap. |
 | `budget-medium-usd` | `3.00` | Expected-size telemetry label for typical specialist work (default tier); not a kill-cap. |
 | `budget-large-usd` | `8.00` | Expected-size telemetry label for cross-cutting work; fallback for `spawn-runaway-ceiling-usd`. |
-| `spawn-runaway-ceiling-usd` | `25.0` | Single `--max-budget-usd` passed to every spawn; kills a runaway spawn only. |
+| `spawn-runaway-ceiling-usd` | `40.0` | Single `--max-budget-usd` passed to every spawn; kills a runaway spawn only. |
 | `small-change-max-lines` | `200` | Hand-written production-line bound of the small-change (inline) class; basis in `docs/operations/inline-size-calibration.json`. |
 | `substantive-wall-clock-min` | `30` | Expected minutes from which a task is substantive. |
 | `rediscovery-threshold-min` | `5` | Rediscovery minutes a future task must save for a resolved task to earn an experience leaf. |
@@ -23,7 +23,7 @@ Keys and values for the coordination machinery; edit values here, refer to them 
 | `difficulty-channel` | `github` | Channel for filing Core difficulties from non-author machines; auto-detected per machine. |
 | `advisor-mode` | `substantive` | When the agentctl advisory judge activates: `off` or `substantive`; `AGENTCTL_ADVISOR` overrides. |
 | `child-contour-linking` | `on` | Kill switch linking a spawned specialist into its own engine contour; `AGENTCTL_CHILD_LINKING` overrides. |
-| `task-title` | `on` | Kill switch for `classify --title` retitling the tmux pane of a top-level session; `AGENTCTL_TASK_TITLE` overrides. |
+| `task-title` | `on` | Use `classify --title` for the owning tmux pane and repair placeholder Claude titles on resume or prompt. `AGENTCTL_TASK_TITLE` overrides. |
 | `child-noanswer-recovery` | `on` | Kill switch for recovering a spawned child that returned no marker (usage limit → retry; else one resume asking for the marker); `AGENTCTL_CHILD_NOANSWER_RECOVERY` overrides. |
 | `conditions-securing` | `on` | Kill switch requiring each substantive stage's `conditions` line to end with a securing mark (probe / probe-revised / means / risk); decided once per session; `AGENTCTL_CONDITIONS_SECURING` overrides. |
 | `principle-promotion-threshold` | `3` | Context-block count at which promote-scan flags an experience cluster for a regularity leaf. |
@@ -54,15 +54,17 @@ Keys and values for the coordination machinery; edit values here, refer to them 
 | `fanout-cap-timeout-s` | `3600` | Wall-clock limit in seconds for one capped fan-out trial. |
 | `suite-gate-timeout-s` | `7200` | Wall-clock limit in seconds for one full-suite run of the pre-land suite gate (the candidate's, or the tip baseline's), counted from when its worker slots are held. |
 | `suite-gate-keep-max-mb` | `2048` | Size in MB the suite gate's kept store (baselines, failing runs' evidence, registered stores) is trimmed to after each run, least recently used first. |
+| `suite-gate-catalogue-max-age-h` | `24` | Hours a stored mutation-catalogue pass may be reused by the suite gate; an older pass runs again, and the retention sweep drops it first. |
 | `suite-gate-failure-evidence-runs` | `3` | Newest failing gate runs whose evidence (log, JUnit XML, failure list, core tree) is evicted last, oldest first, and only when nothing else is left and the store still exceeds `suite-gate-keep-max-mb`. |
-| `test-slots-total` | `8` | Machine-wide pytest-xdist worker slots shared by every parallel test run (`scripts/lib/test_slots.py`); a run waits in a queue when they are taken. |
-| `test-slots-per-run` | `4` | Most worker slots one parallel test run takes; an explicit `-n` above it is capped. |
+| `test-slots-total` | `auto` | Shared pytest-xdist worker slots. `auto` uses two thirds of available CPUs after accounting for sustained CPU steal, rounded down with a minimum of one. A positive integer fixes the budget up to the available CPUs. |
+| `test-slots-per-run` | `auto` | Worker slots per run, including explicit `-n`. `auto` starts at one third of available CPUs, rounded down with a minimum of one. Automatic runs can receive fewer workers under contention. A positive integer overrides the fraction up to the shared limit. |
 | `test-slots-dir` | `/tmp/core-test-slots-<uid>` | Fixed per-user directory of the slot lock files; never derived from HOME or TMPDIR. |
 | `test-slots-max-wait-s` | `14400` | Longest a parallel test run waits in the slot queue; past it the run fails to start (the suite gate: UNAVAILABLE) naming the holders. |
 | `memory-leaf-max-bytes` | `74000` | Byte size above which `self-diagnose.py` flags a difficulty/v1 leaf `oversized-leaf`. |
 | `memory-leaf-max-contexts-multiple` | `27` | Multiple of `principle-promotion-threshold` in `### ` contexts above which the same flag fires. |
 | `plan-stage-max-chars` | `70000` | Largest rendered size of one plan node; over it blocks `submit-plan` and topological review. |
 | `plan-field-inline-max-chars` | `3000` | Longest prose field a plan prints inline; longer ones are externalized (advisory). |
+| `review-history-inline-max-chars` | `20000` | Longest re-review history a review prompt prints inline; longer, it prints an index and the history sits in view files. |
 | `reaper-pressure-free-percent` | `10` | Free-space percent below which `hook-reaper.py --on-pressure` runs a reaper before its 24-hour throttle. |
 | `given-regularity-max-age-days` | `180` | Age in days of a given regularity's `last_verified` beyond which the grounding judge reports `unverified_given`. |
 | `resource-grant-hook` | `on` | Kill switch for the resource-grant PreToolUse hook in a linked child; `AGENTCTL_RESOURCE_HOOK` overrides. |
@@ -70,7 +72,8 @@ Keys and values for the coordination machinery; edit values here, refer to them 
 | `resource-grant-judge-timeout-s` | `15` | Seconds the opaque-code judge may run; at most `resource-grant-hook-timeout-s` minus 5. |
 | `resource-estimate-drift-repeat` | `2` | Distinct tasks in which one executor kind's resource request must under-estimate before self-diagnosis proposes an edit to that kind's skill. |
 | `time-profile-half-life-days` | `7` | Half-life in days of the session age weight in `agent-report.py time-profile`; a session this old counts half as much as one that just ended. |
-| `telemetry-prune-retention-days` | `70` | Age in days beyond which `telemetry.py prune` deletes sync and decision rows of the telemetry record; per-task aggregate rows are never pruned. |
+| `telemetry-prune-retention-days` | `70` | Age in days beyond which `telemetry.py prune` deletes the telemetry record's rows of every kind the per-kind map does not list; per-task aggregate rows are never pruned. |
+| `telemetry-prune-kind-days` | `gate=14, decision=14` | Per-kind retention overrides of `telemetry.py prune`, `kind=days, kind=days`; a kind absent from this row keeps `telemetry-prune-retention-days` and is reported as unmapped in the prune result. |
 | `telemetry-abandon-window-days` | `7` | Days of silence after which an unresolved task counts as ended in `improvement-scan.py substrate`, so a difficulty it left open weighs as never closed. |
 | `substrate-mass-threshold` | `28` | Difficulty mass per functional place at or above which `improvement-scan.py substrate` reports the place as a substrate-adequacy finding. |
 

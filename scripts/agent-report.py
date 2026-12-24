@@ -19,6 +19,11 @@ Views:
                   planning record counts (`planning_claimed_usd`); dispatches that left no child;
                   planning cost per sub-plan record (building and review, by budget); `notes`
                   [--format text|json] [--cost-log PATH] [--session ID]
+  host-comparison resolved-task and spawn figures per coordination host and weight
+                  class [--json] [--since D]
+  opencode-defects what is open on the OpenCode host: its open difficulty records,
+                  every parity exemption (Core and each layer) and every refused
+                  single call or spawn [--json] [--layer-root DIR]...
   core-version    per Core HEAD x weight class from the telemetry record: convergence,
                   reliability, resources, causes, mechanisms, losses
                   [--format text|json] [--task T] [--check] [--check-self-cost]

@@ -12,7 +12,7 @@ Each `<name>.json` file is a config for one MCP server:
 }
 ```
 
-Register all configs into `$CLAUDE_AGENT_HOME/.claude.json` (user scope, the file Claude Code reads servers from):
+Register all configs into `$CLAUDE_AGENT_HOME/.claude.json` (user scope, the file the harness reads servers from):
 
 ```bash
 ~/claude-agent-instructions/scripts/apply-mcp-local.sh

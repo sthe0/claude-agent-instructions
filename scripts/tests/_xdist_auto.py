@@ -13,7 +13,7 @@ Opt out with `-n 0`, `-p no:xdist`, or `--dist no`; set the count with
 
 Every parallel run, auto or explicit `-n`, first takes worker slots from the machine-wide
 limiter (scripts/lib/test_slots.py) and runs with as many workers as it holds, so an explicit
-`-n 12` is capped to `test-slots-per-run`. A run inside one that already holds slots (the
+`-n` above `test-slots-per-run` is capped to it. A run inside one that already holds slots (the
 suite gate passes `CORE_TEST_SLOTS_HELD`; a nested pytest has a holding ancestor) takes none.
 Serial runs take no slot.
 """
@@ -40,6 +40,8 @@ _MODE_FLAGS = (
 )
 
 _FANNED_OUT = "_xdist_auto_workers"
+ADAPTIVE_SLOTS = True  # older venv plugins can defer to this checkout
+FAIR_SLOTS = True
 
 
 def _is_dist_flag(arg: str) -> bool:
@@ -59,7 +61,9 @@ def _in_worker(config) -> bool:
 
 
 def _xdist_absent(config) -> bool:
-    return not config.pluginmanager.hasplugin("xdist")
+    # pytest uses the entry point name for autoload and the module name for
+    # explicit -p xdist.plugin (common with plugin autoload disabled).
+    return not any(config.pluginmanager.hasplugin(name) for name in ("xdist", "xdist.plugin"))
 
 
 def _explicit(config) -> bool:
@@ -116,17 +120,19 @@ def _xdist_importable() -> bool:
 
 def _explicit_workers(config) -> int:
     """The worker count of an explicit `-n N` run (xdist has resolved `auto` by now), else 0."""
-    if _in_worker(config) or _xdist_absent(config):
+    if hasattr(config, "workerinput") or _xdist_absent(config):
         return 0
     n = config.getoption("numprocesses", None)
-    return n if isinstance(n, int) else 0
+    if not isinstance(n, int):
+        return 0
+    return min(n, config.getoption("maxprocesses", None) or n)
 
 
 def _say(line: str) -> None:
     print(line, file=sys.stderr, flush=True)
 
 
-def _take_slots(config, want: int) -> int:
+def _take_slots(config, want: int, *, adaptive: bool = False) -> int:
     """Hold up to ``want`` worker slots for the session; returns how many workers may run."""
     scripts = str(Path(__file__).resolve().parents[1])
     if scripts not in sys.path:
@@ -134,13 +140,16 @@ def _take_slots(config, want: int) -> int:
     from lib import test_slots
 
     limits = test_slots.configured()
+    adaptive = test_slots.pytest_auto(config.invocation_params.args, default=adaptive)
     try:
         holder = test_slots.acquire(
-            want, limits=limits, on_wait=lambda holders: _say(test_slots.describe_wait(want, limits, holders)))
+            want, limits=limits, adaptive=adaptive,
+            on_wait=lambda holders: _say(test_slots.describe_wait(want, limits, holders)))
     except test_slots.SlotWaitExpired as exc:
         import pytest
 
         raise pytest.UsageError(str(exc)) from exc
+    config._meter_slots = (holder.count, getattr(holder, "wait_s", None))
     if holder.source == test_slots.ACQUIRED:
         os.environ[test_slots.HELD_ENV] = str(holder.count)
 
@@ -149,10 +158,17 @@ def _take_slots(config, want: int) -> int:
             holder.release()
 
         config.add_cleanup(release)
-    return min(want, holder.count)
+    # A nested run may have a narrower CPU affinity than its slot holder.
+    return min(test_slots.share(want, limits), holder.count)
 
 
 def pytest_configure(config, min_workers=2):
+    if hasattr(config, "workerinput"):
+        # The controller's reservation is shared among its children. Each child
+        # may pass only one slot to a nested pytest, even if it scrubs PYTEST_*.
+        if os.environ.get("CORE_TEST_SLOTS_HELD"):
+            os.environ["CORE_TEST_SLOTS_HELD"] = "1"
+        return
     if wants_auto_parallel(config):
         n = config.hook.pytest_xdist_auto_num_workers(config=config)
         cap = config.getoption("maxprocesses", None)
@@ -160,7 +176,7 @@ def pytest_configure(config, min_workers=2):
             n = min(n, cap)
         if n < min_workers:
             return
-        n = _take_slots(config, n)
+        n = _take_slots(config, n, adaptive=True)
         if n < min_workers:
             return
         config.option.numprocesses = n
@@ -170,7 +186,9 @@ def pytest_configure(config, min_workers=2):
         return
     explicit = _explicit_workers(config)
     if explicit >= min_workers:
-        n = _take_slots(config, explicit)
+        # An inherited worker marker belongs to a nested pytest controller.
+        # xdist will honor its explicit -n unless we also replace the tx list.
+        n = 1 if _in_worker(config) else _take_slots(config, explicit)
         config.option.numprocesses = n
         config.option.tx = ["popen"] * n
 

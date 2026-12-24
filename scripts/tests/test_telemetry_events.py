@@ -15,13 +15,13 @@ from types import SimpleNamespace
 import pytest
 
 import test_land_branch as lands
-from agentctl import advisor, cli_common, runtime_host
+from agentctl import advisor, log_paths, runtime_host
 from agentctl.directive import Directive
 from agentctl.state import SessionState
 from lib import config_root, hook_telemetry, judge_ledger
 from lib.telemetry import emit, live, recorder, store, sync
 from telemetry_live_support import (
-    agentctl, db, events, no_background_sweep, open_epoch, query, spool_events, start)
+    agentctl, db, events, open_epoch, query, spool_events, start)
 
 SCRIPTS = Path(__file__).resolve().parent.parent
 REPO = SCRIPTS.parent
@@ -38,7 +38,6 @@ def _live_env(monkeypatch):
     monkeypatch.setattr(runtime_host, "detect_host", lambda: runtime_host.HOST_CLAUDE)
     monkeypatch.delenv(live.SYNTHETIC_ENV, raising=False)
     monkeypatch.delenv(live.SWITCH_ENV, raising=False)
-    no_background_sweep(monkeypatch)
 
 
 @pytest.fixture
@@ -109,7 +108,7 @@ def test_every_emitted_event_has_live_provenance(root, tmp_path, monkeypatch):
     assert {line["provenance"] for line in spool_events("s1")} == {"live"}
     rows = events()
     assert {e["kind"] for e in rows} >= {
-        "session", "task", "command", "transition", "gate", "decision", "recorder", "judge", "landing"}
+        "session", "task", "command", "transition", "gate", "decision", "judge", "landing"}
     assert {e["provenance"] for e in rows} == {"live"}
 
 
@@ -126,7 +125,7 @@ def test_every_command_transition_gate_and_hook_decision_has_one_event_row(root)
     transitions = events("s1", kind="transition")
     assert [(t["fields"]["command"], t["fields"]["from"], t["fields"]["to"]) for t in transitions] == moved
 
-    gate_ids = _ledger_ids(cli_common.GATE_LOG)
+    gate_ids = _ledger_ids(log_paths.GATE_LOG)
     gate_events = events("s1", kind="gate")
     assert len(gate_ids) >= 1 and len(gate_events) == len(gate_ids)
     assert sorted(e["backref_id"] for e in gate_events) == sorted(gate_ids)
@@ -150,7 +149,7 @@ def test_decision_row_holds_back_reference_and_no_payload_column(tmp_path):
     row = json.loads(line)
     assert event["fields"] == {
         "mechanism": "hook-x", "event": "PreToolUse", "decision": "deny", "layer": "core",
-        "test": row["test"], "source_key": "hook:hook-x"}
+        "test": row["test"], "source_key": "hook:hook-x", "writer_marker": 1}
     assert "ts" not in event["fields"] and "session" not in event["fields"]
     conn = db()
     try:
@@ -164,17 +163,18 @@ def test_decision_row_holds_back_reference_and_no_payload_column(tmp_path):
 def test_gate_event_holds_r2_fields_and_gate_log_offset(root):
     _flow(root)
 
-    lines = cli_common.GATE_LOG.read_bytes().splitlines(keepends=True)
+    lines = log_paths.GATE_LOG.read_bytes().splitlines(keepends=True)
     rows = [json.loads(line) for line in lines]
     gate_events = events("s1", kind="gate")
     assert len(gate_events) == len(rows)
     by_ref = {e["backref_id"]: e for e in gate_events}
     offset = 0
     for line, row in zip(lines, rows):
-        event = by_ref[store.imported_row_id(str(cli_common.GATE_LOG), offset, hashlib.sha256(line).hexdigest())]
+        event = by_ref[store.imported_row_id(str(log_paths.GATE_LOG), offset, hashlib.sha256(line).hexdigest())]
         offset += len(line)
         assert event["source_key"] == f"gate:{row['gate']}"
-        assert {k: v for k, v in event["fields"].items() if k not in ("source_key", "task_epoch")} == {
+        assert {k: v for k, v in event["fields"].items()
+                if k not in ("source_key", "task_epoch", "writer_marker")} == {
             "session": "s1", "verb": event["fields"]["verb"], "gate": row["gate"],
             "outcome": "pass" if row["passed"] else "refuse", "time": row["ts"]}
     refused = [e for e in gate_events if e["fields"]["outcome"] == "refuse"]
@@ -272,7 +272,8 @@ def test_judge_names_cover_every_set_current_judge_call():
             sources.append(path.name)
             passed |= _judge_names_passed(path)
 
-    assert sources == ["advisor.py", "grounding_judge.py", "driver.py"]
+    assert sources == ["advisor.py", "conditions.py", "grounding_judge.py", "procedure.py", "result_image.py",
+                       "driver.py"]
     assert len(passed) >= 18
     assert passed | {"unattributed"} == set(judge_ledger.JUDGE_NAMES)
 
@@ -410,22 +411,3 @@ def test_event_carries_recorder_time_on_the_command_path(root):
     assert 0 < first["fields"]["recorder_s"] <= first["fields"]["duration_s"]
     assert 0 <= second["fields"]["recorder_s"] <= second["fields"]["duration_s"]
     assert first["fields"]["task_epoch"] == open_epoch("s1")
-
-
-def test_replay_emits_one_event_under_telemetry_recorder(root):
-    start(root, "s1", "task-a")
-    agentctl(root, "status", "--session", "s1")
-    store.replay("s1")
-
-    recorded = events("s1", kind="recorder")
-    assert len(recorded) == 2 == len(events("s1", kind="command"))
-    assert {e["source_key"] for e in recorded} == {"telemetry:recorder"}
-    assert {e["session_id"] for e in recorded} == {"s1"}
-    for event in recorded:
-        assert set(event["fields"]) >= {"replay_s", "inserted", "deferred", "drained", "failed"}
-        assert event["fields"]["replay_s"] >= 0 and event["fields"]["drained"] is True
-    assert recorded[0]["fields"]["inserted"] >= 1
-
-    result = recorder.replay_on_command_path("s1")
-    store.replay("s1")
-    assert result["drained"] is True and len(events("s1", kind="recorder")) == 3

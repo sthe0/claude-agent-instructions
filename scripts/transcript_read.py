@@ -20,25 +20,65 @@ from __future__ import annotations
 
 import json
 from pathlib import Path
-from typing import Iterator
+from typing import BinaryIO, Iterator
 
 # How many identities a turn-end nudge names before summarizing the rest as
 # "(+N more)". Shared by the Stop-hook family so two reminders in the same turn
 # read as one voice rather than two differently-verbose ones.
 MAX_LISTED = 3
+_CHUNK_BYTES = 64 * 1024
+
+
+def _parse_entry(line: str) -> dict | None:
+    if not (line := line.strip()):
+        return None
+    try:
+        entry = json.loads(line)
+    except json.JSONDecodeError:
+        return None
+    return entry if isinstance(entry, dict) else None
 
 
 def iter_transcript(path: Path) -> Iterator[dict]:
     """Yield parsed JSON objects from a JSONL transcript, skipping bad lines."""
     with Path(path).open(encoding="utf-8") as fh:
         for line in fh:
-            line = line.strip()
-            if not line:
-                continue
+            if (entry := _parse_entry(line)) is not None:
+                yield entry
+
+
+def _reverse_lines(fh: BinaryIO) -> Iterator[bytes]:
+    """Scan from the original EOF. Join a long line only once, before decoding."""
+    end = fh.seek(0, 2)
+    fragments: list[bytes] = []
+    while end:
+        size = min(_CHUNK_BYTES, end)
+        end -= size
+        fh.seek(end)
+        chunk = fh.read(size)
+        if len(chunk) != size:
+            raise OSError("transcript truncated during read")
+        lines = chunk.replace(b"\r", b"\n").split(b"\n")
+        fragments.append(lines.pop())
+        if lines:
+            yield b"".join(reversed(fragments))
+            fragments = [lines[0]]
+            for i in range(len(lines) - 1, 0, -1):
+                yield lines[i]
+    if fragments:
+        yield b"".join(reversed(fragments))
+
+
+def iter_transcript_reverse(path: Path) -> Iterator[dict]:
+    """Yield the newest records first so a turn reader can stop at its prompt."""
+    with Path(path).open("rb") as fh:
+        for raw in _reverse_lines(fh):
             try:
-                yield json.loads(line)
-            except json.JSONDecodeError:
+                line = raw.decode("utf-8")
+            except UnicodeDecodeError:  # file ended mid-character during a write
                 continue
+            if (entry := _parse_entry(line)) is not None:
+                yield entry
 
 
 def _blocks(msg: dict) -> list:

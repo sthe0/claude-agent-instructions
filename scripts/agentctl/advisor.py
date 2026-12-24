@@ -138,6 +138,7 @@ def _prompt_argv(runtime_host: str, complexity: str, *, lean: bool | None = None
     stay lean, so it passes `lean=True` explicitly rather than inherit the
     tier-derived value.
     """
+    runtime_host = host_llm.effective_host(runtime_host)
     model = model_for(runtime_host, complexity)
     if lean is None:
         lean = complexity == _JUDGE_COMPLEXITY
@@ -843,6 +844,19 @@ _TEXT_RULES_ESTIMATE_NUANCE = (
     "sentence verbatim.\n\n"
 )
 
+_TEXT_RULES_RECORD_NUANCE = (
+    "Note on say-16: the HIT LINES are either the opening of the draft (the text "
+    "under its first heading, up to the second heading or the first table row) or "
+    "prose lines that repeat numbers of a table right above them. A violation is an "
+    "opening that delays the answer: it starts with definitions, the origin of the "
+    "data or remarks about the document itself instead of the result. A paragraph "
+    "whose only content repeats figures that the adjacent table already states is a "
+    "violation too. Not a violation: a derivation that produces a figure the table "
+    "does not hold, a caveat that changes how a figure is read, or a long text whose "
+    "opening states its answer and whose sections each add new facts. Length alone "
+    "is not a violation. Quote the offending text verbatim.\n\n"
+)
+
 
 def _text_rules_prompt(body: str, candidates) -> str:
     from lib import writer_rules
@@ -859,6 +873,7 @@ def _text_rules_prompt(body: str, candidates) -> str:
         (_TEXT_RULES_SAY13_NUANCE if "say-13" in ids else "")
         + (_TEXT_RULES_FORM_NUANCE if ids & {"how-3", "say-4"} else "")
         + (_TEXT_RULES_ESTIMATE_NUANCE if "say-15" in ids else "")
+        + (_TEXT_RULES_RECORD_NUANCE if "say-16" in ids else "")
     )
     return _TEXT_RULES_PROMPT.format(
         nuance=nuance,
@@ -2090,10 +2105,8 @@ def subprocess_runner(
     judge_ledger.started(judge_name)
     start = time.monotonic()
     try:
-        run_kwargs = host_llm.isolated_run_kwargs()
-        proc = subprocess.run(
-            argv, input=stdin, capture_output=True, text=True, timeout=timeout, **run_kwargs,
-        )
+        proc = host_llm.launch_single_call(argv, stdin=stdin, timeout=timeout)
+        run_kwargs = proc.run_kwargs
         duration = time.monotonic() - start
         text, usage, usage_reason = host_llm.unwrap_structured(argv, proc.stdout)
         judge_ledger.call(

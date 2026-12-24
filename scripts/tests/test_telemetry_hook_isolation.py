@@ -7,6 +7,14 @@ from pathlib import Path
 
 SCRIPTS = Path(__file__).resolve().parent.parent
 FORBIDDEN = ("sqlite3", "lib.telemetry.store")
+# Both have their own files. Neither may open telemetry_db or be imported by hooks.
+RESULT_STORE_MODULES = {"lib/result_store.py", "lib/telemetry/meter/db.py"}
+# Open OpenCode's own session database read-only: the probe cases to observe what a probe
+# run wrote, `lib/opencode_cost.py` to give the row writers a session's cost, tokens and
+# models. None touches the telemetry record (no `telemetry_db` call, so
+# ALLOWED_RECORD_PATH_USERS is unaffected).
+HOST_DB_READERS = {"opencode_probe/mechanisms/c_p6.py", "opencode_probe/mechanisms/shared_e.py",
+                   "lib/opencode_cost.py"}
 ALLOWED_RECORD_PATH_USERS = {
     "lib/telemetry/store.py", "telemetry.py", "lib/config_root.py"}
 
@@ -101,5 +109,5 @@ def test_only_store_module_opens_the_record():
                 importers.append(relative)
             if isinstance(node, ast.Call) and getattr(node.func, "attr", getattr(node.func, "id", "")) == "telemetry_db":
                 opening.append(relative)
-    assert set(importers) == {"lib/telemetry/store.py"}
+    assert set(importers) == {"lib/telemetry/store.py"} | RESULT_STORE_MODULES | HOST_DB_READERS
     assert set(opening) <= ALLOWED_RECORD_PATH_USERS

@@ -53,6 +53,7 @@ from . import delivery
 from . import effort
 from . import effort_segments
 from . import resources as _resources
+from . import runtime_host
 from . import sub_plan
 from .config import Thresholds
 from .plan import (
@@ -296,7 +297,8 @@ def resolution_ask_gate_active(state: SessionState) -> bool:
 
 
 def plan_asserts_landing(state: SessionState) -> bool:
-    """Whether some stage or final_check of the session's plan is a landed check."""
+    """Whether some stage or final_check of the session's plan asserts a landing: a landed
+    check, or a final check of the kind `suite_record`."""
     return asserts_landing(state.stages, state.final_check)
 
 
@@ -1354,9 +1356,12 @@ def escalation_orphans(state: SessionState, children) -> list[dict]:
     `children` are the states of the sessions linked to it. Only a record `adopt-escalation`
     would adopt is listed (`child_escalations`): an escalation whose norm digest no longer
     matches its stage's current norm is left out, the stage was replanned since, and a
-    blocker nobody can discharge would only strand the session."""
+    blocker nobody can discharge would only strand the session. A child closed by
+    `close-child` as superseded adds none: its escalation went with the child."""
     orphans: list[dict] = []
     for child in children:
+        if child.node == Node.CLOSED.value:
+            continue
         link = child.parent_link or {}
         if link.get("parent_session") != state.session_id:
             continue
@@ -2524,7 +2529,7 @@ def pair_discharged_stages(state: SessionState, doc, plan_path: str) -> "list[st
 #: without addressing it; an agent-authored override is admitted only with the
 #: reflection exit's record (`cli._plan_review_override_refusal`).
 _PLAN_REVIEW_ROUND_RELEASE_MESSAGE = (
-    "review round budget exhausted at round {rounds} (the task's review_rounds count "
+    "review round budget exhausted at round {rounds} (active review rounds count "
     "against config.md's effort-replan-absolute threshold, reused) — no further thinker review is required, but the "
     "decision is the coordinator's and must be recorded. Three exits, all executable from this "
     "state, in the order to try them: (1) the reflection exit — run the overcome-difficulty "
@@ -2558,7 +2563,7 @@ _PLAN_REVIEW_ROUND_RELEASE_MESSAGE = (
 #: is fixed by spending a further review round; only override or a scope edit
 #: is.
 _PLAN_REVIEW_ROUND_RELEASE_MESSAGE_POST_PASS = (
-    "review round budget exhausted at round {rounds} (the task's review_rounds count "
+    "review round budget exhausted at round {rounds} (active review rounds count "
     "against config.md's effort-replan-absolute threshold, reused) — a whole-plan or stage thinker PASS was already "
     "recorded this approval cycle, and a recorded pass is terminal: 'run a fresh "
     "whole-plan thinker review' is no longer an exit, because an on-budget pass would have "
@@ -2585,13 +2590,13 @@ _PLAN_REVIEW_ROUND_RELEASE_MESSAGE_POST_PASS = (
 #: (`Thresholds.effort_replan_absolute`) and comparison, differing only in WHERE their
 #: round count lives.
 #:
-#: The plan-review count is the larger of two: `plan_review_rounds` (reset by approve and
-#: replan) and `review_rounds` (the task's never-reset total, one per reviewed plan version
-#: or thinker record — the pairwise route's 700+ verdicts never touch the first). A max can
-#: only make a release easier to reach than the first counter alone.
+#: Keep the local non-convergence count as a floor. A CLI command
+#: supplies the task window on load and after every counter change.
+#: A bare legacy state without the live window conservatively uses the total.
 _PLAN_REVIEW_ROUND_COUNTER = RoundReleaseCounter(
     name="plan_review",
-    getter=lambda state: max(state.plan_review_rounds, getattr(state, "review_rounds", 0)),
+    getter=lambda state: max(state.plan_review_rounds,
+                             getattr(state, "review_window_rounds", getattr(state, "review_rounds", 0))),
 )
 _CODE_REVIEW_ROUND_COUNTER = RoundReleaseCounter(
     name="code_review", getter=lambda state: state.code_review_rounds,
@@ -2604,7 +2609,7 @@ _PLAN_ENUMERATE_ROUND_COUNTER = RoundReleaseCounter(
 def plan_review_round_release_active(state: SessionState | None, thr: Thresholds | None = None) -> bool:
     """True once the plan-review round count has reached the threshold this
     stage reuses rather than duplicating — config.md's `effort-replan-absolute`. The count is
-    `max(state.plan_review_rounds, state.review_rounds)` (see `_PLAN_REVIEW_ROUND_COUNTER`). Past this
+    the larger of local and open task rounds (see `_PLAN_REVIEW_ROUND_COUNTER`). Past this
     point `plan_review_blockers` stops demanding another review pass and routes to the user
     instead (see `_PLAN_REVIEW_ROUND_RELEASE_MESSAGE`).
 
@@ -3025,10 +3030,11 @@ ANSWER_HOOK_BASENAME = "hook-ask-answer-record.py"
 
 
 def answer_hook_registered() -> bool:
-    """Whether the answer-record hook is wired where this session loads its settings. Only a
-    definite WIRED counts: an UNKNOWN probe cannot promise that agreement evidence will exist."""
+    """Whether the answer-record hook is wired for this session: in the settings chain it loads
+    on claude, as a parity-table row behind the gate bridge on opencode. Only a definite yes
+    counts: an UNKNOWN probe cannot promise that agreement evidence will exist."""
     try:
-        return getattr(hook_wiring.probe(ANSWER_HOOK_BASENAME), "status", None) == hook_wiring.WIRED
+        return runtime_host.hook_wired(ANSWER_HOOK_BASENAME, "PostToolUse", "AskUserQuestion")
     except Exception:
         return False
 
@@ -3391,9 +3397,8 @@ def _receipt_binding_blocker(receipt, target_plan: str | None, label: str,
     Fails OPEN on missing observables (mirrors plan_review_blockers's `if
     pr.plan_sha256:` legacy-degradation guard). `label` names the presentation
     kind in the message only (e.g. "plan presentation", "replan-diff
-    presentation") — never the word "delivery", since
-    hook-plan-delivery-gate.py's _receipt_stale_reason partitions gates'
-    messages by that substring. None == the receipt is still current."""
+    presentation"). The delivery hook also calls this binding check directly.
+    None == the receipt is still current."""
     if not target_plan or receipt.plan_path != target_plan:
         return (
             f"{label} is stale — it presented "
@@ -3416,13 +3421,15 @@ def delivery_stamp_blocker(state: SessionState, receipt, probe) -> list[str]:
     bound to the exact receipt). Fails CLOSED — see plan_presentation_blockers'
     docstring for the full fail-open/fail-closed rationale. [] == delivered."""
     state_file = config_root.resolve_agentctl_state_file(state.session_id)
-    stamp = delivery.read_stamp(state_file) if state_file is not None else None
+    stamp = delivery.read_stamp(state_file, kind=receipt.kind) if state_file is not None else None
     if stamp is None:
         return [_no_stamp_blocker(probe if probe is not None else hook_wiring.probe)]
-    if stamp.plan_sha256 != receipt.plan_sha256 or stamp.rendering_sha256 != receipt.rendering_sha256:
+    changed = delivery.changed_fields(stamp, receipt)
+    if changed:
         return [
             "delivery proof is stale — it verified a different plan/rendering "
-            "than the current presentation receipt; re-present and re-verify "
+            f"than the current presentation receipt (changed: {', '.join(changed)}); "
+            "re-present and re-verify "
             "(or confirm-delivery --by <you> --note <why> --escape-reason "
             "<" + "|".join(delivery.DELIVERY_ESCAPE_REASONS) + ">)"
         ]
@@ -4441,6 +4448,12 @@ def _landed_sort_key(landed) -> tuple:
     return (landed.target, landed.remote, landed.delivered_stage, landed.provider)
 
 
+def _suite_record_stage(spec) -> int:
+    """The stage a `suite_record` check reads, or -1 for a check of any other
+    kind: always an int, so that it orders inside a `sorted(...)`-built tuple."""
+    return -1 if spec is None else spec.delivered_stage
+
+
 def _refs_projection(subject) -> tuple:
     """The subject's two structural ref projections (material_refs/knowledge_refs) as
     ONE surface component — or the EMPTY tuple when the stage declares neither, so a
@@ -4540,6 +4553,7 @@ def _operative_surface(doc) -> tuple:
             _normalize_string(fc.venue),
             _normalize_string(fc.kind),
             _landed_sort_key(fc.landed),
+            _suite_record_stage(fc.suite_record),
         )
         for fc in doc.meta.final_check
     )
@@ -5210,7 +5224,8 @@ def _final_check_surface(meta) -> tuple:
     whether the SET of checks was re-selected, here it is whether the [meta] block was
     edited at all, and re-ordering the plan's final checks is an edit."""
     return tuple(
-        (fc.command, fc.expected_exit, fc.venue, fc.kind, _landed_sort_key(fc.landed))
+        (fc.command, fc.expected_exit, fc.venue, fc.kind, _landed_sort_key(fc.landed),
+         _suite_record_stage(fc.suite_record))
         for fc in meta.final_check
     )
 

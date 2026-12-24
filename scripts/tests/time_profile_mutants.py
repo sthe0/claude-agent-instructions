@@ -365,3 +365,34 @@ def time_profile_mutant():
         pytest.exit(f"could not apply mutant {name!r}: {exc!r}", returncode=4)
     yield
     patcher.undo()
+
+
+# Exact calls that fail with the named mutations, including parameter ids.
+KILLERS = {
+    "drop_time_sinks": "test_time_sinks_follow_heavy_keys_with_mean_se_share_and_n_eff",
+    "ignore_measured": "test_measured_replaces_the_guess_and_the_basis_says_so",
+    "figure_without_n_eff": "test_weighted_mean_se_and_n_eff_against_hand_computed_values",
+    "half_life_ignores_config": "test_default_half_life_follows_config_md",
+    "all_to_model_gap": "test_partition_totals_are_exact_per_key[sess-a]",
+    "cache_ignores_mtime": "test_a_touched_transcript_of_unchanged_size_is_reparsed",
+    "cache_ignores_version": "test_a_new_walker_version_reparses_transcripts_and_rescans_ledgers",
+    "cache_never_fresh": "test_a_second_profile_all_with_unchanged_mtimes_reparses_nothing",
+    "commit_index_follows_head": "test_the_commit_index_follows_trunk_not_the_checked_out_branch",
+    "cursor_from_zero": "test_appending_to_the_judge_ledger_reads_only_the_new_bytes",
+    "huge_float_accepted": "test_a_finite_number_too_large_to_scale_is_skipped_not_an_overflow",
+    "human_origin_is_background": "test_an_inter_agent_message_wakes_an_idle_agent_and_is_background",
+    "inter_agent_message_is_model_time": "test_an_inter_agent_message_wakes_an_idle_agent_and_is_background",
+    "node_dwell_unclipped": "test_node_dwell_is_clipped_to_the_transcript_window_of_each_driving_session",
+    "node_epoch_ts_dropped": "test_node_dwell_reads_epoch_second_timestamps_beside_iso_ones",
+    "node_ignores_bindings": "test_overlays_join_when_the_engine_session_id_differs_from_the_harness_id",
+    "non_finite_accepted": "test_non_finite_ledger_numbers_are_skipped_and_the_cursor_still_advances",
+    "overlay_into_partition": "test_partition_totals_are_exact_per_key[sess-a]",
+    "rotation_by_size_only": "test_replacing_the_ledger_with_a_new_inode_of_at_least_the_size_triggers_a_rescan",
+    "same_ts_hook_dropped": "test_parallel_hooks_stamped_alike_each_take_their_duration_out_of_the_interval",
+    "skip_detail_dropped": "test_one_unreadable_session_is_skipped_and_the_rest_are_still_profiled",
+    "spawn_join_on_engine_id": "test_overlays_join_when_the_engine_session_id_differs_from_the_harness_id",
+    "typed_message_is_background": "test_a_message_typed_mid_turn_is_model_time_but_a_task_notification_is_background",
+    "zero_share_tail_not_skipped": "test_more_open_calls_than_interval_milliseconds_then_a_same_stamp_hook_does_not_crash",
+    "no_widening": "test_widening_touches_only_its_keys",
+    "render_drops_share": "test_render_json_per_heavy_component",
+}

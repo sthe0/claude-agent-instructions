@@ -480,19 +480,20 @@ def test_children_is_a_registered_session_command():
 
 def test_state_at_the_previous_version_loads_unlinked(store):
     """A state file written before `parent_link` existed loads with no link and keeps
-    its recursion_depth; its schema version stays the one the file declared."""
+    its recursion_depth. Its schema version reads as the one of the host binds: a load from
+    before them records that migration once, so a second load does not repeat it."""
     _start(store, "m1", recursion_depth=2)
     path = store.path("m1")
     data = json.loads(path.read_text(encoding="utf-8"))
     data.pop("parent_link", None)
-    data["schema_version"] = state_module.SCHEMA_VERSION - 1
+    data["schema_version"] = state_module.HOST_BINDS_SCHEMA - 1
     path.write_text(json.dumps(data), encoding="utf-8")
 
     loaded = store.load("m1")
 
     assert loaded.parent_link is None
     assert loaded.recursion_depth == 2
-    assert loaded.schema_version == state_module.SCHEMA_VERSION - 1
+    assert loaded.schema_version == state_module.HOST_BINDS_SCHEMA
     _start(store, "m2")
     assert store.load("m2").schema_version == state_module.SCHEMA_VERSION
 

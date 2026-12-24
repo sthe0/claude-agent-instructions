@@ -2,7 +2,7 @@
 
 > The harness-run scripts that enforce the non-skippable gates and fire the reminders — the deterministic guardians that make the coordination spine binding rather than advisory.
 
-A hook is a script the Claude Code harness runs on an event (prompt submit, before a tool call, on stop). Because the harness — not the model — executes them, hooks can **deny** a tool call outright, which is what makes a gate non-skippable. The hook scripts live in [scripts/](../../scripts/) as `hook-*.py` and are installed into the active settings by `setup-symlinks.sh` (via `install-reminder-hooks.sh`); the settings surface they attach to is described in [settings-and-permissions.md](settings-and-permissions.md) and under [settings/](../../settings/README.md).
+A hook is a script the harness runs on an event (prompt submit, before a tool call, on stop). Because the harness — not the model — executes them, hooks can **deny** a tool call outright, which is what makes a gate non-skippable. The hook scripts live in [scripts/](../../scripts/) as `hook-*.py` and are installed into the active settings by `setup-symlinks.sh` (via `install-reminder-hooks.sh`); the settings surface they attach to is described in [settings-and-permissions.md](settings-and-permissions.md) and under [settings/](../../settings/README.md).
 
 The hooks fall into two roles:
 

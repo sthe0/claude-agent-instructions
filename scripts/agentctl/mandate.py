@@ -259,6 +259,14 @@ def _under(path: str, directory: str) -> bool:
     return posixpath.normpath(path).startswith(prefix)
 
 
+def priced(amount) -> bool:
+    """Only finite non-negative charges can enter an item or a rolling window."""
+    try:
+        return type(amount) in (int, float) and 0 <= float(amount) < float("inf")
+    except OverflowError:
+        return False
+
+
 def _spend_amounts(
     cost_rows: Iterable[Mapping],
     events: Iterable[Mapping],
@@ -270,7 +278,7 @@ def _spend_amounts(
             continue
         plan_path = row.get("plan_path")
         cost = row.get("cost_usd")
-        if not isinstance(plan_path, str) or isinstance(cost, bool) or not isinstance(cost, (int, float)):
+        if not isinstance(plan_path, str) or not priced(cost):
             continue
         if _under(plan_path, mandate_dir):
             amounts.append((row.get("ts"), float(cost)))
@@ -278,7 +286,7 @@ def _spend_amounts(
         if event.get("event") not in EVENT_COST_KINDS:
             continue
         cost = (event.get("detail") or {}).get("cost_usd")
-        if isinstance(cost, bool) or not isinstance(cost, (int, float)):
+        if not priced(cost):
             continue
         amounts.append((event.get("ts"), float(cost)))
     return amounts
@@ -291,7 +299,7 @@ def item_cost_rows(cost_rows: Iterable[Mapping], item_dir: str) -> "tuple[float,
         if row.get("event") == "refused":
             continue
         plan_path, cost = row.get("plan_path"), row.get("cost_usd")
-        if not isinstance(plan_path, str) or isinstance(cost, bool) or not isinstance(cost, (int, float)):
+        if not isinstance(plan_path, str) or not priced(cost):
             continue
         if _under(plan_path, item_dir):
             total, count = total + float(cost), count + 1
@@ -320,6 +328,17 @@ def compute_spend(
         if moment is None or moment > week_start:
             week += amount
     return SpendWindows(day_usd=day, week_usd=week)
+
+
+def remaining_budgets(mandate: Mandate, spend: SpendWindows, item_usd: float | None = None) -> dict[str, float]:
+    """Unspent amounts before a paid call. Triage has no current item."""
+    remaining = {
+        "daily-budget": mandate.daily_usd - spend.day_usd,
+        "weekly-budget": mandate.weekly_usd - spend.week_usd,
+    }
+    if item_usd is not None:
+        remaining["item-usd-cap"] = mandate.item_usd_cap - item_usd
+    return remaining
 
 
 @dataclass(frozen=True)
@@ -371,6 +390,17 @@ def refusal_notice_due(reasons: Iterable[str], events: Iterable[Mapping], now: d
         ):
             return False
     return True
+
+
+def cycle_activity(cycle_rows: Sequence[Mapping]) -> dict:
+    """Count complete starts in the folded records, independent of notice retries."""
+    refused = 0
+    for row in reversed(cycle_rows):
+        if row.get("status") != "refused":
+            break
+        refused += 1
+    last = next((r.get("ended_at") for r in reversed(cycle_rows) if r.get("taken")), None)
+    return {"consecutive_refusals": refused, "last_item_cycle_end": last}
 
 
 def blocked_since(
@@ -1042,8 +1072,8 @@ def item_norm_toml(*, mandate, issue, title, body, cycle_id, base_sha, bound, wo
         field("method", f"(I1) Change only what the issue requires, only inside the worktree, and leave the change uncommitted: the cycle commits after its own check. A change over {bound} production lines is made under the child's own plan, approved on the parent norm, whose final check is this stage's verify_command."),
         field("procedure", f"1. Read the issue and the code it names. 2. Classify the change; write a plan when it is over {bound} lines. {small_path_text(bound)} 3. Edit and test inside the worktree with targeted pytest. 4. Run the item check once, at the end, with exactly the command line of this stage; after a red, fix and run it once more. 5. Return COMPLETED."),
         field("preconditions", f"(I1) The cycle created the worktree at {base_sha} and stored the suite baseline of cycle {cycle_id}."),
-        field("conditions", f"(I1) Work only inside {worktree}; no commit, no push, no git grant; the mandate's caps bound spend and time."),
-        'invariants = "(I1) Files outside the worktree stay unchanged; the suite shows no regression against the cycle baseline; repo text stays English-only."',
+        field("conditions", f"(I1) The item's history includes the cycle's baseline revision. [probe: git merge-base HEAD {base_sha} => {base_sha}]"),
+        field("invariants", f"(I1) Work only inside {worktree}. No commit, no push, no git grant. The mandate's caps bound spend and time. Files outside the worktree stay unchanged. The suite shows no regression against the cycle baseline. Repo text stays English-only."),
         'capability_required = "(I1) Development in this repository\'s languages and test framework."',
         "",
         "[stage.grants]",

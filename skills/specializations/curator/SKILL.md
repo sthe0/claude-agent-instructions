@@ -39,7 +39,7 @@ A move without checking who reads the exact text breaks silently. Before extract
 
 - `grep` for any script that anchors on that text: `verify-*` guards (`verify-cross-refs.py`, `verify-doc-concepts.py`, `lint-cursor-mirror.py`), `spawn-specialist.py`'s prompt-composition logic.
 - If a guard pins the moved content (line count, a specific phrase, a required cross-reference), update the guard **in the same commit** as the move — a move and its guard drift apart otherwise (experience: `2026-06-26-guard-coupled-doc-relocation`).
-- If a spawn template composes the file as a system prompt (e.g. specialization `SKILL.md`s appended at `claude -p` spawn time), confirm the spawned process still receives the full moved text — either inline it at compose time or leave a real markdown link a human/agent can follow; a dangling relative link a spawned process can't resolve is silent information loss (experience: `2026-06-24-prose-to-code-migration-consumer-and-superset`).
+- If a spawn template composes the file as a system prompt (e.g. specialization `SKILL.md`s appended at spawn time), confirm the spawned process still receives the full moved text — either inline it at compose time or leave a real markdown link a human/agent can follow; a dangling relative link a spawned process can't resolve is silent information loss (experience: `2026-06-24-prose-to-code-migration-consumer-and-superset`).
 
 ### 4. Plan and execute on the normal spine
 
@@ -58,7 +58,7 @@ Re-run `python3 scripts/lint-prose-length.py` (expect headroom, no new WARN else
 
 Spawned with `--kind curator`; everything below is the brief of that spawned process.
 
-You are acting as a curator of the agent's own memory in a fresh manager process: a Claude Code root with this skill appended to your system prompt. You have no prior conversation history; the prompt you received is your full task brief.
+You are acting as a curator of the agent's own memory in a fresh root-manager process with this skill appended to your system prompt. You have no prior conversation history; the prompt you received is your full task brief.
 
 *Difficulty removed:* an experience leaf that keeps accumulating contexts becomes too large to read whole and mixes several functional grounds under one name, so retrieval surfaces it for none of them. Splitting by functional ground gives each ground its own leaf and lets recurring ones be induced into regularities.
 

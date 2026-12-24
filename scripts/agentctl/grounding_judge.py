@@ -411,7 +411,11 @@ def _ask(name, prompt, runner, parse, *, model=None):
     judge_ledger.set_current_judge(name)
     start = time.monotonic()
     try:
-        argv = host_llm.build_launch_argv(HOST_CLAUDE, model or _JUDGE_MODEL, lean=False, structured_output=True)
+        host = host_llm.effective_host(HOST_CLAUDE)
+        complexity = _WHOLE_JUDGE_COMPLEXITY if model == _WHOLE_JUDGE_MODEL else _JUDGE_COMPLEXITY
+        argv = host_llm.build_launch_argv(
+            host, (model or _JUDGE_MODEL) if host == HOST_CLAUDE else model_for(host, complexity),
+            lean=False, structured_output=True)
         result = runner(argv, timeout=_JUDGE_TIMEOUT_S, stdin=prompt)
     except Exception as exc:
         _record_call(name, verdict=False, reason="judge raised (fail-open)",

@@ -28,6 +28,7 @@ import json
 import os
 import re
 import sqlite3
+import threading
 import time
 import urllib.parse
 import uuid
@@ -65,6 +66,18 @@ MERGE_BUSY_MS = 2 ** 31 - 1
 # Rows per merge transaction: a merge into the live record releases the write lock between
 # chunks, so hook writers on the command-path deadline get it, and the WAL stays bounded.
 MERGE_CHUNK_ROWS = 50_000
+# Once the WAL holds this many pages, a COMMIT runs the checkpoint pass inside the transaction.
+# SQLite's default (1000 pages) made that pass the dominant in-transaction cost of a sync on the
+# live record (2026-11-27 diagnosis: isolated 5.5-6.6 s holds, max 18265.184 ms, no committed-row
+# scaling, on the 6.2 GB record with FTS5 and 16 secondary indexes — the fsync of a multi-MiB
+# pass, amplified by the near-full disk). Bounding it to 200 pages kept a pass ~800 KiB but the
+# live reader-blocked shape still paid seconds inside the lock (stage 31 measured 6840.311 ms on
+# an accumulated WAL). PR 12 moves the pass out of the write transaction entirely: the value is 0
+# — the in-COMMIT pass is off on every writable connection (the pragma below still carries this
+# constant, so no connection can fall back to SQLite's default) — and the checkpoint runner in
+# sync.py keeps the WAL bounded between transactions instead (PRAGMA wal_checkpoint(PASSIVE) on
+# its own connection; stage 31 measured the same shape at max 155.902 ms with the pass outside).
+WAL_AUTOCHECKPOINT_PAGES = 0
 
 _clock = time.monotonic
 _sleep = time.sleep
@@ -111,9 +124,40 @@ def _set_busy(conn: sqlite3.Connection, ms: int) -> None:
     conn.execute(f"PRAGMA busy_timeout={int(ms)}")
 
 
+# The write lock this process held longest since reset_lock_hold(): each BEGIN IMMEDIATE is timed
+# from the moment it returns (its busy wait excluded) to its COMMIT or ROLLBACK. Each sync resets
+# it at its start and reports it on its sync.end.
+_hold_clock = time.monotonic
+_hold = {"began": None, "max_ms": 0.0}
+# The time this process's BEGIN IMMEDIATE statements spent waiting for another writer's lock
+# since reset_lock_hold(): each is timed from its request (stamped by _acquire) to its return
+# (the busy wait SQLite spends inside the statement), summed over the window's transactions.
+_wait = {"ms": 0.0, "requested": None}
+
+
+def _acquire(conn: sqlite3.Connection, deadline: _Deadline) -> None:
+    """Begin a write transaction through _begin, stamping first when the lock was requested:
+    _begin books the wait from that stamp to BEGIN IMMEDIATE's return."""
+    _wait["requested"] = _hold_clock()
+    _begin(conn, deadline)
+
+
 def _begin(conn: sqlite3.Connection, deadline: _Deadline) -> None:
     _set_busy(conn, deadline.busy_ms())
     conn.execute("BEGIN IMMEDIATE")
+    _hold["began"] = _hold_clock()
+    _wait["ms"] += (_hold["began"] - _wait["requested"]) * 1000.0
+
+
+def _end_hold() -> None:
+    began, _hold["began"] = _hold["began"], None
+    if began is not None:
+        _hold["max_ms"] = max(_hold["max_ms"], (_hold_clock() - began) * 1000.0)
+
+
+def _commit(conn: sqlite3.Connection) -> None:
+    conn.execute("COMMIT")
+    _end_hold()
 
 
 def _rollback(conn: sqlite3.Connection) -> None:
@@ -121,6 +165,185 @@ def _rollback(conn: sqlite3.Connection) -> None:
         conn.execute("ROLLBACK")
     except sqlite3.Error:
         pass
+    _end_hold()
+
+
+def max_lock_hold_ms() -> float:
+    """The longest write transaction since the last reset_lock_hold(), in milliseconds."""
+    return round(_hold["max_ms"], 3)
+
+
+def queue_wait_ms() -> float:
+    """The time BEGIN IMMEDIATE spent waiting for another writer's lock since the last
+    reset_lock_hold(), in milliseconds, summed over the window's transactions. This is the
+    load-dependent part of a sync's write time: unlike max_lock_hold_ms it depends on the other
+    writers, so no bound judges it; a sync reports it beside the hold on its sync.end."""
+    return round(_wait["ms"], 3)
+
+
+def reset_lock_hold() -> None:
+    """Start a new measuring window: each sync resets it, so its sync.end carries its own longest
+    write transaction and its own queue wait, not an earlier sync's in the same process."""
+    _hold["max_ms"] = 0.0
+    _wait["ms"] = 0.0
+
+
+# --- the checkpoint pass outside the write transaction ---------------------------------
+# PR 12. With WAL_AUTOCHECKPOINT_PAGES = 0 a COMMIT no longer runs the checkpoint pass inside
+# the write transaction, so the WAL grows while a sync writes and while readers keep a pass from
+# completing. The runner below is what bounds it again: PRAGMA wal_checkpoint(PASSIVE) on a
+# connection of its own, never inside another writer's transaction. It runs while sync.run (and
+# the retry) hold the write lock's busy periods, so the accumulated backlog is copied to the main
+# file within the runner's period after a sync's own writes end, not left to a connection close.
+
+# The runner's period, in seconds: one PASSIVE pass at least this often while a sync is running.
+# PR 13 paces the runner (stage 35 measured the candidates on a live-shape copy, WAL ~5000
+# pages): at 1 s the runner's PASSIVE passes and the sync's COMMIT fsyncs serialized on the
+# disk — median night hold 6387 ms, tails to 78 s — because a pass shares the disk's I/O
+# bandwidth with every COMMIT's fsync even though it never takes the write lock (the lock-level
+# claim of PR 12 holds; the coupling it missed is disk-level). At 10 s a sync's writes end
+# between passes, so no pass runs multi-second I/O while a sync writes: measured max hold
+# 29.208 ms against the 1 s control's 7396.959 ms on the same shape.
+CHECKPOINT_PERIOD_S = 10.0
+# The runner's connection busy timeout and stop()'s join budget, in seconds. A pass waits on
+# no writer (PASSIVE returns immediately when the write lock is held), so the busy timeout only
+# guards the connect on a busy record.
+CHECKPOINT_BUSY_S = 5.0
+CHECKPOINT_JOIN_S = 10.0
+
+
+class CheckpointRunner(threading.Thread):
+    """A daemon thread that runs PRAGMA wal_checkpoint(PASSIVE) on its own connection every
+    CHECKPOINT_PERIOD_S while a sync runs, plus one final pass when stop() wakes it: a sync
+    that finished faster than the period still checkpointed, so the backlog a sync's writes
+    leave in the WAL is copied into the record within the period, never left to a connection
+    close (only the sync.end row, written after stop() returns, rides in the WAL to the next
+    sync's runner — one row's pages, so the WAL stays bounded). PASSIVE never blocks writers —
+    it copies what it can without the write lock and returns — so a pass cannot add to
+    max_lock_hold_ms at the lock level; what it can still do, before the PR 13 pacing, is
+    serialize on the disk with a concurrently writing sync (a pass's page I/O and the sync's
+    COMMIT fsyncs share the disk's bandwidth — the disk-I/O coupling the pacing removes:
+    while a sync writes, passes stay at most one per CHECKPOINT_PERIOD_S apart, so no pass
+    runs its multi-second I/O inside a sync's write phase).
+
+    The connection's whole lifecycle (create, use, close) stays inside run()'s thread: a
+    connection created in another thread raises ProgrammingError on every execute, and on
+    close() too (the sqlite3 check_same_thread default), so stop() only signals and joins,
+    and the thread closes its own connection in its finally.
+
+    `active` is decided once, at construction, from the store's own configuration: the
+    runner runs only while the in-COMMIT pass is off (WAL_AUTOCHECKPOINT_PAGES == 0). The
+    load-shape test's control configuration — wal_autocheckpoint=200, the in-COMMIT pass
+    left in place, the production shape PR 12 replaced — constructs a runner that does
+    nothing: no thread, no connection, zero passes, so the runner never turns the control
+    into something it is not.
+
+    A failing pass is counted (errors) and stops the thread: while the in-COMMIT pass is off
+    the runner is the only checkpoint mechanism a sync has, so a checkpoint that cannot run
+    must surface as a pass count that stops growing, not spin silently against a broken
+    record.
+    """
+
+    def __init__(self):
+        super().__init__(daemon=True)
+        self.active = WAL_AUTOCHECKPOINT_PAGES == 0
+        self._passes = 0
+        self._errors = 0
+        self._stop_event = threading.Event()
+        self._launch_count = 0  # not `_started`: that name collides with threading.Thread's own
+        self._conn: "sqlite3.Connection | None" = None
+
+    @property
+    def passes(self) -> int:
+        """The passes made so far (written by the runner thread, read after stop() joins it)."""
+        return self._passes
+
+    @property
+    def errors(self) -> int:
+        return self._errors
+
+    def start_if_active(self) -> None:
+        if self.active:
+            self.start()
+            self._launch_count += 1
+
+    def _one_pass(self) -> bool:
+        """One PASSIVE pass on the runner's own connection. Returns True when the thread must
+        stop: the stop signal (after the pass — a stop always yields at least one pass on a
+        healthy record, which is what makes the runner observable without wall-clock waiting),
+        or an error (never spin against a broken record)."""
+        try:
+            self._conn.execute("PRAGMA wal_checkpoint(PASSIVE)").fetchall()
+            self._passes += 1
+        except Exception:
+            self._errors += 1
+            return True
+        return self._stop_event.is_set()
+
+    def run(self) -> None:
+        try:
+            # mode=rw: the runner never creates the record (a checkpoint pass on a record
+            # that does not exist yet has nothing to do; connect() with a plain path would
+            # create an empty one, which _open's own guard forbids). A connect that cannot
+            # open the record is the first failing pass: counted, not raised through the
+            # threading module's stderr hook.
+            try:
+                self._conn = sqlite3.connect(
+                    "file:" + urllib.parse.quote(str(config_root.telemetry_db())) + "?mode=rw", uri=True,
+                    timeout=CHECKPOINT_BUSY_S, isolation_level=None)
+            except Exception:
+                self._errors += 1
+                return
+            while not self._one_pass():
+                self._stop_event.wait(CHECKPOINT_PERIOD_S)
+        finally:
+            conn, self._conn = self._conn, None
+            if conn is not None:
+                try:
+                    conn.close()
+                except sqlite3.Error:
+                    pass
+
+    def stop(self) -> int:
+        """Wake the runner for one final pass, wait for it, return the pass count. Never
+        raises: a runner that never started (inactive) returns the count it has."""
+        if not self._launch_count:
+            return self._passes
+        self._stop_event.set()
+        self.join(timeout=CHECKPOINT_JOIN_S)
+        return self._passes
+
+
+def truncate_wal(timeout_s: "float | None" = None) -> bool:
+    """One wal_checkpoint(TRUNCATE) pass on its own short-lived connection: copy the
+    accumulated WAL frames into the record and truncate the file back to zero.
+
+    This is the pass that actually bounds a long single-process bulk writer such as the
+    import: a PASSIVE pass copies nothing when it lands inside the writer's own open
+    write transaction — the import's batch duty cycle leaves no quiet window, so in the
+    stage-17 slice smoke every PASSIVE pass returned ckpt=0 and the WAL grew to disk-full
+    — and copies but cannot reset while a reader holds an open transaction. TRUNCATE runs
+    between the writer's own transactions (the importer paces it on its batch commits),
+    waits out an open reader up to the busy timeout, and truncates the file instead of
+    leaving a ratcheting high-water mark. Returns False when the pass could not finish
+    (busy readers past the timeout, missing record); never raises."""
+    if timeout_s is None:
+        timeout_s = CHECKPOINT_BUSY_S
+    record = config_root.telemetry_db()
+    if not record.exists():
+        return False
+
+    def run():
+        conn = sqlite3.connect(
+            "file:" + urllib.parse.quote(str(record)) + "?mode=rw", uri=True,
+            timeout=timeout_s, isolation_level=None)
+        try:
+            row = conn.execute("PRAGMA wal_checkpoint(TRUNCATE)").fetchone()
+            return row[0] == 0
+        finally:
+            conn.close()
+
+    return _guarded(run, lambda: False, lambda: False)
 
 
 # --- record creation, origin, migrations -------------------------------------------
@@ -197,7 +420,7 @@ def _bootstrap(conn: sqlite3.Connection, record: Path, deadline: _Deadline) -> N
         conn.execute("SELECT 1 FROM meta WHERE key = ?", (key,)).fetchone() for key in ("origin", "fts5"))
     if not pending and settled:
         return
-    _begin(conn, deadline)
+    _acquire(conn, deadline)
     try:
         conn.execute("CREATE TABLE IF NOT EXISTS schema_migrations "
                      "(number INTEGER PRIMARY KEY, name TEXT NOT NULL, applied_at TEXT NOT NULL)")
@@ -222,7 +445,7 @@ def _bootstrap(conn: sqlite3.Connection, record: Path, deadline: _Deadline) -> N
             if has_fts5:
                 _create_artifacts_index(conn)
             conn.execute("INSERT INTO meta (key, value) VALUES ('fts5', ?)", ("1" if has_fts5 else "0",))
-        conn.execute("COMMIT")
+        _commit(conn)
     except BaseException:
         _rollback(conn)
         raise
@@ -250,6 +473,7 @@ def _connect_writable(record: Path, deadline: _Deadline) -> sqlite3.Connection:
     try:
         _set_busy(conn, deadline.busy_ms())
         conn.execute("PRAGMA journal_mode=WAL")
+        conn.execute(f"PRAGMA wal_autocheckpoint={WAL_AUTOCHECKPOINT_PAGES}")
         conn.execute("PRAGMA synchronous=NORMAL")
         _bootstrap(conn, record, deadline)
     except BaseException:
@@ -368,11 +592,11 @@ def insert_rows(table: str, rows, deadline_s: "float | None" = None) -> dict:
         try:
             columns = _table_columns(conn, table)
             prepared = [_prepare_row(table, row, columns) for row in rows]
-            _begin(conn, deadline)
+            _acquire(conn, deadline)
             try:
                 for row in prepared:
                     _insert_prepared(conn, table, row)
-                conn.execute("COMMIT")
+                _commit(conn)
             except BaseException:
                 _rollback(conn)
                 raise
@@ -452,7 +676,7 @@ def insert_rows_with_offset(rows, offset: dict, deadline_s: "float | None" = Non
             prepared = []
             for table, row in rows:
                 prepared.append((table, _prepare_row(table, row, _table_columns(conn, table))))
-            _begin(conn, deadline)
+            _acquire(conn, deadline)
             try:
                 _write_read_offset(conn, offset)
                 for table, row in prepared:
@@ -464,7 +688,7 @@ def insert_rows_with_offset(rows, offset: dict, deadline_s: "float | None" = Non
                     _table_columns(conn, table)
                     conn.execute(f'UPDATE "{table}" SET "{column}" = ? WHERE "{key_column}" = ? AND "{column}" IS NULL',
                                  (value, key))
-                conn.execute("COMMIT")
+                _commit(conn)
             except BaseException:
                 _rollback(conn)
                 raise
@@ -494,10 +718,10 @@ def record_read_attempt(source: str, generation: str, consumer: str, read_size: 
     def run():
         conn = _open(deadline)
         try:
-            _begin(conn, deadline)
+            _acquire(conn, deadline)
             try:
                 conn.execute(_READ_ATTEMPT_UPSERT, (source, generation, consumer, _EMPTY_SHA256, read_size, read_outcome))
-                conn.execute("COMMIT")
+                _commit(conn)
             except BaseException:
                 _rollback(conn)
                 raise
@@ -520,10 +744,10 @@ def transact(work, deadline_s: "float | None" = None) -> dict:
     def run():
         conn = _open(deadline)
         try:
-            _begin(conn, deadline)
+            _acquire(conn, deadline)
             try:
                 outcome["value"] = work(conn)
-                conn.execute("COMMIT")
+                _commit(conn)
             except BaseException:
                 _rollback(conn)
                 raise
@@ -991,7 +1215,7 @@ def _apply_prefix(conn, spool, generation, new_offset, lines, origin, deadline) 
             torn += 1
         else:
             events.append(event)
-    _begin(conn, deadline)
+    _acquire(conn, deadline)
     try:
         inserted = superseded = 0
         for event in events:
@@ -1001,7 +1225,7 @@ def _apply_prefix(conn, spool, generation, new_offset, lines, origin, deadline) 
         if torn:
             add_loss(conn, spool, "torn_event", torn)
         _upsert_offset(conn, spool, generation, new_offset)
-        conn.execute("COMMIT")
+        _commit(conn)
     except BaseException:
         _rollback(conn)
         raise

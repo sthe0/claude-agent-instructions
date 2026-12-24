@@ -58,7 +58,7 @@ running when another run still holds it. It exits 0 on every path except invalid
 ``--on-pressure`` is a third mode: a reaper that names filesystem paths in its optional
 ``pressure_paths(ctx)`` is due when the lowest free percentage among them is strictly below
 the config.md row ``reaper-pressure-free-percent`` and its cooldown
-(``PRESSURE_COOLDOWN_MIN``, stamp ``<NAME>.pressure.stamp``) has elapsed. Only the due
+(from completion, longer after empty passes, stamp ``<NAME>.pressure.stamp``) has elapsed. Only the due
 reapers can remove; every other reaper still scans and vetoes, so the pass removes nothing a
 forced pass would keep. It never writes the throttle stamp, runs under a no-wait lock on
 ``<stamp dir>/pressure.lock`` and appends one line per pass to ``<config root>/reaper/pressure.jsonl``.
@@ -66,6 +66,11 @@ A missing or invalid row disarms it. It exits 0 on every path except invalid arg
 with ``--dry-run`` (which prints a status line per reaper and takes no lock), a runner error.
 Each pressure row also carries ``threshold_source`` (``config`` or ``flag``) and the pass's
 provenance (``trigger``, and ``invocation_id`` under a reaper unit).
+A reaper module that sets ``LAST_RESORT = True`` is a last resort in a pressure pass: the other
+due reapers run first, free space is then read again, and the last resort runs only if it is
+still below the threshold. A skipped last resort gets no cooldown stamp, and the row gains
+``last_resort_skipped`` and ``free_after``. A dry run removes nothing, so it cannot read again: it
+prints ``order:`` lines with the last resort marked conditional. A scheduled pass ignores the flag.
 
 Explicit-invocation controls, reachable only from a command line a person types, never from a hook,
 unit or config file: ``--pressure-threshold PCT`` (with ``--on-pressure``: replaces the config row for
@@ -93,7 +98,7 @@ from typing import Callable, Iterator, Sequence, TextIO
 
 from agentctl import config as agentctl_config
 from lib import config_root
-from reaper import liveness, opt_in, registry
+from reaper import liveness, opt_in, registry, watch
 from reaper.contract import KEEP, REMOVE, ReapContext, RemovalRefused, Verdict, session_sources_problem
 from session_scope import registry as scope_registry
 
@@ -104,6 +109,9 @@ PRESSURE_THRESHOLD_KEY = "reaper-pressure-free-percent"
 # Minimum minutes between two pressured passes of one reaper; the hook fires at every turn end,
 # and a pass that frees nothing must not repeat that often.
 PRESSURE_COOLDOWN_MIN = 10.0
+PRESSURE_DELAYS_MIN = (PRESSURE_COOLDOWN_MIN, 30.0, 60.0, 120.0)
+PRESSURE_DROP_POINTS = 1.0
+PRESSURE_CRITICAL_PERCENT = 2.0
 # The SessionStart payload is a few hundred bytes; a longer one, or one that does not arrive in time, is no payload.
 SESSION_PAYLOAD_MAX_BYTES = 65536
 SESSION_PAYLOAD_WAIT_S = 2.0
@@ -405,9 +413,39 @@ class PressureReading:
     name: str
     free: float
     status: str  # "due" | "ok" | "cooldown"
+    empty_passes: int = 0
 
     def line(self, threshold: float) -> str:
         return f"{self.name} free {self.free:.1f}% threshold {threshold:.1f}% -> {self.status}"
+
+
+def _empty_passes(stamps: Path, name: str, previous: float | None, free: float) -> int:
+    """Keep numeric stamps readable by older runners. Trust only a matching backoff record."""
+    if previous is None or free <= PRESSURE_CRITICAL_PERCENT:
+        return 0
+    try:
+        path = _stamp_path(stamps, f"{name}.pressure").with_suffix(".json")
+        state = json.loads(path.read_text(encoding="utf-8"))
+        count = state["empty_passes"]
+        if (state["finished"] == previous and type(count) is int and 0 < count < len(PRESSURE_DELAYS_MIN)
+                and 0 <= state["free"] <= 100 and state["free"] - free < PRESSURE_DROP_POINTS):
+            return count
+    except (OSError, KeyError, TypeError, ValueError):
+        pass
+    return 0
+
+
+def _finish_pressure(stamps: Path, reading: PressureReading, finished: float, empty: bool) -> None:
+    name = f"{reading.name}.pressure"
+    _write_stamp(stamps, name, finished)
+    if empty:
+        count = min(reading.empty_passes + 1, len(PRESSURE_DELAYS_MIN) - 1)
+        path = _stamp_path(stamps, name).with_suffix(".json")
+        state = {"finished": finished, "free": reading.free, "empty_passes": count}
+        try:
+            path.write_text(json.dumps(state), encoding="utf-8")
+        except OSError:
+            pass  # The numeric stamp alone still enforces the minimum delay.
 
 
 def pressure_readings(
@@ -435,13 +473,16 @@ def pressure_readings(
         if not frees or any(free is None for free in frees):
             continue
         free = min(frees)
+        empty_passes = 0
         if free >= threshold:
             status = "ok"
         else:
             prev = _read_stamp(stamps, f"{reaper.name}.pressure")
-            elapsed = ignore_cooldown or prev is None or (ctx.now - prev) >= PRESSURE_COOLDOWN_MIN * 60.0
+            empty_passes = _empty_passes(stamps, reaper.name, prev, free)
+            delay = PRESSURE_DELAYS_MIN[empty_passes] * 60.0
+            elapsed = ignore_cooldown or prev is None or (ctx.now - prev) >= delay
             status = "due" if elapsed else "cooldown"
-        readings.append(PressureReading(reaper.name, free, status))
+        readings.append(PressureReading(reaper.name, free, status, empty_passes))
     return readings
 
 
@@ -460,6 +501,8 @@ def execute_pass(
     pressured: "frozenset[str] | None" = None,
     kept_dir: "Path | None" = None,
     observe: "dict[str, int] | None" = None,
+    routine_free: "dict[str, float] | None" = None,
+    timings: "dict[str, dict[str, float]] | None" = None,
 ) -> int:
     """Run one pass over ``reapers`` (every discovered reaper). See the module docstring.
 
@@ -498,14 +541,37 @@ def execute_pass(
         cancelled.append(f"{len(skipped_modules)} reaper module(s) skipped at discovery")
     scanned: "dict[str, list[Verdict]]" = {}
     failed_scans: "set[str]" = set()
-    for reaper in reapers:
+
+    def needs_proposals(r: registry.Reaper) -> bool:
+        return not dry_run and r.name not in due and getattr(r.module, "WANTS_VETO_PATHS", False) is True
+
+    # A veto-only scan can keep unrelated trees cheaply. All scans still run
+    # before removal. Preserve the discovery order for arbitration below.
+    for reaper in sorted(reapers, key=needs_proposals):
+        started = time.monotonic()
         try:
-            scanned[reaper.name] = _normalize(reaper.module.scan(dataclasses.replace(ctx, due=reaper.name in due)))
+            veto_paths = None
+            if needs_proposals(reaper):
+                veto_paths = tuple(os.path.realpath(v.path) for name, items in scanned.items()
+                                   if name in due for v in items if v.action == REMOVE)
+            free = (routine_free or {}).get(reaper.name)
+            scan_ctx = dataclasses.replace(
+                ctx, due=reaper.name in due,
+                automatic_pressure_scan=free is not None,
+                routine_pressure_free_percent=free if free is not None and free > PRESSURE_CRITICAL_PERCENT else None,
+                scheduled_scan=not manual,
+                veto_paths=veto_paths,
+            )
+            scanned[reaper.name] = _normalize(reaper.module.scan(scan_ctx))
         except Exception as exc:
             scanned[reaper.name] = []
             failed_scans.add(reaper.name)
             cancelled.append(f"scan of {reaper.name} failed")
             print(f"reaper {reaper.name}: scan failed: {type(exc).__name__}: {exc}", file=err)
+        finally:
+            if timings is not None:
+                row = timings.setdefault(reaper.name, {"scan_s": 0.0, "remove_s": 0.0})
+                row["scan_s"] += time.monotonic() - started
 
     if observe is not None:
         observe["reapers_run"] += len(reapers) - len(failed_scans)
@@ -546,16 +612,17 @@ def execute_pass(
     refused_paths: "dict[str, str]" = {}
     removed_paths: "set[str]" = set()
     for real, entries in joined.items():
-        if blocker(real) is not None:
-            continue
+        # A KEEP-only pass can contain tens of thousands of paths. Compare
+        # against all keepers only when a due reaper proposes a removal.
         executor = next(
             ((r, v) for r, v in entries if v.action == REMOVE and r.name in due and only in (None, r.name)),
             None,
         )
-        if executor is None:
+        if executor is None or blocker(real) is not None:
             continue
         reaper, verdict = executor
         logged = False
+        started = time.monotonic()
         try:
             _append_removal_log(log_path, now, reaper, verdict, provenance)
             logged = True
@@ -575,6 +642,9 @@ def execute_pass(
                 )
             print(f"reaper {reaper.name}: FAILED to remove {verdict.path}: {type(exc).__name__}: {exc}", file=err)
             continue
+        finally:
+            if timings is not None:
+                timings[reaper.name]["remove_s"] += time.monotonic() - started
         _append_outcome_log(log_path, now, reaper, verdict, provenance, OUTCOME_REMOVED, verdict.reason, err)
         removed += 1
         removed_paths.add(verdict.path)
@@ -607,6 +677,12 @@ def execute_pass(
     return removed
 
 
+def _last_resort(reaper: "registry.Reaper") -> bool:
+    """A reaper whose module sets ``LAST_RESORT = True`` (exactly True) runs in a pressure pass
+    only after the others, and only while free space is still short."""
+    return getattr(reaper.module, "LAST_RESORT", False) is True
+
+
 def execute_pressure(
     reapers: "list[registry.Reaper]",
     ctx: ReapContext,
@@ -623,6 +699,7 @@ def execute_pressure(
     threshold_source: str = "config",
     only: "str | None" = None,
     force: bool = False,
+    clock: Callable[[], float] = time.time,
 ) -> None:
     """One ``--on-pressure`` pass: read the free space of each reaper that names pressure paths,
     run the due ones through ``execute_pass`` and start their cooldown.
@@ -638,25 +715,82 @@ def execute_pressure(
     for reading in readings:
         if ctx.dry_run or reading.status != "ok":
             print(reading.line(threshold), file=out if ctx.dry_run else err)
+    parent = pressure_log.parent
+    routine = (not ctx.dry_run and not force and only is None and threshold_source == "config"
+               and all("cli" not in sources.values() for sources in ctx.param_sources.values()))
+    if routine and readings:
+        try:
+            watch.check(ctx.now, min(r.free for r in readings), threshold,
+                        state_path=parent / "disk-watch.json", pressure_log=pressure_log,
+                        removal_log=log_path, report_dir=parent / "disk-usage",
+                        opt_in_path=parent / "opt-in.toml",
+                        deliver=watch.deliver_now(pressure_log))
+        except Exception as exc:
+            watch.note_failure(parent / "disk-watch.json", exc)
+            print(f"reaper: disk watch failed: {type(exc).__name__}: {exc}", file=err)
     due = frozenset(r.name for r in readings if r.status == "due" and only in (None, r.name))
     if not due:
         return
-    removed = execute_pass(
-        reapers, ctx,
-        dry_run=ctx.dry_run, force_run=False, only=None,
-        stamps=stamps, log_path=log_path, out=out, err=err,
-        skipped_modules=skipped_modules, pressured=due, kept_dir=kept_dir, observe=observe,
-    )
+    last = frozenset(r.name for r in reapers if r.name in due and _last_resort(r))
+    first = due - last
+    if observe is None:
+        observe = {"reapers_run": 0, "errors": 0}
+    errors_before = observe["errors"]
+    current_free = {r.name: r.free for r in readings}
+    timings: "dict[str, dict[str, float]]" = {}
+
+    def run(pressured: "frozenset[str]") -> int:
+        return execute_pass(
+            reapers, ctx,
+            dry_run=ctx.dry_run, force_run=False, only=None,
+            stamps=stamps, log_path=log_path, out=out, err=err,
+            skipped_modules=skipped_modules, pressured=pressured, kept_dir=kept_dir, observe=observe,
+            routine_free={name: current_free[name] for name in pressured} if routine else None,
+            timings=timings,
+        )
+
     if ctx.dry_run:
+        if last:
+            for name in sorted(first):
+                print(f"order: {name}", file=out)
+            for name in sorted(last):
+                print(f"order: {name} (last resort: only if free space is still below {threshold:.1f}% after the others)", file=out)
+        run(due)
         return
+    removed = run(first) if first else 0
+    skipped: "frozenset[str]" = frozenset()
+    free_after: "dict[str, float | None]" = {}
+    if last:
+        run_last = last
+        if first:
+            after = {
+                r.name: r for r in pressure_readings(
+                    [r for r in reapers if r.name in last], ctx, threshold, stamps, free_percent, ignore_cooldown=True,
+                )
+            }
+            free_after = {name: round(after[name].free, 2) if name in after else None for name in sorted(last)}
+            current_free.update({name: reading.free for name, reading in after.items()})
+            run_last = frozenset(name for name in last if name in after and after[name].status == "due")
+            skipped = last - run_last
+            for name in sorted(skipped):
+                print(f"{name} last resort skipped: free {free_after[name]}% after the others", file=err)
+        if run_last:
+            removed += run(run_last)
+    finished = clock()
+    empty = removed == 0 and observe["errors"] == errors_before
+    by_name = {r.name: r for r in readings}
     if not force:
-        for name in due:
-            _write_stamp(stamps, f"{name}.pressure", ctx.now)
+        for name in due - skipped:
+            _finish_pressure(stamps, by_name[name], finished, empty)
     record = {
         "ts": _iso(ctx.now), "threshold": threshold, "threshold_source": threshold_source,
         "free": {r.name: round(r.free, 2) for r in readings}, "due": sorted(due), "removed": removed,
+        "timings": {name: {key: round(value, 6) for key, value in row.items()} for name, row in timings.items()},
         **_provenance(pressured=True, manual=False),
     }
+    if last:
+        record["last_resort_skipped"] = sorted(skipped)
+        record["free_after"] = free_after
     try:
         pressure_log.parent.mkdir(parents=True, exist_ok=True)
         with pressure_log.open("a", encoding="utf-8") as handle:

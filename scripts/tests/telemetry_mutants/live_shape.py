@@ -1,8 +1,9 @@
 """Mutants of the record's fit to live source shapes: time readers and empty imported times, the
 one act-key function, the session a report run is charged to, judge usage in the ledger and its
 coverage check, the import from a frozen source snapshot (lib/telemetry/snapshot.py), and the
-command row of a verb interrupted after its state save, check-events' named known losses, and
-check-reconcile's comparison of a scratch import with the live record.
+command row of a verb interrupted after its state save, check-events' named known losses and the
+step acts a live drive row already covers, and check-reconcile's comparison of a scratch import
+with the live record.
 
 Each mutant is `{name, file, anchor, replacement, tests}`: `anchor` occurs exactly once in
 `file` (a path under the repo root), `replacement` keeps the module importable, `tests` are
@@ -55,8 +56,8 @@ MUTANTS = [
      "replacement": "    env_session = None\n",
      "tests": [_T + "test_report_usage_follows_session_env"]},
     {"name": "emit_usage_ignores_task_session", "file": _REPORT,
-     "anchor": "            return task_opener_session(conn, task_id) or REPORT_SOURCE\n",
-     "replacement": "            return REPORT_SOURCE\n",
+     "anchor": "            opener = task_opener_session(conn, task_id)\n",
+     "replacement": "            opener = None\n",
      "tests": [_T + "test_report_usage_reaches_task_session_without_session_env"]},
     {"name": "judge_call_usage_not_recorded", "file": _LEDGER, "anchor": "        usage=counts,\n",
      "replacement": "        usage=None,\n",
@@ -144,7 +145,7 @@ MUTANTS = [
      "tests": [_T + "test_import_only_pre_emitter_bound_by_pr1_landing"]},
     # code-review fixes: judge usage, check-events, snapshot import
     {"name": "grounding_judge_usage_unstructured", "file": "scripts/agentctl/grounding_judge.py",
-     "anchor": "_JUDGE_MODEL, lean=False, structured_output=True)", "replacement": "_JUDGE_MODEL, lean=False)",
+     "anchor": "            lean=False, structured_output=True)", "replacement": "            lean=False)",
      "tests": [_T + "test_grounding_judge_usage_recorded_with_structured_output"]},
     {"name": "check_events_passes_zero_live", "file": _REPORT,
      "anchor": "        if start is not None and ms is not None and ms < start - slack:\n",
@@ -175,6 +176,14 @@ MUTANTS = [
     {"name": "pre_fix_cause_deferred_sync_not_retried_within_bound", "file": _SYNC,
      "anchor": "BUDGET_S = LATENCY_S - COMMIT_MARGIN_S\n", "replacement": "BUDGET_S = 120.0\n",
      "tests": [_T + "test_deferred_sync_retried_within_latency_bound"]},
+    {"name": "pre_fix_cause_sync_commit_waits_foreign_retries", "file": _SYNC,
+     "anchor": "        results = _replay_all(stems, deadline, commit_replayed)\n",
+     "replacement": ("        results = _replay_all(stems, deadline, lambda stem, result: None)\n"
+                     "        for stem in stems:\n"
+                     "            if results[stem][\"ok\"]:\n"
+                     "                commit_replayed(stem, results[stem])\n"),
+     "tests": ["scripts/tests/test_telemetry_recorder_cost.py::"
+               "test_replayed_spool_commits_before_retries_of_a_deferred_one_end"]},
     # the command row of a verb interrupted after its state save
     {"name": "command_row_lost_on_interrupt", "file": _CLI,
      "anchor": '            recorder.record_cut_short(recording, store, "interrupted",',
@@ -212,6 +221,15 @@ MUTANTS = [
     {"name": "known_loss_entry_excuses_many", "file": _REPORT,
      "anchor": "            unused.remove(loss)\n", "replacement": "            pass\n",
      "tests": [_T + "test_known_loss_entry_excuses_one_act"]},
+    # check-events: a live command row covers the step acts of its window
+    {"name": "engine_acts_counting_drive_steps", "file": _REPORT,
+     "anchor": "            covered.append(act)\n",
+     "replacement": "            missing.append(act)\n",
+     "tests": [_T + "test_check_events_skips_acts_covered_by_a_drive_row"]},
+    {"name": "covering_windows_drive_only", "file": _REPORT,
+     "anchor": "    covering_keys = agentctl_command_keys() if covering_keys is None else covering_keys\n",
+     "replacement": "    covering_keys = frozenset({live.act_key(\"drive\")})\n",
+     "tests": [_T + "test_check_events_covers_an_act_inside_a_containing_command_row"]},
     # check-reconcile: a scratch import of a snapshot against the live record
     {"name": "check_reconcile_passes_missing_row", "file": _RECONCILE,
      "anchor": "    failed = unchecked or any(kind.missing for kind in kinds.values())\n",
@@ -258,4 +276,16 @@ MUTANTS = [
      "replacement": "    if False:\n",
      "tests": [_T + "test_check_reconcile_refuses_scratch_that_is_the_live_file",
                _T + "test_check_reconcile_refuses_scratch_that_is_a_copy_of_the_live_record"]},
+    {"name": "check_reconcile_fails_retention_pruned_rows", "file": _RECONCILE,
+     "anchor": "            kind.count(\"held_by_live_row\")\n        elif records.pruned_retention(scratch_id):\n",
+     "replacement": "            kind.count(\"held_by_live_row\")\n        elif False:\n",
+     "tests": [_T + "test_check_reconcile_counts_retention_pruned_rows"]},
+    {"name": "check_reconcile_excuses_row_after_horizon", "file": _RECONCILE,
+     "anchor": "        return moment < horizon\n",
+     "replacement": "        return True\n",
+     "tests": [_T + "test_check_reconcile_still_fails_missing_row_after_horizon"]},
+    {"name": "check_reconcile_kind_lookup_dropped", "file": _RECONCILE,
+     "anchor": "            importer.cutoff_for(row[1], self.kind_days, self.retention_days, self.retention_now))\n",
+     "replacement": "            importer.cutoff_for(row[1], {}, self.retention_days, self.retention_now))\n",
+     "tests": [_T + "test_check_reconcile_counts_retention_pruned_rows"]},
 ]

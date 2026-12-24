@@ -98,7 +98,7 @@ def _present_essence(store, sid, tmp_path, text=None, name="essence.md"):
     p.write_text(text, encoding="utf-8")
     return cli.cmd_present_plan(
         ns(session=sid, kind=PLAN_PRESENTATION_KIND_ESSENCE,
-           rendering_file=str(p), emit_skeleton=False),
+           rendering_file=str(p), emit_skeleton=False, blocks="verbatim"),
         store=store,
     )
 
@@ -184,7 +184,7 @@ def test_no_premise_bag_unchanged(store, tmp_path, monkeypatch):
     p.write_text(_essence_text(), encoding="utf-8")
     d = cli.cmd_present_plan(
         ns(session=sid, kind=PLAN_PRESENTATION_KIND_ESSENCE,
-           rendering_file=str(p), emit_skeleton=False),
+           rendering_file=str(p), emit_skeleton=False, blocks="verbatim"),
         store=store,
     )
     assert d.ok is True, d.detail

@@ -675,6 +675,16 @@ delivery_marker = ""
 delivery_note = ""
 
 [[rule]]
+id = "linked-child-asked-by-driving-conversation"
+tier = 0
+locator_heading = "### On task resolution (record experience)"
+locator_phrase = "A linked child is asked by the conversation that drives it"
+kernel_reason = "NOT-NOTICING"
+delivery_kind = ""
+delivery_marker = ""
+delivery_note = ""
+
+[[rule]]
 id = "bare-gratitude-not-confirmation"
 tier = 0
 locator_heading = "### On task resolution (record experience)"

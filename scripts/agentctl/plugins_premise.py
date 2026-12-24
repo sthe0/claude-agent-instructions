@@ -144,7 +144,7 @@ def _plan_content_digest(doc: "plan.PlanDoc") -> str:
     return plan.plan_content_digest(doc)
 
 
-def coverage_block(state, bag, *, doc=None) -> str | None:
+def coverage_block(state, bag, *, doc=None, locale: str = "en") -> str | None:
     """The scope-coverage block the presented essence must carry — the plan's stage
     count, what it does with each element of the order, and every LIVE risk
     acceptance discharging a `revise` concern — or None when no plan is submitted
@@ -167,7 +167,8 @@ def coverage_block(state, bag, *, doc=None) -> str | None:
         for ra in getattr(state, "risk_acceptances", [])
         if not gates._risk_acceptance_stale(ra, doc)
     ]
-    return premise.render_coverage_block(elements, len(doc.stages), accepted_risks=accepted_risks)
+    return premise.render_coverage_block(elements, len(doc.stages), accepted_risks=accepted_risks,
+                                         locale=locale)
 
 
 def coverage_block_missing_lines(block: str, rendering_text: str) -> list[str]:
@@ -266,10 +267,23 @@ def premise_blockers(state, bag, *, include_essence_coverage: bool = True) -> li
         # cut (or covered, or raised) AFTER the essence was presented leaves the
         # receipt's plan_sha256 valid, because the order bag is not plan bytes.
         if receipt is not None and receipt.plan_path == plan_path:
-            missing = coverage_block_missing_lines(
-                coverage_block(state, bag, doc=doc), receipt.rendering_text)
-            if missing:
-                blockers.append(_essence_coverage_blocker(missing))
+            # A pointer-form receipt (manifests bound) is checked against its
+            # bindings — each manifest re-hashed on disk, its pointer line in
+            # the essence, the coverage manifest regenerated NOW in the receipt's
+            # recorded locale — all fail-closed in presentation_manifests. A
+            # verbatim-form (or legacy: no manifest data, no recorded locale)
+            # receipt keeps TODAY's line-containment check, byte-identical: the
+            # dispatch is on the receipt's own shape, never on an engine version.
+            if getattr(receipt, "manifests", None):
+                from . import presentation_manifests
+
+                blockers += presentation_manifests.approve_manifest_blockers(
+                    state, bag, doc, receipt)
+            else:
+                missing = coverage_block_missing_lines(
+                    coverage_block(state, bag, doc=doc), receipt.rendering_text)
+                if missing:
+                    blockers.append(_essence_coverage_blocker(missing))
 
     return blockers
 

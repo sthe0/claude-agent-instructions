@@ -12,18 +12,18 @@ import subprocess
 from argparse import Namespace
 from copy import deepcopy
 from dataclasses import fields as dc_fields
-from dataclasses import is_dataclass
+from dataclasses import is_dataclass, replace
 from pathlib import Path
 from types import SimpleNamespace
 
 import pytest
 
-from agentctl import cli, gates
+from agentctl import cli, gates, log_paths
 from agentctl.dispatch import RunResult
 from agentctl.plan import PlanError, load_plan
 from agentctl.stage_norm import StageNorm
 from agentctl.state import (
-    SCHEMA_VERSION, Actor, Criterion, LandedSpec, Means, Node, Principle, SessionState,
+    HOST_BINDS_SCHEMA, SCHEMA_VERSION, Actor, Criterion, LandedSpec, Means, Node, Principle, PRRounds, SessionState,
     Stage, StageStatus, Subject, Supply,
 )
 from conftest import STAGE_OBSERVATIONS, patch_cli_name
@@ -673,13 +673,14 @@ def test_verify_final_and_resolve_refused_while_an_edit_is_owed(store, plans, no
 def test_previous_schema_state_loads_without_targets_or_obligations(store, plans):
     _diagnosing(store, "m1", plans("base"))
     data = store.load("m1").to_dict()
-    data["schema_version"] = SCHEMA_VERSION - 1
+    data["schema_version"] = HOST_BINDS_SCHEMA - 1
     data.pop("pending_renorms", None)
     data["difficulty"].pop("norm_targets", None)
     for stage in data.get("stages") or []:
         stage.pop("renorms", None)
     restored = SessionState.from_dict(data)
-    assert restored.schema_version == SCHEMA_VERSION - 1
+    # A load from before the host binds records that migration by reading as their schema.
+    assert restored.schema_version == HOST_BINDS_SCHEMA
     assert restored.pending_renorms == []
     assert restored.difficulty.norm_targets == []
     assert all(s.renorms == [] for s in restored.stages)
@@ -747,6 +748,7 @@ def _populated_stage():
         control="control",
         optional=True,
         backlog_issue="backlog-issue",
+        pr_rounds=PRRounds("review-3", 3, "no remaining issues"),
         branch="own-branch",
         place="the place",
         binding_conditions=[{"id": "bc-1", "text": "a condition", "set_by": "user"}],
@@ -780,6 +782,9 @@ def _get_leaf(root, path):
 
 
 def _set_leaf(root, path, value):
+    if path[0] == "pr_rounds":
+        root.pr_rounds = replace(root.pr_rounds, **{path[1]: value})
+        return
     parent = root
     for key in path[:-1]:
         parent = _step(parent, key)
@@ -835,7 +840,8 @@ def test_apply_refined_stage_fields_covers_every_norm_field():
             left_stale.append(path)
 
     for path in (("title",), ("actor", "capability_required"), ("principle", "statement"),
-                 ("output_artifacts", 0), ("place",), ("expected_minutes",)):
+                 ("output_artifacts", 0), ("place",), ("expected_minutes",),
+                 ("pr_rounds", "limit"), ("pr_rounds", "stop"), ("pr_rounds", "target")):
         assert path in norm_read, f"the walk no longer finds {path} norm-bearing"
     assert not left_stale, (
         f"BEHAVIOUR: _apply_refined_stage_fields leaves norm-read leaves stale: {left_stale}")
@@ -984,7 +990,7 @@ def test_child_subplan_verifies_and_resolves_with_a_parent_obligation_open(
 
 def test_verify_final_refusal_is_logged_as_a_gate(store, plans, norms, tmp_path, monkeypatch):
     gate_log = tmp_path / "gates.jsonl"
-    patch_cli_name(monkeypatch, "GATE_LOG", gate_log)
+    monkeypatch.setattr(log_paths, "GATE_LOG", gate_log)
     f = _norm_file(norms)
     _start(store, "d2", plans("base"))
     _pass(store, "d2", 1)
@@ -1002,7 +1008,7 @@ def test_verify_final_refusal_is_logged_as_a_gate(store, plans, norms, tmp_path,
 
 # --- --renormalize and re-attest keep the obligation --------------------------
 
-def _no_judge(argv, timeout=None):
+def _no_judge(argv, timeout=None, stdin=""):
     return RunResult(1, "", "no such model")
 
 

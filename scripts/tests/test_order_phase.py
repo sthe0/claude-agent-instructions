@@ -500,6 +500,20 @@ def test_a_user_override_leaves_the_plan_review_release_alone(ostore, tmp_path):
     assert ostore.load(SESSION).review_release_difficulty_id == "diff-1"
 
 
+def test_customer_order_override_does_not_refill_plan_review_budget(ostore, tmp_path):
+    from agentctl import task_accumulator
+    _ready(ostore, tmp_path)
+    assert _review(ostore, "revise", concerns=["blocking: vague"]).ok
+    task = ostore.load(SESSION).task_id
+    task_accumulator.add(task, "review_rounds", 4)
+    task_accumulator.clear_since_user_decision(task)
+    task_accumulator.add(task, "review_rounds", 6, mirror_axis="review_rounds_since_user_decision")
+    assert _review(ostore, "override", reviewer="user", note="understood").ok
+    record = task_accumulator.get(task)
+    assert task_accumulator.review_window(record) == 6
+    assert record["per_axis_totals"]["review_rounds_since_user_decision"] == 0
+
+
 def test_a_revise_does_not_clear_the_gate(ostore, tmp_path):
     path = _ready(ostore, tmp_path)
     assert _review(ostore, "revise", concerns=["blocking: the difficulty is vague"]).ok

@@ -301,10 +301,10 @@ def test_torn_tail_heals_for_both_writers(tmp_path, monkeypatch, store):
     """A row cut short by a failed write leaves no newline; each decision-log writer must
     start its row on a new line instead of gluing it onto the fragment."""
     from argparse import Namespace
-    from agentctl import cli, cli_common
+    from agentctl import cli, log_paths
     log = tmp_path / "log.jsonl"
     monkeypatch.setenv("AGENTCTL_DECISION_LOG", str(log))
-    monkeypatch.setattr(cli_common, "GATE_LOG", tmp_path / "gate-log.jsonl")
+    monkeypatch.setattr(log_paths, "GATE_LOG", tmp_path / "gate-log.jsonl")
     log.write_bytes(b'{"torn": "one')
     hook_telemetry.record("hook-x", "PreToolUse", "deny", "s1")
     with log.open("ab") as f:

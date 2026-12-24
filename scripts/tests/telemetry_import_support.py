@@ -6,6 +6,7 @@ from __future__ import annotations
 import hashlib
 import io
 import json
+import sqlite3
 import tarfile
 import time
 from datetime import datetime, timedelta, timezone
@@ -13,16 +14,53 @@ from pathlib import Path
 
 import pytest
 
-from lib import config_root, judge_ledger
+from lib import config_root, judge_ledger, time_profile
 from lib.telemetry import importer, live, profile_check, store
-from telemetry_live_support import no_background_sweep, query
+from telemetry_live_support import query
 
 BASE = datetime(2026, 1, 1, tzinfo=timezone.utc)
+
+
+def pin_prune_config(monkeypatch, tmp_path, kind_days: "str | None") -> None:
+    """Pin the config.md the prune reads: the default retention row plus an optional per-kind map,
+    so a test's verdict never depends on the repository's own config.md."""
+    text = "| `telemetry-prune-retention-days` | `70` | the default window |\n"
+    if kind_days is not None:
+        text += f"| `telemetry-prune-kind-days` | `{kind_days}` | the per-kind map |\n"
+    config = tmp_path / "config.md"
+    config.write_text(text, encoding="utf-8")
+    monkeypatch.setattr(time_profile, "CONFIG_PATH", config)
 
 
 def at(seconds: float) -> str:
     """An ISO timestamp `seconds` after the fixed base."""
     return (BASE + timedelta(seconds=seconds)).isoformat(timespec="milliseconds").replace("+00:00", "Z")
+
+
+def put(table: str, *rows) -> None:
+    """Insert fixture rows into the test's record, failing the test with the store's own error.
+
+    `store.insert_rows` is fail-open: an error becomes a bare `failed` count with its cause lost,
+    so a fixture that could not be written fails far from the reason. Here only the busy case
+    keeps its fail-open meaning (reported as deferred); every other error raises as itself.
+    The swap of `store._guarded` is process-global, so call this only from the test's own thread."""
+    def strict(run, on_deferred, on_failed):
+        try:
+            return run()
+        except store._Deferred:
+            return on_deferred()
+        except sqlite3.OperationalError as exc:
+            if store._is_busy(exc):
+                return on_deferred()
+            raise
+
+    real = store._guarded
+    store._guarded = strict
+    try:
+        outcome = store.insert_rows(table, rows, deadline_s=60)
+    finally:
+        store._guarded = real
+    assert outcome["failed"] == 0 and outcome["deferred"] == 0, outcome
 
 
 def line(obj) -> bytes:
@@ -57,7 +95,6 @@ class World:
         monkeypatch.delenv("CLAUDE_CODE_SESSION_ID", raising=False)
         monkeypatch.delenv(live.SYNTHETIC_ENV, raising=False)
         monkeypatch.delenv(live.SWITCH_ENV, raising=False)
-        no_background_sweep(monkeypatch)
 
     def add(self, path: Path, *objs) -> list:
         """Append the objects (or raw bytes) as lines; each result is (offset, sha256, raw)."""

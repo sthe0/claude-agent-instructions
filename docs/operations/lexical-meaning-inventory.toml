@@ -1,3 +1,60 @@
+[sites."scripts/agentctl/cli_dispatch.py::_dispatch::re.search"]
+class = "structural"
+ground = "Reads a fixed handoff-refusal label and its machine-generated reason code from the launcher's preview."
+hits = 1
+reviewed_by = "developer"
+
+[sites."scripts/agentctl/handoff.py::_command::re.match"]
+class = "structural"
+ground = "Identifies a leading command name for display and omits the arguments of a permission rule."
+hits = 1
+reviewed_by = "developer"
+
+[sites."scripts/agentctl/plan_edit.py::_batch::difflib.unified_diff"]
+class = "structural"
+ground = "Shows changed lines in the edit preview. The plan parser and the plan comparison decide validity and scope."
+hits = 1
+reviewed_by = "developer"
+
+[sites."scripts/agentctl/pr_round.py::_request::re.fullmatch"]
+class = "structural"
+ground = "Checks the length and alphabet of a full commit identifier and the permitted characters of a literal test selector."
+hits = 2
+hit_classes = ["structural", "structural"]
+reviewed_by = "developer"
+
+[sites."scripts/spawn-specialist.py::log_cost_entry::re.fullmatch"]
+class = "structural"
+ground = "Restricts preview diagnostics to machine-generated reason codes without copying command arguments."
+hits = 1
+reviewed_by = "developer"
+
+[sites."scripts/lib/shell_write_scope.py::<module>::re.compile"]
+class = "structural"
+ground = "Compiles shell patterns for variable assignments, name-binding commands, and tilde-plus or tilde-minus path components."
+hits = 3
+hit_classes = ["structural", "structural", "structural"]
+reviewed_by = "developer"
+
+[sites."scripts/lib/shell_write_scope.py::assigned_names::pattern.findall"]
+class = "structural"
+ground = "Collects assignment names and argument spans following shell binding commands so potentially rebound variables are not expanded from the process environment."
+hits = 2
+hit_classes = ["structural", "structural"]
+reviewed_by = "developer"
+
+[sites."scripts/lib/shell_write_scope.py::assigned_names::re.findall"]
+class = "structural"
+ground = "Extracts identifier-shaped words from a binding command's arguments; it does not decide whether the command actually binds each name."
+hits = 1
+reviewed_by = "developer"
+
+[sites."scripts/lib/shell_write_scope.py::has_unexpanded_syntax::pattern.search"]
+class = "structural"
+ground = "Detects a literal tilde-plus or tilde-minus at the start of a path component."
+hits = 1
+reviewed_by = "developer"
+
 [sites."cursor/scripts/lint-cursor-mirror-cochange.py::main::pattern.search"]
 class = "meaning-decision"
 ground = "CURSOR_RELEVANT.search over the staged CLAUDE.md diff: a keyword list (Cursor, AskUserQuestion, Hard gate, ...) alone decides whether the diff is cursor-relevant and so whether a mirror co-change is required, with no judge."
@@ -122,6 +179,12 @@ ground = "_SEARCH_HIT_RE.findall reads the leaf names out of the memory search t
 hits = 1
 reviewed_by = "developer"
 
+[sites."scripts/lib/opencode_events.py::Row.matches::re.fullmatch"]
+class = "structural"
+ground = "Matches a parity row's tool-name matcher against the Claude-style tool name of a call, the same fullmatch of tool names the host's own hook matcher applies; tool-name syntax, no free-text meaning."
+hits = 1
+reviewed_by = "developer"
+
 [sites."scripts/agentctl/cli_order.py::_order_draft_violations::re.fullmatch"]
 class = "structural"
 ground = "Checks an order item id has the form R<n>/P<n>/K<n> the rendering shows as an anchor; an identifier shape, not free-text meaning."
@@ -171,6 +234,12 @@ ground = "TOKEN_SHAPED.sub masks token-shaped strings in the text of a failed la
 hits = 1
 reviewed_by = "developer"
 
+[sites."scripts/instruction-sandbox-live.py::redacted_reply::pattern.sub"]
+class = "structural"
+ground = "TOKEN_SHAPED.sub masks token-shaped strings in the raw CLI reply excerpt before it enters the recorded evidence; output redaction, no verdict depends on the match."
+hits = 1
+reviewed_by = "code-reviewer"
+
 [sites."scripts/lib/hook_script.py::<module>::re.compile"]
 class = "structural"
 ground = "Compile the shell `VAR=value` assignment pattern; shell-command syntax."
@@ -203,6 +272,56 @@ ground = "_PUSH_RIGHTS.sub rewrites permission/denied wording in a gate message 
 hits = 1
 reviewed_by = "developer"
 
+[sites."scripts/lib/opencode_env.py::<module>::re.compile"]
+class = "structural"
+ground = "Compiles _COMMENTS, which matches a JSON string literal or a // or /* */ comment so JSONC comments can be dropped before parsing, and _REFERENCE, which matches OpenCode's own {env:NAME} / {file:PATH} reference syntax; the config format's syntax, never the meaning of free text."
+hits = 2
+hit_classes = ["structural", "structural"]
+reviewed_by = "developer"
+
+[sites."scripts/lib/opencode_env.py::has_literal_key::pattern.fullmatch"]
+class = "structural"
+ground = "_REFERENCE.fullmatch tells an apiKey written as an {env:NAME} or {file:PATH} reference from one written by value; the verdict fails closed (anything not exactly a reference is refused), so no verdict depends on a guess about meaning."
+hits = 1
+reviewed_by = "developer"
+
+[sites."scripts/lib/opencode_spawn.py::<module>::re.compile"]
+class = "structural"
+ground = "Compiles _RULE, which splits a permission rule written as Tool(spec) into its tool name and spec; the rule grammar's own syntax, never the meaning of free text."
+hits = 1
+reviewed_by = "developer"
+
+[sites."scripts/lib/opencode_spawn.py::_parse_rule::pattern.match"]
+class = "structural"
+ground = "_RULE.match splits a Tool(spec) permission rule into tool name and spec; a rule that does not fit is reported as unmapped, so no verdict depends on a guess about meaning."
+hits = 1
+reviewed_by = "developer"
+
+[sites."scripts/opencode-view.py::<module>::re.compile"]
+class = "structural"
+ground = "Compiles IMPORT_LINE, which matches a line holding only an @path import of a CLAUDE.md, and FRONTMATTER, which splits a file's leading --- block from its body; the instruction files' own syntax, never the meaning of free text."
+hits = 2
+hit_classes = ["structural", "structural"]
+reviewed_by = "developer"
+
+[sites."scripts/opencode-view.py::inline_imports::pattern.match"]
+class = "structural"
+ground = "IMPORT_LINE.match recognises an @path import line so the view inlines the named file; a line that does not fit stays as written, so no verdict depends on a guess about meaning."
+hits = 1
+reviewed_by = "developer"
+
+[sites."scripts/opencode-view.py::subagent_text::pattern.match"]
+class = "structural"
+ground = "FRONTMATTER.match splits an agent file's frontmatter block from its body to rewrite it into the OpenCode agent format; a file without the block is passed through, so no verdict depends on a guess about meaning."
+hits = 1
+reviewed_by = "developer"
+
+[sites."scripts/lib/opencode_env.py::user_config_provider::pattern.sub"]
+class = "structural"
+ground = "_COMMENTS.sub removes the JSONC comments of the user's OpenCode config before json.loads reads its provider block; syntax stripping, no verdict depends on the match."
+hits = 1
+reviewed_by = "developer"
+
 [sites."scripts/lib/landing_gate.py::is_valid_sha::pattern.fullmatch"]
 class = "structural"
 ground = "_SHA.fullmatch tests the 40/64-hex object-id shape; a format check."
@@ -225,6 +344,24 @@ reviewed_by = "developer"
 [sites."scripts/lib/suite_gate.py::sandbox_scrub_names::re.findall"]
 class = "structural"
 ground = "Splits the scrub array body into its upper-case environment variable names; a token syntax, no meaning is decided."
+hits = 1
+reviewed_by = "developer"
+
+[sites."scripts/lib/test_slots.py::<module>::re.compile"]
+class = "structural"
+ground = "Compiles the versioned file name format for slot requests, with numeric fields, hex identifiers and a fixed set of scheduling modes."
+hits = 1
+reviewed_by = "developer"
+
+[sites."scripts/lib/test_slots.py::_pending::pattern.fullmatch"]
+class = "structural"
+ground = "Reads a complete slot ticket name from the private queue directory and extracts its scheduling fields. The file lock determines liveness."
+hits = 1
+reviewed_by = "developer"
+
+[sites."scripts/lib/test_slots.py::_holder_owner::re.fullmatch"]
+class = "structural"
+ground = "Limits the owner identifier printed by the status command to exactly sixteen lowercase hex digits."
 hits = 1
 reviewed_by = "developer"
 
@@ -741,6 +878,54 @@ ground = "re.search reads the trailing `#N` issue number from a project-board it
 hits = 1
 reviewed_by = "developer"
 
+[sites."scripts/mandate_cycle/prs.py::<module>::re.compile"]
+class = "structural"
+ground = "BRANCH compiles the mandate/<issue>-<YYYYMMDD> branch format that branch_for emits."
+hits = 1
+reviewed_by = "coordinator"
+
+[sites."scripts/mandate_cycle/prs.py::open_prs::pattern.fullmatch"]
+class = "structural"
+ground = "BRANCH.fullmatch extracts the numeric issue from a branch that follows the cycle's naming convention."
+hits = 1
+reviewed_by = "coordinator"
+
+[sites."scripts/mandate_cycle/prs.py::open_prs::re.fullmatch"]
+class = "structural"
+ground = "Checks the HTTPS pull request link and its numeric suffix against the PR number before printing it."
+hits = 1
+reviewed_by = "coordinator"
+
+[sites."scripts/mandate_cycle/prs.py::render::re.sub"]
+class = "structural"
+ground = "Removes the fixed Desired: label at the start of the displayed title. The original title remains in JSON."
+hits = 1
+reviewed_by = "coordinator"
+
+[sites."scripts/mandate_cycle/runtime.py::<module>::re.compile"]
+class = "structural"
+ground = "MODEL_ID compiles the provider/model identifier syntax for OpenCode."
+hits = 1
+reviewed_by = "coordinator"
+
+[sites."scripts/mandate_cycle/runtime.py::load::pattern.fullmatch"]
+class = "structural"
+ground = "MODEL_ID.fullmatch checks the shape of the optional model identifier in runtime.toml."
+hits = 1
+reviewed_by = "coordinator"
+
+[sites."scripts/mandate_cycle/runtime.py::load::re.fullmatch"]
+class = "structural"
+ground = "The executable basename must match the Claude selector's grammar. Paths and shell arguments are invalid."
+hits = 1
+reviewed_by = "coordinator"
+
+[sites."scripts/mandate_cycle/runtime.py::preflight::pattern.fullmatch"]
+class = "structural"
+ground = "MODEL_ID.fullmatch validates the resolved medium-tier identifier, including identifiers supplied by the Core profile."
+hits = 1
+reviewed_by = "coordinator"
+
 [sites."scripts/agentctl/plan.py::plan_coverage_entries::pattern.match"]
 class = "structural"
 ground = "grammar.pattern.match matches a coverage control name against the engine's own control-name grammars, to read which stage the control names."
@@ -763,6 +948,39 @@ reviewed_by = "developer"
 class = "structural"
 ground = "grammar.pattern.match matches a coverage control name against the engine's own control-name grammars, to describe the part of the stage it names."
 hits = 1
+reviewed_by = "developer"
+
+[sites."scripts/agentctl/render.py::<module>::re.compile"]
+class = "structural"
+ground = "_FIELD_LINE, _HEADING_LINE, _STAGE_HEADING, _HUNK_HEADER and _PROCEDURE_STEP_RE compile the fixed line syntax of the engine's own plan rendering (a bold field label, a markdown heading, a '## Stage N:' heading, a unified-diff hunk header) and the '(N) ' numbered-step mark of the executor's own procedure text; they locate parts of a diff or of a procedure, they decide no meaning."
+hits = 5
+hit_classes = ["structural", "structural", "structural", "structural", "structural"]
+reviewed_by = "developer"
+
+[sites."scripts/agentctl/render.py::_procedure_steps::pattern.finditer"]
+class = "structural"
+ground = "_PROCEDURE_STEP_RE.finditer locates the '(N) ' numbered-step marks of the executor's own procedure text, to pair each declared grant with the step that uses it; a procedure without numbered marks yields no pairs and every grant pairs as unpaired, so it decides no meaning."
+hits = 1
+reviewed_by = "developer"
+
+[sites."scripts/agentctl/render.py::_section_opened_by::pattern.match"]
+class = "structural"
+ground = "_FIELD_LINE.match and _HEADING_LINE.match recognise a line of the engine's own plan rendering that opens a field or a heading, to name the part a diff run belongs to."
+hits = 2
+hit_classes = ["structural", "structural"]
+reviewed_by = "developer"
+
+[sites."scripts/agentctl/render.py::_slug::re.sub"]
+class = "structural"
+ground = "Replaces every run of characters outside a-z0-9 with a hyphen to build a file-name slug for a diff view file; a character-class rewrite, it decides no meaning."
+hits = 1
+reviewed_by = "developer"
+
+[sites."scripts/agentctl/render.py::diff_segments::pattern.match"]
+class = "structural"
+ground = "_HUNK_HEADER.match reads the line numbers of a unified-diff hunk header and _STAGE_HEADING.match the stage number of a '## Stage N:' heading of the engine's own plan rendering, to cut the diff into runs per part."
+hits = 2
+hit_classes = ["structural", "structural"]
 reviewed_by = "developer"
 
 [sites."scripts/agentctl/plan.py::acceptance_requirement_bindings.token::pattern.match"]
@@ -2478,6 +2696,132 @@ hits = 2
 hit_classes = ["structural", "structural"]
 reviewed_by = "developer"
 
+[sites."scripts/lib/agent_report/host_comparison.py::<module>::re.compile"]
+class = "structural"
+ground = "CONFIG_ROW compiles the config.md markdown table-row syntax (| `key` | `value` |) used to read one numeric constant by its key; a fixed format."
+hits = 1
+reviewed_by = "developer"
+
+[sites."scripts/lib/agent_report/host_comparison.py::abandon_window_days::pattern.match"]
+class = "structural"
+ground = "CONFIG_ROW.match reads a config.md table row and the key is then compared for exact equality with the constant's name; table syntax, not meaning."
+hits = 1
+reviewed_by = "developer"
+
+[sites."scripts/opencode-e2e.py::<module>::re.compile"]
+class = "structural"
+ground = "Compiles DENY_DETAIL, the `deny: <script>` prefix the hook bridge writes at the head of a refusal detail in the gate log; a machine-written line format, not free text."
+hits = 1
+reviewed_by = "developer"
+
+[sites."scripts/opencode-e2e.py::denial_status::pattern.match"]
+class = "structural"
+ground = "DENY_DETAIL.match reads the script name from the gate log's `deny: <script>` prefix, and the name is then compared for exact equality with the expected hook script; log-line syntax, no meaning is decided."
+hits = 1
+reviewed_by = "developer"
+
+[sites."scripts/opencode_probe/mechanisms/e13_combined_credential_deny.py::_gate_checks::re.findall"]
+class = "structural"
+ground = "Counts the fixed `  Line N: ` match lines of the built-in grep's output text to compare with its recomputed `Found N matches` header; an output format, not a meaning."
+hits = 1
+reviewed_by = "developer"
+
+[sites."scripts/opencode_probe/mechanisms/e13_combined_credential_deny.py::_gate_checks::re.match"]
+class = "structural"
+ground = "Reads the `Found N matches` header of the built-in grep's output text that the gate recomputes; a fixed output format, not a meaning."
+hits = 1
+reviewed_by = "developer"
+
+[sites."scripts/opencode_probe/adapter/binary_facts.py::<module>::re.compile"]
+class = "structural"
+ground = "Compiles TOOL_DIRECTORY_GLOB and the three patterns that read the global config directories out of the pinned OpenCode binary's source text (home-relative names, the XDG config call, the system directory); program syntax of a binary, no meaning of free text."
+hits = 4
+hit_classes = ["structural", "structural", "structural", "structural"]
+reviewed_by = "developer"
+
+[sites."scripts/opencode_probe/adapter/binary_facts.py::global_names::pattern.findall"]
+class = "structural"
+ground = "GLOBAL_HOME_DIRECTORY.findall lists the home-relative directory names the binary's config discovery joins to the home directory; code shape of a binary, not free-text meaning."
+hits = 1
+reviewed_by = "developer"
+
+[sites."scripts/opencode_probe/adapter/binary_facts.py::global_names::pattern.search"]
+class = "structural"
+ground = "GLOBAL_XDG_CONFIG.search and SYSTEM_DIRECTORY.search report whether the binary's discovery reads the XDG config directory and which system directory it defaults to; code shape of a binary, not free-text meaning."
+hits = 2
+hit_classes = ["structural", "structural"]
+reviewed_by = "developer"
+
+[sites."scripts/opencode_probe/adapter/binary_facts.py::_names::re.findall"]
+class = "structural"
+ground = "Reads the double-quoted string literals of a JavaScript array declaration found in the binary's source text; token syntax, not meaning."
+hits = 1
+reviewed_by = "developer"
+
+[sites."scripts/opencode_probe/adapter/binary_facts.py::_scan_declaration::re.search"]
+class = "structural"
+ground = "Locates the scan-name and config-file array declarations in the pinned binary's source text by their code shape; program syntax of the binary, no meaning of free text."
+hits = 2
+hit_classes = ["structural", "structural"]
+reviewed_by = "developer"
+
+[sites."scripts/opencode_probe/adapter/binary_facts.py::context::re.finditer"]
+class = "structural"
+ground = "Cuts a fixed window of the binary's source text around each occurrence of a pattern for the probe's evidence record; excerpting, no verdict depends on what the match means."
+hits = 1
+reviewed_by = "developer"
+
+[sites."scripts/opencode_probe/adapter/binary_facts.py::has_tool_directory_glob::pattern.search"]
+class = "structural"
+ground = "TOOL_DIRECTORY_GLOB.search reports whether the binary's source text spells a tool-directory glob; code-shape test on a binary, not free-text meaning."
+hits = 1
+reviewed_by = "developer"
+
+[sites."scripts/opencode_probe/adapter/binary_facts.py::plugin_directory_names::re.search"]
+class = "structural"
+ground = "Reads the plugin directory names the binary scans from the array declared next to the plugin-discover call; program syntax of the binary, no meaning of free text."
+hits = 1
+reviewed_by = "developer"
+
+[sites."scripts/opencode_probe/adapter/facts_routes.py::_slug::re.sub"]
+class = "structural"
+ground = "Replaces every run of characters outside A-Za-z0-9 with a hyphen to build a file-name slug from a route member id; identifier syntax, no meaning."
+hits = 1
+reviewed_by = "developer"
+
+[sites."scripts/opencode_probe/adapter/facts_routes.py::tool_name::re.sub"]
+class = "structural"
+ground = "Replaces non-word characters of a route member id with underscores to build the probe tool's identifier; identifier syntax, no meaning."
+hits = 1
+reviewed_by = "developer"
+
+[sites."scripts/opencode_probe/clause_walk.py::<module>::re.compile"]
+class = "structural"
+ground = "Compiles CRASH_LOCATION, pytest's fixed 'path:line: AssertionError' line that closes a long traceback; machine syntax, not prose."
+hits = 1
+hit_classes = ["structural"]
+reviewed_by = "coordinator"
+
+[sites."scripts/opencode_probe/clause_walk.py::fired_assertions::pattern.finditer"]
+class = "structural"
+ground = "CRASH_LOCATION.finditer reads the file and line of each failed assertion from pytest output; fixed machine syntax, no meaning of free text."
+hits = 1
+hit_classes = ["structural"]
+reviewed_by = "coordinator"
+
+[sites."scripts/opencode_probe/clause_walk.py::main::difflib.unified_diff"]
+class = "structural"
+ground = "Prints how the fresh report differs from the committed one; the exact comparison 'fresh != committed' decides whether the reports agree, and nothing reads the diff but a person."
+hits = 1
+hit_classes = ["structural"]
+reviewed_by = "coordinator"
+
+[sites."scripts/opencode_probe/record.py::latest_record::re.match"]
+class = "structural"
+ground = "Selects run directories whose name has the fixed UTC timestamp format YYYYMMDDTHHMMSSZ that the probe itself writes; a name format, not a meaning."
+hits = 1
+reviewed_by = "developer"
+
 [sites."scripts/spawn-cursor-escape.py::<module>::re.compile"]
 class = "structural"
 ground = "MARKER_RE compiles the fixed return-marker prefix syntax (RESOLVED:/INVESTIGATION:/LOOP_DETECTED:) and CONFIG_KEY_RE compiles the config.md markdown table-row syntax; both are fixed-format structural patterns."
@@ -2970,9 +3314,33 @@ reviewed_by = "coordinator"
 
 [sites."scripts/lib/writer_rules.py::<module>::re.compile"]
 class = "structural"
-ground = "_ITEM_RE, _LIST_ITEM_RE and _NUMERIC_CELL_RE compile markdown shapes: the '<n>. **title**' numbered-bold item of SKILL.md rules, a bullet or ordinal list-item prefix, and a numeric table cell."
-hits = 3
-hit_classes = ["structural", "structural", "structural"]
+ground = "_ITEM_RE, _LIST_ITEM_RE, _NUMERIC_CELL_RE, _LINK_RE and _HEADING_RE compile markdown shapes: the '<n>. **title**' numbered-bold item of SKILL.md rules, a bullet or ordinal list-item prefix, a numeric table cell, an inline link ']()' and a heading line."
+hits = 5
+hit_classes = ["structural", "structural", "structural", "structural", "structural"]
+reviewed_by = "coordinator"
+
+[sites."scripts/lib/writer_rules.py::_is_heading::pattern.match"]
+class = "structural"
+ground = "_HEADING_RE.match tells whether a body line is a markdown heading, a fixed character shape; it fixes where the opening of a record ends, a count that only nominates say-16 for judge_published_text_rules, which decides fail-open."
+hits = 1
+reviewed_by = "coordinator"
+
+[sites."scripts/lib/writer_rules.py::_numbers::re.findall"]
+class = "structural"
+ground = "findall over _NUMBER lists the number strings a line bears, a fixed character shape; how many of them a prose line shares with a table row just above it only nominates say-16 for judge_published_text_rules, which decides fail-open."
+hits = 1
+reviewed_by = "coordinator"
+
+[sites."scripts/lib/writer_rules.py::_ungrounded_figures::pattern.search"]
+class = "structural"
+ground = "_LINK_RE.search tells whether a body line bears a markdown inline link, a fixed character shape; a line so marked counts as a ground, and the share of figure lines far from any ground only nominates say-7 for judge_published_text_rules."
+hits = 1
+reviewed_by = "coordinator"
+
+[sites."scripts/lib/writer_rules.py::_ungrounded_figures::re.search"]
+class = "structural"
+ground = "re.search over _NUMBER tells whether a line outside a fence bears a number, the figure-line test; the count of figure lines far from any ground only nominates say-7 for judge_published_text_rules, which decides fail-open."
+hits = 1
 reviewed_by = "coordinator"
 
 [sites."scripts/lib/writer_rules.py::_is_list_item::pattern.match"]
@@ -3061,7 +3429,33 @@ reviewed_by = "coordinator"
 
 [sites."scripts/claude-recover.py::<module>::re.compile"]
 class = "structural"
-ground = "_BOOT_ID_RE fixes the character set of a kernel boot id used as a state-directory name (path-safety syntax)."
+ground = "_BOOT_ID_RE defines the allowed characters for a boot directory name. _LAUNCHER defines the claude- prefix and allowed characters for a registered launcher name. _REGISTRY_LINE reads a Mount: or Store: line of the arc registry file (fixed file format)."
+hits = 3
+hit_classes = ["structural", "structural", "structural"]
+reviewed_by = "coordinator"
+
+[sites."scripts/claude-recover.py::_launcher_for::pattern.fullmatch"]
+class = "structural"
+ground = "_LAUNCHER checks the name supplied as shell $0, an executable basename or the CLAUDE_RECOVER_LAUNCHER marker before looking up a local registration."
+hits = 3
+hit_classes = ["structural", "structural", "structural"]
+reviewed_by = "coordinator"
+
+[sites."scripts/claude-recover.py::_launcher_for::re.fullmatch"]
+class = "structural"
+ground = "Recognizes shell, Python and Node interpreter basenames to locate the wrapper path in argv[1]."
+hits = 1
+reviewed_by = "coordinator"
+
+[sites."scripts/claude-recover.py::_launcher_options::re.fullmatch"]
+class = "structural"
+ground = "Checks the character set and optional [1m] suffix of --model and --effort values before preserving them as launcher arguments."
+hits = 1
+reviewed_by = "coordinator"
+
+[sites."scripts/claude-recover.py::_resume_launcher::pattern.fullmatch"]
+class = "structural"
+ground = "_LAUNCHER validates the saved name as a single file name before resolving it under the launcher directory."
 hits = 1
 reviewed_by = "coordinator"
 
@@ -3080,6 +3474,12 @@ reviewed_by = "coordinator"
 [sites."scripts/claude-recover.py::cmd_snapshot::pattern.match"]
 class = "structural"
 ground = "_BOOT_ID_RE.match refuses a boot id outside the safe path character set before snapshot uses it as a directory name."
+hits = 1
+reviewed_by = "coordinator"
+
+[sites."scripts/claude-recover.py::read_arc_registry::pattern.match"]
+class = "structural"
+ground = "_REGISTRY_LINE.match reads the key and the quoted value of a Mount: or Store: line of the arc registry file; the mount and store paths are taken as written."
 hits = 1
 reviewed_by = "coordinator"
 
@@ -3168,6 +3568,12 @@ ground = "PATTERNS[kind].fullmatch selects residue directories from a directory 
 hits = 1
 reviewed_by = "coordinator"
 
+[sites."scripts/lib/disk_report.py::temp_section::pattern.fullmatch"]
+class = "structural"
+ground = "PATTERNS[kind].fullmatch splits a temp root's top-level names into residue-kind bytes and the rest by directory-name syntax; the split only labels bytes in a read-only report and decides no removal."
+hits = 1
+reviewed_by = "coordinator"
+
 [sites."scripts/reaper/builtin/temp_residue.py::_is_child_of::pattern.fullmatch"]
 class = "structural"
 ground = "PATTERNS[kind].fullmatch re-checks, before removal, that a path's base name has the directory-name syntax of its residue kind, the same syntax _children lists by."
@@ -3229,6 +3635,12 @@ ground = "Applies the write-primitive syntax patterns line by line to list which
 hits = 2
 hit_classes = ["structural", "structural"]
 reviewed_by = "coordinator"
+
+[sites."scripts/agentctl/check_cache.py::_data_rule::re.fullmatch"]
+class = "structural"
+ground = "Checks the directory prefix, path components and file extension of a documentation data file eligible for a cache probe."
+hits = 1
+reviewed_by = "developer"
 
 [sites."scripts/agentctl/check_cache.py::_glob_regex::re.compile"]
 class = "structural"
@@ -3299,6 +3711,25 @@ class = "structural"
 ground = "Detects the fixed 'Refusal: grant-widening' label line in a block the engine itself printed."
 hits = 1
 hit_classes = ["structural"]
+reviewed_by = "developer"
+
+[sites."scripts/agentctl/shared_pytest.py::<module>::re.compile"]
+class = "structural"
+ground = "Compiles the allowed syntax for a Python test file under scripts/tests and optional pytest node names."
+hits = 1
+reviewed_by = "developer"
+
+[sites."scripts/agentctl/shared_pytest.py::selection::pattern.fullmatch"]
+class = "structural"
+ground = "Matches a complete pytest selector and captures the path of its test file."
+hits = 1
+reviewed_by = "developer"
+
+[sites."scripts/agentctl/shared_pytest.py::selection::re.fullmatch"]
+class = "structural"
+ground = "Restricts the characters in the command before tokenization and in the argument passed to pytest -k."
+hits = 2
+hit_classes = ["structural", "structural"]
 reviewed_by = "developer"
 
 [sites."scripts/agentctl/segment_resolver.py::<module>::re.compile"]
@@ -3385,6 +3816,20 @@ hits = 1
 hit_classes = ["structural"]
 reviewed_by = "developer"
 
+[sites."scripts/lib/telemetry/gate_index.py::<module>::re.compile"]
+class = "structural"
+ground = "Compiles the fixed JSON syntax of the session key and an unescaped string value in the gate log."
+hits = 1
+hit_classes = ["structural"]
+reviewed_by = "developer"
+
+[sites."scripts/lib/telemetry/gate_index.py::_sessions::pattern.findall"]
+class = "structural"
+ground = "Collects session identifiers for a byte-range index. Escaped rows use the JSON decoder and each selected row is checked against its exact top-level session identifier."
+hits = 1
+hit_classes = ["structural"]
+reviewed_by = "developer"
+
 [sites."scripts/lib/telemetry/importer.py::<module>::re.compile"]
 class = "structural"
 ground = "Compiles _BASH_EXIT, the fixed 'Exit code <digits>' line the harness writes into a failed Bash tool result; a machine-written token, not prose."
@@ -3398,6 +3843,20 @@ ground = "_BASH_EXIT.search reads the exit status digits out of the harness's fi
 hits = 1
 hit_classes = ["structural"]
 reviewed_by = "developer"
+
+[sites."scripts/lib/telemetry/report.py::<module>::re.compile"]
+class = "structural"
+ground = "Compiles _FRACTIONAL_SECOND, the ':SS.f' / ':SS,f' seconds-with-fraction shape of an ISO time; fixed time syntax, not prose."
+hits = 1
+hit_classes = ["structural"]
+reviewed_by = "coordinator"
+
+[sites."scripts/lib/telemetry/report.py::outage_end_from_landing::pattern.search"]
+class = "structural"
+ground = "_FRACTIONAL_SECOND.search tells whether a landing record's landed_at ISO time carries a fractional second, which picks exact or truncated-to-the-second comparison; fixed time syntax."
+hits = 1
+hit_classes = ["structural"]
+reviewed_by = "coordinator"
 
 [sites."scripts/lib/telemetry/store.py::<module>::re.compile"]
 class = "structural"

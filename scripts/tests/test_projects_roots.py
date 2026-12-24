@@ -372,6 +372,38 @@ def test_self_diagnose_memory_roots_span_both_roots(monkeypatch, tmp_path):
     assert harness / "adopted" / "memory" not in roots
 
 
+def test_self_diagnose_memory_roots_dedup_cwd_alias(monkeypatch, tmp_path):
+    """A ticket mount composes `<mount>/.claude/agent-memory` as a symlink to
+    the `projects/<hash>/memory` store the project dirs already list; scanning
+    both spellings counted one store twice (147 findings became 294 store
+    rows, 2026-11-30). The cwd root must survive only when it names a store no
+    other root already spells.
+    """
+    agent = tmp_path / "agent-root" / "projects"
+    aliased = agent / "proj" / "memory"
+    aliased.mkdir(parents=True)
+    monkeypatch.setattr(config_root, "agent_home", lambda: agent.parent)
+    monkeypatch.setattr(config_root, "harness_config_root", lambda: agent.parent)
+
+    mod = _load("self-diagnose")
+    # Ticket mount: cwd/.claude/agent-memory is a symlink to the aliased store.
+    mount = tmp_path / "ticket-mount" / ".claude" / "agent-memory"
+    mount.parent.mkdir(parents=True)
+    mount.symlink_to(aliased)
+    monkeypatch.chdir(tmp_path / "ticket-mount")
+    roots = mod.default_memory_roots()
+    assert roots.count(aliased) == 1
+    assert mount not in roots
+
+    # A cwd store no other root spells still surfaces.
+    fresh = tmp_path / "plain-cwd" / ".claude" / "agent-memory"
+    fresh.mkdir(parents=True)
+    monkeypatch.chdir(tmp_path / "plain-cwd")
+    roots = mod.default_memory_roots()
+    assert roots.count(aliased) == 1
+    assert fresh in roots
+
+
 def test_spawn_specialist_snapshots_transcripts_from_both_roots(monkeypatch, tmp_path):
     """A child spawned by a bare-`claude` manager writes its transcript under the
     HARNESS root. Reading only the agent root made auto-discovery return None and

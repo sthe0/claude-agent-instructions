@@ -15,9 +15,10 @@ import tempfile
 import time
 import tomllib
 from contextlib import contextmanager
-from dataclasses import asdict, dataclass, fields, replace
+from dataclasses import asdict, fields, replace
 from pathlib import Path
 from lib import argv_text, config_root, difficulty_phase, engine_session_binding, fix_firings, hook_telemetry
+from lib import landing_gate, suite_gate
 try:
     from lib.telemetry import live
 except Exception:  # telemetry must never stop the engine from starting
@@ -30,11 +31,10 @@ from . import (
     effort,
     effort_continuation,
     effort_segments,
-    exempt_paths,
     gates,
-    grants as _grants,
     grounding,
     grounding_gate,
+    log_paths,
     mandate_store,
     norm_handoff,
     order_approvals,
@@ -54,6 +54,8 @@ from . import config as agentctl_config
 from .config import Thresholds
 from .directive import Directive, DIRECTIVE_ESCALATE_TO_USER
 from .dispatch import Runner, subprocess_runner
+from .evidence_paths import EVIDENCE_ROOT_ENV, LAUNCH_STATE_HOME_ENV, EvidenceDirError, _evidence_session_dir
+from .grounding import corpus_inputs as _grounding_inputs, exempt_stages as _grounding_exempt_stages
 from .machine import transition
 from .render import render_plan_generalizations
 from .plan import (
@@ -106,13 +108,17 @@ from .state import (
     WeightClass,
 )
 from .stage_norm import StageNorm
-from .store import FileStateStore, StateStore, safe_session_id as _safe_session_id
+from .condition_sites import (
+    SetterSite, _frame_stage_conditions, _inherited_decisions, _linked_norm_conditions,
+    _origin_decisions, _setter_site, condition_decisions_of_session,
+)
+from .store import (
+    FileStateStore, StateStore, linked_children as _linked_children,
+    parent_session_of as _parent_session_of, safe_session_id as _safe_session_id,
+)
 
 
 REPO_ROOT = Path(__file__).resolve().parent.parent.parent
-
-
-GATE_LOG = config_root.agentctl_gate_log()
 
 
 _VALID_QUALITY_RATINGS = (1, 2, 3, 4, 5)
@@ -1586,18 +1592,18 @@ def _judge_act(state: SessionState, act: str, *, store: StateStore | None,
     return fire
 
 
-def _book_and_judge(state: SessionState, store: StateStore, args, act: str) -> dict | None:
+def _book_and_judge(state: SessionState, store: StateStore, args, act: str, *, rows=None) -> dict | None:
     """Refresh the ledger at `act` and judge; a raised fire is saved even if the act goes no further."""
-    _refresh_spend(state, store, _cost_rows(args), state.plan_path)
+    _refresh_spend(state, store, _cost_rows(args) if rows is None else rows, state.plan_path)
     fire = _judge_act(state, act, store=store)
     if fire is not None:
         store.save(state)
     return fire
 
 
-def _judge_and_refuse(state: SessionState, store: StateStore, args, act: str, what: str) -> Directive | None:
+def _judge_and_refuse(state: SessionState, store: StateStore, args, act: str, what: str, *, rows=None) -> Directive | None:
     """`_book_and_judge`, then the open-fire gate: the refusal to return, or None to proceed."""
-    _book_and_judge(state, store, args, act)
+    _book_and_judge(state, store, args, act, rows=rows)
     efblock = gates.effort_fire_blockers(state)
     _log_gate(state, "effort_fire", efblock, passed=not efblock)
     if not efblock:
@@ -1611,18 +1617,26 @@ def judge_on_parent(session_id: str, act: str, *, store: StateStore, rows: list[
                     now: float | None = None) -> None:
     """A linked descendant's act judges its parent's live segment on what it booked. Runs after
     the child's own save and lock release; a busy parent lock leaves this act unjudged on the
-    parent's side, for the next one. Fails open: the child's act has already happened."""
+    parent's side, for the next one. A parent that has no record or is closed is not judged.
+    Fails open: the child's act has already happened."""
     try:
         child = store.load(session_id)
+        if child is not None and child.node == Node.CLOSED.value:
+            return
         link = child.parent_link if child is not None else None
         parent_id = link.get("parent_session") if isinstance(link, dict) else None
         if not parent_id:
+            return
+        # The lock is a file beside the parent's record, so a parent that is absent or closed
+        # is left before the lock is taken.
+        parent = store.load(parent_id)
+        if parent is None or parent.node == Node.CLOSED.value:
             return
         with _state_lock(store, parent_id) as locked:
             if not locked:
                 return
             parent = store.load(parent_id)
-            if parent is None:
+            if parent is None or parent.node == Node.CLOSED.value:
                 return
             if act == effort_segments.ACT_DESCENDANT_STAMP:
                 _stamp_refresh(parent, store, now if now is not None else _utcnow())
@@ -1719,6 +1733,10 @@ def _record_effort_fire(state: SessionState, div: "effort.Divergence", *, now: f
     fire["difficulty_id_at_fire"] = _difficulty_id(state.difficulty)
     fire["line"] = (effort_segments.LINE_DIFFICULTY if div.scale == effort.SCALE_REPLANS
                     else effort_segments.LINE_USER)
+    if div.scale == effort.SCALE_REPLANS and not finished_work:
+        totals = task_accumulator.get(state.task_id)["per_axis_totals"]
+        if totals["replan_count"] >= Thresholds().effort_replan_absolute():
+            fire["concurrent_ceiling"] = [totals["replan_count"], totals["replans_since_user_decision"]]
     if div.scale in effort.RATIO_SCALES:
         key = _ledgered_order_key(state)
         if key is not None:
@@ -1801,7 +1819,7 @@ def _open_difficulty(state: SessionState, origin: str | None = None, *,
         state.difficulty_stack.append(cur)
     state.difficulty = Difficulty(
         declaration=declaration, level=level, parent_uid=parent_uid, origin=origin,
-        met_in=met_in)
+        met_in=met_in, host=state.runtime_host)
     return state.difficulty
 
 
@@ -2277,36 +2295,9 @@ def _frozen_edge_stages(state: SessionState, baseline, new) -> frozenset[int]:
                      and s.supplies == old[s.index])
 
 
-def _grounding_exempt_stages(state: SessionState, baseline, new) -> frozenset[int]:
-    """PASSED stages whose `[stage.principle]` `new` leaves as `baseline` had it: finished
-    work is not re-judged, an edited principle is. With no baseline every PASSED stage is
-    exempt; with no state none is."""
-    if state is None:
-        return frozenset()
-    passed = {s.index for s in state.stages
-              if s.outcome.status == StageStatus.PASSED.value}
-    if baseline is None:
-        return frozenset(passed)
-    old = {s.index: s.principle for s in baseline.stages}
-    return frozenset(s.index for s in new.stages
-                     if s.index in passed and s.index in old and s.principle == old[s.index])
-
-
-def _grounding_inputs(doc) -> dict:
-    meta = doc.meta
-    project = Path(meta.repo_root) / ".claude" / "agent-memory" if meta.repo_root else None
-    staged = Path(meta.delivery_worktree) / "memory-global" / "leaves" if meta.delivery_worktree else None
-    return {
-        "global_leaves": grounding.engine_leaves_root(),
-        "project_root": project if project is not None and project.is_dir() else None,
-        "staged_leaves": staged if staged is not None and staged.is_dir() else None,
-        "task_id": meta.task_id or None,
-    }
-
-
-def _generalizations_block(doc) -> str:
+def _generalizations_block(doc, locale: str = "en") -> str:
     corpus = grounding.load_ground_corpus(**_grounding_inputs(doc))
-    return render_plan_generalizations(doc, corpus)
+    return render_plan_generalizations(doc, corpus, locale)
 
 
 def _generalizations_missing(doc, text: str) -> str | None:
@@ -2514,6 +2505,7 @@ def _apply_refined_stage_fields(cur, refined) -> None:
     cur.supplies = list(refined.supplies)
     cur.optional = refined.optional
     cur.lazy = refined.lazy
+    cur.pr_rounds = refined.pr_rounds
     cur.backlog_issue = refined.backlog_issue
     cur.branch = refined.branch
     cur.place = refined.place
@@ -2588,9 +2580,8 @@ def _log_gate(state: SessionState, gate: str, blockers: list[str], *, passed: bo
     """Append one {ts, session, node, gate, blockers, passed} line to GATE_LOG.
 
     Fail-open: any I/O error is swallowed so telemetry never blocks a gate
-    transition. Mirrors cost.py's tolerant append-only JSONL-ledger idiom. Reads
-    GATE_LOG as a module global (not a captured default) so tests can monkeypatch
-    cli.GATE_LOG and have this pick it up on the next call.
+    transition. Mirrors cost.py's tolerant append-only JSONL-ledger idiom.
+    Read log_paths.GATE_LOG on each call so a fixture can redirect the next write.
 
     Each call writes one line whether the gate passed or refused: escalation_orphans,
     frozen_stage and renorm_final are called on every evaluation too, so a gate's
@@ -2618,7 +2609,7 @@ def _log_gate(state: SessionState, gate: str, blockers: list[str], *, passed: bo
         "blockers": list(blockers),
         "passed": passed,
     }
-    backref = _append_jsonl(GATE_LOG, row)
+    backref = _append_jsonl(log_paths.GATE_LOG, row)
     try:
         live.emit_event(state.session_id, "gate", f"gate:{gate}", {
             "session": state.session_id, "verb": live.current_verb(), "gate": gate,
@@ -2812,25 +2803,6 @@ def _write_securing_firings(state: SessionState, doc, now: float) -> None:
     state.log(_SECURING_APPROVED_EVENT, revisions=[[r["stage"], r["was"]] for r in revisions])
 
 
-def _frame_stage_conditions(frame) -> tuple[dict, ...] | None:
-    """The binding conditions the parent plan's stage that `frame` was pushed for states, or
-    None when the snapshot has no such stage or it states none."""
-    stage = next((s for s in frame.stages if s.index == frame.originating_stage), None)
-    if stage is None or not stage.binding_conditions_stated:
-        return None
-    return tuple(stage.binding_conditions)
-
-
-def _linked_norm_conditions(parent_link: dict) -> tuple[dict, ...] | None:
-    """The binding conditions of the stage a child contour was linked at, read from the norm
-    the link carries, or None when the norm states no stage description."""
-    description = (parent_link.get("norm") or {}).get("description_place") or ()
-    tagged = next((e for e in description if e and e[0] == "description"), None)
-    if tagged is None:
-        return None
-    return tuple({"id": c[0], "text": c[1], "set_by": c[2]} for c in tagged[2])
-
-
 def inherited_binding_conditions(state: SessionState) -> tuple[dict, ...] | None:
     """The binding conditions of the parent stage the plan `state` runs builds, as {id, text,
     set_by} rows: from the pushed frame, else from the norm of the child contour's link. None
@@ -2840,83 +2812,6 @@ def inherited_binding_conditions(state: SessionState) -> tuple[dict, ...] | None
     if state.parent_link:
         return _linked_norm_conditions(state.parent_link)
     return None
-
-
-@dataclass(frozen=True)
-class SetterSite:
-    """Where the level that set the conditions of a stage keeps its decisions. `owner` is the
-    session whose state holds them; `key` is the record in `owner.sub_plan_records` (None for the
-    root level, whose decisions sit in `owner.root_conditions`); `above` are the conditions that
-    level itself carries from above (None at the root); `depth` is `len(owner.plan_stack)` while
-    the setter's own plan is the one running there: a session whose stack is deeper is below the
-    setter's level."""
-    owner: SessionState
-    key: str | None
-    above: tuple[dict, ...] | None
-    depth: int
-
-    @property
-    def is_root(self) -> bool:
-        return self.key is None
-
-    def decisions(self) -> list:
-        """The decisions the setter level recorded, as `sub_plan.SetterDecision` rows."""
-        if self.key is None:
-            raw = self.owner.root_conditions.get("decisions") or []
-            return [sub_plan.SetterDecision.from_dict(r) for r in raw]
-        record = self.owner.sub_plan_records.get(self.key)
-        return list(sub_plan.SubPlanRecord.from_dict(record).setter_decisions) if record else []
-
-    def write_decision(self, decision: dict) -> None:
-        """Append a decision where the setter level keeps them (the reader of check 13 reads it
-        from here)."""
-        if self.key is None:
-            self.owner.root_conditions.setdefault("decisions", []).append(decision)
-        else:
-            self.owner.sub_plan_records.setdefault(self.key, {}).setdefault(
-                "setter_decisions", []).append(decision)
-
-
-def _setter_site(state: SessionState, parent_state: SessionState | None) -> SetterSite | None:
-    """The level that set the conditions of the stage the plan carrying the sub-plan record
-    builds, and where its decisions are kept. That level is the plan above the carrying one: for a
-    plan in a frame nested in another frame, the record of the frame below it; for a frame
-    directly under a child contour's plan, the record that contour carries; for a child contour's
-    own plan, the record its parent session carries (the parent's own contour, or the frame it
-    runs in). The root level builds no stage and carries no record: its decisions are
-    `root_conditions` of the session that holds the order (the session itself, or the linked
-    parent). None when no level above exists, or the parent state was not given."""
-    return _setter_site_at(state, parent_state, len(state.plan_stack))
-
-
-def _origin_site(state: SessionState, store: StateStore | None,
-                 parent_state: SessionState | None, condition_id: str) -> SetterSite | None:
-    """The level that set the condition `condition_id` the plan carrying the sub-plan record of
-    `state` is bound by: the setter level of that plan, or, when that level carries the condition
-    from above, the level above it, and so on up to the root (the user). A condition keeps its
-    original setter however far down it was inherited. Stops at the nearest level whose own
-    carried conditions are unknown, or above which no level can be read."""
-    site = _setter_site(state, parent_state)
-    while (site is not None and not site.is_root and site.above is not None
-           and condition_id in {c["id"] for c in site.above}):
-        owner = site.owner
-        parent = None
-        if site.depth == 0 and owner.parent_link and store is not None:
-            parent = store.load(owner.parent_link["parent_session"])
-        above = _setter_site_at(owner, parent, site.depth)
-        if above is None:
-            break
-        site = above
-    return site
-
-
-def _inherited_decisions(state: SessionState) -> list:
-    """The decisions the carrying records of this session hold that answer an objection this
-    session raised against a condition it inherits (`condition-decide` writes them there when the
-    level that set the condition is above the nearest one): `sub_plan.SetterDecision` rows."""
-    mine = {o["id"] for o in sub_plan.session_objections(state) if o.get("inherited_into")}
-    return [sub_plan.SetterDecision.from_dict(d) for raw in state.sub_plan_records.values()
-            for d in raw.get("setter_decisions") or [] if d.get("objection") in mine]
 
 
 def _objection_site(owner: SessionState, site: dict) -> SetterSite:
@@ -2938,33 +2833,6 @@ def _objection_decisions(objection: dict, holder: SessionState, store: StateStor
     return found
 
 
-def _setter_site_at(state: SessionState, parent_state: SessionState | None,
-                    depth: int) -> SetterSite | None:
-    """`_setter_site` for the plan of `state` that runs when its plan stack is `depth` deep."""
-    if depth >= 2:
-        frame = state.plan_stack[depth - 2]
-        return SetterSite(state, sub_plan.record_key(frame.originating_stage, depth - 2),
-                          _frame_stage_conditions(frame), depth - 1)
-    if depth == 1:
-        if state.parent_link:
-            link = state.parent_link
-            return SetterSite(state, sub_plan.record_key(link.get("stage_index")),
-                              _linked_norm_conditions(link), 0)
-        return SetterSite(state, None, None, 0)
-    if parent_state is not None:
-        if parent_state.plan_stack:
-            frames = len(parent_state.plan_stack)
-            frame = parent_state.plan_stack[-1]
-            return SetterSite(parent_state, sub_plan.record_key(frame.originating_stage, frames - 1),
-                              _frame_stage_conditions(frame), frames)
-        if parent_state.parent_link:
-            link = parent_state.parent_link
-            return SetterSite(parent_state, sub_plan.record_key(link.get("stage_index")),
-                              _linked_norm_conditions(link), 0)
-        return SetterSite(parent_state, None, None, 0)
-    return None
-
-
 def _setter_level(state: SessionState,
                   parent_state: SessionState | None) -> tuple[dict | None, tuple[dict, ...] | None]:
     """The record of the level that set the conditions of the stage the plan carrying the
@@ -2974,39 +2842,6 @@ def _setter_level(state: SessionState,
     if site is None or site.is_root:
         return None, None
     return site.owner.sub_plan_records.get(site.key), site.above
-
-
-def _parent_state_of(state: SessionState, store: StateStore | None) -> SessionState | None:
-    """The linked parent's state for a session with no frame open, the only case that reads the
-    setter level from the parent session (`_stage_order_context` loads it the same way)."""
-    if state.plan_stack or not state.parent_link or store is None:
-        return None
-    return store.load(state.parent_link["parent_session"])
-
-
-def _origin_decisions(state: SessionState, store: StateStore | None,
-                      parent_state: SessionState | None, conditions) -> list:
-    """The decisions the level that set each condition of `conditions` recorded on it, for the
-    conditions the nearest setter level carries from above: read from that original setter's own
-    list (`_origin_site`), where `condition-decide` writes them whichever session below raised the
-    objection. This is what makes every session bound by the condition resolve one text and one
-    version, not only the session that raised the objection. Nothing without a store."""
-    nearest = _setter_site(state, parent_state)
-    if store is None or nearest is None or nearest.is_root or not nearest.above:
-        return []
-    carried = {c["id"] for c in nearest.above}
-    found = []
-    for condition in conditions or ():
-        cid = condition["id"]
-        if cid not in carried:
-            continue
-        origin = _origin_site(state, store, parent_state, cid)
-        if origin is None:
-            continue
-        if not origin.is_root and (origin.above is None or cid in {c["id"] for c in origin.above}):
-            continue
-        found += [d for d in origin.decisions() if d.condition == cid]
-    return found
 
 
 def _setter_level_released(state: SessionState, parent_state: SessionState | None,
@@ -3051,36 +2886,6 @@ def _current_conditions(state: SessionState, parent_state: SessionState | None,
     return gates.with_current_text(
         conditions, [*decisions, *_origin_decisions(state, store, parent_state, conditions),
                      *_inherited_decisions(state)])
-
-
-def visible_condition_decisions(state: SessionState, store: StateStore | None) -> list:
-    """Every decision on a binding condition that `state` reads, as `sub_plan.SetterDecision`
-    rows: those of the root level it holds (`root_conditions`), of the level above the plan it
-    carries, of the original setter of a condition that level carries from above, and those
-    written into its own carrying records. The one list a rendering of the plan's conditions
-    resolves their text and version from (`gates.current_condition_text` picks the match by id)."""
-    parent_state = _parent_state_of(state, store)
-    conditions = None
-    if state.plan_stack:
-        conditions = _frame_stage_conditions(state.plan_stack[-1])
-    elif state.parent_link:
-        conditions = _linked_norm_conditions(state.parent_link)
-    site = _setter_site(state, parent_state)
-    return [*(sub_plan.SetterDecision.from_dict(d)
-              for d in state.root_conditions.get("decisions") or []),
-            *(site.decisions() if site is not None else []),
-            *_origin_decisions(state, store, parent_state, conditions),
-            *_inherited_decisions(state)]
-
-
-def condition_decisions_of_session(session_id: str | None, store: StateStore | None) -> list:
-    """`visible_condition_decisions` of the session `session_id`; nothing without a session, a
-    store or a state on record (a rendering is then the plan file as written). A state that is
-    on record but does not read raises: a rendering must not silently drop a decision."""
-    if not session_id or store is None:
-        return []
-    state = store.load(session_id)
-    return visible_condition_decisions(state, store) if state is not None else []
 
 
 def condition_decisions_in_store(session_id: str | None, state_root=None) -> list:
@@ -3146,7 +2951,8 @@ def _submission_problems(doc, runner: Runner | None, weight_class: str | None,
                          state: SessionState | None = None, baseline=None,
                          warnings: list[str] | None = None, plan_path=None,
                          conditions_securing_required: bool = False,
-                         stage_order: StageOrderContext | None = None) -> list[str]:
+                         stage_order: StageOrderContext | None = None,
+                         deterministic_only: bool = False) -> list[str]:
     """The submission seam's REFUSING channel, with its judge resolved the way the advice
     channel's is — one place per channel, so no seam re-derives the enabled rule.
 
@@ -3162,7 +2968,7 @@ def _submission_problems(doc, runner: Runner | None, weight_class: str | None,
     every violation the plan's own bytes support and drops only the one that needed a
     judge, which is the direction that judge already fails in."""
     try:
-        enabled = advisor.resolve_enabled(weight_class)
+        enabled = not deterministic_only and advisor.resolve_enabled(weight_class)
     except Exception:
         enabled = False
     violations = submission_violations(
@@ -3188,7 +2994,8 @@ def _submission_problems(doc, runner: Runner | None, weight_class: str | None,
             + [f["message"] for f in plan_size_blocks(doc)])
 
 
-def _run_check(command: str, expected_exit: int, runner: Runner | None, cwd: str | None = None):
+def _run_check(command: str, expected_exit: int, runner: Runner | None, cwd: str | None = None, *,
+               pytest_stats: dict | None = None, timings: dict | None = None):
     """Run `command` via the injected runner; return (ok, result).
 
     When `cwd` is set, prefixes `cd <cwd> && ` so the Runner protocol
@@ -3196,12 +3003,38 @@ def _run_check(command: str, expected_exit: int, runner: Runner | None, cwd: str
     string is byte-identical to the pre-repo_root behaviour. A non-existent cwd
     makes `cd` fail and `&&` short-circuit, surfacing as a verify failure."""
     run = runner or subprocess_runner
-    cmd = f"cd {shlex.quote(cwd)} && {command}" if cwd else command
-    result = run(["bash", "-c", cmd])
+    prefix = f"cd {shlex.quote(cwd)} && " if cwd else ""
+
+    def execute(extra=""):
+        argv = ["bash", "-c", prefix + extra + command]
+        if timings is None or runner is not None:
+            return run(argv)
+        from lib.telemetry.meter import activity
+        with activity.watch_check(timings) as env:
+            return run(argv) if env is None else run(argv, env=env)
+
+    result = None
+    if pytest_stats is not None and runner is None and expected_exit == 0 and "pytest" in command:
+        from . import shared_pytest
+        started = time.monotonic()
+        try:
+            result = shared_pytest.try_check(command, cwd, pytest_stats, execute)
+        finally:
+            if timings is not None:
+                # The shadow lookup calls execute() itself. Keep that shell's
+                # time out of the cache figure, even if its report is missing.
+                spent = time.monotonic() - started - timings.get("shell_s", 0)
+                for key in ("slot_wait_s", "reuse_lock_s", "execution_s", "build_s"):
+                    if key in pytest_stats:
+                        timings[key] = pytest_stats[key]
+                        spent -= pytest_stats[key]
+                timings["cache_s"] = round(max(0.0, spent), 6)
+    if result is None:
+        result = execute()
     return result.returncode == expected_exit, result
 
 
-def _verify_command_result(stage, runner: Runner | None, cwd: str | None = None):
+def _verify_command_result(stage, runner: Runner | None, cwd: str | None = None, *, pytest_stats=None):
     """Execute a measurable stage's `verify_command`, if it has one.
 
     Returns (ok, result). When the stage carries no command, or its criterion is
@@ -3211,7 +3044,8 @@ def _verify_command_result(stage, runner: Runner | None, cwd: str | None = None)
     crit = stage.criterion
     if not plan_resources.runs_verify_command(crit):
         return True, None
-    return _run_check(crit.verify_command, crit.expected_exit, runner, cwd)
+    return _run_check(crit.verify_command, crit.expected_exit, runner, cwd,
+                      pytest_stats=None if crit.negative_control else pytest_stats)
 
 
 _VENUE_IDENTITY_GIT_TIMEOUT_S = 30
@@ -3377,6 +3211,9 @@ def _check_definition_digest(crit) -> str:
     field existed) simply stops matching, so it degrades to a cache miss (one
     extra re-run) rather than a crash or a silent wrong hit."""
     digest = hashlib.sha256()
+    if "pytest" in (crit.verify_command or ""):
+        from . import shared_pytest
+        digest.update(shared_pytest.cache_tag(crit.verify_command))
     for part in (
         crit.verify_command or "",
         str(crit.expected_exit),
@@ -3554,6 +3391,11 @@ def _effort_fire_route(state: SessionState, fire: dict | None) -> dict:
         return {
             "route": "agent_planning_difficulty_cycle",
             "acknowledged_by": effort_segments.AUTHORITY_AGENT,
+            **({"combined": "For this simultaneous ceiling, prepare the bounded correction first. "
+                            "Use fire-acknowledge --decision revise --by agent --continue-plan P, then "
+                            "replan --plan P --renegotiation-decision continue --renegotiated-by agent "
+                            "--renegotiation-note REASON."}
+               if fire.get("concurrent_ceiling") and os.getenv("AGENTCTL_JOINT_REPLAN") != "0" else {}),
             "steps": ["declare", "investigate", "critique (differences_to_remove)", "normalize",
                       "fire-acknowledge --decision revise --by agent", exit_step],
         }
@@ -3641,21 +3483,80 @@ def _landed_check_result(
     return result.returncode == 0, None, result
 
 
+def _suite_record_check_result(
+    state: SessionState, spec
+) -> tuple[str | None, str | None]:
+    """Evaluate one `kind = "suite_record"` check: read, from the engine's own
+    records, the suite record the suite gate keeps for the landing commit of
+    stage `spec.delivered_stage`'s recorded landing, and leave whether that
+    record vouches for the landing to the gate's own rule, `record_admits`.
+    Returns (verdict, refusal); a refusal means the check refused (never a
+    FAILED) and the verdict is None, a green check's verdict is the record's
+    admission summary and carries its verdict in the event's `reason` field."""
+    try:
+        stage = state.stage(spec.delivered_stage)
+    except KeyError:
+        return None, f"stage {spec.delivered_stage} does not exist"
+    outcome = stage.outcome
+    if not (outcome.landed_head and outcome.landed_base):
+        return None, (
+            f"stage {spec.delivered_stage} has no recorded landing — "
+            "record the landing (record-landing) before the final verification")
+    common_dir = landing_gate.git_common_dir(state.repo_root)
+    try:
+        record = suite_gate.candidate_record(common_dir, outcome.landed_head)
+    except landing_gate.RecordError as exc:
+        return None, f"the suite record of the landing is unreadable: {exc}"
+    if record is None:
+        return None, (
+            f"no suite record for the landing commit {outcome.landed_head[:12]} — "
+            "the suite gate has not run the suite on that commit")
+    tip = outcome.landed_base
+    admitted, reason = suite_gate.record_admits(record, outcome.landed_head, tip)
+    if not admitted:
+        return None, f"the suite record does not admit the landing: {reason}"
+    return suite_gate.admission_summary(record), None
+
+
+def _mirror_review_window(state: SessionState, record: dict) -> None:
+    """Refresh after reading or changing the task. This derived value lives
+    for one command only. Older worktrees reject new top-level state keys."""
+    state.review_rounds = record["per_axis_totals"]["review_rounds"]
+    state.review_window_rounds = (
+        state.review_rounds if os.getenv("AGENTCTL_REVIEW_WINDOW") in {"0", "report"}
+        else task_accumulator.review_window(record))
+
+
+def _review_window_data(state: SessionState) -> dict:
+    record = task_accumulator.get(state.task_id)
+    _mirror_review_window(state, record)
+    return {
+        "legacy": max(state.plan_review_rounds, state.review_rounds),
+        "candidate": max(state.plan_review_rounds, task_accumulator.review_window(record)),
+        "effective": gates._PLAN_REVIEW_ROUND_COUNTER.value(state),
+        "total": state.review_rounds,
+        "release": _plan_review_release_active(state),
+    }
+
+
 def _require(store: StateStore, session_id: str) -> SessionState:
     state = store.load(session_id)
     if state is None:
         raise KeyError(f"no session {session_id!r}")
-    state.review_rounds = task_accumulator.get(state.task_id)["per_axis_totals"]["review_rounds"]
+    _mirror_review_window(state, task_accumulator.get(state.task_id))
     return state
 
 
-def _clear_since_user_decision(state: SessionState, by: str) -> None:
+def _clear_since_user_decision(state: SessionState, by: str, *, renew_plan: bool = True) -> None:
     """A decision the user (not the agent) took restarts the agent self-decision
     backstops: the counters they read are 'since the last user decision'."""
     if (by or "").strip().casefold() == AGENT_ACTOR:
         return
-    task_accumulator.clear_since_user_decision(
-        state.task_id, session_id=state.session_id, now=_utcnow())
+    record = task_accumulator.clear_since_user_decision(
+        state.task_id, session_id=state.session_id, now=_utcnow(), renew_plan=renew_plan)
+    _mirror_review_window(state, record)
+    if renew_plan:
+        _sync_release_anchor(state)
 
 
 def _replan_class_data(state: SessionState) -> dict:
@@ -3786,7 +3687,8 @@ def _note_round_release(state, review_blockers, store: StateStore) -> dict | Non
     anchored = _sync_release_anchor(state)
     already_logged = any(
         e.get("event") == "plan_review_round_release" and e.get("rounds") == rounds
-        for e in state.history
+        and e.get("review_rounds", rounds) == state.review_rounds
+        for e in reversed(state.history)
     )
     if not already_logged:
         state.log("plan_review_round_release", rounds=rounds, review_rounds=state.review_rounds,
@@ -3955,63 +3857,12 @@ def _open_norm_mismatch(
     )
 
 
-EVIDENCE_ROOT_ENV = "AGENTCTL_EVIDENCE_ROOT"
-
-
-class EvidenceDirError(Exception):
-    """Raised when the durable per-stage evidence directory cannot be resolved —
-    it would fall under an OS-temp scratch root (exempt_paths.scratch_roots()), or
-    grants.validate_add_dir refuses it outright. No fallback search: the caller
-    fails loudly rather than silently degrading to a directory nobody granted."""
-
-
-def _evidence_session_dir(session_id: str, leaf: str) -> Path:
-    """`<evidence root>/<session>/<leaf>/` under the root and refusals evidence_dir_for
-    documents; shared with the verify-final failure logs."""
-    override = os.environ.get(EVIDENCE_ROOT_ENV)
-    if override:
-        root = Path(override)
-        skip_scratch_check = True
-    else:
-        xdg = os.environ.get("XDG_STATE_HOME")
-        if xdg and Path(xdg).is_absolute():
-            root = Path(xdg) / "agentctl-evidence"
-        else:
-            root = Path.home() / ".local" / "state" / "agentctl-evidence"
-        skip_scratch_check = False
-    path = root / _safe_session_id(session_id) / leaf
-    if not skip_scratch_check and exempt_paths.under_scratch_root(str(path)):
-        raise EvidenceDirError(
-            f"evidence directory {path} resolves under an OS-temp scratch root — "
-            f"set ${EVIDENCE_ROOT_ENV} or $XDG_STATE_HOME to a durable location"
-        )
-    try:
-        _grants.validate_add_dir(str(path), "write")
-    except _grants.GrantValidationError as exc:
-        raise EvidenceDirError(f"evidence directory {path} refused: {exc}") from exc
-    return path
-
-
 def _cost_rows(args) -> list[dict]:
     """Read the cost log rows for this command, honoring the ``--cost-log`` test
     override (default: cost.COST_LOG) — the shared read behind every fire site's
     and cmd_resolve's cost-log lookup."""
     log = getattr(args, "cost_log", None)
     return cost.read_rows(Path(log) if log else cost.COST_LOG)
-
-
-def _parent_session_of(store: StateStore, session: str, loaded: dict) -> str | None:
-    """The `parent_link` parent of `session`, or None when it has no link or its state
-    cannot be loaded. The state is kept in `loaded` (session -> state or None), so a scan
-    loads each stored session once."""
-    if session not in loaded:
-        try:
-            loaded[session] = store.load(session)
-        except Exception:
-            loaded[session] = None
-    state = loaded[session]
-    link = state.parent_link if state is not None else None
-    return (link.get("parent_session") or None) if isinstance(link, dict) else None
 
 
 def _link_chain(
@@ -4241,15 +4092,6 @@ def _log_normalize_event(state: SessionState, *, factor, level, destination, in_
                   in_diagnosis=False)
 
 
-def _linked_children(store: StateStore, parent: str) -> list[SessionState]:
-    """The loadable sessions whose `parent_link` names `parent`. Read-only: a state file
-    that cannot be loaded is skipped, never repaired or rewritten."""
-    list_ids = getattr(store, "session_ids", None)
-    loaded: dict = {}
-    return [loaded[session_id] for session_id in (list_ids() if list_ids is not None else [])
-            if _parent_session_of(store, session_id, loaded) == parent]
-
-
 # --- Argument partition for the `@<path>` convention ---------------------------
 #
 # Every argument the parser below declares belongs to exactly one of the three
@@ -4288,7 +4130,7 @@ _SESSION_COMMANDS = (
     "order-raise", "order-dispose", "order-submit", "order-agree", "order-challenge-dismiss",
     "order-search", "order-executor-revise", "order-list", "classify", "plan",
     "plan-render", "plan-grants", "plan-generalizations", "plan-resources", "plan-digest", "plan-externalize",
-    "plan-seal", "plan-convert", "plan-convert-live", "submit-plan", "present-plan", "confirm-delivery", "plan-review",
+    "plan-seal", "plan-edit", "pr-round", "plan-convert", "plan-convert-live", "submit-plan", "present-plan", "confirm-delivery", "plan-review",
     "plan-review-delta", "plan-review-walk", "plan-review-compose", "plan-review-pair-history",
     "risk-accept", "accept-protected-grant", "stage-review", "code-review", "accept", "approve",
     "approve-subplan", "approve-resources", "approve-stage-resources", "estimate-correct", "condition-decide", "partition", "partition-units", "next-stage", "dispatch", "resolve-permission", "stage-grants", "evidence-dir", "grant-stats",
@@ -4296,6 +4138,7 @@ _SESSION_COMMANDS = (
     "investigate", "critique", "normalize", "difficulty-open", "difficulty-close",
     "verify-final", "resolve", "reject",
     "replan", "fire-acknowledge", "check-coverage", "effort-check", "block", "unblock", "status", "children",
+    "close-child",
     "adopt-escalation", "drive", "close", "push-subplan", "pop-subplan", "task-reset",
     "mandate-grant", "mandate-limits", "mandate-extend", "mandate-resume", "mandate-retry", "mandate-stop",
     "mandate-status", "workspace-register",
@@ -4304,6 +4147,7 @@ _SESSION_COMMANDS = (
 
 # (dest, subcommands that declare it)
 _RESOLVE_ROWS: tuple[tuple[str, tuple[str, ...]], ...] = (
+    ("edits", ("plan-edit",)),
     ("goal", ("start", "reset")),
     ("done_criterion", ("start", "reset")),
     ("note", ("plugin-record", "confirm-delivery", "plan-review", "stage-review", "code-review",
@@ -4365,8 +4209,18 @@ _RESOLVE_ROWS: tuple[tuple[str, tuple[str, ...]], ...] = (
 
 # (dest, subcommands that declare it, why '@' means nothing here)
 _DO_NOT_WRAP_ROWS: tuple[tuple[str, tuple[str, ...], str], ...] = (
+    ("expect_sha256", ("plan-edit", "plan-review-walk", "plan-review-compose"), "source digest"),
+    ("presentation_id", ("approve",), "delivery receipt identifier"),
+    ("round_receipt", ("code-review", "record-result"), "round digest"),
+    ("model", ("dispatch",), "model identifier"),
+    ("continue_plan", ("fire-acknowledge",), "candidate plan path"),
+    ("files", ("pr-round",), "repository paths"),
+    ("tests", ("pr-round",), "test identifiers"),
+    ("previous", ("pr-round",), "previous receipt digest or first"),
+    ("head", ("pr-round",), "review revision identifier"),
     ("state_root", (_ROOT,), "directory path the state store is rooted at"),
     ("session", _SESSION_COMMANDS, "session id — the slug state is keyed by"),
+    ("superseded_by", ("close-child",), "session id of the sibling that superseded the child"),
     ("task", ("start", "reset", "push-subplan", "task-reset"), "task slug, not a description"),
     ("child", ("adopt-escalation",), "session id of the linked child"),
     ("criterion_type", ("start", "reset"), "one of two fixed verification kinds"),
@@ -4375,6 +4229,7 @@ _DO_NOT_WRAP_ROWS: tuple[tuple[str, tuple[str, ...], str], ...] = (
     ("phase", ("plugin-record",), "plugin phase name from a fixed vocabulary"),
     ("attachment", ("plugin-record",), "ticket attachment id or URL, not a file to read"),
     ("comment", ("plugin-record",), "ticket comment id or URL, not a file to read"),
+    ("pr", ("plugin-record",), "pull request URL, not a file to read"),
     ("tracker_key", ("plugin-activate", "classify", "drive"), "tracker issue key (ABC-123)"),
     ("title", ("classify",), "one-line task label capped at 48 characters, never a file"),
     ("id", ("ledger-add", "ledger-candidate", "ledger-dispose", "question-raise",
@@ -4392,7 +4247,7 @@ _DO_NOT_WRAP_ROWS: tuple[tuple[str, tuple[str, ...], str], ...] = (
      "structured control address matched against controls.MATERIALITY_GRAMMARS — a "
      "grammar-bound name, never the prose --control of record-result/close"),
     ("plan", ("plan-render", "plan-grants", "plan-generalizations", "plan-resources", "plan-digest", "plan-externalize",
-              "plan-seal", "plan-convert", "plan-review-delta", "submit-plan", "replan", "drive",
+              "plan-seal", "plan-edit", "plan-convert", "plan-review-delta", "submit-plan", "replan", "drive",
               "push-subplan", "question-enumerate", "question-enumerate-worker",
               "question-enumerate-escape", "question-dispose",
               "question-rebind", "question-raise", "present-plan", "order-dispose",
@@ -4415,6 +4270,9 @@ _DO_NOT_WRAP_ROWS: tuple[tuple[str, tuple[str, ...], str], ...] = (
      "comma-separated stage indices the launcher narrowed the pass to"),
     ("new", ("check-coverage",), "corrected plan file path — the object under a coverage pre-check, not narrative"),
     ("rendering_file", ("present-plan",), "path to the rendered presentation"),
+    ("locale", ("present-plan",),
+     "dialogue locale the rendering was made for — a fixed token like 'en'/'ru', "
+     "not narrative and not a file path"),
     ("mandate_id", ("mandate-grant", "mandate-limits", "mandate-extend", "mandate-resume", "mandate-retry",
                     "mandate-stop", "mandate-status"),
      "mandate slug the state directory is keyed by"),
@@ -4557,14 +4415,19 @@ class _BindingStore(FileStateStore):
         super().__init__(None)
         self._harness = harness
         self._session = _safe_session_id(session)
+        self.switched = False
 
     def save(self, state) -> None:
+        if _safe_session_id(state.session_id) == self._session:
+            if state.runtime_host is not None:
+                runtime_host.bind_runtime_host(state, None, root_session_id=self._harness)
         super().save(state)
         if _safe_session_id(state.session_id) != self._session:
             return
         try:
-            engine_session_binding.record_drive(
-                self._harness, state.session_id, dt.datetime.now(dt.timezone.utc))
+            if engine_session_binding.record_drive(
+                    self._harness, state.session_id, dt.datetime.now(dt.timezone.utc)):
+                self.switched = True
         except Exception:
             pass  # an unwritten binding leaves the gate on the previously most recent one (the harness id if none)
 
@@ -4585,6 +4448,10 @@ def _fire_plugins(args, store: StateStore, directive: Directive) -> None:
     (a blocked resolve must still surface its publish nudge). A plugin-less session
     skips entirely (no reload, no behavior change). Plugin faults never crash the
     engine."""
+    if args.command == "dispatch" and getattr(args, "preflight", False):
+        # A structured read is never a dispatched child. Even saving an
+        # unchanged observer bag would bind a different harness session.
+        return
     event = plugins.event_for(args.command)
     if event is None:
         return
@@ -4593,8 +4460,9 @@ def _fire_plugins(args, store: StateStore, directive: Directive) -> None:
         return
     try:
         state = store.load(session)
-        if state is None or not plugins.active(state):
+        if state is None or state.node == Node.CLOSED.value or not plugins.active(state):
             return
+        _mirror_review_window(state, task_accumulator.get(state.task_id))
         plugins.fire(event, state, directive)
         store.save(state)
     except Exception as exc:  # observability without aborting the directive

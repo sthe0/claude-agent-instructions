@@ -24,11 +24,14 @@ git error are refusals, never admissions.
 """
 from __future__ import annotations
 
+import collections
 import contextlib
 import dataclasses
 import fcntl
 import functools
+import hashlib
 import importlib.util
+import json
 import os
 import re
 import resource
@@ -39,15 +42,18 @@ import subprocess
 import sys
 import threading
 import time
+import xml.etree.ElementTree as ET
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Callable, Iterable, Protocol, Sequence
+from typing import Callable, Iterable, Mapping, Protocol, Sequence
 
+from . import catalogue_key
 from . import config_root
 from . import flake_list
 from . import gate_retention
 from . import hermetic_run
 from . import landing_gate as shared
+from . import result_store
 from . import test_slots
 from .landing_gate import ADMITTED, NOT_REQUIRED, REFUSED, Decision, GateError, PrePushResult, defuse, one_line, short
 
@@ -71,10 +77,12 @@ DEFAULT_TIMEOUT_S = 7200  # config.md: suite-gate-timeout-s (a test keeps the tw
 BUILD_TIMEOUT_S = 600
 KILL_GRACE_S = 10
 LOG_TAIL_LINES = 400
+NO_TESTS_COLLECTED_EXIT = 5
 CAP_RUN_SLACK_S = 30
 CAP_RUN_EXTRA_KEY = "fanout-cap-extra-tasks"
 CAP_RUN_EXTRA_TASKS = 512  # config.md: fanout-cap-extra-tasks
 DISK_SAMPLE_S = 60
+DISK_BUDGET_S = 5.0
 RERUN_ROUNDS = 2
 MAX_UNFINISHED_RERUN = 200
 JUNIT_NAME = "junit.xml"
@@ -93,6 +101,13 @@ RUN_COMMAND = "python3 scripts/suite-gate.py run"
 
 FAILURES_ENV = "SUITE_GATE_FAILURES"
 REPORT_ENV = "CORE_TEST_REPORT"  # scripts/tests/_test_report.py
+TRACER_ENV = "CORE_DEP_TRACER"  # scripts/tests/dep_tracer.py
+TRACER_DIR_ENV = "CORE_DEP_TRACER_DIR"
+TRACER_DIR_NAME = "dep-tracer"
+REUSE_PLUGIN_MODULE = "result_reuse_plugin"  # scripts/tests/result_reuse_plugin.py
+REUSE_IDS_NAME = "reuse-ids.txt"
+REUSE_OUT_NAME = "reuse-out"
+EXTRA_PYTHONPATH_ENV = "SUITE_GATE_EXTRA_PYTHONPATH"
 XDIST_WORKERS_ENV = "PYTEST_XDIST_AUTO_NUM_WORKERS"
 PLUGIN_MODULE = "suite_gate_plugin"
 PLUGIN_SOURCE = '''\
@@ -216,6 +231,20 @@ class SuiteRun:
     report_path: str = ""
     hermetic: bool = False
     hermetic_reason: str = ""
+    reuse_active: bool = False
+    reused: Mapping[str, str] = dataclasses.field(default_factory=dict)  # id -> candidate sha of the stored pass
+    stored_results: int = 0
+    always_rerun_tests: int = 0
+    always_rerun_reasons: Mapping[str, int] = dataclasses.field(default_factory=dict)
+    ran_tests: tuple[str, ...] = ()  # read from the report while the sandbox still exists
+    store_note: str = ""
+    reuse_warning: str = ""
+    reused_test_s: float = 0.0
+    catalogue_reused_s: Mapping[str, float] = dataclasses.field(default_factory=dict)  # reused catalogue id -> test-seconds it took
+    catalogue_ran: tuple[str, ...] = ()  # registered catalogue tests this run ran
+    reuse_group: str = ""  # correlation only, never evidence that a pass holds
+    reuse_misses: Mapping[str, int] = dataclasses.field(default_factory=dict)
+    disk_sample_incomplete: bool = False
 
 
 class Runner(Protocol):
@@ -239,11 +268,19 @@ def _precondition(run: SuiteRun, expected_sha: str) -> str:
     return ""
 
 
+def process_cap_reason() -> str:
+    """The reason naming the cap when the run's own task budget stopped thread creation."""
+    return ("process-cap: the run's own task cap refused thread creation (a bound the "
+            "cap-run.sh --own-tasks budget enforced, not a code failure)")
+
+
 def classify(run: SuiteRun, expected_sha: str) -> tuple[tuple[str, ...], str]:
     """(failed node ids, unavailable reason); a non-empty reason means the ids prove nothing."""
     reason = _precondition(run, expected_sha)
     if reason:
         return (), reason
+    if _cap_caused_thread_error(run):
+        return (), process_cap_reason()
     ids = tuple(sorted(set(run.failures)))
     if run.pytest_exit == 0:
         if ids:
@@ -263,6 +300,27 @@ def classify(run: SuiteRun, expected_sha: str) -> tuple[tuple[str, ...], str]:
 
 def _detail(run: SuiteRun) -> str:
     return f": {one_line(run.detail, 200)}" if run.detail else ""
+
+
+THREAD_ERROR_MARKERS = (
+    "can't start new thread",        # Python's RuntimeError when fork/clone hits RLIMIT_NPROC
+    "thread constructor failed",     # the C++ runtime's message for the same refusal (pytest -6)
+    "pthread_create failed",         # glibc's own wording of the same EAGAIN
+)
+
+
+def _cap_caused_thread_error(run: SuiteRun) -> bool:
+    """Thread creation failed inside a capped run: the cap refused, the code did not break.
+
+    cap-run.sh bounds every gate run, so a thread-creation refusal means the run's own
+    tree reached its budget: about the machine, not about the change under test. Such a
+    run proves nothing (UNAVAILABLE naming the cap), never a counted test failure — the
+    failing landing turned ~1179 of these into pytest -6 and a gate refusal.
+    """
+    if run.pytest_exit in (None, 0):
+        return False
+    text = f"{run.log_tail}\n{run.detail}"
+    return any(marker in text for marker in THREAD_ERROR_MARKERS)
 
 
 def subtract(candidate_ids: Iterable[str], baseline_ids: Iterable[str]) -> list[str]:
@@ -300,6 +358,10 @@ def observe(run: SuiteRun, expected_sha: str) -> Observation:
     reason = _precondition(run, expected_sha)
     if reason:
         return Observation(reason=reason)
+    if _cap_caused_thread_error(run):
+        # The cap stopped the run's own threads: its ids (failed or unfinished) say
+        # nothing about the change under test, so they must not enter partial sets.
+        return Observation(reason=process_cap_reason())
     if not run.report_path:
         ids, reason = classify(run, expected_sha)
         return Observation(failed=ids, reason=reason)
@@ -309,6 +371,8 @@ def observe(run: SuiteRun, expected_sha: str) -> Observation:
         return Observation(reason=f"the per-test report is unreadable: {one_line(str(exc), 160)}")
     report = _test_report()
     if not report.collected_ids(lines):
+        if run.reused and run.pytest_exit == 0 and not run.failures:
+            return Observation()  # every test was left out as reused: nothing ran, nothing failed
         return Observation(reason="the run died before collection finished (its report has no collected test)")
     outcome = report.outcomes(lines)
     failed = tuple(sorted({*run.failures, *(i for i, o in outcome.items() if o == "failed")}))
@@ -462,6 +526,7 @@ def cost_fields(run: SuiteRun) -> dict:
     return {
         "cpu_s": round(run.cpu_s, 1),
         "peak_disk_mb": run.peak_disk_mb,
+        **({"disk_sample_incomplete": True} if run.disk_sample_incomplete else {}),
         "slot_wait_s": round(run.slot_wait_s, 3),
         "slots_held": run.slots_held,
         "slots_source": run.slots_source,
@@ -617,6 +682,7 @@ def run_group(argv: Sequence[str], *, cwd: str | Path | None, env: dict[str, str
         )
     except OSError as exc:
         raise GateError(f"cannot run {Path(argv[0]).name}: {exc}") from exc
+    previous = _exit_on_sigterm()
     try:
         out, _ = proc.communicate(timeout=timeout_s)
         return proc.returncode, out or "", False
@@ -628,6 +694,30 @@ def run_group(argv: Sequence[str], *, cwd: str | Path | None, env: dict[str, str
             _signal_group(proc, signal.SIGKILL)
             out, _ = proc.communicate()
         return proc.returncode, out or "", True
+    except BaseException:
+        _signal_group(proc, signal.SIGTERM)
+        try:
+            proc.wait(timeout=grace_s)
+        except subprocess.TimeoutExpired:
+            pass
+        _signal_group(proc, signal.SIGKILL)
+        proc.wait()
+        raise
+    finally:
+        if previous is not None:
+            signal.signal(signal.SIGTERM, previous)
+
+
+def _exit_on_sigterm():
+    """Make SIGTERM raise ``SystemExit`` while a run waits on its group, so the group is not orphaned.
+
+    Returns the handler to restore, or None where handlers cannot be set (not the main thread)."""
+    if threading.current_thread() is not threading.main_thread():
+        return None
+
+    def handler(signum, _frame):
+        raise SystemExit(128 + signum)
+    return signal.signal(signal.SIGTERM, handler)
 
 
 def sandbox_scrub_names(script: str | Path) -> list[str]:
@@ -643,9 +733,12 @@ def suite_env(root: Path, userbase: str, failures_file: Path, scrub: Sequence[st
               base_env: dict[str, str] | None = None) -> dict[str, str]:
     """The environment of the sandboxed pytest: scrubbed, rooted in the sandbox, same user site."""
     env = dict(base_env if base_env is not None else shared.clean_env())
+    result_store.stabilize_suite_inputs(env, sandbox=root)
+    extra_path = env.get(EXTRA_PYTHONPATH_ENV, "")
     for name in list(env):
         if (name in scrub or name.startswith("AGENTCTL_")
-                or name in ("PYTEST_ADDOPTS", "PYTHONPATH", flake_list.JOURNAL_ENV)):
+                or name in ("PYTEST_ADDOPTS", "PYTHONPATH", flake_list.JOURNAL_ENV, EXTRA_PYTHONPATH_ENV,
+                            result_store.STORE_ENV)):
             del env[name]
     home = root / "home"
     env.update(
@@ -655,7 +748,7 @@ def suite_env(root: Path, userbase: str, failures_file: Path, scrub: Sequence[st
         CLAUDE_INSTRUCTIONS_REPO=str(root / "core"),
         PYTHONUSERBASE=userbase,
         TMPDIR=str(root / "tmp"),
-        PYTHONPATH=str(root / "plugin"),
+        PYTHONPATH=os.pathsep.join(filter(None, (str(root / "plugin"), extra_path))),
         **{FAILURES_ENV: str(failures_file)},
         **GIT_IDENTITY,
     )
@@ -689,11 +782,15 @@ def slot_holder_extra_tasks(limits: test_slots.Limits, per_run_extra: int | None
 def pytest_argv(root: Path, select: Sequence[str], timeout_s: int, extra_tasks: int | None = None,
                 wrapper: Sequence[str] = (), extra_args: Sequence[str] = ()) -> list[str]:
     cap_run = Path(__file__).resolve().parents[1] / "cap-run.sh"
-    headroom = [] if extra_tasks is None else ["--extra-tasks", str(extra_tasks)]
+    # extra_tasks is the run's own headroom twice over: the count-based machine-wide cap
+    # (--extra-tasks, the safety net for a bare cap-run) and the own-tree budget
+    # (--own-tasks, which keeps other sessions' task growth from deciding this run).
+    headroom = [] if extra_tasks is None else [
+        "--extra-tasks", str(extra_tasks), "--own-tasks", str(extra_tasks)]
     return [
         str(cap_run), *headroom, "--timeout", str(timeout_s + KILL_GRACE_S + CAP_RUN_SLACK_S), "--",
-        *wrapper, sys.executable, "-m", "pytest", *(select or ["scripts/tests"]),
-        "-q", "--continue-on-collection-errors", "--rootdir", str(root / "core"),
+        *wrapper, result_store.suite_python(), "-m", "pytest", *(select or ["scripts/tests"]),
+        "-q", "--continue-on-collection-errors", "--rootdir", str((root / "core").resolve()),
         "-p", PLUGIN_MODULE, "-p", "no:cacheprovider", "--junitxml", str(root / JUNIT_NAME),
         *extra_args,
     ]
@@ -708,46 +805,73 @@ def _children_cpu_s() -> float:
     return usage.ru_utime + usage.ru_stime
 
 
-def disk_mb(path: Path) -> int | None:
-    """Megabytes ``du -sxm`` reports for ``path`` (one filesystem), or None when du fails."""
-    proc = subprocess.run(["du", "-sxm", str(path)], capture_output=True, text=True)
+def disk_mb(path: Path, *, timeout_s: float = DISK_BUDGET_S) -> int | None:
+    """Return a complete single-filesystem measurement, or None on a failed or slow scan."""
     try:
-        return int(proc.stdout.split()[0])
-    except (IndexError, ValueError):
+        proc = subprocess.run(["du", "-sxm", str(path)], stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
+                              timeout=timeout_s)
+        return int(proc.stdout.split()[0]) if proc.returncode == 0 else None
+    except (IndexError, ValueError, OSError, subprocess.TimeoutExpired):
         return None
 
 
 class DiskPeak:
     """The largest size of a directory, sampled at start, every ``interval_s`` and at stop."""
 
-    def __init__(self, path: Path, interval_s: float = DISK_SAMPLE_S, measure=disk_mb):
+    def __init__(self, path: Path, interval_s: float = DISK_SAMPLE_S, measure=None):
         self._path, self._interval_s, self._measure = path, interval_s, measure
         self._stop = threading.Event()
         self._thread = threading.Thread(target=self._loop, daemon=True)
+        self._deadline = 0.0
+        self._error: Exception | None = None
         self.peak_mb: int | None = None
+        self.incomplete = False
 
-    def _sample(self) -> None:
-        mb = self._measure(self._path)
-        if mb is not None and (self.peak_mb is None or mb > self.peak_mb):
+    def _sample(self, budget: float) -> None:
+        mb = self._measure(self._path) if self._measure else disk_mb(self._path, timeout_s=budget)
+        if mb is None:
+            self.incomplete = True
+        elif self.peak_mb is None or mb > self.peak_mb:
             self.peak_mb = mb
 
     def _loop(self) -> None:
-        while not self._stop.wait(self._interval_s):
-            self._sample()
+        try:
+            while not self._stop.wait(self._interval_s):
+                started = time.monotonic()
+                self._sample(DISK_BUDGET_S)
+                if time.monotonic() - started >= DISK_BUDGET_S:
+                    self._stop.wait()  # avoid repeated scans on a stalled filesystem
+                    break
+            # One deadline covers both an in-flight scan and the final one.
+            remaining = self._deadline - time.monotonic() - 0.05  # leave time to reap du
+            if remaining > 0:
+                self._sample(remaining)
+            else:
+                self.incomplete = True
+        except Exception as exc:
+            self._error = exc
 
     def __enter__(self) -> "DiskPeak":
-        self._sample()
+        self._sample(DISK_BUDGET_S)
         self._thread.start()
         return self
 
     def __exit__(self, *exc) -> None:
+        self._deadline = time.monotonic() + DISK_BUDGET_S
         self._stop.set()
-        self._thread.join()
-        self._sample()
+        self._thread.join(timeout=max(0.0, self._deadline - time.monotonic()))
+        if self._thread.is_alive():
+            self.incomplete = True
+        elif self._error and not exc[0]:
+            raise self._error
 
 
-def _hold_slots(xdist_ok: bool, select: Sequence[str],
-                slots: int | None = None) -> tuple[test_slots.Holder | None, int | None]:
+class _CheckoutChanged(Exception):
+    """The intermediate revision became obsolete before pytest could start."""
+
+
+def _hold_slots(xdist_ok: bool, select: Sequence[str], slots: int | None = None,
+                still_current: Callable[[], bool] | None = None) -> tuple[test_slots.Holder | None, int | None]:
     """Worker slots for a full parallel run (waiting in the machine-wide queue) and its cap-run.sh headroom.
 
     A serial run takes no slots, and a run without slots of its own keeps cap-run.sh's default headroom.
@@ -757,9 +881,14 @@ def _hold_slots(xdist_ok: bool, select: Sequence[str],
         return None, None
     limits = test_slots.configured()
     want = slots or os.cpu_count() or 1
-    holder = test_slots.acquire(
-        want, limits=limits,
-        on_wait=lambda holders: print(test_slots.describe_wait(want, limits, holders), file=sys.stderr, flush=True))
+
+    def report(holders):
+        # Check at the existing report cadence, never on every capacity poll.
+        if still_current is not None and not still_current():
+            raise _CheckoutChanged
+        print(test_slots.describe_wait(want, limits, holders), file=sys.stderr, flush=True)
+
+    holder = test_slots.acquire(want, limits=limits, adaptive=slots is None, on_wait=report)
     return holder, slot_holder_extra_tasks(limits) if holder.source == test_slots.ACQUIRED else None
 
 
@@ -777,6 +906,14 @@ def hermetic_unavailable() -> str:
     if proc.returncode == 0:
         return ""
     return one_line(proc.stderr.strip() or f"hermetic_run.py --check exited {proc.returncode}", 160)
+
+
+def _store_is_private(repo: Path) -> bool:
+    """``CORE_RESULT_STORE`` is set and names a database other than the live store under the git common dir."""
+    if not os.environ.get(result_store.STORE_ENV):
+        return False
+    live = result_store.results_dir(Path(_common_dir(repo))) / result_store.STORE_ENTRY / result_store.DB_NAME
+    return result_store.store_path(Path(_common_dir(repo))).resolve() != live.resolve()
 
 
 def _common_dir(repo: Path) -> str:
@@ -841,13 +978,288 @@ def build_sandbox(repo: Path, sha: str, root: Path) -> SuiteRun | None:
                     detail="timed out" if timed_out else f"exit {code}: {one_line(out[-400:], 240)}")
 
 
+@dataclass(frozen=True)
+class ReusePlan:
+    """What a full run decided before it starts: the stored passes that still hold, and where its traces go."""
+    store: Path
+    environment: result_store.Environment
+    tracer_dir: Path
+    out_prefix: Path
+    hits: Mapping[str, result_store.Hit]
+    registry: catalogue_key.Registry = catalogue_key.Registry()
+    core: Path = Path()
+    digests: Mapping[tuple[str, str], str] = dataclasses.field(default_factory=dict)  # (kind, path) -> digest at the lookup
+    selected: bool = False
+    candidates: frozenset[str] = frozenset()
+
+
+def plan_reuse(repo: Path, root: Path, env: dict[str, str], scripts: Path, *,
+               check_files: Sequence[str] = ()) -> tuple[ReusePlan | None, str]:
+    """Switch the tracer on for a full run and look up its stored passes in the candidate's sandbox.
+
+    (plan, note). A store that cannot be read costs the reuse, never the verdict: the run then runs every
+    test, untraced, and the note says why."""
+    tracer_dir = root / TRACER_DIR_NAME
+    out_prefix = root / REUSE_OUT_NAME
+    try:
+        common = Path(_common_dir(repo))
+        path = result_store.check_store_path(common) if check_files else result_store.store_path(common)
+        if not check_files and os.environ.get(EXTRA_PYTHONPATH_ENV):
+            # Extra modules can change behaviour without changing distribution
+            # versions. Keep distribution experiments in their own private DB.
+            if (not os.environ.get(result_store.STORE_ENV)
+                    or path.resolve().is_relative_to(result_store.results_dir(common).resolve())
+                    or (path.exists() and path.stat().st_nlink != 1)):
+                return None, f"{EXTRA_PYTHONPATH_ENV} requires a private result store, every test runs"
+        environment = result_store.current_environment(env=env)
+        if check_files:
+            # A selected run has a smaller, deterministic environment, no narrowed
+            # catalogue keys and its own schema tag. Never mix with full-suite rows.
+            scope = {k: v.replace(str(root), "<sandbox>") for k, v in env.items()}
+            scope["python"] = result_store.suite_python()
+            stamp = hashlib.sha256(json.dumps(scope, sort_keys=True).encode()).hexdigest()
+            environment = dataclasses.replace(
+                environment, distributions=(*environment.distributions, ("selected-pytest-v1", stamp)))
+        registry = catalogue_key.Registry() if check_files else catalogue_key.load(root / "core")
+        resolver = result_store.tree_resolver(root / "core")
+        digests: dict[tuple[str, str], str] = {}
+
+        def recording(kind: str, file: str) -> str:
+            if (kind, file) not in digests:
+                digests[(kind, file)] = resolver(kind, file)
+            return digests[(kind, file)]
+
+        for subject in registry.subjects:
+            catalogue_key.narrow(subject, recording)
+        with result_store.ResultStore(path) as store:
+            ids = store.in_files(check_files) if check_files else store.test_ids(environment)
+            hits = store.lookup(ids, environment, recording, registry, catalogue_key.max_age_s())
+    except Exception as exc:  # a corrupt or dangling row (zlib.error, KeyError) must cost the reuse, never the verdict
+        return None, f"result store unavailable, every test runs: {one_line(f'{type(exc).__name__}: {exc}', 200)}"
+    shutil.copyfile(scripts / "tests" / f"{REUSE_PLUGIN_MODULE}.py", root / "plugin" / f"{REUSE_PLUGIN_MODULE}.py")
+    for stale in out_prefix.parent.glob(f"{REUSE_OUT_NAME}.*"):
+        stale.unlink(missing_ok=True)
+    (root / REUSE_IDS_NAME).write_text("".join(f"{i}\n" for i in sorted(hits)), encoding="utf-8")
+    env.update({TRACER_ENV: "1", TRACER_DIR_ENV: str(tracer_dir),
+                "CORE_RESULT_REUSE_IDS": str(root / REUSE_IDS_NAME), "CORE_RESULT_REUSE_OUT": str(out_prefix)})
+    if check_files:
+        env["CORE_RESULT_REUSE_SELECTED"] = "1"
+    return ReusePlan(path, environment, tracer_dir, out_prefix, hits, registry, root / "core", digests,
+                     bool(check_files), frozenset(ids)), ""
+
+
+TREE_TAG_SUFFIX = ".tree"
+ALWAYS_RERUN_HISTORY_META = "always_rerun_history"  # always-rerun counts of the last five settled runs
+
+
+def core_tree(core: Path) -> str:
+    """HEAD^{tree} of the checkout at ``core``; empty when it cannot be read (the meta is then left untagged)."""
+    proc = subprocess.run(["git", "-C", str(core), "rev-parse", "HEAD^{tree}"], capture_output=True, text=True)
+    return proc.stdout.strip() if proc.returncode == 0 else ""
+
+
+def set_tagged_meta(store: result_store.ResultStore, name: str, value: str, tree: str) -> None:
+    """Store a meta value with the git tree it was computed on; an empty ``tree`` reads as stale."""
+    store.set_meta(name, value)
+    store.set_meta(name + TREE_TAG_SUFFIX, tree)
+
+
+def get_tagged_meta(store: result_store.ResultStore, name: str, tree: str) -> str | None:
+    """The value only when it was stored for ``tree``; one of another tree, or without a tag, is stale (None)."""
+    if tree and store.get_meta(name + TREE_TAG_SUFFIX) == tree:
+        return store.get_meta(name)
+    return None
+
+
+def reuse_share_warning(always_rerun: int, collected: int, history: list[int]) -> str:
+    """A warning when a run's always-rerun count is more than twice the lowest of the last five settled runs
+    and above a quarter of the collected tests; empty otherwise. A signal only, never a verdict change."""
+    recent = history[-5:]
+    if not recent or collected <= 0:
+        return ""
+    if always_rerun > 2 * min(recent) and always_rerun * 4 > collected:
+        return (f"warning: {always_rerun} of {collected} collected tests are always-rerun "
+                f"(lowest of the last {len(recent)} settled runs: {min(recent)}); result reuse is probably defeated")
+    return ""
+
+
+def settle_reuse(plan: ReusePlan, sha: str, run: SuiteRun) -> SuiteRun:
+    """After a full run: name the tests that were left out, and store the passes that were traced completely.
+
+    Only a hermetic run that finished (pytest exit 0 or 1) in the sandbox of ``sha`` stores anything (a
+    run that could see the live repository, home or network may pass for reasons a hermetic one lacks), and only
+    tests its report shows passing that the tracer recorded with no always-rerun reason. A registered catalogue
+    test is the exception: it is keyed on its declared set, not on its trace, so its always-rerun reasons
+    (subprocesses, environment reads) do not keep it from being stored."""
+    left_out = {i for part in plan.out_prefix.parent.glob(f"{plan.out_prefix.name}.*")
+                for i in part.read_text(encoding="utf-8").splitlines() if i}
+    reused = {i: plan.hits[i].candidate_sha for i in sorted(left_out) if i in plan.hits}
+    stored, always, note, warning, reasons = 0, 0, "", "", collections.Counter()
+    always_ids: set[str] = set()
+    if run.hermetic and not run.timed_out and run.pytest_exit in (0, 1) and run.sandbox_core_sha == sha and run.report_path:
+        try:
+            lines = _test_report().read_lines(run.report_path)
+            outcome = _test_report().outcomes(lines)
+            collected = _test_report().collected_ids(lines)
+            after = result_store.tree_resolver(plan.core)
+            unchanged: dict[str, bool] = {}
+
+            def subject_held(test_id: str) -> bool:
+                subject = plan.registry.find(test_id)
+                if subject is None:
+                    return True
+                if subject.name not in unchanged:
+                    unchanged[subject.name] = all(plan.digests.get((kind, path)) == value
+                                                  for kind, path, value in catalogue_key.narrow(subject, after))
+                return unchanged[subject.name]
+
+            # A full suite can produce several GiB of repeated probes. Stream it
+            # before opening the store. As in load_records, the final trace of an
+            # id supersedes earlier ones, including any previously eligible pass.
+            ran: set[str] = set()
+            declined: set[str] = set()
+            blocked: dict[str, list[str]] = {}
+            with result_store.staged_passes(plan.tracer_dir.parent) as passing:
+                for i, record in result_store._tracer().iter_records(plan.tracer_dir, want=collected):
+                    ran.add(i)
+                    passing.discard(i)
+                    declined.discard(i)
+                    blocked.pop(i, None)
+                    subject = plan.registry.find(i)
+                    if subject is not None and not subject.permits_trace(record):
+                        declined.add(i)
+                    if i in declined or (subject is None and record["always_rerun"]):
+                        blocked[i] = record["always_rerun"]
+                    elif outcome.get(i) == "passed" and i not in run.failures and subject_held(i):
+                        # put() computes the narrowed catalogue key from the clean tree.
+                        passing.add(i, () if subject is not None else result_store.deps_of(record))
+                always_ids = set(blocked)
+                always = len(always_ids)
+                for why in blocked.values():
+                    reasons.update(why)
+                with result_store.ResultStore(plan.store) as store:
+                    if plan.selected:
+                        store.forget(set(collected) - set(passing))
+                    elif declined:
+                        store.forget(declined)
+                    stored = store.put(sha, plan.environment, passing, registry=plan.registry,
+                                       durations=junit_durations(run.junit_path, passing),
+                                       clean_tree=lambda kind, file: plan.digests[(kind, file)])
+                    history = json.loads(store.get_meta(ALWAYS_RERUN_HISTORY_META) or "[]")
+                    warning = reuse_share_warning(always, len(ran) + len(reused), history)
+                    store.set_meta(ALWAYS_RERUN_HISTORY_META, json.dumps((history + [always])[-5:]))
+                    tree = core_tree(plan.core)
+                    set_tagged_meta(store, result_store.ALWAYS_RERUN_META, json.dumps(sorted(always_ids)), tree)
+                    set_tagged_meta(store, result_store.FAILED_META, json.dumps(
+                        sorted(i for i in ran if outcome.get(i) != "passed" or i in run.failures)), tree)
+                    store.trim()
+        except Exception as exc:
+            note = f"results of the run were not stored: {one_line(f'{type(exc).__name__}: {exc}', 200)}"
+    elif not run.hermetic and not run.timed_out:
+        note = "results of the run were not stored: the run was not hermetic"
+    if run.report_path:
+        try:
+            lines = _test_report().read_lines(run.report_path)
+            outcome = _test_report().outcomes(lines)
+            # Only a catalogue that failed contradicts its stored pass; one a timed-out run never finished
+            # keeps it, or every timeout would force full catalogue reruns at the next landings.
+            failed_catalogues = [i for i in _test_report().collected_ids(lines) if plan.registry.find(i) is not None
+                                 and i not in left_out and (outcome.get(i) == "failed" or i in run.failures)]
+            if failed_catalogues:
+                with result_store.ResultStore(plan.store) as store:
+                    store.forget(failed_catalogues)
+        except Exception as exc:  # deleting is only a safety net; the verdict does not depend on it
+            note = note or f"failed catalogue passes were not deleted: {one_line(f'{type(exc).__name__}: {exc}', 200)}"
+    ran_tests = ran_ids(run)
+    exit_code = run.pytest_exit
+    if exit_code == NO_TESTS_COLLECTED_EXIT and reused and not ran_tests and not run.timed_out:
+        exit_code = 0  # every collected test was left out as reused, which pytest reports as "no tests"
+    group = ""
+    misses: collections.Counter[str] = collections.Counter()
+    if (run.hermetic and not run.timed_out and run.sandbox_core_sha == sha
+            and exit_code in (0, 1) and (ran_tests or reused)):
+        # A cold and a warm run must name the same group regardless of xdist order.
+        identity = (sha, plan.environment.digest, plan.selected, sorted(set(ran_tests).union(reused)))
+        group = hashlib.sha256(json.dumps(identity, separators=(",", ":")).encode()).hexdigest()[:24]
+        for test_id in ran_tests:
+            if test_id in always_ids:
+                misses["mandatory"] += 1
+            elif test_id in plan.hits:
+                misses["executed_hit"] += 1
+            elif test_id in plan.candidates:
+                misses["unmatched_key"] += 1
+            else:
+                misses["no_candidate"] += 1
+    return dataclasses.replace(run, pytest_exit=exit_code, reuse_active=True, reused=reused,
+                               reuse_group=group, reuse_misses=dict(misses),
+                               stored_results=stored, always_rerun_tests=always,
+                               always_rerun_reasons=dict(reasons), ran_tests=ran_tests, store_note=note,
+                               reuse_warning=warning,
+                               reused_test_s=round(sum(plan.hits[i].duration_s for i in reused), 3),
+                               catalogue_reused_s={i: plan.hits[i].duration_s for i in reused
+                                                   if plan.registry.find(i) is not None},
+                               catalogue_ran=tuple(i for i in ran_tests if plan.registry.find(i) is not None))
+
+
+def junit_durations(junit_path: str, ids: Iterable[str]) -> dict[str, float]:
+    """Seconds each of ``ids`` took, from the run's junit XML (classname is the dotted file and classes, name the last id part)."""
+    if not junit_path:
+        return {}
+    try:
+        cases = ET.parse(junit_path).getroot().iter("testcase")
+        spent = collections.Counter()
+        for case in cases:
+            spent[(case.get("classname", ""), case.get("name", ""))] += float(case.get("time") or 0)
+    except (OSError, ET.ParseError, ValueError):
+        return {}
+    found = {}
+    for test_id in ids:
+        path, *rest = test_id.split("::")
+        if rest:
+            classname = ".".join([path.removesuffix(".py").replace("/", "."), *rest[:-1]])
+            if (classname, rest[-1]) in spent:
+                found[test_id] = spent[(classname, rest[-1])]
+    return found
+
+
+def ran_ids(run: SuiteRun) -> tuple[str, ...]:
+    """The ids the run's pytest collected (those it left out as reused are not among them)."""
+    if not run.report_path:
+        return ()
+    try:
+        return tuple(_test_report().collected_ids(_test_report().read_lines(run.report_path)))
+    except OSError:
+        return ()
+
+
+def reuse_fields(run: SuiteRun) -> dict:
+    """The record's account of reuse: counts, and for every collected id its source, ran or reused."""
+    ran = run.ran_tests
+    return {
+        "results": {"reuse": run.reuse_active, "ran": len(ran), "reused": len(run.reused),
+                    "reused_test_s": run.reused_test_s, "stored": run.stored_results, "always_rerun": run.always_rerun_tests,
+                    "always_rerun_reasons": dict(run.always_rerun_reasons), "note": run.store_note,
+                    "warning": run.reuse_warning,
+                    "catalogue_reused_s": dict(run.catalogue_reused_s), "catalogue_ran": list(run.catalogue_ran)},
+        "test_sources": {**{i: "ran" for i in ran}, **{i: "reused" for i in run.reused}},
+        "reused_from": dict(run.reused),
+    }
+
+
 def default_runner(repo: Path, sha: str, root: Path, *, select: Sequence[str], timeout_s: int,
                    hide: bool = True, extra_pytest_args: Sequence[str] = (),
-                   slots: int | None = None) -> SuiteRun:
+                   slots: int | None = None, reuse_results: bool = True,
+                   check_files: Sequence[str] = (),
+                   still_current: Callable[[], bool] | None = None, purpose: str = "external") -> SuiteRun:
     """Build the sandbox of ``sha`` under ``root`` (once), then run pytest in it.
 
     ``extra_pytest_args`` end pytest's argv (the gate passes none); ``slots`` is the worker slots a
     full run asks for (default one per CPU, capped by the limiter).
+
+    ``reuse_results`` (a full run only): trace what each test reads, leave out the tests whose stored
+    pass still holds (``result_store``) and store this run's passes; off, the run is as it was before
+    the store existed. A check of a moving worktree can supply ``still_current``
+    to discard an obsolete request during and after the slot wait. Pinned gate runs omit it.
 
     ``hide`` runs pytest with the live repository and agent homes hidden and no network; where the
     namespaces are unavailable (or ``hide`` is off) it runs without, and the run says so."""
@@ -862,6 +1274,8 @@ def default_runner(repo: Path, sha: str, root: Path, *, select: Sequence[str], t
     hermetic_reason = "" if hide else "hiding was switched off"
     if hide:
         hermetic_reason = hermetic_unavailable()
+    if check_files and (not select or hermetic_reason):
+        return SuiteRun(None, (), sha, build_ok=False, detail="selected reuse requires isolation and file selectors")
     proc = subprocess.run(
         ["git", "-C", str(root / "core"), "rev-parse", "HEAD"], capture_output=True, text=True,
         env=shared.clean_env(),
@@ -881,44 +1295,80 @@ def default_runner(repo: Path, sha: str, root: Path, *, select: Sequence[str], t
     junit, report = root / JUNIT_NAME, root / REPORT_NAME
     for stale in (failures_file, junit, report):
         stale.unlink(missing_ok=True)
-    env = suite_env(root, userbase, failures_file, sandbox_scrub_names(scripts / SANDBOX_SCRIPT))
+    # A test reading an arbitrary session variable cannot share a pass across
+    # sessions. Use the same small, fingerprinted input set on candidate, base,
+    # reruns and explicit verification. Keep the opt-in distribution probe.
+    base = result_store.process_inputs(os.environ) if not hermetic_reason else None
+    if base is not None and not check_files and os.environ.get(EXTRA_PYTHONPATH_ENV):
+        base[EXTRA_PYTHONPATH_ENV] = os.environ[EXTRA_PYTHONPATH_ENV]
+    env = suite_env(root, userbase, failures_file, sandbox_scrub_names(scripts / SANDBOX_SCRIPT), base)
+    env.pop(test_slots.WAIT_PROBE_ENV, None)
+    if check_files:
+        env["AGENTCTL_SLOW_TESTS"] = "all"
     env[REPORT_ENV] = str(report)
+    plan, store_note = None, ""
+    queued = time.monotonic()
     try:
-        holder, extra_tasks = _hold_slots(xdist_ok, select, slots)
+        holder, extra_tasks = _hold_slots(xdist_ok, select, slots, still_current)
+    except _CheckoutChanged:
+        return SuiteRun(None, (), core_sha, build_ok=False, detail="checkout changed in the slot queue",
+                        build_s=build_s, slot_wait_s=time.monotonic() - queued)
     except test_slots.SlotWaitExpired as exc:
         return SuiteRun(None, (), core_sha, build_s=build_s, xdist_ok=xdist_ok, slots_unavailable=str(exc),
                         slot_wait_s=exc.waited_s)
     try:
+        if still_current is not None and not still_current():
+            return SuiteRun(None, (), core_sha, build_ok=False, detail="checkout changed in the slot queue",
+                            build_s=build_s, slot_wait_s=holder.wait_s if holder else 0.0)
+        # Resolve against the latest committed store after the slot queue, so
+        # waiters see the preceding run's passes and expiry is checked at start.
+        if reuse_results and not hermetic_reason and (not select or check_files):
+            plan, store_note = plan_reuse(repo, root, env, scripts, check_files=check_files)
+            if plan is not None:
+                extra_pytest_args = (*extra_pytest_args, "-p", REUSE_PLUGIN_MODULE)
         argv = pytest_argv(root, select, timeout_s, extra_tasks, wrapper, extra_pytest_args)
+        slots_held = holder.count if holder else 0
         if holder is not None:
-            env[XDIST_WORKERS_ENV] = env[test_slots.HELD_ENV] = str(holder.count)
+            env[XDIST_WORKERS_ENV] = env[test_slots.HELD_ENV] = str(slots_held)
         cpu_before = _children_cpu_s()
         timeout_started = time.time()
         ran = time.monotonic()
         with DiskPeak(root) as disk:
-            code, out, timed_out = run_group(argv, cwd=root / "core", env=env, timeout_s=timeout_s,
-                                             pass_fds=holder.fds if holder else ())
+            try:
+                code, out, timed_out = run_group(argv, cwd=root / "core", env=env, timeout_s=timeout_s,
+                                                 pass_fds=holder.fds if holder else ())
+            finally:
+                # The final disk scan has a separate time budget.
+                # Return the workers before joining the sampler and storing traces.
+                if holder is not None:
+                    holder.release_spares()
         duration_s = time.monotonic() - ran
         cpu_s = _children_cpu_s() - cpu_before
+        finished = SuiteRun(
+            None if timed_out else code, read_failures(failures_file), core_sha, timed_out, True, xdist_ok,
+            log_tail="\n".join(out.splitlines()[-LOG_TAIL_LINES:]), build_s=build_s,
+            duration_s=duration_s, cpu_s=cpu_s, peak_disk_mb=disk.peak_mb,
+            disk_sample_incomplete=disk.incomplete,
+            slot_wait_s=holder.wait_s if holder else 0.0,
+            slots_held=slots_held,
+            slots_source=holder.source if holder else "",
+            queued_at=iso_instant(holder.queued_at) if holder else "",
+            slots_acquired_at=iso_instant(holder.acquired_at) if holder else "",
+            timeout_started_at=iso_instant(timeout_started),
+            pytest_argv=tuple(argv),
+            hermetic=not hermetic_reason,
+            hermetic_reason=hermetic_reason,
+            junit_path=str(junit) if junit.is_file() else "",
+            report_path=str(report) if report.is_file() else "",
+            store_note=store_note,
+        )
+        settled = settle_reuse(plan, sha, finished) if plan is not None else finished
+        from lib.telemetry.meter import activity
+        activity.suite(settled, purpose=purpose, reuse_requested=reuse_results)
+        return settled
     finally:
         if holder is not None:
             holder.release()
-    return SuiteRun(
-        None if timed_out else code, read_failures(failures_file), core_sha, timed_out, True, xdist_ok,
-        log_tail="\n".join(out.splitlines()[-LOG_TAIL_LINES:]), build_s=build_s,
-        duration_s=duration_s, cpu_s=cpu_s, peak_disk_mb=disk.peak_mb,
-        slot_wait_s=holder.wait_s if holder else 0.0,
-        slots_held=holder.count if holder else 0,
-        slots_source=holder.source if holder else "",
-        queued_at=iso_instant(holder.queued_at) if holder else "",
-        slots_acquired_at=iso_instant(holder.acquired_at) if holder else "",
-        timeout_started_at=iso_instant(timeout_started),
-        pytest_argv=tuple(argv),
-        hermetic=not hermetic_reason,
-        hermetic_reason=hermetic_reason,
-        junit_path=str(junit) if junit.is_file() else "",
-        report_path=str(report) if report.is_file() else "",
-    )
 
 
 def run_tree(repo: Path, sha: str, extra_pytest_args: Sequence[str], junit_path: Path, slots: int | None = None,
@@ -934,7 +1384,7 @@ def run_tree(repo: Path, sha: str, extra_pytest_args: Sequence[str], junit_path:
     gate_retention.sweep_dead_sandboxes(sandbox_parent, SANDBOX_PREFIX)
     with gate_retention.sandbox(sandbox_parent, SANDBOX_PREFIX) as root:
         run = default_runner(repo, sha, root, select=(), timeout_s=timeout_s,
-                             extra_pytest_args=extra_pytest_args, slots=slots)
+                             extra_pytest_args=extra_pytest_args, slots=slots, reuse_results=False, purpose="control")
         junit_path.parent.mkdir(parents=True, exist_ok=True)
         report_copy = junit_path.with_name(junit_path.stem + ".tests.jsonl")
         kept = {}
@@ -961,6 +1411,11 @@ def _exclusive(path: Path):
             yield
         finally:
             fcntl.flock(fh, fcntl.LOCK_UN)
+
+
+def candidate_lock(common_dir: Path, sha: str):
+    """Serialize full verification and landing runs before either requests CPU slots."""
+    return _exclusive(shared.record_path(common_dir, RECORD_DIR, sha).with_suffix(".lock"))
 
 
 def remove_sandbox(root: Path, parent: str | Path) -> None:
@@ -1002,6 +1457,7 @@ def _baseline(repo: Path, tip: str, common_dir: Path, runner: Runner, timeout_s:
                 "unavailable_reason": reason,
                 "log": _write_log(common_dir, BASELINE_DIR, tip, run.log_tail),
                 **cost_fields(run),
+                "results": reuse_fields(run)["results"],
                 **kept,
             }
             shared.write_record(common_dir, BASELINE_DIR, tip, record)
@@ -1097,7 +1553,7 @@ def _execute(repo: Path, candidate_sha: str, tip: str, common_dir: Path, run: Ru
             baseline, baseline_cache = _baseline(repo, tip, common_dir, run, limit, now, sandbox_parent)
             if baseline.get("status") == COMPLETE:
                 new = subtract(unsettled, baseline["failures"])
-                covered = seen.passed | frozenset(unsettled)
+                covered = seen.passed | frozenset(unsettled) | frozenset(candidate_run.reused)
                 first = PartialSet(candidate_sha, tip, covered, covered - frozenset(new))
                 if new:
                     reruns = _rerun(repo, candidate_sha, root, new, run, limit)
@@ -1197,24 +1653,46 @@ def _build_record(execution: Execution, verdict: Verdict, candidate_sha: str, ti
         "waiver": None,
         "log": log,
         **cost_fields(run),
+        **reuse_fields(run),
         **execution.kept,
     }
+
+
+def _publication(path: Path) -> tuple[int, int] | None:
+    """Records are published by atomic replacement under the candidate lock."""
+    try:
+        info = path.stat()
+    except FileNotFoundError:
+        return None
+    return info.st_dev, info.st_ino
 
 
 def run_suite(repo: str | Path, candidate_sha: str, tip: str, *, runner: Runner | None = None,
               timeout_s: int | None = None, waiver: str | None = None, reuse: bool = False,
               clock: Callable[[], str] | None = None,
               sandbox_parent: str | Path | None = None,
-              tip_reader: Callable[[], str] | None = None) -> SuiteOutcome:
+              tip_reader: Callable[[], str] | None = None, reuse_results: bool = True,
+              join: bool = False) -> SuiteOutcome:
     """Run the suite on the candidate, subtract the tip's baseline, rerun what is new, write the record.
 
     Raises ``GateError`` before any record exists (not a descendant of the tip, git failure).
-    ``reuse`` returns a stored record that already admits instead of running again. ``tip_reader``
+    ``reuse`` returns a stored record that already admits instead of running again. ``reuse_results``
+    off (``--no-reuse``) makes the default runner run every test, untraced; an injected ``runner`` decides
+    for itself. ``tip_reader``
     re-reads the remote tip after the reruns; a tip that moved makes the verdict UNAVAILABLE. Unconfirmed
     ids are appended to the flaky journal (``flake_list.journal_path``); the tree is never written.
     """
+    refusal = catalogue_key.control_refusal(os.environ, _store_is_private(Path(repo)))
+    if refusal:
+        raise GateError(refusal, refused=True)
     repo = Path(repo)
-    run = runner or default_runner
+
+    def landing_run(repo, sha, root, *, select, timeout_s):
+        purpose = "rerun" if select else "candidate" if sha == candidate_sha else "baseline"
+        return default_runner(repo, sha, root, select=select, timeout_s=timeout_s,
+                              reuse_results=reuse_results, purpose=purpose)
+
+    run = runner or landing_run
     limit = timeout_s or configured_timeout_s()
     now = clock or shared.utc_now
     sandbox_parent = sandbox_parent or SANDBOX_PARENT
@@ -1225,21 +1703,33 @@ def run_suite(repo: str | Path, candidate_sha: str, tip: str, *, runner: Runner 
             refused=True,
         )
     common_dir = shared.git_common_dir(repo)
-    with _exclusive(shared.record_path(common_dir, RECORD_DIR, candidate_sha).with_suffix(".lock")):
-        if reuse:
+    path = shared.record_path(common_dir, RECORD_DIR, candidate_sha)
+    # Concurrent requests for the same landing may share one new PASS.
+    # A serial 'run' still runs, including after an earlier waived failure.
+    join = (join and reuse_results and waiver is None and not os.environ.get(result_store.STORE_ENV)
+            and not os.environ.get(EXTRA_PYTHONPATH_ENV))
+    before = _publication(path) if join else None
+    with candidate_lock(common_dir, candidate_sha):
+        if reuse or (join and _publication(path) != before):
             stored = candidate_record(common_dir, candidate_sha)
-            if stored is not None and record_admits(stored, candidate_sha, tip)[0]:
-                path = shared.record_path(common_dir, RECORD_DIR, candidate_sha)
+            if (stored is not None and record_admits(stored, candidate_sha, tip)[0]
+                    and (reuse or (stored.get("status") == PASS and stored.get("hermetic") is True
+                                   and stored.get("waiver") is None))):
+                if not reuse:
+                    print("suite-gate: using the PASS published while waiting for this candidate and base",
+                          file=sys.stderr, flush=True)
                 return SuiteOutcome(stored, path, _record_decision(True, admission_summary(stored), path, stored))
         execution = _execute(repo, candidate_sha, tip, common_dir, run, limit, now, sandbox_parent, tip_reader)
-    verdict = _judge(execution)
-    if verdict.unconfirmed and not verdict.reason:
-        _journal_unconfirmed(common_dir, verdict.unconfirmed, candidate_sha, tip, now())
-    record = _build_record(execution, verdict, candidate_sha, tip, now,
-                           _write_log(common_dir, RECORD_DIR, candidate_sha, execution.candidate_run.log_tail))
-    if waiver is not None and record["status"] == UNAVAILABLE:
-        record["waiver"] = {"reason": shared.normalize_reason(waiver), "at": now()}
-    path = shared.write_record(common_dir, RECORD_DIR, candidate_sha, record)
+        # Publish while holding the same lock the next reader takes. Releasing
+        # after _execute alone leaves an empty-record window for a second run.
+        verdict = _judge(execution)
+        if verdict.unconfirmed and not verdict.reason:
+            _journal_unconfirmed(common_dir, verdict.unconfirmed, candidate_sha, tip, now())
+        record = _build_record(execution, verdict, candidate_sha, tip, now,
+                               _write_log(common_dir, RECORD_DIR, candidate_sha, execution.candidate_run.log_tail))
+        if waiver is not None and record["status"] == UNAVAILABLE:
+            record["waiver"] = {"reason": shared.normalize_reason(waiver), "at": now()}
+        path = shared.write_record(common_dir, RECORD_DIR, candidate_sha, record)
     _retain(common_dir, candidate_sha, tip)
     ok, why = record_admits(record, candidate_sha, tip)
     return SuiteOutcome(record, path, _record_decision(ok, why, path, record))
@@ -1279,7 +1769,8 @@ def evaluate_landing(repo: str | Path, candidate_sha: str, tip: str, *, runner: 
                      timeout_s: int | None = None, waiver: str | None = None, reuse: bool = True,
                      clock: Callable[[], str] | None = None,
                      sandbox_parent: str | Path | None = None,
-                     tip_reader: Callable[[], str] | None = None) -> LandingDecision:
+                     tip_reader: Callable[[], str] | None = None, reuse_results: bool = True,
+                     join: bool = False) -> LandingDecision:
     """The landing decision for the candidate: reuse a bound admitting record, else run the suite."""
     try:
         scoped = _scope_decision(repo, tip, candidate_sha)
@@ -1287,6 +1778,6 @@ def evaluate_landing(repo: str | Path, candidate_sha: str, tip: str, *, runner: 
             return scoped
         return run_suite(repo, candidate_sha, tip, runner=runner, timeout_s=timeout_s, waiver=waiver,
                          reuse=reuse, clock=clock, sandbox_parent=sandbox_parent,
-                         tip_reader=tip_reader).decision
+                         tip_reader=tip_reader, reuse_results=reuse_results, join=join).decision
     except GateError as exc:
         return _decision(False, REFUSED, f"cannot decide: {exc}")

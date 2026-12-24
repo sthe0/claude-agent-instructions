@@ -1,0 +1,49 @@
+{
+  "about": "Each fixture is the hook input of one entry of an event log of the pinned mechanisms record (runs/<pin run>/<source> under the probe state directory), line numbers 1-based. @STATE@ stands for the probe state directory. sha256 is of the fixture file.",
+  "state_token": "@STATE@",
+  "fixtures": {
+    "shell_before.json": {
+      "source": "events/P1.jsonl",
+      "line": 112,
+      "sha256": "1fc6e4fa4f44b49c395f94764ffcf8b0c038fe43b046f875590147c0a0b28472"
+    },
+    "write_before.json": {
+      "source": "events/P1.jsonl",
+      "line": 132,
+      "sha256": "206a2d1ec4a98e468b869663864a10e57ef5a5bc52118d2a6a1d9c45ae63d181"
+    },
+    "read_before.json": {
+      "source": "events/P1.jsonl",
+      "line": 164,
+      "sha256": "c7d895fe74fc0453fc69dff64bcda9923687a2a4134826bbf2861b2d35c41367"
+    },
+    "grep_before.json": {
+      "source": "events/P1.jsonl",
+      "line": 196,
+      "sha256": "f88310fd1541b54ca99c420cd85eee2c6403e0b16e3b0b47b0acb3ca8b34719d"
+    },
+    "inner_tool_before.json": {
+      "source": "events/P1.jsonl",
+      "line": 1527,
+      "sha256": "ba8e095f30fb5059b26c99d8d401b616e755953d80155b1e82547a1d5e66f235"
+    },
+    "prompt.json": {
+      "source": "events/E14.jsonl",
+      "line": 19,
+      "sha256": "ad8565131bf6c5552d379e9d1561c387db99647636485e0d84c2ffcc5a9e5f86"
+    },
+    "question_before.json": {
+      "source": "events/E4.jsonl",
+      "line": 39,
+      "sha256": "614edd97837b6b8b222022e19b6e09a0c962862e7d6cb2a8dfbc342b30a4e770"
+    },
+    "question_after.json": {
+      "source": "events/E4.jsonl",
+      "line": 42,
+      "sha256": "7dfc9de27133aa93d69a101e5df9acaa71e68f8d924eb5183fc0ac4ddb8d736a"
+    }
+  },
+  "synthetic": [
+    "bash_unresolvable.json"
+  ]
+}

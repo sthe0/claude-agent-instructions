@@ -97,13 +97,43 @@ Detail text and path are printed on one line: a tab, newline or carriage return 
 
 ## Disk pressure
 
+During ordinary SessionStart, automatic pressure and veto scans, a kept
+snapshot can include `kept_unmeasured`. These entries have an explicit
+`size not measured` note. Byte totals then cover only measured entries.
+The session-state reaper skips size-only walks of trees protected by
+retention or session evidence. It does this even at 2% free or below
+when `ctx.automatic_pressure_scan` is true. Use `--on-pressure --dry-run`
+to include their sizes when the reaper is due. Explicit overrides such
+as `--force-run` and `--only` also retain full measurements of the target.
+
+During ordinary SessionStart, noncritical pressure and veto scans, the
+temporary directory, scratch and OpenCode probe reapers can skip sizing directories
+already protected by a session, a holder or an incomplete check. They can
+also keep a directory when the root itself is within its idle floor. Such
+a keep does not classify nested mounts or Git repositories. These reapers
+measure the trees on explicit and critical scans of the target. Every potential removal
+still requires the full walk, repeated immediately before deletion.
+
+A due scan can read `ctx.routine_pressure_free_percent` during an ordinary live pressure pass.
+The value is the latest free percentage for that reaper, including the second reading for
+last-resort work. It is absent at or below 2% free, with command-line overrides, in dry runs,
+in scans that only veto other proposals and during removal. A plugin may defer an expensive
+measurement when it has recent evidence that its target is unchanged and comfortably under
+budget. It must bound the age of that evidence and measure again before removal.
+
+The pressure log records `timings` by reaper. `scan_s` includes veto scans across both phases
+and `remove_s` includes attempted removals, including refused or failed attempts. Both measure
+elapsed seconds. Count actual removals separately from the outcome log.
+
 Difficulty removed: the 24-hour throttle lets residue fill a disk long before the next pass. The pressure mode changes **when** a reaper runs, never what it may delete.
 
 - **Contract.** A reaper may define `pressure_paths(ctx)`. `ctx.pressured` is the set of reaper names made due by pressure in this pass (empty in every other pass), so a reaper whose removal is costly may restrict that removal to pressure passes. Plugin-layer reapers may declare `pressure_paths` too.
 - **Trigger.** For each reaper with `pressure_paths`, the runner takes the lowest free percentage, `100 * f_bavail / f_blocks` from `statvfs` at the nearest existing ancestor of each path. The reaper is **due** when that is strictly below the threshold and its cooldown has elapsed. An unreadable path gives no reading, so the reaper is not due.
 - **Threshold.** The `config.md` row `reaper-pressure-free-percent`, read from the config.md of the checkout the runner lives in. A missing row, a non-number, or a value not above 0 and below 100 disarms the mode: one `reaper: pressure mode disarmed: ...` stderr line, exit 0, no scan.
-- **Cooldown.** After a live pass a reaper's `<NAME>.pressure.stamp` (beside the throttle stamps) holds back the next pressure pass for `PRESSURE_COOLDOWN_MIN` (10) minutes. The throttle stamp is never written or read by this mode.
+- **Cooldown.** Each participating reaper's `<NAME>.pressure.stamp` records the completion time of the live pass. The minimum delay is 10 minutes. After consecutive error-free passes that remove nothing, the delay rises to 30, 60 and then 120 minutes. A removal or a scan or removal error resets it. A drop of at least one percentage point from the previous reading or at most 2% free restores the 10-minute delay. A matching `<NAME>.pressure.json` stores the empty count and the previous reading. A missing, stale or invalid record leaves the numeric stamp effective for 10 minutes. The ordinary throttle is independent.
+- **Cost.** Automatic pressure checks and detached upkeep request CPU nice 10 and best-effort I/O priority 7. Only proposed removals are compared against protected paths. The probe-root scan shares a process and mount snapshot across candidates and takes a fresh snapshot before each removal.
 - **Pass.** Exactly the due reapers may remove; every other reaper still scans and vetoes, so keep-wins, ownership, the removal log and error isolation are unchanged. When nothing is due there is no scan and the run exits 0.
+- **Last resort.** Difficulty removed: a reaper whose reclaim is costly (a cold cache that the next build must refill) used to run in the same pass as the cheap ones, even when the cheap ones alone would have freed enough. A reaper module that sets `LAST_RESORT = True` therefore runs only after the other due reapers, and only if free space read again after them is still below the threshold. A skipped last resort gets no cooldown stamp, so the next pass reads the disk again, and the record gains `last_resort_skipped` (names) and `free_after` (name → percent, `null` when unreadable); a record of a pass with no due last resort is unchanged. With no other due reaper the last resort runs on the first reading. A dry run removes nothing and so cannot read again: when a last resort is due it prints `order: <NAME>` lines, the last resort as `order: <NAME> (last resort: only if free space is still below <t>% after the others)`. The scheduled pass ignores the flag.
 - **Lock.** A no-wait exclusive lock on `~/.local/state/claude-reaper/pressure.lock`: a second run exits 0 at once. A dry run takes no lock.
 - **Record.** A live pass appends `{ts, threshold, threshold_source, free, due, removed, trigger[, invocation_id]}` (`trigger` and `invocation_id` as in the removal log, so a systemd-started pass is identifiable) to `<config root>/reaper/pressure.jsonl` (also when nothing was removed), the source for recalibrating the threshold. A live run prints only readings that are not `ok`, to stderr; the hook's `pressure.log` therefore stays empty on a healthy disk.
 - **Dry run.** Prints `<NAME> free <p>% threshold <t>% -> due|ok|cooldown` per pressure-aware reaper, then the usual verdict lines with `ctx.pressured` set; no lock, no stamp, no log. Always exits 0 except on invalid argv (a dry run exits 1 on a runner error).
@@ -126,7 +156,23 @@ Difficulty removed: the hook trigger fires only while a Claude session ends or s
 
 Residuals: the live clauses (a run started by the real systemd, the real environment, linger) are discharged only by running `--check` on the machine; `ExecStart` freezes the installer's `python3` path, so reinstall after moving it; the check does not read what the manager would otherwise have passed on (`SSH_AUTH_SOCK` in the manager's environment is removed by the unset line, and the observation is what proves it).
 
+## Disk watch
+
+Difficulty removed: the pressure pass recorded its readings locally and nobody read them, so a lasting shortage reached the machine's owner only by accident. The watch (`scripts/reaper/watch.py`) rides every routine pressure pass — after the readings, before the early return on no due reaper — and tells the owner, at most once a day, that the free share has stayed below the threshold for more than 24 hours and the automatic cleanup cannot recover it, and at once when the free space falls sharply or nears exhaustion. It is **inert until the key `disk-watch = true`** is set in `<config root>/reaper/opt-in.toml` (off by default: a missing key or any other value leaves it recording nothing).
+
+- **Per pass.** The watch reads and rewrites one small state file, `<config root>/reaper/disk-watch.json`; only when a message is due does it read the pressure log, the removal log and the newest disk-usage report of the same directory. Only a routine pass calls it: not a dry run, not a forced pass, no `--only`, threshold from the config, no command-line parameter. A watch failure never touches the pass: the runner catches it, records it as `last_error` in the state and prints one `reaper: disk watch failed: ...` stderr line.
+- **Dating.** At or above the threshold the watch records the recovery (`last_at_or_above`) and clears the stored shortage start (`below_since`) and the memory of the critical message (`last_critical`). Below it, the shortage start is the oldest below-threshold row of the last 24 h of `pressure.jsonl` newer than the last recorded recovery; with no recorded recovery, the barrier is the window's newest at-or-above row, and with nothing to read the start is now.
+- **The daily message.** At most one delivery a day (`last_send`); a failed delivery is retried no sooner than an hour (`last_attempt`); nothing is sent before the shortage is more than 24 h old. A delivery through the notifier fallback `file` never counts as sent (`scripts/mandate_cycle/notifiers.py`), so the watch retries the next hour. The message carries four labelled parts, each degrading to a stated gap instead of silence: `free space:` (how low, since when), `cleanup:` (what the reapers removed in the last 24 h, counted from outcome rows), `consumers:` (the largest rows of the newest `disk-usage-<date>.json`; when it is missing or older than a day, a detached idle-priority report run is started, at most one per two hours) and `by hand:` (the largest rows no reaper reclaims, prefixed with the report's age when it is older than a day). Delivery digests land in `<config root>/reaper/watch-digests/`.
+- **The fast message.** Two readings are reported at once, without waiting for the day: the free share is below 2% (a critical remainder) and no critical message was sent since the last reading at or above the threshold; or the free share is at most half of the highest reading of the last hour (a sharp fall; a highest reading of zero is no fall). When both hold on one pass, the critical message goes out. The reference is the highest reading of the last hour, kept in the state (`hour_readings`: one reading a pass, on passes at or above the threshold too, so that a fall from above the threshold is seen), because space can appear and be gone again between two logged readings. At most one fast message an hour (`last_fast`), delivered or not: a fall that goes on is reported again an hour later, when the share has halved against the readings of that hour, and a failed delivery is retried no sooner than an hour. The hour mark of the daily attempt does not hold a fast message back. A fast message counts as the message of the day (`last_send`), so the daily message follows it no sooner than a day later. Its first line names the reason and the numbers, `free space: 4.37% free, at most half of the 9.94% measured 8 minutes earlier` or `free space: 1.50% free, below the critical 2%`; the other three parts are those of the daily message.
+
 ## The `git-worktrees` reaper
+
+When this reaper can only veto other removals, the runner lists the real
+paths proposed by all due reapers first (`WANTS_VETO_PATHS = True`). Git
+still lists every linked checkout on each pass. A checkout with no overlap
+gets a keep verdict immediately. An equal path, parent or child receives
+the full worktree checks. The backup report is only needed on a reporting
+scan. Dry runs, due scans, removals and backup operations run as before.
 
 Source: `scripts/reaper/builtin/git_worktrees.py`. It looks at the repository that contains the reaper code and returns exactly one verdict for every `git worktree list --porcelain` entry except the first (the main checkout), with the reason in the verdict (`main branch`, `not under temp root`, `fresh`, `owned`, `missing directory`, `locked`, `dirty`, `unlanded <N>`, ...).
 
@@ -152,7 +198,36 @@ Every `--upkeep-only` run pushes each worktree branch of this repository (the ma
 
 Residuals, named rather than hidden: the checker runs before the push, so a branch that moves in between is pushed unchecked for its newest commits; `branch-backup.jsonl` and `upkeep.log` gain one line per unresolved `blocked` or `diverged` branch per run, with no deduplication or rotation; only this repository is covered; a machine without push rights logs an `error` per branch per run; the session-start count covers linked worktrees while the backup also covers the main checkout's branch.
 
+### The unlanded kind (opt-in) and the supervised pass
+
+A branch worktree that holds commits `origin/main` lacks is the only copy of work somebody may still want, so the plain pass only keeps it and reports (`unlanded <N>`). A machine whose owner has decided those worktrees are reappable may arm the **unlanded kind** with the opt-in key `git-worktrees-unlanded = true` in the reaper opt-in file (see [opt-in](#the-reaper-contract) — the same `<config root>/reaper/opt-in.toml` every deletion reaper reads); it is **off by default**, and `[params.git-worktrees-unlanded] floor_days` sets its idle floor (default 60).
+
+Under the opt-in, such a worktree is a removal candidate only when **all** of these hold, and any failure of a probe resolves to a keep:
+
+- unowned and held by no live process (the same ownership and holder queries as every other kind);
+- its whole tree **idle** past the floor — the newest mtime among the worktree's own files outside `.git` and the regenerable caches (`__pycache__`, `.pytest_cache`, `*.pyc`; the caches are still walked, so a mount or a nested repository inside them is still found, but their entries never tick the clock);
+- no uncommitted and no untracked file; ignored files are allowed only when they are exactly those regenerable caches;
+- no mount point inside the tree: any entry whose device differs from the tree root's is never entered, so nothing inside a mount is read or sized;
+- no git repository or worktree nested inside it.
+
+The removal runs plain `git worktree remove` and **never** `git branch -D`: the local branch is preserved and still points at the same commit, so removing the worktree loses nothing that a new `git worktree add` cannot restore. A dirty, held, fresh or errored candidate is kept with its reason (its uncommitted, untracked and non-cache ignored files are listed in it, capped at five names each).
+
+**Overrides** (`<config root>/reaper/worktree-overrides.toml`) are consulted before the rule, per absolute path: `[[override]]` rows with `keep = true, keep_reason = "..."` hold a worktree from then on; `allow_below_floor` and `allow_ignored` widen exactly those two checks for that path; `allow_publish` enables the publication option below. A top-level `secrets_check_command` key (absent by default) names this machine's committed-secrets gate for publication; it is the machine's seam, never a Core value.
+
+**The supervised pass** (`scripts/worktree-pass.py`) drives the same rule set by recorded answers instead of the throttle, and holds no removal logic of its own — every verdict, check, push and removal comes from the reaper module:
+
+- `list --paths-file F --out JSON` writes one detail row per path: the module's verdict and reason, the size (`du -sx -B1`, never taken when a mount sits inside), branch, head sha, the unlanded commits with their messages, and the uncommitted/untracked/ignored inventories. A path absent from the filesystem is an **already-gone** row — its branch, its head sha and whether `refs/heads/<branch>` still points there — never an error.
+- `record-keep --path P --reason R` and `record-allow --path P [--publish] [--below-floor] [--ignored]` append the user's answers to the overrides file.
+- `apply --paths-file F --answers-file A --out JSON` drives one outcome row per path from the recorded `{path, action}` answers (`keep`, `remove`, `remove-publish`): the action taken, the module's verdict, the pre-push checks run, the push and read-back shas, the refusal reason where the item resolved to keep, and the branch-intact outcome.
+
+**Publication** (`remove-publish`, and the module's `publish()` behind it) runs only under supervision, never from a throttled pass: it commits the uncommitted edits (modified and untracked files, never ignored ones), runs the pre-push gates over `origin/main..HEAD` — the org-neutral checker always, plus the configured `secrets_check_command` (unset or failing: refused) — pushes `refs/heads/<branch>:refs/heads/backup/<branch>` to origin, and reads the ref back with `ls-remote`; the removal proceeds only when the remote ref equals the local head sha. Every refusal is a keep with its reason.
+
 ## The `agentctl-state` reaper
+
+When the reaper can only veto removals and no proposal overlaps its state
+directory, it keeps every matching name without reading the session files.
+This includes symlinks to possible targets elsewhere. An overlapping path,
+an unknown proposal set, a dry run or a due scan gets the full checks.
 
 Source: `scripts/reaper/builtin/agentctl_state.py`. agentctl writes `<config root>/agentctl/state/<session>.json` for every session it classifies and never deletes it; almost all of these files belong to sessions that stopped at the first node, `CLASSIFIED` (a chat, a small change), and nothing reads them again.
 
@@ -263,7 +338,7 @@ Residuals, named rather than hidden, each covered only by the idle floor: a proc
 
 Source: `scripts/reaper/builtin/core_session_state.py`, proof of death in `scripts/reaper/liveness.py`, switch and retention in `scripts/reaper/opt_in.py`. Every agentctl session leaves a directory under the evidence store (a stage's verification logs and artifacts), and a busy machine's volume fills with directories of sessions that ended long ago. The reaper removes one only when the session's whole lineage is over and idle for the retention.
 
-**Where it looks.** The top-level entries of two stores. The evidence store is found through the engine's own resolver (`agentctl.cli_common._evidence_session_dir`, so `AGENTCTL_EVIDENCE_ROOT` and `XDG_STATE_HOME` decide); the second is `agent-reviews` under the same XDG state root. Both are the reaper's `pressure_paths`, so a [pressure pass](#disk-pressure) makes it due ahead of its 24-hour throttle, under the same rules. No other script may name that resolver or those paths: the in-session readers (`agentctl`, `spawn-specialist.py`) are the only ones, and a test scans `scripts/` for any other.
+**Where it looks.** The top-level entries of two stores. The evidence store is found through the engine's own resolver (`agentctl.evidence_paths._evidence_session_dir`, so `AGENTCTL_EVIDENCE_ROOT` and `XDG_STATE_HOME` decide); the second is `agent-reviews` under the same XDG state root. Both are the reaper's `pressure_paths`, so a [pressure pass](#disk-pressure) makes it due ahead of its 24-hour throttle, under the same rules. No other script may name that resolver or those paths: the in-session readers (`agentctl`, `spawn-specialist.py`) are the only ones, and a test scans `scripts/` for any other.
 
 **Retention.** Nothing is removed without it. It is an integer of days, at least 3, from `[params.core-session-state] retention_days` in `<agent home>/reaper/opt-in.toml`, or `--param core-session-state.retention_days=N` on an explicit invocation (a string of digits counts). An unset or non-integer value keeps every entry as `retention-unset`; one below 3 as `retention-below-floor`.
 
@@ -292,15 +367,132 @@ The lineage is the root and every descendant: a session whose `parent_link` name
 
 Residuals, named rather than hidden: the retention is judged from state-file mtimes, because the `resolve` history event carries no timestamp, so anything that rewrites a state file (a reopen, a repair) restarts the retention for its lineage; a process in another PID or mount namespace is invisible to the sweep, as for `temp-residue`; a mount that appears between the re-judgment and the deletion would be entered, since `liveness.remove_tree` does not check `st_dev`.
 
+## The `opencode-probe-roots` reaper
+
+Source: `scripts/reaper/builtin/opencode_probe_roots.py`, tests in `scripts/tests/test_reaper_opencode_probe_roots.py`. The OpenCode probe suite (`scripts/opencode_probe/`) gives every case a fresh isolated run root under `<state>/runs/` and, by design, removes a case's roots only when the case passed — every other case's roots stay as debugging evidence. Nothing ever reclaimed that evidence: on a machine that ran the suite daily it accumulated to ~27 GiB of `root.*` directories (2026-11-26, the0.klg), which no other reaper covers.
+
+**Where it looks.** `root.*` directories directly under the probe suite's own `<state>/runs/` — `AGENT_OPENCODE_PROBE_STATE` overrides the default `~/.local/state/opencode-probe`, resolved once so a symlinked state dir is followed before any walk. That path is also the reaper's `pressure_paths`, so a [pressure pass](#disk-pressure) makes it due ahead of its 24-hour throttle. Record directories and `negative/` under `runs/` are not `root.*` names and get no verdict.
+
+**Clauses.** A root is removed only when ALL hold; the first that fails decides the keep reason.
+
+| Slug | Keeps the root when |
+|---|---|
+| `no-probe-marker` | it does not carry the suite's own `probe-run` marker file, so it is not a probe root |
+| `retention-unset` / `retention-below-floor` | the retention is not an integer of at least 3 days |
+| the `judge_residue` slugs | `not-a-directory`, `foreign-owner`, `mount-inside`, `session-owned`, `held`, `holder-sweep-incomplete`, `nested-git` as for [`temp-residue`](#the-temp-residue-reaper); `idle-floor` is the retention itself, never a shorter floor — evidence recent enough to debug a case must survive |
+
+**Retention.** `[params.opencode-probe-roots] retention_days` in `<agent home>/reaper/opt-in.toml`, or `--param opencode-probe-roots.retention_days=N` on an explicit invocation; an integer of days, at least 3.
+
+**Opt-in.** `opencode-probe-roots = true` in `<agent home>/reaper/opt-in.toml`. With it off, a live pass keeps what it would remove (`opt-in-off-would-remove`), `remove()` refuses, and a dry run still shows those as `REMOVE`.
+
+**Removal.** `remove()` judges every clause again with a fresh `/proc` sweep and deletes through the parent's directory fd (`liveness.remove_tree`); a root that turned live between scan and removal is kept.
+
+**Report.** `summary()` prints one `opencode-probe-roots root=<path>` line per runs dir, one `removable=<n> removable_bytes=<b>` line when something is removable, and one `reason=<slug> count=<n> bytes=<b>` line per keep reason present.
+
+## The `broken-memory-links` reaper
+
+Source: `scripts/reaper/builtin/broken_memory_links.py`, tests in `scripts/tests/test_reaper_broken_memory_links.py`. Every project's `memory/` tree is a web of relative symlinks — an index names a leaf, a leaf names its schema — and a leaf that moves or is renamed leaves the links behind as dangling pointers that no tool ever reports, until a session follows one and reads a hole where the fact should be. The daily machine-local sweep found them with `find -xtype l` and deleted them on a grace schedule; that rule lives here now, as a reaper of the one runner.
+
+**Where it looks.** Symlinks under the auto-memory roots (`config_root.projects_roots()`: the agent root's `projects` and the harness root's `projects`), walking only inside `<project>/memory` subtrees — a link anywhere else in a transcript tree gets no verdict. The walk is `lstat`-only: no symlink is entered, no link's target is read through, no other filesystem is crossed.
+
+**Clauses.** A link is removed only when ALL hold; the first that fails decides the keep slug.
+
+| Slug | Keeps the link when |
+|---|---|
+| `not-a-symlink` | a real file or directory took the link's place (its own `lstat`) |
+| `foreign-owner` | its uid is not the current user's |
+| `os-error` | `readlink`, or `stat` of the resolved target, fails with anything but `ENOENT` |
+| `target-appeared` | the target exists again at judge time (`readlink`, then `stat` of the resolved target) |
+| `pending-grace` | fewer than `grace_days` have passed since it was first seen broken (below) |
+
+**Grace, and the first-seen carriage.** `grace_days` is an integer of at least 1 from `[params.broken-memory-links] grace_days` in `<agent home>/reaper/opt-in.toml`, or `--param broken-memory-links.grace_days=N` on an explicit invocation; default 3. A first-seen-broken time is recorded per path and carried in the runner's kept snapshot (`snapshot_extra` returns the full `first_seen` map; the runner merges it into `<agent home>/reaper/kept/broken-memory-links.json` each live pass, and the next pass reads it back). A pass with no prior state — the first live pass — seeds the map from the sweep's own pending ledger (`<state>/agent-hygiene-sweep/pending.tsv`, category `A1` rows) when that file exists, so no link is removed earlier than the sweep would have removed it. Entries of links that healed, or that fail a clause, are dropped: a link that returns to candidacy starts its grace again, never earlier than the schedule.
+
+**Opt-in.** `broken-memory-links = true` in `<agent home>/reaper/opt-in.toml` (the boolean `true` only). With it off, a live pass keeps every candidate it would remove (`opt-in-off-would-remove`), `remove()` refuses, and a dry run still shows them as `REMOVE`.
+
+**Removal.** `remove()` re-judges every clause — inside a memory subtree of a root (`outside-memory`), still a symlink, still this uid, target still missing, grace still passed — immediately before unlinking the link itself through its parent's directory fd (never following the link, never following a symlink swapped in for the name).
+
+**Report.** `summary()` prints one `broken-memory-links roots=<n>` line, one `removable=<n> removable_bytes=<b>` line, one `reason=<slug> count=<n> bytes=<b>` line per keep slug present, and one `first_seen=<n>` count of the tracked links.
+
+The residue is a few bytes per link; this reaper declares no pressure paths.
+
+Residuals, named rather than hidden: the first-seen map forgets a link the moment it heals or fails a clause, so a link that breaks again is judged from a fresh `first_seen` stamp — never removed before its grace, but also never carried past one; the pending-ledger seed is read only on the first live pass ever (a later `pending.tsv` is ignored, the snapshot owns the schedule from then on); a target that appears on a slow or hanging mount keeps the link as `os-error` until it can be read; a symlink inside the memory tree pointing *within* the tree at an existing leaf is not this reaper's concern at all (only a missing target is).
+
+## The `scratch-residue` reaper
+
+Source: `scripts/reaper/builtin/scratch_residue.py`, tests in `scripts/tests/test_reaper_scratch_residue.py`, proof of death in `scripts/reaper/liveness.py`, switch in `scripts/reaper/opt_in.py`. The shared scratch root (the same constant `agentctl.workspace_cleanup` carries) and every session scratchpad (`<temp root>/claude-*/<cwd-hash>/<session>/scratchpad`) accumulate the files and directories a session parked there, and nothing but the machine-local sweep ever reclaimed them — and that sweep's rule had no owner clause, so on 2026-11-04 it removed a *live* session's scratchpad. That rule lives here now, under the full proof of death.
+
+**Where it looks.** Two kinds of source, each contributing its **direct children only** — depth one, never a recursive walk of a parked tree:
+
+| Kind | Root |
+|---|---|
+| `cc-scratch` | the shared scratch root, the same constant `agentctl.workspace_cleanup` carries |
+| `scratchpad` | each `<temp root>/claude-*/<hash>/<session>/scratchpad` (temp root = `tempfile.gettempdir()` at pass time, resolved once) |
+
+The scratchpad walk descends real directories only (a symlink is never entered), stays on the temp root's filesystem, and is bounded by a scan budget — `[params.scratch-residue] scan_budget_seconds`, default 120 — so a slow disk degrades to a partial pass that judges what it listed and leaves the rest for the next run. Both roots are the reaper's `pressure_paths`, so a [pressure pass](#disk-pressure) makes it due ahead of its 24-hour throttle.
+
+**Clauses.** An entry is removed only when its judgment says dead, judged by its own entry type:
+
+- a **directory** through `liveness.judge_residue` with the idle floor set to the retention — `not-a-directory`, `foreign-owner`, `mount-inside`, `session-owned`, `held`, `holder-sweep-incomplete`, `nested-git`, `idle-floor` as for [`temp-residue`](#the-temp-residue-reaper), the floor taken over the newest mtime/ctime of its whole tree;
+- a **file** through `liveness.judge_file` (the single-file judgment, the same clauses minus the tree walk: regular file → uid → session-owned → held → sweep incomplete → idle floor over its own mtime/ctime). A symlink is refused there as `not-a-regular-file` and never read through, so a link parked in scratch is never followed and never removed.
+
+A scratchpad whose owning session — its `<session>` path segment — has a live or fresh-heartbeat session-scope record is kept whole whatever its age (`session-owned`): the clause the sweep's rule lacked.
+
+**Retention.** Nothing is removed without it. `[params.scratch-residue] retention_days` in `<agent home>/reaper/opt-in.toml`, or `--param scratch-residue.retention_days=N` on an explicit invocation: an integer of days, at least 1, default 14. An unset or non-integer value keeps every entry as `retention-unset`; one below 1 as `retention-below-floor`.
+
+**Opt-in.** `scratch-residue = true` in `<agent home>/reaper/opt-in.toml`. With it off, a live pass keeps every candidate it would remove (`opt-in-off-would-remove`), `remove()` refuses, and a dry run still shows them as `REMOVE`.
+
+**Removal.** `remove()` re-judges the entry with a fresh `/proc` sweep — and refuses (`not-a-candidate`) a path that is not a direct entry of one of the two roots — before deleting: a directory through `liveness.remove_tree` (the parent's directory fd, no symlink followed), a file through `unlink` of its parent's directory fd. A symlink that takes a file's place between scan and removal fails the re-judgment and stays.
+
+**Report.** `summary()` prints one `scratch-residue kind=<kind> removable=<n> removable_bytes=<b> kept=<n> kept_bytes=<b>` line per kind (zero counts included) and one `reason=<slug> count=<n> bytes=<b>` line per keep slug present.
+
+Residuals, named rather than hidden: an exhausted budget leaves the unlisted entries unjudged for that pass (they are judged on the next, once the disk answers); the walk does not cross a filesystem boundary, so a scratchpad on another device is not a source; only the entries directly under a source are candidates — a file a session parks one level deeper inside a parked directory is judged only as part of that directory's tree, never alone; a `scratchpad` directory under a prefix other than `claude-*` is never walked. As for [`temp-residue`](#the-temp-residue-reaper): a process in another PID or mount namespace is invisible to the sweep, and a mount that appears between the re-judgment and the deletion would be entered (`liveness.remove_tree` does not check `st_dev`).
+
+## Disk-usage report
+
+Source: `scripts/disk-usage-report.py`, logic in `scripts/lib/disk_report.py`, neutral naming rows in `scripts/lib/disk_report_names.default.toml`, tests in `scripts/tests/test_disk_usage_report.py`. A reaper removes what it can prove dead; this tool answers the question before it: where the used space of the volume sits, and how much of it nothing accounts for. It is read-only: it deletes, moves and changes nothing, needs no sudo, and changes no reaper opt-in, limit or timer. Its only writes are the two report files in `--out-dir`.
+
+```
+python3 scripts/disk-usage-report.py --out-dir <dir> [--root /] [--names <file>] [--deadline-min 60] [--min-bytes N] [--max-depth 4] [--temp-root <dir>]...
+```
+
+**Walk.** One streamed `ionice -c3 nice -n19 du -x -B1 -0 --max-depth=D` over the *roots*: the children of `--root`, of the home directory and of each of its ancestors. The home directory, its ancestors and `/` are never roots themselves (their own inode bytes appear as entries, so the total matches). A candidate that is a mount point, lies on another device or is excluded is listed under `excluded` and not walked; a mount whose type starts with `fuse` is also listed under `fuse_mounts`. Sizes are allocated bytes (GiB = 2^30). Hard links are counted once within the run; symlinks are not followed. The tool refuses to start when `ionice` is missing, takes a deadline of 1 to 60 minutes, and on a timeout keeps the partial output and says so. A mount is excluded, never entered.
+
+**Entries.** Each entry above `--min-bytes` carries a label, a kind and a *reaper status*. Named entries come from the naming table; the rest are unnamed, and the unnamed children of one parent that fall under the threshold are folded into one entry for that parent. Folded entries and the home-ancestor entries are therefore not disjoint from the others; the report's totals are computed from the walk, not from summing the listed entries.
+
+**Reaper status.** First match wins:
+
+| Status | Meaning |
+|---|---|
+| `none` | the naming row names no reaper |
+| `not-registered` | the row names a reaper that is not discovered on this machine |
+| `report-only` | the row marks the reaper `reaper_mode = "report-only"` (it reports, never deletes) |
+| `registered-opt-in-off` | the row's `opt_in_key` is set (not `none`) and that key is not `true` in the opt-in file |
+| `registered-unconfigured` | a parameter listed in the row's `needs_params` (for example a retention) is unset |
+| `reclaimed` | registered, opted in and configured: a pass reclaims what it can prove dead |
+
+Registration is read in-process (`reaper.registry.discover`, the function `hook-reaper.py --list` uses), opt-in and parameters from `reaper.opt_in`. An `opt_in_key` of `none`, or an absent one, skips the opt-in test, and the parameters are then looked up under the reaper's name.
+
+**Temp section.** Per temp root (the session temp dir from `TMPDIR`/`TEMP`/`TMP`, else `/tmp`, and `/tmp` when distinct; override with `--temp-root`), the bytes of residue kinds (the `temp-residue` patterns) and of everything else outside them, by kind, so a reader sees how much is abandoned residue and how much is not the reaper's.
+
+**Unknown remainder, and the bound.** The share of used space the report cannot attribute is the sum of (a) paths unread or not reached (unreadable directories, excluded mounts, a deadline), (b) the gap `Used − walk total`, floored at 0, and (c) walked entries with no name. `bound_pct = (max(b,0)+c) / Used × 100`; the report is considered complete when it is at most 10.0 and prints the figure either way.
+
+**Outputs.** `disk-usage-<date>[-n].json` (schema `disk-usage-report/1`, including the `launch` record: the `du` argv prefix, the names sources and the tool's sha256) and `disk-usage-<date>[-n].md`. Files are created exclusively; a second run on the same date takes the next `-n`.
+
+**Machine naming table.** `<reaper plugin dir>/disk-report/names.toml` (`${CLAUDE_REAPER_PLUGIN_DIR:-<config root>/reaper-plugins}`), or `--names`. Each `[[entry]]` has `path` (a leading `~` is the home directory), `label`, `kind` and optionally `reaper` (the reaper name that owns the path), `reaper_mode`, `opt_in_key` and `needs_params` (see the status table). A row replaces a default row of the same path and adds its own; the default table names only what any Linux machine holds.
+
+Residuals: the walk is one snapshot of a live volume, so a file that grows or vanishes during it lands in (b); an entry readable only by another user is counted in (a); space held by a deleted file that a process keeps open is reported separately (`b_deleted_open_bytes`, recorded and not subtracted) and is not part of the walk.
+
 ## Cleanup at `resolve`, not by a reaper
 
 A reaper handles residue nobody reclaimed. The workspaces of a task that finished normally are reclaimed at its end instead: `agentctl resolve` removes the clean, landed workspaces the task registered (`scripts/agentctl/workspace_cleanup.py`, report in `data['workspace_cleanup']`). Whatever it keeps (dirty, unlanded, protected, a failed teardown) stays with a stated reason and remains for the `git-worktrees` reaper above. The rule, the registry and the controls are in `scripts/agentctl/README.md` § Workspace cleanup on `resolve`. A task that never reaches `resolve` registers its workspaces and loses nothing: they stay for the reaper.
 
 ## Tests and the mutation catalogue
 
-`scripts/tests/test_reaper_runner.py`, `scripts/tests/test_reaper_holders.py`, `scripts/tests/test_reaper_git_worktrees.py`, `scripts/tests/test_reaper_agentctl_state.py`, `scripts/tests/test_reaper_pytest_basetemp.py`, `scripts/tests/test_reaper_pressure.py`, `scripts/tests/test_reaper_liveness.py`, `scripts/tests/test_reaper_temp_residue.py`, `scripts/tests/test_reaper_core_session_state.py`, `scripts/tests/test_agentctl_reopen_evidence.py` and `scripts/tests/test_hook_branch_backup.py` are hermetic: throw-away git repositories, and `HOME`, the config root, the plugin dir, the project dir and `TMPDIR` redirected under `tmp_path`. A test never runs the real runner against a real checkout.
+`scripts/tests/test_reaper_runner.py`, `scripts/tests/test_reaper_holders.py`, `scripts/tests/test_reaper_git_worktrees.py`, `scripts/tests/test_reaper_agentctl_state.py`, `scripts/tests/test_reaper_pytest_basetemp.py`, `scripts/tests/test_reaper_pressure.py`, `scripts/tests/test_reaper_watch.py`, `scripts/tests/test_reaper_liveness.py`, `scripts/tests/test_reaper_temp_residue.py`, `scripts/tests/test_reaper_core_session_state.py`, `scripts/tests/test_reaper_broken_memory_links.py`, `scripts/tests/test_reaper_scratch_residue.py`, `scripts/tests/test_agentctl_reopen_evidence.py` and `scripts/tests/test_hook_branch_backup.py` are hermetic: throw-away git repositories, and `HOME`, the config root, the plugin dir, the project dir and `TMPDIR` redirected under `tmp_path`. A test never runs the real runner against a real checkout.
 
-`scripts/tests/reaper_mutation_control.py` holds a catalogue of named wrong versions of production lines (`keep-wins`, `error-isolation`, `removal-log-before-remove`, `removal-outcome-logged`, `removal-refused-not-an-error`, `realpath`, `landed-check`, `state-node-filter`, `state-age-floor`, `state-suffix-filter`, `basetemp-live-lock`, `basetemp-age-floor`, `basetemp-name-filter`, `basetemp-cwd-holder`, `basetemp-symlink`, `basetemp-foreign-uid`, `basetemp-owned-scope`, `basetemp-remove-rejudge`, `backup-push-duty`, `backup-never-force`, `backup-trunk-excluded`, `backup-skip-backed-up`, `backup-dry-run`, `backup-fail-open`, `pressure-threshold`, `pressure-keeps-veto`, `pressure-cooldown`, `pressure-no-throttle-stamp`, `pressure-disarm-on-bad-row`, `pressure-hook-spawn`, `pressure-hook-stop-only`, `residue-idle-floor`, `residue-holder-cwd`, `residue-holder-fd`, `residue-holder-maps`, `residue-holder-exe`, `residue-session-owned`, `residue-owner-uid`, `residue-proc-unreadable-keeps`, `residue-mount-keep`, `residue-nested-git`, `residue-skip-unreadable-same-uid`, `residue-skip-every-process`, `residue-skip-no-process`, `residue-status-uid-first-only`, `residue-owner-unreadable-keeps`, `residue-no-uid-line-keeps`, `residue-helper-allowlist-empty`, `residue-helper-allowlist-open`, `residue-helper-name-or-argv0`, `residue-helper-manager-not-mainpid`, `residue-helper-manager-query-fails-open`, `residue-helper-sdpam-parent`, `residue-helper-readable-exempt`, `residue-vanished-incomplete`, `residue-proc-owner-from-dir-stat`, `residue-vanished-fd-skips-process`, `residue-snapshot-reason-slug`, `residue-snapshot-helpers-count`, `residue-dry-run-cause`, `residue-clone-own-objects-unchecked`, `residue-clone-loose-objects-unchecked`, `residue-clone-packed-objects-unchecked`, `residue-clone-linked-worktrees-unchecked`, `residue-clone-garbage-unchecked`, `residue-clone-modules-unchecked`, `residue-clone-operation-unchecked`, `residue-clone-status-cache-settings`, `residue-clone-dirty-ignored`, `residue-clone-status-defaults`, `residue-clone-ignored-unseen`, `residue-clone-ignored-any`, `residue-clone-pycache-contents`, `residue-clone-pycache-symlink`, `residue-clone-assume-unchanged`, `residue-clone-skip-worktree`, `residue-git-fsmonitor`, `residue-clone-no-alternates`, `residue-clone-alternate-inside`, `residue-clone-second-git`, `residue-clone-any-kind`, `residue-git-failure-keeps`, `residue-git-exceptions`, `residue-git-env-scrubbed`, `residue-git-timeout`, `residue-remove-candidate-check`, `residue-failed-scan-no-snapshot`, `residue-refused-removal-reason`, `residue-symlink`, `residue-one-fs`, `residue-root-realpath`, `residue-opt-in`, `residue-opt-in-remove`, `residue-remove-rejudge`, `residue-error-keeps`, `residue-dry-run-no-write`, `residue-summary-format`, `kept-snapshot-written`, `residue-pressure-paths`, `session-gate-ignored`, `session-gate-stamps`, `session-gate-child`, `session-gate-noninteractive`, `session-gate-manual`, `holders-scope-ignored`, `holders-engine-ignored`, `holders-engine-resolved-held`, `holders-process-ignored`, `holders-unknown-as-free`, `holders-empty-state-unknown`, `holders-realpath`, `holders-zombie-unknown`, `holders-symlink-queried`, `holders-symlink-holder`, `holders-resolve-inside`, `holders-detail-unescaped`, `session-payload-read-always`, the `core-state-*` group for `core-session-state` (one per clause, hold rule, opt-in, re-judgment, symlink and filesystem guard, reader guard and pressure paths), `reopen-absence-silent`, ...). `--mutant NAME` applies one to a scratch copy of `scripts/` and runs only its listed tests; exit **1** means killed (the anchor matched once and every listed test failed in its call phase), **0** survived, **3** anchor miss, **4** collection error, **5** a listed test was missing, errored or skipped, **6** unhandled exception. `--control` runs the same tests on the unmutated copy. The in-suite test (a slow test: it runs when a guarded path changed or with `--run-slow`, see `scripts/tests/slow_tests.toml`) runs the whole catalogue with up to 6 mutants at a time (`MUTANT_WORKERS`; one scratch copy and one serial pytest per mutant, about 14 minutes run one after the other, 3.6 minutes with six workers on 12 CPUs); the child runs set `REAPER_MUTATION_CHILD=1` so it skips itself. The catalogue spawns a pytest per mutant, so it fans out to six workers only under `scripts/cap-run.sh`: that script exports its cap as `CAP_RUN_NPROC`, and the test uses six workers only when that value equals the process's own `RLIMIT_NPROC` soft limit (`mutant_workers` in `test_reaper_runner.py`); without it the catalogue runs one mutant at a time. Run it as `scripts/cap-run.sh -- python3 -m pytest -q -p no:xdist scripts/tests/test_reaper_runner.py --run-slow`.
+`scripts/tests/reaper_mutation_control.py` holds a catalogue of named wrong versions of production lines (`keep-wins`, `error-isolation`, `removal-log-before-remove`, `removal-outcome-logged`, `removal-refused-not-an-error`, `realpath`, `landed-check`, `state-node-filter`, `state-age-floor`, `state-suffix-filter`, `basetemp-live-lock`, `basetemp-age-floor`, `basetemp-name-filter`, `basetemp-cwd-holder`, `basetemp-symlink`, `basetemp-foreign-uid`, `basetemp-owned-scope`, `basetemp-remove-rejudge`, `backup-push-duty`, `backup-never-force`, `backup-trunk-excluded`, `backup-skip-backed-up`, `backup-dry-run`, `backup-fail-open`, `pressure-threshold`, `pressure-keeps-veto`, `pressure-cooldown`, `pressure-no-throttle-stamp`, `pressure-disarm-on-bad-row`, `pressure-hook-spawn`, `pressure-hook-stop-only`, `residue-idle-floor`, `residue-holder-cwd`, `residue-holder-fd`, `residue-holder-maps`, `residue-holder-exe`, `residue-session-owned`, `residue-owner-uid`, `residue-proc-unreadable-keeps`, `residue-mount-keep`, `residue-nested-git`, `residue-skip-unreadable-same-uid`, `residue-skip-every-process`, `residue-skip-no-process`, `residue-status-uid-first-only`, `residue-owner-unreadable-keeps`, `residue-no-uid-line-keeps`, `residue-helper-allowlist-empty`, `residue-helper-allowlist-open`, `residue-helper-name-or-argv0`, `residue-helper-manager-not-mainpid`, `residue-helper-manager-query-fails-open`, `residue-helper-sdpam-parent`, `residue-helper-readable-exempt`, `residue-vanished-incomplete`, `residue-proc-owner-from-dir-stat`, `residue-vanished-fd-skips-process`, `residue-snapshot-reason-slug`, `residue-snapshot-helpers-count`, `residue-dry-run-cause`, `residue-clone-own-objects-unchecked`, `residue-clone-loose-objects-unchecked`, `residue-clone-packed-objects-unchecked`, `residue-clone-linked-worktrees-unchecked`, `residue-clone-garbage-unchecked`, `residue-clone-modules-unchecked`, `residue-clone-operation-unchecked`, `residue-clone-status-cache-settings`, `residue-clone-dirty-ignored`, `residue-clone-status-defaults`, `residue-clone-ignored-unseen`, `residue-clone-ignored-any`, `residue-clone-pycache-contents`, `residue-clone-pycache-symlink`, `residue-clone-assume-unchanged`, `residue-clone-skip-worktree`, `residue-git-fsmonitor`, `residue-clone-no-alternates`, `residue-clone-alternate-inside`, `residue-clone-second-git`, `residue-clone-any-kind`, `residue-git-failure-keeps`, `residue-git-exceptions`, `residue-git-env-scrubbed`, `residue-git-timeout`, `residue-remove-candidate-check`, `residue-failed-scan-no-snapshot`, `residue-refused-removal-reason`, `residue-symlink`, `residue-one-fs`, `residue-root-realpath`, `residue-opt-in`, `residue-opt-in-remove`, `residue-remove-rejudge`, `residue-error-keeps`, `residue-dry-run-no-write`, `residue-summary-format`, `kept-snapshot-written`, `residue-pressure-paths`, `session-gate-ignored`, `session-gate-stamps`, `session-gate-child`, `session-gate-noninteractive`, `session-gate-manual`, `holders-scope-ignored`, `holders-engine-ignored`, `holders-engine-resolved-held`, `holders-process-ignored`, `holders-unknown-as-free`, `holders-empty-state-unknown`, `holders-realpath`, `holders-zombie-unknown`, `holders-symlink-queried`, `holders-symlink-holder`, `holders-resolve-inside`, `holders-detail-unescaped`, `session-payload-read-always`, the `core-state-*` group for `core-session-state` (one per clause, hold rule, opt-in, re-judgment, symlink and filesystem guard, reader guard and pressure paths), `reopen-absence-silent`, ..., the `bml-*` group for `broken-memory-links` (one per clause, the first-seen schedule and its seed, the walk filter, the re-judgment and the unlink through the parent fd), the `sr-*` group for `scratch-residue` (one per clause of both entry types, the source filters, the budget stop, the retention, the re-judgment and the pressure paths), the `watch-*` group for the disk watch and its runner wiring (the opt-in gate, the 24-hour and recurrence gates, the dating rules, the four message parts, the file fallback, the error isolation, the call site and the fast message: a sharp fall, a critical remainder, the kept readings and the hour mark of the fast rule) and the `jf-*` group for `liveness.judge_file`). `--mutant NAME` applies one to a scratch copy of `scripts/` and runs only its listed tests; exit **1** means killed (the anchor matched once and every listed test failed in its call phase), **0** survived, **3** anchor miss, **4** collection error, **5** a listed test was missing, errored or skipped, **6** unhandled exception, **2** usage, or with a glob no mutant matches the pattern. NAME may also be a glob (fnmatch) over the catalogue: an exact catalogue name keeps the single-mutant codes above, while a glob runs every matching mutant, each on its own scratch copy, and exits **0** only when all of them are killed (a survivor returns 1, so it never reads as success). `--control` runs the same tests on the unmutated copy. The in-suite test (a slow test: it runs when a guarded path changed or with `--run-slow`, see `scripts/tests/slow_tests.toml`) runs the whole catalogue with up to 6 mutants at a time (`MUTANT_WORKERS`; one scratch copy and one serial pytest per mutant, about 14 minutes run one after the other, 3.6 minutes with six workers on 12 CPUs); the child runs set `REAPER_MUTATION_CHILD=1` so it skips itself. The catalogue spawns a pytest per mutant, so it fans out to six workers only under `scripts/cap-run.sh`: that script exports its cap as `CAP_RUN_NPROC`, and the test uses six workers only when that value equals the process's own `RLIMIT_NPROC` soft limit (`mutant_workers` in `test_reaper_runner.py`); without it the catalogue runs one mutant at a time. Run it as `scripts/cap-run.sh -- python3 -m pytest -q -p no:xdist scripts/tests/test_reaper_runner.py --run-slow`.
+
+The suite runs the CLI reopen check separately from the other reaper mutations. It still tests both the broken and the unchanged command. This keeps changes to unrelated commands out of the expensive reaper check. The standalone `--list`, `--control` and `--mutant` commands cover both groups.
 
 ## Adding a reaper
 

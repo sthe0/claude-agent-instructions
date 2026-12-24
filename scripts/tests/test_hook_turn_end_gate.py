@@ -119,6 +119,68 @@ def _write_transcript(tmp_path: Path, lines: list[dict], name="t.jsonl") -> Path
     return p
 
 
+@pytest.mark.parametrize("chunk", [1, 2, 7, 64, 65536])
+@pytest.mark.parametrize("ending", [b"", b"\n", b"\r\n"])
+def test_reverse_transcript_matches_forward(tmp_path, monkeypatch, chunk, ending):
+    reader = _mod.transcript_read
+    monkeypatch.setattr(reader, "_CHUNK_BYTES", chunk)
+    path = tmp_path / "long.jsonl"
+    records = [_user_line("начало"), _assistant_text_line("中" * 512), _user_line("конец")]
+    data = [json.dumps(e, ensure_ascii=False).encode() for e in records]
+    path.write_bytes(b"\r\n".join([data[0], b"", b"{bad", data[1], data[2]]) + ending)
+    assert list(reader.iter_transcript(path)) == records
+    assert list(reader.iter_transcript_reverse(path)) == records[::-1]
+
+
+def test_latest_turn_stops_reading_at_prompt(tmp_path, monkeypatch):
+    reader = _mod.transcript_read
+    history = b'{"irrelevant":true}\n' * 10000
+    tail = [
+        _user_line("new prompt"),
+        _assistant_text_line("first"),
+        _assistant_skill_line("review"),
+        _tool_result_line(),
+        _user_line("   "),
+        _assistant_bash_line("nohup ./train.sh > log 2>&1 &", False),
+        _assistant_text_line("last"),
+    ]
+    reads = []
+
+    class CountReads(io.BytesIO):
+        def read(self, size=-1):
+            reads.append((self.tell(), size))
+            return super().read(size)
+
+    data = history + b"".join(json.dumps(e).encode() + b"\n" for e in tail)
+    # The file can end in an incompletely written UTF-8 character.
+    data += b'{"message":"\xd0'
+    monkeypatch.setattr(Path, "open", lambda *args, **kwargs: CountReads(data))
+    turn = _mod._latest_turn(reader.iter_transcript_reverse(tmp_path / "t.jsonl"))
+    assert reads == [(len(data) - reader._CHUNK_BYTES, reader._CHUNK_BYTES)]
+    assert turn.user_text == "new prompt"
+    assert turn.assistant_text == "first\nlast"
+    assert turn.invocations == {"Bash", "Skill", "review"}
+    assert turn.long_job_launched
+    assert not turn.closure_sought and not turn.autowake_armed
+
+
+def test_latest_turn_preserves_assistant_shapes_and_ignores_refusals():
+    refused = _assistant_skill_line("unavailable")
+    refused["message"]["content"][0]["refused"] = True
+    timer = _assistant_tool_use_line("CronCreate", {})
+    timer["type"] = timer["message"].pop("role")
+    prompt = {"message": {"role": "user", "content": [{"type": "text", "text": "next"}]}}
+    entries = [
+        _user_line("older"), _assistant_skill_line("old"), prompt, refused, timer,
+        _tool_result_line(), _assistant_text_line("done"),
+    ]
+    turn = _mod._latest_turn(reversed(entries))
+    assert turn.user_text == "next" and turn.assistant_text == "done"
+    assert not turn.invocations
+    assert turn.closure_sought and turn.autowake_armed
+    assert _mod._latest_turn(iter([_tool_result_line(), refused])) is None
+
+
 @pytest.fixture
 def isolated_state(tmp_path, monkeypatch):
     """Point the gate's state dir at a throwaway agent-home."""
@@ -760,6 +822,27 @@ def test_resolution_silent_when_ask_emitted_this_turn(tmp_path, isolated_state, 
         _assistant_tool_use_line("AskUserQuestion", {"questions": []}),
     ])
     assert _mod.decide({"transcript_path": str(t), "stop_hook_active": False, "session_id": "s1"}) is None
+
+
+def _refused_ask_line() -> dict:
+    line = _assistant_tool_use_line("AskUserQuestion", {})
+    line["message"]["content"][0]["refused"] = True
+    return line
+
+
+def test_resolution_fires_when_the_only_ask_was_refused(tmp_path, isolated_state, monkeypatch):
+    _patch_state(monkeypatch, _FakeState())
+    t = _write_transcript(tmp_path, [
+        _user_line("add a parser for the config file"),
+        _refused_ask_line(),
+    ])
+    out = _mod.decide({"transcript_path": str(t), "stop_hook_active": False, "session_id": "s1"})
+    assert out is not None and out["decision"] == "block" and "resolution gate" in out["reason"]
+
+
+def test_invocations_skip_a_refused_call_and_keep_an_ordinary_one():
+    assert _mod._invocations_in(_refused_ask_line()["message"]) == set()
+    assert _mod._invocations_in(_assistant_tool_use_line("AskUserQuestion", {})["message"]) == {"AskUserQuestion"}
 
 
 def test_resolution_silent_when_backgrounded_sleep_armed(tmp_path, isolated_state, monkeypatch):

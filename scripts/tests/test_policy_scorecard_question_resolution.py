@@ -482,12 +482,12 @@ def test_row_with_question_or_resolution_unjudged_rescanned_while_judge_active(
     assert observed == {"n_user_questions_unjudged": (0, 1), "resolution_unjudged": (0, 1)}
 
 
-def test_scan_version_three_rescans_old_rows(ps, tmp_path, monkeypatch):
+def test_new_counting_rules_rescan_old_rows(ps, tmp_path, monkeypatch):
     f = _session(tmp_path, [_human(PLAIN_TEXT)])
     existing = ps._scan_session(f)
-    existing["scan_version"] = 2
+    existing["scan_version"] = 3
 
     _, scanned, skipped = _upsert_with(ps, monkeypatch, f, existing)
 
     assert (scanned, skipped) == (1, 0)
-    assert ps.SCAN_VERSION == 3
+    assert ps.SCAN_VERSION > 3

@@ -14,7 +14,7 @@ import pytest
 
 from lib import config_root
 from lib.telemetry import report, store, substrate, tables
-from telemetry_import_support import BASE, at
+from telemetry_import_support import BASE, at, put
 
 SCRIPTS_DIR = Path(__file__).resolve().parents[1]
 
@@ -33,11 +33,6 @@ NOW = (BASE + timedelta(days=1)).isoformat()
 
 
 # --- record fixtures ----------------------------------------------------------------------
-
-def put(table, *rows):
-    outcome = store.insert_rows(table, rows, deadline_s=60)
-    assert outcome["failed"] == 0 and outcome["deferred"] == 0
-
 
 def event(session, kind, seconds, fields, source_key) -> str:
     event_id = str(uuid.uuid4())
@@ -516,6 +511,11 @@ def test_two_tasks_of_one_session_each_count_their_difficulty():
     conn.close()
     assert found == [("first", "s-shared#0"), ("second", "s-shared#0")]
     assert masses(run("--threshold", "1")[1]) == {"plan_approval": 4}
+
+
+def test_in_process_tests_run_with_a_long_store_deadline():
+    # Under load the production 0.25 s deadline made store.origin_id() return None here.
+    assert store.DEADLINE_S == 30.0
 
 
 def test_band_mass_reads_the_severity_table():

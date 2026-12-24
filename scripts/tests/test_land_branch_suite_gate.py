@@ -18,7 +18,7 @@ from test_instruction_smoke_gate import make_record as make_smoke_record
 from test_instruction_smoke_gate import stub_runner
 from test_land_branch_smoke_gate import Counting
 from test_suite_gate import (  # noqa: F401 — `world` and `world_no_gate` are fixtures
-    FAILED_A, FakeRunner, commit, git, make_record, world, world_no_gate,
+    FAILED_A, FakeRunner, commit, git, make_record, ok_run, world, world_no_gate,
 )
 
 SCRIPTS_DIR = Path(__file__).resolve().parents[1]
@@ -168,14 +168,38 @@ def test_suite_gate_gets_the_fetched_remote_tip(world, capsys):
     assert remote_main(world) == sha
 
 
-def test_a_remote_tip_the_branch_lacks_is_refused_before_any_suite_run(world, capsys):
+def test_a_remote_tip_the_branch_lacks_is_merged_before_the_suite_judges_the_merge(world, capsys):
     tip = world.advance_remote()
-    feature(world, CODE)
-    runner = FakeRunner({})
+    sha = feature(world, CODE)
+    runner = CleanRunner()
     code, out, err = land(world, capsys, suite_runner=runner)
-    assert code == 2 and runner.calls == []
-    assert "NOT-LANDABLE" in err and "is not an ancestor of 'feature'" in err and "suite gate" not in err
-    assert lines_with(out, "SUITE: ") == []
+    assert code == 0, err
+    landed = remote_main(world)
+    assert runner.shas == [landed] and landed not in (sha, tip)
+    assert lines_with(out, "SUITE: ") == ["SUITE: ADMITTED (PASS)"]
+    assert world.stored(landed)["base_sha"] == tip
+    assert git(world.work, "rev-parse", "feature") == sha
+
+
+def test_a_suite_failing_on_the_merged_tree_stops_the_landing_by_its_name(world, capsys):
+    tip = world.advance_remote()
+    sha = feature(world, CODE)
+    clean = FakeRunner({sha: (), tip: ()})
+    judged = []
+
+    def runner(repo, candidate, root, *, select, timeout_s):
+        judged.append(candidate)
+        if candidate in clean.by_sha:
+            return clean(repo, candidate, root, select=select, timeout_s=timeout_s)
+        return ok_run(candidate, (FAILED_A,))
+
+    code, out, err = land(world, capsys, suite_runner=runner)
+
+    assert code == 2
+    merged = judged[0]
+    assert merged not in (sha, tip) and world.stored(merged)["base_sha"] == tip
+    assert f"[land-branch] STOP ({land_branch.STOP_GATE}): {gate.short(merged)}" in err
+    assert FAILED_A in err and lines_with(out, "SUITE: ") == []
     assert remote_main(world) == tip
 
 

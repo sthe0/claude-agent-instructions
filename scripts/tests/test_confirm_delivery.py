@@ -22,6 +22,7 @@ from agentctl import cli, delivery
 from agentctl.plan import load_plan
 from agentctl.render import render_plan_grants
 from agentctl.store import FileStateStore
+from test_manifest_presentation import _present
 
 FIXTURES = Path(__file__).resolve().parent / "fixtures"
 
@@ -68,11 +69,7 @@ def _presented(store, sid: str, tmp_path: Path) -> None:
     rendering = tmp_path / "rendering.md"
     grants_block = render_plan_grants(load_plan(plan), fmt="compact").strip()
     rendering.write_text("essence text\n\n" + grants_block, encoding="utf-8")
-    d = cli.cmd_present_plan(
-        ns(session=sid, kind="essence", rendering_file=str(rendering),
-           emit_skeleton=False),
-        store=store,
-    )
+    d = _present(store, sid, str(rendering))
     assert d.ok is True, d.detail
 
 

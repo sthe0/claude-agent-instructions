@@ -12,11 +12,14 @@ from lib import widening_targets, kind_baselines, transcript_stops
 from . import (
     child_start,
     continuations,
+    forecast,
+    handoff,
     gates,
     grants as _grants,
     method_statement,
     order_approvals,
     permissions,
+    pr_round,
     plan_resources,
     render,
     resource_estimation,
@@ -39,6 +42,7 @@ from .dispatch import (
     permission_request_action,
     parse_marker,
     LABEL_DECORATION,
+    venue_project_settings,
 )
 from .plan import (
     order_digest,
@@ -63,7 +67,7 @@ from .state import (
     Stage,
     StageStatus,
 )
-from .store import StateStore
+from .store import FileStateStore, StateStore
 import hashlib
 import re
 import shlex
@@ -413,25 +417,6 @@ def _try_reattest(
 # absent cost_tier falls through to the dict's .get default of "medium", same
 # as the --budget resolution just above.
 _EFFORT_BY_COST_TIER = {"small": "low", "medium": "medium", "large": "high"}
-
-
-def _dispatch_project_settings_path(state) -> str | None:
-    """Absolute path to the delivery venue's own `.claude/settings.local.json`,
-    when one exists — forwarded to a spawned developer so it inherits the same
-    project-scope Bash/tool grants an interactive session in that project
-    already has (see spawn-specialist.py's project_settings_permission_rules).
-
-    Resolved off the SAME venue cmd_dispatch already pins the child's cwd to
-    (resolve_check_venue(DELIVERY)) — the tree the spawned developer actually
-    writes in and runs commands in, not an unrelated repo_root. None when the
-    venue is unresolved or the file doesn't exist: dispatch then behaves
-    exactly as before this function existed (no --project-settings forwarded,
-    the child gets only the fleet-wide KIND_BASELINES["developer"] grant)."""
-    venue = state.resolve_check_venue(CheckVenue.DELIVERY.value)
-    if not venue:
-        return None
-    candidate = Path(venue) / ".claude" / "settings.local.json"
-    return str(candidate) if candidate.is_file() else None
 
 
 def _parse_add_dir_spec(spec: str) -> tuple[str, str] | None:
@@ -1174,9 +1159,11 @@ def evidence_dir_for(session_id: str, stage_index: int) -> Path:
 
     `<evidence root>` is $AGENTCTL_EVIDENCE_ROOT when set (a TEST-ONLY override:
     it skips only the scratch-root refusal below, grants.validate_add_dir still
-    applies to whatever it names), else `$XDG_STATE_HOME/agentctl-evidence` when
-    $XDG_STATE_HOME is set to an absolute path, else `~/.local/state/agentctl-
-    evidence` — deliberately NOT under `config_root.agentctl_state_dir()`
+    applies to whatever it names), else `<state home>/agentctl-evidence`, the state
+    home being $AGENTCTL_LAUNCH_STATE_HOME (what an OpenCode session's launcher
+    recorded before it moved $XDG_STATE_HOME into the integration directory) when
+    set to an absolute path, else $XDG_STATE_HOME when set to an absolute path,
+    else `~/.local/state` — deliberately NOT under `config_root.agentctl_state_dir()`
     (`~/.claude[-agent]/agentctl/state`), which `widening_targets.
     add_dir_under_protected_root` refuses outright, so a write add_dir onto the
     evidence dir (see spawn-specialist.py's load_or_create_evidence_dir) would
@@ -1211,7 +1198,7 @@ def _link_flags_at_dispatch(state: SessionState, store: StateStore, stage, *,
                                   approved_subplan=approved)
 
 
-def _begin_child_run(store: StateStore, state: SessionState, stage, *,
+def _begin_child_run(store: StateStore, state: SessionState, stage, tier: str, *,
                      planning_only: bool = False) -> dict | None:
     """Record the dispatch as an open child run and persist it BEFORE the blocking spawn,
     so a hook or a second reader sees the interval while the child is still running. Runs a
@@ -1232,7 +1219,8 @@ def _begin_child_run(store: StateStore, state: SessionState, stage, *,
         child_runs.close_dead_runs(state.effort_child_runs, state_dir, state.session_id)
     run = {
         "child_session": None, "stage_index": stage.index, "started": _utcnow(),
-        "ended": None, "dispatcher_pid": os.getpid(), "link_flags": flags,
+        "ended": None, "dispatcher_pid": os.getpid(), "budget_tier": tier,
+        "link_flags": flags,
     }
     state.effort_child_runs.append(run)
     store.save(state)
@@ -1344,11 +1332,35 @@ def _end_child_run(store: StateStore, state: SessionState, run: dict,
 
 def cmd_dispatch(args, *, store: StateStore, runner: Runner | None = None,
                  perm_checker=None, method_runner=None) -> Directive:
+    start = _utcnow()
+    if getattr(args, "dry_run", False) or getattr(args, "preflight", False):
+        return _dispatch(args, store=store, runner=runner, perm_checker=perm_checker,
+                         method_runner=method_runner)
     launch: dict = {}
-    directive = _dispatch(args, store=store, runner=runner, perm_checker=perm_checker,
-                          method_runner=method_runner, launch=launch)
+    state = _require(store, args.session)
+    with pr_round.claim(store, state) as blocked:
+        if blocked:
+            return blocked
+        directive = _dispatch(args, store=store, runner=runner, perm_checker=perm_checker,
+                              method_runner=method_runner, launch=launch, state=state)
     _name_filed_escalations(directive, args.session, store, launch)
-    judge_on_parent(args.session, effort_segments.ACT_DESCENDANT_DISPATCH, store=store, rows=_cost_rows(args))
+    rows = _cost_rows(args)
+    judge_on_parent(args.session, effort_segments.ACT_DESCENDANT_DISPATCH, store=store, rows=rows)
+    if (os.getenv("AGENTCTL_EFFORT_FORECAST") != "0" and "returncode" in directive.data):
+        # The launcher has now posted its cost. Surface early warnings in
+        # this response, even when the next step is a retry. This uses the
+        # same post-run read, never persists a second ledger or judges again.
+        try:
+            from copy import deepcopy
+            preview = deepcopy(store.load(args.session))
+            if preview and preview.effort_segments.get("armings"):
+                _refresh_spend(preview, store, rows, preview.plan_path, since=int(start))
+                updated = forecast.data(preview, rows=rows).get("forecast") or {}
+                if updated.get("signal"):
+                    directive.data["effort_update"] = {
+                        k: updated[k] for k in ("signal", "advice", "actual", "remaining", "reserved")}
+        except (OSError, KeyError, TypeError, ValueError, OverflowError, AttributeError):
+            pass
     return directive
 
 
@@ -1464,15 +1476,19 @@ def _stage_approval_refusal(state, store, stage, *, subplan_only: bool,
 
 
 def _dispatch(args, *, store: StateStore, runner: Runner | None = None,
-              perm_checker=None, method_runner=None, launch: dict | None = None) -> Directive:
+              perm_checker=None, method_runner=None, launch: dict | None = None,
+              state=None) -> Directive:
     """`launch`, when given, receives what `cmd_dispatch` needs after the return and cannot
     read back from the state: `run_started` (the start of the run this dispatch opened,
     set only when it opened one) and `child_session` (the session the launch reported)."""
     launch = {} if launch is None else launch
-    state = _require(store, args.session)
-    _fire_refusal = _judge_and_refuse(state, store, args, effort_segments.ACT_DISPATCH, "dispatch")
-    if _fire_refusal is not None:
-        return _fire_refusal
+    state = state or _require(store, args.session)
+    rows = _cost_rows(args)
+    inspect = bool(getattr(args, "preflight", False))
+    if not inspect:
+        _fire_refusal = _judge_and_refuse(state, store, args, effort_segments.ACT_DISPATCH, "dispatch", rows=rows)
+        if _fire_refusal is not None:
+            return _fire_refusal
     try:
         host = runtime_host.require_bound_host(state)
     except runtime_host.HostAmbiguousError as exc:
@@ -1481,7 +1497,7 @@ def _dispatch(args, *, store: StateStore, runner: Runner | None = None,
     if stage is None:
         return Directive(False, state.node, "next_stage", "no active stage to dispatch")
     subplan_only = bool(getattr(args, "subplan_only", False))
-    dry_run = bool(getattr(args, "dry_run", False))
+    dry_run = inspect or bool(getattr(args, "dry_run", False))
     approval_refusal = _stage_approval_refusal(
         state, store, stage, subplan_only=subplan_only, dry_run=dry_run)
     if approval_refusal is not None:
@@ -1492,10 +1508,22 @@ def _dispatch(args, *, store: StateStore, runner: Runner | None = None,
     # branch never runs — cmd_dispatch's behavior stays byte-identical to
     # before. On refusal _try_reattest has already logged the specific failing
     # condition; falling through below runs the existing, unmodified dispatch.
-    if bool(getattr(args, "re_attest", False)):
+    if stage.pr_rounds and not pr_round.bound(state, stage):
+        return Directive(False, state.node, "inspect_round",
+                         "record the current pr-round under this approval before dispatch")
+    if stage.pr_rounds and (host == runtime_host.HOST_CURSOR or getattr(args, "re_attest", False)):
+        return Directive(False, state.node, "inspect_round",
+                         "a round needs a fresh check and a host that can bind the receipt")
+    if not inspect and bool(getattr(args, "re_attest", False)):
         directive = _try_reattest(state, stage, store, runner)
         if directive is not None:
             return directive
+    if inspect and host == runtime_host.HOST_CURSOR:
+        return Directive(False, state.node, "noop", "Cursor has no structured handoff preview. Use --dry-run")
+    model = getattr(args, "model", None)
+    if model is not None and (not model.strip() or model.startswith("-") or
+                              any(ch.isspace() or not ch.isprintable() for ch in model)):
+        return Directive(False, state.node, "noop", "expected an explicit model name")
     if not dry_run:
         brief_refusal = _brief_method_refusal(
             state, stage, method_runner, (getattr(args, "unread_brief_by", None) or "").strip())
@@ -1537,7 +1565,7 @@ def _dispatch(args, *, store: StateStore, runner: Runner | None = None,
     # all) rather than the coverage this stage was actually approved with. A
     # stage with nothing to lose either way has a read error that is not fatal
     # here (`cmd_stage_grants` still surfaces it for inspection).
-    _grant_read_error = _stage_grant_entries(state, stage.index)[3]
+    _, _, dropped, _grant_read_error, _ = _stage_grant_entries(state, stage.index)
     _stage_declares_grants = bool(getattr(stage, "grants", None)) and not stage.grants.is_empty()
     if _grant_read_error and (
         _stage_declares_grants or _stage_would_derive_grants(state, stage.index)
@@ -1551,6 +1579,17 @@ def _dispatch(args, *, store: StateStore, runner: Runner | None = None,
             "re-snapshots the plan and rebinds approved_grants_sha256",
         )
     coverage = _effective_stage_grants(state, stage.index)
+    preflight = {}
+    mode = handoff.preflight_mode()
+    if inspect or (mode != "0" and not dry_run):
+        preflight = handoff.requirements(
+            stage, child_cwd, coverage=coverage, dropped=dropped,
+            protected=handoff.protected_paths(state.repo_root, child_cwd),
+            established=handoff.established_targets(state, stage))
+        # A missing cwd would prevent the launcher from starting at all.
+        if preflight["blockers"] and (inspect or mode == "1" or preflight.get("unavailable_venue")):
+            return Directive(False, state.node, "fix_handoff", " | ".join(preflight["blockers"]),
+                             data={"preflight": preflight})
     _defects_before = len(state.materialization_defects)
     _misses_before = len(state.planning_misses)
     _dispatch_started = dt.datetime.now().astimezone().replace(microsecond=0)
@@ -1567,19 +1606,29 @@ def _dispatch(args, *, store: StateStore, runner: Runner | None = None,
         if stage.spawn_kind() == "developer":
             return Directive(False, state.node, "noop", f"dispatch refused: {exc}")
         evidence_dir = None
+    # The specialist launcher raises a small developer tier to medium.
+    actual_tier = ("medium" if stage.spawn_kind() == "developer" and tier == "small"
+                   and host != runtime_host.HOST_CURSOR else tier)
+    outlook = forecast.data(state, rows=rows, tier=actual_tier, model=model)
+    del rows
     if not dry_run and stage.place is not None:
         sub_plan.set_planning_mark(state, stage.index, subplan_only)
-    child_run = None if dry_run else _begin_child_run(store, state, stage,
+    child_run = None if dry_run else _begin_child_run(store, state, stage, actual_tier,
                                                       planning_only=subplan_only)
     if child_run is not None:
         launch["run_started"] = child_run["started"]
+    inspect_root = None
+    if inspect and isinstance(store, FileStateStore) and store.root != FileStateStore().root:
+        inspect_root = store.root
     result = None
     try:
         result = dispatch_stage(
             stage, state.plan_path or "",
             runner=runner,
             budget=tier,
-            complexity=getattr(args, "complexity", "medium"),
+            complexity=getattr(args, "complexity", "medium"), model=model,
+            handoff_preview=inspect, inspect_root=inspect_root,
+            round_receipt=pr_round.latest(state, stage)["receipt"] if stage.pr_rounds else None,
             effort=effort_tier,
             continue_worktree=_continuation_worktree(state, stage),
             constraints=getattr(args, "constraints", "") or "",
@@ -1591,7 +1640,7 @@ def _dispatch(args, *, store: StateStore, runner: Runner | None = None,
             # and delivery is where a spawned developer must write.
             cwd=child_cwd,
             runtime_host=host,
-            project_settings=_dispatch_project_settings_path(state),
+            project_settings=venue_project_settings(state)[1],
             session_id=state.session_id,
             planning_only=subplan_only,
         )
@@ -1603,6 +1652,37 @@ def _dispatch(args, *, store: StateStore, runner: Runner | None = None,
             transcript = _parse_transcript_path(getattr(result, "stderr", "") or "")
             launch["child_session"] = Path(transcript).stem if transcript else None
             _end_child_run(store, state, child_run, launch["child_session"])
+    if inspect:
+        try:
+            actual = json.loads(result.stdout) if result.returncode == 0 else None
+        except ValueError:
+            actual = None
+        if (not isinstance(actual, dict) or actual.get("kind") != stage.spawn_kind()
+                or not {"linked", "verify_covered", "verify_deny_match", "writes"} <= actual.keys()):
+            cause = re.search(r"^handoff-refusal: ([a-z0-9-]+)$", result.stderr, re.MULTILINE)
+            reason = cause[1] if cause else "unavailable"
+            return Directive(False, state.node, "fix_handoff",
+                             f"could not materialize stage {stage.index} ({reason}, exit {result.returncode}). "
+                             "Check stage-grants, the venue and launch settings",
+                             data={"preflight": preflight, **outlook})
+        prior_scope = (actual.get("checkpoint") or {}).get("scope") or {}
+        if prior_scope.get("reasons"):
+            preflight["warnings"].append("child plan needs attention before repeating approval: " +
+                                         ", ".join(prior_scope["reasons"]))
+        if not actual["linked"]:
+            preflight["warnings"].append("child contour is unlinked. Check continuation before repeating work")
+        if actual["verify_covered"] is False or actual["verify_deny_match"]:
+            preflight["warnings"].append("child coverage of verify_command is unproven. "
+                                         "The coordinator still runs the approved check")
+        for entry in actual["writes"]:
+            if entry["explicit_deny"]:
+                preflight["blockers"].append(f"materialized settings deny Edit of {entry['path']!r}")
+        ok = not preflight["blockers"]
+        return Directive(ok, state.node, "preview" if ok else "fix_handoff",
+                         f"stage {stage.index} handoff preview. Approval and live checks still apply"
+                         if ok else " | ".join(preflight["blockers"]),
+                         data={"handoff": actual, "preflight": preflight,
+                               "evidence_dir": evidence_dir, **outlook})
     if dry_run:
         # #10: a dry-run is a pure preview — no event log, no state save, no
         # marker routing. The echoed command is the whole result.
@@ -1611,10 +1691,23 @@ def _dispatch(args, *, store: StateStore, runner: Runner | None = None,
             f"stage {stage.index} dry-run preview (no state change)",
             data={
                 "returncode": result.returncode, "stdout": result.stdout,
-                "stderr": result.stderr, "evidence_dir": evidence_dir,
+                "stderr": result.stderr, "evidence_dir": evidence_dir, **outlook,
             },
         )
-    state.log("dispatch", stage=stage.index, kind=stage.spawn_kind(), returncode=result.returncode)
+    # Keep the as-of estimate, never a post-run fit or a second booking.
+    prediction = outlook.get("forecast") or {}
+    fields = {}
+    if prediction.get("next"):
+        fields = {"forecast": {"arming_id": prediction["arming_id"],
+                               "signal": prediction["signal"], "after": prediction["after"],
+                               "kind": prediction["next"]["kind"],
+                               "usd": prediction["next"]["usd"], "minutes": prediction["next"]["minutes"]}}
+    if mode == "report":
+        # Include clear predictions in the comparison group. Paths and rule
+        # details stay in the immediate response, out of the event history.
+        fields["handoff_preflight"] = {"mode": "report", "blockers": len(preflight["blockers"]),
+                                       "warnings": len(preflight["warnings"])}
+    state.log("dispatch", stage=stage.index, kind=stage.spawn_kind(), returncode=result.returncode, **fields)
     if result.returncode != 0 and _is_recursion_refusal(result):
         # spawn-specialist refused at the recursion cap or on the norm-loop rule
         # (both exit 3, told apart by the LOOP_DETECTED stdout line) — a structural
@@ -1663,6 +1756,10 @@ def _dispatch(args, *, store: StateStore, runner: Runner | None = None,
         "returncode": result.returncode, "stdout": result.stdout, "stderr": result.stderr,
         "evidence_dir": evidence_dir,
     }
+    if stage.pr_rounds:
+        base["round_receipt"] = pr_round.latest(state, stage)["receipt"]
+    if preflight.get("blockers") or preflight.get("warnings"):
+        base["preflight"] = preflight
 
     grant_widening = _is_grant_widening_refusal(result)
     # The direct form is the wrapper refusing before any child launched; the relayed
@@ -2002,7 +2099,16 @@ def _dispatch(args, *, store: StateStore, runner: Runner | None = None,
         return Directive(
             False, state.node, "decide_incomplete",
             f"stage {stage.index} returned INCOMPLETE — re-spawn / ask / accept",
-            marker="INCOMPLETE", data={**base, "reason": body},
+            marker="INCOMPLETE", data={**base, "reason": body, "continuation": {
+                "inspect": shlex.join([
+                    "agentctl", "dispatch", "--session", state.session_id, "--preflight",
+                    "--budget", tier, "--effort", effort_tier,
+                    *(["--model", model] if model else ["--complexity", getattr(args, "complexity", "medium")]),
+                ]),
+                "cwd": child_cwd, "evidence_dir": evidence_dir,
+                "next": "Check the last verified checkpoint and pending files. Inspect handoff.resume. "
+                        "Use --constraints for remaining work under the same approved stage only.",
+            }},
         )
     if marker == CHILD_INFRA_FAILURE:
         # A transient condition about the RUN, never a judgement about the
@@ -2383,7 +2489,10 @@ def register(sub, add):
     # None (not "medium") so cmd_dispatch can tell "flag omitted" apart from "flag
     # explicitly set to medium" and fall through to the stage's declared cost_tier
     # before the "medium" default.
-    sp.add_argument("--budget", default=None); sp.add_argument("--complexity", default="medium")
+    sp.add_argument("--budget", default=None)
+    shape = sp.add_mutually_exclusive_group()
+    shape.add_argument("--complexity", default="medium")
+    shape.add_argument("--model", help="explicit specialist model selected by the user")
     # None (not e.g. "medium"), same reason as --budget above: lets cmd_dispatch
     # tell "omitted" apart from "explicitly medium" and fall through to the
     # cost_tier-derived default (_EFFORT_BY_COST_TIER) before "medium". Choices
@@ -2396,16 +2505,19 @@ def register(sub, add):
                     help="clarification for the spawned specialist that bounds HOW it does "
                          "the already-approved stage — never a scope or done-criterion change; "
                          "long text as '@<path>' (forwarded, resolved by the specialist itself)")
-    sp.add_argument("--dry-run", action="store_true")
     sp.add_argument("--unread-brief-by", default=None,
                     help="the user's name: let this one dispatch through a brief the method-statement "
                          "judge did not answer for (never a brief it found defective); an agent cannot")
+    view = sp.add_mutually_exclusive_group()
+    view.add_argument("--dry-run", action="store_true")
+    view.add_argument("--preflight", action="store_true",
+                      help="inspect the child's model, permissions and resume choice without a launch")
     # Stage 6, OPT-IN: re-enter a stage recorded PASSED and re-armed by a
     # substantive replan without paying for a full (re-)spawn, when the replan
     # left the stage's operative surface untouched AND its own control passes
     # NOW. Absent, behavior is byte-identical to today — refusal is the default,
     # never an automatic route.
-    sp.add_argument("--re-attest", action="store_true")
+    view.add_argument("--re-attest", action="store_true")
     sp.add_argument("--subplan-only", action="store_true",
                     help="start a decided-later stage only to plan it: the child records its "
                          "sub-plan and does not approve it; refused for any other stage and for "

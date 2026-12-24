@@ -1,7 +1,14 @@
 #!/usr/bin/env python3
 """Pre-land suite gate: run the full test suite in an isolated root, subtract the tip's baseline, check a landing.
 
-  suite-gate.py run [--ref HEAD] [--remote-sha SHA] [--timeout S] [--waiver REASON] [-C DIR]
+  suite-gate.py run [--ref HEAD] [--remote-sha SHA] [--timeout S] [--waiver REASON] [--no-reuse] [-C DIR]
+      Tests whose stored pass still holds are not run again: the dependency tracer records what each
+      test read, and a pass is reused when the content of all of it and the environment (interpreter,
+      installed distributions, git) are unchanged (scripts/lib/result_store.py; store under
+      <git common dir>/suite-gate/results, or the file CORE_RESULT_STORE names). The record lists every
+      collected test with its source, ran or reused. --no-reuse runs every test, untraced, and stores
+      nothing. Concurrent ordinary runs can share a new isolated PASS for the same candidate and base.
+      For intermediate commits use verify or scripts/tests/run-midtask-suite.sh.
       Fetch the remote tip (unless --remote-sha names it), build the sandbox of the candidate commit
       and run the whole suite in it. A failure the tip's own run also has does not count; a failure
       absent from it, and every test the run collected but never finished, is rerun in two fresh
@@ -27,6 +34,11 @@
   suite-gate.py waive --sha SHA --reason TEXT [-C DIR]
       Attach a waiver to an existing UNAVAILABLE record. A FAIL record never takes one.
 
+  suite-gate.py verify [-C DIR]
+      Check a clean Core checkout in isolation. Print JSON with current failing
+      test ids and reuse counts. Exit 0 for green, 1 for failed tests and 2
+      for an unavailable result. This command never writes a landing record.
+
   suite-gate.py pre-push <remote-name> <remote-url>
       The git pre-push hook entry (stdin: `<local-ref> <local-sha> <remote-ref> <remote-sha>`).
       Exit 0 admits the push, 1 refuses it. Reads local state only; never fetches or runs.
@@ -37,6 +49,7 @@ read from git's own path list and cannot be requested.
 from __future__ import annotations
 
 import argparse
+import json
 import sys
 from pathlib import Path
 from typing import Callable
@@ -70,6 +83,8 @@ def _print_record(record: dict) -> None:
         print(f"  UNCONFIRMED (passed both reruns, journaled as flaky) {gate.one_line(node, 300)}")
     if record.get("unfinished"):
         print(f"  unfinished in the full run: {len(record['unfinished'])}")
+    if (record.get("results") or {}).get("warning"):
+        print(f"  {gate.one_line(record['results']['warning'], 400)}")
     if record["unavailable_reason"]:
         print(f"  unavailable: {gate.one_line(record['unavailable_reason'], 400)}")
     print(f"  log: {record['log']}")
@@ -78,11 +93,15 @@ def _print_record(record: dict) -> None:
 def cmd_run(args: argparse.Namespace) -> int:
     repo = _repo(args)
     candidate = shared.resolve_commit(repo, args.ref)
+    if args.no_reuse:
+        print("suite-gate: --no-reuse requires fresh execution. For intermediate revisions use "
+              "suite-gate.py verify or scripts/tests/run-midtask-suite.sh.", file=sys.stderr)
     tip_reader = None if args.remote_sha is not None else (
         lambda: shared.fetch_remote_tip(repo, args.remote, args.trunk))
     decision = gate.evaluate_landing(
         repo, candidate, _tip(args, repo), timeout_s=args.timeout, waiver=args.waiver, reuse=False,
         runner=args.runner, clock=args.clock, sandbox_parent=args.sandbox_parent, tip_reader=tip_reader,
+        reuse_results=not args.no_reuse, join=not args.no_reuse and args.timeout is None,
     )
     if decision.record_path is not None:
         _print_record(shared.read_record(decision.record_path))
@@ -90,6 +109,14 @@ def cmd_run(args: argparse.Namespace) -> int:
     if decision.record_path is not None:
         print(f"RECORD: {decision.record_path}")
     return 0 if decision.admitted else 1
+
+
+def cmd_verify(args: argparse.Namespace) -> int:
+    from agentctl.shared_pytest import verify_suite
+
+    code, report = verify_suite(Path(_repo(args)))
+    print(json.dumps(report, sort_keys=True))
+    return code
 
 
 def cmd_check(args: argparse.Namespace) -> int:
@@ -148,7 +175,14 @@ def build_parser() -> argparse.ArgumentParser:
                      help=f"seconds per suite run (default: config.md {gate.CONFIG_KEY})")
     run.add_argument("--waiver", metavar="REASON", default=None,
                      help="admit an UNAVAILABLE run, recording REASON")
+    run.add_argument("--no-reuse", action="store_true",
+                     help="require a fresh untraced suite, e.g. for an isolation control. "
+                          "For iteration use verify or scripts/tests/run-midtask-suite.sh")
     run.set_defaults(func=cmd_run)
+
+    verify = sub.add_parser("verify", help="run the isolated suite with shared test results and print JSON")
+    verify.add_argument("-C", dest="directory", default=None, help="clean Core checkout (default: cwd)")
+    verify.set_defaults(func=cmd_verify)
 
     check = sub.add_parser("check", help="would landing --sha be admitted?")
     common(check)

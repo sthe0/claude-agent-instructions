@@ -12,7 +12,7 @@ module is the single source of truth for turning that into trailer lines;
 both the git commit-msg hook and arc-land-pr.sh call it so the trailer format
 is byte-identical across all VCS contexts.
 
-Emits at most two trailer lines:
+Emits at most three trailer lines:
   Agent-Session: <session_id>   — the immutable pointer back to the
     transcript. ALWAYS emitted when a session id and state file resolve —
     it is an org-neutral UUID.
@@ -26,6 +26,10 @@ Emits at most two trailer lines:
     the same task grouped under one value without publishing the org-internal
     name. A key the ruleset does not flag (or a machine with no ruleset
     installed) publishes unchanged.
+  Task: <plan_task_id>  — the plan's own [meta].task_id when the state file
+    carries one; published through the same neutralization as Agent-Task,
+    because the commit-msg term gate rejects a message holding a raw
+    org-internal name.
 
 Emits nothing (empty list) for a human commit: no CLAUDE_CODE_SESSION_ID, or
 no matching agentctl state file. Never raises — a lookup failure here must
@@ -94,7 +98,7 @@ def trailers(session_id: "str | None" = None) -> "list[str]":
         lines.append(f"Agent-Task: {_publish_task(task)}")
     plan_task = data.get("plan_task_id")
     if isinstance(plan_task, str) and plan_task:
-        lines.append(f"Task: {plan_task}")
+        lines.append(f"Task: {_publish_task(plan_task)}")
     return lines
 
 

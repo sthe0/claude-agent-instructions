@@ -3,8 +3,14 @@
 Moved verbatim from cli.py; see cli.py for the command table."""
 from __future__ import annotations
 
+import copy
+import json
+import os
+import uuid
+
 from . import (
     effort,
+    forecast,
     gates,
     advisor,
     carry_forward,
@@ -57,10 +63,11 @@ from .cli_common import _judge_and_refuse
 from .cli_review import TOPOLOGICAL_COMPOSITION_REVIEWER
 import hashlib
 import time
-from dataclasses import dataclass, field
+from dataclasses import asdict, dataclass, field
 from pathlib import Path
 from typing import Any
 from .machine import transition
+from .condition_sites import SetterSite, _origin_site, _parent_state_of, _setter_site, _setter_site_at
 from .cli_common import (
     _order_agreement_refusal,
     _plan_file_sha256,
@@ -82,6 +89,7 @@ from .cli_common import (
     _since_user_backstop_refusal,
     _record_backstop_crossing,
     _crossing_data,
+    _crossing_bound_reasons,
     _self_approve_detail,
     _autonomy_for,
     _is_agent_override,
@@ -101,12 +109,7 @@ from .cli_common import (
     _submission_problems,
     _stage_order_context,
     _state_lock,
-    SetterSite,
-    _setter_site,
-    _setter_site_at,
-    _origin_site,
     _objection_decisions,
-    _parent_state_of,
     _conditions_securing_required,
     _clear_open_fires_if_customer,
     _effort_fire_escalation_data,
@@ -117,6 +120,8 @@ from .cli_common import (
     _effort_fire_refusal,
     _require,
     _clear_since_user_decision,
+    _mirror_review_window,
+    _sync_release_anchor,
     _replan_class_data,
     _park_node,
     _enumeration_escape_counts,
@@ -134,6 +139,26 @@ from .cli_common import (
     _normalize_record_fields,
     _log_normalize_event,
 )
+
+
+def _reattest_prior_outcome(outcome: Outcome) -> Outcome:
+    """The part of a PASSED stage's outcome a re-attest restores: the result and its whole
+    cost record (an unpriced spawn stays counted, so the cost is never read as complete),
+    without the green-check cache, which belongs to the tree the stage was checked on."""
+    return Outcome(
+        status=outcome.status,
+        actual=outcome.actual,
+        fail_digests=list(outcome.fail_digests),
+        cost_usd=outcome.cost_usd,
+        duration_ms=outcome.duration_ms,
+        spawn_count=outcome.spawn_count,
+        unpriced_spawns=outcome.unpriced_spawns,
+        delivered_head=outcome.delivered_head,
+        delivered_base=outcome.delivered_base,
+        landed_head=outcome.landed_head,
+        landed_base=outcome.landed_base,
+        landed_content_waiver=outcome.landed_content_waiver,
+    )
 
 
 def _snapshot_plan_version(store: StateStore, state: SessionState, plan_path: str) -> str | None:
@@ -277,8 +302,51 @@ def _routed_to_parent(state: SessionState, reason: str, **data) -> Directive:
               **data})
 
 
+def _joint_revision(state, fire, doc, path, digest, totals):
+    """Match both limits to a single diagnosis and a single bounded repair.
+
+    Only the existing agent revise/continue route is eligible. A later
+    ceiling, even for the same order, requires its own record.
+    """
+    ceiling = [totals["replan_count"], totals["replans_since_user_decision"]]
+    if (os.getenv("AGENTCTL_JOINT_REPLAN") == "0" or not doc or not digest
+            or not state.difficulty or not state.difficulty.complete()
+            or not state.accepted_plan_digest or not state.approval.passed
+            or fire.get("scale") != effort.SCALE_REPLANS or fire.get("customer_ack")
+            or fire.get("concurrent_ceiling") != ceiling or state.node != Node.DIAGNOSING.value
+            or ceiling[0] < Thresholds().effort_replan_absolute()
+            or ceiling[1] >= Thresholds().effort_replan_backstop()
+            or _crossing_bound_reasons(state) or not _autonomy_for(state, doc)["eligible"]):
+        return None
+    key = _ledgered_order_key(state)
+    approved = order_approvals.latest_user_approved_record(key) if key else None
+    if not approved:
+        return None
+    authority = json.dumps(approved, sort_keys=True).encode()
+    diagnosis = json.dumps(asdict(state.difficulty), sort_keys=True).encode()
+    return {"difficulty_id": _difficulty_id(state.difficulty),
+            "diagnosis_sha256": hashlib.sha256(diagnosis).hexdigest(),
+            "approved_sha256": state.accepted_plan_digest,
+            "order": key, "authority_sha256": hashlib.sha256(authority).hexdigest(),
+            "ceiling": ceiling,
+            "path": str(Path(path).resolve()), "sha256": digest}
+
+
+def _bound_revision(state, doc, path, digest, totals):
+    if not state.effort_fires:
+        return None
+    fire = state.effort_fires[-1]
+    ack = fire.get("ack") or {}
+    bound = ack.get("continue_plan")
+    if (not bound or (ack.get("by") or "").strip().casefold() != AGENT_ACTOR
+            or ack.get("decision") != "revise" or fire.get("continued_by")
+            or bound.get("difficulty_id") not in state.agent_ack_difficulty_ids):
+        return None
+    return bound if _joint_revision(state, fire, doc, path, digest, totals) == bound else None
+
+
 def _agent_renegotiation_refusal(
-    state: SessionState, decision: str, doc,
+    state: SessionState, decision: str, doc, *, joint=None,
 ) -> tuple[str | None, dict | None]:
     """(refusal, crossing) of an agent-authored renegotiation at the diagnosing-replan
     ceiling: a refusal when a `continue` may not proceed, else None and the backstop
@@ -293,6 +361,11 @@ def _agent_renegotiation_refusal(
         return (f"{backstopped}; " if backstopped else "") + norm_handoff.STARTED_NO_METHOD_APPROVAL, None
     if doc is None or _ledgered_order_key(state) is None:
         return "the order has no user-approved version to continue within", None
+    if joint:
+        # The shared self-decision predicate was satisfied by the exact
+        # diagnosis at acknowledgement. Its full contents, both counters,
+        # the boundary and the effort bound just matched again.
+        return None, None
     if state.renegotiation_ceiling_difficulty_id is None:
         diff = state.difficulty
         if _difficulty_id(diff) is None or not diff.complete():
@@ -513,18 +586,27 @@ def _replan_pending_indices(state: SessionState, new, kind: str, tier=None,
     return pending
 
 
-def _count_replan(state: SessionState, change_class: str) -> None:
+def _count_replan(ctx: _ReplanContext, change_class: str) -> None:
     """Count one replan of the task, on the cross-session total and on the since-user
     total the agent self-decision backstop reads — when it is operative. A no_change,
     bookkeeping or check-only replan changes nothing the work runs under, so it spends
     none of the budget those totals bound (the same split `effort.replan_count` makes)."""
-    _settle_mandated_review(state, change_class == effort.OPERATIVE_CLASS)
+    _settle_mandated_review(ctx.state, change_class == effort.OPERATIVE_CLASS)
     if change_class != effort.OPERATIVE_CLASS:
         return
-    task_accumulator.add(
-        state.task_id, "replan_count", 1, session_id=state.session_id, now=_utcnow(),
-        mirror_axis="replans_since_user_decision",
-    )
+    _charge(ctx, "replan_count", 1, mirror="replans_since_user_decision")
+
+
+def _charge(ctx: _ReplanContext, axis: str, amount: int, *, mirror: str | None = None) -> None:
+    state = ctx.state
+    if ctx.pending is None:
+        task_accumulator.add(state.task_id, axis, amount, session_id=state.session_id, now=_utcnow(),
+                             mirror_axis=mirror)
+        return
+    totals = ctx.pending.after["per_axis_totals"]
+    totals[axis] += amount
+    if mirror:
+        totals[mirror] += amount
 
 
 def _effort_fire_window(state: SessionState) -> list[int] | None:
@@ -551,7 +633,7 @@ def _refresh_runtime_grant_titles(state: SessionState, stage_index: int, new_tit
         entry["stage_title"] = new_title
 
 
-def _renormalize_replan(args, state, store: StateStore, runner: Runner | None) -> Directive:
+def _renormalize_replan(ctx: _ReplanContext) -> Directive:
     """The light path: the executor replaces his own SEQUENCE of operations.
 
     `Means.method` is the REQUIREMENT on the way of acting — the planner's and the
@@ -589,6 +671,7 @@ def _renormalize_replan(args, state, store: StateStore, runner: Runner | None) -
     move. The directive names the requirement ids that went stale, if any."""
     from .plan import load_plan as _load
 
+    args, state, store, runner = ctx.args, ctx.state, ctx.store, ctx.runner
     # Backfill a snapshot for a legacy (pre-snapshot) session BEFORE this path rewrites
     # plan_path, exactly as the no_change branch of cmd_replan does and for a sharper
     # reason: without it `old_path` falls back to plan_path, which after one
@@ -643,6 +726,7 @@ def _renormalize_replan(args, state, store: StateStore, runner: Runner | None) -
                          "renormalization blocked: an open norm-edit obligation is no "
                          "longer carried by a stage that still runs",
                          data={"blockers": rtblock})
+    _accept_renegotiation(ctx, _new_plan_digest)
     state.pending_renorms = gates.open_renorms(state)
     changed: list[int] = []
     for ns in new.stages:
@@ -671,7 +755,7 @@ def _renormalize_replan(args, state, store: StateStore, runner: Runner | None) -
     _new_plan_sha256 = _new_plan_digest
     state.log("renormalize", stages=changed, plan=args.plan,
               prev_plan_sha256=_prev_plan_sha256, plan_sha256=_new_plan_sha256)
-    store.save(state)
+    _save_replan(ctx)
     return Directive(
         True, state.node, "continue",
         "renormalized: the procedure of "
@@ -735,6 +819,16 @@ def _replan_spelling_advisories(plan_path: str) -> list[str]:
 
 
 @dataclass
+class _PendingDecision:
+    before: dict
+    after: dict
+    entry: dict
+    agent: bool
+    crossing: dict | None
+    digest: str
+
+
+@dataclass
 class _ReplanContext:
     """What the phases of `_cmd_replan` share: the command's inputs, then the values
     each gate phase derives for the ones after it."""
@@ -776,6 +870,7 @@ class _ReplanContext:
     continuation_base: Any = None
     classes: Any = None
     objections_to_consume: list = field(default_factory=list)
+    pending: _PendingDecision | None = None
 
 
 def _cmd_replan(args, *, store: StateStore, runner: Runner | None = None,
@@ -819,6 +914,7 @@ def _cmd_replan(args, *, store: StateStore, runner: Runner | None = None,
     refusal = _replan_baseline_and_coverage_gates(ctx)
     if refusal is not None:
         return refusal
+    _accept_renegotiation(ctx, ctx.new_plan_digest)
     _replan_record_acceptance(ctx)
     ctx.continuation, ctx.continuation_base = continuation_decision(ctx.state, ctx.new.stages)
     if not ctx.continuation.ok:
@@ -898,8 +994,7 @@ def _replan_entry_gates(ctx: _ReplanContext) -> Directive | None:
 
 
 def _replan_renegotiation_gate(ctx: _ReplanContext) -> Directive | None:
-    state, store, args, crossed = ctx.state, ctx.store, ctx.args, ctx.crossed
-    from .plan import load_plan as _load
+    state, store, args = ctx.state, ctx.store, ctx.args
 
     # diagnosing-replan renegotiation gate (GitHub #177): once this task's
     # cross-session replan_count reaches the ceiling
@@ -913,9 +1008,8 @@ def _replan_renegotiation_gate(ctx: _ReplanContext) -> Directive | None:
     # blockers/plan_review_blockers/renormalize (those are properties of the
     # CORRECTED PLAN or of the sequence it changes; this gate is about whether
     # another replan should happen at all, a strictly prior question).
-    cross_replan_count = int(
-        task_accumulator.get(state.task_id).get("per_axis_totals", {}).get("replan_count", 0) or 0
-    )
+    before = task_accumulator.get(state.task_id)
+    cross_replan_count = before["per_axis_totals"]["replan_count"]
     rrblock = gates.diagnosing_replan_blockers(state, task_replan_count=cross_replan_count)
     _log_gate(state, "diagnosing_replan", rrblock, passed=not rrblock)
     if rrblock:
@@ -946,14 +1040,20 @@ def _replan_renegotiation_gate(ctx: _ReplanContext) -> Directive | None:
                 "--renegotiation-decision requires a non-empty --renegotiation-note",
                 data={"blockers": rrblock},
             )
-        try:
-            order_doc = None if ctx.planless else _load(args.plan, strict=False)
-        except (OSError, PlanError):
-            order_doc = None
+        order_doc, digest = None, ""
+        if not ctx.planless:
+            try:
+                order_doc, _, digest = load_plan_with_digest(args.plan, strict=False)
+            except (OSError, PlanError) as exc:
+                if decision != "abandon":
+                    return Directive(False, state.node, "fix_plan", str(exc))
         order = order_doc.meta.order if order_doc is not None else None
-        crossing = None
+        crossing = joint = None
         if renegotiated_by.casefold() == AGENT_ACTOR:
-            refusal, crossing = _agent_renegotiation_refusal(state, decision, order_doc)
+            if not any(getattr(args, name, None) for name in (
+                    "renormalize", "normalize_factor", "coverage_waiver", "normalization_waiver", "reopen")):
+                joint = _bound_revision(state, order_doc, args.plan, digest, before["per_axis_totals"])
+            refusal, crossing = _agent_renegotiation_refusal(state, decision, order_doc, joint=joint)
             if refusal is not None and started:
                 return _routed_to_parent(state, f"renegotiation by the agent refused: {refusal}",
                                          replan_count=cross_replan_count)
@@ -964,7 +1064,6 @@ def _replan_renegotiation_gate(ctx: _ReplanContext) -> Directive | None:
                     marker=DIRECTIVE_ESCALATE_TO_USER,
                     data={"blockers": rrblock, "reason": refusal},
                 )
-            state.agent_ack_difficulty_ids.append(_difficulty_id(state.difficulty))
         elif order is not None and order.customer_id and renegotiated_by != order.customer_id:
             return Directive(
                 False, state.node, "renegotiate",
@@ -973,47 +1072,71 @@ def _replan_renegotiation_gate(ctx: _ReplanContext) -> Directive | None:
                 "record, or correct --renegotiated-by",
                 data={"blockers": rrblock},
             )
-        state.renegotiations.append({
-            "decision": decision,
-            "note": renegotiation_note,
-            "by": renegotiated_by,
-            "ts": _utcnow(),
+        agent = renegotiated_by.casefold() == AGENT_ACTOR
+        after = task_accumulator.prepare_renegotiation(before, agent=agent, abandon=decision == "abandon")
+        ctx.pending = _PendingDecision(before, after, {
+            "decision": decision, "note": renegotiation_note, "by": renegotiated_by,
             "task_replan_count_at_decision": cross_replan_count,
-        })
-        state.log("renegotiation", decision=decision, by=renegotiated_by)
-        _record_backstop_crossing(state, crossing)
-        _clear_since_user_decision(state, renegotiated_by)
+            **({"shared_diagnosis": joint["difficulty_id"]} if joint else {}),
+        }, agent, crossing, digest)
         if decision == "abandon":
+            _accept_renegotiation(ctx, digest)
             # mirrors cmd_block's own bypass-transition idiom (and fire-acknowledge's
             # "abandon" decision) — parks reversibly via unblock, never RESOLVED, and
             # never touches args.plan.
             _park_node(state)
             state.log("block", reason=f"renegotiation abandoned: {renegotiation_note}")
-            store.save(state)
+            _save_replan(ctx)
             return Directive(
                 True, state.node, "unblock",
                 "session abandoned after DIAGNOSING-replan renegotiation; unblock to resume",
                 marker="ESCALATE",
                 data={"renegotiation": state.renegotiations[-1]},
             )
-        # continue/rescope: fold this renegotiation's effect the same way task-reset
-        # does (task_accumulator.reset is now a deliberate second caller — see its
-        # docstring) and fall through to the rest of this command unchanged. This is
-        # also the concrete fix for GitHub #201: effort.py's own REPLANS-scale
-        # effective_deltas() reads this exact accumulator field against the same
-        # static ceiling and never resets it itself, which is why an unbounded
-        # renegotiation-free loop could re-fire on every subsequent replan; zeroing
-        # it here means the closing replan starts the scale's next
-        # budget from zero instead.
-        task_accumulator.reset(state.task_id)
-        state.review_rounds = 0
-        state.review_release_difficulty_id = None
-        # The reset above is already on disk, so the record of the decision that earned it
-        # lands with it: a later gate below may still refuse this replan.
-        store.save(state)
-        if crossing is not None and crossed is not None:
-            crossed.append(crossing)
     return None
+
+
+def _accept_renegotiation(ctx: _ReplanContext, digest: str) -> None:
+    """Reached only past all gates, before archiving the open difficulty."""
+    pending = ctx.pending
+    if pending is None:
+        return
+    state, row, after = ctx.state, pending.entry, pending.after
+    if (digest != pending.digest or (digest and row["decision"] != "abandon"
+                                     and _plan_file_sha256(ctx.args.plan) != digest)):
+        raise task_accumulator.StaleRenegotiation("candidate changed during validation")
+    if row.get("shared_diagnosis") and not _bound_revision(
+            state, ctx.new, ctx.args.plan, digest, pending.before["per_axis_totals"]):
+        raise task_accumulator.StaleRenegotiation("the approval or the joint diagnosis changed")
+    row.update(ts=_utcnow(), receipt=uuid.uuid4().hex, plan_sha256=digest)
+    if row.get("shared_diagnosis"):
+        state.effort_fires[-1]["continued_by"] = row["receipt"]
+    elif pending.agent:
+        state.agent_ack_difficulty_ids.append(_difficulty_id(state.difficulty))
+    state.renegotiations.append(row)
+    state.log("renegotiation", decision=row["decision"], by=row["by"])
+    if pending.crossing is not None:
+        pending.crossing.update(session=state.session_id, ts=row["ts"])
+        state.log(**pending.crossing)
+        after["agent_backstop_crossings"].append(pending.crossing)
+    if state.session_id not in after["session_ids_contributing"]:
+        after["session_ids_contributing"].append(state.session_id)
+    after["last_updated"] = row["ts"]
+    _mirror_review_window(state, after)
+    _sync_release_anchor(state)
+
+
+def _save_replan(ctx: _ReplanContext) -> None:
+    pending, state, store = ctx.pending, ctx.state, ctx.store
+    if pending is None:
+        store.save(state)
+        return
+    task_accumulator.commit_renegotiation(
+        pending.before, pending.after, session=state.session_id, receipt=pending.entry["receipt"],
+        state_path=store.path(state.session_id) if hasattr(store, "path") else None,
+        save=lambda: store.save(state))
+    if pending.crossing is not None and ctx.crossed is not None:
+        ctx.crossed.append(pending.crossing)
 
 
 def _replan_closure_gates(ctx: _ReplanContext) -> Directive | None:
@@ -1036,7 +1159,7 @@ def _replan_closure_gates(ctx: _ReplanContext) -> Directive | None:
     if refusal is not None:
         return refusal
     if getattr(args, "renormalize", False):
-        return _renormalize_replan(args, state, store, runner)
+        return _renormalize_replan(ctx)
 
     # closure precondition: a difficulty exposed a norm-failure; closing it (leaving the
     # DIAGNOSING cycle) REQUIRES re-norming the reproducible factor. Mandatory-if-
@@ -1047,7 +1170,8 @@ def _replan_closure_gates(ctx: _ReplanContext) -> Directive | None:
     # command has deliberately not written yet (see the comment above).
     agent_acked_difficulty = (
         state.difficulty is not None
-        and _difficulty_id(state.difficulty) in state.agent_ack_difficulty_ids
+        and (_difficulty_id(state.difficulty) in state.agent_ack_difficulty_ids
+             or (ctx.pending is not None and ctx.pending.agent))
     )
     if agent_acked_difficulty and getattr(args, "normalization_waiver", None) is not None:
         _log_gate(state, "normalization_waiver", ["agent-acknowledged fire"], passed=False)
@@ -1125,6 +1249,11 @@ def _replan_review_gate(ctx: _ReplanContext) -> Directive | None:
         reopened = set()
     gate_state, carry_preview, carry_change = _carry_records(
         store, state, args.plan, in_place=False, reopened=reopened)
+    if ctx.pending:
+        # _carry_records may have returned the original state. A later
+        # refusal can still save unrelated work onto that object.
+        gate_state = copy.copy(gate_state)
+        _mirror_review_window(gate_state, ctx.pending.after)
     trigger_exit = _review_trigger_exit(state, args.plan)
     # A changed plan leaves a review-cost trigger by owing a fresh counted PASS at approve,
     # so the replan itself does not wait on a review of bytes nobody has reviewed yet.
@@ -1132,7 +1261,7 @@ def _replan_review_gate(ctx: _ReplanContext) -> Directive | None:
         [] if trigger_exit == _TRIGGER_EXIT_CHANGED
         else gates.plan_review_blockers(gate_state, args.plan))
     reopened_rows = (
-        [] if trigger_exit == _TRIGGER_EXIT_CHANGED or _plan_review_release_active(state)
+        [] if trigger_exit == _TRIGGER_EXIT_CHANGED or _plan_review_release_active(gate_state)
         else _reopened_rows_owed(gate_state, args.plan, reopened))
     prblock = base_blockers + [
         f"review row {rid} ({status}) covers re-armed stage(s) {sorted(reopened)}: "
@@ -1145,7 +1274,8 @@ def _replan_review_gate(ctx: _ReplanContext) -> Directive | None:
         # prescribing one, or the engine would name as the cure the very act the
         # valve just retired, and the loop would have no exit. This is the path the
         # valve exists for: post-approval replan is where review cycles recur.
-        round_release = _note_round_release(state, prblock, store)
+        round_release = (_note_round_release(state, prblock, store)
+                         if not ctx.pending or _plan_review_release_active(gate_state) else None)
         if round_release:
             message = (
                 "replan blocked: the review-round budget is spent, so the decision is "
@@ -1154,7 +1284,7 @@ def _replan_review_gate(ctx: _ReplanContext) -> Directive | None:
             replan_data = {"blockers": prblock, "plan_review_round_release": round_release}
         else:
             try:
-                review_doc = _load(args.plan)
+                review_doc, _, review_digest = load_plan_with_digest(args.plan)
             except (OSError, PlanError):
                 review_doc = None
             delta = gates.review_delta(gate_state, review_doc, args.plan)
@@ -1180,6 +1310,15 @@ def _replan_review_gate(ctx: _ReplanContext) -> Directive | None:
             )
             replan_data = {"blockers": prblock, "plan_review_round_release": round_release,
                            "review_delta": delta}
+            if review_doc and os.environ.get("AGENTCTL_PLAN_PREFLIGHT") != "0":
+                from .plan_preflight import inspect_candidate
+                report = inspect_candidate(store, state, review_doc, args.plan, review_digest)
+                replan_data["preflight"] = report
+                if report["blockers"] and os.environ.get("AGENTCTL_PLAN_PREFLIGHT") != "report":
+                    return Directive(False, state.node, "fix_plan",
+                                     "Fix the candidate before spending a review round. "
+                                     "Repeat plan-review-walk --preflight.",
+                                     data={**replan_data, "problems": report["blockers"]})
             changed = continuation_decision(state, review_doc.stages)[0].check_changed if review_doc else []
             if changed:
                 replan_data["check_changed"] = changed
@@ -1720,19 +1859,13 @@ def _replan_record_acceptance(ctx: _ReplanContext) -> None:
                   records=list(carry_report["records"]), owed=list(carry_report["owed"]),
                   held=list(carry_report["held"]))
     else:
-        task_accumulator.add(
-            state.task_id, "plan_review_rounds", state.plan_review_rounds,
-            session_id=state.session_id, now=_utcnow(),
-        )
+        _charge(ctx, "plan_review_rounds", state.plan_review_rounds)
         state.plan_review_rounds = 0
         state.plan_review_counted_digest = ""
         # Terminal-pass custody — same "current approval cycle" boundary as the
         # pair above: a replanned plan starts with no pass on record for any scope.
         state.plan_review_passes = {}
-    task_accumulator.add(
-        state.task_id, "code_review_rounds", state.code_review_rounds,
-        session_id=state.session_id, now=_utcnow(),
-    )
+    _charge(ctx, "code_review_rounds", state.code_review_rounds)
     # Reset alongside the pair above (item A) — same reasoning: rounds spent
     # code-reviewing the previous plan version are settled once a corrected plan lands.
     state.code_review_rounds = 0
@@ -1865,7 +1998,7 @@ def _replan_apply_no_change(ctx: _ReplanContext) -> Directive:
         _archive_difficulty(state, closing_waiver)
         if not state.approval.passed:
             return _replan_to_plan_ready(
-                state, store, new, echo_advice, trigger_exit=trigger_exit,
+                ctx, new, echo_advice, trigger_exit=trigger_exit,
                 kind="no_change", exited_diagnosing=True,
                 plan=args.plan, prev_plan_sha256=_prev_plan_sha256,
                 plan_sha256=_new_plan_sha256, change_class=change_class, **replan_cause)
@@ -1873,9 +2006,9 @@ def _replan_apply_no_change(ctx: _ReplanContext) -> Directive:
         state.log("replan", kind="no_change", exited_diagnosing=True, plan=args.plan,
                   prev_plan_sha256=_prev_plan_sha256, plan_sha256=_new_plan_sha256,
                   change_class=change_class, **replan_cause)
-        _count_replan(state, change_class)
+        _count_replan(ctx, change_class)
         effort.rederive(state)  # re-derive AFTER logging so this in-flight replan is counted
-        store.save(state)
+        _save_replan(ctx)
         if state.ready_stages():
             return _with_advisories(Directive(
                 True, state.node, "next_stage",
@@ -1885,7 +2018,7 @@ def _replan_apply_no_change(ctx: _ReplanContext) -> Directive:
             True, state.node, "continue", "difficulty worked through; resume execution",
             data=_replan_class_data(state)), echo_advice)
     effort.rederive(state)  # re-derive the estimate from the (possibly refined) stages
-    store.save(state)
+    _save_replan(ctx)
     return _with_advisories(Directive(
         True, state.node, "continue", "replan is a no-op; plan unchanged"), echo_advice)
 
@@ -1925,7 +2058,7 @@ def _replan_apply_refinement(ctx: _ReplanContext) -> Directive:
         _archive_difficulty(state, closing_waiver)
         if not state.approval.passed:
             return _replan_to_plan_ready(
-                state, store, new, echo_advice, trigger_exit=trigger_exit,
+                ctx, new, echo_advice, trigger_exit=trigger_exit,
                 kind="refinement", exited_diagnosing=True,
                 plan=args.plan, prev_plan_sha256=_prev_plan_sha256,
                 plan_sha256=_new_plan_sha256, change_class=change_class, **replan_cause)
@@ -1933,9 +2066,9 @@ def _replan_apply_refinement(ctx: _ReplanContext) -> Directive:
     state.log("replan", kind="refinement", exited_diagnosing=diagnosing, plan=args.plan,
               prev_plan_sha256=_prev_plan_sha256, plan_sha256=_new_plan_sha256,
               change_class=change_class, **replan_cause)
-    _count_replan(state, change_class)
+    _count_replan(ctx, change_class)
     effort.rederive(state)  # re-derive AFTER logging so this replan is counted
-    store.save(state)
+    _save_replan(ctx)
     if state.node == Node.VERIFYING.value and state.ready_stages():
         return _with_advisories(Directive(
             True, state.node, "next_stage", "refinement applied; retry the ready stage",
@@ -1980,19 +2113,7 @@ def _replan_apply_substantive(ctx: _ReplanContext) -> Directive:
         reattest_stash.append(ReattestStash(
             stage_index=ns.index,
             operative_surface_matched=matched,
-            prior_outcome=Outcome(
-                status=prev.outcome.status,
-                actual=prev.outcome.actual,
-                fail_digests=list(prev.outcome.fail_digests),
-                cost_usd=prev.outcome.cost_usd,
-                duration_ms=prev.outcome.duration_ms,
-                spawn_count=prev.outcome.spawn_count,
-                delivered_head=prev.outcome.delivered_head,
-                delivered_base=prev.outcome.delivered_base,
-                landed_head=prev.outcome.landed_head,
-                landed_base=prev.outcome.landed_base,
-                landed_content_waiver=prev.outcome.landed_content_waiver,
-            ),
+            prior_outcome=_reattest_prior_outcome(prev.outcome),
             prior_control=prev.control,
             reattest_digest=stage_reattest_digest(ns),
         ))
@@ -2029,7 +2150,7 @@ def _replan_apply_substantive(ctx: _ReplanContext) -> Directive:
     state.current_stage = None
     _archive_difficulty(state, closing_waiver)
     return _replan_to_plan_ready(
-        state, store, new, echo_advice, trigger_exit=trigger_exit, kind="substantive", plan=args.plan,
+        ctx, new, echo_advice, trigger_exit=trigger_exit, kind="substantive", plan=args.plan,
         prev_plan_sha256=_prev_plan_sha256, plan_sha256=_new_plan_sha256,
         change_class=change_class, continuation=ctx.continuation, **replan_cause)
 
@@ -2095,6 +2216,7 @@ def _replan_planless(ctx: _ReplanContext) -> Directive:
     if refusal is not None:
         return refusal
 
+    _accept_renegotiation(ctx, "")
     if ctx.normalize_factor:
         state.difficulty.normalization = Normalization(
             factor=ctx.normalize_factor, level=ctx.normalize_level, destination=None)
@@ -2111,20 +2233,21 @@ def _replan_planless(ctx: _ReplanContext) -> Directive:
     state.current_stage = None
     state.log("replan", kind="planless", exited_diagnosing=True,
               change_class=effort.OPERATIVE_CLASS, **replan_cause)
-    _count_replan(state, effort.OPERATIVE_CLASS)
+    _count_replan(ctx, effort.OPERATIVE_CLASS)
     effort.rederive(state)
-    store.save(state)
+    _save_replan(ctx)
     return Directive(True, state.node, "next_stage",
                      "difficulty worked through; no plan to correct — retry the re-armed stage",
                      data=_replan_class_data(state))
 
 
-def _replan_to_plan_ready(state: SessionState, store: StateStore, new, echo_advice: list[str],
+def _replan_to_plan_ready(ctx: _ReplanContext, new, echo_advice: list[str],
                           *, trigger_exit: str | None, continuation=None, **log_fields) -> Directive:
     """Re-arm the plan-approval gate and park the session at PLAN_READY after a replan
     that needs the plan approved again, logging `log_fields` as the `replan` event. The
     approved plan picks the next stage afresh, so no stage stays current. `trigger_exit`
     is the review-cost trigger exit `_cmd_replan` already decided (None when no trigger is open)."""
+    state, store = ctx.state, ctx.store
     state.current_stage = None
     state.approval = GateRecord("plan_approval", armed=True, passed=False)
     state.node = Node.PLAN_READY.value
@@ -2133,14 +2256,14 @@ def _replan_to_plan_ready(state: SessionState, store: StateStore, new, echo_advi
     if continuation is not None and not continuation.ok:
         log_fields["continuation_breaches"] = continuation.reasons()
     state.log("replan", **log_fields)
-    _count_replan(state, log_fields["change_class"])
+    _count_replan(ctx, log_fields["change_class"])
     effort.rederive(state)  # re-derive AFTER logging so this replan is counted
     _review_cycle_arrive(state, log_fields["plan_sha256"])
     if trigger_exit == _TRIGGER_EXIT_CHANGED:
         _drop_agent_overrides(state)
     if trigger_exit is not None:
         state.review_trigger_fire = None
-    store.save(state)
+    _save_replan(ctx)
     autonomy = _autonomy_directive_data(state, new)
     override = _agent_review_override(state)
     directive_data = {
@@ -2171,8 +2294,12 @@ def cmd_replan(args, *, store: StateStore, runner: Runner | None = None) -> Dire
     reopened: list[int] = []
     reopen_ignored: list[int] = []
     replan_warnings: list[str] = []
-    d = _cmd_replan(args, store=store, runner=runner, crossed=crossed, reopened=reopened,
-                    reopen_ignored=reopen_ignored, warnings=replan_warnings)
+    try:
+        d = _cmd_replan(args, store=store, runner=runner, crossed=crossed, reopened=reopened,
+                        reopen_ignored=reopen_ignored, warnings=replan_warnings)
+    except task_accumulator.StaleRenegotiation as exc:
+        return Directive(False, Node.DIAGNOSING.value, "renegotiate",
+                         f"{exc}. Inspect the current plan and counters before retrying.")
     d.data.update(_crossing_data(crossed[0] if crossed else None))
     if reopened and d.ok:
         d.data["reopened_stages"] = reopened
@@ -2372,12 +2499,6 @@ def cmd_fire_acknowledge(args, *, store: StateStore, runner: Runner | None = Non
     if not state.effort_fires:
         return Directive(False, state.node, "noop", "no effort-divergence fire recorded")
     last = gates.open_fire_record(state) or state.effort_fires[-1]
-    if last.get("ack") is not None:
-        return Directive(True, state.node, "noop", "fire already acknowledged", data={"fire": last})
-    if last.get("disposition") == EFFORT_FIRE_FINISHED_WORK:
-        return Directive(True, state.node, "noop",
-                         "the last fire is a finished-work retier record: it opened no difficulty "
-                         "and owes no acknowledgement", data={"fire": last})
     decision = args.decision
     if decision not in ("continue", "abandon", "revise"):
         return Directive(False, state.node, "noop", f"invalid --decision {decision!r}: "
@@ -2385,7 +2506,51 @@ def cmd_fire_acknowledge(args, *, store: StateStore, runner: Runner | None = Non
     if not args.by or not args.by.strip():
         return Directive(False, state.node, "noop", "empty --by: must name who decided")
     by_agent = args.by.strip().casefold() == AGENT_ACTOR
-    crossing = None
+    candidate = getattr(args, "continue_plan", None)
+    if candidate and (not by_agent or decision != "revise" or last.get("ack") is not None):
+        return Directive(False, state.node, "fire_acknowledge",
+                         "--continue-plan needs a new agent revision at simultaneous replan limits")
+    if last.get("ack") is not None:
+        ack_by_agent = (last["ack"].get("by") or "").strip().casefold() == AGENT_ACTOR
+        if by_agent or not ack_by_agent:
+            return Directive(True, state.node, "noop", "fire already acknowledged", data={"fire": last})
+        if last.get("customer_ack") is not None:
+            return Directive(True, state.node, "noop",
+                             "fire already customer-acknowledged", data={"fire": last})
+        # A customer decision supersedes the agent's own acknowledgement. The agent's
+        # ack stays (append-only trail); the co-ack is recorded beside it, and the
+        # difficulty the agent's ack governed stops being agent-governed, so the
+        # closing replan's waiver gates answer to the customer's decision. Closes the
+        # first-ack-wins gap: without it an agent-acknowledged fire could never be
+        # acknowledged by the user it belonged to. The agent path only ever acks a
+        # replans-scale fire (no arming), so no arming bookkeeping here.
+        last["customer_ack"] = {"by": args.by, "decision": decision, "ts": _utcnow(),
+                                "note": getattr(args, "note", None)}
+        did = _difficulty_id(state.difficulty)
+        if did is not None and did in state.agent_ack_difficulty_ids:
+            state.agent_ack_difficulty_ids.remove(did)
+        state.log("fire_customer_coack", by=args.by, decision=decision, difficulty_id=did)
+        _clear_since_user_decision(state, args.by)
+        _clear_open_fires_if_customer(state, args.by)
+        if decision == "abandon":
+            _park_node(state)
+            state.log("block", reason="user-abandoned-after-fire")
+            store.save(state)
+            return Directive(True, state.node, "unblock",
+                             "session abandoned by the customer decision over the agent's "
+                             "acknowledgement; unblock to resume",
+                             marker="ESCALATE",
+                             data={"fire": last})
+        store.save(state)
+        next_action = "declare" if state.difficulty is not None else "next_stage"
+        return Directive(True, state.node, next_action,
+                         "customer decision recorded over the agent's fire acknowledgement; resuming",
+                         data={"fire": last})
+    if last.get("disposition") == EFFORT_FIRE_FINISHED_WORK:
+        return Directive(True, state.node, "noop",
+                         "the last fire is a finished-work retier record: it opened no difficulty "
+                         "and owes no acknowledgement", data={"fire": last})
+    crossing = joint = None
     if by_agent:
         refusal, crossing = _agent_fire_ack_refusal(state, last, decision)
         if refusal is not None:
@@ -2396,6 +2561,17 @@ def cmd_fire_acknowledge(args, *, store: StateStore, runner: Runner | None = Non
                 data={"effort_fire": _effort_fire_escalation_data(state), "reason": refusal,
                       **(_fire_directive_figures(state) if last.get("arming_id") else {})},
             )
+        if candidate:
+            try:
+                doc, _, digest = load_plan_with_digest(candidate)
+            except (OSError, PlanError) as exc:
+                return Directive(False, state.node, "fix_plan", str(exc))
+            totals = task_accumulator.get(state.task_id)["per_axis_totals"]
+            joint = _joint_revision(state, last, doc, candidate, digest, totals)
+            if not joint or crossing is not None:
+                return Directive(False, state.node, "fire_acknowledge",
+                                 "No shared diagnosis for this correction. Check the simultaneous "
+                                 "ceiling, approved boundary and active budget. Use separate decisions.")
     corrected = False
     fire_stage = _fire_stage(state, last) if decision == "revise" else None
     if fire_stage is not None and fire_stage.place is not None:
@@ -2414,6 +2590,7 @@ def cmd_fire_acknowledge(args, *, store: StateStore, runner: Runner | None = Non
             if scale != effort.SCALE_REPLANS and scale in replaced:
                 state.effort_baseline[scale] = replaced[scale]
     last["ack"] = {
+        **({"continue_plan": joint} if joint else {}),
         "by": args.by,
         "decision": decision,
         "ts": _utcnow(),
@@ -2449,6 +2626,11 @@ def cmd_fire_acknowledge(args, *, store: StateStore, runner: Runner | None = Non
                          marker="ESCALATE",
                          data={"fire": last})
     store.save(state)
+    if joint:
+        return Directive(True, state.node, "replan",
+                         "Diagnosis bound to the exact correction. Complete the required review, then "
+                         "replan --plan P --renegotiation-decision continue --renegotiated-by agent "
+                         "--renegotiation-note REASON for that correction.", data={"fire": last})
     next_action = _after_acknowledgment(state)
     detail = f"fire acknowledged (decision={decision}); resuming"
     data = {"fire": last, **_crossing_data(crossing)}
@@ -2538,13 +2720,17 @@ def cmd_effort_check(args, *, store: StateStore, runner: Runner | None = None) -
     if state is None:
         return Directive(True, "(none)", "start", "no session state; nothing to check",
                          data={"armed": False, "scales": []})
+    timing = {"check_minutes": getattr(args, "check_minutes", None),
+              "update_minutes": getattr(args, "update_minutes", None)}
     if not effort.armed(state):
         return Directive(
             True, state.node, "inspect",
             "effort trigger not armed (no approved-plan baseline); no scale can diverge",
-            data={"armed": False, "active": gates.effort_active(state), "scales": []},
+            data={"armed": False, "active": gates.effort_active(state), "scales": [],
+                  **forecast.data(state, **timing)},
         )
-    _refresh_spend(state, store, _cost_rows(args), state.plan_path)
+    rows = _cost_rows(args)
+    _refresh_spend(state, store, rows, state.plan_path)
     thr = Thresholds()
     multiple = thr.effort_divergence_multiple()
     # The SAME cross-session totals the fire sites pass, read once and used for both
@@ -2610,6 +2796,7 @@ def cmd_effort_check(args, *, store: StateStore, runner: Runner | None = None) -
             "would_fire": div.scale if div is not None else None,
             "framing": div.framing if div is not None else None,
             "scales": scales,
+            **forecast.data(state, rows=rows, now=now, thr=thr, **timing),
         },
     )
 
@@ -2671,6 +2858,7 @@ def register(sub, add):
                     help="paired with --normalize-factor; recording level (payoff-gated), "
                          "omit for an in-head note below the leaf threshold")
     sp = add("fire-acknowledge"); sp.add_argument("--session", required=True)
+    sp.add_argument("--continue-plan", help="bind a simultaneous replan ceiling to this exact correction")
     sp.add_argument("--by", required=True, help="who decided — a name, not a narrative")
     sp.add_argument("--decision", required=True, choices=["continue", "abandon", "revise"],
                     help="continue: accept the overrun, keep executing; abandon: park the "
@@ -2690,5 +2878,7 @@ def register(sub, add):
                     help="corrected plan file to check against the active critique, "
                          "BEFORE spending a thinker plan-review on it")
     sp = add("effort-check"); sp.add_argument("--session", required=True)
+    sp.add_argument("--check-minutes", type=float, help="preview check duration, never changes a budget")
+    sp.add_argument("--update-minutes", type=float, help="preview minutes for refreshing the branch")
     sp.add_argument("--cost-log", dest="cost_log", default=None,
                     help="cost log file path (test override)")

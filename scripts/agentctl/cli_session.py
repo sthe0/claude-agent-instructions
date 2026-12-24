@@ -3,8 +3,9 @@
 Moved verbatim from cli.py; see cli.py for the command table."""
 from __future__ import annotations
 
+import time
 from pathlib import Path
-from lib import config_root
+from lib import config_root, engine_session_binding
 from . import (
     advisor,
     delivery,
@@ -21,7 +22,7 @@ from .dispatch import Runner
 from .plan import PlanError, load_plan
 from .render import build_site_prompt
 from .state import CriterionType, Node, SessionState
-from .store import StateStore
+from .store import StateStore, replacing_closed_record
 from .cli_common import (
     EvidenceDirError,
     _evidence_session_dir,
@@ -35,9 +36,25 @@ from .cli_common import (
 )
 
 
+def closed_child_refusal(state: SessionState) -> Directive | None:
+    """The answer of a command that would save the state of a closed child; None for
+    every other session, a session without a record included. A closed child's record
+    is kept as the closure left it."""
+    if state is None or state.node != Node.CLOSED.value:
+        return None
+    return Directive(
+        False, state.node, "noop",
+        f"session '{state.session_id}' was closed by `agentctl close-child`; "
+        "no command moves a closed session, and only `reset --force` discards it",
+    )
+
+
 def cmd_start(args, *, store: StateStore, runner: Runner | None = None) -> Directive:
+    existing = store.load(args.session)
+    refused = closed_child_refusal(existing)
+    if refused is not None:
+        return refused
     if getattr(args, "if_absent", False):
-        existing = store.load(args.session)
         if existing is not None and existing.node != Node.RESOLVED.value:
             return Directive(
                 True, existing.node, "continue",
@@ -50,8 +67,11 @@ def cmd_start(args, *, store: StateStore, runner: Runner | None = None) -> Direc
         overall_done_criterion=getattr(args, "done_criterion", "") or "",
         overall_criterion_type=getattr(args, "criterion_type", CriterionType.MEASURABLE.value),
         recursion_depth=int(getattr(args, "recursion_depth", 0) or 0),
+        cycle_started_at=time.time(),
     )
-    runtime_host.bind_runtime_host(state, getattr(args, "host", None), require=False)
+    runtime_host.bind_runtime_host(
+        state, getattr(args, "host", None), require=False,
+        root_session_id=engine_session_binding.harness_session_id())
     _adopt_parent_difficulty(state)
     _adopt_norm_handoff(state, store)
     state.log("start", task=state.task_id)
@@ -76,10 +96,15 @@ def cmd_reset(args, *, store: StateStore, runner: Runner | None = None) -> Direc
     `effort-replan-absolute` reopens a recorded user decision; the count it reads lives
     in the cross-session accumulator precisely because this command discards state."""
     prior = store.load(args.session)
+    forced = getattr(args, "force", False)
+    if prior is not None and not forced:
+        refused = closed_child_refusal(prior)
+        if refused is not None:
+            return refused
     if (
         prior is not None
         and prior.node not in (Node.RESOLVED.value, Node.ROUTED.value, Node.BLOCKED.value)
-        and not getattr(args, "force", False)
+        and not forced
     ):
         return Directive(
             False, prior.node, "noop",
@@ -95,8 +120,11 @@ def cmd_reset(args, *, store: StateStore, runner: Runner | None = None) -> Direc
         overall_done_criterion=getattr(args, "done_criterion", "") or "",
         overall_criterion_type=getattr(args, "criterion_type", CriterionType.MEASURABLE.value),
         recursion_depth=int(getattr(args, "recursion_depth", 0) or 0),
+        cycle_started_at=time.time(),
     )
-    runtime_host.bind_runtime_host(new, getattr(args, "host", None), require=False)
+    runtime_host.bind_runtime_host(
+        new, getattr(args, "host", None), require=False,
+        root_session_id=engine_session_binding.harness_session_id())
     _adopt_parent_difficulty(new)
     if prior is not None and prior.parent_link is not None:
         # Spawn lineage belongs to the session, not to one task: a reset inside the same
@@ -154,7 +182,11 @@ def cmd_reset(args, *, store: StateStore, runner: Runner | None = None) -> Direc
             "resolved_reentry", reason=reopen_reason,
             user_decision=reopen_decision or None, prior_reopens=reentry_count,
         )
-    store.save(new)
+    if forced:
+        with replacing_closed_record():
+            store.save(new)
+    else:
+        store.save(new)
     # Hygiene, not a security boundary (delivery.delete_stamp's own docstring):
     # a stale stamp cannot silently clear a later task's gate since the gate
     # binds on plan_sha256/rendering_sha256 and a reset task starts with no
@@ -194,6 +226,9 @@ def cmd_plugin_activate(args, *, store: StateStore, runner: Runner | None = None
     specific kwargs (e.g. --tracker-key) are stashed in the seeded bag. Idempotent
     — safe to re-run on resume; merges new kwargs into the existing bag."""
     state = _require(store, args.session)
+    refused = closed_child_refusal(state)
+    if refused is not None:
+        return refused
     name = args.plugin
     if name not in plugins.REGISTRY:
         return Directive(
@@ -218,6 +253,9 @@ def cmd_plugin_deactivate(args, *, store: StateStore, runner: Runner | None = No
     auto-retire (terminal) is the normal path; this is for a lapsed trigger or a
     user change of mind. Archives the bag for audit."""
     state = _require(store, args.session)
+    refused = closed_child_refusal(state)
+    if refused is not None:
+        return refused
     ok = plugins.deactivate(state, args.plugin)
     state.log("plugin_deactivate", plugin=args.plugin, was_active=ok)
     store.save(state)
@@ -243,6 +281,9 @@ def cmd_plugin_record(args, *, store: StateStore, runner: Runner | None = None) 
     every other stage's. Omitting --stage keeps the plain phase key, unchanged
     for every other caller of this command (plan/result/status/searched/…)."""
     state = _require(store, args.session)
+    refused = closed_child_refusal(state)
+    if refused is not None:
+        return refused
     bag = state.plugins.get(args.plugin)
     if bag is None:
         return Directive(False, state.node, "noop", f"plugin {args.plugin!r} is not active")
@@ -252,6 +293,27 @@ def cmd_plugin_record(args, *, store: StateStore, runner: Runner | None = None) 
     note = getattr(args, "note", None)
     skipped = bool(getattr(args, "skipped", False))
     comment = (getattr(args, "comment", None) or "").strip()
+    pr = (getattr(args, "pr", None) or "").strip()
+    is_tracker_pr = args.plugin == "tracker" and phase == "pr"
+    if bool(pr) != is_tracker_pr or (pr and (skipped or stage is not None or comment)):
+        return Directive(False, state.node, "noop",
+                         "--plugin tracker --phase pr records the PR that carries the work: "
+                         "it needs --pr <url>, --pr goes with nothing else, and neither "
+                         "takes --skipped, --stage or --comment")
+    if pr:
+        # The PR now carries the work: the tracker plugin stops asking for
+        # per-stage ticket entries (see plugins_tracker._journal_gate).
+        bag["open_pr"] = pr
+        published = bag.setdefault("published_phases", {})
+        published["pr"] = {"pr": pr}
+        state.log("plugin_record", plugin=args.plugin, phase=phase, pr=pr)
+        store.save(state)
+        return Directive(
+            True, state.node, "continue",
+            f"plugin 'tracker': open PR {pr} recorded — per-stage ticket entries are "
+            "no longer required; the final result after the merge still is",
+            data={"published_phases": sorted(published), "open_pr": pr},
+        )
     if comment and (args.plugin != "tracker" or phase != "progress" or skipped):
         return Directive(False, state.node, "noop",
                          "--comment names the tracker's rolling status comment: it goes only "
@@ -320,6 +382,9 @@ def cmd_ledger_add(args, *, store: StateStore, runner: Runner | None = None) -> 
     --premise/--basis filled in: UPSERT, last write wins. Fires no plugin event —
     recording a claim must not re-trigger the resolve nudge."""
     state = _require(store, args.session)
+    refused = closed_child_refusal(state)
+    if refused is not None:
+        return refused
     bag = state.plugins.get("ledger")
     if bag is None:
         return Directive(False, state.node, "noop", "plugin 'ledger' is not active")
@@ -375,6 +440,9 @@ def cmd_ledger_candidate(args, *, store: StateStore, runner: Runner | None = Non
     candidate is done via ledger-dispose, not by re-raising it. Fires no plugin
     event."""
     state = _require(store, args.session)
+    refused = closed_child_refusal(state)
+    if refused is not None:
+        return refused
     bag = state.plugins.get("ledger")
     if bag is None:
         return Directive(False, state.node, "noop", "plugin 'ledger' is not active")
@@ -409,6 +477,9 @@ def cmd_ledger_dispose(args, *, store: StateStore, runner: Runner | None = None)
     anyway — the gate still owns whether the --claim id is real/load-bearing,
     this command only owns whether the required flag was passed at all."""
     state = _require(store, args.session)
+    refused = closed_child_refusal(state)
+    if refused is not None:
+        return refused
     bag = state.plugins.get("ledger")
     if bag is None:
         return Directive(False, state.node, "noop", "plugin 'ledger' is not active")
@@ -539,6 +610,10 @@ def register(sub, add):
     sp.add_argument("--comment", default=None,
                     help="id or URL of the tracker's rolling status comment; only for "
                          "--plugin tracker --phase progress (not with --skipped)")
+    sp.add_argument("--pr", default=None,
+                    help="URL of the PR that now carries the work; only for --plugin "
+                         "tracker --phase pr. Waives the per-stage ticket entries; the "
+                         "final result stays mandatory")
     sp.add_argument("--skipped", action="store_true",
                     help="record the phase as an honest SKIP (transport unavailable): "
                          "stores a marker+reason under the phase key so the gate is "

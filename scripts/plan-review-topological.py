@@ -24,6 +24,7 @@ forwards none.
   plan-review-topological.py (--session <sid> | --own) --plan <plan.toml>
       [--complexity low|medium|high | --model <m>] [--dry-run] [--early-stop]
       [--parallel <k>] [--pairs <p,...>] [--ledger <path>]
+      [--expect-sha256 <digest>] [--retry-revise]
 
 Own mode (`--own`, a linked child's contour): the session is the one
 `AGENTCTL_OWN_SESSION` names, which must be set and non-empty; `--session` is optional
@@ -33,11 +34,15 @@ spawns are the same unlinked read-only thinkers. The mode is chosen by the flag 
 never by the environment: `AGENTCTL_OWN_SESSION` set without `--own` is a usage error,
 so a child cannot reach base mode.
 
-Output lines: TOPO-PAIR, TOPO-REFUSED, TOPO-CURRENT, TOPO-WAITING, TOPO-DRY,
+Output lines: TOPO-PAIR, TOPO-REFUSED, TOPO-CURRENT, TOPO-BLOCKED, TOPO-WAITING, TOPO-DRY,
 TOPO-HISTORY-UNAVAILABLE (the history verb failed; the pair is reviewed without it),
-TOPO-SUMMARY, COMPOSE. Exit codes: 0 composed pass (or scoped run whose pairs passed),
+TOPO-SUMMARY, COMPOSE. Before its first reviewer the driver runs the engine's submission
+check on every plan that is not an order draft, in a dry run as in a real run, and refuses a
+plan that fails it; a plan that does not load is left to the engine's walk, which refuses it.
+Exit codes: 0 composed pass (or scoped run whose pairs passed),
 1 blocked (a revise, stale, missing or waiting pair remains), 2 a TOPO-REFUSED occurred
-anywhere in the run or a usage error, 3 nothing to review (every pair already current).
+anywhere in the run, a usage error, a plan that fails the submission check or no working
+directory for a reviewer, 3 nothing to review (every pair already current).
 """
 from __future__ import annotations
 
@@ -61,18 +66,20 @@ SCRIPTS_DIR = Path(__file__).resolve().parent
 if str(SCRIPTS_DIR) not in sys.path:
     sys.path.insert(0, str(SCRIPTS_DIR))
 
-from agentctl import method_statement, plan  # noqa: E402 - protocol tokens are read as plan.X at call time
+from agentctl import cli_common, method_statement, plan  # noqa: E402 - protocol tokens are read as plan.X at call time
 from agentctl.config import Thresholds, parse_config_md  # noqa: E402
+from agentctl.cost import COST_LOG  # noqa: E402
 from agentctl.own_contour import OWN_SESSION_ENV  # noqa: E402
 from agentctl.render import (  # noqa: E402
     build_site_prompt, stage_description_site_findings, stage_description_site_remarks, topo_unit_refusal,
 )
-from lib import config_root, review_block  # noqa: E402
+from agentctl.store import FileStateStore  # noqa: E402
+from agentctl.submission import submission_violations  # noqa: E402
+from lib import config_root, engine_session_binding, review_block  # noqa: E402
 
 SPAWNER = SCRIPTS_DIR / "spawn-specialist.py"
 AGENTCTL_CLI = SCRIPTS_DIR / "agentctl-cli.py"
 AGENTCTL_OWN = SCRIPTS_DIR / "agentctl-own.py"
-COST_LOG = Path.home() / ".local" / "log" / "claude-spawn-costs.jsonl"
 
 SATISFIED = ("current", "override", "held")
 DIGEST_RE = re.compile(r"[0-9a-f]{64}")
@@ -83,6 +90,7 @@ DRY_CHARS_RE = re.compile(r"^# stdin: <prompt (\d+) chars>", re.MULTILINE)
 DRY_VIEW_RE = re.compile(r"^TOPO-VIEW: \S+ files=(\S*)", re.MULTILINE)
 HISTORY_PLACEHOLDER = "pair-history.json"
 CEILING_HINT = "exits: split the pair's plan content or dispatch this pair by hand (user override)"
+SUBMISSION_REFUSAL = "the plan fails the engine's submission check"
 
 
 class TopoRefused(Exception):
@@ -178,7 +186,8 @@ def build_spawn_argv(args, pair: str, plan_path: str, *, dry_run: bool,
                      history_path: "str | None" = None,
                      view_root: "str | None" = None,
                      agreed_understanding: "str | None" = None,
-                     condition_session: "str | None" = None) -> list[str]:
+                     condition_session: "str | None" = None,
+                     workdir: "str | None" = None) -> list[str]:
     selector = ["--model", args.model] if args.model else ["--complexity", args.complexity or "high"]
     argv = [
         "--kind", "thinker", *selector, "--effort", "high",
@@ -186,6 +195,8 @@ def build_spawn_argv(args, pair: str, plan_path: str, *, dry_run: bool,
         "--done-criterion", done_criterion(pair), "--criterion-type", "acceptance-review",
         "--declared-size", "0",
     ]
+    if workdir is not None:
+        argv += ["--workdir", workdir]
     if history_path is not None:
         argv += ["--review-topo-history", history_path]
     if view_root is not None:
@@ -198,6 +209,61 @@ def build_spawn_argv(args, pair: str, plan_path: str, *, dry_run: bool,
     if dry_run:
         argv.append("--dry-run")
     return argv
+
+
+NOT_LAUNCHED = ("; the conversation that started the driver is not named "
+                "(CLAUDE_CODE_SESSION_ID is unset), so no directory counts as its project")
+
+
+def reviewer_workdir(session: "str | None", cwd: str) -> "tuple[str | None, str | None]":
+    """The directory every reviewer of `session` starts in, and None; or None and the
+    reason no directory is available. The project directory of `session` is offered first
+    and the driver's own directory `cwd` second, each once; the spawner's own rule decides
+    for each whether a specialist may start there, asked with the inputs the spawner's own
+    run has: the arguments the driver hands it name no session, and the session whose
+    project the spawner compares a directory with is the conversation that started the
+    driver, never the session under review."""
+    spawner = _spawner_module()
+    transcript = engine_session_binding.transcript_for_session(session)
+    project = spawner._transcript_root(session, [transcript]) if transcript else None
+    launching = os.environ.get("CLAUDE_CODE_SESSION_ID")
+    refused = []
+    for directory in dict.fromkeys((project, cwd)):
+        if directory is None:
+            refused.append(f"the project directory of session {session} is unknown")
+        elif not os.path.isdir(directory):
+            refused.append(f"{directory} does not exist")
+        else:
+            reason = spawner.user_only_reason(directory, spawner.dispatched_venue(directory, None)[1], launching)
+            if reason is None:
+                return directory, None
+            refused.append(f"{directory}: {reason}" + (NOT_LAUNCHED if not launching else ""))
+    return None, f"no working directory for a reviewer of session {session}: " + "; ".join(refused)
+
+
+def session_submission_terms(session: "str | None") -> dict:
+    """The arguments of the submission check that come from the session, as submit-plan reads
+    them for the same session: its weight class, whether its plans must mark how each condition
+    is secured, and what the stage-order checks need of it. A session the store does not hold
+    asks for nothing, so the check then refuses nothing for the session's sake."""
+    store = FileStateStore()
+    state = store.load(session) if session else None
+    if state is None:
+        return {"session_weight_class": None, "conditions_securing_required": False}
+    return {"session_weight_class": state.weight_class,
+            "conditions_securing_required": cli_common._conditions_securing_required(state),
+            "stage_order": cli_common._stage_order_context(state, store=store)}
+
+
+def plan_submission_problems(plan_path: str, session: "str | None") -> list[str]:
+    """The engine's submission check on the plan, as submit-plan runs it for `session` with
+    the two rules a model judges off, so that no judge runs before the reviewers. Nothing
+    for a plan that does not load: the engine's walk refuses it before any reviewer."""
+    try:
+        doc = plan.load_plan(plan_path)
+    except (plan.PlanError, ValueError, OSError):
+        return []
+    return submission_violations(doc, judge_enabled=False, **session_submission_terms(session))
 
 
 def _spawner_module():
@@ -477,16 +543,20 @@ def count_pulls(transcript: "str | None", view_dir: str) -> "int | None":
 
 
 def view_dir_for(plan_path: str, pair: str, view_root: "str | None" = None,
-                 condition_decisions=()) -> "str | None":
-    """The view directory the reviewer of `pair` is granted, or None when the plan does
-    not build one (a plan that does not load, a pair it does not have). The directory's name
-    follows the files' bytes, so `condition_decisions` are the ones the spawn builds it with."""
+                 condition_decisions=(), history_path: "str | None" = None) -> "str | None":
+    """The view directory the reviewer of `pair` (a pair or a unit) is granted, with the
+    history files of `history_path` when its history is printed as an index; None when
+    there is none (a unit whose history is inline, a plan that does not load, a pair it
+    does not have). The directory's name follows the files' bytes, so `condition_decisions`
+    are the ones the spawn builds it with."""
     try:
-        site = build_site_prompt("topo-pair", plan_path, pair=pair, view_root=view_root,
-                                 materialize=False, condition_decisions=condition_decisions)
+        history = json.loads(Path(history_path).read_text(encoding="utf-8")) if history_path else None
+        kind, selector = ("topo-unit", "unit") if plan.is_unit_id(pair) else ("topo-pair", "pair")
+        site = build_site_prompt(kind, plan_path, view_root=view_root, history=history, materialize=False,
+                                 condition_decisions=condition_decisions, **{selector: pair})
     except (ValueError, OSError, plan.PlanError):
         return None
-    return str(site.view_dir)
+    return None if site.view_dir is None else str(site.view_dir)
 
 
 def pair_telemetry(launched: Launched, pair: str) -> tuple["float | None", "int | None", "int | None", "str | None"]:
@@ -501,10 +571,10 @@ def pair_telemetry(launched: Launched, pair: str) -> tuple["float | None", "int 
         duration = int(duration_found.group(1)) if duration_found else None
     candidates = [stderr_path, row.get("transcript_path") if row else None]
     transcript = next((c for c in candidates if c and os.path.isfile(c)), None)
-    if plan.is_unit_id(pair):
-        pulls = 0
+    if launched.view_dir is not None:
+        pulls = count_pulls(transcript, launched.view_dir)
     else:
-        pulls = None if launched.view_dir is None else count_pulls(transcript, launched.view_dir)
+        pulls = 0 if plan.is_unit_id(pair) else None
     return (round(float(cost), 4) if cost is not None else None,
             int(duration) if duration is not None else None, pulls, transcript)
 
@@ -547,6 +617,11 @@ class Driver:
         self.env = env
         self.engine_script = AGENTCTL_OWN if own else AGENTCTL_CLI
         self.sid = None if own else args.session
+        self.workdir: "str | None" = None
+        if own:
+            self.workdir_session = os.environ.get(OWN_SESSION_ENV, "").strip() or None
+        else:
+            self.workdir_session = args.session
         self.view_root = getattr(args, "view_root", None)
         self.named = set(args.pairs.split(",")) if args.pairs else None
         self.spawned: set[str] = set()
@@ -559,13 +634,15 @@ class Driver:
         self.draft = is_order_draft(plan_path)
         self.agreed: "str | None" = None
         self.condition_session = self.sid or os.environ.get(OWN_SESSION_ENV, "").strip() or None
+        self.checked_sha: str | None = None
+        self.expected_sha = getattr(args, "expect_sha256", None)
+        self.retry_revise = getattr(args, "retry_revise", False)
+        self.review_prior: dict | None = None
 
     def condition_decisions(self) -> list:
         """The decisions on binding conditions the reviewers' prompts print the conditions with:
         the session's own, the same list the spawner reads for `--condition-session`."""
-        from agentctl.cli_common import condition_decisions_in_store
-
-        return condition_decisions_in_store(self.condition_session)
+        return cli_common.condition_decisions_in_store(self.condition_session)
 
     def engine(self, argv: list[str]) -> dict:
         return run_agentctl(argv, self.env, self.engine_script)
@@ -610,7 +687,31 @@ class Driver:
     def read_walk(self) -> dict:
         if self.draft:
             return draft_walk()
-        directive = self.agentctl("plan-review-walk", "--format", "json")
+        mode = self.env.get("AGENTCTL_PLAN_PREFLIGHT", "on")
+        flags = ["--preflight"] if mode != "0" and self.checked_sha is None else []
+        expected = self.checked_sha or self.expected_sha
+        if expected:
+            flags.extend(["--expect-sha256", expected])
+        directive = self.agentctl("plan-review-walk", "--format", "json", *flags)
+        report = (directive.get("data") or {}).get("preflight")
+        if report:
+            self.checked_sha = report["plan_sha256"]
+            self.review_prior = report.get("review_prior")
+            if self.review_prior and self.args.model and self.args.model != self.review_prior.get("model_hint"):
+                self.review_prior = {}  # explicit override has no prior
+            for problem in report["blockers"]:
+                emit(f"PLAN-PREFLIGHT: {problem}")
+            for warning in report["warnings"][:5]:
+                emit(f"PLAN-PREFLIGHT advice: {warning}")
+            if report["pending"] or len(report["warnings"]) > 5:
+                emit(f"PLAN-PREFLIGHT: {len(report['pending'])} pending, {len(report['warnings'])} "
+                     "advisories. See plan-review-walk --preflight for details.")
+            for obs in report["submit_observations"]:
+                if obs.get("negative") and obs["negative"] != "discriminates":
+                    emit(f"PLAN-PREFLIGHT stage {obs['stage']} negative_control at submission: "
+                         f"{obs['negative']} (exit {obs['negative_exit']})")
+            if report["blockers"] and mode == "report" and directive.get("action") == "fix_plan":
+                return directive["data"]
         if not directive.get("ok"):
             raise RuntimeError(f"plan-review-walk failed: {directive.get('detail', '')}")
         return directive["data"]
@@ -645,13 +746,21 @@ class Driver:
             self.refuse(pair, refusal)
             return None
         sha = hashlib.sha256(Path(self.plan_path).read_bytes()).hexdigest()
-        view_dir = None if plan.is_unit_id(pair) else view_dir_for(
-            self.plan_path, pair, self.view_root, self.condition_decisions())
+        expected = self.checked_sha or self.expected_sha
+        if expected is not None and sha != expected:
+            self.refuse(pair, "plan changed since preflight. Restart the walk on the edited version.")
+            return None
+        if history_path is not None:
+            view_dir = view_dir_for(self.plan_path, pair, self.view_root, self.condition_decisions(),
+                                    history_path=history_path)
+        else:
+            view_dir = None if plan.is_unit_id(pair) else view_dir_for(
+                self.plan_path, pair, self.view_root, self.condition_decisions())
         offset = cost_log_size()
         argv = build_spawn_argv(self.args, pair, self.plan_path, dry_run=False,
                                 history_path=history_path, view_root=self.view_root,
                                 agreed_understanding=self.agreed,
-                                condition_session=self.condition_session)
+                                condition_session=self.condition_session, workdir=self.workdir)
         rc, out, err = spawn_pair(argv)
         return Launched(rc, out, err, offset, sha, view_dir)
 
@@ -685,6 +794,19 @@ class Driver:
         elif verdict == "revise":
             self.level_revise = True
 
+    def needs_review(self, row: dict) -> bool:
+        # The engine returns "revise" only while the blocking verdict still
+        # binds to this unit or pair. A changed input is reported as stale:*.
+        if row["status"] in SATISFIED:
+            emit(f"TOPO-CURRENT: pair={row['pair']}")
+            return False
+        if row["status"] == "revise" and not self.retry_revise:
+            emit(f"TOPO-BLOCKED: pair={row['pair']} existing revise. "
+                 "Resolve the findings or use --retry-revise for a fresh assessment.")
+            self.level_revise = True
+            return False
+        return True
+
     def run_level(self, rows: list[dict]) -> None:
         units: list[dict] = []
         pairs: list[dict] = []
@@ -694,9 +816,9 @@ class Driver:
                 continue
             if pair in self.spawned:
                 continue
-            if row["status"] in SATISFIED:
-                emit(f"TOPO-CURRENT: pair={pair}")
-            elif row.get("kind") == "unit":
+            if not self.needs_review(row):
+                continue
+            if row.get("kind") == "unit":
                 units.append(row)
             else:
                 pairs.append(row)
@@ -704,10 +826,11 @@ class Driver:
         self.run_batch(units)
         if units and pairs:
             self.refresh_readiness(pairs)
+            pairs = [row for row in pairs if self.needs_review(row)]
         self.run_batch(self.ready_rows(pairs))
 
     def ready_rows(self, rows: list[dict]) -> list[dict]:
-        """The rows to spawn now: every open row by default, only the ready ones under
+        """The rows to spawn now: every selected row by default, only the ready ones under
         --early-stop (a row named with --pairs is reviewed either way)."""
         batch = []
         for row in rows:
@@ -719,6 +842,12 @@ class Driver:
 
     def run_batch(self, batch: list[dict]) -> None:
         width = resolve_parallel(self.args.parallel, len(batch))
+        if batch and self.review_prior is not None and self.env.get("AGENTCTL_EFFORT_FORECAST") != "0":
+            from agentctl.forecast import review_batch
+            price = review_batch(self.review_prior, self.results, len(batch), width)
+            emit(f"TOPO-FORECAST: jobs={price['jobs']} parallel={price['parallel']} "
+                 f"estimated_units={price['usd'] if price['usd'] is not None else 'unknown'} "
+                 f"estimated_minutes={price['minutes'] if price['minutes'] is not None else 'unknown'}")
         if width <= 1:
             for row in batch:
                 outcome = self.launch(row)
@@ -747,9 +876,11 @@ class Driver:
                 pair = row["pair"]
                 if self.named is not None and pair not in self.named:
                     continue
-                if row["status"] in SATISFIED:
-                    emit(f"TOPO-CURRENT: pair={pair}")
-                    continue
+                if not self.needs_review(row):
+                    if row["status"] != "revise":
+                        continue
+                    # Keep the existing read-only history and size preview.
+                    emit("  Preview below applies only with --retry-revise.")
                 history_path = self.history_file(row)
                 refusal = self.size_refusal(pair, history_path)
                 if refusal is not None:
@@ -759,7 +890,7 @@ class Driver:
                                              history_path=HISTORY_PLACEHOLDER if history_path else None,
                                              view_root=self.view_root,
                                              agreed_understanding=self.agreed,
-                                             condition_session=self.condition_session)
+                                             condition_session=self.condition_session, workdir=self.workdir)
                 if history_path:
                     emit(f"  history: {shlex.join([sys.executable, str(self.engine_script), 'plan-review-pair-history', *session_args(self.sid), '--target', self.plan_path, '--pair', pair])}"
                          f" > {HISTORY_PLACEHOLDER}")
@@ -772,7 +903,8 @@ class Driver:
                                                            history_path=history_path,
                                                            view_root=self.view_root,
                                                            agreed_understanding=self.agreed,
-                                                           condition_session=self.condition_session))
+                                                           condition_session=self.condition_session,
+                                                           workdir=self.workdir))
                 chars, files = DRY_CHARS_RE.search(out), DRY_VIEW_RE.search(out)
                 if rc != 0 or chars is None or files is None:
                     emit(f"TOPO-REFUSED: pair={pair} spawner --dry-run exited {rc} ({CEILING_HINT})")
@@ -790,7 +922,9 @@ class Driver:
     def compose(self) -> str:
         if self.draft:
             return self.compose_draft()
-        directive = self.agentctl("plan-review-compose")
+        expected = self.checked_sha or self.expected_sha
+        flags = ["--expect-sha256", expected] if expected else []
+        directive = self.agentctl("plan-review-compose", *flags)
         if directive.get("ok"):
             emit("COMPOSE: pass")
             return "pass"
@@ -816,6 +950,21 @@ class Driver:
             self.cleanup_history()
 
     def _run(self, parser: argparse.ArgumentParser) -> int:
+        if self.expected_sha is not None:
+            if hashlib.sha256(Path(self.plan_path).read_bytes()).hexdigest() != self.expected_sha:
+                print("error: plan changed since review selection. Inspect the new delta.", file=sys.stderr)
+                return 2
+        self.workdir, refusal = reviewer_workdir(self.workdir_session, os.getcwd())
+        if refusal is not None and not self.args.dry_run:
+            print(f"error: {refusal}", file=sys.stderr)
+            return 2
+        if not self.draft:
+            problems = plan_submission_problems(self.plan_path, self.workdir_session)
+            if problems:
+                print(f"error: {SUBMISSION_REFUSAL}", file=sys.stderr)
+                for problem in problems:
+                    print(f"  {problem}", file=sys.stderr)
+                return 2
         self.agreed = self.read_agreement()
         try:
             walk = self.read_walk()
@@ -888,13 +1037,16 @@ def build_parser() -> argparse.ArgumentParser:
                    help="list per-level commands and each pair's prompt size; spawn nothing")
     stop = p.add_mutually_exclusive_group()
     stop.add_argument("--early-stop", action="store_true",
-                      help="stop after a level containing a revise or a refusal (default: review every open pair)")
+                      help="stop after a level containing a revise or a refusal (default: review all missing and stale pairs)")
     stop.add_argument("--no-early-stop", action="store_true",
-                   help="accepted no-op alias: reviewing every open pair is the default")
+                   help="accepted no-op alias for the default walk")
     p.add_argument("--parallel", type=int, default=None,
                    help="concurrent spawns within one level (default: the level's batch width, "
                         "capped by review-parallel-max; 1 is sequential)")
     p.add_argument("--pairs", default=None, help="comma list of pair ids to review, in walk order")
+    p.add_argument("--expect-sha256", help="bind this run to the plan-review-delta --brief digest")
+    p.add_argument("--retry-revise", action="store_true",
+                   help="request a fresh verdict even on unchanged, blocking revise records")
     p.add_argument("--view-root", default=None,
                    help="directory the per-pair view directories are built under "
                         "(default: the topo-units root)")

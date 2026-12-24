@@ -1,9 +1,9 @@
 ---
 name: code-comment-discipline
-description: Default no comments; comment only when the *why* is non-obvious. Build / config files are not exceptions — never annotate an import / PEERDIR / dependency line with "what this does".
+description: Default no comments; comment only when the *why* is non-obvious. Build / config files are not exceptions — never annotate an import / PEERDIR / dependency line with "what this does". Plan stages, rounds and ticket keys are the task's history, never the code's vocabulary.
 type: feedback
 created: 2026-05-27
-last_verified: 2026-09-01
+last_verified: 2026-12-21
 ---
 
 # Code comment discipline
@@ -13,6 +13,8 @@ Default to writing **no** comments. Add one only when the *why* would be invisib
 **Why:** PR review feedback on a past ticket (2026-05-26): "Many of the comments in this review look redundant. Your instructions should say to prefer expressive code over comments." A series of commits on that branch had landed comments like `# OAuth tokens via the secrets client — canonical VCS client` above a secrets-client import, `# Tracker client used by tracker_fetch.py` above a tracker-client import, `# Standard deps` above a dependency block, `# Prompts and model presets live alongside the code as plain files` above `RESOURCE_FILES`. Each reads the identifier and writes it back as prose — pure noise that ages worse than the code (the comment claims a relationship that may not survive the next refactor).
 
 **Second occurrence (2026-08-31, a monorepo ticket):** five comments in ~150 lines of new test code, and this time not one of them restated an identifier — each carried a real, non-obvious *why* (a library not installable outside the internal environment, an environment variable that would swap the records under the assertions, a constant written out by hand rather than read off the code under test). The rule above passed them all, because it filters comments by **type** and a type filter admits an unbounded number of true *whys*. The customer's verdict supplied the missing half: "комментарии — это тоже код, который нужно поддерживать; код должен быть самодокументируем" — a comment is the last place to record a *why*, after the name and the commit message. Hence the exhaustion clause that now opens the list below. Part of the bloat came from a code-reviewer round that asked for rationale and got comments; the reviewer's charter now names how such a finding is discharged.
+
+**Third occurrence (2026-12-21, a measurement ticket's stage 16):** plan-provenance in product code, a distinct species of "this change" context. A spawned developer (a) commented a pinned model constant with the plan's probe figures and the user's decision date ("the user's model choice of 2026-12-17 (stage-42 probe: ~$0.75/case…)"), (b) named a test `test_arm_bodies_carry_the_stage6_contract` after a plan stage, (c) added `assert CONST == "<CONST's own literal>"` — a change-detector pinning a plan decision, not a behavior test — and (d) the module docstring cited plan stages ("launch stages 4 and 6 of the plan proved"); it survived two merged PRs before the user caught it: «нужно, чтобы было понятно, какую задачу решает тот или иной код, и в идеале — это должно быть понятно без комментариев». The plan is the task's history, never the code's vocabulary; a test asserts behavior, never a constant against its own literal. Recorded in `skills/specializations/developer/SKILL.md` § While developing (2026-12-21).
 
 **How to apply:**
 

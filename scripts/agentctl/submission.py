@@ -65,7 +65,8 @@ from . import conditions_securing, exempt_paths, grant_shadow, sub_plan
 from . import grants as _grants
 from .conditions import judge_restatement, restatement_prefilter
 from .plan import (
-    _declared_absolute_venue, _remote_head_for, is_two_sided, venue_declaration_blockers,
+    _declared_absolute_venue, _remote_head_for, is_substantive, is_two_sided,
+    venue_declaration_blockers,
 )
 from .plan_resources import RESOURCE_REQUEST_KINDS, plan_time_resource_set, uncovered_request_entries
 from .procedure import collapse_prefilter, judge_collapse
@@ -306,36 +307,6 @@ _UNDECLARED = (
     "— declare weight_class = \"substantive\" and meet the grade, or declare the class "
     "this plan really is"
 )
-
-
-def is_substantive(doc) -> bool:
-    """Keyed on the PLAN's own [meta] weight_class, not the session's, so this function
-    stays pure and session-free — and so it agrees with `plan._validate_substantive_stage`,
-    the sibling enumerator of substantive-stage requirements, which keys the same way. A
-    plan that does not declare itself substantive is not held to the substantive grade by
-    either of them.
-
-    Deliberately NOT widened to "or the session is substantive". That reading closes the
-    same escape `_undeclared_weight_class` closes below, but it splits the substantive
-    grade in half: this seam would arm on the session while
-    `plan._validate_substantive_stage` — which cannot move, because it lives on the loader
-    path this module exists to keep lenient — would still arm on the plan. One grade, two
-    arming conditions, is a worse disagreement than the one being removed, so the plan
-    stays the single key and the session's only power is to force it to speak.
-
-    The one deliberate exception is the venue declaration (`plan.venue_declaration_blockers`),
-    which `submission_violations` keys on the session's class alone: it is not a field of
-    the substantive grade but the precondition of every verdict the engine reaches by
-    running or probing a path, and `verify_command_reachability_blockers` is armed on the
-    session the same way.
-
-    Normalized rather than `.lower()`-ed on purpose, and that choice is load-bearing in
-    BOTH directions: it is what makes `"substantive "` substantive here but not at the
-    loader-side enumerator, and the values that would make the two disagree are therefore
-    refused outright by `_malformed_weight_class` below. Simplifying this back to
-    `.lower()`, or dropping that refusal, re-opens the split — they are one decision."""
-    wc = doc.meta.weight_class
-    return wc is not None and _normalize_string(wc) == "substantive"
 
 
 def _malformed_weight_class(doc) -> str | None:
@@ -1270,8 +1241,10 @@ def _landing_declaration_violations(doc) -> list[str]:
     `[meta] delivery_worktree` says the change is authored on a branch that still has to
     reach trunk. Such a plan must say so in one of two reviewed ways: a `kind = "landed"`
     check (stage or final_check) that proves the landing, or a `landing_waiver` naming why
-    this change lands nothing. Neither leaves landing unprovable and unexcused; both is the
-    same ambiguity `negative_control` + `negative_control_waiver` is — a waiver says no
+    this change lands nothing. A final check of the kind `suite_record` stands in the
+    place of the landed check: it reads a landing a stage recorded and the suite record
+    of that landing. Neither leaves landing unprovable and unexcused; both is the same
+    ambiguity `negative_control` + `negative_control_waiver` is — a waiver says no
     landing check applies, but one is present. The waiver is plan-time on purpose: it
     passes through plan review and approval before the work it excuses."""
     if not doc.meta.delivery_worktree:
@@ -1280,7 +1253,8 @@ def _landing_declaration_violations(doc) -> list[str]:
     landed = asserts_landing(doc.stages, doc.meta.final_check)
     if landed and waiver:
         return [
-            "[meta] declares both a kind = \"landed\" check and 'landing_waiver' — "
+            "[meta] declares both a landing check (kind = \"landed\" or a final check of "
+            "kind = \"suite_record\") and 'landing_waiver' — "
             "ambiguous: a waiver says no landing check applies, but one is present. "
             "Keep whichever is actually true and drop the other."
         ]
@@ -1289,7 +1263,8 @@ def _landing_declaration_violations(doc) -> list[str]:
     return [
         f"[meta] delivery_worktree {doc.meta.delivery_worktree!r} is set but the plan "
         f"declares no landing: add a kind = \"landed\" check (a stage criterion or a "
-        f"[[final_check]]) that proves the delivery reached trunk, or "
+        f"[[final_check]]) that proves the delivery reached trunk, or a [[final_check]] "
+        f"of kind = \"suite_record\" that reads the suite record of the landing, or "
         f"landing_waiver = \"<why this change lands nothing>\" in [meta]"
     ]
 

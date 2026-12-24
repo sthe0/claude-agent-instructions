@@ -17,7 +17,11 @@ Exit codes of --mutant:
   4  collection / import error in the child pytest
   5  a listed id was collected zero or several times, errored, or was skipped
   6  unhandled exception in this script
-  2  usage (argparse)
+  2  usage (argparse); with a glob, no mutant matches the pattern
+NAME may also be a glob (fnmatch) over the catalogue. An exact catalogue name keeps the
+single-mutant codes above; a glob runs every matching mutant, each on its own scratch copy,
+and exits 0 only when all of them are killed — any survivor or failure returns its code
+(survived counts as 1, so a survivor never reads as success).
 Exit codes of --control: 0 all listed ids green on the unmutated copy, 7 otherwise.
 
 The child pytest runs only the listed ids, serially, with REAPER_MUTATION_CHILD=1 so the
@@ -26,6 +30,7 @@ in-suite catalogue test does not recurse.
 from __future__ import annotations
 
 import argparse
+import fnmatch
 import os
 import shutil
 import subprocess
@@ -56,8 +61,19 @@ T_RESIDUE = "tests/test_reaper_temp_residue.py"
 T_HOLDERS = "tests/test_reaper_holders.py"
 CORE_STATE = "reaper/builtin/core_session_state.py"
 T_CORE_STATE = "tests/test_reaper_core_session_state.py"
+OPENCODE_PROBE_ROOTS = "reaper/builtin/opencode_probe_roots.py"
+T_OPR = "tests/test_reaper_opencode_probe_roots.py"
 CLI_SESSION = "agentctl/cli_session.py"
 T_REOPEN = "tests/test_agentctl_reopen_evidence.py"
+BROKEN_MEMORY_LINKS = "reaper/builtin/broken_memory_links.py"
+T_BML = "tests/test_reaper_broken_memory_links.py"
+SCRATCH_RESIDUE = "reaper/builtin/scratch_residue.py"
+T_SR = "tests/test_reaper_scratch_residue.py"
+WATCH = "reaper/watch.py"
+T_WATCH = "tests/test_reaper_watch.py"
+SHARP_FALL_IDS = tuple(
+    f"test_a_sharp_fall_is_reported_within_two_minutes_of_the_halving[{day}]"
+    for day in ("29-october", "6-november", "18-december", "4-november", "11-november"))
 
 TIMER_SCRIPT = "install-reaper-timer.sh"
 OPT_IN = "reaper/opt_in.py"
@@ -162,8 +178,10 @@ CATALOGUE: "dict[str, Mutant]" = {
     ),
     "worktree-remove-force": Mutant(
         GIT_WORKTREES,
-        '_git_checked(repo, "worktree", "remove", entry.path)',
-        '_git_checked(repo, "worktree", "remove", "--force", entry.path)',
+        '# Unforced on purpose: git itself refuses a worktree that turned dirty since the scan.\n'
+        '    _git_checked(repo, "worktree", "remove", entry.path)',
+        '# Unforced on purpose: git itself refuses a worktree that turned dirty since the scan.\n'
+        '    _git_checked(repo, "worktree", "remove", "--force", entry.path)',
         _ids(
             T_GIT,
             "test_remove_refuses_a_worktree_that_turned_dirty_after_the_scan",
@@ -296,6 +314,87 @@ CATALOGUE: "dict[str, Mutant]" = {
         'except KeyboardInterrupt as exc:\n            outcome, detail = "error", f"{type(exc).__name__}: {exc}"',
         _ids(T_GIT, "test_one_branch_failing_does_not_stop_the_others"),
     ),
+    "gwu-opt-in-removed": Mutant(
+        GIT_WORKTREES,
+        "if ahead and unlanded_enabled():",
+        "if ahead:",
+        _ids(T_GIT, "test_opt_in_absent_unlanded_worktree_is_kept_and_remove_refuses"),
+    ),
+    "gwu-branch-deleted": Mutant(
+        GIT_WORKTREES,
+        "verdict = _judge_unlanded(entry, ctx, repo, ahead, True)\n"
+        "    if verdict.action != REMOVE:\n"
+        "        raise RemovalRefused(verdict.reason)\n"
+        "    _git_checked(repo, \"worktree\", \"remove\", entry.path)",
+        "verdict = _judge_unlanded(entry, ctx, repo, ahead, True)\n"
+        "    if verdict.action != REMOVE:\n"
+        "        raise RemovalRefused(verdict.reason)\n"
+        "    _git_checked(repo, \"worktree\", \"remove\", entry.path)\n"
+        "    _git_checked(repo, \"branch\", \"-D\", branch)",
+        _ids(T_GIT, "test_opt_in_on_all_conditions_met_unlanded_worktree_is_removed_with_branch_intact"),
+    ),
+    "gwu-mount-removed": Mutant(
+        GIT_WORKTREES,
+        "if facts.mount_inside is not None:",
+        "if False:",
+        _ids(T_GIT, "test_mount_inside_keeps_and_is_never_sized"),
+    ),
+    "gwu-ignored-allowed": Mutant(
+        GIT_WORKTREES,
+        "if inventory.ignored and not (override is not None and override.allow_ignored):",
+        "if False:",
+        _ids(T_GIT, "test_non_cache_ignored_file_keeps_and_allow_ignored_removes"),
+    ),
+    "gwu-untracked-clean": Mutant(
+        GIT_WORKTREES,
+        "if inventory.uncommitted or inventory.untracked:\n"
+        "        return Verdict(",
+        "if inventory.uncommitted:\n"
+        "        return Verdict(",
+        _ids(T_GIT, "test_untracked_only_unlanded_worktree_is_kept"),
+    ),
+    "gwu-idle-git-pointer": Mutant(
+        GIT_WORKTREES,
+        "if entry.name == \".git\" and current == root:",
+        "if False:",
+        _ids(T_GIT, "test_idle_clock_ignores_the_git_pointer"),
+    ),
+    "gwu-publish-no-read-back": Mutant(
+        GIT_WORKTREES,
+        "if read_back != head:",
+        "if False:",
+        _ids(T_GIT, "test_publication_without_read_back_is_refused"),
+    ),
+    "gwu-seam-unset-ignored": Mutant(
+        GIT_WORKTREES,
+        "seam = secrets_check_command()\n"
+        "    if seam is None:\n"
+        "        raise RemovalRefused(\"secrets check not configured for this machine\")",
+        "seam = secrets_check_command() or \"true\"",
+        _ids(T_GIT, "test_publication_seam_unset_is_refused"),
+    ),
+    "gwu-secrets-gate-ignored": Mutant(
+        GIT_WORKTREES,
+        "code, detail = _run_gate(shlex.split(seam), patch, entry.path, CHECK_TIMEOUT_S)\n"
+        "    if code != 0:\n"
+        "        raise RemovalRefused(f\"secrets gate failed ({code}): {detail or 'no output'}\")",
+        "code, detail = _run_gate(shlex.split(seam), patch, entry.path, CHECK_TIMEOUT_S)\n"
+        "    if False:\n"
+        "        raise RemovalRefused(f\"secrets gate failed ({code}): {detail or 'no output'}\")",
+        _ids(T_GIT, "test_publication_with_a_failing_seams_gate_is_refused"),
+    ),
+    "gwu-org-gate-ignored": Mutant(
+        GIT_WORKTREES,
+        "code, detail = _run_gate([sys.executable or \"python3\", checker, \"-\"],\n"
+        "                             patch, entry.path, CHECK_TIMEOUT_S)\n"
+        "    if code != 0:\n"
+        "        raise RemovalRefused(\"org-neutral gate failed\" if code == 1 else f\"checker error: {detail}\")",
+        "code, detail = _run_gate([sys.executable or \"python3\", checker, \"-\"],\n"
+        "                             patch, entry.path, CHECK_TIMEOUT_S)\n"
+        "    if False:\n"
+        "        raise RemovalRefused(\"org-neutral gate failed\" if code == 1 else f\"checker error: {detail}\")",
+        _ids(T_GIT, "test_publication_with_a_failing_org_gate_is_refused"),
+    ),
     "basetemp-live-lock": Mutant(
         PYTEST_BASETEMP, "if pid_alive(pid):", "if False:",
         _ids(T_BASETEMP, "test_dir_with_a_live_lock_pid_is_kept",
@@ -345,14 +444,14 @@ CATALOGUE: "dict[str, Mutant]" = {
     ),
     "pressure-keeps-veto": Mutant(
         RUNNER,
-        "_normalize(reaper.module.scan(dataclasses.replace(ctx, due=reaper.name in due)))",
-        "(_normalize(reaper.module.scan(dataclasses.replace(ctx, due=reaper.name in due))) if reaper.name in due else [])",
+        "_normalize(reaper.module.scan(scan_ctx))",
+        "(_normalize(reaper.module.scan(scan_ctx)) if reaper.name in due else [])",
         _ids(T_PRESSURE, "test_non_due_keep_vetoes_pressured_removal",
              "test_every_reaper_scans_in_a_pressure_pass_but_only_the_pressured_one_is_due"),
     ),
     "pressure-cooldown": Mutant(
         RUNNER,
-        "elapsed = ignore_cooldown or prev is None or (ctx.now - prev) >= PRESSURE_COOLDOWN_MIN * 60.0",
+        "elapsed = ignore_cooldown or prev is None or (ctx.now - prev) >= delay",
         "elapsed = True",
         _ids(T_PRESSURE, "test_cooldown_not_elapsed_is_not_due",
              "test_a_second_pass_inside_the_cooldown_does_not_run"),
@@ -362,6 +461,46 @@ CATALOGUE: "dict[str, Mutant]" = {
         "manual = dry_run or force_run or only is not None or pressured is not None",
         "manual = dry_run or force_run or only is not None",
         _ids(T_PRESSURE, "test_a_pressure_pass_writes_no_throttle_stamp"),
+    ),
+    "last-resort-runs-first": Mutant(
+        RUNNER,
+        "last = frozenset(r.name for r in reapers if r.name in due and _last_resort(r))",
+        "last = frozenset()",
+        _ids(T_PRESSURE, "test_a_last_resort_reaper_runs_after_the_ordinary_ones",
+             "test_a_last_resort_reaper_is_skipped_when_the_others_freed_enough"),
+    ),
+    "last-resort-no-remeasure": Mutant(
+        RUNNER,
+        'run_last = frozenset(name for name in last if name in after and after[name].status == "due")',
+        "run_last = last",
+        _ids(T_PRESSURE, "test_a_last_resort_reaper_is_skipped_when_the_others_freed_enough"),
+    ),
+    "last-resort-skip-unrecorded": Mutant(
+        RUNNER,
+        'record["last_resort_skipped"] = sorted(skipped)',
+        'record["last_resort_skipped"] = []',
+        _ids(T_PRESSURE, "test_a_skipped_last_resort_is_recorded_with_the_free_space_after_the_others"),
+    ),
+    "last-resort-skip-stamps": Mutant(
+        RUNNER, "for name in due - skipped:", "for name in due:",
+        _ids(T_PRESSURE, "test_a_skipped_last_resort_gets_no_cooldown_stamp"),
+    ),
+    "last-resort-never-runs": Mutant(
+        RUNNER, "        if run_last:\n", "        if False:\n",
+        _ids(T_PRESSURE, "test_a_last_resort_reaper_runs_when_free_space_is_still_short",
+             "test_a_last_resort_reaper_alone_runs_without_a_second_reading"),
+    ),
+    "last-resort-dryrun-no-order": Mutant(
+        RUNNER,
+        'print(f"order: {name} (last resort: only if free space is still below {threshold:.1f}% after the others)", file=out)',
+        "pass",
+        _ids(T_PRESSURE, "test_dry_run_prints_the_run_order_with_the_last_resort_marked_conditional"),
+    ),
+    "last-resort-scheduled-honours-flag": Mutant(
+        RUNNER,
+        "and _throttle_elapsed(r, stamps, now)\n",
+        "and _throttle_elapsed(r, stamps, now) and not _last_resort(r)\n",
+        _ids(T_PRESSURE, "test_a_scheduled_pass_runs_a_last_resort_reaper_like_any_other"),
     ),
     "pressure-disarm-on-bad-row": Mutant(
         RUNNER, "return value if 0.0 < value < 100.0 else None", "return value",
@@ -381,7 +520,9 @@ CATALOGUE: "dict[str, Mutant]" = {
              "test_an_inherited_invocation_id_without_the_unit_marker_writes_no_observation"),
     ),
     "residue-idle-floor": Mutant(
-        LIVENESS, "if idle < floor_s:", "if idle < 0:",
+        LIVENESS,
+        "        idle = now - facts.newest\n        if idle < floor_s:",
+        "        idle = now - facts.newest\n        if idle < 0:",
         _ids(T_LIVENESS, "test_a_tree_younger_than_the_idle_floor_is_kept",
              "test_the_idle_floor_is_exact_at_the_newest_time_in_the_tree",
              "test_a_fresh_file_deep_in_the_tree_keeps_it")
@@ -406,16 +547,22 @@ CATALOGUE: "dict[str, Mutant]" = {
              "test_a_deleted_suffix_pipes_and_spaces_in_proc_targets_are_read_correctly"),
     ),
     "residue-session-owned": Mutant(
-        LIVENESS, "if owned(path):", "if False:",
+        LIVENESS,
+        '        if owned(path):\n            return protected(SESSION_OWNED, "a live session-scope record owns it")',
+        '        if False:\n            return protected(SESSION_OWNED, "a live session-scope record owns it")',
         _ids(T_LIVENESS, "test_a_candidate_owned_by_a_live_session_is_kept")
         + _ids(T_RESIDUE, "test_a_candidate_of_a_live_session_is_kept_session_owned"),
     ),
     "residue-owner-uid": Mutant(
-        LIVENESS, "if top.st_uid != uid:", "if False:",
+        LIVENESS,
+        "        if top.st_uid != uid:\n            return _keep(FOREIGN_OWNER, f\"owned by uid {top.st_uid}, not {uid}\")",
+        "        if False:\n            return _keep(FOREIGN_OWNER, f\"owned by uid {top.st_uid}, not {uid}\")",
         _ids(T_LIVENESS, "test_a_candidate_of_another_uid_is_kept"),
     ),
     "residue-proc-unreadable-keeps": Mutant(
-        LIVENESS, "if sweep.incomplete:", "if False:",
+        LIVENESS,
+        "        if sweep.incomplete:\n            return protected(HOLDER_SWEEP_INCOMPLETE, sweep.incomplete)",
+        "        if False:\n            return protected(HOLDER_SWEEP_INCOMPLETE, sweep.incomplete)",
         _ids(T_LIVENESS, "test_an_incomplete_sweep_keeps_every_candidate_with_its_own_slug")
         + _ids(T_RESIDUE, "test_an_incomplete_sweep_keeps_every_candidate"),
     ),
@@ -525,8 +672,8 @@ CATALOGUE: "dict[str, Mutant]" = {
         + _ids(T_RESIDUE, "test_an_incomplete_sweep_reaches_the_snapshot_as_a_slug_with_the_cause_as_detail"),
     ),
     "residue-snapshot-helpers-count": Mutant(
-        TEMP_RESIDUE, 'return {"unreadable_helpers_skipped": max(skipped, default=0)}',
-        'return {"unreadable_helpers_skipped": 0}',
+        TEMP_RESIDUE, 'extra = {"unreadable_helpers_skipped": max(skipped, default=0)}',
+        'extra = {"unreadable_helpers_skipped": 0}',
         _ids(T_RESIDUE, "test_the_snapshot_counts_the_unreadable_helpers_the_sweep_skipped"),
     ),
     "residue-dry-run-cause": Mutant(
@@ -708,8 +855,12 @@ CATALOGUE: "dict[str, Mutant]" = {
     ),
     "residue-error-keeps": Mutant(
         LIVENESS,
-        '    except Exception as exc:\n        return Judgment(KEEP, OS_ERROR, f"{type(exc).__name__}: {exc}")',
-        '    except KeyboardInterrupt as exc:\n        return Judgment(KEEP, OS_ERROR, f"{type(exc).__name__}: {exc}")',
+        '        return Judgment(REMOVE, "removable", f"no holder, idle {idle / 3600.0:.0f}h", facts.size)\n'
+        '    except Exception as exc:\n'
+        '        return Judgment(KEEP, OS_ERROR, f"{type(exc).__name__}: {exc}")',
+        '        return Judgment(REMOVE, "removable", f"no holder, idle {idle / 3600.0:.0f}h", facts.size)\n'
+        '    except KeyboardInterrupt as exc:\n'
+        '        return Judgment(KEEP, OS_ERROR, f"{type(exc).__name__}: {exc}")',
         _ids(T_LIVENESS, "test_an_os_error_while_judging_keeps_with_the_error_as_reason",
              "test_a_vanished_candidate_resolves_to_keep"),
     ),
@@ -790,7 +941,7 @@ CATALOGUE: "dict[str, Mutant]" = {
              "test_holders_exits_three_when_a_path_is_held_and_names_who"),
     ),
     "holders-engine-resolved-held": Mutant(
-        LIVENESS, "        if node == RESOLVED_NODE:\n            continue\n", "        if False:\n            continue\n",
+        LIVENESS, "        if node in (RESOLVED_NODE, CLOSED_NODE):\n            continue\n", "        if False:\n            continue\n",
         _ids(T_HOLDERS, "test_a_resolved_engine_task_holds_nothing"),
     ),
     "holders-process-ignored": Mutant(
@@ -854,7 +1005,7 @@ CATALOGUE: "dict[str, Mutant]" = {
         _ids(T_RUNNER, "test_only_under_pressure_runs_only_that_reaper"),
     ),
     "runner-pressure-force-writes-stamp": Mutant(
-        RUNNER, "    if not force:\n        for name in due:", "    if True:\n        for name in due:",
+        RUNNER, "    if not force:\n        for name in due - skipped:", "    if True:\n        for name in due - skipped:",
         _ids(
             T_RUNNER,
             "test_force_run_under_pressure_ignores_the_cooldown_and_writes_no_stamp",
@@ -1057,11 +1208,372 @@ CATALOGUE: "dict[str, Mutant]" = {
             "test_a_pressure_pass_removes_the_removable_entries_and_nothing_else",
         ),
     ),
+    "opr-name-filter": Mutant(
+        OPENCODE_PROBE_ROOTS, 'if not name.startswith("root."):\n            continue\n',
+        'if not (name.startswith("root.") and False):\n            continue\n',
+        _ids(
+            T_OPR,
+            "test_a_stale_marked_root_is_removed",
+            "test_non_root_names_get_no_verdict",
+            "test_a_full_live_pass_through_the_runner_removes_only_the_stale_root",
+        ),
+    ),
+    "opr-marker-blind": Mutant(
+        OPENCODE_PROBE_ROOTS, 'if not (path / MARKER).is_file():\n',
+        "if False:\n",
+        _ids(T_OPR, "test_a_root_without_the_marker_is_kept"),
+    ),
+    "opr-state-override-ignored": Mutant(
+        OPENCODE_PROBE_ROOTS, '    override = os.environ.get("AGENT_OPENCODE_PROBE_STATE")\n',
+        "    override = None\n",
+        _ids(T_OPR, "test_the_state_dir_override_decides_where_to_scan"),
+    ),
+    "opr-symlink-followed": Mutant(
+        OPENCODE_PROBE_ROOTS, "        real = os.path.realpath(path)\n        if real != str(path):\n",
+        "        real = str(path)\n        if False:\n",
+        _ids(T_OPR, "test_a_symlinked_root_is_kept"),
+    ),
+    "opr-retention-floor": Mutant(
+        OPENCODE_PROBE_ROOTS, "    if value < RETENTION_FLOOR_DAYS:\n        return None, RETENTION_BELOW_FLOOR\n",
+        "    if value < RETENTION_FLOOR_DAYS:\n        return float(max(value, 0)), None\n",
+        _ids(T_OPR, "test_a_retention_below_the_floor_keeps"),
+    ),
+    "opr-retention-unset-removes": Mutant(
+        OPENCODE_PROBE_ROOTS,
+        "    if isinstance(value, bool) or not isinstance(value, int):\n        return None, RETENTION_UNSET\n",
+        "    if isinstance(value, bool) or not isinstance(value, int):\n        return RETENTION_FLOOR_DAYS, None\n",
+        _ids(T_OPR, "test_without_a_retention_nothing_is_removable"),
+    ),
+    "opr-opt-in-ignored": Mutant(
+        OPENCODE_PROBE_ROOTS, "        if not ctx.dry_run and not opt_in.enabled(NAME):\n",
+        "        if not ctx.dry_run and not True:\n",
+        _ids(T_OPR, "test_without_the_opt_in_a_live_pass_keeps_and_a_dry_run_shows"),
+    ),
+    "opr-remove-no-rejudge": Mutant(
+        OPENCODE_PROBE_ROOTS,
+        "    verdict = _judge(target, ctx) if (target / MARKER).is_file() else _keep(target, NO_MARKER, \"no probe-run marker\")\n"
+        "    if verdict.action != REMOVE:\n        return False\n",
+        "    if True:\n        pass\n",
+        _ids(
+            T_OPR,
+            "test_remove_rejudges_and_refuses_a_live_root",
+            "test_remove_refuses_a_root_without_the_marker",
+        ),
+    ),
+    "opr-remove-outside-runs": Mutant(
+        OPENCODE_PROBE_ROOTS, "    if os.path.dirname(real) != str(runs_dir()) or os.path.basename(real) != target.name:\n        return False\n",
+        "    if False:\n        return False\n",
+        _ids(T_OPR, "test_remove_refuses_a_path_outside_the_runs_dir"),
+    ),
+    "opr-pressure-paths": Mutant(
+        OPENCODE_PROBE_ROOTS, "    return [str(runs_dir())]\n", "    return []\n",
+        _ids(T_OPR, "test_the_pressure_paths_are_the_runs_dir"),
+    ),
+    # ── broken-memory-links (reaper/builtin/broken_memory_links.py) ──────────
+    "bml-optin": Mutant(
+        BROKEN_MEMORY_LINKS, "        if not ctx.dry_run and not enabled:", "        if False:",
+        _ids(T_BML, "test_without_opt_in_a_live_pass_keeps_what_it_would_remove"),
+    ),
+    "bml-remove-optin": Mutant(
+        BROKEN_MEMORY_LINKS, "    if not opt_in.enabled(NAME):", "    if False:",
+        _ids(T_BML, "test_remove_refuses_without_opt_in"),
+    ),
+    "bml-roots-filter": Mutant(
+        BROKEN_MEMORY_LINKS,
+        'def _candidates() -> "Iterator[str]":\n    for root in config_root.projects_roots():',
+        'def _candidates() -> "Iterator[str]":\n    for root in config_root.projects_roots()[:1]:',
+        _ids(T_BML, "test_a_broken_link_under_each_memory_root_is_found"),
+    ),
+    "bml-memory-filter": Mutant(
+        BROKEN_MEMORY_LINKS,
+        "        if len(parts) >= 2 and parts[1] == MEMORY_DIR:\n            return True",
+        "        if len(parts) >= 1:\n            return True",
+        _ids(T_BML, "test_remove_re_judges_every_clause_before_unlinking"),
+    ),
+    "bml-foreign-owner": Mutant(
+        BROKEN_MEMORY_LINKS,
+        '        if not stat.S_ISLNK(top.st_mode):\n'
+        '            return _keep(path, NOT_A_SYMLINK, "a real entry took the link\'s place", size)\n'
+        "        if top.st_uid != os.getuid():",
+        '        if not stat.S_ISLNK(top.st_mode):\n'
+        '            return _keep(path, NOT_A_SYMLINK, "a real entry took the link\'s place", size)\n'
+        "        if False:",
+        _ids(T_BML, "test_a_link_of_a_foreign_uid_is_kept_foreign_owner"),
+    ),
+    "bml-target-missing": Mutant(
+        BROKEN_MEMORY_LINKS, "        missing = _target_missing(path)", "        missing = False",
+        _ids(T_BML, "test_the_previous_snapshot_first_seen_is_carried_forward",
+             "test_a_dry_run_still_shows_remove_without_opt_in",
+             "test_the_first_live_pass_seeds_first_seen_from_the_sweep_pending_tsv",
+             "test_without_opt_in_a_live_pass_keeps_what_it_would_remove"),
+    ),
+    "bml-first-seen-floor": Mutant(
+        BROKEN_MEMORY_LINKS,
+        "        age = ctx.now - first_seen\n        if age < grace_s:",
+        "        age = ctx.now - first_seen\n        if False:",
+        _ids(T_BML, "test_a_new_broken_link_is_kept_pending_grace_and_stamped_now",
+             "test_the_previous_snapshot_first_seen_is_carried_forward",
+             "test_the_default_grace_is_three_days_and_only_the_param_moves_it",
+             "test_the_first_live_pass_seeds_first_seen_from_the_sweep_pending_tsv",
+             "test_once_a_snapshot_exists_the_seed_is_not_used_again"),
+    ),
+    "bml-stamp-now": Mutant(
+        BROKEN_MEMORY_LINKS, "        first_seen = known.get(path, ctx.now)", "        first_seen = known.get(path, 0.0)",
+        _ids(T_BML, "test_a_new_broken_link_is_kept_pending_grace_and_stamped_now"),
+    ),
+    "bml-seed-category": Mutant(
+        BROKEN_MEMORY_LINKS,
+        "        if category.strip() != SEED_CATEGORY:\n            continue",
+        "        if False:\n            continue",
+        _ids(T_BML, "test_the_first_live_pass_seeds_first_seen_from_the_sweep_pending_tsv"),
+    ),
+    "bml-seed-once": Mutant(
+        BROKEN_MEMORY_LINKS,
+        "    previous, had_state = _previous_first_seen()\n    return previous if had_state else _seed_first_seen()",
+        "    return _seed_first_seen()",
+        _ids(T_BML, "test_once_a_snapshot_exists_the_seed_is_not_used_again"),
+    ),
+    "bml-unlink-parent-fd": Mutant(
+        BROKEN_MEMORY_LINKS, "        os.unlink(name, dir_fd=parent_fd)", "        os.unlink(name)",
+        _ids(T_BML, "test_remove_deletes_the_link_itself_and_never_what_it_names"),
+    ),
+    # ── scratch-residue (reaper/builtin/scratch_residue.py) ─────────────────
+    "sr-optin": Mutant(
+        SCRATCH_RESIDUE, "                if not ctx.dry_run and not enabled:", "                if False:",
+        _ids(T_SR, "test_without_opt_in_a_live_pass_keeps_what_it_would_remove"),
+    ),
+    "sr-remove-optin": Mutant(
+        SCRATCH_RESIDUE, "    if not opt_in.enabled(NAME):", "    if False:",
+        _ids(T_SR, "test_remove_refuses_without_opt_in"),
+    ),
+    "sr-cc-root": Mutant(
+        SCRATCH_RESIDUE, "        sources.append((KIND_CC, root, None, st.st_dev))", "        pass",
+        _ids(T_SR, "test_the_entries_directly_under_each_root_are_candidates",
+             "test_a_stale_directory_and_file_of_each_root_are_removed_in_a_dry_run"),
+    ),
+    "sr-pad-walk": Mutant(
+        SCRATCH_RESIDUE,
+        "                if prefix and not entry.name.startswith(prefix):",
+        "                if False:",
+        _ids(T_SR, "test_a_scratchpad_shape_under_a_prefix_less_dir_is_not_scanned"),
+    ),
+    "sr-session-owned": Mutant(
+        SCRATCH_RESIDUE,
+        "        return ctx.owned_path(candidate) or (session is not None and ctx.owned_session(session))",
+        "        return ctx.owned_path(candidate)",
+        _ids(T_SR, "test_a_scratchpad_of_a_live_session_is_kept_whole_whatever_its_age"),
+    ),
+    "sr-file-floor": Mutant(
+        SCRATCH_RESIDUE,
+        "    return liveness.judge_file(path, now=ctx.now, floor_s=floor_s, sweep=sweep, owned=owned)",
+        "    return liveness.judge_file(path, now=ctx.now, floor_s=-86400.0, sweep=sweep, owned=owned)",
+        _ids(T_SR, "test_a_fresh_entry_of_each_type_is_kept_at_the_idle_floor"),
+    ),
+    "sr-dir-floor": Mutant(
+        SCRATCH_RESIDUE,
+        "            path, root_dev=dev, now=ctx.now, floor_s=floor_s, sweep=sweep, mounts=mounts, owned=owned,",
+        "            path, root_dev=dev, now=ctx.now, floor_s=0.0, sweep=sweep, mounts=mounts, owned=owned,",
+        _ids(T_SR, "test_a_fresh_entry_of_each_type_is_kept_at_the_idle_floor",
+             "test_the_default_retention_is_fourteen_days_and_only_the_param_moves_it"),
+    ),
+    "sr-remove-recheck": Mutant(
+        SCRATCH_RESIDUE,
+        '    if judgment.action != REMOVE:\n        raise RemovalRefused(f"{judgment.slug}: {judgment.detail}")',
+        '    if False:\n        raise RemovalRefused(f"{judgment.slug}: {judgment.detail}")',
+        _ids(T_SR, "test_remove_re_judges_the_entry_before_deleting"),
+    ),
+    "sr-not-a-candidate": Mutant(
+        SCRATCH_RESIDUE,
+        "        if os.path.dirname(path) == parent:\n            return kind, session, dev",
+        "        if True:\n            return kind, session, dev",
+        _ids(T_SR, "test_remove_refuses_a_path_that_is_not_a_candidate"),
+    ),
+    "sr-retention-floor": Mutant(
+        SCRATCH_RESIDUE,
+        "    if value < RETENTION_FLOOR_DAYS:\n        return None, RETENTION_BELOW_FLOOR",
+        "    if False:\n        return None, RETENTION_BELOW_FLOOR",
+        _ids(T_SR, "test_a_retention_that_is_not_an_integer_of_at_least_one_keeps_everything[0]",
+             "test_a_retention_that_is_not_an_integer_of_at_least_one_keeps_everything[-14]"),
+    ),
+    "sr-budget": Mutant(
+        SCRATCH_RESIDUE,
+        'def _subdirs(parent: str, dev: int, budget: Budget, prefix: str = "") -> "list[str]":\n'
+        '    """Real directories directly under ``parent``, on ``dev``; empty once the budget is spent."""\n'
+        "    if budget.spent():\n        return []",
+        'def _subdirs(parent: str, dev: int, budget: Budget, prefix: str = "") -> "list[str]":\n'
+        '    """Real directories directly under ``parent``, on ``dev``; empty once the budget is spent."""\n'
+        "    if False:\n        return []",
+        _ids(T_SR, "test_a_spent_budget_stops_the_walk_and_leaves_the_rest_for_the_next_run"),
+    ),
+    "sr-pressure-paths": Mutant(
+        SCRATCH_RESIDUE, "    return list(dict.fromkeys([_scratch_root(), _temp_root()]))", "    return []",
+        _ids(T_SR, "test_the_pressure_paths_are_the_two_roots"),
+    ),
+    # ── liveness.judge_file (reaper/liveness.py) ─────────────────────────────
+    "jf-not-regular": Mutant(
+        LIVENESS, "        if not stat.S_ISREG(top.st_mode):", "        if False:",
+        _ids(T_LIVENESS, "test_a_symlink_candidate_is_refused_and_never_read_through",
+             "test_a_directory_candidate_is_refused"),
+    ),
+    "jf-owner-uid": Mutant(
+        LIVENESS,
+        '        if top.st_uid != uid:\n            return _keep(FOREIGN_OWNER, f"owned by uid {top.st_uid}, not {uid}", size)',
+        '        if False:\n            return _keep(FOREIGN_OWNER, f"owned by uid {top.st_uid}, not {uid}", size)',
+        _ids(T_LIVENESS, "test_a_file_of_another_uid_is_kept"),
+    ),
+    "jf-session-owned": Mutant(
+        LIVENESS,
+        '        if owned(path):\n            return _keep(SESSION_OWNED, "a live session-scope record owns it", size)',
+        '        if False:\n            return _keep(SESSION_OWNED, "a live session-scope record owns it", size)',
+        _ids(T_LIVENESS, "test_a_file_owned_by_a_live_session_is_kept"),
+    ),
+    "jf-held": Mutant(
+        LIVENESS,
+        '        if holder:\n            return _keep(HELD, f"a process holds it ({holder})", size)',
+        '        if False:\n            return _keep(HELD, f"a process holds it ({holder})", size)',
+        _ids(T_LIVENESS, "test_a_file_with_a_process_holding_an_open_fd_is_kept"),
+    ),
+    "jf-sweep-incomplete": Mutant(
+        LIVENESS,
+        "        if sweep.incomplete:\n            return _keep(HOLDER_SWEEP_INCOMPLETE, sweep.incomplete, size)",
+        "        if False:\n            return _keep(HOLDER_SWEEP_INCOMPLETE, sweep.incomplete, size)",
+        _ids(T_LIVENESS, "test_an_incomplete_sweep_keeps_the_file"),
+    ),
+    "jf-floor": Mutant(
+        LIVENESS,
+        "        idle = now - max(top.st_mtime, top.st_ctime)\n        if idle < floor_s:",
+        "        idle = now - max(top.st_mtime, top.st_ctime)\n        if idle < 0:",
+        _ids(T_LIVENESS, "test_a_file_younger_than_the_idle_floor_is_kept",
+             "test_the_file_floor_is_exact_at_the_newest_of_mtime_and_ctime"),
+    ),
+    # ── disk watch (reaper/watch.py and its runner wiring) ────────────────────
+    "watch-optin-ignored": Mutant(
+        WATCH, "    if not opt_in.enabled(OPT_IN_KEY, opt_in_path):\n", "    if False:\n",
+        _ids(T_WATCH, "test_key_off_does_nothing"),
+    ),
+    "watch-below-since-ignored": Mutant(
+        WATCH, "    if now - start <= DAY:\n", "    if False:\n",
+        _ids(T_WATCH, "test_no_send_before_24_hours_below",
+             "test_no_send_at_exactly_24_hours_below"),
+    ),
+    "watch-last-sent-ignored": Mutant(
+        WATCH,
+        "    if last_send is not None and now - last_send < DAY:\n",
+        "    if False:\n",
+        _ids(T_WATCH, "test_second_run_within_24_hours_sends_nothing"),
+    ),
+    "watch-recurrence-lost": Mutant(
+        WATCH,
+        "    if last_send is not None and now - last_send < DAY:\n",
+        "    if last_send is not None:\n",
+        _ids(T_WATCH, "test_a_message_a_day_while_the_shortage_lasts"),
+    ),
+    "watch-recovered-not-reset": Mutant(
+        WATCH, '        state.pop("below_since", None)\n', "        pass\n",
+        _ids(T_WATCH, "test_recovery_clears_the_shortage_start"),
+    ),
+    "watch-old-row-dates-shortage": Mutant(
+        WATCH,
+        "        qualifying = [ts for ts, _ in below if ts > last_above]\n",
+        "        qualifying = [ts for ts, _ in below]\n",
+        _ids(T_WATCH, "test_row_before_the_last_recovery_is_ignored"),
+    ),
+    "watch-empty-state-barrier-dropped": Mutant(
+        WATCH,
+        "        barrier = max(\n"
+        "            (ts for ts, free, threshold in (window or []) if free >= threshold), default=None)\n"
+        "        qualifying = [ts for ts, _ in below if barrier is None or ts > barrier]\n",
+        "        barrier = None\n"
+        "        qualifying = [ts for ts, _ in below]\n",
+        _ids(T_WATCH, "test_empty_state_dates_after_the_barrier_row"),
+    ),
+    "watch-removed-count-zero": Mutant(
+        WATCH,
+        "        counts[reaper] = counts.get(reaper, 0) + 1\n",
+        "        counts[reaper] = 0\n",
+        _ids(T_WATCH, "test_cleanup_part_counts_outcome_rows"),
+    ),
+    "watch-log-gap-silent": Mutant(
+        WATCH,
+        '        return "cleanup: removal log unavailable, removed count unknown"\n',
+        '        return "cleanup: the automatic cleanup removed nothing in the last 24 h"\n',
+        _ids(T_WATCH, "test_unreadable_removal_log_states_the_gap"),
+    ),
+    "watch-consumers-empty": Mutant(
+        WATCH,
+        '        parts.append(f"consumers: largest rows of the report of {date}: {joined}")\n',
+        '        parts.append(f"consumers: the report of {date} has no rows")\n',
+        _ids(T_WATCH, "test_consumers_part_names_the_largest_rows"),
+    ),
+    "watch-byhand-empty": Mutant(
+        WATCH,
+        '    loose = [row for row in rows if row.get("reaper_status") != "reclaimed"]\n',
+        "    loose = []\n",
+        _ids(T_WATCH, "test_byhand_part_names_non_reclaimed_rows"),
+    ),
+    "watch-file-notifier-counts": Mutant(
+        WATCH,
+        "    sent = delivery.ok and delivery.notifier != notifiers.FILE_NOTIFIER\n",
+        "    sent = delivery.ok\n",
+        _ids(T_WATCH, "test_file_fallback_is_a_failed_attempt"),
+    ),
+    "watch-error-not-isolated": Mutant(
+        RUNNER,
+        "        except Exception as exc:\n"
+        '            watch.note_failure(parent / "disk-watch.json", exc)\n',
+        "        except KeyboardInterrupt as exc:\n"
+        '            watch.note_failure(parent / "disk-watch.json", exc)\n',
+        _ids(T_WATCH, "test_unwritable_state_path_leaves_the_pass_completed",
+             "test_watch_error_recorded_in_state_and_on_stderr"),
+    ),
+    "watch-fast-sharp-blind": Mutant(
+        WATCH, "    if free > peak_free / 2:\n", "    if True:\n",
+        _ids(T_WATCH, *SHARP_FALL_IDS, "test_the_fall_of_18_december_is_reported_eight_minutes_after_its_peak"),
+    ),
+    "watch-fast-critical-blind": Mutant(
+        WATCH, '    if free < CRITICAL and "last_critical" not in state:\n', "    if False:\n",
+        _ids(T_WATCH,
+             "test_a_fall_below_two_percent_sends_one_critical_message_and_no_second_while_the_level_stays_low",
+             "test_a_new_fall_below_two_percent_after_a_recovery_speaks_again",
+             "test_a_fall_below_two_percent_that_is_also_a_halving_sends_the_critical_message_only"),
+    ),
+    "watch-fast-recent-peak-ignored": Mutant(
+        WATCH, "    for ts, free in readings:\n", "    for ts, free in readings[:-30]:\n",
+        _ids(T_WATCH, "test_the_fall_of_18_december_is_reported_eight_minutes_after_its_peak"),
+    ),
+    "watch-fast-reading-not-kept": Mutant(
+        WATCH, "    kept.append([now, free])\n", "    pass\n",
+        _ids(T_WATCH, *SHARP_FALL_IDS, "test_the_fall_of_18_december_is_reported_eight_minutes_after_its_peak"),
+    ),
+    "watch-fast-critical-unmarked": Mutant(
+        WATCH, '        state["last_critical"] = _iso(now)\n', "        pass\n",
+        _ids(T_WATCH,
+             "test_a_fall_below_two_percent_sends_one_critical_message_and_no_second_while_the_level_stays_low"),
+    ),
+    "watch-fast-daily-hour-shared": Mutant(
+        WATCH, '    last_fast = _epoch(state.get("last_fast"))\n',
+        '    last_fast = _epoch(state.get("last_fast")) or _epoch(state.get("last_attempt"))\n',
+        _ids(T_WATCH,
+             "test_a_sharp_fall_in_the_hour_after_a_daily_attempt_is_reported_at_once"),
+    ),
+    "watch-call-site-dropped": Mutant(
+        RUNNER, "    if routine and readings:\n", "    if False and readings:\n",
+        _ids(T_WATCH, "test_pressure_pass_runs_the_watch",
+             "test_pressure_pass_hands_the_watch_the_real_delivery"),
+    ),
+}
+
+
+# The reopen case reaches the whole CLI through its real reset and resolution tests.
+# It runs as a separate pytest case with full dependency tracing. The standalone
+# runner still lists and executes both sets.
+REOPEN_MUTANTS = {
     "reopen-absence-silent": Mutant(
         CLI_SESSION, "    absent = _absent_evidence_dir(args.session) if reopening else None\n", "    absent = None\n",
         _ids(T_REOPEN, "test_a_reopen_whose_evidence_directory_is_gone_reports_the_path_and_still_reopens"),
     ),
 }
+ALL_MUTANTS = {**CATALOGUE, **REOPEN_MUTANTS}
 
 
 def _junit_status(xml_path: Path) -> "dict[tuple[str, str], list[str]]":
@@ -1080,7 +1592,8 @@ def _junit_status(xml_path: Path) -> "dict[tuple[str, str], list[str]]":
 
 def _run_child(subject: Path, ids: "tuple[str, ...]", xml_path: Path) -> int:
     env = dict(os.environ)
-    env.update(PYTHONPATH=str(subject), REAPER_MUTATION_CHILD="1", PYTHONDONTWRITEBYTECODE="1")
+    env.update(PYTHONPATH=str(subject), REAPER_MUTATION_CHILD="1", PYTHONDONTWRITEBYTECODE="1",
+               PYTEST_DISABLE_PLUGIN_AUTOLOAD="1")
     env.pop("PYTEST_ADDOPTS", None)
     command = [
         sys.executable, "-m", "pytest", "-p", "no:xdist", "-p", "no:cacheprovider", "-q", "--tb=no",
@@ -1114,7 +1627,7 @@ def _classify(ids: "tuple[str, ...]", xml_path: Path, child_rc: int) -> "tuple[s
 
 
 def run_mutant(name: str) -> int:
-    mutant = CATALOGUE[name]
+    mutant = ALL_MUTANTS[name]
     try:
         with tempfile.TemporaryDirectory(prefix="reaper-mutant-") as tmp:
             subject = _copy_subject(Path(tmp))
@@ -1136,8 +1649,8 @@ def run_mutant(name: str) -> int:
         return CRASH
 
 
-def run_control() -> int:
-    ids = tuple(dict.fromkeys(i for m in CATALOGUE.values() for i in m.ids))
+def run_control(mutants=ALL_MUTANTS) -> int:
+    ids = tuple(dict.fromkeys(i for m in mutants.values() for i in m.ids))
     with tempfile.TemporaryDirectory(prefix="reaper-control-") as tmp:
         subject = _copy_subject(Path(tmp))
         xml_path = Path(tmp) / "result.xml"
@@ -1152,22 +1665,46 @@ def run_control() -> int:
         return CONTROL_RED if failing else 0
 
 
+def rewritten_files() -> "list[str]":
+    """Repository-relative files rewritten by the registered reaper test."""
+    return sorted({f"scripts/{m.relpath}" for m in CATALOGUE.values()})
+
+
+def named_tests() -> "list[str]":
+    """Repository-relative test ids for the registered reaper test."""
+    return sorted({f"scripts/{i}" for m in CATALOGUE.values() for i in m.ids})
+
+
+def run_mutants(pattern: str) -> int:
+    """One mutant by exact name (its own exit code), or every match of a glob: 0 only when all are killed."""
+    if pattern in ALL_MUTANTS:
+        return run_mutant(pattern)
+    names = [name for name in sorted(ALL_MUTANTS) if fnmatch.fnmatch(name, pattern)]
+    if not names:
+        print(f"{pattern}: no mutant in the catalogue matches", file=sys.stderr)
+        return 2
+    for name in names:
+        code = run_mutant(name)
+        print(f"{name}: exit {code} ({'killed' if code == KILLED else 'not killed'})")
+        if code != KILLED:
+            return code or KILLED
+    return 0
+
+
 def main(argv: "list[str] | None" = None) -> int:
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     group = parser.add_mutually_exclusive_group(required=True)
-    group.add_argument("--mutant", choices=sorted(CATALOGUE))
+    group.add_argument("--mutant", metavar="NAME-OR-PATTERN")
     group.add_argument("--control", action="store_true")
     group.add_argument("--list", action="store_true")
     args = parser.parse_args(argv)
     if args.list:
-        for name, mutant in CATALOGUE.items():
+        for name, mutant in ALL_MUTANTS.items():
             print(f"{name} {mutant.relpath} {len(mutant.ids)} ids")
         return 0
     if args.control:
         return run_control()
-    code = run_mutant(args.mutant)
-    print(f"{args.mutant}: exit {code} ({'killed' if code == KILLED else 'not killed'})")
-    return code
+    return run_mutants(args.mutant)
 
 
 if __name__ == "__main__":

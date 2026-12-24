@@ -30,6 +30,7 @@ import tempfile
 from pathlib import Path, PurePosixPath
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
+from lib import host_llm  # noqa: E402
 from lib.telemetry import live, report, sync  # noqa: E402
 
 MAX_BUDGET_USD = "0.50"
@@ -100,11 +101,12 @@ def engine_sequence(state_root: Path, plan: Path) -> list:
 
 def render_command(argv: list) -> str:
     """One shell line; the session id stays a shell reference the child's Bash expands. The host
-    session id is unset for the engine so the order-agreement hold, armed only on a detected claude
-    host, does not stop an unattended walk; reset binds the host with `--host claude` instead,
-    since detection would otherwise depend on a Cursor CLI being installed."""
+    markers are unset for the engine so the order-agreement hold, armed only on a detected claude
+    or opencode host, does not stop an unattended walk; reset binds the host with `--host claude`
+    instead, since detection would otherwise depend on a Cursor CLI being installed."""
     words = [a if a == CHILD_SESSION else shlex.quote(a) for a in argv]
-    return " ".join(["env", "-u", "CLAUDE_CODE_SESSION_ID", "python3", shlex.quote(str(ENGINE_CLI)), *words])
+    return " ".join(["env", "-u", "CLAUDE_CODE_SESSION_ID", "-u", "AGENTCTL_RUNTIME_HOST", "python3",
+                     shlex.quote(str(ENGINE_CLI)), *words])
 
 
 def task_prompt(state_root: Path, plan: Path) -> str:
@@ -115,6 +117,8 @@ def task_prompt(state_root: Path, plan: Path) -> str:
 
 def run_task(prompt: str, env: dict, trace_log: "Path | None" = None) -> int:
     """One headless child; the seam tests replace."""
+    if host_llm.exempt_skip("scripts/telemetry-synthetic-task.py:run_task"):
+        return 0
     command = ["claude", "-p", "--model", MODEL, "--max-budget-usd", MAX_BUDGET_USD, prompt]
     if trace_log is not None:
         if shutil.which("strace"):

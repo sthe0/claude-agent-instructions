@@ -230,6 +230,47 @@ def test_a_candidate_inside_the_idle_floor_is_kept_with_the_idle_floor_slug(worl
     assert (verdict.path, verdict.action, reason_of(verdict)) == (str(path), KEEP, liveness.IDLE_FLOOR)
 
 
+@pytest.mark.parametrize("options", [{"scheduled_scan": True}, {"routine_pressure_free_percent": 4.0}, {"due": False}])
+def test_recent_sandbox_root_alone_protects_the_whole_suite_during_an_automatic_scan(world, monkeypatch, options):
+    path = world.sandbox_dir()
+    world.opt_in()
+    # Backdating mtime alone cannot bypass the root's ctime.
+    os.utime(path, (0, 0))
+    monkeypatch.setattr(liveness, "walk_tree", lambda *a, **k: pytest.fail("walked a recent sandbox"))
+    [v] = temp_residue.scan(world.ctx(now=time.time() + 60, **options))
+    assert (v.path, v.action, reason_of(v), v.size) == (str(path), KEEP, liveness.IDLE_FLOOR, 0)
+    assert temp_residue.UNMEASURED in v.reason
+    assert temp_residue.snapshot_extra([v])["kept_unmeasured"] == 1
+
+
+@pytest.mark.parametrize("options", [{}, {"dry_run": True}, {"pressured": frozenset({temp_residue.NAME})}])
+def test_manual_and_critical_scans_measure_the_recent_sandbox(world, options):
+    world.sandbox_dir()
+    [v] = temp_residue.scan(world.ctx(now=time.time() + 60, **options))
+    assert v.action == KEEP and v.size >= 3000
+    assert "kept_unmeasured" not in temp_residue.snapshot_extra([v])
+
+
+def test_old_root_and_removal_still_need_the_full_tree_proof(world, monkeypatch):
+    path = world.sandbox_dir()
+    world.opt_in()
+    walked = []
+    walk = liveness.walk_tree
+
+    def trace(top, *args, **kwargs):
+        walked.append(top)
+        return walk(top, *args, **kwargs)
+
+    monkeypatch.setattr(liveness, "walk_tree", trace)
+    ctx = world.ctx(scheduled_scan=True)
+    [v] = temp_residue.scan(ctx)
+    assert v.action == REMOVE and v.size >= 3000
+    (path / "inner" / ".git").mkdir()
+    with pytest.raises(temp_residue.RemovalRefused, match=liveness.NESTED_GIT):
+        temp_residue.remove(str(path), ctx)
+    assert path.is_dir() and walked == [str(path), str(path)]
+
+
 def test_the_floor_is_three_days_and_moves_only_with_the_module_constant_or_the_clock(world, monkeypatch):
     assert temp_residue.IDLE_FLOOR_SECONDS == 3 * 86400
     top = world.session_dir()

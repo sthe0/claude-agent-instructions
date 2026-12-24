@@ -15,7 +15,7 @@ from unittest import mock
 import pytest
 
 from lib.telemetry import store
-from telemetry_import_support import _gz_tar, _sha, at, bash_call, bash_result, world  # noqa: F401
+from telemetry_import_support import _gz_tar, _sha, at, bash_call, bash_result, put, world  # noqa: F401
 from telemetry_live_support import start, tasks
 
 SCRIPTS = Path(__file__).resolve().parents[1]
@@ -36,10 +36,6 @@ bench = _load("telemetry-bench")
 
 
 # --- the record ------------------------------------------------------------------------------
-
-def put(table, *rows):
-    outcome = store.insert_rows(table, rows, deadline_s=60)
-    assert outcome["failed"] == 0 and outcome["deferred"] == 0
 
 
 def event(session, kind, seconds, fields, provenance) -> str:
@@ -169,6 +165,52 @@ def test_historical_transcript_side_computed_over_the_record_side_task_set(world
     assert shares_agree(payload)
 
 
+def _filler(seconds, index):
+    """A non-Bash transcript line of about one kilobyte."""
+    return {"type": "assistant", "timestamp": at(seconds), "uuid": f"f{index}",
+            "message": {"role": "assistant", "content": [{"type": "text", "text": "x" * 1000}]}}
+
+
+def _jsonl(lines) -> bytes:
+    return b"".join(json.dumps(o).encode() + b"\n" for o in lines)
+
+
+def test_historical_snapshot_reading_peak_memory_is_bounded_by_calls_not_lines(world):
+    import tracemalloc
+    members, wanted = [], set()
+    for n in range(3):
+        session, offset = f"s-m{n}", 2000 * n
+        calls = transcript_lines(offset)
+        filler = [_filler(offset + 0.5, i) for i in range(16_000)]
+        lines = calls[:2] + filler[:8000] + calls[2:4] + filler[8000:] + calls[4:]
+        members.append((f"p/{session}.jsonl", _jsonl(lines)))
+        wanted.add(session)
+    path = world.tmp / "big.tar.gz"
+    _gz_tar(path, members)
+    expected = {name[2:-6]: compare.transcript_calls(json.loads(row) for row in data.splitlines())
+                for name, data in members}
+    del members
+    tracemalloc.start()
+    try:
+        got = compare.snapshot_calls(path, wanted)
+        _, peak = tracemalloc.get_traced_memory()
+    finally:
+        tracemalloc.stop()
+    assert peak < 8 * 1024 * 1024, peak
+    assert got == expected
+    assert all(len(calls) == len(transcript_lines()) // 2 for calls in got.values())
+
+
+def test_historical_snapshot_pairs_a_call_split_across_two_members_of_one_session(world):
+    lines = transcript_lines()
+    first, second = lines[:3], lines[3:]
+    path = world.tmp / "split.tar.gz"
+    _gz_tar(path, [("p/a/s-t1.jsonl", _jsonl(first)), ("p/b/s-t1.jsonl", _jsonl(second))])
+    got = compare.snapshot_calls(path, {"s-t1"})
+    assert got == {"s-t1": compare.transcript_calls(lines)}
+    assert len(got["s-t1"]) == len(lines) // 2
+
+
 def test_compare_refuses_a_snapshot_with_another_sha256(world):
     historical_task("t1")
     status, payload = run_historical(world, {"s-t1": transcript_lines()}, wrong_sha=True)
@@ -276,7 +318,7 @@ def test_live_task_without_transcript_left_out_of_both_sides(world):
     chosen, counts = chosen_live(conn)
     assert [k for k, _ in chosen] == [kept]
     assert counts["live_tasks_without_transcript"] == 1
-    record, early, late = compare.sides(conn, chosen, lambda s: compare._file_lines(compare.local_transcripts()[s]))
+    record, early, late = compare.sides(conn, chosen, lambda s: compare.file_calls(compare.local_transcripts()[s]))
     assert len(record) == len(early) == len(late) == 1
     assert compare.agreement(record, early, late)["ok"]
 
@@ -378,12 +420,26 @@ def test_trace_classifies_hook_and_command_path_processes(tmp_path):
 # --- bench ----------------------------------------------------------------------------------
 
 def _fake_runs(monkeypatch, hook_ms, excess):
-    """hook_run returns hook_ms; each recording-on command run costs the next value of `excess`
-    over its recording-off pair."""
+    """hook_run costs hook_ms; each recording-on command run costs the next value of `excess`
+    over its recording-off pair (CPU and wall-clock time alike)."""
     values = iter(excess)
-    monkeypatch.setattr(bench, "hook_run", lambda env: hook_ms)
-    monkeypatch.setattr(bench, "command_run",
-                        lambda verb, env, root: 0.0 if env.get(bench.OFF_ENV) == "off" else next(values))
+    monkeypatch.setattr(bench, "hook_run", lambda env: (hook_ms, hook_ms))
+    monkeypatch.setattr(bench, "command_run", lambda verb, env, root: (
+        (0.0, 0.0) if env.get(bench.OFF_ENV) == "off" else (lambda v: (v, v))(next(values))))
+
+
+def test_both_sides_in_one_call_report_each_and_exit_with_the_worse(tmp_path, monkeypatch, capsys):
+    monkeypatch.setattr(compare, "_historical_side", lambda args: (compare.EXIT_OK, {"ok": True, "tasks": 5}))
+    monkeypatch.setattr(compare, "live", lambda *a: (compare.EXIT_DIFFER, {"ok": False, "tasks": 3}))
+    argv = ["--historical", "--live", "--premises", str(tmp_path / "p.json"),
+            "--transcripts-snapshot", str(tmp_path / "s.tar")]
+    assert compare.main(argv) == compare.EXIT_DIFFER
+    assert json.loads(capsys.readouterr().out) == {"historical": {"ok": True, "tasks": 5},
+                                                   "live": {"ok": False, "tasks": 3}}
+    assert compare.main(["--live"]) == compare.EXIT_DIFFER
+    assert json.loads(capsys.readouterr().out) == {"ok": False, "tasks": 3}
+    with pytest.raises(SystemExit):
+        compare.main([])
 
 
 def test_bench_fails_when_a_bound_is_exceeded(monkeypatch):

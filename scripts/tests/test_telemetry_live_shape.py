@@ -20,13 +20,21 @@ import pytest
 from agentctl import advisor
 from lib import config_root, host_llm, judge_ledger
 from lib.telemetry import importer, live, recorder, report, snapshot, store, sync, tokens
-from telemetry_import_support import at, line, world  # noqa: F401  (world is a fixture)
+from telemetry_import_support import at, line, pin_prune_config, world  # noqa: F401  (world is a fixture)
 from telemetry_live_support import events, query, spool_events, start
 from test_core_version_report import S, appeared, event as cv_event, put, task, trigger, view
 from test_core_version_report import event as record_event
 from test_telemetry_tokens import check as check_tokens, judge_event, ledger_call, open_task, usage, write_record
 
 EPOCH_2026 = 1767225600
+CLI_WAIT_S = 300
+
+
+def open_test_record():
+    """The record with a deadline a loaded machine meets; open_record's 0.25 s default fails open to None."""
+    conn = store.open_record(30)
+    assert conn is not None, "the test record did not open within 30 s"
+    return conn
 
 
 @pytest.fixture(autouse=True)
@@ -87,7 +95,7 @@ def test_latency_marks_skip_rows_with_empty_time(world):
     record_event("S", "command", 20, source_key="cli:plan")
     untimed("S")
     skipped = {}
-    conn = store.open_record()
+    conn = open_test_record()
     try:
         end, first, commit = sync.latency_marks(conn, "S", skipped)
     finally:
@@ -101,7 +109,7 @@ def test_check_latency_counts_empty_time_rows(world):
     record_event("S", "command", 10, source_key="cli:plan")
     untimed("S")
     untimed("S", source_key="cli:approve")
-    conn = store.open_record()
+    conn = open_test_record()
     try:
         result = report.check_latency(conn, 600, at(0), datetime(2026, 1, 2, tzinfo=timezone.utc))
     finally:
@@ -126,7 +134,7 @@ def report_rows(session) -> list:
 def test_report_usage_follows_session_env(monkeypatch):
     task("t1")
     monkeypatch.setenv("CLAUDE_CODE_SESSION_ID", "S-env")
-    view("--task", "t1")
+    view()
     assert [r["fields"]["session"] for r in report_rows("S-env")] == ["S-env"]
     assert report_rows("s-t1") == [] and report_rows(report.REPORT_SOURCE) == []
 
@@ -160,6 +168,7 @@ def test_act_key_normalization_is_one_function_used_by_recorder_importer_report(
     monkeypatch.setattr(live, "act_key", lambda verb: real(verb) + "#one-function")
 
     start(world.tmp / "engine-root", "S1", "task-a")
+    assert store.replay("S1")["drained"]
     assert "cli:start#one-function" in {e["source_key"] for e in events("S1", "command")}, "recorder"
 
     world.state("H", [{"ts": at(1), "event": "start"}, {"ts": at(2), "event": "record_result"}])
@@ -182,7 +191,7 @@ def acts_task(world, history, live_keys) -> None:
 def test_check_events_matches_hyphen_and_underscore_act_keys(world):
     acts_task(world, [{"event": "record_result", "ts": at(10)}, {"event": "record-result", "ts": at(20)}],
               [(10.5, "cli:record-result"), (20.5, "cli:record-result")])
-    conn = store.open_record()
+    conn = open_test_record()
     try:
         result = report.check_events(conn, "t1", command_keys=frozenset({"cli:record-result"}))
     finally:
@@ -194,13 +203,76 @@ def test_stored_rows_of_either_spelling_read_without_rebuild(world):
     acts_task(world, [{"event": "record_result", "ts": at(10)}, {"event": "record-result", "ts": at(20)}],
               [(10.5, "cli:record_result"), (20.5, "cli:record-result")])
     before = {r[0] for r in query("SELECT source_key FROM events WHERE kind = 'command'")}
-    conn = store.open_record()
+    conn = open_test_record()
     try:
         result = report.check_events(conn, "t1", command_keys=frozenset({"cli:record-result"}))
     finally:
         conn.close()
     assert result["matched"] == 2 and result["missing"] == []
     assert {r[0] for r in query("SELECT source_key FROM events WHERE kind = 'command'")} == before
+
+
+# --- a live drive row covers the step acts of its window ------------------------------------------
+
+def test_check_events_skips_acts_covered_by_a_drive_row(world):
+    acts_task(world,
+              [{"event": "partition", "ts": at(10)},
+               {"event": "partition", "ts": at(11.5)}],
+              [(12.0, "cli:drive")])
+    conn = open_test_record()
+    try:
+        result = report.check_events(conn, "t1", command_keys=frozenset({"cli:partition"}))
+    finally:
+        conn.close()
+    assert [a["time_ms"] for a in result["missing"]] == [(EPOCH_2026 + 10) * 1000], \
+        "the act inside the drive row's window is that drive's step, not a separate act; the act outside every window remains one"
+    assert [a["time_ms"] for a in result["covered"]] == [(EPOCH_2026 + 11.5) * 1000], \
+        "the covered act is reported under covered, not silently dropped"
+
+
+# --- a containing live command row covers the acts it absorbed -----------------------------------
+
+def _containing_task(world, task_id, history, live_rows, gate_lines=()):
+    """A task with the given engine history, live command rows (seconds, key, duration_s) and
+    gate-log lines; returns check_events' report for it."""
+    task(task_id)
+    world.state(f"s-{task_id}", history, task=task_id)
+    for seconds, source_key, duration in live_rows:
+        record_event(f"s-{task_id}", "command", seconds, {"duration_s": duration}, source_key)
+    for gate_obj in gate_lines:
+        world.add(world.gate, gate_obj)
+    conn = open_test_record()
+    try:
+        return report.check_events(conn, task_id)
+    finally:
+        conn.close()
+
+
+def test_check_events_covers_an_act_inside_a_containing_command_row(world):
+    result = _containing_task(world, "tc1", [{"event": "normalize", "ts": at(10.5)}],
+                              [(12.0, "cli:replan", 3.0)])
+    assert result["missing"] == [] and result["ok"], \
+        "a history act a containing replan row already performed is not a loss"
+    assert [(a["act"], a["time_ms"]) for a in result["covered"]] == \
+        [("cli:normalize", (EPOCH_2026 + 10.5) * 1000)], "the absorbed act is reported under covered"
+
+    result = _containing_task(world, "tc2", [{"event": "normalize", "ts": at(30)}],
+                              [(12.0, "cli:replan", 3.0)])
+    assert [(a["act"], a["time_ms"]) for a in result["missing"]] == \
+        [("cli:normalize", (EPOCH_2026 + 30) * 1000)] and result["covered"] == [], \
+        "an act outside every covering window still fails the check"
+
+    result = _containing_task(world, "tc3", [{"event": "normalize", "ts": at(10.5)}],
+                              [(12.0, "cli:replan", 3.0), (11.0, "cli:normalize", 0.5)])
+    assert result["matched"] == 1 and result["covered"] == [] and result["missing"] == [], \
+        "an act inside another command's window whose own row exists still matches that own row"
+
+    result = _containing_task(world, "tc4", [], [(12.0, "cli:replan", 3.0)],
+                              gate_lines=[{"ts": at(10.5), "session": "s-tc4",
+                                           "gate": "plan_review", "passed": True}])
+    assert [(a["act"], a["time_ms"]) for a in result["missing"]] == \
+        [("gate:plan_review", (EPOCH_2026 + 10.5) * 1000)] and result["covered"] == [], \
+        "a gate act unmatched inside a command window is never covered, so a lost gate row still fails"
 
 
 # --- judge usage ---------------------------------------------------------------------------------
@@ -461,7 +533,7 @@ def test_snapshot_since_landing_takes_only_sources_written_after(world):
 def test_snapshot_check_space_refuses_before_copy(world, monkeypatch, capsys):
     import telemetry as telemetry_cli
     sources(world)
-    store.open_record().close()
+    open_test_record().close()
     cut = sum(path.stat().st_size for _, path in snapshot._sources() if path.exists())
     need = cut + 2 * config_root.telemetry_db().stat().st_size
     copies = []
@@ -502,9 +574,12 @@ def mutate(db: Path, sql: str, *args) -> int:
         conn.close()
 
 
-def reconcile_run(scratch: Path, out: Path) -> "tuple[int, dict]":
+WIDE_RETENTION_DAYS = 10000  # the horizon falls before every fixture time, so nothing is pruned
+
+
+def reconcile_run(scratch: Path, out: Path, days=None) -> "tuple[int, dict]":
     from lib.telemetry import reconcile
-    return reconcile.check(scratch, out)
+    return reconcile.check(scratch, out, retention_days=days)
 
 
 def imported_live(world, monkeypatch) -> "tuple[dict, Path, Path]":
@@ -527,20 +602,21 @@ def test_check_reconcile_passes_on_matching_record(world, monkeypatch, capsys):
 
 @pytest.mark.parametrize("where", ["kind = 'gate'", "kind = 'command' AND session_id = 'R'"],
                          ids=["ledger", "engine-state-of-session-with-other-rows"])
-def test_check_reconcile_fails_on_missing_live_row(world, monkeypatch, where):
+def test_check_reconcile_fails_on_missing_live_row(world, monkeypatch, tmp_path, where):
+    pin_prune_config(monkeypatch, tmp_path, None)  # no per-kind entry: --retention-days moves every kind
     _, out, scratch = imported_live(world, monkeypatch)
     assert world.count("events", "session_id = 'R' AND kind <> 'command'") > 0
     deleted = mutate(config_root.telemetry_db(), f"DELETE FROM events WHERE event_id = "
                                                  f"(SELECT event_id FROM events WHERE {where} LIMIT 1)")
     assert deleted == 1
-    code, result = reconcile_run(scratch, out)
+    code, result = reconcile_run(scratch, out, days=WIDE_RETENTION_DAYS)
     assert code == 1 and not result["reconciled"]
     assert sum(k["missing"] for k in result["kinds"].values()) == 1
 
 
 def test_check_reconcile_fails_on_source_kind_with_zero_checked_rows(world, monkeypatch):
     sources(world)
-    store.open_record().close()
+    open_test_record().close()
     out = take(world)
     scratch = scratch_import(world, monkeypatch, out)
     code, result = reconcile_run(scratch, out)
@@ -556,6 +632,63 @@ def test_check_reconcile_counts_live_rows_missing_from_scratch(world, monkeypatc
     code, result = reconcile_run(scratch, out)
     assert code == 0, result
     assert result["kinds"]["ledger"]["counted"]["live_not_in_scratch"] == 1
+
+
+def test_check_reconcile_counts_retention_pruned_rows(world, monkeypatch, tmp_path):
+    """A below-offset row the live record pruned is maintenance, not loss — judged by its own
+    kind's horizon, not the default one: the deleted gate row is 30 days back, older than its
+    kind's 14-day window yet younger than the default 70-day window, so the per-kind carve-out
+    counts it retention_pruned and the run exits 0; a flat default-only carve-out leaves the same
+    row missing (the check_reconcile_kind_lookup_dropped mutant pins exactly that flat behaviour)."""
+    pin_prune_config(monkeypatch, tmp_path, "gate=14, decision=14")
+    sources(world)
+    thirty_days_ago = datetime.now(timezone.utc) - timedelta(days=30)
+    world.add(world.gate, {"ts": int(thirty_days_ago.timestamp() * 1000), "session": "R",
+                           "gate": "plan", "passed": True})
+    assert world.run(replay_all_spools=True)["rows_added"] > 0
+    out = take(world)
+    scratch = scratch_import(world, monkeypatch, out)
+    deleted = mutate(config_root.telemetry_db(), "DELETE FROM events WHERE event_id = "
+                                                 "(SELECT event_id FROM events WHERE kind = 'gate' "
+                                                 "ORDER BY time DESC LIMIT 1)")
+    assert deleted == 1
+    code, result = reconcile_run(scratch, out)
+    assert code == 0 and result["reconciled"], result
+    assert result["kinds"]["ledger"]["counted"]["retention_pruned"] == 1
+    assert result["kinds"]["ledger"]["missing"] == 0
+    assert result["retention_horizon"] and result["retention_kind_days"] == {"gate": 14, "decision": 14}
+
+
+def test_check_reconcile_still_fails_missing_row_after_horizon(world, monkeypatch, tmp_path):
+    pin_prune_config(monkeypatch, tmp_path, "gate=14, decision=14")
+    sources(world)
+    recent = datetime.now(timezone.utc) - timedelta(minutes=5)
+    world.add(world.gate, {"ts": int(recent.timestamp() * 1000), "session": "R",
+                           "gate": "plan", "passed": True})
+    assert world.run(replay_all_spools=True)["rows_added"] > 0
+    out = take(world)
+    scratch = scratch_import(world, monkeypatch, out)
+    deleted = mutate(config_root.telemetry_db(), "DELETE FROM events WHERE event_id = "
+                                                 "(SELECT event_id FROM events WHERE kind = 'gate' "
+                                                 "ORDER BY time DESC LIMIT 1)")
+    assert deleted == 1
+    code, result = reconcile_run(scratch, out)
+    assert code == 1 and not result["reconciled"], result
+    ledger = result["kinds"]["ledger"]
+    assert ledger["missing"] == 1 and ledger["counted"].get("retention_pruned", 0) == 0
+
+
+def test_check_reconcile_never_prunes_an_empty_time_row(world, monkeypatch):
+    sources(world)
+    world.add(world.gate, {"session": "R", "gate": "plan", "passed": True})
+    assert world.run(replay_all_spools=True)["rows_added"] > 0
+    out = take(world)
+    scratch = scratch_import(world, monkeypatch, out)
+    deleted = mutate(config_root.telemetry_db(), "DELETE FROM events WHERE kind = 'gate' AND time = ''")
+    assert deleted == 1
+    code, result = reconcile_run(scratch, out)
+    assert code == 1, result
+    assert result["kinds"]["ledger"]["counted"].get("retention_pruned", 0) == 0
 
 
 def test_check_reconcile_engine_state_superseded_rows_counted(world, monkeypatch):
@@ -644,7 +777,7 @@ def reconcile_state_history_against_runs(world, monkeypatch, runs, entry_minutes
     if merged:
         mutate(config_root.telemetry_db(), "INSERT INTO merge_state (origin, taken_at) VALUES (?, ?)",
                "elsewhere", run_time(0))
-    return reconcile_run(scratch, out)
+    return reconcile_run(scratch, out, days=WIDE_RETENTION_DAYS)
 
 
 @pytest.mark.parametrize("runs, merged, entries, missing, forgiven, bound", [
@@ -760,7 +893,7 @@ def test_judge_usage_report_reads_new_format_lines(world, monkeypatch):
 
 def test_check_events_fails_session_with_zero_live_events(world):
     acts_task(world, [{"event": "record_result", "ts": at(10)}], [])
-    conn = store.open_record()
+    conn = open_test_record()
     try:
         conn.execute("UPDATE events SET provenance = 'imported' WHERE session_id = 's-t1'")
         conn.commit()
@@ -775,7 +908,7 @@ def test_check_events_fails_session_with_zero_live_events(world):
 @pytest.mark.parametrize("window_from, named", [(20, True), (5, False)])
 def test_check_events_names_zero_live_session_acts_before_the_emitter(world, window_from, named):
     acts_task(world, [{"event": "record_result", "ts": at(10)}, {"event": "record_result", "ts": at(40)}], [])
-    conn = store.open_record()
+    conn = open_test_record()
     try:
         conn.execute("UPDATE events SET provenance = 'imported' WHERE session_id = 's-t1'")
         conn.commit()
@@ -967,6 +1100,129 @@ def test_sync_outage_landed_at_bound_to_landing_event(world):
         end(990)
 
 
+def judge(lock=None, floor=None, now_s=100_000) -> dict:
+    conn = store.open_readonly()
+    try:
+        return report.check_latency(
+            conn, S, at(-10_000), moment(now_s),
+            lock_contention=(moment(lock[0]), moment(lock[1])) if lock else None,
+            judged_floor=(moment(floor[0]), floor[1]) if floor else None)
+    finally:
+        conn.close()
+
+
+def deferred_session(session, seconds) -> None:
+    """A session whose sync rows wait in the reserved spool: triggered, never committed."""
+    from lib.telemetry import emit
+    cv_event(session, "command", seconds, {"command": "status"}, "cli:status")
+    trigger(seconds + 10, "session_end", session)
+    path = emit.spool_path(sync.SYNC_SESSION)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    with open(path, "a", encoding="utf-8") as handle:
+        handle.write(json.dumps({"kind": sync.SYNC_DEFERRED, "fields": {"session": session}}) + "\n")
+
+
+def test_lock_contention_window_names_late_session_in_window(world):
+    for session, seconds in (("s-before", -500), ("s-in", 1000), ("s-until", 2000)):
+        late_session(session, seconds)
+    result = judge(lock=(10, 2010))
+    assert statuses(result) == {"s-before": "late", "s-in": report.SYNC_LOCK_CONTENTION, "s-until": "late"}
+    assert result["losses"] == {report.SYNC_LOCK_CONTENTION: 1}
+    assert result["loss_notes"] == {report.SYNC_LOCK_CONTENTION: report.SYNC_LOCK_CONTENTION_NOTE}
+    assert result["late"] == ["s-before", "s-until"] and not result["ok"]
+
+
+def test_lock_contention_window_judges_session_after_until(world):
+    late_session("s-after", 3000)
+    result = judge(lock=(10, 2010))
+    assert statuses(result) == {"s-after": "late"} and "loss_notes" not in result
+
+
+def test_deferred_after_until_landing_judged_late_past_ceiling(world):
+    """Past the retry's ceiling a deferred session after U is late; before it, or inside the
+    window, it stays sync_deferred."""
+    deferred_session("s-deferred", 3000)
+    deferred_session("s-in-window", 1000)
+    first = 3010
+    within = judge(lock=(10, 2010), now_s=first + int(report.DEFERRED_JUDGED_AFTER_S) - 1)
+    past = judge(lock=(10, 2010), now_s=first + int(report.DEFERRED_JUDGED_AFTER_S) + 1)
+    assert statuses(within) == {"s-deferred": "sync_deferred", "s-in-window": "sync_deferred"}
+    assert statuses(past) == {"s-deferred": "late", "s-in-window": "sync_deferred"}
+    assert past["late"] == ["s-deferred"] and not past["ok"]
+
+
+def judged_sessions() -> None:
+    for session, seconds in (("s-early", 500), ("s-one", 1500), ("s-two", 2500)):
+        on_time_session(session, seconds)
+
+
+def latency_argv(tmp_path, *extra) -> list:
+    landing = tmp_path / "since.json"
+    landing.write_text(json.dumps({"head": "abc", "landed_at": at(-9_000)}), encoding="utf-8")
+    return ["check-latency", "--max-seconds", str(S), "--since-landing", str(landing), *extra]
+
+
+def exit_code(argv) -> int:
+    import telemetry as telemetry_cli
+    try:
+        return telemetry_cli.main(argv)
+    except SystemExit as stop:
+        return stop.code
+
+
+def test_min_judged_after_landing_fails_below_floor(world, tmp_path):
+    judged_sessions()
+    short = judge(floor=(1000, 3))
+    assert short["judged_after_landing"] == {"since": moment(1000).isoformat(), "count": 2, "min": 3}
+    assert not short["ok"]
+    landing = tmp_path / "floor.json"
+    landing.write_text(json.dumps({"head": "abc", "landed_at": at(1000)}), encoding="utf-8")
+    landing_event(950)
+    assert exit_code(latency_argv(tmp_path, "--min-judged-after-landing", str(landing), "--min-judged", "3")) == 1
+    assert exit_code(latency_argv(tmp_path, "--min-judged-after-landing", str(landing), "--min-judged", "2")) == 0
+    assert exit_code(latency_argv(tmp_path, "--min-judged-after-landing", str(landing))) == 2
+    assert exit_code(latency_argv(tmp_path, "--min-judged", "1")) == 2
+
+
+@pytest.mark.parametrize("floor", ["0", "-1"])
+def test_min_judged_below_one_refused(world, tmp_path, floor):
+    """The landing is valid and bound to its land event, so only the floor value can refuse."""
+    judged_sessions()
+    landing = tmp_path / "floor.json"
+    landing.write_text(json.dumps({"head": "abc", "landed_at": at(1000)}), encoding="utf-8")
+    landing_event(950)
+    assert exit_code(latency_argv(tmp_path, "--min-judged-after-landing", str(landing), "--min-judged", "1")) == 0
+    assert exit_code(latency_argv(tmp_path, "--min-judged-after-landing", str(landing), "--min-judged", floor)) == 2
+
+
+def test_min_judged_after_landing_passes_at_floor(world):
+    judged_sessions()
+    met = judge(floor=(1000, 2))
+    assert met["judged_after_landing"]["count"] == 2 and met["ok"]
+
+
+@pytest.mark.parametrize("flag", ["--lock-contention-from-landing", "--lock-contention-until-landing"])
+def test_lock_contention_window_requires_both_landings(world, tmp_path, flag):
+    assert exit_code(latency_argv(tmp_path, flag, str(tmp_path / "since.json"))) == 2
+
+
+def test_lock_contention_landing_bound_to_land_event(world, tmp_path):
+    import telemetry as telemetry_cli
+    on_time_session("s-ok", 0)
+    landings = []
+    for name, head, landed_s in (("from.json", "aaa", 500), ("until.json", "bbb", 1500)):
+        path = tmp_path / name
+        path.write_text(json.dumps({"head": head, "landed_at": at(landed_s)}), encoding="utf-8")
+        landings.append(str(path))
+    argv = latency_argv(tmp_path, "--lock-contention-from-landing", landings[0],
+                        "--lock-contention-until-landing", landings[1])
+    assert telemetry_cli.main(argv) == 2
+    landing_event(450, "aaa")
+    assert telemetry_cli.main(argv) == 2
+    landing_event(1450, "bbb")
+    assert telemetry_cli.main(argv) != 2
+
+
 def test_pre_fix_late_refuses_entry_outside_pre_outage_span(world):
     late_session("s-real", 5000)
     late_session("s-imp", 5000, provenance="imported")
@@ -1081,7 +1337,7 @@ def test_isolation_tests_write_no_live_engine_state(monkeypatch, tmp_path):
     nonce = f"canary-{uuid.uuid4().hex}"
     done = subprocess.run([sys.executable, str(CLI), "start", "--session", nonce, "--task", "t", "--goal", "g",
                            "--done-criterion", "d", "--criterion-type", "measurable"],
-                          env=isolated_home_env(tmp_path / "home"), capture_output=True, text=True, timeout=60)
+                          env=isolated_home_env(tmp_path / "home"), capture_output=True, text=True, timeout=CLI_WAIT_S)
     assert done.returncode == 0, done.stderr
     leaked = [p for p in live_root.rglob("*") if p.is_file() and nonce in p.read_text(errors="replace") + p.name]
     assert leaked == []
@@ -1094,7 +1350,7 @@ INTERRUPTED_SESSION = "s-int"
 
 
 def _open_writer_when_reader_waits(fifo: Path, proc) -> int:
-    deadline = time.monotonic() + 60
+    deadline = time.monotonic() + CLI_WAIT_S
     while time.monotonic() < deadline and proc.poll() is None:
         try:
             return os.open(fifo, os.O_WRONLY | os.O_NONBLOCK)
@@ -1103,11 +1359,8 @@ def _open_writer_when_reader_waits(fifo: Path, proc) -> int:
     raise AssertionError(f"the CLI never reached the sync point (rc={proc.poll()})")
 
 
-def interrupt_start_at(tmp_path, sync_env: str, signals_held: bool = False):
-    """Run `start` in a subprocess and deliver SIGTERM while it waits at the sync point `sync_env`.
-    The point is released only after the process ended, so the signal is the only way past it;
-    at a point inside a region that holds signals back, the signal cannot get the process past
-    it, so the point is released right after the signal is sent."""
+def interrupt_start_at(tmp_path, sync_env: str):
+    """Deliver SIGTERM at the named FIFO, then wake the CLI to process the pending signal."""
     from test_decision_log_isolation import CLI, isolated_home_env
     fifo = tmp_path / "sync.fifo"
     os.mkfifo(fifo)
@@ -1118,21 +1371,21 @@ def interrupt_start_at(tmp_path, sync_env: str, signals_held: bool = False):
          "--session", INTERRUPTED_SESSION, "--task", "t", "--goal", "g", "--done-criterion", "d",
          "--criterion-type", "measurable"],
         env=env, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
-    writer = _open_writer_when_reader_waits(fifo, proc)
     try:
-        proc.send_signal(signal.SIGTERM)
-        if signals_held:
-            os.close(writer)
-            writer = None
-        out, err = proc.communicate(timeout=60)
+        # Keep the CLI at this boundary until SIGTERM is queued. EOF lets its main
+        # thread return from read() even if another thread received the signal.
+        with os.fdopen(_open_writer_when_reader_waits(fifo, proc), "wb"):
+            proc.send_signal(signal.SIGTERM)
+        out, err = proc.communicate(timeout=CLI_WAIT_S)
     finally:
-        if writer is not None:
-            os.close(writer)
+        if proc.poll() is None:
+            proc.kill()
+            proc.wait()
     return proc.returncode, out, err
 
 
 def command_rows(session: str) -> list:
-    store.open_record().close()
+    open_test_record().close()
     spooled = [r["fields"] for r in spool_events(session) if r["kind"] == "command"]
     return spooled + [r["fields"] for r in events(session, kind="command")]
 
@@ -1153,7 +1406,7 @@ def test_interrupt_inside_finish_after_row_writes_no_second_row(tmp_path):
 
 
 def test_interrupt_between_row_append_and_its_flag_writes_no_second_row(tmp_path):
-    rc, _, err = interrupt_start_at(tmp_path, recorder.SYNC_BEFORE_FLAG_ENV, signals_held=True)
+    rc, _, err = interrupt_start_at(tmp_path, recorder.SYNC_BEFORE_FLAG_ENV)
     rows = command_rows(INTERRUPTED_SESSION)
     assert rc == 143, err
     assert [(r["command"], r["outcome"]) for r in rows] == [("start", "ok")], rows
@@ -1168,7 +1421,6 @@ def test_verb_leaving_through_system_exit_zero_after_save_writes_no_error_row(tm
         raise SystemExit(0)
 
     monkeypatch.setitem(cli.COMMANDS, "start", saves_then_exits)
-    monkeypatch.setattr(recorder, "maybe_sweep", lambda session: False)
     with pytest.raises(SystemExit) as stop:
         cli.main(["--state-root", str(tmp_path / "state"), "start", "--session", INTERRUPTED_SESSION,
                   "--task", "t", "--goal", "g", "--done-criterion", "d", "--criterion-type", "measurable"])
@@ -1196,6 +1448,9 @@ def test_interrupt_before_state_save_writes_no_row(tmp_path):
 def test_deferred_sync_retried_within_latency_bound(world, monkeypatch):
     clock = [0.0]
     monkeypatch.setattr(sync, "_sleep", lambda s: clock.__setitem__(0, clock[0] + s))
+    # The retry deadline reads _monotonic; it must run on the same fake clock as _sleep,
+    # or the budget never expires in the test and a shortened budget goes unseen.
+    monkeypatch.setattr(sync, "_monotonic", lambda: clock[0])
     real_replay = store.replay
 
     def locked_for_300_s(*args, **kwargs):

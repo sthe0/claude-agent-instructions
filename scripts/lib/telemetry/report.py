@@ -16,10 +16,12 @@ from __future__ import annotations
 import argparse
 import json
 import os
+import re
 import sys
+from datetime import datetime
 
 from lib import config_root, transcript_cost
-from lib.telemetry import importer, live, phases, store, sync, tables
+from lib.telemetry import emit, importer, live, phases, store, sync, tables
 
 DIAGNOSING = "DIAGNOSING"
 DIFFICULTY_EXITS = ("replan", "unblock", "reset")
@@ -273,6 +275,146 @@ def unresolved_source_keys(conn, registry=None) -> "tuple[dict, dict]":
     return live_keys, imported_keys
 
 
+CORE_LAYER = "core"
+FOREIGN_HOOK = "foreign_hook"
+TEST_RUN = "test_run"
+TEST_LEAK_PREFIX = "test_leak:"
+PRE_FIX_WRITER_TEST_RUN = "pre_fix_writer:test_run"
+# The manual scale measurement of 2026-11-08 wrote these rows into the live record under source
+# key "test", without the structural `test` field; they are a counted loss pinned to exactly
+# those rows (read from the live record), never a rule for the key.
+SCALE_MEASUREMENT_KEY = "test"
+SCALE_MEASUREMENT_LOSS = "scale_measurement:test"
+SCALE_MEASUREMENT_WINDOW = ("2026-11-01T00:00:00.000000+00:00", "2026-11-01T01:23:20.000000+00:00")
+SCALE_MEASUREMENT_ROWS = 5481
+# A judge runner of another task, run from a fork of this code older than the writer marker, wrote
+# these rows into the live record under source key "judge:method_statement". Like the scale
+# measurement, they are a counted loss pinned to exactly those rows, never a rule for the key.
+FOREIGN_JUDGE_KEY = "judge:method_statement"
+FOREIGN_JUDGE_LOSS = "foreign_judge_residual:judge:method_statement"
+FOREIGN_JUDGE_WINDOW = ("2026-12-08T07:58:10.864006+00:00", "2026-12-14T20:02:39.119172+00:00")
+FOREIGN_JUDGE_ROWS = 333
+
+
+def _foreign_hook_name(source_key: str, layer, mechanism) -> "str | None":
+    """The hook name of a row a non-Core layer's dispatcher wrote: its explicit layer is not
+    Core and its key is hook:<layer>:<name>."""
+    if not isinstance(layer, str) or not layer or layer == CORE_LAYER or not isinstance(mechanism, str):
+        return None
+    prefix = f"{layer}:"
+    if not mechanism.startswith(prefix) or source_key != f"hook:{mechanism}":
+        return None
+    return mechanism[len(prefix):]
+
+
+def _failure(cls: str, source_key: str, test_run: bool, epoch, marked: bool) -> dict:
+    return {"class": cls, "source_key": source_key, "test_run": test_run, "epoch": epoch,
+            "writer_attribute": marked}
+
+
+def _later(a, b):
+    return b if a is None or (b is not None and b > a) else a
+
+
+def _test_run_rows(conn, keys: set, bound, out: dict) -> None:
+    """A test run's rows of the unresolved `keys`: a row its fixed writer marked fails whatever its
+    time; an unmarked row before the bound is the named loss test_leak:<key>; one at or after it
+    was written by a process still running the pre-fix code."""
+    failing: dict = {}
+    for source_key, moment, marked in conn.execute(
+            "SELECT source_key, time, json_extract(fields, '$.writer_marker') IS NOT NULL FROM events "
+            "WHERE provenance = 'live' AND json_extract(fields, '$.test') = 1"):
+        if source_key not in keys:
+            continue
+        when = sync.parse_time(moment)
+        if marked or bound is None or when is None:
+            latest, marked_any = failing.get(source_key, (None, False))
+            failing[source_key] = (_later(latest, moment), marked_any or bool(marked))
+            continue
+        name = f"{TEST_LEAK_PREFIX}{source_key}" if when < bound else PRE_FIX_WRITER_TEST_RUN
+        slot = out["excused"].setdefault(name, {})
+        slot[source_key] = slot.get(source_key, 0) + 1
+    for source_key, (latest, marked_any) in sorted(failing.items()):
+        cls = "test_run_marked" if marked_any else "test_run_unbounded"
+        out["failures"].append(_failure(cls, source_key, True, latest, marked_any))
+
+
+def _scale_measurement_rows(group: dict, out: dict) -> None:
+    """The pinned loss holds only while every row lies in the measured window and no row is added."""
+    first, last = (sync.parse_time(t) for t in SCALE_MEASUREMENT_WINDOW)
+    earliest, latest = sync.parse_time(group["earliest"]), sync.parse_time(group["latest"])
+    if earliest is None or latest is None or earliest < first or latest > last:
+        out["failures"].append(_failure("outside_pinned_window", SCALE_MEASUREMENT_KEY, False, group["latest"], False))
+    elif group["count"] > SCALE_MEASUREMENT_ROWS:
+        out["failures"].append(_failure("above_pinned_count", SCALE_MEASUREMENT_KEY, False, group["latest"], False))
+    else:
+        out["excused"][SCALE_MEASUREMENT_LOSS] = group["count"]
+
+
+def _foreign_judge_rows(group: dict, out: dict) -> None:
+    """The pinned residual holds only while every row lies in its window, both edges inclusive,
+    and no row is added above the pinned count."""
+    window = tuple(sync.parse_time(t) for t in FOREIGN_JUDGE_WINDOW)
+    rows = tuple(sync.parse_time(group[key]) for key in ("earliest", "latest"))
+    if None in rows or rows[0] < window[0] or rows[1] > window[1]:
+        out["failures"].append(_failure("outside_pinned_window", FOREIGN_JUDGE_KEY, False, group["latest"], False))
+    elif group["count"] > FOREIGN_JUDGE_ROWS:
+        out["failures"].append(_failure("above_pinned_count", FOREIGN_JUDGE_KEY, False, group["latest"], False))
+    else:
+        out["excused"][FOREIGN_JUDGE_LOSS] = group["count"]
+
+
+def classify_unresolved(conn, unresolved: dict, bound=None) -> dict:
+    """The live rows of `unresolved` source keys, by class, in this order: a row its writer
+    flagged as a test run (the structural `test` field, never the key) is read by _test_run_rows;
+    a row of another layer's hook resolves as foreign_hook, named per layer; the pinned scale
+    measurement is its counted loss, and the pinned judge rows of another task's runner are
+    theirs; every other row fails as unresolved. One scan of the record groups the rows; the
+    test-run rows take a second."""
+    out = {"failures": [], "excused": {}, FOREIGN_HOOK: {}}
+    if not unresolved:
+        return out
+    keys = set(unresolved)
+    test_run_keys, plain, scale, foreign = set(), {}, None, None
+    for source_key, test, layer, mechanism, marked, count, earliest, latest in conn.execute(
+            "SELECT source_key, json_extract(fields, '$.test'), json_extract(fields, '$.layer'), "
+            "json_extract(fields, '$.mechanism'), json_extract(fields, '$.writer_marker') IS NOT NULL, "
+            "COUNT(*), MIN(time), MAX(time) FROM events WHERE provenance = 'live' GROUP BY 1, 2, 3, 4, 5"):
+        if source_key not in keys:
+            continue
+        if test == 1:
+            test_run_keys.add(source_key)
+            continue
+        name = _foreign_hook_name(source_key, layer, mechanism)
+        if name is not None:
+            names = out[FOREIGN_HOOK].setdefault(layer, {})
+            names[name] = names.get(name, 0) + count
+            continue
+        if source_key == SCALE_MEASUREMENT_KEY and test is None and layer is None:
+            scale = scale or {"count": 0, "earliest": None, "latest": None}
+            scale["count"] += count
+            scale["earliest"] = earliest if scale["earliest"] is None else min(scale["earliest"], earliest)
+            scale["latest"] = _later(scale["latest"], latest)
+            continue
+        if source_key == FOREIGN_JUDGE_KEY and test is None and layer is None:
+            foreign = foreign or {"count": 0, "earliest": None, "latest": None}
+            foreign["count"] += count
+            foreign["earliest"] = earliest if foreign["earliest"] is None else min(foreign["earliest"], earliest)
+            foreign["latest"] = _later(foreign["latest"], latest)
+            continue
+        latest_so_far, marked_any = plain.get(source_key, (None, False))
+        plain[source_key] = (_later(latest_so_far, latest), marked_any or bool(marked))
+    if test_run_keys:
+        _test_run_rows(conn, test_run_keys, bound, out)
+    for source_key, (latest, marked_any) in sorted(plain.items()):
+        out["failures"].append(_failure("unresolved", source_key, False, latest, marked_any))
+    if scale is not None:
+        _scale_measurement_rows(scale, out)
+    if foreign is not None:
+        _foreign_judge_rows(foreign, out)
+    return out
+
+
 def _row(group: list, all_tasks: int) -> dict:
     totals = {"tasks": len(group), "replans": 0, "review_rounds": 0, "effort_fires": 0,
               "verify_red": 0, "verify_green": 0, "flakes": 0, "minutes": 0.0, "spend_usd": 0.0,
@@ -412,22 +554,6 @@ def self_cost_failures(cost: dict, min_land_attempts: int, min_landing_intervals
 EVENT_MATCH_SLACK_S = 2.0
 
 
-def _read_jsonl(path) -> list:
-    try:
-        text = path.read_text(encoding="utf-8")
-    except OSError:
-        return []
-    rows = []
-    for raw in text.splitlines():
-        try:
-            row = json.loads(raw)
-        except ValueError:
-            continue
-        if isinstance(row, dict):
-            rows.append(row)
-    return rows
-
-
 def agentctl_command_keys() -> frozenset:
     """The act key of every agentctl verb, read from the CLI's own parser."""
     from agentctl import cli
@@ -435,10 +561,35 @@ def agentctl_command_keys() -> frozenset:
     return frozenset(live.act_key(verb) for verb in subparsers.choices)
 
 
+def _covering_windows(conn, session: str, covering_keys: "frozenset | None" = None) -> list:
+    """The (key, start, end) ms windows of the session's live command rows: every live row whose
+    normalized source key names an agentctl verb (agentctl_command_keys() by default, a drive row
+    among them) spans the whole command that wrote it, its time ending the window and its
+    duration_s, read with the pool's convention (0.0 when absent or non-numeric), opening it."""
+    if conn is None:
+        return []
+    covering_keys = agentctl_command_keys() if covering_keys is None else covering_keys
+    windows = []
+    for source_key, moment, raw in conn.execute(
+            "SELECT source_key, time, fields FROM events WHERE session_id = ? AND provenance = 'live'", (session,)):
+        if live.normalized_source_key(source_key) not in covering_keys:
+            continue
+        end = phases._ms(moment)
+        duration = _fields(raw).get("duration_s")
+        if end is None:
+            continue
+        windows.append((live.normalized_source_key(source_key),
+                        end - (duration if isinstance(duration, (int, float)) else 0.0) * 1000.0, end))
+    return windows
+
+
 def _engine_acts(task_sessions: list, command_keys: "frozenset | None" = None) -> list:
     """(session, act, ms) of every engine-history command and gate evaluation of the sessions. A
     history entry is a command act when its event names an agentctl verb; the entries a verb logs
-    about its own steps (an attempt, a verdict, a carried review) are not separate acts."""
+    about its own steps (an attempt, a verdict, a carried review) are not separate acts. Every
+    history command act is returned — an act another command's live row already performed (a step
+    a containing command absorbed) is told from a real missing act by check_events' covered
+    classification, not dropped here. The gate evaluations are always acts."""
     command_keys = agentctl_command_keys() if command_keys is None else command_keys
     acts = []
     for session in task_sessions:
@@ -450,8 +601,9 @@ def _engine_acts(task_sessions: list, command_keys: "frozenset | None" = None) -
         for entry in history if isinstance(history, list) else ():
             if isinstance(entry, dict) and entry.get("event") and live.act_key(entry["event"]) in command_keys:
                 acts.append((session, live.act_key(entry["event"]), phases._ms(entry.get("ts"))))
-    for row in _read_jsonl(config_root.agentctl_gate_log()):
-        if row.get("session") in task_sessions and row.get("gate"):
+    from . import gate_index
+    for row in gate_index.rows(config_root.agentctl_gate_log(), set(task_sessions)):
+        if row.get("gate"):
             acts.append((row["session"], f"gate:{row['gate']}", phases._ms(row.get("ts"))))
     return acts
 
@@ -506,8 +658,10 @@ def check_events(conn, task_id: str, window: "dict | None" = None, command_keys:
     it is a loss named under lost_before_emitter; an unmatched act that one entry of
     `known_losses` (read_known_losses) names by session, act key and a ts within the match slack is
     the counted loss known_loss:<cause>, each entry excusing one act, and an entry naming no act of
-    the task is refused; any other unmatched act fails, every later act of a session with no live
-    event among them."""
+    the task is refused; an unmatched command act (never a gate act) whose ts falls inside the
+    window of a live command row of another verb (_covering_windows) is a step that containing
+    command already performed — reported under covered, consuming no row and failing nothing; any
+    other unmatched act fails, every later act of a session with no live event among them."""
     keys = [_task_key(r) for r in conn.execute("SELECT origin, task_id, epoch FROM tasks WHERE task_id = ?", (task_id,))]
     task_sessions = sorted({s for key in keys for s in task_session_ids(conn, key)})
     pool: dict = {}
@@ -523,7 +677,9 @@ def check_events(conn, task_id: str, window: "dict | None" = None, command_keys:
                 (ms, (duration if isinstance(duration, (int, float)) else 0.0) * 1000.0))
     bounds = (phases._ms(window.get("from")), phases._ms(window.get("to"))) if window else None
     slack = EVENT_MATCH_SLACK_S * 1000.0
-    missing, excused, lost, before_emitter, known, matched = [], [], [], [], [], 0
+    verb_keys = agentctl_command_keys() if command_keys is None else command_keys
+    covering = {session: _covering_windows(conn, session) for session in task_sessions}
+    missing, excused, lost, before_emitter, known, covered, matched = [], [], [], [], [], [], 0
     acts = [(session, live.normalized_source_key(source_key), ms) for session, source_key, ms
             in sorted(_engine_acts(task_sessions, command_keys), key=lambda a: a[2] or 0)]
     unused = list(known_losses or ())
@@ -549,10 +705,14 @@ def check_events(conn, task_id: str, window: "dict | None" = None, command_keys:
         elif (loss := _known_loss_for(unused, session, source_key, ms)) is not None:
             unused.remove(loss)
             known.append({**act, "loss": "known_loss:" + loss["cause"]})
+        elif ms is not None and source_key in verb_keys and any(
+                window_key != source_key and window_start <= ms <= window_end
+                for window_key, window_start, window_end in covering.get(session, ())):
+            covered.append(act)
         else:
             missing.append(act)
     return {"ok": not missing and bool(keys), "task_id": task_id, "sessions": task_sessions, "matched": matched,
-            "missing": missing, "excused": excused, "lost_before_first_live": len(lost),
+            "missing": missing, "covered": covered, "excused": excused, "lost_before_first_live": len(lost),
             "lost_before_emitter": before_emitter, "known_losses": known}
 
 
@@ -584,13 +744,20 @@ def _reserved_spool_sessions(conn) -> "tuple[int, set]":
 
 
 SYNC_OUTAGE = "sync_outage"
+SYNC_LOCK_CONTENTION = "sync_lock_contention"
+SYNC_LOCK_CONTENTION_NOTE = (
+    "late sessions whose first trigger fell while the sync held the store's write lock through "
+    "materialize; the cause is attributed to the window as a whole, not proven per session")
+DEFERRED_JUDGED_AFTER_S = sync.RETRY_CEILING_S + 600.0
 PRE_FIX_LATE = "pre_fix_late"
 IMPORT_ONLY = "import_only"
 PRE_FIX_CAUSE_PREFIX = "pre_fix_cause_"
+PRE_FIX_CAUSE_SYNC_COMMIT_WAITS = "pre_fix_cause_sync_commit_waits_foreign_retries"
 PRE_EMITTER = "pre_emitter"
 IMPORT_SESSION_PREFIX = "import:"
 LANDED_SOURCE_KEY = "land:landed"
 LANDED_AT_MAX_LAG_S = 600.0
+_FRACTIONAL_SECOND = re.compile(r":\d\d[.,]\d")
 # The rows the record writes about itself (the sync, the report, the importer, a pre-commit run, a
 # landing); a session holding nothing else did no work of its own.
 RECORD_OWN_SOURCE_KEYS = (*SELF_COST_ENTRIES, importer.SELF_SOURCE_KEY, "precommit")
@@ -605,10 +772,19 @@ class LatencyInputError(ValueError):
 def outage_end_from_landing(conn, landing: dict):
     """The `landed_at` of a landing record, bound to the record's land:landed event whose tip or
     pushed head is the record's head (the earliest when several are): it may not precede that event
-    nor follow it by more than LANDED_AT_MAX_LAG_S. Only landing rows are read."""
-    head, claimed = landing.get("head"), sync.parse_time(landing.get("landed_at"))
-    if not head or claimed is None:
+    nor follow it by more than LANDED_AT_MAX_LAG_S. A landed_at written without a fractional second
+    is compared with the event's time truncated to the second, one with a fraction exactly; a naive
+    or malformed landed_at is refused. Only landing rows are read."""
+    head, text = landing.get("head"), landing.get("landed_at")
+    if not head or not isinstance(text, str) or not text:
         raise LatencyInputError("the landing record needs head and landed_at")
+    try:
+        claimed = datetime.fromisoformat(text)
+    except ValueError as err:
+        raise LatencyInputError(f"landed_at {text!r} is not an ISO time") from err
+    if claimed.tzinfo is None:
+        raise LatencyInputError(f"landed_at {text!r} carries no UTC offset")
+    whole_seconds = not _FRACTIONAL_SECOND.search(text)
     events = []
     for moment, raw in conn.execute("SELECT time, fields FROM events WHERE kind = 'landing' AND source_key = ?",
                                     (LANDED_SOURCE_KEY,)):
@@ -618,6 +794,8 @@ def outage_end_from_landing(conn, landing: dict):
     if not events:
         raise LatencyInputError(f"no {LANDED_SOURCE_KEY} event of head {head} in the record")
     landed_event = min(events)
+    if whole_seconds:
+        landed_event = landed_event.replace(microsecond=0)
     if claimed < landed_event or (claimed - landed_event).total_seconds() > LANDED_AT_MAX_LAG_S:
         raise LatencyInputError(f"landed_at {claimed.isoformat()} is not within {LANDED_AT_MAX_LAG_S:.0f} s "
                                 f"after the {LANDED_SOURCE_KEY} event at {landed_event.isoformat()}")
@@ -680,8 +858,27 @@ def _earliest_time(conn, session: str):
     return min(sync.known_times(texts), default=None)
 
 
-def _pre_fix_causes(conn, entries, rows: dict, landed, span_end) -> dict:
-    """{session: status} of the pre-fix-late entries, each checked against the record."""
+def _second_window_refusal(cause: str, row: dict, window: tuple, now) -> "str | None":
+    """Why an entry whose T1 lies in the second pre-fix window ([from, until), open to `now` without
+    an until) is refused, or None: that window serves only the cause the PR 7 sync fix removes, and
+    the session's first commit must have come, before PR 7 landed when its landing is given."""
+    start, until = window
+    if not start <= row["T1"] < (until or now):
+        return f"T1 {row['T1'].isoformat()} is outside the second window"
+    if cause != PRE_FIX_CAUSE_SYNC_COMMIT_WAITS:
+        return f"cause {cause} is not {PRE_FIX_CAUSE_SYNC_COMMIT_WAITS}, the only one the second window serves"
+    commit = row["A"]
+    if commit is None or commit < row["T1"]:
+        return "no sync.commit at or after its T1"
+    if until is not None and commit >= until:
+        return f"first sync.commit {commit.isoformat()} is not before {until.isoformat()}"
+    return None
+
+
+def _pre_fix_causes(conn, entries, rows: dict, landed, span_end, second_window: "tuple | None" = None,
+                    now=None) -> dict:
+    """{session: status} of the pre-fix-late entries, each checked against the record. An entry is
+    valid when its T1 lies in [landed, span_end), or in `second_window` under that window's rules."""
     statuses = {}
     for entry in entries:
         entry = entry if isinstance(entry, dict) else {}
@@ -697,22 +894,36 @@ def _pre_fix_causes(conn, entries, rows: dict, landed, span_end) -> dict:
         if row is None or row["status"] != "late":
             raise LatencyInputError(f"{session}: not late by the rule")
         if not landed <= row["T1"] < span_end:
-            raise LatencyInputError(f"{session}: T1 {row['T1'].isoformat()} is outside [{landed.isoformat()}, "
-                                    f"{span_end.isoformat()})")
+            if second_window is None:
+                raise LatencyInputError(f"{session}: T1 {row['T1'].isoformat()} is outside [{landed.isoformat()}, "
+                                        f"{span_end.isoformat()})")
+            refusal = _second_window_refusal(cause, row, second_window, now)
+            if refusal:
+                raise LatencyInputError(f"{session}: {refusal} (first window [{landed.isoformat()}, "
+                                        f"{span_end.isoformat()}))")
         statuses[session] = f"{IMPORT_ONLY if import_only else PRE_FIX_LATE}:{cause}"
     return statuses
 
 
 def check_latency(conn, max_seconds: float, landed_at: str, now, outage: "tuple | None" = None,
-                  pre_fix_entries: "list | None" = None) -> dict:
+                  pre_fix_entries: "list | None" = None, pre_fix_second_window: "tuple | None" = None,
+                  lock_contention: "tuple | None" = None, judged_floor: "tuple | None" = None) -> dict:
     """Each session of the population that ended after `landed_at`, by the latency rule over
     sync.latency_marks: on_time, late, waiting (no trigger yet), in_flight (a trigger younger than
     the bound, no commit) or sync_deferred (its rows wait in the reserved spool). A late session is
     instead a counted named loss: sync_outage when its T1 is in `outage` ([from, until)), the
     status its pre-fix-late entry names (pre_fix_late:<cause>, or import_only:<cause> for an
     import-only session), or import_only:pre_emitter for an import-only session whose earliest
-    timed row precedes `landed_at`. The check fails on a late session and when no session of the
-    population has appeared; it raises LatencyInputError on an entry it refuses."""
+    timed row precedes `landed_at`. A pre-fix-late entry's T1 lies in [landed_at, outage start), or
+    in `pre_fix_second_window` ((from, until or None)) for the one cause that window serves. The
+    check fails on a late session and when no session of the population has appeared; it raises
+    LatencyInputError on an entry it refuses.
+
+    `lock_contention` ((from, until)): a late session whose T1 lies in [from, until) is the counted
+    loss sync_lock_contention; a sync_deferred session whose T1 is at or after `until` is late once
+    `now` is more than DEFERRED_JUDGED_AFTER_S past its T1 (the retry of a deferred spool gives up
+    RETRY_CEILING_S after its trigger). `judged_floor` ((since, n)): the check also fails when fewer
+    than n sessions with T1 at or after `since` were judged on_time or late."""
     landed = sync.parse_time(landed_at)
     pending, spooled = _reserved_spool_sessions(conn)
     deferred_rows = {r[0] for r in conn.execute(
@@ -739,9 +950,16 @@ def check_latency(conn, max_seconds: float, landed_at: str, now, outage: "tuple 
             status = "late"
         if status == "late" and outage and outage[0] <= first < outage[1]:
             status = SYNC_OUTAGE
+        if lock_contention and first is not None:
+            if status == "late" and lock_contention[0] <= first < lock_contention[1]:
+                status = SYNC_LOCK_CONTENTION
+            elif (status == "sync_deferred" and first >= lock_contention[1]
+                  and (now - first).total_seconds() > DEFERRED_JUDGED_AFTER_S):
+                status = "late"
         rows.append({"session": session, "E": end, "T1": first, "A": commit, "latency_s": seconds, "status": status})
     by_session = {r["session"]: r for r in rows}
-    named = _pre_fix_causes(conn, pre_fix_entries or (), by_session, landed, outage[0] if outage else now)
+    named = _pre_fix_causes(conn, pre_fix_entries or (), by_session, landed, outage[0] if outage else now,
+                            pre_fix_second_window, now)
     for row in rows:
         if row["session"] in named:
             row["status"] = named[row["session"]]
@@ -754,34 +972,52 @@ def check_latency(conn, max_seconds: float, landed_at: str, now, outage: "tuple 
     by_status = {s: 0 for s in ("on_time", "late", "waiting", "in_flight", "sync_deferred")}
     for row in rows:
         by_status[row["status"]] = by_status.get(row["status"], 0) + 1
-    losses = {s: n for s, n in by_status.items() if s == SYNC_OUTAGE or ":" in s}
-    return {"ok": ok, "max_seconds": max_seconds, "landed_at": landed_at, "late": late, "by_status": by_status,
-            "losses": losses, "excluded": excluded, "excluded_count": len(excluded),
-            sync.NO_TIME_ROWS: skipped[sync.NO_TIME_ROWS], "sessions": rows}
+    losses = {s: n for s, n in by_status.items() if s in (SYNC_OUTAGE, SYNC_LOCK_CONTENTION) or ":" in s}
+    result = {"ok": ok, "max_seconds": max_seconds, "landed_at": landed_at, "late": late, "by_status": by_status,
+              "losses": losses, "excluded": excluded, "excluded_count": len(excluded),
+              sync.NO_TIME_ROWS: skipped[sync.NO_TIME_ROWS], "sessions": rows}
+    if SYNC_LOCK_CONTENTION in losses:
+        result["loss_notes"] = {SYNC_LOCK_CONTENTION: SYNC_LOCK_CONTENTION_NOTE}
+    if judged_floor is not None:
+        since, floor = judged_floor
+        count = sum(1 for r in rows if r["status"] in ("on_time", "late") and r["T1"] is not None and r["T1"] >= since)
+        result["judged_after_landing"] = {"since": since.isoformat(), "count": count, "min": floor}
+        result["ok"] = result["ok"] and count >= floor
+    return result
 
 
 # --- the report's own usage event and the CLI -----------------------------------------------
 
 def task_opener_session(conn, task_id: str) -> "str | None":
-    """The session that opened the latest epoch of `task_id`: the task's engine root."""
+    """The session that opened the latest epoch of `task_id`: the task's engine root; when that
+    epoch's opening event is not in the record, the task session with the latest event."""
     row = conn.execute(
         "SELECT e.session_id FROM tasks t JOIN events e ON e.event_id = t.epoch WHERE t.task_id = ? "
         "ORDER BY t.opened_at DESC LIMIT 1", (task_id,)).fetchone()
-    return row[0] if row else None
+    if row:
+        return row[0]
+    keys = [_task_key(r) for r in conn.execute(
+        "SELECT origin, task_id, epoch FROM tasks WHERE task_id = ? ORDER BY opened_at DESC LIMIT 1", (task_id,))]
+    latest = None
+    for session in (task_session_ids(conn, keys[0]) if keys else ()):
+        last = conn.execute("SELECT MAX(time) FROM events WHERE session_id = ?", (session,)).fetchone()[0] or ""
+        if latest is None or last > latest[0]:
+            latest = (last, session)
+    return latest[1] if latest else None
 
 
 def usage_session(conn=None, task_id: "str | None" = None) -> str:
-    """The session a report run is charged to: the harness session, else the engine root of the
-    task the run reports on, else the report's own pseudo-session."""
+    """The session a report run is charged to: the engine root of the task the run reports on,
+    else the harness session, else the report's own pseudo-session."""
     env_session = os.environ.get("CLAUDE_CODE_SESSION_ID")
-    if env_session:
-        return env_session
     if conn is not None and task_id:
         try:
-            return task_opener_session(conn, task_id) or REPORT_SOURCE
+            opener = task_opener_session(conn, task_id)
         except Exception:
-            return REPORT_SOURCE
-    return REPORT_SOURCE
+            opener = None
+        if opener:
+            return opener
+    return env_session or REPORT_SOURCE
 
 
 def emit_usage(view: str, conn=None, task_id: "str | None" = None) -> None:
@@ -811,7 +1047,8 @@ def _print(payload: dict, fmt: str) -> None:
                   f"red_rate={row['verify_red_rate']} flakes={row['flakes']} minutes={row['minutes']:.1f} "
                   f"spend=${row['spend_usd']:.2f}")
     for name in ("losses", "unattributed_contours", "unresolved_source_keys",
-                 "imported_unresolved_source_keys", "synthetic_tasks_counted", sync.NO_TIME_ROWS, "self_cost"):
+                 "imported_unresolved_source_keys", "synthetic_tasks_counted", sync.NO_TIME_ROWS, "self_cost",
+                 "failures", "excused", FOREIGN_HOOK, "self_cost_failures"):
         if name in payload:
             print(f"{name}: {json.dumps(payload[name], sort_keys=True, default=str)}")
 
@@ -825,9 +1062,20 @@ def main(argv=None) -> int:
     parser.add_argument("--check-self-cost", action="store_true", help="with --task: exit 1 on a missing self cost")
     parser.add_argument("--min-land-attempts", type=int, default=1)
     parser.add_argument("--min-landing-intervals", type=int, default=1)
+    parser.add_argument("--test-leak-until-landing", metavar="F",
+                        help="with --check: landing record bounding the fix of the test-run leak")
+    parser.add_argument("--json", action="store_true", help="same as --format json")
     args = parser.parse_args(argv)
     if args.check_self_cost and not args.task:
         parser.error("--check-self-cost needs --task")
+    try:
+        landing = None
+        if args.test_leak_until_landing:
+            with open(args.test_leak_until_landing, encoding="utf-8") as handle:
+                landing = json.load(handle)
+    except (OSError, ValueError) as err:
+        print(f"core-version: {err}", file=sys.stderr)
+        return 2
     conn = store.open_readonly()
     if conn is None:
         emit_usage("core-version")
@@ -835,18 +1083,24 @@ def main(argv=None) -> int:
         return 2
     try:
         emit_usage("core-version", conn, args.task)
+        bound = outage_end_from_landing(conn, landing) if landing is not None else None
         payload = core_version(conn, args.include_synthetic)
         payload[sync.NO_TIME_ROWS] = unstamped_row_count(conn)
+        if args.check:
+            payload.update(classify_unresolved(conn, payload["unresolved_source_keys"], bound))
         if args.task:
             payload["self_cost"] = self_cost(conn, args.task)
+    except (ValueError, TypeError, KeyError, AttributeError) as err:
+        print(f"core-version: {err}", file=sys.stderr)
+        return 2
     finally:
         conn.close()
     status = 0
-    if args.check and payload["unresolved_source_keys"]:
+    if args.check and payload["failures"]:
         status = 1
     if args.check_self_cost:
         payload["self_cost_failures"] = self_cost_failures(
             payload["self_cost"], args.min_land_attempts, args.min_landing_intervals)
         status = 1 if payload["self_cost_failures"] else status
-    _print(payload, args.format)
+    _print(payload, "json" if args.json else args.format)
     return status

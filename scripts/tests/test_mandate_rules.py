@@ -249,7 +249,9 @@ def test_spend_counts_an_unreadable_timestamp_in_both_windows():
 
 def test_spend_ignores_refused_rows_and_non_numeric_cost():
     rows = [row(5.0, 1, event="refused"), row("5", 1), row(True, 1), row(None, 1)]
+    rows.extend(row(value, 1) for value in (float("nan"), float("inf"), -1, 10**400))
     assert m.compute_spend(rows, [], MANDATE_DIR, NOW) == m.SpendWindows(0.0, 0.0)
+    assert m.item_cost_rows(rows, MANDATE_DIR) == (0.0, 0)
 
 
 # --- issues ---------------------------------------------------------------------------
@@ -1213,7 +1215,9 @@ def test_the_rendered_item_norm_passes_the_engine_load_plan_and_submission_grade
     path = tmp_path / "plan.toml"
     path.write_text(item_norm(body="y" * 10_000), encoding="utf-8")
     doc = plan.load_plan(path, strict=True)
-    assert submission.submission_violations(doc, session_weight_class="substantive") == []
+    assert submission.submission_violations(
+        doc, session_weight_class="substantive", conditions_securing_required=True,
+    ) == []
 
 
 def test_the_item_norm_stage_knowledge_names_the_issue_title_and_body():

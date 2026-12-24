@@ -957,7 +957,7 @@ def record_method_review(state, store_, doc, *, verdict: str, reviewer: str, pla
         if raw and approval_digest(SubPlanRecord.from_dict(raw)) == bound:
             raw.setdefault("reviews", []).append(review)
             return True
-    for child in linked_children(state, store_):
+    for child in open_children(state, store_):
         raw = child.sub_plan_records.get(record_key(stage))
         if ((child.parent_link or {}).get("stage_index") == stage and raw
                 and approval_digest(SubPlanRecord.from_dict(raw)) == bound):
@@ -972,8 +972,27 @@ def linked_children(state, store_) -> list:
     sessions, so a caller that reads several stages takes this once and passes it to `read`."""
     if store_ is None:
         return []
-    from .cli_common import _linked_children
-    return _linked_children(store_, state.session_id)
+    from . import store as state_store
+    return state_store.linked_children(store_, state.session_id)
+
+
+def is_closed(child) -> bool:
+    """Whether `close-child` closed `child`: a sibling delivered its stage, and no command writes
+    into its record any more."""
+    from .state import Node
+    return child.node == Node.CLOSED.value
+
+
+def open_children(state, store_) -> list:
+    """The linked children a command may still write into."""
+    return [child for child in linked_children(state, store_) if not is_closed(child)]
+
+
+def handed_order(child) -> tuple:
+    """The sort key under which the greatest of the children linked at one stage is the one to
+    read: a closed child comes before every open one, then the handoff record's creation time
+    decides and the session id breaks a tie."""
+    return (not is_closed(child), (child.parent_link or {}).get("created_at") or "", child.session_id)
 
 
 def read(state, stage_index: int, store_=None, children=None) -> SubPlanRecord | None:
@@ -984,20 +1003,19 @@ def read(state, stage_index: int, store_=None, children=None) -> SubPlanRecord |
     deeper session holds under the same stage number describes that session's plan, not this
     one. `children` are the linked sessions when the caller already has them. A stage planned
     by more than one linked child (a second planning dispatch, a work dispatch after a planning
-    one) is read from the child that was handed the stage last: the handoff record's creation
-    time decides, the session id breaks a tie, so every verb reads the same record."""
+    one) is read from the child that was handed the stage last (`handed_order`), so every verb
+    reads the same record; a closed child is read only when no open one holds a record."""
     raw = state.sub_plan_records.get(record_key(stage_index, len(state.plan_stack)))
     if raw:
         return SubPlanRecord.from_dict(raw)
     if children is None:
         children = linked_children(state, store_)
-    found = [((child.parent_link.get("created_at") or "", child.session_id), child)
-             for child in children
+    found = [child for child in children
              if (child.parent_link or {}).get("stage_index") == stage_index
              and child.sub_plan_records.get(record_key(stage_index))]
     if not found:
         return None
-    holder = max(found, key=lambda item: item[0])[1]
+    holder = max(found, key=handed_order)
     record = SubPlanRecord.from_dict(holder.sub_plan_records[record_key(stage_index)])
     record.reconstruction = stored_reconstruction(holder, stage_index)
     record.parent_confirmation = confirmation_in(approval_entry(state, stage_index))
@@ -1042,12 +1060,12 @@ def mirror_into_record(state, stage_index: int, store_, *, minutes, usd, basis: 
     if state.sub_plan_records.get(key):
         update(state.sub_plan_records[key])
         return
-    found = [child for child in linked_children(state, store_)
+    found = [child for child in open_children(state, store_)
              if (child.parent_link or {}).get("stage_index") == stage_index
              and child.sub_plan_records.get(record_key(stage_index))]
     if not found:
         return
-    child = max(found, key=lambda c: ((c.parent_link or {}).get("created_at") or "", c.session_id))
+    child = max(found, key=handed_order)
     update(child.sub_plan_records[record_key(stage_index)])
     store_.save(child)
 

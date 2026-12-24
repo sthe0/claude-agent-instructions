@@ -150,6 +150,26 @@ def test_agreement_record_names_customer_side_and_checks(ostore, tmp_path):
         "active_minutes": 12, "usd": 4.5, "derivation": "one reviewed plan of a few stages"}
 
 
+@pytest.mark.parametrize("correction, decisions, recorded_already", [
+    ("cut by the build host", ["B1=keep"], True),
+    ("", ["B1=keep"], True),
+    ("cut by hand", ["B1=keep"], False),
+    ("", ["B1=drop"], False),
+])
+def test_a_repeat_on_the_same_answer_never_passes_off_other_decisions_as_recorded(
+        ostore, tmp_path, correction, decisions, recorded_already):
+    _agree_two_sided(ostore, tmp_path, correction="cut by the build host",
+                     decisions=["B1=keep"], sides=SIDES + BESIDE)
+    before = ostore.load(SESSION).to_dict()
+
+    d = cli_order.cmd_order_agree(
+        ns(session=SESSION, note="", correction=correction, binding_decision=decisions), store=ostore)
+
+    assert d.ok is recorded_already, d.detail
+    assert "already recorded" in d.detail
+    assert ostore.load(SESSION).to_dict() == before
+
+
 def test_agreement_needs_a_decision_on_every_binding_condition(ostore, tmp_path):
     path = _presented(ostore, tmp_path, sides=SIDES + BESIDE)
     assert _user_answers(_marker_of(path)) == 1

@@ -10,9 +10,10 @@ Usage:
     claude-recover.py snapshot [--force]       take a snapshot (writes only if it changed)
     claude-recover.py status [--check-fresh N] summary; with --check-fresh, exit 0 only if the
                                                last-ok stamp is <= N seconds old and the last
-                                               snapshot's sessionId set equals the live one
+                                               snapshot's session ids and launchers match the live ones
     claude-recover.py select [--any-boot]      print the snapshot a restore would use
     claude-recover.py [restore] [--dry-run] …  rebuild the pre-crash state (the default command)
+    claude-recover.py restore --mounts-only    mount the registered mounts again; reads no snapshot
 
 State: $CLAUDE_RECOVER_STATE_DIR (default ~/.local/state/claude-recover):
     snapshots/<boot_id>/<UTC ts>.json   one directory per boot, 50 newest kept per boot,
@@ -28,11 +29,16 @@ State: $CLAUDE_RECOVER_STATE_DIR (default ~/.local/state/claude-recover):
 Restore runs one plan, built by build_plan() from the chosen snapshot, the live state and the
 disk level, through five phases in order: disk-pre, mounts, compose, disk-post, sessions. The
 first four call the machine-local hooks ~/.config/claude/recover.d/<NN>-*.sh; the last opens one
-tmux window per session with `claude --resume`. A dry run prints the plan and calls the hooks
+tmux window per session with the registered launcher or `claude --resume`. A dry run prints the plan and calls the hooks
 with RECOVER_DRY_RUN=1; nothing of Core's own is executed. Restore never starts a tmux server
 and never touches the unit that owns it. That is a property of the plan builder, which emits
-only `new-window -d` commands for the sessions phase (see session_command()); tmux_run itself
-runs whatever argv it is given.
+only `new-window -d` commands for the sessions phase (see session_command()), each followed by
+a window naming command (see pin_window_name()); tmux_run itself runs
+whatever argv it is given.
+
+`restore --mounts-only` needs no snapshot: when the mounts have fallen without a reboot it runs
+the mounts phase alone, on the mounts registered in the arc registry (read_arc_registry). It
+opens no session and plans no disk cleanup.
 
 Hook contract: env RECOVER_PHASE (disk-pre|mounts|compose|disk-post), RECOVER_DRY_RUN (0|1),
 RECOVER_PLAN (JSON of the plan; the mounts hook mounts exactly the entries with
@@ -43,7 +49,7 @@ do, anything else = the phase failed. After the mounts phase every target is re-
 Test seams (all optional): TMUX_BIN, DF_BIN, MOUNTPOINT_BIN, PROC_ROOT,
 CLAUDE_RECOVER_STATE_DIR, CLAUDE_RECOVER_CONFIG_DIRS (os.pathsep-separated),
 CLAUDE_RECOVER_NOW (epoch seconds), CLAUDE_RECOVER_BOOT_ID, CLAUDE_RECOVER_HOOKS_DIR,
-CLAUDE_RECOVER_ESSENTIAL_FILE, CLAUDE_RECOVER_TMUX_SESSION, CLAUDE_RECOVER_MODE,
+CLAUDE_RECOVER_ARC_REGISTRY, CLAUDE_RECOVER_TMUX_SESSION, CLAUDE_RECOVER_MODE,
 CLAUDE_RECOVER_CLAUDE_BIN, CLAUDE_RECOVER_CONTINUE_PROMPT,
 CLAUDE_RECOVER_{DEADLINE_S,TMUX_WAIT_S,SESSION_PAUSE_S,RETRY_PAUSE_S,MIN_MEM_GIB,
 LOG_MAX_BYTES}, HOME.
@@ -65,10 +71,13 @@ import shutil
 import subprocess
 import sys
 import tempfile
+import threading
 import time
 from collections import Counter
+from collections.abc import Callable
 from datetime import datetime, timezone
 from pathlib import Path
+from typing import IO
 
 SNAPSHOT_VERSION = 1
 KEEP_PER_BOOT = 50
@@ -245,8 +254,8 @@ def read_argv(pid: int) -> list[str]:
     return [a.decode(errors="replace") for a in raw.split(b"\0") if a]
 
 
-def read_ppid(pid: int) -> int | None:
-    """Parent pid of a live process, or None when the process is gone."""
+def read_ppid(pid: int, proc_start: str | int | None = None) -> int | None:
+    """Parent pid, rejecting stale registry entries when the pid has been reused."""
     try:
         stat = (proc_root() / str(pid) / "stat").read_text()
     except OSError:
@@ -254,6 +263,9 @@ def read_ppid(pid: int) -> int | None:
     # comm may contain spaces and parentheses; the fields after the last ')' are fixed.
     fields = stat.rsplit(")", 1)[-1].split()
     try:
+        # /proc/PID/stat field 22, counted from field 3 (state).
+        if proc_start is not None and str(proc_start) != fields[19]:
+            return None
         return int(fields[1])
     except (IndexError, ValueError):
         return None
@@ -282,6 +294,8 @@ def strip_prompt(argv: list[str]) -> list[str]:
         if i == 0:
             kept.append(Path(arg).name)
             continue
+        if arg == "--":
+            break
         if skip_value_of is not None and not arg.startswith("-"):
             if skip_value_of == "keep" or (skip_value_of == "keep-many" and _looks_like_path(arg)):
                 kept.append(arg)
@@ -328,42 +342,118 @@ def load_session_files() -> list[dict]:
     return records
 
 
-def _top_key(item: tuple[dict, dict]) -> tuple[int, int]:
-    rec, pane = item
-    return (0 if rec["pid"] == pane["pane_pid"] else 1, rec["pid"])
+def _pane_chain(rec: dict, roots: dict[int, dict]) -> list[int]:
+    """Link the live process to an actual pane through shell and launcher parents."""
+    pid = rec["pid"]
+    chain = []
+    for _ in range(10):
+        if pid <= 1 or pid in chain:
+            break
+        parent = read_ppid(pid, None if chain else rec.get("procStart"))
+        if parent is None:
+            break
+        chain.append(pid)
+        if pid in roots:
+            return chain
+        pid = parent
+    return []
+
+
+_LAUNCHER = re.compile(r"claude-[A-Za-z0-9][A-Za-z0-9_.-]*")
+
+
+def _launcher_for(chain: list[int], env: dict[str, str], claude_args: list[str]) -> dict:
+    """Keep the outer launcher's explicit choices, not defaults it gave its child."""
+    directory = hooks_dir() / "launchers"
+    if not directory.is_dir():
+        return {}
+
+    def profile(name: str, args: list[str]) -> dict:
+        try:
+            options = _launcher_options(args)
+        except ValueError:
+            # Keep identifying this session, but fail closed when building the plan.
+            options = None
+        return {"launcher": name, "launcher_args": options}
+
+    # Start at the pane. A wrapper may call another launcher internally.
+    for pid in reversed(chain[1:]):
+        args = read_argv(pid)
+        if not args:
+            continue
+        executable = Path(args[0])
+        if executable.name.lstrip("-") in ("bash", "sh", "zsh") and args[1:2] == ["-c"]:
+            # With sh -c '...' name args..., $0 identifies the named shell function.
+            if len(args) > 3 and _LAUNCHER.fullmatch(args[3]) and (directory / args[3]).is_file():
+                return profile(args[3], claude_args)
+            continue
+        if len(args) > 1 and re.fullmatch(r"bash|sh|zsh|python[0-9.]*|node", executable.name):
+            executable = Path(args[1])
+        if executable.is_absolute() and _LAUNCHER.fullmatch(executable.name):
+            try:
+                registered = directory / executable.name
+                if executable == registered or executable.samefile(registered):
+                    return profile(executable.name, args)
+            except OSError:
+                continue
+    name = env.get("CLAUDE_RECOVER_LAUNCHER", "")
+    if _LAUNCHER.fullmatch(name) and (directory / name).is_file():
+        return profile(name, claude_args)
+    return {}
+
+
+def _top_key(item: tuple[dict, list[int]]) -> tuple[int, int]:
+    rec, chain = item
+    return len(chain), rec["pid"]
 
 
 def collect_sessions(panes: list[dict], records: list[dict]) -> list[dict]:
-    """The top claude of each tmux pane: pid == pane_pid or ppid == pane_pid, one per pane."""
-    by_pane: dict[str, list[tuple[dict, dict]]] = {}
+    """Keep the nearest interactive Claude in each pane, including wrapped launches."""
+    roots = {p["pane_pid"]: p for p in panes}
+    targets = {f"{p['session_name']}:{p['window_id']}.{p['pane_id']}": pid for pid, p in roots.items()}
+    claimed = set()
+    by_pane: dict[int, list[tuple[dict, list[int]]]] = {}
     for rec in records:
-        pid = rec["pid"]
-        ppid = read_ppid(pid)
-        if ppid is None or "claude" not in " ".join(read_argv(pid)):
+        if rec.get("kind") == "sdk":
             continue
-        for pane in panes:
-            if pid == pane["pane_pid"] or ppid == pane["pane_pid"]:
-                by_pane.setdefault(pane["pane_id"], []).append((rec, pane))
+        chain = _pane_chain(rec, roots)
+        if chain and "claude" in " ".join(read_argv(rec["pid"])):
+            by_pane.setdefault(chain[-1], []).append((rec, chain))
+        elif (rec.get("kind") == "interactive" and rec.get("procStart") and
+              isinstance(rec.get("tmux"), str) and rec["tmux"] in targets and
+              read_ppid(rec["pid"], rec["procStart"]) is not None):
+            # A registry label alone cannot bind a session. It can expose a missing
+            # process link, so a partial snapshot must not supersede a complete one.
+            claimed.add(rec["tmux"])
+    missing = sorted(t for t in claimed if targets[t] not in by_pane)
+    if missing:
+        raise TmuxError(f"unresolved live Claude pane(s): {', '.join(missing)}")
     sessions = []
-    for items in by_pane.values():
+    # tmux lists panes in display order. Window ids are creation ids, not indices.
+    for root, pane in roots.items():
+        items = by_pane.get(root)
+        if not items:
+            continue
         chosen = [min(items, key=_top_key)]
-        for rec, pane in chosen:
+        for rec, chain in chosen:
             pid = rec["pid"]
             cwd = rec.get("cwd") or pane["pane_current_path"]
             cdir = Path(rec["_config_dir"])
+            env = read_environ(pid)
+            argv = read_argv(pid)
             sessions.append({
                 "sessionId": rec["sessionId"],
                 "pid": pid,
                 "cwd": cwd,
                 "config_dir": str(cdir),
                 "pane": pane,
-                "env": whitelist_env(read_environ(pid)),
-                "argv": strip_prompt(read_argv(pid)),
+                "env": whitelist_env(env),
+                **_launcher_for(chain, env, argv),
+                "argv": strip_prompt(argv),
                 "status": rec.get("status"),
                 "waitingFor": rec.get("waitingFor"),
                 "transcript": transcript_path(cdir, cwd, rec["sessionId"]),
             })
-    sessions.sort(key=lambda s: (s["pane"]["session_name"], s["pane"]["window_id"], s["pane"]["pane_id"]))
     return sessions
 
 
@@ -648,6 +738,11 @@ def _under(path: str, root: str) -> bool:
     return path == root or path.startswith(root + "/")
 
 
+def held_back_for_disk(level: str, is_essential: bool) -> bool:
+    """Below DISK_HARD_GIB only the essential mounts are mounted."""
+    return level == "hard" and not is_essential
+
+
 def decide_mounts(snap_mounts: list[dict], mounted: set[str], level: str, essential: list[str]) -> list[dict]:
     out = []
     for m in snap_mounts:
@@ -655,7 +750,7 @@ def decide_mounts(snap_mounts: list[dict], mounted: set[str], level: str, essent
         is_essential = target.rstrip("/") in essential
         if target in mounted:
             action = "skip-mounted"
-        elif level == "hard" and not is_essential:
+        elif held_back_for_disk(level, is_essential):
             action = "skip-hard-disk"
         else:
             action = "mount"
@@ -666,14 +761,68 @@ def decide_mounts(snap_mounts: list[dict], mounted: set[str], level: str, essent
     return out
 
 
+def _launcher_options(argv: list[str]) -> list[str]:
+    """Replay only the model and effort. The launcher rebuilds settings and credentials."""
+    opts = {}
+    for i, arg in enumerate(argv):
+        if arg == "--":
+            break
+        flag, eq, value = arg.partition("=")
+        if flag not in ("--model", "--effort"):
+            continue
+        if not eq:
+            value = argv[i + 1] if i + 1 < len(argv) else ""
+        if not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._:/@+-]*(?:\[1m\])?", value):
+            raise ValueError(f"invalid {flag} in launcher arguments")
+        opts[flag] = value
+    return [arg for pair in opts.items() for arg in pair]
+
+
+def _resume_launcher(sess: dict, default: str) -> tuple[str, list[str]]:
+    if "launcher" not in sess:
+        return default, []
+    launcher = sess["launcher"]
+    if not isinstance(launcher, str) or not _LAUNCHER.fullmatch(launcher):
+        raise ValueError("invalid launcher name")
+    path = hooks_dir() / "launchers" / launcher
+    if not path.is_file() or not os.access(path, os.X_OK):
+        raise ValueError(f"launcher unavailable: {path}")
+    args = sess.get("launcher_args")
+    if (not isinstance(args, list) or not all(isinstance(a, str) for a in args)
+            or _launcher_options(args) != args):
+        raise ValueError("invalid launcher arguments")
+    return str(path), args
+
+
 def session_command(sess: dict, name: str, prompt: str | None, config: dict) -> list[str]:
     env = sess.get("env") or {}
     assigns = [f"{k}={shlex.quote(env[k])}" for k in ENV_WHITELIST if k in env]
-    claude = [config["claude_bin"], "--resume", sess["sessionId"]] + ([prompt] if prompt else [])
+    binary, options = _resume_launcher(sess, config["claude_bin"])
+    claude = [binary, "--resume", sess["sessionId"], *options] + ([prompt] if prompt else [])
     inner = " ".join(["env", *assigns, *(shlex.quote(a) for a in claude)])
     shell = f"{inner}; echo EXITED; sleep 3600"
     return [config["tmux_bin"], "new-window", "-d", "-t", f"{config['tmux_session']}:",
+            "-P", "-F", "#{window_id}",
             "-n", name, "-c", sess.get("cwd") or home_dir(), shell]
+
+
+def pin_window_name(window_id: str, name: str) -> tuple[int, str]:
+    """Keep a meaningful snapshot name on a reopened window. `-n` alone does not hold: a machine's
+    tmux.conf may turn automatic-rename back on in an after-new-window hook, and then the name
+    follows the pane title, which a resumed claude overwrites. rename-window turns
+    automatic-rename off for that one window."""
+    if not window_id.startswith("@"):
+        return 1, f"new-window printed no window id ({window_id!r})"
+    # A pinned placeholder would mask the title that Claude restores a moment later.
+    # Let the user's existing tmux format follow that pane, even when -n disabled it.
+    try:
+        from agentctl.config import task_title_enabled
+        from lib.session_title import placeholder
+        if placeholder(name) and task_title_enabled():
+            return tmux_run(["set-option", "-w", "-t", window_id, "automatic-rename", "on"])
+    except ImportError:
+        pass  # A standalone copy retains the original snapshot policy.
+    return tmux_run(["rename-window", "-t", window_id, name])
 
 
 def decide_sessions(snap_sessions: list[dict], alive: set[str], mounts: list[dict],
@@ -686,6 +835,7 @@ def decide_sessions(snap_sessions: list[dict], alive: set[str], mounts: list[dic
         name = (sess.get("pane") or {}).get("window_name") or sid[:8]
         prompt = None
         detail = ""
+        command = []
         transcript = sess.get("transcript")
         if sid in alive:
             action, detail = "skip-alive", "the session is running"
@@ -697,9 +847,14 @@ def decide_sessions(snap_sessions: list[dict], alive: set[str], mounts: list[dic
             if config["mode"] == "continue" and sess.get("status") == "busy":
                 prompt = config["continue_prompt"]
             action = "resume" if prompt else "reopen"
+            try:
+                command = session_command(sess, name, prompt, config)
+            except ValueError as exc:
+                # Do not silently resume against another account or mark this boot complete.
+                action, detail, prompt = "skip-launcher", str(exc), None
+        status = "planned" if action in OPEN_ACTIONS else "skipped"
         entry = {"session_id": sid, "cwd": cwd, "name": name, "action": action,
-                 "command": session_command(sess, name, prompt, config) if action in OPEN_ACTIONS else [],
-                 "status": "planned" if action in OPEN_ACTIONS else "skipped",
+                 "command": command, "status": "failed" if action == "skip-launcher" else status,
                  "with_prompt": prompt is not None}
         if detail:
             entry["detail"] = detail
@@ -752,6 +907,108 @@ def mounted_set(targets: list[str]) -> set[str]:
     return {t for t in targets if is_mounted(t)}
 
 
+# --- restore: registered mounts (`restore --mounts-only`) --------------------------------
+
+# A mount whose daemon died can hold a statvfs call for good; the command must not wait with it.
+PROBE_TIMEOUT_S = 5.0
+MOUNTS_ONLY_REFUSED = ("--snapshot", "--mode", "--simulate-reboot", "--any-boot", "--auto")
+_REGISTRY_LINE = re.compile(r'^\s*(Mount|Store):\s*"([^"]*)"')
+
+
+def arc_registry_path() -> Path:
+    override = os.environ.get("CLAUDE_RECOVER_ARC_REGISTRY")
+    return Path(override) if override else Path(home_dir()) / ".arc" / "mount-points"
+
+
+def read_arc_registry(path: Path) -> list[dict]:
+    """The mounts of the arc registry in the order of the file: `Mount:` and `Store:` pairs, which
+    sit indented inside `MountPoints { }` blocks. A mount line that no store line follows names
+    nothing that can be mounted. A file that cannot be read raises the error of the read."""
+    pairs: list[dict] = []
+    mount = None
+    for line in path.read_text().splitlines():
+        key = _REGISTRY_LINE.match(line)
+        if key is None:
+            continue
+        if key[1] == "Mount":
+            mount = key[2]
+        elif mount is not None:
+            pairs.append({"mount": mount, "store": key[2]})
+            mount = None
+    return pairs
+
+
+def statvfs_probe(path: str) -> str | None:
+    """The error statvfs reports for a mounted path, or None when the mount answers."""
+    try:
+        os.statvfs(path)
+    except OSError as exc:
+        return str(exc)
+    return None
+
+
+def probe_mount(path: str) -> str | None:
+    """Why the mount at `path` cannot be used, or None when it answers the probe. The probe runs
+    in a thread of its own, so a mount that never answers costs no more than PROBE_TIMEOUT_S."""
+    answer: list[str | None] = []
+    worker = threading.Thread(target=lambda: answer.append(statvfs_probe(path)), daemon=True)
+    worker.start()
+    worker.join(PROBE_TIMEOUT_S)
+    if worker.is_alive():
+        return f"probe did not answer within {PROBE_TIMEOUT_S:g} seconds"
+    return answer[0]
+
+
+def decide_registered_mounts(registry: list[dict], level: str, essential: list[str]) -> list[dict]:
+    """One entry per registered mount, whose action is the decision for it. A mount that is still
+    listed is probed first: a mount whose daemon died stays listed, and it is no mount."""
+    out = []
+    for reg in registry:
+        target = reg["mount"]
+        is_essential = target.rstrip("/") in essential
+        reason = ""
+        if is_mounted(target):
+            silent = probe_mount(target)
+            action = "already-mounted" if silent is None else "dead-entry"
+            reason = f"fallen though listed: {silent}" if silent else ""
+        elif not Path(reg["store"]).is_dir():
+            action, reason = "store-gone", f"store directory {reg['store']} does not exist"
+        elif held_back_for_disk(level, is_essential):
+            action = "low-space"
+            reason = f"free space is below {DISK_HARD_GIB} GiB; {DISK_HARD_GIB} GiB are needed to mount it"
+        else:
+            action = "mount"
+            if Path(target).is_dir() and any(Path(target).iterdir()):
+                reason = "its directory holds files; the mount goes over them"
+        entry = {"target": target, "store": reg["store"], "essential": is_essential, "action": action,
+                 "status": "planned" if action == "mount" else "skipped"}
+        if reason:
+            entry["reason"] = reason
+        out.append(entry)
+    if level != "ok":
+        out.sort(key=lambda e: not e["essential"])
+    return out
+
+
+def build_mounts_only_plan(registry_path: Path, registry: list[dict], disk: dict, config: dict) -> dict:
+    """The plan of `restore --mounts-only`: the mounts phase alone, on the registered mounts."""
+    warnings = list(config["warnings"])
+    if not registry:
+        warnings.append(f"no mounts are registered in {registry_path}")
+    return {
+        "dry_run": config["dry_run"],
+        "registry": str(registry_path),
+        "phases": ["mounts"],
+        "disk": {**disk, "initial_level": disk["level"], "actions": []},
+        "mounts": decide_registered_mounts(registry, disk["level"], config["essential"]),
+        "sessions": [],
+        "hooks": config["hooks"],
+        "hook_runs": [],
+        "warnings": warnings,
+        "summary": {},
+    }
+
+
 def alive_session_ids(wanted: set[str]) -> set[str]:
     """Session ids that are running now: a live claude in a registry file, or the id on the
     command line of a tmux pane's process or its direct child."""
@@ -762,7 +1019,7 @@ def alive_session_ids(wanted: set[str]) -> set[str]:
         if isinstance(started, (int, float)) and btime and started / 1000 < btime - 5:
             continue
         pid = rec["pid"]
-        if read_ppid(pid) is not None and "claude" in " ".join(read_argv(pid)):
+        if read_ppid(pid, rec.get("procStart")) is not None and "claude" in " ".join(read_argv(pid)):
             alive.add(rec["sessionId"])
     try:
         pane_pids = {p["pane_pid"] for p in list_panes()}
@@ -1008,6 +1265,28 @@ class Restorer:
             self.log(f"mount {entry['target']}: {entry['action']} -> {entry['status']}",
                      "WARNING" if entry["status"] == "failed" else "INFO")
 
+    def mount_registered(self) -> None:
+        """The mounts phase of a plan built from the registry: one hook pass and nothing else."""
+        pending = sum(1 for m in self.plan["mounts"] if m["action"] == "mount")
+        self.run_hooks("mounts", MOUNT_TIMEOUT_S * max(1, pending) + 60)
+
+    def read_back_registered_mounts(self) -> None:
+        """After the hooks: a planned mount is listed and answers the probe, or it has failed."""
+        said = "\n".join(r["output"].strip() for r in self.plan["hook_runs"]
+                         if r["phase"] == "mounts" and r["output"].strip())
+        for entry in self.plan["mounts"]:
+            if entry["action"] != "mount":
+                continue
+            silent = (None if is_mounted(entry["target"])
+                       else "not listed as mounted after the mounts phase")
+            silent = silent or probe_mount(entry["target"])
+            if silent is None:
+                entry["status"] = "done"
+            else:
+                entry.update(action="hook-failed", status="failed", reason=said or silent)
+            self.log(f"mount {entry['target']}: {entry['action']} -> {entry['status']}",
+                     "WARNING" if entry["status"] == "failed" else "INFO")
+
     def phase_sessions(self) -> None:
         pending = [s for s in self.plan["sessions"] if s["action"] in OPEN_ACTIONS]
         if self.dry_run or not pending:
@@ -1033,6 +1312,10 @@ class Restorer:
                 sess["status"] = "done" if rc == 0 else "failed"
                 if rc:
                     sess["detail"] = tail_text(msg, 300)
+                else:
+                    prc, pmsg = pin_window_name(msg.splitlines()[-1] if msg else "", sess["name"])
+                    if prc:
+                        sess["detail"] = "window name not pinned: " + tail_text(pmsg, 200)
                 if i + 1 < len(pending):
                     time.sleep(min(pause, self.deadline.remaining()))
             self.log(f"session {sess['session_id']} ({sess['name']}) {sess['cwd']}: "
@@ -1085,10 +1368,16 @@ def confirm_block(plan: dict) -> str:
 
 
 def render_text(plan: dict) -> str:
-    out = [f"claude-recover {'dry-run' if plan['dry_run'] else 'restore'} "
-           f"(mode={plan['mode']}{', simulated reboot' if plan['simulate_reboot'] else ''})",
-           f"snapshot: {plan['snapshot']} (boot {plan['snapshot_boot_id']}; now {plan['current_boot_id']})"]
+    run = 'dry-run' if plan['dry_run'] else 'restore'
     d = plan["disk"]
+    if "registry" in plan:
+        measured = f"{d['free_gib']:.1f} GiB free ({d['free_pct']:.1f}%)"
+        out = [f"claude-recover {run} --mounts-only",
+               f"registry: {plan['registry']} ({len(plan['mounts'])} registered mounts); "
+               f"{measured}, level={d['initial_level']}"]
+    else:
+        out = [f"claude-recover {run} (mode={plan['mode']}{', simulated reboot' if plan['simulate_reboot'] else ''})",
+               f"snapshot: {plan['snapshot']} (boot {plan['snapshot_boot_id']}; now {plan['current_boot_id']})"]
     runs = plan["hook_runs"]
 
     def hook_lines(phase):
@@ -1103,25 +1392,30 @@ def render_text(plan: dict) -> str:
                 note = f" ({a['detail']})" if a.get("detail") else ""
                 out.append(f"  [{a['class']}] {a['cmd']}: {a['status']}{note}")
 
-    out.append(f"phase disk-pre: {d['free_gib']:.1f} GiB free ({d['free_pct']:.1f}%), "
-               f"level={d['initial_level']}")
-    actions("disk-pre")
-    hook_lines("disk-pre")
-    out.append("phase mounts:")
-    for m in plan["mounts"]:
-        out.append(f"  {m['action']:<15} {m['target']}{' [essential]' if m['essential'] else ''}: {m['status']}")
-    hook_lines("mounts")
-    out.append("phase compose:")
-    hook_lines("compose")
-    out.append(f"phase disk-post: level={d['level']}")
-    actions("disk-post")
-    hook_lines("disk-post")
-    out.append("phase sessions:")
-    for s in plan["sessions"]:
-        note = f" ({s['detail']})" if s.get("detail") else ""
-        out.append(f"  {s['action']:<18} {s['name']} {s['session_id']} {s['cwd']}: {s['status']}{note}")
-        if s["command"]:
-            out.append(f"      {shlex.join(s['command'])}")
+    for phase in plan["phases"]:
+        if phase == "disk-pre":
+            out.append(f"phase disk-pre: {d['free_gib']:.1f} GiB free ({d['free_pct']:.1f}%), "
+                       f"level={d['initial_level']}")
+            actions(phase)
+        elif phase == "disk-post":
+            out.append(f"phase disk-post: level={d['level']}")
+            actions(phase)
+        elif phase == "mounts":
+            out.append("phase mounts:")
+            for m in plan["mounts"]:
+                note = f" ({m['reason']})" if m.get("reason") else ""
+                out.append(f"  {m['action']:<15} {m['target']}{' [essential]' if m['essential'] else ''}: "
+                           f"{m['status']}{note}")
+        elif phase == "compose":
+            out.append("phase compose:")
+        else:
+            out.append("phase sessions:")
+            for s in plan["sessions"]:
+                note = f" ({s['detail']})" if s.get("detail") else ""
+                out.append(f"  {s['action']:<18} {s['name']} {s['session_id']} {s['cwd']}: {s['status']}{note}")
+                if s["command"]:
+                    out.append(f"      {shlex.join(s['command'])}")
+        hook_lines(phase)
     out.extend(f"warning: {w}" for w in plan["warnings"])
     sm = plan["summary"]
     out.append(f"summary: mounts {sm.get('mounts')}, sessions {sm.get('sessions')}, "
@@ -1223,7 +1517,8 @@ def cmd_status(args: argparse.Namespace) -> int:
     except (OSError, ValueError) as exc:
         return _fail(f"latest snapshot {snaps[-1].name} is unreadable: {exc}")
     try:
-        live_ids = {s["sessionId"] for s in live_sessions()}
+        live = live_sessions()
+        live_ids = {s["sessionId"] for s in live}
     except TmuxError as exc:
         return _fail(str(exc))
     snap_ids = {s["sessionId"] for s in latest["sessions"]} if latest else set()
@@ -1246,6 +1541,14 @@ def cmd_status(args: argparse.Namespace) -> int:
         return _fail("snapshot is empty while sessions are live")
     if snap_ids != live_ids:
         return _fail(f"sessionId sets differ: snapshot-only {sorted(snap_ids - live_ids)}, live-only {sorted(live_ids - snap_ids)}")
+    current = {row["sessionId"]: row for row in live}
+    for row in latest["sessions"]:
+        sid = row["sessionId"]
+        try:
+            if _resume_launcher(row, "claude") != _resume_launcher(current[sid], "claude"):
+                return _fail(f"launcher or options changed for {sid}")
+        except ValueError as exc:
+            return _fail(f"{sid}: {exc}")
     return 0
 
 
@@ -1258,13 +1561,23 @@ def cmd_select(args: argparse.Namespace) -> int:
     return 0
 
 
-def _restore_config(args: argparse.Namespace, snap_path: Path, hook_files: list[Path]) -> dict:
+def run_config(args: argparse.Namespace, hook_files: list[Path]) -> dict:
+    """What a restore run takes from its flags and its hooks, whatever its plan is built from."""
     warnings = []
     if not hook_files:
         warnings.append(f"no recover.d hooks in {hooks_dir()}: mounts are not restored and disk cleanup "
                         "beyond docker is skipped")
     return {
         "dry_run": args.dry_run,
+        "essential": read_essential(hooks_dir() / "essential-mounts.txt"),
+        "hooks": [h.name for h in hook_files],
+        "warnings": warnings,
+    }
+
+
+def _restore_config(args: argparse.Namespace, snap_path: Path, hook_files: list[Path]) -> dict:
+    return {
+        **run_config(args, hook_files),
         "snapshot_path": str(snap_path),
         "current_boot_id": current_boot_id(),
         "mode": args.mode,
@@ -1274,9 +1587,6 @@ def _restore_config(args: argparse.Namespace, snap_path: Path, hook_files: list[
         "claude_bin": os.environ.get("CLAUDE_RECOVER_CLAUDE_BIN", "claude"),
         "continue_prompt": os.environ.get("CLAUDE_RECOVER_CONTINUE_PROMPT", DEFAULT_CONTINUE_PROMPT),
         "transcript_exists": os.path.exists,
-        "essential": read_essential(hooks_dir() / "essential-mounts.txt"),
-        "hooks": [h.name for h in hook_files],
-        "warnings": warnings,
     }
 
 
@@ -1284,7 +1594,78 @@ def _emit(plan: dict, fmt: str) -> None:
     print(json.dumps(plan, indent=2) if fmt == "json" else render_text(plan))
 
 
+def take_restore_lock(sd: Path) -> IO | None:
+    """The restore lock of the state directory, to be closed when the run ends; None while another
+    restore holds it."""
+    _guard_not_fuse(sd)
+    mkdir_private(sd)
+    lock = open(sd / "restore.lock", "w")
+    try:
+        fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except OSError:
+        lock.close()
+        print("claude-recover: another restore is running", file=sys.stderr)
+        return None
+    return lock
+
+
+def dry_run_plan(plan: dict, snapshot: dict, config: dict, args: argparse.Namespace,
+                 hook_files: list[Path], run: Callable[[Restorer], None]) -> bool:
+    """Run and print a dry run from a scratch directory; False when this is not a dry run."""
+    if args.dry_run:
+        with tempfile.TemporaryDirectory(prefix="claude-recover-dry-") as tmp:
+            scratch = Path(tmp)
+            run(Restorer(plan, snapshot, config, args, RunLog(None, False), scratch / "plan.json",
+                         scratch / "hooks.log", hook_files))
+            plan["summary"] = summarize(plan, 0.0)
+        _emit(plan, args.format)
+        return True
+    return False
+
+
+def cmd_restore_mounts_only(args: argparse.Namespace) -> int:
+    given = [flag for flag in MOUNTS_ONLY_REFUSED if getattr(args, flag[2:].replace("-", "_"))]
+    if given:
+        print(f"claude-recover: --mounts-only cannot be combined with {', '.join(given)}", file=sys.stderr)
+        return 2
+    registry_path = arc_registry_path()
+    try:
+        registry = read_arc_registry(registry_path)
+    except OSError as exc:
+        print(f"claude-recover: cannot read the registry {registry_path}: {exc}", file=sys.stderr)
+        return 1
+    hook_files = list_hooks(hooks_dir())
+    config = run_config(args, hook_files)
+    plan = build_mounts_only_plan(registry_path, registry, measure_disk(), config)
+    if dry_run_plan(plan, {}, config, args, hook_files, Restorer.mount_registered):
+        return 0
+    sd = state_dir()
+    lock = take_restore_lock(sd)
+    if lock is None:
+        return 1
+    try:
+        started = time.monotonic()
+        log = RunLog(sd / "recover.log", False)
+        log(f"restore start: --mounts-only registry={registry_path}")
+        plan_file, hook_log = sd / "restore-plan.json", sd / "hooks.log"
+        restorer = Restorer(plan, {}, config, args, log, plan_file, hook_log, hook_files)
+        restorer.mount_registered()
+        restorer.read_back_registered_mounts()
+        plan["summary"] = summarize(plan, time.monotonic() - started)
+        restorer.write_plan()
+        for w in plan["warnings"]:
+            log(w, "WARNING")
+        log(f"restore done: {json.dumps(plan['summary'], sort_keys=True)}")
+        _emit(plan, args.format)
+        return 1 if plan["summary"]["failed"] else 0
+    finally:
+        lock.close()
+
+
 def cmd_restore(args: argparse.Namespace) -> int:
+    if args.mounts_only:
+        return cmd_restore_mounts_only(args)
+    args.mode = args.mode or "open"
     if args.simulate_reboot and not args.dry_run:
         print("claude-recover: --simulate-reboot is only allowed with --dry-run", file=sys.stderr)
         return 2
@@ -1303,6 +1684,8 @@ def cmd_restore(args: argparse.Namespace) -> int:
         snap_path = select_snapshot(sd, boot_id, any_boot=args.any_boot or args.simulate_reboot)
         if snap_path is None:
             print("claude-recover: no snapshot to restore from", file=sys.stderr)
+            print("claude-recover: to mount the registered mounts without a snapshot, run: "
+                  "claude-recover restore --mounts-only", file=sys.stderr)
             return 0 if args.auto else 1
     try:
         snapshot = read_snapshot(snap_path)
@@ -1327,22 +1710,11 @@ def cmd_restore(args: argparse.Namespace) -> int:
         live["alive"] = alive_session_ids({s["sessionId"] for s in snapshot.get("sessions", [])})
     plan = build_plan(snapshot, live, measure_disk(), config)
 
-    if args.dry_run:
-        with tempfile.TemporaryDirectory(prefix="claude-recover-dry-") as tmp:
-            scratch = Path(tmp)
-            Restorer(plan, snapshot, config, args, RunLog(None, False), scratch / "plan.json",
-                     scratch / "hooks.log", hook_files).run()
-            plan["summary"] = summarize(plan, 0.0)
-        _emit(plan, args.format)
+    if dry_run_plan(plan, snapshot, config, args, hook_files, Restorer.run):
         return 0
 
-    _guard_not_fuse(sd)
-    mkdir_private(sd)
-    lock = open(sd / "restore.lock", "w")
-    try:
-        fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
-    except OSError:
-        print("claude-recover: another restore is running", file=sys.stderr)
+    lock = take_restore_lock(sd)
+    if lock is None:
         return 0 if args.auto else 1
     try:
         log_path = sd / "recover.log"
@@ -1388,8 +1760,12 @@ def build_parser() -> argparse.ArgumentParser:
                                             "(the default command)")
     p_rest.add_argument("--dry-run", action="store_true",
                         help="print the plan; run nothing (hooks are called with RECOVER_DRY_RUN=1)")
+    p_rest.add_argument("--mounts-only", action="store_true",
+                        help="mount the registered mounts again; reads no snapshot, opens no session, "
+                             "plans no disk cleanup; not together with --snapshot, --mode, "
+                             "--simulate-reboot, --any-boot or --auto")
     p_rest.add_argument("--snapshot", metavar="PATH", help="restore from this snapshot file")
-    p_rest.add_argument("--mode", choices=("open", "continue"), default="open",
+    p_rest.add_argument("--mode", choices=("open", "continue"),
                         help="open: reopen sessions and wait (default); continue: also send a "
                              "prompt to sessions that were busy")
     p_rest.add_argument("--simulate-reboot", action="store_true",

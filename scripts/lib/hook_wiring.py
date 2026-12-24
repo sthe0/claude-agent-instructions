@@ -298,8 +298,10 @@ def project_settings_chain() -> "list[Path]":
     no cwd fallback.
     """
     base = project_root()
-    if base is None:
-        return []
+    return project_settings_paths(base) if base is not None else []
+
+
+def project_settings_paths(base: Path) -> list[Path]:
     return [base / ".claude" / "settings.json", base / ".claude" / "settings.local.json"]
 
 

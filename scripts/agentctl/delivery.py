@@ -1,23 +1,8 @@
-"""Delivery stamp sidecar — proof that a presented plan rendering actually
-reached the user, kept OUTSIDE state.json for a structural reason, not a
-stylistic one.
-
-FileStateStore.save (store.py) is a plain, unlocked `Path.write_text` — no lock,
-no temp+rename. That is safe today only because the engine process itself is the
-sole writer of state.json. The delivery hook (Stage 3) is a SEPARATE,
-out-of-process writer that must publish a fact ("delivery verified") the engine
-later reads. If it wrote into state.json it would race an in-flight cli.py
-`save()` — the two unlocked `write_text` calls could interleave into a torn or
-lost write, and a corrupt state.json is unrecoverable short of `reset --force`
-(discarding the whole task). So the stamp lives in its own tiny sidecar file.
-
-The sidecar write is ATOMIC (tempfile.mkstemp in the TARGET directory +
-os.replace) even though today there is exactly one writer of it. The atomicity
-is for the READER, not the writer: a reader (gates.plan_presentation_blockers,
-by way of read_stamp) must never observe a half-written file, and `os.replace`
-is the only POSIX primitive that guarantees that regardless of writer count —
-building that guarantee in now costs nothing and means a future second writer
-(e.g. a retry path) never has to revisit this module.
+"""Delivery proof beside session state. The independent hook and engine
+serialize publication and keep one current proof per action. The latest
+proof is also at the top level for older readers. New proofs identify the
+entire presentation, including its timestamp, grants and handoff version.
+A delivery proof alone never records a user decision.
 
 `read_stamp` fails OPEN at the file-I/O layer: absent, corrupt, truncated,
 non-dict, or missing-key content all resolve to None, uniformly, with no
@@ -28,7 +13,10 @@ available," never *why*.
 """
 from __future__ import annotations
 
+import fcntl
+import hashlib
 import json
+import math
 import os
 import tempfile
 from dataclasses import asdict, dataclass
@@ -98,6 +86,8 @@ class DeliveryStamp:
     by: str = ""
     note: str = ""
     escape_reason: str = ""
+    kind: str = ""
+    presentation_id: str = ""
 
     @classmethod
     def from_dict(cls, d: dict) -> "DeliveryStamp":
@@ -116,7 +106,37 @@ class DeliveryStamp:
             by=d.get("by", ""),
             note=d.get("note", ""),
             escape_reason=d.get("escape_reason", ""),
+            kind=d.get("kind", ""),
+            presentation_id=d.get("presentation_id", ""),
         )
+
+
+def presentation_id(receipt) -> str:
+    payload = json.dumps(asdict(receipt), ensure_ascii=False, sort_keys=True, separators=(",", ":"))
+    return hashlib.sha256(payload.encode()).hexdigest()
+
+
+def bound_stamp(receipt, *, verified_ts: float, source: str, **fields) -> DeliveryStamp:
+    return DeliveryStamp(
+        receipt.plan_path, receipt.plan_sha256, receipt.rendering_sha256,
+        verified_ts, source, kind=receipt.kind, presentation_id=presentation_id(receipt), **fields)
+
+
+def changed_fields(stamp: DeliveryStamp, receipt) -> list[str]:
+    reasons = [name for name in ("plan_path", "plan_sha256", "rendering_sha256")
+               if getattr(stamp, name) != getattr(receipt, name)]
+    if stamp.verified_ts < receipt.presented_ts:
+        reasons.append("show time")
+    if stamp.kind or stamp.presentation_id:
+        if stamp.kind != receipt.kind:
+            reasons.append("kind")
+        if not reasons and stamp.presentation_id != presentation_id(receipt):
+            reasons.append("presentation_id (show time, text, grants, understanding, locale or manifest)")
+    return reasons
+
+
+def matches(stamp: DeliveryStamp | None, receipt) -> bool:
+    return stamp is not None and not changed_fields(stamp, receipt)
 
 
 def stamp_path_for(state_file: Path) -> Path:
@@ -139,12 +159,40 @@ def write_stamp(state_file: Path, stamp: DeliveryStamp) -> None:
     could make the replace raise instead of atomically renaming."""
     target = stamp_path_for(state_file)
     target.parent.mkdir(parents=True, exist_ok=True)
+    # No lock file to clean up on reset. Only hold the directory lock for
+    # the tiny read/replace, never while a hook scans the transcript.
+    directory = os.open(target.parent, os.O_RDONLY)
+    try:
+        fcntl.flock(directory, fcntl.LOCK_EX)
+        data = asdict(stamp)
+        if stamp.kind:
+            previous = _read(target)
+            by_kind = previous.get("by_kind")
+            if not isinstance(by_kind, dict):
+                by_kind = {}
+            prior = by_kind.get(stamp.kind)
+            if (stamp.source == SOURCE_HOOK and stamp.presentation_id and isinstance(prior, dict)
+                    and prior.get("source") == SOURCE_HOOK
+                    and prior.get("presentation_id") == stamp.presentation_id
+                    and {**prior, "verified_ts": stamp.verified_ts} == data
+                    and isinstance(prior.get("verified_ts"), (float, int))):
+                # The answer ledger uses this timestamp as its lower bound.
+                # Observing the same turn again must not invalidate an answer.
+                data["verified_ts"] = min(prior["verified_ts"], stamp.verified_ts)
+            by_kind[stamp.kind] = dict(data)
+            data["by_kind"] = by_kind
+        _publish(target, data)
+    finally:
+        os.close(directory)
+
+
+def _publish(target: Path, data: dict) -> None:
     fd, tmp_name = tempfile.mkstemp(
         dir=str(target.parent), prefix=target.name + ".", suffix=".tmp"
     )
     try:
         with os.fdopen(fd, "w", encoding="utf-8") as f:
-            f.write(json.dumps(asdict(stamp), ensure_ascii=False, indent=2, sort_keys=True))
+            f.write(json.dumps(data, ensure_ascii=False, indent=2, sort_keys=True))
         os.replace(tmp_name, target)
     except BaseException:
         try:
@@ -154,24 +202,31 @@ def write_stamp(state_file: Path, stamp: DeliveryStamp) -> None:
         raise
 
 
-def read_stamp(state_file: Path) -> DeliveryStamp | None:
-    """The current delivery stamp for state_file's session, or None on ANY
-    unreadable/corrupt/absent/malformed case (see module docstring — fail-open
-    at this layer; the caller decides what None means)."""
-    target = stamp_path_for(state_file)
+def _read(target: Path) -> dict:
     try:
-        raw = target.read_text(encoding="utf-8")
-    except OSError:
-        return None
+        data = json.loads(target.read_text(encoding="utf-8"))
+    except (OSError, ValueError, RecursionError):
+        return {}
+    return data if isinstance(data, dict) else {}
+
+
+def read_stamp(state_file: Path, *, kind: str | None = None) -> DeliveryStamp | None:
+    """Read an action's proof or, by default, the last published stamp."""
+    data = _read(stamp_path_for(state_file))
+    if kind and data.get("kind") and data["kind"] != kind:
+        proofs = data.get("by_kind")
+        data = proofs.get(kind) if isinstance(proofs, dict) else None
+        if not isinstance(data, dict) or data.get("kind") != kind:
+            return None
     try:
-        data = json.loads(raw)
-    except json.JSONDecodeError:
-        return None
-    if not isinstance(data, dict):
-        return None
-    try:
-        return DeliveryStamp.from_dict(data)
-    except (KeyError, TypeError):
+        stamp = DeliveryStamp.from_dict(data)
+        if (type(stamp.verified_ts) not in (float, int)
+                or not math.isfinite(stamp.verified_ts)
+                or any(not isinstance(value, str) for field, value in vars(stamp).items()
+                       if field != "verified_ts")):
+            return None
+        return stamp
+    except (KeyError, TypeError, OverflowError):
         return None
 
 

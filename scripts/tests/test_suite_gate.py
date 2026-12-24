@@ -24,6 +24,7 @@ import pytest
 from lib import flake_list
 from lib import landing_gate as shared
 from lib import suite_gate as gate
+from sample_changes import MEMORY_INDEX_PATH, MEMORY_LEAF_PATH
 
 SCRIPTS_DIR = Path(__file__).resolve().parents[1]
 REPO_DIR = SCRIPTS_DIR.parent
@@ -168,6 +169,7 @@ class World:
 
 
 def build_world(tmp_path, monkeypatch, with_gate=True):
+    monkeypatch.chdir(tmp_path)
     for name in ("GIT_DIR", "GIT_WORK_TREE", "GIT_INDEX_FILE", "GIT_COMMON_DIR"):
         monkeypatch.delenv(name, raising=False)
     monkeypatch.setenv("HOME", str(tmp_path))
@@ -227,7 +229,7 @@ def push_line(local_sha, remote_sha, ref="refs/heads/main"):
 
 # ── exemption: derived from git's path list only ──────────────────────────
 
-@pytest.mark.parametrize("path", ["docs/a.md", "docs/deep/b.md", "memory-global/MEMORY.md", "memory-global/leaves/x.md"])
+@pytest.mark.parametrize("path", ["docs/a.md", "docs/deep/b.md", MEMORY_INDEX_PATH, MEMORY_LEAF_PATH])
 def test_exempt_paths_are_markdown_under_the_two_trees(path):
     assert gate.is_exempt_path(path)
 
@@ -643,6 +645,34 @@ def test_a_candidate_that_does_not_contain_the_tip_is_refused_before_any_run(wor
     assert err.value.refused and runner.calls == []
 
 
+@pytest.mark.parametrize("store", ["unset", "live"])
+def test_the_key_exclusion_refuses_the_run_unless_the_store_is_a_private_copy(world, monkeypatch, store):
+    from lib import catalogue_key
+    from lib import result_store
+
+    monkeypatch.setenv(catalogue_key.EXCLUDE_ENV, "scripts/lib/target.py")
+    if store == "unset":
+        monkeypatch.delenv(result_store.STORE_ENV, raising=False)
+    else:
+        live = result_store.results_dir(Path(world.common)) / result_store.STORE_ENTRY / result_store.DB_NAME
+        monkeypatch.setenv(result_store.STORE_ENV, str(live.parent / ".." / live.parent.name / live.name))
+    cand = world.code_commit()
+    runner = FakeRunner({cand: ()})
+    with pytest.raises(shared.GateError) as err:
+        world.run(runner)
+    assert err.value.refused and runner.calls == []
+
+
+def test_the_key_exclusion_does_not_refuse_a_private_store(world, monkeypatch, tmp_path):
+    from lib import catalogue_key
+    from lib import result_store
+
+    monkeypatch.setenv(catalogue_key.EXCLUDE_ENV, "scripts/lib/target.py")
+    monkeypatch.setenv(result_store.STORE_ENV, str(tmp_path / "private" / "results.sqlite"))
+    cand = world.code_commit()
+    world.run(FakeRunner({cand: (FAILED_A,), world.base: ()}))
+
+
 def test_the_sandbox_is_removed_after_a_run(world):
     cand = world.code_commit()
     world.run(FakeRunner({cand: (FAILED_A,), world.base: ()}))
@@ -746,6 +776,38 @@ def test_the_lock_serialises_concurrent_holders(tmp_path):
         assert not got.is_set()
     thread.join(5)
     assert got.is_set()
+
+
+def test_waiter_sees_green_published_under_candidate_lock(world, monkeypatch):
+    from concurrent.futures import ThreadPoolExecutor
+
+    cand = world.code_commit()
+    runner = FakeRunner({cand: ()})
+    entering = threading.Event()
+    publish = threading.Event()
+    writing = shared.write_record
+
+    def paused(*args, **kwargs):
+        entering.set()
+        assert publish.wait(10)
+        return writing(*args, **kwargs)
+
+    monkeypatch.setattr(shared, "write_record", paused)
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        first = pool.submit(world.run, runner, cand, reuse=True)
+        assert entering.wait(10)
+        second = pool.submit(world.run, runner, cand, reuse=True)
+        try:
+            import fcntl
+            lock = shared.record_path(world.common, gate.RECORD_DIR, cand).with_suffix(".lock")
+            with lock.open("a+") as stream, pytest.raises(BlockingIOError):
+                fcntl.flock(stream, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        finally:
+            publish.set()
+        assert first.result().record == second.result().record
+    assert runner.shas() == [cand]
+    world.run(runner, cand, reuse=False, reuse_results=False)
+    assert runner.shas() == [cand, cand]
 
 
 # ── admission: binding, status, waiver ────────────────────────────────────
@@ -1025,6 +1087,39 @@ def test_run_group_escalates_to_kill_when_term_is_ignored():
     assert timed_out and rc == -signal.SIGKILL and time.monotonic() - started < 20
 
 
+RUN_GROUP_UNDER_SIGTERM = """\
+import os, sys
+sys.path.insert(0, {scripts!r})
+from lib import suite_gate as gate
+gate.run_group(["sh", "-c", "sleep 300 & echo $! > " + {pidfile!r} + "; wait"], cwd=None,
+               env=dict(os.environ), timeout_s=600, grace_s=2)
+"""
+
+
+def test_run_group_kills_the_whole_group_when_the_gate_gets_sigterm(tmp_path):
+    pidfile = tmp_path / "grandchild.pid"
+    proc = subprocess.Popen([sys.executable, "-c", RUN_GROUP_UNDER_SIGTERM.format(
+        scripts=str(SCRIPTS_DIR), pidfile=str(pidfile))])
+    try:
+        deadline = time.monotonic() + 30
+        while not (pidfile.exists() and pidfile.read_text().strip()) and time.monotonic() < deadline:
+            time.sleep(0.05)
+        grandchild = int(pidfile.read_text())
+        proc.send_signal(signal.SIGTERM)
+        assert proc.wait(timeout=30) == 128 + signal.SIGTERM
+        deadline = time.monotonic() + 10
+        alive = True
+        while alive and time.monotonic() < deadline:
+            try:
+                os.kill(grandchild, 0)
+                time.sleep(0.05)
+            except ProcessLookupError:
+                alive = False
+        assert not alive
+    finally:
+        proc.kill()
+
+
 def test_run_group_reports_a_missing_binary_as_a_gate_error(tmp_path):
     with pytest.raises(shared.GateError):
         gate.run_group([str(tmp_path / "nope")], cwd=None, env=dict(os.environ), timeout_s=5)
@@ -1076,11 +1171,17 @@ def test_suite_env_gives_git_a_fixed_identity():
     assert env["GIT_AUTHOR_NAME"] == "suite-gate" and env["GIT_COMMITTER_EMAIL"] == "suite-gate@localhost"
 
 
-def test_pytest_argv_runs_the_whole_tree_or_exactly_the_selected_ids():
-    root = Path("/sb")
+def test_pytest_argv_runs_the_whole_tree_or_exactly_the_selected_ids(tmp_path):
+    root = tmp_path / "linked-tmp"
+    sandbox = tmp_path / "sandbox"
+    (sandbox / "core").mkdir(parents=True)
+    root.symlink_to(sandbox, target_is_directory=True)
     whole = gate.pytest_argv(root, (), 100)
     assert "scripts/tests" in whole and "--continue-on-collection-errors" in whole
-    assert whole[whole.index("--rootdir") + 1] == "/sb/core" and gate.PLUGIN_MODULE in whole
+    # pytest collects from the physical cwd. A symlink in --rootdir strips the
+    # file path from selected node IDs and merges fixture scopes across modules.
+    assert whole[whole.index("--rootdir") + 1] == str(sandbox.resolve() / "core")
+    assert gate.PLUGIN_MODULE in whole
     assert whole[whole.index("--timeout") + 1] == str(100 + gate.KILL_GRACE_S + gate.CAP_RUN_SLACK_S)
     picked = gate.pytest_argv(root, (FAILED_A, FAILED_B), 100)
     assert FAILED_A in picked and FAILED_B in picked and "scripts/tests" not in picked
@@ -1225,7 +1326,7 @@ def test_a_full_run_holds_its_slots_while_pytest_runs_and_tells_pytest_how_many(
     root = tmp_path / "root"
     root.mkdir()
     run = gate.default_runner(tmp_path, SHA_A, root, select=(), timeout_s=50)
-    want = min(os.cpu_count() or 1, test_slots.DEFAULT_PER_RUN)
+    want = test_slots.configured().per_run
     (during,) = seen
     assert len(during["held"]) == want and {pid for _, pid in during["held"]} == {os.getpid()}
     held_keys = sorted(test_slots._file_key(os.stat(_slot_dir() / slot)) for slot, _ in during["held"])
@@ -1245,7 +1346,7 @@ def test_the_timeout_starts_after_the_wait_for_slots(tmp_path, monkeypatch):
 
     limits = test_slots.configured()
     blockers = [test_slots.acquire(limits.per_run, limits=limits) for _ in range(limits.total // limits.per_run)]
-    assert len(test_slots.held(limits.directory)) == limits.total
+    assert 0 <= limits.total - len(test_slots.held(limits.directory)) < limits.per_run
     freed = []
 
     def free_later():
@@ -1328,6 +1429,59 @@ def test_the_disk_peak_samples_at_start_periodically_and_at_stop(tmp_path):
 def test_du_measures_a_directory(tmp_path):
     (tmp_path / "blob").write_bytes(b"x" * (3 * 1024 * 1024))
     assert gate.disk_mb(tmp_path) >= 3 and gate.disk_mb(tmp_path / "missing") is None
+
+
+def test_disk_peak_uses_one_stop_budget_and_keeps_the_last_success(monkeypatch, tmp_path):
+    entered, finish = threading.Event(), threading.Event()
+    budgets = []
+
+    def scan(path, *, timeout_s):
+        budgets.append(timeout_s)
+        if len(budgets) == 1:
+            return 7
+        entered.set()
+        finish.wait(10)
+        return None
+
+    monkeypatch.setattr(gate, "disk_mb", scan)
+    monkeypatch.setattr(gate, "DISK_BUDGET_S", 0.15)
+    disk = gate.DiskPeak(tmp_path, interval_s=0.01)
+    try:
+        with disk:
+            assert entered.wait(5)
+        assert disk.incomplete and disk.peak_mb == 7
+        assert not finish.is_set() and disk._thread.is_alive()
+    finally:
+        finish.set()
+        disk._thread.join(5)
+    assert not disk._thread.is_alive() and budgets == [0.15, 0.15]
+
+
+def test_disk_peak_reaps_a_slow_final_du_and_preserves_a_successful_verdict(monkeypatch, tmp_path):
+    du = tmp_path / "du"
+    pid = tmp_path / "pid"
+    du.write_text("#!/bin/sh\necho 12\n")
+    du.chmod(0o700)
+    monkeypatch.setenv("PATH", str(tmp_path))
+    monkeypatch.setattr(gate, "DISK_BUDGET_S", 0.5)
+    with gate.DiskPeak(tmp_path, interval_s=3600) as disk:
+        du.write_text('#!/bin/sh\necho $$ > "$2/pid"\nexec /bin/sleep 30\n')
+    disk._thread.join(5)
+    assert not disk._thread.is_alive() and disk.incomplete
+    with pytest.raises(ProcessLookupError):
+        os.kill(int(pid.read_text()), 0)
+    run = gate.SuiteRun(0, (), SHA_A, peak_disk_mb=disk.peak_mb, disk_sample_incomplete=disk.incomplete)
+    assert gate.cost_fields(run)["disk_sample_incomplete"] and gate.cost_fields(run)["peak_disk_mb"] == 12
+    assert gate.observe(run, SHA_A) == gate.Observation()
+
+
+def test_partial_or_missing_du_does_not_supply_a_peak(monkeypatch, tmp_path):
+    monkeypatch.setenv("PATH", str(tmp_path))
+    with gate.DiskPeak(tmp_path, interval_s=3600) as disk:
+        du = tmp_path / "du"
+        du.write_text("#!/bin/sh\necho 111\nexit 1\n")
+        du.chmod(0o700)
+    assert disk.incomplete and disk.peak_mb is None
 
 
 def test_iso_instant_keeps_milliseconds():
@@ -1474,6 +1628,44 @@ def test_cli_run_admits_a_clean_candidate_and_ends_with_the_record(world, capsys
     assert lines[-1] == f"RECORD: {shared.record_path(world.common, gate.RECORD_DIR, cand)}"
 
 
+@pytest.mark.parametrize("kind", ["concurrent", "serial", "touch", "cold", "waived", "other_base", "unhidden"])
+def test_only_concurrent_ordinary_requests_share_a_new_bound_pass(world, monkeypatch, kind):
+    from contextlib import contextmanager
+
+    monkeypatch.delenv(gate.result_store.STORE_ENV, raising=False)
+    monkeypatch.delenv(gate.EXTRA_PYTHONPATH_ENV, raising=False)
+    candidate = world.code_commit()
+    stored = dict(make_record(candidate, world.base), hermetic=True,
+                  candidate_failures=[], baseline_failures=[], baseline_cache="none",
+                  unconfirmed=[], log="", duration_s=1, build_s=1)
+    if kind == "waived":
+        stored.update(status=gate.UNAVAILABLE, waiver=WAIVER, unavailable_reason="lost")
+    if kind == "other_base":
+        stored["base_sha"] = SHA_A
+    if kind == "unhidden":
+        stored["hermetic"] = False
+    if kind in ("serial", "touch"):
+        world.store(stored)
+    lock = gate.candidate_lock
+
+    @contextmanager
+    def published(common, sha):
+        with lock(common, sha):
+            if kind == "touch":
+                shared.record_path(common, gate.RECORD_DIR, sha).touch()
+            elif kind != "serial":
+                world.store(stored)
+            yield
+
+    monkeypatch.setattr(gate, "candidate_lock", published)
+    runner = FakeRunner({candidate: ()})
+    args = ["run", "-C", str(world.work), "--remote-sha", world.base]
+    if kind == "cold":
+        args.append("--no-reuse")
+    assert _cli().main(args, runner=runner, sandbox_parent=str(world.sandbox)) == 0
+    assert runner.shas() == ([] if kind == "concurrent" else [candidate])
+
+
 def test_cli_run_refuses_a_new_failure_and_names_it(world, capsys):
     cli = _cli()
     cand = world.code_commit()
@@ -1597,7 +1789,7 @@ def test_the_suite_library_uses_the_shared_layer_and_not_the_smoke_gate():
 def test_the_catalogue_control_is_green_and_every_anchor_matches_once():
     import suite_gate_mutation_control as control
 
-    assert len(control.CATALOGUE) == 48
+    assert len(control.CATALOGUE) == 49
     for name, mutant in control.CATALOGUE.items():
         source = (control.SCRIPTS_DIR.parent / mutant.relpath).read_text(encoding="utf-8")
         assert source.count(mutant.anchor) == 1, name

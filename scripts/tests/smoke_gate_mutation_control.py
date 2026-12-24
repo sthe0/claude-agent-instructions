@@ -188,7 +188,8 @@ def _junit_status(xml_path: Path) -> "dict[tuple[str, str], list[str]]":
 
 def _run_child(subject: Path, ids: "tuple[str, ...]", xml_path: Path) -> int:
     env = dict(os.environ)
-    env.update(PYTHONPATH=str(subject), SMOKE_GATE_MUTATION_CHILD="1", PYTHONDONTWRITEBYTECODE="1")
+    env.update(PYTHONPATH=str(subject), SMOKE_GATE_MUTATION_CHILD="1", PYTHONDONTWRITEBYTECODE="1",
+               PYTEST_DISABLE_PLUGIN_AUTOLOAD="1")
     env.pop("PYTEST_ADDOPTS", None)
     command = [
         sys.executable, "-m", "pytest", "-p", "no:xdist", "-p", "no:cacheprovider", "-q", "--tb=no",
@@ -261,6 +262,16 @@ def run_control() -> int:
             print("control: not green on the unmutated tree: " + ", ".join(red), file=sys.stderr)
             return CONTROL_RED
         return 0
+
+
+def rewritten_files() -> "list[str]":
+    """Repository-relative files the catalogue rewrites."""
+    return sorted({m.relpath for m in CATALOGUE.values()})
+
+
+def named_tests() -> "list[str]":
+    """Repository-relative ids of the tests that must kill a mutant."""
+    return sorted({f"scripts/{i}" for m in CATALOGUE.values() for i in m.ids})
 
 
 def main(argv: "list[str] | None" = None) -> int:

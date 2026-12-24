@@ -10,10 +10,11 @@ docstring for why (the module's filename carries a dash).
 from __future__ import annotations
 
 import argparse
+import hashlib
 import importlib.util
 import json
 import sys
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
 import pytest
@@ -159,15 +160,25 @@ def test_spawn_process_failure_threshold_boundary():
 
 # --- (3) a failed ledger-refresh subprocess is reported, never swallowed ----
 
+def _scoped_ledger(tmp_path):
+    target = tmp_path / "policy.jsonl"
+    rows = scan._load_ledger_rows(FIXTURES / "telemetry_ledger.jsonl")
+    for row in rows:
+        row["telemetry"] = dict(row, since=(T0 - timedelta(days=7)).isoformat(),
+                                until=T0.isoformat(), first=(T0 - timedelta(days=1)).isoformat())
+    target.write_text("".join(json.dumps(r) + "\n" for r in rows))
+    return str(target)
+
+
 def test_degraded_refresh_is_reported_not_swallowed(tmp_path, monkeypatch):
     monkeypatch.setattr(
-        scan.shell, "refresh_policy_ledger", lambda days, ledger_path=None: (False, "boom")
+        scan.shell, "refresh_policy_ledger", lambda days, ledger_path=None, until=None: (False, "boom")
     )
     spawn_ledger = tmp_path / "spawn.jsonl"
     spawn_ledger.write_text("", encoding="utf-8")
     evidence_path = tmp_path / "evidence.json"
     args = argparse.Namespace(
-        ledger=str(FIXTURES / "telemetry_ledger.jsonl"),
+        ledger=_scoped_ledger(tmp_path), until=T0.isoformat(),
         spawn_ledger=str(spawn_ledger),
         cursor=str(tmp_path / "cursor.json"),
         emit_evidence=str(evidence_path),
@@ -185,13 +196,13 @@ def test_degraded_refresh_is_reported_not_swallowed(tmp_path, monkeypatch):
 
 def test_healthy_refresh_advances_the_cursor_so_a_second_run_is_a_no_op(tmp_path, monkeypatch):
     monkeypatch.setattr(
-        scan.shell, "refresh_policy_ledger", lambda days, ledger_path=None: (True, "")
+        scan.shell, "refresh_policy_ledger", lambda days, ledger_path=None, until=None: (True, "")
     )
     spawn_ledger = tmp_path / "spawn.jsonl"
     spawn_ledger.write_text("", encoding="utf-8")
     cursor_path = tmp_path / "cursor.json"
     args = argparse.Namespace(
-        ledger=str(FIXTURES / "telemetry_ledger.jsonl"),
+        ledger=_scoped_ledger(tmp_path), until=T0.isoformat(),
         spawn_ledger=str(spawn_ledger),
         cursor=str(cursor_path),
         emit_evidence=str(tmp_path / "evidence1.json"),
@@ -363,3 +374,59 @@ def test_shell_module_reaches_only_subprocess_and_only_the_two_named_scripts():
     assert impure_names(shell_mod) <= {"subprocess"}
     assert shell_mod.POLICY_SCORECARD.name == "policy-scorecard.py"
     assert shell_mod.RECORD_EXPERIENCE.name == "record-experience.py"
+
+
+def test_window_scopes_all_inputs_and_detects_a_late_review_without_a_transcript_edit(tmp_path, monkeypatch):
+    cfg = _write_config(tmp_path)
+    cfg.write_text(cfg.read_text() + "| `principle-promotion-threshold` | `2` |\n")
+    path = tmp_path / "escalations"
+    monkeypatch.setenv(scan.ESCALATION_LEDGER_ENV, str(path))
+    start = T0 - timedelta(days=7)
+    now = T0 - timedelta(minutes=5)
+    before = start - timedelta(seconds=1)
+
+    def gap(sid, unit, ts):
+        return dict(session=sid, unit=unit, ts=ts.isoformat(), plan_path="p", condition="C4",
+                    effective="blocking", outcome="confirmed-gap")
+
+    def write(*items):
+        path.write_text("".join(json.dumps(item) + "\n" for item in items))
+
+    stamp = dict(since=start.isoformat(), until=T0.isoformat(), first=now.isoformat(),
+                 cost_usd=2, effectiveness={"replans": 1})
+    inputs = [dict(session_id="a", mtime=10, cost_usd=90, effectiveness={"replans": 15},
+                   inputs={"engine": "alias"}, telemetry=stamp),
+              dict(session_id="b", mtime=10, telemetry=stamp),
+              dict(session_id="stale", mtime=1, cost_usd=100)]
+    spawns = [dict(ts=ts.isoformat(), exit_code=1, session_id="b") for ts in (before, now, T0)]
+    cursor = scan.LedgerCursor()
+
+    def run():
+        found, marks = scan.scan_telemetry(inputs, spawns, cursor, config_path=cfg, window=(start, T0))
+        for args in marks:
+            cursor.mark(*args)
+        return found
+
+    first = gap("alias", "1", start)
+    write(first, gap("alias", "2", before), gap("alias", "3", T0), gap("b", "2", now))
+    item, = run()
+    assert item["session_id"] == "b" and item["measured"]["failed_spawns"] == 1
+    assert not run()
+    write(first, gap("alias", "2", now))
+    item, = run()
+    assert item["session_id"] == "a" and item["measured"]["confirmed_pairs"] == 2
+
+
+def test_pre_severity_ledger_requires_matching_review_with_unambiguous_severity(tmp_path, monkeypatch):
+    path = tmp_path / "ledger"
+    stamp = T0.isoformat()
+    rows = [dict(session="root", ts=stamp, plan_path="p", condition="C4", unit=k,
+                 outcome="confirmed-gap", concern_sha256=hashlib.sha256(k.encode()).hexdigest())
+            for k in ("a", "b", "c", "d")]
+    path.write_text("".join(json.dumps(r) + "\n" for r in rows))
+    events = [dict(event="plan_pair_review", target="p", pair=k, verdict="revise", ts=stamp,
+                   concerns=[k], concern_ids=[cid])
+              for k, cid in (("a", "1"), ("b", "2"), ("c", "1"), ("c", "2"))]
+    state = {"history": events, "concern_ledger": {"1": {"effective": "blocking"}, "2": {"effective": "note"}}}
+    monkeypatch.setattr(scan.scan_evidence, "_state", lambda engine: state)
+    assert scan.scan_evidence.confirmed_gaps(path, {"root"}) == {"root": 1}

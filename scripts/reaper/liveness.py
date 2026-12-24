@@ -42,6 +42,17 @@ uses ``lstat`` only, never follows a symlink, and so never reads a time from out
 A paused session owns its directory while holding no process at all, so process checks cannot
 prove death; the idle floor carries that case.
 
+When a scan defers measuring protected trees it can also prove the idle floor from
+the root alone. That keep omits any further mount and Git classification. Every
+potential removal must still pass the full walk and all the checks above.
+
+``judge_file`` is the same proof for one regular file: ``remove`` only when it is a regular file
+(a symlink or a directory is refused with ``not-a-regular-file`` — the symlink judgment belongs to
+``broken-memory-links``, the tree judgment to ``judge_residue``) owned by this uid, which no live
+session-scope record owns and no process holds through an open fd or mapped region, whose newest of
+mtime and ctime is older than the floor. The clauses are tested in ``judge_residue``'s order and
+under its slugs, so a keep is never an error.
+
 ``path_holders`` answers the same question for a caller that decides alone: per path ``free``, ``held``
 (a live scope record, an unresolved agentctl engine task, or a process) or ``unknown`` (a source could
 not be read in full). It compares normalized path strings only and never touches the filesystem under
@@ -63,15 +74,17 @@ from pathlib import Path
 from typing import Callable
 
 from lib import config_root
-from reaper.contract import KEEP, REMOVE, ReapContext, owning_record
+from reaper.contract import KEEP, REMOVE, ReapContext, Verdict, owning_record
 
 PROC_ROOT = "/proc"
 MOUNTINFO = "/proc/self/mountinfo"
 GIT_NAME = ".git"
 BLOCK_BYTES = 512
+UNMEASURED = "size not measured"
 DELETED_SUFFIX = " (deleted)"
 
 NOT_A_DIRECTORY = "not-a-directory"
+NOT_A_REGULAR_FILE = "not-a-regular-file"
 FOREIGN_OWNER = "foreign-owner"
 MOUNT_INSIDE = "mount-inside"
 SESSION_OWNED = "session-owned"
@@ -88,6 +101,7 @@ KIND_SCOPE = "session-scope"
 KIND_ENGINE = "engine-task"
 KIND_PROCESS = "process"
 RESOLVED_NODE = "RESOLVED"
+CLOSED_NODE = "CLOSED"
 STATE_FILE_NAME = re.compile(r"[0-9A-Za-z_-]+\.json")
 
 HOLDER_KINDS = ("cwd", "exe", "fd", "maps")
@@ -462,6 +476,7 @@ def judge_residue(
     lstat_fn: "Callable[[str], os.stat_result]" = os.lstat,
     scandir_fn: "Callable[[str], object]" = os.scandir,
     git_exemption: "Callable[[str, list[str]], bool] | None" = None,
+    defer_kept_size: bool = False,
 ) -> Judgment:
     """The proof of death for one candidate ``path`` (a resolved absolute path). See the module docstring.
 
@@ -477,16 +492,26 @@ def judge_residue(
             return _keep(FOREIGN_OWNER, f"owned by uid {top.st_uid}, not {uid}")
         if top.st_dev != root_dev:
             return _keep(MOUNT_INSIDE, "on another filesystem than its root")
-        facts = walk_tree(path, top, root_dev, lstat_fn, scandir_fn)
+        facts = None if defer_kept_size else walk_tree(path, top, root_dev, lstat_fn, scandir_fn)
+
+        def protected(slug: str, detail: str) -> Judgment:
+            if facts is None:
+                return _keep(slug, f"{detail} ({UNMEASURED})")
+            return _keep(slug, detail, facts.size)
+
         if owned(path):
-            return _keep(SESSION_OWNED, "a live session-scope record owns it", facts.size)
+            return protected(SESSION_OWNED, "a live session-scope record owns it")
         holder = sweep.holder_of(path)
         if holder:
-            return _keep(HELD, f"a process holds it ({holder})", facts.size)
+            return protected(HELD, f"a process holds it ({holder})")
         if sweep.incomplete:
-            return _keep(HOLDER_SWEEP_INCOMPLETE, sweep.incomplete, facts.size)
+            return protected(HOLDER_SWEEP_INCOMPLETE, sweep.incomplete)
         if mounts is None:
-            return _keep(OS_ERROR, "mountinfo unreadable", facts.size)
+            return protected(OS_ERROR, "mountinfo unreadable")
+        if facts is None:
+            if now - max(top.st_mtime, top.st_ctime) < floor_s:
+                return protected(IDLE_FLOOR, "root within the idle floor")
+            facts = walk_tree(path, top, root_dev, lstat_fn, scandir_fn)
         if facts.crossed_device or mounted_inside(path, mounts):
             return _keep(MOUNT_INSIDE, "a mount point is at or inside it", facts.size)
         if facts.git_entries and not (git_exemption is not None and git_exemption(path, facts.git_entries)):
@@ -501,6 +526,50 @@ def judge_residue(
 
 def _keep(slug: str, detail: str, size: int = 0) -> Judgment:
     return Judgment(KEEP, slug, detail, size)
+
+
+def kept_size_fields(verdicts: list[Verdict]) -> dict[str, int]:
+    """Mark snapshots whose byte totals exclude explicitly unmeasured trees."""
+    count = sum(v.action == KEEP and v.reason.endswith(f"({UNMEASURED})") for v in verdicts)
+    return {"kept_unmeasured": count} if count else {}
+
+
+def judge_file(
+    path: str,
+    *,
+    now: float,
+    floor_s: float,
+    sweep: HolderSweep,
+    owned: "Callable[[str], bool]",
+    uid: "int | None" = None,
+    lstat_fn: "Callable[[str], os.stat_result]" = os.lstat,
+) -> Judgment:
+    """The proof of death for one candidate file (a resolved absolute path). See the module docstring.
+
+    The clauses are ``judge_residue``'s in its order — a regular file of this uid, not owned by a
+    live session, not held by a process, a complete sweep, idle past the floor — with no tree to
+    walk: a file directly under a declared root is on one filesystem and shelters no ``.git``."""
+    uid = os.getuid() if uid is None else uid
+    try:
+        top = lstat_fn(path)
+        size = top.st_blocks * BLOCK_BYTES
+        if not stat.S_ISREG(top.st_mode):
+            return _keep(NOT_A_REGULAR_FILE, "not a regular file (a symlink or a directory)", size)
+        if top.st_uid != uid:
+            return _keep(FOREIGN_OWNER, f"owned by uid {top.st_uid}, not {uid}", size)
+        if owned(path):
+            return _keep(SESSION_OWNED, "a live session-scope record owns it", size)
+        holder = sweep.holder_of(path)
+        if holder:
+            return _keep(HELD, f"a process holds it ({holder})", size)
+        if sweep.incomplete:
+            return _keep(HOLDER_SWEEP_INCOMPLETE, sweep.incomplete, size)
+        idle = now - max(top.st_mtime, top.st_ctime)
+        if idle < floor_s:
+            return _keep(IDLE_FLOOR, f"idle {idle / 3600.0:.1f}h, under the {floor_s / 3600.0:.0f}h floor", size)
+        return Judgment(REMOVE, "removable", f"no holder, idle {idle / 3600.0:.0f}h", size)
+    except Exception as exc:
+        return Judgment(KEEP, OS_ERROR, f"{type(exc).__name__}: {exc}")
 
 
 @dataclasses.dataclass(frozen=True)
@@ -535,7 +604,7 @@ class EngineTask:
 
 
 def read_engine_tasks(state_dir: "Path | None" = None) -> "tuple[list[EngineTask], str | None]":
-    """Every agentctl session state whose node is not RESOLVED, and why the store could not be read in full.
+    """Every agentctl session state whose node is neither RESOLVED nor CLOSED, and why the store could not be read in full.
 
     Reads ``<state dir>/<session>.json`` as plain JSON (the store's own format), never importing the
     engine. A missing store holds nothing, and so does a zero-byte state file (it records no task); an
@@ -567,7 +636,7 @@ def read_engine_tasks(state_dir: "Path | None" = None) -> "tuple[list[EngineTask
         if not isinstance(node, str):
             problems.append(f"{path}: no node")
             continue
-        if node == RESOLVED_NODE:
+        if node in (RESOLVED_NODE, CLOSED_NODE):
             continue
         roots = tuple(
             _lexical(value) for key in ("repo_root", "delivery_worktree")
@@ -589,7 +658,7 @@ def path_holders(
 
     * a live session-scope record (``ctx.scope_records``, the ownership rule of ``contract.owning_record``)
       whose cwd or repo_root is at or inside the path;
-    * an agentctl session state whose node is not RESOLVED and whose repo_root or delivery_worktree is at
+    * an agentctl session state whose node is neither RESOLVED nor CLOSED and whose repo_root or delivery_worktree is at
       or inside it (``engine-task``: session id and task id);
     * a process whose cwd, exe, an open fd or a mapped file is at or inside it (one ``sweep_holders`` call).
 

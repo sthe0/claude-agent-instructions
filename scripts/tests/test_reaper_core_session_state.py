@@ -206,6 +206,33 @@ def test_a_running_child_holds_the_resolved_root_and_every_session_of_the_lineag
     assert world.judged() == {sid: css.LINEAGE_LIVE for sid in ("root", "mid", "leaf")}
 
 
+def test_parent_links_are_indexed_once_and_run_only_children_still_hold_the_root(world, monkeypatch):
+    world.entry("root")
+    world.session("linked", parent="ro.ot", runs=[run()])
+    world.entry("other", runs=[run(child="listed", ended=time.time())])
+    world.session("listed", runs=[run()])
+    world.entry("idle")
+    normalized = []
+    normalize = css.safe_session_id
+
+    def counted(sid):
+        normalized.append(sid)
+        return normalize(sid)
+
+    monkeypatch.setattr(css, "safe_session_id", counted)
+    assert world.judged() == {"root": css.LINEAGE_LIVE, "other": css.LINEAGE_LIVE, "idle": "remove"}
+    assert normalized.count("ro.ot") == 1
+
+
+def test_remove_sees_a_new_child_link_even_when_reusing_the_scan_context(world):
+    target = world.entry("root")
+    ctx = world.ctx()
+    assert world.judged(ctx) == {"root": "remove"}
+    world.session("new", parent="root", runs=[run()])
+    assert css.LINEAGE_LIVE in refusal(target, ctx)
+    assert target.exists()
+
+
 def test_a_live_run_of_an_ancestor_holds_the_descendants_entries(world):
     world.session("root", runs=[run(child="mid")])
     world.session("mid", node="EXECUTING", parent="root")
@@ -458,6 +485,57 @@ def test_the_pressure_paths_are_the_existing_store_roots(world):
     assert css.pressure_paths(world.ctx()) == [str(world.evidence)]
 
 
+@pytest.mark.parametrize("options", [
+    {"routine_pressure_free_percent": 5.0}, {"automatic_pressure_scan": True},
+    {"due": False}, {"scheduled_scan": True},
+])
+def test_ordinary_or_veto_only_scans_skip_size_walks_but_keep_the_same_decisions(world, monkeypatch, options):
+    protected = world.entry("running", node="EXECUTING")
+    world.dir(world.evidence, "untied")
+    removable = world.entry("old")
+    reference = world.judged()
+    monkeypatch.setattr(css, "_size", lambda *args: pytest.fail("walked a protected tree for reporting"))
+    verdicts = css.scan(world.ctx(pressured=frozenset({css.NAME}), **options))
+    assert {Path(v.path).name: outcome(v) for v in verdicts} == reference
+    assert css.snapshot_extra(verdicts) == {"kept_unmeasured": 2}
+    assert "kept_unmeasured=2" in css.summary(verdicts)
+    assert any(v.path == str(protected) and css.UNMEASURED in v.reason for v in verdicts)
+    assert any(v.path == str(removable) and v.action == REMOVE and v.size > 0 for v in verdicts)
+
+
+@pytest.mark.parametrize("options", [{}, {"dry_run": True}, {"dry_run": True, "automatic_pressure_scan": True}])
+def test_explicit_scans_measure_protected_entries(world, options):
+    world.entry("running", node="EXECUTING")
+    verdicts = css.scan(world.ctx(pressured=frozenset({css.NAME}), **options))
+    assert len(verdicts) == 1 and verdicts[0].size > 0
+    assert not css.snapshot_extra(verdicts)
+
+
+def test_state_projection_drops_history_but_preserves_bad_lineage(world):
+    world.entry("running", node="EXECUTING")
+    path = world.state_dir / "running.json"
+    data = {"node": "RESOLVED", "history": ["large"] * 1000, "effort_child_runs": "malformed"}
+    path.write_text(json.dumps(data))
+    assert css._read_state(path) == {"node": "RESOLVED", "effort_child_runs": "malformed"}
+    assert world.judged()["running"] == css.LINEAGE_UNREADABLE
+
+
+def test_state_projection_keeps_only_the_session_id_from_a_parent_link(world):
+    world.entry("child", parent="root")
+    path = world.state_dir / "child.json"
+    link = {"parent_session": "root", "context": ["large"] * 1000}
+    path.write_text(json.dumps({"node": "RESOLVED", "parent_link": link}))
+    assert css._read_state(path)["parent_link"] == {"parent_session": "root"}
+
+
+@pytest.mark.parametrize("link", [{}, {"parent_session": False}, {"parent_session": ""}, "malformed"])
+def test_state_projection_cannot_turn_a_bad_parent_link_into_a_root(world, link):
+    world.entry("child")
+    path = world.state_dir / "child.json"
+    path.write_text(json.dumps({"node": "RESOLVED", "parent_link": link}))
+    assert world.judged()["child"] == css.LINEAGE_UNREADABLE
+
+
 def test_a_pressure_pass_removes_the_removable_entries_and_nothing_else(world, monkeypatch):
     gone = [world.entry("old1"), world.entry("old2")]
     kept = [
@@ -473,8 +551,22 @@ def test_a_pressure_pass_removes_the_removable_entries_and_nothing_else(world, m
     monkeypatch.setenv("CLAUDE_REAPER_PLUGIN_DIR", str(world.root / "plugins"))
     world.opt_in(retention=3)
     clock_forward(monkeypatch, 20)
+    walks = []
+    walk = liveness.walk_tree
+
+    def counted(path, *args, **kwargs):
+        walks.append(Path(path))
+        return walk(path, *args, **kwargs)
+
+    monkeypatch.setattr(liveness, "walk_tree", counted)
     assert runner.main(["--on-pressure"], discover=only_reaper) == 0
     assert not any(path.exists() for path in gone) and all(path.exists() for path in kept)
+    # At exactly 2% free, skip accounting only for the two lineage-protected entries.
+    # The held tree still gets its walk. Both deleted trees are checked again at removal.
+    assert sorted(walks) == sorted(gone * 2 + [kept[2]])
+    snapshot = json.loads((runner.kept_snapshot_dir() / f"{css.NAME}.json").read_text(encoding="utf-8"))
+    assert snapshot["kept_unmeasured"] == 2
+    assert {Path(row["path"]) for row in snapshot["kept"] if css.UNMEASURED in row["detail"]} == set(kept[:2])
     [record] = [json.loads(line) for line in runner.pressure_log_path().read_text(encoding="utf-8").splitlines()]
     assert record["removed"] == 2 and record["due"] == [css.NAME]
     rows = [json.loads(line) for line in runner.removal_log_path().read_text(encoding="utf-8").splitlines()]
@@ -485,6 +577,7 @@ def test_a_pressure_pass_removes_the_removable_entries_and_nothing_else(world, m
 
 IN_SESSION_READERS = {
     "agentctl/cli.py", "agentctl/cli_common.py", "agentctl/cli_dispatch.py", "agentctl/cli_session.py",
+    "agentctl/evidence_paths.py", "agentctl/presentation_manifests.py", "canon_writers.toml",
     "spawn-specialist.py", "reaper/builtin/core_session_state.py",
 }
 EVIDENCE_NAMES = (

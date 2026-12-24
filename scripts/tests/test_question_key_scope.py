@@ -113,6 +113,7 @@ _UNCLAIMED_STAGE_LEAVES = {
     "outcome.cost_usd": "the mutable execution record, not the declaration",
     "outcome.duration_ms": "the mutable execution record, not the declaration",
     "outcome.spawn_count": "the mutable execution record, not the declaration",
+    "outcome.unpriced_spawns": "the mutable execution record, not the declaration",
     "outcome.delivered_head": "the mutable execution record, not the declaration",
     "outcome.delivered_base": "the mutable execution record, not the declaration",
     "outcome.landed_head": "the mutable execution record, not the declaration",
@@ -244,6 +245,18 @@ def test_editing_one_element_leaves_its_siblings_keys_unchanged():
     assert before["method"] != after["method"]
     moved = {name for name in before if before[name] != after[name]}
     assert moved == {"method", WHOLE_STAGE_ELEMENT, "control", "order", "requirements"}
+
+
+def test_round_policy_invalidation_is_local_to_procedure():
+    # This digest predates review series. No new fields on ordinary stages.
+    assert stage_element_keys(_stage())["procedure"] == (
+        "907b7e0c97698d6453dcec4c3658a5eb3c7442f4c6ea9968c1b263561d4ec41b")
+    checks = {"verify_command": "test -e file", "negative_control": "test -e missing"}
+    before = stage_element_keys(_stage(**checks))
+    after = stage_element_keys(_stage(**checks, pr_rounds={
+        "target": "review-3", "limit": 2, "stop": "zero issues"}))
+    moved = {name for name in before if before[name] != after[name]}
+    assert moved == {"procedure", WHOLE_STAGE_ELEMENT, "control", "order", "requirements"}
 
 
 def test_a_supplies_rewrite_moves_the_material_key():

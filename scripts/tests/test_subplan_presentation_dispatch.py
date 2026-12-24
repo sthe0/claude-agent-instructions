@@ -271,7 +271,7 @@ def _present_essence(store, tmp_path, plan, *, with_subplans: bool):
     path = tmp_path / "essence.txt"
     path.write_text(_essence_text(store, plan, with_subplans=with_subplans), encoding="utf-8")
     return cli.cmd_present_plan(ns(session=SESSION, kind="essence", rendering_file=str(path),
-                                   emit_skeleton=False), store=store)
+                                   emit_skeleton=False, blocks="verbatim"), store=store)
 
 
 def _essence_session(store, venued_fixtures_dir, tmp_path, monkeypatch, **plan_kw) -> str:

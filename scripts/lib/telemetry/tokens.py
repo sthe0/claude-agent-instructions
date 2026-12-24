@@ -37,21 +37,27 @@ HOOK_SCAN_LINES = 200
 
 # --- what the collector reads ---------------------------------------------------------------
 
+def _owning_session(path: Path) -> tuple:
+    """(owning session, is an Agent-tool subagent) of a transcript path: a `subagents/` child
+    belongs to its grandparent session, every other transcript to its stem."""
+    subagent = path.parent.name == "subagents"
+    return (path.parent.parent.name if subagent else path.stem), subagent
+
+
 def transcripts(sessions=None) -> "list[tuple[Path, str, bool]]":
     """(path, owning session, is an Agent-tool subagent) of every transcript, or of `sessions`'."""
     found = []
     frozen = snapshot.active()
     if frozen is not None:
         for path in frozen.live_paths(snapshot.TRANSCRIPT):
-            subagent = path.parent.name == "subagents"
-            session = path.parent.parent.name if subagent else path.stem
+            session, subagent = _owning_session(path)
             if sessions is None or session in sessions:
                 found.append((path, session, subagent))
         return found
     for root in config_root.projects_roots():
         for stem in ("*",) if sessions is None else sessions:
-            own = [(p, p.stem, False) for p in sorted(root.glob(f"*/{stem}.jsonl"))]
-            subs = [(p, p.parent.parent.name, True) for p in sorted(root.glob(f"*/{stem}/subagents/*.jsonl"))]
+            own = [(p, *_owning_session(p)) for p in sorted(root.glob(f"*/{stem}.jsonl"))]
+            subs = [(p, *_owning_session(p)) for p in sorted(root.glob(f"*/{stem}/subagents/*.jsonl"))]
             found.extend(own + subs)
     return found
 
@@ -464,6 +470,48 @@ def _task_sessions(conn, epochs: set) -> set:
     return sessions
 
 
+DELETED_SOURCE_LOSS = "source_deleted_after_read"
+
+
+def _deleted_source_losses(conn, epochs: set, sessions: set, vanished: list, best: dict) -> list:
+    """Per-session rows of the task's transcript sources deleted after their last committed read,
+    counted under the named loss: the record is the only memory of them, so their token_usage rows
+    - those the re-read loop's winners do not already represent - are added to the comparison's
+    expected side instead of falling silently out of it. Bounded to absent sources of listed
+    sessions with a committed offset (a record synced without its projects tree counts its
+    absent sources as lost - a known limitation, machine scoping is its own stage); a source
+    that still exists keeps the strict comparison, and one deleted mid-scan stays under
+    `vanished`. Only the deleted sources' own rows count: a present sibling of the same session
+    keeps the strict comparison for its rows."""
+    groups = {}
+    marks = ",".join("?" for _ in epochs)
+    for (source,) in conn.execute("SELECT DISTINCT source FROM import_offsets WHERE consumer = ? "
+                                   "ORDER BY source", (CONSUMER,)):
+        if Path(source).exists() or source in vanished:
+            continue
+        if conn.execute("SELECT 1 FROM import_offsets WHERE source = ? AND consumer = ? "
+                        "AND read_outcome = 'committed' LIMIT 1", (source, CONSUMER)).fetchone() is None:
+            continue
+        session = _owning_session(Path(source))[0]
+        if session in sessions:
+            groups.setdefault(session, []).append(source)
+    out = []
+    for session, sources in groups.items():
+        loss = {"session": session, "sources": sources, "rows": 0, **dict.fromkeys(TOKEN_COLUMNS, 0)}
+        source_marks = ",".join("?" for _ in sources)
+        for row in conn.execute(f"SELECT message_id, {', '.join(TOKEN_COLUMNS)} FROM token_usage "
+                                 f"WHERE session_id = ? AND task_epoch IN ({marks}) "
+                                 f"AND transcript IN ({source_marks})", (session, *epochs, *sources)):
+            message_id, *values = row
+            if message_id in best:
+                continue
+            loss["rows"] += 1
+            for column, value in zip(TOKEN_COLUMNS, values):
+                loss[column] += value
+        out.append(loss)
+    return out
+
+
 def _judge_events(conn, keys: list) -> list:
     ids = set()
     for key in keys:
@@ -490,22 +538,30 @@ def _add(total: dict, counts: dict) -> None:
 
 def check_task(conn, task_id: str, require_spawn: bool = False, require_compaction: bool = False) -> dict:
     """Conservation of one task's tokens: the (role, phase) cells of its token rows against the
-    message ids whose winning line, read up to each transcript's tokens offset, falls in its epochs."""
+    message ids whose winning line, read up to each transcript's tokens offset, falls in its epochs
+    (a source deleted after its last committed read contributes its rows to expected under the
+    named loss source_deleted_after_read, listed per session in deleted_sources)."""
     keys = [tuple(r) for r in conn.execute("SELECT origin, task_id, epoch FROM tasks WHERE task_id = ?", (task_id,))]
     if not keys:
         return {"ok": False, "usage_error": f"no task {task_id!r} in the record"}
     epochs = {key[2] for key in keys}
     who = _Attribution(conn)
     gaps = {"no_open_epoch": [], "owned_by_another_task": [], "grown_since_read": [], "missing_judge_call": [],
-            "unexpected_judge_rows": [], "judge_rows_without_usage": 0}
-    best = {}
-    for path, session, _ in transcripts(sorted(_task_sessions(conn, epochs))):
+            "unexpected_judge_rows": [], "judge_rows_without_usage": 0, DELETED_SOURCE_LOSS: []}
+    best, vanished = {}, []
+    task_sessions = sorted(_task_sessions(conn, epochs))
+    for path, session, _ in transcripts(task_sessions):
         offset = _offset_row(conn, path)
         limit = offset["byte_offset"] if offset else 0
-        size = path.stat().st_size
+        try:
+            size = path.stat().st_size
+            lines = list(_usage_lines(path, session, limit))
+        except FileNotFoundError:
+            vanished.append(str(path))
+            continue
         if size > limit:
             gaps["grown_since_read"].append({"transcript": str(path), "bytes": size - limit})
-        for message_id, rank, counts, ts_ms in _usage_lines(path, session, limit):
+        for message_id, rank, counts, ts_ms in lines:
             if message_id not in best or rank < best[message_id][0]:
                 best[message_id] = (rank, counts, session, ts_ms)
     expected = dict.fromkeys(TOKEN_COLUMNS, 0)
@@ -523,6 +579,10 @@ def check_task(conn, task_id: str, require_spawn: bool = False, require_compacti
             gaps["no_open_epoch"].append({"message_id": message_id, "session_id": session})
         elif key[2] in epochs:
             _add(expected, counts)
+    deleted_sources = _deleted_source_losses(conn, epochs, set(task_sessions), vanished, best)
+    for loss in deleted_sources:
+        _add(expected, loss)
+    gaps[DELETED_SOURCE_LOSS] = [loss["session"] for loss in deleted_sources]
     marks = ",".join("?" for _ in epochs)
     cells = {f"{r[0]}/{r[1]}": dict(zip(TOKEN_COLUMNS, r[2:])) for r in conn.execute(
         f"SELECT role, phase, {', '.join(f'SUM({c})' for c in TOKEN_COLUMNS)} FROM token_usage "
@@ -558,49 +618,69 @@ def check_task(conn, task_id: str, require_spawn: bool = False, require_compacti
     return {"ok": ok, "task_id": task_id, "epochs": sorted(epochs), "conserved": conserved, "expected": expected,
             "actual": actual, "cells": cells, "judge_usage": judge, "judge_calls": len(judge_events),
             "unexpected_judge_count": len(gaps["unexpected_judge_rows"]), "births": births,
-            "missing_births": missing_births, "gaps": gaps}
+            "missing_births": missing_births, "gaps": gaps, "vanished": vanished, "deleted_sources": deleted_sources}
 
 
 def _attempt_problem(path: Path, offset) -> "str | None":
     if offset is None:
         return "never_read"
-    if offset["read_outcome"] != "committed":
+    attempt_beyond_offset = offset["read_size"] > offset["byte_offset"]
+    if offset["read_outcome"] != "committed" and attempt_beyond_offset:
         return f"last_read_{offset['read_outcome']}"
     if offset["byte_offset"] != _last_line_end(path, offset["read_size"]):
         return "offset_short_of_last_line"
     return None
 
 
-def check_imported_coverage(conn) -> dict:
+def _transcript_coverage(conn, path: Path, session: str):
+    """None when `path` has no usage lines; else (reason, None) when it is uncovered, or
+    (None, bytes appended since the last read) when it is covered."""
+    offset = _offset_row(conn, path)
+    size = path.stat().st_size
+    reach = offset["read_size"] if offset and offset["read_size"] is not None else size
+    ids = {message_id for message_id, _, _, _ in _usage_lines(path, session, reach)}
+    if not ids:
+        return None
+    problem = _attempt_problem(path, offset)
+    if problem is None:
+        read = {m for m, _, _, _ in _usage_lines(path, session, offset["byte_offset"])}
+        marks = ",".join("?" for _ in read)
+        present = {r[0] for r in conn.execute(
+            f"SELECT message_id FROM token_usage WHERE message_id IN ({marks})", sorted(read))} if read else set()
+        if read - present:
+            problem = "missing_token_rows"
+    if problem is not None:
+        return problem, None
+    return None, size - offset["read_size"]
+
+
+def check_imported_coverage(conn, bound=None, known=frozenset()) -> dict:
     """Every transcript with usage fields has token rows and a last collector read that committed
-    up to the last complete line it attempted; bytes appended since are listed, not counted."""
-    uncovered, grown, covered, no_open_epoch = [], [], 0, 0
+    up to the last complete line it attempted (an attempt left open within the committed range
+    attempted nothing new); bytes appended since are listed, not counted. A transcript deleted
+    after it was listed is listed under `vanished`, neither covered nor uncovered."""
+    uncovered, grown, covered, no_open_epoch, vanished = [], [], 0, 0, []
     for path, session, _ in transcripts():
-        offset = _offset_row(conn, path)
-        size = path.stat().st_size
-        reach = offset["read_size"] if offset and offset["read_size"] is not None else size
-        ids = {message_id for message_id, _, _, _ in _usage_lines(path, session, reach)}
-        if not ids:
+        try:
+            verdict = _transcript_coverage(conn, path, session)
+        except FileNotFoundError:
+            vanished.append(str(path))
             continue
-        problem = _attempt_problem(path, offset)
-        if problem is None:
-            read = {m for m, _, _, _ in _usage_lines(path, session, offset["byte_offset"])}
-            marks = ",".join("?" for _ in read)
-            present = {r[0] for r in conn.execute(
-                f"SELECT message_id FROM token_usage WHERE message_id IN ({marks})", sorted(read))} if read else set()
-            if read - present:
-                problem = "missing_token_rows"
+        if verdict is None:
+            continue
+        problem, appended = verdict
         if problem is not None:
             uncovered.append({"transcript": str(path), "reason": problem})
             continue
         covered += 1
-        if size > offset["read_size"]:
-            grown.append({"transcript": str(path), "bytes": size - offset["read_size"]})
+        if appended > 0:
+            grown.append({"transcript": str(path), "bytes": appended})
         no_open_epoch += conn.execute("SELECT COUNT(*) FROM token_usage WHERE transcript = ? AND task_id IS NULL",
                                       (str(path),)).fetchone()[0]
-    judge = judge_ledger_coverage(conn)
+    judge = judge_ledger_coverage(conn, bound, known)
     return {"ok": not uncovered and not judge["failures"], "covered": covered, "uncovered": uncovered,
-            "judge": judge, "gaps": {"grown_since_read": grown, "no_open_epoch": no_open_epoch}}
+            "judge": judge, "failures": judge["failures"], "excused": judge["excused"],
+            "gaps": {"grown_since_read": grown, "no_open_epoch": no_open_epoch}, "vanished": vanished}
 
 
 def _judge_call_lines(path: Path, limit: int):
@@ -619,15 +699,49 @@ def _judge_call_lines(path: Path, limit: int):
                 yield start, _sha(raw), obj
 
 
-def judge_ledger_coverage(conn) -> dict:
+NOT_REQUESTED_BEFORE_FIX = "usage_not_requested_before_fix"
+PRE_FIX_WRITER_NOT_REQUESTED = "pre_fix_writer:not_requested"
+PINNED_NOT_REQUESTED = "pinned_not_requested"
+
+
+def _not_requested_class(obj: dict, bound) -> str:
+    """How a not_requested line is read against the fix bound: a line its fixed writer marked
+    fails whatever its time; an unmarked line before the bound is the named loss of the writer the
+    fix replaced; an unmarked line at or after it was written by a process still running the
+    pre-fix code, and is listed under that writer."""
+    if obj.get(judge_ledger.WRITER_MARKER) or bound is None:
+        return "fail"
+    when = _line_time(obj.get("ts"))
+    if when is not None and when < bound:
+        return NOT_REQUESTED_BEFORE_FIX
+    return PRE_FIX_WRITER_NOT_REQUESTED
+
+
+def _line_time(ts) -> "datetime | None":
+    """A ledger line's ts, written as epoch seconds or as an ISO time."""
+    if isinstance(ts, (int, float)) and not isinstance(ts, bool):
+        return datetime.fromtimestamp(ts, timezone.utc)
+    if isinstance(ts, str):
+        try:
+            moment = datetime.fromisoformat(ts)
+        except ValueError:
+            return None
+        return moment if moment.tzinfo else None
+    return None
+
+
+def judge_ledger_coverage(conn, bound=None, known=frozenset()) -> dict:
     """The judge ledger's call lines read so far, against their judge_usage rows. A line with usage
     and no row fails; a line written since usage is recorded (it carries usage_schema) with neither
-    usage nor a reason fails, and so does one whose Claude call never asked for usage; every other
-    reason is counted under its name (`usage_unavailable:<host id>`, `no_usage`, `unparsed`, …);
-    an older line without usage is listed, never counted as a failure."""
+    usage nor a reason fails, and so does one whose Claude call never asked for usage, unless the
+    fix `bound` (an aware datetime) excuses it (_not_requested_class); every other reason is
+    counted under its name (`usage_unavailable:<host id>`, `no_usage`, `unparsed`, …); an older
+    line without usage is listed, never counted as a failure. Excused lines whose invocation_id is
+    in `known` are counted apart."""
     path = judge_ledger.ledger_path()
     out = {"failures": [], "lines": 0, "with_usage": 0, "without_usage_before_schema": 0,
-           "without_usage_by_reason": {}}
+           "without_usage_by_reason": {},
+           "excused": {NOT_REQUESTED_BEFORE_FIX: [], PRE_FIX_WRITER_NOT_REQUESTED: [], PINNED_NOT_REQUESTED: 0}}
     offset = _offset_row(conn, path) if path.exists() else None
     if offset is None:
         return out
@@ -635,18 +749,27 @@ def judge_ledger_coverage(conn) -> dict:
     rows = {r[0] for r in conn.execute("SELECT ledger_row_id FROM judge_usage")}
     for start, sha, obj in _judge_call_lines(path, offset["byte_offset"]):
         out["lines"] += 1
-        where = {"offset": start, "judge": obj["judge"]}
+        where = {"offset": start, "judge": obj["judge"], "invocation_id": obj.get("invocation_id"),
+                 "epoch": obj.get("ts"), "test_run": False,
+                 "writer_attribute": bool(obj.get(judge_ledger.WRITER_MARKER))}
         if isinstance(obj.get("usage"), dict):
             out["with_usage"] += 1
             if store.imported_row_id(str(path), start, sha, origin) not in rows:
-                out["failures"].append({**where, "reason": "judge_line_without_row"})
+                out["failures"].append({**where, "class": "judge_line_without_row", "reason": "judge_line_without_row"})
         elif "usage_schema" not in obj:
             out["without_usage_before_schema"] += 1
         elif obj.get("usage_reason"):
             reasons = out["without_usage_by_reason"]
             reasons[obj["usage_reason"]] = reasons.get(obj["usage_reason"], 0) + 1
-            if obj["usage_reason"] == host_llm.USAGE_NOT_REQUESTED:
-                out["failures"].append({**where, "reason": "judge_line_usage_not_requested"})
+            if obj["usage_reason"] != host_llm.USAGE_NOT_REQUESTED:
+                continue
+            verdict = _not_requested_class(obj, bound)
+            if verdict == "fail":
+                out["failures"].append({**where, "class": "judge_line_usage_not_requested",
+                                        "reason": "judge_line_usage_not_requested"})
+                continue
+            out["excused"][verdict].append(where)
+            out["excused"][PINNED_NOT_REQUESTED] += obj.get("invocation_id") in known
         else:
-            out["failures"].append({**where, "reason": "judge_line_without_usage"})
+            out["failures"].append({**where, "class": "judge_line_without_usage", "reason": "judge_line_without_usage"})
     return out

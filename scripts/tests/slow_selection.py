@@ -17,6 +17,7 @@ paths from FILE, one per line (/dev/null: nothing changed).
 from __future__ import annotations
 
 import argparse
+import contextlib
 import importlib.util
 import os
 import subprocess
@@ -123,10 +124,21 @@ def selection_from_list(path: Path) -> Selection:
     return Selection(frozenset(line.strip() for line in lines if line.strip()), f"the paths listed in {path}")
 
 
-def item_node(item, root: Path = REPO_ROOT) -> "str | None":
-    try:
-        rel = Path(item.path).resolve().relative_to(root.resolve()).as_posix()
-    except ValueError:
+def item_node(item, root: Path = REPO_ROOT, *, paths=None) -> "str | None":
+    path = item.path
+    if paths is None or path not in paths:
+        # This normalizes a selector. A stat of an unrelated test module here must
+        # never enter the dependency set of every test that imports conftest.
+        with _untraced():
+            try:
+                rel = Path(path).resolve().relative_to(root.resolve()).as_posix()
+            except ValueError:
+                rel = None
+        if paths is not None:
+            paths[path] = rel
+    else:
+        rel = paths[path]
+    if rel is None:
         return None
     _, sep, rest = item.nodeid.partition("::")
     return f"{rel}::{rest}" if sep else rel
@@ -189,18 +201,26 @@ def pytest_addoption(parser, pluginmanager):
 _session_selection: "dict[bool, Selection]" = {}
 
 
+def _untraced():
+    """The dependency tracer's pause when it is loaded: the git diff only picks which slow tests run."""
+    tracer = sys.modules.get("dep_tracer")
+    return tracer.untraced() if tracer is not None else contextlib.nullcontext()
+
+
 def pytest_collection_modifyitems(config, items):
     import pytest
 
     entries = load_registry()
     run_all = bool(config.getoption(RUN_SLOW_OPTION))
+    paths = {}
     for item in items:
-        entry = entry_for(item_node(item), entries)
+        entry = entry_for(item_node(item, paths=paths), entries)
         if entry is None:
             continue
         item.add_marker(pytest.mark.slow)
         if run_all not in _session_selection:
-            _session_selection[run_all] = compute_selection(run_all=run_all)
+            with _untraced():
+                _session_selection[run_all] = compute_selection(run_all=run_all)
         selection = _session_selection[run_all]
         if not selection.runs(entry):
             item.add_marker(pytest.mark.skip(reason=selection.skip_reason))

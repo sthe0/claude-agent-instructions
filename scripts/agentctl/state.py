@@ -30,14 +30,15 @@ from lib import difficulty_phase
 from .grants import StageGrants
 from .script_effects import StageEffectDeclaration
 
-SCHEMA_VERSION = 64  # 64: Stage gains place/binding_conditions(_stated)/declared_size/
+SCHEMA_VERSION = 65  # 65: Stage gains place/binding_conditions(_stated)/declared_size/
                      # size_flags/expected_minutes (the stage as an order); SessionState gains
                      # sub_plan_records, stage_approvals and root_conditions. No-op migration.
-                     # 63: SessionState gains order_searches/order_beside/
+                     # 64: SessionState gains order_searches/order_beside/
                      # executor_side_revisions (the two-sided order: recorded searches,
                      # the records beside the order, executor-side revisions);
                      # OrderAgreement gains the correction, binding decisions, shown
                      # executor-side digest and planning budget. No-op migration.
+                     # 63: host_binds, harness_version (root-session host stamps)
                      # 62: stage_uids, effort_segments, effort_migrated (per-segment effort)
                      # 34: PlanFrame gains parent_repo_root/parent_delivery_worktree/
                      # parent_venue_captured (pop-subplan venue-substitution guard)
@@ -148,6 +149,9 @@ class Node(str, Enum):
     RESOLVED = "RESOLVED"
     BLOCKED = "BLOCKED"
     DIAGNOSING = "DIAGNOSING"  # difficulty cycle active: declare -> investigate -> critique -> replan
+    # A linked child closed by `close-child` before it settled its stage. Closed is not
+    # resolved: no stage or resolution requirement holds at this node, and no edge leaves it.
+    CLOSED = "CLOSED"
 
 
 # Nodes at or past EXECUTING on the spawn path — once here, a SPAWN route must
@@ -216,6 +220,7 @@ class CheckVenue(str, Enum):
 class CheckKind(str, Enum):
     SHELL = "shell"
     LANDED = "landed"
+    SUITE_RECORD = "suite_record"
 
 
 # The exit code the landed-check synthesizer reserves for "git could not answer
@@ -262,13 +267,37 @@ class LandedSpec:
         return cls(**{k: v for k, v in d.items() if k in known})
 
 
+@dataclass(repr=False)
+class SuiteRecordSpec:
+    """The declarative payload of a `kind = "suite_record"` check: assert that
+    the landing stage `delivered_stage` recorded (`record-landing`) is admitted
+    by the suite record the suite gate keeps for its landing commit. The check
+    carries no author shell and reads only the engine's own records."""
+    delivered_stage: int
+
+    def __repr__(self) -> str:
+        return f"SuiteRecordSpec(delivered_stage={self.delivered_stage!r})"
+
+    @classmethod
+    def from_dict(cls, d: dict) -> "SuiteRecordSpec":
+        """Rebuild a SuiteRecordSpec from its JSON dict, ignoring unknown keys —
+        mirrors LandedSpec.from_dict's tolerant-reconstruction template."""
+        known = {f.name for f in fields(cls)}
+        return cls(**{k: v for k, v in d.items() if k in known})
+
+
 def asserts_landing(stages, final_check) -> bool:
-    """Whether any stage or final_check is a `kind = "landed"` check — the one
-    definition of "this plan asserts landing", shared by the check-venue
-    survivability lint, the submission rule and the resolve landing gate."""
+    """Whether any stage or final_check is a check that asserts a landing: a `kind =
+    "landed"` check, or a final check of the kind `suite_record`, which reads the landing
+    a stage recorded and the suite record of it. The one definition of "this plan asserts
+    landing", shared by the check-venue survivability lint, the submission rule and the
+    resolve landing gate."""
     return any(
         s.criterion.verify_kind == CheckKind.LANDED.value for s in stages or []
-    ) or any(fc.kind == CheckKind.LANDED.value for fc in final_check or [])
+    ) or any(
+        fc.kind in (CheckKind.LANDED.value, CheckKind.SUITE_RECORD.value)
+        for fc in final_check or []
+    )
 
 
 def landed_containment_script(git: str, commit: str, refs: str, merge_base: str, err: int) -> str:
@@ -741,6 +770,11 @@ class Difficulty:
     # record written before the phase existed and on one whose opener names none. No SCHEMA_VERSION
     # bump: an absent or unknown key loads as None and an older engine ignores the key.
     met_in: str | None = None
+    # The coordination host of the session that opened the record (`runtime_host` at the time),
+    # stamped once by the record factory so a record can be split by host. None on a record
+    # written before the field and on a session never bound to a host; no SCHEMA_VERSION bump,
+    # for the reason of `cause`.
+    host: str | None = None
 
     def complete(self) -> bool:
         return (
@@ -774,6 +808,7 @@ class Difficulty:
             filed_at=str(d.get("filed_at") or ""),
             cause=dict(d.get("cause") or {}),
             met_in=difficulty_phase.phase_of(d.get("met_in")),
+            host=d.get("host") if isinstance(d.get("host"), str) else None,
             # A record written before schema 48 carries no identity: it becomes a level-0
             # stage-origin root. Its uid is derived from its content, not drawn at random,
             # so every load of the same unsaved legacy file names the record the same way
@@ -1364,7 +1399,66 @@ class ReattestStash:
 # from_dict. Grandfathering therefore happens at the LIST level only
 # (SessionState.plan_presentations: absent key -> empty list via from_dict's
 # data.get(..., [])), never at the individual-record level.
+# The rendering cap for the full/order/replan_diff kinds: a stage-enumerated
+# rendering (or a diff/order rendering) above this size is refused, never
+# silently truncated — the recorded receipt must match what the user saw.
 PLAN_PRESENTATION_RENDERING_CAP_BYTES = 64 * 1024
+
+# The rendering cap for the essence kind (the pointer form and its replan-delta
+# shape included). Measured basis: scripts/measure-essence-shapes.py rendered the
+# pointer essence and a realistic delta essence (a three-stage changed-set plus
+# the widest plan's grants-delta) for the six widest real plans
+# (scripts/tests/fixtures/presentation-cap-basis.json):
+# the largest essence measured max_bytes 242057, chosen_cap 487424 the smallest
+# multiple of 4096 at or above 2 * max_bytes — the same measured-margin form as
+# memory-index-max-bytes. The constant equals cap-basis.json's chosen_cap exactly
+# and is pinned there by test_presentation_caps.test_essence_cap_equals_measured_basis
+# (import-and-compare, so the number can never drift from its basis). Essence
+# carries pointer lines and per-stage floor lines — each stage's check named by
+# its fingerprint (STAGE_FLOOR_LINE_FMT), not quoted — where the full kind carries
+# whole stages; the essence cap is the measured chosen_cap, not a hand-pick.
+PLAN_PRESENTATION_ESSENCE_CAP_BYTES = 487424
+
+# The pointer line an essence carries per engine-generated block in the pointer
+# form of presentation: a machine binding, deliberately locale-NEUTRAL
+# so the bytes the user is shown and the bytes the stamp verifies can never drift
+# apart across locales — the localized text lives inside the manifest, not in the
+# line that names it. `kind` is one of MANIFEST_BLOCK_KINDS, `count` the number of
+# what the manifest holds (stages, order elements, entries, overrides).
+MANIFEST_BLOCK_KINDS = ("grants", "coverage", "generalizations", "overrides", "stages")
+MANIFEST_POINTER_LINE_FMT = "[manifest] kind={kind} path={path} sha256={sha256} count={count}"
+
+# The locales the presentation generators carry a label vocabulary for. Unknown
+# or unresolvable values collapse to "en" — a deliberate pin: refusing an
+# unresolvable locale would recreate the rendering cap's silent-block failure
+# mode for a non-technical reason, and the collapsed value keeps both the
+# receipt and the manifest it names consistent by construction.
+PRESENTATION_LOCALES = ("en", "ru")
+
+
+def resolve_locale(value: str | None) -> str:
+    return value if value in PRESENTATION_LOCALES else "en"
+
+# The first essence shows one line per stage. A delta shows the changed
+# stages and binds the complete list in the stages manifest.
+# `kind` names which criterion the floor
+# derives from ("verify_command" when the stage declares one, else
+# "done_criterion"); `len` is the character length and `digest` the first 12
+# hex of sha256 over the UTF-8 bytes of that check's whitespace-collapsed text
+# — the same 12-hex name form the manifest filenames and the replan delta line
+# use (the manifest pointer lines carry the full 64-hex digest). Pure ASCII,
+# deterministic over plan bytes.
+STAGE_FLOOR_LINE_FMT = "[stage-floor] stage={index} kind={kind} len={len} sha256={digest}"
+
+# The delta line begins with the baseline and unchanged count. Removed stages
+# and changes in effective grants follow when present. The prefix is a
+# locale-neutral machine token naming the superseded plan's digest (12 hex, the
+# same name form the grants manifest header uses) and the unchanged-stage count,
+# so the bytes the user is shown and the bytes the stamp verifies cannot drift
+# apart across locales. Required only when the plan being presented differs from
+# the approved baseline — the first presentation of an order's plan is never a
+# delta.
+REPLAN_DELTA_LINE_FMT = "[replan-delta] superseded={superseded} unchanged={count}"
 
 #: Disposition of an effort fire raised when every stage was already PASSED or SKIPPED
 #: (`effort.record_fire(finished_work=True)`): recorded with its retier data, never
@@ -1475,6 +1569,32 @@ class PlanPresentation:
     # The order understanding digest the rendering was made from (schema 60); set only
     # on an order-kind receipt, None on every other kind and on older receipts.
     understanding_sha256: str | None = None
+    # The dialogue locale the presentation was rendered for: the generators'
+    # label vocabulary selects on it, and the approve-side consumer regenerates
+    # in it. Empty on every legacy receipt (absent key -> "" via from_dict's
+    # .get, no SCHEMA_VERSION bump) and on a verbatim-form presentation made
+    # before the field existed — consumers treat empty as "en".
+    locale: str = ""
+    # The pointer-form manifests this presentation bound: one dict per
+    # engine-generated block — {kind, path, sha256, count} — the hash binding
+    # the essence's pointer lines state. None on every legacy receipt (absent
+    # key -> None, no SCHEMA_VERSION bump) and on a verbatim-form presentation
+    # (no manifests were written).
+    manifests: list | None = None
+    # The remote head the grants manifest embedded: recorded beside
+    # the manifest hashes so a re-present after the remote moved is a NEW
+    # presentation, never a satisfied idempotency over a stale head. None on
+    # legacy receipts and when the plan derives no grants manifest.
+    remote_head: str | None = None
+    # The sha256 of the superseded (approved-baseline) plan version a DELTA
+    # essence was rendered against: the grants manifest's grants-delta section
+    # is a deterministic function of the current plan, THIS digest, the venue,
+    # the remote head and the locale, so re-presenting the same plan version
+    # reuses the digest recorded here (never a fresh present-turn read) and
+    # regenerates byte-identical manifests. None on every non-delta receipt
+    # (first presentations included) and on legacy receipts (absent key -> None,
+    # no SCHEMA_VERSION bump — the same grandfathering the locale field uses).
+    superseded_sha256: str | None = None
 
     @classmethod
     def from_dict(cls, d: dict) -> "PlanPresentation":
@@ -1487,6 +1607,10 @@ class PlanPresentation:
             presented_ts=d["presented_ts"],
             grants_sha256=d.get("grants_sha256"),
             understanding_sha256=d.get("understanding_sha256"),
+            locale=d.get("locale", ""),
+            manifests=d.get("manifests"),
+            remote_head=d.get("remote_head"),
+            superseded_sha256=d.get("superseded_sha256"),
         )
 
 
@@ -1966,6 +2090,9 @@ class FinalCheck:
     # the engine synthesizes the check rather than running an author command.
     kind: str = "shell"
     landed: "LandedSpec | None" = None
+    # A suite_record FinalCheck also carries command = "" — the engine reads
+    # its own records of a landing, never an author command.
+    suite_record: "SuiteRecordSpec | None" = None
     # verify-final may serve this check from the session green-check cache. Always
     # true in effect for a command byte-identical to a stage verify_command; this
     # flag extends it to any other command the author vouches is a pure function of
@@ -1977,10 +2104,16 @@ class FinalCheck:
     @classmethod
     def from_dict(cls, d: dict) -> "FinalCheck":
         """Rebuild a FinalCheck from its JSON dict — see Criterion.from_dict
-        for why the nested `landed` table needs explicit reconstruction."""
+        for why the nested `landed`/`suite_record` tables need explicit
+        reconstruction."""
         d = dict(d)
         landed = d.pop("landed", None)
-        return cls(landed=LandedSpec.from_dict(landed) if landed else None, **d)
+        suite_record = d.pop("suite_record", None)
+        return cls(
+            landed=LandedSpec.from_dict(landed) if landed else None,
+            suite_record=SuiteRecordSpec.from_dict(suite_record) if suite_record else None,
+            **d,
+        )
 
 
 @dataclass
@@ -2486,6 +2619,7 @@ class PlanFrame:
     plan_snapshot_hash: str | None = None
     approved_grants_sha256: str | None = None
     approved_grant_entries: dict[str, dict] | None = None
+    venue_settings_at_approve: dict[str, str] | None = None
     accepted_plan_digest: str | None = None
     plan_binding_captured: bool = False
     # Runtime grants are keyed by stage index of the live plan, so they belong to it: the child
@@ -2557,6 +2691,9 @@ class Outcome:
     # `approve --by agent` can tell "never offered" from "offered, declined, since changed"
     # and leaves the second to the customer; cleared by the next customer approval.
     declined: bool = False
+    # Spawn rows attributed to this stage whose cost_usd is null: the stage's cost_usd is a
+    # sum over the priced rows only, so a non-zero count marks it a partial figure.
+    unpriced_spawns: int = 0
 
 
 @dataclass
@@ -2567,6 +2704,7 @@ class CostRollup:
     spawn_count: int = 0
     attributed_stages: int = 0
     note: str = ""
+    unpriced_spawns: int = 0
 
 
 @dataclass
@@ -2578,6 +2716,14 @@ class Amendment:
     date: str
     text: str
     reason: str
+
+
+@dataclass(frozen=True)
+class PRRounds:
+    """The immutable bounds of a review series. Inputs go in session history."""
+    target: str
+    limit: int
+    stop: str
 
 
 @dataclass
@@ -2662,7 +2808,7 @@ class Stage:
     # None derives no commit/push resource and reports a dropped entry; None on every plan
     # authored before this field.
     branch: str | None = None
-    # The stage as an order (schema 64). A stage is new-form exactly when the plan's order is
+    # The stage as an order (schema 65). A stage is new-form exactly when the plan's order is
     # two-sided (`plan.is_two_sided`), never by what the stage itself carries: it then states
     # the product, the place and its reliance, the acceptance checks and the binding
     # conditions, and carries no means/method/procedure/conditions of its own (those are the
@@ -2678,6 +2824,7 @@ class Stage:
     declared_size: int | None = None
     size_flags: list[str] = field(default_factory=list)
     expected_minutes: int | None = None
+    pr_rounds: PRRounds | None = None
 
     @property
     def depends_on(self) -> list[int]:
@@ -2733,6 +2880,7 @@ class Stage:
                 optional=bool(d.get("optional", False)),
                 backlog_issue=d.get("backlog_issue"),
                 lazy=bool(d.get("lazy", False)),
+                pr_rounds=PRRounds(**d["pr_rounds"]) if d.get("pr_rounds") else None,
                 amendments=[Amendment(**a) for a in d.get("amendments", [])],
                 branch=d.get("branch"),
                 place=d.get("place"),
@@ -2895,8 +3043,9 @@ class SessionState:
     # mirrored from task_accumulator's `review_rounds` axis whenever cli.py loads the
     # session (`_require`) and after each increment. The accumulator, not this field,
     # is the source of truth: gates.py stays pure and reads only this mirror, as
-    # max(plan_review_rounds, review_rounds). 0 on legacy states (absent key ->
-    # dataclass default via from_dict's cls(**data)).
+    # a conservative fallback. CLI commands also attach review_window_rounds
+    # for the live decision window. Like _loaded_history_len it is transient.
+    # Older worktrees read the same JSON without a new top-level key.
     review_rounds: int = 0
     # sha256 of the plan bytes whose review last advanced plan_review_rounds on the
     # post-approval path (schema 30). The counted UNIT is a plan VERSION, not a recorded
@@ -2970,7 +3119,7 @@ class SessionState:
     # carry them; order-agree stores them with the agreement, bound to the product it agreed.
     order_draft_reagreement: dict = field(default_factory=dict)
     executor_side_revisions: list[dict] = field(default_factory=list)
-    # The executor's sub-plan records, keyed by the parent stage index (schema 64); the shape
+    # The executor's sub-plan records, keyed by the parent stage index (schema 65); the shape
     # and its one reader are sub_plan.py's.
     sub_plan_records: dict[str, dict] = field(default_factory=dict)
     # Objections to, and decisions on, the binding conditions the root level set (the order's own,
@@ -3177,6 +3326,19 @@ class SessionState:
     renegotiations: list[dict] = field(default_factory=list)
     # coordination host (schema 31): claude|cursor, None until bound.
     runtime_host: str | None = None
+    # Harness version seen when the host was bound (AGENTCTL_RUNTIME_HOST_VERSION), or None.
+    harness_version: str | None = None
+    # One entry per distinct root session that bound this task, in order:
+    # {root_session_id, host, ambient_host, harness_version, bound_at}. A state bound before this field
+    # existed holds a leading all-null entry, so the host of that stretch reads as unknown. `ambient_host`
+    # is the host the root's own process named at its bind (runtime_host.detect_host); an entry without it
+    # reads as "the host was not the ambient one".
+    host_binds: list[dict] = field(default_factory=list)
+    # Epoch seconds at which this state was built by `start` or `reset`: the lower bound of the
+    # spawn-cost rows this cycle may attribute to its stages (a reopened task reuses the plan
+    # path, so the plan path alone cannot tell its cycles apart). None on a state built before
+    # the field existed: no lower bound.
+    cycle_started_at: float | None = None
     # Stage-6 re-attest carry-forward records (schema 32): rebuilt FROM SCRATCH by
     # every substantive replan (never accumulated across replans — the only cost
     # of a gap is an unnecessary full re-dispatch, never an incorrect PASS), one
@@ -3250,6 +3412,11 @@ class SessionState:
     # "declared" is kept so the hash can be recomputed, but dispatch takes the declared
     # half from the hash-verified plan snapshot, never from here.
     approved_grant_entries: dict[str, dict] | None = None
+    # The delivery venue's project settings digests at the last approve
+    # (dispatch.venue_settings_digests); spawn-specialist loads project settings in the
+    # venue only while they still match. None before the first approve, and on a state
+    # approved before the field existed: such a venue's child loads user settings only.
+    venue_settings_at_approve: dict[str, str] | None = None
     planning_misses: list[dict] = field(default_factory=list)
     materialization_defects: list[dict] = field(default_factory=list)
     settings_drift: list[dict] = field(default_factory=list)
@@ -3310,6 +3477,8 @@ class SessionState:
                 raise InvariantError("node=RESOLVED requires resolution.passed")
             if any(not is_settled(s) for s in self.stages):
                 raise InvariantError("node=RESOLVED requires every stage PASSED or SKIPPED")
+        if self.node == Node.CLOSED.value and not isinstance(self.parent_link, dict):
+            raise InvariantError("node=CLOSED requires a parent_link: only a linked child is closed")
         if self.route == Route.SPAWN.value and self.weight_class != WeightClass.SUBSTANTIVE.value:
             raise InvariantError("route=SPAWN requires weight_class=SUBSTANTIVE")
         if (
@@ -3395,8 +3564,9 @@ class SessionState:
         ancestor", patch equivalence: no merge commit in `<ref>..<delivered>`
         (git cherry skips merges, so they fail closed) and `git cherry <ref>
         <delivered>` printing no `+` line — the rebase landing
-        (land-branch.py is fast-forward only, so a moved trunk forces a
-        rebase beforehand). When cherry reports a `+` line, or the range has a
+        (land-branch.py merges the trunk into the branch when the
+        trunk moved, so a landing needs no rebase beforehand). When
+        cherry reports a `+` line, or the range has a
         merge, a squash test runs: the patch-id of the combined diff
         `delivered_base..delivered_head` must equal the patch-id of some
         non-merge commit in `delivered_base..<ref>` (the frozen base, so the
@@ -3560,6 +3730,11 @@ class SessionState:
 
     all_stages_passed = all_stages_settled  # legacy name; means "settled" (PASSED or SKIPPED)
 
+    def record_order_arming(self, exemption: str) -> None:
+        """Replace both fields together on each substantive classification."""
+        self.order_agreement_armed = not exemption
+        self.order_agreement_exemption = exemption
+
     def log(self, event: str, **fields) -> None:
         self.history.append({"event": event, **fields})
 
@@ -3698,6 +3873,7 @@ class SessionState:
                 plan_snapshot_hash=f.get("plan_snapshot_hash"),
                 approved_grants_sha256=f.get("approved_grants_sha256"),
                 approved_grant_entries=f.get("approved_grant_entries"),
+                venue_settings_at_approve=f.get("venue_settings_at_approve"),
                 accepted_plan_digest=f.get("accepted_plan_digest"),
                 plan_binding_captured=bool(f.get("plan_binding_captured", False)),
                 runtime_grants=f.get("runtime_grants"),
@@ -3715,6 +3891,10 @@ class SessionState:
         ]
         pre_segments = (int(data.get("schema_version") or 0) < EFFORT_SEGMENTS_SCHEMA
                         and not data.get("effort_migrated"))
+        if int(data.get("schema_version") or 0) < HOST_BINDS_SCHEMA:
+            if data.get("runtime_host") and not data.get("host_binds"):
+                data["host_binds"] = [dict(UNSTAMPED_HOST_BIND)]
+            data["schema_version"] = HOST_BINDS_SCHEMA
         state = cls(**data)
         if pre_segments:
             _migrate_to_effort_segments(state)
@@ -3735,6 +3915,10 @@ class SessionState:
 
 
 EFFORT_SEGMENTS_SCHEMA = 62
+# A state loaded below this version was bound before root-session host stamps existed: its
+# earlier stretch is an unstamped root session, kept as a leading all-null host_binds entry.
+HOST_BINDS_SCHEMA = 63
+UNSTAMPED_HOST_BIND = {"root_session_id": None, "host": None, "harness_version": None, "bound_at": None}
 
 
 def frame_path(stack) -> str:
@@ -3805,7 +3989,7 @@ PLAN_BOUND_FIELDS = frozenset({
     "code_review_rounds", "approval", "resolution", "stages", "current_stage", "plugins",
     "plugins_archive", "plan_snapshot_path", "plan_snapshot_hash", "accepted_plan_digest",
     "effort_estimate", "effort_baseline", "effort_actuals", "effort_fires", "effort_spend_seen",
-    "approved_grants_sha256", "approved_grant_entries", "runtime_grants",
+    "approved_grants_sha256", "approved_grant_entries", "venue_settings_at_approve", "runtime_grants",
     "order_agreement", "order_agreement_history", "order_challenges",
 })
 # SESSION_SCOPED_FIELDS belong to the session (or to the engine's bookkeeping of it): push and
@@ -3824,7 +4008,7 @@ SESSION_SCOPED_FIELDS = frozenset({
     "agent_ack_difficulty_ids", "renegotiation_ceiling_difficulty_id",
     "review_release_difficulty_id", "review_cycle_sha", "review_cycle_open", "review_cycle_acts",
     "review_cycle_minutes_anchor", "review_stage_streaks", "review_trigger_fire",
-    "review_trigger_spent", "renegotiations", "runtime_host", "reattest_stash",
+    "review_trigger_spent", "renegotiations", "runtime_host", "harness_version", "host_binds", "cycle_started_at", "reattest_stash",
     "declined_issues", "planning_misses", "materialization_defects",
     "settings_drift", "cwd_drift", "resource_estimates", "pending_renorms", "difficulty_stack", "parent_difficulty",
     "closed_difficulties", "parent_link", "schema_version", "plan_conversions", "check_cache",

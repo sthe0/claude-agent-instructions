@@ -2,9 +2,10 @@
 
 `classify --title` registers the task's short title; this module decides whether the session
 owns a pane (the title belongs to the main task, never to a spawned child that merely inherited
-`TMUX_PANE`), validates the title, and runs the one `tmux select-pane -T` call. Everything is a
-pure function over explicit inputs -- the environment mapping, the session state, the config
-constants and the injected runner -- so the tests run no tmux.
+`TMUX_PANE`), validates the title, and runs the one `tmux select-pane -T` call, which also turns
+the window's automatic-rename back on. Everything is a pure function over explicit inputs -- the
+environment mapping, the session state, the config constants and the injected runner -- so the
+tests run no tmux.
 
 The pane title `✳ <title>` is the marker-plus-text shape the user's tmux
 `automatic-rename-format` strips to name the window, so the iTerm tab and the ccgram Telegram
@@ -81,14 +82,19 @@ def set_pane_title(
     run: Callable[..., Any] = RUNNER,
     log: Callable[[str], None] | None = None,
 ) -> bool:
-    """Run `tmux select-pane -t $TMUX_PANE -T '✳ <title>'`; never raises.
+    """Run `tmux select-pane -t $TMUX_PANE -T '✳ <title>' ; set-option -w -t $TMUX_PANE
+    automatic-rename on`; never raises.
+
+    The second command unpins a window whose name claude-recover fixed with rename-window
+    after a reboot, so the window follows the new task's title from here on.
 
     A failure (non-zero exit, timeout, missing tmux, a stale pane) is reported once to `log`
     and returned as False -- the caller's command must not depend on the pane."""
     pane = env.get("TMUX_PANE", "")
     try:
         proc = run(
-            ["tmux", "select-pane", "-t", pane, "-T", MARKER + title],
+            ["tmux", "select-pane", "-t", pane, "-T", MARKER + title,
+             ";", "set-option", "-w", "-t", pane, "automatic-rename", "on"],
             capture_output=True,
             timeout=TMUX_TIMEOUT_S,
             check=False,

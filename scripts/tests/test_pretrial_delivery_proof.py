@@ -28,6 +28,7 @@ from agentctl.state import SHOW_FULL_PLAN_MARKER as MARKER
 from agentctl.store import FileStateStore
 from conftest import path_with_arc_stub
 from lib import writer_pass
+from test_manifest_presentation import _present as _present_pointer_form
 from test_plan_presentation import _declared_venue_plan, _write_rendering
 
 SCRIPTS_DIR = Path(__file__).resolve().parent.parent
@@ -68,6 +69,14 @@ def _env(tmp_path: Path, cfg: Path, harness: str | None, *, writer_gate: bool) -
         "HOME": str(tmp_path / "fakehome"),
         "CLAUDE_CONFIG_DIR": str(cfg),
         "CLAUDE_AGENT_HOME": str(cfg),
+        # the fresh dict below drops the conftest's process-env isolation
+        # override; an explicit root also skips the scratch check, so the
+        # CLI behaves identically in the hermetic gate's sandbox and ambient.
+        # A sibling of tmp_path (like the conftest's own mktemp root), never
+        # a path under cfg: grants.py refuses every add_dir under the
+        # CLAUDE_AGENT_HOME state root, so the presentations dir must not
+        # resolve there.
+        "AGENTCTL_EVIDENCE_ROOT": str(tmp_path.parent / f"{tmp_path.name}-evidence"),
         "PATH": path_with_arc_stub(str(bin_dir)),
         "AGENTCTL_PLAN_PRESENTATION": "1",
         "AGENTCTL_PLAN_REVIEW": "0",
@@ -105,10 +114,35 @@ def _to_plan_ready(store, sid: str, plan: str) -> None:
 
 def _present(store, sid: str, tmp_path: Path, plan: str, body: str) -> None:
     rendering = _write_rendering(tmp_path, body, name=f"{sid}-rendering.txt", plan_path=plan)
-    directive = cli.cmd_present_plan(
-        ns(session=sid, kind="essence", rendering_file=rendering, emit_skeleton=False), store=store,
-    )
+    directive = _present_pointer_form(store, sid, rendering)
     assert directive.ok, f"setup: present-plan failed: {directive.detail}"
+
+
+def _present_via_cli(tmp_path, cfg, harness: str, sid: str, plan: str, name: str):
+    """Present through the real CLI the way a coordinator does under the pointer
+    form: a rendering missing the pointer/floor lines is refused once with the
+    lines handed back verbatim in the directive JSON; pasting them into the
+    rendering (and re-writing the writer-pass witness to the updated bytes, so
+    the gate binds the bytes actually presented) and re-running stamps."""
+    rendering = _write_rendering(tmp_path, RENDERING_BODY, name=name, plan_path=plan)
+    _write_writer_pass_transcript(_transcript_path(cfg, harness), rendering)
+    proc = _agentctl(
+        tmp_path, cfg, harness, "present-plan", "--session", sid, "--kind", "essence",
+        "--rendering-file", rendering, writer_gate=True,
+    )
+    if proc.returncode != 0:
+        data = (json.loads(proc.stdout) or {}).get("data") or {}
+        lines = list(data.get("pointer_lines") or []) + list(data.get("floor_lines") or [])
+        if lines:
+            p = Path(rendering)
+            p.write_text(p.read_text(encoding="utf-8").rstrip("\n") + "\n"
+                         + "\n".join(lines) + "\n", encoding="utf-8")
+            _write_writer_pass_transcript(_transcript_path(cfg, harness), rendering)
+            proc = _agentctl(
+                tmp_path, cfg, harness, "present-plan", "--session", sid, "--kind", "essence",
+                "--rendering-file", rendering, writer_gate=True,
+            )
+    return proc
 
 
 def _plan_ready_with_receipt(store, sid, tmp_path, fixtures_dir, body=RENDERING_BODY):
@@ -200,13 +234,7 @@ def test_i421_linked_child_writer_witness_found(cfg, store, tmp_path, fixtures_d
     _start_as(tmp_path, cfg, harness, child)
     plan = _declared_venue_plan(fixtures_dir, tmp_path / child)
     _to_plan_ready(store, child, plan)
-    rendering = _write_rendering(tmp_path, RENDERING_BODY, name="child-rendering.txt", plan_path=plan)
-    _write_writer_pass_transcript(_transcript_path(cfg, harness), rendering)
-
-    proc = _agentctl(
-        tmp_path, cfg, harness, "present-plan", "--session", child, "--kind", "essence",
-        "--rendering-file", rendering, writer_gate=True,
-    )
+    proc = _present_via_cli(tmp_path, cfg, harness, child, plan, "child-rendering.txt")
 
     assert proc.returncode == 0, f"setup: present-plan failed: {proc.stdout[-300:]}"
     gate_events = [h for h in store.load(child).history if h.get("event") == "present_plan_writer_gate"]
@@ -226,13 +254,7 @@ def test_writer_gate_unlinked_session_binds_own_transcript(cfg, store, tmp_path,
     )
     plan = _declared_venue_plan(fixtures_dir, tmp_path / session)
     _to_plan_ready(store, session, plan)
-    rendering = _write_rendering(tmp_path, RENDERING_BODY, name="single-rendering.txt", plan_path=plan)
-    _write_writer_pass_transcript(_transcript_path(cfg, session), rendering)
-
-    proc = _agentctl(
-        tmp_path, cfg, session, "present-plan", "--session", session, "--kind", "essence",
-        "--rendering-file", rendering, writer_gate=True,
-    )
+    proc = _present_via_cli(tmp_path, cfg, session, session, plan, "single-rendering.txt")
 
     assert proc.returncode == 0, f"present-plan failed: {proc.stdout[-300:]}"
     gate_events = [h for h in store.load(session).history if h.get("event") == "present_plan_writer_gate"]

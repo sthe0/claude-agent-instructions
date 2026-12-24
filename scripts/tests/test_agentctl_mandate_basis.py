@@ -19,6 +19,7 @@ from __future__ import annotations
 import contextlib
 import hashlib
 import json
+import sys
 from argparse import Namespace
 from dataclasses import replace
 from datetime import timedelta
@@ -146,7 +147,7 @@ def world(tmp_path, monkeypatch):
 LIVE_ARMED_KNOBS = (
     "AGENTCTL_PREMISE", "AGENTCTL_CODE_REVIEW",
     "AGENTCTL_STAGE_REVIEW", "AGENTCTL_ACCEPTANCE", "AGENTCTL_LANDING_GATE", "AGENTCTL_RESOLUTION_ASK_GATE",
-    "AGENTCTL_WORKSPACE_CLEANUP",
+    "AGENTCTL_WORKSPACE_CLEANUP", "AGENTCTL_CONDITIONS_SECURING",
 )
 
 
@@ -406,12 +407,42 @@ def test_the_driver_records_the_issue_as_the_order_covered_by_the_item_stage(eng
     assert elements[0]["element"] == f"Core issue #{ISSUE} is resolved" and elements[0]["stage"] == driver.STAGE_INDEX, elements
 
 
-def test_the_driver_parent_session_reaches_stage_one_executing_with_live_gate_arming(engine_world):
-    world = engine_world
+def test_the_driver_parent_session_reaches_stage_one_executing_with_live_gate_arming(engine_world, monkeypatch):
+    _assert_timer_parent(engine_world, monkeypatch, cursor_installed=False)
+
+
+def test_the_driver_binds_claude_before_a_local_cursor_installation_can_claim_the_session(engine_world, monkeypatch):
+    _assert_timer_parent(engine_world, monkeypatch, cursor_installed=True)
+
+
+def test_the_driver_binds_opencode_for_the_entire_parent_stage(engine_world, monkeypatch):
+    _assert_timer_parent(engine_world, monkeypatch, cursor_installed=True, host="opencode")
+
+
+def _assert_timer_parent(world, monkeypatch, *, cursor_installed, host="claude"):
+    # Keep this contract exercised even in a checkout with the securing switch off.
+    monkeypatch.setenv("AGENTCTL_CONDITIONS_SECURING", "1")
+    # A systemd oneshot has no interactive harness id. The guarded Cursor CLI on PATH
+    # and a key file in HOME suffice for ambient detection at start, before classify.
+    monkeypatch.setenv("HOME", str(world.home))
+    for key in ("CLAUDE_CODE_SESSION_ID", "CURSOR_API_KEY", "AGENTCTL_RUNTIME_HOST"):
+        monkeypatch.delenv(key, raising=False)
+    if cursor_installed:
+        (world.home / ".cursor_api_key").write_text("fixture-only\n")
+        # host_llm resolves the key file at import time. Probe in a fresh process
+        # with the same HOME as the engine commands the driver will run.
+        probe = driver.real_run(
+            [sys.executable, "-c", "from agentctl.runtime_host import detect_host; print(detect_host())"],
+            cwd=Path(world.repo) / "scripts", timeout=30,
+        )
+        assert probe.returncode == 0 and probe.stdout.strip() == "cursor", probe
     cycle = driver.Cycle(driver.Config(mandate_id=MANDATE_ID, repo=Path(world.repo)), driver.Seams(), CYCLE_ID, write=False)
-    session = cycle.open_parent_session(ISSUE, world.item_dir / "norm.toml", world.worktree)
+    with driver.runtime.activated(driver.runtime.Runtime(host)):
+        session = cycle.open_parent_session(ISSUE, world.item_dir / "norm.toml", world.worktree)
     state = world.parent(session)
     assert state.node == "EXECUTING" and state.current_stage == driver.STAGE_INDEX, state.node
+    assert state.conditions_securing_required is True
+    assert state.runtime_host == host
     assert "premise" in state.plugins, state.plugins
     approvals = [h for h in state.history if h.get("event") == "approve"]
     assert approvals and approvals[-1].get("by") == APPROVER and approvals[-1].get("basis") == "mandate", approvals

@@ -10,6 +10,7 @@ full state-machine cycle can be exercised in tests with a fake runner and zero
 """
 from __future__ import annotations
 
+import hashlib
 import re
 import subprocess
 from dataclasses import dataclass
@@ -18,15 +19,15 @@ from typing import Callable
 
 from lib import argv_text
 from lib import planning_only as planning_only_lib
-from lib.runtime_models import HOST_CLAUDE, HOST_CURSOR, HOSTS
+from lib.runtime_models import HOST_CLAUDE, HOST_CURSOR, HOST_OPENCODE, HOSTS
 
-from .state import CriterionType, Stage
+from .state import CheckVenue, CriterionType, Stage
 
 REPO_ROOT = Path(__file__).resolve().parent.parent.parent
 SPAWN_CLI = REPO_ROOT / "scripts" / "spawn-specialist.py"
 SPAWN_CLI_CURSOR = REPO_ROOT / "scripts" / "spawn-cursor-specialist.py"
 
-_SPAWN_CLI_BY_HOST = {HOST_CLAUDE: SPAWN_CLI, HOST_CURSOR: SPAWN_CLI_CURSOR}
+_SPAWN_CLI_BY_HOST = {HOST_CLAUDE: SPAWN_CLI, HOST_CURSOR: SPAWN_CLI_CURSOR, HOST_OPENCODE: SPAWN_CLI}
 
 
 def spawn_cli_for(host: str) -> Path:
@@ -179,7 +180,8 @@ class RunResult:
     timed_out: bool = False
 
 
-def subprocess_runner(argv: list[str], cwd: str | None = None, *, timeout: float | None = None) -> RunResult:
+def subprocess_runner(argv: list[str], cwd: str | None = None, *, timeout: float | None = None,
+                      env: dict[str, str] | None = None) -> RunResult:
     """`timeout=None` (the default) preserves the original unbounded behaviour for
     every existing caller. A caller that passes a bound gets a non-zero-returncode
     RunResult on expiry rather than a raised TimeoutExpired -- `timed_out` is left
@@ -187,10 +189,61 @@ def subprocess_runner(argv: list[str], cwd: str | None = None, *, timeout: float
     agentctl.advisor.subprocess_runner's own branch, a different runner with a
     different meaning for that flag)."""
     try:
-        proc = subprocess.run(argv, capture_output=True, text=True, cwd=cwd, timeout=timeout)
+        proc = subprocess.run(argv, capture_output=True, text=True, cwd=cwd, timeout=timeout, env=env)
     except subprocess.TimeoutExpired:
         return RunResult(-1, stdout="", stderr=f"subprocess_runner: timed out after {timeout}s")
     return RunResult(proc.returncode, proc.stdout, proc.stderr)
+
+
+def venue_project_settings(state) -> tuple[str | None, str | None]:
+    """`(venue, settings)`: the delivery venue dispatch starts a spawned
+    developer in (`resolve_check_venue(DELIVERY)`) and that venue's own
+    `.claude/settings.local.json` when the file exists, forwarded as
+    `--project-settings` so the child inherits the project-scope grants an
+    interactive session there already has. `spawn-specialist.py` accepts a
+    `--project-settings` only when it equals this pair for the session named
+    by `--session`, so dispatch and the spawner read one definition."""
+    venue = state.resolve_check_venue(CheckVenue.DELIVERY.value)
+    if not venue:
+        return None, None
+    candidate = Path(venue) / ".claude" / "settings.local.json"
+    return venue, (str(candidate) if candidate.is_file() else None)
+
+
+VENUE_SETTINGS_FILES = (".claude/settings.json", ".claude/settings.local.json")
+VENUE_SETTINGS_ABSENT = "absent"
+VENUE_SETTINGS_UNREADABLE = "unreadable"
+
+
+def venue_settings_digests(venue: str | None) -> dict[str, str] | None:
+    """`{relative path: sha256 hex, or VENUE_SETTINGS_ABSENT / _UNREADABLE}` of the
+    venue's project settings documents (`VENUE_SETTINGS_FILES`); None without a venue.
+    `agentctl approve` records it and `spawn-specialist.py` loads project settings in
+    the venue only while every entry still matches, so a settings document planted in
+    the venue after approval, by a write the permission-surface guard never saw, is
+    not loaded. An unreadable file never matches, not even an earlier unreadable one."""
+    if not venue:
+        return None
+    digests: dict[str, str] = {}
+    for relative in VENUE_SETTINGS_FILES:
+        try:
+            digests[relative] = hashlib.sha256((Path(venue) / relative).read_bytes()).hexdigest()
+        except FileNotFoundError:
+            digests[relative] = VENUE_SETTINGS_ABSENT
+        except OSError:
+            digests[relative] = VENUE_SETTINGS_UNREADABLE
+    return digests
+
+
+def changed_venue_settings(recorded: dict[str, str] | None, venue: str) -> list[str]:
+    """The `VENUE_SETTINGS_FILES` whose current digest differs from `recorded` (all of
+    them when nothing was recorded), as paths under `venue`."""
+    current = venue_settings_digests(venue) or {}
+    recorded = recorded or {}
+    return [
+        str(Path(venue) / relative) for relative in VENUE_SETTINGS_FILES
+        if current.get(relative) == VENUE_SETTINGS_UNREADABLE or current.get(relative) != recorded.get(relative)
+    ]
 
 
 _CRITERION_FLAG = {
@@ -214,6 +267,10 @@ def build_argv(
     *,
     budget: str = "medium",
     complexity: str = "medium",
+    model: str | None = None,
+    handoff_preview: bool = False,
+    round_receipt: str | None = None,
+    inspect_root: Path | None = None,
     effort: str = "medium",
     dry_run: bool = False,
     continue_worktree: str | None = None,
@@ -243,12 +300,14 @@ def build_argv(
         _CRITERION_FLAG.get(stage.criterion.criterion_type, "measurable"),
         "--budget",
         budget,
-        "--complexity",
-        complexity,
+        "--model" if model else "--complexity",
+        model or complexity,
         "--effort",
         effort,
     ]
     argv.extend(["--stage-index", str(stage.index)])
+    if runtime_host == HOST_OPENCODE:
+        argv.extend(["--runtime-host", HOST_OPENCODE])
     # Present only when the caller has a live engine session to hand -- the
     # stage's own dispatch, never a review spawn (plugins_review_dispatch.py
     # gives those --workdir instead). Combined with --stage-index and a
@@ -258,6 +317,8 @@ def build_argv(
     if session_id:
         argv.extend(["--session", session_id])
     argv.append("--plan-brief")
+    if round_receipt:
+        argv.extend(["--round-receipt", round_receipt])
     if continue_worktree:
         argv.extend(["--continue-worktree", continue_worktree])
     if constraints:
@@ -272,8 +333,12 @@ def build_argv(
         argv.extend(["--guard-exempt", exempt])
     if planning_only:
         argv.append(planning_only_lib.FLAG)
-    if dry_run:
+    if dry_run or handoff_preview:
         argv.append("--dry-run")
+    if handoff_preview:
+        argv.append("--handoff-preview")
+        if inspect_root is not None:
+            argv.extend(["--state-root", str(inspect_root)])
     return argv
 
 
@@ -317,6 +382,10 @@ def dispatch_stage(
     runner: Runner | None = None,
     budget: str = "medium",
     complexity: str = "medium",
+    model: str | None = None,
+    handoff_preview: bool = False,
+    round_receipt: str | None = None,
+    inspect_root: Path | None = None,
     effort: str = "medium",
     dry_run: bool = False,
     continue_worktree: str | None = None,
@@ -342,6 +411,8 @@ def dispatch_stage(
         argv = build_argv(
             stage, plan_path, budget=budget, complexity=complexity, effort=effort,
             dry_run=dry_run, continue_worktree=continue_worktree,
+            model=model, handoff_preview=handoff_preview, inspect_root=inspect_root,
+            round_receipt=round_receipt,
             constraints=norm_constraints, done_criterion=norm_done_criterion,
             runtime_host=runtime_host, project_settings=project_settings,
             session_id=session_id,

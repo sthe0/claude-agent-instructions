@@ -9,6 +9,7 @@ check whose venue tree cannot be identified is never cached or grouped.
 from __future__ import annotations
 
 import hashlib
+import json
 import math
 import os
 import re
@@ -18,7 +19,9 @@ from concurrent.futures import FIRST_COMPLETED, ThreadPoolExecutor, wait
 from dataclasses import dataclass
 from typing import Callable, Mapping
 
-from .plan import pytest_segments
+from lib import test_slots
+
+from .plan import pytest_segments, runs_whole_suite
 
 PARALLEL_ENV = "AGENTCTL_VERIFY_FINAL_PARALLEL"
 CPU_BUDGET_ENV = "AGENTCTL_VERIFY_FINAL_CPU_BUDGET"
@@ -31,6 +34,9 @@ MISS = "miss"
 
 def check_key(venue: str, tree_identity: str, command: str, expected_exit: int) -> str:
     digest = hashlib.sha256()
+    if "pytest" in command:
+        from . import shared_pytest
+        digest.update(shared_pytest.cache_tag(command))
     for part in (venue, tree_identity, command, str(expected_exit)):
         digest.update(part.encode("utf-8"))
         digest.update(b"\x00")
@@ -53,6 +59,7 @@ class CheckSpec:
     reads: list[str] | None = None
     tree_sha: str | None = None
     outcome_base_tree: str | None = None
+    verified_data: frozenset[str] | None = None
 
     @property
     def key(self) -> str | None:
@@ -104,6 +111,8 @@ def _serves(entry: object, spec: CheckSpec) -> bool:
     declares the very `verify_reads` it was narrowed under."""
     if not isinstance(entry, dict) or not entry.get("derived"):
         return True
+    if "data_rule" in entry and entry["data_rule"] not in (spec.verified_data or ()):
+        return False
     return spec.reads is not None and entry.get("reads") == spec.reads
 
 
@@ -114,7 +123,7 @@ def definition_key(venue: str, command: str, expected_exit: int) -> str:
 def store_green(
     cache: dict, key: str, *, at: float, label: str,
     tree: str | None = None, definition: str | None = None, derived: bool = False,
-    reads: list[str] | None = None,
+    reads: list[str] | None = None, data_rule: str = "",
 ) -> None:
     held = cache.get(key)
     if derived and isinstance(held, dict) and not held.get("derived"):
@@ -126,6 +135,8 @@ def store_green(
     if derived:
         entry["derived"] = True
         entry["reads"] = list(reads) if reads is not None else None
+        if data_rule:
+            entry["data_rule"] = data_rule
     cache[key] = entry
     if len(cache) > CACHE_MAX_ENTRIES:
         oldest = sorted(cache, key=lambda k: cache[k].get("at", 0.0))
@@ -137,6 +148,42 @@ NARROWED = "narrowed"
 REFUSED = "narrow_refused:"
 ALLOWLIST_ROOTS = ("docs/", "memory-global/")
 ALLOWLIST_SUFFIX = ".md"
+DATA_ENV = "AGENTCTL_VERIFY_READS_DATA"
+DATA_SHADOW = REFUSED + "data_shadow:"
+DATA_HIT = NARROWED + ":data:"
+
+
+def verified_data_rules(history) -> frozenset[str] | None:
+    """Default to a real run. A failed prediction vetoes this extension for the session."""
+    mode = os.environ.get(DATA_ENV, "shadow")
+    if mode not in ("shadow", "verified"):
+        return None
+    passed = set()
+    for event in history:
+        if event.get("event") != "verify_final_check":
+            continue
+        reason = event.get("reason") or ""
+        if not isinstance(reason, str) or not reason.startswith(DATA_SHADOW):
+            continue
+        if event.get("exit") != 0:
+            return None
+        passed.add(reason[len(DATA_SHADOW):])
+    return frozenset(passed if mode == "verified" else ())
+
+
+def _data_rule(spec: CheckSpec, changed: list[str]) -> str:
+    """Probe only named test files with reviewed inputs, for the same set of documentation files."""
+    if spec.verified_data is None or not spec.reads or spec.expected_exit != 0:
+        return ""
+    if not all(allowlisted(p) or re.fullmatch(
+            r"(?:docs|memory-global)/(?:[A-Za-z0-9_-]+/)*[A-Za-z0-9_-][A-Za-z0-9_.-]*\.(?:json|jsonl|tsv|toml)", p)
+            for p in changed):
+        return ""
+    from .shared_pytest import selection
+    selected = selection(spec.command, syntax_only=True)
+    if not selected or not all(reads_match(f, spec.reads) for f in selected.files):
+        return ""
+    return hashlib.sha256(json.dumps([spec.definition, spec.reads, sorted(changed)]).encode()).hexdigest()
 
 
 def allowlisted(path: str) -> bool:
@@ -303,12 +350,19 @@ def narrow(spec: CheckSpec, cache: Mapping[str, dict], probe: TreeProbe) -> tupl
     changed = probe.changed_paths(base, spec.tree_sha)
     if changed is None:
         return False, REFUSED + "git_failed"
+    rule = ""
     if not all(allowlisted(p) for p in changed):
-        return False, REFUSED + "path_outside_allowlist"
+        rule = _data_rule(spec, changed)
+        if not rule:
+            return False, REFUSED + "path_outside_allowlist"
     if any(reads_match(p, spec.reads) for p in changed):
         return False, REFUSED + "path_in_verify_reads"
     if any(names_path(spec.command, p) for p in changed):
         return False, REFUSED + "path_named_in_command"
+    if rule:
+        if rule in spec.verified_data:
+            return True, DATA_HIT + rule
+        return False, DATA_SHADOW + rule
     return True, f"{NARROWED}: {len(changed)} docs path(s) changed since an earlier green"
 
 
@@ -336,10 +390,11 @@ def narrow_misses(
     ]
 
 
-def pytest_weight(command: str, cpu_count: int) -> int:
-    """CPUs a check occupies: its pytest `-n` value (auto/logical = every CPU), else 1."""
+def pytest_weight(command: str, cpu_count: int, *, suite_workers: int = 1) -> int:
+    """Reserve explicit workers and account for implicit fan-out on a directory."""
     weight = 1
     for seg in pytest_segments(command):
+        explicit = False
         for i, tok in enumerate(seg):
             if tok == "-n" or tok == "--numprocesses":
                 value = seg[i + 1] if i + 1 < len(seg) else ""
@@ -349,10 +404,16 @@ def pytest_weight(command: str, cpu_count: int) -> int:
                 value = tok[2:]
             else:
                 continue
+            explicit = True
             if value in ("auto", "logical"):
                 weight = max(weight, cpu_count)
             elif value.isdigit():
                 weight = max(weight, int(value))
+        if (not explicit and suite_workers > 1
+                and not set(seg).intersection({"--collect-only", "--co", "-s", "no:xdist"})
+                and (runs_whole_suite(shlex.join(seg))
+                     or any(tok.rstrip("/").split("/")[-1] == "tests" for tok in seg))):
+            weight = max(weight, suite_workers)
     return max(weight, 1)
 
 
@@ -379,11 +440,21 @@ def resolve_budget(cpu_count: int, load1: float, env: Mapping[str, str] | None =
 
 def system_probe() -> tuple[int, float]:
     """(CPU count, 1-minute load average)."""
-    cpus = os.cpu_count() or 1
+    cpus = test_slots.available_cpus()
     try:
         return cpus, os.getloadavg()[0]
     except OSError:
         return cpus, 0.0
+
+
+def scheduling_limits() -> tuple[int, int, int]:
+    """CPU capacity, concurrent check budget and implicit pytest suite size."""
+    cpus, load = system_probe()
+    share = test_slots.configured().per_run
+    budget = resolve_budget(cpus, load)
+    if _env_int(CPU_BUDGET_ENV, os.environ, 0) is None:
+        budget = min(share, budget)
+    return cpus, min(budget, cpus), share
 
 
 @dataclass

@@ -2,6 +2,9 @@
 from __future__ import annotations
 
 import json
+import os
+import subprocess
+import sys
 from pathlib import Path
 
 import pytest
@@ -40,6 +43,30 @@ def _make_spawn_stage(index: int, cost_usd=None, duration_ms=None, spawn_count=0
 # ---------------------------------------------------------------------------
 # read_rows
 # ---------------------------------------------------------------------------
+
+@pytest.mark.parametrize("iteration", range(2))
+def test_default_log_is_private_for_each_test_and_its_children(tmp_path, iteration):
+    log = cost.COST_LOG
+    assert log == cost.default_log() and not log.exists()
+    assert tmp_path not in log.parents
+    for key in ("AGENTCTL_EVIDENCE_ROOT", "CLAUDE_PROJECT_DIR"):
+        folder = Path(os.environ[key])
+        assert folder.is_dir() and tmp_path not in folder.parents and not list(folder.iterdir())
+    log.write_text(json.dumps({"iteration": iteration}) + "\n")
+    assert cost.read_rows() == [{"iteration": iteration}]
+    cmd = [sys.executable, "-c", "from agentctl import cost; import json; print(json.dumps(cost.read_rows()))"]
+    result = subprocess.check_output(cmd, cwd=Path(cost.__file__).resolve().parents[1], text=True)
+    assert json.loads(result) == cost.read_rows()
+
+
+def test_test_log_does_not_override_deliberate_home_or_production(tmp_path, monkeypatch):
+    monkeypatch.setenv("HOME", str(tmp_path))
+    expected = tmp_path / ".local/log/claude-spawn-costs.jsonl"
+    assert cost.default_log() == expected
+    monkeypatch.setenv("AGENTCTL_TEST_COST_HOME", str(tmp_path))
+    monkeypatch.delenv("PYTEST_CURRENT_TEST", raising=False)
+    assert cost.default_log() == expected
+
 
 def test_read_rows_missing_file_returns_empty(tmp_path):
     assert cost.read_rows(tmp_path / "nonexistent.jsonl") == []
@@ -141,6 +168,41 @@ def test_attribute_stage_empty_rows():
     assert attr["cost_usd"] is None
     assert attr["duration_ms"] is None
     assert attr["spawn_count"] == 0
+    assert attr["unpriced_spawns"] == 0
+
+
+def _stamped(cost_usd, ts, **extra):
+    return {"plan_path": "/p.toml", "stage_index": 1, "cost_usd": cost_usd, "duration_ms": 1, "ts": ts, **extra}
+
+
+def test_attribute_stage_counts_the_unpriced_rows():
+    rows = [_stamped(1.0, "2026-11-10T10:00:00+00:00"), _stamped(None, "2026-11-10T10:05:00+00:00")]
+    attr = cost.attribute_stage(rows, "/p.toml", 1)
+    assert (attr["cost_usd"], attr["spawn_count"], attr["unpriced_spawns"]) == (1.0, 2, 1)
+
+
+def test_attribute_stage_since_drops_rows_of_an_earlier_cycle():
+    rows = [_stamped(1.0, "2026-11-10T10:00:00+00:00"), _stamped(2.0, "2026-11-10T12:00:00+00:00"),
+            _stamped(4.0, "unreadable")]
+    since = cost._row_epoch(rows[1])
+    attr = cost.attribute_stage(rows, "/p.toml", 1, since=since + 0.5)
+    assert (attr["cost_usd"], attr["spawn_count"]) == (6.0, 2)
+
+
+def test_attribute_stage_drops_rows_of_another_task_or_session_on_the_same_plan_path():
+    rows = [_stamped(1.0, "2026-11-10T10:00:00+00:00", task_id="mine", spawner_session="s-1"),
+            _stamped(2.0, "2026-11-10T10:00:00+00:00", task_id="other", spawner_session="s-1"),
+            _stamped(4.0, "2026-11-10T10:00:00+00:00", task_id="mine", spawner_session="s-2"),
+            _stamped(8.0, "2026-11-10T10:00:00+00:00")]
+    attr = cost.attribute_stage(rows, "/p.toml", 1, task_id="mine", session="s-1")
+    assert (attr["cost_usd"], attr["spawn_count"]) == (9.0, 2)
+
+
+def test_rollup_plan_sums_the_unpriced_spawns():
+    stages = [_make_spawn_stage(1, cost_usd=1.0, spawn_count=2), _make_spawn_stage(2, spawn_count=1)]
+    stages[0].outcome.unpriced_spawns = 1
+    stages[1].outcome.unpriced_spawns = 1
+    assert cost.rollup_plan([], "/p.toml", stages).unpriced_spawns == 2
 
 
 # ---------------------------------------------------------------------------

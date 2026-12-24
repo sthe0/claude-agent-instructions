@@ -26,7 +26,7 @@ _CHILD_ATTACH = _I + "test_imported_child_contour_attaches_to_parent_task_row"
 _LIVE_HISTORY = _I + "test_history_of_session_with_live_events_not_imported"
 _REBUILD_LISTS = _T + "test_rebuild_lists_sessions_whose_live_only_events_were_lost"
 _PRUNE_TRIGGERS = _T + "test_prune_removes_old_trigger_and_commit_rows"
-_PRUNE_TWICE = _T + "test_prune_twice_leaves_latency_marks_unchanged"
+_PRUNE_TWICE = _T + "test_prune_settles_leaving_the_kept_latency_marks_stable"
 _CUT = _T + "test_check_profile_unchanged_reads_transcripts_only_up_to_reference_time"
 _PAST_CUT = _T + "test_check_profile_unchanged_names_transcripts_with_lines_past_the_cut"
 _FROZEN_LEDGERS =_T + "test_check_profile_unchanged_reads_frozen_ledgers_not_live"
@@ -50,8 +50,13 @@ MUTANTS = [
      "replacement": '        unit = _Unit("transcripts"',
      "tests": [_I + "test_session_with_live_events_gets_no_transcript_event_rows"]},
     {"name": "prune_drops_aggregates", "file": _IMPORTER,
-     "anchor": "        return len(doomed)",
-     "replacement": '        conn.execute("DELETE FROM tasks")\n        return len(doomed)',
+     "anchor": ("            def work(conn, _sql=sql, _args=(kind, cutoff, json.dumps(keep)) "
+                "if keep else (kind, cutoff)):\n"
+                "                return conn.execute(_sql, _args).rowcount"),
+     "replacement": ('            def work(conn, _sql=sql, _args=(kind, cutoff, json.dumps(keep)) '
+                     'if keep else (kind, cutoff)):\n'
+                     '                conn.execute("DELETE FROM tasks")\n'
+                     '                return conn.execute(_sql, _args).rowcount'),
      "tests": [_T + "test_prune_removes_old_decision_rows_keeps_task_aggregates"]},
     {"name": "time_profile_ignores_record", "file": _TIME_PROFILE,
      "anchor": "ctx.record = store.open_readonly()",
@@ -259,4 +264,8 @@ MUTANTS = [
      "anchor": 'judge_ledger_path=ledgers["judge"],',
      "replacement": "judge_ledger_path=None,",
      "tests": [_FROZEN_LEDGERS]},
+    {"name": "import_skips_wal_truncate_pace", "file": _IMPORTER,
+     "anchor": "        run.last_checkpoint = _clock()\n        store.truncate_wal()",
+     "replacement": "        run.last_checkpoint = _clock()",
+     "tests": [_I + "test_import_truncates_its_wal_on_the_batch_pace"]},
 ]

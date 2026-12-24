@@ -130,6 +130,24 @@ def test_org_internal_task_key_is_hashed_when_ruleset_matches(monkeypatch, tmp_p
     assert trailer_mod.trailers(session_id="sess-internal") == lines
 
 
+def test_org_internal_plan_task_id_is_hashed_when_ruleset_matches(monkeypatch, tmp_path):
+    # The plan task id is stamped from the plan's [meta].task_id and can carry an
+    # org-internal name. The commit-msg term gate rejects a message that holds
+    # one, so a raw line here would make the hook reject the commit it stamps.
+    monkeypatch.setenv("CLAUDE_CONFIG_DIR", str(tmp_path))
+    monkeypatch.setenv("CLAUDE_TERM_RULESET_DIR", str(_ruleset_dir(tmp_path)))
+    _write_state(tmp_path, "sess-plan-internal", {"task_id": "t", "plan_task_id": "ZORBLEX-order"})
+
+    lines = trailer_mod.trailers(session_id="sess-plan-internal")
+
+    expected_hash = hashlib.sha256(b"ZORBLEX-order").hexdigest()[:12]
+    assert lines == [
+        "Agent-Session: sess-plan-internal",
+        "Agent-Task: t",
+        f"Task: h:{expected_hash}",
+    ]
+
+
 def test_task_key_not_matched_by_ruleset_stays_raw(monkeypatch, tmp_path):
     monkeypatch.setenv("CLAUDE_CONFIG_DIR", str(tmp_path))
     monkeypatch.setenv("CLAUDE_TERM_RULESET_DIR", str(_ruleset_dir(tmp_path)))

@@ -33,10 +33,11 @@ AGENT_ACTOR = "agent"
 
 
 def _descendants(state: SessionState, store: StateStore) -> list[SessionState]:
-    """Every session linked below `state`, at any depth."""
+    """Every session linked below `state`, at any depth; a closed child, whose work a sibling
+    delivered and whose record no command writes, is left out with the sessions below it."""
     found, seen, queue = [], {state.session_id}, [state]
     while queue:
-        for child in sub_plan.linked_children(queue.pop(0), store):
+        for child in sub_plan.open_children(queue.pop(0), store):
             if child.session_id not in seen:
                 seen.add(child.session_id)
                 found.append(child)

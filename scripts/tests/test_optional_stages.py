@@ -808,6 +808,14 @@ ALLOWED_SINGLE_STAGE_SITES: "dict[tuple[str, str], str]" = {
         "reads one pytest test's outcome in the per-test report, not a plan stage's: a test "
         "that passed on a rerun is evidence the rerun cleared it, a skipped one is not"
     ),
+    ("lib/suite_gate.py", "settle_reuse"): (
+        "reads one pytest test's outcome in the per-test report, not a plan stage's: only a "
+        "test that passed is stored for reuse"
+    ),
+    ("agentctl/shared_pytest.py", "_shadow"): (
+        "compares a predicted pytest pass with the actual outcome of the same test. "
+        "A skip or failure must invalidate the prediction"
+    ),
     ("agentctl/cli_approval.py", "_refresh_caches_from_plan_path"): (
         "asks whether THIS stage's earlier PASS survives an edit of its own definition; a "
         "SKIPPED stage has no pass to invalidate and is reset by _apply_refined_stage_fields"
@@ -833,7 +841,7 @@ ALLOWED_SINGLE_STAGE_SITES: "dict[tuple[str, str], str]" = {
         "`args.status == \"passed\"` is the incoming result's own verdict on the one stage "
         "being recorded (--status passed|failed), not a read of the plan's stage statuses"
     ),
-    ("agentctl/cli_common.py", "_grounding_exempt_stages"): (
+    ("agentctl/grounding.py", "exempt_stages"): (
         "asks which stages carry a recorded PASS whose principle the grounding check must not "
         "re-judge; a SKIPPED stage has no recorded pass, so PASSED is the exact set"
     ),
@@ -891,6 +899,10 @@ ALLOWED_SINGLE_STAGE_SITES: "dict[tuple[str, str], str]" = {
         "same pending-set question as _replan_pending_indices, asked inline while carrying "
         "norm targets across a replan; a SKIPPED stage is likewise counted as pending. "
         "KNOWN GAP shared with that helper, same Core issue, remove both entries together"
+    ),
+    ("agentctl/handoff.py", "checkpoint"): (
+        "a resume brief names only previously delivered work. A SKIPPED stage produced no "
+        "verified result the child can reuse"
     ),
     ("agentctl/carry_forward.py", "_Ctx.settled_rows"): (
         "asks which stages hold a delivered verdict whose review row may survive an agreed "
@@ -989,6 +1001,10 @@ ALLOWED_STATUS_WRITE_SITES: "dict[tuple[str, str], str]" = {
         "guarded: the substantive carry copies the outcome of an unchanged PASSED or "
         "SKIPPED stage, and a changed one is left PENDING with `declined` set so only the "
         "customer's approve can re-offer it"
+    ),
+    ("agentctl/cli_replan.py", "_reattest_prior_outcome"): (
+        "guarded: copies the status of a stage the caller already found PASSED (the stash "
+        "holds PASSED prior outcomes only), so no SKIPPED stage reaches the write"
     ),
     ("agentctl/plan.py", "parse_plan"): (
         "n/a: constructs every stage PENDING at load; SKIPPED exists only in session state"

@@ -6,7 +6,7 @@ Memory closes the learning loop: *[difficulty](difficulty.md) → overcame it �
 
 There are **three scopes**, picked by purpose (write to the most specific one that fits):
 
-- **Personal (auto-memory)** — facts about the user, conversational preferences, and continuity of "what we agreed on", in the user's language. Claude Code's native auto-memory mechanism.
+- **Personal (auto-memory)** — facts about the user, conversational preferences, and continuity of "what we agreed on", in the user's language. The harness's native auto-memory mechanism.
 - **Global engineering** — cross-project engineering patterns, reasoning practices, runbooks, and retrospectives, in structured English. Loaded into every session.
 - **Project (local)** — project-specific runbooks (pipelines, ticket detail, repo conventions), shared via the project's own git.
 

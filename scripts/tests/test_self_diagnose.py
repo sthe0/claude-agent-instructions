@@ -20,11 +20,29 @@ import pytest
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
+from lib import resource_estimation_ledger  # noqa: E402
+
 _SD_PATH = Path(__file__).resolve().parent.parent / "self-diagnose.py"
 _spec = importlib.util.spec_from_file_location("self_diagnose", _SD_PATH)
 sd = importlib.util.module_from_spec(_spec)
 sys.modules["self_diagnose"] = sd
 _spec.loader.exec_module(sd)
+
+
+@pytest.fixture(autouse=True)
+def _sealed_drift_ledger(tmp_path, monkeypatch):
+    """Point the drift scanner at an empty ledger, whatever the test does.
+
+    The clean-tree tests assert an empty finding list, but the drift scanner
+    reads the real request-vs-fact ledger under $HOME when nothing overrides
+    it — all three failed the day the machine's own developer drift crossed
+    its threshold (2026-11-30), their verdict riding on whatever the live
+    telemetry happened to hold. A test's verdict must not depend on machine
+    state; tests that exercise the scanner itself pass an explicit
+    ledger_file."""
+    sealed = tmp_path / "sealed-resource-ledger.jsonl"
+    sealed.write_text("", encoding="utf-8")
+    monkeypatch.setenv(resource_estimation_ledger.LEDGER_ENV, str(sealed))
 
 
 # ── scan_oversized_indexes ──────────────────────────────────────────────────
@@ -901,3 +919,65 @@ def test_default_caps_come_from_the_real_config_and_decide_the_boundary(tmp_path
     just_over = _root_with(tmp_path / "d", _dleaf(contexts=1, filler=cap_b - base + 1))
     assert sd.scan_oversized_leaves(just_under) == []
     assert len(sd.scan_oversized_leaves(just_over)) == 1
+
+
+# ── scan_resource_estimate_drift ─────────────────────────────────────────────
+
+def _drift_row(task_id, kind, ts):
+    return {"task_id": task_id, "stage": 1, "kind": kind, "ts": ts,
+            "under": [{"class": "file", "text": f"/tmp/{task_id} (write)"}]}
+
+
+def _drift_config(tmp_path, window_days):
+    config = tmp_path / "config.md"
+    config.write_text(
+        "| `resource-estimate-drift-repeat` | `2` | test |\n"
+        f"| `resource-estimate-drift-window-days` | `{window_days}` | test |\n",
+        encoding="utf-8")
+    return config
+
+
+def test_drift_rows_outside_window_stop_counting(tmp_path):
+    """The ledger is append-only; counting every row kept the finding firing
+    forever, even after the flagged skill was fixed — the old rows never
+    leave the file, so only a window lets the finding decay."""
+    fresh = datetime.now().astimezone().strftime("%Y-%m-%dT%H:%M:%S%z")
+    ledger = tmp_path / "ledger.jsonl"
+    ledger.write_text("".join(
+        json.dumps(r) + "\n" for r in [
+            _drift_row("old-1", "developer", "2020-01-01T00:00:00+0300"),
+            _drift_row("old-2", "developer", "2020-01-02T00:00:00+0300"),
+            _drift_row("fresh-1", "tech-writer", fresh),
+            _drift_row("fresh-2", "tech-writer", fresh),
+        ]), encoding="utf-8")
+
+    findings = sd.scan_resource_estimate_drift(ledger, _drift_config(tmp_path, 30))
+
+    assert [f.path for f in findings] == ["skills/specializations/tech-writer/SKILL.md"]
+
+
+def test_drift_window_disabled_counts_all_rows(tmp_path):
+    ledger = tmp_path / "ledger.jsonl"
+    ledger.write_text("".join(
+        json.dumps(r) + "\n" for r in [
+            _drift_row("old-1", "developer", "2020-01-01T00:00:00+0300"),
+            _drift_row("old-2", "developer", "2020-01-02T00:00:00+0300"),
+        ]), encoding="utf-8")
+
+    findings = sd.scan_resource_estimate_drift(ledger, _drift_config(tmp_path, 0))
+
+    assert [f.path for f in findings] == ["skills/specializations/developer/SKILL.md"]
+
+
+def test_drift_row_with_unparseable_ts_stays_counted(tmp_path):
+    """Fail toward firing: a torn ts must not silence a real under-estimate."""
+    ledger = tmp_path / "ledger.jsonl"
+    ledger.write_text("".join(
+        json.dumps(r) + "\n" for r in [
+            _drift_row("bad-1", "developer", "not-a-ts"),
+            _drift_row("bad-2", "developer", ""),
+        ]), encoding="utf-8")
+
+    assert [f.path for f in sd.scan_resource_estimate_drift(
+        ledger, _drift_config(tmp_path, 30))] == [
+        "skills/specializations/developer/SKILL.md"]

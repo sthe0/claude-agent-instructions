@@ -17,7 +17,8 @@ _K = "scripts/tests/test_telemetry_tokens.py::"
 _COLLECTOR_ANCHOR = "    collected = tokens.collect([s for s in stems if s != SYNC_SESSION])"
 _TOKEN_ROW_ANCHOR = '"message_id": message_id, "session_id": session, "role"'
 _ATTEMPT_CHECK = (
-    '    if offset["read_outcome"] != "committed":\n'
+    '    attempt_beyond_offset = offset["read_size"] > offset["byte_offset"]\n'
+    '    if offset["read_outcome"] != "committed" and attempt_beyond_offset:\n'
     "        return f\"last_read_{offset['read_outcome']}\"\n"
     '    if offset["byte_offset"] != _last_line_end(path, offset["read_size"]):\n')
 _PENDING_WRITE = (
@@ -84,8 +85,8 @@ MUTANTS = [
      "replacement": '            if not outcome["committed"] and False:',
      "tests": [_K + "test_tokens_offset_unchanged_after_deferred_batch"]},
     {"name": "coverage_checks_only_has_token_rows", "file": _TOKENS,
-     "anchor": "        problem = _attempt_problem(path, offset)",
-     "replacement": '        problem = None if offset else "never_read"',
+     "anchor": "    problem = _attempt_problem(path, offset)",
+     "replacement": '    problem = None if offset else "never_read"',
      "tests": [_K + "test_imported_coverage_fails_when_tokens_offset_short_of_last_line"]},
     {"name": "coverage_compares_with_current_file_size", "file": _TOKENS,
      "anchor": 'offset["byte_offset"] != _last_line_end(path, offset["read_size"])',
@@ -97,6 +98,10 @@ MUTANTS = [
          "        return f\"last_read_{offset['read_outcome']}\"\n"
          '    if offset["byte_offset"] != _last_line_end(path, offset["byte_offset"]):\n'),
      "tests": [_K + "test_grown_transcript_whose_tail_batch_deferred_fails_coverage"]},
+    {"name": "open_read_inside_committed_range_fails_coverage", "file": _TOKENS,
+     "anchor": '    attempt_beyond_offset = offset["read_size"] > offset["byte_offset"]',
+     "replacement": "    attempt_beyond_offset = True",
+     "tests": [_K + "test_overlapping_read_left_open_inside_committed_range_stays_covered"]},
     {"name": "task_measured_against_current_file_size", "file": _TOKENS,
      "anchor": 'limit = offset["byte_offset"] if offset else 0',
      "replacement": "limit = path.stat().st_size",
@@ -135,4 +140,28 @@ MUTANTS = [
     {"name": "standing_surface_keyed_on_head_only", "file": _MIGRATION, "anchor": "    UNIQUE (origin, core_head)",
      "replacement": "    UNIQUE (core_head)",
      "tests": [_K + "test_standing_surface_rows_of_two_origins_at_one_head_coexist"]},
+    {"name": "deleted_source_loss_silent", "file": _TOKENS,
+     "anchor": '"vanished": vanished, "deleted_sources": deleted_sources}',
+     "replacement": '"vanished": vanished, "deleted_sources": []}',
+     "tests": [_K + "test_check_tokens_counts_source_deleted_after_read",
+               _K + "test_check_tokens_lists_deleted_source_sums"]},
+    {"name": "deleted_source_loss_covers_present", "file": _TOKENS,
+     "anchor": "        if Path(source).exists() or source in vanished:",
+     "replacement": "        if source in vanished:",
+     "tests": [_K + "test_check_tokens_stays_strict_for_present_sources"]},
+    {"name": "deleted_source_loss_ignores_offset", "file": _TOKENS,
+     "anchor": ('        if conn.execute("SELECT 1 FROM import_offsets WHERE source = ? AND consumer = ? "\n'
+                 '                        "AND read_outcome = \'committed\' LIMIT 1", (source, CONSUMER)).fetchone() '
+                 "is None:\n"
+                 "            continue"),
+     "replacement": "        if False:\n            continue",
+     "tests": [_K + "test_check_tokens_deleted_loss_requires_committed_offset"]},
+    {"name": "deleted_source_loss_double_counts", "file": _TOKENS,
+     "anchor": "            if message_id in best:\n                continue",
+     "replacement": "            if False:\n                continue",
+     "tests": [_K + "test_check_tokens_deleted_loss_skips_re_read_copies"]},
+    {"name": "deleted_source_loss_spills_to_siblings", "file": _TOKENS,
+     "anchor": 'f"AND transcript IN ({source_marks})", (session, *epochs, *sources)):',
+     "replacement": '"AND 1", (session, *epochs)):',
+     "tests": [_K + "test_check_tokens_deleted_loss_stays_strict_for_a_present_sibling"]},
 ]

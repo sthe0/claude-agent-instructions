@@ -5,6 +5,8 @@ test signals are the holders it started itself.
 """
 from __future__ import annotations
 
+import collections
+import json
 import os
 import queue
 import signal
@@ -76,8 +78,10 @@ class Holders:
         self.directory = directory
         self.procs = []
 
-    def start(self, want, hold_s=60):
+    def start(self, want, hold_s=60, *, owner=None):
         env = {k: v for k, v in os.environ.items() if k != test_slots.HELD_ENV}
+        if owner is not None:
+            env[test_slots.OWNER_ENV] = owner
         proc = subprocess.Popen(
             [sys.executable, "-c", HOLDER, str(SCRIPTS_DIR), str(self.directory), str(want), str(hold_s)],
             stdout=subprocess.PIPE, text=True, env=env)
@@ -139,6 +143,34 @@ def test_a_slot_seen_twice_in_one_torn_read_counts_once(tmp_path):
     assert test_slots.held(directory, str(locks)) == [("slot-0", 222)]
 
 
+SLOT_A, SLOT_B = (8, 1, 10), (8, 1, 11)
+
+
+def scripted_lock_table(monkeypatch, reads):
+    """Make each read of /proc/locks return the next of `reads`, counting the reads made."""
+    pending, made = iter(reads), []
+
+    def read(path):
+        made.append(path)
+        return next(pending)
+    monkeypatch.setattr(test_slots, "_lock_table", read)
+    return made
+
+
+def test_a_read_that_skipped_a_row_is_replaced_by_two_agreeing_reads(monkeypatch):
+    full = [(111, SLOT_A), (222, SLOT_B)]
+    made = scripted_lock_table(monkeypatch, [[(111, SLOT_A)], full, full])
+    assert test_slots._slot_locks({SLOT_A: "slot-0", SLOT_B: "slot-1"}, "locks") == set(full)
+    assert len(made) == 3
+
+
+def test_reads_that_never_agree_report_every_lock_any_of_them_saw(monkeypatch):
+    reads = [[(111, SLOT_A)], [(222, SLOT_B)]] * test_slots.STABLE_READS_MAX
+    made = scripted_lock_table(monkeypatch, reads)
+    assert test_slots._slot_locks({SLOT_A: "slot-0", SLOT_B: "slot-1"}, "locks") == {(111, SLOT_A), (222, SLOT_B)}
+    assert len(made) == test_slots.STABLE_READS_MAX
+
+
 def test_held_sees_this_process_holding_real_slots(slot_dir):
     with test_slots.acquire(2, limits=limits(slot_dir)) as holder:
         assert test_slots.held(slot_dir) == [("slot-0", os.getpid()), ("slot-1", os.getpid())]
@@ -151,6 +183,154 @@ def test_the_held_cli_reports_json(slot_dir):
         proc = subprocess.run([sys.executable, str(SCRIPTS_DIR / "lib" / "test_slots.py"), "held", "--json",
                                "--dir", str(slot_dir)], capture_output=True, text=True)
     assert proc.returncode == 0 and '"held": 3' in proc.stdout
+    status = json.loads(proc.stdout)
+    assert {row["owner"] for row in status["holders"]} == {test_slots.owner_id()}
+    assert status["waiting"] == []
+
+
+def test_group_by_task_or_host_without_exposing_its_name(monkeypatch, tmp_path):
+    owner = test_slots.owner_id
+    a = {"CLAUDE_CODE_SESSION_ID": "first-harness", "AGENTCTL_HARNESS_SESSION_ID": "other-harness"}
+    assert owner(a) == owner({"CLAUDE_CODE_SESSION_ID": "first-harness"})
+    assert owner(dict(a, AGENTCTL_RUNTIME_HOST="opencode")) == owner({"AGENTCTL_HARNESS_SESSION_ID": "other-harness"})
+    assert owner(dict(a, CORE_TEST_OWNER="one task")) == owner({"CORE_TEST_OWNER": "one task"})
+    assert "one task" not in owner({"CORE_TEST_OWNER": "one task"})
+    assert owner({"CODEX_THREAD_ID": "t1"}) != owner({"CODEX_THREAD_ID": "t2"})
+    previous = owner({})
+    monkeypatch.chdir(tmp_path)
+    assert owner({}) != previous
+
+
+def test_session_gets_a_turn_before_a_repeat_without_starving_head(holders, slot_dir):
+    # One task may use all eight workers while alone.
+    a = holders.start(4, owner="batch")
+    assert _readline(a).startswith("acquired 4")
+    b = holders.start(4, owner="batch")
+    assert _readline(b).startswith("acquired 4")
+    repeat = holders.start(4, owner="batch")
+    assert _readline(repeat).strip() == "waiting"
+    other = holders.start(4, owner="neighbour")
+    assert _readline(other).strip() == "waiting"
+    snapshot = test_slots._snapshot(slot_dir, limits(slot_dir))
+    assert [r["pid"] for r in snapshot["waiting"]] == [repeat.pid, other.pid]
+    assert snapshot["waiting"][0]["owner"] != snapshot["waiting"][1]["owner"]
+    assert "neighbour" not in json.dumps(snapshot)
+    b.kill()
+    b.wait()
+    assert _readline(other).startswith("acquired 4")
+    assert _pids(slot_dir) == {a.pid, other.pid}
+    third = holders.start(4, owner="newcomer")
+    assert _readline(third).strip() == "waiting"
+    other.kill()
+    other.wait()
+    assert _readline(repeat).startswith("acquired 4")
+    assert _pids(slot_dir) == {a.pid, repeat.pid}
+
+
+def test_dead_waiter_does_not_block_the_next_grant(holders, slot_dir):
+    first = holders.start(4)
+    assert _readline(first).startswith("acquired 4")
+    second = holders.start(4)
+    assert _readline(second).startswith("acquired 4")
+    dead = holders.start(4)
+    assert _readline(dead).strip() == "waiting"
+    dead.kill()
+    dead.wait()
+    assert test_slots._snapshot(slot_dir, limits(slot_dir))["waiting"] == []
+    assert list(slot_dir.glob("wait-v1-*"))  # outstanding, unlocked and untouched by inspection
+    first.kill()
+    first.wait()
+    next_run = holders.start(4)
+    assert _readline(next_run).startswith("acquired 4")
+    assert not list(slot_dir.glob("wait-v1-*"))
+
+
+def test_short_priority_is_bounded_and_respects_the_exclusive_barrier():
+    def entry(start, owner, kind="normal", total=8):
+        return test_slots._Request(start, str(start), 1, owner, 1 if kind == "short" else 4, total, kind)
+
+    head, other, short = entry(1, "busy"), entry(2, "free"), entry(3, "new", "short")
+    busy = collections.Counter(busy=4)
+    assert test_slots._next([head, other, short], busy, {}) == short
+    assert test_slots._next([head, other], busy, {"protected": head.nonce}) == head
+    assert test_slots._next([head, short], busy, {"protected": head.nonce}) == short
+    state = {"protected": head.nonce, "short_for": head.nonce}
+    assert test_slots._next([head, other, short], busy, state) == head
+    assert test_slots._next([head, entry(2, "x", "exclusive"), short], busy, {}) == head
+    assert test_slots._next([head, entry(2, "x", "short", 16)], busy, {}) == head
+    assert test_slots._next([head, other], collections.Counter(), {"last": "busy"}) == other
+    assert test_slots._next([head, other], collections.Counter(), {}) == head
+
+
+def test_short_reserve_exists_on_contention_and_returns_to_the_pool(slot_dir, monkeypatch):
+    monkeypatch.setattr(test_slots, "available_cpus", lambda: 16)
+    monkeypatch.setenv(test_slots.OWNER_ENV, "batch")
+    budget = test_slots.limits_from_rows({}, os.environ)
+    with test_slots.acquire(5, limits=budget, adaptive=True):
+        with test_slots._waiting(slot_dir, test_slots.owner_id(), 5, 10, "auto") as repeat:
+            monkeypatch.setenv(test_slots.OWNER_ENV, "second")
+            with test_slots.acquire(5, limits=budget, adaptive=True) as second:
+                assert second.count == 4 and test_slots._available(slot_dir, 10) == 1
+                # The repeat has yielded one turn. Exactly one timed check
+                # can still take the reserved slot before that repeat.
+                with test_slots._waiting(slot_dir, "b" * 16, 1, 10, "short") as short:
+                    state = json.loads((slot_dir / "queue").read_bytes())
+                    assert state["protected"] == repeat.nonce
+                    assert test_slots._next([repeat, short], test_slots._occupied(slot_dir), state) == short
+                with (slot_dir / test_slots.SHORT_LEASE).open("w") as lease:
+                    with test_slots.acquire(1, limits=budget, _short_lease=lease.fileno()):
+                        assert test_slots._available(slot_dir, 10) == 0
+        with test_slots.acquire(5, limits=budget, adaptive=True) as unconstrained:
+            assert unconstrained.count == 5 and test_slots._available(slot_dir, 10) == 0
+
+
+def test_sustained_steal_changes_future_auto_grants_only(slot_dir, monkeypatch):
+    monkeypatch.setattr(test_slots, "available_cpus", lambda: 16)
+    ticks = iter([(1000, 100), (2000, 300), (3000, 520), (4000, 550), None])
+    monkeypatch.setattr(test_slots, "_cpu_ticks", lambda: next(ticks))
+    clock = [0]
+    monkeypatch.setattr(test_slots, "time", types.SimpleNamespace(monotonic=lambda: clock[0]))
+    budget = test_slots.limits_from_rows({}, os.environ)
+    assert (budget.total, budget.per_run) == (10, 5)
+    with test_slots.acquire(5, limits=budget, adaptive=True) as running:
+        clock[0] = 15
+        with test_slots.acquire(5, limits=budget, adaptive=True) as second:
+            assert second.count == 5  # one high sample is insufficient
+        clock[0] = 30
+        with test_slots.acquire(3, limits=budget, adaptive=True) as third:
+            assert running.count == 5 and third.count == 3
+            info = test_slots._snapshot(slot_dir, budget)
+            assert (info["effective_total"], info["effective_per_run"], info["steal_pct"]) == (8, 4, 20.0)
+    with test_slots.acquire(5, limits=budget, adaptive=True) as smaller:
+        assert smaller.count == 4
+    with test_slots.acquire(5, limits=budget) as fixed:
+        assert fixed.count == 5
+    clock[0] = 45
+    with test_slots.acquire(5, limits=budget, adaptive=True) as recovered:
+        assert recovered.count == 5
+    clock[0] = 60
+    with test_slots.acquire(5, limits=budget, adaptive=True) as unreadable:
+        assert unreadable.count == 5
+    assert test_slots._snapshot(slot_dir, budget)["steal_pct"] == 0.0
+
+
+def test_stale_samples_and_pinned_limits_do_not_reduce_grants(slot_dir, monkeypatch):
+    data = [[0, 100, 0], [15, 200, 19], [30, 300, 41]]
+    assert test_slots._steal(data, 30) == 0.19
+    for now in (29, 151):
+        assert test_slots._steal(data, now) == 0.0
+    assert test_slots._steal(data[:2] + [[30, 15, 10]], 30) == 0.0
+    monkeypatch.setattr(test_slots, "available_cpus", lambda: 16)
+    budget = test_slots.limits_from_rows({test_slots.TOTAL_KEY: "9", test_slots.PER_RUN_KEY: "5"}, os.environ)
+    assert test_slots._budget(budget, .45) == (9, 5)
+    monkeypatch.setattr(test_slots, "available_cpus", lambda: 1)
+    assert test_slots._budget(test_slots.limits_from_rows({}, os.environ), .9) == (1, 1)
+    assert test_slots._snapshot(slot_dir, budget)["waiting"] == [] and not slot_dir.exists()
+    slot_dir.mkdir()
+    for invalid in ("{", "[]", '{"samples":[[0,0,"bad"]]}', '{"samples":[[NaN,0,1]]}'):
+        (slot_dir / "queue").write_text(invalid)
+        with test_slots.acquire(5, limits=budget, adaptive=True) as acquired:
+            assert acquired.count == 5
 
 
 # ── acquisition ───────────────────────────────────────────────────────────
@@ -158,6 +338,63 @@ def test_the_held_cli_reports_json(slot_dir):
 def test_a_run_takes_at_most_its_per_run_share(slot_dir):
     with test_slots.acquire(12, limits=limits(slot_dir)) as holder:
         assert holder.count == 4 and len(test_slots.held(slot_dir)) == 4
+
+
+@pytest.mark.parametrize("cap,want,busy,adaptive,grant,seconds", [
+    (4, 12, 4, True, 4, 0), (4, 12, 5, True, 3, 300),
+    (4, 4, 6, True, 2, 600), (4, 12, 7, True, None, 660),
+    (4, 4, 5, False, None, 660), (4, 4, 6, False, None, 660),
+    (4, 3, 6, True, None, 660), (6, 6, 4, True, 4, 600),
+    (6, 6, 5, True, None, 660),
+])
+def test_only_large_automatic_requests_can_start_up_to_two_short_after_waiting(
+        slot_dir, monkeypatch, cap, want, busy, adaptive, grant, seconds):
+    elapsed = 0.0
+
+    def clock():
+        return elapsed
+
+    def advance(seconds):
+        nonlocal elapsed
+        elapsed += seconds
+
+    monkeypatch.setattr(test_slots, "time", types.SimpleNamespace(monotonic=clock, sleep=advance))
+    budget = test_slots.Limits(8, cap, slot_dir, max_wait_s=660)
+    with test_slots.acquire(busy, limits=limits(slot_dir, per_run=8)):
+        def reserve():
+            return test_slots.acquire(want, limits=budget, adaptive=adaptive, poll_s=60, clock=clock)
+
+        if grant is None:
+            with pytest.raises(test_slots.SlotWaitExpired):
+                reserve()
+            assert elapsed == seconds
+        else:
+            with reserve() as holder:
+                assert holder.wait_s == seconds
+                assert holder.count == len(holder.fds) == grant
+                assert test_slots._available(slot_dir, 8) == 0
+        assert test_slots._available(slot_dir, 8) == 8 - busy
+
+
+def test_serial_tail_returns_all_but_one_slot_to_the_queue(slot_dir):
+    budget = test_slots.Limits(4, 4, slot_dir, max_wait_s=2)
+    with test_slots.acquire(4, limits=budget) as holder:
+        first = holder.fds[0]
+        holder.release_spares()
+        holder.release_spares()
+        assert holder.fds == (first,) and holder.slots == ("slot-0",) and holder.count == 1
+        with test_slots.acquire(3, limits=budget) as other:
+            assert other.slots == ("slot-1", "slot-2", "slot-3")
+            assert test_slots._available(slot_dir, 4) == 0
+        assert test_slots.held(slot_dir) == [("slot-0", os.getpid())]
+    assert test_slots.held(slot_dir) == []
+
+
+def test_serial_tail_cannot_change_an_inherited_reservation(slot_dir, monkeypatch):
+    monkeypatch.setenv(test_slots.HELD_ENV, "4")
+    with test_slots.acquire(4, limits=limits(slot_dir)) as holder:
+        holder.release_spares()
+        assert holder.count == 4 and holder.source == test_slots.INHERITED and not holder.fds
 
 
 def test_the_wait_message_names_the_share_the_run_waits_for(tmp_path):
@@ -182,6 +419,105 @@ def test_two_runs_share_eight_slots_and_a_third_waits_until_a_holder_dies(holder
     assert len(test_slots.held(slot_dir)) == 8
 
 
+def test_only_a_bounded_check_can_fill_the_last_idle_slot(holders, slot_dir):
+    a = holders.start(4)
+    assert _readline(a).startswith("acquired 4")
+    b = holders.start(3)
+    assert _readline(b).startswith("acquired 3")
+    large = holders.start(4)
+    assert _readline(large).strip() == "waiting"
+    ordinary = holders.start(1)
+    assert _readline(ordinary).strip() == "waiting"
+    # Give the real CLI the same private eight-slot pool as the holders.
+    code = textwrap.dedent("""
+        import sys
+        sys.path.insert(0, sys.argv[1])
+        from lib import test_slots as ts
+        directory = ts.Path(sys.argv[2])
+        ts.configured = lambda *a: ts.Limits(8, 4, directory, 10)
+        sys.exit(ts.main(sys.argv[3:]))
+    """)
+    child = "import os; print(os.environ['CORE_TEST_SLOTS_HELD'], flush=True); input(); raise SystemExit(7)"
+    short = subprocess.Popen([sys.executable, "-c", code, str(SCRIPTS_DIR), str(slot_dir),
+                              "run", "--slots", "1", "--short-timeout-s", "30", "--", sys.executable, "-c", child],
+                             stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True)
+    holders.procs.append(short)
+    try:
+        assert _readline(short).strip() == "1"
+        assert _wait_for(lambda: len(test_slots.held(slot_dir)) == 8, 5)
+        assert ordinary.pid not in _pids(slot_dir) and large.pid not in _pids(slot_dir)
+        a.kill()
+        a.wait()
+        assert _readline(large).startswith("acquired 4")
+        assert len(test_slots.held(slot_dir)) == 8 and ordinary.pid not in _pids(slot_dir)
+        short.stdin.write("\n")
+        short.stdin.flush()
+        assert short.wait(timeout=10) == 7
+        assert _readline(ordinary).startswith("acquired 1")
+    finally:
+        short.stdin.close()
+
+
+def test_borrowing_requires_an_active_matching_offer_one_free_slot_and_one_lease(slot_dir):
+    with test_slots.acquire(7, limits=limits(slot_dir, per_run=8)) as busy:
+        first, second = [test_slots._open_lock_file(slot_dir / test_slots.SHORT_LEASE) for _ in range(2)]
+        try:
+            assert test_slots._borrow_last(slot_dir, 8, first) is None
+            with test_slots._offer_last(slot_dir, 8):
+                assert test_slots._borrow_last(slot_dir, 9, first) is None
+                name, fd = test_slots._borrow_last(slot_dir, 8, first)
+                try:
+                    assert name not in busy.slots and test_slots._available(slot_dir, 8) == 0
+                finally:
+                    os.close(fd)
+                assert test_slots._borrow_last(slot_dir, 8, second) is None  # the first job retains its lease
+            assert test_slots._borrow_last(slot_dir, 8, first) is None  # stale window
+            busy.release_spares()
+            with test_slots._offer_last(slot_dir, 8):
+                assert test_slots._borrow_last(slot_dir, 8, first) is None  # capacity changed
+        finally:
+            os.close(first)
+            os.close(second)
+
+
+def test_exclusive_wait_never_lends_a_slot(slot_dir):
+    with test_slots.acquire(7, limits=limits(slot_dir, per_run=8)):
+        lease = test_slots._open_lock_file(slot_dir / test_slots.SHORT_LEASE)
+        try:
+            def waiting(_):
+                assert test_slots._borrow_last(slot_dir, 8, lease) is None
+                raise InterruptedError()
+            with pytest.raises(InterruptedError):
+                test_slots.acquire(8, limits=limits(slot_dir), exclusive=True, on_wait=waiting)
+        finally:
+            os.close(lease)
+
+
+def test_short_run_respects_explicit_queue_and_wait_limit(slot_dir, tmp_path):
+    directory = tmp_path / "legacy"
+    directory.mkdir()
+    owner = test_slots._open_lock_file(directory / test_slots.QUEUE_FILE)
+    try:
+        assert test_slots._try_lock(owner)
+        proc = subprocess.run([sys.executable, str(SCRIPTS_DIR / "lib/test_slots.py"),
+                               "run", "--slots", "1", "--short-timeout-s", "10",
+                               "--dir", str(directory), "--max-wait", "0", "--", "false"],
+                              capture_output=True, text=True, timeout=10)
+        assert proc.returncode == 2 and "slot" in proc.stderr, proc.stderr
+        assert not slot_dir.exists() and test_slots._available(directory, 1) == 1
+    finally:
+        os.close(owner)
+
+
+def test_short_deadline_is_enforced_even_on_an_empty_queue(slot_dir):
+    proc = subprocess.run(
+        [sys.executable, str(SCRIPTS_DIR / "lib/test_slots.py"), "run", "--slots", "1",
+         "--short-timeout-s", "2", "--", "/bin/sh", "-c", "trap '' TERM; exec /bin/sleep 45"],
+        capture_output=True, text=True, timeout=15)
+    assert proc.returncode in (-signal.SIGKILL, 137), proc.stderr
+    assert test_slots._available(slot_dir, 1) == 1
+
+
 def test_a_killed_holder_frees_its_slots_without_any_cleanup(holders, slot_dir):
     proc = holders.start(4)
     assert _wait_for(lambda: len(test_slots.held(slot_dir)) == 4, 15)
@@ -192,11 +528,128 @@ def test_a_killed_holder_frees_its_slots_without_any_cleanup(holders, slot_dir):
         assert holder.wait_s < 1.0
 
 
+def test_smaller_budget_counts_busy_slots_above_its_own_range(slot_dir):
+    with test_slots.acquire(4, limits=limits(slot_dir)) as low:
+        with test_slots.acquire(4, limits=limits(slot_dir)):
+            low.release()
+            assert test_slots._available(slot_dir, total=4) == 0
+            assert test_slots._available(slot_dir, total=6) == 2
+    with test_slots.acquire(2, limits=limits(slot_dir, 4, 2)) as holder:
+        assert holder.count == 2
+
+
+def test_launcher_limits_old_checkouts_without_their_own_conftest(slot_dir, tmp_path, monkeypatch):
+    pytest.importorskip("xdist")
+    monkeypatch.delenv("PYTEST_XDIST_WORKER", raising=False)
+    monkeypatch.delenv("PYTEST_XDIST_WORKER_COUNT", raising=False)
+    monkeypatch.delenv("PYTEST_DISABLE_PLUGIN_AUTOLOAD", raising=False)
+    project = tmp_path / "old"
+    project.mkdir()
+    (project / "test_old.py").write_text(
+        "import os\ndef test_count():\n"
+        "    assert os.environ['PYTEST_XDIST_WORKER_COUNT'] == os.environ['CORE_TEST_SLOTS_HELD']\n")
+    proc = subprocess.run(
+        [sys.executable, str(SCRIPTS_DIR / "lib/test_slots.py"), "pytest", "--", "-q", "-n", "8", "--maxprocesses", "2",
+         "-p", "no:cacheprovider", "test_old.py"], cwd=project, capture_output=True, text=True, timeout=120)
+    assert proc.returncode == 0 and "1 passed" in proc.stdout, proc.stdout + proc.stderr
+    assert not test_slots.held(slot_dir)
+
+
 def test_a_run_under_the_held_marker_takes_nothing(slot_dir, monkeypatch):
     monkeypatch.setenv(test_slots.HELD_ENV, "3")
     holder = test_slots.acquire(4, limits=limits(slot_dir))
     assert (holder.count, holder.source, holder.wait_s) == (3, test_slots.INHERITED, 0.0)
     assert not slot_dir.exists() or test_slots.held(slot_dir) == []
+
+
+def test_controller_reserves_before_import_and_old_controller_inherits(slot_dir, tmp_path, monkeypatch):
+    """An old checkout can still read its own fixed settings but cannot reserve a second time."""
+    monkeypatch.delenv("PYTEST_XDIST_WORKER", raising=False)
+    project = tmp_path / "old"
+    project.mkdir()
+    (project / "config.md").write_text("| `test-slots-total` | `12` |\n| `test-slots-per-run` | `12` |\n")
+    (project / "controller.py").write_text(textwrap.dedent("""
+        import os, sys
+        from pathlib import Path
+        assert sys.argv[1:] == ["-n", "1", "two words"]
+        grant = int(os.environ["CORE_TEST_SLOTS_HELD"])
+        assert grant == int(os.environ["PYTEST_XDIST_AUTO_NUM_WORKERS"])
+        sys.path.insert(0, os.environ["TEST_SCRIPTS"])
+        from lib import test_slots as slots
+        limits = slots.configured(Path("config.md"))
+        with slots.acquire(12, limits=limits) as old:
+            assert old.source == slots.INHERITED and old.count == grant
+            assert slots._available(limits.directory, grant) == 0
+            assert slots._available(limits.directory, grant + 1) == 1
+        print(grant)
+        sys.exit(7)
+    """))
+    env = dict(os.environ, TEST_SCRIPTS=str(SCRIPTS_DIR))
+    proc = subprocess.run(
+        [sys.executable, str(SCRIPTS_DIR / "lib/test_slots.py"), "run", "--slots", "999", "--",
+         sys.executable, "controller.py", "-n", "1", "two words"],
+        cwd=project, env=env, capture_output=True, text=True, timeout=30)
+    assert proc.returncode == 7, proc.stdout + proc.stderr
+    assert int(proc.stdout) == test_slots.configured().per_run
+    assert test_slots._available(slot_dir, 1) == 1
+
+
+@pytest.mark.parametrize("args", [
+    ["run", "--"], ["run", "--slots", "0", "--", "false"],
+    ["run", "--all", "--short-timeout-s", "10", "--", "true"],
+    ["run", "--slots", "2", "--short-timeout-s", "10", "--", "true"],
+    ["run", "--short-timeout-s", "10", "--", "true"],
+    ["pytest", "--short-timeout-s", "1", "--", "-q"],
+    ["pytest", "--short-timeout-s", "31", "--", "-q"],
+])
+def test_controller_rejects_bad_requests_before_acquiring(slot_dir, args):
+    with pytest.raises(SystemExit):
+        test_slots.main(args)
+    assert not slot_dir.exists()
+
+
+def test_short_pytest_caps_workers_and_refuses_to_launch_without_a_timeout(slot_dir, monkeypatch):
+    monkeypatch.setattr(sys, "path", sys.path.copy())
+    monkeypatch.delenv("PYTEST_XDIST_WORKER", raising=False)
+    monkeypatch.delenv("PYTEST_DISABLE_PLUGIN_AUTOLOAD", raising=False)
+    monkeypatch.setattr(test_slots.importlib.util, "find_spec", lambda name: object())
+    args = ["pytest", "--short-timeout-s", "15", "--", "-n", "8", "one.py"]
+    monkeypatch.setattr(test_slots.shutil, "which", lambda *a, **kw: None)
+    with pytest.raises(SystemExit, match="system timeout"):
+        test_slots.main(args)
+    assert not slot_dir.exists()
+
+    def check(program, argv, env):
+        assert program == "/bin/timeout"
+        assert argv[1:4] == ["--kill-after=1", "--", "14"]
+        assert argv[-2:] == ["--maxprocesses", "1"]
+        assert env[test_slots.HELD_ENV] == env["PYTEST_XDIST_AUTO_NUM_WORKERS"] == "1"
+        assert test_slots._available(slot_dir, 4) == 3
+        raise FileNotFoundError(program)
+
+    monkeypatch.setattr(test_slots.shutil, "which", lambda *a, **kw: "/bin/timeout")
+    monkeypatch.setattr(os, "execvpe", check)
+    with pytest.raises(FileNotFoundError):
+        test_slots.main(args)
+    assert test_slots._available(slot_dir, 4) == 4
+
+
+def test_controller_nested_in_worker_gets_one_and_releases_on_exec_failure(
+    slot_dir, monkeypatch,
+):
+    monkeypatch.setenv("PYTEST_XDIST_WORKER", "gw2")
+
+    def fail(program, argv, env):
+        assert program == "older" and argv == ["older", "--slots", "20"]
+        assert env[test_slots.HELD_ENV] == "1"
+        assert test_slots._available(slot_dir, 1) == 0
+        raise FileNotFoundError(program)
+
+    monkeypatch.setattr(os, "execvpe", fail)
+    monkeypatch.setattr(sys, "path", sys.path.copy())
+    with pytest.raises(FileNotFoundError):
+        test_slots.main(["run", "--", "older", "--slots", "20"])
+    assert test_slots._available(slot_dir, 1) == 1
 
 
 def test_a_child_of_a_holder_inherits_without_the_marker(slot_dir):
@@ -222,15 +675,17 @@ def test_without_proc_locks_only_the_marker_says_a_run_holds_slots(slot_dir):
     assert proc.stdout.split() == ["None", "2"], proc.stderr
 
 
-def test_a_wait_past_the_limit_raises_naming_the_holders_and_reports_while_it_waits(slot_dir):
-    reports = []
+def test_a_wait_past_the_limit_raises_naming_the_holders_and_reports_while_it_waits(slot_dir, monkeypatch):
+    reports, times = [], []
     whole = limits(slot_dir)
     with test_slots.acquire(4, limits=whole), test_slots.acquire(4, limits=whole):
+        monkeypatch.setattr(test_slots, "report_slot_wait", times.append)
         bounded = test_slots.Limits(8, 4, slot_dir, max_wait_s=1)
         started = time.monotonic()
         with pytest.raises(test_slots.SlotWaitExpired) as caught:
             test_slots.acquire(4, limits=bounded, poll_s=0.05, on_wait=reports.append, report_s=0.3)
     assert 1.0 <= time.monotonic() - started < 10
+    assert times == [caught.value.waited_s]
     assert {pid for _, pid in caught.value.holders} == {os.getpid()}
     assert f"held by pid {os.getpid()}" in str(caught.value)
     assert len(reports) >= 2 and all(len(r) == 8 for r in reports), "the report repeats while the run waits"
@@ -293,14 +748,83 @@ def test_the_slot_dir_must_be_a_directory_of_this_user(tmp_path, monkeypatch):
         test_slots.acquire(1, limits=limits(link))
 
 
-def test_the_config_rows_equal_the_code_defaults(monkeypatch):
+@pytest.mark.parametrize("cpus, total, per_run", [(1, 1, 1), (2, 1, 1), (4, 2, 1), (6, 4, 2),
+                                                 (8, 5, 2), (12, 8, 4), (24, 16, 8)])
+def test_auto_slots_follow_available_cpus(monkeypatch, tmp_path, cpus, total, per_run):
     monkeypatch.delenv(test_slots.DIR_ENV, raising=False)
+    monkeypatch.setattr(test_slots, "available_cpus", lambda: cpus)
     configured = test_slots.configured()
-    assert (configured.total, configured.per_run) == (test_slots.DEFAULT_TOTAL, test_slots.DEFAULT_PER_RUN) == (8, 4)
+    assert (configured.total, configured.per_run) == (total, per_run)
+    assert configured == test_slots.configured(tmp_path / "missing.md")
     assert configured.directory == Path(f"/tmp/core-test-slots-{os.getuid()}")
 
 
-def test_the_dir_override_and_bad_rows(tmp_path):
+def test_affinity_and_quota_are_checked_again_for_each_run(monkeypatch):
+    monkeypatch.setattr(os, "process_cpu_count", lambda: 24, raising=False)
+    monkeypatch.setattr(os, "sched_getaffinity", lambda pid: set(range(12)), raising=False)
+    monkeypatch.setattr(test_slots, "_cgroup_cpus", lambda: None)
+    assert test_slots.configured().per_run == 4
+    monkeypatch.setattr(test_slots, "_cgroup_cpus", lambda: 6)
+    assert test_slots.configured().per_run == 2
+    monkeypatch.setattr(os, "sched_getaffinity", lambda pid: {0}, raising=False)
+    assert test_slots.configured().total == 1
+
+
+def test_cgroup_v2_reads_the_tightest_ancestor_and_floors_fractional_cpus(tmp_path):
+    mount = tmp_path / "unified"
+    group = mount / "parent" / "leaf"
+    group.mkdir(parents=True)
+    (tmp_path / "cgroup").write_text("0::/parent/leaf\n")
+    (tmp_path / "mountinfo").write_text(f"1 0 0:1 / {mount} ro - cgroup2 cgroup rw\n")
+    (mount / "cpu.max").write_text("500000 100000")
+    (group.parent / "cpu.max").write_text("275000 100000")
+    (group / "cpu.max").write_text("max 100000")
+    assert test_slots._cgroup_cpus(tmp_path) == 2
+    (group / "cpu.max").write_text("50000 100000")
+    assert test_slots._cgroup_cpus(tmp_path) == 1
+    (group / "cpu.max").write_text("malformed")
+    (group.parent / "cpu.max").write_text("0 0")
+    assert test_slots._cgroup_cpus(tmp_path) == 5
+
+
+def test_cgroup_v1_respects_the_mounted_subtree_and_unlimited_quota(tmp_path):
+    mount = tmp_path / "cpu,cpuacct"
+    leaf = mount / "leaf"
+    leaf.mkdir(parents=True)
+    (tmp_path / "cgroup").write_text("8:cpu,cpuacct:/host/leaf\n0::/user.slice\n")
+    (tmp_path / "mountinfo").write_text(f"1 0 0:1 /host {mount} ro - cgroup cgroup rw,cpu,cpuacct\n")
+    (leaf / "cpu.cfs_quota_us").write_text("-1")
+    (leaf / "cpu.cfs_period_us").write_text("100000")
+    assert test_slots._cgroup_cpus(tmp_path) is None
+    (mount / "cpu.cfs_quota_us").write_text("600000")
+    (mount / "cpu.cfs_period_us").write_text("100000")
+    assert test_slots._cgroup_cpus(tmp_path) == 6
+    (tmp_path / "cgroup").write_text("8:cpu,cpuacct:/\n")
+    assert test_slots._cgroup_cpus(tmp_path) == 6
+
+
+def test_unknown_cpu_count_and_missing_proc_still_allow_one_worker(tmp_path, monkeypatch):
+    assert test_slots._cgroup_cpus(tmp_path) is None
+    monkeypatch.setattr(test_slots, "_cgroup_cpus", lambda: None)
+    monkeypatch.setattr(os, "cpu_count", lambda: None)
+    monkeypatch.delattr(os, "process_cpu_count", raising=False)
+    monkeypatch.delattr(os, "sched_getaffinity", raising=False)
+    assert test_slots.available_cpus() == 1
+
+
+def test_explicit_limits_are_bounded_by_available_cpus_and_total(tmp_path, monkeypatch):
+    config = tmp_path / "config.md"
+    config.write_text("| `test-slots-total` | `5` |\n| `test-slots-per-run` | `7` |\n")
+    monkeypatch.setattr(test_slots, "available_cpus", lambda: 12)
+    limits = test_slots.configured(config)
+    assert (limits.total, limits.per_run) == (5, 5)
+    monkeypatch.setattr(test_slots, "available_cpus", lambda: 2)
+    limits = test_slots.configured(config)
+    assert (limits.total, limits.per_run) == (2, 2)
+
+
+def test_the_dir_override_and_bad_rows(tmp_path, monkeypatch):
+    monkeypatch.setattr(test_slots, "available_cpus", lambda: 12)
     config = tmp_path / "config.md"
     config.write_text("| `test-slots-total` | `x` |\n| `test-slots-per-run` | `2` |\n"
                       "| `test-slots-dir` | `/tmp/s-<uid>` |\n", encoding="utf-8")
@@ -327,12 +851,33 @@ class ExplicitConfig:
         self.cleanups.append(fn)
 
 
-def test_an_explicit_n_12_runs_with_the_per_run_share(slot_dir, monkeypatch):
+@pytest.mark.parametrize("argv,expected", [
+    (("-n", "5"), 5), (("--numprocesses=5",), 5), (("-nauto",), 4),
+    (("-n", "auto", "--maxprocesses=5"), 4), (("--numprocesses", "logical"), 4),
+])
+def test_xdist_expansion_preserves_the_difference_between_auto_and_fixed(slot_dir, monkeypatch, argv, expected):
     monkeypatch.delenv("PYTEST_XDIST_WORKER", raising=False)
-    config = ExplicitConfig(12)
+    monkeypatch.delenv("PYTEST_ADDOPTS", raising=False)
+    monkeypatch.setattr(test_slots, "available_cpus", lambda: 16)
+    monkeypatch.setattr(test_slots, "_pressure", lambda *a: 0.20)
+    config = ExplicitConfig(5)
+    config.invocation_params.args = argv
+    try:
+        _xdist_auto.pytest_configure(config)
+        assert config.option.numprocesses == expected
+        assert len(test_slots.held(slot_dir)) == expected
+    finally:
+        for cleanup in config.cleanups:
+            cleanup()
+
+
+def test_an_explicit_n_above_the_share_runs_with_the_per_run_share(slot_dir, monkeypatch):
+    monkeypatch.delenv("PYTEST_XDIST_WORKER", raising=False)
+    share = test_slots.configured().per_run
+    config = ExplicitConfig(share + 4)
     _xdist_auto.pytest_configure(config)
-    assert config.option.numprocesses == 4 and config.option.tx == ["popen"] * 4
-    assert len(test_slots.held(slot_dir)) == 4 and os.environ[test_slots.HELD_ENV] == "4"
+    assert config.option.numprocesses == share and config.option.tx == ["popen"] * share
+    assert len(test_slots.held(slot_dir)) == share and os.environ[test_slots.HELD_ENV] == str(share)
     for cleanup in config.cleanups:
         cleanup()
     assert test_slots.held(slot_dir) == [] and test_slots.HELD_ENV not in os.environ
@@ -347,6 +892,44 @@ def test_a_parallel_run_that_waits_past_the_limit_stops_with_a_usage_error(slot_
     monkeypatch.setattr(test_slots, "acquire", expired)
     with pytest.raises(pytest.UsageError, match="held by pid 4242"):
         _xdist_auto.pytest_configure(ExplicitConfig(12))
+
+
+@pytest.mark.parametrize("workers, maximum, expected", [(6, None, 2), (12, 2, 2), (3, None, 1)])
+def test_nested_explicit_run_respects_its_own_cpus_and_maxprocesses(slot_dir, monkeypatch, workers, maximum, expected):
+    monkeypatch.delenv("PYTEST_XDIST_WORKER", raising=False)
+    monkeypatch.setattr(test_slots, "available_cpus", lambda: workers)
+    monkeypatch.setenv(test_slots.HELD_ENV, "8")
+    config = ExplicitConfig(24)
+    config.option.maxprocesses = maximum
+    config.pluginmanager.hasplugin = lambda name: name == "xdist.plugin"
+    _xdist_auto.pytest_configure(config)
+    assert config.option.numprocesses == expected and config.option.tx == ["popen"] * expected
+    assert not slot_dir.exists() and not config.cleanups
+
+
+def test_nested_pytest_cannot_multiply_a_worker_reservation(slot_dir, monkeypatch):
+    monkeypatch.setenv("PYTEST_XDIST_WORKER", "gw2")
+    monkeypatch.setenv(test_slots.HELD_ENV, "4")
+    worker = ExplicitConfig(0)
+    worker.workerinput = {}
+    _xdist_auto.pytest_configure(worker)
+    assert os.environ[test_slots.HELD_ENV] == "1"
+    nested = ExplicitConfig(9)
+    _xdist_auto.pytest_configure(nested)
+    assert nested.option.numprocesses == 1 and nested.option.tx == ["popen"]
+    with test_slots.pool_workers(6) as count:
+        assert count == 1
+    assert not slot_dir.exists()
+
+
+def test_cpu_pool_uses_the_same_queue_and_releases_on_error(slot_dir, monkeypatch):
+    monkeypatch.delenv("PYTEST_XDIST_WORKER", raising=False)
+    monkeypatch.setattr(test_slots, "available_cpus", lambda: 6)
+    with pytest.raises(RuntimeError):
+        with test_slots.pool_workers(6) as count:
+            assert count == len(test_slots.held(slot_dir)) == 2
+            raise RuntimeError()
+    assert not test_slots.held(slot_dir)
 
 
 def test_a_serial_run_takes_no_slot(slot_dir, monkeypatch):
@@ -376,3 +959,91 @@ def test_a_nested_parallel_pytest_inside_a_holding_run_does_not_acquire(slot_dir
             capture_output=True, text=True, env=env, cwd=project, timeout=90)
     assert proc.returncode == 0 and "2 passed" in proc.stdout, proc.stdout + proc.stderr
     assert "waiting" not in proc.stderr
+
+
+# ── the exclusive run wrapper ─────────────────────────────────────────────
+
+SQUATTER = textwrap.dedent("""
+    import sys, time
+    sys.path.insert(0, sys.argv[1])
+    from lib import test_slots
+    limits = test_slots.Limits(int(sys.argv[3]), int(sys.argv[4]), test_slots.Path(sys.argv[2]))
+    holder = test_slots.acquire(int(sys.argv[5]), limits=limits, poll_s=0.05,
+                                on_wait=lambda held: print("waiting", flush=True))
+    print(f"acquired {holder.count}", flush=True)
+    time.sleep(float(sys.argv[6]))
+""")
+
+
+def _start_squatter(holders, slot_dir, want, hold_s=60):
+    """A process that takes ``want`` slots of the directory and sleeps; the fixture reaps it."""
+    env = {k: v for k, v in os.environ.items() if k != test_slots.HELD_ENV}
+    proc = subprocess.Popen(
+        [sys.executable, "-c", SQUATTER, str(SCRIPTS_DIR), str(slot_dir),
+         str(want), str(want), str(want), str(hold_s)],
+        stdout=subprocess.PIPE, text=True, env=env)
+    holders.procs.append(proc)
+    return proc
+
+
+def test_an_exclusive_acquire_takes_the_whole_directory_past_the_per_run_share(slot_dir):
+    whole = limits(slot_dir, total=8, per_run=4)
+    with test_slots.acquire(8, limits=whole, exclusive=True) as holder:
+        assert holder.count == 8 and len(test_slots.held(slot_dir)) == 8
+    assert test_slots.held(slot_dir) == []
+    with test_slots.acquire(8, limits=whole) as holder:
+        assert holder.count == 4 and len(test_slots.held(slot_dir)) == 4
+
+
+def test_run_all_holds_every_slot_while_the_child_runs_and_returns_its_exit_code(slot_dir):
+    env = {k: v for k, v in os.environ.items() if k != test_slots.HELD_ENV}
+    total = test_slots.configured(env=env).total
+    child = (f"import os, sys\n"
+              f"assert os.environ[{test_slots.HELD_ENV!r}] == {str(total)!r}, os.environ[{test_slots.HELD_ENV!r}]\n"
+              f"sys.exit(7)\n")
+    proc = subprocess.run(
+        [sys.executable, str(SCRIPTS_DIR / "lib" / "test_slots.py"), "run", "--all",
+         "--dir", str(slot_dir), "--max-wait", "30", "--", sys.executable, "-c", child],
+        capture_output=True, text=True, env=env, timeout=90)
+    assert proc.returncode == 7, proc.stdout + proc.stderr
+    assert test_slots.held(slot_dir) == [], proc.stderr
+
+
+def test_run_all_waits_behind_a_squatter_and_runs_once_it_releases(holders, slot_dir, tmp_path):
+    env = {k: v for k, v in os.environ.items() if k != test_slots.HELD_ENV}
+    total = test_slots.configured(env=env).total
+    squatter = _start_squatter(holders, slot_dir, total)
+    assert _readline(squatter).strip() == f"acquired {total}"
+    marker = tmp_path / "ran"
+    run = subprocess.Popen(
+        [sys.executable, str(SCRIPTS_DIR / "lib" / "test_slots.py"), "run", "--all",
+         "--dir", str(slot_dir), "--max-wait", "60", "--",
+         sys.executable, "-c", f"open({str(marker)!r}, 'w').write('ran')"],
+        stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, env=env)
+    try:
+        time.sleep(1.0)
+        assert not marker.exists(), "the child ran while the directory was held"
+        os.kill(squatter.pid, signal.SIGKILL)
+        squatter.wait()
+        assert run.wait(timeout=60) == 0, "the run does not exit 0 after the squatter releases"
+        assert marker.exists(), "the child did not run after the wait"
+    finally:
+        if run.poll() is None:
+            run.kill()
+            run.wait()
+
+
+def test_run_all_expiry_returns_two_names_the_holder_and_runs_nothing(holders, slot_dir, tmp_path):
+    env = {k: v for k, v in os.environ.items() if k != test_slots.HELD_ENV}
+    total = test_slots.configured(env=env).total
+    squatter = _start_squatter(holders, slot_dir, total)
+    assert _readline(squatter).strip() == f"acquired {total}"
+    marker = tmp_path / "ran"
+    proc = subprocess.run(
+        [sys.executable, str(SCRIPTS_DIR / "lib" / "test_slots.py"), "run", "--all",
+         "--dir", str(slot_dir), "--max-wait", "1", "--",
+         sys.executable, "-c", f"open({str(marker)!r}, 'w').write('ran')"],
+        capture_output=True, text=True, env=env, timeout=60)
+    assert proc.returncode == 2, proc.stdout + proc.stderr
+    assert f"held by pid {squatter.pid}" in proc.stderr, proc.stderr
+    assert not marker.exists(), "the child ran although the wait expired"

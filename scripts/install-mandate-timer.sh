@@ -39,10 +39,9 @@ if (( UNINSTALL )); then
   exit 0
 fi
 
-# The unit's PATH is ordered by priority: the interpreter's directory first, so the cycle runs
-# under the same python3 (and its site-packages) this shell resolves, then the other tools, then
-# the usual fallbacks -- each directory once. ExecStart names that interpreter outright, so the
-# one binary that matters never depends on PATH order.
+# Retain the old selector for an installation that uses just the launcher file. The driver
+# selects the client at run time, so switching clients does not require reinstalling the timer.
+# ExecStart also pins the absolute interpreter path.
 path_dirs=()
 add_dir() {
   local d
@@ -50,12 +49,15 @@ add_dir() {
   path_dirs+=("$1")
 }
 PYTHON3=""
-for bin in python3 gh git claude; do
+if [[ -f "$ENV_DIR/launcher" && ! -f "$ENV_DIR/runtime.toml" ]]; then
+  add_dir "$HOME/claude-agent-instructions/scripts/mandate_cycle/launcher"
+fi
+for bin in python3 gh git claude opencode; do
   p="$(command -v "$bin" 2>/dev/null || true)"
   if [[ -n "$p" && "$p" == /* ]]; then
     [[ "$bin" == python3 ]] && PYTHON3="$p"
     add_dir "$(dirname "$p")"
-  else
+  elif [[ "$bin" != claude && "$bin" != opencode ]]; then
     echo "warning: $bin not found on PATH; the cycle will not see it" >&2
   fi
 done

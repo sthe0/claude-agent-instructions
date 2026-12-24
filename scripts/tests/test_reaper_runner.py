@@ -229,6 +229,21 @@ def test_list_prints_name_layer_and_file_for_each_layer(hermetic, capsys):
 
 # ── arbitration ───────────────────────────────────────────────────────────
 
+@pytest.mark.parametrize("options,scheduled", [
+    ({}, True), ({"force_run": True}, False), ({"only": "a"}, False), ({"dry_run": True}, False),
+])
+def test_only_the_scheduled_scan_can_defer_size_outside_pressure(env, options, scheduled):
+    a = Fake("a")
+    seen = []
+    a.reaper.module.scan = lambda ctx: seen.append(("scan", ctx.may_defer_kept_size)) or [rm(env.item)]
+    a.reaper.module.remove = lambda path, ctx: seen.append(("remove", ctx.may_defer_kept_size))
+    env.run([a], **options)
+    expected = [("scan", scheduled)]
+    if not options.get("dry_run"):
+        expected.append(("remove", False))
+    assert seen == expected
+
+
 def test_keep_wins_over_a_remove_on_the_same_path(env):
     a, b = Fake("a", [rm(env.item)]), Fake("b", [keep(env.item)])
     env.run([a, b])
@@ -242,11 +257,65 @@ def test_keep_from_a_reaper_that_is_not_due_still_vetoes(env):
     assert a.removed == [] and b.dues == [False]
 
 
+def test_veto_paths_include_all_due_proposals_and_resolve_symlinks_in_either_order(env):
+    alias = env.tmp / "alias"
+    alias.symlink_to(env.item, target_is_directory=True)
+    env.stamp("guard", NOW - HOUR)
+    env.stamp("idle", NOW - HOUR)
+    seen = []
+    guard = Fake("guard")
+    guard.reaper.module.WANTS_VETO_PATHS = True
+    guard.reaper.module.scan = lambda ctx: seen.append(ctx.veto_paths) or [keep(env.item)]
+    idle = Fake("idle", [rm(env.tmp / "idle")])
+    a = Fake("a", [rm(alias / "one"), keep(env.tmp / "other")])
+    b = Fake("b", [rm(env.item / "two")])
+    env.run([guard, a, idle, b])
+    assert seen == [(str(env.item / "one"), str(env.item / "two"))]
+    assert not (a.removed or b.removed or idle.removed)
+    env.run([a, b, guard], force_run=True)
+    assert seen[-1] is None
+    env.run([a, b, guard], dry_run=True, only="a")
+    assert seen[-1] is None
+
+
+def test_failed_veto_scan_cancels_the_pass_after_due_scans(env):
+    guard = Fake("guard", scan_exc=RuntimeError("cannot list worktrees"))
+    guard.reaper.module.WANTS_VETO_PATHS = True
+    env.stamp("guard", NOW - HOUR)
+    a = Fake("a", [rm(env.item)])
+    env.run([guard, a])
+    assert a.scans == guard.scans == 1
+    assert not a.removed and not env.log_records()
+
+
 def test_remove_proposed_only_by_a_reaper_that_is_not_due_is_not_executed(env):
     env.stamp("b", NOW - HOUR)
     a, b = Fake("a", []), Fake("b", [rm(env.item)])
     env.run([a, b])
     assert b.removed == []
+
+
+def test_only_actionable_removals_compare_against_keepers(env, monkeypatch):
+    keepers = [keep(env.tmp / f"held-{i}") for i in range(128)]
+    keepers.append(keep(env.item))
+    guard = Fake("guard", keepers)
+    idle = Fake("idle", [rm(env.tmp / "idle")])
+    env.stamp("guard", NOW - HOUR)
+    env.stamp("idle", NOW - HOUR)
+    free = env.tmp / "free"
+    due = Fake("due", [rm(env.item / "child"), rm(free)])
+    checked = []
+    nested = runner._nested
+
+    def count(real, held):
+        checked.append(real)
+        return nested(real, held)
+
+    monkeypatch.setattr(runner, "_nested", count)
+    env.run([guard, idle, due])
+    assert due.removed == [str(free)] and not idle.removed
+    assert set(checked) == {str(env.item / "child"), str(free)}
+    assert len(checked) <= 2 * len(keepers)
 
 
 def test_path_proposed_by_two_reapers_is_removed_once(env):
@@ -1113,9 +1182,14 @@ MUTANT_WORKERS = 6  # each worker is one scratch copy and one serial pytest chil
 
 
 def mutant_workers(environ, soft_nproc_limit: int) -> int:
-    """Six workers only under ``scripts/cap-run.sh``: it exports its cap as ``CAP_RUN_NPROC``, and
-    the process's own RLIMIT_NPROC must equal it, so a stray or inherited variable does not count."""
-    capped = environ.get("CAP_RUN_NPROC") == str(soft_nproc_limit)
+    """Six workers only under ``scripts/cap-run.sh``: in count mode it exports its cap as
+    ``CAP_RUN_NPROC`` and the process's own RLIMIT_NPROC must equal it, so a stray or
+    inherited variable does not count. In --own-tasks mode the supervisor keeps moving
+    the soft limit after that snapshot, so equality stops holding under exactly the
+    co-tenant churn the mode exists for; ``CAP_RUN_OWN_TASKS`` marks it instead (an
+    inherited value still means a cap-run wraps this process)."""
+    capped = (environ.get("CAP_RUN_OWN_TASKS", "").isdigit()
+              or environ.get("CAP_RUN_NPROC") == str(soft_nproc_limit))
     return min(MUTANT_WORKERS, os.cpu_count() or 1) if capped else 1
 
 
@@ -1123,6 +1197,9 @@ def test_mutant_workers_fan_out_only_under_a_matching_cap():
     assert mutant_workers({}, 5000) == 1
     assert mutant_workers({"CAP_RUN_NPROC": "4000"}, 5000) == 1
     assert mutant_workers({"CAP_RUN_NPROC": "5000"}, 5000) == min(MUTANT_WORKERS, os.cpu_count() or 1)
+    assert mutant_workers({"CAP_RUN_OWN_TASKS": "512", "CAP_RUN_NPROC": "4000"}, 5000) \
+        == min(MUTANT_WORKERS, os.cpu_count() or 1)
+    assert mutant_workers({"CAP_RUN_OWN_TASKS": ""}, 5000) == 1
 
 
 def test_cap_run_exports_the_cap_it_set(tmp_path):
@@ -1144,13 +1221,24 @@ def test_every_catalogue_mutant_is_killed_and_the_control_is_green():
     from concurrent.futures import ThreadPoolExecutor
 
     import reaper_mutation_control as control
+    from lib.test_slots import pool_workers
 
     names = list(control.CATALOGUE)
     workers = mutant_workers(os.environ, resource.getrlimit(resource.RLIMIT_NPROC)[0])
-    with ThreadPoolExecutor(max_workers=workers) as pool:
+    with pool_workers(workers) as count, ThreadPoolExecutor(max_workers=count) as pool:
         survivors = dict(zip(names, pool.map(control.run_mutant, names)))
     assert survivors == {name: control.KILLED for name in names}
-    assert control.run_control() == 0
+    assert control.run_control(control.CATALOGUE) == 0
+
+
+@pytest.mark.skipif(os.environ.get("REAPER_MUTATION_CHILD") == "1", reason="running inside a mutant subprocess")
+def test_reopen_evidence_mutant_is_killed_and_the_control_is_green():
+    import reaper_mutation_control as control
+
+    assert control.REOPEN_MUTANTS and control.CATALOGUE.keys().isdisjoint(control.REOPEN_MUTANTS)
+    for name in control.REOPEN_MUTANTS:
+        assert control.run_mutant(name) == control.KILLED, name
+    assert control.run_control(control.REOPEN_MUTANTS) == 0
 
 
 # ── explicit-invocation controls (--pressure-threshold, --on-pressure --only/--force-run, --param) ─────

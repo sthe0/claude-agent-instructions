@@ -697,7 +697,7 @@ def test_backstop_crossing_refused_for_a_session_with_no_user_approved_version(e
     assert_not_crossed(eng, "o1", d)
 
 
-def test_renegotiation_crossing_is_kept_when_a_later_gate_refuses_the_replan(eng, monkeypatch):
+def test_renegotiation_crossing_is_spent_only_after_the_last_replan_gate(eng, monkeypatch):
     at_ceiling(eng)
     replanned = eng.write(plan_text(stage3=True, revised=True))
     ceiling_refusal(eng, "a1", replanned)
@@ -707,13 +707,14 @@ def test_renegotiation_crossing_is_kept_when_a_later_gate_refuses_the_replan(eng
         owed.setattr(gates, "plan_review_blockers", lambda state, target: ["a review is owed"])
         refused = renegotiate(eng, "a1", replanned)
     assert refused["ok"] is False and refused["action"] == "plan_review", f"BEHAVIOUR: {refused}"
-    assert refused["data"][CROSSED]["decision"] == "renegotiation_continue", f"BEHAVIOUR: {refused}"
-    assert [c["decision"] for c in crossings(eng, "a1")] == ["renegotiation_continue"], (
-        f"BEHAVIOUR: the crossing the refused replan earned was not saved: {refused}")
-    assert eng.state("a1").renegotiations[-1]["by"] == "agent"
-    plain = eng.run("replan", session="a1", plan=replanned)
-    assert plain["ok"] is True, plain
+    assert CROSSED not in refused["data"]
+    assert not crossings(eng, "a1")
+    assert not eng.state("a1").renegotiations
+    accepted = renegotiate(eng, "a1", replanned)
+    assert accepted["ok"] is True, accepted
+    assert accepted["data"][CROSSED]["decision"] == "renegotiation_continue"
     assert [c["decision"] for c in crossings(eng, "a1")] == ["renegotiation_continue"]
+    assert [r["by"] for r in eng.state("a1").renegotiations] == ["agent"]
 
 
 def test_agent_override_refused_past_the_backstop_with_an_open_spend_fire(eng):

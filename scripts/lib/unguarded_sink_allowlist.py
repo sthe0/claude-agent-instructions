@@ -17,6 +17,15 @@ from __future__ import annotations
 HARD_SINK_CLASSES = frozenset({"pretooluse_deny", "stop_block", "exit_code_2"})
 
 KNOWN_UNGUARDED_HARD_SINKS = {
+    "273d971dbf994757": (
+        "scripts/lib/scheduled_auth.py", "check",
+        "A scheduler fire, matching task and session ids, exact prompt equality, "
+        "a provider authentication_failed event with the exact login timeout "
+        "and a positive time window identify a repeated failed tick. The hook "
+        "never infers intent from prose. A slash prefix exempts commands. "
+        "Missing or ambiguous events pass through. The negative cases are in "
+        "test_scheduled_auth.py.",
+    ),
     "470d72f243768e36": (
         "scripts/record-experience.py", "refuse",
         "sink-only scope with no regex: refuse() prints caller-built problems "
@@ -115,5 +124,21 @@ KNOWN_UNGUARDED_HARD_SINKS = {
         "--recursive; no free-text or natural-language classification "
         "anywhere in the call chain — confirmed by reading decide() and "
         "_rm_recursive_targets at source.",
+    ),
+    "822f983a06fd5f77": (
+        "scripts/opencode_probe/adapter/assets/deny_all.py", "<module>",
+        "a probe stand-in, not a gate: it refuses every call unconditionally so the adapter "
+        "probe can observe the shim refusing; there is no classification to guard.",
+    ),
+    "9ff1ab3a09a1055a": (
+        "scripts/opencode_probe/adapter/assets/deny_touch.py", "<module>",
+        "a probe stand-in, not a gate: it refuses a command that starts with the literal "
+        "`touch ` (shell-token shape of the probe's own nested command), never natural "
+        "language.",
+    ),
+    "178b8ab4f5f4e382": (
+        "scripts/opencode_probe/adapter/assets/stop_block_once.py", "<module>",
+        "a probe stand-in, not a gate: it holds the turn once per marker file so the adapter "
+        "probe can observe the idle hook continuing the session; no classification.",
     ),
 }

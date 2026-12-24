@@ -61,8 +61,8 @@ MUTANTS = [
      "replacement": 'landing_ms = (max(i["end"] for i in intervals) - min(i["start"] for i in intervals)) if intervals else 0',
      "tests": [_R + "test_landing_minutes_sum_per_pr_intervals"]},
     {"name": "imported_unresolved_fails_check", "file": _REPORT,
-     "anchor": 'if args.check and payload["unresolved_source_keys"]:',
-     "replacement": 'if args.check and (payload["unresolved_source_keys"] or payload["imported_unresolved_source_keys"]):',
+     "anchor": 'if args.check and payload["failures"]:',
+     "replacement": 'if args.check and (payload["failures"] or payload["imported_unresolved_source_keys"]):',
      "tests": [_R + "test_imported_unresolved_source_keys_counted_not_failed"]},
     {"name": "spend_priced_at_one_model", "file": _REPORT,
      "anchor": '"cache_read_input_tokens": r[3] or 0}, r[4])',
@@ -73,7 +73,7 @@ MUTANTS = [
      "tests": [_R + "test_readers_return_the_declared_fields"]},
     # check-events
     {"name": "check_events_ignores_gates", "file": _REPORT,
-     "anchor": "if row.get(\"session\") in task_sessions and row.get(\"gate\"):",
+     "anchor": "if row.get(\"gate\"):",
      "replacement": "if False:",
      "tests": [_R + "test_check_events_fails_on_a_missing_event_row"]},
     {"name": "unrecorded_window_ignored", "file": _REPORT,
@@ -135,9 +135,23 @@ MUTANTS = [
      "tests": [_C + "test_compare_refuses_a_snapshot_with_another_sha256"]},
 
     {"name": "historical_transcript_side_reads_frozen_aggregate", "file": _COMPARE,
-     "anchor": "lines = snapshot_lines(snapshot, {s for _, windows in chosen for s in windows})",
-     "replacement": "lines = {s: _file_lines(p) for s, p in local_transcripts().items()}",
+     "anchor": "calls = snapshot_calls(snapshot, {s for _, windows in chosen for s in windows})",
+     "replacement": "calls = {s: file_calls(p) for s, p in local_transcripts().items()}",
      "tests": [_C + "test_historical_transcript_side_computed_over_the_record_side_task_set"]},
+
+    {"name": "historical_snapshot_holds_parsed_lines", "file": _COMPARE,
+     "anchor": ("            collector = collectors.setdefault(stem, _CallCollector())\n"
+                "            for obj in _parsed(tar.extractfile(member)):\n"
+                "                collector.feed(obj)\n"
+                "    return {stem: collector.calls for stem, collector in collectors.items()}"),
+     "replacement": ("            collectors.setdefault(stem, []).extend(_parsed(tar.extractfile(member)))\n"
+                     "    return {stem: transcript_calls(lines) for stem, lines in collectors.items()}"),
+     "tests": [_C + "test_historical_snapshot_reading_peak_memory_is_bounded_by_calls_not_lines"]},
+
+    {"name": "historical_snapshot_holds_one_member_parsed", "file": _COMPARE,
+     "anchor": "            for obj in _parsed(tar.extractfile(member)):",
+     "replacement": "            for obj in list(_parsed(tar.extractfile(member))):",
+     "tests": [_C + "test_historical_snapshot_reading_peak_memory_is_bounded_by_calls_not_lines"]},
 
     {"name": "historical_missing_task_kept_on_record_side", "file": _COMPARE,
      "anchor": "if any(s not in stems for s in required):",

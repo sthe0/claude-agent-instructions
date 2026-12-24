@@ -101,6 +101,17 @@ NOT_DISCRIMINATING = "not-discriminating"
 NEGATIVE_CONTROL_REFUSED_EXIT_CODES = frozenset({126, 127})
 
 
+def control_launch_error(rc: int, timed_out: bool = False) -> str:
+    """An incomplete run gives no evidence that the known-bad input was rejected."""
+    if timed_out:
+        return "timed out"
+    if rc < 0:
+        return f"terminated by signal {-rc}"
+    if rc in NEGATIVE_CONTROL_REFUSED_EXIT_CODES:
+        return "command not found or not executable"
+    return ""
+
+
 @dataclass
 class CheckObservation:
     stage_index: int
@@ -249,12 +260,12 @@ def observe_stage_checks(
             if neg_reason:
                 obs.negative_control_label = NOT_JUDGED
                 obs.negative_control_reason = neg_reason
-            elif neg_rc in NEGATIVE_CONTROL_REFUSED_EXIT_CODES:
+            elif error := control_launch_error(neg_rc):
                 obs.negative_control_returncode = neg_rc
                 obs.negative_control_label = NOT_JUDGED
                 obs.negative_control_reason = (
                     f"negative_control refused: exit {neg_rc} "
-                    "(command not found or not executable)"
+                    f"({error})"
                 )
             else:
                 obs.negative_control_returncode = neg_rc

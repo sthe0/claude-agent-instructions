@@ -21,8 +21,9 @@ under provenance `imported`, never twice and never in competition with a live ro
 
 `rebuild` moves a corrupt record aside, replays every spool and imports every source again (the
 origin id is kept in the record's side file), and reports the sessions whose live-only events could
-not come back. `prune` drops sync and decision rows past the retention window, keeping the rows the
-latency rule reads, and never touches the per-task aggregate tables.
+not come back. `prune` drops the rows of every kind past its retention window — per-kind days from
+config.md, the default window for the rest — keeping the rows the latency rule reads, and never
+touches the per-task aggregate tables.
 """
 from __future__ import annotations
 
@@ -49,6 +50,8 @@ IN_CLAUSE_MAX = 500
 SELF_SESSION = "telemetry:importer"
 SELF_SOURCE_KEY = "telemetry:importer"
 RETENTION_KEY = "telemetry-prune-retention-days"
+KIND_DAYS_KEY = "telemetry-prune-kind-days"
+DELETE_BATCH = 5000
 COUNTED_MODES = frozenset({
     "torn_event", "partial_session_before_first_live_event", "record_corrupt_rebuilt", "source_truncated",
     "malformed_source_line", "sync_deferred"})
@@ -144,6 +147,7 @@ class _Run:
         self.deadline = _clock() + BUDGET_S
         self.live_sessions = set()
         self.commit_index = None
+        self.last_checkpoint = 0.0  # first batch checkpoints immediately; the WAL never accumulates a period before the first bound
 
     def exhausted(self, delay: float) -> bool:
         return _clock() + delay > self.deadline
@@ -171,11 +175,24 @@ def _commit(run: _Run, work) -> dict:
     while True:
         out = store.transact(work, deadline_s=BATCH_DEADLINE_S)
         if out["committed"] or out["failed"]:
+            if out["committed"]:
+                _pace_wal(run)
             return out
         if run.exhausted(delay):
             return out
         _sleep(delay)
         delay = min(delay * 2, BACKOFF_MAX_S)
+
+
+def _pace_wal(run: _Run) -> None:
+    """Bound the import's WAL: one TRUNCATE pass per CHECKPOINT_PERIOD_S, run here — between
+    the import's own write transactions, when no transaction of its own can block the copy.
+    PASSIVE copying cannot bound a long import: a pass that lands inside an open write
+    transaction (the batch duty cycle leaves no quiet window) or under an open reader copies
+    nothing, and the WAL grows to disk-full; TRUNCATE waits out the reader and truncates."""
+    if _clock() - run.last_checkpoint >= store.CHECKPOINT_PERIOD_S:
+        run.last_checkpoint = _clock()
+        store.truncate_wal()
 
 
 def _settle(run: _Run, out: dict) -> bool:
@@ -1052,6 +1069,38 @@ def retention_days() -> int:
     return int(table[RETENTION_KEY])
 
 
+def kind_days_map() -> dict:
+    """Per-kind retention overrides from config.md, `kind=days, kind=days`; a missing row means
+    no overrides and every kind keeps the default window. A malformed entry is refused with an
+    error naming the key, so a typo cannot silently widen a kind's retention."""
+    table = _tp().parse_config_md(_tp().CONFIG_PATH)
+    raw = table.get(KIND_DAYS_KEY, "")
+    mapping = {}
+    for item in raw.split(","):
+        item = item.strip()
+        if not item:
+            continue
+        kind, sep, days = item.partition("=")
+        if not sep or not kind.strip() or not days.strip().isdigit():
+            raise ValueError(f"{KIND_DAYS_KEY}: malformed entry {item!r}")
+        mapping[kind.strip()] = int(days)
+    return mapping
+
+
+def cutoff_for(kind: str, kind_days: dict, days: int, now: datetime) -> str:
+    """The retention cutoff for one kind — the map's entry, else the default window — as the
+    microsecond-ISO string the events time column compares against. `prune`'s batch loop and
+    the compact's per-kind report both compute their cutoffs through this one place, so the
+    rows a dry run projects and the rows prune deletes cannot drift apart."""
+    return (now - timedelta(days=kind_days.get(kind, days))).isoformat(timespec="microseconds")
+
+
+def _prune_batch_sql(protected: bool) -> str:
+    exclusion = "AND event_id NOT IN (SELECT value FROM json_each(?)) " if protected else ""
+    return ("DELETE FROM events WHERE event_id IN (SELECT event_id FROM events "
+            f"WHERE kind = ? AND time < ? {exclusion}LIMIT {DELETE_BATCH})")
+
+
 def _protected_sync_rows(conn) -> set:
     """Ids of the sync rows the latency rule still reads: per session the session_end trigger, the
     first trigger at or after eligibility (E) and the first commit at or after it, and the
@@ -1087,30 +1136,83 @@ def _protected_sync_rows(conn) -> set:
 
 
 def prune(days: "int | None" = None, now: "datetime | None" = None) -> dict:
-    """Delete sync and decision rows older than the retention window except the protected ones, and
-    the spools of ended sessions that are fully replayed. Per-task aggregate tables are untouched."""
+    """Delete the retention-expired rows of every kind except the protected sync ones, and the
+    spools of ended sessions that are fully replayed. Each kind's window is its `telemetry-prune-kind-days`
+    entry, the `days` default for kinds the map does not list — the result reports those as
+    unmapped, so no kind is silently kept forever. Per-task aggregate tables are untouched."""
     days = retention_days() if days is None else days
-    cutoff = (now or datetime.now(timezone.utc)) - timedelta(days=days)
-    result = {"events_removed": 0, "spools_removed": 0}
+    kind_days = kind_days_map()
+    now = now or datetime.now(timezone.utc)
+    started = _clock()
+    result = {"events_removed": 0, "removed_by_kind": {}, "unmapped_kinds": [],
+              "spools_removed": 0, "duration_s": 0.0}
 
-    def work(conn):
-        keep = _protected_sync_rows(conn)
-        doomed = []
-        for event_id, moment, session, kind in conn.execute("SELECT event_id, time, session_id, kind FROM events"):
-            if (session == sync.SYNC_SESSION or kind == "decision") and event_id not in keep:
-                try:
-                    stamp = sync.parse_time(moment)
-                except ValueError:
-                    continue
-                if stamp is not None and stamp < cutoff:
-                    doomed.append(event_id)
-        for chunk in _chunks(doomed):
-            conn.execute(f"DELETE FROM events WHERE event_id IN ({','.join('?' for _ in chunk)})", chunk)
-        return len(doomed)
-    out = store.transact(work, BATCH_DEADLINE_S)
-    if out["committed"]:
-        result["events_removed"] = out["value"]
+    def _read(prepare):
+        conn = store.open_readonly()
+        if conn is None:
+            return None
+        try:
+            return prepare(conn)
+        finally:
+            conn.close()
+
+    kinds = _read(lambda conn: sorted(r[0] for r in conn.execute("SELECT DISTINCT kind FROM events"))) or []
+    keep = _read(lambda conn: sorted(_protected_sync_rows(conn))) or []
+    result["unmapped_kinds"] = [k for k in kinds if k not in kind_days]
+
+    sql = _prune_batch_sql(protected=bool(keep))
+    for kind in kinds:
+        cutoff = cutoff_for(kind, kind_days, days, now)
+        removed = 0
+        while True:
+            def work(conn, _sql=sql, _args=(kind, cutoff, json.dumps(keep)) if keep else (kind, cutoff)):
+                return conn.execute(_sql, _args).rowcount
+            out = store.transact(work, BATCH_DEADLINE_S)
+            if not out["committed"]:
+                break
+            removed += out["value"] or 0
+            if (out["value"] or 0) < DELETE_BATCH:
+                break
+        result["removed_by_kind"][kind] = removed
+        result["events_removed"] += removed
     for stem in sync.spool_stems():
         if sync.prune_spool(stem, BATCH_DEADLINE_S):
             result["spools_removed"] += 1
+    result["duration_s"] = round(_clock() - started, 3)
     return result
+
+
+# --- the scheduled prune's run record ---------------------------------------------------------------
+
+PRUNE_RUNS_ENV = "AGENTCTL_TELEMETRY_PRUNE_RUNS"
+PRUNE_RUNS_NAME = "telemetry-prune.runs.jsonl"
+
+
+def prune_runs_path() -> Path:
+    """The run record a scheduled prune appends to: ~/.local/state/telemetry-prune.runs.jsonl,
+    redirected to the whole path by $PRUNE_RUNS_ENV so a test's subprocess never appends
+    to the operator's record."""
+    override = os.environ.get(PRUNE_RUNS_ENV)
+    return Path(override) if override else Path.home() / ".local" / "state" / PRUNE_RUNS_NAME
+
+
+def record_prune_run(result: dict, now: "datetime | None" = None,
+                     path: "Path | None" = None) -> "str | None":
+    """Append the one JSON line a scheduled prune leaves behind — timestamp, the rows removed
+    per kind, the spools removed and how long the pass took. A record that cannot be written
+    returns None; the prune itself is not failed by that."""
+    line = json.dumps({
+        "timestamp": (now or datetime.now(timezone.utc)).isoformat(timespec="seconds"),
+        "events_removed": result.get("events_removed", 0),
+        "removed_by_kind": result.get("removed_by_kind", {}),
+        "spools_removed": result.get("spools_removed", 0),
+        "duration_s": result.get("duration_s"),
+    }, sort_keys=True)
+    try:
+        target = path or prune_runs_path()
+        target.parent.mkdir(parents=True, exist_ok=True)
+        with open(target, "a", encoding="utf-8") as handle:
+            handle.write(line + "\n")
+    except OSError:
+        return None
+    return line

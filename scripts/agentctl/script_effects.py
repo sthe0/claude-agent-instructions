@@ -214,12 +214,6 @@ def resolve_script(
     return resolver_fn(argv, venue_real)
 
 
-LIVE_LAUNCH_SERVICE = ("claude-cli", "spend")
-"""The instruction smoke's one live `claude -p` launch: a model-quota-consuming
-call, typed as a service at `spend` exactly like any other paid external call
-(resources.py: money/quota amounts are never their own resource kind)."""
-
-
 def _parse_flags(argv, bool_flags, value_flags, who, *, max_positionals=0):
     """Split `argv` into (values, bools, positionals), or return a `Resolution`
     that is `unresolved` on the first token outside the reviewed grammar."""
@@ -299,20 +293,21 @@ def _resolve_land_branch(argv: list[str], venue_real: str):
     the script's effects in a way this resolver has no story for (fail-closed,
     same bias as every other resolver in this codebase).
 
-    A non-`--check` run is not push-only: its instruction smoke gate fetches
-    `<remote> <trunk>` (a tracking-ref write), writes the smoke record under
-    the git common dir (so the common-dir write holds even with
-    `--remote-only`), and may run one live `claude -p` launch (a `spend`
-    service). All three are named below; the suite gate adds no resource of
-    its own: its records live in the same common dir and its run is a local
-    subprocess."""
+    Landing fetches the tracking ref and records both gates in the git common dir,
+    including with `--remote-only`. The instruction smoke uses a local fixture
+    in an isolated network namespace.
+
+    `--supervise` re-runs this same landing as a detached child (retrying only
+    transient refusals), so it carries the very same resources as the landing
+    it forwards to — the `--keep-branch` rule included; `--supervise --check`
+    exits before any effect and resolves to nothing."""
     from .tool_contracts import Resolution  # deferred: see module docstring
 
     parsed = _parse_flags(
         argv,
-        {"--check", "--remote-only", "--keep-branch"},
+        {"--check", "--remote-only", "--keep-branch", "--supervise"},
         {"-C", "--branch", "--trunk", "--remote", "--smoke-waiver", "--smoke-timeout", "--smoke-model",
-         "--suite-waiver", "--suite-timeout"},
+         "--suite-waiver", "--suite-timeout", "--supervise-attempts", "--supervise-retry-sleep"},
         "land-branch.py",
     )
     if isinstance(parsed, Resolution):
@@ -363,7 +358,6 @@ def _resolve_land_branch(argv: list[str], venue_real: str):
     out: list = [
         _resources.VcsRefResource(remote, trunk, "push"),
         common_write,
-        _resources.ServiceResource(*LIVE_LAUNCH_SERVICE),
     ]
     return Resolution("resolved", resources=out)
 
@@ -372,7 +366,7 @@ def _resolve_instruction_smoke_gate(argv: list[str], venue_real: str):
     """The reviewed grammar of `instruction-smoke-gate.py`: one subcommand, then its flags.
 
     `run` fetches the remote tip, writes the record under the git common dir and makes
-    one live `claude -p` launch; `waive` rewrites a record there; `check` with an explicit
+    local CLI launches with a loopback fixture; `waive` rewrites a record there; `check` with an explicit
     `--remote-sha` and `pre-push` read local state only, while `check` without it fetches
     (a tracking-ref write in the common dir). A subcommand or flag outside this grammar
     leaves the command unresolved."""
@@ -407,15 +401,14 @@ def _resolve_instruction_smoke_gate(argv: list[str], venue_real: str):
     common_write, problem = _common_dir_write(venue_real, who)
     if problem is not None:
         return problem
-    out: list = [common_write]
-    if command == "run":
-        out.append(_resources.ServiceResource(*LIVE_LAUNCH_SERVICE))
-    return Resolution("resolved", resources=out)
+    return Resolution("resolved", resources=[common_write])
 
 
 def _resolve_suite_gate(argv: list[str], venue_real: str):
     """The reviewed grammar of `suite-gate.py`: one subcommand, then its flags.
 
+    `verify` writes per-test results and takes locks in the git common dir.
+    It accepts only the venue switch, never fetches and grants no landing.
     `run` fetches the remote tip and writes the record, baseline and logs under the git common
     dir; `waive` rewrites a record there; `check` without `--remote-sha` fetches (a tracking-ref
     write in the common dir). `show`, `pre-push` and `check` with an explicit `--remote-sha` read
@@ -426,7 +419,7 @@ def _resolve_suite_gate(argv: list[str], venue_real: str):
     from .tool_contracts import Resolution  # deferred: see module docstring
 
     who = "suite-gate.py"
-    if not argv or argv[0] not in {"run", "check", "show", "waive", "pre-push"}:
+    if not argv or argv[0] not in {"run", "verify", "check", "show", "waive", "pre-push"}:
         return Resolution(
             "unresolved", reason_class="contract-unresolved",
             reason=f"{who}: first argument is not a reviewed subcommand",
@@ -434,6 +427,7 @@ def _resolve_suite_gate(argv: list[str], venue_real: str):
     command, rest = argv[0], argv[1:]
     value_flags, max_positionals = {
         "run": ({"-C", "--remote", "--trunk", "--ref", "--remote-sha", "--timeout", "--waiver"}, 0),
+        "verify": ({"-C"}, 0),
         "check": ({"-C", "--remote", "--trunk", "--sha", "--remote-sha", "--record"}, 0),
         "show": ({"-C", "--sha"}, 0),
         "waive": ({"-C", "--remote", "--trunk", "--sha", "--reason"}, 0),

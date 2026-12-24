@@ -17,6 +17,7 @@ from agentctl.render import render_plan_grants
 from agentctl.state import frame_path, stage_uid_key
 from agentctl.store import FileStateStore
 from conftest import STAGE_OBSERVATIONS, SUBSTANTIVE_ORDER, declare_venue
+from lib import engine_session_binding
 
 FIXTURES = Path(__file__).resolve().parent / "fixtures"
 TWO_STAGE = (FIXTURES / "plan_two_stage.toml").read_text(encoding="utf-8")
@@ -184,7 +185,10 @@ def _env(monkeypatch, tmp_path):
 
 
 @pytest.fixture
-def eng(tmp_path):
+def eng(tmp_path, monkeypatch):
+    # --state-root isolates Eng's state, but cli.main also looks up the harness
+    # binding on each call. The test session ID can have a long history at home.
+    monkeypatch.setattr(engine_session_binding, "_bindings_dir", lambda: tmp_path / "engine-session-bindings")
     return Eng(tmp_path)
 
 

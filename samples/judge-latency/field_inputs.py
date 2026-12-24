@@ -9,7 +9,7 @@ example quickly; it says nothing about the latency of the messy, long,
 code-heavy, multi-language text a real turn actually produces. The three input
 BUILDERS below (prefilter + text-extraction) are imported from the exact
 production sites -- si_feedback_detect for feedback_signal,
-hook-turn-end-gate.py's own `_assistant_text_of` + advisor.binary_ask_prefilter
+hook-turn-end-gate.py's own `_user_text` + advisor.binary_ask_prefilter
 for binary_ask, lib/ask_text.py + hook-deferring-disposition-gate.py's own
 `_prefilter` for deferring_disposition -- never re-implemented here, so a
 future change to any one of those predicates is picked up by this sampler for
@@ -112,7 +112,7 @@ def _load_hook(filename: str):
 _TURN_END = _load_hook("hook-turn-end-gate.py")
 _DEFERRING = _load_hook("hook-deferring-disposition-gate.py")
 
-assistant_text_of = _TURN_END._assistant_text_of
+assistant_text_message = _TURN_END._user_text
 deferring_prefilter = _DEFERRING._prefilter
 
 OUT = HERE / "field-inputs-sample.json"
@@ -176,14 +176,14 @@ def collect_feedback_signal_inputs() -> list[str]:
 
 def collect_binary_ask_inputs() -> list[str]:
     """Real assistant-turn texts that pass advisor.binary_ask_prefilter --
-    exactly hook-turn-end-gate.py's own binary_ask call site (the turn's
-    assistant prose via `_assistant_text_of`, then the punctuation prefilter)."""
+    exactly hook-turn-end-gate.py's own binary_ask call site (the message's
+    assistant prose via `_user_text`, then the punctuation prefilter)."""
     seen: list[str] = []
     for entry in _iter_recent_entries():
         msg = entry.get("message") if isinstance(entry, dict) else None
         if not isinstance(msg, dict) or msg.get("role") != "assistant":
             continue
-        text = assistant_text_of([entry])
+        text = assistant_text_message(msg)
         if text and binary_ask_prefilter(text):
             seen.append(text)
     return seen

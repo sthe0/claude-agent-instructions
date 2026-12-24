@@ -419,15 +419,16 @@ def test_obs_submit_plan_data_carries_multi_stage_scoped_delta(gate_on, tmp_path
     assert "--scope stage:2" in detail
 
 
-def test_post_approval_replan_refusal_carries_delta(store, fixtures_dir, tmp_path, gate_on):
+def test_post_approval_replan_refusal_carries_delta(store, venued_fixtures_dir, tmp_path, gate_on):
     sid = "replan-delta"
+    fixtures_dir = venued_fixtures_dir
     plan_path = tmp_path / "plan.toml"
     plan_path.write_text((fixtures_dir / "plan_two_stage_substantive.toml").read_text())
     _to_plan_ready(store, sid, str(plan_path))
     cli.cmd_plan_review(ns(session=sid, target=None, scope=None, verdict="pass",
                            reviewer="thinker", concerns=None, note="",
                            plan_digest=_sha256_file(plan_path)), store=store)
-    cli.cmd_approve(ns(session=sid, by="user"), store=store)
+    assert cli.cmd_approve(ns(session=sid, by="user"), store=store).ok
 
     plan_path.write_text((fixtures_dir / "plan_two_stage_substantive_stage1_method_changed.toml").read_text())
     d = cli.cmd_replan(ns(session=sid, plan=str(plan_path)), store=store)
@@ -441,18 +442,19 @@ def test_post_approval_replan_refusal_carries_delta(store, fixtures_dir, tmp_pat
     assert delta["render_command"] in d.detail
 
 
-def test_post_approval_replan_refusal_carries_multi_stage_delta(store, fixtures_dir, tmp_path, gate_on):
+def test_post_approval_replan_refusal_carries_multi_stage_delta(store, venued_fixtures_dir, tmp_path, gate_on):
     """When MULTIPLE stages moved, the refusal message must name one
     `plan-review ... --scope stage:<n>` command per stage, not a single
     whole-plan-implying instruction."""
     sid = "replan-multi-delta"
+    fixtures_dir = venued_fixtures_dir
     plan_path = tmp_path / "plan.toml"
     plan_path.write_text((fixtures_dir / "plan_two_stage_substantive.toml").read_text())
     _to_plan_ready(store, sid, str(plan_path))
     cli.cmd_plan_review(ns(session=sid, target=None, scope=None, verdict="pass",
                            reviewer="thinker", concerns=None, note="",
                            plan_digest=_sha256_file(plan_path)), store=store)
-    cli.cmd_approve(ns(session=sid, by="user"), store=store)
+    assert cli.cmd_approve(ns(session=sid, by="user"), store=store).ok
 
     plan_path.write_text((fixtures_dir / "plan_two_stage_substantive_stage1and2_method_changed.toml").read_text())
     d = cli.cmd_replan(ns(session=sid, plan=str(plan_path)), store=store)

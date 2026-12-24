@@ -28,6 +28,8 @@ from pathlib import Path
 
 import pytest
 
+import spawner_launcher
+
 SCRIPT = Path(__file__).resolve().parent.parent / "spawn-specialist.py"
 
 
@@ -96,11 +98,11 @@ def _base_env(home: Path, bin_dir: Path | None = None) -> dict:
     return env
 
 
-def _dry_run(tmp_path: Path, home: Path, tier: str) -> subprocess.CompletedProcess:
+def _dry_run(tmp_path: Path, home: Path, tier: str, *extra: str) -> subprocess.CompletedProcess:
     plan = tmp_path / "plan.md"
     plan.write_text("# Plan\n\n**<<this step>>** do the thing.\n")
     cmd = [
-        "python3", str(SCRIPT),
+        "python3", spawner_launcher.launcher(),
         "--kind", "developer",
         "--plan", str(plan),
         "--done-criterion", "stub does nothing",
@@ -108,6 +110,7 @@ def _dry_run(tmp_path: Path, home: Path, tier: str) -> subprocess.CompletedProce
         "--complexity", "medium",
         "--effort", "medium",
         "--budget", tier,
+        *extra,
         "--dry-run",
     ]
     return subprocess.run(cmd, env=_base_env(home), capture_output=True, text=True, timeout=30)
@@ -129,6 +132,23 @@ def test_dry_run_applies_runaway_ceiling_regardless_of_tier(tmp_path, tier):
 
 
 # ── e2e stub claude: cost row + soft-warn ───────────────────────────────────
+
+@pytestmark_posix
+@pytest.mark.parametrize("request_usd", ["1.25", "100000"])
+def test_a_callers_budget_can_only_lower_the_runaway_ceiling(tmp_path, request_usd):
+    home = _setup_fake_home(tmp_path)
+    result = _dry_run(tmp_path, home, "large", "--max-budget-usd", request_usd)
+    assert result.returncode == 0, result.stderr
+    cap = min(float(request_usd), float(MOD.runaway_ceiling(MOD.parse_config_md())))
+    assert f"--max-budget-usd {cap}" in result.stdout, result.stdout
+
+
+@pytestmark_posix
+@pytest.mark.parametrize("invalid", ["-1", "0", "nan", "inf"])
+def test_a_callers_budget_must_be_finite_and_positive(tmp_path, invalid):
+    result = _dry_run(tmp_path, _setup_fake_home(tmp_path), "medium", "--max-budget-usd", invalid)
+    assert result.returncode != 0 and "positive" in result.stderr
+
 
 def _write_exec(path: Path, content: str) -> Path:
     path.write_text(content)
@@ -159,7 +179,7 @@ def _run_spawn(tmp_path: Path, home: Path, bin_dir: Path, tier: str) -> subproce
     plan = tmp_path / "plan.md"
     plan.write_text("# Plan\n\n**<<this step>>** do the thing.\n")
     cmd = [
-        "python3", str(SCRIPT),
+        "python3", spawner_launcher.launcher(),
         "--kind", "developer",
         "--plan", str(plan),
         "--done-criterion", "stub does nothing",

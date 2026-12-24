@@ -78,6 +78,19 @@ def test_shared_detector_verdicts():
         assert tad.closure_sought(entries) is expected, label
 
 
+def _refused_ask() -> dict:
+    entry = _assistant_tool("AskUserQuestion", {})
+    entry["message"]["content"][0]["refused"] = True
+    return entry
+
+
+def test_a_refused_ask_is_not_an_ask():
+    assert tad.ask_emitted([_refused_ask()]) is False
+    assert tad.closure_sought([_refused_ask()]) is False
+    assert tad.ask_emitted([_refused_ask(), _assistant_tool("AskUserQuestion", {"questions": []})]) is True
+    assert tad.ask_emitted([_assistant_tool("AskUserQuestion", {"questions": []})]) is True
+
+
 # --- 3. the auto-wake sibling predicate (waiter_armed) -----------------------
 
 # Each case: (label, entries, expected auto-wake verdict). The auto-wake predicate

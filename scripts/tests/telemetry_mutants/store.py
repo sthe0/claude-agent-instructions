@@ -17,6 +17,7 @@ _CATALOGUE_TESTS = "scripts/tests/test_telemetry_mutation_catalogue.py::"
 _SYNC_FILE = "scripts/lib/telemetry/sync.py"
 _SQL_10_FILE = "scripts/lib/telemetry/migrations/010_event_lookup_indexes.sql"
 _SCALE_TESTS = "scripts/tests/test_telemetry_sync_scale.py::"
+_I_TESTS = "scripts/tests/test_telemetry_importer.py::"
 
 _EXACTLY_ONCE = _STORE_TESTS + "test_replay_is_exactly_once_under_retried_concurrent_and_interrupted_delivery"
 _LOCK_DEADLINE = _STORE_TESTS + "test_lock_wait_and_busy_wait_share_one_deadline_then_deferred"
@@ -71,8 +72,8 @@ MUTANTS = [
      "replacement": "origin = str(uuid.uuid4())",
      "tests": [_STORE_TESTS + "test_origin_id_created_once_and_kept_in_side_file"]},
     {"name": "offset_outside_transaction", "file": _STORE_FILE,
-     "anchor": '        _upsert_offset(conn, spool, generation, new_offset)\n        conn.execute("COMMIT")',
-     "replacement": '        conn.execute("COMMIT")\n        _upsert_offset(conn, spool, generation, new_offset)',
+     "anchor": '        _upsert_offset(conn, spool, generation, new_offset)\n        _commit(conn)',
+     "replacement": '        _commit(conn)\n        _upsert_offset(conn, spool, generation, new_offset)',
      "tests": [_STORE_TESTS + "test_prefix_inserts_and_offset_commit_together"]},
     {"name": "torn_counted_twice", "file": _STORE_FILE,
      "anchor": "            torn += 1",
@@ -167,8 +168,8 @@ MUTANTS = [
                     "        for session in targets[:1]:\n",
      "tests": [_SCALE_TESTS + "test_each_write_transaction_files_at_most_one_session_and_a_call_takes_at_most_the_cap"]},
     {"name": "task_opens_read_per_event", "file": _SYNC_FILE,
-     "anchor": 'fields.get("task_epoch"), opens)',
-     "replacement": 'fields.get("task_epoch"), None)',
+     "anchor": 'fields.get("task_epoch"), opens, task_keys)',
+     "replacement": 'fields.get("task_epoch"), None, task_keys)',
      "tests": [_SCALE_TESTS + "test_task_opens_of_a_session_are_read_once_per_materialize_session_call"]},
     {"name": "migration_10_missing_kind_index", "file": _SQL_10_FILE,
      "anchor": "CREATE INDEX events_kind_time ON events (kind, time);\n",
@@ -177,5 +178,10 @@ MUTANTS = [
     {"name": "materialize_cursor_not_advanced", "file": _SYNC_FILE,
      "anchor": '"value = excluded.value", (CURSOR_KEY, rotated[-1]))',
      "replacement": '"value = meta.value", (CURSOR_KEY, rotated[-1]))',
-     "tests": [_SCALE_TESTS + "test_rotation_visits_every_waiting_session_within_ceil_n_over_cap_calls"]},
+     "tests": [_SCALE_TESTS + "test_rotation_visits_every_waiting_session_within_ceil_n_over_cap_calls",
+               _SCALE_TESTS + "test_rotation_advances_when_a_task_row_arrives_before_every_call"]},
+    {"name": "truncate_wal_reports_busy_as_success", "file": _STORE_FILE,
+     "anchor": "            return row[0] == 0\n",
+     "replacement": "            return True\n",
+     "tests": [_I_TESTS + "test_truncate_wal_bounds_the_record_despite_an_open_reader"]},
 ]
