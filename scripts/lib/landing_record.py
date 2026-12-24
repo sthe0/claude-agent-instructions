@@ -65,8 +65,47 @@ class Record:
 
 
 def read(path: Path) -> "list[dict]":
-    with open(path, encoding="utf-8") as file:
-        return [json.loads(line) for line in file if line.strip()]
+    return decode(Path(path).read_bytes())
+
+
+def decode(content: bytes) -> "list[dict]":
+    """The lines of a record from its bytes, each an object that names its kind.
+    Raises ValueError for a line that is not."""
+    lines = [json.loads(line) for line in content.decode("utf-8").splitlines()
+             if line.strip()]
+    for line in lines:
+        if not isinstance(line, dict) or not isinstance(line.get("kind"), str):
+            raise ValueError("a line of the record is not an object that names its kind")
+    return lines
+
+
+class ReadingError(ValueError):
+    """A reading of a record that names the landing it holds is missing or malformed."""
+
+
+def landing(lines: "list[dict]") -> "dict":
+    """What the lines of a record say of the landing they hold: ``attempts``, the free
+    bytes read before each attempt, in order; ``pushed``, the commit of the last push,
+    or None when no attempt pushed; ``complete``, whether the last line says that the
+    process that ran the attempts ended. Raises ReadingError for a reading that is
+    missing or malformed."""
+    attempts = []
+    for number, line in enumerate(lines, 1):
+        if line["kind"] != "attempt_start":
+            continue
+        if "free_bytes" not in line:
+            raise ReadingError(f"line {number}: an attempt starts with no free bytes read before it")
+        if type(line["free_bytes"]) is not int:
+            raise ReadingError(f"line {number}: the free bytes before an attempt are not a whole number")
+        attempts.append(line["free_bytes"])
+    pushed = last(lines, "pushed")
+    commit = None
+    if pushed is not None:
+        commit = pushed.get("commit")
+        if not isinstance(commit, str) or not commit:
+            raise ReadingError("a pushed line names no commit")
+    return {"attempts": attempts, "pushed": commit,
+            "complete": bool(lines) and lines[-1]["kind"] == "end"}
 
 
 def last(lines: "list[dict]", kind: str) -> "dict | None":

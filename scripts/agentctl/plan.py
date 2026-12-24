@@ -181,6 +181,7 @@ from .state import (
     CriterionType,
     FinalCheck,
     LandedSpec,
+    LandingRecordSpec,
     LANDED_GIT_ERROR_EXIT,
     Means,
     Order,
@@ -381,6 +382,8 @@ def _parse_verify_venue_at_final(raw: object, context: str) -> str | None:
 
 
 _CHECK_KIND_VALUES = {v.value for v in CheckKind}
+KINDS_NEVER_CACHED = (CheckKind.LANDED.value, CheckKind.SUITE_RECORD.value,
+                      CheckKind.LANDING_RECORD.value)
 
 
 def _parse_check_kind(raw: object, context: str) -> str:
@@ -603,6 +606,54 @@ def _parse_suite_record_spec(
             f"{context}: suite_record.delivered_stage {delivered_stage} "
             "does not name an existing stage")
     return SuiteRecordSpec(delivered_stage=delivered_stage)
+
+
+def _parse_landing_record_spec(
+    raw_table: object,
+    *,
+    kind: str,
+    context: str,
+    stage_indices: set[int],
+) -> "LandingRecordSpec | None":
+    """Validate and build the typed LandingRecordSpec payload of a
+    `kind = "landing_record"` check; reject a `[*.landing_record]` table on a
+    check of another kind (never silently ignored). Returns None for a
+    check of another kind carrying no landing_record table."""
+    if kind != CheckKind.LANDING_RECORD.value:
+        if raw_table:
+            raise PlanError(
+                f"{context}: a [*.landing_record] table belongs only to a check of "
+                f"kind landing_record (this check is kind={kind!r}); "
+                f"drop the table or set the kind"
+            )
+        return None
+    if not isinstance(raw_table, dict):
+        raise PlanError(
+            f"{context}: kind = \"landing_record\" names no stage — "
+            "a [*.landing_record] table with delivered_stage is required")
+    if "delivered_stage" not in raw_table:
+        raise PlanError(f"{context}: kind = \"landing_record\" names no stage — "
+                        "a [*.landing_record] table with delivered_stage is required")
+    try:
+        delivered_stage = int(raw_table["delivered_stage"])
+    except (TypeError, ValueError):
+        raise PlanError(
+            f"{context}: landing_record.delivered_stage {raw_table['delivered_stage']!r} "
+            "is not an index of a stage") from None
+    if delivered_stage not in stage_indices:
+        raise PlanError(
+            f"{context}: landing_record.delivered_stage {delivered_stage} "
+            "does not name an existing stage")
+    if "least_free_bytes" not in raw_table:
+        raise PlanError(
+            f"{context}: kind = \"landing_record\" names no least free space — "
+            "a [*.landing_record] table with least_free_bytes is required")
+    least = raw_table["least_free_bytes"]
+    if type(least) is not int or least < 0:
+        raise PlanError(
+            f"{context}: landing_record.least_free_bytes {least!r} is not a whole number "
+            "of bytes (a whole number, zero or more, is required)")
+    return LandingRecordSpec(delivered_stage=delivered_stage, least_free_bytes=least)
 
 
 # The only two executor shapes the engine dispatches: in-thread, or a named spawn
@@ -988,12 +1039,15 @@ def optional_rest_violations(doc: PlanDoc) -> list[str]:
 
 
 def _final_check_delivered_stage(check) -> "int | None":
-    """The stage whose landing a final check reads, for the two kinds that read
-    one (a landed check and a suite_record check); None for any other check."""
+    """The stage whose landing a final check reads, for the kinds that read one
+    (a landed check, a suite_record check or a landing_record check); None for
+    any other check."""
     if check.kind == CheckKind.LANDED.value and check.landed is not None:
         return check.landed.delivered_stage
     if check.kind == CheckKind.SUITE_RECORD.value and check.suite_record is not None:
         return check.suite_record.delivered_stage
+    if check.kind == CheckKind.LANDING_RECORD.value and check.landing_record is not None:
+        return check.landing_record.delivered_stage
     return None
 
 
@@ -2109,12 +2163,21 @@ def parse_plan(
             fc.get("suite_record"), kind=fc_kind, context=fc_ctx,
             stage_indices=_stage_index_domain,
         )
+        fc_record = _parse_landing_record_spec(
+            fc.get("landing_record"), kind=fc_kind, context=fc_ctx,
+            stage_indices=_stage_index_domain,
+        )
         if fc_kind == CheckKind.SUITE_RECORD.value:
             if fc.get("command") or "expected_exit" in fc:
                 carried = "command" if fc.get("command") else "expected_exit"
                 raise PlanError(
                     f"{fc_ctx}: kind = \"suite_record\" must not carry {carried!r} "
                     "— the engine reads its own records")
+        if fc_kind == CheckKind.LANDING_RECORD.value and (fc.get("command") or "expected_exit" in fc):
+            carried = "command" if fc.get("command") else "expected_exit"
+            raise PlanError(
+                f"{fc_ctx}: kind = \"landing_record\" must not carry {carried!r} "
+                "— the engine reads its own records and the file they name")
         if fc_kind == CheckKind.LANDED.value:
             if fc.get("command"):
                 raise PlanError(
@@ -2130,7 +2193,7 @@ def parse_plan(
             cmd = ""
             xc = 0
             venue = _parse_landed_venue(fc.get("venue"), fc_ctx)
-        elif fc_kind == CheckKind.SUITE_RECORD.value:
+        elif fc_kind in (CheckKind.SUITE_RECORD.value, CheckKind.LANDING_RECORD.value):
             cmd = ""
             xc = 0
             venue = "repo_root"
@@ -2145,16 +2208,16 @@ def parse_plan(
         cacheable = fc.get("cacheable", False)
         if not isinstance(cacheable, bool):
             raise PlanError(f"{fc_ctx} cacheable must be a boolean")
-        if cacheable and fc_kind in (CheckKind.LANDED.value, CheckKind.SUITE_RECORD.value):
+        if cacheable and fc_kind in KINDS_NEVER_CACHED:
             raise PlanError(f"{fc_ctx}: kind = {fc_kind!r} must not carry 'cacheable' — it is never cached")
         verify_reads = _parse_verify_reads(fc, fc_ctx)
-        if verify_reads is not None and fc_kind in (CheckKind.LANDED.value, CheckKind.SUITE_RECORD.value):
+        if verify_reads is not None and fc_kind in KINDS_NEVER_CACHED:
             raise PlanError(f"{fc_ctx}: kind = {fc_kind!r} must not carry 'verify_reads' — it is never cached")
         final_checks.append(
             FinalCheck(
                 command=cmd, expected_exit=xc, label=str(fc.get("label", "")),
                 venue=venue, kind=fc_kind, landed=fc_landed, suite_record=fc_suite,
-                cacheable=cacheable, verify_reads=verify_reads,
+                landing_record=fc_record, cacheable=cacheable, verify_reads=verify_reads,
             )
         )
 
@@ -2244,6 +2307,11 @@ def parse_plan(
         if verify_kind == CheckKind.SUITE_RECORD.value:
             raise PlanError(
                 f"{stage_ctx}: verify_kind = \"suite_record\" is not a verify kind — "
+                "the check reads the engine's own records of a landing, "
+                "so it is valid only in a [[final_check]]")
+        if verify_kind == CheckKind.LANDING_RECORD.value:
+            raise PlanError(
+                f"{stage_ctx}: verify_kind = \"landing_record\" is not a verify kind — "
                 "the check reads the engine's own records of a landing, "
                 "so it is valid only in a [[final_check]]")
         landed = _parse_landed_spec(
@@ -4040,6 +4108,8 @@ def _final_check_place(doc: PlanDoc) -> list:
         (fc.command, fc.expected_exit, fc.label,
          _normalize_string(fc.venue), _normalize_string(fc.kind), fc.landed,
          *((("suite_record", fc.suite_record.delivered_stage),) if fc.suite_record else ()),
+         *((("landing_record", fc.landing_record.delivered_stage, fc.landing_record.least_free_bytes),)
+           if fc.landing_record else ()),
          *((("cacheable", True),) if fc.cacheable else ()),
          *((("verify_reads", tuple(fc.verify_reads)),) if fc.verify_reads is not None else ()))
         for fc in doc.meta.final_check
@@ -4055,7 +4125,9 @@ def _final_check_identity(check) -> tuple:
     """A final check's identity: what it verifies and where, not the command that does."""
     return (check.label, _normalize_string(check.kind), _normalize_string(check.venue),
             check.expected_exit, check.landed,
-            *(("suite_record", check.suite_record.delivered_stage) if check.suite_record else ()))
+            *(("suite_record", check.suite_record.delivered_stage) if check.suite_record else ()),
+            *(("landing_record", check.landing_record.delivered_stage, check.landing_record.least_free_bytes)
+              if check.landing_record else ()))
 
 
 def acceptance_requirement_bindings(doc: PlanDoc) -> dict[str, str]:
@@ -4896,6 +4968,8 @@ STAGE_LEAF_CLASS: dict[str, str] = {
     "outcome.landed_head": "I",
     "outcome.landed_base": "I",
     "outcome.landed_content_waiver": "I",
+    "outcome.landing_record_path": "I",
+    "outcome.landing_record_digest": "I",
     "outcome.checked_tree_sha": "I",
     "outcome.checked_tree_identity": "I",
     "outcome.checked_tree_ok": "I",

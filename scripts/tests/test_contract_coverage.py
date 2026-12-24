@@ -770,6 +770,8 @@ _STAGE_LEAF_COVERAGE: dict[str, frozenset[str]] = {
     "outcome.landed_head": frozenset(),
     "outcome.landed_base": frozenset(),
     "outcome.landed_content_waiver": frozenset(),
+    "outcome.landing_record_path": frozenset(),
+    "outcome.landing_record_digest": frozenset(),
     "outcome.checked_tree_identity": frozenset(),
     "outcome.checked_tree_ok": frozenset(),
     "outcome.checked_tree_sha": frozenset(),

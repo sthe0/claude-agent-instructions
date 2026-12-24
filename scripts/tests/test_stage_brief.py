@@ -40,6 +40,7 @@ from agentctl.state import (
     Criterion,
     FinalCheck,
     LandedSpec,
+    LandingRecordSpec,
     Means,
     Principle,
     PRRounds,
@@ -369,6 +370,7 @@ def test_render_stage_brief_covers_every_populated_field(tmp_path):
         (FinalCheck, "kind"),  # excluded except as the unlabelled-check fallback (see label test)
         (FinalCheck, "landed"),  # excluded: labels-only method
         (FinalCheck, "suite_record"),  # excluded: labels-only method
+        (FinalCheck, "landing_record"),  # excluded: labels-only method
         (FinalCheck, "cacheable"),  # excluded: labels-only method
         (FinalCheck, "verify_reads"),  # excluded: labels-only method
         # LandedSpec is reachable only through Criterion.landed and FinalCheck.landed,
@@ -381,10 +383,13 @@ def test_render_stage_brief_covers_every_populated_field(tmp_path):
         # above. It is walked for the same reason as LandedSpec: a field added to
         # it must not escape this drift check.
         (SuiteRecordSpec, "delivered_stage"),
+        # The same for LandingRecordSpec, reachable only through FinalCheck.landing_record.
+        (LandingRecordSpec, "delivered_stage"),
+        (LandingRecordSpec, "least_free_bytes"),
     }
     declared = set()
     for cls in (Stage, Subject, Means, Actor, Criterion, Principle, PRRounds, Supply, PlanMeta,
-                FinalCheck, LandedSpec, SuiteRecordSpec):
+                FinalCheck, LandedSpec, SuiteRecordSpec, LandingRecordSpec):
         for f in dataclasses.fields(cls):
             declared.add((cls, f.name))
     missing = declared - checked

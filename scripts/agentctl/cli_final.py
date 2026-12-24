@@ -69,6 +69,7 @@ from .cli_common import (
     _resolve_or_refuse,
     _refuse_missing_cwd,
     _landed_check_result,
+    _landing_record_check_result,
     _suite_record_check_result,
     _require,
     _finished_work_data,
@@ -466,6 +467,20 @@ def _evaluate_final_checks_in(
             timings={"decision_s": round(time.monotonic() - started, 6)},
         ), None
 
+    def landing_record_entry(check_id: str, spec) -> tuple[_FinalEntry | None, str | None]:
+        # Like a suite-record check: nothing of a venue tree is read, so nothing of
+        # this check belongs in the check cache.
+        t0 = time.monotonic()
+        verdict, failure, refusal = _landing_record_check_result(state, spec)
+        if refusal:
+            return None, refusal
+        return _FinalEntry(
+            check_id, str(REPO_ROOT), "", decision=check_cache.MISS, reason=verdict or "",
+            duration_s=time.monotonic() - t0, exit_code=0, ok=failure is None,
+            landed_failure=failure,
+            timings={"decision_s": round(time.monotonic() - started, 6)},
+        ), None
+
     stage_commands = {
         s.criterion.verify_command for s in state.stages
         if not is_skipped(s) and plan_resources.runs_verify_command(s.criterion)
@@ -530,6 +545,13 @@ def _evaluate_final_checks_in(
         if fc.kind == CheckKind.SUITE_RECORD.value:
             label = fc.label or f"stage {fc.suite_record.delivered_stage}"
             entry, refusal = suite_record_entry(check_id, fc.suite_record)
+            if refusal:
+                return refuse(check_id, None, f"final_check '{label}' refused: {refusal}")
+            entries.append(entry)
+            continue
+        if fc.kind == CheckKind.LANDING_RECORD.value:
+            label = fc.label or f"stage {fc.landing_record.delivered_stage}"
+            entry, refusal = landing_record_entry(check_id, fc.landing_record)
             if refusal:
                 return refuse(check_id, None, f"final_check '{label}' refused: {refusal}")
             entries.append(entry)
@@ -732,7 +754,7 @@ def _landing_gate(state: SessionState, args, runner: Runner | None) -> tuple[lis
                 "plan declares neither a kind=landed check nor [meta] landing_waiver — "
                 "declare one via replan (a resolve-time --landing-waiver is refused for a "
                 "plan with a delivery_worktree); a [[final_check]] of kind = "
-                "\"suite_record\" counts as the landing check"
+                "\"suite_record\" or \"landing_record\" counts as the landing check"
             )
         else:
             given = getattr(args, "landing_waiver", None)

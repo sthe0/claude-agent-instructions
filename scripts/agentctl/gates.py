@@ -278,7 +278,7 @@ def resolution_ask_gate_active(state: SessionState) -> bool:
 
 def plan_asserts_landing(state: SessionState) -> bool:
     """Whether some stage or final_check of the session's plan asserts a landing: a landed
-    check, or a final check of the kind `suite_record`."""
+    check, or a final check of a kind that reads the landing a stage recorded."""
     return asserts_landing(state.stages, state.final_check)
 
 
@@ -3852,6 +3852,12 @@ def _suite_record_stage(spec) -> int:
     return -1 if spec is None else spec.delivered_stage
 
 
+def _landing_record_key(spec) -> tuple:
+    """The stage a `landing_record` check reads and the least free space it names,
+    or a key no check of the kind can produce, for a check of any other kind."""
+    return (-1, -1) if spec is None else (spec.delivered_stage, spec.least_free_bytes)
+
+
 def _refs_projection(subject) -> tuple:
     """The subject's two structural ref projections (material_refs/knowledge_refs) as
     ONE surface component — or the EMPTY tuple when the stage declares neither, so a
@@ -3952,6 +3958,7 @@ def _operative_surface(doc) -> tuple:
             _normalize_string(fc.kind),
             _landed_sort_key(fc.landed),
             _suite_record_stage(fc.suite_record),
+            _landing_record_key(fc.landing_record),
         )
         for fc in doc.meta.final_check
     )
@@ -4356,7 +4363,7 @@ def _final_check_surface(meta) -> tuple:
     edited at all, and re-ordering the plan's final checks is an edit."""
     return tuple(
         (fc.command, fc.expected_exit, fc.venue, fc.kind, _landed_sort_key(fc.landed),
-         _suite_record_stage(fc.suite_record))
+         _suite_record_stage(fc.suite_record), _landing_record_key(fc.landing_record))
         for fc in meta.final_check
     )
 

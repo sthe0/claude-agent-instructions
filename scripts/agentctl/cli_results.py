@@ -3,8 +3,10 @@
 Moved verbatim from cli.py; see cli.py for the command table."""
 from __future__ import annotations
 
+import hashlib
 import os
 import time
+from pathlib import Path
 from . import advisor, cost, effort, effort_segments, gates, pr_round, runtime_host
 from .checkrun import control_launch_error
 from .config import Thresholds
@@ -93,9 +95,9 @@ def _freeze_delivered_head(state: SessionState, stage, runner: Runner | None) ->
     stamped next to it: the lower bound of the range whose `Task:` trailer the check proves.
     A changed head clears the landing `record-landing` recorded for the old one —
     the reason the freeze also runs for a stage that only a final check of kind
-    `suite_record` names: with no landed spec it stops after the head. A stage a
-    provider other than git lands keeps its token as the delivered head, and a
-    changed token clears the landing the same way.
+    `suite_record` or `landing_record` names: with no landed spec it stops
+    after the head. A stage a provider other than git lands keeps its token as
+    the delivered head, and a changed token clears the landing the same way.
     Fails open: an unresolvable venue or a git error leaves whatever was
     already stamped (if anything) untouched, rather than clobbering it."""
     cwd = state.resolve_check_venue(stage.criterion.verify_venue)
@@ -105,7 +107,8 @@ def _freeze_delivered_head(state: SessionState, stage, runner: Runner | None) ->
     if spec is not None and spec.provider != "git":
         previous_token = stage.outcome.delivered_head
         _freeze_provider_token(stage, spec.provider, cwd)
-        if _suite_record_reads_landing(state, stage.index) and stage.outcome.delivered_head != previous_token:
+        if (_final_check_reads_landing(state, stage.index)
+                and stage.outcome.delivered_head != previous_token):
             _clear_recorded_landing(stage)
         return
     run = runner or subprocess_runner
@@ -136,6 +139,8 @@ def _clear_recorded_landing(stage) -> None:
     stage.outcome.landed_head = None
     stage.outcome.landed_base = None
     stage.outcome.landed_content_waiver = None
+    stage.outcome.landing_record_path = None
+    stage.outcome.landing_record_digest = None
 
 
 def _freeze_provider_token(stage, provider: str, venue: str) -> None:
@@ -169,25 +174,28 @@ def _landed_spec_for_stage(state: SessionState, stage_index: int):
 
 
 def _needs_delivered_head_freeze(state: SessionState, stage_index: int) -> bool:
-    """True when a landed check or a final check of kind `suite_record` names
-    `stage_index` as its `delivered_stage`. Freezing is the only case that
-    matters; skipping it otherwise keeps every plan with neither kind
+    """True when a landed check or a final check of kind `suite_record` or
+    `landing_record` names `stage_index` as its `delivered_stage`. Freezing is the only
+    case that matters; skipping it otherwise keeps every plan with none of them
     byte-identical to before (no runner call record-result did not already
     make) — the regression an unconditional freeze would otherwise introduce
-    for every ordinary stage. A stage that only a check of that kind names is
-    frozen for its recorded landing: the freeze clears the landing when the
-    stage delivers a new head, so no final verification passes on the suite
+    for every ordinary stage. A stage that only a check of one of those kinds
+    names is frozen for its recorded landing: the freeze clears the landing
+    when the stage delivers a new head, so no final verification passes on a
     record of commits the stage no longer delivers."""
     return (_landed_spec_for_stage(state, stage_index) is not None
-            or _suite_record_reads_landing(state, stage_index))
+            or _final_check_reads_landing(state, stage_index))
 
 
-def _suite_record_reads_landing(state: SessionState, stage_index: int) -> bool:
-    """True when a final check of kind `suite_record` names `stage_index` as the
-    stage whose recorded landing it reads."""
-    return any(fc.kind == CheckKind.SUITE_RECORD.value and fc.suite_record
-               and fc.suite_record.delivered_stage == stage_index
-               for fc in state.final_check)
+def _final_check_reads_landing(state: SessionState, stage_index: int) -> bool:
+    """True when a final check of kind `suite_record` or `landing_record` names
+    `stage_index` as the stage whose recorded landing it reads."""
+    return any(
+        fc.kind == CheckKind.SUITE_RECORD.value and fc.suite_record
+        and fc.suite_record.delivered_stage == stage_index
+        or fc.kind == CheckKind.LANDING_RECORD.value and fc.landing_record
+        and fc.landing_record.delivered_stage == stage_index
+        for fc in state.final_check)
 
 
 def _content_waiver_blocker(state: SessionState, stage_index: int) -> str | None:
@@ -228,10 +236,13 @@ def cmd_record_landing(args, *, store: StateStore, runner: Runner | None = None)
     """Record the landing of stage `--stage`: `--head` is the trunk tip the landing
     pushed, `--base` the trunk tip the delivery was rebased onto. The git landed check
     then proves the delivery from that range (SessionState.render_landed_command) before
-    its frozen-head path; a final check of kind `suite_record` reads the same record to
-    look up the suite record of `--head`. Each of the two opens this command for the
-    stage it names. Every call resets the content waiver to `--accept-content-loss`
-    (or None) and logs a stamped `record_landing` event; a refusal changes nothing."""
+    its frozen-head path; a final check of kind `suite_record` or `landing_record` reads
+    the same record. Each of the three opens this command for the stage it names.
+    `--landing-record` names the file that holds the record of the landing; the command
+    stores its path and the digest of its bytes beside the landing. Every call resets
+    the content waiver to `--accept-content-loss` (or None), logs a stamped
+    `record_landing` event and stores no record when no path is given; a refusal
+    changes nothing."""
     state = _require(store, args.session)
 
     def refuse(reason: str) -> Directive:
@@ -243,9 +254,9 @@ def cmd_record_landing(args, *, store: StateStore, runner: Runner | None = None)
         return refuse(f"stage {args.stage} does not exist")
     spec = _landed_spec_for_stage(state, args.stage)
     if ((spec is None or spec.provider != "git")
-            and not _suite_record_reads_landing(state, args.stage)):
-        return refuse(f"no git landed check and no final check of kind suite_record "
-                      f"names stage {args.stage} as its delivered_stage")
+            and not _final_check_reads_landing(state, args.stage)):
+        return refuse(f"no git landed check and no final check of kind suite_record or "
+                      f"landing_record names stage {args.stage} as its delivered_stage")
     if not state.repo_root:
         return refuse("[meta].repo_root is not set")
     reason = getattr(args, "accept_content_loss", None)
@@ -268,18 +279,31 @@ def cmd_record_landing(args, *, store: StateStore, runner: Runner | None = None)
         if blocker:
             return refuse(blocker)
         reason = reason.strip()
+    path, digest = None, None
+    given = getattr(args, "landing_record", None)
+    if given:
+        try:
+            content = Path(given).read_bytes()
+        except OSError as exc:
+            return refuse(f"the landing record {given} cannot be read: {exc.strerror or exc}")
+        path, digest = str(Path(given).resolve()), hashlib.sha256(content).hexdigest()
     stage.outcome.landed_head = head
     stage.outcome.landed_base = base
     stage.outcome.landed_content_waiver = reason
+    stage.outcome.landing_record_path = path
+    stage.outcome.landing_record_digest = digest
     state.log("record_landing", stage=args.stage, head=head, base=base,
-              content_waiver=reason, at=time.time())
+              content_waiver=reason, landing_record=path, at=time.time())
     store.save(state)
     detail = f"stage {args.stage}: landing {base[:12]}..{head[:12]} recorded"
     if reason:
         detail += f"; the content fact is waived by the user: {reason}"
+    if path:
+        detail += f"; landing record {path}"
     return Directive(True, state.node, "continue", detail,
                      data={"stage": args.stage, "landed_head": head, "landed_base": base,
-                           "landed_content_waiver": reason})
+                           "landed_content_waiver": reason, "landing_record_path": path,
+                           "landing_record_digest": digest})
 
 
 def cmd_record_result(args, *, store: StateStore, runner: Runner | None = None) -> Directive:
@@ -437,7 +461,7 @@ def _record_result(args, *, store: StateStore, runner: Runner | None = None, sta
     # verification below dispatches — a landed check self-referencing this same
     # stage must find its own frozen head already present (see
     # _freeze_delivered_head). Only when a landed check or a final check of
-    # kind `suite_record` names this stage as its delivered_stage
+    # kind `suite_record` or `landing_record` names this stage as its delivered_stage
     # (_needs_delivered_head_freeze) — a plan with neither makes no extra
     # runner call, unchanged from before schema 23.
     if _needs_delivered_head_freeze(state, stage.index):
@@ -814,6 +838,9 @@ def register(sub, add):
                     help="user-confirmed reason to skip the content fact; needs an "
                          f"AskUserQuestion, asked after the latest record-landing of any stage, "
                          f"whose chosen option carries {CONTENT_WAIVER_ASK_MARKER!r}")
+    sp.add_argument("--landing-record", dest="landing_record", default=None,
+                    help="path of the file that holds the record of the landing; its path and "
+                         "the digest of its bytes are stored beside the landing")
     sp = add("record-result"); sp.add_argument("--session", required=True)
     sp.add_argument("--round-receipt", help="current pr-round receipt once the stop condition holds")
     sp.add_argument("--status", choices=["passed", "failed"], required=True)

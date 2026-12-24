@@ -16,6 +16,7 @@ tests on assertions, not at collection.
 """
 from __future__ import annotations
 
+import hashlib
 import json
 import os
 import shlex
@@ -35,6 +36,7 @@ from agentctl.state import (
 )
 from agentctl.store import FileStateStore
 from conftest import STAGE_OBSERVATIONS, patch_cli_name
+from test_final_check_landing_record import no_network  # noqa: E402,F401
 
 GIT_ENV = {
     "GIT_AUTHOR_NAME": "Test", "GIT_AUTHOR_EMAIL": "test@example.com",
@@ -568,8 +570,31 @@ def test_record_landing_refuses_a_stage_no_git_landed_check_names(landed):
     state.final_check = []
     landed.store.save(state)
     d = record(landed)
-    assert not d.ok and "no git landed check and no final check of kind suite_record names stage 1" in d.detail
+    assert not d.ok and (
+        "no git landed check and no final check of kind suite_record or landing_record "
+        "names stage 1") in d.detail
     assert record_events(landed) == []
+
+
+def test_record_landing_with_a_record_stores_its_path_and_digest_beside_the_landing(landed, tmp_path):
+    content = b'{"kind": "end"}\n'
+    record_file = tmp_path / "record.jsonl"
+    record_file.write_bytes(content)
+    d = record(landed, landing_record=str(record_file))
+    assert d.ok, d.detail
+    outcome = landed.store.load(SID).stages[0].outcome
+    assert (outcome.landing_record_path, outcome.landing_record_digest) == (
+        str(record_file.resolve()), hashlib.sha256(content).hexdigest())
+    assert (d.data["landing_record_path"], d.data["landing_record_digest"]) == (
+        outcome.landing_record_path, outcome.landing_record_digest)
+
+
+def test_record_landing_refuses_a_record_it_cannot_read_and_changes_nothing(landed, tmp_path):
+    missing = tmp_path / "missing.jsonl"
+    d = record(landed, landing_record=str(missing))
+    assert not d.ok and f"the landing record {missing} cannot be read" in d.detail
+    assert record_events(landed) == []
+    assert outcome_fields(landed) == (None, None, None)
 
 
 def test_a_waiver_needs_an_earlier_stamped_record(landed, transcripts, clock):

@@ -210,6 +210,7 @@ class CheckKind(str, Enum):
     SHELL = "shell"
     LANDED = "landed"
     SUITE_RECORD = "suite_record"
+    LANDING_RECORD = "landing_record"
 
 
 # The exit code the landed-check synthesizer reserves for "git could not answer
@@ -275,18 +276,42 @@ class SuiteRecordSpec:
         return cls(**{k: v for k, v in d.items() if k in known})
 
 
+@dataclass(repr=False)
+class LandingRecordSpec:
+    """The declarative payload of a `kind = "landing_record"` check: assert that
+    the landing stage `delivered_stage` recorded (`record-landing`) keeps the
+    record of its landing, and that each attempt of that landing started with at
+    least `least_free_bytes` free bytes. The check carries no author shell and
+    reads only the engine's own records and the file they name."""
+    delivered_stage: int
+    least_free_bytes: int
+
+    def __repr__(self) -> str:
+        return (f"LandingRecordSpec(delivered_stage={self.delivered_stage!r}, "
+                f"least_free_bytes={self.least_free_bytes!r})")
+
+    @classmethod
+    def from_dict(cls, d: dict) -> "LandingRecordSpec":
+        """Rebuild a LandingRecordSpec from its JSON dict, ignoring unknown keys —
+        mirrors LandedSpec.from_dict's tolerant-reconstruction template."""
+        known = {f.name for f in fields(cls)}
+        return cls(**{k: v for k, v in d.items() if k in known})
+
+
+#: The kinds of a final check that read the landing a stage recorded.
+KINDS_READING_LANDING = (CheckKind.LANDED.value, CheckKind.SUITE_RECORD.value,
+                         CheckKind.LANDING_RECORD.value)
+
+
 def asserts_landing(stages, final_check) -> bool:
     """Whether any stage or final_check is a check that asserts a landing: a `kind =
-    "landed"` check, or a final check of the kind `suite_record`, which reads the landing
-    a stage recorded and the suite record of it. The one definition of "this plan asserts
-    landing", shared by the check-venue survivability lint, the submission rule and the
-    resolve landing gate."""
+    "landed"` check, or a final check of a kind that reads the landing a stage recorded
+    — `suite_record` (and the suite record of it) or `landing_record` (and its record).
+    The one definition of "this plan asserts landing", shared by the check-venue
+    survivability lint, the submission rule and the resolve landing gate."""
     return any(
         s.criterion.verify_kind == CheckKind.LANDED.value for s in stages or []
-    ) or any(
-        fc.kind in (CheckKind.LANDED.value, CheckKind.SUITE_RECORD.value)
-        for fc in final_check or []
-    )
+    ) or any(fc.kind in KINDS_READING_LANDING for fc in final_check or [])
 
 
 def landed_containment_script(git: str, commit: str, refs: str, merge_base: str, err: int) -> str:
@@ -2000,6 +2025,9 @@ class FinalCheck:
     # A suite_record FinalCheck also carries command = "" — the engine reads
     # its own records of a landing, never an author command.
     suite_record: "SuiteRecordSpec | None" = None
+    # A landing_record FinalCheck also carries command = "" — the engine reads its
+    # own record of the landing and the file it names, never an author command.
+    landing_record: "LandingRecordSpec | None" = None
     # verify-final may serve this check from the session green-check cache. Always
     # true in effect for a command byte-identical to a stage verify_command; this
     # flag extends it to any other command the author vouches is a pure function of
@@ -2016,9 +2044,11 @@ class FinalCheck:
         d = dict(d)
         landed = d.pop("landed", None)
         suite_record = d.pop("suite_record", None)
+        landing_record = d.pop("landing_record", None)
         return cls(
             landed=LandedSpec.from_dict(landed) if landed else None,
             suite_record=SuiteRecordSpec.from_dict(suite_record) if suite_record else None,
+            landing_record=LandingRecordSpec.from_dict(landing_record) if landing_record else None,
             **d,
         )
 
@@ -2429,6 +2459,11 @@ class Outcome:
     landed_head: str | None = None
     landed_base: str | None = None
     landed_content_waiver: str | None = None
+    # The landing record of that landing: the path of the file taken with the
+    # recording of the landing (--landing-record) and the sha256 of its bytes then.
+    # Cleared with the landing.
+    landing_record_path: str | None = None
+    landing_record_digest: str | None = None
     # Green-check cache: the venue tree identity (HEAD sha + a diff against HEAD
     # covering staged and unstaged changes + untracked files' contents, see
     # cli._venue_tree_identity) at the last time this stage's verify_command was

@@ -314,6 +314,14 @@ def render_final_checks_md(doc: PlanDoc) -> list[str]:
                     f"admitted by the suite record the suite gate keeps for "
                     f"its landing commit"
                 )
+            elif fc.kind == "landing_record" and fc.landing_record is not None:
+                ls = fc.landing_record
+                lines.append(
+                    f"- {label}**landing-record check:** stage {ls.delivered_stage}'s "
+                    f"landing must have a record that names its landed commit and "
+                    f"whose every attempt started with at least {ls.least_free_bytes} "
+                    f"free bytes"
+                )
             else:
                 cached = ", cacheable" if fc.cacheable else ""
                 if fc.verify_reads is not None:

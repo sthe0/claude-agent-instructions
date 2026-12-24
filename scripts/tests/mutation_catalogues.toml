@@ -85,3 +85,9 @@ name = "landing-record"
 module = "scripts/tests/test_land_branch_landing_record_mutants.py"
 tests = ["scripts/tests/test_land_branch_landing_record_mutants.py::test_mutant",
          "scripts/tests/test_land_branch_landing_record_mutants.py::test_the_control_is_green_on_the_untouched_copy"]
+
+[[catalogue]]
+name = "landing-record-check"
+module = "scripts/tests/test_final_check_landing_record_mutants.py"
+tests = ["scripts/tests/test_final_check_landing_record_mutants.py::test_mutant",
+         "scripts/tests/test_final_check_landing_record_mutants.py::test_the_control_is_green_on_the_untouched_copy"]

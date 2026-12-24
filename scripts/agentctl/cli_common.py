@@ -18,7 +18,7 @@ from contextlib import contextmanager
 from dataclasses import asdict, fields, replace
 from pathlib import Path
 from lib import argv_text, config_root, engine_session_binding, fix_firings, hook_telemetry
-from lib import landing_gate, suite_gate
+from lib import landing_gate, landing_record, suite_gate
 try:
     from lib.telemetry import live
 except Exception:  # telemetry must never stop the engine from starting
@@ -3019,6 +3019,64 @@ def _suite_record_check_result(
     if not admitted:
         return None, f"the suite record does not admit the landing: {reason}"
     return suite_gate.admission_summary(record), None
+
+
+def _landing_record_check_result(
+    state: SessionState, spec
+) -> tuple[str | None, str | None, str | None]:
+    """Evaluate one `kind = "landing_record"` check: read, from the engine's own record of
+    stage `spec.delivered_stage`, the path and the digest of the landing record stored
+    with its recorded landing, and read the file the path names — from nowhere else.
+    Returns (verdict, failure, refusal): exactly one of the three is not None. A refusal
+    means the check could not read the landing or its record (never a FAILED) and goes
+    the way a `suite_record` refusal goes; a failure is a divergence of the record from
+    what was recorded, and fails the check; a verdict is the text a passed check carries
+    in its event's `reason` field."""
+    try:
+        stage = state.stage(spec.delivered_stage)
+    except KeyError:
+        return None, None, f"stage {spec.delivered_stage} does not exist"
+    outcome = stage.outcome
+    if not (outcome.landed_head and outcome.landed_base):
+        return None, None, (
+            f"stage {spec.delivered_stage} has no recorded landing — "
+            "record the landing (record-landing) before the final verification")
+    path, digest = outcome.landing_record_path, outcome.landing_record_digest
+    if not path or not digest:
+        return None, None, (
+            f"stage {spec.delivered_stage} holds no landing record — record the landing "
+            "again with --landing-record before the final verification")
+    try:
+        content = Path(path).read_bytes()
+    except OSError as exc:
+        return None, None, f"the landing record {path} cannot be read: {exc.strerror or exc}"
+    if hashlib.sha256(content).hexdigest() != digest:
+        return None, ("the landing record no longer gives the digest recorded with the "
+                      "landing: its bytes changed after the landing was recorded"), None
+    try:
+        record = landing_record.landing(landing_record.decode(content))
+    except landing_record.ReadingError as exc:
+        return None, f"the landing record lacks a reading: {exc}", None
+    except (ValueError, UnicodeDecodeError) as exc:
+        return None, f"the landing record holds a malformed reading: {exc}", None
+    if not record["complete"]:
+        return None, ("the landing record is not complete: its last line does not say that "
+                      "the process that ran the attempts ended"), None
+    if not record["attempts"]:
+        return None, "the landing record names no attempt", None
+    pushed = record["pushed"]
+    if pushed is None:
+        return None, "the landing record names no commit that was pushed", None
+    if pushed != outcome.landed_head:
+        return None, (f"the landing record names the pushed commit {pushed}, not the commit "
+                      f"{outcome.landed_head} recorded as landed on the stage"), None
+    short = next((free for free in record["attempts"] if free < spec.least_free_bytes), None)
+    if short is not None:
+        return None, (f"an attempt of the landing started with {short} free bytes, less than "
+                      f"the {spec.least_free_bytes} the check names"), None
+    return (f"the landing record names the commit {outcome.landed_head} recorded as landed on "
+            f"the stage and each of its {len(record['attempts'])} attempts started with at "
+            f"least {spec.least_free_bytes} free bytes"), None, None
 
 
 def _mirror_review_window(state: SessionState, record: dict) -> None:
