@@ -14,7 +14,9 @@ Every test here stubs the judge's runner; no paid model call is made.
 """
 from __future__ import annotations
 
+import hashlib
 import importlib.util
+import io
 import json
 import re
 from pathlib import Path
@@ -489,6 +491,17 @@ text = "the build host runs Linux"
 """
 
 
+def _evaluator():
+    spec = importlib.util.spec_from_file_location("method_statement_eval", SCRIPTS / "method-statement-eval.py")
+    ev = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(ev)
+    return ev
+
+
+def _eval_main(ev, *argv, runner=None) -> int:
+    return ev.main([str(a) for a in argv], runner=runner, out=io.StringIO())
+
+
 def test_engine_and_measure_read_the_same_text(tmp_path):
     """The measure collects, for an order and for a stage description, the very text and conditions
     the engine hands the judge."""
@@ -496,24 +509,17 @@ def test_engine_and_measure_read_the_same_text(tmp_path):
 
     from agentctl import plan as plan_mod
 
-    spec = importlib.util.spec_from_file_location("method_statement_eval", SCRIPTS / "method-statement-eval.py")
-    ev = importlib.util.module_from_spec(spec)
-    spec.loader.exec_module(ev)
+    ev = _evaluator()
     archive = tmp_path / "archive"
     archive.mkdir()
     (archive / "a.toml").write_text(NEW_FORM_PLAN, encoding="utf-8")
     doc = plan_mod.parse_plan(tomllib.loads(NEW_FORM_PLAN))
 
-    class Sink:
-        def write(self, text):
-            pass
-
     rows = {}
     for kind in ("orders", "stage-descriptions"):
         out = tmp_path / f"{kind}.jsonl"
-        code = ev.main(["whole-collect", "--kind", kind, "--archive", str(archive), "--out", str(out),
-                        "--digest-file", str(tmp_path / f"{kind}.sha256")], out=Sink())
-        assert code == 0
+        assert _eval_main(ev, "whole-collect", "--kind", kind, "--archive", archive, "--out", out,
+                          "--digest-file", tmp_path / f"{kind}.sha256") == 0
         [rows[kind]] = [json.loads(line) for line in out.read_text(encoding="utf-8").splitlines() if line]
 
     assert ev._whole_text("orders", rows["orders"]) == M.order_whole_text(doc.meta.order)
@@ -636,6 +642,119 @@ def test_other_named_fields_are_read_afresh(tmp_path):
     same = WholeJudge(fail=True)
     assert M.judge_text(text, M.CUSTOMER_SIDE, side=_side(order), runner=same, cache=tmp_path)["side"]["free"]
     assert same.calls == []
+
+
+def _reply_judge(**customer_side) -> WholeJudge:
+    """A judge whose reply names a result and carries exactly `customer_side`, whatever its shape."""
+    return WholeJudge(stdout=json.dumps({"verdict": M.RESULT_NAMED, "reason": "", "remarks": [],
+                                         "customer_side": customer_side}))
+
+
+def test_order_reply_requires_a_list_of_string_quotes():
+    """A second answer whose quotes are absent or are not all strings is unreadable: no number becomes
+    a quote. An empty list and a list of strings are read. A reply whose own verdict is that it could not
+    read the text credits no second answer."""
+    order = _order(step="cutting release 1")
+
+    for malformed in ({"free": False}, {"free": True}, {"free": False, "quotes": [1]},
+                      {"free": False, "quotes": ["cutting release 1", 1]}, {"free": False, "quotes": [None]},
+                      {"free": False, "quotes": None}, {"free": False, "quotes": "cutting release 1"},
+                      {"free": "false", "quotes": []}):
+        [finding], remarks = _order_findings(order, _reply_judge(**malformed))
+        assert finding.verdict == M.COULD_NOT_READ and remarks == [], malformed
+
+    assert _order_findings(order, _reply_judge(free=True, quotes=[])) == ([], [])
+    assert _order_findings(order, _reply_judge(free=False, quotes=[])) == ([], [])
+    [finding], _ = _order_findings(order, _reply_judge(free=False, quotes=["cutting release 1"]))
+    assert finding.verdict == M.SIDE_NOT_FREE
+
+    found, remarks = _order_findings(order, WholeJudge(M.COULD_NOT_READ, side=(False, ["cutting release 1"])))
+    assert [f.verdict for f in found] == [M.COULD_NOT_READ] and remarks == []
+
+
+def test_order_cache_reuses_only_eligible_readings(tmp_path):
+    """A malformed reply is never served again and a valid one is; other field labels are another
+    question; an entry stored before quotes had to be strings is read afresh."""
+    order = _order()
+    text, side = M.order_whole_text(order), _side(order)
+
+    def ask(judge, side=side):
+        return M.judge_text(text, M.CUSTOMER_SIDE, side=side, runner=judge, cache=tmp_path)
+
+    old_inputs = json.dumps({
+        "whole": True, "text": text, "place": M.CUSTOMER_SIDE, "conditions": "", "rule": M.WHOLE_RULE_TEXT,
+        "prompt": M._WHOLE_PROMPT, "model": GJ._WHOLE_JUDGE_MODEL, "side": side, "side_block": M._SIDE_BLOCK,
+    }, sort_keys=True)
+    old_digest = hashlib.sha256(old_inputs.encode("utf-8")).hexdigest()
+    converted = {"free": False, "stops": True, "unconfirmed": False, "elsewhere": [],
+                 "quotes": [{"field": "customer side step", "quote": "1"}]}
+    GJ._cache_write(tmp_path, old_digest, {
+        "status": "ok", "digest": old_digest, "inputs": old_inputs, "verdict": M.RESULT_NAMED, "reason": "",
+        "remarks": [], "unverified": 0, "side": converted})
+
+    malformed = _reply_judge(free=False, quotes=[1])
+    assert ask(malformed)["verdict"] == M.COULD_NOT_READ
+    assert malformed.calls, "the entry stored by the earlier contract is not an answer to this one"
+
+    valid = WholeJudge(side=(False, ["the release command"]))
+    fresh = ask(valid)
+    assert valid.calls and fresh["side"]["stops"]
+    assert ask(WholeJudge(fail=True)) == fresh
+
+    renamed = {label.replace("product", "result"): body for label, body in side.items()}
+    assert set(renamed) != set(side) and list(renamed.values()) == list(side.values())
+    again = WholeJudge()
+    assert ask(again, side=renamed)["side"]["free"] and again.calls
+
+
+def test_order_review_and_measurement_agree_on_customer_fields(ostore, tmp_path, monkeypatch):  # noqa: F811
+    """The order review command and the measuring run put one new-form order to the judge in the same
+    words, and one reply stops, is kept as a remark, or is unconfirmed at both."""
+    from test_method_statement_rule import SESSION, CombinedJudge, _review, _submitted
+
+    ev = _evaluator()
+    _submitted(ostore, tmp_path)
+    archive = tmp_path / "archive"
+    archive.mkdir()
+    (archive / "order.toml").write_bytes((tmp_path / "draft.toml").read_bytes())
+    collected = tmp_path / "set.jsonl"
+    assert _eval_main(ev, "whole-collect", "--kind", "orders", "--archive", archive, "--out", collected,
+                      "--digest-file", tmp_path / "sets.sha256") == 0
+
+    class Recording(CombinedJudge):
+        def __init__(self, quotes):
+            super().__init__(side_for=lambda text: (False, quotes))
+            self.whole_prompts = []
+
+        def __call__(self, argv, timeout=None, stdin=None):
+            if SIDE_ASKED in stdin:
+                self.whole_prompts.append(stdin)
+            return super().__call__(argv, timeout, stdin)
+
+    cases = [(["the release command"], [("customer side product", "the release command")], [], False),
+             (["customer side step: cutting a release"],
+              [("customer side step", "customer side step: cutting a release")], [], False),
+             (["the command tags a release"], [], ["the command tags a release"], True),
+             (["a passage that is in no part of the order"], [], [], True), ([], [], [], True)]
+    for number, (quotes, stopped_on, kept, unconfirmed) in enumerate(cases):
+        _fresh_cache(monkeypatch, tmp_path, f"cache-{number}")
+        logged = len(ostore.load(SESSION).history)
+        reviewed, measured = Recording(quotes), Recording(quotes)
+        directive = _review(ostore, reviewed)
+        result = tmp_path / f"result-{number}.json"
+        assert _eval_main(ev, "whole-run", "--kind", "orders", "--set", collected, "--runs", "1", "--max-calls",
+                          "2", "--out", result, runner=measured) == 0
+
+        assert len(reviewed.whole_prompts) == 1 and reviewed.whole_prompts == measured.whole_prompts
+        [reading] = json.loads(result.read_text(encoding="utf-8"))["readings"]
+        assert directive.ok is not bool(stopped_on)
+        assert reading["stops"] == [bool(stopped_on)] and reading["unconfirmed"] == [unconfirmed]
+        assert [(q["field"], q["quote"]) for q in reading["quotes"][0]] == stopped_on
+        assert all(quote in directive.detail for _, quote in stopped_on)
+        assert [r["quote"] for r in reading["remarks"][0]] == kept
+        if directive.ok:
+            entries = ostore.load(SESSION).history[logged:]
+            assert [e["quote"] for e in entries if e.get("event") == "method_statement_remark"] == kept
 
 
 def test_side_quote_with_field_label_is_found():

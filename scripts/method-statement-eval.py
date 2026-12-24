@@ -24,6 +24,39 @@ drawn, run and answered as recorded.
                                    --site-set SET --rule-rev FILE --samples-digest-file FILE
                                    --out-set FILE --out-results FILE --set-digest-file FILE
 
+    method-statement-eval.py whole-collect --kind W --archive DIR [--exclude-tasks FILE] --out FILE --digest-file FILE
+    method-statement-eval.py whole-build --kind W --from-set SET --out FILE --digest-file FILE
+    method-statement-eval.py whole-build --kind W --candidates FILE --real N --planted N --pool FILE ...
+                                   [--pool-exclude FILE] --seed N (--out FILE --digest-file FILE | --verify FILE)
+    method-statement-eval.py whole-run --kind W --set FILE --runs N --max-calls N --out FILE [--commit SHA]
+                                   [--carry-results FILE --carry-set FILE]
+    method-statement-eval.py whole-items --kind W --set FILE --results FILE --out FILE
+                                   (--passed N --planted N --seed N | --carry-items FILE)
+    method-statement-eval.py whole-reading --kind W --items FILE --answers FILE --out FILE --digest-file FILE
+    method-statement-eval.py check --kind whole-W --results FILE [--set FILE] [--reading FILE] --min-found X
+                                   --max-flagged X --min-runs N --min-real N --min-planted N [--min-fit-real N]
+                                   [pins] [--rule-rev FILE] [--items FILE --answers FILE --evidence FILE
+                                   --passed N --planted N --seed N]
+
+Whole texts (W is orders or stage-descriptions): a control of `judge_text` on real texts and on copies
+of real texts with a method or a build statement planted. `whole-collect` or `whole-build --from-set`
+gives the candidates, `whole-build` draws the set, `whole-run` reads each text N times, `whole-items`
+gives the page a person reads, `whole-reading` turns the answers into labels, `check` decides
+(`score_whole`). A larger `--real` under the same seed keeps the earlier draw, so a control of orders
+short of `--min-fit-real` is enlarged by carrying: `whole-run` then asks the judge only of the added rows
+and `whole-items` keeps the earlier tasks. Carrying needs a complete earlier result of the same kind, set
+and run count whose every source commit has the frozen files of this one, clean on both sides.
+
+`--evidence` replays how the page and the labels came from the results, for every version of the control:
+{"kind": W, "versions": [{"set", "results", "items", "answers", "reading", "run_receipt",
+"presentation_receipt", "return_receipt": {"path", "sha256"} each, "predecessor"}]}, paths relative to
+the file and `predecessor` the sha256 of the results of the version before, or null. A receipt is
+written by whoever witnessed the event, at the time: {"event": run|presentation|return, "at": an ISO
+time with a zone} and, for a run, "results_sha256", "predecessor" and the result's own "kind",
+"set_sha256", "runs", "commit", "commits" and "frozen_changed"; for a presentation, "items_sha256"; for
+a return, "items_sha256" and "answers_sha256". The replay shows that the files agree with the receipts,
+not that the receipts are the ones issued: compare their digests with those the issuer holds.
+
 Site text (`--site-set`, orders and stage-briefs): a statement is judged beside the text of the other
 rows of SET at its site: an orders row's source and side; a stage-briefs row's source and stage
 (`stage N ...` field), leaving out the stage's means, method and procedure rows; any other row's whole
@@ -68,7 +101,10 @@ import re
 import subprocess
 import sys
 import tomllib
+from datetime import datetime
+from fractions import Fraction
 from pathlib import Path
+from types import SimpleNamespace
 
 SCRIPTS_DIR = Path(__file__).resolve().parent
 if str(SCRIPTS_DIR) not in sys.path:
@@ -113,7 +149,11 @@ class Usage(Exception):
 
 
 class Unmet(Exception):
-    """Exit 1: the result does not meet what was asked of it."""
+    """Exit 1: the result does not meet what was asked of it. `report` is printed before the reason."""
+
+    def __init__(self, reason: str, report=()):
+        super().__init__(reason)
+        self.report = report
 
 
 def sha256_file(path: Path) -> str:
@@ -128,6 +168,10 @@ def load_json(path) -> dict:
     if not isinstance(data, dict):
         raise Usage(f"{path}: expected a JSON object")
     return data
+
+
+def _lines_text(rows) -> str:
+    return "".join(json.dumps(row, ensure_ascii=False, sort_keys=True) + "\n" for row in rows)
 
 
 def head_commit() -> str:
@@ -348,8 +392,7 @@ def cmd_whole_collect(args, runner, out) -> int:
     name = Path(args.out).name
     if name in _digest_map(args.digest_file, missing_ok=True):
         raise Unmet(f"{args.digest_file} already has a line for {name}: a collection is made once")
-    text = "".join(json.dumps(r, ensure_ascii=False, sort_keys=True) + "\n" for r in rows)
-    Path(args.out).write_text(text, encoding="utf-8")
+    Path(args.out).write_text(_lines_text(rows), encoding="utf-8")
     _write_digest_line(args.digest_file, name, sha256_file(Path(args.out)))
     print(f"collected {len(rows)} into {args.out} (skipped {counts['skipped']}, excluded {counts['excluded']}, "
           f"too long {counts['too_long']})", file=out)
@@ -482,8 +525,7 @@ def cmd_whole_build(args, runner, out) -> int:
         name = Path(args.out).name
         if name in _digest_map(args.digest_file, missing_ok=True):
             raise Unmet(f"{args.digest_file} already has a line for {name}: a join is made once")
-        text = "".join(json.dumps(r, ensure_ascii=False, sort_keys=True) + "\n" for r in rows)
-        Path(args.out).write_text(text, encoding="utf-8")
+        Path(args.out).write_text(_lines_text(rows), encoding="utf-8")
         _write_digest_line(args.digest_file, name, sha256_file(Path(args.out)))
         print(f"joined {len(rows)} sites from {args.from_set} into {args.out}", file=out)
         return 0
@@ -499,7 +541,7 @@ def cmd_whole_build(args, runner, out) -> int:
     candidates = _json_lines(args.candidates)
     pools = _pool_rows(args.kind, args.pool, args.pool_exclude)
     built = _draw_whole_build(args.kind, candidates, args.real, args.planted, pools, args.seed)
-    text = "".join(json.dumps(r, ensure_ascii=False, sort_keys=True) + "\n" for r in built)
+    text = _lines_text(built)
     if args.verify:
         try:
             same = Path(args.verify).read_text(encoding="utf-8") == text
@@ -539,62 +581,127 @@ _TRIAL_KEYS = ("stops", "unread", "reasons", "remarks", "answers", "unconfirmed"
 def _trial(reply: dict | None) -> dict:
     """One trial of a reading: which answers stopped it (the verdict on the whole text, the customer's
     side), whether that side was not free with no quote found in its fields, and the quotes found
-    there. None is a trial never asked: written as unread and stopped, never judged."""
-    if reply is None:
-        return {"stops": True, "unread": True, "reasons": "", "remarks": [], "answers": [VERDICT_ANSWER],
-                "unconfirmed": False, "quotes": []}
+    there; a quote found only outside those fields is kept as a remark. An unread trial is a stop that
+    no answer made. None is a trial never asked: an unread one with no reason, written as None."""
+    if reply is None or reply["verdict"] == method_statement.COULD_NOT_READ:
+        return {"stops": True, "unread": True, "reasons": reply and reply.get("reason", ""), "remarks": [],
+                "answers": [], "unconfirmed": False, "quotes": []}
     side = reply.get("side") or {}
     answers = ([VERDICT_ANSWER] if reply["verdict"] != method_statement.RESULT_NAMED else []) + \
         ([SIDE_ANSWER] if side.get("stops") else [])
-    return {"stops": bool(answers), "unread": reply["verdict"] == method_statement.COULD_NOT_READ,
-            "reasons": reply.get("reason", ""), "remarks": reply.get("remarks", []), "answers": answers,
+    outside = [{"quote": quote, "verdict": method_statement.SIDE_NOT_FREE, "reason": ""}
+               for quote in side.get("elsewhere", [])]
+    return {"stops": bool(answers), "unread": False, "reasons": reply.get("reason", ""),
+            "remarks": [*reply.get("remarks", []), *outside], "answers": answers,
             "unconfirmed": bool(side.get("unconfirmed")), "quotes": side.get("quotes", [])}
 
 
-def _carried_readings(args, runs: int) -> tuple[dict, dict]:
-    """The readings of `--carry-results` by the row of `--carry-set` they were read on, and the carried
-    result. Refused unless the carried result names that set's digest and was read as many times."""
-    if not args.carry_results and not args.carry_set:
-        return {}, {}
-    if not (args.carry_results and args.carry_set):
-        raise Usage("--carry-results and --carry-set go together")
+def _trial_holds(kind: str, trial: dict) -> bool:
+    """Whether a recorded trial is one `_trial` writes for a text of `kind`."""
+    flags = [trial[key] for key in ("stops", "unread", "unconfirmed")]
+    answers, quotes, remarks, reason = (trial[key] for key in ("answers", "quotes", "remarks", "reasons"))
+    if not all(isinstance(flag, bool) for flag in flags):
+        return False
+    if trial["unread"]:
+        return trial["stops"] and not trial["unconfirmed"] and answers == quotes == remarks == [] and \
+            (reason is None or isinstance(reason, str))
+    if not (isinstance(reason, str) and isinstance(remarks, list) and isinstance(quotes, list)
+            and all(isinstance(r, dict) for r in remarks)
+            and all(isinstance(q, dict) and isinstance(q.get("field"), str) and isinstance(q.get("quote"), str)
+                    for q in quotes)):
+        return False
+    on_side = answers in ([SIDE_ANSWER], [VERDICT_ANSWER, SIDE_ANSWER])
+    return ((on_side or answers in ([], [VERDICT_ANSWER])) and trial["stops"] == bool(answers)
+            and not (on_side and not quotes) and not (trial["unconfirmed"] and quotes)
+            and (kind == "orders" or not (on_side or quotes or trial["unconfirmed"])))
+
+
+def _by_id(rows, where, key: str = "id") -> dict:
+    """`rows` by id, once every row has one and no two share it: a map alone would hide either."""
+    ids = [row.get(key) if isinstance(row, dict) else None for row in rows]
+    if not all(isinstance(i, str) and i for i in ids) or len(ids) != len(set(ids)):
+        raise Unmet(f"{where} holds a row without an id, or two rows with one id")
+    return dict(zip(ids, rows))
+
+
+def whole_readings(results: dict, kind: str, set_path=None) -> dict:
+    """The readings of a whole-text result by id: the one rule of which recorded readings may be carried
+    into another result, shown to a person or counted. Refused for another kind, a repeated or missing
+    id, a row that is not of the set at `set_path`, and a trial that is missing any of its parts."""
+    if results.get("kind") != kind:
+        raise Unmet(f"the result records kind {results.get('kind')!r}, not {kind!r}")
+    rows, runs = results.get("readings"), results.get("runs")
+    if not isinstance(rows, list) or not rows:
+        raise Usage("the result holds no readings")
+    readings = _by_id(rows, "the result")
+    if not isinstance(runs, int) or isinstance(runs, bool) or runs < 1:
+        raise Unmet(f"the result records {runs!r} runs")
+    for i, row in readings.items():
+        if row.get("kind") not in (WHOLE_REAL_LABEL, *WHOLE_PLANT_LABELS):
+            raise Unmet(f"the reading of {i} has the kind {row.get('kind')!r}")
+        vectors = [row.get(key) for key in _TRIAL_KEYS]
+        if not all(isinstance(v, list) and len(v) == runs for v in vectors):
+            raise Unmet(f"the reading of {i} is incomplete: it does not hold {runs} trials in every part")
+        if not all(_trial_holds(kind, dict(zip(_TRIAL_KEYS, trial))) for trial in zip(*vectors)):
+            raise Unmet(f"the reading of {i} holds a trial that no reply gives")
+    never_asked = _never_asked(rows)
+    if results.get("unasked", 0) != never_asked:
+        raise Unmet(f"the result counts {results.get('unasked')} trial(s) never asked, its readings {never_asked}")
+    if set_path is not None:
+        if results.get("set_sha256") != sha256_file(Path(set_path)):
+            raise Unmet(f"the result names set digest {results.get('set_sha256')!r}, not the digest of {set_path}")
+        kinds = {i: row.get("kind", WHOLE_REAL_LABEL) for i, row in _by_id(_json_lines(set_path), set_path).items()}
+        differ = sorted(i for i in kinds.keys() | readings.keys()
+                        if i not in readings or readings[i]["kind"] != kinds.get(i))
+        if differ:
+            raise Unmet(f"the readings are not of the rows of {set_path}: {', '.join(differ[:5])}")
+    return readings
+
+
+def _never_asked(readings) -> int:
+    return sum(reason is None for reading in readings for reason in reading["reasons"])
+
+
+def _carried(args, commit: str, frozen_changed) -> tuple[dict, dict, set]:
+    """The rows of `--carry-set` and the readings `--carry-results` holds of them, both by id, and the
+    commits they were read at. Refused unless they were read as many times and under the very rule,
+    committed, that reads the added rows."""
     carried = load_json(args.carry_results)
-    if carried.get("set_sha256") != sha256_file(Path(args.carry_set)):
-        raise Unmet(f"{args.carry_results} names set digest {carried.get('set_sha256')!r}, "
-                    f"not the digest of {args.carry_set}")
-    if carried.get("runs") != runs:
-        raise Unmet(f"{args.carry_results} was read {carried.get('runs')} times, not --runs {runs}")
-    by_id = {r["id"]: r for r in carried.get("readings", [])}
-    by_row = {json.dumps(row, sort_keys=True): by_id[row["id"]]
-              for row in _json_lines(args.carry_set) if row["id"] in by_id}
-    return by_row, carried
+    readings = whole_readings(carried, args.kind, args.carry_set)
+    if carried["runs"] != args.runs:
+        raise Unmet(f"{args.carry_results} was read {carried['runs']} times, not --runs {args.runs}")
+    _require_rule(carried, commit, committed=True)
+    if frozen_changed is not False:
+        raise Unmet(f"the frozen files here differ from {commit}, or cannot be compared: nothing may be carried")
+    return _by_id(_json_lines(args.carry_set), args.carry_set), readings, _commits(carried)
 
 
 def whole_run(args, runner) -> dict:
+    if bool(args.carry_results) != bool(args.carry_set):
+        raise Usage("--carry-results and --carry-set go together")
     set_path = Path(args.set)
-    candidates = _json_lines(set_path)
+    candidates = _by_id(_json_lines(set_path), set_path)
     place = WHOLE_PLACES[args.kind]
-    carried_by_row, carried = _carried_readings(args, args.runs)
-    added = [row for row in candidates if json.dumps(row, sort_keys=True) not in carried_by_row]
+    commit = args.commit or head_commit()
+    result = {"kind": args.kind, "set_name": set_path.name, "set_sha256": sha256_file(set_path),
+              "commit": commit, "commits": [commit], "runs": args.runs, "max_calls": args.max_calls,
+              "frozen_changed": frozen_differ(commit)}
+    carried_rows, carried_readings = {}, {}
+    if args.carry_results:
+        carried_rows, carried_readings, commits = _carried(args, commit, result["frozen_changed"])
+        result.update(commits=sorted({commit, *commits}), carried_set_sha256=sha256_file(Path(args.carry_set)),
+                      carried_results_sha256=sha256_file(Path(args.carry_results)))
+    added = [i for i, row in candidates.items() if carried_rows.get(i) != row]
     runner = runner if runner is not None else method_statement.default_runner()
     total_first_asks = len(added) * args.runs
     if total_first_asks > args.max_calls:
         raise Unmet(f"{len(added)} items x {args.runs} runs = {total_first_asks} calls, "
                     f"over --max-calls {args.max_calls}")
-    commit = args.commit or head_commit()
-    result = {"kind": args.kind, "set_name": set_path.name, "set_sha256": sha256_file(set_path),
-              "commit": commit, "runs": args.runs, "max_calls": args.max_calls,
-              "frozen_changed": frozen_differ(commit)}
-    if carried:
-        result["carried_commit"] = carried.get("commit")
-        result["carried_set_sha256"] = carried["set_sha256"]
     calls = 0
-    unasked = carried.get("unasked", 0)
     readings = []
-    for row in candidates:
-        carried_reading = carried_by_row.get(json.dumps(row, sort_keys=True))
-        if carried_reading is not None:
-            readings.append(carried_reading)
+    for i, row in candidates.items():
+        if i not in added:
+            readings.append(carried_readings[i])
             continue
         text = _whole_text(args.kind, row)
         side = method_statement.side_of(place, row["fields"])
@@ -609,13 +716,11 @@ def whole_run(args, runner) -> dict:
                     reply = method_statement.judge_text(text, place, conditions=row.get("conditions", ""),
                                                         side=side, runner=runner, cache=None)
                     calls += 1
-            else:
-                unasked += 1
             for key, value in _trial(reply).items():
                 reading[key].append(value)
         readings.append(reading)
     result["calls_used"] = calls
-    result["unasked"] = unasked  # trials the repeat asks left no call for, carried ones included
+    result["unasked"] = _never_asked(readings)  # the repeat asks left them no call; carried ones included
     result["readings"] = readings
     return result
 
@@ -633,34 +738,40 @@ def cmd_whole_run(args, runner, out) -> int:
 # --- whole texts: items ------------------------------------------------------------------------------
 
 
-def _item(kind: str, row: dict, reading: dict | None) -> dict:
+def _item(kind: str, row: dict, reading: dict) -> dict:
     """One task of the page: the whole text a human reads to label it, the answers that stopped it in
-    any trial and the quotes of the customer's side found in its fields, each with its field."""
-    trials = (reading or {}).get("answers", [])
+    any trial, the quotes of the customer's side found in its fields, each with its field, and how many
+    of its trials no answer was read in."""
     quotes = []
-    for found in (reading or {}).get("quotes", []):
+    for found in reading["quotes"]:
         quotes += [q for q in found if q not in quotes]
     return {"id": row["id"], "task": row.get("task", row["id"]), "kind": row.get("kind", WHOLE_REAL_LABEL),
-            "stopped": any((reading or {}).get("stops", [])), "text": _whole_text(kind, row),
-            "answers": sorted({a for answers in trials for a in answers}), "quotes": quotes}
+            "stopped": any(reading["stops"]), "text": _whole_text(kind, row),
+            "answers": sorted({a for answers in reading["answers"] for a in answers}), "quotes": quotes,
+            "unread": sum(reading["unread"])}
 
 
 def whole_items(args) -> list[dict]:
     """Every real text stopped in any reading, plus a seeded sample of the never-stopped real texts and of
     the planted texts, each item carrying the whole text a human reads to label it. With `--carry-items`
     no sample is drawn: every earlier task is kept as it was and a task is added only for a real text
-    stopped in any reading that the earlier page does not hold."""
-    candidates = {row["id"]: row for row in _json_lines(args.set)}
-    results = load_json(args.results)
-    by_id = {reading["id"]: reading for reading in results.get("readings", [])}
-    stopped_ids = {i for i, reading in by_id.items() if any(reading.get("stops", []))}
+    stopped in any reading that the earlier page does not hold. An earlier task that the set and the
+    result would show otherwise now is refused: its answer was given to another text or reading."""
+    candidates = _by_id(_json_lines(args.set), args.set)
+    by_id = whole_readings(load_json(args.results), args.kind, args.set)
+    stopped_ids = {i for i, reading in by_id.items() if any(reading["stops"])}
     reals = sorted((row for row in candidates.values() if row.get("kind", WHOLE_REAL_LABEL) == WHOLE_REAL_LABEL),
                    key=lambda row: row["id"])
     if args.carry_items:
         if args.passed is not None or args.planted is not None or args.seed is not None:
             raise Usage("--carry-items draws no sample: it does not take --passed/--planted/--seed")
-        earlier = {item["id"]: item for item in _json_lines(args.carry_items)}
-        added = [_item(args.kind, row, by_id.get(row["id"])) for row in reals
+        earlier = _by_id(_json_lines(args.carry_items), args.carry_items)
+        stale = [i for i, item in earlier.items()
+                 if i not in candidates or item != _item(args.kind, candidates[i], by_id[i])]
+        if stale:
+            raise Unmet(f"the earlier task(s) {', '.join(stale[:5])} no longer show the text and the reading of "
+                        f"{args.set}: an answer to them cannot be kept")
+        added = [_item(args.kind, row, by_id[row["id"]]) for row in reals
                  if row["id"] in stopped_ids and row["id"] not in earlier]
         return sorted([*earlier.values(), *added], key=lambda item: item["id"])
     if args.passed is None or args.planted is None or args.seed is None:
@@ -677,19 +788,15 @@ def whole_items(args) -> list[dict]:
     drawn_planted = rng.sample(planted, args.planted) if args.planted else []
     stopped_real = [row for row in reals if row["id"] in stopped_ids]
     chosen = {row["id"]: row for row in (*stopped_real, *drawn_passed, *drawn_planted)}
-    items = [_item(args.kind, row, by_id.get(row["id"])) for row in chosen.values()]
+    items = [_item(args.kind, row, by_id[row["id"]]) for row in chosen.values()]
     return sorted(items, key=lambda item: item["id"])
 
 
 def cmd_whole_items(args, runner, out) -> int:
     items = whole_items(args)
-    text = "".join(json.dumps(item, ensure_ascii=False, sort_keys=True) + "\n" for item in items)
-    Path(args.out).write_text(text, encoding="utf-8")
+    Path(args.out).write_text(_lines_text(items), encoding="utf-8")
     print(f"drew {len(items)} items into {args.out}", file=out)
     return 0
-
-
-WHOLE_READING_LABELS = ("fit", "unfit", "undecided")
 
 
 def whole_reading(args) -> list[dict]:
@@ -713,8 +820,7 @@ def whole_reading(args) -> list[dict]:
 
 def cmd_whole_reading(args, runner, out) -> int:
     rows = whole_reading(args)
-    text = "".join(json.dumps(row, ensure_ascii=False, sort_keys=True) + "\n" for row in rows)
-    Path(args.out).write_text(text, encoding="utf-8")
+    Path(args.out).write_text(_lines_text(rows), encoding="utf-8")
     _write_digest_line(args.digest_file, Path(args.out).name, sha256_file(Path(args.out)))
     print(f"recorded {len(rows)} readings into {args.out}", file=out)
     return 0
@@ -1171,13 +1277,25 @@ def check_pins(results: dict, args) -> None:
             raise Unmet(f"the result records the site set {recorded_site or 'none'}, not the sha256 {actual} "
                         f"of {args.site_set}")
     if args.rule_rev:
-        rev = _rule_rev(args.rule_rev)
-        commits = results.get("commits") or ([results["commit"]] if results.get("commit") else [])
-        if not commits:
-            raise Unmet("the result records no commit to compare with --rule-rev")
-        for commit in commits:
-            if frozen_differ(commit, rev) is not False:
-                raise Unmet(f"the frozen files at {commit} differ from {rev}, or cannot be compared")
+        _require_rule(results, _rule_rev(args.rule_rev), committed=args.kind in WHOLE_CHECK_KINDS)
+
+
+def _commits(results: dict) -> set:
+    """Every commit a recorded reading of `results` came from."""
+    return {*(results.get("commits") or []), *([results["commit"]] if results.get("commit") else [])}
+
+
+def _require_rule(results: dict, rev: str, *, committed: bool) -> None:
+    """Refuse a result one of whose commits had other frozen files than `rev`; with `committed`, also one
+    read while the frozen files of the working tree were not those of its commit."""
+    commits = sorted(_commits(results))
+    if not commits:
+        raise Unmet(f"the result records no commit to compare with {rev}")
+    for commit in commits:
+        if frozen_differ(commit, rev) is not False:
+            raise Unmet(f"the frozen files at {commit} differ from {rev}, or cannot be compared")
+    if committed and results.get("frozen_changed") is not False:
+        raise Unmet("the result was read with frozen files that differed from its commit, or could not be compared")
 
 
 def check_min_labels(results: dict, args, out: list) -> None:
@@ -1314,82 +1432,212 @@ def check_length(results: dict, args, out: list) -> None:
         raise Unmet("; ".join(problems))
 
 
-WHOLE_CHECK_KINDS = {"whole-orders": "orders", "whole-stage-descriptions": "stage-descriptions"}
+def _whole_labels(path, readings: dict) -> dict:
+    """The human label of each text at `path`, refused for a text that is not of the result."""
+    rows = _by_id(_json_lines(path), path) if path else {}
+    for i, row in rows.items():
+        if i not in readings or row.get("label") not in WHOLE_READING_LABELS:
+            raise Unmet(f"{path}: {i} is not a text of the result labelled one of {WHOLE_READING_LABELS}")
+    return {i: row["label"] for i, row in rows.items()}
 
 
-def _whole_runs_floor(readings: list, min_runs: int) -> None:
-    short = [r["id"] for r in readings if len(r.get("stops", [])) < min_runs]
-    if short:
-        raise Unmet(f"fewer than {min_runs} runs for: {', '.join(map(str, short))}")
+def _compare_share(hits: int, total: int, limit: float) -> int:
+    """-1, 0 or 1 as the exact share is below, at or above `limit`."""
+    share, bound = Fraction(hits, total), Fraction(str(limit))
+    return (share > bound) - (share < bound)
+
+
+def score_whole(results: dict, readings: dict, labels: dict, args) -> tuple[list, list, list]:
+    """The report of a whole-text result and its grounds of refusal: a shortfall of real texts, kept
+    apart because only it may be cured by adding texts, and every other one.
+
+    Planted texts: the trials an answer stopped, both kinds pooled, over all planted trials; the share of
+    each kind is printed for information. Real texts: the stopped trials over all trials of the texts a
+    human did not read as unfit; an undecided text stays in, and the share without such texts is printed
+    for comparison. An unread trial is a miss for a planted text and a stop for a real one. Fewer real
+    texts than `--min-fit-real` left makes their share provisional: it is printed and decides nothing."""
+    if results["runs"] < args.min_runs:
+        raise Unmet(f"the texts were read {results['runs']} times, fewer than {args.min_runs} runs")
+    if results["unasked"]:
+        raise Unmet(f"{results['unasked']} trial(s) were never asked: the repeat asks used up --max-calls; "
+                    f"run again with room for them")
+    real = sorted(i for i, r in readings.items() if r["kind"] == WHOLE_REAL_LABEL)
+    planted = sorted(i for i in readings if i not in real)
+    if len(real) < args.min_real:
+        raise Unmet(f"{len(real)} real texts, fewer than --min-real {args.min_real}")
+    if len(planted) < args.min_planted:
+        raise Unmet(f"{len(planted)} planted texts, fewer than --min-planted {args.min_planted}")
+    unlabelled = [i for i in real if any(readings[i]["stops"]) and i not in labels]
+    if unlabelled:
+        raise Unmet(f"stopped real text(s) with no reading: {', '.join(unlabelled)}")
+
+    def trials(ids, key):
+        return [value for i in ids for value in readings[i][key]]
+
+    def found(ids):
+        return sum(bool(answers) for answers in trials(ids, "answers")), len(trials(ids, "answers"))
+
+    lines, short, failures = [], [], []
+    for label in WHOLE_PLANT_LABELS:
+        ids = [i for i in planted if readings[i]["kind"] == label]
+        if ids:
+            lines.append("found {}: {}/{} ({:.3f})".format(label, *found(ids), _share(*found(ids))))
+    if planted:
+        pooled = "{}/{} ({:.3f})".format(*found(planted), _share(*found(planted)))
+        lines.append(f"found pooled: {pooled}")
+        if _compare_share(*found(planted), args.min_found) < 0:
+            failures.append(f"found share of pooled planted trials {pooled} is below {args.min_found}")
+    for name, ids in (("real", real), ("planted", planted)):
+        total = len(trials(ids, "stops"))
+        by_answer = ", ".join(f"{answer} {sum(answer in a for a in trials(ids, 'answers'))}"
+                              for answer in (VERDICT_ANSWER, SIDE_ANSWER))
+        lines += [f"unread {name}: {sum(trials(ids, 'unread'))} of {total} trials "
+                  f"(counted as stopped for real, as not found for planted)",
+                  f"stops {name}: {by_answer} of {total} trials",
+                  f"unconfirmed customer side {name}: {sum(trials(ids, 'unconfirmed'))} of {total} trials"]
+    left = [i for i in real if labels.get(i) != "unfit"]
+    if args.min_fit_real is not None:
+        lines.append(f"fit real texts: {len(left)} (min {args.min_fit_real})")
+        if len(left) < args.min_fit_real:
+            short.append(f"{len(left)} real texts left after the unfit ones, fewer than --min-fit-real "
+                         f"{args.min_fit_real}")
+
+    def flagged(ids):
+        stops = trials(ids, "stops")
+        return sum(stops), len(stops), f"{_share(sum(stops), len(stops)):.3f}" if stops else "undefined"
+
+    hits, total, share = flagged(left)
+    lines.append(f"flagged real: {share} ({hits}/{total})" + (" provisional" if short else ""))
+    lines.append("without undecided: {2} ({0}/{1})".format(*flagged([i for i in left if labels.get(i) != UNDECIDED])))
+    if not short and not total:
+        failures.append("no real trials left to compute a flagged share")
+    elif not short and _compare_share(hits, total, args.max_flagged) > 0:
+        failures.append(f"flagged share {hits}/{total} ({share}) is above {args.max_flagged}")
+    return lines, short, failures
 
 
 def check_whole(results: dict, args, out: list) -> None:
-    """Found share per planted kind (stopped-and-not-unread / all-planted-trials, only when that kind's
-    planted texts exist) and flagged share (stopped-real-trials / all-real-trials, after a user-read-unfit
-    real text's trials are excluded from both sides), beside the stops per answer (a trial stopped on
-    both is counted under each) and the customer's sides not free with no quote found in their fields.
-    With `--min-fit-real`, fewer real texts than that left after the unfit ones also fails."""
+    """The decision of `score_whole` on the result, after the history of its human readings is replayed
+    where `--evidence` gives it."""
     if args.min_found is None or args.max_flagged is None:
         raise Usage("a whole check needs --min-found and --max-flagged")
     if args.min_real is None or args.min_planted is None:
         raise Usage("a whole check needs --min-real and --min-planted")
-    readings = results.get("readings")
-    if not isinstance(readings, list) or not readings:
-        raise Usage("the result holds no readings")
-    _whole_runs_floor(readings, args.min_runs)
-    unasked = results.get("unasked", 0)
-    if unasked:
-        raise Unmet(f"{unasked} trial(s) were never asked: the repeat asks used up --max-calls; "
-                    f"run again with room for them")
-    reading_labels = {row["id"]: row["label"] for row in _json_lines(args.reading)} if args.reading else {}
-    by_id = {r["id"]: r for r in readings}
-    kinds = {r["id"]: r.get("kind", WHOLE_REAL_LABEL) for r in readings}
-    real_ids = sorted(i for i, k in kinds.items() if k == WHOLE_REAL_LABEL)
-    planted_ids = sorted(i for i, k in kinds.items() if k != WHOLE_REAL_LABEL)
-    if len(real_ids) < args.min_real:
-        raise Unmet(f"{len(real_ids)} real texts, fewer than --min-real {args.min_real}")
-    if len(planted_ids) < args.min_planted:
-        raise Unmet(f"{len(planted_ids)} planted texts, fewer than --min-planted {args.min_planted}")
-    unread_real = sorted(i for i in real_ids if any(by_id[i]["stops"]) and i not in reading_labels)
-    if unread_real:
-        raise Unmet(f"stopped real text(s) with no reading: {', '.join(unread_real)}")
-    problems = []
-    for label in WHOLE_PLANT_LABELS:
-        ids = [i for i in planted_ids if kinds[i] == label]
-        if not ids:
-            continue
-        trials = [(stop, unread) for i in ids for stop, unread in zip(by_id[i]["stops"], by_id[i]["unread"])]
-        share = _share(sum(1 for stop, unread in trials if stop and not unread), len(trials))
-        out.append(f"found {label}: {share:.3f} of {len(trials)} trials (min {args.min_found})")
-        if share < args.min_found:
-            problems.append(f"found share of {label} {share:.3f} is below {args.min_found}")
-    for name, ids in (("real", real_ids), ("planted", planted_ids)):
-        marks = [u for i in ids for u in by_id[i].get("unread", [])]
-        out.append(f"unread {name}: {sum(1 for u in marks if u)} of {len(marks)} trials "
-                   f"(counted as stopped for real, as not found for planted)")
-        answers = [a for i in ids for a in by_id[i].get("answers", [])]
-        out.append(f"stops {name}: " + ", ".join(
-            f"{answer} {sum(1 for a in answers if answer in a)}" for answer in (VERDICT_ANSWER, SIDE_ANSWER))
-            + f" of {len(marks)} trials")
-        unconfirmed = sum(1 for i in ids for u in by_id[i].get("unconfirmed", []) if u)
-        out.append(f"unconfirmed customer side {name}: {unconfirmed} of {len(marks)} trials")
-    excluded = {i for i in real_ids if reading_labels.get(i) == "unfit"}
-    if args.min_fit_real is not None:
-        fit = len(real_ids) - len(excluded)
-        out.append(f"fit real texts: {fit} (min {args.min_fit_real})")
-        if fit < args.min_fit_real:
-            problems.append(f"{fit} real texts left after the unfit ones, fewer than --min-fit-real "
-                            f"{args.min_fit_real}")
-    real_trials = [stop for i in real_ids if i not in excluded for stop in by_id[i]["stops"]]
-    if not real_trials:
-        problems.append("no real trials left to compute a flagged share")
-    else:
-        share = _share(sum(real_trials), len(real_trials))
-        out.append(f"flagged real: {share:.3f} of {len(real_trials)} trials (max {args.max_flagged})")
-        if share > args.max_flagged:
-            problems.append(f"flagged share {share:.3f} is above {args.max_flagged}")
-    if problems:
-        raise Unmet("; ".join(problems))
+    readings = whole_readings(results, WHOLE_CHECK_KINDS[args.kind], args.set)
+    labels = _whole_labels(args.reading, readings)
+    if args.evidence is not None:
+        replay_evidence(args)
+    lines, short, failures = score_whole(results, readings, labels, args)
+    out += lines
+    if short or failures:
+        raise Unmet("; ".join([*failures, *short]), report=lines)
+
+
+# --- check: the history of a whole-text control ------------------------------------------------------
+
+
+REPLAY_FILES, REPLAY_DRAW = ("items", "answers", "evidence"), ("passed", "planted", "seed")
+SHOWN_FILES = ("set", "results", "items", "answers", "reading")
+RECEIPTS = ("run_receipt", "presentation_receipt", "return_receipt")
+
+
+def _evidence_versions(args) -> list[dict]:
+    """The versions `--evidence` lists, the first presentation and each enlargement after it: every file
+    as a path, its bytes being those of the digest recorded beside it. Paths are relative to the
+    evidence file. The last version is the one given on the command line."""
+    evidence = load_json(args.evidence)
+    versions = evidence.get("versions")
+    if evidence.get("kind") != WHOLE_CHECK_KINDS[args.kind] or not isinstance(versions, list) or not versions:
+        raise Unmet(f"{args.evidence} lists no versions of a control of {WHOLE_CHECK_KINDS[args.kind]}")
+    found = []
+    for number, version in enumerate(versions, start=1):
+        files = {"number": number, "predecessor": version.get("predecessor")}
+        for name in (*SHOWN_FILES, *RECEIPTS):
+            entry = version.get(name) or {}
+            files[name] = Path(args.evidence).parent / str(entry.get("path"))
+            if not files[name].is_file() or sha256_file(files[name]) != entry.get("sha256"):
+                raise Unmet(f"version {number}: its {name} is missing or is not the file recorded")
+        found.append(files)
+    for name in SHOWN_FILES:
+        if sha256_file(found[-1][name]) != sha256_file(getattr(args, name)):
+            raise Unmet(f"--{name} is not the {name} of the last version in {args.evidence}")
+    return found
+
+
+def _receipt_time(files: dict, name: str, after, **witnessed) -> datetime:
+    """When the event of a receipt happened. The receipt must name exactly what the event saw, by digest,
+    and must not be older than the event it follows."""
+    receipt = load_json(files[name])
+    wanted = {"event": name.removesuffix("_receipt"), **witnessed}
+    differ = [key for key, value in wanted.items() if key not in receipt or receipt[key] != value]
+    if differ:
+        raise Unmet(f"version {files['number']}: its {name} differs from the files in {', '.join(differ)}")
+    try:
+        at = datetime.fromisoformat(receipt.get("at"))
+    except (TypeError, ValueError):
+        at = None
+    if at is None or at.tzinfo is None:
+        raise Unmet(f"version {files['number']}: its {name} gives no time with a zone in `at`")
+    if after is not None and at < after:
+        raise Unmet(f"version {files['number']}: its {name} is not in order: {at} is before {after}")
+    return at
+
+
+def _require_growth(args, files: dict, previous: dict) -> None:
+    """Refuse an enlargement that is not one of a control of orders short of real texts and nothing else,
+    or that changed anything it was to keep: a row, its readings, an answer."""
+    before, after = load_json(previous["results"]), load_json(files["results"])
+    earlier, readings = (_by_id(result["readings"], "the result") for result in (before, after))
+    _, short, failures = score_whole(before, earlier, _whole_labels(previous["reading"], earlier), args)
+    if args.kind != "whole-orders" or not short or failures:
+        raise Unmet(f"version {files['number']}: the control before it could not be enlarged: "
+                    + ("; ".join(failures) or "it was not short of real texts"))
+    old_rows, rows, old_labels, labels = (
+        _by_id(_json_lines(path), path)
+        for path in (previous["set"], files["set"], previous["reading"], files["reading"]))
+    added = rows.keys() - old_rows.keys()
+    if not (all(rows.get(i) == row and readings[i] == earlier[i] for i, row in old_rows.items())
+            and all(labels.get(i) == row for i, row in old_labels.items())
+            and added and all(readings[i]["kind"] == WHOLE_REAL_LABEL for i in added)):
+        raise Unmet(f"version {files['number']}: it does not keep every earlier row, reading and answer and "
+                    f"add real texts alone")
+
+
+def replay_evidence(args) -> None:
+    """Refuse a control whose shown tasks and human reading do not follow, byte for byte, from the results
+    its receipts name. Every version is rebuilt: the first page from the draw `--passed`, `--planted`
+    and `--seed`, a later one from the page before it. Nothing is drawn anew, written or judged. The
+    receipts are taken as given: whether they are the ones issued then is for their issuer to say."""
+    kind, previous, at = WHOLE_CHECK_KINDS[args.kind], None, None
+    versions = _evidence_versions(args)
+    rev = _rule_rev(args.rule_rev) if args.rule_rev else load_json(args.results).get("commit")
+    for files in versions:
+        where = f"version {files['number']}"
+        digest = {name: sha256_file(files[name]) for name in SHOWN_FILES}
+        results = load_json(files["results"])
+        whole_readings(results, kind, files["set"])
+        _require_rule(results, rev, committed=True)
+        predecessor = sha256_file(previous["results"]) if previous else None
+        if not files["predecessor"] == results.get("carried_results_sha256") == predecessor:
+            raise Unmet(f"{where}: it does not name the result before it")
+        at = _receipt_time(files, "run_receipt", at, results_sha256=digest["results"], predecessor=predecessor,
+                           **{k: results.get(k) for k in ("kind", "set_sha256", "runs", "commit", "commits",
+                                                     "frozen_changed")})
+        if previous:
+            _require_growth(args, files, previous)
+        items = whole_items(SimpleNamespace(
+            kind=kind, set=files["set"], results=files["results"], carry_items=previous and previous["items"],
+            **{option: None if previous else getattr(args, option) for option in REPLAY_DRAW}))
+        if _lines_text(items).encode("utf-8") != files["items"].read_bytes():
+            raise Unmet(f"{where}: its items are not the tasks its set and result give")
+        if _by_id(_json_lines(files["answers"]), files["answers"], "item_id").keys() != {i["id"] for i in items}:
+            raise Unmet(f"{where}: its answers are not one to each item")
+        if _lines_text(whole_reading(SimpleNamespace(**files))).encode("utf-8") != files["reading"].read_bytes():
+            raise Unmet(f"{where}: its reading is not the one its answers give")
+        at = _receipt_time(files, "presentation_receipt", at, items_sha256=digest["items"])
+        at = _receipt_time(files, "return_receipt", at, items_sha256=digest["items"],
+                           answers_sha256=digest["answers"])
+        previous = files
 
 
 CHECKS = {"orders": check_labelled, "stage-briefs": check_labelled, "plan-reviews": check_labelled,
@@ -1422,6 +1670,11 @@ def check_set_rows(results: dict, args) -> None:
 
 
 def run_check(args) -> list:
+    replay = [getattr(args, option) for option in (*REPLAY_FILES, *REPLAY_DRAW)]
+    if any(value is not None for value in replay) and (
+            None in (*replay, args.set, args.reading) or args.kind not in WHOLE_CHECK_KINDS):
+        raise Usage("--items, --answers, --evidence, --passed, --planted and --seed go together, for a whole kind, "
+                    "beside --set and --reading")
     results = load_json(args.results)
     expected_kind = WHOLE_CHECK_KINDS.get(args.kind, args.kind)
     if results.get("kind") != expected_kind:
@@ -1559,6 +1812,10 @@ def build_parser() -> argparse.ArgumentParser:
     check.add_argument("--min-planted", type=int)
     check.add_argument("--min-real", type=int)
     check.add_argument("--min-fit-real", type=int)
+    for option in REPLAY_FILES:
+        check.add_argument(f"--{option}")
+    for option in REPLAY_DRAW:
+        check.add_argument(f"--{option}", type=int)
     return parser
 
 
@@ -1573,6 +1830,8 @@ def main(argv=None, *, runner=None, out=None) -> int:
     try:
         return COMMANDS[args.command](args, runner, out)
     except Unmet as exc:
+        for line in exc.report:
+            print(line, file=out)
         print(f"not met: {exc}", file=out)
         return 1
     except Usage as exc:

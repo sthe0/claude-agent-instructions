@@ -273,16 +273,20 @@ def judge(text: str, place: str, *, site: str = "", runner=None, cache=None) -> 
     return reply
 
 
+_SIDE_ANSWER = "a boolean `free` and a list of strings `quotes`"
+
+
 def _whole_inputs_text(text: str, place: str, conditions: str, site: str = "", side=None) -> str:
     """Everything a stored whole-text verdict rests on: the judged text, where it stands, the
     conditions read beside it, the rule, the prompt wrapper, the stronger model tier and, where a
-    second answer is asked, the fields named as the customer's side."""
+    second answer is asked, the fields named as the customer's side and the form that answer was
+    accepted in, so that an answer accepted in another form is read afresh."""
     inputs = {"whole": True, "text": text, "place": place, "conditions": conditions,
               "rule": WHOLE_RULE_TEXT, "prompt": _WHOLE_PROMPT, "model": GJ._WHOLE_JUDGE_MODEL}
     if site:
         inputs.update(site=site, site_block=_SITE_BLOCK)
     if side:
-        inputs.update(side=side, side_block=_SIDE_BLOCK)
+        inputs.update(side=side, side_block=_SIDE_BLOCK, side_answer=_SIDE_ANSWER)
     return json.dumps(inputs, sort_keys=True)
 
 
@@ -317,13 +321,15 @@ def _side_reading(answer: dict, side: dict, text: str) -> dict:
 
 
 def _parse_side_reply(text: str) -> dict:
-    """`_parse_whole_reply` where the second answer was asked: a reply without it is unreadable."""
+    """`_parse_whole_reply` where the second answer was asked: a reply without it, or with one not in
+    the `_SIDE_ANSWER` form, is unreadable."""
     reply = _parse_whole_reply(text)
     answer = GJ._reply_object(text).get("customer_side")
-    if (not isinstance(answer, dict) or not isinstance(answer.get("free"), bool)
-            or not isinstance(answer.get("quotes", []), list)):
-        raise ValueError("no `customer_side` answer with a boolean `free` and a list of `quotes`")
-    return {**reply, "side": {"free": answer["free"], "quotes": [str(q) for q in answer.get("quotes", [])]}}
+    answer = answer if isinstance(answer, dict) else {}
+    free, quotes = answer.get("free"), answer.get("quotes")
+    if not (isinstance(free, bool) and isinstance(quotes, list) and all(isinstance(q, str) for q in quotes)):
+        raise ValueError(f"no `customer_side` answer with {_SIDE_ANSWER}")
+    return {**reply, "side": {"free": free, "quotes": quotes}}
 
 
 def _parse_whole_reply(text: str) -> dict:
@@ -378,12 +384,13 @@ def judge_text(text: str, place: str, *, conditions: str = "", site: str = "", s
         reply = GJ._ask(JUDGE_NAME, _whole_prompt(text, place, conditions, site, side), run,
                         _parse_side_reply if side else _parse_whole_reply, model=GJ._WHOLE_JUDGE_MODEL)
     except GJ.JudgeUnavailable as exc:
-        return {"verdict": COULD_NOT_READ, "reason": str(exc), "remarks": [], "unverified": 0, "side": None}
+        reply = {"verdict": COULD_NOT_READ, "reason": str(exc)}
+    if reply["verdict"] == COULD_NOT_READ:
+        return {"verdict": COULD_NOT_READ, "reason": reply["reason"], "remarks": [], "unverified": 0, "side": None}
     kept = _verified_remarks(reply["remarks"], text)
     reply = {**reply, "remarks": kept, "unverified": len(reply["remarks"]) - len(kept),
              "side": _side_reading(reply["side"], side, text) if side else None}
-    if reply["verdict"] != COULD_NOT_READ:
-        GJ._cache_write(cache, digest, {"status": "ok", "digest": digest, "inputs": inputs, **reply})
+    GJ._cache_write(cache, digest, {"status": "ok", "digest": digest, "inputs": inputs, **reply})
     return reply
 
 
