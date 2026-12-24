@@ -3719,7 +3719,7 @@ _RESOLVE_ROWS: tuple[tuple[str, tuple[str, ...]], ...] = (
 
 # (dest, subcommands that declare it, why '@' means nothing here)
 _DO_NOT_WRAP_ROWS: tuple[tuple[str, tuple[str, ...], str], ...] = (
-    ("expect_sha256", ("plan-edit", "plan-review-walk"), "source digest"),
+    ("expect_sha256", ("plan-edit", "plan-review-walk", "plan-review-compose"), "source digest"),
     ("presentation_id", ("approve",), "delivery receipt identifier"),
     ("round_receipt", ("code-review", "record-result"), "round digest"),
     ("model", ("dispatch",), "model identifier"),

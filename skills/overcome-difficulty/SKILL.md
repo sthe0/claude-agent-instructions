@@ -25,7 +25,7 @@ Use the [investigation checklist](investigate.md) to isolate the first divergenc
 
 ## 3. Critique
 
-Apply [critique and cause routing](critique.md) before `agentctl critique`. Separate invariants to preserve from differences to remove. Record functional ground, cause category, machinery involvement, mechanism, functional place and explicit failure address. Normative failures require norm targets and file edits must have corresponding `renorms` stages. Name the affected stages, new checks, methods, resources and executors. End with “Replanning task for the root: …”.
+Apply [critique and cause routing](critique.md) before `agentctl critique … --cause-category … --machinery-induced true|false --mechanism … --functional-place …`. Separate invariants to preserve from differences to remove. Record functional ground, cause category, machinery involvement, mechanism, functional place and explicit failure address. Normative failures require norm targets and file edits must have corresponding `renorms` stages. Name the affected stages, new checks, methods, resources and executors. End with “Replanning task for the root: …”.
 
 ## 4. Normalization — re-norming the reproducible factor
 
