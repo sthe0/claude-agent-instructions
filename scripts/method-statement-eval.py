@@ -852,7 +852,8 @@ def _json_lines(path, text=None) -> list[dict]:
         except OSError as exc:
             raise Usage(f"cannot read {path}: {exc}") from exc
     rows = []
-    for number, line in enumerate(text.splitlines(), start=1):
+    # Not splitlines(): it also cuts a row at U+2028, U+2029 or U+0085, which JSON may hold unescaped.
+    for number, line in enumerate(text.split("\n"), start=1):
         if not line.strip():
             continue
         try:
@@ -1585,7 +1586,8 @@ def _receipt_time(files: dict, name: str, after, **witnessed) -> datetime:
 
 def _require_growth(args, files: dict, previous: dict) -> None:
     """Refuse an enlargement that is not one of a control of orders short of real texts and nothing else,
-    or that changed anything it was to keep: a row, its readings, an answer."""
+    or that changed anything it was to keep: a row, its readings, an answer. `args` scores every version,
+    so --min-real is the size of the first draw."""
     before, after = load_json(previous["results"]), load_json(files["results"])
     earlier, readings = (_by_id(result["readings"], "the result") for result in (before, after))
     _, short, failures = score_whole(before, earlier, _whole_labels(previous["reading"], earlier), args)

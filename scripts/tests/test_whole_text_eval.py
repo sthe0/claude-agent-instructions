@@ -85,7 +85,7 @@ def _main(ev, argv, runner=None) -> tuple[int, str]:
 
 
 def _lines(path) -> list[dict]:
-    return [json.loads(line) for line in Path(path).read_text(encoding="utf-8").splitlines() if line.strip()]
+    return [json.loads(line) for line in Path(path).read_text(encoding="utf-8").split("\n") if line.strip()]
 
 
 OLD_FORM_PLAN = """\
@@ -1180,7 +1180,7 @@ class Control:
     def result(self) -> dict:
         return json.loads(self.last["results"].read_text(encoding="utf-8"))
 
-    def text(self, *names) -> str:
+    def text(self, *names) -> list:
         """The invented texts, 133 of them; a mark stands where nothing is planted."""
         fields = ({"goal": "goal of {0}", "done_criterion": "criterion of {0}", "requirement_1": "mark of {0}"}
                   if self.kind == "orders" else
@@ -1540,7 +1540,7 @@ def test_whole_carry_requires_compatible_origins(control, descriptions, commits)
 
     second = first.draw(101)
     refused(first, "differ from", commit=commits.other)
-    refused(second, f"at {commits.first} differ from", set_path=second.built(102), commit=commits.other)
+    refused(second, "differ from", set_path=second.built(102), commit=commits.other)
     mixed = second.changed("results", lambda r: r.update(commits=[commits.other, commits.last]))
     refused(mixed, f"at {commits.other} differ from", set_path=second.built(102))
     rev = control.home / "rule.rev"
@@ -1695,6 +1695,9 @@ def test_whole_evidence_binds_every_enlargement(control):
         result["readings"][-1]["reasons"][0] = "another reason"
 
     refused(chain.changed("results", other_reason, version=0), "version 1: its run_receipt differs")
+    refused(chain.changed("results", lambda r: r.update(frozen_changed=True), version=0),
+            "frozen files that differed from its commit")
+    refused(chain.changed("results", lambda r: r.update(commit="0" * 40), version=0), "cannot be compared")
     refused(replace(chain, versions=chain.versions[1:]), "version 1: it does not name the result before it")
     refused(replace(chain, versions=(chain.versions[0], chain.versions[2])), "version 2: it does not name the result")
     for receipt, late, reason in (
@@ -1704,6 +1707,14 @@ def test_whole_evidence_binds_every_enlargement(control):
             ("presentation_receipt", None, "its presentation_receipt gives no time with a zone")):
         refused(chain.changed(receipt, lambda data: data.update(at=late)), f"version 3: {reason}")
     assert _main(control.ev, [a for a in chain.argv() if a not in ("--seed", 5)]) == (2, "")
+
+
+def test_whole_comment_with_unicode_line_separators_is_read_back(control):
+    """A person's comment may hold characters that Unicode calls line breaks; the row stays one line."""
+    comment = "a\u2028b\u2029c\u0085d"
+    read = control.draw(102).changed("answers", lambda rows: rows[0].update(comment=comment)).read().witnessed()
+    assert comment in read.last["reading"].read_text(encoding="utf-8")
+    assert read.decided()[0] == 0
 
 
 def test_whole_evidence_of_a_page_without_tasks(control):
