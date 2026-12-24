@@ -77,6 +77,11 @@ PR_ROUND_REFUSAL = (
     "    if (refused := closed_child_refusal(_require(store, args.session))) is not None:\n"
     "        return refused\n"
 )
+SEARCH_REFUSAL = (
+    "    closed = closed_child_refusal(state)\n"
+    "    if closed is not None:\n"
+    "        return closed\n"
+)
 #: The read of the parent's record that precedes the lock of the parent, with the comment
 #: that tells it from the read under the lock.
 PARENT_READ = (
@@ -97,6 +102,7 @@ WRITER_CHANGES = {
     "confirm-delivery": ("agentctl/cli_plan.py", "cmd_confirm_delivery", REFUSAL),
     **{command: ("agentctl/cli_questions.py", f"cmd_{command.replace('-', '_')}", BAG_REFUSAL)
        for command in WRITERS if command.startswith(("question-", "order-"))},
+    "order-search": ("agentctl/cli_order.py", "cmd_order_search", SEARCH_REFUSAL),
 }
 #: The store's refusal of a save over a closed record (`agentctl/store.py`).
 STORE_GUARD = (

@@ -14,7 +14,8 @@ serve HTTP API with the host, port and password of that connection file alone. T
 track per tier's model id: the root's track runs the spine as shell calls, the questions it asks are
 answered over the API, and its spawned stage runs the child's track. The essence names the session's own
 manifest files, so it is composed during the run: a scripted call asks the engine's functions for the lines,
-and the drive's stub puts that text into the turns that write and present it.
+and the drive's stub puts that text into the turns that write and present it. The method judge is not driven:
+a scripted call stores its verdicts on the drive's own plan in the engine's verdict cache.
 
 Steps recorded (one record per run under <probe state>/e2e/<stamp>/record.json, the probe's record format
 with phase "e2e"): spine, deny-root, deny-child, answer-ledger, vcs-clean, ledgers-untouched, cost-rows.
@@ -58,8 +59,10 @@ if str(SCRIPTS) not in sys.path:
 from opencode_probe import core, harness, isolated, record, stub, subject_only, userconfig  # noqa: E402
 from opencode_probe.adapter import install_inert_shim, shared_a  # noqa: E402
 from opencode_probe.child import shared_c  # noqa: E402
-from agentctl import delivery, state  # noqa: E402
+from agentctl import delivery, effort, effort_segments, gates, state  # noqa: E402
 from agentctl.cli_common import EVIDENCE_ROOT_ENV  # noqa: E402
+from agentctl.plan import (ORDER_COST_MARKER, ORDER_CUSTOMER_MARKER, ORDER_EXECUTOR_MARKER,  # noqa: E402
+                           PLANNING_COST_LABEL, planning_cost_line, understanding_cost_line)
 from lib import opencode_events, opencode_launch  # noqa: E402
 
 PHASE = "e2e"
@@ -113,15 +116,35 @@ functional_place = "the norm governing an act of activity, in a probe"
 requires_traceability = true
 activity = "probing the OpenCode host"
 difficulty = "a probe plan has to meet the substantive grade to be carried through the spine"
-planning_estimate = {{ active_minutes = 12, usd = 4.5, derivation = "one reviewed plan of two stages" }}
 
 [[meta.order.requirements]]
 id = "R1"
 text = "the probe plan meets the substantive grade"
 derivation = "probe-derivation"
 
+[meta.order.customer_side]
+step = "carrying a probe task from its order to its acceptance"
+missing = "a plan that meets the substantive grade"
+product = "the probe plan"
+criterion_type = "measurable"
+
+[[meta.order.customer_side.checks]]
+id = "A1"
+kind = "direct"
+text = "the probe task is carried to its acceptance"
+
+[meta.order.executor_side]
+specifics = "the probe runs on a scripted stub model"
+type_entry = {{ kind = "regularity", ref = "a-child-process-reads-its-parents-ambient-root" }}
+
+[meta.order.planning_budget]
+active_minutes = 12
+usd = 4.5
+derivation = "one reviewed plan of two stages"
+
 [meta.order.coverage]
 R1 = ["stage 1 verify_command", "stage 2 verify_command", "final_check 1"]
+A1 = ["final_check 1"]
 
 [[final_check]]
 command = "true"
@@ -140,10 +163,9 @@ depends_on = {depends}
 verify_command = "true"
 negative_control = "false"
 material = "m1 (traces to R1)"
-means = "bash"
-method = "run"
-procedure = "1. read the file. 2. edit it. 3. re-check it"
-conditions = "- The throwaway work directory is present. [probe: ls => the planted files are listed]"
+place = "the probe task's work directory, read by the drive after the run"
+declared_size = 1
+binding_conditions = []
 ephemeral_artifacts_waiver = "a throwaway run with no committed artifact"
 preconditions = "The work directory is planted."
 invariants = "the other files stay untouched"
@@ -387,6 +409,9 @@ class Layout:
         return (f"python3 {self.scripts / 'opencode-e2e.py'} essence --session \"$AGENTCTL_HARNESS_SESSION_ID\" "
                 f"--plan {self.plan} --out {self.composed_essence}")
 
+    def method_verdicts_command(self) -> str:
+        return f"python3 {self.scripts / 'opencode-e2e.py'} method-verdicts --root {self.root}"
+
     def spawn_command(self) -> str:
         argv = ["python3", str(self.scripts / "spawn-specialist.py"), "--kind", "developer", "--plan", str(self.plan),
                 "--stage-index", str(CHILD_STAGE), "--session", "$AGENTCTL_HARNESS_SESSION_ID", "--done-criterion",
@@ -403,18 +428,31 @@ ORDER_FINAL_TAG = "order-final"
 ESSENCE_FINAL_TAG = "essence-final"
 CONTINUE_TEXT = "approved, go on"
 IDLE_QUIET_S = 3.0
-ORDER_RENDERING = "The order, as I understand it.\n\n[R1] the probe plan meets the substantive grade.\n"
+_UNDERSTANDING = effort.understanding_default(effort.Thresholds())
+ORDER_RENDERING = "\n".join((
+    "The order, as I understand it.", "",
+    ORDER_CUSTOMER_MARKER, "",
+    "A probe task needs a plan that meets the substantive grade; it is accepted by check A1.", "",
+    ORDER_EXECUTOR_MARKER, "",
+    "[R1] the probe plan meets the substantive grade.", "",
+    ORDER_COST_MARKER, "",
+    understanding_cost_line(_UNDERSTANDING[effort_segments.SCALE_MINUTES],
+                            _UNDERSTANDING[effort_segments.SCALE_USD],
+                            effort_segments.SOURCE_CONFIGURED_DEFAULT, effort_segments.AUTHOR_CONFIGURED_DEFAULT),
+    planning_cost_line(PLANNING_COST_LABEL, 12, 4.5), ""))
 ESSENCE_HEAD = "The plan, in essence: one in-thread stage and one spawned stage.\n"
 COMPOSED_SLOT = "@composed-essence@"
 
 
 def compose_essence(session_id: str, plan_path: Path) -> str:
     """The essence ``present-plan`` accepts for the session's plan: the fixed head, then one pointer line per
-    manifest and one floor line per stage, from the engine's own functions. They name the session's evidence area
-    and its order coverage, so they exist only once the run has a session, never while its turns are scripted."""
-    from agentctl import cli_common, plan, presentation_manifests, store
+    manifest, one floor line per stage and the sub-plans block, from the engine's own functions. They name the
+    session's evidence area and its order coverage, so they exist only once the run has a session, never while
+    its turns are scripted."""
+    from agentctl import cli_common, plan, presentation_manifests, render, store
 
-    current = store.FileStateStore().load(session_id)
+    states = store.FileStateStore()
+    current = states.load(session_id)
     if current is None:
         raise DriveError(f"the engine holds no session {session_id}")
     doc = plan.load_plan(plan_path)
@@ -426,7 +464,46 @@ def compose_essence(session_id: str, plan_path: Path) -> str:
         raise DriveError("; ".join(problems))
     lines = [presentation_manifests.pointer_line(b["kind"], b["path"], b["sha256"], b["count"]) for b in bindings]
     lines += presentation_manifests.stage_floor_lines(doc)
+    lines += ["", render.render_subplans(doc, current, states).strip()]
     return ESSENCE_HEAD + "".join(line + "\n" for line in lines)
+
+
+def method_reply(argv, timeout=None, stdin=None):
+    """The method judge's scripted reply: a whole text names its result, a single statement is no method."""
+    from lib.marker_extract import RunResult
+
+    if "Text:\n" not in stdin:
+        return RunResult(0, json.dumps({"verdict": "neither", "reason": ""}))
+    reply = {"verdict": "result_named", "reason": "", "remarks": []}
+    if '"customer_side": {"free"' in stdin:
+        reply["customer_side"] = {"free": True, "quotes": []}
+    return RunResult(0, json.dumps(reply))
+
+
+def store_method_verdicts(layout: Layout) -> None:
+    """Put the method judge's scripted verdicts on the drive's plan into the engine's verdict cache. The judge
+    reads whole texts on the root's own tier, where a reply in the stub's track would be served to the root.
+    Only the drive's own plan is taken: a verdict stored for any other text would open a real gate."""
+    from agentctl import method_statement, plan, render
+
+    if layout.plan.read_text(encoding="utf-8") != plan_text(layout):
+        raise DriveError(f"{layout.plan} is not the drive's own plan")
+    doc = plan.load_plan(layout.plan)
+    order = doc.meta.order
+    side = method_statement.side_of(
+        method_statement.CUSTOMER_SIDE,
+        {s.label: s.text for s in method_statement.customer_side_whole_statements(order)})
+    found, _remarks = method_statement.site_whole_findings(
+        "customer side", method_statement.CUSTOMER_SIDE, method_statement.order_whole_text(order),
+        conditions=method_statement.order_conditions_text(order), side=side, runner=method_reply)
+    found += method_statement.site_defects(
+        [s for s in method_statement.order_statements(order) if s.place != method_statement.CUSTOMER_SIDE],
+        runner=method_reply)
+    for stage in doc.stages:
+        found += render.stage_description_site_findings(doc, stage.index, runner=method_reply)
+        found += render.brief_site_findings(doc, stage.index, runner=method_reply)
+    if found:
+        raise DriveError("; ".join(method_statement.defect_line(f) for f in found))
 
 
 def filled_turn(turn: dict, composed: Path) -> dict:
@@ -474,7 +551,15 @@ def root_steps(layout: Layout) -> list[tuple[str, dict]]:
         ("classify", _shell(cli("classify", "--architectural --changed-lines 200 --wall-clock-min 60"))),
         ("order-submit", _shell(cli("order-submit", f"--plan {layout.draft}"))),
         (ROOT_DENIED_TAG, _edit(str(layout.root_denied), BEFORE, AFTER)),
+        ("method-verdicts", _shell(layout.method_verdicts_command())),
         ("order-review", _shell(cli("plan-review", "--scope order --verdict pass --reviewer thinker"))),
+        ("conditions-raise", _shell(cli("question-raise", "--id BC --target plan.goal --kind binding_conditions "
+                                                          "--control 'order requirement R1'"))),
+        ("conditions-question", _question(gates.BINDING_CONDITIONS_QUESTION, "Conditions",
+                                          [gates.BINDING_CONDITIONS_NONE, gates.BINDING_CONDITIONS_YES])),
+        ("conditions-research", _shell(cli("question-research", "--id BC --attempted 'asked the user'"))),
+        ("conditions-dispose", _shell(cli("question-dispose", f"--id BC --to escalated "
+                                                              f"--answer {gates.BINDING_CONDITIONS_NONE}"))),
         ("writer-pass", _skill(WRITER_SKILL)),
         ("order-rendering", _write(str(layout.order_rendering), ORDER_RENDERING)),
         ("order-present", _shell(cli("present-plan", f"--kind order --rendering-file {layout.order_rendering}"))),
@@ -883,8 +968,9 @@ def pick_option(form: dict, wanted: str | None) -> dict:
     return answer
 
 
-QUESTION_ANSWERS = (ORDER_AGREE_PREFIX, SHOW_FULL_PLAN, RATING_LABEL)
-QUESTION_PICKS = (ORDER_AGREE_PREFIX, APPROVE_LABEL, RATING_LABEL)
+QUESTION_ANSWERS = (gates.BINDING_CONDITIONS_NONE, ORDER_AGREE_PREFIX, SHOW_FULL_PLAN, RATING_LABEL)
+QUESTION_PICKS = (gates.BINDING_CONDITIONS_NONE, ORDER_AGREE_PREFIX, APPROVE_LABEL, RATING_LABEL)
+ORDER_QUESTION, APPROVE_QUESTION = QUESTION_PICKS.index(ORDER_AGREE_PREFIX), QUESTION_PICKS.index(APPROVE_LABEL)
 
 
 @dataclass
@@ -1508,9 +1594,10 @@ def answer_ledger_problems(rows, posted) -> list[str]:
         want = [s for v in item["answer"].values() for s in _flat(v)]
         if got != want:
             problems.append(f"row {index}: the ledger's answers {got!r} are not the reply posted {want!r}")
-    if rows and not any(ORDER_AGREE_PREFIX in s for v in rows[0].answers.values() for s in _flat(v)):
+    if len(rows) > ORDER_QUESTION and not any(
+            ORDER_AGREE_PREFIX in s for v in rows[ORDER_QUESTION].answers.values() for s in _flat(v)):
         problems.append("the order row's answer carries no order-agree marker")
-    if len(rows) > 1 and SHOW_FULL_PLAN not in json.dumps(rows[1].questions):
+    if len(rows) > APPROVE_QUESTION and SHOW_FULL_PLAN not in json.dumps(rows[APPROVE_QUESTION].questions):
         problems.append("the approval row's question does not offer the full plan")
     return problems
 
@@ -1582,6 +1669,11 @@ def cmd_essence(args, real: RealPaths) -> int:
     return EXIT_OK
 
 
+def cmd_method_verdicts(args, real: RealPaths) -> int:
+    store_method_verdicts(Layout(Path(args.root)))
+    return EXIT_OK
+
+
 def cmd_stub(args, real: RealPaths) -> int:
     stub.StubState = ComposingStubState
     return stub.serve_forever(Path(args.scenario), Path(args.port_file))
@@ -1605,6 +1697,10 @@ def build_parser() -> argparse.ArgumentParser:
     essence.add_argument("--plan", required=True)
     essence.add_argument("--out", required=True)
     essence.set_defaults(func=cmd_essence)
+    verdicts = sub.add_parser("method-verdicts",
+                              help="the drive's own step: store the method judge's scripted verdicts on its plan")
+    verdicts.add_argument("--root", required=True)
+    verdicts.set_defaults(func=cmd_method_verdicts)
     served = sub.add_parser("stub", help="the drive's own process: the scripted provider of one run")
     served.add_argument("--scenario", required=True)
     served.add_argument("--port-file", required=True)

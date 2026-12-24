@@ -28,7 +28,7 @@ python3 scripts/opencode-probe.py subject-coverage --since <rev> --until <rev>
 
 ## The box around a live command
 
-`opencode-probe.py run` and `negative`, and `opencode-e2e.py run` and `negative`, restart themselves inside a `bwrap` box before any case starts and before any user path is resolved. `check-record`, `pin`, `user-config` and `subject-coverage` stay outside, so do the inner `essence` and `stub` commands of a drive that already started. Importing either script never enters the box.
+`opencode-probe.py run` and `negative`, and `opencode-e2e.py run` and `negative`, restart themselves inside a `bwrap` box before any case starts and before any user path is resolved. `check-record`, `pin`, `user-config` and `subject-coverage` stay outside, so do the inner `method-verdicts`, `essence` and `stub` commands of a drive that already started. Importing either script never enters the box.
 
 **Hidden.** `/home`, `/tmp`, `/run` and the directory `/var/tmp` resolves to are empty temporary file systems. The user's OpenCode configuration, store, ledgers, credentials and agent state do not exist inside.
 

@@ -20,7 +20,7 @@ from pathlib import Path
 
 import pytest
 
-from agentctl import answer_ledger, norm_handoff
+from agentctl import answer_ledger, norm_handoff, plan, render, state
 from opencode_probe import core, isolated, record, subject_only
 from test_opencode_probe import run_behind_fake_box
 
@@ -772,13 +772,43 @@ def test_scripted_spine_reaches_resolved_on_a_scratch_engine(spine_run):
     assert e2e.answer_ledger_problems(answer_ledger.answers(path), posted_of(layout)) == []
 
 
-def test_an_essence_without_the_engines_lines_is_refused_by_present_plan(tmp_path):
+def subplans_block(layout):
+    doc = plan.load_plan(layout.plan)
+    return render.render_subplans(doc, state.SessionState(
+        session_id=SESSION, task_id="e2e", weight_class=state.WeightClass.SUBSTANTIVE.value, stages=doc.stages))
+
+
+@pytest.mark.parametrize("block_of, missing", [
+    (lambda layout: "", "sub-plans, resources and permissions block"),
+    (subplans_block, "manifest pointer lines"),
+], ids=["head-alone", "head-and-subplans"])
+def test_an_essence_without_the_engines_lines_is_refused_by_present_plan(tmp_path, block_of, missing):
     def bare_essence(layout):
-        return [(tag, e2e._write(str(layout.essence_rendering), e2e.ESSENCE_HEAD))
+        return [(tag, e2e._write(str(layout.essence_rendering), e2e.ESSENCE_HEAD + block_of(layout)))
                 if tag == "essence-rendering" else (tag, turn) for tag, turn in e2e.root_steps(layout)]
 
-    with pytest.raises(AssertionError, match=r"essence-present[\s\S]*manifest pointer lines"):
+    with pytest.raises(AssertionError, match=rf"essence-present[\s\S]*{missing}"):
         run_spine(tmp_path, bare_essence)
+
+
+@pytest.mark.parametrize("left_out, refused_at", [
+    ("method-verdicts", "order-review"),
+    ("conditions-", "order-present"),
+])
+def test_the_spine_stops_where_a_step_the_engine_demands_is_left_out(tmp_path, left_out, refused_at):
+    with pytest.raises(AssertionError, match=rf"^{refused_at}\n"):
+        run_spine(tmp_path, lambda layout: [(tag, turn) for tag, turn in e2e.root_steps(layout)
+                                            if not tag.startswith(left_out)])
+
+
+def test_method_verdicts_are_stored_for_the_drives_own_plan_only(tmp_path, monkeypatch):
+    layout = planted_layout(tmp_path)
+    judged = []
+    monkeypatch.setattr(e2e, "method_reply", lambda *a, **k: judged.append(a))
+    layout.plan.write_text(layout.plan.read_text(encoding="utf-8") + "\n# another text\n", encoding="utf-8")
+    with pytest.raises(e2e.DriveError, match="not the drive's own plan"):
+        e2e.store_method_verdicts(layout)
+    assert judged == []
 
 
 def test_the_stub_fills_the_composed_essence_into_a_turn_as_it_serves_it(tmp_path):
@@ -1143,18 +1173,18 @@ def ledger_rows(*answers, questions=None):
 
 def test_answer_ledger_rows_equal_the_replies_posted():
     marker = e2e.ORDER_AGREE_PREFIX + "abc123]"
-    posted = [{"answer": {"f": f"{marker} yes"}}, {"answer": {"f": e2e.SHOW_FULL_PLAN}},
+    posted = [{"answer": {"f": "none"}}, {"answer": {"f": f"{marker} yes"}}, {"answer": {"f": e2e.SHOW_FULL_PLAN}},
               {"answer": {"f": e2e.RATING_LABEL}}]
-    rows = ledger_rows({"q1": f"{marker} yes"}, {"q2": e2e.SHOW_FULL_PLAN}, {"q3": e2e.RATING_LABEL},
-                       questions=[{"question": e2e.SHOW_FULL_PLAN}])
+    rows = ledger_rows({"q0": "none"}, {"q1": f"{marker} yes"}, {"q2": e2e.SHOW_FULL_PLAN},
+                       {"q3": e2e.RATING_LABEL}, questions=[{"question": e2e.SHOW_FULL_PLAN}])
     assert e2e.answer_ledger_problems(rows, posted) == []
-    wrong = ledger_rows({"q1": f"{marker} yes"}, {"q2": "some other reply"}, {"q3": e2e.RATING_LABEL},
-                        questions=[{"question": e2e.SHOW_FULL_PLAN}])
-    assert any("row 1" in p for p in e2e.answer_ledger_problems(wrong, posted))
-    assert any("2 ledger rows for 3" in p for p in e2e.answer_ledger_problems(rows[:2], posted))
-    no_marker = ledger_rows({"q1": "yes"}, {"q2": e2e.SHOW_FULL_PLAN}, {"q3": e2e.RATING_LABEL},
-                            questions=[{"question": e2e.SHOW_FULL_PLAN}])
-    posted_plain = [{"answer": {"f": "yes"}}] + posted[1:]
+    wrong = ledger_rows({"q0": "none"}, {"q1": f"{marker} yes"}, {"q2": "some other reply"},
+                        {"q3": e2e.RATING_LABEL}, questions=[{"question": e2e.SHOW_FULL_PLAN}])
+    assert any("row 2" in p for p in e2e.answer_ledger_problems(wrong, posted))
+    assert any("3 ledger rows for 4" in p for p in e2e.answer_ledger_problems(rows[:3], posted))
+    no_marker = ledger_rows({"q0": "none"}, {"q1": "yes"}, {"q2": e2e.SHOW_FULL_PLAN},
+                            {"q3": e2e.RATING_LABEL}, questions=[{"question": e2e.SHOW_FULL_PLAN}])
+    posted_plain = posted[:1] + [{"answer": {"f": "yes"}}] + posted[2:]
     assert any("no order-agree marker" in p for p in e2e.answer_ledger_problems(no_marker, posted_plain))
 
 
