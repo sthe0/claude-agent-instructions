@@ -79,6 +79,11 @@ def _worktree_state(world):
     )
 
 
+@pytest.fixture(autouse=True)
+def _records_of_the_tool_in_the_test_directory(monkeypatch, tmp_path):
+    monkeypatch.setenv("XDG_STATE_HOME", str(tmp_path / "state"))
+
+
 def _parents(world, sha):
     return git(world.work, "rev-list", "--parents", "-n", "1", sha).split()[1:]
 
@@ -163,17 +168,16 @@ def test_a_continued_landing_is_recorded_with_the_pushed_merge_as_head_and_the_f
 ):
     feature(world, {"CLAUDE.md": "new rules\n"})
     tip = world.advance_remote()
-    recorded = []
-    monkeypatch.setattr(
-        land_branch, "_record_landing",
-        lambda session, stages, head, base: recorded.append((session, tuple(stages), head, base)) or True,
-    )
+    handed = []
+    monkeypatch.setattr(land_branch, "_run_engine",
+                        lambda argv: handed.append(argv) or subprocess.CompletedProcess(argv, 0))
 
     code, _, err = land(world, capsys, "--session", "sid", "--stage", "3", "--stage", "5",
-                         runner=Counting(stub_runner()))
+                        runner=Counting(stub_runner()))
 
     assert code == 0, err
-    assert recorded == [("sid", (3, 5), remote_main(world), tip)]
+    assert [(a[a.index("--stage") + 1], a[a.index("--head") + 1], a[a.index("--base") + 1])
+            for a in handed] == [("3", remote_main(world), tip), ("5", remote_main(world), tip)]
 
 
 def test_the_merge_is_written_by_objects_alone_and_no_working_tree_is_touched(world, capsys, monkeypatch):

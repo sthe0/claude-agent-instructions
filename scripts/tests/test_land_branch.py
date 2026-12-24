@@ -13,6 +13,12 @@ import subprocess
 import sys
 from pathlib import Path
 
+import pytest
+
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+
+import netns_process  # noqa: E402
+
 SCRIPTS_DIR = Path(__file__).resolve().parent.parent
 SCRIPT = SCRIPTS_DIR / "land-branch.py"
 
@@ -47,13 +53,19 @@ def git(*args, cwd, check=True):
 
 
 def run_cli(*args, cwd, env=None):
-    return subprocess.run(
+    netns_process.require()
+    return netns_process.run(
         [sys.executable, str(SCRIPT), *args],
         cwd=str(cwd),
         env={**os.environ, **GIT_ENV, **(env or {})},
         capture_output=True,
         text=True,
     )
+
+
+@pytest.fixture(autouse=True)
+def _records_of_the_tool_in_the_test_directory(monkeypatch, tmp_path):
+    monkeypatch.setenv("XDG_STATE_HOME", str(tmp_path / "state"))
 
 
 def snapshot(repo: Path) -> str:
@@ -438,23 +450,25 @@ def test_land_session_and_stage_go_together(tmp_path):
         assert git("rev-parse", "refs/heads/main", cwd=origin).stdout.strip() == before
 
 
-def test_land_records_the_landing_on_the_session(tmp_path):
+def test_the_engine_that_knows_no_record_argument_records_no_landing_and_the_branch_is_kept(tmp_path):
     origin, clone = make_bare_and_clone(tmp_path)
-    old_tip = git("rev-parse", "refs/heads/main", cwd=origin).stdout.strip()
-    sha = make_feature_branch(clone)
+    make_feature_branch(clone)
     git("push", "--quiet", "-u", "origin", "feature", cwd=clone)
     env = _isolated_home(tmp_path)
     home = Path(env["CLAUDE_CONFIG_DIR"])
     _seed_landed_session(home, "land-sid", clone)
 
-    result = run_cli("--branch", "feature", "--trunk", "main", "--keep-branch",
+    result = run_cli("--branch", "feature", "--trunk", "main",
                      "--session", "land-sid", "--stage", "1", cwd=clone, env=env)
 
     assert result.returncode == 0, result.stderr
-    assert "recorded the landing of stage 1 in session land-sid" in result.stdout
+    assert "record-landing --session land-sid --stage 1 --head" in result.stderr
+    assert "--landing-record" in result.stderr and "landing record" in result.stdout
     from agentctl.store import FileStateStore
     outcome = FileStateStore(home / "agentctl" / "state").load("land-sid").stages[0].outcome
-    assert (outcome.landed_head, outcome.landed_base, outcome.landed_content_waiver) == (sha, old_tip, None)
+    assert (outcome.landed_head, outcome.landed_base, outcome.landed_content_waiver) == (None, None, None)
+    assert "feature" in git("branch", "-a", cwd=origin).stdout
+    assert git("rev-parse", "--verify", "--quiet", "feature", cwd=clone).stdout.strip()
 
 
 def test_the_manual_command_falls_back_to_this_cli_outside_the_reported_toplevel(monkeypatch, tmp_path):
@@ -463,19 +477,18 @@ def test_the_manual_command_falls_back_to_this_cli_outside_the_reported_toplevel
     assert land_branch._canonical_agentctl_cli() == land_branch.AGENTCTL_CLI
 
 
-def test_a_failed_record_keeps_the_branch_and_exits_3(tmp_path):
+def test_a_record_the_engine_does_not_take_keeps_the_branch_and_ends_on_the_attempt_code(tmp_path):
     origin, clone = make_bare_and_clone(tmp_path)
     sha = make_feature_branch(clone)
-    git("checkout", "--quiet", "main", cwd=clone)
     git("push", "--quiet", "-u", "origin", "feature", cwd=clone)
 
     result = run_cli("--branch", "feature", "--trunk", "main",
                      "--session", "no-such-session", "--stage", "1", cwd=clone,
                      env=_isolated_home(tmp_path))
 
-    assert result.returncode == 3
+    assert result.returncode == 0, result.stderr
     assert git("rev-parse", "refs/heads/main", cwd=origin).stdout.strip() == sha
-    assert "recording the landing of stage 1 FAILED (deletion skipped" in result.stderr
+    assert "the engine did not take the landing record of stage 1 in session no-such-session" in result.stderr
     assert "record-landing --session no-such-session --stage 1" in result.stderr
     assert git("rev-parse", "--verify", "--quiet", "feature", cwd=clone).stdout.strip() == sha
     assert "feature" in git("branch", "-a", cwd=origin).stdout

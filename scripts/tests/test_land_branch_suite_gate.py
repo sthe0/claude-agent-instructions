@@ -59,6 +59,11 @@ def land(world, capsys, *extra, runner=None, suite_runner=None):
     return code, captured.out, captured.err
 
 
+@pytest.fixture(autouse=True)
+def _records_of_the_tool_in_the_test_directory(monkeypatch, tmp_path):
+    monkeypatch.setenv("XDG_STATE_HOME", str(tmp_path / "state"))
+
+
 def check(world, capsys, suite_runner=None):
     code = land_branch.main(["-C", str(world.work), "--check"], suite_runner=suite_runner)
     return code, capsys.readouterr().out

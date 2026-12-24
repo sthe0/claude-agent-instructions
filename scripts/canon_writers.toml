@@ -63,6 +63,7 @@
 
 # --- exempt-landing: the sync / landing path itself ---
 "scripts/land-branch.py" = { disposition = "exempt", category = "exempt-landing", reason = "advances main from a branch; the route calls it, so it cannot be routed through itself" }
+"scripts/lib/landing_record.py" = { disposition = "exempt", category = "exempt-landing", reason = "writes the landing record under the state directory of the user, outside every checkout; the landing tool alone calls it" }
 "scripts/land-on-main.sh" = { disposition = "exempt", category = "exempt-landing", reason = "applies and commits a change onto main; the landing primitive" }
 "scripts/sync-instructions-repo.sh" = { disposition = "exempt", category = "exempt-landing", reason = "pull/push sync of the canonical checkout; ff-merges origin/main by design" }
 "scripts/lib/worktree_route.py" = { disposition = "exempt", category = "exempt-landing", reason = "the route itself: creates and removes its own worktrees and ff-pulls the canonical checkout" }

@@ -121,7 +121,7 @@ def _fake_spawn(results):
     """Returns a spawn seam yielding (rc, output) per call and recording logs."""
     calls = []
 
-    def spawn(argv, log_file):
+    def spawn(argv, log_file, env=None):
         calls.append(list(argv))
         rc, output = results.pop(0)
         with open(log_file, "a", encoding="utf-8") as fh:

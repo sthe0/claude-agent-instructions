@@ -85,16 +85,26 @@ to opt out (e.g. a release branch cut from the landed tip must outlive it).
       holds (state is reported so it can be finished manually).
 
       --session SID --stage N (stage repeatable; both or neither, else exit 2
-      before any push) records the landing for the agentctl landed check of
-      each stage right after the landing push and before any deletion step:
+      before any push) hands the landing record of the start to the agentctl
+      landed check of each stage, in the order given, once the start has ended:
         agentctl-cli.py record-landing --session SID --stage N
                         --head <landing-sha> --base <fetched remote tip>
+                        --landing-record <path of the record>
       using the agentctl-cli.py next to this script, so a rebased delivery is
       proven from the landed range (scripts/agentctl/README.md § Landed
-      checks). A failed record skips every deletion step (worktree and
-      branches stay), prints the exact manual command naming the main
-      checkout's agentctl-cli.py, and exits 3. It never passes
-      --accept-content-loss: that waiver is the user's.
+      checks). Until the engine takes the record for every stage the branch
+      stays; a stage whose record the engine does not take keeps the branch
+      and prints the exact manual command naming the main checkout's
+      agentctl-cli.py. It never passes --accept-content-loss: that waiver is
+      the user's.
+
+      Landing record: every start of a landing writes one file of JSON lines
+      (scripts/lib/landing_record.py names its lines) under
+      $XDG_STATE_HOME/land-branch/records/<branch>/ (~/.local/state without
+      XDG_STATE_HOME), and prints its path before the first attempt starts. One
+      record holds every attempt of the start: its options, the time, the exit
+      code, the free space of the disk read before each attempt and the lines
+      each attempt printed. --check writes no record.
 
       Instruction smoke gate (scripts/instruction-smoke-gate.py, library
       scripts/lib/instruction_smoke_gate.py): before any push it fetches
@@ -128,8 +138,9 @@ to opt out (e.g. a release branch cut from the landed tip must outlive it).
       scripts/tests/flaky.toml as one separate commit `tests: record flaky
       tests` (trailer `Flake-Entries:`) on top of the branch tip. The suite
       gate, the smoke gate, the push (`<fold sha>:<trunk>`), the local trunk
-      move and the landing record all use that commit; the branch ref is not
-      moved. A landing that needs no suite (memory/docs-only) is not folded.
+      move and the record handed to the engine all use that commit; the
+      branch ref is not moved. A landing that needs no suite (memory/docs-only)
+      is not folded.
       A journal that cannot be folded is reported with a WARNING line and never
       holds a landing.
       --suite-waiver REASON admits an UNAVAILABLE suite run (never a FAIL), with
@@ -172,6 +183,7 @@ to opt out (e.g. a release branch cut from the landed tip must outlive it).
 from __future__ import annotations
 
 import argparse
+import contextlib
 import os
 import shlex
 import subprocess
@@ -184,6 +196,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 
 from lib import instruction_smoke_gate as gate  # noqa: E402
 from lib import flake_list  # noqa: E402
+from lib import landing_record  # noqa: E402
 from lib import suite_gate  # noqa: E402
 try:
     from lib.telemetry import live  # noqa: E402
@@ -199,6 +212,11 @@ def _emit_landing(phase: str, session, payload: dict) -> None:
         pass
 
 AGENTCTL_CLI = Path(__file__).resolve().parent / "agentctl-cli.py"
+#: Where the supervisor names the record of the start to the attempt it starts;
+#: an attempt that reads it writes to the record and starts none.
+ATTEMPT_OF = "LAND_BRANCH_RECORD"
+#: A stand-in the tests put in the place of the engine's command.
+ENGINE_CLI = "LAND_BRANCH_ENGINE_CLI"
 
 
 def _git(args, cwd, env=None):
@@ -702,26 +720,64 @@ def _canonical_agentctl_cli() -> Path:
         return AGENTCTL_CLI
 
 
-def _record_landing(session, stages, head, base) -> bool:
-    """Run `agentctl record-landing` for every stage; on any failure print the manual
-    command of each failed stage and return False."""
+def _run_engine(argv) -> subprocess.CompletedProcess:
+    return subprocess.run([sys.executable, str(os.environ.get(ENGINE_CLI) or AGENTCTL_CLI), *argv],
+                          capture_output=True, text=True)
+
+
+def _hand_over(record, session, stages) -> bool:
+    """Run the engine's record-landing for every stage with the complete record; on any
+    stage the engine does not take, print the manual command and return False."""
+    pushed = record.pushed()
     ok = True
     for stage in stages:
         argv = ["record-landing", "--session", session, "--stage", str(stage),
-                "--head", head, "--base", base]
-        proc = subprocess.run([sys.executable, str(AGENTCTL_CLI), *argv],
-                              capture_output=True, text=True)
+                "--head", pushed["commit"], "--base", pushed["trunk_tip"],
+                "--landing-record", str(record.path)]
+        proc = _run_engine(argv)
         if proc.returncode == 0:
-            print(f"[land-branch] recorded the landing of stage {stage} in session {session}")
+            print(f"[land-branch] handed the landing record of stage {stage} to session {session}")
             continue
         ok = False
         manual = shlex.join(["python3", str(_canonical_agentctl_cli()), *argv])
         print(
-            f"[land-branch] recording the landing of stage {stage} FAILED (deletion skipped; "
-            f"manually: {manual}):\n{(proc.stdout + proc.stderr).strip()}",
+            f"[land-branch] the engine did not take the landing record of stage {stage} "
+            f"in session {session} (branch kept; manually: {manual}):\n"
+            f"{(proc.stdout + proc.stderr).strip()}",
             file=sys.stderr,
         )
     return ok
+
+
+def _delete_remote_branch(repo_root, remote, branch) -> bool:
+    deleted = _git(["push", remote, "--delete", branch], repo_root)
+    if deleted.returncode == 0:
+        print(f"[land-branch] deleted {remote}/{branch}")
+        return True
+    print(
+        f"[land-branch] WARNING: could not delete {remote}/{branch} "
+        f"(manually: git push {remote} --delete {branch}):\n{deleted.stderr.strip()}",
+        file=sys.stderr,
+    )
+    return False
+
+
+def _remove_branch(repo_root, remote, branch) -> None:
+    """Remove the remote and the local branch once the engine took their landing record."""
+    _delete_remote_branch(repo_root, remote, branch)
+    _cleanup_local_branch(repo_root, branch)
+
+
+def _end_start(record, exit_code, session, stages, branch_to_remove=None) -> int:
+    """Close the record with the exit code of the last attempt. A start that names a
+    session and pushed hands the record to the engine next; the branch, given as
+    (repository, remote, branch) or left out, is removed when the engine took the
+    record for every stage."""
+    record.append("end", time=landing_record.now(), exit_code=exit_code)
+    if session is not None and record.pushed() is not None:
+        if _hand_over(record, session, stages) and branch_to_remove is not None:
+            _remove_branch(*branch_to_remove)
+    return exit_code
 
 
 def _move_local_trunk(repo_root, trunk, sha) -> tuple[bool, str]:
@@ -753,7 +809,7 @@ def _move_local_trunk(repo_root, trunk, sha) -> tuple[bool, str]:
 
 def _do_land(repo_root, assessment: Assessment, smoke_timeout=gate.DEFAULT_TIMEOUT_S,
              smoke_waiver=None, runner=None, smoke_model=None, session=None, stages=(),
-             suite_timeout=None, suite_waiver=None, suite_runner=None) -> int:
+             suite_timeout=None, suite_waiver=None, suite_runner=None, record=None) -> int:
     if not assessment.ok:
         print(f"NOT-LANDABLE: {assessment.reason}", file=sys.stderr)
         return 2
@@ -818,25 +874,20 @@ def _do_land(repo_root, assessment: Assessment, smoke_timeout=gate.DEFAULT_TIMEO
             print(line)
     print(f"[land-branch] pushed {branch} -> {remote}/{trunk} ({sha})")
 
-    recorded = session is None or _record_landing(session, stages, sha, remote_tip)
-    keep_branch = assessment.keep_branch or not recorded
+    if record is not None:
+        record.append("pushed", attempt=record.attempts_started(), commit=sha,
+                      parents=_git(["rev-parse", sha + "^@"], repo_root).stdout.split(),
+                      trunk_tip=remote_tip)
+
+    # A session is named: the branch stays until the engine takes the record of the start.
+    keep_branch = assessment.keep_branch or session is not None
 
     # delete_ok / branch_f_ok are the two landing-critical steps that gate the
     # exit code (3 on failure). Worktree + local-branch cleanup below never
     # affects the exit code — see the module docstring's exit-code asymmetry.
     delete_ok = True
     if not keep_branch:
-        delete_remote = _git(["push", remote, "--delete", branch], repo_root)
-        delete_ok = delete_remote.returncode == 0
-        if delete_ok:
-            print(f"[land-branch] deleted {remote}/{branch}")
-        else:
-            print(
-                f"[land-branch] WARNING: could not delete {remote}/{branch} "
-                f"(manually: git push {remote} --delete {branch}):\n"
-                f"{delete_remote.stderr.strip()}",
-                file=sys.stderr,
-            )
+        delete_ok = _delete_remote_branch(repo_root, remote, branch)
 
     branch_f_ok = True
     if not assessment.remote_only:
@@ -846,7 +897,7 @@ def _do_land(repo_root, assessment: Assessment, smoke_timeout=gate.DEFAULT_TIMEO
     if not keep_branch:
         _cleanup_local_branch(repo_root, branch)
 
-    if recorded and delete_ok and branch_f_ok:
+    if delete_ok and branch_f_ok:
         _emit_landing("landed", session, {
             "branch": branch, "tip": sha, "pushed_head": sha, "fetched_base": remote_tip,
             "duration_s": round(time.perf_counter() - began, 3)})
@@ -942,23 +993,27 @@ def _landing_argv(args) -> list[str]:
     return argv
 
 
-def _landing_env() -> dict[str, str]:
-    """The child tree's environment: inherited, plus unbuffered stdio.
+def _landing_env(record=None) -> dict[str, str]:
+    """The child tree's environment: inherited, plus unbuffered stdio and, for one
+    attempt of a recorded start, the record it writes to.
 
     A directly SIGTERM'd python loses its block buffer — the capture then
     reads empty and the retry predicates below go blind (proven 2026-12-12
     12:24: earlyoom shot a queued landing child; 46 minutes of work captured
     as zero bytes). PYTHONUNBUFFERED propagates to every descendant, so the
     queue-wait lines are in the pipe the moment they print."""
-    return dict(os.environ, PYTHONUNBUFFERED="1")
+    env = dict(os.environ, PYTHONUNBUFFERED="1")
+    if record is not None:
+        env[ATTEMPT_OF] = str(record.path)
+    return env
 
 
-def _spawn_landing(argv, log_file) -> tuple[int, str]:
+def _spawn_landing(argv, log_file, env) -> tuple[int, str]:
     """Run one landing attempt, capturing its combined output into log_file."""
     proc = subprocess.run(
         [sys.executable, str(Path(__file__).resolve()), *argv],
         stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True,
-        env=_landing_env(),
+        env=env,
     )
     output = proc.stdout or ""
     with open(log_file, "a", encoding="utf-8") as fh:
@@ -967,8 +1022,9 @@ def _spawn_landing(argv, log_file) -> tuple[int, str]:
 
 
 def _run_supervised(argv, state_path, log_path, attempts, retry_sleep_s, *,
-                    spawn=_spawn_landing, sleep=time.sleep) -> int:
-    """The supervisor loop. Test seams: spawn and sleep are injectable."""
+                    spawn=_spawn_landing, sleep=time.sleep, record=None, repo_dir=".") -> int:
+    """The supervisor loop: it runs the attempts and holds them in the record of the start.
+    Test seams: spawn and sleep are injectable."""
     def state(status: str) -> None:
         state_path.write_text(
             f"status={status} supervisor_pid={os.getpid()} {time.strftime('%Y-%m-%dT%H:%M:%S%z')}\n"
@@ -978,9 +1034,15 @@ def _run_supervised(argv, state_path, log_path, attempts, retry_sleep_s, *,
     for attempt in range(1, attempts + 1):
         with open(log_path, "a", encoding="utf-8") as fh:
             fh.write(f"\n=== attempt {attempt} start {time.strftime('%Y-%m-%dT%H:%M:%S%z')} ===\n")
-        rc, output = spawn(argv, log_path)
+        if record is not None:
+            record.append("attempt_start", attempt=attempt, time=landing_record.now(),
+                          free_bytes=landing_record.free_bytes(repo_dir))
+        rc, output = spawn(argv, log_path, _landing_env(record))
         with open(log_path, "a", encoding="utf-8") as fh:
             fh.write(f"\n=== attempt {attempt} exit {rc} {time.strftime('%Y-%m-%dT%H:%M:%S%z')} ===\n")
+        if record is not None:
+            record.append("attempt_end", attempt=attempt, time=landing_record.now(),
+                          exit_code=rc, lines=output.splitlines())
         if rc == 0:
             state("LANDED")
             return 0
@@ -1012,6 +1074,9 @@ def _supervise_main(args) -> int:
     retry_sleep_s = max(0, args.supervise_retry_sleep)
     log_path.touch()
 
+    record = landing_record.Record(landing_record.new_path(branch))
+    record.append("start", time=landing_record.now(), options=vars(args))
+
     pid = os.fork()
     if pid == 0:  # intermediate child: one session, then fork again and exit
         try:
@@ -1029,7 +1094,12 @@ def _supervise_main(args) -> int:
             devnull = os.open(os.devnull, os.O_RDONLY)
             os.dup2(devnull, 0)
             try:
-                rc = _run_supervised(argv, state_path, log_path, attempts, retry_sleep_s)
+                rc = _run_supervised(argv, state_path, log_path, attempts, retry_sleep_s,
+                                     record=record, repo_dir=args.repo_dir)
+                landed = args.branch or _resolve_branch(args.repo_dir, None)[0]
+                rc = _end_start(record, rc, args.session, args.stage,
+                                None if args.keep_branch or landed is None
+                                else (args.repo_dir, args.remote, landed))
             except BaseException:
                 rc = 1
             os._exit(rc)
@@ -1041,6 +1111,7 @@ def _supervise_main(args) -> int:
     print(f"[land-branch] detached supervisor for {branch}: state {state_path}, log {log_path}")
     print(f"[land-branch] wait with: bash scripts/wait-for-pid.sh $(sed -n "
           f"'s/.*supervisor_pid=\\([0-9]*\\).*/\\1/p' {state_path} | head -1)")
+    print(f"[land-branch] landing record {record.path}")
     return 0
 
 
@@ -1138,12 +1209,55 @@ def main(argv=None, *, runner=None, suite_runner=None) -> int:
 
     if args.check:
         return _report_check(repo_root, assessment)
-    return _do_land(
-        repo_root, assessment,
-        smoke_timeout=args.smoke_timeout, smoke_waiver=args.smoke_waiver, runner=runner,
-        smoke_model=args.smoke_model, session=args.session, stages=args.stage,
-        suite_timeout=args.suite_timeout, suite_waiver=args.suite_waiver, suite_runner=suite_runner,
-    )
+
+    def landing(record) -> int:
+        return _do_land(
+            repo_root, assessment,
+            smoke_timeout=args.smoke_timeout, smoke_waiver=args.smoke_waiver, runner=runner,
+            smoke_model=args.smoke_model, session=args.session, stages=args.stage,
+            suite_timeout=args.suite_timeout, suite_waiver=args.suite_waiver, suite_runner=suite_runner,
+            record=record,
+        )
+
+    attempt_of = os.environ.get(ATTEMPT_OF)
+    if attempt_of is not None:
+        return landing(landing_record.Record(Path(attempt_of)))
+
+    record = landing_record.Record(landing_record.new_path(args.branch or assessment.branch or "current"))
+    print(f"[land-branch] landing record {record.path}")
+    record.append("start", time=landing_record.now(), options=vars(args))
+    exit_code = _attempt(record, args.repo_dir, lambda: landing(record))
+    kept = assessment.keep_branch or assessment.branch is None
+    return _end_start(record, exit_code, args.session, args.stage,
+                      (repo_root, assessment.remote, assessment.branch) if not kept else None)
+
+
+class _Printed:
+    """One stream of an attempt, kept while what is printed to it goes on to the stream."""
+
+    def __init__(self, stream, chunks: list):
+        self._stream, self._chunks = stream, chunks
+
+    def write(self, text):
+        self._chunks.append(text)
+        self._stream.write(text)
+
+    def flush(self):
+        self._stream.flush()
+
+
+def _attempt(record, repo_dir, run) -> int:
+    """One attempt of a start, held in the record of the start: the free space read
+    right before it starts, then its exit code and the lines it printed."""
+    chunks = []
+    record.append("attempt_start", attempt=record.attempts_started() + 1, time=landing_record.now(),
+                  free_bytes=landing_record.free_bytes(repo_dir))
+    with contextlib.redirect_stdout(_Printed(sys.stdout, chunks)), \
+            contextlib.redirect_stderr(_Printed(sys.stderr, chunks)):
+        exit_code = run()
+    record.append("attempt_end", attempt=record.attempts_started(), time=landing_record.now(),
+                  exit_code=exit_code, lines=[line for chunk in chunks for line in chunk.splitlines()])
+    return exit_code
 
 
 if __name__ == "__main__":

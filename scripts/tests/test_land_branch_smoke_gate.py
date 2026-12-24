@@ -59,6 +59,11 @@ def land(world, capsys, *extra, runner=None):
     return code, captured.out, captured.err
 
 
+@pytest.fixture(autouse=True)
+def _records_of_the_tool_in_the_test_directory(monkeypatch, tmp_path):
+    monkeypatch.setenv("XDG_STATE_HOME", str(tmp_path / "state"))
+
+
 def smoke_lines(out):
     return [line for line in out.splitlines() if line.startswith("SMOKE: ")]
 
