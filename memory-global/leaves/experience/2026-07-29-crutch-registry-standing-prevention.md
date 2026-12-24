@@ -1,5 +1,6 @@
 ---
 name: 2026-07-29-crutch-registry-standing-prevention
+guidance: "When a prohibited decision pattern keeps returning, inventory its entry points and add a regression check that also accepts legitimate uses."
 description: The regex-crutch principle was named once and fixed at three sites (2026-07-22, a fourth already judge-backed), then recurred anyway because naming a crutch does not prevent a new one from landing; replaced hand-audit with a mechanical two-domain enumerator (regex-driven hard-outcome code sites widened past the three-contract boundary, plus a never-before-audited prose-crutch domain of decidable rules left as prose), a generated classification registry, and a standing verifier wired into verify-all.py plus an advisory self-diagnose scan.
 type: reference
 schema: difficulty/v1
@@ -8,6 +9,7 @@ resolution_confirmed_by_user: "the user (fedor.solovyev) — confirmed at the re
 refs: [memory-global/leaves/regex-not-for-semantic-classification.md, docs/operations/crutch-registry.md, scripts/crutch-inventory.py, scripts/crutch_registry.toml, scripts/gen_crutch_registry.py, scripts/verify-semantic-gates.py, scripts/self-diagnose.py]
 plan_file: /home/the0/.claude-agent/plans/anti-crutch-audit-and-registry.toml
 created: 2026-07-29
+last_modified: 2026-12-24
 last_verified: 2026-07-29
 generalized_into: [a-recorded-remedy-is-absent-at-the-act-it-governs, a-probe-observes-only-the-domain-it-reads]
 ---

@@ -1,6 +1,7 @@
 ---
 name: 2026-08-20-staged-vs-full-verification-and-generated-registry
-description: verify-all ran green over the whole tree while the pre-commit hook refused the same commit: the full-tree run never saw the still-untracked new test file, whose sites verify-semantic-gates then found unregistered once staged. The registry is generated, so the remedy is gen_crutch_registry.py, never a hand edit — and regenerating drags in catch-up rows for already-landed files, which belong in the commit message rather than in a silent diff.
+guidance: "Run both staged and full-tree checks when generated registries or staged-only policies apply. Compare the exact proposed commit to the verified tree."
+description: "verify-all ran green over the whole tree while the pre-commit hook refused the same commit: the full-tree run never saw the still-untracked new test file, whose sites verify-semantic-gates then found unregistered once staged. The registry is generated, so the remedy is gen_crutch_registry.py, never a hand edit — and regenerating drags in catch-up rows for already-landed files, which belong in the commit message rather than in a silent diff."
 type: reference
 schema: difficulty/v1
 generality: 0
@@ -8,6 +9,7 @@ resolution_confirmed_by_user: "«Да, решено — оценка 4» — the
 refs: [memory-global/leaves/experience/2026-07-29-crutch-registry-standing-prevention.md, memory-global/leaves/experience/2026-08-11-sync-stash-identity-not-position.md, memory-global/leaves/experience/2026-06-26-guard-coupled-doc-relocation.md]
 plan_file: /home/the0/.claude-agent/plans/record-experience-hint-path.toml
 created: 2026-08-20
+last_modified: 2026-12-24
 last_verified: 2026-08-20
 generalized_into: [a-probe-observes-only-the-domain-it-reads]
 ---

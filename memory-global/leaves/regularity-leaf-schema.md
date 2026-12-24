@@ -1,10 +1,11 @@
 ---
 name: regularity-leaf-schema
-description: The schema for regularity leaves (schema:regularity/v1) — the knowledge layer of the memory: a refutable claim about how things are, induced from experience leaves and refuted by a contradicting observation. A principle (principle/v1) is the norm layer and cites the regularities it rests on in grounded_in.
+description: "A regularity describes a refutable observation. Identify its source or supporting cases and what would contradict it."
 type: reference
 schema: ontology/v1
 converted_from: leaf/v1
 created: 2026-10-27
+last_modified: 2026-12-24
 last_verified: 2026-10-27
 ---
 

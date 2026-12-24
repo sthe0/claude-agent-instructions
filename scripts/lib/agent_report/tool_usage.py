@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Per-task report of specialization spawns and skill / subagent invocations.
+"""Report of transcript tool use and a separate time-windowed spawn log.
 
 Source data:
   - `<config root>/projects/<cwd-hash>/*.jsonl` — session transcripts written by
@@ -15,8 +15,9 @@ Source data:
 Default window: the last 7 days. Override with `--since YYYY-MM-DD` or
 `--days N`. Default cwd: the current working directory's project dir
 (sanitized as Claude Code does it: each `/` becomes `-`, leading dash kept).
-Override with `--cwd <abs-path>` or `--transcript <path>` (scan exactly one
-jsonl).
+Override with `--cwd <abs-path>` or `--transcript <path>` for transcript rows.
+The spawn log is filtered by time only. Use `--no-spawns` or a scoped `--log`
+when attributing activity to one task.
 
 Default output: a markdown table the caller pastes into the experience leaf's
 `Cost, effort, and tool usage` section. `--csv` switches to CSV.
@@ -203,7 +204,8 @@ def main(argv: list[str] | None = None) -> int:
     p.add_argument("--days", type=int, default=7, help="window size in days (default: 7); 0 = all time")
     p.add_argument("--cwd", help="absolute cwd to look up (default: current working directory)")
     p.add_argument("--transcript", help="scan exactly one jsonl transcript (overrides --cwd)")
-    p.add_argument("--log", type=Path, default=COST_LOG, help=f"spawn cost log (default: {COST_LOG})")
+    p.add_argument("--log", type=Path, default=COST_LOG,
+                   help=f"spawn log filtered by time only, independent of --cwd and --transcript (default: {COST_LOG})")
     p.add_argument("--no-spawns", action="store_true", help="skip the spawn cost log; report only inline Skill / Agent invocations")
     p.add_argument("--csv", action="store_true", help="emit CSV instead of markdown")
     p.add_argument("--max-purposes", type=int, default=DEFAULT_MAX_PURPOSES, help=f"max distinct purposes shown per row (default: {DEFAULT_MAX_PURPOSES})")
@@ -215,6 +217,10 @@ def main(argv: list[str] | None = None) -> int:
     spawns: dict[tuple[str, str], list[str]] = {}
     if not args.no_spawns:
         spawns = collect_spawns(args.log, since)
+        if spawns:
+            print("Spawn rows use the log's time window across sessions and projects. "
+                  "For task attribution supply a scoped --log or use --no-spawns.",
+                  file=sys.stderr)
 
     combined: dict[tuple[str, str], list[str]] = defaultdict(list)
     for key, vals in inline.items():

@@ -1,10 +1,11 @@
 ---
 name: principle-leaf-schema
-description: The schema for principle leaves (schema:principle/v1) — the norm layer of the memory: a generality-graded "to achieve X, do Y" statement with a goal class, grounded in the regularities (regularity/v1) it rests on via grounded_in, and refuted by not reaching its goal class. The fractal principles/ tier that ADR-0001 § "Principle as a concept with a generality gradient" mandates; the knowledge layer is regularity-leaf-schema.md. Experience leaves (difficulty/v1) sit below both at generality level 0.
+description: "A principle states how to reach a goal, identifies its supporting regularities and describes evidence that would refute it."
 type: reference
 schema: ontology/v1
 converted_from: leaf/v1
 created: 2026-06-26
+last_modified: 2026-12-24
 last_verified: 2026-10-27
 ---
 

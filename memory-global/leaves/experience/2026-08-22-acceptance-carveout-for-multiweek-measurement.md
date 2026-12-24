@@ -1,12 +1,14 @@
 ---
 name: 2026-08-22-acceptance-carveout-for-multiweek-measurement
-description: An order requirement (R8) demanded a measured, statistically-significant delta over live traffic needing ~11 days / 396 post-fix rows to reach significance — a real-world duration no single delivery session can span. Both the engine's plan-level acceptance gate (every declared requirement id must carry a 'pass' verdict, with no deferred/pending option, before agentctl resolve) and the plan's own done_criterion initially bound this multi-week measurement to one session's own passability, which the effort-divergence trigger caught only after 3 replans. Resolution: split the requirement into the delivered code fix plus a standing, self-reporting async instrument (a detached 6-hourly poller + a tracked GitHub issue that receives the real significance result once enough data exists), then have the order's customer explicitly accept — at the plan-level acceptance-review step, author-matched to [meta.order].customer_id, never assumed by the agent — that shipping the tracked instrument satisfies the requirement for this delivery, with the actual measurement continuing to run and self-report afterward.
+guidance: "Agree on what can be verified now and what requires a later observation window. Never label an unmeasured improvement as demonstrated."
+description: "An order requirement (R8) demanded a measured, statistically-significant delta over live traffic needing ~11 days / 396 post-fix rows to reach significance — a real-world duration no single delivery session can span. Both the engine's plan-level acceptance gate (every declared requirement id must carry a 'pass' verdict, with no deferred/pending option, before agentctl resolve) and the plan's own done_criterion initially bound this multi-week measurement to one session's own passability, which the effort-divergence trigger caught only after 3 replans. Resolution: split the requirement into the delivered code fix plus a standing, self-reporting async instrument (a detached 6-hourly poller + a tracked GitHub issue that receives the real significance result once enough data exists), then have the order's customer explicitly accept — at the plan-level acceptance-review step, author-matched to [meta.order].customer_id, never assumed by the agent — that shipping the tracked instrument satisfies the requirement for this delivery, with the actual measurement continuing to run and self-report afterward."
 type: reference
 schema: difficulty/v1
 generality: 0
 resolution_confirmed_by_user: "fedor.solovyev"
 refs: [doubt-own-snapshot, effort-divergence-trigger, question-provenance-gate]
 created: 2026-08-22
+last_modified: 2026-12-24
 last_verified: 2026-08-22
 generalized_into: [a-probe-observes-only-the-domain-it-reads]
 ---

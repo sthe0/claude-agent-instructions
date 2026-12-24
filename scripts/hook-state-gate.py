@@ -1,11 +1,11 @@
 #!/usr/bin/env python3
 """PreToolUse hook: make the agentctl plan-approval gate non-skippable.
 
-When a coordination session is being driven by the agentctl engine, production
-edits are legal only in the EXECUTING node (the plan-approval gate, PLAN_READY ->
-APPROVED, has been passed). This hook reads the durable session state written by
-agentctl's FileStateStore and DENIES Edit/Write on production files whenever the
-session is in any node other than EXECUTING.
+For a session driven by agentctl, this hook checks the actual writer's durable
+state. Ordinary production writes are eligible in EXECUTING, VERIFYING and
+RESOLUTION. Plan files have a separate, earlier check. Another unapproved
+substantive session can still block a write. Small changes can reach execution
+through next-stage without authoring a TOML plan.
 
 If there is no agentctl state file for the session this hook exits 0 (allow).
 

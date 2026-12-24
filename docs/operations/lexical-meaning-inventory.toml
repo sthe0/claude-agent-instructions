@@ -1309,12 +1309,6 @@ ground = "_ISO_DATE_RE.match checks a date string has the YYYY-MM-DD shape befor
 hits = 1
 reviewed_by = "developer"
 
-[sites."scripts/hook-memory-retrieval.py::query_terms::lexical.tokenize"]
-class = "candidate-generation"
-ground = "nominates pointers; the root model judges relevance. The prompt's content words feed a BM25F ranking whose top three leaves are printed as candidates, never acted on."
-hits = 1
-reviewed_by = "developer"
-
 [sites."scripts/hook-memory-retrieval.py::build_leaf::lexical.tokenize"]
 class = "candidate-generation"
 ground = "nominates pointers; the root model judges relevance. The leaf's title and body prefix are tokenized only to be ranked against the prompt."
@@ -2012,6 +2006,12 @@ hits = 2
 hit_classes = ["structural", "structural"]
 reviewed_by = "developer"
 
+[sites."scripts/record-experience.py::check_dates::pattern.match"]
+class = "structural"
+ground = "Extracts the frontmatter for date validation before saving an extended or verified leaf."
+hits = 1
+reviewed_by = "developer"
+
 [sites."scripts/record-experience.py::cmd_case_add::pattern.fullmatch"]
 class = "structural"
 ground = "SLUG.fullmatch checks a case or principle slug against the `[a-z0-9-]` file-stem charset; a format check."
@@ -2077,6 +2077,49 @@ ground = "Splits the configured orchestrator name list on commas/whitespace; con
 hits = 1
 reviewed_by = "developer"
 
+[sites."scripts/lib/memory_query.py::<module>::re.compile"]
+class = "structural"
+ground = "Compiles the generated specialist header and the fixed type suffix of a done criterion."
+hits = 2
+hit_classes = ["structural", "structural"]
+reviewed_by = "developer"
+
+[sites."scripts/lib/memory_query.py::query_terms::lexical.tokenize"]
+class = "candidate-generation"
+ground = "Tokenizes the search input for both BM25F retrieval and calibration. The model judges the relevance of the nominated leaves."
+hits = 1
+reviewed_by = "developer"
+
+[sites."scripts/lib/memory_query.py::query_terms::re.search"]
+class = "candidate-generation"
+ground = "Looks for Russian letters before expanding the ranking query. Added words can change the suggested leaves only."
+hits = 1
+reviewed_by = "developer"
+
+[sites."scripts/lib/memory_query.py::task_text::pattern.match"]
+class = "structural"
+ground = "Recognizes an initial block emitted by the specialist prompt builder for the search copy of a task."
+hits = 1
+reviewed_by = "developer"
+
+[sites."scripts/lib/memory_query.py::task_text::pattern.sub"]
+class = "structural"
+ground = "Drops the fixed criterion type label from the search copy of a projected criterion."
+hits = 1
+reviewed_by = "developer"
+
+[sites."scripts/memory-audit.py::audit_memory::pattern.match"]
+class = "structural"
+ground = "Passes the frontmatter block to the shared date validator."
+hits = 1
+reviewed_by = "developer"
+
+[sites."scripts/memory-audit.py::indexed_targets::re.sub"]
+class = "structural"
+ground = "Omits HTML comments and fenced examples before traversing index links."
+hits = 1
+reviewed_by = "developer"
+
 [sites."scripts/memory-audit.py::indexed_targets::pattern.finditer"]
 class = "structural"
 ground = "LINK_RE extracts markdown link targets from MEMORY.md; markdown structure."
@@ -2093,12 +2136,6 @@ reviewed_by = "developer"
 [sites."scripts/memory-audit.py::parse_frontmatter::pattern.match"]
 class = "structural"
 ground = "FRONTMATTER_RE matches the leading --- frontmatter block; file structure."
-hits = 1
-reviewed_by = "developer"
-
-[sites."scripts/memory-retrieval-calibrate.py::positive_pairs::lexical.tokenize"]
-class = "candidate-generation"
-ground = "Tokenizes a context block into the calibration query that is scored against the corpus; the score only measures whether the leaf is nominated, and no verdict on meaning is drawn from it."
 hits = 1
 reviewed_by = "developer"
 
@@ -2225,20 +2262,13 @@ reviewed_by = "developer"
 
 [sites."scripts/record-experience.py::cmd_extend::pattern.match"]
 class = "structural"
-ground = "FRONTMATTER (`---` block) match and the `^created:` frontmatter-key match decide only whether a leaf has frontmatter / a created field to backfill."
-hits = 2
-hit_classes = ["structural", "structural"]
+ground = "Finds the frontmatter block whose dates are read before adding a case."
+hits = 1
 reviewed_by = "developer"
 
 [sites."scripts/record-experience.py::cmd_extend::re.findall"]
 class = "structural"
 ground = "Counts `### ` markdown headings in the Contexts section to number contexts; pure markdown structure."
-hits = 1
-reviewed_by = "developer"
-
-[sites."scripts/record-experience.py::cmd_extend::re.search"]
-class = "structural"
-ground = "Matches the `created:` frontmatter key line to decide whether to backfill the field; fixed frontmatter syntax."
 hits = 1
 reviewed_by = "developer"
 
@@ -2292,9 +2322,8 @@ reviewed_by = "developer"
 
 [sites."scripts/record-experience.py::cmd_search::re.search"]
 class = "structural"
-ground = "Match the `description:` and `domain:` frontmatter key lines to read fields (the domain value only filters principles by exact string equality)."
-hits = 2
-hit_classes = ["structural", "structural"]
+ground = "Extracts the domain key for exact filtering of regularities and principles."
+hits = 1
 reviewed_by = "developer"
 
 [sites."scripts/record-experience.py::cmd_set_last_verified::pattern.match"]
@@ -2848,6 +2877,12 @@ ground = "re.search finds a ticket-key shape (ABC-123) in the cwd path string fo
 hits = 1
 reviewed_by = "developer"
 
+[sites."scripts/stamp-memory-dates.py::main::pattern.match"]
+class = "structural"
+ground = "Locates the existing frontmatter before filling missing date fields."
+hits = 1
+reviewed_by = "developer"
+
 [sites."scripts/stamp-memory-dates.py::derive_created::pattern.match"]
 class = "structural"
 ground = "FILENAME_DATE_RE.match extracts a leading YYYY-MM-DD date from a file name, a date syntax."
@@ -3127,6 +3162,38 @@ class = "structural"
 ground = "Frontmatter, schema, section-heading, path, description-field, blockquote-prefix and heading patterns are fixed leaf/v1 syntax; DESC_MARKER_RE is the schema's required marker label, a fixed phrase, not a reading of the description's meaning."
 hits = 11
 hit_classes = ["structural", "structural", "structural", "structural", "structural", "structural", "structural", "structural", "structural", "structural", "structural"]
+reviewed_by = "developer"
+
+[sites."scripts/verify-memory-guidance.py::<module>::re.compile"]
+class = "structural"
+ground = "Compiles Markdown section, inline code and index pointer patterns plus the syntax of Python and shell script paths."
+hits = 4
+hit_classes = ["structural", "structural", "structural", "structural"]
+reviewed_by = "developer"
+
+[sites."scripts/verify-memory-guidance.py::advice_errors::pattern.findall"]
+class = "structural"
+ground = "Reads index rows, explicit Current guidance sections and delimited code snippets for format and parser checks."
+hits = 3
+hit_classes = ["structural", "structural", "structural"]
+reviewed_by = "developer"
+
+[sites."scripts/verify-memory-guidance.py::advice_errors::pattern.finditer"]
+class = "candidate-generation"
+ground = "Nominates leaves mentioning a changed script for review. A literal mention never rejects a change."
+hits = 1
+reviewed_by = "developer"
+
+[sites."scripts/verify-memory-guidance.py::advice_errors::pattern.search"]
+class = "structural"
+ground = "Checks for the Current guidance section heading to identify leaves using the managed format."
+hits = 1
+reviewed_by = "developer"
+
+[sites."scripts/verify-memory-guidance.py::command_error::re.sub"]
+class = "structural"
+ground = "Strips the Python launcher and optional bytecode flag before looking up a documented command in the allowed parsers."
+hits = 1
 reviewed_by = "developer"
 
 [sites."scripts/verify-memory-index.py::_fm_field::re.search"]

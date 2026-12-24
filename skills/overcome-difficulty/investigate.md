@@ -12,7 +12,7 @@ Compare in order:
 | **Reference baseline** | Is there a known-good run (same workflow / flow, comparable params)? At **block order**, what differs from the failing run? (See `memory-global/leaves/workflow-debug-investigation.md` § Reference baseline.) |
 | **Topology / causality** | Parent/child work item, block completion order, Stop/Start/shared instance ids — is the reported failure block the **root** cause or downstream of orchestration? |
 | **Code delta** | For ticket-scoped work — the branch diff or PR diff on code paths for failing block names **before** deep infra logs. |
-| **Prior sessions** | What was already attempted on the same task — read the relevant session transcript (`~/.claude/projects/<cwd-hash>/<uuid>.jsonl` or Cursor `agent-transcripts/`) for launch parameters, working commands, branches already rejected. Avoid blind repeats. |
+| **Prior sessions** | Check what was already tried on this task. Locate the relevant transcript through its client, active configuration root and session metadata. Within the authorized scope inspect launch parameters, working commands and rejected approaches. |
 
 
 For orchestrated pipelines (a workflow orchestrator, monorepo CI, a scheduler, a multi-stage build graph), follow the ordered checklist in **`memory-global/leaves/workflow-debug-investigation.md`** — baseline → topology → code delta → infra logs last. Project-specific pipeline signals may live in `<project_cwd>/.claude/agent-memory/leaves/overcome-difficulty-signals-pipelines.md`.

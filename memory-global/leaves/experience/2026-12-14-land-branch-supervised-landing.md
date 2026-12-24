@@ -1,5 +1,6 @@
 ---
 name: 2026-12-14-land-branch-supervised-landing
+guidance: "For an authorized landing, verify the branch and gates the supervisor watches. Check its terminal result and actual delivery before reporting completion."
 description: Landing an approved branch through the pre-land gates demanded the agent's continuous attention (poll the suite gate, retry on red, push, pull canon, delete the branch) and the loop stalled or died with the session; land-branch.py --supervise moves the whole loop into a detached supervisor the agent only polls — command recipe, state/log files, FF-only absorb precondition, branch deletion as part of landing.
 type: reference
 schema: difficulty/v1
@@ -8,6 +9,7 @@ generalized_into: []
 resolution_confirmed_by_user: "user-confirmed resolution ask of task land-supervise-flag, quality 4 (ledger ~/.local/log/claude-task-quality.jsonl, 2026-12-14); the literal ask quote is pre-compaction, the ledger row is the surviving record"
 refs: [landing-discipline, ssh-stale-forwarded-agent-sock-hang]
 created: 2026-12-14
+last_modified: 2026-12-24
 last_verified: 2026-12-14
 ---
 

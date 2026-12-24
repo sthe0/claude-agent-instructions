@@ -1,12 +1,14 @@
 ---
 name: 2026-08-25-unisolated-judge-subprocess-recursion
-description: Single-turn 'claude -p' judge calls ran with no environment isolation, so each child was a full session that loaded the fleet's own hooks, and those hooks called a judge again: 1583 one-call sessions ate a 5-hour Max quota window in 47 minutes, prompt template nested 126 deep, with no alarm anywhere because the advisor is fail-open. Isolating the child's config root then silently severed its LOGIN, because auth on this fleet is FILE-carried in $CLAUDE_CONFIG_DIR/.credentials.json — the same blindness reached from the other side (a permanently unconsulted judge instead of a quota fire). Two structural lessons: a subprocess of the agent that inherits the ambient config root is a re-entrancy hazard by construction, and replacing a process's config root removes every capability that root carried in FILES, so the fix is discharged only by ENUMERATING what the ambient root supplies with a disposition per item. Both guard sets on the way were denylists that had already lost members (3 of 5 judge-invoking hooks carried the marker; 3 of 6 guard-inversion shapes were caught) and both were repaired by inverting to a mechanically-derived allowlist.
+guidance: "Isolate one-shot judges from interactive hooks and recursive dispatch. Verify that a real child launch stays within its intended scope."
+description: "Single-turn 'claude -p' judge calls ran with no environment isolation, so each child was a full session that loaded the fleet's own hooks, and those hooks called a judge again: 1583 one-call sessions ate a 5-hour Max quota window in 47 minutes, prompt template nested 126 deep, with no alarm anywhere because the advisor is fail-open. Isolating the child's config root then silently severed its LOGIN, because auth on this fleet is FILE-carried in $CLAUDE_CONFIG_DIR/.credentials.json — the same blindness reached from the other side (a permanently unconsulted judge instead of a quota fire). Two structural lessons: a subprocess of the agent that inherits the ambient config root is a re-entrancy hazard by construction, and replacing a process's config root removes every capability that root carried in FILES, so the fix is discharged only by ENUMERATING what the ambient root supplies with a disposition per item. Both guard sets on the way were denylists that had already lost members (3 of 5 judge-invoking hooks carried the marker; 3 of 6 guard-inversion shapes were caught) and both were repaired by inverting to a mechanically-derived allowlist."
 type: reference
 schema: difficulty/v1
 generality: 0
 resolution_confirmed_by_user: "user"
 refs: [2b22784, 24af0bb, a622df4, 0bd7970]
 created: 2026-08-25
+last_modified: 2026-12-24
 last_verified: 2026-09-23
 generalized_into: [a-child-process-reads-its-parents-ambient-root]
 ---

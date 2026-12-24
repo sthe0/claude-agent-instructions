@@ -1,20 +1,29 @@
 ---
 name: cursor-agent-cli-spawn
+guidance: "For a headless Cursor task, verify the installed CLI, authorized profile, supported flags and working directory. Keep credentials out of the prompt."
 description: Difficulty it removes — you need a headless agent spawn inside Cursor where claude -p is unavailable. Fact — Cursor Agent CLI (agent -p), API key file ~/.cursor_api_key, Linux install via curl|gunzip|bash, wrapped by spawn-cursor-escape.py.
+review_sources: [scripts/spawn-cursor-specialist.py, scripts/spawn-cursor-escape.py]
 type: reference
 schema: regularity/v1
 converted_from: leaf/v1
 given: code
 given_source: scripts/spawn-cursor-escape.py
 created: 2026-06-03
+last_modified: 2026-12-24
 last_verified: 2026-07-30
 ---
 
 # Cursor Agent CLI spawn (Cursor sessions)
 
+## Current guidance
+
+Check that the task, client and user permit a separate process. Inspect the installed CLI and [specialist wrapper](../../../scripts/spawn-cursor-specialist.py) before relying on old flags. The wrapper checks the configured environment key before the fallback file. Keep the value private. Use the authorized credential source.
+
+A dry run checks prompt construction. A live smoke run can spend quota and needs an approved profile. Check the effective permissions for the specific operation. The observations below are from July 2026. They neither prescribe an installation method nor grant permission to trust a workspace.
+
 ## Difficulty
 
-You need a headless agent spawn inside Cursor (e.g. `overcome-difficulty` recursive escape) but `claude -p` is unavailable — the Cursor sandbox does not expose the Claude Code CLI. A plain `claude -p` call fails with command-not-found or permission denied.
+A headless task may require a different launcher in an environment where the expected client is missing or restricted. Identify the supported alternative for that environment.
 
 ## Regularity
 
@@ -28,69 +37,8 @@ Given from code: `scripts/spawn-cursor-escape.py`. The statement is taken as kno
 
 Running the install pipeline without gunzip successfully, finding no CURSOR_API_KEY or ~/.cursor_api_key reading in scripts/spawn-cursor-escape.py, or a wrapper smoke on a current agent version failing to return the marker, would show the statement false.
 
-## Guidance
+## Historical configuration
 
-Use when `overcome-difficulty` needs a **fresh manager** in Cursor and `claude -p` is forbidden.
-
-### Install (Linux)
-
-The install URL serves **gzip-compressed** script — pipe through `gunzip`:
-
-```bash
-curl -fsSL https://cursor.com/install | gunzip | bash
-export PATH="$HOME/.local/bin:$PATH"
-agent --version
-```
-
-Binary: `~/.local/bin/agent` (symlink `cursor-agent` may also exist).
-
-### API key
-
-- User key file: `~/.cursor_api_key` (one line, no trailing newline required).
-- Env override: `CURSOR_API_KEY`.
-- Wrapper: `~/claude-agent-instructions/scripts/spawn-cursor-escape.py` reads the file by default (`--api-key-file`).
-
-Do not commit or log the key.
-
-### Headless smoke
-
-```bash
-export CURSOR_API_KEY="$(tr -d '\n' < ~/.cursor_api_key)"
-# Direct CLI
-timeout 120 agent -p "Reply with exactly one line: RESOLVED: ping" \
-  --trust --force --approve-mcps \
-  --workspace /path/to/project \
-  --output-format text --model composer-2.5
-# Wrapper plumbing check
-~/claude-agent-instructions/scripts/spawn-cursor-escape.py --smoke --workspace /path/to/project
-```
-
-Flags for unattended: `--trust`, `--force`, `--approve-mcps`.
-
-
-### agentctl (`runtime_host=cursor`)
-
-A Cursor-bound `agentctl` session (`--host cursor` on `start`/`classify`, sticky `state.runtime_host`) dispatches spawn stages via `spawn-cursor-specialist.py`, not `spawn-specialist.py`. Advisor / marker_extract short calls use `lib.host_llm` → `agent -p` (omit `--model` for Auto). Wrappers refuse when `AGENTCTL_RUNTIME_HOST` names the other host. No cross-CLI fallback.
-
-### Wrappers
-
-| Script | Use |
-|---|---|
-| `spawn-cursor-specialist.py` | Specialization spawn (`--complexity` / `--model`, `--stage-index`, `--continue-worktree` (`--kind planner\|developer\|…`): inline SKILL.md + plan/done-criterion prompt, budget tier → timeout (300/600/900s), same return markers as `spawn-specialist.py` |
-| `spawn-cursor-escape.py` | Overcome-difficulty recursive escape: `RESOLVED:` / `INVESTIGATION:` / `LOOP_DETECTED:` |
-
-Both: recursion cap from `config.md`, `CURSOR_API_KEY` from env or `~/.cursor_api_key`, cost log `~/.local/log/cursor-spawn-costs.jsonl`, `--dry-run`, optional `--smoke`.
-
-```bash
-# Specialist dry-run (no API call)
-~/claude-agent-instructions/scripts/spawn-cursor-specialist.py \
-  --kind developer --plan /path/to/plan.md \
-  --done-criterion "…" --criterion-type measurable \
-  --workspace /path/to/project --dry-run
-# Specialist smoke
-~/claude-agent-instructions/scripts/spawn-cursor-specialist.py --smoke --workspace /path/to/project
-```
-
-> verified by: smoke on the0 2026-07-30 — `agent` 2026.07.23-e383d2b, exit 0, `RESOLVED: ping` (escape; Cursor wrappers use legacy line-start marker scan — they do not invoke `claude`-backed `marker_extract`). Specialist smoke: run `--smoke` after install.
+In the 2026-07-30 test, the installed client completed a minimal request through the wrapper. The complete setup transcript and example commands are recorded in this file at Git revision `309581c6`. Check the current official installation instructions before any authorized installation.
 
 ## See also

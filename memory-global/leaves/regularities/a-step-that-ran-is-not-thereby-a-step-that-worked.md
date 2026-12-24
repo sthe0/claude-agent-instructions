@@ -1,11 +1,13 @@
 ---
 name: a-step-that-ran-is-not-thereby-a-step-that-worked
+guidance: "Completing a step and achieving its intended outcome are separate observations. Compare the actual state with the expected result."
 description: A step that executes to completion and a step that removed its difficulty are independent outcomes; nothing in the execution itself tells them apart, only a comparison of the actual state against a declared expected state does.
 type: reference
 schema: regularity/v1
 generality: 3
 induced_from: [coordinator-pitfalls, 2026-06-24-gate-exemption-is-category-error-for-result-images, static-checks-green-live-run-fails, 2026-05-26-agent-system-plan-vs-reality-drift, 2026-06-30-2026-06-30-verify-spawned-developer-commit-scope-shared-tree, 2026-07-23-expected-image-stale-vs-codereview-normative-reconcile]
 created: 2026-10-27
+last_modified: 2026-12-24
 last_verified: 2026-10-27
 ---
 # A step that executes to completion and a step that removed its difficulty are independent outcomes

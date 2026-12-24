@@ -1,6 +1,7 @@
 ---
 name: backlog-triage-practice
-description: "Разбор беклога" as a nameable, recurring task type across the Core (GitHub Issues) and Org (org-tier tracker) backlog tiers — compact priority rubric + procedure, referencing (not duplicating) the general coordination-spine docs.
+description: "Triage recurring Core and organization backlogs using the relevant priority rubric, sources and task workflow."
+review_sources: [scripts/improvement-scan.py, skills/improvement-scan/SKILL.md]
 type: reference
 schema: principle/v1
 converted_from: leaf/v1
@@ -8,6 +9,7 @@ grounded_in: [regularity:an-unkeyed-or-unweighted-total-misranks-the-decision-it
 grounding_judged: 9b22c11d06776d801267a813ffda259c6df50287ff15f410e0268e1bcd742ae9
 grounding_override: The leaf bundles several clauses resting on different regularities; across two judge rounds the judge alternately names a missing ground and then an irrelevant one among the added grounds, so no single grounded_in satisfies both; the repair is a per-clause split of the leaf, a content change outside this in-place conversion.
 created: 2026-08-19
+last_modified: 2026-12-24
 last_verified: 2026-09-23
 ---
 
@@ -37,7 +39,7 @@ ranking a multi-source backlog by real cost
 
 ### Scope
 
-A backlog-triage task names its sources up front (today: Core GitHub Issues + the Org tier's backlog and report queues; a future run may add/drop a source — state it explicitly, don't assume the set is fixed). Run as a normal Substantive task through the coordination spine (multi-source external reads, likely > `substantive-wall-clock-min` — see `~/.claude-agent/config.md`), not a special-cased flow.
+Agree which sources, date range and deliverable the task covers. The earlier runs used Core issues and organization queues. A request to rank a backlog permits analysis of the available sources within scope. Check authorization separately before changing a board, starting an item, filing an issue or publishing a view.
 
 ### Priority rubric
 
@@ -75,12 +77,11 @@ A mechanized form of steps 1-5 now exists: the `improvement-scan` skill runs `sc
 
 ### Reuse across runs
 
-The scored board is **living state, not a per-run snapshot.** Durability and discovery:
+Where a saved board is in scope, compare its entries with current source data. Check the configured `--board-state` path or `IMPROVEMENT_SCAN_BOARD_STATE` before using the default `~/.local/state/improvement-scan/board.json`. Preserve existing scores only when their inputs, dependencies and rubric remain applicable. For a report-only run, keep the baseline unchanged.
 
-- **The store is a local file, the artifact is a view.** The board lives at `~/.local/state/improvement-scan/board.json` (`$IMPROVEMENT_SCAN_BOARD_STATE` overrides); `scripts/improvement-scan.py` phase B writes it and phase A reads it by default. Why not the artifact: on 2026-10-01 `Artifact action:"read"` of a0142740 returned HTTP 451 minutes after the same session published it, so a published artifact cannot be read back by the next run — most likely how both earlier board URLs were "lost". The state file is per machine; a scan run from another machine cold-starts.
-- **One view artifact, updated in place.** The human-readable view is published via the `Artifact` tool under the stable title **"Triage Board"**; the current one is <https://claude.ai/code/artifact/a0142740-9a60-42e6-a77e-a10d2e81ffe6>. Earlier URLs (`976e53d6-30d9-4b50-83ae-cb32c6e9cc86`, `1497635a-d972-468b-96e0-4f75d45ace20`) went permanently unreachable (HTTP 451, and `force:true` overwrite refused as non-transient) — do not spend a retry on them. A future run republishes to the SAME current `url` rather than a new page; if it is lost, recover it with `Artifact action:"list"` (owned artifacts, newest first).
-- **Load before collecting.** A new backlog-triage run diffs against the state file (phase A does this by default), not a blank raw-collection pass — see procedure step 5.
-- **The raw per-source collection files** (`raw-core-backlog.md`, `raw-org-backlog.md`, `priority-model.md` in the run's own scratchpad) are session-local working material, not durable — only the board state file and this leaf persist across sessions. A future run regenerates them fresh each time; only the *board*, not the intermediate files, carries state forward.
+## Historical runs and proposals
+
+The dates, scores, links and engine limitations below describe specific runs. Check current code and board ownership before using them. A proposal here carries no authorization to edit, file, publish or dispatch anything.
 
 ### Working instance (2026-08-19)
 

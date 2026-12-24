@@ -1,5 +1,6 @@
 ---
 name: 2026-08-05-deferring-ask-gate-and-the-binding-timeout-layer
+guidance: "Use existing authority for in-scope work. Before deferring to the user, identify the missing decision and which timeout actually controls the operation."
 description: The agent held the rights, the tools and a finished diagnosis of a defect and still handed the user a menu whose every option deferred the work (file a ticket / leave as is) — capability-before-offload was live in the snapshot and simply did not fire, so the repair had to be structural (a PreToolUse gate on AskUserQuestion, regex prefilter over OPTION text only + fail-open semantic judge) rather than another line of prose; building it surfaced a second, larger defect one layer up — every judge-calling hook in the fleet is registered at a 5 s harness timeout while a live judge call takes 11-15 s with a 47 s tail, so those gates are inert in production and, being fail-open, silent about it.
 type: reference
 schema: difficulty/v1
@@ -9,6 +10,7 @@ tier: 1
 refs: [memory-global/leaves/capability-before-offload.md, memory-global/leaves/regex-not-for-semantic-classification.md, memory-global/leaves/experience/2026-07-09-landed-not-deployed-checkout-parked-on-feature-branch.md]
 plan_file: /home/the0/.claude-agent/plans/gc-criterion-and-defer-gate.toml
 created: 2026-08-05
+last_modified: 2026-12-24
 last_verified: 2026-09-28
 generalized_into: [a-recorded-remedy-is-absent-at-the-act-it-governs, a-probe-observes-only-the-domain-it-reads]
 ---

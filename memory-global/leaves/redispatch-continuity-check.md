@@ -1,24 +1,21 @@
 ---
 name: redispatch-continuity-check
-description: Before re-dispatching a stage that was dispatched before, check the repo's existing .claude/worktrees/* and run the stage's verify_command against them — agentctl dispatch forks a fresh worktree for an independent stage every time, so finished work is silently re-derived from zero.
+description: "Before repeating work, check delivery edges, the actual worktree and prior results. A declined re-attestation can fall through to a new spawn."
 created: 2026-08-28
-last_verified: 2026-10-10
+last_modified: 2026-12-24
+last_verified: 2026-12-24
 schema: principle/v1
 converted_from: leaf/v1
 grounded_in: [regularity:a-dispatcher-that-tracks-a-units-status-but-not-its-artifact-restarts-a-repeat-dispatch-from-nothing, regularity:a-held-view-of-a-source-keeps-looking-consistent-after-the-source-has-moved-on, regularity:a-controls-defects-surface-only-when-it-is-executed, regularity:a-remedy-named-in-prose-can-denote-a-cheap-query-or-an-expensive-rewalk, regularity:a-stage-control-is-re-evaluated-after-its-world-has-changed]
 grounding_judged: 3d95fab28ecdbecec44b18cf9e138345b7f957893c8f0be95532ca042a4048fa
 grounding_override: The leaf bundles several clauses resting on different regularities; across two judge rounds the judge alternately names a missing ground and then an irrelevant one among the added grounds, so no single grounded_in satisfies both; the repair is a per-clause split of the leaf, a content change outside this in-place conversion.
+review_sources: [scripts/agentctl/cli_dispatch.py, scripts/agentctl/cli_replan.py]
 type: reference
 ---
 
 ## Difficulty
 
-`agentctl dispatch` tracks a stage's **status** but not its **artifact** — where the
-work physically lives. Continuity is implemented only for the *inter-stage* case:
-`agentctl/cli.py::_continuation_worktree` returns `None` unless the stage has a
-`depends_on` entry naming a prior SPAWN stage, and it short-circuits on that guard
-*before* ever consulting `state.delivery_worktree`. An **independent** stage
-(empty `depends_on`) therefore forks a fresh worktree on **every** dispatch.
+The dispatcher decides whether to continue a delivery from the dependency edges. See `scripts/agentctl/cli_dispatch.py`, function `_continuation_worktree`. A dependency on a spawned stage qualifies with an explicit `continuation` edge or the default inference. An artifact-only edge does not qualify by itself. A qualifying edge uses the declared delivery worktree or the task default when a repository root is available. An independent stage does not inherit a previous attempt through this mechanism.
 
 Re-dispatch is the normal consequence of a permission block or a verify failure, so
 this is not an edge case. Observed 2026-08-28: four successive dispatches of one
@@ -44,19 +41,14 @@ redispatching a stage without re-deriving finished work
 - [[a-remedy-named-in-prose-can-denote-a-cheap-query-or-an-expensive-rewalk]]
 - [[a-stage-control-is-re-evaluated-after-its-world-has-changed]]
 
-## Guidance
+## Current guidance
 
-**Before any re-dispatch of a stage that has been dispatched before:**
+1. Inspect the active plan, prior attempt, delivery venue and candidate revisions. Include the declared worktree, `git worktree list` and any relevant partial files. Verify ownership and scope before reusing work.
+2. Check what the stage's verification command does, including writes and external effects. Run it in the authorized venue. A passing check alone cannot substitute for the required review or an approved result.
+3. For an eligible previously passed stage after replanning, `agentctl dispatch --re-attest` checks the saved stage, current digest, verification and review requirements. A failed eligibility check can fall through to a real spawn. Inspect the stage and budget before using this path.
+4. Where the engine permits recording existing work, complete the required review and record the actual result. Re-dispatch only for the remaining work.
 
-1. `ls <repo_root>/.claude/worktrees/` and `git log --oneline -3` in each candidate —
-   a prior spawn's committed work lives on a branch nothing told the next spawn about.
-2. Run the stage's `verify_command` **directly** against each candidate worktree
-   (read-only, no spawn cost). It may already pass.
-3. If it passes, close the stage with `agentctl code-review` (a cheap real
-   `code-reviewer` spawn, ~$0.75, beats a $2+ developer re-derivation) followed by
-   `agentctl record-result --status passed --code-ref <sha>` — do not spawn a developer.
-
-Two mechanical facts that turn a re-dispatch into a *guaranteed* dead end:
+## Permission and continuity checks
 
 - **`agentctl resolve-permission --decision granted` was cosmetic as of 2026-08-28 — no longer true for `--scope stage|once`.**
   At the time this was observed, `cmd_resolve_permission` cleared engine state and returned a continuation
@@ -79,18 +71,9 @@ returned `None`. Read a declared field back through the loader — never trust t
 prose that claims it was written. (Instance of [[doubt-own-snapshot]] applied to an
 artifact you authored yourself.)
 
-**Re-attestation after a substantive replan is OPT-IN: `dispatch --re-attest`.**
-A substantive `replan` re-arms every PASSED stage to PENDING and builds a
-`reattest_stash` entry per stage (`operative_surface_matched`, prior outcome,
-digest). Plain `dispatch` NEVER consults that stash — `cli.py::cmd_dispatch` calls
-`_try_reattest` only under `if args.re_attest`, and otherwise runs the full,
-byte-identical developer spawn. Seen 2026-10-10: a plain `dispatch` on a re-armed
-stage 2 spawned a sonnet developer ($0.57, 5 min) that re-ran the verify command and
-changed nothing. Rule: after any substantive replan, dispatch a formerly-PASSED
-stage with `dispatch --session <s> --re-attest`; it re-runs the stage's own
-verify_command/landed check in its venue and returns PASSED without a spawn when
-the stash still matches (a declined re-attest logs `reattest_declined` and falls
-through to the normal spawn).
+## Historical example
+
+On 2026-10-10 a plain dispatch of a re-armed stage ran the verification again and changed nothing. Check eligibility for re-attestation first. See `_try_reattest` in `scripts/agentctl/cli_dispatch.py` for the conditions and fallback.
 
 ## See also
 

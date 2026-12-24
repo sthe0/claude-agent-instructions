@@ -1,6 +1,7 @@
 ---
 name: 2026-12-10-ssh-vm-auth-resilience-skotty-703-honest-end-state
-description: Removing the dev-VM's silent dependency on the Mac-forwarded ssh-agent: YAV_TOKEN default export, github on-disk key, an exactly-once outage monitor, and the honest record that oauth has no VM-side carrier left (file fallback removed by SKOTTY-703; manual Staff upload disabled; Skotty-only).
+guidance: "Inventory which authentication paths still depend on a forwarded agent. Test each independently and report any remaining dependency."
+description: "Removing the dev-VM's silent dependency on the Mac-forwarded ssh-agent: YAV_TOKEN default export, github on-disk key, an exactly-once outage monitor, and the honest record that oauth has no VM-side carrier left (file fallback removed by SKOTTY-703; manual Staff upload disabled; Skotty-only)."
 type: reference
 schema: difficulty/v1
 generality: 0
@@ -9,6 +10,7 @@ resolution_confirmed_by_user: "user, resolution ask 2026-12-10, quality 4/5"
 refs: [ssh-stale-forwarded-agent-sock-hang, yav-without-ssh-agent, swebench-ssh-oauth-keyring, 2026-07-01-ssh-agent-forward-mosh-orphan-loop-flapping]
 plan_file: /home/the0/.claude-agent/plans/ssh-vm-auth-resilience.toml
 created: 2026-12-10
+last_modified: 2026-12-24
 last_verified: 2026-12-10
 ---
 

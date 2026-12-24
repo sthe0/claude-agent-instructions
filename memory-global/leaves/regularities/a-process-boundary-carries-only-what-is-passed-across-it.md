@@ -1,11 +1,13 @@
 ---
 name: a-process-boundary-carries-only-what-is-passed-across-it
+guidance: "A new process can miss the parent's context, stage files, prior worktree or permissions. Verify the actual handoff."
 description: A spawned process starts with nothing the parent holds implicitly — execution state, the files its stage names, the prior stage's worktree, the target's permissions — except what the spawn passes explicitly.
 type: reference
 schema: regularity/v1
 generality: 2
 induced_from: [2026-06-25-state-gate-needs-acting-session-at-executing-via-toml, 2026-07-02-spawn-sandbox-excludes-declared-stage-material, 2026-07-21-agentctl-dispatch-no-worktree-continuity-dependent-stages, 2026-07-28-spawn-repro-must-not-touch-live-data, 2026-09-23-dispatch-missing-target-project-permissions-forwarding]
 created: 2026-10-27
+last_modified: 2026-12-24
 last_verified: 2026-10-27
 ---
 # A spawned process starts with nothing the parent holds implicitly

@@ -1,6 +1,7 @@
 ---
 name: plan-control-criterion-hygiene
-description: Seventeen plan-authoring norms for a stage's control criterion — declare the venue a check observes instead of hard-coding a `cd` into the verify_command; never let a criterion assert an unverified fact about current behaviour; take a criterion's number from an explicitly bounded invocation; never let a procedure step rewrite the criterion it is measured by; name the lifecycle state the criterion describes, because verify-final re-runs a criterion authored pre-merge in the post-merge world (both whole-plan merge/rollout and stage-to-stage cleanup transitions); sweep exact-shape criteria after ANY revision round, formal replan or ad-hoc; dry-run the verify_command's own script text against live repo state before submit_plan, because a broken check script is a distinct failure class from a false factual claim; make a multi-conjunct `&&`-chained verify_command localize its own failure, because an aggregate exit code turns even a genuinely transient flake into a full manual re-derivation before diagnosis can even start; bind a hand-copied mirror of a live-computed value to an import-and-compare test, not a frozen literal, because a merge race with unrelated trunk work can drift the mirror while the merge itself stays textually clean; never freeze an exact identifier (a test/function node id) for an artifact that does not exist yet at authoring time — reconcile it against what the implementing stage actually names, before verify-final runs it for real; never bind a criterion to whole-file identity of a file the stage does not exclusively own — scope the check to the one artifact the stage is actually responsible for, because verify-final re-runs the check after other legitimate, unrelated activity has touched the shared file; never bind a criterion to "the single most recent commit" (`git log -1`) touching a path — check the artifact's own current tracked/clean state directly, because a later, unrelated, legitimate commit (e.g. a DIAGNOSING-cycle repair for a different stage) becomes the new tip and silently falsifies a positional proxy that was never about the artifact at all; `stat` every literal file path a criterion names (grep target, output_artifact, material_ref) against the live repo tree before submit_plan — review checks the plan's internal logic but treats a quoted path as a given fact rather than a claim, so a flat-file/package layout the plan never matched (or a rename between authoring and execution) survives every review round untouched; never anchor a criterion's freshness/identity proof to mutable local scratch state (a local docker tag, a temp file, a local build cache) when a durable evidence record of the original run already exists — ordinary later, unrelated work on the same machine or in the same session can silently overwrite the scratch resource without ever touching the delivered artifact; never author a criterion as a bare match on a GENERIC diagnostic string (`Traceback`, `WARNING`, `error`) without first enumerating that string's benign, by-design producers inside the specific subject under test — grep the subject's own source for the emitter and either anchor/attribute around it or pick a different observable, because a program that logs a caught exception on purpose makes "never prints a traceback" a property it never had; never bind a reader-facing, dialogue-language deliverable's criterion to a raw internal-code/identifier literal (an English snake_case field value) when the same stage's own tech-writer pass is required to keep such codes out of the body — check the plain-language substance the identifier represents instead, because a correctly-polished draft can never satisfy a check demanding the literal code it was written to remove; and never freeze a literal file-scope allow-list at authoring time without a categorical exemption for the plan's own future memory-only commits, because every DIAGNOSING cycle the plan itself runs is designed to land a gate-exempt memory commit under the same `Task:` trailer, and a static enumeration has no way to have included a path that didn't exist when the plan was written.
+description: "Write a verifiable stage control criterion for a plan. Check the venue, lifecycle, evidence and failure signal before freezing the command."
+review_sources: [scripts/agentctl/plan.py, scripts/agentctl/cli_results.py, scripts/agentctl/cli_final.py]
 type: feedback
 schema: principle/v1
 converted_from: leaf/v1
@@ -8,6 +9,7 @@ grounded_in: [regularity:a-success-condition-edited-by-the-party-it-judges-gets-
 grounding_judged: 7e886cb78b368e6962a77ed044963310dd475db17ffb460f02b8625f5cf02a60
 grounding_override: The leaf bundles several clauses resting on different regularities; across two judge rounds the judge alternately names a missing ground and then an irrelevant one among the added grounds, so no single grounded_in satisfies both; the repair is a per-clause split of the leaf, a content change outside this in-place conversion.
 created: 2026-08-31
+last_modified: 2026-12-24
 last_verified: 2026-10-03
 ---
 
@@ -15,41 +17,20 @@ last_verified: 2026-10-03
 
 ## Difficulty
 
-To achieve a stage check that can actually go red for the right reason and
-green for the right reason, the criterion has to survive the interval between
-plan authoring and stage execution — and the executor has to be able to run it
-without repairing it. Nine distinct authoring habits break that, and all nine
-were observed live: three of them inside the very plan whose fourth stage
-first recorded this leaf, the sixth inside that same plan's own resolution —
-a stale exact-shape criterion caught only at `verify-final`, after two
-further, fully legitimate review rounds had already moved the ground it stood
-on — the seventh recurring three separate times inside one unrelated
-eight-stage plan (stages 3, 5 and 7), each occurrence costing its own full
-difficulty cycle before the pattern was named — the eighth surfacing only
-after three post-approval replans on one plan's own fourth stage were traced
-back to a single common thread, the third of which closed with no
-reproducible factual cause at all — and the fifth and ninth recurring
-together inside one further eight-stage plan's own `verify-final`, the fifth
-as a second, stage-boundary instance and the ninth as a genuinely new failure
-class (the delivered code, not the criterion, going stale). A tenth,
-norm-17's own, surfaced separately: a literal file-scope allow-list tripping
-on the plan's own legitimate, gate-exempt memory commit.
+The check may run after a replan, merge or cleanup. What evidence survives if the original checkout disappears? A stale path, changing baseline or overly broad error pattern can reject correct work or pass over an unchanged artifact. Keep the success condition independent of the executor it judges.
 
-The engine makes the cost concrete. `record-result` *runs* the stage's
-`verify_command` itself and its exit code overrides the caller's `--status`, so
-a defective check writes a fully-delivered stage FAILED and routes the session
-into `DIAGNOSING`. And a plan may not be edited at `EXECUTING`
-(`hook-state-gate.py`: "a plan is the result-image of active planning"), so the
-executor cannot fix the criterion from where the failure is discovered. The
-repair costs a full `declare → investigate → critique → normalize → replan`
-cycle plus a fresh thinker review bound to the moved plan digest — and if the
-review-round budget is already spent, a user override on top. That price is
-paid for an authoring slip, every time.
+## Current guidance
 
-The fourth norm is the one that makes the others enforceable rather than merely
-advisable: without it, an executor who notices a broken criterion "fixes" it in
-flight, and the plan silently stops being the thing the work was measured
-against.
+Use the numbered sections below to inspect the failure mode at the relevant point in the plan.
+
+| When | What to check | Sections |
+|---|---|---|
+| Choosing evidence | Establish the starting state, scope and lifecycle. Keep the criterion independent of the work it judges. | 2, 3, 4, 5 |
+| Writing a command | Declare the venue, validate the script and its paths, and make each failure observable. | 1, 7, 8, 13 |
+| Reviewing a revision | Recheck exact expectations, shared inputs, generated identifiers and the boundaries of permitted edits. | 6, 9, 10, 11, 12, 17 |
+| Interpreting evidence | Check durable identity, alternative causes of diagnostics and the actual reader-facing meaning. | 14, 15, 16 |
+
+If final verification might run a command again, check that its inputs will still exist. See [examples by failure mode](experience/2026-10-12-stage-control-venue-lifetime.md). If the approved criterion itself is defective, follow the engine's current diagnosis and replan procedure.
 
 ## Principle
 
@@ -77,17 +58,7 @@ stage control criteria that survive the interval between plan authoring and stag
 
 ### 1. Declare the venue a check observes; never hard-code a `cd`
 
-A stage check that must observe the **delivery worktree** declares
-`verify_venue = "delivery"`. One that must observe the **landed trunk**
-declares `verify_venue_at_final = "repo_root"`, or is written as a typed
-`kind = "landed"` check. Never prefix the `verify_command` with
-`cd <absolute worktree path>`.
-
-A hard-coded path is an address, not a declaration: the engine cannot know what
-the check meant to observe, so it cannot re-point it when the venue moves or
-adapt when `verify-final` re-runs every stage check after landing — and
-`land-branch.py`'s cleanup removes the worktree the path names, at which point
-`cli.py`'s `cd <repo_root> && <cmd>` short-circuits to a false FAILED.
+Use `verify_venue` for the stage and, where the final location differs, `verify_venue_at_final`. A check of work in progress can use `"delivery"`. When the final check must examine an integrated artifact, `"repo_root"` works only if that checkout actually contains it. To prove that the target contains a delivered revision, consider a typed `kind = "landed"` check. A hard-coded directory inside a command can defeat venue selection and disappear during cleanup.
 
 **Provenance, and the false defect this norm replaces.** This was originally
 filed as a Core *ordering* defect between `land` and `verify-final`. It is not
@@ -165,25 +136,12 @@ condition does not have.
 
 ### 5. A criterion names the lifecycle state it describes
 
-A change passes through states: unbuilt, built in a delivery worktree, standing
-as an open review, merged into trunk, rolled out. A criterion is only ever true
-of **one** of them. Name which one — and prefer the state that is **terminal**
-for the stage, because that is the state the criterion will be re-executed in.
+Identify which states satisfy the agreed result. An open review can be the intended deliverable for a PR-only order. If the order includes integration, that review may already be closed at final verification.
 
-`verify-final` re-runs every measurable stage's `verify_command` **after** the
-change has landed. So a criterion phrased over the pre-merge world is not merely
-at risk of going stale — it is *guaranteed* to be re-run in the post-merge world,
-where "an open review request exists" is false precisely *because* the stage
-succeeded. Norm 1 governs **where** a check looks; this norm governs **which
-lifecycle state** it is allowed to describe. They fail together often: a check
-pointed at a delivery worktree usually also asserts something only true before
-the branch landed.
-
-Two authoring habits follow:
+At `verify-final` the engine skips skipped stages, checks typed landing evidence separately and evaluates eligible commands in the final venue. Valid cached evidence may avoid a rerun. Design checks to remain meaningful if they do run again. Section 1 covers where they run.
 
 - **Anchor a past-state clause to something immutable.** A merged revision (or a
-  revision pair spanning the change), a run id, an artifact digest — each stays
-  true forever. "The review request is open", "the branch is ahead of trunk",
+  revision pair spanning the change), a run id, an artifact digest — check that the corresponding record is still available. "The review request is open", "the branch is ahead of trunk",
   "the worktree contains N commits" do not. When a stage's real content *is* a
   transient state — a review had to happen, a run had to be launched — assert the
   durable trace it leaves, not the state itself.
@@ -323,14 +281,14 @@ exactly the defect rate any other unrun code does.
 
 A frozen `verify_command` is authored once, at plan time, against a mental
 model of the repo — then not touched again until `record-result` actually
-executes it, potentially stages and days later. Nothing about `submit_plan` or
+executes it, potentially stages and days later. Nothing about `submit-plan` or
 `approve` runs the script, so a scripting defect frozen at authoring time
 survives every review round untouched and is discovered only when the engine
 runs it for real, at the exact moment a genuinely-completed stage is waiting
 to be recorded.
 
 The fix is mechanical and cheap relative to the cycle it prevents: before
-`submit_plan`, extract each stage's `verify_command` and, at minimum,
+`submit-plan`, extract each stage's `verify_command` and, at minimum,
 syntax-check it (`bash -n` for a shell script) against the real target
 worktree or repo checkout; where it calls into project code, confirm each
 referenced function or module actually exists and that its call signature
@@ -452,7 +410,7 @@ are often authored ahead of the stage that implements them, and an author who
 wants the check to be a precise, node-id-level proof of a requirement has to
 guess what the implementing stage will call the thing — a test function, a
 symbol, a generated file name. Nothing forces that guess to be reconciled
-against what actually gets built; `submit_plan`/`approve` don't run the
+against what actually gets built; `submit-plan`/`approve` don't run the
 implementing stage, so the guess passes every review round untouched, exactly
 as norm 7 describes for a broken script — except here the check script is
 *syntactically* fine (it is valid `pytest <node-id>` shell), so a norm-7 dry
@@ -563,13 +521,13 @@ exactly the failure the check exists to catch.
 > delivered. The repair replaced the `git log -1` check with a direct
 > tracked/clean-state check against the artifacts themselves.
 
-### 13. A criterion's file-path literals are never re-diffed against the live repo tree — `stat` them, not just the script around them
+### 13. Check path literals against the live tree before submitting the plan
 
 Norm 7 dry-runs a `verify_command`'s **script mechanics** (syntax, a called function's real signature). This is the same authoring gap applied to the **path literals** the script's mechanics operate on — a distinct failure class, because a grep/path check can be syntactically perfect and still name a target that never existed in the shape the plan assumes.
 
-A stage's `verify_command`, `output_artifacts`, and `material_refs` routinely freeze a file path at authoring time from a mental model of the repo layout (a flat module, a single file) — a model that review checks for internal *consistency* (does the plan's own story hang together) but never diffs against the live tree, because nothing in `submit_plan`/`approve`/a thinker review actually runs `stat`/`ls` on the literal. A layout the plan never matched at all (the file was already a package, not a flat module, at the moment the plan was authored) survives identically to a layout that drifts mid-execution (norm 6's class) — both are invisible to every review round for the same reason: a quoted path reads as a fact, not as a claim requiring its own check.
+A stage's `verify_command`, `output_artifacts`, and `material_refs` routinely freeze a file path at authoring time from a mental model of the repo layout (a flat module, a single file) — a model that review checks for internal *consistency* (does the plan's own story hang together) but never diffs against the live tree, because nothing in `submit-plan`/`approve`/a thinker review actually runs `stat`/`ls` on the literal. A layout the plan never matched at all (the file was already a package, not a flat module, at the moment the plan was authored) survives identically to a layout that drifts mid-execution (norm 6's class) — both are invisible to every review round for the same reason: a quoted path reads as a fact, not as a claim requiring its own check.
 
-The fix is mechanical and cheap, the same shape as norm 7's dry run: before `submit_plan`, `stat`/`ls` every literal path a control criterion names against the actual worktree, not just against the plan's own prose.
+The fix is mechanical and cheap, the same shape as norm 7's dry run: before `submit-plan`, `stat`/`ls` every literal path a control criterion names against the actual worktree, not just against the plan's own prose.
 
 > **Observed.** A monitoring-config plan's Stage 1 `verify_command`, `output_artifacts`, and Stage 2's post-merge `final_check` all grepped two configuration modules as flat files, through 5+ review rounds (including two whole-plan passes). The spawned developer, mid-dispatch, reported both paths were actually packages (`<module>/__init__.py`, not `<module>.py`) — confirmed independently via a direct filesystem check on the delivery worktree before accepting the report. No review round had run `ls` on either path; each treated the literal as given. Cost: a full `declare → investigate → critique → normalize → replan` cycle to repair path literals that a single `stat` at authoring time would have caught for free.
 

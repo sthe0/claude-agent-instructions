@@ -1,12 +1,14 @@
 ---
 name: 2026-07-16-onboarding-drift-after-crosscutting-refactor-needs-mechanical-guard
-description: A cross-cutting refactor (isolated-root migration: bare `claude` = personal install, `claude-agent`/`claude-task` = system) updated the top-of-README switch + doctor.sh but left § Getting started's fenced launch command teaching the stale bare-`claude` first-task launch. A universally-quantified done criterion ('all onboarding surfaces teach the system entry') was verified only on the surfaces the author touched, and no verify-* guard mechanized it — so it silently regressed and confused a new user at install (the most trivial, most important part: the first task). Fixing the prose is necessary but insufficient; the durable remedy is a mechanical guard wired into the pre-commit gate.
+guidance: "Exercise installation and the documented first command from a clean environment after changing entry points, roots or paths."
+description: "A cross-cutting refactor (isolated-root migration: bare `claude` = personal install, `claude-agent`/`claude-task` = system) updated the top-of-README switch + doctor.sh but left § Getting started's fenced launch command teaching the stale bare-`claude` first-task launch. A universally-quantified done criterion ('all onboarding surfaces teach the system entry') was verified only on the surfaces the author touched, and no verify-* guard mechanized it — so it silently regressed and confused a new user at install (the most trivial, most important part: the first task). Fixing the prose is necessary but insufficient; the durable remedy is a mechanical guard wired into the pre-commit gate."
 type: reference
 schema: difficulty/v1
 generality: 0
 resolution_confirmed_by_user: "fedor.solovyev@gmail.com"
 refs: [https://github.com/sthe0/claude-agent-instructions/commit/378b7d1]
 created: 2026-07-16
+last_modified: 2026-12-24
 last_verified: 2026-07-16
 generalized_into: [a-recorded-remedy-is-absent-at-the-act-it-governs, a-fix-at-the-failing-site-leaves-siblings-of-the-same-form]
 ---

@@ -1,5 +1,6 @@
 ---
 name: compose-query-cheaper-than-full-reissue
+guidance: "Check whether COMPOSE reads saved state or reruns work. Measure the relevant path before estimating its cost."
 description: A plan's own cost estimate for "re-issue COMPOSE in full" can conflate a cheap read-only state query with an expensive full re-walk/re-spawn — verify the actual cost mechanism in code before accepting the plan's stated assumption.
 type: reference
 schema: principle/v1
@@ -8,6 +9,7 @@ grounded_in: [regularity:a-remedy-named-in-prose-can-denote-a-cheap-query-or-an-
 grounding_judged: 53ab693aaacc263963373fce033b77501fe32e97522a0b16df1791287e183345
 grounding_override: The leaf bundles several clauses resting on different regularities; across two judge rounds the judge alternately names a missing ground and then an irrelevant one among the added grounds, so no single grounded_in satisfies both; the repair is a per-clause split of the leaf, a content change outside this in-place conversion.
 created: 2026-10-02
+last_modified: 2026-12-24
 last_verified: 2026-10-02
 ---
 

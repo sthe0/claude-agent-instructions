@@ -1,14 +1,14 @@
 ---
 name: plan-cost-tier-empirical-stage-underestimate
-description: A plan's per-stage cost_tier (small/medium/large, driving the wall-clock estimate the effort-divergence trigger compares against) undercounts a stage whose material bundles several independently-costly units of work — an empirical measurement campaign, or a multi-file engine-rewrite spanning several independently-verifiable slices plus a from-scratch cross-cutting test suite. The empirical case is fixed by bumping the tier to "large"; the multi-slice engine-rewrite case is NOT fixed by any tier bump — it must be decomposed into separate stages at authoring time.
+description: "Account for repeated measurements, live checks and reviews in stage estimates. Split independent deliverables when one tier hides the real cost."
 type: feedback
 schema: principle/v1
 converted_from: leaf/v1
 grounded_in: [regularity:a-stage-bundling-several-independent-units-of-work-costs-more-than-any-single-cost-tier-prices, regularity:effort-divergence-trigger, regularity:agentctl-acceptance-judge-gate]
-grounding_judged: dd9002e4c8cbda8c8f327bd84170743b887ce41999eaa1694d344cf0dedb7887
-grounding_override: The judge cannot verify the given regularities effort-divergence-trigger and agentctl-acceptance-judge-gate, which are system facts read from code; the rule rests on them, so they stay as grounds.
 created: 2026-08-25
-last_verified: 2026-11-12
+last_modified: 2026-12-24
+last_verified: 2026-12-24
+grounding_judged: a1f61519aba13c3ea080eabcce96513d75f694b5d6f1359c07ab9dd4176349a1
 ---
 
 # Plan cost_tier underestimates a multi-slice stage
@@ -31,7 +31,7 @@ the first time.
 
 ## Principle
 
-To achieve an effort-divergence trigger that fires only on a genuinely wrong norm, price each stage by what it actually costs in active wall-clock: tier a stage large (not medium) when its material work is a multi-variant or multi-repeat measurement campaign against a real harness, an acceptance_review stage carrying a judge-verdict gate that can bounce, or a stage expected to accumulate its own plan_review rounds; and decompose a stage that spans two or more files or subsystems with three or more independently verifiable slices (or pairs such a rewrite with a from-scratch test suite of a double-digit number of scenarios) into separate stages along the slice boundaries, chained by depends_on, instead of pricing it by tier.
+For stages measured against their declared budgets, include the active time of repeated runs and the possibility of a second observation and review when acceptance is judged. Check the tier against the planned number of controls. Split independent deliverables when their combined verification work exceeds a single stage budget. This keeps the estimate meaningful for diagnosing genuine overruns.
 
 ## Goal class
 
@@ -43,7 +43,13 @@ plan cost estimates that match the stage's actual active wall-clock
 - [[effort-divergence-trigger]]
 - [[agentctl-acceptance-judge-gate]]
 
-## Guidance
+## Current guidance
+
+Estimate the actual control runs in the intended environment. Compare projected active time and spend with the current stage budget. Use the live ledger to distinguish planning from an active stage. The November example below predates per-segment accounting.
+
+The current `cost_tier_floor_advisories` in `scripts/agentctl/plan.py` suggests `large` for `acceptance_review` and at least `medium` for a declared negative control or recognized test runner when a tier is declared. This advisory does not impose a spending cap. The examples below illustrate sizing choices in their own plans.
+
+## Historical examples and sizing heuristics
 
 At plan-authoring time (`planner`, or the root when refining a plan
 in-thread), tier a stage `"large"` — not `"medium"` — when its material work
@@ -114,7 +120,7 @@ bundle as if a bigger label could cover it just defers the discovery of the
 mismatch to a live dispatch's `INCOMPLETE:` return instead of catching it on
 paper.
 
-## Third observed case: a live-run stage priced small, its window also absorbing planning of an abandoned variant
+## Historical case from November 2026
 
 Observed 2026-11-12 (a ticket porting a retrieval prototype into a worker,
 plan r25, stage 51 "one-session live run of PR 2 at its restacked head"): the stage was tiered `"small"` (10
@@ -136,19 +142,11 @@ acceptance-judge pass, plus judge scripts that each run for more than
    effort window is per stage, so the whole planning loop was billed to a
    `"small"` execution stage.
 
-**Guidance (adds to the above):** a live-run stage gets `"large"` even
-when the run itself is one session — price the verification around it,
-not the run. When an executing stage turns into re-planning (drafting and
-reviewing alternative plan versions), ask the user to choose the variant
-**before** drafting (one `AskUserQuestion` would have avoided r26–r28
-here), or move the stage to diagnosing, so the planning loop is not
-silently billed to the stage's tier.
+The recorded lesson was to include surrounding verification and clarify any material choice before investing in alternatives. For a current plan, inspect actual segment attribution first and use the sizing criteria above.
 
 ## See also
 
 - [Cost-tier floor advisory](../../scripts/agentctl/README.md#cost-tier-floor-advisory) — `submit-plan` now names a stage whose `cost_tier` is below the floor its typed fields set; advisory only.
-- [[effort-divergence-trigger]] — the mechanism this heuristic keeps from
-  firing on a stage that was never mispriced; § "the estimate is declared by
-  the same actor it constrains" names this exact blind spot.
+- [[effort-divergence-trigger]] for the active segment, retier records, thresholds and ownership of decisions.
 - [[policy-effectiveness-tracking]] — where estimate-vs-actual is supposed to
   be recalibrated across sessions, this leaf's actual feedback loop.

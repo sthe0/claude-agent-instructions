@@ -359,7 +359,7 @@ def check_tracker(turn: Turn) -> list[str]:
         return []
     lines = [
         f"[tracker-reminder] User prompt references a tracker — ticket key(s): {', '.join(keys)}. "
-        f"Invoke the `tracker-management` skill (layered on top of normal coordination)."
+        "Use `tracker-management` within scope. A ticket reference does not authorize publication."
     ]
     for key, current, matches in mount_mismatches(keys, turn.cwd):
         lines.append(
@@ -383,9 +383,9 @@ def check_ticket_plan_sync(turn: Turn) -> list[str]:
         f"({plan_path}). Before proceeding, run `python3 scripts/"
         "verify-ticket-plan-sync.py --plan "
         f"{plan_path} --comment-file <last-plan-comment>` against the ticket's "
-        "last-posted plan comment. On DRIFT or NO-PLAN, re-post the plan "
-        "(with a fresh --emit-marker marker) before continuing — a mismatch "
-        "here is a plan actualization, not silent divergence."
+        "last-posted plan comment if tracker access is in scope. On DRIFT or NO-PLAN, "
+        "check the intended plan and authorization. Only an authorized update may "
+        "re-post the plan with a fresh --emit-marker marker."
     ]
 
 
@@ -399,8 +399,7 @@ TRACKER_MANDATORY_PHASES = ("plan", "result", "status")
 
 
 def unpublished_phases(bag: dict | None) -> list[str]:
-    """Mandatory tracker phases not yet recorded as published. [] when the tracker
-    plugin is inactive or every mandatory phase is recorded."""
+    """Reporting phases without either a publication record or a documented skip."""
     if bag is None:
         return []
     published = bag.get("published_phases") or {}
@@ -415,18 +414,18 @@ def check_tracker_publish(turn: Turn) -> list[str]:
     if turn.at_resolution_gate:
         return [
             "[tracker-publish-reminder] The session is at the resolution gate and "
-            f"the tracker plugin still has unpublished mandatory phase(s): {phases}. "
-            "`agentctl resolve` will be BLOCKED until each is posted to the ticket "
-            "and recorded with `agentctl plugin-record --plugin tracker --phase <p>`. "
-            "Publish the comment(s) first, then record, then resolve."
+            f"the tracker plugin still needs a record for {phases}. "
+            "`agentctl resolve` will be BLOCKED until these phases are addressed. "
+            "Record actual authorized posts via `agentctl plugin-record --plugin tracker --phase <p>`. "
+            "For an out-of-scope phase add `--skipped --note <why>` without posting. "
+            "Use `--skip-solved-marker` at resolution unless labeling the ticket is authorized."
         ]
     return [
         "[tracker-publish-reminder] The tracker plugin is active with "
-        f"unpublished mandatory phase(s): {phases}. Post the corresponding "
-        "ticket comment at its phase boundary (plan before approval, result and "
-        "the status transition at close) and record it via `agentctl "
-        "plugin-record --plugin tracker --phase <p>` — the resolution gate "
-        "enforces this before the task closes."
+        f"phase(s) still to record: {phases}. Only publish within the authorized "
+        "reporting scope. Record actual publications via `agentctl "
+        "plugin-record --plugin tracker --phase <p>`. For out-of-scope phases "
+        "record a skip with `--skipped --note <why>`."
     ]
 
 

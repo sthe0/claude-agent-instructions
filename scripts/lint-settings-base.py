@@ -1,11 +1,11 @@
 #!/usr/bin/env python3
 """Guardrail for the versioned settings base (settings/base.json).
 
-The base is merged into every machine's ~/.claude/settings.json by
-apply-settings.sh, so a `git pull` can change what the agent runs without a
-prompt. To keep that safe, every `permissions.allow` entry in the base MUST be
-side-effect-free (read-only). This check fails on anything that could mutate
-state, so a write/exec permission can never ride into the base unnoticed.
+apply-settings.sh merges the base into the selected profile's settings.json
+unless CLAUDE_SETTINGS selects another file. Every shared `permissions.allow`
+entry must be side-effect-free. This lint checks accepted
+names and command patterns. It cannot prove how a particular implementation
+will handle its arguments or where the data will go.
 
 Allowed entry classes:
 - Read(...) / WebSearch / WebFetch(domain:...)

@@ -1,12 +1,14 @@
 ---
 name: committed-files-earn-their-place
-description: A file earns a place in the product repository by being useful to OTHER developers (not by having an in-repo caller), and then must document why it exists and when/how to use it; useful-only-to-us-later goes to the personal junk tree; a one-shot self-check of a single delivery stays uncommitted in the task's evidence dir
+description: "Keep reusable project artifacts in the repository. Keep one-off diagnostics out of the committed change."
+review_sources: [skills/specializations/planner/policy.md]
 type: feedback
 schema: principle/v1
 converted_from: leaf/v1
 grounded_in: [regularity:what-a-change-does-not-carry-ends-with-its-authors-context, regularity:a-recorded-remedy-is-absent-at-the-act-it-governs, regularity:having-an-in-repo-caller-varies-independently-of-usefulness-to-other-developers, regularity:a-diff-that-outgrows-its-task-costs-reviewer-attention-by-the-whole-diff]
 grounding_judged: a493ac0d9504ac55c108a2be87438be311c03b85b7b0441210865cf84a678d54
 created: 2026-07-13
+last_modified: 2026-12-24
 last_verified: 2026-10-06
 ---
 
@@ -41,15 +43,15 @@ deciding where task-produced files live
 
 **Reviewer (code-reviewer).** A newly committed file — script or data — that is a one-shot self-verification/run artifact (belongs in evidence) or useful only to the author (belongs in `junk/`) is a **should-fix**; a committed file whose *why / when / how* a reader cannot determine is also a **should-fix** — ask for the doc or the move rather than approving. Treat an unusually large diff (many MB), a `.log` extension, or a filename carrying a run id/date as a prompt to re-check this test explicitly, not just a slow pageload to scroll past.
 
-**Second occurrence, 2026-10-06 — this leaf alone did not hold.** Trigger 2 above landed after this leaf already existed: both the author-side test and the reviewer should-fix depend on someone applying them at the moment of commit or review, and a long-unreviewed PR removes the reviewer check entirely. Per [[recurring-normalize-factor-is-architecture-signal]], a second occurrence of the same factor means the prior re-norming was cosmetic, not structural — the durable fix moves part of this test to **plan-authoring time**, where it is decidable from the plan alone before any file exists: see `~/.claude-agent/skills/specializations/planner/policy.md` § Output-artifact placement review.
+**Second occurrence, 2026-10-06 — this leaf alone did not hold.** Trigger 2 above landed after this leaf already existed: both the author-side test and the reviewer should-fix depend on someone applying them at the moment of commit or review, and a long-unreviewed PR removes the reviewer check entirely. Per [[recurring-normalize-factor-is-architecture-signal]], a second occurrence of the same factor means the prior re-norming was cosmetic, not structural — the durable fix moves part of this test to **plan-authoring time**, where it is decidable from the plan alone before any file exists: see `~/.claude-agent/skills/planner/policy.md` § Output-artifact placement review.
 
 Extends [[tests-accompany-code]] (a test is one such accompanying artifact) and the developer rule "one-off experiments stay local, not committed duplicates".
 
 ## See also
 
-- `~/.claude-agent/skills/specializations/developer/SKILL.md` § While developing (author side)
-- `~/.claude-agent/skills/specializations/code-reviewer/SKILL.md` § What you review (reviewer side)
-- `~/.claude-agent/skills/specializations/planner/policy.md` § Output-artifact placement review (plan-authoring-time check, added after the second occurrence)
+- `~/.claude-agent/skills/developer/SKILL.md` § While developing (author side)
+- `~/.claude-agent/skills/code-reviewer/SKILL.md` § What you review (reviewer side)
+- `~/.claude-agent/skills/planner/policy.md` § Output-artifact placement review (plan-authoring-time check, added after the second occurrence)
 - [[tests-accompany-code]] — the same accompany-your-commit discipline on the test axis
 - [[docs-accompany-architectural-change]] — the documentation-projection invariant at the architecture scale
 - [[recurring-normalize-factor-is-architecture-signal]] — why a second occurrence of the same factor requires a structural fix, not another prose patch

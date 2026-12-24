@@ -1,5 +1,6 @@
 ---
 name: a-two-valued-judge-absorbs-could-not-look
+guidance: "A binary verdict can hide missing evidence. Distinguish inability to observe from a measured pass or failure."
 description: A judge that can only answer pass or fail still meets cases where it could not observe; those cases do not disappear but are silently reported as one of the two answers, so an unrun check reads as passed or a lost signal reads as failed.
 type: reference
 schema: regularity/v1
@@ -7,6 +8,7 @@ generality: 3
 domain: development
 induced_from: [2026-08-18-fail-open-gate-exit-zero-and-underfetched-listing, 2026-07-21-agentctl-acceptance-judge-stale-verdict-nested-claude-unavailable, 2026-07-01-monitor-self-defeats-verify-its-own-run, 2026-07-04-spawn-budget-death-forensics-before-respawn, 2026-07-04-topological-gate-when-signal-unobservable, 2026-07-01-imagined-permission-vs-deterministic-scoped-wrapper, 2026-10-12-stage-control-liveness-nondeterminism]
 created: 2026-10-27
+last_modified: 2026-12-24
 last_verified: 2026-10-27
 ---
 # A judge that can only answer pass or fail still meets cases where it could not observe

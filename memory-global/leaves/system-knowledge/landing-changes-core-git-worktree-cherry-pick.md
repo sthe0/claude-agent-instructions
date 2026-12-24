@@ -1,5 +1,6 @@
 ---
 name: landing-changes-core-git-worktree-cherry-pick
+guidance: "To deliver one authorized change from a mixed branch, isolate the intended commits. Verify the destination and approvals before integrating."
 description: "Difficulty — working recipe to land ONE commit onto Core git main from a WIP feature branch, without dragging that WIP or rewriting history: an isolated worktree cherry-pick. A missing gh / non-fast-forward / protected trunk is a routing problem, not a permission wall — probe authority before escalating, and name which of three blocker classes actually applies before saying \"can't\"."
 type: reference
 schema: principle/v1
@@ -8,6 +9,7 @@ grounded_in: [regularity:a-worktree-from-origin-main-with-one-cherry-pick-carrie
 grounding_judged: 42e26d37ec8ad0c263eb4470178a07493d6c6b77b6607068c0358bb83007a811
 grounding_override: The leaf bundles several clauses resting on different regularities; across two judge rounds the judge alternately names a missing ground and then an irrelevant one among the added grounds, so no single grounded_in satisfies both; the repair is a per-clause split of the leaf, a content change outside this in-place conversion.
 created: 2026-07-01
+last_modified: 2026-12-24
 last_verified: 2026-07-04
 ---
 

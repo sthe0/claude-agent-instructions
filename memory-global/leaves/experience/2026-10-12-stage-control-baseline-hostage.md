@@ -1,11 +1,13 @@
 ---
 name: 2026-10-12-stage-control-baseline-hostage
-description: Whole-suite, whole-tree and registry-wide assertions that go red on a change-independent failure, an unrelated commit or untracked parallel work, so a correct delivery cannot pass and the control is blamed on the wrong owner — and the mask-side mirror: a per-test masked gate narrower than its own result image's suite-green claim, which passes same-package collateral damage unnoticed.
+guidance: "Choose a check that distinguishes the change from an existing failure. Preserve required suite evidence and compare failures to the same baseline."
+description: "Whole-suite, whole-tree and registry-wide assertions that go red on a change-independent failure, an unrelated commit or untracked parallel work, so a correct delivery cannot pass and the control is blamed on the wrong owner — and the mask-side mirror: a per-test masked gate narrower than its own result image's suite-green claim, which passes same-package collateral damage unnoticed."
 type: reference
 schema: difficulty/v1
 generality: 0
 resolution_confirmed_by_user: "fedor (AskUserQuestion: 'Да — решено')"
 created: 2026-10-12
+last_modified: 2026-12-24
 last_verified: 2026-12-09
 generalized_into: [a-shared-resource-moves-under-others-action]
 ---

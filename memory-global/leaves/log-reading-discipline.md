@@ -1,20 +1,22 @@
 ---
 name: log-reading-discipline
-description: Hard limit on how many lines you may dump from a single log file per tool call. Aggregate first, then surface counters and short summaries — context is the scarce resource.
+description: "Aggregate logs before sampling. Limit both bytes and lines, especially for single-line JSON, traces or long fields. Keep sensitive data out of previews."
+review_sources: [scripts/offload-large.sh]
 type: reference
 created: 2026-05-26
-last_verified: 2026-05-26
+last_modified: 2026-12-24
+last_verified: 2026-12-24
 ---
 
 # Log-reading discipline
 
-When investigating logs, traces, or any saved blob with `cat` / `head` / `tail` / `grep` / `rg` / `sed` / `awk` / `python` / `jq` or a pipeline thereof, **no single tool call may emit more than 10 lines from one log file**.
+Use counts and narrow filters before reading raw logs. Limit a preview to ten lines per file per call by default and cap the bytes shown. Omit sensitive fields before any output reaches chat.
 
-Rule is per tool call, per file. Not per session, not per turn.
+A short line count alone can still send a huge record. For a large object, project specific fields or read a bounded range from a private file.
 
 ## Why
 
-Logs are the worst context-economy material there is: high volume, low signal density, easy to dump thousands of lines that the model then has to carry through every subsequent turn. The 10-line cap forces you to aggregate first (counts, distributions, top-K, time windows) and surface only the lines that materially change the hypothesis. Adapted from an internal engineering-practices skill's investigation guide.
+A repeated stack trace can consume much of the context without identifying which requests failed or how often.
 
 ## What to do instead
 
@@ -25,15 +27,15 @@ Logs are the worst context-economy material there is: high volume, low signal de
 
 ## Carve-outs
 
-- A single line genuinely longer than 10 visual lines (e.g. a JSON event pretty-printed) counts as one line. The cap is about *log lines*, not characters.
-- Reading **source code or markdown** is not covered — the `Read` tool already has its own page mechanics.
-- If the user explicitly asks for raw log dump in their reply, comply — the rule is your default, not theirs.
+- For a single long event, count the full record in the aggregate and display only the relevant bounded fields.
+- Use the file reader's own range controls for code and documents. Check long-line behavior in the active client.
+- When the user needs raw data, agree on the relevant scope and keep disclosure within the authorized audience.
 
 ## When to expand
 
-If after three staged passes you still cannot localize the issue, that is a difficulty — invoke `overcome-difficulty` rather than dumping a larger window.
+If the sample is inconclusive, revise the hypothesis and choose the next discriminator. Keep the source command's status when filtering output.
 
 ## See also
 
-- An internal engineering-practices skill's investigation guide — upstream rule + a 20-min investigation budget that pairs well with this discipline.
+- [[large-tool-output-discipline]] for shell pipelines and byte limits.
 - `~/.claude-agent/skills/overcome-difficulty/SKILL.md` — when log search isn't converging.

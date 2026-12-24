@@ -1,16 +1,26 @@
 ---
 name: 2026-10-12-replan-gate-machinery-wedges-correction
+guidance: "Inspect review candidates and stage outcomes. If all stages are settled, next-stage can advance from PARTITIONED without manual state edits."
+review_sources: [scripts/agentctl/cli_approval.py, scripts/agentctl/state.py, scripts/agentctl/cli_questions.py]
+# The description records the original incident. Use guidance for current action.
 description: A refinement replan blocked by premise-enumeration staleness, and a criterion-narrowing replan classified substantive that strands the session at PARTITIONED with every stage passed, until an engine refinement landed.
 type: reference
 schema: difficulty/v1
 generality: 0
 resolution_confirmed_by_user: "fedor (AskUserQuestion: 'Да — решено')"
 created: 2026-10-12
-last_verified: 2026-10-12
+last_modified: 2026-12-24
+last_verified: 2026-12-24
 generalized_into: []
 ---
 
-# The replan gates that must admit a correction stall it, or strand the session, instead
+# Replan recovery
+
+## Current guidance
+
+For corrected plans, use the normal review and replan commands. At PARTITIONED with no ready stage and all stages settled (passed or legitimately skipped), `agentctl next-stage` can enter VERIFYING. Inspect unresolved dependencies otherwise. Do not patch live state even if an old example records a manual recovery.
+
+The dated cases below record earlier behavior and recovery attempts.
 
 ## Difficulty
 Once a control defect is diagnosed the repair is routed through replan. The premise gate's enumeration goes stale and blocks a refinement until the canonical plan content is synced; a replan that only narrows a done criterion is classed substantive and leaves the session at PARTITIONED with all stages passed; the coverage gate's encoding for a control-only change was not obvious. Each wedge turns a one-line repair into a recovery exercise with no reachable route.

@@ -1,5 +1,6 @@
 ---
 name: propose-skill-on-repeated-workaround
+guidance: "If a complex workaround recurs, check existing tools and skills. Propose a reusable solution when the evidence and scope support it."
 description: A second hand-rolled repeat of the same complex reusable action, with no skill/tool covering it, is itself a self-improvement trigger — independent of any user correction and independent of task resolution.
 type: feedback
 schema: principle/v1
@@ -8,6 +9,7 @@ grounded_in: [regularity:a-repeated-hand-rolled-action-is-seen-by-no-trigger-tha
 grounding_judged: 1c786f4e05b2ba37259ba7c0ca80be0f78ad864642b93e7eb2f0ba87998b7086
 grounding_override: The rule's specifics (where a promoted script lives, the shape of the offer) are procedure choices, not claims about how things are; the ground states the gap that motivates the trigger.
 created: 2026-09-02
+last_modified: 2026-12-24
 last_verified: 2026-09-02
 ---
 

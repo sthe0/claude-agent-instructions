@@ -1,5 +1,6 @@
 ---
 name: 2026-09-18-precedent-retrieval-gap-missing-system-knowledge-search-tier
+guidance: "Before redesigning a known integration, search the system-knowledge tier for the mechanism and check that its assumptions still hold."
 description: A system-knowledge leaf recorded from an earlier resolved ticket already stated the correct mechanism for a recurring integration task, but a later plan for an analogous task on the same platform re-derived a false premise contradicting that leaf, because record-experience.py search --tier only supported experience|principles — there was no retrieval path into system-knowledge/ at all. Fixed by extending the tool to a third tier (reusing the existing Difficulty-section ranking convention) and making planner/SKILL.md's Research step a mandatory precedent search, naming that a single past-task leaf is a principle at generality 0 and is retrieval-eligible on its own.
 type: reference
 schema: difficulty/v1
@@ -7,6 +8,7 @@ generality: 0
 resolution_confirmed_by_user: "user, 2026-09-17, AskUserQuestion quality 5/5"
 refs: [memory-global/leaves/leaf-schema.md, memory-global/leaves/principle-leaf-schema.md, skills/specializations/planner/SKILL.md, scripts/record-experience.py]
 created: 2026-09-18
+last_modified: 2026-12-24
 last_verified: 2026-09-18
 generalized_into: [a-recorded-remedy-is-absent-at-the-act-it-governs]
 ---

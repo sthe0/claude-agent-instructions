@@ -1,12 +1,14 @@
 ---
 name: 2026-07-01-additive-settings-merge-cannot-prune-install-time-invariant
-description: An install-time settings value whose correct state is 'deprecated key must be absent' or 'must override a stale live value' cannot be fixed by an additive merge (live-wins / add-if-absent) — the installer must ACTIVELY prune (del) + pin (base-wins); and the invariant needs a lint guard on the shared base + a pytest driving the real installer against a dirty fixture, or the next well-meaning edit silently reintroduces the drift. COROLLARY: pin is not mandatory — when a deliberate per-machine override must SURVIVE re-runs, keep local-wins and do a one-off manual bump of the sticky value instead (accepting that other already-provisioned machines won't auto-upgrade).
+guidance: "An additive settings merge cannot remove an obsolete key. Use a scoped migration, preserve unrelated values and verify a second run is safe."
+description: "An install-time settings value whose correct state is 'deprecated key must be absent' or 'must override a stale live value' cannot be fixed by an additive merge (live-wins / add-if-absent) — the installer must ACTIVELY prune (del) + pin (base-wins); and the invariant needs a lint guard on the shared base + a pytest driving the real installer against a dirty fixture, or the next well-meaning edit silently reintroduces the drift. COROLLARY: pin is not mandatory — when a deliberate per-machine override must SURVIVE re-runs, keep local-wins and do a one-off manual bump of the sticky value instead (accepting that other already-provisioned machines won't auto-upgrade)."
 type: reference
 schema: difficulty/v1
 generality: 0
 resolution_confirmed_by_user: "fedor.solovyev@gmail.com (AskUserQuestion: Да, решена)"
 refs: [scripts/apply-settings.sh, scripts/set-context-cap.sh, scripts/lint-settings-base.py, scripts/tests/test_apply_settings_autocompact.py, settings/base.json, memory-global/leaves/autocompact-threshold-policy.md]
 created: 2026-07-01
+last_modified: 2026-12-24
 last_verified: 2026-07-02
 generalized_into: [a-generated-artifact-is-overwritten-by-its-writer]
 ---

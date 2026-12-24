@@ -1,12 +1,14 @@
 ---
 name: 2026-07-01-imagined-permission-vs-deterministic-scoped-wrapper
-description: Recurring difficulty — repeatedly framing an external permission as a hard block (couldn't self-approve/merge my own PR) and handing back to the user, when the goal was achievable. The fix is two-part: (a) most 'walls' are imagined routing problems — probe with git push --dry-run / is_author() and take the native path; (b) when the block is a REAL Claude Code auto-mode classifier guard (Self-Approval / Merge Without Review), the resolution is not agent retry but deterministic scoped code that earns autonomy exactly where the guard's ground (two-party review of shared code) does not apply — a personal junk/<login>/ sandbox.
+guidance: "Check the exact operation, resource and existing grants before claiming a permission block. A denial must not be bypassed through another channel."
+description: "Recurring difficulty — repeatedly framing an external permission as a hard block (couldn't self-approve/merge my own PR) and handing back to the user, when the goal was achievable. The fix is two-part: (a) most 'walls' are imagined routing problems — probe with git push --dry-run / is_author() and take the native path; (b) when the block is a REAL Claude Code auto-mode classifier guard (Self-Approval / Merge Without Review), the resolution is not agent retry but deterministic scoped code that earns autonomy exactly where the guard's ground (two-party review of shared code) does not apply — a personal junk/<login>/ sandbox."
 type: reference
 schema: difficulty/v1
 generality: 0
 resolution_confirmed_by_user: "user (fedor.solovyev@gmail.com, 2026-07-01)"
 refs: [2026-06-26-guard-coupled-doc-relocation, landing-changes-core-git-and-arc]
 created: 2026-07-01
+last_modified: 2026-12-24
 last_verified: 2026-07-01
 generalized_into: [a-two-valued-judge-absorbs-could-not-look]
 ---

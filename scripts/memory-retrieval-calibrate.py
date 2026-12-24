@@ -9,6 +9,9 @@ docs/operations/memory-retrieval-calibration.json, which the hook's test pins to
 Sample: leave-one-out over the corpus. Each `### ` context block under `## Contexts` of an
 experience leaf is a query whose target is the leaf it belongs to, scored against the corpus
 with that block removed from the target. A pair is a hit when the target is in the top 3.
+For prefix selection also score short, manually labelled EN/RU questions. Weight the
+two samples equally so a large number of near-verbatim cases cannot hide regressions
+on task queries. Both are calibration samples, never an estimate of live recall.
 No session transcript is read (private prompt text) and no query text is written to the
 output (the repo is public): only counts and scores are recorded.
 
@@ -50,7 +53,7 @@ RECALL_TOLERANCE = 0.05  # the largest recall loss the cutoff may buy in exchang
 CALIBRATION_QUERY_TERMS = 10  # assumption: a one-sentence prompt carries about this many content words
 QUERY_TERM_SENSITIVITY = (5, 10, 25)
 PREFIX_CANDIDATES = (500, 1000, 2000, 4000, 8000)
-PREFIX_RECALL_SLACK = 0.01  # a longer prefix must buy more than this much recall to be chosen
+PREFIX_RECALL_SLACK = 0.01  # prefer a smaller prefix when the balanced scores are close
 LATENCY_RUNS = 15
 LATENCY_PROMPT = "how should the retrieval hook rank candidate leaves for this prompt"
 
@@ -72,12 +75,67 @@ NEGATIVE_PROMPTS = (
     "in a bottle during a storm and decides to sail across the ocean to deliver it",
     "draw up a weekly meal plan for a family of four with vegetarian dinners and cheap "
     "lunches that can be packed for school and work",
+    # Synthetic Russian controls cover the same broad subjects as the English set.
+    "оформи таблицу как csv и добавь строку заголовков",
+    "дай переменной внутри цикла более понятное имя",
+    "какой город является столицей Австралии и сколько в нем жителей",
+    "напиши стихотворение про осенний дождь на тихой улице",
+    "переведи температуру из градусов Фаренгейта в градусы Цельсия",
+    "переведи следующий абзац на французский язык",
+    "подскажи рецепт бананового хлеба без яиц",
+    "посчитай сколько дней между мартом и сентябрем",
+    "упорядочи имена по алфавиту и убери дубли",
+    "перескажи статью об извержении вулкана за три предложения",
+    "объясни ребенку как работает фотосинтез",
+    "придумай название для небольшой пекарни у дома",
+    "сочини рассказ про смотрителя маяка и записку в бутылке после шторма",
+    "составь план питания на неделю для семьи с двумя детьми и обедами в школу",
+)
+
+# Synthetic controls from the memory audit. These use the hook's live term cap
+# and represent short tasks whose wording differs from the incident narrative.
+SHORT_TASKS = (
+    ("topo-driver-clobbers-pair-records",
+     "How do I review an order draft before plan agreement?",
+     "Как проверить черновик заказа до согласования плана?"),
+    ("plan-control-criterion-hygiene",
+     "How do I write a verifiable stage control criterion for a plan?",
+     "Как написать проверяемый критерий для этапа плана?"),
+    ("verify-final-serialized-for-tree-mutating-checks",
+     "How can I avoid races when final checks mutate the tree?",
+     "Финальные проверки меняют файлы, как избежать гонки?"),
+    ("long-job-monitoring",
+     "How should I monitor a long running job and report completion?",
+     "Как дождаться долгой задачи и сообщить о завершении?"),
+    ("autocompact-threshold-policy",
+     "How should I set the autocompact threshold for context?",
+     "Как настроить порог автоматического сжатия контекста?"),
+    ("spawning-specialists",
+     "How do I spawn a developer specialist for the next stage?",
+     "Как запустить разработчика для следующего этапа?"),
+    ("tracker-write-token",
+     "Why can I read a tracker issue but get denied on write?",
+     "Почему чтение задачи проходит, а запись в трекер запрещена?"),
+    ("memory-hierarchy",
+     "When should I split an oversized memory index?",
+     "Когда стоит разделить большой индекс памяти?"),
+    ("inline-class",
+     "Can I handle a small change inline in this conversation?",
+     "Можно ли выполнить небольшое изменение прямо в диалоге?"),
+    ("landing-discipline",
+     "When should I land a branch before final verification?",
+     "Когда нужно влить ветку перед финальной проверкой?"),
+    ("remote-sudo-access-paths",
+     "How do I check remote sudo access without expanding permissions?",
+     "Как проверить права на удалённом сервере без их расширения?"),
+    ("memory-temporal-frontmatter",
+     "What is the last verified date of a memory leaf?",
+     "Как проверить дату последней проверки листа памяти?"),
 )
 
 BIAS_NOTE = (
-    "Optimistic against live prompts: a context block is written in its leaf's own vocabulary "
-    "and the other blocks of that leaf stay in the target, so this recall is an upper bound on "
-    "what a free-form prompt achieves. The retrieval ledger measures live recall."
+    "Context blocks share vocabulary with their leaves. Short tasks are manually labelled "
+    "calibration examples. These scores do not estimate live recall or quota savings."
 )
 
 
@@ -121,7 +179,7 @@ def positive_pairs(corpus_paths: list[str], texts: dict, hook, n_terms: int) -> 
         text = texts[path]
         for block in context_blocks(text):
             body = block.partition("\n")[2]
-            terms = list(dict.fromkeys(bm25f.content_tokens(bm25f.tokenize(body))))[:n_terms]
+            terms = hook.query_terms(body)[:n_terms]
             if len(terms) < hook.MIN_QUERY_TOKENS:
                 continue
             pairs.append((index[path], terms, text.replace(block, "", 1)))
@@ -154,6 +212,33 @@ def negative_top_scores(corpus_paths, texts, hook, prefix: int) -> list:
 
 def recall(scores: list, cutoff: float = 0.0) -> float:
     return sum(1 for s in scores if s is not None and s >= cutoff) / len(scores)
+
+
+def short_recall(corpus_paths, texts, hook, prefix, cutoff):
+    corpus = [hook.build_leaf(texts[p], p, prefix) for p in corpus_paths]
+    stems = {Path(p).stem for p in corpus_paths}
+    missing = sorted(set(target for target, *_ in SHORT_TASKS) - stems)
+    if missing:
+        raise ValueError(f"missing short-task targets: {missing}")
+    hits = {"en": 0, "ru": 0}
+    for target, en, ru in SHORT_TASKS:
+        for lang, prompt in (("en", en), ("ru", ru)):
+            terms = hook.query_terms(prompt)
+            if len(terms) >= hook.MIN_QUERY_TOKENS:
+                results = hook.rank(terms, corpus, min_score=cutoff, top_k=TOP_K)
+                hits[lang] += any(Path(leaf.path).stem == target for leaf, _ in results)
+    return {lang: n / len(SHORT_TASKS) for lang, n in hits.items()}
+
+
+def balanced_recall(row):
+    short = (row["short_en"] + row["short_ru"]) / 2
+    return (row["recall_with_cutoff"] + short) / 2
+
+
+def choose_prefix(feasible):
+    best = max(map(balanced_recall, feasible))
+    return min((r for r in feasible if balanced_recall(r) >= best - PREFIX_RECALL_SLACK),
+               key=lambda r: r["body_prefix_chars"])
 
 
 def select_cutoff(scores: list, negative_max: float) -> dict:
@@ -214,10 +299,15 @@ def main() -> int:
             print(f"  hit score quartiles {quartiles}")
             for prompt, top in zip(NEGATIVE_PROMPTS, negatives):
                 print(f"  neg {top:6.3f}  terms={len(hook.query_terms(prompt)):>2}  {prompt[:50]}")
-        sweep.append({"body_prefix_chars": prefix, "n_pairs": len(pairs), **select_cutoff(scores, max(negatives))})
+        row = {"body_prefix_chars": prefix, "n_pairs": len(pairs), **select_cutoff(scores, max(negatives))}
+        short = short_recall(paths, texts, hook, prefix, row["cutoff"])
+        row.update(short_en=short["en"], short_ru=short["ru"])
+        row["balanced_recall"] = balanced_recall(row)
+        sweep.append(row)
         print(f"prefix={prefix:>5} pairs={len(pairs)} recall_all={sweep[-1]['recall_no_cutoff']:.3f} "
               f"ceiling={sweep[-1]['recall_ceiling_score']:.3f} cutoff={sweep[-1]['cutoff']:.2f} "
-              f"neg_max={sweep[-1]['negative_max_score']:.3f} feasible={sweep[-1]['feasible']}")
+              f"neg_max={row['negative_max_score']:.3f} feasible={row['feasible']} "
+              f"short_en={short['en']:.3f} short_ru={short['ru']:.3f} balanced={row['balanced_recall']:.3f}")
 
     n_pairs = sweep[0]["n_pairs"]
     if n_pairs < MIN_PAIRS:
@@ -228,8 +318,7 @@ def main() -> int:
         print("INCOMPLETE: no prefix has a cutoff above every negative that keeps recall within "
               f"{RECALL_TOLERANCE}", file=sys.stderr)
         return 2
-    best = max(row["recall_no_cutoff"] for row in feasible)
-    chosen = next(row for row in feasible if row["recall_no_cutoff"] >= best - PREFIX_RECALL_SLACK)
+    chosen = choose_prefix(feasible)
     prefix, min_score = chosen["body_prefix_chars"], chosen["cutoff"]
 
     if hook.MIN_SCORE != min_score or hook.BODY_PREFIX_CHARS != prefix:
@@ -251,6 +340,9 @@ def main() -> int:
         "date": datetime.date.today().isoformat(),
         "corpus": {"root": "memory-global/leaves", "leaves": len(paths)},
         "n_positive_pairs": n_pairs,
+        "short_tasks_per_language": len(SHORT_TASKS),
+        "short_recall_at_3": {lang: round(chosen[f"short_{lang}"], 3) for lang in ("en", "ru")},
+        "prefix_selection": "mean of context and short task recall after cutoff, languages weighted equally",
         "n_negative_prompts": len(NEGATIVE_PROMPTS),
         "top_k": TOP_K,
         "query_terms": CALIBRATION_QUERY_TERMS,

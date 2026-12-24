@@ -1,5 +1,6 @@
 ---
 name: xdist-auto-parallel-fork-bomb
+guidance: "Before auto-enabling pytest-xdist, detect worker processes explicitly and bound the trial. Worker option resets can trigger recursive spawning."
 description: A conftest that auto-enables pytest-xdist when "dist is off" re-fires inside every worker (xdist resets dist/numprocesses there) → exponential fork bomb that hung a no-swap VM for ~2 h on 2026-10-07
 type: reference
 schema: principle/v1
@@ -7,6 +8,7 @@ converted_from: leaf/v1
 grounded_in: [regularity:an-xdist-worker-resets-the-options-an-auto-enable-hook-tests-so-the-hook-fires-in-every-worker, regularity:a-no-swap-host-out-of-memory-keeps-killing-small-processes-not-the-runaway, regularity:a-fan-out-hook-that-re-fires-inside-its-children-multiplies-processes-instead-of-failing-a-test]
 grounding_judged: 8888456df497227dd48eb62895539aa757feaa5be592274f5dc1f88ea8de9d7a
 created: 2026-10-07
+last_modified: 2026-12-24
 last_verified: 2026-10-07
 ---
 

@@ -1,12 +1,14 @@
 ---
 name: 2026-07-23-expected-image-stale-vs-codereview-normative-reconcile
-description: When a code-review decision changes the delivered material (here: removed the --dry-run exemption from a dispatch-gate hook), the plan's expected-image can still assert the OLD behavior and the measurable verification then FALSELY FAILS a correct, merged artifact. Route the fix as normative (the verification NORM went stale, not the code) and reconcile the expected-image to the delivered bytes — never mask it as a pass. Encode it as invariants-to-preserve ONLY, NOT a --difference-to-remove: the engine's replan_coverage_blockers ties any declared difference to a means/method change, which honestly must NOT happen in a pure normative reconciliation (the delivered activity is correct and unchanged), so a difference-to-remove hard-blocks replan with 'no stage means/method changed'.
+guidance: "If review changes the intended result, reconcile it with the agreed acceptance criteria before judging the delivered change."
+description: "When a code-review decision changes the delivered material (here: removed the --dry-run exemption from a dispatch-gate hook), the plan's expected-image can still assert the OLD behavior and the measurable verification then FALSELY FAILS a correct, merged artifact. Route the fix as normative (the verification NORM went stale, not the code) and reconcile the expected-image to the delivered bytes — never mask it as a pass. Encode it as invariants-to-preserve ONLY, NOT a --difference-to-remove: the engine's replan_coverage_blockers ties any declared difference to a means/method change, which honestly must NOT happen in a pure normative reconciliation (the delivered activity is correct and unchanged), so a difference-to-remove hard-blocks replan with 'no stage means/method changed'."
 type: reference
 schema: difficulty/v1
 generality: 0
 resolution_confirmed_by_user: "fedor.solovyev"
 refs: [arc-land-dispatch-determinize.toml, merge-commit 11ba9400, r20430905]
 created: 2026-07-23
+last_modified: 2026-12-24
 last_verified: 2026-07-23
 generalized_into: [a-step-that-ran-is-not-thereby-a-step-that-worked]
 ---

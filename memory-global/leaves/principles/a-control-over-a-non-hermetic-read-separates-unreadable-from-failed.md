@@ -1,5 +1,6 @@
 ---
 name: a-control-over-a-non-hermetic-read-separates-unreadable-from-failed
+guidance: "When a live check cannot observe its input, record the missing evidence. Bound retries on the same target and distinguish an outage from a defect."
 description: A stage control that consumes a network read, a live API or a flaky local run needs a typed third outcome that asserts nothing about the artifact, bounded retries on pinned keys, and a failure digest that varies with the cause; otherwise one transient failure is scored as a defect and costs a full difficulty cycle.
 type: reference
 schema: principle/v1
@@ -8,6 +9,7 @@ grounded_in: [regularity:a-non-hermetic-read-fails-independently-of-the-artifact
 grounding_judged: e1ec803b93f4b8b7722c43c41fba27d30707fd53ef7d8abbfff86d757f924816
 domain: development
 created: 2026-10-12
+last_modified: 2026-12-24
 last_verified: 2026-10-12
 ---
 

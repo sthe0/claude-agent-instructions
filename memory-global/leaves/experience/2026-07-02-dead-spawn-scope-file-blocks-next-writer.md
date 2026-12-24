@@ -1,17 +1,27 @@
 ---
 name: 2026-07-02-dead-spawn-scope-file-blocks-next-writer
-description: A spawned specialist session that dies (budget exhaustion, kill) leaves its scope registration under ~/.claude/agentctl/scopes/<session>.json; hook-scope-conflict.py judges liveness by heartbeat age alone (LIVE_TTL_S=1800), so for up to 30 min every writer overlapping the same files is denied. Bit three times in one task: two dispatched developers hit predecessors' ghost scopes (one burned its whole $3 budget in a denial spiral, zero edits) and the manager's own Edit was denied by a dead spawn's scope. Mitigation: rm dead spawn sessions' scope files before dispatch and before manager edits (encoded as plan conditions in r1). Structural fix LANDED (task ghost-scope-fix, commits c743452+b1413a3): spawn-specialist deregisters the child's scope on every exit path, hook-scope-conflict probes pid liveness, TTL demoted to backstop.
+guidance: "Dead spawn scope blocking a writer? Check deregistration and PID evidence before relying on heartbeat TTL. A scope file alone does not prove a live writer."
+review_sources: [scripts/spawn-specialist.py, scripts/hook-scope-conflict.py, scripts/session_scope/registry.py]
+# The description records the original incident. Use guidance for current action.
+description: "In July 2026, registrations left by failed specialists denied writes until heartbeat expiry. Multiple writers hit ghost scopes before exit cleanup and PID liveness checks landed."
 type: reference
 schema: difficulty/v1
 generality: 0
 resolution_confirmed_by_user: "Fedor (2026-07-02: 'да на все три вопроса')"
 refs: [scripts/hook-scope-conflict.py, docs/operations/cross-session-scope-isolation.md]
 created: 2026-07-02
-last_verified: 2026-07-04
+last_modified: 2026-12-24
+last_verified: 2026-12-24
 generalized_into: []
 ---
 
-# Ghost scope: a dead spawn session's scope file blocks the next writer for the full heartbeat TTL
+# Scope after child exit
+
+## Current guidance
+
+The supervisor attempts to deregister its child on exit. The conflict hook checks PID liveness when available and retains a time limit as a fallback. Verify the owner and live process before intervening. Retire the manual deletion and fixed wait from the original incident.
+
+The dated cases below record earlier behavior and recovery attempts.
 
 ## Difficulty
 Desired: the scope registry reflects only live sessions, so writers are blocked only by genuinely concurrent work. Actual: dead spawn sessions' scope files persist up to LIVE_TTL_S=1800s and deny all overlapping writers; one $3 developer spawn died entirely in the denial spiral before producing a single edit.
@@ -41,6 +51,8 @@ Execute plan agentctl-gate-quality stage-by-stage via dispatched developer spawn
 - Where it arose: fix-agentctl-core-defects stages 4-5, session ce4f6071, 2026-07-04
 - Working plan: Two additions confirmed twice this task. (1) Death mode taxonomy: a spawned specialist can die from the SESSION LIMIT (harness kills the process; exit marker absent, transcript ends mid-work) — distinct from budget exhaustion (clean ESCALATE/INCOMPLETE marker). Session-limit death leaves committed work + a live scope claim behind. (2) Forensic recovery beats respawn: before re-spawning, read the dead spawn's transcript tail (~/.claude-agent/ spawn logs / git log in its worktree) — twice the work was actually FINISHED and committed; recovery = verify the commits against the stage's expected result image, release the stale scope claim (agentctl scope release / delete the scope file after backup, e.g. .bak-stage4-release), record-result from the evidence. A respawn would have redone paid-for work and risked conflicting edits.
 ## Common core & variations
+
+> Historical analysis. Use the current guidance above for new work.
 **Common:** Dead-session scope files no longer require manual rm before dispatch: deregistration covers supervised exits, the pid probe covers unsupervised deaths within the same heartbeat window
 
 **Variations:** context 1 (defect) needed the manual-rm mitigation encoded as plan conditions; context 2 (fix) retires that mitigation but surfaced a new dispatch trap ([[2026-07-02-spawn-sandbox-excludes-declared-stage-material]]) — stage material outside the spawn sandbox burns the spawn's budget on permission denials.

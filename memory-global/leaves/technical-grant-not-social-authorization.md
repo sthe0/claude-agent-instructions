@@ -1,8 +1,10 @@
 ---
 name: technical-grant-not-social-authorization
+guidance: "Technical access alone does not authorize a change to a shared service. Check the owner's policy and the user's authority for the specific action."
 description: An IDM/ACL/dictionaries grant authorizes the API call, not the act; before mutating an owner-visible shared registry/service under the user's login, identify the owners and route through the user first.
 type: feedback
 created: 2026-12-16
+last_modified: 2026-12-24
 last_verified: 2026-12-16
 ---
 

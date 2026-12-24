@@ -1,5 +1,6 @@
 ---
 name: regex-not-for-semantic-classification
+guidance: "A lexical match can rank candidates for review. Check the meaning and evidence separately before acting on free text."
 description: Any lexical matcher (regex, keyword list, token overlap, similarity ratio) that decides a question of free-text MEANING (a hard block, a classification, a dedup or clustering join) determinizes a perception task at the wrong structural level and false-positives on paraphrase/meta-text; demote it to a high-recall candidate generator and let a fail-open model judge decide, mirroring agentctl/advisor.py::judge_binary_ask.
 type: reference
 schema: principle/v1
@@ -7,6 +8,7 @@ converted_from: leaf/v1
 grounded_in: [regularity:a-judgement-call-contains-a-decidable-sub-decision, regularity:a-format-varies-while-the-property-it-stands-for-holds, regularity:a-two-valued-judge-absorbs-could-not-look]
 grounding_judged: 3a5101506c6421c9934c69e413c90dc239932ce5af2358f6e5b0b8247a81e3d6
 created: 2026-07-22
+last_modified: 2026-12-24
 last_verified: 2026-10-01
 ---
 

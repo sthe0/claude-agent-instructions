@@ -1,5 +1,6 @@
 ---
 name: 2026-09-27-negative-finding-amplified-from-bounded-probe
+guidance: "Report precisely what a probe ruled out. Check alternative roles and observation points before concluding a resource is unused or safe to remove."
 description: Concluded a peer VM was an unused rudiment after probing only for proxy PROCESSES on it and policy-routing on the other side; the actual mechanism (iptables DNAT on the VM) was never probed by me or the fork I delegated to, and a positive counter-signal (tunnel byte counters) was explained away rather than treated as decisive.
 type: reference
 schema: difficulty/v1
@@ -8,6 +9,7 @@ resolution_confirmed_by_user: "user"
 tier: 1
 refs: [verdict-covers-the-evidence-domain-it-claims, delegatable-work-patterns, coordinator-pitfalls, verify-right-axis-report-honestly]
 created: 2026-09-27
+last_modified: 2026-12-24
 last_verified: 2026-09-27
 generalized_into: [a-probe-observes-only-the-domain-it-reads]
 ---

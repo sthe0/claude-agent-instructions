@@ -1,22 +1,29 @@
 ---
 name: 2026-05-24-silent-architectural-decision-config-as-file
+guidance: "Surface changes to architecture or scope before implementation. Explain the consequence of a new configuration file and check it against the agreed result."
+review_sources: [CLAUDE.md, config.md]
 description: Difficulty — making an architectural/scope decision silently inside the implementation turn (a consequence-of-a-change, or a design fork like "config" placement) instead of surfacing it for turn-1 approval. Plus the embedded-prompt literal-drift trap.
 type: reference
 schema: difficulty/v1
 resolution_confirmed_by_user: "<retroactive: rule introduced 2026-05-26; original confirmation not captured at write time>"
 refs: [2026-05-26-agent-system-plan-vs-reality-drift]
 created: 2026-06-11
-last_verified: 2026-06-11
+last_modified: 2026-12-24
+last_verified: 2026-12-24
 generalized_into: []
 ---
 
-# Silent architectural decision + "config" means a file
+# Silent changes to the configuration design
+
+## Current guidance
+
+Check the requested outcome, existing configuration source and actual consumer. Raise choices that change the agreed scope, timeline or risk. Decide routine implementation details within the approved scope. The separate file and symlink were specific to the original installation.
 
 ## Difficulty
 While implementing an approved change, the agent makes a *second* decision without surfacing it: a consequence-of-the-change that is itself a choice (e.g. rescaling `loop-sensitivity-depth` from 5→2 and the OD budget 5.00→3.00 as a "natural" side-effect of capping max-depth), or a non-obvious design fork resolved by guess (putting a constants table *inside* CLAUDE.md after the user said "вынести в конфиг", then arguing back instead of proposing both options). The user catches each as "you changed X without telling me."
 
 ## Order & criterion
-Any consequence-of-a-change that is itself a decision, and any non-obvious design fork, gets a turn-1 proposal before it lands — even mid-session, even when the user's message said "do it differently" (that is not pre-approval for the *specific* design). Default "config" to a **separate file** under git, symlinked into runtime, imported by CLAUDE.md (same pattern as `memory-global` and the cursor rule). **Acceptance check:** the user signs off on the decision before it ships; an `rg <key>` sweep confirms no literal constant was left un-keyed (including embedded heredoc prompts).
+In this case the user wanted a separate configuration file and a say in the changes to the limits. Check that consumers read the agreed source, that old copies of each value have been removed where appropriate, and that unrelated limits remain unchanged.
 
 ## Contexts
 

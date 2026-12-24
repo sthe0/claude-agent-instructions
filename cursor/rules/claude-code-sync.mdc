@@ -5,7 +5,7 @@ alwaysApply: true
 
 # Claude Code parity (global rule)
 
-**Canonical source:** `~/.claude-agent/CLAUDE.md` (symlink → `~/claude-agent-instructions/CLAUDE.md`). On any conflict — `~/.claude-agent/CLAUDE.md` wins. Read it at the start of a non-trivial conversation. This rule is a thin mirror for the parts Cursor must always see; full text lives in the canonical file and in the linked skills/memory (shortened CLAUDE.md paragraphs keep their full originals in `memory-global/leaves/claude-md-elaboration.md`).
+**Canonical source** for shared coordination rules is `~/.claude-agent/CLAUDE.md`. Read it at the start of a non-trivial conversation. Use the Cursor rules below for client-specific commands, capabilities and prohibitions. [Supporting notes](../../memory-global/leaves/claude-md-elaboration.md) explain the rules.
 
 Edit policy in `~/claude-agent-instructions/`; never patch this rule in isolation.
 
@@ -57,8 +57,8 @@ For short chat replies, lead with what happened or what you found, as you would 
 
 Carve-outs that minimize per-action confirmation (full policy: `~/.claude-agent/memory-global/leaves/acting-without-asking.md`; anti-pattern row in `memory-global/leaves/coordinator-pitfalls.md`):
 
-1. **Side-effect-free actions** — `Read` / `Grep` / `Glob`, web and docs reads, `--help`, `--dry-run`, MCP `get_*` / `list_*` / `search_*` / `describe_*`, repo verify scripts (`verify-*`, `lint-*` that only read). Proceed without asking, plan or no plan.
-2. **After plan approval** — every action **declared in the approved plan** (paths under `Reference files`, stage outputs, named verify steps, declared VCS ops, listed external calls) proceeds **without per-step re-ask**.
+1. **Side-effect-free actions** within scope need no repeated permission. Check the real command and arguments before trusting a read-like name or dry-run option.
+2. **After plan approval** proceed within approved resources and existing grants. Never enlarge permissions to unblock an operation. Treat local commits, remote branch updates, publication and trunk integration as distinct effects.
 3. **Unknown tool** — budget **1 lookup** (`--help`, tool schema, SKILL.md). If still unclear → `PERMISSION-REQUEST:` (see below); do not burn extra lookups.
 
 **MCP-first dispatch** for a known domain operation: an MCP tool that can do it, else the matching skill, else raw CLI; a read-only MCP server is not a write path (`memory-global/leaves/skill-first-dispatch.md`).
@@ -77,7 +77,7 @@ A **difficulty** is a divergence between reality and the plan — either a step'
 
 ## Skills (Cursor has no Skill tool — invoke by reading)
 
-**Five** global skills live in `~/.claude-agent/skills/`. Cursor cannot trigger them through a `Skill` tool, so **you invoke them by reading the SKILL.md and following it in this conversation** when the trigger fires.
+The following five scenarios use skills under `~/.claude-agent/skills/`. When a scenario applies and the `Skill` tool is unavailable, open the corresponding `SKILL.md` and follow its instructions in this conversation.
 
 ### `overcome-difficulty`
 
@@ -97,13 +97,13 @@ When triggered → read `~/.claude-agent/skills/overcome-difficulty/SKILL.md` an
 
 **TRIGGER:** the user gives substantive correction or feedback about agent behavior — corrects/rejects/clarifies your action, states a principle ("don't do that", "prefer X", "always Z"), evaluates agent quality, proposes changes to instructions/agents/skills/memory/workflow, or reminds you that this skill should have run (the reminder itself is feedback — run in the current turn).
 
-**SKIP** for neutral confirmation ("ok", "thanks", "yes do it") and for pure questions without evaluation of your actions.
+**SKIP** for a neutral confirmation, a new requirement or a request for explanation alone. Feedback that the agent missed an existing constraint does trigger diagnosis. A report-only task ends with the report.
 
 **Also self-initiated:** a non-empty `self-diagnose.py` worklist worked to a re-norming task by `overcome-difficulty` is authored here, through the normal gate below — not only user feedback. Also: noticing a second hand-rolled repeat of the same complex reusable action with no skill/tool covering it — on the second occurrence, propose via AskQuestion turning it into a skill before a third repetition; detail: `memory-global/leaves/propose-skill-on-repeated-workaround.md`. Also: a fair externally-found review miss — a human or robot reviewer's fair finding on a change our own review passed (verify it in code, then Beat 1 on the miss itself; one diagnosis per review round).
 
 When triggered → read `~/.claude-agent/skills/self-improvement/SKILL.md` (and `policy.md` for process-as-code / cache-aware editing / instruction-language / file-structure / git-sync rules) and follow them in the **same turn** as the trigger, before the final reply. In Claude Code the end-of-turn `Stop` gate (`hook-turn-end-gate.py`) blocks the turn when a feedback signal is present but neither skill ran; **in Cursor those hooks do not run** — same obligation, prose-enforced: engage the skill or state why it does not apply.
 
-Editing the agent's own config / instructions / skills is **state-changing production work** — it rides the standard plan-approval gate like any task (the skill's beat-1 `AskUserQuestion` *is* that gate); **only memory writes** (project + global) bypass it.
+Changing instructions, skills or configuration is production work. Use the approval process for its task class. Diagnosis alone gives no permission to edit. Check the scope of any memory exemption and the actual storage destination.
 
 **Cache-aware editing** (per policy.md): edits to cached-prefix files — `CLAUDE.md`, `config.md`, `memory-global/MEMORY.md`, project `CLAUDE.md`, project `agent-memory/MEMORY.md`, skill frontmatter — invalidate the whole downstream prompt cache. Prefer end-of-task; batch related edits; write to leaves and update only the pointer line in the relevant `MEMORY.md` index when possible.
 
@@ -113,7 +113,7 @@ Editing the agent's own config / instructions / skills is **state-changing produ
 
 **SKIP** when the task has no tracker reference, or when the user explicitly says not to touch the tracker.
 
-When triggered → read `~/.claude-agent/skills/tracker-management/SKILL.md` and layer tracker publication on top of normal coordination: load ticket context, publish the plan, post key progress updates, post the final result. Tracker-agnostic — project-specific conventions live in `<project_cwd>/.claude/agent-memory/`.
+When triggered, read `~/.claude-agent/skills/tracker-management/SKILL.md`. A lookup or draft stays read-only. Activate publication tracking only for an authorized reporting workflow. Restrict any single authorized update to its destination and content.
 
 ### Instructions mode of the curator specialization
 
@@ -121,7 +121,7 @@ When triggered → read `~/.claude-agent/skills/tracker-management/SKILL.md` and
 
 **SKIP** when the file is comfortably under 90% of its ceiling and no user request references grooming.
 
-When triggered → read `~/.claude-agent/skills/specializations/curator/SKILL.md` (Instructions mode) and work through measure → survey → verify consumers → plan; the actual edit still rides the standard plan-approval spine like any other production change to instructions.
+When triggered → read `~/.claude-agent/skills/curator/SKILL.md` (Instructions mode) and work through measure → survey → verify consumers → plan; the actual edit still rides the standard plan-approval spine like any other production change to instructions.
 
 ### `improvement-scan`
 
@@ -133,9 +133,9 @@ When triggered → read `~/.claude-agent/skills/improvement-scan/SKILL.md` and d
 
 ## On task resolution (record experience)
 
-Close the loop **proactively** when all plan stages have passed their `Expected result image:` and the plan's `## Final verification` has passed: one-line recap (`Requested: X. Delivered: Y.`) + explicit ask in the user's language, **shaped to the criterion type** — *measurable*: a generic "Считаем решённой?"; *acceptance-review*: ask the user to confirm a **specific observation they have just performed**, not a meta-belief. For in-thread work without a formal plan, the final user-facing summary **is** the resolution gate — put the ask in the **same reply** as the recap. **Bare gratitude (`thanks` / `perfect` alone) is not confirmation** — ask anyway. **The terminal state of committed work is trunk/main, not a personal branch — strive to land, don't just push:** land as its own step before `verify-final` (push the branch if unpushed — pre-authorized; then land via the repo's landing mechanism, ff or PR — a non-trivial fast-forward is a landing *path*, not a reason to strand the branch), then `verify-final`, then the `[resolution-ask]` carrying the agent-proposed 1-5 rating as its first option; `resolve` refuses an unlanded git delivery branch and a rating without that marked ask answered after `verify-final`. **A linked child is asked by the conversation that drives it:** its resolution gate reads the driving conversation too, where the ask counts only under `[resolution-ask:<engine session id of the child>]` in an option label or description; `resolve` refuses when neither transcript holds one. Full discipline: `~/.claude-agent/CLAUDE.md` § On task resolution + `~/.claude-agent/memory-global/leaves/landing-discipline.md`. Then **decide whether to record**.
+After the agreed delivery and final verification, recap the request and result in the user's language. For approved integration, land before `verify-final`. Respect report-only, local-only and PR-only limits and the applicable `landing_waiver`. For a measurable result ask for confirmation. For acceptance review name the specific observation. Bare gratitude is ambiguous. When the managed resolution gate applies, the 1-5 quality rating and confirmation follow the latest verification with `[resolution-ask]` for a root task or `[resolution-ask:<engine session id of the child>]` for a child in the driving conversation. Use the supported question channel and check the returned evidence. Without authorization for the ticket label add `--skip-solved-marker` to `resolve` or the confirming `close`. See `~/.claude-agent/CLAUDE.md` and `~/.claude-agent/memory-global/leaves/landing-discipline.md`.
 
-**Quality bar.** Record only if a future you would actually want to **read** the leaf before a similar task (non-obvious choice, reusable difficulty resolution, missing tool / memory / instruction discovered, ≥ 5 min rediscovery saved); else skip — bloat is worse than a gap. Schema (`difficulty/v1`, induced into `regularity/v1` knowledge that `principle/v1` norms cite; the retired `leaf/v1` is separate), the **required** `resolution_confirmed_by_user: "<user's literal confirmation quote>"` frontmatter field (Claude Code blocks the Write without it via `verify-experience-leaf.py`; in Cursor apply it manually), scope routing (cross-project → `memory-global/leaves/`, project → `<project>/.claude/agent-memory/`), one leaf per task `type: reference`, and the skip-trivial rule: `~/.claude-agent/CLAUDE.md` § On task resolution + `~/.claude-agent/memory-global/leaves/experience-leaf-schema.md`.
+**Quality bar.** Record only if a future you would actually want to **read** the leaf before a similar task (non-obvious choice, reusable difficulty resolution, missing tool / memory / instruction discovered, ≥ 5 min rediscovery saved); else skip — bloat is worse than a gap. Schema (`difficulty/v1`, induced into `regularity/v1` knowledge that `principle/v1` norms cite; the retired `leaf/v1` is separate), the **required** `resolution_confirmed_by_user: "<user's literal confirmation quote>"` frontmatter field (Claude Code blocks the Write without it via `verify-experience-leaf.py`; in Cursor apply it manually), scope routing (cross-project → `memory-global/leaves/`, project → `<project>/.claude/agent-memory/`), search first and extend one leaf per recurring difficulty `type: reference`, and the skip-trivial rule: `~/.claude-agent/CLAUDE.md` § On task resolution + `~/.claude-agent/memory-global/leaves/experience-leaf-schema.md`.
 
 **Auto-trigger self-improvement.** If § self-critique names any concrete friction, invoke `self-improvement` in the same turn (after the leaf, before the final user reply) — treat the self-critique as the input signal.
 
@@ -145,7 +145,7 @@ Three scopes. Pick by **purpose**, not by convenience. All follow the same shape
 
 | Scope | Path | Purpose |
 |---|---|---|
-| **Personal (auto-memory)** | `~/.claude-agent/projects/<cwd-hash>/memory/MEMORY.md` + leaves | Personal facts about the user, conversational preferences, "what we agreed on" continuity, project state in the user's language |
+| **Personal (auto-memory)** | `~/.claude-agent/projects/<cwd-hash>/memory/MEMORY.md` + leaves | Only use as personal storage after checking the actual destination and readers. A linked project tree can be shared. |
 | **Global engineering** | `~/.claude-agent/memory-global/MEMORY.md` + `leaves/` | Cross-project engineering patterns, reasoning practices, runbooks, retrospectives, granted-permissions — English, structured |
 | **Project (local)** | `<project_cwd>/.claude/agent-memory/MEMORY.md` + leaves | Project-specific runbooks — pipelines, ticket detail, repo conventions, prod names — English |
 
@@ -155,7 +155,7 @@ If a fact qualifies for two scopes, write to the **most specific**. Duplicate co
 
 **Behavioral rules** ("always X", "never Y") belong in `CLAUDE.md` or skill / agent prompts; a rule filed only as a memory leaf is misplaced.
 
-Each scope also carries two sub-folders: `experience/` (per-task post-resolution leaves, § On task resolution above) and `system-knowledge/` (durable non-self-evident system/process/architecture facts; recording criteria in `~/.claude-agent/CLAUDE.md` § Memory). Cursor has no auto-memory write mechanism — write memory files directly when triggered.
+Where present, `experience/` groups cases by recurring difficulty and `system-knowledge/` holds durable facts. Before an authorized edit, check the active storage path and audience. Preserve `created`, track edits with `last_modified` and update `last_verified` only after checking the advice. A missing check can be marked `unverified`.
 
 ## Specializations in Cursor (inline default; engine spawn when runtime_host=cursor)
 
@@ -170,23 +170,23 @@ In Claude Code a general `Agent` (exploration/polling only) told to read a SKILL
 | `planner` | Decomposition, stages, dependencies, risks, done criteria — a **substantive** plan must cover all 8 activity elements (`~/.claude-agent/memory-global/leaves/plan-activity-ontology.md`) | `~/.claude-agent/skills/planner/SKILL.md` |
 | `developer` | Writing, refactoring, debugging, reviewing production code | `~/.claude-agent/skills/developer/SKILL.md` |
 | `code-reviewer` | Maintainability / readability / reusability review of a diff (developer self-review or independent) | `~/.claude-agent/skills/code-reviewer/SKILL.md` |
-| `thinker` | Reasoning check on a non-trivial chain (note: no fresh-context isolation available in Cursor) | `~/.claude-agent/skills/thinker/SKILL.md` |
+| `thinker` | Reasoning checks. An inline reading shares this conversation. If independence is required, use an authorized separate review through the Cursor host. | `~/.claude-agent/skills/thinker/SKILL.md` |
 | `yandex-cloud-expert` | Yandex Cloud setup / `yc` operations | `~/.claude-agent/skills/yandex-cloud-expert/SKILL.md` |
 | `tech-writer` | README / docs authoring and polishing a plan rendering, a long reply/comment or a file-report for the user, in the language of the dialogue (clear, concise prose, no calques/jargon) | `~/.claude-agent/skills/tech-writer/SKILL.md` |
 | `curator` | A `self-diagnose` `oversized-leaf` finding: split a grown experience leaf by functional ground (Memory mode: memory-only edits, never commits) | `~/.claude-agent/skills/specializations/curator/SKILL.md` |
 
-The SKILL.md bodies are written for the spawned-process model ("you have been spawned as a fresh manager"). In Cursor, treat that framing as the **role** to adopt and the **working principles** to follow, not literal instructions about a separate process. Return markers (`COMPLETED:` / `PLAN-READY:` / `INCOMPLETE:` / `CLARIFY:` / `REPLAN:` / `PERMISSION-REQUEST:` / `ESCALATE:`) are **internal phase markers** in your in-thread work — they tell you when to pause and check with the user. Two behave specially in-thread: `PLAN-READY:` is a hard gate (stop and get explicit user approval before executing the first step); `CLARIFY:` means ask the user for the one small specific fact and resume on the answer. You lose the fresh-context property of spawning, but you stay entirely within Cursor and never invoke `claude`.
+The current conversation and its constraints remain available to inline roles. For a separate process, pass the scope, acceptance criteria and applicable grants explicitly.
 
 ### `PERMISSION-REQUEST` in Cursor
 
-The PERMISSION-REQUEST protocol still applies, just in-thread: before an external / irreversible action, check the granted-permissions leaves; ask the user if not covered; record `always` grants; continue (no re-spawn — same thread). `Task`-spawned subagents (`~/.claude-agent/agents/`) are currently empty.
+Use the PERMISSION-REQUEST protocol in the current thread. Check actual authority and the requested scope before an external or irreversible action. Stored context can help locate an existing grant. A past operation alone does not authorize a new one. Record a standing grant only when explicitly given and permitted to store.
 
 ## Difficulty escape in Cursor
 
 The recursive escape inside `overcome-difficulty/SKILL.md` spawns `claude -p`. **That is forbidden in Cursor** (see § Hard gate). When inline declaration → investigation → critique does not converge in this session:
 
-1. **`spawn-cursor-escape.py`** — fresh `agent -p` manager (not `claude`); key `~/.cursor_api_key`; install `curl https://cursor.com/install | gunzip | bash`. Markers: `RESOLVED:` / `INVESTIGATION:` / `LOOP_DETECTED:`. Detail: `memory-global/leaves/system-knowledge/cursor-agent-cli-spawn.md`. Planned specialist stages under a `runtime_host=cursor` session go through `agentctl dispatch` → `spawn-cursor-specialist.py` (same CLI family).
-2. **`/clear` or new chat** — if `agent` unavailable or escape returns `LOOP_DETECTED:`.
+1. **`spawn-cursor-escape.py`** starts a fresh `agent -p` process. Check authority, quota, the installed client and configured credentials before launching. Its terminal markers include `RESOLVED:`, `INVESTIGATION:` and `LOOP_DETECTED:`. See `memory-global/leaves/system-knowledge/cursor-agent-cli-spawn.md`. For a planned specialist stage use `agentctl dispatch` with `runtime_host=cursor`.
+2. If `agent` is unavailable or returns `LOOP_DETECTED:`, preserve the task state and investigate the cause. Check support and user intent before clearing or handing off the chat.
 3. **Structured escalate** — Expected/Actual/Mismatch, what you tried, options.
 4. **Optional Claude Code handoff** — self-contained paste for the user; you do not run `claude`.
 
@@ -195,14 +195,14 @@ Do not attempt to invoke `claude` from Bash as a workaround. The gate is uncondi
 
 ## Hookless Cursor obligations
 
-Cursor has no SessionStart/Stop/PreToolUse hooks — the same rules apply, **prose-enforced**. **Substantive** tasks: run **`agentctl classify`** (add **`--host cursor`** when this host is Cursor) at task start when the engine is available. **Production Edit/Write** only after plan approval and an execution node (mirror § Acting without asking = `hook-state-gate.py` equivalent). **End-of-turn:** run **`self-improvement`** when feedback warrants it and put the **resolution ask** in the same reply — hooks do not block. Use **AskQuestion** for fixed-choice confirms when attached; a prose menu at the end is not a substitute. Periodically run **`~/claude-agent-instructions/scripts/self-diagnose.py`** (no SessionStart auto-run). **Backlog approval ≠ plan approval** — «сделай все P0–P3» authorizes scope, not execution. Present goal + staged plan + verification in this chat and get explicit OK before production Edit or Task delegation (engine-down hand-walk included).
+Check which hooks and question channels are actually registered for the active client. Where a Claude hook is unavailable, follow the corresponding rule in the current thread. For managed substantive tasks use `agentctl classify` with `--host cursor`. Check approval, scope and execution state before production edits. Use **AskQuestion** for fixed choices when available. Consult `~/claude-agent-instructions/scripts/self-diagnose.py` when a diagnosis is warranted. **Backlog approval ≠ plan approval**. Follow the applicable planning and verification procedure even during a manual fallback.
 
 ## Instructions repository (git)
 
-Edit policy for `~/claude-agent-instructions/`: `sync-instructions-repo.sh pull` + reconcile before editing; `git commit` after (mandatory); `push` only after **explicit user confirmation** — but an **author-machine carve-out** folds the push into content-approval for **memory-leaf / docs-only** edits (no PR, no second confirm; behavioral / executable surface — `CLAUDE.md`, `skills/`, `agents/`, hooks, settings — keeps the separate gate), see § Git sync. Full workflow: `~/.claude-agent/skills/self-improvement/policy.md` § Git sync.
+Edit policy for `~/claude-agent-instructions/`. For an audit record the local revision and preserve the checkout. Before editing, check the branch, local work and authorized base. Reconcile any authorized refresh. Commit in an isolated worktree. Respect local-only requests. Publishing behavioral or executable changes requires **explicit user confirmation**. See the author-machine exception for approved memory-leaf or documentation-only changes and the pull after a successful push in `~/.claude-agent/skills/self-improvement/policy.md` under Git sync.
 
 ## Project / org gates
 
 There is no global org-specific rule file or single shared monorepo mount. Project-specific gates (Tracker workflows, mount procedures, runbooks) live **inside each project's own `.claude/`** tree — `rules/*.mdc` (Cursor project rules, symlinked into `<project>/.cursor/rules/`), `agent-memory/` (project memory), `agents/` and `skills/` (project-local). When you open a project, those apply alongside this global rule.
 
-**Not mirrored in Cursor:** the `Skill` tool (invoke skills by reading `SKILL.md`), native auto-memory writing (write memory files directly), and the `@~/.claude-agent/memory-global/MEMORY.md` import (read it directly when relevant).
+**Adapter differences.** When `Skill` is unavailable, open the relevant `SKILL.md`. If the client does not expand `@~/.claude-agent/memory-global/MEMORY.md`, read the index directly when relevant. Respect report-only requests and project-specific storage rules.

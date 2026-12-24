@@ -1,16 +1,34 @@
 ---
 name: 2026-10-12-stage-control-venue-lifetime
+guidance: "Choose a verification path that exists when the check runs. Account for worktree cleanup, landing and any file replacement by later stages."
+review_sources: [scripts/agentctl/plan.py, scripts/agentctl/cli_final.py, scripts/agentctl/cli_questions.py]
+# The description records the original incident. Use guidance for current action.
 description: verify_command / final_check pinned to a worktree, repo_root, settings file or scaffold that landing or a later stage destroys, restores or replaces — or to a TTL'd venue whose admission window expires before the re-run — so the re-run at verify-final short-circuits, times out or goes green over the pre-change baseline.
 type: reference
 schema: difficulty/v1
 generality: 0
 resolution_confirmed_by_user: "fedor (AskUserQuestion: 'Да — решено')"
 created: 2026-10-12
+last_modified: 2026-12-24
 last_verified: 2026-12-18
 generalized_into: [a-stage-control-is-re-evaluated-after-its-world-has-changed]
 ---
 
-# A stage control addresses a venue the delivery's own later steps delete, restore or never populated
+# Check locations
+
+## Current guidance
+
+A verification command needs the right inputs both at the stage and at final verification. Check the difference between the two states before copying a command from the cases below.
+
+| What changes before the last check | What to verify |
+|---|---|
+| The worktree or scaffold is deleted | Declare the final venue. Check for absolute paths inside commands and fixtures too. |
+| A checkout is restored or replaced | Confirm that the target contains the delivered revision and test against a pre-change baseline. |
+| The artifact or expected wording changes | Check the final requirement and stable evidence. Revisit the criterion through the approved review path if necessary. |
+| A timestamp, lease or admission window expires | Use a reproducible fixture or durable record where historical evidence is sufficient. Recheck live state when freshness is the requirement. |
+| Another writer or a flaky dependency changes the result | Isolate inputs and report the failing component. Check whether the same cause affects sibling tests. |
+
+See [control criteria](../plan-control-criterion-hygiene.md) for the full checklist. The 20 dated cases describe past recoveries. In particular, current plan reviews supply candidates directly and the old standalone enumeration step is retired.
 
 ## Difficulty
 A stage check is authored against the venue that exists mid-execution: a delivery worktree, a repo_root pinned to it, a scaffold, a settings file. The delivery's own later steps (landing, cleanup, a stage that restores or deletes the tree) then remove or replace that venue, so verify-final re-runs the check against a place that no longer holds the artifacts, or that holds only the pre-change baseline and passes for the wrong reason. The venue's lifetime is a property the author never stated, and the engine could not infer it from a `cd <path>` in the command text.
@@ -126,6 +144,8 @@ Review process note, the most expensive lesson here: the fix for the first revie
 - What this context adds: **instance patch vs class coupling, proven by recurrence.** The 2026-12-17 companion normalize added the first flaky member to the check script's documented baseline — a per-flake tolerance entry. A baseline entry masks a future REAL regression in that same test (it is excluded from NEW forever), and it did nothing about the class: any other load-sensitive foreign test re-reds the delivery the same way, one machine-local edit per flake. The structural alternative that removes the coupling itself (implemented, put to the user as an explicit named option against the patch-again route per the recurring-normalize-factor rule): a solo-retry reconciliation leg in the check — every NEW failure the suite reports is re-run solo twice (timeout-guarded); two consecutive solo passes print as an informational RECONCILED LOAD-FLAKE and never enter the baseline; anything that also fails solo stays a NEW failure and reds the check. Discrimination held by hand-probe both ways before record-result: a serially-failing baseline member does not reconcile, the flake does. The existing baseline is frozen — reconciliation adds no entries and removes none.
 
 ## Common core & variations
+
+> Historical analysis. Use the current guidance above for new work.
 **Common:** every leg that passes at record-time must be re-runnable at resolution-time against a venue that still holds the delivered state. Bind checks to a place that OUTLIVES the delivery (the canonical checkout, origin/main, the landed artifact), declare the venue fields (`verify_venue`, `verify_venue_at_final`, `[meta] repo_root`) instead of absolute `cd` literals inside legs, and when one control is re-venued, sweep every stage and final check for the same dead-venue form before presenting the replan.
 
 **Variations:** what invalidates the check — deletion of the venue by the delivery's own final steps (instance 8), restoration to another ticket's branch (2026-08-07), mid-run mutation by a concurrent session (2026-11-02), absolute-path literals naming a deleted worktree while the declared venue fields were already correct (2026-12-01), wall-clock expiry of a TTL'd stamp set that no step touched (2026-12-05 — time, not the delivery, is the agent of change; the owning stage must re-arm the venue immediately before the re-verification it serves), and STATE-lifetime where the venue survives untouched but the assertion was authored for the pre-delivery world, so successful landing makes it necessarily red (2026-12-17 — a check whose post-success value is constant-false was authored for the state it runs in, not the state it will re-run in), and TRUNK-DRIFT lifetime where a foreign landing refactors the byte-literal's target between authoring and re-run while the feature survives (2026-12-17, second cycle — presence proofs on fast-moving files are behavioral, invoking the command interface, not byte greps; plus the load-flaky companion: a zero-NEW-failures regression criterion on a shared loaded machine needs an explicit load-flake tolerance venue — and that venue is the solo-retry reconciliation leg, not a per-flake baseline entry, which the 2026-12-18 second-member recurrence proved by re-firing).

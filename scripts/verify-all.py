@@ -28,6 +28,7 @@ CHECKS: list[str] = [
     "verify-agentctl",
     "verify-readme",
     "verify-memory-index",
+    "verify-memory-guidance",
     "verify-principle-provenance",
     "lint-hooks-executable",
     "verify-doc-concepts",

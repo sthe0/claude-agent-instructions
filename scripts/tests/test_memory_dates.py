@@ -42,6 +42,15 @@ def test_valid_dates_pass():
     assert md.validate_temporal(fm, require=True) == []
 
 
+def test_edit_and_check_dates_are_independent():
+    fm = "created: 2026-01-01\nlast_modified: 2026-02-01\n"
+    for checked in ("2026-01-01", "2026-03-01", "unverified"):
+        assert md.validate_temporal(fm + f"last_verified: {checked}\n", require=True) == []
+    for bad in ("2025-12-01", "2026-02-29", "unverified"):
+        issues = md.validate_temporal(f"created: 2026-01-01\nlast_modified: {bad}\n", require=False)
+        assert len(issues) == 1 and "last_modified" in issues[0]
+
+
 def test_last_verified_before_created_rejected():
     fm = "created: 2026-06-29\nlast_verified: 2026-06-01\n"
     issues = md.validate_temporal(fm, require=True)

@@ -56,14 +56,16 @@ def test_derive_created_uses_filename_prefix_when_no_git(tmp_path):
     assert _mod.derive_created(p) == "2025-12-31"
 
 
-def test_last_verified_clamped_to_created(tmp_path):
-    p = tmp_path / "2026-06-29-x.md"
-    p.write_text("body\n", encoding="utf-8")
-    # created from filename prefix; mtime (today-ish) >= created typically, but
-    # clamp guarantees the invariant regardless.
-    created = "2026-06-29"
-    lv = _mod.derive_last_verified(p, created)
-    assert lv >= created
+def test_missing_creation_can_use_recorded_check_as_upper_bound(tmp_path, monkeypatch):
+    root = tmp_path / "memory-global/leaves"
+    root.mkdir(parents=True)
+    leaf = root / "legacy.md"
+    leaf.write_text("---\nname: example\nlast_verified: 2020-01-02\n---\nbody\n")
+    monkeypatch.setattr(_mod, "REPO_ROOT", tmp_path)
+    monkeypatch.setattr(_mod, "derive_created", lambda p: "2026-01-02")
+    assert _mod.main(["--apply"]) == 0
+    assert "created: 2020-01-02\n" in leaf.read_text()
+    assert "last_verified: 2020-01-02\n" in leaf.read_text()
 
 
 def test_full_run_apply_then_noop(tmp_path):
@@ -80,7 +82,7 @@ def test_full_run_apply_then_noop(tmp_path):
         rc = _mod.main(["--scope", "global", "--apply"])
         assert rc == 0
         after = (root / "a.md").read_text(encoding="utf-8")
-        assert "created:" in after and "last_verified:" in after
+        assert "created:" in after and "last_verified: unverified\n" in after
         assert "MEMORY.md" not in after  # index file skipped, never stamped
         # second run changes nothing
         before = after

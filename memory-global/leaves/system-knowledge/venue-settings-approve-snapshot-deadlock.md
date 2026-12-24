@@ -1,8 +1,10 @@
 ---
 name: venue-settings-approve-snapshot-deadlock
-description: Difficulty — dispatch deadlocks for a checkout-root delivery venue: guard A's prescribed post-approve marker creation is the very write guard B's approve-time snapshot refuses to load, and no engine verb refreshes the snapshot mid-flight; the leaf names the sanctioned one-off escape.
+guidance: "If a required marker conflicts with a frozen settings snapshot, identify which state each check reads. Use an authorized repair or revision."
+description: "Difficulty — dispatch deadlocks for a checkout-root delivery venue: guard A's prescribed post-approve marker creation is the very write guard B's approve-time snapshot refuses to load, and no engine verb refreshes the snapshot mid-flight; the leaf names the sanctioned one-off escape."
 type: reference
 created: 2026-12-09
+last_modified: 2026-12-24
 last_verified: 2026-12-09
 ---
 

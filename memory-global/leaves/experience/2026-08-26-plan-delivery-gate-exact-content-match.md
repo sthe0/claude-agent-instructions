@@ -1,11 +1,13 @@
 ---
 name: 2026-08-26-plan-delivery-gate-exact-content-match
+guidance: "Use the actual presentation artifact when approval depends on its content. Check whether formatting or retyping changed the version shown."
 description: Composing the chat message that delivers a plan essence by retyping/reformatting it (e.g. wrapping a file path in markdown backticks) instead of copying the registered rendering-file bytes verbatim broke hook-plan-delivery-gate.py's exact/normalized content match on the first attempt, denying the plan-approval AskUserQuestion.
 type: reference
 schema: difficulty/v1
 generality: 0
 resolution_confirmed_by_user: "Принять — всё выполнено (Recommended)"
 created: 2026-08-26
+last_modified: 2026-12-24
 last_verified: 2026-08-28
 generalized_into: [a-format-varies-while-the-property-it-stands-for-holds]
 ---

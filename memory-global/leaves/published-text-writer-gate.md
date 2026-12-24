@@ -1,13 +1,23 @@
 ---
 name: published-text-writer-gate
+guidance: "Check publication authority first. Where the writer gate applies, verify the required review of the actual outgoing text before sending it."
+review_sources: [skills/tracker-management/SKILL.md, scripts/hook-published-text-writer-gate.py]
+# The description records the original incident. Use guidance for current action.
 description: Publishing reader-facing text to a ticket/issue is gated first on the FACT that a tech-writer pass precedes the composition of those exact bytes in the harness's own transcript, then on a fail-open judge check of the judge-checkable tech-writer rules listed in publish-rules.toml — the recurring failure was unpolished/leaked prose reaching a ticket with nothing in the harness able to answer "did tech-writer run before these bytes existed".
 type: reference
 schema: difficulty/v1
 created: 2026-09-02
+last_modified: 2026-12-24
 last_verified: 2026-10-06
 ---
 
-# The published-text writer gate: bind on the fact of a tech-writer pass, then check judge-checkable rules
+# Publication review
+
+## Current guidance
+
+Check that the user authorized publication to the destination. Apply the review gate to the actual reader-facing text when required. An internal draft, read-only investigation or an automatic trigger cannot grant publication rights.
+
+The dated cases below record earlier behavior and recovery attempts.
 
 ## Difficulty
 

@@ -1,6 +1,7 @@
 ---
 name: a-control-names-a-venue-that-outlives-its-last-rerun
-description: A stage check's venue (worktree, repo_root, settings file, scaffold) is a lifetime-bound resource: the engine re-runs the check at verify-final after landing and cleanup, so the control must declare a venue that survives every re-run, or a distinct surviving venue for the re-run; a hard-coded address both misses the lifetime and silences the lint that would flag it.
+guidance: "Choose a verification location that still exists when the check runs again after cleanup or landing. Test the reference from the final environment."
+description: "A stage check's venue (worktree, repo_root, settings file, scaffold) is a lifetime-bound resource: the engine re-runs the check at verify-final after landing and cleanup, so the control must declare a venue that survives every re-run, or a distinct surviving venue for the re-run; a hard-coded address both misses the lifetime and silences the lint that would flag it."
 type: reference
 schema: principle/v1
 generality: 2
@@ -8,6 +9,7 @@ grounded_in: [regularity:a-stage-control-is-re-evaluated-after-its-world-has-cha
 grounding_judged: 1013f2400533bc4e483d9dde5af1030b0ea8e3b291e8ab4635ec090c0fe0e3bc
 domain: development
 created: 2026-10-12
+last_modified: 2026-12-24
 last_verified: 2026-10-12
 ---
 

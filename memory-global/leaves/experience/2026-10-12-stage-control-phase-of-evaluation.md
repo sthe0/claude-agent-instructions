@@ -1,16 +1,26 @@
 ---
 name: 2026-10-12-stage-control-phase-of-evaluation
+guidance: "State when each control must hold. A precondition, an intermediate artifact and a durable postcondition require different observation points."
+review_sources: [scripts/agentctl/cli_questions.py]
+# The description records the original incident. Use guidance for current action.
 description: Pre-action probes wired as post-conditions, pre-commit observables re-run post-commit, equality assertions a later stage deliberately breaks, and literals frozen before the world they describe changed.
 type: reference
 schema: difficulty/v1
 generality: 0
 resolution_confirmed_by_user: "fedor (AskUserQuestion: 'Да — решено')"
 created: 2026-10-12
+last_modified: 2026-12-24
 last_verified: 2026-10-12
 generalized_into: [a-stage-control-is-re-evaluated-after-its-world-has-changed]
 ---
 
-# A stage control describes the state of one phase but is evaluated in another
+# Check timing
+
+## Current guidance
+
+Use the review candidates returned by current plan reviews. The standalone enumeration step in the dated examples is retired. Preserve the verification lesson independently of that old command sequence.
+
+The dated cases below record earlier behavior and recovery attempts.
 
 ## Difficulty
 Each stage control is authored as a snapshot of one phase: a probe that is correct before the action, a working-tree diff that is correct before the commit, an exact equality that is correct before a later stage broadens it. The engine evaluates it again at record-result and at verify-final, in a phase where the observable is empty, superseded or stale. The control cannot go green for the right reason there, and nothing in the plan states which phase it was written for.

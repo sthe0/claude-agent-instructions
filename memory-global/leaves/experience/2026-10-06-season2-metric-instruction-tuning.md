@@ -1,5 +1,6 @@
 ---
 name: 2026-10-06-season2-metric-instruction-tuning
+guidance: "Check the current definition of a productivity measure and distinguish measured activity from user value. Avoid extra work solely to raise a count."
 description: The org's AI-productivity score changed to count distinct sessions, distinct MCP servers plus skills, and merged PRs edited only through Edit/Write/MultiEdit, while the agent's norms defaulted to sequential plan review, CLI-over-MCP dispatch and shell writes; fixed on the agentctl spine with a parallel-review default that continues past a revise level, MCP-first dispatch at every site, an Edit-only norm backed by a PreToolUse hook, and responsiveness norms - and paid for by 14 review rounds driven with early stop, a borrowed round-5 threshold the user rejected, a leading-cd-only hook limitation, a stale local trunk ref in the org VCS and an ENOSPC incident at the end.
 type: reference
 schema: difficulty/v1
@@ -8,6 +9,7 @@ resolution_confirmed_by_user: "user"
 refs: [memory-global/leaves/delegatable-work-patterns.md, memory-global/leaves/skill-first-dispatch.md, memory-global/leaves/question-provenance-gate.md]
 plan_file: /home/the0/.claude-agent/plans/season2-instruction-tuning.toml
 created: 2026-10-06
+last_modified: 2026-12-24
 last_verified: 2026-10-06
 generalized_into: [incremental-repair-review-has-a-nonzero-finding-floor]
 ---

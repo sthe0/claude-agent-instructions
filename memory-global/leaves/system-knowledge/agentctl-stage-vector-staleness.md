@@ -1,5 +1,6 @@
 ---
 name: agentctl-stage-vector-staleness
+guidance: "After adding or removing stages, compare the submitted plan with the engine's stage list. Use the supported submission or revision path for that state."
 description: Difficulty — a plan edited in place at PLAN_READY that ADDS or REMOVES stages leaves agentctl's runtime stage vector stale — approve refreshes existing stages only. Re-run submit-plan after any stage-count change, before approving.
 type: reference
 schema: principle/v1
@@ -7,6 +8,7 @@ converted_from: leaf/v1
 grounded_in: [regularity:approve-refreshes-only-stages-already-in-the-runtime-stage-vector]
 grounding_judged: cf32e446db722ee3dd96c9a5e152c04c16aa0de2fca06bed656c40978aa2eb14
 created: 2026-08-19
+last_modified: 2026-12-24
 last_verified: 2026-08-19
 ---
 

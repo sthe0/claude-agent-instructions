@@ -1,5 +1,6 @@
 ---
 name: pr-size-proportional-to-task
+guidance: "Keep a PR proportionate to the request. Justify substantial additions, test data and generated files or split independently useful work."
 description: A PR's diff stays proportionate to what the task brings in (a ported prototype, the stated scope) — a diff more than 3x that size, or one carrying an unnamed deliverable, is justified addition by addition or split; tests and golden data stay proportionate to the original's.
 schema: principle/v1
 converted_from: leaf/v1
@@ -8,6 +9,7 @@ grounding_judged: 99e5852bcfeaead9b746e4bfbb863eebb5543a0036fceca8f6b4d36409fe6f
 grounding_override: The leaf bundles several clauses resting on different regularities; across two judge rounds the judge alternately names a missing ground and then an irrelevant one among the added grounds, so no single grounded_in satisfies both; the repair is a per-clause split of the leaf, a content change outside this in-place conversion.
 type: feedback
 created: 2026-10-27
+last_modified: 2026-12-24
 last_verified: 2026-10-27
 ---
 

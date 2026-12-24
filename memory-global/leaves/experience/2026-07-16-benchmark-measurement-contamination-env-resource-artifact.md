@@ -1,12 +1,14 @@
 ---
 name: 2026-07-16-benchmark-measurement-contamination-env-resource-artifact
-description: A benchmark A/B comparison can be corrupted not by the systems under test but by artifacts of the measurement environment, which silently bias the result rather than crash. Two modes hit one pilot (agent-bench SWE-bench, layer vs bare): (1) USAGE/RATE-LIMIT TRUNCATION — a run cut off mid-solve by a transient auth-401/OAuth-refresh race, rate limit, or network drop is not a genuine task failure; counting it as unsolved understates whichever arm it hit more, and on n=50 this manufactured a fake +8pp effect that collapsed to +2pp once only the env-artifact cells were re-run on the same instances. (2) RESOURCE-SHORTAGE GRADING CORRUPTION — the swebench grader builds a ~2-3GB docker image per instance; a 99%-full disk made 94/120 image builds error, and error_instances DEFAULT to unresolved, so a silent undercount reported pass@3 ~20% against a known ~75% baseline (a plausible number, no crash).
+guidance: "Match resources, inputs and environment across benchmark arms. Check for artifacts created by the measurement procedure itself."
+description: "A benchmark A/B comparison can be corrupted not by the systems under test but by artifacts of the measurement environment, which silently bias the result rather than crash. Two modes hit one pilot (agent-bench SWE-bench, layer vs bare): (1) USAGE/RATE-LIMIT TRUNCATION — a run cut off mid-solve by a transient auth-401/OAuth-refresh race, rate limit, or network drop is not a genuine task failure; counting it as unsolved understates whichever arm it hit more, and on n=50 this manufactured a fake +8pp effect that collapsed to +2pp once only the env-artifact cells were re-run on the same instances. (2) RESOURCE-SHORTAGE GRADING CORRUPTION — the swebench grader builds a ~2-3GB docker image per instance; a 99%-full disk made 94/120 image builds error, and error_instances DEFAULT to unresolved, so a silent undercount reported pass@3 ~20% against a known ~75% baseline (a plausible number, no crash)."
 type: reference
 schema: difficulty/v1
 generality: 0
 resolution_confirmed_by_user: "fedor.solovyev@gmail.com"
 refs: [/home/the0/agent-bench/report/report-opus-n120.md, /home/the0/agent-bench/report/grade_all.py]
 created: 2026-07-16
+last_modified: 2026-12-24
 last_verified: 2026-07-20
 generalized_into: [a-non-hermetic-read-fails-independently-of-the-artifact, a-probe-observes-only-the-domain-it-reads]
 ---

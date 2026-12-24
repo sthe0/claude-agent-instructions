@@ -1,16 +1,16 @@
 #!/usr/bin/env python3
 """Wrap `claude -p` spawn of a specialization skill.
 
-Replaces the hand-assembled shell template in CLAUDE.md § Spawning specialists.
+See memory-global/leaves/spawning-specialists.md for the handoff and scope.
 The wrapper handles the *process* concerns around spawning so the manager only
 has to provide the cognitive inputs (kind, plan, done criterion, etc.):
 
   1. Validate args; refuse to spawn an unknown specialization.
   2. Read config.md constants (max-recursion-depth, budget-*-usd).
   3. Enforce the hard recursion cap before spawning.
-  4. Resolve the budget tier to a concrete --max-budget-usd value.
+  4. Record the expected size tier and determine the effective spend ceiling separately.
   5. Auto-embed the permissions digest into the prompt.
-  6. Assemble the prompt exactly per CLAUDE.md template.
+  6. Assemble the task prompt for the selected role and host.
   7. Spawn `claude -p --output-format json`.
   8. Forward the specialist's text result to stdout; validate that some line
      carries one of the known return markers (else wrap in MALFORMED:).
@@ -229,12 +229,8 @@ _PIPE_DRAIN_S = 2.0
 
 
 def runaway_ceiling(constants: dict[str, str]) -> str:
-    """The single global runaway backstop passed as --max-budget-usd to every
-    spawn (spawn-runaway-ceiling-usd in config.md). Under flat billing the
-    per-tier budget-*-usd values are expected-size LABELS, not kill-caps; the
-    kill is this one high ceiling. Fail-safe: if the key is absent, fall back to
-    the large tier so a partial rollout can never remove the backstop entirely
-    (never unbounded)."""
+    """Default ceiling before any lower caller limit. A partial config
+    without spawn-runaway-ceiling-usd falls back to the large tier."""
     key = "spawn-runaway-ceiling-usd"
     if key in constants:
         return constants[key]
@@ -642,7 +638,7 @@ def is_manager_kind(kind: str | None) -> bool:
 
 
 def skill_path(kind: str) -> Path:
-    """Resolve a specialization's SKILL.md. Global (~/.claude/skills/<kind>/) wins;
+    """Resolve a specialization's SKILL.md. Global (skills_dir() / <kind>) wins;
     project-local (<cwd>/.claude/skills/specializations/<kind>/) is the documented
     fallback (CLAUDE.md dispatch table) so a project ships domain experts spawnable
     with the same claude -p isolation, without polluting the global catalog. Returns
@@ -1202,7 +1198,9 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--constraints", default="",
                    help="scope / do-not-touch / deadlines; '@<path>' reads them from a file")
     p.add_argument("--context-dossier", type=Path, help="path to a file with the conversation-context digest")
-    p.add_argument("--budget", choices=("small", "medium", "large"), default="medium", help="budget tier from config.md (kind=developer floors small->medium: the static prefix alone ~$1)")
+    p.add_argument("--budget", choices=("small", "medium", "large"), default="medium",
+                   help="expected size label (developer minimum: medium). "
+                        "Use --max-budget-usd for a lower spend ceiling.")
     p.add_argument("--max-budget-usd", type=positive_budget,
                    help="lower this invocation's spend ceiling to the caller's remaining budget")
     p.add_argument("--project-permissions", type=Path, help="project-scope permissions.json to also include in the digest")
@@ -3659,14 +3657,11 @@ def _launch(args, prompt_only: bool) -> "int | str":
             )
             return EXIT_NORM_LOOP
 
-    # A developer spawn's static prefix (skill body + context dossier) alone burns
-    # ~$1 in cache reads before the first edit, so budget-small ($1) is exhausted
-    # mid-flight (error_max_budget_usd) even on a trivial fix. Floor developer at
-    # medium. See experience leaf 2026-06-24-developer-marker-not-on-line-1-false-block.
+    # Keep the historical floor for comparable developer telemetry.
     if args.kind == "developer" and args.budget == "small":
         print(
-            "notice: kind=developer with --budget small is structurally insufficient "
-            "(static prefix alone ~$1); bumping to medium.",
+            "notice: kind=developer records --budget small as medium. "
+            "The spend ceiling is unchanged.",
             file=sys.stderr,
         )
         args.budget = "medium"
@@ -4565,10 +4560,7 @@ def _launch(args, prompt_only: bool) -> "int | str":
     except Exception:  # telemetry is fail-open; `live` is None when it could not be imported
         pass
 
-    # Soft-warn (no kill, no exit-code change): realized cost exceeding a
-    # multiple of the tier LABEL is a cheap calibration signal that the tier's
-    # expected size is set too low for this kind of work. It never truncates the
-    # spawn — the only kill is the runaway ceiling applied above.
+    # Report a possible underestimate without affecting the exit code.
     if cost_usd is not None:
         try:
             label_usd = float(tier_label_usd)
@@ -4578,7 +4570,7 @@ def _launch(args, prompt_only: bool) -> "int | str":
             print(
                 f"spawn-specialist: soft-warn: realized cost_usd={cost_usd} exceeds "
                 f"{SOFT_WARN_MULT}x the '{args.budget}' tier label ({tier_label_usd}); "
-                f"tier expected-size may be under-set (not a kill — cap is the runaway ceiling {cap}).",
+                f"review the estimate. The configured spend ceiling for this run is {cap}.",
                 file=sys.stderr,
             )
 

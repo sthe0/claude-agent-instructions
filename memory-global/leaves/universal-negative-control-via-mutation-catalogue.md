@@ -1,5 +1,6 @@
 ---
 name: universal-negative-control-via-mutation-catalogue
+guidance: "To test a broad rejection claim, exercise representative mutations against the actual control. Describe the remaining coverage limits."
 description: A universally-quantified control claim ("no narrowing passes", "nothing widens the gate") is discharged by a committed mutation catalogue over the subject, not by enumerating more input axes
 type: feedback
 schema: principle/v1
@@ -8,6 +9,7 @@ grounded_in: [regularity:a-probe-observes-only-the-domain-it-reads, regularity:a
 grounding_judged: b4d0aca8645663371a574cb3da83892bc5440b1d7dd7529c15ef780c37ed4202
 grounding_override: The leaf bundles several clauses resting on different regularities; across two judge rounds the judge alternately names a missing ground and then an irrelevant one among the added grounds, so no single grounded_in satisfies both; the repair is a per-clause split of the leaf, a content change outside this in-place conversion.
 created: 2026-09-04
+last_modified: 2026-12-24
 last_verified: 2026-09-04
 ---
 

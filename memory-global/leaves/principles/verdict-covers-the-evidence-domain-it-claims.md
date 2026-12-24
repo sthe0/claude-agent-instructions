@@ -1,5 +1,6 @@
 ---
 name: verdict-covers-the-evidence-domain-it-claims
+guidance: "Limit a verdict to the evidence the check actually covers. Identify anything that could not be observed."
 description: Anything that issues a verdict — a gate, a checker, or an agent's own investigation — must actually cover the evidence domain its verdict claims, and where it cannot, say so instead of answering. A gate demanding proof whose prover is absent, a checker enumerating from one source while reading another, and an agent's claim about a mechanism it never ran — its absence, its cause, or its next move — are the same fault; where the mechanism ships a dry run, not spending it before the claim is the whole failure. Escape hatches must stay reachable, diagnosed, typed and counted.
 type: reference
 schema: principle/v1
@@ -7,8 +8,9 @@ generality: 3
 domain: development
 grounded_in: [regularity:a-probe-observes-only-the-domain-it-reads, regularity:a-two-valued-judge-absorbs-could-not-look]
 grounding_judged: 8a2a266ec840d1084c44c21add59c08c91745c526e16720f69cbf4ba3bb21810
-grounding_override: Stamp: the leaf is not edited in this conversion and its grounded_in is fixed as the leaf states it; the judge finds the listed grounds support the central rule but not every clause, which a later curator split of the leaf can address.
+grounding_override: "Stamp: the leaf is not edited in this conversion and its grounded_in is fixed as the leaf states it; the judge finds the listed grounds support the central rule but not every clause, which a later curator split of the leaf can address."
 created: 2026-08-04
+last_modified: 2026-12-24
 last_verified: 2026-09-27
 ---
 

@@ -1,12 +1,14 @@
 ---
 name: 2026-06-30-importlib-hyphenated-script-dataclass-sys-modules
-description: Difficulty — reusing a Python script whose filename has a hyphen (e.g. core-difficulty-digest.py) by loading it via importlib.util.spec_from_file_location: a @dataclass defined inside it raises AttributeError: 'NoneType' has no '__dict__' at import, because the dataclass machinery resolves cls.__module__ through sys.modules, which the spec loader has not populated yet at exec_module time. Fix: register sys.modules[mod_name] = mod BEFORE spec.loader.exec_module(mod). Corollary: importlib-load only single hyphenated MODULES this way; import normal subpackages by name (put scripts/ on sys.path via conftest) rather than loading a package by file path.
+guidance: "When loading a hyphenated Python module with importlib, register it in sys.modules before executing dataclass definitions. Test the real import path."
+description: "Difficulty — reusing a Python script whose filename has a hyphen (e.g. core-difficulty-digest.py) by loading it via importlib.util.spec_from_file_location: a @dataclass defined inside it raises AttributeError: 'NoneType' has no '__dict__' at import, because the dataclass machinery resolves cls.__module__ through sys.modules, which the spec loader has not populated yet at exec_module time. Fix: register sys.modules[mod_name] = mod BEFORE spec.loader.exec_module(mod). Corollary: importlib-load only single hyphenated MODULES this way; import normal subpackages by name (put scripts/ on sys.path via conftest) rather than loading a package by file path."
 type: reference
 schema: difficulty/v1
 generality: 0
 resolution_confirmed_by_user: "user (inherited from parent 2026-06-26-critique-primitive-unifies; extracted 2026-06-30 from its ## Contexts implementation-gotcha)"
 refs: [2026-06-26-critique-primitive-unifies-conflict-and-principle]
 created: 2026-06-30
+last_modified: 2026-12-24
 last_verified: 2026-06-30
 generalized_into: []
 ---

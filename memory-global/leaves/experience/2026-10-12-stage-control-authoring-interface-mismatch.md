@@ -1,11 +1,13 @@
 ---
 name: 2026-10-12-stage-control-authoring-interface-mismatch
+guidance: "Run a proposed verification command against the real interface and inputs. Confirm it observes the property the stage promises."
 description: Typos, wrong CLI signatures, ambient variables, unquoted or retyped literals, derived tokens never written verbatim, prose pins and permission-denied invocations, found only when the engine finally runs the check.
 type: reference
 schema: difficulty/v1
 generality: 0
 resolution_confirmed_by_user: "fedor (AskUserQuestion: 'Да — решено')"
 created: 2026-10-12
+last_modified: 2026-12-24
 last_verified: 2026-10-12
 generalized_into: [a-controls-defects-surface-only-when-it-is-executed, a-recorded-remedy-is-absent-at-the-act-it-governs]
 ---

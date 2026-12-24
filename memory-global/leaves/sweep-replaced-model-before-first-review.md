@@ -1,8 +1,10 @@
 ---
 name: sweep-replaced-model-before-first-review
+guidance: "After changing who acts, when a wait starts or which revision ships, check all plan fields for assumptions inherited from the previous design."
 description: When a plan revision changes the model of a stage (who does the work, when a wait starts, which commit is released), list every sentence of the replaced model in EVERY field of the plan (assumptions and grant lists included) BEFORE the first review of the revision; editing sentence by sentence after each review round spends the review budget one leftover per round.
 type: reference
 created: 2026-12-14
+last_modified: 2026-12-24
 last_verified: 2026-12-14
 ---
 

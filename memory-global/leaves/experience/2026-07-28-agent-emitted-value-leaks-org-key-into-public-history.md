@@ -1,5 +1,6 @@
 ---
 name: 2026-07-28-agent-emitted-value-leaks-org-key-into-public-history
+guidance: "Before authorized publication, inspect generated trailers and other metadata for project-specific or private identifiers as well as the diff."
 description: The commit-trailer helper emitted the ambient task key VERBATIM into Agent-Task, and that trailer is DESIGNED to land in the PUBLIC Core repo; an org-internal codename in the key prefix leaks, and the org-neutral commit-msg gate hard-blocks the commit. The only prior escape (unset CLAUDE_CODE_SESSION_ID) dropped BOTH trailer lines, losing the org-neutral session pointer too.
 type: reference
 schema: difficulty/v1
@@ -7,6 +8,7 @@ generality: 0
 resolution_confirmed_by_user: "user (fedor.solovyev@gmail.com)"
 refs: [https://github.com/sthe0/claude-agent-instructions/issues/50, https://github.com/sthe0/claude-agent-instructions/commit/9dcabb6]
 created: 2026-07-28
+last_modified: 2026-12-24
 last_verified: 2026-07-28
 generalized_into: [a-generated-artifact-is-overwritten-by-its-writer, a-value-emitted-to-an-external-channel-persists-beyond-recall]
 ---

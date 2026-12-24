@@ -112,7 +112,7 @@ reason = "Needs knowledge of how many alternatives the document actually covers.
 id = "say-11"
 section = "say"
 number = 11
-fingerprint = "Present a confidence interval on the quantity you actually measured, not only on a derived difference"
+fingerprint = "Report uncertainty when the measurement supports it"
 status = "perception"
 reason = "Needs knowledge of what was measured and how the table is laid out."
 

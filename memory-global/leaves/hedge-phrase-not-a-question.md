@@ -1,5 +1,6 @@
 ---
 name: hedge-phrase-not-a-question
+guidance: "If the user needs to decide, pose the specific question through an available channel. A vague invitation can read as closure."
 description: Ending a turn with a vague invitation ("вы решите", "просто скажите", "let me know if...") instead of a posed AskUserQuestion or explicit open question reads as closure but leaves the user nothing to click on.
 type: feedback
 schema: principle/v1
@@ -7,6 +8,7 @@ converted_from: leaf/v1
 grounded_in: [regularity:a-turn-ending-in-a-vague-invitation-leaves-the-user-no-defined-choice-to-act-on]
 grounding_judged: 78351e91bbcb68034f1e6a8911e753c1850eb6eff251f3a3657bc5dd2cd78c66
 created: 2026-09-02
+last_modified: 2026-12-24
 last_verified: 2026-09-02
 ---
 

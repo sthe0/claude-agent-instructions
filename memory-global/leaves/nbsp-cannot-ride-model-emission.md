@@ -1,8 +1,10 @@
 ---
 name: nbsp-cannot-ride-model-emission
+guidance: "When exact text matters, compare bytes across composition, storage and emission. Preserve required spaces and verify the actual rendered output."
 description: Model emission (Write/Edit content, spawned-child returns) systematically loses specific NBSPs while transcript storage preserves them — gate witnesses are unattainable for NBSP bodies; standing rule — emission-bound publications compose plain spaces from the start
 type: reference
 created: 2026-12-08
+last_modified: 2026-12-24
 last_verified: 2026-12-08
 ---
 

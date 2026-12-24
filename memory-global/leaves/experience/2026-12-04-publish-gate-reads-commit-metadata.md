@@ -1,5 +1,6 @@
 ---
 name: 2026-12-04-publish-gate-reads-commit-metadata
+guidance: "For authorized publication, inspect the entire outgoing range, including commit headers and author metadata. Never rewrite shared history implicitly."
 description: The worktree reaper's publish() runs check-org-neutral over the full git log -p range; commit headers carry the author's org email, so the brand rule matches metadata, not content — publication is refused structurally, for any branch the org email authored. The supervised pass resolved all 16 to kept-with-reason; the user chose to fix the gate as a new task.
 type: reference
 schema: difficulty/v1
@@ -8,6 +9,7 @@ generalized_into: []
 resolution_confirmed_by_user: "user's AskUserQuestion answers of 2026-12-04: acceptance of all four requirements, quality 4, «Починить сейчас» for the gate defect"
 refs: [scripts/reaper/builtin/git_worktrees.py:851-920, scripts/check-org-neutral.py, /home/the0/.local/state/disk-guard/remainder/, ~/.claude-agent/reaper/worktree-overrides.toml]
 created: 2026-12-04
+last_modified: 2026-12-24
 last_verified: 2026-12-04
 ---
 

@@ -944,7 +944,7 @@ def register(sub, add):
 
     sp = add("question-candidate-dispose"); sp.add_argument("--session", required=True)
     sp.add_argument("--id", required=True,
-                    help="candidate id (qenum-<part>-N) to disposition")
+                    help="candidate id from question-list (qrev-... or a saved qenum-... id)")
     sp.add_argument("--as", dest="as_", required=True, choices=["recorded", "dismissed"])
     sp.add_argument("--reason", default="", help="required when --as dismissed")
     sp.add_argument("--question", default="",

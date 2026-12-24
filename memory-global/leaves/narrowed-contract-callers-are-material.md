@@ -1,8 +1,10 @@
 ---
 name: narrowed-contract-callers-are-material
+guidance: "Before tightening a contract, inventory existing callers, fixtures and regeneration steps. Check the permissions needed to update them."
 description: a plan stage that narrows an existing contract (new required argument, new refusal) lists every caller found by a repo-wide grep as material, and every commit-hook regeneration command as a grant
 type: feedback
 created: 2026-10-10
+last_modified: 2026-12-24
 last_verified: 2026-10-10
 ---
 

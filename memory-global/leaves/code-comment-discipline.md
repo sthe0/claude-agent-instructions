@@ -1,8 +1,10 @@
 ---
 name: code-comment-discipline
+guidance: "Explain non-obvious reasons and constraints in code comments. Keep temporary review history and ticket details out of enduring explanations."
 description: Default no comments; comment only when the *why* is non-obvious. Build / config files are not exceptions — never annotate an import / PEERDIR / dependency line with "what this does". Plan stages, rounds and ticket keys are the task's history, never the code's vocabulary.
 type: feedback
 created: 2026-05-27
+last_modified: 2026-12-24
 last_verified: 2026-12-21
 ---
 

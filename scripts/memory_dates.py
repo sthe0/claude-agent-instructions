@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Shared validation for the memory-leaf temporal frontmatter fields.
 
-Two-field contract: `created` / `last_verified` — see
+Creation, content edits and verification are separate events. See
 memory-global/leaves/memory-temporal-frontmatter.md for the semantics, the ISO
 `YYYY-MM-DD` format, and who writes each. `last_accessed` is RETIRED: its presence
 now triggers a rejection error (see the retired note in memory-temporal-frontmatter.md).
@@ -20,6 +20,7 @@ import datetime as _dt
 import re
 
 ISO_DATE_RE = re.compile(r"^\d{4}-\d{2}-\d{2}$")
+UNVERIFIED = "unverified"  # Migrated content with no evidence of a substantive check.
 
 
 def top_level_value(fm_body: str, key: str) -> str | None:
@@ -59,8 +60,8 @@ def validate_temporal(fm_body: str, *, require: bool) -> list[str]:
 
     `last_accessed` is RETIRED: if present (any value), an error is emitted citing
     memory-temporal-frontmatter.md and instructing removal.
-    Whenever both `created` and `last_verified` parse, `last_verified >= created`
-    is enforced.
+    Subsequent events cannot predate creation. A check can precede or
+    follow the last edit. An unknown check never satisfies an age test.
     """
     issues: list[str] = []
     created_raw = top_level_value(fm_body, "created")
@@ -80,10 +81,18 @@ def validate_temporal(fm_body: str, *, require: bool) -> list[str]:
     if verified_raw is None:
         if require:
             issues.append("missing top-level `last_verified:` date (ISO YYYY-MM-DD)")
-    else:
+    elif verified_raw != UNVERIFIED:
         verified = parse_iso(verified_raw)
         if verified is None:
             issues.append(f"`last_verified: {verified_raw}` is not a valid ISO YYYY-MM-DD date")
+
+    modified_raw = top_level_value(fm_body, "last_modified")
+    if modified_raw is not None:
+        modified = parse_iso(modified_raw)
+        if modified is None:
+            issues.append(f"`last_modified: {modified_raw}` is not a valid ISO YYYY-MM-DD date")
+        elif created is not None and modified < created:
+            issues.append(f"`last_modified` ({modified_raw}) is before `created` ({created_raw})")
 
     if accessed_raw is not None:
         issues.append(

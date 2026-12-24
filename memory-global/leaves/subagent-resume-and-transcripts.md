@@ -1,8 +1,9 @@
 ---
 name: subagent-resume-and-transcripts
-description: How to resume a previously spawned Claude Code subagent (SendMessage + agent ID, requires CLAUDE_CODE_EXPERIMENTAL_AGENT_TEAMS=1) and where subagent transcripts live on disk. Two operational nuances — subagent auto-compaction and transcript cleanup — that matter for long-running or post-mortem work.
+description: "Before resuming or inspecting a subagent, identify its client, parent session and transcript root. Check that the selected client supports resume."
 type: reference
 created: 2026-05-22
+last_modified: 2026-12-24
 last_verified: 2026-05-22
 ---
 
@@ -25,7 +26,7 @@ Each `Task` invocation creates a new subagent with a fresh context. To continue 
 Each subagent's full session is persisted independently of the parent transcript:
 
 ```
-~/.claude/projects/<cwd-hash>/<parent-session-id>/subagents/agent-<agentId>.jsonl
+<active-config-root>/projects/<cwd-hash>/<parent-session-id>/subagents/agent-<agentId>.jsonl
 ```
 
 One JSONL file per subagent invocation. Each line is one event: the initial user prompt from the parent, the subagent's assistant turns, `tool_use` and `tool_result` blocks, and so on. First record typically has `parentUuid: null` and `isSidechain: true`.
@@ -36,7 +37,7 @@ Two properties worth knowing:
 
 When the main conversation compacts at ~95% capacity, subagent transcripts are **untouched** — they live in separate files. Resuming the parent session via `claude --resume` brings the transcripts back, so a previously stopped subagent can be reached again with `SendMessage`.
 
-This is the data source for reading prior subagent work during investigation (e.g. inside the `overcome-difficulty` skill): look in `subagents/` next to the parent session file, recent first by mtime.
+Start from the actual parent session. The isolated agent installation and personal client can use separate roots. For a retrospective, `projects_roots()` in `scripts/lib/config_root.py` lists available roots. Deduplicate aliases and limit the search to relevant projects and dates. A missing transcript in one root does not imply the task never ran.
 
 ### Subagent auto-compaction
 

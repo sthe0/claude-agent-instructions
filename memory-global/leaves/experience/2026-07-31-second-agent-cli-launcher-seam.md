@@ -1,6 +1,7 @@
 ---
 name: 2026-07-31-second-agent-cli-launcher-seam
-description: Adding a second agent CLI (e.g. cursor-agent) to an existing task-entry launcher (claude-personal) by copying the dispatch duplicates enter-task/opening/auth logic and the copies drift. Extract behind a backend descriptor table first; register each CLI as a thin table of values. Also: a live smoke from the Core checkout must pin the workspace backend — ambient detection may pick arc and fail outside task-mounts.
+guidance: "Share task selection across clients. Keep executable, authentication, resume and argument handling specific to the selected client and test each route."
+description: "Adding a second agent CLI (e.g. cursor-agent) to an existing task-entry launcher (claude-personal) by copying the dispatch duplicates enter-task/opening/auth logic and the copies drift. Extract behind a backend descriptor table first; register each CLI as a thin table of values. Also: a live smoke from the Core checkout must pin the workspace backend — ambient detection may pick arc and fail outside task-mounts."
 type: reference
 schema: difficulty/v1
 generality: 0
@@ -8,6 +9,7 @@ resolution_confirmed_by_user: "1"
 refs: [scripts/project_entry/agent-dispatch.sh, scripts/cursor-launchers.sh, 2026-07-01-isolate-tool-config-root-per-root-auth]
 plan_file: /home/the0/.claude-agent/plans/cursor-agent-launchers.toml
 created: 2026-07-31
+last_modified: 2026-12-24
 last_verified: 2026-07-31
 generalized_into: [a-tool-relies-on-facilities-its-authors-host-supplies-unasked]
 ---

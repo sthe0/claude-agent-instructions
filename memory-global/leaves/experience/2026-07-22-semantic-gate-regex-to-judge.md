@@ -1,5 +1,6 @@
 ---
 name: 2026-07-22-semantic-gate-regex-to-judge
+guidance: "Use syntax checks only for observable structure. Test semantic judgments with paraphrases and counterexamples before relying on them as a gate."
 description: Two Stop-hook guardians and one PreToolUse deny gate decided a semantic question (is-feedback / is-unhandled-outage-escalation) with phrase regexes and false-positive-blocked the agent's own analytical prose; demoted the regexes to high-recall prefilters behind two fail-open advisor LLM judges mirroring judge_binary_ask.
 type: reference
 schema: difficulty/v1
@@ -7,6 +8,7 @@ generality: 0
 resolution_confirmed_by_user: "fedor.solovyev (Да, решено)"
 refs: [memory-global/leaves/regex-not-for-semantic-classification.md, scripts/agentctl/advisor.py, scripts/hook-turn-end-gate.py, scripts/hook-escalation-diagnosis-gate.py]
 created: 2026-07-22
+last_modified: 2026-12-24
 last_verified: 2026-07-22
 generalized_into: [a-judgement-call-contains-a-decidable-sub-decision]
 ---

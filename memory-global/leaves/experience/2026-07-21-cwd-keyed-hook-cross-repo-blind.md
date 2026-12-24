@@ -1,17 +1,27 @@
 ---
 name: 2026-07-21-cwd-keyed-hook-cross-repo-blind
-description: hook-resolution-reminder.py's landing nudges keyed off session cwd, so direct_push_no_pr_hint went silent for Core delivery coordinated from a non-Core session — the cross-repo case where the PR-default is most likely. Fix: _delivery_repo_dir reads the active agentctl session's declared delivery tree (delivery_worktree, else repo_root, else cwd) and the probes key off that. Reusable pattern: key enforcement off the delivery TARGET the session declares, not ambient cwd, whenever the two can diverge. Follow-up audit CLOSED (commit 5b904f2): the cwd-keyed hooks were swept; hook-readme-currency-reminder was the one genuinely-affected consumer — its doc-staleness changeset now keys off effective_git_cwd (parses `cd <dir> &&` / `git -C <dir>`), extracted to a shared scripts/lib/git_cwd.py and imported by both it and hook-guard-canon-readonly (DRY).
+guidance: "Resolve the actual delivery tree from the session or plan before checking landing. The current directory may belong to a different project."
+review_sources: [scripts/hook-prompt-reminders.py]
+# The description records the original incident. Use guidance for current action.
+description: "hook-resolution-reminder.py's landing nudges keyed off session cwd, so direct_push_no_pr_hint went silent for Core delivery coordinated from a non-Core session — the cross-repo case where the PR-default is most likely. Fix: _delivery_repo_dir reads the active agentctl session's declared delivery tree (delivery_worktree, else repo_root, else cwd) and the probes key off that. Reusable pattern: key enforcement off the delivery TARGET the session declares, not ambient cwd, whenever the two can diverge. Follow-up audit CLOSED (commit 5b904f2): the cwd-keyed hooks were swept; hook-readme-currency-reminder was the one genuinely-affected consumer — its doc-staleness changeset now keys off effective_git_cwd (parses `cd <dir> &&` / `git -C <dir>`), extracted to a shared scripts/lib/git_cwd.py and imported by both it and hook-guard-canon-readonly (DRY)."
 type: reference
 schema: difficulty/v1
 generality: 0
 resolution_confirmed_by_user: "Да, решена"
 refs: [commit:3b352a1, commit:5b904f2, landing-discipline.md, 2026-07-09-landed-not-deployed-checkout-parked-on-feature-branch.md, 2026-07-18-plan-presentation-two-act-delivery-gate.md]
 created: 2026-07-21
+last_modified: 2026-12-24
 last_verified: 2026-07-21
 generalized_into: [a-probe-observes-only-the-domain-it-reads]
 ---
 
-# A resolution/enforcement hook keyed off session cwd is blind to cross-repo delivery — key off the session's declared delivery tree
+# Cross-repository delivery
+
+## Current guidance
+
+Use the declared delivery tree to evaluate landing. Confirm the active reminder entry point before debugging a historical hook filename.
+
+The dated cases below record earlier behavior and recovery attempts.
 
 ## Difficulty
 hook-resolution-reminder.py computed its landing nudges (landable / unpushed / merged-leftover / direct-push-no-PR) off repo_dir = payload.get('cwd') — the SESSION cwd. When Core work is coordinated from a NON-Core session (cwd = another project's tree), direct_push_no_pr_hint returned None because repo_dir is not under the Core root, so the anti-PR nudge went SILENT exactly on the cross-repo case where the PR-default is most likely. This mechanized a twice-repeated user correction ('why PR what you can fast-forward into main directly', 2026-07-11 + 2026-07-21): the prose rule (landing-discipline.md) already existed — the residual was a MECHANISM blind spot, not a prose gap. A cwd-keyed enforcement hook silently under-fires whenever the delivery target repo differs from where the coordinating session runs.

@@ -1,5 +1,6 @@
 ---
 name: a-generic-failure-symptom-is-traced-to-its-cause-before-a-remedy-is-applied
+guidance: "A generic error can have several causes. Gather evidence that distinguishes configuration, access, data and runtime failures before applying a remedy."
 description: Errors such as 'file not found', 'hangs', 'password authentication unsupported' or 'keys fall off' name the symptom's surface, not its cause, and invite a remedy on the wrong axis that is sometimes destructive.
 type: reference
 schema: principle/v1
@@ -7,6 +8,7 @@ generality: 2
 grounded_in: [regularity:a-generic-failure-message-names-a-surface-shared-by-many-causes]
 grounding_judged: aa06b9ff938dc76e9f03b0874efc7d59f2a2a64c755118786548567fc6eb3bc7
 created: 2026-10-21
+last_modified: 2026-12-24
 last_verified: 2026-10-21
 ---
 

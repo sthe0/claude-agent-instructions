@@ -2,14 +2,14 @@
 
 > The three scopes the system writes durable experience into — personal, global engineering, and project — and the leaf-and-index shape they all share.
 
-Memory is how the system gets better at removing difficulties over time; the *why* is in the [memory model](../concepts/memory-model.md) concept. This page is about the **where**: the three scopes, picked by purpose, always writing to the most specific one that fits.
+See the [memory model](../concepts/memory-model.md) for why Core stores durable experience. Check authorization first. Before writing, resolve the actual path, audience and sharing model. A report-only task excludes memory changes.
 
-| Scope | Where | Purpose |
+| Scope | Location | Purpose |
 |---|---|---|
-| **Personal (auto-memory)** | `~/.claude-agent/projects/<cwd-hash>/memory/` | Facts about the user, conversational preferences, "what we agreed on" continuity. |
-| **Global engineering** | [memory-global/](../../memory-global/) (imported into every session) | Cross-project engineering patterns, runbooks, retrospectives. |
-| **Project** | `<project>/.claude/agent-memory/` (shared via the project's git) | Project-specific runbooks — pipelines, ticket detail, repo conventions. |
+| **Personal** | In the default Claude installation, `~/.claude-agent/projects/<cwd-hash>/memory/` if private | User preferences and private continuity. A path linked into a project follows the project's sharing rules. |
+| **Global engineering** | [memory-global/](../../memory-global/) | Reusable engineering patterns and runbooks. Loading the index depends on the client. |
+| **Project** | `<project>/.claude/agent-memory/` or its configured target | Project-specific conventions, operational facts and runbooks for the permitted audience. |
 
-All three share one file shape: a short `MEMORY.md` **index** of pointer lines, with the detail in `leaves/` files. A leaf carries frontmatter (`name`, `description`, `type`) and, for the rigid kinds, a fixed section schema — see [leaf-schema.md](../../memory-global/leaves/leaf-schema.md) for the retired ordinary-leaf shape (`leaf/v1`) and the `principle/v1`, `regularity/v1` and `ontology/v1` forms that replace it. When a scope's content grows or splits into a coherent sub-domain, it spins off a `<subdir>/MEMORY.md` sub-index rather than bloating the top index; that discipline is [memory-hierarchy.md](../../memory-global/leaves/memory-hierarchy.md).
+Keep one short `MEMORY.md` index linking leaves or nested indexes. For schema details see [leaf forms](../../memory-global/leaves/leaf-schema.md), [temporal metadata](../../memory-global/leaves/memory-temporal-frontmatter.md) and [index hierarchy](../../memory-global/leaves/memory-hierarchy.md).
 
-The highest-value leaf is the **experience leaf** (`difficulty/v1` schema): one recurring difficulty, every context it arose in, and the plan that removed it each time. Recording one is the last step of a resolved task — searched-for-then-extended-or-created — so the next similar task starts from accumulated experience. The recording discipline is part of [resolution and experience](../processes/resolution-and-experience.md).
+For a reusable difficulty, search before recording another case. Keep the incident description for matching and put the current action in `guidance`. Extending the context history updates `last_modified`. Change `last_verified` only after checking the advice. See [resolution and experience](../processes/resolution-and-experience.md) and [maintenance checks](../../scripts/README.md#memory-maintenance).

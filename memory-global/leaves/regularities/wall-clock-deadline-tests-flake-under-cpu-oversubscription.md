@@ -1,5 +1,6 @@
 ---
 name: wall-clock-deadline-tests-flake-under-cpu-oversubscription
+guidance: "A busy host can cause deadline tests to fail without a code change. Check load and repeat under comparable conditions before assigning cause."
 description: Verify legs carrying hard wall-clock-deadline tests flake probabilistically under CPU oversubscription with the code unchanged; fire them only in a load-gated calm window (5-min loadavg <= nproc)
 type: reference
 schema: regularity/v1
@@ -9,6 +10,7 @@ rule_derived: "written from the session-retrieval quota-window task's engine dif
 introduced_by: retrieval-quota-window-reclosure
 domain: verification
 created: 2026-12-13
+last_modified: 2026-12-24
 last_verified: 2026-12-13
 ---
 

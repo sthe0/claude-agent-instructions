@@ -771,6 +771,25 @@ def test_landing_pending_true_at_verifying_all_passed(monkeypatch, tmp_path):
     assert mod.landing_pending(sid) is True
 
 
+def test_waived_landing_still_verifies_without_vcs_hints_or_pr_menu_judge(monkeypatch, tmp_path, capsys):
+    mod = _load_module()
+    sid = _arm_landing(mod, monkeypatch, tmp_path, statuses=("PASSED", "SKIPPED"))
+    assert mod.landing_pending(sid)
+    state = mod.config_root.resolve_agentctl_state_file(sid)
+    data = json.loads(state.read_text())
+    data["landing_waiver"] = "local analysis only"
+    probes = []
+    monkeypatch.setattr(mod, "direct_push_no_pr_hint", lambda repo: probes.append(repo))
+    for node in ("VERIFYING", "RESOLUTION"):
+        data["node"] = node
+        state.write_text(json.dumps(data))
+        rc, out = _run(monkeypatch, capsys, mod, {"session_id": sid, "cwd": str(tmp_path)})
+        assert rc == 0 and "[resolution-reminder]" in out
+        assert ("verify-final" if node == "VERIFYING" else mod.RESOLUTION_ASK_MARKER) in out
+        assert mod.decide(_ask_payload(sid, str(tmp_path))) == ("allow", "")
+        assert not probes
+
+
 def test_landing_pending_false_with_a_pending_stage(monkeypatch, tmp_path):
     mod = _load_module()
     sid = _arm_landing(mod, monkeypatch, tmp_path, statuses=("PASSED", "PENDING"))

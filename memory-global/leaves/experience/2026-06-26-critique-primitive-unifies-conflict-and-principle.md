@@ -1,11 +1,13 @@
 ---
 name: 2026-06-26-critique-primitive-unifies-conflict-and-principle
+guidance: "List how each alternative handles conflicts and what decision principle it applies. Check active as well as passive ways to reconcile changes."
 description: Difficulty — designing the multi-developer instruction-distribution / consensus architecture, the option space first came out as only passive mechanisms (precedence layers, governance gates) and the design stayed un-unified across three sub-problems (conflict resolution, principle induction, refutation). The unlock — a single critique primitive (compare two objects -> commonality=invariant + difference=boundary) is the same operation behind conflict resolution, principle induction from experience, and refutation of a trivial principle. Full design record is ADR-0001; this leaf is the thin pointer + the reusable lessons.
 type: reference
 schema: difficulty/v1
 resolution_confirmed_by_user: "Да, решена"
 refs: [2026-06-24-gate-exemption-is-category-error-for-result-images, 2026-05-26-agent-system-plan-vs-reality-drift, 2026-06-04-org-specific-vs-global-placement]
 created: 2026-06-26
+last_modified: 2026-12-24
 last_verified: 2026-06-27
 generalized_into: [options-recalled-from-known-mechanisms-cluster-on-known-axes]
 ---
@@ -45,6 +47,10 @@ When the agent system is distributed to multiple developers, edits to its instru
 **Common:** Principle induction from experience is the critique primitive (commonality across recurrences) made operational: a recurrence COUNT over functional-ground clusters is the machine signal that drives promotion; the same _similarity/JOIN_RATIO clusters, guards new, and (via the digest) flags Core difficulties — one engine.
 
 **Variations:** ADR-0001 establishes the unifying primitive conceptually; this task makes the experience→principle promotion signal computable (promote-scan) and adds write-time anti-fragmentation (cmd_new guard). Threshold semantics differ from the digest's severity-mass: recurrence count (rule-of-three) vs Σ severity.
+
+## Related records
+
+The shortened names in the original incident refer to [[2026-06-30-importlib-hyphenated-script-dataclass-sys-modules]].
 
 ## Cost
 manager in-thread, engine-driven (design: multiple reset/classify/plan/approve/partition spine runs; implementation: 14-stage per-stage next-stage/verify/commit/record-result loop), one independent `code-reviewer` spawn at final verification (2 blocking + 6 non-blocking findings, all addressed). Design commits bd1dc0b, d9b77da, 8568a84, 51f623a; implementation shipped as 4 logical slices (S1–S4) over ~14 commits ending abc3560. All pushed to origin/main. 638 tests green, verify-all OK.

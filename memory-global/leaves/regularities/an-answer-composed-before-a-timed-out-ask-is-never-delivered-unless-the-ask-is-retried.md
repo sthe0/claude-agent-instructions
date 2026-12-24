@@ -1,5 +1,6 @@
 ---
 name: an-answer-composed-before-a-timed-out-ask-is-never-delivered-unless-the-ask-is-retried
+guidance: "A timed-out confirmation can leave the response undelivered. A selected option can also carry a separate question that still needs an answer."
 description: An answer written mid-turn whose delivering AskUserQuestion times out is lost unless retried, and a question embedded in a reply is not exhausted by the chosen option
 type: reference
 schema: regularity/v1
@@ -8,6 +9,7 @@ induced_from: [unanswered-question-survives-turn]
 rule_derived: "lifted from unanswered-question-survives-turn; no experience leaf backs it"
 introduced_by: grounding-norm
 created: 2026-10-30
+last_modified: 2026-12-24
 last_verified: 2026-10-30
 ---
 

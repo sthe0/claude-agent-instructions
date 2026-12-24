@@ -1,5 +1,6 @@
 ---
 name: a-judging-artefact-is-executed-before-it-judges
+guidance: "Exercise a proposed check safely against its actual interface and environment. Verify both an expected pass and a relevant failure."
 description: An artefact that will JUDGE other work — a plan's controls, a CI job, a lint rule, a review checklist — is executed read-only against the real environment before the work it judges is reviewed or approved. Reading it is not verifying it; a control defect found downstream costs a whole replan cycle.
 type: reference
 schema: principle/v1
@@ -7,6 +8,7 @@ generality: 2
 grounded_in: [regularity:a-controls-defects-surface-only-when-it-is-executed]
 grounding_judged: 3f9b8ced16fd6cb1456336f4e513193290257151a3719e73e2506a1360fa4493
 created: 2026-08-11
+last_modified: 2026-12-24
 last_verified: 2026-08-11
 ---
 

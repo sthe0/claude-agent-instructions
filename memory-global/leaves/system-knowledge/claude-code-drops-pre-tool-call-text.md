@@ -1,12 +1,14 @@
 ---
 name: claude-code-drops-pre-tool-call-text
-description: HISTORICAL (resolved 2026-07-21). On Claude Code terminal clients up to ~v2.1.211, assistant text emitted before a subsequent tool call in the same turn could be silently dropped from render — and often from the transcript too (non-deterministic; measured 2026-07-17 on v2.1.211: 7/1707 such entries survived). Re-measured FALSE on client 2.1.216 (2026-07-21): pre-tool-call text now renders and persists. The workaround hooks and the universal AskUserQuestion turn-split were retired; the current norm assumes a render-capable client. Kept as forensic record and as the provenance for that retirement.
+guidance: "Earlier terminal clients could omit text before a tool call. Check what actually reached the user and include essential results in the final response."
+description: "HISTORICAL (resolved 2026-07-21). On Claude Code terminal clients up to ~v2.1.211, assistant text emitted before a subsequent tool call in the same turn could be silently dropped from render — and often from the transcript too (non-deterministic; measured 2026-07-17 on v2.1.211: 7/1707 such entries survived). Re-measured FALSE on client 2.1.216 (2026-07-21): pre-tool-call text now renders and persists. The workaround hooks and the universal AskUserQuestion turn-split were retired; the current norm assumes a render-capable client. Kept as forensic record and as the provenance for that retirement."
 type: reference
 schema: regularity/v1
 converted_from: leaf/v1
 given: measurement
 given_source: https://github.com/anthropics/claude-code/issues/21751
 created: 2026-07-02
+last_modified: 2026-12-24
 last_verified: 2026-07-21
 ---
 

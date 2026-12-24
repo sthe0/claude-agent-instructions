@@ -1,5 +1,6 @@
 ---
 name: 2026-08-27-self-attested-identity-field-needs-declared-principal-check
+guidance: "Bind a privileged review decision to an authorized principal. A self-supplied reviewer name alone cannot establish identity or authority."
 description: cmd_plan_review --verdict override accepted any free-text --reviewer with no binding to who actually decided, letting the coordinator self-record the user's own deadlock-escape decision; the same gap existed silently on the WRITE side too (cmd_replan editing an approved plan with no proof a human saw the diff, and pop-subplan re-deriving venue from a plan file that could have been edited in the same silent way) until the user explicitly widened the order to cover editability, not just executability.
 type: reference
 schema: difficulty/v1
@@ -8,6 +9,7 @@ resolution_confirmed_by_user: "user"
 refs: [memory-global/leaves/question-provenance-gate.md, memory-global/leaves/acting-without-asking.md, memory-global/leaves/ask-user-question-split-turn.md]
 plan_file: /home/the0/.claude-agent/plans/plan-review-override-customer-id-fix-v2.toml
 created: 2026-08-27
+last_modified: 2026-12-24
 last_verified: 2026-09-02
 generalized_into: [a-fix-at-the-failing-site-leaves-siblings-of-the-same-form]
 ---

@@ -1,34 +1,36 @@
 ---
 name: systemic-pattern-scan
-description: At task resolution — scan experience for systemic friction patterns and run overcome-difficulty against the agent-system-as-plan to produce architectural proposals, not rule tweaks
+description: "Investigate repeated friction or a structural gap. Keep a one-off consultation proportionate and check scope before changing the system."
+review_sources: [CLAUDE.md, scripts/improvement-scan.py]
 type: reference
 created: 2026-05-27
-last_verified: 2026-05-27
+last_modified: 2026-12-24
+last_verified: 2026-12-24
 ---
 
 # Systemic pattern scan
 
 **Premise.** Your instructions (`CLAUDE.md`, memory, skills, hooks, scripts) **are the plan you work by.** It is a persistent, multi-session plan, but a plan all the same. Therefore `overcome-difficulty` applies to it naturally: when the actual behavior across sessions diverges from what the plan expected, OD's Expected/Actual/Mismatch frame works without any meta-translation.
 
-This leaf describes how to apply that lens at task resolution, so architectural improvements get proposed proactively — not only when the user points one out.
+Use this check for reproducible failures, a missed rule or evidence of repeated cost. A routine consultation does not by itself require a cross-session review or a new leaf.
 
 ## When to scan
 
-After drafting § **Self-critique** of the experience leaf, before invoking `self-improvement`:
+When the signal warrants investigation, start with the narrowest relevant history.
 
-1. Open the relevant `<scope>/experience/MEMORY.md` sub-index (project + global).
-2. For each friction item in your draft self-critique — scan for prior leaves mentioning the same or adjacent friction.
-3. **Systemic pattern criterion** (any one sufficient):
-   - The same friction appears in **≥2 prior experience leaves**.
-   - The current task hit the same friction **≥2 times** in different stages.
+1. Search relevant experience in the authorized project and global scopes.
+2. Compare the mechanism, context and impact. Shared words alone do not establish recurrence.
+3. Evidence that can justify a broader review includes
+   - A matching mechanism across earlier incidents.
+   - Repeated friction in different stages of the current task.
    - The friction is a category your CLAUDE.md / skill / memory **claims to address**, but didn't fire (rule exists, behavior doesn't).
    - The friction is structural — e.g. a section that consistently outgrows its container, an index that loses scanability, a script that mis-classifies new file types.
 
-If criterion holds → systemic pattern. If not → it's a one-off, the existing `self-improvement` flow (write a rule tweak) is enough.
+If the evidence is weak, document the uncertainty in the task response where relevant. Apply the separate normalization and feedback rules in `CLAUDE.md` when they are triggered.
 
 ## Running OD against the agent-system
 
-Frame the divergence at the agent-system level. Concrete template:
+In clients with a `Skill` tool, use the registered skill name. In other clients, follow the applicable procedure directly. Supply the expected behavior and observations, for example
 
 ```
 Skill(skill="overcome-difficulty", args="
@@ -43,7 +45,7 @@ Mismatch: rule exists at <location>, but the trigger does not fire /
 ")
 ```
 
-OD's declaration → investigation → critique cycle then localizes the gap. The replanning task it returns will be an **architectural improvement**, distinct from a rule patch:
+Use the investigation to distinguish a missing mechanism from unclear wording. Either kind of correction may suffice.
 
 | Architectural improvement | Rule patch |
 |---|---|
@@ -53,16 +55,16 @@ OD's declaration → investigation → critique cycle then localizes the gap. Th
 | Structural refactor (2→3 memory levels, new sub-skill, new agent kind) | Adding another copy of the rule in another file |
 | New file-naming convention picked up by tooling | Adding "and also Y" to an existing rule |
 
-If OD proposes a rule patch — push back. Usually the right move is the architectural one *in addition to* or *instead of* the patch.
+Compare the smallest effective correction with a structural change. Account for runtime, maintenance, added context and the cost of mistakes.
 
 ## Routing the proposal
 
-1. OD returns the architectural proposal (replanning task) — typically a small set of concrete file changes.
-2. **Ask as an extra question in the same `AskUserQuestion` call as the resolution question, never as an option of the rating question**: landing has already happened by then (land first, see `landing-discipline.md`); alongside "considered resolved?", add "Apply architectural fix <name>?" with options `Apply (Recommended) / Show diff / Reject`.
-3. On `Apply` → `Skill(self-improvement)` writes the changes. On `Reject` → record in the experience leaf as a **rejected architectural proposal** with the user's reason (so a future scan doesn't re-discover the same proposal blindly).
-4. On `Show diff` → write the files in chat, then re-ask.
+1. Describe the affected decision, evidence, scope, expected gain and a check for regression.
+2. Apply only changes authorized for the current task. For a report-only task provide the finding and proposed remedy.
+3. If a separate decision is necessary, ask for that decision. Keep unrelated improvements independent of task acceptance. For an order requiring integration, verify the delivered revision before asking for resolution. In that case landing has already happened by then.
+4. On approval, follow the applicable Core editing and verification workflow. On rejection, respect the boundary and any limits on memory writes.
 
-## Worked example (this session)
+## Historical example
 
 Across the 2026-05-27 session — a past audit + follow-ups — multiple instances of the same shape surfaced:
 
@@ -76,23 +78,23 @@ Across the 2026-05-27 session — a past audit + follow-ups — multiple instanc
 **Architectural improvements** that came out of OD-style analysis:
 - **Project-memory trigger leaves** with concrete signals + examples (a domain-expert-subagent trigger leaf, an overcome-difficulty trigger leaf). These are not "another copy of the rule" — they're a *project-local activation surface* the global rule lacked.
 - **Skill-first dispatch** (global discipline leaf + project mapping table). New navigation surface, not a louder rule.
-- **Allow-list parity with policy** (`acting-without-asking.md` § Policy ↔ settings.json). New documented alignment surface.
+- **Allow-list review.** Compare the effective permissions with the intended policy. Correcting a mismatch requires appropriate authorization.
 - **Memory hierarchy with sub-indexes** (this leaf's neighbor). Structural refactor from physical-3-level / navigational-2-level to coherent 3-level.
 
-All four are architectural, not patches. None would have been produced by a simple "the rule needs to be louder" reaction. The pattern-scan discipline encoded in this leaf is itself the meta-result: making sure future sessions reach for the architectural option proactively.
+The examples suggest possible changes. Check the actual failure and user scope before selecting one.
 
 ## Anti-patterns
 
-- **Add another copy of the existing rule.** If the rule already appears in 3 places and isn't firing, the 4th won't help. Look for what's missing structurally.
-- **Patch the symptom, ignore the pattern.** Fixing only the immediate friction (this leaf wasn't auto-loaded → add a manual `Read` instruction) is a rule patch; the structural fix (introduce auto-loading sub-indexes) is what generalizes.
-- **Scan only the current session.** The point of `experience/MEMORY.md` is cross-session detection. Scan the sub-index, not just the current chat.
-- **Defer architectural proposals to the user.** The discipline exists so they get proposed by me; the user reviews/approves, not invents.
-- **Silently apply.** Architectural improvements still go through the `AskUserQuestion` confirmation gate — they are scope-changing by definition.
+- **Adding another copy of the existing rule.** Check whether the intended reader gets the rule when it matters. Extra copies can drift.
+- **Assuming that an index is loaded.** Confirm the client's actual lookup behavior before relying on a sub-index to surface advice.
+- **Equating a repeated phrase with a systemic problem.** Verify the underlying cause before proposing a permanent rule.
+- **Offloading the diagnosis.** Use available evidence to present an actionable recommendation.
+- **Silently extending the scope.** Authorization to report a problem does not imply authorization to edit the system.
 
 ## See also
 
-- `~/.claude-agent/CLAUDE.md` § On task resolution § What to record § Self-critique — the trigger.
-- `~/.claude-agent/CLAUDE.md` § On task resolution § Auto-trigger self-improvement — the routing.
+- [Core instructions](../../CLAUDE.md) on task resolution, normalization and feedback.
+
 - `~/.claude-agent/skills/overcome-difficulty/SKILL.md` — the analysis tool (applies naturally to agent-system-as-plan).
 - `~/.claude-agent/skills/self-improvement/SKILL.md` — the writer of the architectural change.
 - [memory-hierarchy.md](memory-hierarchy.md) — sister leaf produced by the same kind of analysis; demonstrates the "architectural, not patch" distinction.

@@ -4,10 +4,10 @@
 
 Memory closes the learning loop: *[difficulty](difficulty.md) → overcame it → recorded how → reused it next time.* It is what makes the system better at removing difficulties over time, rather than re-deriving the same solution every session.
 
-There are **three scopes**, picked by purpose (write to the most specific one that fits):
+A request to inspect or report on memory leaves it unchanged. For a permitted write, use the most specific scope whose actual readers match the intended audience. A personal-looking path may be linked to a shared project directory.
 
-- **Personal (auto-memory)** — facts about the user, conversational preferences, and continuity of "what we agreed on", in the user's language. The harness's native auto-memory mechanism.
-- **Global engineering** — cross-project engineering patterns, reasoning practices, runbooks, and retrospectives, in structured English. Loaded into every session.
-- **Project (local)** — project-specific runbooks (pipelines, ticket detail, repo conventions), shared via the project's own git.
+- **Personal memory** can preserve individual preferences only in a verified private location.
+- **Global engineering memory** holds reusable engineering patterns and cross-project lessons. Clients that expand the global import load the index.
+- **Project memory** holds conventions, runbooks and facts specific to the project. Its sharing model depends on the installation.
 
-All three share the same shape: a short `MEMORY.md` index pointing at leaf files, each leaf carrying frontmatter. A fact that qualifies for two scopes goes in the most specific one, never duplicated. The detailed scope table, the leaf schema, and the read/verify/write hygiene rules live in [CLAUDE.md](../../CLAUDE.md) § Memory; the memory-scopes component doc (under **Components** in the [documentation index](../README.md)) covers the mechanics.
+The [scope guide](../components/memory-scopes.md) covers paths, indexes and dates. One recurring difficulty can have many dated examples. Keep current advice visible before using those examples as evidence. The [Core instructions](../../CLAUDE.md) define the active policy.

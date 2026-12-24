@@ -1,5 +1,6 @@
 ---
 name: fanout-trial-under-cap
+guidance: "Before trying a new process pool or recursive hook, check the child path for recursion and bound the trial's process count and memory use."
 description: Before trialing any mechanism that spawns processes per invocation (test parallelizers, pools, recursive hooks, spawners), check how the hook looks from inside a child and run the trial under a memory + task cap; an uncapped trial of such a mechanism cost a 2 h machine reset on 2026-10-07
 type: feedback
 schema: principle/v1
@@ -7,6 +8,7 @@ converted_from: leaf/v1
 grounded_in: [regularity:a-fan-out-hook-that-re-fires-inside-its-children-multiplies-processes-instead-of-failing-a-test]
 grounding_judged: 8e66fd47e19ce6c73e32b9973a46da63197db076170d4d85da966a7e3c5f09e4
 created: 2026-10-07
+last_modified: 2026-12-24
 last_verified: 2026-10-10
 ---
 

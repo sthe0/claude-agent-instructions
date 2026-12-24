@@ -1,5 +1,6 @@
 ---
 name: instruction-dev-queues
+guidance: "Separate internal backlog items from incoming reports. Check who may file and act on each item before choosing a shared or separate queue."
 description: "The 3-tier instruction-development tracking model (Core / Org / Project): each tier has a proactive internal backlog + a reactive report inbox, with a collapse rule when filers==editors and a stream-separation axis (separate queue vs separate label); Core venue is PUBLIC — split mixed items by tier at filing time, pre-publish check via check-org-neutral.py."
 type: reference
 schema: principle/v1
@@ -7,6 +8,7 @@ converted_from: leaf/v1
 grounded_in: [regularity:a-value-emitted-to-an-external-channel-persists-beyond-recall, regularity:a-single-tracker-holding-both-backlog-and-reports-keeps-them-apart-only-by-a-label-the-digest-filters-on]
 grounding_judged: 1090826efca3c3b7717160114cfd56cc4a3bf6bbeae4a74e3f9c58e6427244b4
 created: 2026-06-30
+last_modified: 2026-12-24
 last_verified: 2026-07-04
 ---
 

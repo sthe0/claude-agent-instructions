@@ -1,14 +1,16 @@
 ---
 name: delivered-identity-is-established-by-content-or-ancestry
+guidance: "Verify delivery by content or ancestry appropriate to the merge method. Recheck references when a branch, line number or commit changes."
 description: A check that a delivery landed, or that an artifact is the one it names, must bind to content or ancestry (containment in trunk, a content anchor, this task's own trailer), not a positional coordinate (a sha equality, a commit range off the original base, a path:line pin, a tip-commit proxy); trunk advances, squash merges and line shifts falsify coordinates while the content is intact.
 type: reference
 schema: principle/v1
 generality: 2
 grounded_in: [regularity:a-coordinate-shifts-while-the-content-it-addressed-stays, regularity:a-shared-resource-moves-under-others-action]
 grounding_judged: c7ce57fa60c2281aea8db9e9b1dc6fd947fba58ed58803a86a9e81efc08b6d81
-grounding_override: Stamp: the leaf is not edited in this conversion and its grounded_in is fixed as the leaf states it; the judge finds the listed grounds support the central rule but not every clause, which a later curator split of the leaf can address.
+grounding_override: "Stamp: the leaf is not edited in this conversion and its grounded_in is fixed as the leaf states it; the judge finds the listed grounds support the central rule but not every clause, which a later curator split of the leaf can address."
 domain: development
 created: 2026-10-12
+last_modified: 2026-12-24
 last_verified: 2026-10-12
 ---
 

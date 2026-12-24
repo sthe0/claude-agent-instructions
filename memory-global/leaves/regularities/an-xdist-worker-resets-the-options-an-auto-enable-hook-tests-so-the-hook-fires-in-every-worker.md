@@ -1,5 +1,6 @@
 ---
 name: an-xdist-worker-resets-the-options-an-auto-enable-hook-tests-so-the-hook-fires-in-every-worker
+guidance: "An xdist worker can reset parallelism options and retrigger automatic worker creation. Check that the parent-only guard holds inside the worker."
 description: xdist resets dist and numprocesses inside each worker, so a conftest hook that auto-enables xdist on those options meets its own guard again and spawns workers recursively
 type: reference
 schema: regularity/v1
@@ -8,6 +9,7 @@ induced_from: [xdist-auto-parallel-fork-bomb]
 rule_derived: "lifted from xdist-auto-parallel-fork-bomb; no experience leaf backs it"
 introduced_by: grounding-norm
 created: 2026-10-30
+last_modified: 2026-12-24
 last_verified: 2026-10-30
 ---
 

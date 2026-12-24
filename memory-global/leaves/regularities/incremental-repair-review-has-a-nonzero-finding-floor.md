@@ -1,5 +1,6 @@
 ---
 name: incremental-repair-review-has-a-nonzero-finding-floor
+guidance: "Repeated repairs give reviewers new material. A review loop can keep producing findings even after it resolves the original defects."
 description: A review loop in which each round repairs the previous round's findings keeps producing findings at a floor above zero, because each repair is new material and each fresh reviewer applies a moving standard; the finding count does not trend to zero.
 type: reference
 schema: regularity/v1
@@ -7,6 +8,7 @@ generality: 1
 domain: coordination
 induced_from: [2026-08-11-review-loop-cannot-measure-its-own-convergence, review-loop-shifting-grounds-never-converges, 2026-08-04-no-circuit-breaker-on-verification-effort, 2026-08-17-diagnosing-has-no-exit-to-the-customer, 2026-09-03-published-text-writer-gate-effort-divergence-deadlock, 2026-10-06-season2-metric-instruction-tuning]
 created: 2026-10-27
+last_modified: 2026-12-24
 last_verified: 2026-10-27
 ---
 # A review loop in which each round repairs the previous round's findings keeps producing findings at a floor above zero, because each repair is new material and each fresh reviewer applies a moving standard

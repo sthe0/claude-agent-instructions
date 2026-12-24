@@ -11,6 +11,8 @@ from __future__ import annotations
 import json
 from argparse import Namespace
 
+import pytest
+
 from agentctl import cli, log_paths, solved_marker
 from agentctl.state import Node
 from conftest import STAGE_OBSERVATIONS
@@ -36,7 +38,8 @@ def _classify(store, sid, *, tracker_key=None):
     ), store=store)
 
 
-def _drive_to_resolved(store, sid, plan, *, tracker_key=None):
+def _drive_to_resolved(store, sid, plan, *, tracker_key=None, skip_via=None,
+                       leave_tracker_pending=False, fallback_key=None):
     """Start -> classify -> ... -> resolve, returning the resolve Directive."""
     _classify(store, sid, tracker_key=tracker_key)
     cli.cmd_plan(ns(session=sid), store=store)
@@ -53,7 +56,7 @@ def _drive_to_resolved(store, sid, plan, *, tracker_key=None):
                              note=""), store=store)
     cli.cmd_plugin_record(ns(session=sid, plugin="experience", phase="skipped",
                              note="test fixture, nothing to record"), store=store)
-    if tracker_key is not None:
+    if tracker_key is not None and not leave_tracker_pending:
         # classify auto-activates the tracker plugin whenever tracker_key is set,
         # which gates resolve until plan/result/status are published — discharge it
         # with the honest skip form (no real tracker to post to in this fixture).
@@ -69,8 +72,59 @@ def _drive_to_resolved(store, sid, plan, *, tracker_key=None):
                                      stage=stage_index, skipped=True,
                                      note="test fixture, nothing to publish"),
                                    store=store)
+    if fallback_key:
+        state = store.load(sid)
+        state.task_id = fallback_key
+        store.save(state)
+    if skip_via:
+        confirmer = "--confirmed-by" if skip_via == "close" else "--by"
+        args = cli.build_parser(allow_abbrev=False).parse_args(
+            [skip_via, "--session", sid, confirmer, "user", "--quality", "5", "--skip-solved-marker"])
+        return cli.COMMANDS[skip_via](args, store=store)
     return cli.cmd_resolve(ns(session=sid, by="user", quality=5, quality_by="user-confirmed",
                               quality_note=None), store=store)
+
+
+# --- an explicit opt-out is independent of the tracker publishing phases ------
+
+@pytest.mark.parametrize("via", ["resolve", "close"])
+@pytest.mark.parametrize("key", ["PROJ-1", "org/repo#7"])
+def test_skip_external_marker_keeps_local_record(via, key, store, monkeypatch, venued_fixtures_dir):
+    calls = []
+    monkeypatch.setattr(solved_marker, "stamp", lambda *args, **kw: calls.append(args))
+    plan = str(venued_fixtures_dir / "plan_two_stage.toml")
+    d = _drive_to_resolved(store, "local-result", plan, tracker_key=key, skip_via=via)
+    assert d.ok, d
+    assert store.load("local-result").node == Node.RESOLVED.value
+    assert not calls
+    assert d.data["solved_marker"] == {"key": key, "channel": None, "stamped": False,
+                                      "skipped_reason": "--skip-solved-marker"}
+    assert _read_quality_rows(log_paths.TASK_QUALITY_LOG)[-1]["tracker_key"] == key
+
+
+@pytest.mark.parametrize("via", ["resolve", "close"])
+def test_marker_opt_out_keeps_tracker_gate(via, store, monkeypatch, venued_fixtures_dir):
+    calls = []
+    monkeypatch.setattr(solved_marker, "stamp", lambda *args, **kw: calls.append(args))
+    plan = str(venued_fixtures_dir / "plan_two_stage.toml")
+    before = _read_quality_rows(log_paths.TASK_QUALITY_LOG)
+    d = _drive_to_resolved(store, "pending", plan, tracker_key="PROJ-1",
+                           skip_via=via, leave_tracker_pending=True)
+    assert not d.ok, d
+    assert any("tracker" in b for b in d.data["blockers"]), d
+    assert store.load("pending").node == Node.RESOLUTION.value
+    assert not calls
+    assert _read_quality_rows(log_paths.TASK_QUALITY_LOG) == before
+
+
+def test_marker_opt_out_applies_to_task_id_fallback(store, monkeypatch, venued_fixtures_dir):
+    calls = []
+    monkeypatch.setattr(solved_marker, "stamp", lambda *args, **kw: calls.append(args))
+    plan = str(venued_fixtures_dir / "plan_two_stage.toml")
+    d = _drive_to_resolved(store, "old-state", plan, fallback_key="PROJ-2", skip_via="resolve")
+    assert d.ok and not calls
+    assert d.data["solved_marker"]["key"] == "PROJ-2"
+    assert d.data["solved_marker"]["skipped_reason"] == "--skip-solved-marker"
 
 
 # --- classify: a github ref is stored into state.tracker_key ------------------

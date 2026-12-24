@@ -1,5 +1,6 @@
 ---
 name: 2026-07-02-seam-stub-tests-never-exercise-default
+guidance: "Exercise the real default path at least once. Tests that always substitute a binary can miss a broken installed layout."
 description: onboard hook's SETUP_LOCAL_BIN default (../../scripts) broke when the storage layout moved (agents/scripts -> agents/common/scripts); every test case stubbed the seam, so 17 green tests coexisted with a hook that failed on every real init
 type: reference
 schema: difficulty/v1
@@ -7,6 +8,7 @@ generality: 0
 resolution_confirmed_by_user: "user (2026-07-02, resolution gate click)"
 refs: [memory-global/leaves/experience/2026-06-26-guard-coupled-doc-relocation.md]
 created: 2026-07-02
+last_modified: 2026-12-24
 last_verified: 2026-07-02
 generalized_into: [a-probe-observes-only-the-domain-it-reads]
 ---

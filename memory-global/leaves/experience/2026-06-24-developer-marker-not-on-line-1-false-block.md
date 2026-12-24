@@ -1,16 +1,26 @@
 ---
 name: 2026-06-24-developer-marker-not-on-line-1-false-block
-description: Recurring engine friction — a spawned specialist (developer) writes a summary paragraph before its COMPLETED:/PLAN-READY: return marker, but the spawn wrapper only accepts the marker on the first non-empty line, so it prefixes MALFORMED: and agentctl routes the stage to BLOCKED even though the work succeeded. The manager must then independently re-verify, unblock, and record-result. Fixed (2026-07-24) by a dedicated second extraction pass — a bounded, closed-set, role-HINTED (never role-restricted), fail-closed model call reads the specialist's output and names the marker, which the deterministic rule validates against the closed set and canonicalizes once — rather than matching a marker word in the specialist's prose.
+guidance: "Developer returned a COMPLETED marker after a summary? Check the extracted marker and stage status before rerunning. The first line alone is inconclusive."
+review_sources: [scripts/spawn-specialist.py, scripts/lib/marker_extract.py, scripts/tests/test_marker_extract.py]
+# The description records the original incident. Use guidance for current action.
+description: "Recurring engine friction — a spawned specialist (developer) writes a summary paragraph before its COMPLETED:/PLAN-READY: return marker, but the spawn wrapper only accepts the marker on the first non-empty line, so it prefixes MALFORMED: and agentctl routes the stage to BLOCKED even though the work succeeded. The manager must then independently re-verify, unblock, and record-result. Fixed (2026-07-24) by a dedicated second extraction pass — a bounded, closed-set, role-HINTED (never role-restricted), fail-closed model call reads the specialist's output and names the marker, which the deterministic rule validates against the closed set and canonicalizes once — rather than matching a marker word in the specialist's prose."
 type: reference
 schema: difficulty/v1
 resolution_confirmed_by_user: "давай закроем задачу"
 refs: [2026-06-24-gate-exemption-is-category-error-for-result-images, 2026-05-26-agent-system-plan-vs-reality-drift]
 created: 2026-06-24
-last_verified: 2026-07-24
+last_modified: 2026-12-24
+last_verified: 2026-12-24
 generalized_into: [a-format-varies-while-the-property-it-stands-for-holds]
 ---
 
-# Spawned developer's return marker after a prose preamble false-BLOCKs the engine
+# Return marker extraction
+
+## Current guidance
+
+Keep the prescribed marker format. The wrapper can extract and validate a marker after a preamble. Check its actual verdict, the recorded stage and the delivered result before retrying. Historical failures below also include cases where the child never finished.
+
+The dated cases below record earlier behavior and recovery attempts.
 
 ## Difficulty
 The spawn-wrapper return-marker contract requires the marker (COMPLETED: / PLAN-READY: / INCOMPLETE: / …) on the FIRST non-empty line of the specialist's final message. A developer subagent's natural output shape is a short result summary FIRST, then the marker — so the wrapper prefixes MALFORMED: and `agentctl dispatch` records the stage as BLOCKED. The work itself passed; the block is a pure false-negative on output FORMATTING. It recurred TWICE in one task (stage 1 verifier + stage 2 migration), each time forcing the manager into a manual recovery loop: independently re-verify the deliverable, `agentctl unblock`, then `record-result --status passed`. The divergence is plan-vs-reality at the dispatch step: expected marker→PASS, actual MALFORMED→BLOCKED, with no defect in the underlying result image.

@@ -1,16 +1,26 @@
 ---
 name: 2026-06-25-state-gate-needs-acting-session-at-executing-via-toml
-description: Production Edit/Write is denied unless the engine state of the session that issues the write is at an execution node (EXECUTING). Two non-obvious consequences: (1) markdown plans are structure-verified but do NOT populate state.stages, so next-stage/dispatch never reach EXECUTING — only a .toml plan populates stages; (2) a spawned developer runs under its OWN fresh, unclassified session, so the parent being at EXECUTING does not authorize the child — the child is denied every write and burns its whole budget before dying.
+guidance: "Check the writing session and file type. A small change can enter execution via next-stage without a TOML plan. Substantive changes follow the plan route."
+review_sources: [scripts/hook-state-gate.py, scripts/tests/test_walkthrough.py, scripts/agentctl/cli_approval.py]
+# The description records the original incident. Use guidance for current action.
+description: "Production Edit/Write is denied unless the engine state of the session that issues the write is at an execution node (EXECUTING). Two non-obvious consequences: (1) markdown plans are structure-verified but do NOT populate state.stages, so next-stage/dispatch never reach EXECUTING — only a .toml plan populates stages; (2) a spawned developer runs under its OWN fresh, unclassified session, so the parent being at EXECUTING does not authorize the child — the child is denied every write and burns its whole budget before dying."
 type: reference
 schema: difficulty/v1
 resolution_confirmed_by_user: "Да, решена (Recommended)"
 refs: [2026-06-24-developer-marker-not-on-line-1-false-block.md, 2026-06-24-gate-exemption-is-category-error-for-result-images.md]
 created: 2026-06-25
-last_verified: 2026-06-26
+last_modified: 2026-12-24
+last_verified: 2026-12-24
 generalized_into: [a-process-boundary-carries-only-what-is-passed-across-it]
 ---
 
-# hook-state-gate authorizes by the ACTING session's engine node, reached only via a .toml plan
+# Session write checks
+
+## Current guidance
+
+Use the writing session's state. For a small change, `agentctl next-stage` can start a synthetic stage without a separate plan. A substantive task still needs its approved execution route. Ordinary production writes are checked at EXECUTING, VERIFYING or RESOLUTION, subject to further guards. Plan files have separate rules.
+
+The dated cases below record earlier behavior and recovery attempts.
 
 ## Difficulty
 An in-thread or spawned production edit is blocked by hook-state-gate even though a plan was approved, because the ACTING session's engine is not at EXECUTING. Reaching EXECUTING requires populated state.stages, which a markdown plan does not create (only .toml does); and a spawned specialist has a separate session whose engine starts unclassified, so it inherits none of the parent's execution authority.
@@ -39,4 +49,6 @@ Before relying on in-thread carve-out or a spawned developer for gated writes: (
 ~$3 wasted on a gate-denied spawned developer in the first TWO occurrences (2026-06-25 and 2026-06-26 decompose); each recovered in-thread. The 2026-06-26 wrapper task applied the rule proactively (0 waste) and added the read-only-reviewer refinement. The early repeat is direct evidence the spawn-for-gated-writes anti-pattern is easy to fall back into.
 
 ## Self-critique of the agent system
+
+> Recorded at the time of the incident. Check the current implementation before proposing a change.
 Should have checked the acting session's engine node + stages BEFORE spawning a developer for gated writes; spawning into an unclassified child session guaranteed denial. The markdown-vs-toml stages distinction is under-documented at the dispatch step.

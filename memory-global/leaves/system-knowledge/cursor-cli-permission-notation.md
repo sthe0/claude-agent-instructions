@@ -1,16 +1,21 @@
 ---
-name: Cursor CLI permission rules use their own five-token notation
-description: Difficulty it removes — Claude Code permission rules copied into a Cursor CLI config never match, and a project .cursor/cli.json without permissions.deny is rejected outright. Fact — Cursor CLI knows only Shell / Read / Write / WebFetch / Mcp, requires both allow and deny, and validates the project config on every invocation.
+name: cursor-cli-permission-notation
+description: "Check the Cursor CLI permission syntax and project configuration. Verify rule coverage before relying on an example from a different client."
 type: reference
 schema: regularity/v1
 converted_from: leaf/v1
 given: doc
 given_source: https://cursor.com/docs/cli/reference/permissions
 created: 2026-07-31
+last_modified: 2026-12-24
 last_verified: 2026-07-31
 ---
 
 # Cursor CLI permission notation
+
+## Current guidance
+
+The details below describe the client checked in July 2026. Confirm the accepted schema and scope in the installed release. Test a harmless operation in an isolated configuration before relying on the match. Permission changes require separate authority.
 
 ## Difficulty
 

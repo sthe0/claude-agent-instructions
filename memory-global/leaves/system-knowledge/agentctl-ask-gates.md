@@ -1,14 +1,23 @@
 ---
 name: agentctl-ask-gates
+guidance: "Distinguish approval of the plan, an exception for its content and acceptance of the result. Check the required evidence and timing for each."
 description: "The three Ask gates of agentctl (resolution ask, content-waiver ask, plan-approval ask): per gate the marker the AskUserQuestion must carry, the preceding event it must follow, the escape, the verb and call sites, how evaluations are logged and what code is shared; the test of 'one parameterized ask-evidence gate' (verdict: partial) and a keep/merge/fix decision per gate with real-session counts"
+review_sources: [scripts/hook-plan-delivery-gate.py, scripts/agentctl/cli_results.py, scripts/agentctl/cli_final.py, scripts/agentctl/cli_control.py]
 type: reference
 schema: regularity/v1
 converted_from: leaf/v1
 given: code
 given_source: scripts/agentctl/cli.py
 created: 2026-10-26
+last_modified: 2026-12-24
 last_verified: 2026-10-26
 ---
+
+## Current guidance
+
+Check the active gate and the decision it records. The implementation map below describes an earlier revision. Current entry points are the [plan delivery hook](../../../scripts/hook-plan-delivery-gate.py), [content waiver check](../../../scripts/agentctl/cli_results.py) and [resolution handler](../../../scripts/agentctl/cli_final.py). Plan approval, accepting a result and waiving a requirement need separate evidence.
+
+The resolution check applies by default to substantive tasks. Check the actual client and session, including any linked child marker. A confirming `agentctl close` can resolve the task and can attempt the external solved marker. Follow [[resolve-by-user-needs-real-ask]] and check the publication scope.
 
 ## Difficulty
 
@@ -32,7 +41,7 @@ Given from code: `scripts/agentctl/cli.py`. The statement is taken as known from
 
 Reading scripts/agentctl/cli.py, scripts/agentctl/gates.py and scripts/hook-plan-delivery-gate.py shows the approval ask judged by a plain marker walk after an engine event (so the three do reduce to one predicate), the content-waiver ask logging under a gate-log label, or measure.py gatecounts --family ask at the cutoff returning counts different from 1106/40 and 4505/518.
 
-## Guidance
+## Historical implementation map
 
 Counts are over real sessions only (the frozen list beside the judge) and rows before the cutoff, copied from
 `measure.py gatecounts --family ask`, never retyped.

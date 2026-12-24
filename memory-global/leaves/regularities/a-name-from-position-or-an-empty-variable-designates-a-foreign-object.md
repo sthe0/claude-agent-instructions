@@ -1,11 +1,13 @@
 ---
 name: a-name-from-position-or-an-empty-variable-designates-a-foreign-object
+guidance: "A stack position, current branch or empty variable can refer to the wrong object when multiple sessions share state."
 description: A name for the object of an action that is built from position (top of a stack, current branch) or from a variable that can be empty resolves, under shared use, to an object belonging to someone else or to a parent of the intended one.
 type: reference
 schema: regularity/v1
 generality: 2
 induced_from: [2026-07-17-2026-07-17-core-pr-landing-with-fine-grained-pat, 2026-07-02-periodic-instruction-refresh-offer-not-silent-pull, 2026-06-29-resume-paused-task-isolated-worktree-pinned-sha, 2026-07-01-2026-07-01-engine-spawn-proc-tree-macos-and-rm-empty-var]
 created: 2026-10-27
+last_modified: 2026-12-24
 last_verified: 2026-10-27
 ---
 # A name for the object of an action that is built from position (top of a stack, current branch) or from a variable that can be empty resolves, under shared use, to an object belonging to someone else or to a parent of the intended one

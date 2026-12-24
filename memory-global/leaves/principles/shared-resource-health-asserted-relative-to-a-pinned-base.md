@@ -1,5 +1,6 @@
 ---
 name: shared-resource-health-asserted-relative-to-a-pinned-base
+guidance: "Compare a shared resource with a measured baseline under matching conditions. Separate pre-existing failures from changes introduced by the task."
 description: A control that asserts the health of a resource this delivery shares with others (trunk's position, trunk's test suite, any co-owned tree) must state that assertion RELATIVE to a measurement of the same resource pinned at a named base — subset-of-base-failures, not zero-failures; passed >= passed-at-base, not passed >= a constant.
 type: reference
 schema: principle/v1
@@ -7,8 +8,9 @@ generality: 2
 domain: development
 grounded_in: [regularity:a-shared-resource-moves-under-others-action, regularity:a-controls-defects-surface-only-when-it-is-executed, regularity:a-fix-at-the-failing-site-leaves-siblings-of-the-same-form, regularity:a-coordinate-shifts-while-the-content-it-addressed-stays, regularity:a-held-view-of-a-source-keeps-looking-consistent-after-the-source-has-moved-on]
 grounding_judged: c2727417e0c7fc2647e31ca9db85d03b23220624da6918fd13439f83d718d625
-grounding_override: user-approved 2026-11-03: the judge finds a listed ground irrelevant (the control-defects and sibling-sites grounds); the r11 revision rules allow no ground removal, so the defect is recorded; an irrelevant ground only causes a spurious revisit on refutation; removal is tracked as a follow-up issue.
+grounding_override: "user-approved 2026-11-03: the judge finds a listed ground irrelevant (the control-defects and sibling-sites grounds); the r11 revision rules allow no ground removal, so the defect is recorded; an irrelevant ground only causes a spurious revisit on refutation; removal is tracked as a follow-up issue."
 created: 2026-08-11
+last_modified: 2026-12-24
 last_verified: 2026-08-11
 ---
 

@@ -1,12 +1,14 @@
 ---
 name: 2026-06-30-policy-as-code-split-judgment-defer-blocked-layer
-description: Converting a verbal 'don't bypass review outside your sandbox' rule into deterministic code: the durable split is mechanism (classification, bypass-refusal, poll cadence, closure-gating = CODE) vs judgment (reply-to-comment, fix-code = MODEL); and when the deepest enforcement layer needs a platform capability that turns out absent (the gate can't name the bare identity it must gate on -> fail-open), ship the verifiable client-side layer now and defer the server-side layer with a recorded recipe instead of blocking.
+guidance: "Enforce objective scope checks in code. Keep judgment explicit and document any layer whose enforcement still depends on an unavailable integration."
+description: "Converting a verbal 'don't bypass review outside your sandbox' rule into deterministic code: the durable split is mechanism (classification, bypass-refusal, poll cadence, closure-gating = CODE) vs judgment (reply-to-comment, fix-code = MODEL); and when the deepest enforcement layer needs a platform capability that turns out absent (the gate can't name the bare identity it must gate on -> fail-open), ship the verifiable client-side layer now and defer the server-side layer with a recorded recipe instead of blocking."
 type: reference
 schema: difficulty/v1
 generality: 0
 resolution_confirmed_by_user: "user"
 refs: [internal-review/14170183, trunk r20151520, Core dae4558..a0bdbf1, leaves/pr-land-review-gate.md]
 created: 2026-06-30
+last_modified: 2026-12-24
 last_verified: 2026-06-30
 generalized_into: [a-recorded-remedy-is-absent-at-the-act-it-governs, a-judgement-call-contains-a-decidable-sub-decision]
 ---

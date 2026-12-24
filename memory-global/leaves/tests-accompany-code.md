@@ -1,13 +1,15 @@
 ---
 name: tests-accompany-code
-description: Any change to code ships with tests that verify the change — the default for both the developer (who writes them) and the reviewer (who rejects a code diff lacking them); narrow named escape class for the genuinely non-testable
+description: "Test behavioral changes with the code. Review the evidence and state any applicable exception explicitly."
+review_sources: [scripts/verify-tests-accompany-code.py, skills/specializations/developer/SKILL.md, skills/specializations/code-reviewer/SKILL.md]
 type: feedback
 schema: principle/v1
 converted_from: leaf/v1
 grounded_in: [regularity:what-a-change-does-not-carry-ends-with-its-authors-context]
 grounding_judged: db6a2547914422fa1859ffabc09eb2ffc5b794c2ebeabd806c0f6b33d3e51846
 created: 2026-06-25
-last_verified: 2026-06-25
+last_modified: 2026-12-24
+last_verified: 2026-12-24
 ---
 
 ## Difficulty
@@ -44,7 +46,7 @@ code changes verified by tests that travel with them
 
 ## See also
 
-- `~/.claude-agent/skills/specializations/developer/SKILL.md` § Tests and build (author side)
-- `~/.claude-agent/skills/specializations/code-reviewer/SKILL.md` § What you review (reviewer side)
+- Installed developer role — `~/.claude-agent/skills/developer/SKILL.md`. Source — [developer](../../skills/specializations/developer/SKILL.md).
+- Installed reviewer role — `~/.claude-agent/skills/code-reviewer/SKILL.md`. Source — [reviewer](../../skills/specializations/code-reviewer/SKILL.md).
 - [[plan-activity-ontology]] — review is the control criterion of a developer-actor stage
 - regularity:what-a-change-does-not-carry-ends-with-its-authors-context — the regularity this rule rests on.

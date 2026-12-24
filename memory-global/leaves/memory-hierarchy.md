@@ -1,14 +1,16 @@
 ---
 name: memory-hierarchy
-description: When and how to split memory into sub-indexes — default 2 levels (MEMORY.md + leaves), spin off sub-indexes for monotonic/domain-coherent/large content; two decomposition axes (part-whole, base-service); bias to more layers once a cut is warranted; generalize-and-group recurring near-duplicates
+description: "Split an oversized memory index by topic or function. Check the client's actual limit, reachable leaves and pointer coverage before moving files."
+review_sources: [config.md, scripts/verify-memory-index.py]
 type: reference
 created: 2026-05-27
+last_modified: 2026-12-24
 last_verified: 2026-09-01
 ---
 
-# Memory hierarchy
+# Memory hierarchy and smaller domain indexes
 
-Default: **2 levels** — a single top-level `MEMORY.md` index + leaves in `leaves/` (or named subdirectories without their own indexes). This stays scannable and is what the harness auto-loads.
+Start with a top-level `MEMORY.md` and linked leaves. Check the active client's import behavior. Keep the main index short and verify reachability through all nested indexes after a move.
 
 Spin off a **sub-index** (`<subdir>/MEMORY.md` listing only that subdir's leaves) when at least one trigger fires.
 
@@ -16,9 +18,9 @@ Spin off a **sub-index** (`<subdir>/MEMORY.md` listing only that subdir's leaves
 
 | Trigger | Rationale | Examples |
 |---|---|---|
-| **Monotonic growth** | Content is append-only and date-prefixed; retroactive migration is more painful than spinning off early. | `experience/` (one leaf per resolved task), `retrospectives/`, daily/weekly journals |
+| **Monotonic growth** | Content is append-only and date-prefixed; retroactive migration is more painful than spinning off early. | `experience/` (one leaf per distinct difficulty), `retrospectives/`, daily/weekly journals |
 | **Domain coherence** | Self-contained navigation domain where browsing-within-domain pays off; readers come "looking for system-knowledge", not for everything mentioning component X. | `system-knowledge/`, `runbooks/`, `troubleshooting/` |
-| **Display pressure** | A section in the top-level index would exceed ~30 lines, or the whole `MEMORY.md` approaches the 200-line harness truncation ceiling (CONFIRMED real, not cosmetic — verified 2026-07-23 against the installed client bundle; see [MEMORY.md](../MEMORY.md) line 5). | Long product-runbook section, accumulated coordination-discipline pointers |
+| **Display pressure** | A section is hard to scan or the index approaches the configured size budget or a measured loader limit. | Long runbooks and growing collections of coordination rules |
 
 **Bias to more layers once a cut is warranted.** When a trigger *does* fire, don't hesitate to add depth — a tree of small, single-purpose sub-indexes reads faster than one flat overgrown index, and a navigable decomposition is instrumental to reflexion (the search space of every self-improvement / overcome-difficulty is this same knowledge space — see [[plan-activity-ontology]]). **But don't split prophylactically:** 3 leaves in a section do not warrant a sub-index unless a trigger applies. The bias is toward *depth when cutting*, not toward *cutting when idle* — bureaucratic empty sub-indexes are worse than a slightly long top-level. This trigger table governs the canonical (content-decomposition) spin-off; a distinct **index-only** variant, driven by a mechanical redundancy measurement rather than by these triggers, is scoped separately below (§ Index-only variant: redundant-partition spin-off).
 
@@ -44,10 +46,10 @@ Grouping shrinks the set *before* you decide how deep to cut, so the two-axis de
 
 ## Spin-off mechanics
 
-1. **Sub-index location.** `<subdir>/MEMORY.md` inside the subdirectory whose contents it indexes. Same frontmatter-less shape as the parent index (it's an index, not a memory). Header names the domain (e.g. "# Resolved-task experience"). This location rule is shared by the **index-only** variant (§ below) — `verify-memory-index.py` discovers sub-indexes as `leaves.rglob('MEMORY.md')`, so an index-only sub-index must live under `memory-global/leaves/` like any other.
+1. **Sub-index location.** `<subdir>/MEMORY.md` inside the subdirectory whose contents it indexes. Same frontmatter-less shape as the parent index (it's an index, not a memory). Header names the domain (e.g. "# Experience by difficulty"). This location rule is shared by the **index-only** variant (§ below) — `verify-memory-index.py` discovers sub-indexes as `leaves.rglob('MEMORY.md')`, so an index-only sub-index must live under `memory-global/leaves/` like any other.
 2. **Top-level index update.** Replace the inlined section with a **one-line pointer** to the sub-index. Pattern: `- [<Domain>](<subdir>/MEMORY.md) — <one-line hook explaining what lives there>.`
-3. **Sub-index entries.** Same pointer-line format as the parent. For monotonic content: order by date (most recent first or last — pick one convention per sub-index and keep it).
-4. **No auto-load.** Sub-indexes are NOT loaded by the harness. They're read on demand when the top-level pointer leads you there. Keep them tight (≤ 200 lines per the same ceiling) so they read fast.
+3. **Sub-index entries.** Keep one short pointer per leaf. Group experience by cause, with dated filenames for chronological lookup. The writer adds new entries under monthly headings. During review move those pointers under the relevant causes, keeping dates in descending order within each group. Remove empty month headings.
+4. **Read on demand.** A navigation link alone does not import a sub-index. Check the client configuration before assuming an index was loaded. Keep each linked index short enough to scan.
 5. **Cross-link liberally.** Leaves under one sub-index can `[[name]]`-link to leaves under another. The sub-index boundary is for navigation, not for content isolation.
 
 ## Index-only variant: redundant-partition spin-off
@@ -68,7 +70,7 @@ A distinct variant applies when the pressure is purely on the **index file's own
 
 ## Renaming and retiring
 
-- When a sub-index outgrows itself (>200 lines), split *its* contents into a further level (`<subdir>/<topic>/MEMORY.md`). Triggers compose.
+- When a sub-index becomes hard to scan or exceeds its actual budget, split *its* contents into a further level (`<subdir>/<topic>/MEMORY.md`). Triggers compose.
 - When a sub-index loses purpose (content drained out, last leaf removed), fold remaining content back into the parent and delete the sub-index. Don't leave empty/near-empty index files.
 
 ## Worked example
@@ -76,7 +78,7 @@ A distinct variant applies when the pressure is purely on the **index file's own
 Before (parent inlines experience entries):
 
 ```
-## Resolved-task experience
+## Experience by difficulty
 
 - [2026-05-26 — Session A Stage A smoke](experience/2026-05-26-session-a-stage-a-smoke.md) — long description
 - [2026-05-27 — Token-saving audit](experience/2026-05-27-token-saving-audit.md) — long description
@@ -86,21 +88,23 @@ Before (parent inlines experience entries):
 After (parent points to sub-index):
 
 ```
-## Resolved-task experience
+## Experience by difficulty
 
-- [Experience index](experience/MEMORY.md) — chronological log of resolved-task experience leaves.
+- [Experience index](experience/MEMORY.md) — index of recurring difficulties and their resolutions.
 ```
 
 Sub-index `experience/MEMORY.md`:
 
 ```
-# Resolved-task experience
+# Experience by difficulty
 
-Chronological log of leaves recording how non-trivial tasks were resolved — lessons,
-artifacts, costs.
+## Cost and measurement
 
-- [2026-05-26 — Session A Stage A smoke](2026-05-26-session-a-stage-a-smoke.md) — long description
-- [2026-05-27 — Token-saving audit](2026-05-27-token-saving-audit.md) — long description
+- [Separate cache activity from billed cost.](2026-05-27-token-saving-audit.md)
+
+## Verification
+
+- [Check the actual result of the smoke test.](2026-05-26-session-a-stage-a-smoke.md)
 ```
 
 The parent stays under display pressure; the sub-index becomes the natural reading surface when scrolling experience.

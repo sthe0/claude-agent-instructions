@@ -1,5 +1,6 @@
 ---
 name: a-spawned-child-inherits-nothing-the-brief-does-not-name
+guidance: "Verify the child's effective working directory, inputs, permissions and data boundaries. Pass required context explicitly within the approved scope."
 description: A spawned child process starts with its own session, sandbox, worktree and permission set; whatever authority, context, writable surface or live-data boundary the parent holds is absent in the child unless the brief or the spawn names it.
 type: reference
 schema: principle/v1
@@ -7,6 +8,7 @@ generality: 2
 grounded_in: [regularity:a-process-boundary-carries-only-what-is-passed-across-it]
 grounding_judged: 2a254b350f6d65b52892db739e4d81aabbc26f7794889f529ae5bf6d5de0431f
 created: 2026-10-21
+last_modified: 2026-12-24
 last_verified: 2026-10-21
 ---
 

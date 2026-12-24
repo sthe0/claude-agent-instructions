@@ -1,8 +1,10 @@
 ---
 name: partition-markers
+guidance: "Use the partition markers after planning to identify independently deliverable changes. Keep delivery boundaries distinct from individual work steps."
 description: Markers M1-M4 for deciding into how many independently-shippable PRs/tickets a substantive task is partitioned. Apply after a plan exists, before starting implementation. Delivery partition, not the planner's step-level decomposition.
 type: reference
 created: 2026-05-26
+last_modified: 2026-12-24
 last_verified: 2026-07-03
 ---
 

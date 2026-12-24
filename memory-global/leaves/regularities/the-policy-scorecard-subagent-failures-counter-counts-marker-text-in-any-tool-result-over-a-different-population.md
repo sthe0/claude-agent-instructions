@@ -1,5 +1,6 @@
 ---
 name: the-policy-scorecard-subagent-failures-counter-counts-marker-text-in-any-tool-result-over-a-different-population
+guidance: "Marker words in tool results can inflate a failure count. A process failure rate needs exits and spawns from the same population."
 description: The scorecard's subagent_failures counter matches marker text in any tool result over a spawn denominator of another population, so its ratio exceeded 1 while the ledger rate fell
 type: reference
 schema: regularity/v1
@@ -8,6 +9,7 @@ induced_from: [subagent-failure-rate-w29-w30]
 rule_derived: "lifted from subagent-failure-rate-w29-w30; no experience leaf backs it"
 introduced_by: grounding-norm
 created: 2026-10-30
+last_modified: 2026-12-24
 last_verified: 2026-10-30
 ---
 

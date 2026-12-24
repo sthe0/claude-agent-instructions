@@ -1,5 +1,6 @@
 ---
 name: effect-not-executor-classifies-substantive
+guidance: "Classify by the intended external or irreversible effect, including commands prepared for someone else. Check the exact approval and remaining risks."
 description: A task is Substantive whenever its effect is external/irreversible, even when the agent only delivers commands or config for the user to run rather than executing them itself — classify by the effect, not by who executes it.
 type: reference
 schema: principle/v1
@@ -8,6 +9,7 @@ grounded_in: [regularity:a-step-that-ran-is-not-thereby-a-step-that-worked, onto
 grounding_judged: 51e65daf6e17ff179f3949ce4f4825c9f7e53d0de015a57afe3a39cbcc2dcf4d
 grounding_override: The leaf bundles several clauses resting on different regularities; across two judge rounds the judge alternately names a missing ground and then an irrelevant one among the added grounds, so no single grounded_in satisfies both; the repair is a per-clause split of the leaf, a content change outside this in-place conversion.
 created: 2026-09-27
+last_modified: 2026-12-24
 last_verified: 2026-09-27
 ---
 

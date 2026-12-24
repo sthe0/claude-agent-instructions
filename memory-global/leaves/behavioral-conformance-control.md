@@ -1,5 +1,6 @@
 ---
 name: behavioral-conformance-control
+guidance: "At each stage and at resolution, compare the actions taken with the applicable instructions and the approved plan. Report material departures."
 description: Conformance — whether the coordinator's actual behavior followed the instructions and the plan's expected actions — is a first-class verification axis, checked at every step boundary and at resolution, not only reported when the user notices a gap.
 schema: principle/v1
 converted_from: leaf/v1
@@ -8,6 +9,7 @@ grounding_judged: 8299a0bbf72d556d81bdb5288bffc1f784fa804d7077ab9fcf3d171b3e44fb
 grounding_override: The judge's own reasoning finds every listed ground relevant to part of the rule and no ground wholly irrelevant; the defect label is a weak verdict.
 type: reference
 created: 2026-07-22
+last_modified: 2026-12-24
 last_verified: 2026-07-22
 ---
 

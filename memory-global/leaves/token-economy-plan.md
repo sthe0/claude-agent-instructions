@@ -1,8 +1,10 @@
 ---
 name: token-economy-plan
-description: Prioritized plan to reduce token/cache cost in Claude Code sessions without sacrificing autonomy. Items map to concrete artifacts; self-improvement reads this leaf before proposing further token-economy changes so it does not duplicate or conflict with the existing programme.
+description: "Historical cost experiments. Check the running client, profile, context window and cache accounting before applying a result to current quota."
+review_sources: [config.md, scripts/hook-memory-retrieval.py]
 type: reference
 created: 2026-05-27
+last_modified: 2026-12-24
 last_verified: 2026-06-17
 ---
 
@@ -10,7 +12,7 @@ last_verified: 2026-06-17
 
 Drafted 2026-05-27 after analysing four recent project sessions (three-digit ticket IDs, one repeated) and cross-referencing with public best-practices on context engineering (Anthropic, LangChain, arXiv SkillReducer / Tokenomics, community Claude Code guides). Two-layer derivation: **local measurement** + **web research**; sources cited inline. **Revised 2026-06-04** after a full sweep of all mount transcripts — see § Update 2026-06-04, which reframes the dominant driver.
 
-This plan is a **living programme**: self-improvement should add new items here when token-economy issues are diagnosed, rather than scattering them across unrelated leaves.
+Use these dated measurements as hypotheses for a matching client and model. Verify the active profile and account telemetry. Cache traffic, billable cost and quota exhaustion have distinct units. A local override can change a launcher default and a child process can have its own window.
 
 ## Why this exists — observed cost (2026-05-27)
 
@@ -20,14 +22,11 @@ This plan is a **living programme**: self-improvement should add new items here 
 | Session B | 624k | **177M** | 2.81M | 224 | 38 | `test_quality.py` ×10 |
 | Session C | 160k | 33M | 1.53M | 51 | 15 | a CLI entry-point module ×2 |
 
-Two dominant cost drivers identified:
-
-1. **Static prefix mass × turn count.** `cache_read` scales linearly with turns; every byte of static prefix (CLAUDE.md, MEMORY.md, skill catalog) is paid once per turn at the cache-read rate.
-2. **Prefix invalidation.** Each byte change in any cache-prefixed file forces `cache_create` for the rest of the prefix. Two long sessions burned 2–3M `cache_create` tokens this way.
+The first review proposed two hypotheses. A large stable prefix can add repeated cache reads. A change near the start of a cached prompt can reduce prefix reuse. Actual billing depends on the provider, caching policy, model and request history. The aggregate counters alone do not identify a particular file as the cause.
 
 ## Update 2026-06-04 — accumulated context, not the static prefix, is the dominant driver
 
-Full sweep of **all** mount transcripts (`~/.claude/projects/**/*.jsonl`, 68 sessions, 12 project dirs; aggregator: `/tmp/cc-scratch/quota_analyze.py`, reusable). Estimated at Opus list price — the *structure* is the point, not the absolute.
+Historical sample under one client root (68 sessions, 12 project directories). Estimated at Opus list price — the *structure* is the point, not the absolute.
 
 | Token class | Volume | ~Cost | Share |
 |---|---|---|---|
@@ -36,11 +35,11 @@ Full sweep of **all** mount transcripts (`~/.claude/projects/**/*.jsonl`, 68 ses
 | `output` (incl. thinking) | 13M | $975 | 10% |
 | `input` | 1.8M | $27 | 0.3% |
 
-**Finding that reframes the plan:** ~90% of spend is cache operations on the **conversation context**, not model output, and not the static prefix. Within one 871-turn session `cache_read` grows 0 → **870k tokens/turn** by the end (avg 408k). **71% of all `cache_read` cost ($2 800) comes from session turns beyond #200**; only 13 of 68 sessions exceed 300 turns but they dominate. The static prefix (CLAUDE.md + memory + skill catalog + tool defs) is ~38k tokens ≈ 5–10% of cost — so the 2026-05-27 emphasis on prefix-shrinking addressed a minor lever. **The real levers control context growth: sub-agent offloading, earlier auto-compaction, task-scoped sessions, and a 200k (not 1M) default window.** `opus[1m]` lets context reach 870k vs ~200k → ~4× the per-turn `cache_read` on long sessions.
+**Observed mix.** In this sample, about 90% of estimated cost came from cache reads and creation. The counts combine static and accumulated context. Within one 871-turn session `cache_read` grows 0 → **870k tokens/turn** by the end (avg 408k). **71% of all `cache_read` cost ($2 800) comes from session turns beyond #200**; only 13 of 68 sessions exceed 300 turns but they dominate. The static prefix (CLAUDE.md + memory + skill catalog + tool defs) is ~38k tokens ≈ 5–10% of cost — so the 2026-05-27 emphasis on prefix-shrinking addressed a minor lever. **The real levers control context growth: sub-agent offloading, earlier auto-compaction, task-scoped sessions, and a 200k (not 1M) default window.** `opus[1m]` lets context reach 870k vs ~200k → ~4× the per-turn `cache_read` on long sessions.
 
 Tool mix confirmed the behaviour: `Bash` 2961 calls vs `Agent` (sub-agent) 32 — heavy exploration ran in the main thread, inflating its context. Spawns ran on Opus (Sonnet output was ~6k of 3.4M).
 
-## Items
+## Historical experiments by client version
 
 Ranked by expected ROI on observed sessions. **Status** key: `done` (artifact landed), `in-progress` (partial), `planned` (not yet implemented), `deferred` (decision to wait), `superseded` (replaced by a better approach).
 
@@ -52,12 +51,12 @@ Ranked by expected ROI on observed sessions. **Status** key: `done` (artifact la
 | 4 | Skill-catalog allowlist + usage audit | [arXiv SkillReducer](https://arxiv.org/html/2603.29919v1), tiered architecture | `scripts/skill-usage-audit.py` + [skill-catalog-curation.md](skill-catalog-curation.md) | partial — audit script in place; manual purge by user review |
 | 5 | Large tool-output offloading | [Anthropic Cookbook](https://platform.claude.com/cookbook/tool-use-context-engineering-context-engineering-tools), LangChain Deep Agents | `scripts/offload-large.sh` wrapper + [large-tool-output-discipline.md](large-tool-output-discipline.md) | partial — wrapper available; voluntary use |
 | 6 | Large plans read in parts: hash-pinned references, no manual split | progressive disclosure | [ADR-0012](../../docs/adr/0012-hypertext-plans.md) + planner skill § Large plans; the legacy manual split is [plan-file-split.md](plan-file-split.md) (Superseded) | done — superseded the manual split |
-| 7 | **Complexity-driven** sub-agent model: `--complexity low/medium/high` → haiku/sonnet/opus, set by the manager per spawn from the assigned task's difficulty. `--model` and `--complexity` are a required, mutually exclusive pair — no per-kind default, no inherit-parent fallback (`MODEL_BY_KIND` removed 2026-08-26); an optional `--max-complexity` caps the classified tier, default unset (no cap). | community + [Anthropic costs](https://code.claude.com/docs/en/costs) | `scripts/spawn-specialist.py` `COMPLEXITY_MODEL`/`resolve_model`; rubric in `--help` | **done 2026-06-04, revised 2026-08-26** |
+| 7 | Choose a model according to task complexity | Check how the active host resolves tiers and explicit model choices | — | Verify the actual model before comparing costs |
 | 8 | 1h prompt caching | [Introl guide](https://introl.com/blog/prompt-caching-infrastructure-llm-cost-latency-reduction-guide-2025) | observed in transcripts (cw1h 48M) — harness already writes 1h for stable prefix | **deferred** — verify reuse pays off; 1h write costs 2× vs 5m 1.25×, net-negative without >5m idle reuse |
 | 9 | `DISABLE_NON_ESSENTIAL_MODEL_CALLS=1` | [Claude Code docs](https://code.claude.com/docs/en/costs) | — | **dropped** — exact env name unconfirmed in docs; background calls are <$0.04/session (negligible ROI) |
 | 10 | Earlier auto-compaction + `/compact` at stage boundaries | [Anthropic costs](https://code.claude.com/docs/en/costs) + [env-vars](https://code.claude.com/docs/en/env-vars) | `CLAUDE_AUTOCOMPACT_PCT_OVERRIDE=70` in `settings/base.json` + `## Cost discipline` in `CLAUDE.md` | **done 2026-06-04** |
 | 11 | `session-start-digest.sh` to replace 4–5 startup Bash | local analysis | `scripts/session-start-digest.sh` | done |
-| 12 | **Arbitrary context-size cap.** Effective cap = `CLAUDE_AUTOCOMPACT_PCT_OVERRIDE`% × active window, where `CLAUDE_CODE_DISABLE_1M_CONTEXT` selects the window (200k vs 1M). The override only *lowers* the trigger below the ~83% default (Math.min clamp), so the enforceable max is ~830k. `scripts/set-context-cap.sh <tokens>` computes both knobs into `settings/base.json` (e.g. 150k→200k window/75%; 300k→1M/30%). The `model: opus`=200k alias is version/plan-dependent and proved wrong here (2026-06-09 `/context` showed `167k/1m`, session reached 214k) — not a reliable lever. Compaction is a trigger (soft cap, minor overshoot), env applies on new sessions only. | Update 2026-06-04 (≈4× `cache_read` on 1m long sessions) + 2026-06-09 user requests (cap; then arbitrary cap) | `scripts/set-context-cap.sh` → `CLAUDE_CODE_DISABLE_1M_CONTEXT` + `CLAUDE_AUTOCOMPACT_PCT_OVERRIDE` in `settings/base.json` (all machines via `apply-settings.sh`) | **done 2026-06-09** — verify next session `/context` shows the chosen window/cap |
+| 12 | Context-size controls | Inspect the effective model window, launch settings and measured compaction threshold separately | — | The earlier profile defaults were specific to that installation |
 | 13 | Sub-agent offloading of verbose / exploratory work (only conclusion returns) | [Anthropic costs — delegate to subagents](https://code.claude.com/docs/en/costs) | `## Cost discipline` in `CLAUDE.md` (behavioral) | **done 2026-06-04** |
 | 14 | `BASH_MAX_OUTPUT_LENGTH` — native bash-output offload to file + preview | [env-vars](https://code.claude.com/docs/en/env-vars) | `settings/base.json` (30000) | **done 2026-06-04** — partly supersedes `offload-large.sh` |
 | 15 | `/effort` down for chat / dispatch, high/xhigh for implementation (thinking bills as output) | [Anthropic costs](https://code.claude.com/docs/en/costs) | `## Cost discipline` (behavioral); `CLAUDE_CODE_EFFORT_LEVEL` env exists but a global value would kneecap coding — keep per-turn | **done 2026-06-04** (behavioral) |
@@ -72,7 +71,7 @@ Ranked by expected ROI on observed sessions. **Status** key: `done` (artifact la
 ## How self-improvement should use this leaf
 
 - Before proposing any new token-economy edit, read this leaf and the listed artifacts. Update the table in place; do not start a parallel plan.
-- A new diagnosed cost driver becomes a new row (status: `planned`) — even if the user hasn't asked for implementation yet.
+- Record a new cost driver only when it is reproducible and an update fits the requested scope. Include the client, model and time period of the measurement.
 - When an item lands, change its `Status` to `done`/`partial` and link the artifact.
 - If a row turns out to be wrong or superseded by a better approach, mark `superseded` and link the replacement.
 

@@ -1,8 +1,10 @@
 ---
 name: probe-contract-before-authoring-engine-artifacts
+guidance: "Before writing a plan or control, check the real parser, data contract and consuming code. Confirm that the result loads and reaches its consumer."
 description: Before authoring an engine-structural artifact — carrying agreed-order text into a plan, writing a stage's securing marks, typing supplies edges, or naming a tool's contract inside a verify script — read the engine's own contract first (the order file, the parser source, the tool's --help); an artifact written from memory surfaces only at a submit refusal or costs a full review round.
 type: reference
 created: 2026-12-02
+last_modified: 2026-12-24
 last_verified: 2026-12-02
 ---
 

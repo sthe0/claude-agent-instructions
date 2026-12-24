@@ -48,6 +48,17 @@ def _write_leaf(root: Path, rel: str, name: str, description: str, body: str = "
     return path
 
 
+def test_pointer_shows_current_action_while_search_can_find_original_case():
+    hook = _load_hook()
+    old = "---\nname: example\ndescription: obsolete workaround for earlier blocked marker\n---\ncase"
+    updated = old.replace("name:", 'guidance: "Check the extracted marker before retrying."\nname:')
+    leaf = hook.build_leaf(updated, "leaf.md")
+    assert hook.build_leaf(old, "leaf.md").doc == leaf.doc
+    pointer = hook.pointer_line(leaf)
+    assert "Check the extracted marker before retrying." in pointer
+    assert "obsolete workaround" not in pointer
+
+
 def _filler(root: Path, count: int = 40) -> None:
     for i in range(count):
         _write_leaf(root, f"filler/f{i}.md", f"filler-{i}", f"unrelatedword{i} nothingelse{i} otherthing{i}")
@@ -110,7 +121,7 @@ def test_below_cutoff_prompt_is_not_surfaced(env):
     assert _mod.run(_payload(prompt)) == ""
 
 
-@pytest.mark.parametrize("prompt", ["ok", "thanks", "yes do it", "", "a b c d e f"])
+@pytest.mark.parametrize("prompt", ["ok", "thanks", "yes do it", "", "a b c d e f", "индекс памяти"])
 def test_short_prompt_never_reaches_the_scorer(env, monkeypatch, prompt):
     _filler(env)
     _target(env)
@@ -121,6 +132,48 @@ def test_short_prompt_never_reaches_the_scorer(env, monkeypatch, prompt):
     monkeypatch.setattr(bm25f, "bm25f_scores", boom)
 
     assert _mod.run(_payload(prompt)) == ""
+
+
+def test_russian_expansion_keeps_identifiers_and_obeys_term_cap():
+    terms = _mod.query_terms("repo_local_xyz разделить индекс памяти " + " ".join(f"field{i}" for i in range(40)))
+    assert len(terms) == len(set(terms)) == _mod.QUERY_TERM_CAP
+    assert terms[:4] == ["repo_local_xyz", "разделить", "индекс", "памяти"]
+    assert {"split", "index", "memory"}.issubset(terms)
+
+
+@pytest.mark.parametrize("question", [
+    "дай правильную правку в память", "датчик температуры на сервере", "дать пример плана",
+    "правило вычитания для команды", "лист листья белой берёзы", "индекс индекса индексы",
+])
+def test_one_hint_or_accidental_prefix_does_not_expand(question):
+    assert _mod.query_terms(question) == list(dict.fromkeys(bm25f.content_tokens(bm25f.tokenize(question))))
+
+
+@pytest.mark.parametrize(("question", "signals"), [
+    ("Локальные коммиты в репозитории", {"local", "commit", "repository"}),
+    ("Передать рабочую директорию специалисту", {"working", "directory", "specialist"}),
+    ("Комментарий для тикета в трекере", {"comment", "issue", "tracker"}),
+])
+def test_russian_project_terms_preserve_literal_words(question, signals):
+    terms = _mod.query_terms(question)
+    assert signals.issubset(terms)
+    assert set(bm25f.content_tokens(bm25f.tokenize(question))).issubset(terms)
+
+
+def test_russian_terms_select_english_pointer_and_preserve_prompt_in_ledger(env, monkeypatch):
+    _filler(env)
+    _write_leaf(env, "remote.md", "remote", "remote server permissions access")
+    prompt = "Какие права нужны на удалённом сервере?"
+    logged = []
+    monkeypatch.setattr(_mod, "log_surface", lambda payload, text, fresh: logged.append(text))
+    assert "[memory-retrieval] remote " in _mod.run(_payload(prompt))
+    assert logged == [prompt]
+
+
+def test_ordinary_markdown_keeps_plan_and_continuation_words():
+    text = "## Working plan — summary (arbitrary)\n\nreview topology\n\n## Constraints\n\nexplicit scope"
+    assert "constraints" in _mod.query_terms(text)
+    assert "summary" in _mod.query_terms(text)
 
 
 def test_dedupe_surfaces_a_leaf_once_per_session(env):
@@ -213,10 +266,13 @@ def test_calibration_json_matches_the_hook_constants():
 
 
 def test_top_k_caps_pointers_and_keeps_the_line_format(env):
-    _filler(env)
+    # Keep all five duplicates above the calibrated IDF cutoff, so the cap
+    # is the only reason two matching documents are omitted.
+    _filler(env, count=120)
     for i in range(5):
         _write_leaf(env, f"many/m{i}.md", f"pelican-rota-{i}", TARGET_TERMS + " " + "x" * 300)
 
+    assert len(_mod.rank(_mod.query_terms(TARGET_TERMS), _mod.load_corpus([env]), top_k=5)) == 5
     lines = _mod.run(_payload(TARGET_TERMS)).splitlines()
 
     assert lines[0] == _mod.HEADER
@@ -242,6 +298,15 @@ def test_exhausted_load_budget_reads_no_further_leaves(env, monkeypatch):
     monkeypatch.setattr(_mod, "LOAD_BUDGET_S", -1.0)
 
     assert _mod.load_corpus([env]) == []
+
+
+def test_real_path_dedupe_includes_leaf_alias_and_nested_mount(env, tmp_path):
+    target = _write_leaf(env, "subdir/a.md", "linked", TARGET_TERMS)
+    (env / "alias.md").symlink_to(target)
+    (env / "broken.md").symlink_to(env / "absent.md")
+    root_link = tmp_path / "another-root"
+    root_link.symlink_to(env, target_is_directory=True)
+    assert [leaf.path for leaf in _mod.load_corpus([env, root_link])] == [str(target.resolve())]
 
 
 def test_broken_lib_import_still_exits_zero_with_empty_stdout(tmp_path):

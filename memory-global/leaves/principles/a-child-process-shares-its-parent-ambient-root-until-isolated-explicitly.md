@@ -1,5 +1,6 @@
 ---
 name: a-child-process-shares-its-parent-ambient-root-until-isolated-explicitly
+guidance: "Isolating a child configuration can prevent recursion and collisions. Check that the new root still supplies the required authorized settings."
 description: A child process or installed tool that runs with the ambient environment of its parent re-triggers the parent's machinery or collides with the parent's config; isolating by relocating its root works only if what the old root carried in files (credentials, model selection) is supplied to the new one.
 type: reference
 schema: principle/v1
@@ -7,6 +8,7 @@ generality: 2
 grounded_in: [regularity:a-child-process-reads-its-parents-ambient-root]
 grounding_judged: 9bc660152234a1133c5c0834b17cc926aa02b9ed41693bd9513d9505bfe832e1
 created: 2026-10-21
+last_modified: 2026-12-24
 last_verified: 2026-10-21
 ---
 

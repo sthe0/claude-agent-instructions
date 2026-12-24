@@ -1,5 +1,6 @@
 ---
 name: a-remedy-named-in-prose-can-denote-a-cheap-query-or-an-expensive-rewalk
+guidance: "The same instruction can refer to a cheap state query or a full repeat run. Confirm which operation the estimate describes."
 description: One natural-language remedy phrase can cover a read-only query and a full re-spawning re-walk whose costs differ by orders of magnitude, so a stated cost may belong to the other
 type: reference
 schema: regularity/v1
@@ -8,6 +9,7 @@ induced_from: [compose-query-cheaper-than-full-reissue]
 rule_derived: "lifted from compose-query-cheaper-than-full-reissue; no experience leaf backs it"
 introduced_by: grounding-norm
 created: 2026-10-30
+last_modified: 2026-12-24
 last_verified: 2026-10-30
 ---
 

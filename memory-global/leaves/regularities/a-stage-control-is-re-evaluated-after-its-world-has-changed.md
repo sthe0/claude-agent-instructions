@@ -1,5 +1,6 @@
 ---
 name: a-stage-control-is-re-evaluated-after-its-world-has-changed
+guidance: "A check can run again after a replan or at final verification. By then the original location or intermediate state may be gone."
 description: A stage's control is run again at final verification and after replans, by which time landing, cleanup and later stages have removed its venue or changed the state it was written against.
 type: reference
 schema: regularity/v1
@@ -7,6 +8,7 @@ generality: 2
 domain: development
 induced_from: [2026-10-12-stage-control-venue-lifetime, 2026-06-29-agentctl-verify-venue-worktree-needs-substantive-replan, 2026-10-12-stage-control-phase-of-evaluation, 2026-07-03-engine-replan-artifact-discipline]
 created: 2026-10-27
+last_modified: 2026-12-24
 last_verified: 2026-10-27
 ---
 # A stage's control is run again at final verification and after replans, by which time landing, cleanup and later stages have removed its venue or changed the state it was written against

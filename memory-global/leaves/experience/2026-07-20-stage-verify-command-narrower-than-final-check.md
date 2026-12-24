@@ -1,12 +1,14 @@
 ---
 name: 2026-07-20-stage-verify-command-narrower-than-final-check
-description: An agentctl plan stage's verify_command must cover the FULL material the stage touches, not a subset. Twice in one plan a stage was recorded PASSED while harboring a red that only the broader final_check later surfaced: stage 1 added a committed script (scripts/semantic_judge.py) but its verify_command ran only pytest, never verify-readme, so the missing scripts/README.md entry survived (docs-accompany-code); stage 2 edited a hook (hook-escalation-diagnosis-gate.py, moved to a deliberate prefilter-only design) but its verify_command did not include that hook's test file, so 3 stale deny-tests encoding the retired regex behavior survived. Both turned routine completion into a late overcome-difficulty cycle at verify-final. Same family as [[2026-06-29-agentctl-verify-venue-worktree-needs-substantive-replan]] (verify mis-scoped in venue/scope/suite) — this vector is: stage verify_command SUBSET of final_check.
+guidance: "Align a stage's verification with the full material it changes and relevant final checks. Run the decisive check in the intended environment."
+description: "An agentctl plan stage's verify_command must cover the FULL material the stage touches, not a subset. Twice in one plan a stage was recorded PASSED while harboring a red that only the broader final_check later surfaced: stage 1 added a committed script (scripts/semantic_judge.py) but its verify_command ran only pytest, never verify-readme, so the missing scripts/README.md entry survived (docs-accompany-code); stage 2 edited a hook (hook-escalation-diagnosis-gate.py, moved to a deliberate prefilter-only design) but its verify_command did not include that hook's test file, so 3 stale deny-tests encoding the retired regex behavior survived. Both turned routine completion into a late overcome-difficulty cycle at verify-final. Same family as [[2026-06-29-agentctl-verify-venue-worktree-needs-substantive-replan]] (verify mis-scoped in venue/scope/suite) — this vector is: stage verify_command SUBSET of final_check."
 type: reference
 schema: difficulty/v1
 generality: 0
 resolution_confirmed_by_user: "fedor.solovyev@gmail.com"
 refs: [/home/the0/.claude-agent/plans/lang-agnostic-judge-and-baseline-diff.toml, 2026-06-29-agentctl-verify-venue-worktree-needs-substantive-replan]
 created: 2026-07-20
+last_modified: 2026-12-24
 last_verified: 2026-10-26
 generalized_into: [a-controls-defects-surface-only-when-it-is-executed]
 ---

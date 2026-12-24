@@ -1,12 +1,14 @@
 ---
 name: 2026-07-01-non-interactive-external-deploy-from-agent-bash
-description: Deploying a generated artifact to a third-party host (Cloudflare Pages) + pushing to a brand-new GitHub repo, fully non-interactively from the Claude Bash tool, hit three non-obvious traps that compound: (1) secrets set by the user via a '! ...' prompt command do NOT reach my Bash-tool shells (separate process) — env-var handoff silently yields empty; the working pattern is file-drop (user writes to /tmp/.creds with umask 077, I read/use/DELETE). (2) git push to a new repo failed 'Password authentication is not supported' because osxkeychain matches by HOST only and returned a STALE x-access-token entry belonging to the user's OTHER github repos — erasing it would break their other access, so the fix is a repo-local credential.helper reading a dedicated token file (~/.config/travel-agent/token) WITHOUT touching the keychain. (3) wrangler 'pages deploy' fails 'Project not found [8000007]' because it will NOT auto-create the Pages project non-interactively — must POST /accounts/{id}/pages/projects first, then deploy.
+guidance: "For authorized publication, verify the destination, account, credential source and remote result. Keep secrets out of command lines and logs."
+description: "Deploying a generated artifact to a third-party host (Cloudflare Pages) + pushing to a brand-new GitHub repo, fully non-interactively from the Claude Bash tool, hit three non-obvious traps that compound: (1) secrets set by the user via a '! ...' prompt command do NOT reach my Bash-tool shells (separate process) — env-var handoff silently yields empty; the working pattern is file-drop (user writes to /tmp/.creds with umask 077, I read/use/DELETE). (2) git push to a new repo failed 'Password authentication is not supported' because osxkeychain matches by HOST only and returned a STALE x-access-token entry belonging to the user's OTHER github repos — erasing it would break their other access, so the fix is a repo-local credential.helper reading a dedicated token file (~/.config/travel-agent/token) WITHOUT touching the keychain. (3) wrangler 'pages deploy' fails 'Project not found [8000007]' because it will NOT auto-create the Pages project non-interactively — must POST /accounts/{id}/pages/projects first, then deploy."
 type: reference
 schema: difficulty/v1
 generality: 0
 resolution_confirmed_by_user: "the0"
 refs: [2026-05-25-resolution-gate-confirm-before-record.md]
 created: 2026-07-01
+last_modified: 2026-12-24
 last_verified: 2026-07-01
 generalized_into: [a-generic-failure-message-names-a-surface-shared-by-many-causes]
 ---

@@ -1,12 +1,14 @@
 ---
 name: 2026-07-01-isolate-tool-config-root-per-root-auth
-description: An agent-system that installs into ~/.claude collides with the user's personal Claude config of the same name — install clobbers, and personal settings leak into the system. The fix is not a merge but ISOLATION: run the system from its own config root via the CLI's own root-relocation env var (CLAUDE_CONFIG_DIR), sourced from a single-source-of-truth seam (CLAUDE_AGENT_HOME in scripts/lib/config-root.sh) that every setup script + launcher reuses; keep bare-claude=personal and claude-task/claude-agent=system via env-scoped injection. Key gotchas: CLAUDE_CONFIG_DIR relocates the ENTIRE root (CLAUDE.md, settings.json, .claude.json, projects/, sessions/) and AUTH IS PER-ROOT, so a fresh root starts unauthenticated; do NOT solve that with apiKeyHelper (an x-api-key auth LOSES the claude.ai subscription tier) — use a one-time 'CLAUDE_CONFIG_DIR=~/.claude-agent claude auth login' whose token lives encrypted in the OS keychain, copy no credential file. The default personal root's .claude.json is home-anchored ($HOME/.claude.json), not under ~/.claude.
+guidance: "Check the active configuration root and account before setup. Keep the agent installation separate from personal settings and preserve existing state."
+description: "In July 2026 the agent setup and personal Claude configuration collided. Moving the system to an isolated root required checking both CLAUDE_CONFIG_DIR and per-root authentication."
 type: reference
 schema: difficulty/v1
 generality: 0
 resolution_confirmed_by_user: "user"
 refs: [scripts/lib/config-root.sh, scripts/migrate-to-isolated.sh, scripts/sync-instructions-repo.sh]
 created: 2026-07-01
+last_modified: 2026-12-24
 last_verified: 2026-07-02
 generalized_into: [a-child-process-reads-its-parents-ambient-root]
 ---

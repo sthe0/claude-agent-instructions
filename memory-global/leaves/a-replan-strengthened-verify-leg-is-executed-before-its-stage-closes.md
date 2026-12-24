@@ -1,8 +1,10 @@
 ---
 name: a-replan-strengthened-verify-leg-is-executed-before-its-stage-closes
+guidance: "Run the strengthened check on the intended revision before closing the affected stage. First discovering a broken command at final verification is too late."
 description: A verify_command strengthened by a replan joins the order's acceptance at approval — execute the strengthened form before the changed stage closes (probe-run from a worktree at the latest trunk), never first at verify-final.
 type: reference
 created: 2026-12-04
+last_modified: 2026-12-24
 last_verified: 2026-12-05
 ---
 

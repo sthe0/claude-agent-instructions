@@ -1,8 +1,10 @@
 ---
 name: 2026-06-29-cost-tracking-three-levels-attribution
+guidance: "Use stable task, plan and stage identifiers for cost records. Reconcile totals across retries and distinguish measured usage from budget labels."
 description: A declared multi-level metric (per-stage/plan/task execution cost) was only partially and manually captured; auto-capture required keying the cost record by the unit's identity at write time, then folding stage->plan->task at the finalize node, while naming the axis that genuinely cannot be split.
 type: reference
 created: 2026-06-29
+last_modified: 2026-12-24
 last_verified: 2026-06-29
 schema: difficulty/v1
 generality: 0

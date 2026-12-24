@@ -1,5 +1,6 @@
 ---
 name: policy-effectiveness-tracking
+guidance: "Measure cost, latency and observed outcomes separately. Compare similar tasks, account for missing feedback and identify the active client and profile."
 description: Standing instrument that tracks the model/sub-agent invocation policy over time along two axes — efficiency (token cost, $, the user's attention) and effectiveness (proxies for task-resolution quality) — via a per-session ledger + weekly scorecard, so "policy → measured outcome → policy adjustment" is a closed loop instead of a hand-computed one-off jq audit.
 schema: difficulty/v1
 type: reference
@@ -9,10 +10,14 @@ refs:
   - coordinator-objective
   - self-improvement
   - quality-regression-investigation
-  - flat-max-billing-cost-framing
 created: 2026-06-17
+last_modified: 2026-12-24
 last_verified: 2026-07-28
 ---
+
+## Current guidance
+
+Compare like tasks over matching time windows. Check the client, launcher, model, billing basis and missing observations. Treat prices in the dated examples as estimates for the original setup. The project-specific billing reference in the July entry is historical. For current interpretation use [[coordinator-objective]].
 
 ## Difficulty
 
@@ -34,7 +39,7 @@ The instrument is `scripts/policy-scorecard.py` over a per-session ledger `~/.lo
 
 **Cadence:** The policy-scorecard check in `scripts/hook-session-due.py` (SessionStart, throttled once/7d via `~/.local/state/claude-policy-scorecard.stamp`) prints a one-line stderr nudge to run it. Nudge only — it does not auto-scan. Cron is avoided on purpose: recurring crons auto-expire after 7 days, breaking a weekly cadence; a throttled hook survives restarts and never expires.
 
-**Sibling instrument — budget calibration.** `scripts/budget-calibration.py` closes the same loop for the spawn budget tiers specifically (`budget-small/medium/large-usd` in `config.md`), which under flat billing are expected-size telemetry labels rather than money limits (see [[flat-max-billing-cost-framing]]) — the only real kill-cap is the single `spawn-runaway-ceiling-usd` backstop. It groups realized spend from `claude-spawn-costs.jsonl` and the task-type-enriched `claude-task-quality.jsonl` by (spawn `kind` × `budget_tier`) and by (`weight_class` × `deliverable_kind`) over `--last N` (default 50) or `--all`, and flags a tier to raise (realized p90 above it) or lower (median far below it). The budget-calibration check in `scripts/hook-session-due.py` mirrors the SessionStart cadence above (throttled once/7d) and, only on a flag, nudges toward `self-improvement` to adjust the `config.md` tier values. Full detail in the code header, not duplicated here.
+**Sibling instrument — budget calibration.** `scripts/budget-calibration.py` closes the same loop for the spawn budget tiers specifically (`budget-small/medium/large-usd` in `config.md`), which label expected size. Check the actual `--max-budget-usd` value on the selected launcher. A caller can lower the configured `spawn-runaway-ceiling-usd`. See [[coordinator-objective]] for quota and charges. It groups realized spend from `claude-spawn-costs.jsonl` and the task-type-enriched `claude-task-quality.jsonl` by (spawn `kind` × `budget_tier`) and by (`weight_class` × `deliverable_kind`) over `--last N` (default 50) or `--all`, and flags a tier to raise (realized p90 above it) or lower (median far below it). The budget-calibration check in `scripts/hook-session-due.py` mirrors the SessionStart cadence above (throttled once/7d) and, only on a flag, nudges toward `self-improvement` to adjust the `config.md` tier values. Full detail in the code header, not duplicated here.
 
 **Criterion (review procedure — this is the loop closure).** When a Flag fires —
 - inherit→opus rate > 0.5,

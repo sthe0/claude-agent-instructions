@@ -1,5 +1,6 @@
 ---
 name: a-non-hermetic-read-fails-independently-of-the-artifact
+guidance: "A check can fail because an external input is unavailable even when the artifact is unchanged. Inspect the observation failure separately."
 description: A control that reads an input it does not hold — a network service, a shared tree, a nested process, a moving branch — can fail because the read failed while the artifact under judgement is fine; the read's failure and the artifact's defect are independent events.
 type: reference
 schema: regularity/v1
@@ -7,6 +8,7 @@ generality: 1
 domain: development
 induced_from: [2026-10-12-stage-control-liveness-nondeterminism, 2026-06-29-agentctl-verify-venue-worktree-needs-substantive-replan, 2026-07-16-benchmark-measurement-contamination-env-resource-artifact]
 created: 2026-10-27
+last_modified: 2026-12-24
 last_verified: 2026-10-27
 ---
 # A control that reads an input it does not hold

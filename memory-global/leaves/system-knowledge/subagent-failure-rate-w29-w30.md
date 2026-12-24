@@ -1,6 +1,7 @@
 ---
 name: subagent-failure-rate-w29-w30
-description: Difficulty — the policy-scorecard `subagent_failures` counter does not measure sub-agent failures — it matches `MALFORMED:|INCOMPLETE:|ESCALATE:` in ANY tool_result text (93.3% of W30 hits came from Read/Bash reading the marker-protocol source), while its denominator counts native Agent tool uses, so the ratio can and does exceed 1. The measured W29→W30 rise (1.83→2.65 per spawn) is entirely artefactual; against the spawn-cost ledger's exact per-spawn records the genuine rate FELL 20.7%→9.1% and process-level failure fell 16.5%→3.1%. Do not calibrate a flag threshold against this counter until it is fixed.
+description: "Compare nonzero process exits with spawns in the same ledger window. Marker words in a tool result can come from a file being read."
+review_sources: [scripts/policy-scorecard.py, scripts/tests/test_scorecard_flag_routing.py]
 type: reference
 schema: principle/v1
 converted_from: leaf/v1
@@ -8,10 +9,21 @@ grounded_in: [regularity:the-policy-scorecard-subagent-failures-counter-counts-m
 grounding_judged: 774f1a7e511903b0da51efdb02a61c987ed2220c5b6d1d762c7735e3450914a5
 grounding_override: The leaf bundles several clauses resting on different regularities; across two judge rounds the judge alternately names a missing ground and then an irrelevant one among the added grounds, so no single grounded_in satisfies both; the repair is a per-clause split of the leaf, a content change outside this in-place conversion.
 created: 2026-07-28
+last_modified: 2026-12-24
 last_verified: 2026-07-28
 ---
 
-# The sub-agent failure-rate rise (W29→W30) is a counting artefact, not a regression
+# Measuring specialist process failures
+
+> **Difficulty.** A transcript can quote failure markers from a file even when every specialist process succeeded.
+
+## Current guidance
+
+Use the spawn rows from the same population and time window for both counts. The [scorecard](../../../scripts/policy-scorecard.py) now displays process failures and marker-word hits separately. A nonzero exit, a malformed marker and an unsatisfactory outcome answer different questions. Check task evidence when evaluating delivery.
+
+## Historical investigation
+
+The tables and recommendations below describe the W29 to W30 incident in 2026, before the reporting change.
 
 ## Difficulty
 
@@ -240,7 +252,7 @@ valid sub-agent failure-rate measurement
 
 ## Guidance
 
-### RECOMMENDATION
+### Recommendations at the time of the incident
 
 1. **Fix the counter by joining it to the spawn-cost ledger, not by reconstructing attribution from
    transcripts.** Each `event == "spawn"` row already carries that spawn's exact terminal state

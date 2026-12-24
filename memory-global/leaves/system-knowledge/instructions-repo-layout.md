@@ -1,5 +1,6 @@
 ---
 name: instructions-repo-layout
+guidance: "Resolve the Core checkout, runtime links and project memory destination before moving files. Check ownership and the actual target of each write."
 description: Canonical layout of ~/claude-agent-instructions/ — global tree, runtime symlinks, and project-memory symlink. Prevents layout/disk mismatch when adding, moving, or deleting files.
 type: reference
 schema: regularity/v1
@@ -7,6 +8,7 @@ converted_from: leaf/v1
 given: code
 given_source: scripts/verify-layout-contract.sh
 created: 2026-06-26
+last_modified: 2026-12-24
 last_verified: 2026-08-26
 ---
 

@@ -110,3 +110,20 @@ def test_entries_before_the_window_start_are_dropped(tmp_path):
     ])
     since = dt.datetime(2026, 7, 10, tzinfo=dt.timezone.utc)
     assert mod.collect_invocations([path], since) == {("Skill", "planner"): ["new"]}
+
+
+def test_report_distinguishes_transcript_scope_from_spawn_log(tmp_path, capsys):
+    path = _write(tmp_path / "one.jsonl", [_assistant([_skill_use("planner")])])
+    log = _write(tmp_path / "spawn.jsonl", [
+        {"kind": "developer", "project": p, "return_marker": "COMPLETED"} for p in ("one", "other")
+    ])
+    args = ["--transcript", str(path), "--days", "0", "--log", str(log), "--csv"]
+    assert mod.main(args) == 0
+    result = capsys.readouterr()
+    assert "across sessions and projects" in result.err
+    assert result.out.splitlines()[0] == "kind,name,count,purpose"
+    assert result.out.count("spawn,developer,2,COMPLETED") == 2
+    assert mod.main([*args, "--no-spawns"]) == 0
+    result = capsys.readouterr()
+    assert not result.err and "spawn,developer" not in result.out
+    assert "Skill,planner,1" in result.out

@@ -1,5 +1,6 @@
 ---
 name: cross-session-scope-isolation
+guidance: "Before writing to a shared tree, check registered scopes, active owners and overlapping files. A registry entry alone cannot establish ownership."
 description: "Deterministic cross-session filesystem-scope isolation: a session-scope registry + online conflict detector + PreToolUse hook that denies/warns when two LIVE sessions overlap the same tree, replacing the reactive git-status/worktree playbook. Isolate, not serialize."
 type: reference
 schema: regularity/v1
@@ -7,6 +8,7 @@ converted_from: leaf/v1
 given: code
 given_source: docs/operations/cross-session-scope-isolation.md
 created: 2026-07-01
+last_modified: 2026-12-24
 last_verified: 2026-07-01
 ---
 

@@ -1,5 +1,6 @@
 ---
 name: a-shared-resource-moves-under-others-action
+guidance: "A shared working tree, branch or test population can change between two observations because of other actors."
 description: A resource other sessions or tasks also act on — a working tree, a trunk branch, a test suite's population, a session-state schema — changes between two observations by one task for reasons unrelated to that task.
 type: reference
 schema: regularity/v1
@@ -7,6 +8,7 @@ generality: 2
 domain: development
 induced_from: [2026-06-30-shared-tree-suite-failure-wrong-ownership-attribution, 2026-06-29-agentctl-verify-venue-worktree-needs-substantive-replan, 2026-07-03-foreign-wip-schema-leaks-into-session-state, 2026-10-12-stage-control-baseline-hostage]
 created: 2026-10-27
+last_modified: 2026-12-24
 last_verified: 2026-10-27
 ---
 # A resource other sessions or tasks also act on

@@ -1,5 +1,6 @@
 ---
 name: a-recorded-remedy-is-absent-at-the-act-it-governs
+guidance: "Recording a remedy can leave the author unaware of it at the next decision. Check where and when the advice becomes visible."
 description: A remedy recorded in prose or memory is not in front of the author at the moment of the act it governs unless some trigger puts it there; the same defect recurs against a remedy that was recorded, read once and never re-surfaced.
 type: reference
 schema: regularity/v1
@@ -7,6 +8,7 @@ generality: 2
 domain: development
 induced_from: [2026-10-12-stage-control-recorded-norm-not-mobilized, 2026-06-29-agentctl-verify-venue-worktree-needs-substantive-replan, 2026-05-25-resolution-gate-confirm-before-record, 2026-05-26-agent-system-plan-vs-reality-drift, 2026-06-04-org-specific-vs-global-placement, 2026-06-27-critique-output-must-be-code-verified-into-downstream-artifact, 2026-06-30-mechanize-subdifficulty-extraction-and-audit, 2026-06-30-policy-as-code-split-judgment-defer-blocked-layer, 2026-07-14-determinize-memory-org-principle-in-code, 2026-07-16-onboarding-drift-after-crosscutting-refactor-needs-mechanical-guard, 2026-07-18-plan-presentation-two-act-delivery-gate, 2026-07-29-crutch-registry-standing-prevention, 2026-08-05-deferring-ask-gate-and-the-binding-timeout-layer, 2026-09-18-precedent-retrieval-gap-missing-system-knowledge-search-tier, 2026-10-12-stage-control-authoring-interface-mismatch]
 created: 2026-10-27
+last_modified: 2026-12-24
 last_verified: 2026-10-27
 ---
 # A remedy recorded in prose or memory is not in front of the author at the moment of the act it governs unless some trigger puts it there

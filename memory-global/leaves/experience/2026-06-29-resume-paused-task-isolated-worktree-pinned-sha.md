@@ -1,12 +1,14 @@
 ---
 name: 2026-06-29-resume-paused-task-isolated-worktree-pinned-sha
-description: Sharing one VCS working tree with a live parallel session — isolate your work onto a branch based off the PINNED clean base (trunk / pre-WIP SHA), never commit on the parallel session's feature branch. Prevention is an isolated worktree off the clean SHA (git). Recovery when you already committed on the shared branch and stacked onto the parallel session's open PR: cherry-pick your commit onto a fresh trunk-based branch → own PR → owner fast-path merge, then force-restore the shared branch to the parallel session's SHA (arc).
+guidance: "Identify the agreed base commit and pending changes before resuming. Use an isolated worktree when another session is editing the checkout."
+description: "Sharing one VCS working tree with a live parallel session — isolate your work onto a branch based off the PINNED clean base (trunk / pre-WIP SHA), never commit on the parallel session's feature branch. Prevention is an isolated worktree off the clean SHA (git). Recovery when you already committed on the shared branch and stacked onto the parallel session's open PR: cherry-pick your commit onto a fresh trunk-based branch → own PR → owner fast-path merge, then force-restore the shared branch to the parallel session's SHA (arc)."
 type: reference
 schema: difficulty/v1
 generality: 0
 resolution_confirmed_by_user: "fedor.solovyev@gmail.com (user, 2026-06-29)"
 refs: [memory-global/leaves/spawning-specialists.md, memory-global/leaves/coordinator-pitfalls.md, memory-global/leaves/experience/2026-06-30-shared-tree-suite-failure-wrong-ownership-attribution.md, memory-global/leaves/experience/2026-06-30-2026-06-30-verify-spawned-developer-commit-scope-shared-tree.md]
 created: 2026-06-29
+last_modified: 2026-12-24
 last_verified: 2026-06-30
 generalized_into: [a-name-from-position-or-an-empty-variable-designates-a-foreign-object]
 ---

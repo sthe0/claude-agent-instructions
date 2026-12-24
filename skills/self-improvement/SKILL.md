@@ -1,6 +1,6 @@
 ---
 name: self-improvement
-description: TRIGGER when the user gives substantive correction/feedback about agent behavior — corrects, rejects, or clarifies an action/conclusion, states a principle (e.g. "always Z"), evaluates agent quality, proposes changes to instructions/agents/skills/memory/repo/workflow, or reminds you this skill should have run (a reminder counts as feedback — invoke this turn). Diagnose what went wrong and write concrete edits to ~/claude-agent-instructions/. Also self-initiated on a second hand-rolled repeat of the same complex action with no skill/tool covering it (propose-skill-on-repeated-workaround.md), and on a fair review miss — a human or robot reviewer's fair finding on a change our own review passed (verify it in code, then Beat 1 on the miss itself). SKIP for neutral confirmation ("ok", "thanks") or pure non-evaluative questions.
+description: "TRIGGER on feedback about the agent's actions or conclusions, principles for its behavior, proposed instruction changes, or a reminder to run this skill. Diagnose in the same turn and propose concrete edits. Apply only within approved scope. Also investigate a verified review miss, a second complex manual workaround with no suitable tool, or a diagnosed recurring problem in the agent's own rules. SKIP neutral confirmations, new requirements and questions without evaluation."
 ---
 
 # Self-improvement
@@ -32,39 +32,39 @@ A user reminder ("did you run self-improvement?", "yes, run it") IS feedback. In
 
 ## Workflow — on the standard plan-approval spine
 
-Self-improvement edits the agent's own instructions / config — itself a **state-changing task**, gated by the agentctl spine like any other (config and instructions are production; the dedicated `si-propose`/`si-apply` two-beat gate was retired and **only memory writes are gate-exempt**). Run it as a **two-beat** task so one response never overloads diagnosis + authoring + editing + committing. The cognition below (re-read, classify, author edits, the `AskUserQuestion`) is yours; the engine holds the standard plan-approval gate around the edit.
+A change to the agent's instructions or configuration is production work. The normal approval process applies. Keep diagnosis and application separate. Memory writes have a limited gate exemption and still require a permitted destination and scope. The retired `si-propose` and `si-apply` commands are historical.
 
 ### Beat 1 — diagnosis and proposal (same turn as the trigger)
 
-Produce **text only** — no edits to the instructions repo yet. Goal: a reviewable proposal the user can accept, refine, or reject.
+Produce **text only**. Distinguish a correction of the agent's action or conclusion from a new task requirement or a request for explanation. Diagnose the former. A request for an audit or a report ends with findings and recommendations. Preserve the reviewed revision and omit an application prompt in that case.
 
-1. **Sync first.** Run `~/claude-agent-instructions/scripts/sync-instructions-repo.sh pull` before reasoning — no background auto-pull exists, other machines may have pushed. If `pull` brought commits, reconcile per [policy.md](policy.md) § After pull before proceeding.
-2. **Re-read the target files from disk.** Conversation context may hold **stale** `CLAUDE.md` / `agents/*.md` / `skills/*/SKILL.md` / `policy.md` / leaves. `Read` every file you plan to touch immediately before reasoning — on-disk content wins.
+1. **Identify the revision.** Read `git status -sb` and `git rev-parse HEAD` for the target checkout. Include relevant uncommitted differences in the report. For a fixed revision, inspect that version. A pull can change the evidence.
+2. **Re-read the target files** at that revision. Account for changes since the conversation started. Verify the installed paths for the active client.
 3. **Collect signals.** User quote(s), what went wrong, what you already did (tactical fix, commit, revert).
-4. **Classify.** Reasoning error / missing tool / wrong delegation / stale or misplaced memory / noise in instructions / wrong place for the content — and behavioral rule vs domain fact (§ Behavioral rule vs domain fact): a rule → instructions, a fact → memory leaf. **A `replan` is one of two distinct things — do not conflate them.** Either (a) a **planning-ability signal** — the plan was wrong or incomplete and a difficulty surfaced it: *this* is a valid self-improvement target, re-norm the planning habit that missed it; or (b) a **user-sanctioned scope expansion** — the user explicitly widened the task mid-flight (a new approved directive): this is a normal approved change, **not** a planning failure — do not re-norm against it, do not record it as a planning-quality lesson, do not treat the mere fact of a replan as agent-fault. Attribute the replan to its cause before deciding whether self-improvement even applies. *(Difficulty removed: a user-driven scope change read as a planning miss produces a spurious self-correction that punishes the agent for doing exactly what the user asked.)*
+4. **Classify.** Identify the cause, such as reasoning, tool availability, delegation, memory or conflicting instructions. Separate behavioral rules from domain facts. A replan can correct a planning error or implement a new requirement. Record a planning lesson only when the evidence supports a planning error.
 5. **Locate.** Where does the change belong? Use the table in § Where to put changes.
 6. **Propose concrete edits.** Per change: target file, section, before/after wording. No generalities. **Name the difficulty per rule** — for each added/changed behavioral rule, state the functional ground (the desired-vs-actual it removes) in "to achieve X, do Y" form (X the goal, Y the norm resting on a recorded regularity, ADR-0013) per [policy.md](policy.md) § Ground instructions in the difficulty they remove; a rule whose difficulty you cannot name is a prune candidate, not a proposal. **Name the cost against the benefit per rule, too** — what the edit adds to the always-loaded surface if its target is one (`CLAUDE.md`, `config.md`, `memory-global/MEMORY.md`, a skill frontmatter description — see `always-loaded-surface-advisory-chars`; a leaf under `memory-global/leaves/**` costs nothing there) against the concrete future-task cost it saves (rediscovery minutes, a repeated mistake, a wrong routing — per the opening paragraph's cost-vs-benefit rule). A proposal with a real, stated cost but only a speculative or unstated benefit is a defer candidate, not a proposal.
 
-7. **Polish before the ask.** Run the `tech-writer` pass (inline `Skill`) on the proposal text as the **last** step before the `AskUserQuestion`. The proposal is a long reader-facing text, so the standing CLAUDE.md rule (long reply or file-report → tech-writer) binds here as in any other turn; the writer checks not only the wording but that the set of measures reads as *derivable* — which difficulty each removes, why these measures and not others. A content edit after the pass re-runs it. *(Difficulty removed: a Beat-1 proposal shipped as a list of measures with no visible derivation; the user could not tell why the set was what it was and asked for the writer pass after the fact — user correction 2026-10-21.)*
+7. **Polish the proposal** with the applicable `tech-writer` pass before presenting a long reply or report. Make the connection between the evidence, problem and remedy clear. Repeat the pass after material changes.
 
-End beat 1 with an `AskUserQuestion`: "Apply these changes?" (`Apply (Recommended)` / `Refine` / `Skip`) — and stop. Do not edit files. **This `AskUserQuestion` is the plan-approval gate** for the change; it is mandatory — free text at the apply-gate is the exact failure mode this skill most often diagnoses, so the skill must model the click-gate. For a **substantive** instruction change (multi-file, architectural, a changed coordination rule), route the proposal through `planner` and the standard plan-approval gate rather than a bare `AskUserQuestion`.
+If application is in scope and still needs a decision, present specific edits and use the client's approval channel. In Claude Code use `AskUserQuestion` with Apply, Refine and Skip. For substantive changes follow the planner and the standard plan-approval gate. A proposal alone grants no permission to edit.
 
 ### Beat 2 — apply (after user confirmation)
 
-The confirmation can be terse ("да", "ok", "do it"). On confirmation:
+Check that the approval covers the proposed version and scope. A short answer can confirm a clearly identified choice. Observe all required evidence for a managed plan. Before applying the change, follow [Git sync](policy.md#git-sync-instructions-repo) and reconcile any difference from the reviewed version.
 
-7. **Apply + commit.** Edit the target files (git workflow, English-only, file-structure rules in [policy.md](policy.md) — read it first). One commit per coherent batch ([policy.md](policy.md) § Git sync), carrying the `[self-improvement-reviewed]` trailer (the commit-msg hook enforces it on any `skills/self-improvement/` edit).
-8. **Push.** Only after a **separate** explicit confirmation (commit ≠ push). Ask via `AskUserQuestion` (`Push (Recommended)` / `Keep local`).
+8. **Apply and commit.** Edit the approved files in an isolated worktree following [policy.md](policy.md). Commit each coherent batch. An edit under `skills/self-improvement/` requires deliberate review and the `[self-improvement-reviewed]` marker in the commit body.
+9. **Check the delivery scope.** A local-only request ends locally. For publication see [Git sync](policy.md#git-sync-instructions-repo), including its specific author-machine exception. Changes to behavior or executables require explicit push confirmation.
 
 ### When to collapse into one turn
 
-If the user's message **already contains explicit approval to edit** ("сделай эти правки", "apply", "do it now", "сделай все"), the two beats collapse into one response — still steps 1–6 → `AskUserQuestion` (or its pre-approved equivalent) → 7–8 in order, without a stop between 6 and 7.
+When the user already approved these edits, perform the checks and apply within the approved scope in the same turn if the applicable gates are satisfied. Revisit approval only for a new decision or a required gate that remains open.
 
 A bare reminder ("did you run self-improvement?") is **not** pre-approval — run beat 1 only and wait.
 
 ### Non-author machines route Core difficulties to a channel (ADR-0001)
 
-Before proposing an edit to a **protected-Core** artifact, check authority with `difficulty_channel.authority.is_author()`. A **non-author** never authors a Core edit — it files the difficulty via `scripts/file-difficulty.py` (propose-not-execute / no-veto; it checks open records before filing — a judged match is commented on, not duplicated, or refused under `--no-comment-on-match`; `record-experience.py new` likewise asks a judge); an **author** runs the normal spine off `core-difficulty-digest.py`. Canonical rule, the exact command, and the tier/queue routing table: [policy.md](policy.md) § Authority before a Core edit + § Routing a difficulty to its queue by tier; the 3-tier queue model: [instruction-dev-queues.md](../../memory-global/leaves/instruction-dev-queues.md).
+Before proposing an edit to a **protected-Core** artifact, check authority with `difficulty_channel.authority.is_author()`. On a non-author machine, prepare the difficulty for the designated channel. File or comment only when publication is authorized. `scripts/file-difficulty.py` can post to an existing record and can use a judge. On an author machine use the normal process. See [policy.md](policy.md) under Authority before a Core edit and [queue routing](../../memory-global/leaves/instruction-dev-queues.md).
 
 ## Source of truth
 
@@ -74,7 +74,7 @@ Before proposing an edit to a **protected-Core** artifact, check authority with 
 | Subagents | `~/claude-agent-instructions/agents/*.md` → `~/.claude-agent/agents/` |
 | Skills | `~/claude-agent-instructions/skills/<name>/` → `~/.claude-agent/skills/<name>/` |
 | Global memory | `~/.claude-agent/memory-global/MEMORY.md` + leaves in `memory-global/leaves/` |
-| Project memory (local) | `<project_cwd>/.claude/agent-memory/MEMORY.md` (symlinked from `~/.claude-agent/projects/<cwd-hash>/memory/`) |
+| Project memory (local) | `<project_cwd>/.claude/agent-memory/MEMORY.md`. Check whether personal auto-memory points here and who can read it. |
 | Settings / hooks | `~/.claude-agent/settings.json`, `settings.local.json` |
 | Cursor sync | `cursor/rules/claude-code-sync.mdc` (global) and project overlays in `<project>/.claude/rules/*.mdc` |
 | Versioning | git repo `~/claude-agent-instructions/` |

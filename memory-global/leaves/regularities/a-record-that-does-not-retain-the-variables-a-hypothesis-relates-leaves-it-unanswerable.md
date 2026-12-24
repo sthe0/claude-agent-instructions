@@ -1,5 +1,6 @@
 ---
 name: a-record-that-does-not-retain-the-variables-a-hypothesis-relates-leaves-it-unanswerable
+guidance: "A history that omitted the relevant quantities cannot establish or refute their relationship. Identify missing measurements before interpreting it."
 description: A hypothesis relating two quantities cannot be tested on a history that did not keep them; it is unanswerable, not refuted, and the instrumentation has to precede the theory.
 type: reference
 schema: regularity/v1
@@ -7,6 +8,7 @@ generality: 1
 induced_from: [2026-08-11-review-loop-cannot-measure-its-own-convergence]
 domain: verification
 created: 2026-11-03
+last_modified: 2026-12-24
 last_verified: 2026-11-03
 ---
 

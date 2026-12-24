@@ -1,5 +1,6 @@
 ---
 name: agent-usage-telemetry
+guidance: "Before enabling a usage rollup, check consent, emitted fields, destination and aggregation scope. Inspect the actual payload for sensitive data."
 description: The opt-in cross-installation usage rollup — how a machine emits an anonymized counts-only aggregate to a per-channel tracking sink and how the aggregator pulls them; the consent contract, the exact emitted schema, what is never emitted, the two sink ids, and the private-sink reachability constraint.
 type: reference
 schema: regularity/v1
@@ -7,6 +8,7 @@ converted_from: leaf/v1
 given: code
 given_source: scripts/usage-digest.py
 created: 2026-07-13
+last_modified: 2026-12-24
 last_verified: 2026-07-13
 ---
 

@@ -1,5 +1,6 @@
 ---
 name: an-action-on-shared-state-names-its-object-and-leaves-others-untouched
+guidance: "Identify the exact object and confirm ownership before changing shared state. Recheck the target and preserve other sessions' work."
 description: An operation that assumes it owns the state it touches ('whatever stash is on top', 'pull now', 'the variable's directory') damages state that belongs to someone else when the assumption fails.
 type: reference
 schema: principle/v1
@@ -7,6 +8,7 @@ generality: 2
 grounded_in: [regularity:a-name-from-position-or-an-empty-variable-designates-a-foreign-object, regularity:a-shared-resource-moves-under-others-action]
 grounding_judged: 63c5838cf6c41cd336fbacc038181112b790ab3b26f61378344607c21951f145
 created: 2026-10-21
+last_modified: 2026-12-24
 last_verified: 2026-10-21
 ---
 

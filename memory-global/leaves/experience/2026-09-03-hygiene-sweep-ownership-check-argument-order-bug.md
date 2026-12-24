@@ -1,12 +1,14 @@
 ---
 name: 2026-09-03-hygiene-sweep-ownership-check-argument-order-bug
-description: Building a daily auto-cleanup sweep (agent-hygiene-sweep.sh) with an ownership guard (is_owned) meant to skip deletion when a candidate path belongs to a live/recently-active session. The guard called a containment helper at_or_inside(container, candidate) with the arguments swapped: at_or_inside(candidate_path, session_dir) instead of at_or_inside(session_dir, candidate_path). This made ownership protection fire only when a session's directory was nested inside the candidate file (essentially never), so in the normal real case -- session cwd is a PARENT of the candidate file -- the guard silently failed open and would have deleted files belonging to a live/recently-heartbeated session.
+guidance: "Test both argument order and ownership checks against protected and disposable fixtures. Missing ownership evidence must stop cleanup."
+description: "Building a daily auto-cleanup sweep (agent-hygiene-sweep.sh) with an ownership guard (is_owned) meant to skip deletion when a candidate path belongs to a live/recently-active session. The guard called a containment helper at_or_inside(container, candidate) with the arguments swapped: at_or_inside(candidate_path, session_dir) instead of at_or_inside(session_dir, candidate_path). This made ownership protection fire only when a session's directory was nested inside the candidate file (essentially never), so in the normal real case -- session cwd is a PARENT of the candidate file -- the guard silently failed open and would have deleted files belonging to a live/recently-heartbeated session."
 type: reference
 schema: difficulty/v1
 generality: 0
 resolution_confirmed_by_user: "fedor.solovyev"
 refs: [/home/the0/bin/agent-hygiene-sweep.sh]
 created: 2026-09-03
+last_modified: 2026-12-24
 last_verified: 2026-12-11
 generalized_into: [a-controls-defects-surface-only-when-it-is-executed, a-probe-observes-only-the-domain-it-reads]
 ---

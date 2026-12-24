@@ -1,5 +1,6 @@
 ---
 name: a-dispatcher-that-tracks-a-units-status-but-not-its-artifact-restarts-a-repeat-dispatch-from-nothing
+guidance: "A recorded stage outcome can outlive the information needed to locate its work. A new executor may then repeat completed work."
 description: A dispatcher that records a unit's status but not where its artifact lives gives each repeat dispatch a fresh workspace, so finished work is re-derived from zero
 type: reference
 schema: regularity/v1
@@ -8,6 +9,7 @@ induced_from: [redispatch-continuity-check]
 rule_derived: "lifted from redispatch-continuity-check.md (## Difficulty, observed 2026-08-28); no experience leaf backs it"
 introduced_by: grounding-norm
 created: 2026-10-30
+last_modified: 2026-12-24
 last_verified: 2026-10-30
 ---
 

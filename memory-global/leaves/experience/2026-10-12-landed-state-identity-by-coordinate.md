@@ -1,16 +1,26 @@
 ---
 name: 2026-10-12-landed-state-identity-by-coordinate
+guidance: "Identify the delivered result by its durable coordinates and content. Recheck assumptions about SHAs, line numbers and branch tips after landing."
+review_sources: [scripts/agentctl/cli_questions.py]
+# The description records the original incident. Use guidance for current action.
 description: SHA equality, commit-range sweeps, path:line pins, tip-commit proxies and trailer matches that false-fail after trunk advances, a squash merge rewrites history or a line shifts, while the delivered content is intact.
 type: reference
 schema: difficulty/v1
 generality: 0
 resolution_confirmed_by_user: "fedor (AskUserQuestion: 'Да — решено')"
 created: 2026-10-12
+last_modified: 2026-12-24
 last_verified: 2026-10-27
 generalized_into: [a-coordinate-shifts-while-the-content-it-addressed-stays]
 ---
 
-# A landed-ness or identity check binds to a coordinate that a moving trunk or a squash merge invalidates
+# Delivered state
+
+## Current guidance
+
+Use the review candidates returned by current plan reviews. The standalone enumeration step in the dated examples is retired. Preserve the verification lesson independently of that old command sequence.
+
+The dated cases below record earlier behavior and recovery attempts.
 
 ## Difficulty
 Landed-ness and artifact identity are checked through a coordinate: the delivered head sha, a range off a base, a `path:line` pin, a task trailer. Trunk advances, a squash merge orphans the frozen head, or an unrelated edit shifts a line, and the check goes red while the delivered content is byte-identical on trunk. The same movement can also hide a genuine edit behind an unchanged coordinate, so the fragility cuts both ways.
@@ -77,6 +87,8 @@ Split out of [2026-06-29-agentctl-verify-venue-worktree-needs-substantive-replan
 - Where it arose: claude-agent-instructions main, a2db3594 + bc665ae2
 - Working plan: /home/the0/.claude-agent/plans/core-simplification-wave2.r12b.toml
 ## Common core & variations
+
+> Historical analysis. Use the current guidance above for new work.
 **Common:** A check pinned to a coordinate (base commit, raw bytes of a moved row) breaks when the landing legitimately rewrites that coordinate: trunk moved during approval, so the base had to be re-pinned at the rebase; a verbatim-move check compared link spellings, so a link correctly rewritten for its new directory read as lost text.
 
 **Variations:** Lessons: re-pin the base at the landing rebase, not after; a verbatim-move check resolves relative links against their own file before comparing (canon_links); price each full-suite round (~15 min) before planning re-runs; cap-run.sh needs '--' before the command; a follow-up land-branch --stage N overwrites the recorded landing range; raise the content-waiver ask at the rebase rewrite and put the waiver marker only on the consenting option; staged-mode verify-all misses cross-refs; an acceptance observation is a numbered list of commands run and their output.

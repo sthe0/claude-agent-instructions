@@ -1,5 +1,6 @@
 ---
 name: a-review-reads-the-artifact-so-defects-in-its-fit-to-the-machinery-that-executes-it-stay-invisible-to-review
+guidance: "A review can miss a mismatch between an artifact and its real consumer. Exercise the interface early."
 description: Review reads the artifact while execution reads the machinery, so artifact-to-machinery fit defects survive any number of review rounds and surface at the first execution attempt.
 type: reference
 schema: regularity/v1
@@ -7,6 +8,7 @@ generality: 1
 induced_from: [2026-08-11-review-loop-cannot-measure-its-own-convergence]
 domain: planning
 created: 2026-11-03
+last_modified: 2026-12-24
 last_verified: 2026-11-03
 ---
 

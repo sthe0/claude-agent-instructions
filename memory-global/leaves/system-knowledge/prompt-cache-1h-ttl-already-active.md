@@ -1,28 +1,25 @@
 ---
 name: prompt-cache-1h-ttl-already-active
-description: Difficulty it removes — you suspect the 5-minute prompt-cache TTL is what forces the constant cache re-writes, and you go looking for an env var to extend it. Fact — the 1h TTL is already reachable with no env var (client-side gate keyed on querySource against a server-tunable allowlist that already contains the main REPL thread), the choice is fixed per session, and on this machine's 14-day corpus roughly 70% of sessions and half the cache-creation tokens are already 1h — so cache writes come from prefix INVALIDATION, not from TTL expiry.
+description: "Verify the active provider's prompt-cache lifetime and actual cache events. A past one-hour setting cannot establish the cause of a current miss."
 type: reference
 schema: regularity/v1
 converted_from: leaf/v1
 given: code
 given_source: ~/.nvm/versions/node/*/lib/node_modules/@anthropic-ai/claude-code/bin/claude.exe
 created: 2026-08-24
+last_modified: 2026-12-24
 last_verified: 2026-08-24
 ---
 
-# The 1h prompt-cache TTL is already active — cache writes are invalidation, not expiry
+# Diagnosing prompt-cache writes
 
 ## Difficulty
 
-Telemetry shows cache-creation tokens are a small share of volume but a large share of list price
-(~5.6% of tokens, ~29% of opus list price over 14 days). The obvious hypothesis is that the cache
-entry keeps expiring: Anthropic's default ephemeral TTL is 5 minutes, a long turn easily exceeds it,
-so every turn pays to write the prefix again. That hypothesis points at an easy fix — set
-`ENABLE_PROMPT_CACHING_1H=1` fleet-wide.
+A high cache creation count can come from expiration, prefix changes, a cold request or policy differences. Aggregate counts alone cannot distinguish these explanations.
 
-The hypothesis is wrong, and acting on it wastes an env-var rollout on something already switched on
-for most sessions. Worse, it hides the real cause: the prefix is being **invalidated** (something
-near the front of the context changes), and no TTL setting can help with that.
+## Current guidance
+
+Identify the provider, effective client, model, timestamp and cache policy. Compare otherwise similar requests, their intervals and evidence of prefix reuse. A one-hour lifetime was observed in a subset of the August 2026 sample. Check the actual session before changing any setting or estimating quota impact.
 
 ## Regularity
 
@@ -36,9 +33,9 @@ Given from code: `~/.nvm/versions/node/*/lib/node_modules/@anthropic-ai/claude-c
 
 A 1h session shows cache-creation tokens re-written on a turn where the cached prefix was byte-identical to the previous turn, or a client build's gate returns 5m for repl_main_thread on a logged-in subscription account without overage or the env override, or the measured 1h share over a fresh 14-day corpus counted by the stated rule differs materially from these figures without a change of client.
 
-## Guidance
+## Historical client measurements
 
-### The gate, as it is actually written
+### The sampled client implementation
 
 Read out of the installed client bundle
 (`~/.nvm/versions/node/*/lib/node_modules/@anthropic-ai/claude-code/bin/claude.exe`, client 2.1.241)

@@ -1,5 +1,6 @@
 ---
 name: agentctl-normalization-gates
+guidance: "Check which normalization requirement failed, when it applies and what the active engine records. Earlier proposals may describe different gates."
 description: "The ten normalization-closure gates of scripts/agentctl/gates.py (what each refuses, where it is called, how its gate-log label is written, which refusals overlap) and a keep/merge/delete/fix decision per gate, with real-session counts at a fixed cutoff; none is duplicate, dead or buggy"
 type: reference
 schema: regularity/v1
@@ -7,6 +8,7 @@ converted_from: leaf/v1
 given: code
 given_source: scripts/agentctl/gates.py
 created: 2026-10-26
+last_modified: 2026-12-24
 last_verified: 2026-10-26
 ---
 

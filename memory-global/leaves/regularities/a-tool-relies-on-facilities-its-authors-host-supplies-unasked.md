@@ -1,11 +1,13 @@
 ---
 name: a-tool-relies-on-facilities-its-authors-host-supplies-unasked
+guidance: "Tools that rely on one host's utilities, launchers or services can fail elsewhere even when the code is identical."
 description: A tool built on one machine relies on facilities that machine supplies without being asked — a GNU coreutil, a pre-installed launcher, an org-internal service — and fails on a host that lacks them, with nothing in the tool naming the dependency.
 type: reference
 schema: regularity/v1
 generality: 2
 induced_from: [2026-07-01-2026-07-01-engine-spawn-proc-tree-macos-and-rm-empty-var, 2026-06-29-org-portable-core-internal-coupling-opt-in, 2026-07-31-second-agent-cli-launcher-seam, 2026-06-27-stub-mechanism-not-deployable-until-caller-cli-onboarding]
 created: 2026-10-27
+last_modified: 2026-12-24
 last_verified: 2026-10-27
 ---
 # A tool built on one machine relies on facilities that machine supplies without being asked

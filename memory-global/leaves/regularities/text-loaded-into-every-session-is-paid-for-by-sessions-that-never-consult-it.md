@@ -1,5 +1,6 @@
 ---
 name: text-loaded-into-every-session-is-paid-for-by-sessions-that-never-consult-it
+guidance: "Frequently loaded instructions cost context on unrelated tasks. Keep the decision visible and link to the detailed rationale for use on demand."
 description: Always-loaded text costs tokens in every session, including those that never need a rule's rationale or enumeration; the directive is needed often, the elaboration rarely
 type: reference
 schema: regularity/v1
@@ -8,6 +9,7 @@ induced_from: [claude-md-elaboration]
 rule_derived: "lifted from claude-md-elaboration (Difficulty section); no experience leaf backs it"
 introduced_by: grounding-norm
 created: 2026-10-30
+last_modified: 2026-12-24
 last_verified: 2026-10-30
 ---
 

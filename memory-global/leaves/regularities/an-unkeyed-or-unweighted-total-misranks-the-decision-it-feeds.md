@@ -1,11 +1,13 @@
 ---
 name: an-unkeyed-or-unweighted-total-misranks-the-decision-it-feeds
+guidance: "A total can mislead if the units differ from the decision, events are double counted or the data cannot be linked to the task."
 description: A measurement counted in a unit other than the decision's (raw tokens for a cost decision), counting events more than once, or lacking a key to the thing decided about ranks the alternatives differently from the decision's real unit, however accurate its totals.
 type: reference
 schema: regularity/v1
 generality: 2
 induced_from: [2026-08-20-transcript-token-accounting-must-be-price-weighted, 2026-06-29-cost-tracking-three-levels-attribution, 2026-07-03-quality-regression-tracking-instrument, de614-round6-replan-pair-telemetry]
 created: 2026-10-27
+last_modified: 2026-12-24
 last_verified: 2026-12-16
 ---
 # A measurement counted in a unit other than the decision's (raw tokens for a cost decision), counting events more than once, or lacking a key to the thing decided about ranks the alternatives differently from the decision's real unit, however accurate its totals

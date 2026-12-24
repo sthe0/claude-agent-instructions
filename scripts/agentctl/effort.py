@@ -1,13 +1,12 @@
-"""Effort divergence: is this session running far past the plan it committed to?
+"""Effort accounting for planning, stage segments and whole-plan reports.
 
-*Difficulty removed:* a task can run many times over its own plan and nothing in the
-system notices — the only detector is the user's attention, which is the resource the
-engine exists to spend less of. This module is the measurement half of the answer: it
-derives what the CURRENT plan claims the remaining work costs, accumulates what the
-session has actually spent SINCE THE PLAN WAS APPROVED, and reports the scale on which
-the two have diverged past the configured multiple. Acting on that report — entering
-the declare -> investigate -> critique cycle — is the core spine's job (cli.py), not
-this module's.
+Current spend and active-time decisions use the segment ledger. Planning begins
+at classification. See effort_segments.judging_acts_of, scales_to_fire and
+cli_common._judge_act. A passing result settles a stage. Replans have a
+separate task count and interaction crossings are accounting-only.
+
+The whole-window calculation below describes the approved-plan report
+and the compatibility path for a migrated session before its switch.
 
 Four scales, two shapes:
 

@@ -6,8 +6,8 @@ One-shot migration for the temporal-frontmatter contract
 
   created       git add-date (`git log --diff-filter=A --follow ... | first`),
                 else a `YYYY-MM-DD` filename prefix, else the file mtime;
-  last_verified git last-commit date (`git log -1 ...`), else the file mtime,
-                clamped so last_verified >= created.
+  last_verified preserve a recorded check, otherwise mark it unverified.
+                Neither a commit nor a filesystem timestamp proves review.
 
 The dates are inserted into the existing frontmatter without reordering or
 rewriting the body. A leaf with NO YAML frontmatter (common in project /
@@ -16,7 +16,7 @@ description=first heading/sentence, type=reference, created, last_verified);
 its body is left untouched. (`last_accessed` is a retired field — it is never
 written anywhere; the former PostToolUse(Read) stamp hook was removed.)
 
-Idempotent: a leaf that already carries both dates is left unchanged, so a second
+Idempotent: a leaf that already carries both fields is left unchanged, so a second
 run is a no-op. Dry-run by default; pass --apply to write.
 
 Scopes (all SUPPORTED; the operator picks which to EXECUTE):
@@ -35,6 +35,7 @@ import sys
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
+import memory_dates
 from agentctl import edit_ledger
 from lib import worktree_route
 from lib.config_root import project_memory_dirs
@@ -80,16 +81,6 @@ def derive_created(path: Path) -> str:
     if m:
         return m.group(1)
     return _mtime_date(path)
-
-
-def derive_last_verified(path: Path, created: str) -> str:
-    git_last = _git_first_line(
-        ["log", "-1", "--format=%ad", "--date=short", "--", path.name],
-        cwd=path.parent,
-    )
-    verified = git_last or _mtime_date(path)
-    # Clamp: last_verified must never precede created (verify-memory-index rule).
-    return max(verified, created)
 
 
 # --------------------------------------------------------------------------
@@ -188,8 +179,17 @@ def main(argv: list[str] | None = None) -> int:
             text = path.read_text(encoding="utf-8")
         except OSError:
             continue
-        created = derive_created(path)
-        last_verified = derive_last_verified(path, created)
+        match = FRONTMATTER_RE.match(text)
+        fm = match.group(1) if match else ""
+        created = memory_dates.top_level_value(fm, "created")
+        verified = memory_dates.top_level_value(fm, "last_verified")
+        if created is not None and verified is not None:
+            continue
+        if created is None:
+            modified = memory_dates.top_level_value(fm, "last_modified")
+            created = min(d for d in (derive_created(path), verified, modified)
+                          if memory_dates.parse_iso(d))
+        last_verified = verified or memory_dates.UNVERIFIED
         new_text, did_change = stamp_text(text, path, created, last_verified)
         if not did_change:
             continue

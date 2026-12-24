@@ -1,6 +1,7 @@
 ---
 name: capability-before-offload
-description: When you hold both the tools and the rights to carry out a step, do it — never hand the user a manual click, a decision, a deferral, or a knowledge question as a substitute for a capability you have; verify a claimed "no CLI path" with a memory check and a --help check first.
+description: "Use supported tools and existing rights to finish the task. Escalate only the unresolved decision, missing capability or authority."
+review_sources: [CLAUDE.md, config.md]
 type: feedback
 schema: principle/v1
 converted_from: leaf/v1
@@ -8,6 +9,7 @@ grounded_in: [regularity:a-probe-observes-only-the-domain-it-reads, regularity:a
 grounding_judged: 2939e169a24e27cd032c47927a88ad55c1e219b2f66d2628261610ae340eef96
 grounding_override: The leaf bundles several clauses resting on different regularities; across two judge rounds the judge alternately names a missing ground and then an irrelevant one among the added grounds, so no single grounded_in satisfies both; the repair is a per-clause split of the leaf, a content change outside this in-place conversion.
 created: 2026-07-02
+last_modified: 2026-12-24
 last_verified: 2026-08-31
 ---
 
@@ -47,7 +49,9 @@ A capability gap asserted without both checks is unverified.
 
 ### Decision-offload, not only execution-offload
 
-*To achieve autonomous within-authority gate resolution, resolve engine gates yourself instead of escalating their mechanics.* The rule covers offloaded **decisions**, not only offloaded **execution**. When an engine gate (`agentctl code-review` / `stage-review`, or any blocked directive) stops your action and you hold a within-authority resolution — an `override` verdict carrying a **named escape-class**, a coordinator `stage-review --verdict pass` — **decide and record it yourself**. Escalating *which gate-clearing path to take* offloads a decision that is exactly the coordinator cognition the engine defers to; it matches none of the CLAUDE.md § Escalation triggers (the criterion is defined, access is held, there is no risk-bearing strategy fork). And never let *"the alternative path costs a spawn"* justify the ask — on a flat plan a spawn is telemetry, not money ([[flat-max-billing-cost-framing]]). The structural end-state is the engine annotating a blocked gate as coordinator-resolvable; until then the naming here carries the salience.
+**When a check blocks an action**, inspect the refusal and the permitted remedies. Record an independent review or an exception only when the evidence and your authority support it. Preserve required independence. A blocked action does not authorize choosing a passing verdict or expanding a grant.
+
+Check the active account and task budget before commissioning more work. A list-price estimate on a subscription may correspond to no additional cash charge while still using quota and time. Respect explicit limits on model calls, regardless of billing mode.
 
 ### Question-offload: a question you could have answered is not an escalation
 
@@ -72,4 +76,4 @@ Instance (2026-08-31): `file-difficulty.py` raised `ImportError` from a machine-
 - `~/.claude-agent/CLAUDE.md` § Acting without asking — the short pointer that loads this leaf.
 - [[doubt-own-snapshot]] — the perception-side twin: doubt your own stale snapshot before doubting the user's requirement.
 - [[acting-without-asking]] — the pre-authorization carve-outs that make "just do it" safe.
-- [[flat-max-billing-cost-framing]] — the cost-framing twin: a spawn's dollar figure is telemetry on a flat plan, never a reason to escalate.
+- [[coordinator-objective]] covers provider quota, estimated spend and actual charges.

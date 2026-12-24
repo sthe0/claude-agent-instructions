@@ -1,35 +1,28 @@
 ---
 name: ssh-controlmaster-group-cache
-description: After usermod -aG on a remote host, a "new" ssh still shows old groups because ControlMaster/ControlPersist reuses the master session; drop the master to refresh.
+description: "Suspect a reused SSH connection after a group change. Check multiplexing first. Compare with a fresh authorized login without disrupting shared sessions."
 type: reference
 created: 2026-06-16
+last_modified: 2026-12-24
 last_verified: 2026-06-16
 ---
 
-# SSH ControlMaster caches group membership
+# Group membership on a reused SSH connection
 
-*Difficulty removed: after granting a remote user a new group (`sudo usermod -aG <group> <user>`), a freshly issued `ssh host` still reports the **old** group set, so access checks fail and you wrongly conclude the grant didn't work.*
+An existing connection can explain a stale group list after a membership change. Other causes include propagation delays and a different effective account or target.
 
-## Cause
+## Current guidance
 
-A `~/.ssh/config` with `ControlMaster auto` + `ControlPath` + `ControlPersist <N>m` (common in `Host *` blocks) multiplexes new `ssh` invocations over a **persistent master connection**. Group membership is resolved by PAM **at master-login time**; every multiplexed child inherits that frozen group set. So a "fresh" `ssh` opened within the `ControlPersist` window is **not** a new login and does not pick up the new group.
+Verify the intended account and target. Inspect the effective SSH configuration for that destination, including any connection sharing. Check a running master with `ssh -O check host` when applicable.
 
-Symptom: `ssh host id` shows the old `groups=...` and `cd`/write into the group-protected dir is denied, even though `usermod` succeeded.
+Where remote inspection is authorized, compare `id` in the affected session with the result from a fresh connection using the same target and account. A one-off comparison can use `ssh -S none host id` when supported by that client.
 
-## Fix
+If only the reused session is stale, use the fresh session or coordinate a restart with the users of the shared connection. Do not remove control sockets, interrupt other sessions or change membership as a diagnostic shortcut.
 
-Tear down the master, then reconnect:
+## Observed case
 
-```bash
-ssh -O exit host            # drop the persistent master socket
-ssh host id                 # now a real new login → new group visible
-```
+In June 2026 a new SSH command reused an existing connection. A separate login picked up the updated groups.
 
-(Equivalently delete the `ControlPath` socket, or `ssh -o ControlMaster=no host`.)
+## See also
 
-## Related
-
-- [[remote-sudo-access-paths]] — getting sudo / cross-user access on a remote host.
-- Pairs with setgid shared-dir setup: `mkdir` owned by the target user, `chmod 2775`, `git init --shared=group`, add the collaborator to the owner's group, and `git config --global --add safe.directory <repo>` on the collaborator's side to clear git "dubious ownership".
-
-> verified by: the0.fun setup 2026-06-16 — `usermod -aG nick the0`; first `ssh` still lacked `1001(nick)`; `ssh -O exit the0.fun` then `ssh` showed it.
+- [[remote-sudo-access-paths]] for a separate check of the requested operation and authority.

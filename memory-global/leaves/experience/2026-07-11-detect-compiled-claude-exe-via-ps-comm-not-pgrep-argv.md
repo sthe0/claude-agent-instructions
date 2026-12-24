@@ -1,11 +1,13 @@
 ---
 name: 2026-07-11-detect-compiled-claude-exe-via-ps-comm-not-pgrep-argv
+guidance: "Check what process metadata the current platform exposes. A failed argv search alone cannot show that a compiled application has stopped."
 description: macOS hides the argv of a hardened compiled binary (the shipped @anthropic-ai/claude-code/bin/claude.exe) from NON-root processes, so argv-based detection (pgrep -f 'path', pgrep -x by argv[0]) returns nothing under a normal user while the same check as root matches. Detect the process via its comm (executable basename) with ps -axo comm= | grep -qxE 'claude(\.exe)?' — comm comes from kinfo_proc and is readable without root, so it works identically for a root daemon and a non-root status command.
 type: reference
 schema: difficulty/v1
 generality: 0
 resolution_confirmed_by_user: "user"
 created: 2026-07-11
+last_modified: 2026-12-24
 last_verified: 2026-07-11
 generalized_into: [a-probe-observes-only-the-domain-it-reads]
 ---

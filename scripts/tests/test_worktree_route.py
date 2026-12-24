@@ -76,6 +76,7 @@ class Canon:
         (scripts / "lib").mkdir(parents=True)
         (scripts / "agentctl").mkdir()
         shutil.copy(SCRIPTS_DIR / "record-experience.py", scripts)
+        shutil.copy(SCRIPTS_DIR / "memory_dates.py", scripts)
         shutil.copy(SCRIPTS_DIR / "land-branch.py", scripts)
         shutil.copy(SCRIPTS_DIR / "lib" / "worktree_route.py", scripts / "lib")
         shutil.copy(SCRIPTS_DIR / "lib" / "leaf_forms.py", scripts / "lib")

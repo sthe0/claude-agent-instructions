@@ -1,6 +1,9 @@
 ---
 name: 2026-07-04-spawn-budget-death-forensics-before-respawn
-description: A claude -p specialist that dies at --max-budget-usd returns MALFORMED/no marker and the engine routes to BLOCKED — but the work on disk (or in the transcript) is often complete or mostly complete. 5 occurrences across two tasks (planner: artifact fully complete, zero respawn; stage-1 developer: ~70% done + red contract tests; a second developer nearly at budget but finished; plus a capture-plan planner whose full TOML was on disk, and a thinker plan-REVIEW whose verdict+findings were complete in the transcript despite MALFORMED): forensic inspection (target artifact on disk, git status/diff, spawn transcript jsonl) before respawning saved a full budget each time. For a review/analysis spawn that writes no file, the deliverable lives in the transcript text — extract it, don't respawn. Partial work → continuation brief (done-work-is-correct-keep-it + exact remaining contract as red tests) respawned on a cheaper model finishes for a fraction of the original budget.
+guidance: "When a child hits its spending cap, inspect its partial output, commits and remaining work before retrying. Distinguish the tier label from the real limit."
+review_sources: [config.md, scripts/spawn-specialist.py]
+# The description records the original incident. Use guidance for current action.
+description: "A claude -p specialist that dies at --max-budget-usd returns MALFORMED/no marker and the engine routes to BLOCKED — but the work on disk (or in the transcript) is often complete or mostly complete. 5 occurrences across two tasks (planner: artifact fully complete, zero respawn; stage-1 developer: ~70% done + red contract tests; a second developer nearly at budget but finished; plus a capture-plan planner whose full TOML was on disk, and a thinker plan-REVIEW whose verdict+findings were complete in the transcript despite MALFORMED): forensic inspection (target artifact on disk, git status/diff, spawn transcript jsonl) before respawning saved a full budget each time. For a review/analysis spawn that writes no file, the deliverable lives in the transcript text — extract it, don't respawn. Partial work → continuation brief (done-work-is-correct-keep-it + exact remaining contract as red tests) respawned on a cheaper model finishes for a fraction of the original budget."
 type: reference
 schema: difficulty/v1
 generality: 0
@@ -8,11 +11,18 @@ resolution_confirmed_by_user: "user"
 refs: [memory-global/leaves/experience/2026-07-02-dead-spawn-scope-file-blocks-next-writer.md, memory-global/leaves/experience/2026-06-24-developer-marker-not-on-line-1-false-block.md]
 plan_file: /home/the0/.claude-agent/plans/fix-scope-hook-lineage-and-replan-gaps-v1.toml
 created: 2026-07-04
+last_modified: 2026-12-24
 last_verified: 2026-08-11
 generalized_into: [a-two-valued-judge-absorbs-could-not-look]
 ---
 
-# Spawn budget death: forensics on artifacts before any respawn; finish via continuation brief
+# Budget exhaustion
+
+## Current guidance
+
+A tier describes expected size. Check the actual process cap and observed exit before attributing a missing response to budget exhaustion. Reuse any verified output. Historical tier amounts describe earlier runs.
+
+The dated cases below record earlier behavior and recovery attempts.
 
 ## Difficulty
 Desired: a budget-dead spawn's completed/partial work is recognized and reused. Actual: MALFORMED/no-marker + BLOCKED node reads as 'stage failed', inviting a from-scratch respawn that redoes done work and doubles cost — or worse, a 'fix' of code that was already correct. The same marker-less return is also produced by a judge-call **abort** ('Connection closed mid-response'), which raises the sharper question of whether the judge **ledger** can hold a false verdict for a call that never completed — worked as its own context below (2026-08-10).
@@ -55,6 +65,8 @@ Desired: a budget-dead spawn's completed/partial work is recognized and reused. 
 - **The claim this block must not reproduce.** Stage 3's investigation initially framed "zero `malformed` rows in the ledger" as evidence "no aborts occurred inside the judge" — that claim is refuted and must not recur: zero `malformed` only negates aborts that happen BEFORE the first meaningful token reaches `_classify`'s parser (the `not lines` branch, advisor.py:395-396); it says nothing about an abort after that point (path 2 above) and nothing about a call `_classify` never sees at all (path 1 above).
 
 ## Common core & variations
+
+> Historical analysis. Use the current guidance above for new work.
 **Common:** A marker-less spawn return (MALFORMED→BLOCKED) does NOT mean the work failed; the deliverable is often complete on disk. Forensically verify (git status/diff + the stage verify_command) BEFORE re-spawning.
 
 **Variations:** New sub-cause: not budget-death and not marker-not-on-line-1, but a genuine mid-response API transport disconnect AFTER all edits flushed. Same recovery: verified the 3 edits on disk + regression proof, unblocked, recorded passed WITHOUT re-dispatch (a re-spawn would redo correct edits and risk divergence).
