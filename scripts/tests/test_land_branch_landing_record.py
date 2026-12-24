@@ -405,3 +405,29 @@ def test_a_start_in_the_form_with_the_supervisor_that_names_no_branch_removes_th
     assert len(_calls(world)) == 1
     assert branch not in _remote_branches(world)
     assert branch in _git("branch", "--list", cwd=world.clone).stdout
+
+
+def test_each_attempt_of_a_start_that_names_no_branch_lands_the_branch_checked_out_at_the_start(world):
+    """The checkout of the repository can change while the supervisor waits between two
+    attempts: the second attempt lands the branch the first one was landing, not the one checked
+    out then. The hook that runs before the first landing push moves the trunk and switches the
+    checkout: the push is refused, and the attempt ends with nothing pushed."""
+    other = world.root / "other"
+    _git("clone", "--quiet", str(world.origin), str(other), cwd=world.root)
+    (other / "later.txt").write_text("later\n")
+    _git("add", "later.txt", cwd=other)
+    _git("commit", "--quiet", "-m", "the trunk moves", cwd=other)
+    _git("branch", "later", cwd=other)
+    _hook_at_the_push(world, f"git -C {shlex.quote(str(other))} push -q origin later:main",
+                      f"git -C {shlex.quote(str(world.clone))} checkout -q -b aside")
+
+    result, branch = launch(world, with_branch_argument=False)
+
+    assert result.returncode == 0, result.stderr
+    _, lines = _record_of(result)
+    ends = _of_kind(lines, "attempt_end")
+    assert [end["exit_code"] for end in ends] == [2, 0]
+    pushed = [line for end in ends for line in end["lines"] if line.startswith("[land-branch] pushed ")]
+    commit = _of_kind(lines, "pushed")[0]["commit"]
+    assert pushed == [f"[land-branch] pushed {branch} -> origin/main ({commit})"]
+    assert lines[-1]["exit_code"] == 0

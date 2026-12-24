@@ -155,9 +155,12 @@ to opt out (e.g. a release branch cut from the landed tip must outlive it).
       reminder probe (hook-resolution-reminder.py), which will nudge its
       deletion at the next gate.
 
-      --supervise runs the whole landing detached from this process tree. A
-      landing behind a saturated machine-wide test-slot queue needs hours of
-      patience, and a foreground or harness-tracked process does not have them:
+      --supervise runs the whole landing detached from this process tree, and
+      every attempt of it lands the branch that was given or that was checked
+      out when the process started, whatever is checked out when an attempt
+      begins. A landing behind a saturated machine-wide test-slot queue needs
+      hours of patience, and a foreground or harness-tracked process does not
+      have them:
       session compaction, session end and any harness background-task runtime
       cap all cut it short mid-queue. With --supervise the process double-forks
       into its own session, and the detached supervisor retries the landing
@@ -967,11 +970,17 @@ def _supervise_paths(args) -> tuple[Path, Path, str]:
     return Path(f"/tmp/land-{slug}.state"), Path(f"/tmp/land-{slug}.log"), branch
 
 
-def _landing_argv(args) -> list[str]:
-    """Child argv for the landing itself — everything except the supervise flags."""
+def _landing_argv(args, branch=None) -> list[str]:
+    """Child argv for the landing itself — everything except the supervise flags. `branch` is
+    the branch the launcher resolved when none was given: named in the argv, it makes every
+    attempt of the start land the branch whose record is handed to the engine and that is
+    removed after the handover. Left out, each attempt reads the checkout again, and a branch
+    checked out while the supervisor waits is landed by a later attempt."""
     argv = ["-C", args.repo_dir, "--trunk", args.trunk, "--remote", args.remote]
     if args.branch is not None:
         argv += ["--branch", args.branch]
+    elif branch is not None:
+        argv += ["--branch", branch]
     if args.remote_only:
         argv.append("--remote-only")
     if args.keep_branch:
@@ -1069,7 +1078,6 @@ def _run_supervised(argv, state_path, log_path, attempts, retry_sleep_s, *,
 def _supervise_main(args) -> int:
     """Double-fork into a detached supervisor; the foreground returns at once."""
     state_path, log_path, branch = _supervise_paths(args)
-    argv = _landing_argv(args)
     attempts = max(1, args.supervise_attempts)
     retry_sleep_s = max(0, args.supervise_retry_sleep)
     log_path.touch()
@@ -1078,6 +1086,7 @@ def _supervise_main(args) -> int:
     landed = args.branch or _resolve_branch(args.repo_dir, None)[0]
     branch_to_remove = (None if args.keep_branch or landed is None
                         else (args.repo_dir, args.remote, landed))
+    argv = _landing_argv(args, landed)
 
     record = landing_record.Record(landing_record.new_path(branch))
     record.append("start", time=landing_record.now(), options=vars(args))
