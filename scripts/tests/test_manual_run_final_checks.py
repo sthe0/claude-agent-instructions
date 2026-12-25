@@ -41,7 +41,7 @@ SENTENCES = (
     "the plan installed on a session at another node, given with the flag",
     "a plan file given without the flag on a closed session",
     "a plan file the loader refuses, given without the flag",
-    "The exit code is `0` when no check failed",
+    "The exit code is `0` when every check passed or was not run",
     "`1` when a check failed, was refused or could not end",
     "`2` when the command was refused",
     "A refused or failed check does not stop the run",
