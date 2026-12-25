@@ -21,6 +21,7 @@ Check the current [Core instructions](../../../CLAUDE.md) first. Use the linked 
 - [Handling escalations](../handling-escalations.md) — Route specialist replies by their parsed marker and engine directive. Check permissions, unclear intent, technical failure and delivered evidence separately.
 - [Landing discipline](../landing-discipline.md) — For approved integration, land the branch before final verification. Verify before the resolution AskUserQuestion. Respect local commit and PR limits.
 - [Capability before offload](../capability-before-offload.md) — Use supported tools and existing rights to finish the task. Escalate only the unresolved decision, missing capability or authority.
+- [Access is not a delivery gate](../access-is-not-a-delivery-gate.md) — Name whose access a step needs before making your own access a condition of handing over a result the recipient reads themselves.
 - [Doubt your own snapshot](../doubt-own-snapshot.md) — When evidence conflicts with a requirement, check that the source is current, complete and relevant before questioning the requirement.
 - [Hedge phrase is not a question](../hedge-phrase-not-a-question.md) — If the user needs to decide, pose the specific question through an available channel. A vague invitation can read as closure.
 <!-- Language exception: морфология/организованность/функция are the settled SMD source-ontology terms this leaf types; preserved verbatim for traceability. -->
