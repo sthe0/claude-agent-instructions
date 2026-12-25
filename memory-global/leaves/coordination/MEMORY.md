@@ -7,6 +7,7 @@ Check the current [Core instructions](../../../CLAUDE.md) first. Use the linked 
 - [Reasoning and task solving](../reasoning-and-task-solving.md) — Check the goal, task class and authorization before acting. When blocked, compare the expected and actual outcomes and investigate the difference.
 - [Workflow debug investigation](../workflow-debug-investigation.md) — ordered checklist for orchestrated pipeline failures: reference baseline, topology/causality, code delta, then infra logs; hypothesis portfolio.
 - [Partition markers (M1–M4)](../partition-markers.md) — Use the partition markers after planning to identify independently deliverable changes. Keep delivery boundaries distinct from individual work steps.
+- [Switching on a recurring job](../switching-on-a-recurring-job-is-a-resource-commitment.md) — Price one run against the remaining shared pool before unpausing a schedule. A change that bounds that spend belongs to the delivery it bounds.
 - [Acting without asking](../acting-without-asking.md) — Check the actual operation, resource and authority. Reuse approval within scope. Repeated dialogs do not grant wider permissions.
 - [MCP-first dispatch](../skill-first-dispatch.md) — For known operations check the capable MCP tool, then the matching skill, then a direct CLI. Honor the requested scope for each action.
 - [Delegatable work patterns](../delegatable-work-patterns.md) — Decide whether to delegate exploration or monitoring. Check permission, context cost, search scope and evidence for negative findings.
