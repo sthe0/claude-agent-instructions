@@ -223,6 +223,19 @@ class _GitTreeProbe(check_cache.TreeProbe):
         return [p for p in (found.stdout or "").split("\0") if p]
 
 
+def shell_check_spec(check_id: str, fc, cwd: str | None,
+                     tree_id: str | None, tree_sha: str | None,
+                     stage_commands: set, data_rules) -> check_cache.CheckSpec:
+    """The identity of a final check with a command: what makes two such checks equal
+    and what the final verification keys its cached green on."""
+    return check_cache.CheckSpec(
+        check_id, fc.command, fc.expected_exit, cwd or str(REPO_ROOT), tree_id,
+        cacheable=fc.cacheable or fc.command in stage_commands,
+        reads=fc.verify_reads, tree_sha=tree_sha,
+        verified_data=data_rules,
+    )
+
+
 def _resolve_final_or_refuse(state: SessionState, criterion: Criterion) -> tuple[str | None, str | None]:
     """verify-final's counterpart to _resolve_or_refuse: resolves the
     criterion's FINAL venue (SessionState.resolve_final_check_venue —
@@ -562,12 +575,8 @@ def _evaluate_final_checks_in(
         tree_id, tree_sha = tree_of(cwd)
         entries.append(_FinalEntry(
             check_id, cwd or str(REPO_ROOT), f"final_check '{fc.label or fc.command}'", cwd=cwd,
-            spec=check_cache.CheckSpec(
-                check_id, fc.command, fc.expected_exit, cwd or str(REPO_ROOT), tree_id,
-                cacheable=fc.cacheable or fc.command in stage_commands,
-                reads=fc.verify_reads, tree_sha=tree_sha,
-                verified_data=data_rules,
-            ),
+            spec=shell_check_spec(
+                check_id, fc, cwd, tree_id, tree_sha, stage_commands, data_rules),
         ))
 
     def probe_for(spec: check_cache.CheckSpec) -> check_cache.TreeProbe | None:

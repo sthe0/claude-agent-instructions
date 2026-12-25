@@ -91,3 +91,9 @@ name = "landing-record-check"
 module = "scripts/tests/test_final_check_landing_record_mutants.py"
 tests = ["scripts/tests/test_final_check_landing_record_mutants.py::test_mutant",
          "scripts/tests/test_final_check_landing_record_mutants.py::test_the_control_is_green_on_the_untouched_copy"]
+
+[[catalogue]]
+name = "final-checks-run"
+module = "scripts/tests/test_run_final_checks_mutants.py"
+tests = ["scripts/tests/test_run_final_checks_mutants.py::test_mutant",
+         "scripts/tests/test_run_final_checks_mutants.py::test_the_named_tests_pass_on_the_untouched_copy"]

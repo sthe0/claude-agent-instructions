@@ -215,6 +215,7 @@ from .cli_difficulty import (
 # Re-exported: read as agentctl.cli.<name> by 1 test file.
 from .cli_difficulty import _session_plan_paths
 from .cli_final import cmd_verify_final, cmd_resolve, cmd_reject
+from .cli_run_checks import cmd_run_final_checks, register as register_run_checks
 # Re-exported: read as agentctl.cli.<name> by 3 test files.
 from .cli_final import (
     _backstop_crossings,
@@ -330,6 +331,7 @@ COMMANDS = {
     "difficulty-open": cmd_difficulty_open,
     "difficulty-close": cmd_difficulty_close,
     "verify-final": cmd_verify_final,
+    "run-final-checks": cmd_run_final_checks,
     "resolve": cmd_resolve,
     "reject": cmd_reject,
     "replan": cmd_replan,
@@ -383,6 +385,7 @@ def build_parser(allow_abbrev: bool = True) -> argparse.ArgumentParser:
     pr_round.register(sub, add)
     cli_difficulty.register(sub, add)
     cli_final.register(sub, add)
+    register_run_checks(sub, add)
     cli_replan.register(sub, add)
     cli_control.register(sub, add)
     cli_mandate.register(sub, add)
@@ -493,6 +496,9 @@ def main(argv: list[str] | None = None, *, allow_abbrev: bool = True) -> int:
             file=sys.stderr,
         )
     print(json.dumps(directive.to_dict(), ensure_ascii=False, indent=2))
+    if (args.command == "run-final-checks" and isinstance(directive.data, dict)
+            and directive.data.get("exit_code") == 2):
+        return 2
     return 0 if directive.ok else 1
 
 

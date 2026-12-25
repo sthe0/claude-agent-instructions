@@ -61,6 +61,7 @@ from agentctl.state import (
     WeightClass,
 )
 from lib import config_root, landing_gate, suite_gate
+import test_final_check_landing_record as recorded
 
 GIT_ENV = {
     "GIT_AUTHOR_NAME": "Test",
@@ -714,36 +715,31 @@ def test_manual_holds_the_section():
     assert "carries its verdict" in (SCRIPTS / "agentctl" / "README.md").read_text(encoding="utf-8")
 
 
-def test_the_recipe_of_the_manual_for_the_pre_approval_run_runs_as_printed(tmp_path, monkeypatch):
-    """The manual gives the author of a plan a recipe and the engine no gate, so
-    nothing but this test keeps the recipe true to the code. It runs the recipe as
-    the manual prints it, with its directory and its two placeholders filled: on
-    a session whose stage holds a recorded landing and a suite record it prints
-    the verdict, on one that holds no landing it prints the refusal."""
-    [recipe] = re.findall(r"```bash\n(.*?)\n```", _manual_section(), flags=re.S)
+def test_the_command_of_the_manual_for_the_pre_approval_run_runs_as_printed(
+        tmp_path, monkeypatch):
+    """The manual gives the author of a plan a command and the engine no gate, so
+    nothing but this test keeps the command true to the code. It runs the command of
+    the kind as the manual prints it, with its engine and its two placeholders filled:
+    on a session whose stage holds a recorded landing and a suite record it names the
+    check as passed, on one that holds no landing it names the check as refused."""
+    import test_manual_run_final_checks as manual
     plan = tmp_path / "plan.toml"
     plan.write_text(PLAN_OF_THE_KIND, encoding="utf-8")
-    monkeypatch.setenv("CLAUDE_CONFIG_DIR", str(tmp_path / "home"))
-    monkeypatch.delenv("CLAUDE_AGENT_HOME", raising=False)
     work, base, head = _landed_repo(tmp_path)
     _write_suite_record(work, head, base)
-    store = FileStateStore(config_root.agentctl_state_dir())
+    store = recorded._store(tmp_path)
     store.save(_verifying("recipe-landed", [_landed_shell_stage(head, base)], repo_root=str(work),
                           final_check=[_parsed_suite_record_check()]))
     store.save(_verifying("recipe-unlanded", [_shell_stage(1, status=StageStatus.PASSED.value)],
                           repo_root=str(work), final_check=[_parsed_suite_record_check()]))
 
-    def printed(session_id: str) -> str:
-        filled = (recipe.replace("~/claude-agent-instructions/scripts", str(SCRIPTS))
-                  .replace("<plan.toml>", str(plan)).replace("<session id>", session_id))
-        done = subprocess.run(["bash", "-c", filled], capture_output=True, text=True, timeout=120,
-                              env=dict(os.environ, PYTHONDONTWRITEBYTECODE="1"))
-        assert done.returncode == 0, done.stderr[-800:]
-        return done.stdout.strip()
+    def lines(session_id: str) -> "list[str]":
+        done = manual._printed(manual.WITH_A_PLAN, session_id, tmp_path, plan)
+        return [line for line in done.lines.splitlines() if line.startswith("final_check:")]
 
-    assert printed("recipe-landed") == "('PASS', None)"
-    refusal = printed("recipe-unlanded")
-    assert refusal.startswith("(None,") and "no recorded landing" in refusal
+    assert lines("recipe-landed") == ["final_check:1 'stage 1' PASSED: PASS"]
+    [refusal] = lines("recipe-unlanded")
+    assert refusal.startswith("final_check:1 'stage 1' REFUSED: ") and "no recorded landing" in refusal
 
 
 # --- a plan of the kinds shell and landed verifies as before ------------------

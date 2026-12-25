@@ -1,4 +1,4 @@
-version = 9
+version = 10
 
 [[members]]
 name = "cli:accept"
@@ -1594,3 +1594,11 @@ kind = "elementary"
 part_of = []
 place = "execution"
 source_keys = ["cli:close-child"]
+
+[[members]]
+name = "cli:run-final-checks"
+since = 10
+kind = "elementary"
+part_of = []
+place = "verification"
+source_keys = ["cli:run-final-checks"]

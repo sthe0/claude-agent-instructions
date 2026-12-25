@@ -314,6 +314,20 @@ def test_check_events_carry_plan_digest_and_code_ref():
     assert checks[0]["fields"]["venue"] == "delivery" and checks[1]["fields"]["duration_s"] == 3.5
 
 
+def test_the_run_of_the_final_checks_before_their_record_is_one_event_of_the_command(root):
+    state = SessionState(session_id="s-final-checks", task_id="task-a")
+    state.log("final_checks_run", form="installed", plan_digest="digest-1", started_at=1.0, exit_code=1,
+              checks=[{"check": "final_check:1", "label": "red", "outcome": "failed",
+                       "reason": "exit code is 1, not 0"}])
+
+    memory = _MemoryStore(state)
+    ctx = recorder.begin("run-final-checks", "s-final-checks", memory)
+    recorder.finish(ctx, SimpleNamespace(), memory, Directive(False, "EXECUTING", "inspect"))
+
+    store.replay("s-final-checks")
+    assert [e["source_key"] for e in events("s-final-checks")] == ["cli:run-final-checks"] * 2
+
+
 def test_fulltext_query_over_plan_text_returns_the_task_plan(root, tmp_path, monkeypatch):
     from agentctl.store import FileStateStore
     start(root, "s1", "task-a")
