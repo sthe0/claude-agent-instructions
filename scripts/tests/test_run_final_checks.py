@@ -4,6 +4,7 @@ from __future__ import annotations
 import json
 import os
 import re
+import shutil
 import sys
 from argparse import Namespace
 from dataclasses import replace
@@ -16,7 +17,9 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
 import netns_process  # noqa: E402
-from agentctl import toml_emit  # noqa: E402
+from agentctl import check_cache, cli, toml_emit  # noqa: E402
+from agentctl.check_cache import check_key  # noqa: E402
+from agentctl.cli_common import _VenueSnapshot, _venue_tree_identity  # noqa: E402
 from agentctl.state import Node  # noqa: E402
 import test_final_check_landing_record as recorded  # noqa: E402
 import test_landed_check_verify as landed_tests  # noqa: E402
@@ -370,3 +373,100 @@ def test_a_file_the_loader_refuses_is_refused_on_an_open_session(repo, tmp_path)
 
     assert "refused by the loader" in run.directive["detail"], run.directive
     assert not _events(tmp_path)
+
+
+# --- what a run leaves behind ---------------------------------------------------
+
+
+def _green_for_each(places, checks):
+    """A green result in the cache for each check with a command, keyed as the final
+    verification keys it: by the place, the tree, the command and the exit code."""
+    greens = {}
+    for fc in checks:
+        place = places[fc.venue]
+        snapshot = _VenueSnapshot()
+        try:
+            tree = _venue_tree_identity(place, None, snapshot)
+        finally:
+            snapshot.close()
+        greens[check_key(place, tree, fc.command, fc.expected_exit)] = {"at": 1.0, "label": fc.label}
+    return greens
+
+
+def test_a_command_leaves_one_mark_for_two_equal_checks_and_two_for_checks_differing_in_one_part(
+        repo, tmp_path):
+    """How many times a command runs is read from a file it appends a line to at each of its
+    runs: one line for two checks equal in the place, the tree, the command, the exit code
+    and the declared reads, and two for two checks that differ in one of them. A green in
+    the cache stops no run, the cache is the same after the run, and the command of
+    verification of a stage leaves no mark of its own."""
+    other = tmp_path / "other"
+    shutil.copytree(repo.clone, other)
+    places = {"delivery": str(other), "repo_root": str(repo.clone)}
+    stage_mark = tmp_path / "mark-of-stage"
+    pairs = [
+        ("nothing", {}, 1),
+        ("the place", {"venue": "repo_root"}, 2),
+        ("the command", {}, 2),
+        ("the exit code", {"expected_exit": 3}, 2),
+        ("the declared reads", {"verify_reads": ["seed.txt"]}, 2),
+    ]
+    tables, expected = [], []
+    for number, (part, change, runs) in enumerate(pairs, 1):
+        mark = tmp_path / f"mark-{number}"
+        first = {"label": f"{number}a {part}", "command": f"echo run >> '{mark}'", "cacheable": True}
+        second = first | change
+        if part == "the command":
+            second["command"] += "; :"
+        tables += [first, second | {"label": f"{number}b {part}"}]
+        expected.append((f"mark-{number}", runs))
+    checks = _checks(*tables)
+    state = _session(repo, checks, digest="a" * 64, cache=_green_for_each(places, checks))
+    state.delivery_worktree = str(other)
+    state.stages[0] = replace(state.stages[0], criterion=replace(
+        state.stages[0].criterion, verify_command=f"echo stage >> '{stage_mark}'"))
+    recorded._store(tmp_path).save(state)
+
+    run = _run(tmp_path, "--session", SID, "--installed")
+
+    assert run.code == 1, run.stderr
+    marks = [(mark.name, len(mark.read_text(encoding="utf-8").splitlines()))
+             for mark in sorted(tmp_path.glob("mark-[0-9]"))]
+    assert marks == expected, marks
+    assert "final_check:8 '4b the exit code' FAILED: exit code is 0, not 3" in run.lines, run.lines
+    assert not stage_mark.exists(), f"the command of verification of a stage left {stage_mark}"
+    assert recorded._store(tmp_path).load(SID).check_cache == state.check_cache
+
+
+def test_after_a_run_the_final_verification_decides_each_check_as_it_would_have_without_the_run(
+        repo, tmp_path):
+    """Two sessions hold the same installed checks and a green in the cache for each of them;
+    the command runs on one of them only. The final verification then decides the checks of
+    both the same way, and the cache of the session of the run is the one it had."""
+    checks = _checks({"label": "green", "command": "exit 0", "cacheable": True},
+                     {"label": "red", "command": "false", "cacheable": True})
+    state = _session(repo, checks, digest="a" * 64,
+                     cache=_green_for_each({"delivery": str(repo.clone)}, checks))
+    homes = {"ran": tmp_path, "not ran": tmp_path / "not-ran"}
+    homes["not ran"].mkdir()
+    for home in homes.values():
+        recorded._engine_env(home)
+        recorded._store(home).save(state)
+
+    run = _run(homes["ran"], "--session", SID, "--installed")
+
+    assert run.lines[:2] == ["final_check:1 'green' PASSED",
+                             "final_check:2 'red' FAILED: exit code is 1, not 0"], run.stderr
+    assert recorded._store(homes["ran"]).load(SID).check_cache == state.check_cache
+    decided = {}
+    for name, home in homes.items():
+        store = recorded._store(home)
+        store.save(replace(store.load(SID), node=Node.VERIFYING.value))
+        cli.cmd_verify_final(Namespace(session=SID), store=store)
+        decided[name] = [(entry["check"], entry["decision"], entry["reason"])
+                         for entry in store.load(SID).history
+                         if entry.get("event") == "verify_final_check"
+                         and entry["check"].startswith("final_check:")]
+    from_cache = [("final_check:1", check_cache.HIT, "session_cache"),
+                  ("final_check:2", check_cache.HIT, "session_cache")]
+    assert decided == {"ran": from_cache, "not ran": from_cache}, decided

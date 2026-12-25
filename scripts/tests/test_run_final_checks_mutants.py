@@ -1,7 +1,9 @@
 """One mutant per refusal of `run-final-checks`, one for each line of its run that the
 tests pin (the event it appends, its exit codes on the last line and on a refusal, its
-run after a refused check and its count of equal checks), and one for each sentence of
-the manual. A scratch copy of the delivered `scripts/` directory with that piece
+run after a refused check, its count of equal checks read from the calls of a stand-in
+and from the marks a command leaves, the cache it leaves as it was and the commands of
+verification of stages it does not run), and one for each sentence of the manual.
+A scratch copy of the delivered `scripts/` directory with that piece
 rewritten makes the named test of the command red, while on an untouched copy every
 named test passes.
 
@@ -37,6 +39,10 @@ OUTPUT: "list[str]" = []
 EVENT_TEST = "test_the_installed_checks_pass_each_on_its_own_line_and_the_run_is_kept_in_the_history"
 FAILED_TEST = "test_a_failed_check_gives_the_exit_code_1_and_the_run_goes_on"
 EQUAL_TEST = "test_equal_checks_run_once_and_checks_that_differ_run_each"
+MARK_TEST = ("test_a_command_leaves_one_mark_for_two_equal_checks_and_two_for_checks_"
+             "differing_in_one_part")
+AFTER_RUN_TEST = ("test_after_a_run_the_final_verification_decides_each_check_as_it_would_have_"
+                  "without_the_run")
 GOES_ON_TEST = "test_a_refused_check_does_not_stop_the_run_and_the_next_check_runs"
 DIGEST_TEST = "test_a_file_with_another_digest_than_the_plan_the_session_accepted_is_refused"
 NODE_TEST = "test_the_plan_installed_on_a_session_at_another_node_is_refused_with_the_flag"
@@ -88,6 +94,19 @@ MUTANTS = {
     "equal-checks-run-again": ((SOURCE, "_run_with_command",
                                "        if decision.decision == check_cache.DEDUP:\n"),
                               "        if False:\n", COMMAND_FILE, EQUAL_TEST, "('false', 1)"),
+    "equal-checks-marked-twice": ((SOURCE, "_run_with_command",
+                                  "        if decision.decision == check_cache.DEDUP:\n"),
+                                 "        if False:\n", COMMAND_FILE, MARK_TEST, "('mark-1', 2)"),
+    "stage-command-run": ((SOURCE, "_run_with_command",
+                          "    decisions = {d.spec.id: d for d in check_cache.decide(list(specs.values()), {})}\n"),
+                         "    for command in sorted(stage_commands):\n"
+                         "        _run_check(command, 0, runner, cwd=next(iter(specs.values())).venue)\n"
+                         "    decisions = {d.spec.id: d for d in check_cache.decide(list(specs.values()), {})}\n",
+                         COMMAND_FILE, MARK_TEST, "the command of verification of a stage left"),
+    "cache-shortened-by-a-run": ((SOURCE, "cmd_run_final_checks", "    store.save(state)\n"),
+                                "    state.check_cache.pop(next(iter(state.check_cache)), None)\n"
+                                "    store.save(state)\n",
+                                COMMAND_FILE, AFTER_RUN_TEST, "Right contains 1 more item"),
 }
 for _place, _sentence in enumerate(manual.SENTENCES):
     MUTANTS[f"manual-sentence-{_place}"] = (
