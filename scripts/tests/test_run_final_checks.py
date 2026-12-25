@@ -19,6 +19,7 @@ import netns_process  # noqa: E402
 from agentctl import toml_emit  # noqa: E402
 from agentctl.state import Node  # noqa: E402
 import test_final_check_landing_record as recorded  # noqa: E402
+import test_landed_check_verify as landed_tests  # noqa: E402
 from test_land_branch_landing_record import _git  # noqa: E402
 
 SID = "final-checks"
@@ -50,8 +51,10 @@ def _checks(*tables):
     final_checks = []
     for table in tables:
         check = {"command": "true", "expected_exit": 0, "venue": "delivery"} | table
-        if "landing_record" in table:
+        if "landing_record" in table or table.get("kind") == "landed":
             del check["command"], check["expected_exit"]
+            if table.get("kind") == "landed":
+                del check["venue"]
         final_checks.append(check)
     doc = recorded.parse_plan(recorded._plan({"kind": "shell"}, stages=1) | {
         "final_check": final_checks,
@@ -235,6 +238,46 @@ def test_a_refused_check_does_not_stop_the_run_and_the_next_check_runs(repo, tmp
     assert [check["outcome"] for check in _events(tmp_path)[0]["checks"]] == ["refused", "passed"]
 
 
+def _session_with_a_landed_check(tmp_path, label, deliver=None):
+    """A session whose installed checks are a check of the landed kind about stage 1 and a
+    check with a command, in a clone with a remote; its stage 1 delivered the commit that
+    `deliver` makes, or the head of the clone."""
+    (tmp_path / "landed").mkdir()
+    work = landed_tests.make_repo_with_remote(tmp_path / "landed")
+    checks = _checks({"kind": "landed", "label": label,
+                      "landed": {"target": "main", "remote": "origin", "delivered_stage": 1}},
+                     {"label": "green"})
+    state = _session(SimpleNamespace(clone=work), checks, digest="a" * 64)
+    head = deliver(work) if deliver else landed_tests.rev_parse(work)
+    state.stages[0] = replace(state.stages[0], outcome=replace(
+        state.stages[0].outcome, delivered_head=head))
+    recorded._store(tmp_path).save(state)
+    return work
+
+
+def test_a_check_of_the_landed_kind_passes_with_the_flag_on_a_commit_the_target_holds(tmp_path):
+    """A check without a command of the third kind runs with the flag through the function
+    of the engine, and passes on a commit that main and origin/main hold."""
+    _session_with_a_landed_check(tmp_path, "on main")
+
+    run = _run(tmp_path, "--session", SID, "--installed")
+
+    assert run.code == 0, run.stderr
+    assert run.lines[:2] == ["final_check:1 'on main' PASSED", "final_check:2 'green' PASSED"]
+
+
+def test_a_check_of_the_landed_kind_fails_with_the_flag_on_a_commit_the_target_does_not_hold(tmp_path):
+    """The same check fails on a commit that main holds and origin/main does not, and the
+    run goes on to the check with a command."""
+    _session_with_a_landed_check(
+        tmp_path, "on origin", lambda work: landed_tests.commit(work, "not pushed"))
+
+    run = _run(tmp_path, "--session", SID, "--installed")
+
+    assert run.code == 1, run.stderr
+    assert run.lines[:2] == ["final_check:1 'on origin' FAILED: exit code is 1", "final_check:2 'green' PASSED"]
+
+
 def test_the_run_reads_no_cached_green_and_writes_none(repo, tmp_path):
     checks = _checks({"label": "green"})
     green = {"key-of-a-green": {"at": "2026-12-25T00:00:00", "label": "green"}}
@@ -263,6 +306,25 @@ def test_without_the_flag_the_checks_read_from_the_file_run_and_no_check_with_a_
         "final_check:2 'red' NOT RUN: a check with a command runs only with --installed"]
     assert f"run-final-checks: form=file plan={recorded._digest(plan)} " in run.lines[-1], run.lines[-1]
     assert " exit=0 not_run=2" in run.lines[-1], run.lines[-1]
+
+
+def test_without_the_flag_a_check_of_the_landed_kind_is_read_and_names_why_it_refused(repo, tmp_path):
+    """A check without a command of the landed kind is read without the flag too: on a session
+    whose stage froze no commit, the line of the check holds the refusal of the engine."""
+    recorded._store(tmp_path).save(_session(repo, [], node=Node.PLAN_READY.value))
+    plan = tmp_path / "plan.toml"
+    plan.write_text(toml_emit.dumps(recorded._plan({
+        "kind": "landed", "label": "on main",
+        "landed": {"target": "main", "remote": "origin", "delivered_stage": 1}})), encoding="utf-8")
+
+    run = _run(tmp_path, "--session", SID, "--plan", str(plan))
+
+    assert run.code == 1, run.stderr
+    assert len(run.lines) == 2, run.lines
+    assert run.lines[0].startswith(
+        "final_check:1 'on main' REFUSED: stage 1 has not yet frozen a delivered commit"), run.lines[0]
+    assert f"form=file plan={recorded._digest(plan)} " in run.lines[1], run.lines[1]
+    assert " not_run=0" in run.lines[1], run.lines[1]
 
 
 def test_a_session_without_a_record_is_refused(tmp_path):

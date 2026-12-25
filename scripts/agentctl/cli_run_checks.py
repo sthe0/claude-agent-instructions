@@ -8,7 +8,7 @@ import time
 from . import check_cache
 from .cli_common import (
     REPO_ROOT,
-    _landing_record_check_result, _resolve_or_refuse, _run_check,
+    _landed_check_result, _landing_record_check_result, _resolve_or_refuse, _run_check,
     _suite_record_check_result, _venue_tree_identity,
 )
 from .cli_final import _VenueSnapshot, shell_check_spec
@@ -19,7 +19,7 @@ from .state import CheckKind, Node, SessionState, is_skipped
 from .store import StateStore
 
 INSTALLED_NODES = (Node.APPROVED.value, Node.EXECUTING.value)
-KINDS_READ = (CheckKind.SUITE_RECORD.value, CheckKind.LANDING_RECORD.value)
+KINDS_READ = (CheckKind.LANDED.value, CheckKind.SUITE_RECORD.value, CheckKind.LANDING_RECORD.value)
 PASSED, FAILED, REFUSED, RAISED, NOT_RUN = "passed", "failed", "refused", "raised", "not run"
 
 
@@ -166,9 +166,6 @@ def cmd_run_final_checks(args, *, store: StateStore, runner: Runner | None = Non
         shell = [(n, fc) for n, fc in numbered if fc.kind == CheckKind.SHELL.value]
         outcomes.update(_run_with_command(
             state, shell, runner, check_cache.verified_data_rules(state.history)))
-        for number, fc in numbered:
-            if fc.kind == CheckKind.LANDED.value:
-                outcomes[f"final_check:{number}"] = _read(state, fc, runner)
     for number, fc in numbered:
         if fc.kind in KINDS_READ:
             outcomes[f"final_check:{number}"] = _read(state, fc, runner)
