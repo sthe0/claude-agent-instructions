@@ -81,17 +81,23 @@ def deliver_now(pressure_log: Path):
     return _deliver
 
 
-def _window(pressure_log: Path, now: float) -> "list[tuple[float, float, float]] | None":
-    """Rows of the last 24 h as (time, lowest free share of the row, its threshold); None when
-    the log cannot be read."""
+def _window(
+    pressure_log: Path, now: float, threshold_bytes: "int | None" = None,
+) -> "list[tuple[float, float, float]] | None":
+    """Last day's readings under the same policy. Untagged historical rows are percentages."""
     try:
         lines = Path(pressure_log).read_text(encoding="utf-8").splitlines()
     except OSError:
         return None
+    unit = "bytes" if threshold_bytes is not None else "percent"
     rows = []
     for line in lines:
         try:
             row = json.loads(line)
+            if row.get("threshold_unit", "percent") != unit:
+                continue
+            if threshold_bytes is not None and row["threshold"] != threshold_bytes:
+                continue
             ts = _epoch(row["ts"])
             free = min(row["free"].values())
             threshold = float(row["threshold"])
@@ -281,7 +287,13 @@ def _compose(now: float, free: float, threshold: float, start: float,
     replaces the first line when the caller names the reason of the message itself."""
     hours = max(now - start, 0.0) / HOUR
     if first is None:
-        first = (f"free space: {free:.1f}% free, below the {threshold:.1f}% threshold since "
+        if "threshold_bytes" in state:
+            level, limit = _human(free), _human(threshold)
+            if level == limit and free < threshold:
+                level = f"{free:,} B"
+        else:
+            level, limit = f"{free:.1f}%", f"{threshold:.1f}%"
+        first = (f"free space: {level} free, below the {limit} threshold since "
                  f"{_iso(start)} UTC ({hours:.0f} h)")
     parts = [first, _cleanup_part(removal_log, now)]
     report = _newest_report(report_dir)
@@ -322,35 +334,45 @@ def _compose(now: float, free: float, threshold: float, start: float,
     return "\n\n".join(parts)
 
 
-def check(now: float, free: float, threshold: float, *, state_path: Path,
+def check(now: float, free: "float | int", threshold: "float | int", *, state_path: Path,
           pressure_log: Path, removal_log: Path, report_dir: Path, deliver,
-          opt_in_path: "Path | None" = None, launch_report=None) -> bool:
+          opt_in_path: "Path | None" = None, launch_report=None, free_percent: "float | None" = None) -> bool:
     """One observation of the watch: record the recovery, date the shortage, send at most one
     message a day, and a message at once on a sharp fall or a critical remainder. Returns
     whether a delivery counted as sent (the file fallback never does).
 
+    When ``free_percent`` is provided, ``free`` and ``threshold`` are bytes. The hourly
+    series and fast alerts always use percentages of the same filesystem.
     ``launch_report`` replaces the default detached report launcher (tests inject a recorder);
     ``deliver`` receives ``(text, cycle_id=...)``.
     """
     if not opt_in.enabled(OPT_IN_KEY, opt_in_path):
         return False
     state = _read_state(state_path)
-    state["hour_readings"] = _kept_readings(state, now, free)
-    if free >= threshold:
-        state["last_at_or_above"] = _iso(now)
+    threshold_bytes = int(threshold) if free_percent is not None else None
+    if free >= threshold or state.get("threshold_bytes") != threshold_bytes:
         state.pop("below_since", None)
         state.pop("last_critical", None)
+    if threshold_bytes is None:
+        state.pop("threshold_bytes", None)
+        state.pop("free_bytes", None)
+    else:
+        state.update(threshold_bytes=threshold_bytes, free_bytes=free)
+    percent = free if free_percent is None else free_percent
+    state["hour_readings"] = _kept_readings(state, now, percent)
+    if free >= threshold:
+        state["last_at_or_above"] = _iso(now)
         _write_state(state_path, state)
         return False
     start = _epoch(state.get("below_since"))
     if start is None:
-        window = _window(pressure_log, now)
+        window = _window(pressure_log, now, threshold_bytes)
         start = _date_shortage(window, state, now)
         state["below_since"] = _iso(start)
         _write_state(state_path, state)
     last_fast = _epoch(state.get("last_fast"))
     if last_fast is None or now - last_fast >= HOUR:
-        reason = _fast_reason(state, state["hour_readings"], now, free)
+        reason = _fast_reason(state, state["hour_readings"], now, percent)
         if reason is not None:
             state["last_fast"] = _iso(now)
             _write_state(state_path, state)

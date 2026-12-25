@@ -25,8 +25,8 @@ A reaper is a Python module defining
   is set it must not write, push or fetch, and returns the lines a live run would act on;
 * optionally ``pressure_paths(ctx) -> list[str]`` — paths of the filesystems this reaper's
   residue fills. ``runner --on-pressure`` makes the reaper due (ignoring its throttle) when
-  the lowest free percentage among them is below the config.md row
-  ``reaper-pressure-free-percent``. It changes when the reaper runs, never what it may remove;
+  the least available space is below the machine's ``pressure-free-gib`` limit or,
+  when absent, the ``reaper-pressure-free-percent`` fallback. Removal rules still apply.
 * optionally ``SESSION_SOURCES`` (a non-empty frozenset of SessionStart ``source`` values, e.g.
   ``frozenset({"startup", "clear"})``) — a session gate. In a SessionStart pass the reaper is due
   (prints its summary, spends its throttle) only when the hook payload names one of these sources
