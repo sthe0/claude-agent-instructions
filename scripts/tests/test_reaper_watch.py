@@ -309,6 +309,39 @@ def first_line(world: World, call: int = 0) -> str:
     return world.calls[call][0].splitlines()[0]
 
 
+def test_absolute_shortage_uses_its_own_history_and_reports_gib(world):
+    world.opt_in()
+    gib = 1024 ** 3
+    world.sent_due(NOW)
+    world.pressure_row(NOW - 8 * HOUR, 3.0)
+    with world.pressure_log.open("a") as log:
+        for age, limit in [(6, 70), (4, 50)]:
+            log.write(json.dumps({"ts": iso(NOW - age * HOUR), "threshold_unit": "bytes",
+                                  "threshold": limit * gib, "free": {"a": 35 * gib}}) + "\n")
+    assert not world.check(NOW, 40 * gib, 50 * gib, free_percent=20.0)
+    assert world.read_state()["below_since"] == iso(NOW - 4 * HOUR)
+    assert world.check(NOW + 21 * HOUR, 40 * gib, 50 * gib, free_percent=20.0)
+    assert "40.0 GiB free, below the 50.0 GiB threshold" in first_line(world)
+    assert not world.check(NOW + 23 * HOUR, 7.0)
+    state = world.read_state()
+    assert "threshold_bytes" not in state and "free_bytes" not in state
+    assert state["below_since"] == iso(NOW + 23 * HOUR)
+
+
+def test_percentage_history_still_detects_a_sharp_fall_after_switching_to_bytes(world):
+    world.opt_in()
+    assert not world.check(NOW, 20.0)
+    assert world.check(NOW + MINUTE, 35 * 1024 ** 3, 50 * 1024 ** 3, free_percent=7.0)
+    assert "7.00% free, at most half of the 20.00%" in first_line(world)
+
+
+def test_absolute_mode_keeps_critical_alerts_in_percent(world):
+    world.opt_in()
+    gib = 1024 ** 3
+    assert world.check(NOW, 15 * gib, 50 * gib, free_percent=1.5)
+    assert first_line(world) == CRITICAL_LINE
+
+
 @pytest.mark.parametrize("level, after, minutes", FALLS,
                          ids=["29-october", "6-november", "18-december", "4-november", "11-november"])
 def test_a_sharp_fall_is_reported_within_two_minutes_of_the_halving(world, level, after, minutes):

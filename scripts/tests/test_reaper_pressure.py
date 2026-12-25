@@ -1,6 +1,6 @@
 """Tests for the runner's disk-pressure mode (`--on-pressure`).
 
-Hermetic: free space is injected (`runner.free_percent` is replaced), reapers are in-memory
+Hermetic: free space is injected through percentage or filesystem probes, reapers are in-memory
 fakes, and HOME, the config root and config.md are redirected to tmp_path, so no test reads
 the real disk's free space, the real config.md, ~/.claude-agent or ~/.local/state.
 """
@@ -224,6 +224,65 @@ def test_a_row_that_is_missing_or_not_a_percentage_disarms(tmp_path):
 
 def test_the_shipped_config_row_arms_the_mode():
     assert runner.read_pressure_threshold(agentctl_config.REPO_ROOT / "config.md") is not None
+
+
+GIB = 1024 ** 3
+
+
+def filesystem(available, total, block=4096):
+    return types.SimpleNamespace(f_bavail=available // block, f_bfree=total // block,
+                                 f_frsize=block, f_bsize=8192, f_blocks=total // block)
+
+
+@pytest.mark.parametrize("capacity", [100, 2000])
+@pytest.mark.parametrize("delta, status", [(-4096, "due"), (0, "ok"), (4096, "ok")])
+def test_gib_threshold_is_independent_of_capacity(env, monkeypatch, capacity, delta, status):
+    available = 50 * GIB + delta
+    usage = filesystem(available, capacity * GIB)
+    monkeypatch.setattr(runner.os, "statvfs", lambda path: usage)
+    a = pressured_fake("a", [], env.tmp / "not-created")
+    [reading] = env.readings([a], threshold=runner.ByteLimit(50 * GIB))
+    assert (reading.free, reading.status) == (available, status)
+    assert reading.percent == 100 * available / (capacity * GIB)
+
+
+def test_least_available_bytes_decide_and_the_hint_uses_that_filesystem(env, monkeypatch):
+    sizes = {"small": filesystem(40 * GIB, 100 * GIB), "large": filesystem(60 * GIB, 2000 * GIB)}
+    monkeypatch.setattr(runner, "_usage", sizes.get)
+    a = pressured_fake("a", [], "large", "small")
+    seen = []
+
+    def scan(ctx):
+        seen.append((ctx.automatic_pressure_scan, ctx.routine_pressure_free_percent))
+        return []
+
+    a.reaper.module.scan = scan
+    env.run([a], threshold=runner.ByteLimit(50 * GIB))
+    assert seen == [(True, 40.0)]
+    [row] = env.pressure_records()
+    assert row["free"] == {"a": 40 * GIB}
+    assert row["free_percent"] == {"a": 40.0}
+    [reading] = env.readings([a], now=NOW + 11 * MINUTE, threshold=runner.ByteLimit(50 * GIB))
+    assert reading.status == "cooldown"
+    sizes["small"] = filesystem(39 * GIB, 100 * GIB)
+    [reading] = env.readings([a], now=NOW + 11 * MINUTE, threshold=runner.ByteLimit(50 * GIB))
+    assert reading.status == "due"
+    del sizes["large"]
+    assert env.readings([a], threshold=runner.ByteLimit(50 * GIB)) == []
+
+
+def test_byte_limit_remeasured_before_last_resort(env, monkeypatch):
+    pair = LastResortPair(env, freed_by_b=50)
+    monkeypatch.setattr(runner, "_usage", lambda path: filesystem(int(env.free[path] * GIB), 2000 * GIB))
+    limit = runner.ByteLimit(50 * GIB)
+    out, _ = env.run(pair.fakes, threshold=limit, dry_run=True)
+    assert "still below 50.00 GiB" in out
+    assert not pair.order
+    env.run(pair.fakes, threshold=limit)
+    assert pair.order == ["b"]
+    [record] = env.pressure_records()
+    assert record["free_after"] == {"a": 50 * GIB}
+    assert record["last_resort_skipped"] == ["a"]
 
 
 def test_pytest_basetemp_names_its_root_as_its_pressure_path():
@@ -567,6 +626,52 @@ def test_dry_run_prints_a_veto_as_keep(env):
 
 def discover_of(*fakes):
     return lambda project, warn: [f.reaper for f in fakes]
+
+
+def machine_config(root, value):
+    machine = root / "config" / "reaper"
+    machine.mkdir()
+    (machine / "opt-in.toml").write_text(f"pressure-free-gib = {value}\ndisk-watch = true\n")
+    return machine
+
+
+def test_machine_limit_overrides_percentage_and_drives_the_watch(armed, monkeypatch, capsys):
+    machine = machine_config(armed, "50")
+    a = pressured_fake("a", [], armed)
+    monkeypatch.setattr(runner, "_usage", lambda path: filesystem(49 * GIB, 100 * GIB))
+    assert runner.main(["--on-pressure", "--dry-run"], discover=discover_of(a)) == 0
+    assert "a free 49.00 GiB threshold 50.00 GiB -> due" in capsys.readouterr().out
+    assert sorted(p.name for p in machine.iterdir()) == ["opt-in.toml"]
+    assert runner.main(["--on-pressure"], discover=discover_of(a)) == 0
+    row = json.loads((machine / "pressure.jsonl").read_text())
+    assert (row["threshold_source"], row["threshold_unit"], row["threshold"]) == ("machine", "bytes", 50 * GIB)
+    assert row["free"] == {"a": 49 * GIB}
+    state = json.loads((machine / "disk-watch.json").read_text())
+    assert (state["threshold_bytes"], state["free_bytes"]) == (50 * GIB, 49 * GIB)
+    assert "below_since" in state and state["hour_readings"][-1][1] == 49.0
+    monkeypatch.setattr(runner, "_usage", lambda path: filesystem(50 * GIB, 2000 * GIB))
+    assert runner.main(["--on-pressure"], discover=discover_of(a)) == 0
+    assert "below_since" not in json.loads((machine / "disk-watch.json").read_text())
+
+
+@pytest.mark.parametrize("value", ["0", "-1", "true", "1.5", '"50"', "nan", "["])
+def test_invalid_machine_limit_disarms_instead_of_falling_back(armed, monkeypatch, capsys, value):
+    machine = machine_config(armed, value)
+    a = pressured_fake("a", [], armed)
+    monkeypatch.setattr(runner, "free_percent", lambda path: 1.0)
+    assert runner.main(["--on-pressure"], discover=discover_of(a)) == 0
+    assert "disarmed" in capsys.readouterr().err
+    assert a.scans == 0 and not (machine / "pressure.jsonl").exists()
+
+
+def test_explicit_threshold_stays_percentage_on_a_machine_with_a_byte_limit(armed, monkeypatch):
+    machine = machine_config(armed, "50")
+    a = pressured_fake("a", [], armed)
+    monkeypatch.setattr(runner, "_usage", lambda path: filesystem(60 * GIB, 200 * GIB))
+    assert runner.main(["--on-pressure", "--pressure-threshold", "40"], discover=discover_of(a)) == 0
+    row = json.loads((machine / "pressure.jsonl").read_text())
+    assert (row["threshold_source"], row["threshold"], row["free"]) == ("flag", 40.0, {"a": 30.0})
+    assert "threshold_unit" not in row and not (machine / "disk-watch.json").exists()
 
 
 def test_main_runs_the_pressured_reaper_and_stamps_only_the_cooldown(armed, monkeypatch):

@@ -8,6 +8,7 @@ file, a missing key and any value other than the boolean ``true`` all mean off.
 
 The same file may carry a ``[params.NAME]`` table of per-reaper parameters (``params``); a table
 never turns a boolean key off or on, and a file that mixes both is well-formed.
+The optional top-level key ``pressure-free-gib`` sets the machine's absolute trigger.
 """
 from __future__ import annotations
 
@@ -32,6 +33,21 @@ def enabled(name: str, path: "Path | None" = None) -> bool:
         return _load(path).get(name) is True
     except (OSError, ValueError):
         return False
+
+
+def pressure_free_gib(path: "Path | None" = None) -> "int | None":
+    """Return the machine's whole-GiB limit. Only absence permits the percentage fallback."""
+    key = "pressure-free-gib"
+    try:
+        config = _load(path)
+    except FileNotFoundError:
+        return None
+    if key not in config:
+        return None
+    limit = config[key]
+    if type(limit) is not int or limit <= 0:
+        raise ValueError(f"{key} must be a positive integer")
+    return limit
 
 
 def params(name: str, path: "Path | None" = None) -> "dict[str, object]":

@@ -439,8 +439,16 @@ CATALOGUE: "dict[str, Mutant]" = {
              "test_an_error_while_judging_one_dir_keeps_only_that_dir"),
     ),
     "pressure-threshold": Mutant(
-        RUNNER, "if free >= threshold:", "if free > threshold:",
+        RUNNER, "if free >= _limit(threshold):", "if free > _limit(threshold):",
         _ids(T_PRESSURE, "test_equal_to_threshold_is_not_due"),
+    ),
+    "pressure-bytes-include-reserve": Mutant(
+        RUNNER, "usage.f_bavail * usage.f_frsize", "usage.f_bfree * usage.f_frsize",
+        _ids(T_PRESSURE, "test_least_available_bytes_decide_and_the_hint_uses_that_filesystem"),
+    ),
+    "pressure-machine-limit-ignored": Mutant(
+        RUNNER, "gib = opt_in.pressure_free_gib()", "gib = None",
+        _ids(T_PRESSURE, "test_machine_limit_overrides_percentage_and_drives_the_watch"),
     ),
     "pressure-keeps-veto": Mutant(
         RUNNER,
@@ -492,7 +500,7 @@ CATALOGUE: "dict[str, Mutant]" = {
     ),
     "last-resort-dryrun-no-order": Mutant(
         RUNNER,
-        'print(f"order: {name} (last resort: only if free space is still below {threshold:.1f}% after the others)", file=out)',
+        'print(f"order: {name} (last resort: only if free space is still below {_limit_label(threshold)} after the others)", file=out)',
         "pass",
         _ids(T_PRESSURE, "test_dry_run_prints_the_run_order_with_the_last_resort_marked_conditional"),
     ),
@@ -992,8 +1000,8 @@ CATALOGUE: "dict[str, Mutant]" = {
     ),
     "runner-threshold-flag-ignored": Mutant(
         RUNNER,
-        "threshold = read_pressure_threshold() if threshold_override is None else threshold_override",
-        "threshold = read_pressure_threshold()",
+        "threshold = _configured_threshold() if threshold_override is None else threshold_override",
+        "threshold = _configured_threshold()",
         _ids(
             T_RUNNER,
             "test_the_threshold_flag_makes_a_reaper_due_above_the_config_threshold_and_is_recorded",

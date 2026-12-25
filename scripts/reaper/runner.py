@@ -56,15 +56,15 @@ running when another run still holds it. It exits 0 on every path except invalid
 ``--dry-run`` is passed through to ``upkeep``; ``--only NAME`` restricts it to one reaper.
 
 ``--on-pressure`` is a third mode: a reaper that names filesystem paths in its optional
-``pressure_paths(ctx)`` is due when the lowest free percentage among them is strictly below
-the config.md row ``reaper-pressure-free-percent`` and its cooldown
+``pressure_paths(ctx)`` is due when the least available space among them is strictly below
+the machine's ``pressure-free-gib`` limit (fallback: ``reaper-pressure-free-percent``) and its cooldown
 (from completion, longer after empty passes, stamp ``<NAME>.pressure.stamp``) has elapsed. Only the due
 reapers can remove; every other reaper still scans and vetoes, so the pass removes nothing a
 forced pass would keep. It never writes the throttle stamp, runs under a no-wait lock on
 ``<stamp dir>/pressure.lock`` and appends one line per pass to ``<config root>/reaper/pressure.jsonl``.
-A missing or invalid row disarms it. It exits 0 on every path except invalid argv and,
+A missing or invalid effective limit disarms it. It exits 0 on every path except invalid argv and,
 with ``--dry-run`` (which prints a status line per reaper and takes no lock), a runner error.
-Each pressure row also carries ``threshold_source`` (``config`` or ``flag``) and the pass's
+Each pressure row also carries ``threshold_source`` (``machine``, ``config`` or ``flag``) and the pass's
 provenance (``trigger``, and ``invocation_id`` under a reaper unit).
 A reaper module that sets ``LAST_RESORT = True`` is a last resort in a pressure pass: the other
 due reapers run first, free space is then read again, and the last resort runs only if it is
@@ -73,7 +73,7 @@ still below the threshold. A skipped last resort gets no cooldown stamp, and the
 prints ``order:`` lines with the last resort marked conditional. A scheduled pass ignores the flag.
 
 Explicit-invocation controls, reachable only from a command line a person types, never from a hook,
-unit or config file: ``--pressure-threshold PCT`` (with ``--on-pressure``: replaces the config row for
+unit or config file: ``--pressure-threshold PCT`` (with ``--on-pressure``: replaces the configured limit for
 that pass), ``--on-pressure --only NAME`` (only NAME can become due), ``--on-pressure --force-run``
 (the pressure cooldown is ignored and no cooldown stamp is written) and ``--param NAME.KEY=VALUE``
 (``ctx.params[NAME][KEY]``, laid over the opt-in ``[params.NAME]`` table; ``ctx.param_sources`` says
@@ -106,6 +106,7 @@ THROTTLED_SENTINEL = "nothing due: within the throttle window or outside a gated
 UPKEEP_LOCK_WAIT_S = 120.0
 UPKEEP_LOCK_POLL_S = 0.25
 PRESSURE_THRESHOLD_KEY = "reaper-pressure-free-percent"
+GIB = 1024 ** 3
 # Minimum minutes between two pressured passes of one reaper; the hook fires at every turn end,
 # and a pass that frees nothing must not repeat that often.
 PRESSURE_COOLDOWN_MIN = 10.0
@@ -395,9 +396,14 @@ def read_pressure_threshold(config_path: "Path | None" = None) -> "float | None"
     return value if 0.0 < value < 100.0 else None
 
 
-def free_percent(path: str) -> "float | None":
-    """Free percentage (``f_bavail / f_blocks``) of the filesystem holding ``path``, measured at
-    its nearest existing ancestor; None when it cannot be read."""
+@dataclasses.dataclass(frozen=True)
+class ByteLimit:
+    """An exact count of available bytes, distinct from a percentage limit."""
+    value: int
+
+
+def _usage(path: str) -> "os.statvfs_result | None":
+    """Probe the nearest existing ancestor. Unreadable filesystems give no reading."""
     probe = os.path.abspath(path)
     while not os.path.lexists(probe) and probe != os.path.dirname(probe):
         probe = os.path.dirname(probe)
@@ -405,18 +411,50 @@ def free_percent(path: str) -> "float | None":
         usage = os.statvfs(probe)
     except OSError:
         return None
-    return 100.0 * usage.f_bavail / usage.f_blocks if usage.f_blocks else None
+    return usage if usage.f_blocks > 0 else None
+
+
+def free_percent(path: str) -> "float | None":
+    usage = _usage(path)
+    return None if usage is None else 100.0 * usage.f_bavail / usage.f_blocks
+
+
+def _available(path: str) -> "tuple[int, float] | None":
+    """Bytes and the corresponding percentage from a single filesystem snapshot."""
+    usage = _usage(path)
+    if usage is None or usage.f_frsize <= 0:
+        return None
+    return usage.f_bavail * usage.f_frsize, 100.0 * usage.f_bavail / usage.f_blocks
+
+
+def _level(value: "int | float", threshold: "float | ByteLimit") -> str:
+    if isinstance(threshold, ByteLimit):
+        amount = value / GIB
+        if value != threshold.value and round(amount, 2) == threshold.value / GIB:
+            return f"{value:,} B"
+        return f"{amount:.2f} GiB"
+    return f"{value:.1f}%"
+
+
+def _limit(threshold: "float | ByteLimit") -> "int | float":
+    return threshold.value if isinstance(threshold, ByteLimit) else threshold
+
+
+def _limit_label(threshold: "float | ByteLimit") -> str:
+    return _level(_limit(threshold), threshold)
 
 
 @dataclasses.dataclass(frozen=True)
 class PressureReading:
     name: str
-    free: float
+    free: int | float  # exact bytes under a ByteLimit, percentage otherwise
+    percent: float  # same filesystem, for cooldowns, scan hints and rapid-drop alerts
     status: str  # "due" | "ok" | "cooldown"
     empty_passes: int = 0
 
-    def line(self, threshold: float) -> str:
-        return f"{self.name} free {self.free:.1f}% threshold {threshold:.1f}% -> {self.status}"
+    def line(self, threshold: "float | ByteLimit") -> str:
+        return (f"{self.name} free {_level(self.free, threshold)} "
+                f"threshold {_limit_label(threshold)} -> {self.status}")
 
 
 def _empty_passes(stamps: Path, name: str, previous: float | None, free: float) -> int:
@@ -441,7 +479,7 @@ def _finish_pressure(stamps: Path, reading: PressureReading, finished: float, em
     if empty:
         count = min(reading.empty_passes + 1, len(PRESSURE_DELAYS_MIN) - 1)
         path = _stamp_path(stamps, name).with_suffix(".json")
-        state = {"finished": finished, "free": reading.free, "empty_passes": count}
+        state = {"finished": finished, "free": reading.percent, "empty_passes": count}
         try:
             path.write_text(json.dumps(state), encoding="utf-8")
         except OSError:
@@ -451,13 +489,13 @@ def _finish_pressure(stamps: Path, reading: PressureReading, finished: float, em
 def pressure_readings(
     reapers: "list[registry.Reaper]",
     ctx: ReapContext,
-    threshold: float,
+    threshold: "float | ByteLimit",
     stamps: Path,
     free_fn: "Callable[[str], float | None]" = free_percent,
     ignore_cooldown: bool = False,
 ) -> "list[PressureReading]":
     """One reading per reaper that names readable ``pressure_paths``, judged on its lowest free
-    percentage: ``due`` below the threshold once its cooldown has elapsed, ``cooldown`` below it
+    level: ``due`` below the threshold once its cooldown has elapsed, ``cooldown`` below it
     before then, ``ok`` otherwise (a value equal to the threshold is ok). A reaper whose paths
     cannot be named or read gets no reading and is never due. ``ignore_cooldown`` (an explicit
     ``--force-run``) reads a cooled-down reaper as ``due``."""
@@ -467,22 +505,29 @@ def pressure_readings(
         if not callable(paths_of):
             continue
         try:
-            frees = [free_fn(str(path)) for path in paths_of(ctx)]
+            paths = paths_of(ctx)
+            if isinstance(threshold, ByteLimit):
+                levels = [_available(str(path)) for path in paths]
+                if not levels or None in levels:
+                    continue
+                free, percent = min(levels)
+            else:
+                frees = [free_fn(str(path)) for path in paths]
+                if not frees or None in frees:
+                    continue
+                free = percent = min(frees)
         except Exception:
             continue
-        if not frees or any(free is None for free in frees):
-            continue
-        free = min(frees)
         empty_passes = 0
-        if free >= threshold:
+        if free >= _limit(threshold):
             status = "ok"
         else:
             prev = _read_stamp(stamps, f"{reaper.name}.pressure")
-            empty_passes = _empty_passes(stamps, reaper.name, prev, free)
+            empty_passes = _empty_passes(stamps, reaper.name, prev, percent)
             delay = PRESSURE_DELAYS_MIN[empty_passes] * 60.0
             elapsed = ignore_cooldown or prev is None or (ctx.now - prev) >= delay
             status = "due" if elapsed else "cooldown"
-        readings.append(PressureReading(reaper.name, free, status, empty_passes))
+        readings.append(PressureReading(reaper.name, free, percent, status, empty_passes))
     return readings
 
 
@@ -687,7 +732,7 @@ def execute_pressure(
     reapers: "list[registry.Reaper]",
     ctx: ReapContext,
     *,
-    threshold: float,
+    threshold: "float | ByteLimit",
     stamps: Path,
     log_path: Path,
     pressure_log: Path,
@@ -705,7 +750,7 @@ def execute_pressure(
     run the due ones through ``execute_pass`` and start their cooldown.
 
     ``only`` lets just that reaper become due; ``force`` ignores the cooldown and starts none. Both,
-    like a threshold other than the config row (``threshold_source`` ``flag``), come from an
+    like an explicit threshold override (``threshold_source`` ``flag``), come from an
     explicit command line only.
 
     A dry run prints one status line per reaper, then what the pass would do; it writes no
@@ -716,11 +761,13 @@ def execute_pressure(
         if ctx.dry_run or reading.status != "ok":
             print(reading.line(threshold), file=out if ctx.dry_run else err)
     parent = pressure_log.parent
-    routine = (not ctx.dry_run and not force and only is None and threshold_source == "config"
+    routine = (not ctx.dry_run and not force and only is None and threshold_source in ("config", "machine")
                and all("cli" not in sources.values() for sources in ctx.param_sources.values()))
     if routine and readings:
         try:
-            watch.check(ctx.now, min(r.free for r in readings), threshold,
+            lowest = min(readings, key=lambda r: (r.free, r.percent))
+            watch.check(ctx.now, lowest.free, _limit(threshold),
+                        free_percent=lowest.percent if isinstance(threshold, ByteLimit) else None,
                         state_path=parent / "disk-watch.json", pressure_log=pressure_log,
                         removal_log=log_path, report_dir=parent / "disk-usage",
                         opt_in_path=parent / "opt-in.toml",
@@ -736,7 +783,7 @@ def execute_pressure(
     if observe is None:
         observe = {"reapers_run": 0, "errors": 0}
     errors_before = observe["errors"]
-    current_free = {r.name: r.free for r in readings}
+    current_free = {r.name: r.percent for r in readings}
     timings: "dict[str, dict[str, float]]" = {}
 
     def run(pressured: "frozenset[str]") -> int:
@@ -754,12 +801,12 @@ def execute_pressure(
             for name in sorted(first):
                 print(f"order: {name}", file=out)
             for name in sorted(last):
-                print(f"order: {name} (last resort: only if free space is still below {threshold:.1f}% after the others)", file=out)
+                print(f"order: {name} (last resort: only if free space is still below {_limit_label(threshold)} after the others)", file=out)
         run(due)
         return
     removed = run(first) if first else 0
     skipped: "frozenset[str]" = frozenset()
-    free_after: "dict[str, float | None]" = {}
+    free_after: "dict[str, int | float | None]" = {}
     if last:
         run_last = last
         if first:
@@ -769,11 +816,12 @@ def execute_pressure(
                 )
             }
             free_after = {name: round(after[name].free, 2) if name in after else None for name in sorted(last)}
-            current_free.update({name: reading.free for name, reading in after.items()})
+            current_free.update({name: reading.percent for name, reading in after.items()})
             run_last = frozenset(name for name in last if name in after and after[name].status == "due")
             skipped = last - run_last
             for name in sorted(skipped):
-                print(f"{name} last resort skipped: free {free_after[name]}% after the others", file=err)
+                level = _level(after[name].free, threshold) if name in after else "unavailable"
+                print(f"{name} last resort skipped: free {level} after the others", file=err)
         if run_last:
             removed += run(run_last)
     finished = clock()
@@ -783,11 +831,14 @@ def execute_pressure(
         for name in due - skipped:
             _finish_pressure(stamps, by_name[name], finished, empty)
     record = {
-        "ts": _iso(ctx.now), "threshold": threshold, "threshold_source": threshold_source,
+        "ts": _iso(ctx.now), "threshold": _limit(threshold), "threshold_source": threshold_source,
         "free": {r.name: round(r.free, 2) for r in readings}, "due": sorted(due), "removed": removed,
         "timings": {name: {key: round(value, 6) for key, value in row.items()} for name, row in timings.items()},
         **_provenance(pressured=True, manual=False),
     }
+    if isinstance(threshold, ByteLimit):
+        record["threshold_unit"] = "bytes"
+        record["free_percent"] = {r.name: round(r.percent, 2) for r in readings}
     if last:
         record["last_resort_skipped"] = sorted(skipped)
         record["free_after"] = free_after
@@ -965,21 +1016,34 @@ def write_unit_observation(observe: "dict[str, int]", err: TextIO) -> None:
         print(f"reaper: unit-pass observation unavailable: {type(exc).__name__}: {exc}", file=err)
 
 
+def _configured_threshold() -> "float | ByteLimit | None":
+    gib = opt_in.pressure_free_gib()
+    return read_pressure_threshold() if gib is None else ByteLimit(gib * GIB)
+
+
 def _run_on_pressure(
     reapers: "list[registry.Reaper]", ctx: ReapContext, skipped: "list[str]", observe: "dict[str, int] | None" = None,
     *, threshold_override: "float | None" = None, only: "str | None" = None, force: bool = False,
 ) -> None:
-    threshold = read_pressure_threshold() if threshold_override is None else threshold_override
+    try:
+        threshold = _configured_threshold() if threshold_override is None else threshold_override
+    except (OSError, ValueError) as exc:
+        print(f"reaper: pressure mode disarmed: invalid opt-in.toml: {exc}", file=sys.stderr)
+        return
     if threshold is None:
         print(f"reaper: pressure mode disarmed: config.md row {PRESSURE_THRESHOLD_KEY} is missing or not a percentage above 0 and below 100", file=sys.stderr)
         return
+
+    source = "config" if threshold_override is None else "flag"
+    if isinstance(threshold, ByteLimit):
+        source = "machine"
 
     def run() -> None:
         execute_pressure(
             reapers, ctx, threshold=threshold, stamps=stamp_dir(), log_path=removal_log_path(),
             pressure_log=pressure_log_path(), out=sys.stdout, err=sys.stderr, skipped_modules=skipped,
             kept_dir=kept_snapshot_dir(), observe=observe,
-            threshold_source="config" if threshold_override is None else "flag", only=only, force=force,
+            threshold_source=source, only=only, force=force,
         )
 
     if ctx.dry_run:
@@ -1012,8 +1076,8 @@ def main(
     parser.add_argument("--list", action="store_true", help="list discovered reapers and exit")
     parser.add_argument("--upkeep-only", action="store_true", help="run only each reaper's upkeep (e.g. the branch backup push), under a lock")
     parser.add_argument("--no-wait", action="store_true", help="with --upkeep-only: exit 0 at once if another upkeep run holds the lock")
-    parser.add_argument("--on-pressure", action="store_true", help="run the reapers whose pressure paths are short of free space (config.md row reaper-pressure-free-percent), under a no-wait lock")
-    parser.add_argument("--pressure-threshold", type=_threshold_arg, metavar="PCT", help="with --on-pressure: use this free-space percentage (above 0, at most 100) instead of the config.md row, for this pass only")
+    parser.add_argument("--on-pressure", action="store_true", help="check pressure-free-gib in reaper/opt-in.toml (fallback: reaper-pressure-free-percent in config.md), under a no-wait lock")
+    parser.add_argument("--pressure-threshold", type=_threshold_arg, metavar="PCT", help="with --on-pressure: override the configured limit with this percentage (above 0, at most 100) for this pass only")
     parser.add_argument("--param", action="append", default=[], metavar="NAME.KEY=VALUE", help="per-invocation parameter of reaper NAME, laid over its opt-in [params.NAME] table; with --dry-run, --force-run, --only or --on-pressure; never stored")
     parser.add_argument("--holders", nargs="+", metavar="PATH", help="print who holds each path (free, held or unknown) and exit 0 if all free, 3 if any held, 4 if any unknown; changes nothing")
     args = parser.parse_args(argv)
