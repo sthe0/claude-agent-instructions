@@ -61,7 +61,7 @@ from lib import suite_gate as gate  # noqa: E402
 
 
 def _repo(args: argparse.Namespace) -> str:
-    return args.directory or "."
+    return shared.repo_root(args.directory or ".")
 
 
 def _tip(args: argparse.Namespace, repo: str) -> str:
@@ -162,7 +162,8 @@ def build_parser() -> argparse.ArgumentParser:
     sub = parser.add_subparsers(dest="command", required=True)
 
     def common(p: argparse.ArgumentParser) -> None:
-        p.add_argument("-C", dest="directory", default=None, help="repository (default: cwd)")
+        p.add_argument("-C", dest="directory", default=None,
+                       help="repository (default: cwd; any directory inside it)")
         p.add_argument("--remote", default=gate.DEFAULT_REMOTE)
         p.add_argument("--trunk", default=gate.DEFAULT_TRUNK)
 
@@ -181,7 +182,8 @@ def build_parser() -> argparse.ArgumentParser:
     run.set_defaults(func=cmd_run)
 
     verify = sub.add_parser("verify", help="run the isolated suite with shared test results and print JSON")
-    verify.add_argument("-C", dest="directory", default=None, help="clean Core checkout (default: cwd)")
+    verify.add_argument("-C", dest="directory", default=None,
+                        help="clean Core checkout (default: cwd; any directory inside it)")
     verify.set_defaults(func=cmd_verify)
 
     check = sub.add_parser("check", help="would landing --sha be admitted?")
@@ -194,7 +196,8 @@ def build_parser() -> argparse.ArgumentParser:
     check.set_defaults(func=cmd_check)
 
     show = sub.add_parser("show", help="print the stored record's status")
-    show.add_argument("-C", dest="directory", default=None, help="repository (default: cwd)")
+    show.add_argument("-C", dest="directory", default=None,
+                      help="repository (default: cwd; any directory inside it)")
     show.add_argument("--sha", default="HEAD")
     show.set_defaults(func=cmd_show)
 

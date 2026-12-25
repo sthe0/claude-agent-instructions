@@ -30,11 +30,12 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 
+from lib import landing_gate as shared  # noqa: E402
 from lib import instruction_smoke_gate as gate  # noqa: E402
 
 
 def _repo(args: argparse.Namespace) -> str:
-    return args.directory or "."
+    return shared.repo_root(args.directory or ".")
 
 
 def _print_record(outcome: gate.RunOutcome) -> None:
@@ -105,7 +106,8 @@ def build_parser() -> argparse.ArgumentParser:
     sub = parser.add_subparsers(dest="command", required=True)
 
     def common(p: argparse.ArgumentParser) -> None:
-        p.add_argument("-C", dest="directory", default=None, help="repository (default: cwd)")
+        p.add_argument("-C", dest="directory", default=None,
+                       help="repository (default: cwd; any directory inside it)")
         p.add_argument("--remote", default=gate.DEFAULT_REMOTE)
         p.add_argument("--trunk", default=gate.DEFAULT_TRUNK)
 
