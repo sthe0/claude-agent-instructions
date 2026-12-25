@@ -8,7 +8,9 @@ real network: "origin" is a bare repo on local disk.
 from __future__ import annotations
 
 import importlib.util
+import json
 import os
+import shlex
 import subprocess
 import sys
 from pathlib import Path
@@ -450,25 +452,28 @@ def test_land_session_and_stage_go_together(tmp_path):
         assert git("rev-parse", "refs/heads/main", cwd=origin).stdout.strip() == before
 
 
-def test_the_engine_that_knows_no_record_argument_records_no_landing_and_the_branch_is_kept(tmp_path):
+def test_a_stage_whose_engine_refuses_the_record_gets_the_command_with_the_record_and_keeps_the_branch(tmp_path):
     origin, clone = make_bare_and_clone(tmp_path)
-    make_feature_branch(clone)
+    sha = make_feature_branch(clone)
     git("push", "--quiet", "-u", "origin", "feature", cwd=clone)
-    env = _isolated_home(tmp_path)
-    home = Path(env["CLAUDE_CONFIG_DIR"])
-    _seed_landed_session(home, "land-sid", clone)
+    base = git("rev-parse", "refs/heads/main", cwd=origin).stdout.strip()
+    engine = tmp_path / "refusing-engine.py"
+    engine.write_text("import sys\nsys.exit(1)\n")
 
     result = run_cli("--branch", "feature", "--trunk", "main",
-                     "--session", "land-sid", "--stage", "1", cwd=clone, env=env)
+                     "--session", "land-sid", "--stage", "1", cwd=clone,
+                     env={**_isolated_home(tmp_path), "LAND_BRANCH_ENGINE_CLI": str(engine)})
 
     assert result.returncode == 0, result.stderr
-    assert "record-landing --session land-sid --stage 1 --head" in result.stderr
-    assert "--landing-record" in result.stderr and "landing record" in result.stdout
-    from agentctl.store import FileStateStore
-    outcome = FileStateStore(home / "agentctl" / "state").load("land-sid").stages[0].outcome
-    assert (outcome.landed_head, outcome.landed_base, outcome.landed_content_waiver) == (None, None, None)
+    printed = next(line for line in result.stderr.splitlines() if "record-landing" in line)
+    command = shlex.split(printed[:printed.rindex("):")])
+    record = Path(command[command.index("--landing-record") + 1])
+    assert command[command.index("record-landing"):] == [
+        "record-landing", "--session", "land-sid", "--stage", "1",
+        "--head", sha, "--base", base, "--landing-record", str(record)]
+    assert json.loads(record.read_text(encoding="utf-8").splitlines()[-1])["kind"] == "end"
     assert "feature" in git("branch", "-a", cwd=origin).stdout
-    assert git("rev-parse", "--verify", "--quiet", "feature", cwd=clone).stdout.strip()
+    assert git("rev-parse", "--verify", "--quiet", "feature", cwd=clone).stdout.strip() == sha
 
 
 def test_the_manual_command_falls_back_to_this_cli_outside_the_reported_toplevel(monkeypatch, tmp_path):

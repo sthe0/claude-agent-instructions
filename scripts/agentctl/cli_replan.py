@@ -147,6 +147,8 @@ def _reattest_prior_outcome(outcome: Outcome) -> Outcome:
         landed_head=outcome.landed_head,
         landed_base=outcome.landed_base,
         landed_content_waiver=outcome.landed_content_waiver,
+        landing_record_path=outcome.landing_record_path,
+        landing_record_digest=outcome.landing_record_digest,
     )
 
 

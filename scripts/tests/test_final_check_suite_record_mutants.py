@@ -181,17 +181,23 @@ LANDED_LINE_CUT = '''    for number, fc in enumerate(state.final_check, 1):
 PLACE_ENTRY = '''         *((("suite_record", fc.suite_record.delivered_stage),) if fc.suite_record else ()),
 '''
 IDENTITY_ENTRY = '''            check.expected_exit, check.landed,
-            *(("suite_record", check.suite_record.delivered_stage) if check.suite_record else ()))
+            *(("suite_record", check.suite_record.delivered_stage) if check.suite_record else ()),
+            *(("landing_record", check.landing_record.delivered_stage, check.landing_record.least_free_bytes)
+              if check.landing_record else ()))
 '''
-IDENTITY_ENTRY_CUT = "            check.expected_exit, check.landed)\n"
+IDENTITY_ENTRY_CUT = '''            check.expected_exit, check.landed,
+            *(("landing_record", check.landing_record.delivered_stage, check.landing_record.least_free_bytes)
+              if check.landing_record else ()))
+'''
 OPERATIVE_TAIL = '''            _landed_sort_key(fc.landed),
             _suite_record_stage(fc.suite_record),
 '''
 OPERATIVE_TAIL_CUT = "            _landed_sort_key(fc.landed),\n"
 SURFACE_TAIL = '''        (fc.command, fc.expected_exit, fc.venue, fc.kind, _landed_sort_key(fc.landed),
-         _suite_record_stage(fc.suite_record))
+         _suite_record_stage(fc.suite_record), _landing_record_key(fc.landing_record))
 '''
-SURFACE_TAIL_CUT = '''        (fc.command, fc.expected_exit, fc.venue, fc.kind, _landed_sort_key(fc.landed))
+SURFACE_TAIL_CUT = '''        (fc.command, fc.expected_exit, fc.venue, fc.kind, _landed_sort_key(fc.landed),
+         _landing_record_key(fc.landing_record))
 '''
 READER_MUTANTS = {
     "final_check_digest": ((PLAN_FILE, "_final_check_place", PLACE_ENTRY), ""),
@@ -202,15 +208,15 @@ READER_MUTANTS = {
 STAGE_OF_THE_CHECK = '''    if check.kind == CheckKind.SUITE_RECORD.value and check.suite_record is not None:
         return check.suite_record.delivered_stage
 '''
-ASSERTS_LANDING = "        fc.kind in (CheckKind.LANDED.value, CheckKind.SUITE_RECORD.value)\n"
-ASSERTS_ONLY_LANDED = "        fc.kind == CheckKind.LANDED.value\n"
+ASSERTS_LANDING = "    ) or any(fc.kind in KINDS_READING_LANDING for fc in final_check or [])\n"
+ASSERTS_ONLY_LANDED = "    ) or any(fc.kind == CheckKind.LANDED.value for fc in final_check or [])\n"
 
 #: The producer of the landing record (`agentctl/cli_results.py`): its opening
 #: closed again to the landed check alone, so a plan of the new kind alone has
 #: no command that writes the record its check reads.
 PRODUCER_FILE = "agentctl/cli_results.py"
 READS_THE_LANDING = '''    if ((spec is None or spec.provider != "git")
-            and not _suite_record_reads_landing(state, args.stage)):
+            and not _final_check_reads_landing(state, args.stage)):
 '''
 READS_ONLY_LANDED = '''    if ((spec is None or spec.provider != "git")
             and True):
@@ -220,7 +226,7 @@ PRODUCER_TEST = "test_record_landing_records_the_landing_a_plan_of_the_kind_alon
 #: to the landed check alone: a plan of the new kind alone then keeps the landing
 #: that the record-result of a new head must clear.
 FREEZE_GATE = '''    return (_landed_spec_for_stage(state, stage_index) is not None
-            or _suite_record_reads_landing(state, stage_index))
+            or _final_check_reads_landing(state, stage_index))
 '''
 FREEZE_GATE_LANDED_ONLY = "    return _landed_spec_for_stage(state, stage_index) is not None\n"
 FREEZE_GATE_TEST = ("test_a_new_head_of_a_re_recorded_stage_clears_the_landing_"
@@ -228,7 +234,8 @@ FREEZE_GATE_TEST = ("test_a_new_head_of_a_re_recorded_stage_clears_the_landing_"
 #: The provider branch of the same freeze, returned from before the landing is
 #: cleared: a stage that a provider other than git lands and a check of the new
 #: kind names then keeps the landing a new delivery must clear.
-PROVIDER_BRANCH = '''        if _suite_record_reads_landing(state, stage.index) and stage.outcome.delivered_head != previous_token:
+PROVIDER_BRANCH = '''        if (_final_check_reads_landing(state, stage.index)
+                and stage.outcome.delivered_head != previous_token):
             _clear_recorded_landing(stage)
         return
 '''

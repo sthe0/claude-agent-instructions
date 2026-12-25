@@ -324,21 +324,39 @@ def test_a_record_the_engine_does_not_take_keeps_the_branch_and_prints_the_comma
     assert "feature" in _remote_branches(world) and "feature" in _git("branch", "--list", cwd=world.clone).stdout
 
 
-def test_the_real_engine_that_knows_no_record_argument_records_nothing_and_keeps_the_branch(world):
-    env = {**_isolated_home(world.root / "engine"), "HOME": str(world.root / "engine-home")}
-    home = Path(env["CLAUDE_CONFIG_DIR"])
-    _seed_landed_session(home, "land-sid", world.clone)
+def test_a_record_the_engine_refuses_gets_the_command_with_the_record_and_keeps_the_branch(world):
+    engine = _engine_stand_in(world, refused="1")
+    seed = _git("rev-parse", "main", cwd=world.origin).stdout.strip()
 
-    result = start(world, "--branch", "feature", "--session", "land-sid", "--stage", "1", env=env)
+    result = start(world, "--branch", "feature", "--session", "sid", "--stage", "1", env=engine)
 
     assert result.returncode == 0, result.stderr
     path, _ = _record_of(result)
-    assert f"--landing-record {path}" in result.stderr
+    assert [(call[0][call[0].index("--stage") + 1], call[1]) for call in _calls(world)] == [("1", _digest(path))]
+    printed = next(line for line in result.stderr.splitlines() if "record-landing" in line)
+    command = shlex.split(printed[:printed.rindex("):")])
+    assert command[command.index("record-landing"):] == [
+        "record-landing", "--session", "sid", "--stage", "1", "--head", world.sha, "--base", seed,
+        "--landing-record", str(path)]
+    assert "feature" in _remote_branches(world) and "feature" in _git("branch", "--list", cwd=world.clone).stdout
+
+
+def test_the_engine_keeps_the_record_with_the_landing_it_records_and_the_branch_is_removed(world):
+    env = {**_isolated_home(world.root / "engine"), "HOME": str(world.root / "engine-home")}
     home = Path(env["CLAUDE_CONFIG_DIR"])
+    _seed_landed_session(home, "sid", world.clone)
+    _git("checkout", "--quiet", "-b", "aside", cwd=world.clone)
+
+    result = start(world, "--branch", "feature", "--session", "sid", "--stage", "1", env=env)
+
+    assert result.returncode == 0, result.stderr
+    assert "did not take" not in result.stderr
+    path, _ = _record_of(result)
     from agentctl.store import FileStateStore
-    outcome = FileStateStore(home / "agentctl" / "state").load("land-sid").stages[0].outcome
-    assert outcome.landed_head is None
-    assert "feature" in _remote_branches(world)
+    outcome = FileStateStore(home / "agentctl" / "state").load("sid").stages[0].outcome
+    assert (outcome.landed_head, outcome.landing_record_path, outcome.landing_record_digest) == (
+        world.sha, str(path), _digest(path))
+    assert "feature" not in _remote_branches(world) + _git("branch", "--list", cwd=world.clone).stdout
 
 
 def test_a_start_in_the_form_with_the_supervisor_writes_one_record_and_the_launcher_names_it_last(world):

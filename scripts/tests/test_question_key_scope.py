@@ -110,6 +110,8 @@ _UNCLAIMED_STAGE_LEAVES = {
     "outcome.landed_head": "the mutable execution record, not the declaration",
     "outcome.landed_base": "the mutable execution record, not the declaration",
     "outcome.landed_content_waiver": "the mutable execution record, not the declaration",
+    "outcome.landing_record_path": "the mutable execution record, not the declaration",
+    "outcome.landing_record_digest": "the mutable execution record, not the declaration",
     "outcome.checked_tree_sha": "the mutable execution record, not the declaration",
     "grants.allow.rule": "a declared permission surface, not a place an answer can rest "
                         "on — no target names it; covered instead by "

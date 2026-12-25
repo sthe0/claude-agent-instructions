@@ -676,6 +676,8 @@ _STAGE_RESIDUAL_COVERAGE = {
     "outcome.landed_head": "outside: the mutable execution RECORD, same reason",
     "outcome.landed_base": "outside: the mutable execution RECORD, same reason",
     "outcome.landed_content_waiver": "outside: the mutable execution RECORD, same reason",
+    "outcome.landing_record_path": "outside: the mutable execution RECORD, same reason",
+    "outcome.landing_record_digest": "outside: the mutable execution RECORD, same reason",
     "outcome.checked_tree_identity": "outside: the mutable execution RECORD, same reason",
     "outcome.checked_tree_ok": "outside: the mutable execution RECORD, same reason",
     "outcome.checked_tree_sha": "outside: the mutable execution RECORD, same reason",

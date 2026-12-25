@@ -512,6 +512,20 @@ def test_one_start_of_the_landing_tool_then_the_command_then_the_check_passes_wi
     assert _state(landing).node == Node.RESOLUTION.value
 
 
+def test_a_landing_a_replanned_stage_reattains_keeps_its_record_and_the_check_passes(landing):
+    """A replan stashes the outcome of a passed stage and a re-attest restores it. The
+    landing the stage recorded keeps its record on that way, so the check still reads it."""
+    from agentctl.cli_replan import _reattest_prior_outcome
+    recorded = _outcome(landing)
+    state = _state(landing)
+    state.stages[0].outcome = _reattest_prior_outcome(recorded)
+    landing.store.save(state)
+
+    directive = verify(landing)
+
+    assert directive.ok is True, directive.detail
+
+
 def test_the_check_refuses_a_stage_that_holds_no_recorded_landing(world, tmp_path):
     store = _store(tmp_path)
     store.save(_session(world, [_check()]))
