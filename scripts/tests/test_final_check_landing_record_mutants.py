@@ -160,6 +160,12 @@ MALFORMED_READING = '        if type(line["free_bytes"]) is not int:\n'
 NO_COMMIT_OF_A_PUSH = (
     '        if not isinstance(commit, str) or not commit:\n'
     '            raise ReadingError("a pushed line names no commit")\n')
+NO_COMMIT_KEPT_EMPTY = (
+    '        if not isinstance(commit, str):\n'
+    '            raise ReadingError("a pushed line names no commit")\n')
+NO_COMMIT_KEPT_NUMBER = (
+    '        if not commit:\n'
+    '            raise ReadingError("a pushed line names no commit")\n')
 
 #: The command that records a landing (`agentctl/cli_results.py`).
 REFUSED_RECORD_STORED = '''            return refuse(f"the landing record {given} cannot be read: {exc.strerror or exc}")
@@ -260,8 +266,8 @@ MUTANTS = {
         (LOADER, "_parse_landing_record_spec", NAMES_NO_STAGE),
         '    if False:\n        raise PlanError(f"{context}: kind = \\"landing_record\\" names no stage — "\n'),
     "a stage that is not an index": _mutant(
-        NOT_AN_INDEX_TEST, (LOADER, "_parse_landing_record_spec", NOT_AN_INDEX),
-        NOT_AN_INDEX_AS_NONE),
+        f"{NOT_AN_INDEX_TEST}[a-truth-value]",
+        (LOADER, "_parse_landing_record_spec", NOT_AN_INDEX), NOT_AN_INDEX_AS_NONE),
     "a stage the plan does not hold": _mutant(
         EXISTING_STAGE_TEST, (LOADER, "_parse_landing_record_spec", EXISTING_STAGE),
         "    if False:\n        raise PlanError(\n"
@@ -304,7 +310,12 @@ MUTANTS = {
     "no commit pushed": _mutant(
         NO_PUSH_TEST, (EVALUATION, "_landing_record_check_result", NO_PUSH), "    if False:\n"),
     "a pushed line that names no commit": _mutant(
-        NO_COMMIT_OF_A_PUSH_TEST, (READING, "landing", NO_COMMIT_OF_A_PUSH), "        pass\n"),
+        f"{NO_COMMIT_OF_A_PUSH_TEST}[absent]", (READING, "landing", NO_COMMIT_OF_A_PUSH), "        pass\n"),
+    "a pushed line that names an empty commit": _mutant(
+        f"{NO_COMMIT_OF_A_PUSH_TEST}[empty]", (READING, "landing", NO_COMMIT_OF_A_PUSH), NO_COMMIT_KEPT_EMPTY),
+    "a pushed line whose commit is not a word": _mutant(
+        f"{NO_COMMIT_OF_A_PUSH_TEST}[a-number]", (READING, "landing", NO_COMMIT_OF_A_PUSH),
+        NO_COMMIT_KEPT_NUMBER),
     "another commit than the one landed": _mutant(
         "test_a_landing_of_another_commit_recorded_by_hand_on_the_same_head_fails_on_its_commit",
         (EVALUATION, "_landing_record_check_result", OTHER_COMMIT), "    if False:\n"),
