@@ -54,6 +54,7 @@ NO_LEAST_TEST = "test_the_loader_refuses_a_check_that_names_no_least_free_space"
 NOT_WHOLE_TEST = "test_the_loader_refuses_a_least_free_space_that_is_not_a_whole_number_of_bytes"
 OTHER_KIND_TEST = "test_the_loader_refuses_the_table_of_the_kind_beside_another_kind"
 VERIFY_KIND_TEST = "test_the_loader_refuses_the_kind_as_a_verify_kind_of_a_stage"
+TABLE_ON_A_STAGE_TEST = "test_the_loader_refuses_the_table_of_the_kind_on_a_stage"
 EXISTING_STAGE_TEST = "test_the_loader_refuses_a_check_that_names_a_stage_the_plan_does_not_hold"
 OPTIONAL_STAGE_TEST = "test_the_loader_refuses_a_check_that_rests_on_an_optional_stage"
 CARRIED_TEST = "test_the_loader_refuses_a_command_or_an_expected_exit_beside_the_kind"
@@ -64,6 +65,7 @@ CLOSED_FILE_TEST = "test_the_check_refuses_a_record_whose_file_cannot_be_read"
 NO_STAGE_TEST = "test_the_check_refuses_a_stage_the_session_does_not_hold"
 DIGEST_TEST = "test_the_check_fails_when_the_bytes_of_the_file_differ_from_the_stored_digest"
 NO_PUSH_TEST = "test_the_check_fails_when_the_record_names_no_commit_that_was_pushed"
+NO_COMMIT_OF_A_PUSH_TEST = "test_the_check_fails_when_a_pushed_line_of_the_record_names_no_commit"
 FREE_SPACE_TEST = "test_the_check_fails_when_an_attempt_started_with_less_free_space_than_the_check_names"
 INCOMPLETE_TEST = "test_the_check_fails_when_the_record_is_not_complete"
 NO_ATTEMPT_TEST = "test_the_check_fails_when_the_record_names_no_attempt"
@@ -98,12 +100,14 @@ NO_TABLE = '''    if not isinstance(raw_table, dict):
 NAMES_NO_STAGE = '''    if "delivered_stage" not in raw_table:
         raise PlanError(f"{context}: kind = \\"landing_record\\" names no stage — "
 '''
-NOT_AN_INDEX = '''    except (TypeError, ValueError):
+NOT_AN_INDEX = '''    if type(raw_table["delivered_stage"]) is not int:
         raise PlanError(
             f"{context}: landing_record.delivered_stage {raw_table['delivered_stage']!r} "
-            "is not an index of a stage") from None
+            "is not an index of a stage")
 '''
-NOT_AN_INDEX_AS_NONE = "    except (TypeError, ValueError):\n        delivered_stage = 0\n"
+NOT_AN_INDEX_AS_NONE = (
+    '    if type(raw_table["delivered_stage"]) is not int:\n'
+    "        delivered_stage = 0\n")
 EXISTING_STAGE = '''    if delivered_stage not in stage_indices:
         raise PlanError(
             f"{context}: landing_record.delivered_stage'''
@@ -123,6 +127,9 @@ VERIFY_KIND = '''        if verify_kind == CheckKind.LANDING_RECORD.value:
                 "the check reads the engine's own records of a landing, "
                 "so it is valid only in a [[final_check]]")
 '''
+
+#: A table of the kind on a stage, which no stage reads.
+TABLE_ON_A_STAGE = '        if s.get("landing_record"):\n'
 
 #: The refusals and the failures of the check (`agentctl/cli_common.py`).
 NO_LANDING = "    if not (outcome.landed_head and outcome.landed_base):\n"
@@ -150,6 +157,9 @@ NO_ATTEMPT = '    if not record["attempts"]:\n'
 NOT_AN_OBJECT = '        if not isinstance(line, dict) or not isinstance(line.get("kind"), str):\n'
 MISSING_READING = '        if "free_bytes" not in line:\n'
 MALFORMED_READING = '        if type(line["free_bytes"]) is not int:\n'
+NO_COMMIT_OF_A_PUSH = (
+    '        if not isinstance(commit, str) or not commit:\n'
+    '            raise ReadingError("a pushed line names no commit")\n')
 
 #: The command that records a landing (`agentctl/cli_results.py`).
 REFUSED_RECORD_STORED = '''            return refuse(f"the landing record {given} cannot be read: {exc.strerror or exc}")
@@ -277,6 +287,8 @@ MUTANTS = {
     "the kind as a verify kind of a stage": _mutant(
         VERIFY_KIND_TEST, (LOADER, "parse_plan", VERIFY_KIND),
         '        if False:\n            raise PlanError("never")\n'),
+    "the table of the kind on a stage": _mutant(
+        TABLE_ON_A_STAGE_TEST, (LOADER, "parse_plan", TABLE_ON_A_STAGE), "        if False:\n"),
     "the check with no recorded landing": _mutant(
         NO_LANDING_TEST, (EVALUATION, "_landing_record_check_result", NO_LANDING), "    if False:\n"),
     "a landing stored with no record": _mutant(
@@ -291,6 +303,8 @@ MUTANTS = {
         DIGEST_TEST, (EVALUATION, "_landing_record_check_result", DIGEST_DIFFERS), "    if False:\n"),
     "no commit pushed": _mutant(
         NO_PUSH_TEST, (EVALUATION, "_landing_record_check_result", NO_PUSH), "    if False:\n"),
+    "a pushed line that names no commit": _mutant(
+        NO_COMMIT_OF_A_PUSH_TEST, (READING, "landing", NO_COMMIT_OF_A_PUSH), "        pass\n"),
     "another commit than the one landed": _mutant(
         "test_a_landing_of_another_commit_recorded_by_hand_on_the_same_head_fails_on_its_commit",
         (EVALUATION, "_landing_record_check_result", OTHER_COMMIT), "    if False:\n"),

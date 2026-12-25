@@ -634,12 +634,11 @@ def _parse_landing_record_spec(
     if "delivered_stage" not in raw_table:
         raise PlanError(f"{context}: kind = \"landing_record\" names no stage — "
                         "a [*.landing_record] table with delivered_stage is required")
-    try:
-        delivered_stage = int(raw_table["delivered_stage"])
-    except (TypeError, ValueError):
+    if type(raw_table["delivered_stage"]) is not int:
         raise PlanError(
             f"{context}: landing_record.delivered_stage {raw_table['delivered_stage']!r} "
-            "is not an index of a stage") from None
+            "is not an index of a stage")
+    delivered_stage = raw_table["delivered_stage"]
     if delivered_stage not in stage_indices:
         raise PlanError(
             f"{context}: landing_record.delivered_stage {delivered_stage} "
@@ -2322,6 +2321,10 @@ def parse_plan(
             s.get("suite_record"), kind=verify_kind, context=stage_ctx,
             stage_indices=_stage_index_domain,
         )
+        if s.get("landing_record"):
+            raise PlanError(
+                f"{stage_ctx}: a [stage.landing_record] table belongs to no stage — "
+                "a check of kind landing_record is valid only in a [[final_check]]")
         raw_vvaf = s.get("verify_venue_at_final")
         if verify_kind == CheckKind.LANDED.value:
             if s.get("verify_command"):

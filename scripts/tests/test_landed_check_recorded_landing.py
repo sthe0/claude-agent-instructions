@@ -23,6 +23,7 @@ import shlex
 import shutil
 import subprocess
 from argparse import Namespace
+from dataclasses import asdict
 from datetime import datetime, timezone
 from pathlib import Path
 from types import SimpleNamespace
@@ -591,10 +592,11 @@ def test_record_landing_with_a_record_stores_its_path_and_digest_beside_the_land
 
 def test_record_landing_refuses_a_record_it_cannot_read_and_changes_nothing(landed, tmp_path):
     missing = tmp_path / "missing.jsonl"
+    before = asdict(landed.store.load(SID).stages[0].outcome)
     d = record(landed, landing_record=str(missing))
     assert not d.ok and f"the landing record {missing} cannot be read" in d.detail
     assert record_events(landed) == []
-    assert outcome_fields(landed) == (None, None, None)
+    assert asdict(landed.store.load(SID).stages[0].outcome) == before
 
 
 def test_a_waiver_needs_an_earlier_stamped_record(landed, transcripts, clock):

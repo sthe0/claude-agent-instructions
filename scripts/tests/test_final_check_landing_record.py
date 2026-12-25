@@ -327,9 +327,9 @@ def test_each_recording_replaces_the_record_recorded_before(landing, tmp_path):
 
 
 def test_a_landing_recorded_later_whose_record_the_engine_refused_passes_on_the_record_before(landing, tmp_path):
-    """The first of the three ways a landing recorded later must not pass the check on
-    an earlier record of the same stage: a record the engine refuses leaves the
-    landing and its record as they were, so the check reads that earlier record."""
+    """A landing recorded again with a record the engine refuses must not make the check
+    pass on that record: the refused record leaves the landing and its record as they
+    were, so the check reads the record recorded before."""
     refused = record_landing(landing, "--landing-record", str(tmp_path / "no-record.jsonl"))
     assert refused["ok"] is False, refused
 
@@ -376,10 +376,10 @@ def _new_head(landing):
 
 
 def test_a_new_head_clears_the_landing_the_path_and_the_digest_and_the_same_head_keeps_them(landing):
-    """The second of the three ways, on the record of the stage: a stage that the new
-    kind names delivers a new head, and with it the landing, the path and the digest
-    recorded for the head before are cleared, as they are for a stage that a check of
-    kind suite_record names. The same head recorded again keeps them."""
+    """On the record of the stage: a stage that the new kind names delivers a new head,
+    and with it the landing, the path and the digest recorded for the head before are
+    cleared, as they are for a stage that a check of kind suite_record names. The same
+    head recorded again keeps them."""
     state = _freeze(landing, _state(landing))
     landing.store.save(state)
     assert record_landing(landing, "--landing-record", str(landing.record))["ok"] is True
@@ -400,8 +400,8 @@ def test_a_new_head_clears_the_landing_the_path_and_the_digest_and_the_same_head
 
 
 def test_a_new_head_clears_the_landing_before_any_second_landing_so_the_check_refuses(landing):
-    """The second of the three ways, read by the check: nothing is recorded for the new
-    head, so the check refuses instead of passing on the landing of the head before."""
+    """The same new head, read by the check: nothing is recorded for it, so the check
+    refuses instead of passing on the landing of the head before."""
     state = _freeze(landing, _state(landing))
     landing.store.save(state)
     assert record_landing(landing, "--landing-record", str(landing.record))["ok"] is True
@@ -477,8 +477,8 @@ def test_a_new_delivery_token_clears_the_landing_and_its_record_a_provider_check
 
 
 def test_a_landing_of_another_commit_recorded_by_hand_on_the_same_head_fails_on_its_commit(landing):
-    """The third of the three ways: the engine is told of a landing of a commit the
-    record does not name; the check fails on that commit."""
+    """The engine is told of a landing of a commit the record does not name; the check
+    fails on that commit."""
     other = _git("commit-tree", landing.pushed["commit"] + "^{tree}", "-p",
                  landing.pushed["trunk_tip"], "-m", "by hand", cwd=landing.world.clone
                  ).stdout.strip()
@@ -574,6 +574,18 @@ def test_the_check_fails_when_the_record_names_no_commit_that_was_pushed(landing
     assert record_landing(landing, "--landing-record", str(without_push))["ok"] is True
 
     _fails(landing, "the landing record names no commit that was pushed")
+
+
+@pytest.mark.parametrize("commit", [{}, {"commit": ""}, {"commit": 7}],
+                         ids=["absent", "empty", "a-number"])
+def test_the_check_fails_when_a_pushed_line_of_the_record_names_no_commit(landing, tmp_path, commit):
+    """A push the tool reports is a reading the record must hold: its commit."""
+    lines = [{**{key: value for key, value in line.items() if key != "commit"}, **commit}
+             if line["kind"] == "pushed" else line for line in landing.lines]
+    without = _write_record(landing, tmp_path / "no-commit.jsonl", lines)
+    assert record_landing(landing, "--landing-record", str(without))["ok"] is True
+
+    _fails(landing, "the landing record lacks a reading: a pushed line names no commit")
 
 
 @pytest.mark.parametrize("least_free_bytes, verdict", [
@@ -710,10 +722,12 @@ def test_the_loader_refuses_a_check_that_names_no_stage(table):
         parse_plan(_plan({"kind": "landing_record", "landing_record": table}))
 
 
-def test_the_loader_refuses_a_stage_that_is_not_an_index_of_a_stage():
+@pytest.mark.parametrize("delivered_stage", ["first", "1", 1.5, True],
+                         ids=["a-word", "a-word-that-names-a-number", "not-whole", "a-truth-value"])
+def test_the_loader_refuses_a_stage_that_is_not_an_index_of_a_stage(delivered_stage):
     with pytest.raises(PlanError, match="is not an index of a stage"):
         parse_plan(_plan({"kind": "landing_record",
-                          "landing_record": {"delivered_stage": "first", "least_free_bytes": 1}}))
+                          "landing_record": {"delivered_stage": delivered_stage, "least_free_bytes": 1}}))
 
 
 def test_the_loader_refuses_a_check_that_names_no_least_free_space():
@@ -738,6 +752,14 @@ def test_the_loader_refuses_the_kind_as_a_verify_kind_of_a_stage():
     with pytest.raises(PlanError, match="not a verify kind"):
         parse_plan({"meta": {"task_id": "t"},
                     "stage": [_minimal_stage(verify_kind="landing_record")],
+                    "final_check": [{"kind": "shell", "command": "true"}]})
+
+
+def test_the_loader_refuses_the_table_of_the_kind_on_a_stage():
+    with pytest.raises(PlanError, match=r"a \[stage\.landing_record\] table belongs to no stage"):
+        parse_plan({"meta": {"task_id": "t"},
+                    "stage": [_minimal_stage(
+                        landing_record={"delivered_stage": 1, "least_free_bytes": 1})],
                     "final_check": [{"kind": "shell", "command": "true"}]})
 
 
