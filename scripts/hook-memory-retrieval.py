@@ -27,10 +27,13 @@ try:
     from lib import bm25f  # noqa: E402
     from lib import config_root  # noqa: E402
     from lib import hook_telemetry  # noqa: E402
+    from lib import memory_query  # noqa: E402
+    from lib.leaf_forms import GUIDANCE_MAX_CHARS, guidance_text  # noqa: E402
 except Exception:  # a broken or stale lib must never block a prompt: main() exits 0 below
     bm25f = None
     config_root = None
     hook_telemetry = None
+    GUIDANCE_MAX_CHARS = 160
 try:
     from lib import memory_retrieval_ledger  # noqa: E402
 except Exception:  # the ledger is telemetry: its absence must not cost the pointers
@@ -45,21 +48,20 @@ STATE_DIR_ENV = "CLAUDE_MEMORY_RETRIEVAL_STATE_DIR"
 # Below this the prompt is the Chat class of CLAUDE.md ("ok", "thanks", "yes do it"): a score
 # over one or two words is noise, so the scorer is not run.
 MIN_QUERY_TOKENS = 3
-# A pasted log would otherwise out-score every real match; the calibration queries are cut at
-# the same length so the cutoff measured there holds here.
+# Bound pasted logs. Calibration uses this cap for short tasks and tests
+# several shorter query lengths for held-out incident blocks.
 QUERY_TERM_CAP = 25
 # Three pointers is what fits beside the prompt without becoming a reading list; recall is
 # reported at the same k.
 TOP_K = 3
 # Measured: largest cutoff keeping recall@3 within 0.05 of the no-cutoff recall while
 # suppressing every synthetic off-topic prompt (docs/operations/memory-retrieval-calibration.json).
-MIN_SCORE = 5.32
-# Measured: the smallest swept prefix whose recall is within 0.01 of the best among prefixes that
-# keep the cutoff above every synthetic off-topic prompt; a longer body lets one-word matches
-# outscore the cutoff.
+MIN_SCORE = 6.58
+# Smallest prefix within 0.01 of the best balanced recall on both context
+# blocks and short English/Russian tasks among prefixes passing the noise check.
 BODY_PREFIX_CHARS = 500
-# A pointer line is read on every matching prompt; the full description is one open away.
-DESCRIPTION_MAX_CHARS = 160
+# The recorded incident supplies vocabulary. Show the current advice when available.
+DESCRIPTION_MAX_CHARS = GUIDANCE_MAX_CHARS
 # Leaves are read from disk on every prompt, and one corpus root may sit on a network mount; past
 # this budget the leaves read so far are ranked and the rest are skipped, so the hook stays
 # well inside its timeout (the calibration records the warm-disk p95 separately).
@@ -88,7 +90,8 @@ def split_frontmatter(text: str) -> tuple[dict, str]:
     for line in text[3:end].splitlines():
         key, sep, value = line.partition(":")
         if sep and key.strip() and not line.startswith((" ", "\t")):
-            fields[key.strip()] = value.strip().strip("\"'")
+            fields[key.strip()] = (guidance_text(value) if key.strip() in {"guidance", "description"}
+                                   else value.strip().strip("\"'"))
     return fields, text[end + 4:]
 
 
@@ -100,7 +103,8 @@ def build_leaf(text: str, path: str, body_prefix_chars: int = BODY_PREFIX_CHARS)
         first = next((ln.strip().lstrip("#").strip() for ln in body.splitlines() if ln.strip()), "")
         description = first
     title = bm25f.tokenize(f"{name} {description}")
-    return Leaf(name, description, path, (title, bm25f.tokenize(body[:body_prefix_chars])))
+    guidance = " ".join(fields.get("guidance", "").split())
+    return Leaf(name, guidance or description, path, (title, bm25f.tokenize(body[:body_prefix_chars])))
 
 
 def leaf_paths(root: Path) -> list[Path]:
@@ -117,20 +121,23 @@ def load_corpus(roots, body_prefix_chars: int = BODY_PREFIX_CHARS) -> list[Leaf]
         for path in leaf_paths(Path(os.path.realpath(root))):
             if time.monotonic() > deadline:
                 return corpus
-            real = os.path.realpath(path)
-            if real in seen:
-                continue
-            seen.add(real)
             try:
+                # The root is already resolved and rglob does not traverse
+                # symlinked directories. Rewalking every parent for every
+                # regular file can exhaust the load budget on a mounted tree.
+                real = os.path.realpath(path) if path.is_symlink() else str(path)
+                if real in seen:
+                    continue
                 text = Path(real).read_text(encoding="utf-8", errors="replace")
             except OSError:
                 continue
+            seen.add(real)
             corpus.append(build_leaf(text, real, body_prefix_chars))
     return corpus
 
 
 def query_terms(prompt: str) -> list[str]:
-    return list(dict.fromkeys(bm25f.content_tokens(bm25f.tokenize(prompt))))[:QUERY_TERM_CAP]
+    return memory_query.query_terms(prompt, cap=QUERY_TERM_CAP, minimum=MIN_QUERY_TOKENS)
 
 
 def rank(terms, corpus, min_score: float = MIN_SCORE, top_k: int = TOP_K) -> list:

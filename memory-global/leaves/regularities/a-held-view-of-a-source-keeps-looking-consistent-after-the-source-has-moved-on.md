@@ -1,5 +1,6 @@
 ---
 name: a-held-view-of-a-source-keeps-looking-consistent-after-the-source-has-moved-on
+guidance: "A local snapshot can remain internally consistent as the source changes. Check freshness before treating a discrepancy as a contradiction."
 description: A locally held view of a source of truth is current only as of its read and stays self-consistent while the source changes, so a contradiction usually means the view is stale
 type: reference
 schema: regularity/v1
@@ -8,6 +9,7 @@ induced_from: [doubt-own-snapshot]
 rule_derived: "lifted from doubt-own-snapshot (stale main, bare probe, closure claim, subordinate self-report, expired constraint, backup-vs-source cases); no experience leaf backs it"
 introduced_by: grounding-norm
 created: 2026-10-30
+last_modified: 2026-12-24
 last_verified: 2026-10-30
 ---
 

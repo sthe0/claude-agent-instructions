@@ -1,14 +1,16 @@
 ---
 name: docs-accompany-architectural-change
-description: An architectural change (ADR, new subsystem, changed coordination model) is not delivered until the canonical read-first surface (README) reflects it — symmetric to tests-accompany-code; a design record only the implementer can find does not count as documented
+description: "When user-facing architecture changes, update the canonical overview with the code. Verify existing coverage before claiming a documentation exception."
+review_sources: [CLAUDE.md, README.md]
 type: feedback
 schema: principle/v1
 converted_from: leaf/v1
 grounded_in: [regularity:what-a-change-does-not-carry-ends-with-its-authors-context, regularity:a-change-outside-the-state-its-consumers-read-is-unseen-by-them]
 grounding_judged: 4e6a2829b12098a675eb8a3f223a33b0f4e796b153a46c35961205c838ce3c5b
-grounding_override: user-approved 2026-11-03: the judge finds part of the rule ungrounded (reaching the ADR from the README, and its tension with always-loaded cost); the remaining grounds cannot be removed and no non-thin regularity covers the gap under the r11 revision rules, so the defect is recorded rather than papered over; the repair is a per-clause split of the leaf or a new regularity, tracked as a follow-up issue.
+grounding_override: "user-approved 2026-11-03: the judge finds part of the rule ungrounded (reaching the ADR from the README, and its tension with always-loaded cost); the remaining grounds cannot be removed and no non-thin regularity covers the gap under the r11 revision rules, so the defect is recorded rather than papered over; the repair is a per-clause split of the leaf or a new regularity, tracked as a follow-up issue."
 created: 2026-06-26
-last_verified: 2026-06-26
+last_modified: 2026-12-24
+last_verified: 2026-12-24
 ---
 
 ## Difficulty
@@ -45,5 +47,5 @@ documented architecture reachable from the read-first surface
 
 - [[tests-accompany-code]] — the symmetric default on the runtime axis (output accompanies the artifact it describes)
 - [[plan-activity-ontology]] — the README update is part of a stage's *result*/control-criterion, not optional polish
-- `README.md` § Maintaining this README — "when the cooperation model changes, update the affected sections"
+- [README documentation map](../../README.md#documentation-map) and the [documentation index](../../docs/README.md) identify the overview and supporting pages.
 - regularity:what-a-change-does-not-carry-ends-with-its-authors-context — the regularity this rule rests on.

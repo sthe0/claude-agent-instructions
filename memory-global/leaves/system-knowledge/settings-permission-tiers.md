@@ -1,8 +1,11 @@
 ---
 name: settings-permission-tiers
+guidance: "Keep shared allowlists limited to verified read-only operations. Scope execution or write access to authorized roles, resources and stages."
 description: Where a tool permission belongs by class — read-only → versioned settings/base.json; code-executing needed by spawned developers → spawn-specialist.py --settings injection; never an exec entry in base.json.
+review_sources: [scripts/apply-settings.sh, scripts/lint-settings-base.py, scripts/spawn-specialist.py, scripts/lib/kind_baselines.py]
 type: reference
 created: 2026-07-23
+last_modified: 2026-12-24
 last_verified: 2026-09-26
 schema: principle/v1
 converted_from: leaf/v1
@@ -33,37 +36,14 @@ least-exposure placement of an agent tool permission
 - [[a-probe-observes-only-the-domain-it-reads]]
 - [[a-process-boundary-carries-only-what-is-passed-across-it]]
 
-## Guidance
+## Current guidance
 
-Two versioned sources feed a machine's live `~/.claude-agent/settings.json`
-`permissions.allow` (via `apply-settings.sh`, a union merge — base first, then
-local-only entries preserved):
+Check the effective identity, action, resource, destination and authority. Choose the narrowest supported grant for the operation.
 
-1. **`settings/base.json`** — merged into **every** machine on `git pull` **without
-   a prompt**. By security invariant it may hold **only side-effect-free (read-only)**
-   entries; `scripts/lint-settings-base.py` (a `verify-all` check) fails on anything
-   that could mutate state. Read-only classes: `Read(...)`/`WebSearch`/`WebFetch`,
-   read-only MCP (`get`/`list`/`search`/`describe`), `Bash(<verb>…)` where verb ∈
-   `READONLY_BASH`, read-only `git`/`arc` subcommands, and `python3` only for
-   `-c "` or `-m json.tool` (`READONLY_PYTHON3`). **`pytest` is NOT read-only** — the
-   `json.tool` "sibling precedent" does **not** license it.
-
-2. **Machine-local** entries in the live settings file — preserved by the union merge
-   but **not versioned/shareable**, so no good for a fix other machines must inherit.
-
-A **code-executing** permission scoped to spawned developers has no valid home in
-either: not base.json (fails the fleet-wide read-only invariant — you must never let
-`git pull` silently grant code-execution fleet-wide), not machine-local (not durable).
-The correct structural home is **`scripts/spawn-specialist.py`**, which launches the
-developer child as `claude -p --settings '{"env":{…}}' --permission-mode
-bypassPermissions`. Inject the exec allow into that `--settings` payload for
-`kind == "developer"` (`"permissions": {"allow": ["Bash(python3 -m pytest:*)"]}`):
-developer-spawn-scoped, versioned in the repo, never merged fleet-wide. Note
-`--permission-mode bypassPermissions` alone does **not** unblock a bare
-code-executing command — the Bash command-safety classifier is independent of
-permission mode; the allow entry is what lifts it. Verify a permission change to a
-spawn end-to-end with a **live** diagnostic spawn (does the child actually run the
-command without an approval prompt), not just a static test asserting the entry exists.
+1. `scripts/apply-settings.sh` merges the shared allowlist with local entries when applied. A source checkout update alone does not prove the profile changed. Only verified side-effect-free operations belong in the shared base. `scripts/lint-settings-base.py` filters rule shapes. Inspect the actual command, options and data flow as well.
+2. Machine-local rules affect that installation. They require their own authorization. A repeated prompt alone does not justify changing them.
+3. For a child, inspect the role defaults, validated stage resources, explicit grants and deny rules. See [[spawning-specialists]] and [the actual role baselines](../../../scripts/lib/kind_baselines.py). The caller may request only `default` or `plan` as an explicit mode on the Claude wrapper. A test runner can execute code and needs suitable scope.
+4. Exercise permitted behavior in an isolated fixture. If a live model check is required, verify the approved launcher, profile and budget first.
 
 ## Grant channel — a third home, for stage-scoped grants
 

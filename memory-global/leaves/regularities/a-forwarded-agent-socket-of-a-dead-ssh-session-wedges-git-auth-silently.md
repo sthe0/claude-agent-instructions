@@ -1,5 +1,6 @@
 ---
 name: a-forwarded-agent-socket-of-a-dead-ssh-session-wedges-git-auth-silently
+guidance: "A stale forwarded SSH agent socket can leave authentication waiting even when the network path works."
 description: A forwarded ssh-agent socket left by a dead ssh session still accepts connections, so git over ssh hangs silently at the publickey step and looks like a network fault
 type: reference
 schema: regularity/v1
@@ -8,6 +9,7 @@ induced_from: [ssh-stale-forwarded-agent-sock-hang]
 rule_derived: "lifted from ssh-stale-forwarded-agent-sock-hang; no experience leaf backs it (verified there on OpenSSH 9.6p1, Ubuntu, 2026-07-03)"
 introduced_by: grounding-norm
 created: 2026-10-30
+last_modified: 2026-12-24
 last_verified: 2026-10-30
 ---
 

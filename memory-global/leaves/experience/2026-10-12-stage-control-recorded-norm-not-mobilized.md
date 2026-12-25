@@ -1,11 +1,13 @@
 ---
 name: 2026-10-12-stage-control-recorded-norm-not-mobilized
+guidance: "Apply the relevant precedent while writing the check. If an advisory appears inapplicable, verify the difference in this case before dismissing it."
 description: Known vectors repeated in a plan authored after they were recorded, and a fired suite-scope advisory dismissed as intentional, because retrieval and the warning are advisory and the baseline check stays residual perception.
 type: reference
 schema: difficulty/v1
 generality: 0
 resolution_confirmed_by_user: "fedor (AskUserQuestion: 'Да — решено')"
 created: 2026-10-12
+last_modified: 2026-12-24
 last_verified: 2026-10-12
 generalized_into: [a-recorded-remedy-is-absent-at-the-act-it-governs]
 ---

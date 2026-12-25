@@ -1,5 +1,6 @@
 ---
 name: doubt-own-snapshot
+guidance: "When evidence conflicts with a requirement, check that the source is current, complete and relevant before questioning the requirement."
 description: When a user's stated requirement appears to contradict what you observe, first suspect your OWN source is stale or incomplete and refresh it before doubting the requirement or asking a clarifying question built on a false premise.
 type: feedback
 schema: principle/v1
@@ -7,6 +8,7 @@ converted_from: leaf/v1
 grounded_in: [regularity:a-held-view-of-a-source-keeps-looking-consistent-after-the-source-has-moved-on]
 grounding_judged: 74bf1b4407a77d21f2e33440d0674d88fd6e6efdc722abb90c7afa12c65ea484
 created: 2026-07-02
+last_modified: 2026-12-24
 last_verified: 2026-10-10
 ---
 

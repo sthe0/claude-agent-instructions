@@ -1,5 +1,6 @@
 ---
 name: 2026-06-30-shared-tree-suite-failure-wrong-ownership-attribution
+guidance: "Reproduce a shared-tree test failure on a clean, matching baseline before assigning it to the current change or touching another session's files."
 description: Difficulty — a full-suite or gate run goes red in a SHARED working tree and you attribute it to your change, but the root cause is UNRELATED parallel-session WIP (another session uncommitted files, conflict markers, a half-finished feature). Diagnose ownership first (git status; is the failing artifact in my changeset; was it dirty or red BEFORE I touched anything) before treating suite-red as your own regression. Recurs whenever several sessions share one tree.
 type: reference
 schema: difficulty/v1
@@ -7,6 +8,7 @@ generality: 0
 resolution_confirmed_by_user: "user (inherited from parent 2026-06-29-org-portable-core-internal-coupling-opt-in; re-confirmed live this session)"
 refs: [2026-06-29-org-portable-core-internal-coupling-opt-in.md, 2026-06-29-resume-paused-task-isolated-worktree-pinned-sha.md]
 created: 2026-06-30
+last_modified: 2026-12-24
 last_verified: 2026-10-25
 generalized_into: [a-shared-resource-moves-under-others-action]
 ---

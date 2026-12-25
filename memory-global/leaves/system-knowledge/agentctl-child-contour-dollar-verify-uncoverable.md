@@ -1,11 +1,13 @@
 ---
 name: agentctl-child-contour-dollar-verify-uncoverable
+guidance: "If a linked child cannot validate a verification command, inspect the handoff rules, shell syntax and granted resources before changing the check."
 description: "agentctl: a linked child contour can never self-approve when the parent stage's engine-executed verify_command contains $, a backtick, a redirection, a heredoc marker or a subshell paren — the handoff writer drops those segments (grants.py _verify_command_segments feeds derive_stage_grants) while the autonomy checker (gates.py parent_norm_boundary) demands identical grant-entry text or per-segment Bash(<prefix>:*) coverage; recorded incident: a large stage dispatched 2026-12-03 burned its whole planning budget ($16.97, zero code written) at exactly this refusal. Proven workaround: respell the stage verify_command to literal absolute paths (drop the output redirection), declare [stage.grants] with the implementation-call rules and a write add_dir, probe coverage before replan."
 type: reference
 schema: regularity/v1
 given: code
 given_source: scripts/agentctl/grants.py
 created: 2026-12-04
+last_modified: 2026-12-24
 last_verified: 2026-12-04
 ---
 

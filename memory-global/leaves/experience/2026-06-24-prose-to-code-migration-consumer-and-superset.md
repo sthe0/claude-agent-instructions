@@ -1,11 +1,13 @@
 ---
 name: 2026-06-24-prose-to-code-migration-consumer-and-superset
-description: Difficulty — moving a prose coordination process into agentctl code fails two ways: the new code has no runtime consumer (advisory dead code, e.g. a pure function nothing calls), or it is narrower than the prose it 'replaces' (information loss). Fix: (a) give the function a real consumer today, ideally an existing duplicated implementation it can delegate to; (b) before collapsing prose to a code pointer, check whether the prose is a richer superset — if so cross-reference, don't delete.
+guidance: "When moving a rule into code, exercise the actual consumer. Compare both permitted and blocked cases against the rule before removing the prose."
+description: "Difficulty — moving a prose coordination process into agentctl code fails two ways: the new code has no runtime consumer (advisory dead code, e.g. a pure function nothing calls), or it is narrower than the prose it 'replaces' (information loss). Fix: (a) give the function a real consumer today, ideally an existing duplicated implementation it can delegate to; (b) before collapsing prose to a code pointer, check whether the prose is a richer superset — if so cross-reference, don't delete."
 type: reference
 schema: difficulty/v1
 resolution_confirmed_by_user: "Принять и запушить"
 refs: [2026-05-26-agent-system-plan-vs-reality-drift]
 created: 2026-06-24
+last_modified: 2026-12-24
 last_verified: 2026-07-03
 generalized_into: [a-mechanism-green-in-isolation-can-lack-consumers-and-population]
 ---

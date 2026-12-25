@@ -1,11 +1,13 @@
 ---
 name: 2026-10-12-stage-control-liveness-nondeterminism
+guidance: "Distinguish unavailable or transient observations from a missing result. Repeat a bounded check under matching conditions and record the uncertainty."
 description: Network and live-API reads and a local exit-1 that does not reproduce, scored as a missing artifact or a failed stage, plus a loop guard that cannot tell a repeat from a new failure.
 type: reference
 schema: difficulty/v1
 generality: 0
 resolution_confirmed_by_user: "fedor (AskUserQuestion: 'Да — решено')"
 created: 2026-10-12
+last_modified: 2026-12-24
 last_verified: 2026-10-12
 generalized_into: [a-non-hermetic-read-fails-independently-of-the-artifact, a-two-valued-judge-absorbs-could-not-look]
 ---

@@ -25,8 +25,8 @@ Subcommands:
   new                 Write a fresh standalone leaf (first occurrence).
   extend              Append a new `### context` to an existing leaf; once it
                       holds >=2 contexts, scaffold `## Common core & variations`.
-  ticket              Write a THIN pointer leaf (record lives in the ticket)
-                      and print the structured body to stdout for posting.
+  ticket              Write a pointer leaf and print a structured draft to
+                      stdout. Publication is a separate, authorized action.
   split-contexts      Read-only: list `<id> <heading>` per `### ` context of a
                       leaf — the ids a split manifest names.
   split-apply         Execute a split manifest the memory curator wrote: move
@@ -95,6 +95,7 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 from agentctl import edit_ledger  # noqa: E402
+import memory_dates  # noqa: E402
 from lib import leaf_forms  # noqa: E402
 from lib import memory_retrieval_ledger  # noqa: E402
 from lib import principle_provenance as pp  # noqa: E402
@@ -198,11 +199,13 @@ def birth_lines() -> list[str]:
 
 def frontmatter(name: str, description: str, confirmed_by: str,
                 refs: list[str] | None, plan_file: str | None,
-                ticket: str | None, date: str, tier: int | None = None) -> str:
+                ticket: str | None, date: str, tier: int | None = None,
+                guidance: str | None = None) -> str:
     lines = [
         "---",
         f"name: {name}",
-        f"description: {description}",
+        *([f"guidance: {json.dumps(guidance, ensure_ascii=False)}"] if guidance else []),
+        f"description: {json.dumps(description, ensure_ascii=False)}",
         "type: reference",
         "schema: difficulty/v1",
         # Emitted on newly created leaves only; existing leaves are left
@@ -211,7 +214,7 @@ def frontmatter(name: str, description: str, confirmed_by: str,
         # in regularities) — see experience-leaf-schema.md.
         "generality: 0",
         *birth_lines(),
-        f'resolution_confirmed_by_user: "{confirmed_by}"',
+        f"resolution_confirmed_by_user: {json.dumps(confirmed_by, ensure_ascii=False)}",
     ]
     # Difficulty tier (ADR-0002): emitted only when explicitly tier-1. Absence
     # implies tier 0 (state-level), so a clean run needs no tag — the σ-sentinel
@@ -225,8 +228,9 @@ def frontmatter(name: str, description: str, confirmed_by: str,
     if ticket:
         lines.append(f"ticket: {ticket}")
     # Temporal frontmatter (memory-temporal-frontmatter.md): created is set once
-    # at birth; last_verified equals created at birth and is bumped on revision.
+    # at birth. A later example changes the content, not the last check.
     lines.append(f"created: {date}")
+    lines.append(f"last_modified: {date}")
     lines.append(f"last_verified: {date}")
     lines.append("---\n")
     return "\n".join(lines)
@@ -236,7 +240,7 @@ def standalone_body(a) -> str:
     name = f"{a.date}-{a.slug}"
     parts = [
         frontmatter(name, a.description, a.confirmed_by, a.refs, a.plan_file,
-                    None, a.date, getattr(a, "tier", None)),
+                    None, a.date, getattr(a, "tier", None), getattr(a, "guidance", None)),
         f"\n# {a.title}\n",
         "\n## Difficulty\n", f"{a.difficulty}\n",
         "\n## Order & criterion\n", f"{a.order}\n",
@@ -252,13 +256,12 @@ def standalone_body(a) -> str:
 
 def ticket_leaf_body(a) -> str:
     name = f"{a.date}-{a.slug}"
-    url = a.ticket_url or a.ticket
+    reference = f"{a.ticket} ({a.ticket_url})" if a.ticket_url and a.ticket_url != a.ticket else a.ticket
     body = [
         frontmatter(name, a.description, a.confirmed_by, a.refs, None, a.ticket,
-                    a.date, getattr(a, "tier", None)),
+                    a.date, getattr(a, "tier", None), getattr(a, "guidance", None)),
         f"\n# {a.title}\n",
-        "\nFull structured record (Difficulty / Order & criterion / Context / "
-        f"Working plan) — in the ticket: {url}.\n",
+        f"\nRelated ticket: {reference}. Check the ticket for the latest published record.\n",
     ]
     if a.distill:
         body += [f"\n{a.distill}\n"]
@@ -281,7 +284,10 @@ def ticket_comment(a) -> str:
 def update_subindex(exp_dir: Path, date: str, title: str, filename: str,
                     description: str, session: str | None = None) -> None:
     idx = exp_dir / "MEMORY.md"
-    pointer = f"- [{date} — {title}]({filename}) — {description}\n"
+    if not any(ch in description for ch in "[]"):
+        pointer = f"- [{description}]({filename})\n"
+    else:
+        pointer = f"- [{date} — {title}]({filename}) — {description}\n"
     month = date[:7]
     if not idx.exists():
         text = (
@@ -397,8 +403,7 @@ def cmd_search(a) -> int:
         desc = ""
         leaf_domain = None
         if fm:
-            dm = re.search(r"^description:\s*(.*)$", fm.group(1), re.MULTILINE)
-            desc = dm.group(1) if dm else ""
+            desc = leaf_forms.field(fm.group(1), "description") or ""
             ddm = re.search(r"^domain:\s*(\S+)", fm.group(1), re.MULTILINE)
             leaf_domain = ddm.group(1) if ddm else None
         if dom and tier in ("regularities", "principles") and leaf_domain and leaf_domain != dom:
@@ -407,7 +412,8 @@ def cmd_search(a) -> int:
         sec = text[sec_span[0]:sec_span[1]] if sec_span else ""
         score = term_score(desc + " " + sec, terms)
         if score:
-            scored.append((score, leaf, desc.strip()))
+            advice = leaf_forms.field(fm.group(1), "guidance") if fm else None
+            scored.append((score, leaf, advice or desc.strip()))
     scored.sort(key=lambda x: -x[0])
     noun = {"regularities": "regularity", "principles": "principle",
             "system-knowledge": "system-knowledge leaf"}.get(tier, "experience leaf")
@@ -514,7 +520,22 @@ def cmd_promote_scan(a) -> int:
     return 0
 
 
+def pointer_advice(a) -> str:
+    """Keep long incident descriptions for matching. Never truncate the operative condition."""
+    if not memory_dates.parse_iso(a.date):
+        sys.exit(f"invalid record date: {a.date}")
+    advice = getattr(a, "guidance", None)
+    if advice is None:
+        advice = a.description
+    if (not advice.strip() or len(advice) > leaf_forms.GUIDANCE_MAX_CHARS
+            or "\n" in advice or "\r" in advice):
+        sys.exit(f"Supply --guidance as one current recommendation of at most "
+                 f"{leaf_forms.GUIDANCE_MAX_CHARS} characters. Keep the case in --description.")
+    return advice.strip()
+
+
 def cmd_new(a) -> int:
+    a.guidance = pointer_advice(a)
     exp_dir = experience_dir(a.scope, a.project_dir)
     exp_dir.mkdir(parents=True, exist_ok=True)
     filename = f"{a.date}-{a.slug}.md"
@@ -559,7 +580,7 @@ def cmd_new(a) -> int:
               f"creating the leaf unchecked", file=sys.stderr)
     path.write_text(standalone_body(a), encoding="utf-8")
     edit_ledger.stamp(str(path), "record-experience:new", session=getattr(a, "session", None))
-    update_subindex(exp_dir, a.date, a.title, filename, a.description,
+    update_subindex(exp_dir, a.date, a.title, filename, a.guidance,
                     session=getattr(a, "session", None))
     ledger_record("new", a, a.difficulty, [path])
     print(f"wrote {path}\nupdated {exp_dir / 'MEMORY.md'}")
@@ -590,12 +611,21 @@ def cmd_extend(a) -> int:
             f"**Common:** {common}\n\n**Variations:** {variations}\n\n"
         )
         text = text[:new_span[1]] + synth + text[new_span[1]:]
-    # Extending a leaf re-confirms it: bump last_verified to the extend date, and
-    # backfill created if a legacy leaf predates the temporal-frontmatter contract.
-    if FRONTMATTER.match(text):
-        if not re.search(r"^created\s*:", FRONTMATTER.match(text).group(1), re.MULTILINE):
-            text = set_fm_field(text, "created", a.date)
-        text = set_fm_field(text, "last_verified", a.date)
+    if match := FRONTMATTER.match(text):
+        fm = match.group(1)
+        verified = memory_dates.top_level_value(fm, "last_verified")
+        if not memory_dates.parse_iso(a.date):
+            sys.exit(f"invalid context date: {a.date}")
+        if verified is None:
+            text = set_fm_field(text, "last_verified", memory_dates.UNVERIFIED)
+        created = memory_dates.top_level_value(fm, "created")
+        modified = memory_dates.top_level_value(fm, "last_modified")
+        if created is None:
+            created = min(d for d in (verified, modified, a.date) if memory_dates.parse_iso(d))
+            text = set_fm_field(text, "created", created)
+        # A back-dated example must not roll back a later recorded edit.
+        text = set_fm_field(text, "last_modified", max(created, modified or "", a.date))
+        check_dates(text)
     path.write_text(text, encoding="utf-8")
     edit_ledger.stamp(str(path), "record-experience:extend", session=getattr(a, "session", None))
     ledger_record("extend", a, f"{a.context_label} {a.plan}", [path])
@@ -603,6 +633,12 @@ def cmd_extend(a) -> int:
     if n_ctx >= 2 and (not a.common or not a.variations):
         print("→ fill `## Common core & variations` to distill the general solution")
     return 0
+
+
+def check_dates(text: str) -> None:
+    issues = memory_dates.validate_temporal(FRONTMATTER.match(text).group(1), require=True)
+    if issues:
+        sys.exit("invalid memory dates: " + ", ".join(issues))
 
 
 def cmd_set_last_verified(a) -> int:
@@ -615,7 +651,10 @@ def cmd_set_last_verified(a) -> int:
     text = path.read_text(encoding="utf-8")
     if not FRONTMATTER.match(text):
         sys.exit(f"leaf has no YAML frontmatter block: {path}")
+    if not memory_dates.parse_iso(a.date):
+        sys.exit(f"invalid verification date: {a.date}")
     new_text = set_fm_field(text, "last_verified", a.date)
+    check_dates(new_text)
     path.write_text(new_text, encoding="utf-8")
     edit_ledger.stamp(str(path), "record-experience:set-last-verified",
                       session=getattr(a, "session", None))
@@ -624,6 +663,7 @@ def cmd_set_last_verified(a) -> int:
 
 
 def cmd_ticket(a) -> int:
+    a.guidance = pointer_advice(a)
     exp_dir = experience_dir(a.scope, a.project_dir)
     exp_dir.mkdir(parents=True, exist_ok=True)
     filename = f"{a.date}-{a.slug}.md"
@@ -632,10 +672,10 @@ def cmd_ticket(a) -> int:
         sys.exit(f"refusing to overwrite existing leaf: {path}")
     path.write_text(ticket_leaf_body(a), encoding="utf-8")
     edit_ledger.stamp(str(path), "record-experience:ticket", session=getattr(a, "session", None))
-    update_subindex(exp_dir, a.date, a.title, filename, a.description,
+    update_subindex(exp_dir, a.date, a.title, filename, a.guidance,
                     session=getattr(a, "session", None))
     print(f"wrote thin leaf {path}\nupdated {exp_dir / 'MEMORY.md'}", file=sys.stderr)
-    print("\n===== post this on the ticket =====", file=sys.stderr)
+    print("\n===== ticket draft — publish only within the authorized scope =====", file=sys.stderr)
     print("NOTE: headers below are English (the LEAF stays English per repo policy).",
           file=sys.stderr)
     print("  Before posting, translate headers + prose to the TICKET's language,",
@@ -829,6 +869,10 @@ def manifest_problems(manifest: dict) -> list[str]:
         for key in CLUSTER_TEXT_KEYS:
             if not isinstance(cluster.get(key), str) or not cluster[key].strip():
                 out.append(f"{where} '{key}' must be a non-empty string")
+        advice = cluster.get("guidance", cluster.get("description"))
+        if (not isinstance(advice, str) or not advice.strip()
+                or len(one_line(advice)) > leaf_forms.GUIDANCE_MAX_CHARS):
+            out.append(f"{where} needs short guidance within {leaf_forms.GUIDANCE_MAX_CHARS} characters")
         slug = cluster.get("slug")
         if isinstance(slug, str) and slug:
             if not SLUG.fullmatch(slug):
@@ -983,7 +1027,9 @@ def split_pointer_list(source: Path, root: Path, clusters: list[dict],
 
 
 def rewritten_source(parsed: SourceContexts, kept: list[str], pointers: str, date: str) -> str:
-    out = note_split_in_description(parsed.head, date) + "\n" + pointers
+    head = note_split_in_description(parsed.head, date)
+    previous = frontmatter_values(head).get("last_modified", "")
+    out = set_fm_field(head, "last_modified", max(previous, date)) + "\n" + pointers
     if parsed.preamble.strip():
         out += "\n" + parsed.preamble.strip("\n") + "\n"
     out += "".join("\n" + block for block in kept)
@@ -1011,13 +1057,20 @@ def add_pointer_to_split_list(text: str, bullet: str) -> str | None:
     return None
 
 
+def cluster_advice(cluster: dict) -> str:
+    return one_line(cluster.get("guidance", cluster["description"]))
+
+
 def cluster_leaf_text(cluster: dict, blocks: list[str], carried: dict[str, str],
                       source: Path, leaf: Path, date: str) -> str:
-    fm = ["---", f"name: {cluster['slug']}", f"description: {one_line(cluster['description'])}"]
+    fm = ["---", f"name: {cluster['slug']}",
+          f"guidance: {json.dumps(cluster_advice(cluster), ensure_ascii=False)}",
+          f"description: {json.dumps(one_line(cluster['description']), ensure_ascii=False)}"]
     fm += [f"{key}: {carried[key]}" for key in CARRIED_KEYS if key in carried]
     fm += birth_lines()
     fm += [f"resolution_confirmed_by_user: {carried['resolution_confirmed_by_user']}",
-           f"created: {date}", f"last_verified: {date}", "---", ""]
+           f"created: {date}", f"last_modified: {date}",
+           f"last_verified: {memory_dates.UNVERIFIED}", "---", ""]
     origin = os.path.relpath(source, leaf.parent)
     return (
         "\n".join(fm)
@@ -1071,6 +1124,8 @@ def cluster_regularity_links(leaves_dir: Path, clusters: list[dict], leaves: dic
 
 
 def cmd_split_apply(a) -> int:
+    if not memory_dates.parse_iso(a.date):
+        refuse(f"invalid split date: {a.date}")
     manifest, manifest_path = read_manifest(a.manifest)
     root = manifest_root(manifest, manifest_path)
     refuse_canon(root, "split-apply")
@@ -1128,7 +1183,7 @@ def cmd_split_apply(a) -> int:
             write_text_exact(path, content)
         for cluster in manifest["clusters"]:
             update_subindex(experience, a.date, one_line(cluster["name"]),
-                            f"{cluster['slug']}.md", one_line(cluster["description"]),
+                            f"{cluster['slug']}.md", cluster_advice(cluster),
                             session=getattr(a, "session", None))
     except Exception as exc:
         snapshot.restore()
@@ -1749,6 +1804,8 @@ def build_parser() -> argparse.ArgumentParser:
         sp.add_argument("--slug", required=True)
         sp.add_argument("--title", required=True)
         sp.add_argument("--description", required=True)
+        sp.add_argument("--guidance", help="current advice for retrieval and the index, "
+                        f"required for a description over {leaf_forms.GUIDANCE_MAX_CHARS} characters")
         sp.add_argument("--confirmed-by", required=True, dest="confirmed_by")
         sp.add_argument("--difficulty", required=True)
         sp.add_argument("--order", required=True)

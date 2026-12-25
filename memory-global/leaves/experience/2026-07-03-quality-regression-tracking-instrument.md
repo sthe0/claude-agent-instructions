@@ -1,12 +1,14 @@
 ---
 name: 2026-07-03-quality-regression-tracking-instrument
-description: Built the missing loop for detecting task-quality degradation caused by instruction/code edits: mandatory user-confirmed 1-5 rating at the resolution gate stamped with instructions_head, in-flight user-signal counters in the scorecard, degradation flags yielding a commit range, and a ranked-shortlist investigation helper + runbook leaf.
+guidance: "Track observed outcomes and explicit feedback alongside instruction changes. Separate an unobserved result from a confirmed success or failure."
+description: "Built the missing loop for detecting task-quality degradation caused by instruction/code edits: mandatory user-confirmed 1-5 rating at the resolution gate stamped with instructions_head, in-flight user-signal counters in the scorecard, degradation flags yielding a commit range, and a ranked-shortlist investigation helper + runbook leaf."
 type: reference
 schema: difficulty/v1
 generality: 0
 resolution_confirmed_by_user: "Fedor (AskUserQuestion: 'Решена, оценка 3')"
 refs: [policy-effectiveness-tracking, quality-regression-investigation, 2026-06-29-agentctl-verify-venue-worktree-needs-substantive-replan]
 created: 2026-07-03
+last_modified: 2026-12-24
 last_verified: 2026-07-03
 generalized_into: [an-unkeyed-or-unweighted-total-misranks-the-decision-it-feeds]
 ---

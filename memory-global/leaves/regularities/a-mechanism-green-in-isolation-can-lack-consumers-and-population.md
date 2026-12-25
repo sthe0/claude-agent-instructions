@@ -1,11 +1,13 @@
 ---
 name: a-mechanism-green-in-isolation-can-lack-consumers-and-population
+guidance: "A component can pass its own tests while its entry point, production callers, installation or existing data still fail."
 description: A new or tightened mechanism whose own tests pass can still have no production caller, no entry point or onboarding path, and newly enforced violations across the corpus it was never run on.
 type: reference
 schema: regularity/v1
 generality: 2
 induced_from: [2026-06-24-prose-to-code-migration-consumer-and-superset, 2026-06-27-stub-mechanism-not-deployable-until-caller-cli-onboarding, 2026-06-30-validator-tightening-newly-enforces-latent-violations, 2026-06-29-cost-tracking-three-levels-attribution]
 created: 2026-10-27
+last_modified: 2026-12-24
 last_verified: 2026-10-27
 ---
 # A new or tightened mechanism whose own tests pass can still have no production caller, no entry point or onboarding path, and newly enforced violations across the corpus it was never run on

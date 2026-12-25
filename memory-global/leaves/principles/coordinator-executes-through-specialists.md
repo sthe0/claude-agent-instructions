@@ -1,19 +1,25 @@
 ---
 name: coordinator-executes-through-specialists
-description: The root coordinator achieves change by dispatching specialists, not by editing directly — direct Bash/Edit/Write by the root is a difficulty signal, not the default path.
+description: "Apply the specialist role inline when permitted. A separate process needs a suitable task, client support and authority to delegate."
+review_sources: [CLAUDE.md, skills/specializations/_shared/marker-protocol.md]
 type: reference
 schema: principle/v1
 generality: 2
 domain: coordination
 grounded_in: [regularity:root-direct-edits-accumulate-context-and-skip-review]
 grounding_judged: 186afb808ec1493d88e5894206089f7307a4ec9e6a4a1b55af398d3ecf53fc21
-grounding_override: Stamp: the leaf is not edited in this conversion and its grounded_in is fixed as the leaf states it; the judge finds the listed grounds support the central rule but not every clause, which a later curator split of the leaf can address.
+grounding_override: "Stamp: the leaf is not edited in this conversion and its grounded_in is fixed as the leaf states it; the judge finds the listed grounds support the central rule but not every clause, which a later curator split of the leaf can address."
 created: 2026-06-26
-last_verified: 2026-06-26
+last_modified: 2026-12-24
+last_verified: 2026-12-24
 rule_derived: "Seed principle lifted from a coordinator-pitfalls row (ADR-0001 S2.5); no experience leaf recorded."
 ---
 
-# The coordinator executes through specialists
+# Choosing how to apply a specialist role
+
+## Current guidance
+
+A role supplies a method. When working inline, keep the conversation and constraints. A spawned process needs its own brief, scope and checks. Follow the client and user restrictions on delegation. A denial to a child never grants the parent permission. A parent can only take a step covered by its own authority.
 
 ## Principle
 
@@ -39,6 +45,6 @@ The principle fails its goal if sessions that dispatch substantive production wo
 
 ## See also
 
-- `~/.claude-agent/CLAUDE.md` § Coordination — you are the manager.
+- [Core instructions](../../../CLAUDE.md) for task classification and specialist selection.
 - [[result-checked-against-its-result-image]] — the verification half of the same loop.
 - `docs/adr/0001-consensus-architecture.md`.

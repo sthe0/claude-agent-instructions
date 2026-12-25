@@ -1,12 +1,14 @@
 ---
 name: 2026-06-27-stub-mechanism-not-deployable-until-caller-cli-onboarding
-description: Difficulty — the difficulty-channel (port + tracker/external adapters + tests) looked done but could not be handed to other people: no production code path called .submit() (only tests did), the hardcoded queue (CORE-INSTR) never existed, there was no CLI entry, the channel was not config-selectable, and no onboarding step provisioned identity/credentials. Plus per-machine authority (is_author) was stored in config.md, which is git-shared via symlink, so it could not actually vary per machine.
+guidance: "Trace the installed entry point to a real caller. A tested adapter still needs wiring, an operator route and an end-to-end check."
+description: "Difficulty — the difficulty-channel (port + tracker/external adapters + tests) looked done but could not be handed to other people: no production code path called .submit() (only tests did), the hardcoded queue (CORE-INSTR) never existed, there was no CLI entry, the channel was not config-selectable, and no onboarding step provisioned identity/credentials. Plus per-machine authority (is_author) was stored in config.md, which is git-shared via symlink, so it could not actually vary per machine."
 type: reference
 schema: difficulty/v1
 generality: 0
 resolution_confirmed_by_user: "fedor.solovyev"
 refs: [docs/adr/0001-consensus-architecture.md, scripts/difficulty_channel/, scripts/file-difficulty.py, 2026-06-25-critique-primitive-unifies-conflict-and-principle.md, 2026-06-25-state-gate-needs-acting-session-at-executing-via-toml.md, 2026-06-24-gate-exemption-is-category-error-for-result-images.md]
 created: 2026-06-29
+last_modified: 2026-12-24
 last_verified: 2026-06-30
 generalized_into: [a-mechanism-green-in-isolation-can-lack-consumers-and-population, a-tool-relies-on-facilities-its-authors-host-supplies-unasked]
 ---

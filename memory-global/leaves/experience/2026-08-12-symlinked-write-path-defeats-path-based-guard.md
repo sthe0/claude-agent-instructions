@@ -1,6 +1,7 @@
 ---
 name: 2026-08-12-symlinked-write-path-defeats-path-based-guard
-description: A guard that keeps sessions out of a canonical checkout by comparing the literal path it is handed exempts a directory that is itself a symlink INTO that checkout — so every 'personal auto-memory' write physically landed in the copy only pull may touch, and an ignore rule hid the result from status. Fix: dereference before deciding, and move the editable state into a second permanent checkout behind an env seam with a fallback, protecting that new checkout in every site that classifies checkouts by NAME.
+guidance: "Verify the resolved write destination, including symlinked ancestors and new paths, before applying a checkout boundary."
+description: "A guard that keeps sessions out of a canonical checkout by comparing the literal path it is handed exempts a directory that is itself a symlink INTO that checkout — so every 'personal auto-memory' write physically landed in the copy only pull may touch, and an ignore rule hid the result from status. Fix: dereference before deciding, and move the editable state into a second permanent checkout behind an env seam with a fallback, protecting that new checkout in every site that classifies checkouts by NAME."
 type: reference
 schema: difficulty/v1
 generality: 0
@@ -8,6 +9,7 @@ resolution_confirmed_by_user: "user (2026-08-12, resolution ask: «Решена,
 tier: 1
 refs: [two review requests in the internal monorepo, both landed to trunk (ids in project memory)]
 created: 2026-08-12
+last_modified: 2026-12-24
 last_verified: 2026-08-12
 generalized_into: [a-probe-observes-only-the-domain-it-reads]
 ---

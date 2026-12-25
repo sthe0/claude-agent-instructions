@@ -1,12 +1,14 @@
 ---
 name: 2026-07-03-engine-replan-artifact-discipline
-description: Engine-driven task hit three coupled coordinator errors around replan/dispatch: (1) editing the plan file at state.plan_path in place makes replan a self-diff (no_change) that silently drops the correction; (2) a substantive replan resets already-PASSED stages to PENDING, forcing re-verification of delivered work — verify_commands must therefore check durable properties, not time-bound tree states; (3) agentctl dispatch SPAWNS the specialist itself — running spawn-specialist.py on top double-spawns and burns budget.
+guidance: "Keep the approved plan intact while preparing a revision. Verify the selected plan, its digest and the stage being dispatched after replan."
+description: "Engine-driven task hit three coupled coordinator errors around replan/dispatch: (1) editing the plan file at state.plan_path in place makes replan a self-diff (no_change) that silently drops the correction; (2) a substantive replan resets already-PASSED stages to PENDING, forcing re-verification of delivered work — verify_commands must therefore check durable properties, not time-bound tree states; (3) agentctl dispatch SPAWNS the specialist itself — running spawn-specialist.py on top double-spawns and burns budget."
 type: reference
 schema: difficulty/v1
 generality: 0
 resolution_confirmed_by_user: "user (AskUserQuestion at the resolution gate: «Да, решена»)"
 refs: [agentctl/cli.py, 2026-06-25-claude-md-reduction-floor.md]
 created: 2026-07-03
+last_modified: 2026-12-24
 last_verified: 2026-07-22
 generalized_into: [a-stage-control-is-re-evaluated-after-its-world-has-changed]
 ---

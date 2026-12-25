@@ -1,5 +1,6 @@
 ---
 name: a-judgement-call-contains-a-decidable-sub-decision
+guidance: "A judgment may include a smaller decision that observable inputs settle. Test that part separately from interpretation."
 description: A judgement a specialist makes in prose almost always contains a sub-decision decidable from observable inputs — a classification, a boolean marker, a count against a threshold — and the irreducible perception is only the remainder.
 type: reference
 schema: regularity/v1
@@ -7,6 +8,7 @@ generality: 2
 domain: coordination
 induced_from: [regex-not-for-semantic-classification, partition-markers, 2026-06-27-critique-output-must-be-code-verified-into-downstream-artifact, 2026-06-30-policy-as-code-split-judgment-defer-blocked-layer, 2026-07-14-claim-provenance-ledger-reasoning-deliverable, 2026-07-14-determinize-memory-org-principle-in-code, 2026-07-22-semantic-gate-regex-to-judge]
 created: 2026-10-27
+last_modified: 2026-12-24
 last_verified: 2026-10-27
 ---
 # A judgement a specialist makes in prose almost always contains a sub-decision decidable from observable inputs

@@ -1,5 +1,6 @@
 ---
 name: verify-right-axis-report-honestly
+guidance: "Match evidence to the claim. A successful import, build or unit test alone cannot establish live behavior, deployment or full coverage."
 description: Static checks (imports/tests/build-diff) never substitute for runtime correctness, durable-store coverage, universal-quantification, or provenance/conformance axes — each is its own axis and must be checked on its own terms.
 type: reference
 schema: principle/v1
@@ -8,6 +9,7 @@ grounded_in: [regularity:a-probe-observes-only-the-domain-it-reads, regularity:a
 grounding_judged: daf55595d6d7eaad8db8353b21d87e739b70e21a283eb00a902990d96c89ce42
 grounding_override: The leaf bundles several clauses resting on different regularities; across two judge rounds the judge alternately names a missing ground and then an irrelevant one among the added grounds, so no single grounded_in satisfies both; the repair is a per-clause split of the leaf, a content change outside this in-place conversion.
 created: 2026-09-15
+last_modified: 2026-12-24
 last_verified: 2026-10-26
 ---
 

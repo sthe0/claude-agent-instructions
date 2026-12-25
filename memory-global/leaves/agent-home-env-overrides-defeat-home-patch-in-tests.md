@@ -1,8 +1,10 @@
 ---
 name: agent-home-env-overrides-defeat-home-patch-in-tests
+guidance: "When testing configuration lookup, isolate the client and agent roots too. CLAUDE_CONFIG_DIR or CLAUDE_AGENT_HOME can override a temporary HOME."
 description: A test fixture that patches only HOME does not isolate configuration resolved through config_root.agent_home() — CLAUDE_CONFIG_DIR and CLAUDE_AGENT_HOME (exported by every agent launcher) outrank HOME, so the test silently reads the live machine opt-in/overrides; pin both env vars in the fixture.
 type: reference
 created: 2026-12-04
+last_modified: 2026-12-24
 last_verified: 2026-12-05
 ---
 

@@ -9,9 +9,9 @@ block. It is merged into each machine's live settings by
 
 ## What belongs here
 
-- **Yes:** side-effect-free Bash/VCS commands, read-only MCP tools
-  (`get_*` / `list_*` / `search_*` / `describe_*`), `WebSearch`, telemetry/limit
-  `env` keys — anything safe to grant identically on every machine.
+- **Yes:** side-effect-free Bash/VCS commands, read-only MCP tools, `WebSearch`
+  and telemetry or limit settings that are safe on every target machine.
+  Check the contract, arguments and destination for each operation.
 - **No:** anything that writes or mutates state, machine-specific absolute paths
   (`Read`/`Edit`/`Write` under `/home/<user>/…`), hooks, marketplaces, plugins,
   `model`, and ephemeral per-task grants (e.g. one-off `WebFetch` domains). Those
@@ -20,17 +20,23 @@ block. It is merged into each machine's live settings by
 
 ## Guardrail
 
-`git pull` of this base can change what the agent runs **without a prompt**, so
-`scripts/lint-settings-base.py` (wired into `verify-all.py`) fails the commit if
-any `allow` entry is not read-only. Keep the base side-effect-free.
+Applying the base can change what the agent runs **without a prompt**.
+`scripts/lint-settings-base.py` in `verify-all.py` rejects unrecognized
+permission patterns. A matching name or command prefix alone cannot establish
+the actual effects of a call.
 
 ## Merge semantics
 
-`apply-settings.sh` is idempotent and additive: it unions `permissions.allow`
-(base entries first), overlays `env` (local keys win on conflict), sets
-`permissions.defaultMode` from base only when the live file has none (a local
-value always wins; omitted if neither has it), and leaves every other key in the
-live file untouched. A backup is written to `<settings>.bak` before each swap.
+`apply-settings.sh` merges `permissions.allow` with base entries first. Existing
+local `permissions.defaultMode` and ordinary `env` keys take precedence.
+Omitting a key from the base generally leaves a local value intact.
+
+For automatic compaction the installer applies `autoCompactWindow` and
+`env.CLAUDE_CODE_AUTO_COMPACT_WINDOW` from the base when defined. It removes
+`env.CLAUDE_AUTOCOMPACT_PCT_OVERRIDE` and `env.CLAUDE_CODE_DISABLE_1M_CONTEXT`
+on each run. A backup is written to `<settings>.bak` before each swap.
+The [installer tests](../scripts/tests/test_apply_settings_autocompact.py)
+check the exceptions, preservation of unrelated settings and a second run.
 
 Not to be confused with `permissions/` — that is **workflow-level** permissions
 (higher-level granted actions), a different layer with its own CLI.

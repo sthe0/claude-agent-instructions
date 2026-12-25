@@ -1,6 +1,7 @@
 ---
 name: 2026-07-04-topological-gate-when-signal-unobservable
-description: Difficulty — a PreToolUse gate (hook-ask-text-split.py) meant to catch 'report lost because it shared one message with an AskUserQuestion' measured the wrong thing: it counted same-turn assistant TEXT in the transcript, but the client drops that text from the transcript entirely when it shares a message with the following tool_use — so the gate had NO observable and allowed the exact failure it existed to prevent. The general fix: when the signal that distinguishes the bad case is structurally unobservable to the gate's inputs, stop trying to measure it and forbid the whole risky TOPOLOGY instead (deny ANY ask in a turn that already completed a tool call), accepting the resulting over-strictness (every gate costs one timer-split turn) as the price of determinism. Record the platform behavior that forces the topological choice next to the mechanism, with a re-verify-before-relax probe, or the next maintainer 'simplifies' the gate back into the blind spot.
+guidance: "Locate a check where the required signal is actually observable. Test both a real violation and a compliant run through the live event path."
+description: "Difficulty — a PreToolUse gate (hook-ask-text-split.py) meant to catch 'report lost because it shared one message with an AskUserQuestion' measured the wrong thing: it counted same-turn assistant TEXT in the transcript, but the client drops that text from the transcript entirely when it shares a message with the following tool_use — so the gate had NO observable and allowed the exact failure it existed to prevent. The general fix: when the signal that distinguishes the bad case is structurally unobservable to the gate's inputs, stop trying to measure it and forbid the whole risky TOPOLOGY instead (deny ANY ask in a turn that already completed a tool call), accepting the resulting over-strictness (every gate costs one timer-split turn) as the price of determinism. Record the platform behavior that forces the topological choice next to the mechanism, with a re-verify-before-relax probe, or the next maintainer 'simplifies' the gate back into the blind spot."
 type: reference
 schema: difficulty/v1
 generality: 0
@@ -8,6 +9,7 @@ resolution_confirmed_by_user: "user"
 refs: [2026-06-24-gate-exemption-is-category-error-for-result-images.md, 2026-06-30-mechanize-subdifficulty-extraction-and-audit.md]
 plan_file: /home/the0/.claude-agent/plans/ask-delivery-determinism.toml
 created: 2026-07-04
+last_modified: 2026-12-24
 last_verified: 2026-07-20
 generalized_into: [a-two-valued-judge-absorbs-could-not-look]
 ---

@@ -1,6 +1,7 @@
 ---
 name: review-accompanies-code
-description: For review-gated work, a code-producing stage is not done until its change is an OPEN, self-justified review request — opening the review ≠ merging it, so a deferred trunk-land never licenses a deferred review — AND then driven by the author to MERGEABLE (CI green, reviewer comments answered, approval obtained) without being prompted, monitored via the long-job-monitoring mechanism; the change/review justifies each non-obvious field (rationale in commit/PR description where inline comments are impossible, e.g. JSON); symmetric author(developer)/reviewer
+description: "Check whether the change requires review. Verify the review, revision and blocking findings before accepting a code-producing stage."
+review_sources: [skills/specializations/developer/SKILL.md, skills/specializations/code-reviewer/SKILL.md, scripts/agentctl/gates.py]
 type: feedback
 schema: principle/v1
 converted_from: leaf/v1
@@ -8,6 +9,7 @@ grounded_in: [regularity:what-a-change-does-not-carry-ends-with-its-authors-cont
 grounding_judged: 94a5227f7de5eb8d01a6280f719f229e3009907b216b0bf81d40da5885fc4cc7
 grounding_override: Seed leaf fixed as class P on the named ground; the rule applies to review-gated work only, which the leaf states in its own scope, so the judge scope_mismatch reads the rule wider than the leaf does.
 created: 2026-07-27
+last_modified: 2026-12-24
 last_verified: 2026-10-12
 ---
 
@@ -38,13 +40,13 @@ delivering reviewed mergeable code changes
 
 ## Guidance
 
-**The rule is symmetric, and conditioned on the review gate.**
+First identify the authorized endpoint. The review-gated rule concerns delivery through human review. Local changes, a draft, a published PR and a merge each need their own evidence. A mention of a repository or reviewer alone grants no publishing authority.
 
-- **Author (developer / coordinator).** When the work is **review-gated** — a distinct human reviewer will look at it (not a sole-maintained fast-forward repo) — opening the review request (PR) is part of the **code-producing stage's done-criterion**, not a later step folded into landing. *Open ≠ merge:* deferring the trunk-land (a separate resolution-gate decision — see [[landing-discipline]]) does **not** license deferring the review. Push-success is not a done-signal; an **open** review request is. The default is to open the review yourself as the stage completes — do not wait for the user to ask *"where is the review?"*.
-- **Author, on driving the review to mergeable.** Opening the review is the *start* of the author's ownership, not the end. Until the change is **mergeable** — CI green, every reviewer comment answered, required approval obtained — the author drives it there **unprompted**: watch the review's checks, new comments, and approval; fix what CI or reviewers flag; re-check. Do not wait for the user to say *"the tests failed in your review"*. Reuse the zero-token mechanism in [[long-job-monitoring]] § Generalization — a detached poller emitting `CHECK_FAILED` / `NEW_COMMENTS` / `MERGED`, closure gated on the merged (or mergeable-and-approval-obtained) marker: *"submitted" ≠ "mergeable"*. Only reading a review comment and fixing the code stays in the model; the monitoring cadence and marker-emission are the poller's job, not the user's. A functional fix made after the owning stage already passed needs its own review pass, not just the original one — `gates.code_review_blockers` binds once, at the moment a `spawn:developer` stage is first recorded `passed`, and never re-fires on later edits to that stage's files. Addressing live PR-review comments routinely touches already-passed code after that binding, so a review-comment fix that changes actual logic/behavior (not a doc/typo/rename) needs a fresh `code-reviewer` pass — or, when a full pass is disproportionate to the fix's size, an explicit self-review note recorded in the PR reply — before it counts done. Precedent (2026-09-25, project memory): two functional fixes landed after their owning stage already passed, with no re-review at all; the original code-reviewer pass had even flagged one of the eventual human-review findings but scoped it out as "predates this diff" — a call that did not survive human review.
+- **Author.** When the stage calls for a published review request, prepare it and verify the current revision passed the required independent review before opening the PR. Verify the open PR itself. A push alone cannot establish that a reviewer received it. Check merge authority separately.
+- **Author, when asked to deliver a mergeable change.** Track checks, comments and approval. Fix and test issues within scope. Use the supported wait mechanism in [[long-job-monitoring]]. The stage's earlier review does not cover later functional changes. Re-review the changed code and record the evidence. A self-review note is sufficient only where the applicable rule allows it. In September 2026 two fixes to previously passed stages missed re-review, including one finding that had been scoped out earlier.
 - **Author, before any human sees it.** Opening or publishing a review request, and asking a colleague or the user to look at code, require that an independent `code-reviewer` (a separate spawn, not the coordinator) has already accepted the **full diff of the current head**. The coordinator's own read, a partial-file pass, a pass over an earlier commit, and an `override` do not count; a verdict of accept-with-fixes is not an accept until the fixes land and the changed files are re-reviewed. Precedent (2026-10-12): a PR went to review on the coordinator's own pass over 3 of 9 files at an earlier commit; the later independent review returned accept-with-fixes with five should-fix findings. (User rule: send to human review only code a review specialist has already accepted.) A structural form — an engine gate on PR open requiring a recorded `code-review` with `reviewer: code-reviewer` — is tracked as a backlog task.
 - **Author, on content.** When cloning an exemplar record/config, justify **each field against the target's own requirements** (endpoint, upstream provider, quota/pool model, protocol) — not against surface similarity to the sibling. Pick the *right* exemplar (one whose requirements match the target's), not the nearest-looking one. State the rationale for each **non-obvious** field (why present, why this value) in the review — and where the format forbids inline comments (JSON, some manifests), that rationale goes in the **commit message / PR description**, which is then the review's explanation of record.
-- **Reviewer (code-reviewer).** A review-gated code change with **no open review request** is not reviewable and not done. A cloned config record whose non-obvious fields carry **no stated rationale** is a **should-fix** — ask *why is this field here / why this value*, and check that each field is justified against the target's requirements, not merely present in the sibling. An **open review left with red CI or unanswered comments** is likewise not done — the author owns driving it to mergeable. Neither side waives silently.
+- **Reviewer.** Before publication judge the submitted diff. At delivery check the PR only where an open review is required. Flag unjustified cloned settings as a should-fix and verify the rationale against the target.
 
 **Named escape class** (changes that legitimately land without opening a separate review request):
 
@@ -54,11 +56,11 @@ delivering reviewed mergeable code changes
 
 ## See also
 
-- [[landing-discipline]] — the **terminal** state (trunk/main, reached before the resolution AskUserQuestion); this leaf is the **earlier** axis (an open review request at the code-producing stage). Open-review (here) and merged-to-trunk (there) are two distinct done-criteria on one change.
-- [[long-job-monitoring]] — the **mechanism** for driving an open review to mergeable (§ Generalization: detached poller + `CHECK_FAILED`/`NEW_COMMENTS`/`MERGED` markers, closure gated on merged). This leaf carries the *policy* (author owns the drive); that leaf carries the *how* (zero-token monitoring without offloading the cadence to the user).
+- [[landing-discipline]] covers the agreed destination. When integration is required, land and verify before the resolution AskUserQuestion.
+- [[long-job-monitoring]] covers how to wait for checks and distinguish review, approval and integration.
 - [[tests-accompany-code]] — the symmetric author/reviewer template on the *test* axis; this leaf is its twin on the *review* axis.
-- `~/.claude-agent/skills/specializations/developer/SKILL.md` § Self-review before COMPLETED (author side)
-- `~/.claude-agent/skills/specializations/code-reviewer/SKILL.md` § What you review (reviewer side)
+- `~/.claude-agent/skills/developer/SKILL.md` § Self-review before COMPLETED (author side)
+- `~/.claude-agent/skills/code-reviewer/SKILL.md` § What you review (reviewer side)
 - [[mirror-working-caller-before-bypass]] — the runtime-context analogue of "mirror the *right* exemplar by understanding, not surface".
 - [[determinize-required-specialist-dispatch]] — the mechanism (`review_dispatch` plugin) that pairs a `spawn:developer` stage's `dispatch` event with `gates.code_review_blockers`; its binding is one-shot at first-passage, which is exactly the gap the post-stage-fix sentence above names.
 - regularity:what-a-change-does-not-carry-ends-with-its-authors-context — the regularity this rule rests on.

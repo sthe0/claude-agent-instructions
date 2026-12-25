@@ -1,11 +1,13 @@
 ---
 name: a-dependencys-native-guarantees-are-established-before-compensation-is-built
+guidance: "Verify the dependency's guarantees for the installed version before adding a parser, retry or fallback. Recheck after an upgrade."
 description: Before writing a parser, normalizer, retry, fallback or local timeout around an external dependency, establish what the dependency guarantees itself in its current version; re-establish it when the dependency's version changes or when the same failure class needs a second patch.
 type: reference
 schema: principle/v1
 generality: 2
 grounded_in: [regularity:compensation-is-designed-from-the-observed-failure-not-from-the-dependency-guarantees]
 created: 2026-11-17
+last_modified: 2026-12-24
 last_verified: 2026-11-17
 grounding_judged: d6eb88f39f1de48f5e194b55faef7e0090f134cb2862db9c4bdb473bd9f25c3f
 ---

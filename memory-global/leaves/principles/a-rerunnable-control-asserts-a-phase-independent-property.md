@@ -1,5 +1,6 @@
 ---
 name: a-rerunnable-control-asserts-a-phase-independent-property
+guidance: "Test a durable postcondition when a check will run again later. Separate temporary preconditions and snapshots from the delivered result."
 description: A stage control is evaluated at record-result and again at verify-final, after the commit, the landing and every later stage; a pre-action probe, a working-tree diff, an exact-equality snapshot or a frozen literal is true in one phase only, so the control must assert a phase-independent end-state property, placed in the stage that owns it.
 type: reference
 schema: principle/v1
@@ -8,6 +9,7 @@ grounded_in: [regularity:a-stage-control-is-re-evaluated-after-its-world-has-cha
 grounding_judged: 23a2d3c30af21638267fb4ebd978c2b6d5bba8f8faf99deca2a5899a2e50a256
 domain: development
 created: 2026-10-12
+last_modified: 2026-12-24
 last_verified: 2026-10-12
 ---
 

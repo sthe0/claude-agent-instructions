@@ -17,6 +17,9 @@ import re
 import sys
 from pathlib import Path
 
+import memory_dates
+from lib import principle_provenance as pp
+
 REPO_ROOT = Path(__file__).resolve().parent.parent
 
 REQUIRED_FRONTMATTER = ("name", "description", "type")
@@ -33,7 +36,7 @@ def parse_frontmatter(text: str) -> dict[str, str] | None:
     block = m.group(1)
     out: dict[str, str] = {}
     for line in block.splitlines():
-        if not line.strip():
+        if not line.strip() or line[:1].isspace():
             continue
         if ":" not in line:
             continue
@@ -43,24 +46,35 @@ def parse_frontmatter(text: str) -> dict[str, str] | None:
 
 
 def list_leaf_files(memory_dir: Path) -> list[Path]:
-    leaves_dir = memory_dir / "leaves"
-    if not leaves_dir.is_dir():
-        return []
-    return sorted(p for p in leaves_dir.rglob("*.md"))
+    # Project memory may place leaves directly under the root, alongside sub-indexes.
+    return sorted(p for p in memory_dir.rglob("*.md") if p.name != "MEMORY.md" and p.is_file())
 
 
 def indexed_targets(memory_dir: Path) -> set[Path]:
-    """Return the set of leaf files referenced from MEMORY.md (resolved absolute)."""
-    index = memory_dir / "MEMORY.md"
-    if not index.exists():
-        return set()
-    text = index.read_text(encoding="utf-8")
+    """Walk the reachable local index graph once, retaining broken links for reporting."""
+    root = memory_dir.resolve()
+    todo = [root / "MEMORY.md"]
+    seen: set[Path] = set()
     out: set[Path] = set()
-    for m in LINK_RE.finditer(text):
-        target = m.group(1).split("#", 1)[0]
-        if target.startswith(("http://", "https://", "mailto:")):
+    while todo:
+        index = todo.pop().resolve()
+        if index in seen or not index.is_relative_to(root) or not index.is_file():
             continue
-        out.add((index.parent / target).resolve())
+        seen.add(index)
+        body = re.sub(r"<!--.*?-->|^```.*?^```[^\n]*", "", index.read_text(encoding="utf-8"),
+                      flags=re.DOTALL | re.MULTILINE)
+        for m in LINK_RE.finditer(body):
+            target = m.group(1).split("#", 1)[0]
+            if (not target.endswith(".md") or "<" in target or
+                    target.startswith(("http:", "https:", "mailto:", "/", "~", "$"))):
+                continue
+            ref = (index.parent / target).resolve()
+            if not ref.is_relative_to(root):
+                continue
+            if ref.name == "MEMORY.md" and ref.is_file():
+                todo.append(ref)
+            else:
+                out.add(ref)
     return out
 
 
@@ -70,6 +84,7 @@ def audit_memory(memory_dir: Path, stale_days: int, label: str,
         print(f"memory-audit: skip {label} — directory not found: {memory_dir}")
         return
 
+    memory_dir = memory_dir.resolve()
     leaves = list_leaf_files(memory_dir)
     indexed = indexed_targets(memory_dir)
     print(f"memory-audit: {label}  ({memory_dir})")
@@ -87,8 +102,8 @@ def audit_memory(memory_dir: Path, stale_days: int, label: str,
                 print(f"    {rel}")
 
     if do_orphans:
-        leaf_resolved = {p.resolve() for p in leaves}
-        orphans = sorted(leaf_resolved - indexed)
+        orphans = [p for p in leaves if p.resolve() not in indexed
+                   and not pp.index_exempt(p.relative_to(memory_dir))]
         if orphans:
             print(f"  ORPHAN leaves (on disk, not in MEMORY.md): {len(orphans)}")
             for p in orphans:
@@ -104,6 +119,7 @@ def audit_memory(memory_dir: Path, stale_days: int, label: str,
             if fm is None:
                 problems.append("no frontmatter")
             else:
+                problems.extend(memory_dates.validate_temporal(FRONTMATTER_RE.match(text).group(1), require=True))
                 for field in REQUIRED_FRONTMATTER:
                     if field not in fm or not fm[field]:
                         problems.append(f"missing '{field}'")
@@ -119,27 +135,27 @@ def audit_memory(memory_dir: Path, stale_days: int, label: str,
                 print(f"    {rel}  ({', '.join(problems)})")
 
     if do_stale:
-        now = dt.datetime.now()
-        threshold = now - dt.timedelta(days=stale_days)
-        stale: list[tuple[Path, dt.datetime]] = []
+        today = dt.date.today()
+        stale: list[tuple[int, Path]] = []
         ages: list[int] = []
         for p in leaves:
-            mtime = dt.datetime.fromtimestamp(p.stat().st_mtime)
-            age_days = (now - mtime).days
+            fm = parse_frontmatter(p.read_text(encoding="utf-8")) or {}
+            checked = memory_dates.parse_iso(fm.get("last_verified", ""))
+            if checked is None or checked > today:
+                print(f"  CHECK NEEDED (missing, unknown or invalid last_verified): {p.relative_to(memory_dir)}")
+                continue
+            age_days = (today - checked).days
             ages.append(age_days)
-            if mtime < threshold:
-                stale.append((p, mtime))
+            if age_days > stale_days:
+                stale.append((age_days, p))
         if ages:
             ages.sort()
             median = ages[len(ages) // 2]
             print(f"  age (days):  median={median}  max={max(ages)}")
         if stale:
-            print(f"  STALE leaves (mtime > {stale_days}d): {len(stale)}")
-            for p, mtime in sorted(stale, key=lambda x: x[1]):
-                rel = p.relative_to(memory_dir)
-                fm = parse_frontmatter(p.read_text(encoding="utf-8")) or {}
-                age = (now - mtime).days
-                print(f"    {age:>4}d  {rel}  (type={fm.get('type','?')})")
+            print(f"  REVIEW candidates (last_verified > {stale_days}d ago): {len(stale)}")
+            for age, p in sorted(stale, key=lambda x: (-x[0], x[1])):
+                print(f"    {age:>4}d  {p.relative_to(memory_dir)}")
 
 
 def main(argv: list[str] | None = None) -> int:

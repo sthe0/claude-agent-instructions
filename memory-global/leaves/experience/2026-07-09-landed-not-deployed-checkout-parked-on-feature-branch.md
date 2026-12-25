@@ -1,12 +1,14 @@
 ---
 name: 2026-07-09-landed-not-deployed-checkout-parked-on-feature-branch
-description: A fix committed to origin/main (hook-ask-defer-timer warn→block, f553e37, 20 tests green) was NOT live because the settings.json hook paths point at ONE checkout of the instructions repo, and that primary checkout was parked on a stale feature branch (26 commits behind main). So 34/36 live hooks silently ran old code although the fix was "landed". "landed ≠ deployed": committing to main does not deploy a hook whose deployed checkout serves a different branch. Also surfaced a second checkout (a separate worktree) pinning 2 hooks to yet another tree — hook code was non-homogeneous across checkouts. Fix: switch the primary checkout back to main (detach the other worktree first to free the branch name), verify runtime (re-run the hook's tests on the DEPLOYED copy), then collapse the redundant checkout so all hooks resolve to one main tree.
+guidance: "After landing a fix, resolve the configured executable and its checkout. Verify the running path before claiming the change is active."
+description: "A fix committed to origin/main (hook-ask-defer-timer warn→block, f553e37, 20 tests green) was NOT live because the settings.json hook paths point at ONE checkout of the instructions repo, and that primary checkout was parked on a stale feature branch (26 commits behind main). So 34/36 live hooks silently ran old code although the fix was \"landed\". \"landed ≠ deployed\": committing to main does not deploy a hook whose deployed checkout serves a different branch. Also surfaced a second checkout (a separate worktree) pinning 2 hooks to yet another tree — hook code was non-homogeneous across checkouts. Fix: switch the primary checkout back to main (detach the other worktree first to free the branch name), verify runtime (re-run the hook's tests on the DEPLOYED copy), then collapse the redundant checkout so all hooks resolve to one main tree."
 type: reference
 schema: difficulty/v1
 generality: 0
 resolution_confirmed_by_user: "Да — решено"
 refs: [scripts/hook-ask-defer-timer.py]
 created: 2026-07-09
+last_modified: 2026-12-24
 last_verified: 2026-07-11
 generalized_into: [a-probe-observes-only-the-domain-it-reads]
 ---

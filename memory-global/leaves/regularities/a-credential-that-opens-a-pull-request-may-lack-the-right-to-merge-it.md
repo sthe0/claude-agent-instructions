@@ -1,5 +1,6 @@
 ---
 name: a-credential-that-opens-a-pull-request-may-lack-the-right-to-merge-it
+guidance: "Permission to open a pull request can coexist with a refusal to merge or delete a branch. Verify each operation separately."
 description: A fine-grained forge token that can create PRs and issues can still be refused merge, repository creation and branch deletion, so the landing path depends on the rights held, not on the flow chosen.
 type: reference
 schema: regularity/v1
@@ -7,6 +8,7 @@ generality: 1
 induced_from: [2026-07-17-2026-07-17-core-pr-landing-with-fine-grained-pat]
 domain: landing
 created: 2026-11-03
+last_modified: 2026-12-24
 last_verified: 2026-11-03
 ---
 

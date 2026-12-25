@@ -1,5 +1,6 @@
 ---
 name: own-research-precedes-escalation
+guidance: "Use accessible, relevant evidence before escalating a question. Respect access boundaries and ask only for decisions or facts still missing."
 description: Before a question reaches the user, spend the cheap channels you already hold (memory, repo, docs/web, MCP, a domain-expert subagent) — at every moment a question arises, not only at plan approval.
 type: reference
 schema: principle/v1
@@ -7,6 +8,7 @@ converted_from: leaf/v1
 grounded_in: [regularity:a-question-escalated-by-reflex-spends-the-users-attention-a-held-channel-would-have-saved, regularity:a-users-revising-decision-reads-as-settled-though-its-technical-premise-was-never-checked]
 grounding_judged: adbc898249119f8dfc9530109f18763ccbb09271124d5161a079e43f5571bf14
 created: 2026-09-15
+last_modified: 2026-12-24
 last_verified: 2026-09-15
 ---
 

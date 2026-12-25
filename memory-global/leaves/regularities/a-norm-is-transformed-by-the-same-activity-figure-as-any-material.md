@@ -1,11 +1,13 @@
 ---
 name: a-norm-is-transformed-by-the-same-activity-figure-as-any-material
+guidance: "When improving a rule, treat the existing instruction as the material being changed. Identify the goal, method and evidence of improvement."
 description: Every reflexive operation of the agent system — self-improvement, overcoming a difficulty, self-diagnosis — decomposes without remainder into the elements of the base activity figure, with the norm itself in the place of the material.
 type: reference
 schema: regularity/v1
 generality: 3
 induced_from: [2026-07-14-smd-principle-norm-category-error-and-budget-exhaustion, function-place-difficulty]
 created: 2026-10-27
+last_modified: 2026-12-24
 last_verified: 2026-10-27
 ---
 # Every reflexive operation of the agent system

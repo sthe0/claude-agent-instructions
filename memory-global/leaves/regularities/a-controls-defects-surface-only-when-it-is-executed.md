@@ -1,11 +1,13 @@
 ---
 name: a-controls-defects-surface-only-when-it-is-executed
+guidance: "A check can look correct but fail on actual arguments, paths or data. Running it on representative inputs can expose those defects."
 description: A control (verify_command, final_check, CI job, lint rule) is code; its defects — a wrong argument order, a path that never exists, a check narrower than its claim — stay invisible on reading and surface at its first real execution.
 type: reference
 schema: regularity/v1
 generality: 2
 induced_from: [2026-07-09-gate-must-execute-what-it-attests, 2026-06-29-agentctl-verify-venue-worktree-needs-substantive-replan, 2026-07-20-stage-verify-command-narrower-than-final-check, 2026-07-01-monitor-self-defeats-verify-its-own-run, 2026-09-03-hygiene-sweep-ownership-check-argument-order-bug, 2026-10-12-stage-control-authoring-interface-mismatch]
 created: 2026-10-27
+last_modified: 2026-12-24
 last_verified: 2026-10-27
 ---
 # A control (verify_command, final_check, CI job, lint rule) is code

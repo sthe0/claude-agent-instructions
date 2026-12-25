@@ -1,5 +1,6 @@
 ---
 name: 2026-08-24-required-flag-strands-stubbed-callers
+guidance: "When adding a required CLI option, exercise the actual callers, including scripts whose tests replace the command with a stub."
 description: A gate added at the single producer (file-difficulty.py's exactly-one-of --cost/--cost-not-estimable) silently disabled an in-repo caller, and that caller's own test could not see it because the test stubbed the producer with a fake script; plus the general half — a gate binds only callers who pass through it, so the consuming surface must MARK the records that arrived by another path.
 type: reference
 schema: difficulty/v1
@@ -8,6 +9,7 @@ resolution_confirmed_by_user: "user"
 refs: [https://github.com/sthe0/claude-agent-instructions/commit/6a86058, https://github.com/sthe0/claude-agent-instructions/commit/dd88237, https://github.com/sthe0/claude-agent-instructions/commit/6fcc3e6, https://github.com/sthe0/claude-agent-instructions/issues/169]
 plan_file: /home/the0/.claude-agent/plans/cost-estimate-in-record.toml
 created: 2026-08-24
+last_modified: 2026-12-24
 last_verified: 2026-08-24
 generalized_into: [a-probe-observes-only-the-domain-it-reads]
 ---

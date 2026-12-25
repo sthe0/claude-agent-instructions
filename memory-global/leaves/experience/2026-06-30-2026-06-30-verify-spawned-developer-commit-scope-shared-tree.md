@@ -1,5 +1,6 @@
 ---
 name: 2026-06-30-2026-06-30-verify-spawned-developer-commit-scope-shared-tree
+guidance: "Inspect the child commit and staged paths against the assigned change. In a shared tree, exclude unrelated work and verify the committed result."
 description: Difficulty (manager side) — a spawned developer working in a shared instructions-repo tree that carries another session's untracked WIP runs the FULL-TREE validator (verify-all.py without --staged), which globs the whole tree and fails on the foreign untracked scripts; lacking the foreign-ownership context, the subagent 'fixes' them (chmod + README + git add) and absorbs them into its commit. The executor-side leaves (diagnose-ownership) do not catch this because the subagent never doubts its own change. The manager catch is to diff the developer's committed file set against the plan's declared 'exactly N files' invariant and back out anything foreign before the resolution gate.
 type: reference
 schema: difficulty/v1
@@ -7,6 +8,7 @@ generality: 0
 resolution_confirmed_by_user: "fedor.solovyev (live this session)"
 refs: [2026-06-30-shared-tree-suite-failure-wrong-ownership-attribution.md, 2026-06-30-validator-tightening-newly-enforces-latent-violations.md, 2026-06-29-org-portable-core-internal-coupling-opt-in.md]
 created: 2026-06-30
+last_modified: 2026-12-24
 last_verified: 2026-06-30
 generalized_into: [a-step-that-ran-is-not-thereby-a-step-that-worked]
 ---

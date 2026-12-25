@@ -1,5 +1,6 @@
 ---
 name: review-object-requirements-contract
+guidance: "Start with the shared review checklist, then check the artifact's specific contract. Verify which requirements the current tools enforce."
 description: Seed checklist of properties any reviewed object (plan, code, artifact, or future review target) must satisfy regardless of type — a starter, explicitly-refinable universal contract, not yet an induced principle.
 type: reference
 schema: principle/v1
@@ -8,6 +9,7 @@ grounded_in: [regularity:a-judgement-call-contains-a-decidable-sub-decision, reg
 grounding_judged: 3c6b72cb122df5a9d5e4122570dc82708652999004d573dbf4c48ad6f3fa5917
 grounding_override: The leaf bundles several clauses resting on different regularities; across two judge rounds the judge alternately names a missing ground and then an irrelevant one among the added grounds, so no single grounded_in satisfies both; the repair is a per-clause split of the leaf, a content change outside this in-place conversion.
 created: 2026-09-01
+last_modified: 2026-12-24
 last_verified: 2026-09-01
 ---
 

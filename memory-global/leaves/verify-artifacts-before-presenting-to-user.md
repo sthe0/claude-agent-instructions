@@ -1,6 +1,7 @@
 ---
 name: verify-artifacts-before-presenting-to-user
-description: Personally re-verify concrete claims — including a retrospective "did X already happen" status claim, not only a plan/essence/report about to be presented — against the live engine state BEFORE telling the user, not after and not on memory/reasoning alone. Extends to engine-contract candidates whose consuming gates have no dry-run command (replan submission seam, provenance schema): those contracts are read from source before the candidate is authored, not after the seam refuses it. User flagged this as an engine-mechanization proposal, not just a prose reminder, and pointed at a shared verification-code module as the shape.
+guidance: "Verify each concrete claim against current evidence before reporting it. Distinguish a saved intention, an executed step and an observed result."
+description: "Personally re-verify concrete claims — including a retrospective \"did X already happen\" status claim, not only a plan/essence/report about to be presented — against the live engine state BEFORE telling the user, not after and not on memory/reasoning alone. Extends to engine-contract candidates whose consuming gates have no dry-run command (replan submission seam, provenance schema): those contracts are read from source before the candidate is authored, not after the seam refuses it. User flagged this as an engine-mechanization proposal, not just a prose reminder, and pointed at a shared verification-code module as the shape."
 type: feedback
 schema: principle/v1
 converted_from: leaf/v1
@@ -8,6 +9,7 @@ grounded_in: [regularity:a-probe-observes-only-the-domain-it-reads, regularity:a
 grounding_judged: 42cd734c66eaec61caa7cf23ec8d9f17962983ffc40261510db956fa79d8b534
 grounding_override: The leaf bundles several clauses resting on different regularities; across two judge rounds the judge alternately names a missing ground and then an irrelevant one among the added grounds, so no single grounded_in satisfies both; the repair is a per-clause split of the leaf, a content change outside this in-place conversion.
 created: 2026-09-04
+last_modified: 2026-12-24
 last_verified: 2026-12-07
 ---
 

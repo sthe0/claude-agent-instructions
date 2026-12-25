@@ -1,16 +1,22 @@
 ---
 name: claude-afk-timeout-ms-unverified
-description: CLAUDE_AFK_TIMEOUT_MS (set to 2e9 in settings/base.json to disable the ~60s AskUserQuestion no-response auto-proceed) is NOT documented in any Claude Code primary source (docs, settings.md, CHANGELOG.md, GitHub) — treat as an unverified/possible-dead-config env var; its only asserted purpose comes from the repo's own commit cbe290f, not from authoritative docs. Verify empirically before relying on it.
+description: "An environment setting does not prove a timeout changed. Check the effective value and compare otherwise identical runs. Silence grants no approval."
+review_sources: [settings/base.json]
 type: reference
 schema: regularity/v1
 converted_from: leaf/v1
 given: doc
 given_source: settings/base.json
 created: 2026-07-02
+last_modified: 2026-12-24
 last_verified: 2026-07-21
 ---
 
 # CLAUDE_AFK_TIMEOUT_MS is an unverified (possibly dead) config env var
+
+## Current guidance
+
+The 2026 investigation below found no independent confirmation of this variable's effect. When authorized to test, use a disposable profile. Hold client version, mode and prompt constant, vary only the setting, confirm it reaches the client and compare repeated observations. A single timeout or lack of a reply is inconclusive. Keep the original profile intact.
 
 ## Difficulty
 
@@ -39,8 +45,6 @@ Documentation, a changelog entry or a live session showing CLAUDE_AFK_TIMEOUT_MS
 ## Guidance
 
 - Do NOT treat a live-session AFK timeout as "fixed" just because this var is set. Env is read at session start, so any change only takes effect in a **new** session; and the var may be inert.
-- **Empirical test:** in a fresh session, pose an AskUserQuestion and leave it unanswered. Still "No response after 60s" ⇒ the var is a no-op ⇒ it is dead config. Then either remove it from `settings/base.json` (cleanup) or file a doc-gap via `/feedback`. If the timeout is genuinely gone ⇒ it works; update this leaf with the confirming client version.
-- When reporting on any env var pinned in `base.json`, state the reliability tier: repo-asserted (commit/comment) vs your training data vs live-doc-verified. `CLAUDE_AFK_TIMEOUT_MS` is repo-asserted only.
 - The user chose (2026-07-02) to keep the var pending an empirical check rather than remove it now.
 
 ## See also

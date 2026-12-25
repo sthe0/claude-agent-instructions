@@ -1,11 +1,13 @@
 ---
 name: inline-class
-description: What makes a change inline (the "small change" class) - absence of choice and risk, one cohesive change, a bound on hand-written production lines - which paths are counted, how to measure, and what the check does not cover.
+description: "A small change can be inline without a plan when it is cohesive, reversible, within the size limit and free of design choices or external effects."
+review_sources: [scripts/agentctl/inline_class.py, scripts/inline-measure.py, CLAUDE.md]
 type: reference
 schema: ontology/v1
 converted_from: leaf/v1
 created: 2026-10-26
-last_verified: 2026-10-26
+last_modified: 2026-12-24
+last_verified: 2026-12-24
 ---
 
 # The inline ("small change") class

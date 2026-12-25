@@ -1,5 +1,6 @@
 ---
 name: improvement-scan
+guidance: "Use the scan to collect evidence and recommendations. Check the selected inputs and checkpoint before resuming. A report gives no authority to edit."
 description: The standing, mechanized producer/skill pair for proactive self-improvement scanning — three producers (backlog reconciliation, session telemetry pattern detection, external-source reading), their distinct resume schemes, and the report-only boundary the CLI deliberately does not cross.
 type: reference
 schema: regularity/v1
@@ -7,6 +8,7 @@ converted_from: leaf/v1
 given: code
 given_source: scripts/improvement-scan.py
 created: 2026-08-28
+last_modified: 2026-12-24
 last_verified: 2026-10-20
 ---
 

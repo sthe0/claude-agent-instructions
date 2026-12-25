@@ -1,10 +1,12 @@
 ---
 name: function-place-difficulty
+guidance: "Identify which function failed before optimizing the visible symptom. Several different mechanisms may serve that function."
 description: A difficulty is a symptom on the `морфология` (form) layer; its cause is a broken `функциональное место` (functional place) in the `организованность` (function layer) that place serves — the two are not 1:1, so reconstruct the functional place before optimizing the literal order.
 type: reference
 schema: ontology/v1
 converted_from: leaf/v1
 created: 2026-07-13
+last_modified: 2026-12-24
 last_verified: 2026-07-13
 ---
 

@@ -1,5 +1,5 @@
-"""question-candidate-dispose: the CLI verb that disposes ONE question-enumeration
-candidate (bag['candidates'], written by question-enumerate) as 'recorded' (linked
+"""question-candidate-dispose: the CLI verb that disposes one review or legacy
+candidate (bag['candidates']) as 'recorded' (linked
 to an existing Question via --question) or 'dismissed' (with --reason). Mirrors
 cmd_ledger_dispose's shape and validation but writes premise.QuestionCandidate
 entries, not ledger.Candidate — the two stores have different entry shapes and
@@ -24,6 +24,14 @@ from agentctl.state import SessionState
 
 
 # --- helpers -------------------------------------------------------------------
+
+def test_cli_help_covers_current_and_saved_candidates(capsys):
+    import pytest
+    with pytest.raises(SystemExit) as result:
+        cli.build_parser(allow_abbrev=False).parse_args(["question-candidate-dispose", "--help"])
+    assert result.value.code == 0
+    help_text = capsys.readouterr().out
+    assert "qrev-" in help_text and "qenum-" in help_text and "question-list" in help_text
 
 def _state(store, sid="s"):
     state = SessionState(session_id=sid, task_id="t")

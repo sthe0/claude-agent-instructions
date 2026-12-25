@@ -1,16 +1,18 @@
 ---
 name: skill_first_dispatch
-description: MCP-first dispatch order (MCP tool > skill > raw CLI) before hand-rolling Bash for known domain operations — and the fewer-permission-prompts audit habit
+description: "For known operations check the capable MCP tool, then the matching skill, then a direct CLI. Honor the requested scope for each action."
+review_sources: [CLAUDE.md]
 type: feedback
 created: 2026-05-27
-last_verified: 2026-06-04
+last_modified: 2026-12-24
+last_verified: 2026-12-24
 ---
 
 **MCP-first dispatch order: MCP tool > skill > raw CLI.** Before issuing a `Bash` sequence for a **known domain operation**, check whether a loaded `mcp__<server>__*` tool can do the task; if so, use it. Otherwise scan the system-reminder skill list for a matching skill. Raw CLI is the last resort.
 
 **Write-capability caveat.** Many MCP servers are read-only. A read-only server is not a write path: for a write, use the MCP tool only if its server is write-capable, else fall to the skill (usually write-capable, a single auditable call, bundles its own auth). The concrete MCP↔skill mapping for a given environment (which `mcp__*` server covers which operation, which local skill covers the rest) is **environment-specific** and belongs in project memory, not here.
 
-**Inline Skill is the default for specialists** when the work fits the in-context carve-out (CLAUDE.md § Classify task weight); spawn only when it does not.
+Use an inline role when the current client supports it and the in-context conditions apply. Use a separate specialist when required, authorized and available. Preserve independent review where it is part of the agreed process.
 
 **Also applies to Python API calls via Bash** (`python3 -c "from <system>.api import ..."` / `python3 -c "from <system>.async_api import ..."`). Same rule: scan the loaded MCP tools, then the skill list, for a `<system>` namespace before composing raw Python — a recurring miss pattern is grinding through several iterations of a raw client library before noticing a packaged skill covers the same calls with documentation, or falling back to a raw client for a case the packaged skill's flow genuinely doesn't cover (e.g. a client method that can't return a needed error detail) — that fallback is a correct one, not a violation of this rule. A concrete worked incident (which workflow, which client, which log-retrieval gap) is environment-specific and lives in project memory, not here.
 
@@ -40,15 +42,9 @@ When you're about to issue Bash for any of these *classes* of operation, **pause
 
 The exact skill names behind each row are per-deployment — enumerate them in project memory, not here (see below).
 
-The Skill tool path is **single-call**: `Skill(skill="<name>", args="...")`. If the skill name has a plugin namespace, use `plugin:skill` form.
+In clients with a `Skill` tool, use the registered name, including its namespace if present. Other clients may load a skill by reading its instructions. Check the available mechanism before treating a skill as missing.
 
-**fewer-permission-prompts audit habit.** Once per multi-session domain (or whenever the session feels click-heavy), run:
-
-```
-Skill(skill="fewer-permission-prompts")
-```
-
-It scans recent transcripts for common read-only Bash and MCP calls and emits an allowlist for `.claude/settings.json`. This is the **automated** version of the manual transcript audit described above — don't re-do that by hand next time.
+**Repeated permission dialogs.** Inspect the current client, exact operation and effective grant. Check whether a diagnostic skill is installed before invoking it. Do not add allow patterns to unblock the current operation.
 
 **When NOT to use a skill:**
 - Trivial one-off shell ops (`ls`, `cat`, `mkdir`) with no domain semantics.
@@ -57,4 +53,4 @@ It scans recent transcripts for common read-only Bash and MCP calls and emits an
 
 **Domain-specific dispatch tables** belong in project memory, not here — `<cwd>/.claude/agent-memory/` is the right place to enumerate which exact skill maps to which exact operation in that project's context. This leaf is the cross-project discipline only.
 
-Related: [[coordinator_pitfalls]] (same shape: tool exists, not invoked).
+Related: [[coordinator-pitfalls]] (same shape: tool exists, not invoked).

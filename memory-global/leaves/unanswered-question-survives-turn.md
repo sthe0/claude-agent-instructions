@@ -1,5 +1,6 @@
 ---
 name: unanswered-question-survives-turn
+guidance: "Answer questions embedded in a reply. After a timeout, check what reached the user and ask only for a decision still needed."
 description: When a user's reply (including an "Other" answer) contains a question, or an AskUserQuestion times out after answer content was already written mid-turn, restate the full answer and re-ask at the next gate rather than letting the question silently drop.
 type: reference
 schema: principle/v1
@@ -7,6 +8,7 @@ converted_from: leaf/v1
 grounded_in: [regularity:an-answer-composed-before-a-timed-out-ask-is-never-delivered-unless-the-ask-is-retried]
 grounding_judged: 48c1d59ef135c5379764fb2b0032378d014b47e3911f7dc3eb76f95018d9d270
 created: 2026-09-27
+last_modified: 2026-12-24
 last_verified: 2026-09-27
 ---
 

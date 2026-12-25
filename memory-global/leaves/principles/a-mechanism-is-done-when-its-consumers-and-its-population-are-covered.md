@@ -1,12 +1,13 @@
 ---
 name: a-mechanism-is-done-when-its-consumers-and-its-population-are-covered
-description: A mechanism that passes its own tests can still be unfinished: judge it against who calls it, who inherits it, and what it replaces.
+description: "A mechanism that passes its own tests can still be unfinished: judge it against who calls it, who inherits it, and what it replaces."
 type: reference
 schema: principle/v1
 generality: 2
 grounded_in: [regularity:a-mechanism-green-in-isolation-can-lack-consumers-and-population]
 grounding_judged: d814ab765ea778f4731b19bd3cd20d43e798cb74dd4c536dbf4406e035b6a56f
 created: 2026-10-21
+last_modified: 2026-12-24
 last_verified: 2026-10-21
 ---
 

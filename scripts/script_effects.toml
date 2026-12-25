@@ -19,10 +19,10 @@ resolver = "land_branch"
 
 [[script]]
 path = "scripts/instruction-smoke-gate.py"
-sha256 = "9cc4e6df8d9361d438003e348f1ebc7c14c86b2653665de3b55731231c8cd586"
+sha256 = "092367193df6ac551d405d67f0f07282897587d985c203d6dc2a64fe51a2af7f"
 resolver = "instruction_smoke_gate"
 
 [[script]]
 path = "scripts/suite-gate.py"
-sha256 = "e79478a9f4b3658af1f473f7a8a4163b061a506aafa2ba7334a3cec19a9c2301"
+sha256 = "b1e0c15d1ab262975635b2bd4c1b1b409a4bbdcaac4bc3b643ca043b6b02094b"
 resolver = "suite_gate"

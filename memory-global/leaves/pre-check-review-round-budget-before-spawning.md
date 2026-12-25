@@ -1,8 +1,10 @@
 ---
 name: pre-check-review-round-budget-before-spawning
+guidance: "Before dispatching another mandatory review, check the remaining round budget and the engine's release conditions for this task."
 description: A multi-version pre-approval planning cycle spends the task-level review-round budget before the corrective cycle needs it — before spawning each mandatory review round, read the remaining round budget (gates.plan_review_release / effort-replan-absolute) and surface the exhaustion as an explicit choice before the pass is paid for, not after.
 type: reference
 created: 2026-11-30
+last_modified: 2026-12-24
 last_verified: 2026-11-30
 ---
 

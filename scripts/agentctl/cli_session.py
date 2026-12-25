@@ -310,8 +310,8 @@ def cmd_plugin_record(args, *, store: StateStore, runner: Runner | None = None) 
                          "--comment names the tracker's rolling status comment: it goes only "
                          "with --plugin tracker --phase progress, and never with --skipped")
     if skipped:
-        # An HONEST degrade: the transport for this phase was unavailable (e.g. the
-        # tracker backend defines no tracker_publish_plan). Store a SKIP MARKER under
+        # A phase may be unavailable or outside the authorized publication
+        # scope. Store a SKIP MARKER under
         # the phase key — the gate tests MEMBERSHIP, so the marker discharges a
         # mandatory phase without wedging resolution, while the reason stays visible
         # in the bag and the returned directive. Never a silent `recorded`.
@@ -606,7 +606,7 @@ def register(sub, add):
                          "tracker --phase pr. Waives the per-stage ticket entries; the "
                          "final result stays mandatory")
     sp.add_argument("--skipped", action="store_true",
-                    help="record the phase as an honest SKIP (transport unavailable): "
+                    help="record the phase as skipped (unavailable or outside publication scope): "
                          "stores a marker+reason under the phase key so the gate is "
                          "discharged without a real post. Requires --note.")
 

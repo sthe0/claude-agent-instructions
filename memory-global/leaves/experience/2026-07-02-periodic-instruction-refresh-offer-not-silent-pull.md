@@ -1,6 +1,9 @@
 ---
 name: 2026-07-02-periodic-instruction-refresh-offer-not-silent-pull
-description: Delivering 'once a day both Core and project layers should offer to pull fresh instructions' — the naive build is a background timer/cron that auto-pulls silently; that is what silently rebased THIS session's tree mid-task and re-triggered a stash-pop conflict. The correct shape is an agent-driven OFFER: a UserPromptSubmit throttle hook (stdout -> enters model context, unlike SessionStart whose stderr only reaches the user) that, once per calendar day, does a fail-open behind-check and prints a nudge instructing the agent to offer the pull via AskUserQuestion — never pull itself. Also: only surface the offer when the layer is actually behind upstream.
+guidance: "Identify which client, checkout and sync mode are active. An update offer and an installed automatic pull have different effects on local work."
+review_sources: [scripts/sync-instructions-repo.sh, scripts/install-sync-cron.sh, scripts/install-sync-systemd-timer.sh]
+# The description records the original incident. Use guidance for current action.
+description: "Delivering 'once a day both Core and project layers should offer to pull fresh instructions' — the naive build is a background timer/cron that auto-pulls silently; that is what silently rebased THIS session's tree mid-task and re-triggered a stash-pop conflict. The correct shape is an agent-driven OFFER: a UserPromptSubmit throttle hook (stdout -> enters model context, unlike SessionStart whose stderr only reaches the user) that, once per calendar day, does a fail-open behind-check and prints a nudge instructing the agent to offer the pull via AskUserQuestion — never pull itself. Also: only surface the offer when the layer is actually behind upstream."
 type: reference
 schema: difficulty/v1
 generality: 0
@@ -8,11 +11,18 @@ resolution_confirmed_by_user: "fedor.solovyev"
 refs: [scripts/hook-instructions-refresh-due.py, scripts/tests/test_hook_instructions_refresh.py, scripts/install-reminder-hooks.sh, docs/architecture/instruction-layering.md]
 plan_file: /home/the0/.claude-agent/plans/daily-instruction-refresh-prompt.toml
 created: 2026-07-02
+last_modified: 2026-12-24
 last_verified: 2026-07-02
 generalized_into: [a-name-from-position-or-an-empty-variable-designates-a-foreign-object]
 ---
 
-# Periodic instruction refresh: agent OFFER via UserPromptSubmit hook, not silent background pull
+# Instruction refresh
+
+## Current guidance
+
+Check which refresh hook, timer or cron job the installation actually enables before proposing another. A request to offer an update changes the notification policy. Installing an unattended sync requires separate authority.
+
+The dated cases below record earlier behavior and recovery attempts.
 
 ## Difficulty
 A recurring 'periodically do X' requirement invites a silent background automator (cron/systemd timer/auto-pull), but silent state-mutation of a shared working tree collides with in-flight sessions (mid-task rebase/stash-pop conflicts, exactly what bit this task twice). The second trap is hook-channel choice: an offer must reach the AGENT (to gate through AskUserQuestion), so it must ride UserPromptSubmit (stdout -> turn context); SessionStart stderr only reaches the human and cannot drive an agent action. Third: an unconditional daily nudge is noise — gate on an actual behind-count so silence == up-to-date.

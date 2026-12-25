@@ -1,12 +1,14 @@
 ---
 name: 2026-08-20-transcript-token-accounting-must-be-price-weighted
-description: Answering 'what eats the quota' from Claude Code transcripts has two traps that both silently produce a WRONG ranking of remedies: (1) one API response emits several transcript rows sharing one message.id with an IDENTICAL usage object, so naive summation inflates totals ~1.9x — dedup by message.id; (2) raw token counts are not cost: cache read is 0.1x input, cache write 1.25x, output 5x, so a category that is 93.7% of tokens can be 50.7% of cost while output at 0.7% of tokens is 17.9% of cost. Ranking levers on raw tokens overstated the model-tier lever (~25% -> actually ~13%), credited a sleep/poll lever that saves wall-clock and no quota at all, and hid the real one: session cold starts (2189 first-steps = 38.4% of ALL cache writes ~ 16% of cost), because every new session pays a full cache write of its prompt.
+guidance: "Separate cached input, uncached input and output by model. Prefer actual quota telemetry. Token counts and price estimates measure different things."
+description: "Answering 'what eats the quota' from Claude Code transcripts has two traps that both silently produce a WRONG ranking of remedies: (1) one API response emits several transcript rows sharing one message.id with an IDENTICAL usage object, so naive summation inflates totals ~1.9x — dedup by message.id; (2) raw token counts are not cost: cache read is 0.1x input, cache write 1.25x, output 5x, so a category that is 93.7% of tokens can be 50.7% of cost while output at 0.7% of tokens is 17.9% of cost. Ranking levers on raw tokens overstated the model-tier lever (~25% -> actually ~13%), credited a sleep/poll lever that saves wall-clock and no quota at all, and hid the real one: session cold starts (2189 first-steps = 38.4% of ALL cache writes ~ 16% of cost), because every new session pays a full cache write of its prompt."
 type: reference
 schema: difficulty/v1
 generality: 0
 resolution_confirmed_by_user: "user, 2026-08-20, rating 4/5"
 refs: [/home/the0/.claude-agent/state/telemetry-baseline-2026-08-20/, https://github.com/sthe0/claude-agent-instructions/issues/73, https://github.com/sthe0/claude-agent-instructions/issues/138]
 created: 2026-08-20
+last_modified: 2026-12-24
 last_verified: 2026-08-20
 generalized_into: [an-unkeyed-or-unweighted-total-misranks-the-decision-it-feeds]
 ---

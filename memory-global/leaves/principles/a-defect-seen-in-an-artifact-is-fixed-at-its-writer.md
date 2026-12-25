@@ -1,12 +1,14 @@
 ---
 name: a-defect-seen-in-an-artifact-is-fixed-at-its-writer
-description: When a file or value is wrong, find what writes it before editing it: a generated or emitted artifact is rewritten by its generator, and the same defect reaches every other consumer of that generator.
+guidance: "Find the writer of an incorrect artifact. Correct the source, regenerate the output and check the other consumers affected."
+description: "When a file or value is wrong, find what writes it before editing it: a generated or emitted artifact is rewritten by its generator, and the same defect reaches every other consumer of that generator."
 type: reference
 schema: principle/v1
 generality: 2
 grounded_in: [regularity:a-generated-artifact-is-overwritten-by-its-writer, regularity:a-fix-at-the-failing-site-leaves-siblings-of-the-same-form, regularity:a-reproducible-cause-left-unnormed-fails-again-at-its-next-occurrence]
 grounding_judged: 8abf6989bc0770edd32847f71b9561e967620c6d696dc82fc41188ff37e41bf7
 created: 2026-10-21
+last_modified: 2026-12-24
 last_verified: 2026-10-21
 ---
 

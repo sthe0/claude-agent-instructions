@@ -1,10 +1,12 @@
 ---
 name: leaf-schema
+guidance: "Check the leaf type before enforcing sections. New typed leaves and older reference notes can have different structural requirements."
 description: The retired rigid section schema for ordinary memory leaves — required ## Difficulty / ## Guidance / ## See also, the grandfather rule for un-migrated leaves, and what verify-leaf-structure.py enforces. Experience leaves use difficulty/v1 instead (see experience-leaf-schema.md).
 type: reference
 schema: ontology/v1
 converted_from: leaf/v1
 created: 2026-06-24
+last_modified: 2026-12-24
 last_verified: 2026-06-29
 ---
 
@@ -37,11 +39,12 @@ description: <one line — used for recall; for system-knowledge, name the diffi
 type: reference | feedback
 schema: <tag>
 created: <YYYY-MM-DD>          # required — date first recorded; see memory-temporal-frontmatter
-last_verified: <YYYY-MM-DD>    # required — date content last confirmed true; >= created
+last_modified: <YYYY-MM-DD>    # optional content edit
+last_verified: <YYYY-MM-DD or unverified>  # required
 ---
 ```
 
-The two required date fields (`created` / `last_verified`) are common to every leaf schema and defined once in [memory-temporal-frontmatter.md](memory-temporal-frontmatter.md) — both required and tool-stamped. `last_accessed` is retired; validators reject it if present (see memory-temporal-frontmatter.md § last_accessed — retired).
+The shared [date contract](memory-temporal-frontmatter.md) requires `created` and `last_verified`. Unverified content stays marked as such. A modification date tracks edits separately. Validators reject the retired `last_accessed` field.
 
 ### Required sections
 

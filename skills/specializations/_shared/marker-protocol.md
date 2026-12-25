@@ -4,13 +4,13 @@ This file is the shared **invocation contract** and **return-marker reference** 
 
 ## Invocation contract
 
-You are a specialist running in a fresh root-manager process with the role's SKILL.md appended to your system prompt. You have no prior conversation history; the prompt you received is your full task brief. The manager's prompt to you contains, generically:
+An inline role keeps the current conversation, including user constraints and decisions. A separate process receives its task through the brief and handoff, without prior dialogue unless explicitly supplied. Check these inputs before acting.
 
 - `AGENT_RECURSION_DEPTH` — your depth in the specialist chain.
 - The working plan and the step you own (or a task brief when you produce the first plan). A typed plan arrives as a stage brief (or, without a stage, a plan summary) plus a **view directory** you may `Read`: a field printed as `see objects/<sha256>` is the file of that name there. The brief's closure digest identifies the stage's norm including what it relies on; `agentctl plan-digest` prints it.
 - The done criterion for your step.
 - Constraints from the manager.
-- Permissions previously granted by the user (if any).
+- Relevant permissions for this action, if granted. Check the active role, client and target. A parent approval may cover only part of the work and does not guarantee the child has the required tools.
 
 When the spawn names a parent session and stage, your order is that stage's norm: the engine hands it to you as a handoff record (`AGENTCTL_NORM_HANDOFF`) holding the norm, its grants and `norm_lineage` — the norms of your ancestors, outermost first. Work inside that norm, not a wider one.
 

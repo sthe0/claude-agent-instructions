@@ -348,6 +348,13 @@ def test_a_repository_without_the_gate_is_reported_not_required(world_no_gate):
     assert decision.line.startswith("SUITE: not required")
 
 
+def test_a_subdirectory_of_the_repository_does_not_hide_the_gate(world):
+    cand = world.code_commit()
+    decision = gate.landing_decision(world.work / "scripts", cand, world.base)
+    assert not decision.admitted and decision.kind == shared.REFUSED
+    assert "no suite record" in decision.line
+
+
 # ── classification of one suite run ───────────────────────────────────────
 
 def test_a_clean_exit_zero_is_clean():
@@ -1742,9 +1749,28 @@ def test_cli_waive_covers_unavailable_only(world, capsys):
     assert cli.main(["check", "-C", str(world.work), "--remote-sha", world.base]) == 0
 
 
-def test_cli_missing_repository_is_a_usage_or_environment_error(tmp_path, capsys):
+def test_cli_missing_repository_is_a_usage_or_environment_error(tmp_path, monkeypatch, capsys):
     cli = _cli()
     assert cli.main(["check", "-C", str(tmp_path / "nope"), "--remote-sha", "HEAD"]) == 2
+    outside = tmp_path / "outside"
+    outside.mkdir()
+    monkeypatch.setenv("GIT_CEILING_DIRECTORIES", str(tmp_path))
+    assert cli.main(["check", "-C", str(outside), "--remote-sha", "HEAD"]) == 2
+    out = capsys.readouterr().out
+    assert "not inside a repository checkout" in out and "-C" in out
+
+
+def test_cli_check_started_in_a_subdirectory_still_reads_the_gate(world, monkeypatch, capsys):
+    cli = _cli()
+    cand = world.code_commit()
+    inside = world.work / "scripts"
+    assert cli.main(["check", "-C", str(inside), "--sha", cand, "--remote-sha", world.base]) == 1
+    assert "REFUSED" in capsys.readouterr().out
+    monkeypatch.chdir(inside)
+    assert cli.main(["check", "--sha", cand, "--remote-sha", world.base]) == 1
+    assert "REFUSED" in capsys.readouterr().out
+    world.store(make_record(cand, world.base))
+    assert cli.main(["check", "--sha", cand, "--remote-sha", world.base]) == 0
 
 
 def test_cli_pre_push_exit_codes(world, monkeypatch, capsys):

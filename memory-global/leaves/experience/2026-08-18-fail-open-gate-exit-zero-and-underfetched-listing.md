@@ -1,12 +1,14 @@
 ---
 name: 2026-08-18-fail-open-gate-exit-zero-and-underfetched-listing
-description: Two ways a check reported success while establishing nothing, met in one task: check-org-neutral.py exits 0 both when the bodies are clean AND when no term ruleset is installed, so the caller cannot distinguish a passed gate from an unrun one (it printed 'clean: no term ruleset installed (0 rulesets discovered)' for all 18 gated files and the gate never ran); and a shell-loop pagination over the GitHub issues list returned 47 of 61 open issues with no error, while the same endpoint silently mixes pull requests into the issue list unless the caller filters 'pull_request'. Remedy for the first: treat the fail-open message as UNCHECKED, not as a pass, and substitute a real check — here a denylist grep built from the org-internal vocabulary the machine actually carries (agent-identity.local named skotty and an internal tracker queue), zero hits. Remedy for the second: paginate in code with an explicit len(batch)<per_page terminator and count the result against an independently-known total before building any conclusion on it.
+guidance: "Distinguish a clean result from an unavailable checker or a partial listing. Verify exit semantics and coverage before relying on either."
+description: "Two ways a check reported success while establishing nothing, met in one task: check-org-neutral.py exits 0 both when the bodies are clean AND when no term ruleset is installed, so the caller cannot distinguish a passed gate from an unrun one (it printed 'clean: no term ruleset installed (0 rulesets discovered)' for all 18 gated files and the gate never ran); and a shell-loop pagination over the GitHub issues list returned 47 of 61 open issues with no error, while the same endpoint silently mixes pull requests into the issue list unless the caller filters 'pull_request'. Remedy for the first: treat the fail-open message as UNCHECKED, not as a pass, and substitute a real check — here a denylist grep built from the org-internal vocabulary the machine actually carries (agent-identity.local named skotty and an internal tracker queue), zero hits. Remedy for the second: paginate in code with an explicit len(batch)<per_page terminator and count the result against an independently-known total before building any conclusion on it."
 type: reference
 schema: difficulty/v1
 generality: 0
 resolution_confirmed_by_user: "user, 2026-08-18, AskUserQuestion: accepted R6 and directed the registry decision be filed as a task before resolution"
 refs: [https://github.com/sthe0/claude-agent-instructions/issues/101, https://github.com/sthe0/claude-agent-instructions/issues/102, https://github.com/sthe0/claude-agent-instructions/issues/103]
 created: 2026-08-18
+last_modified: 2026-12-24
 last_verified: 2026-08-18
 generalized_into: [a-two-valued-judge-absorbs-could-not-look, a-probe-observes-only-the-domain-it-reads]
 ---

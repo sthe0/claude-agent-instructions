@@ -1,5 +1,6 @@
 ---
 name: 2026-07-14-smd-principle-norm-category-error-and-budget-exhaustion
+guidance: "Check whether a statement describes a fact, a distinction or a prescription before promoting it. Inspect partial results before retrying a costly review."
 description: Correcting a category error where the plan-activity principle (element 7) was a-priori typed as is/ought; plus the recurring budget-exhaustion dispatch pattern and verify-language staged-hook / stale-worktree-path difficulties met while landing it.
 type: reference
 schema: difficulty/v1
@@ -8,6 +9,7 @@ resolution_confirmed_by_user: "fedor.solovyev (2026-07-14, quality 4)"
 tier: 1
 refs: [docs/adr/0004-principle-is-always-a-norm.md, scripts/agentctl/state.py, scripts/agentctl/gates.py]
 created: 2026-07-14
+last_modified: 2026-12-24
 last_verified: 2026-07-14
 generalized_into: [a-norm-is-transformed-by-the-same-activity-figure-as-any-material]
 ---

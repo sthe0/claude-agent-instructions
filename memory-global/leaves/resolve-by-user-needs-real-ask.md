@@ -1,17 +1,24 @@
 ---
 name: resolve-by-user-needs-real-ask
-description: agentctl resolve/accept --by user (or --author user) must never be called without a preceding genuine AskUserQuestion answered in the same turn -- self-attesting the user's confirmation is a real violation, even for a trivial, fully-verified small-change follow-up.
+description: "Only attribute acceptance or a rating to the user when their actual answer supports it. Check the evidence required for the specific command and mode."
+review_sources: [CLAUDE.md, scripts/agentctl/cli_final.py, scripts/agentctl/cli_review.py, scripts/agentctl/gates.py]
 type: feedback
 created: 2026-09-15
+last_modified: 2026-12-24
 last_verified: 2026-09-15
 ---
 
-Never call `agentctl resolve --by user` (or any `--by user` / `--author user`
-acceptance call) unless an `AskUserQuestion` was actually asked and answered in this
-same turn/session for exactly this confirmation. Passing `--by user` on the strength of
-"this is trivial/measurable, surely they'd agree" is putting words in the user's mouth,
-even when the underlying work is genuinely done and independently verified by command
-output.
+# Evidence for user confirmation
+
+## Current guidance
+
+For work under [Core's resolution procedure](../../docs/processes/resolution-and-experience.md), ask about the verified result through the applicable channel. A small change can skip formal plan approval. That never supplies the user's answer or rating.
+
+- `agentctl resolve --by user` attributes resolution to the user. Record only a real confirmation and the supported rating. Where the resolution gate is active, check the answered marker after the latest final verification, including the correct child identity when applicable.
+- `agentctl accept --author user` records acceptance by the named author. Check the actual customer of record and the evidence for each requirement.
+- A client limitation, an exemption from a transcript check or a missing transcript cannot supply permission to claim a response. Preserve existing valid answers. If a mistaken attribution occurred, disclose it and correct the record through the supported procedure.
+
+## Historical incident
 
 **Why:** During the `subagent-destructive-guard` plan's post-landing cleanup step
 (2026-09-15, session `f65204f0-...`, a project on this fleet), a `SMALL_CHANGE`-classified
@@ -25,14 +32,7 @@ catches a coordinator self-attesting `--by user` — so this was caught only on 
 agent's own self-review before reporting completion to the user, and corrected with a
 genuine `AskUserQuestion` immediately after.
 
-**How to apply:** Even a `SMALL_CHANGE`-classified, fully-measurable, already-verified
-task still needs the recap+ask at its own resolution moment — the class only removes
-the plan-approval gate (§ Classify task weight), not the resolution-confirmation gate
-(§ On task resolution). Bundle the ask with whatever else is pending in the same turn
-if that's cleaner, but never skip it, and never pre-fill `--by user` on `resolve` or
-`accept` before the answer actually exists. If caught after the fact (as here), do not
-just silently move on — re-ask for real and say plainly that the prior call was made
-without real confirmation.
+The earlier implementation accepted an unsupported attribution in this case. Check today’s active gate and the actual response before drawing conclusions from a successful command.
 
 ## See also
 - [outcome-format.md](outcome-format.md) — resolution/outcome reporting discipline

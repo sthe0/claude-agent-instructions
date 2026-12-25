@@ -1,11 +1,13 @@
 ---
 name: 2026-07-31-generated-config-fix-the-generator-not-the-artifact
+guidance: "Identify the generator of a broken configuration, fix its inputs or logic, then regenerate twice and verify the actual installed file."
 description: A tool rejected .cursor/cli.json for a missing permissions.deny; the file turned out to be GENERATED per-mount by a sync script, so the hand-patch would have been silently reverted by the next setup-local.sh run — and the generator was also emitting Claude-notation rules (Bash/Edit/mcp__x__y) that Cursor CLI cannot match at all. Before hand-editing any config/artifact, grep the repo for its path to find the writer; a generated file's real defect is in the generator.
 type: reference
 schema: difficulty/v1
 generality: 0
 resolution_confirmed_by_user: "да"
 created: 2026-07-31
+last_modified: 2026-12-24
 last_verified: 2026-07-31
 generalized_into: [a-generated-artifact-is-overwritten-by-its-writer]
 ---

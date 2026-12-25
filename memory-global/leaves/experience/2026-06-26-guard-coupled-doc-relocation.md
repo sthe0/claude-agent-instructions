@@ -1,11 +1,13 @@
 ---
 name: 2026-06-26-guard-coupled-doc-relocation
+guidance: "Before relocating text, find the checks and links that depend on its location. Update their targets and verify the material is still covered."
 description: Difficulty — relocating documentation content that a verify-* guard pins to a specific file (inventory sentinels + REGION_FILES, layout-contract require_file, a prose-length ceiling) breaks the guard unless the move and the guard are edited in the SAME commit; plus two relative-path traps (synthesized links must be region-relative, and verify-cross-refs staged-mode only scans tracked files so a full-mode pass can mask a pre-commit failure).
 type: reference
 schema: difficulty/v1
 resolution_confirmed_by_user: "Да, решено"
 refs: [2026-06-24-developer-marker-not-on-line-1-false-block]
 created: 2026-06-27
+last_modified: 2026-12-24
 last_verified: 2026-07-01
 generalized_into: [a-probe-observes-only-the-domain-it-reads]
 ---

@@ -1,5 +1,6 @@
 ---
 name: prose-names-a-product-only-where-the-referent-is-real
+guidance: "Product names help when behavior depends on the client. Shared instructions can use a role or operation when the client makes no difference."
 description: Instruction prose that names a host product where a generic term carries the same meaning adds brand specificity with no functional gain; the generic term (root-manager process, separate process, the harness, the agent) replaces it without loss of meaning.
 type: reference
 schema: regularity/v1
@@ -8,6 +9,7 @@ induced_from: []
 rule_derived: "The debrand rule of si-debrand-claude-mentions: instruction prose names the product only where the referent is real; the order fixed the replaceable class, and the kept kinds carry their reasons in the task inventory."
 introduced_by: si-debrand-claude-mentions
 created: 2026-12-07
+last_modified: 2026-12-24
 last_verified: 2026-12-07
 ---
 # Prose names a product only where the referent is real

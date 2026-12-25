@@ -1,12 +1,14 @@
 ---
 name: 2026-06-04-non-english-skill-content-language-wall
+guidance: "For non-English skill material, check verify-language.py and keep the allowed language exception within its three-line window."
 description: Difficulty — creating a specialization whose working material is non-English hits verify-language's per-line within-3-lines exception wall (one note can't cover a multi-row Cyrillic table); plus the CLAUDE.md 400-line cap collision when adding specialization rows (a recurring minor friction).
 type: reference
 schema: difficulty/v1
 resolution_confirmed_by_user: "Да, решено (Recommended)"
 refs: [2026-05-26-agent-system-plan-vs-reality-drift]
 created: 2026-06-11
-last_verified: 2026-06-11
+last_modified: 2026-12-24
+last_verified: 2026-12-24
 generalized_into: []
 ---
 

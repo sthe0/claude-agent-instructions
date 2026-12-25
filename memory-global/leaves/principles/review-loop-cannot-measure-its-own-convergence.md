@@ -1,31 +1,28 @@
 ---
 name: review-loop-cannot-measure-its-own-convergence
-description: A review loop with a non-zero finding floor and a pass-required gate does not terminate by construction; a bounded round count is load-bearing — four mechanisms explain why no number of rounds alone moves the bound.
+description: "Use a bounded review process with an explicit decision at the limit. Spend thresholds alone cannot tell whether another round will converge."
 type: reference
 schema: principle/v1
 generality: 1
 grounded_in: [regularity:incremental-repair-review-has-a-nonzero-finding-floor, regularity:a-review-reads-the-artifact-so-defects-in-its-fit-to-the-machinery-that-executes-it-stay-invisible-to-review, regularity:a-record-that-does-not-retain-the-variables-a-hypothesis-relates-leaves-it-unanswerable, regularity:effort-divergence-trigger]
-grounding_judged: b6278860ac8dc830c5bcd61c36b341a36891bcf7e503777fcd4f53f78a6686dd
 domain: coordination
 created: 2026-08-25
-last_verified: 2026-08-25
+last_modified: 2026-12-24
+last_verified: 2026-12-24
+grounding_judged: f77a7fdc96541fbcd25e9699ae3ef6ac67da5b04f3f8b28b308dcdbc0e821876
 ---
 
 # A review loop with a non-zero finding floor does not terminate by construction
 
 ## Principle
 
-Because an incremental-repair review loop has a nonzero finding floor ([[incremental-repair-review-has-a-nonzero-finding-floor]]), for the goal of a review loop that ends in a recorded decision at bounded cost, **bound the round count structurally** — as a hard element of the spec, not a heuristic. A loop with a pass-required gate and a non-zero finding floor has no reachable fixed point and terminates only when someone stops it; the bound is what makes "someone stopping it" a spec-compliant action rather than a surrender.
+In an incremental review loop where each repair can introduce fresh findings, bound the number of rounds and require a recorded decision at the limit. The current agentctl segment cost thresholds and replan count cannot enforce this review limit. Use a separate round control.
 
-A review round that has not falsified any of the four non-convergence mechanisms below carries no
-evidence its next round will converge. Instrumenting the loop (recording plan bytes, finding count,
-finding text per round) is therefore a precondition to any hypothesis about WHY the loop is not
-converging — without the record you cannot distinguish "volume problem" from "iatrogenic floor" from
-"unanswerable study" from "artifact-machinery gap".
+Retain the revision, findings and observed outcomes across rounds before inferring why the loop is repeating. Where the proposed defect concerns execution machinery, test the actual operation. Reviewing the artifact again cannot expose a mismatch that is visible only during execution.
 
 ## Mechanisms
 
-Four mechanisms, each individually sufficient to defeat termination:
+Four observed reasons to investigate stalled reviews
 
 1. **Unanswerable hypothesis** — if the record retains round identity but not finding count text
    or plan bytes, any volume-law hypothesis is unanswerable, not refuted. The loop cannot tell you
@@ -64,6 +61,10 @@ repair) produces the same non-termination property across each.
 
 - [[incremental-repair-review-has-a-nonzero-finding-floor]] — A review loop in which each round repairs the previous round's findings keeps producing findings at a floor above zero, because each repair is new material and each fresh reviewer applies a moving standard; the finding count does not trend to zero.
 
+- [[a-review-reads-the-artifact-so-defects-in-its-fit-to-the-machinery-that-executes-it-stay-invisible-to-review]] for the limits of reviewing text alone.
+- [[a-record-that-does-not-retain-the-variables-a-hypothesis-relates-leaves-it-unanswerable]] for evidence across rounds.
+- [[effort-divergence-trigger]] for the distinction between segment costs, replans and review rounds.
+
 ## Refutation
 
 The principle fails its goal if loops with a structural bound still end without a recorded decision — abandoned, or overridden outside the bound — or if the bound is reached so routinely that the released decision is no better informed than a stop at round one.
@@ -72,7 +73,5 @@ The principle fails its goal if loops with a structural bound still end without 
 
 - [[2026-08-11-review-loop-cannot-measure-its-own-convergence]] — the generality-0 experience leaf
   among the precedents this principle is grounded in (four contexts, occurrence count ≥ `principle-promotion-threshold`).
-- [effort-divergence-trigger.md](../effort-divergence-trigger.md) — the companion overrun detector;
-  fires on PASSING stages when cost overruns the estimate, not on BLOCKING stages in a review loop.
-  The review-round scale was explicitly cut at closure; this principle records what that cut costs.
+- [Effort divergence](../effort-divergence-trigger.md) measures segment costs and tracks replans. A passing stage may record a retier. The review-round release is a separate control.
 - `docs/adr/0001-consensus-architecture.md` § *Principle as a concept with a generality gradient*.

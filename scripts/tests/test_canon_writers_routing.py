@@ -97,6 +97,7 @@ class Canon:
         for name in COPIED_SCRIPTS:
             shutil.copy(SCRIPTS_DIR / name, scripts)
         shutil.copy(SCRIPTS_DIR / "lib" / "worktree_route.py", scripts / "lib")
+        shutil.copy(SCRIPTS_DIR / "memory_dates.py", scripts)
         shutil.copy(SCRIPTS_DIR / "lib" / "instruction_smoke_gate.py", scripts / "lib")
         shutil.copy(SCRIPTS_DIR / "lib" / "landing_gate.py", scripts / "lib")
         shutil.copy(SCRIPTS_DIR / "lib" / "suite_gate.py", scripts / "lib")

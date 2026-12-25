@@ -1,10 +1,12 @@
 ---
 name: plan-activity-ontology
+guidance: "When planning substantive work, check the required elements of each stage against the actual plan schema and the parent order."
 description: The 8-element activity-structure ontology a plan must cover, mapped to concrete agentctl/plan.py fields; substantive-only requirement; recursive sub-ordering as the genesis of composite (multi-stage) plans.
 type: reference
 schema: ontology/v1
 converted_from: leaf/v1
 created: 2026-06-25
+last_modified: 2026-12-24
 last_verified: 2026-08-06
 ---
 

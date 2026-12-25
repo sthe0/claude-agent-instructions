@@ -1,5 +1,6 @@
 ---
 name: memory-index-max-bytes derivation
+guidance: "Check the root index in UTF-8 bytes against the configured cap. Verify any additional line or display limit on the actual client."
 description: Why memory-global/MEMORY.md is capped at 24000 UTF-8 bytes — harness truncation mechanics, 1000-byte margin sizing, byte-unit choice, and why no companion line-count key is needed.
 type: reference
 schema: regularity/v1
@@ -7,6 +8,7 @@ converted_from: leaf/v1
 given: measurement
 given_source: memory-global/MEMORY.md
 created: 2026-10-23
+last_modified: 2026-12-24
 last_verified: 2026-10-23
 ---
 

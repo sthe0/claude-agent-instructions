@@ -392,6 +392,13 @@ def test_a_repository_without_the_sandbox_is_not_gated(world):
     assert decision.allowed and decision.kind == gate.NOT_REQUIRED
 
 
+def test_a_subdirectory_of_the_repository_does_not_hide_the_gate(world):
+    tip = world.surface_commit()
+    decision = gate.evaluate_landing(world.work / "scripts", tip, world.base)
+    assert not decision.allowed and decision.kind == gate.REFUSED
+    assert "no smoke record" in decision.reason
+
+
 def test_a_stored_pass_record_admits_and_a_remote_advance_stales_it(world):
     tip = world.surface_commit()
     world.store(world.record(candidate=tip))
@@ -770,6 +777,28 @@ def test_cli_check_and_pre_push(world, monkeypatch, capsys):
     assert gate.admission_line(tip) in capsys.readouterr().err
     monkeypatch.setattr(sys, "stdin", io.StringIO(push_line(tip, "f" * 40) + "\n"))
     assert cli.main(["pre-push", "origin", str(world.remote)]) == 1
+
+
+def test_cli_check_started_in_a_subdirectory_still_reads_the_gate(world, monkeypatch, capsys):
+    cli = _cli()
+    tip = world.surface_commit()
+    inside = world.work / "scripts"
+    assert cli.main(["check", "-C", str(inside), "--sha", tip, "--remote-sha", world.base]) == 1
+    assert "REFUSED" in capsys.readouterr().out
+    monkeypatch.chdir(inside)
+    assert cli.main(["check", "--sha", tip, "--remote-sha", world.base]) == 1
+    assert "REFUSED" in capsys.readouterr().out
+    world.store(world.record(candidate=tip))
+    assert cli.main(["check", "--sha", tip, "--remote-sha", world.base]) == 0
+
+
+def test_cli_check_outside_any_repository_stops_and_names_the_repository_option(tmp_path, monkeypatch, capsys):
+    cli = _cli()
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setenv("GIT_CEILING_DIRECTORIES", str(tmp_path))
+    assert cli.main(["check", "--sha", "HEAD", "--remote-sha", "HEAD"]) == 2
+    out = capsys.readouterr().out
+    assert "not inside a repository checkout" in out and "-C" in out
 
 
 # ── mutation catalogue ────────────────────────────────────────────────────

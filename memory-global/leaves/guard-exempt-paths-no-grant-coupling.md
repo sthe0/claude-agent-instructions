@@ -1,7 +1,9 @@
 ---
 name: guard-exempt-paths-no-grant-coupling
+guidance: "A write-guard exception can remove a denial. Check the actual validated stage grant and authority for the destination separately."
 description: agentctl's guard_exempt_paths stage field lifts the repo-root write-guard deny on a declared path but has no code-level check that the path is covered by an actual validated grant for that stage — a follow-up structural validator is still open.
 created: 2026-10-02
+last_modified: 2026-12-24
 last_verified: 2026-10-02
 schema: regularity/v1
 converted_from: leaf/v1

@@ -1,8 +1,10 @@
 ---
 name: ugrep-inline-grep-dollar-anchor
+guidance: "When a literal shell search fails, check the actual grep implementation, quoting and pattern mode. Use fixed-string matching for a literal."
 description: In the interactive agent Bash tool `grep` is a shell function exec-ing ugrep, where a mid-pattern `$` is a BRE anchor — a literal pattern like `'--extra-tasks "$extra"'` silently matches nothing; script files run the real GNU grep where it matches. Produce check evidence by re-running the check's own legs from a script file, never by retyping them inline.
 type: reference
 created: 2026-11-30
+last_modified: 2026-12-24
 last_verified: 2026-11-30
 ---
 

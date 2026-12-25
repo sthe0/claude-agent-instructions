@@ -1,11 +1,13 @@
 ---
 name: options-recalled-from-known-mechanisms-cluster-on-known-axes
+guidance: "A list built from familiar mechanisms can overlook independent choices. Reconstruct the goal before comparing alternatives."
 description: An option set produced by recalling mechanisms one already knows varies along the axes those mechanisms already occupy and misses options on axes no recalled mechanism sits on.
 type: reference
 schema: regularity/v1
 generality: 3
 induced_from: [coordinator-pitfalls, 2026-06-26-critique-primitive-unifies-conflict-and-principle]
 created: 2026-10-27
+last_modified: 2026-12-24
 last_verified: 2026-10-27
 ---
 # An option set produced by recalling mechanisms one already knows varies along the axes those mechanisms already occupy and misses options on axes no recalled mechanism sits on

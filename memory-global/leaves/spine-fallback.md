@@ -1,13 +1,15 @@
 ---
 name: spine-fallback
+guidance: "If the engine is unavailable and manual work is permitted, preserve task classification, approval, verification and acceptance requirements."
 description: When the agentctl engine is not started or unavailable, walk the substantive-task spine by hand in the same order — restate, classify+route, plan approval, execute against result images, final verification.
 type: reference
 schema: principle/v1
 converted_from: leaf/v1
 grounded_in: [regularity:a-recorded-remedy-is-absent-at-the-act-it-governs, regularity:a-step-that-ran-is-not-thereby-a-step-that-worked, regularity:a-controls-defects-surface-only-when-it-is-executed]
 grounding_judged: ae4501e03901a2d6b7e49276b7cfc5b875d172ffaf6a86b52a23ad03d479b297
-grounding_override: user-approved 2026-11-03: the judge finds part of the rule ungrounded (the five-step hand-walk and the case where the engine is not driving); the remaining grounds cannot be removed and no non-thin regularity covers the gap under the r11 revision rules, so the defect is recorded rather than papered over; the repair is a per-clause split of the leaf or a new regularity, tracked as a follow-up issue.
+grounding_override: "user-approved 2026-11-03: the judge finds part of the rule ungrounded (the five-step hand-walk and the case where the engine is not driving); the remaining grounds cannot be removed and no non-thin regularity covers the gap under the r11 revision rules, so the defect is recorded rather than papered over; the repair is a per-clause split of the leaf or a new regularity, tracked as a follow-up issue."
 created: 2026-07-02
+last_modified: 2026-12-24
 last_verified: 2026-07-02
 ---
 

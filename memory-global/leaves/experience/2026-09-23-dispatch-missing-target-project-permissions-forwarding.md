@@ -1,5 +1,8 @@
 ---
 name: 2026-09-23-dispatch-missing-target-project-permissions-forwarding
+guidance: "Check the delivery directory and validated project settings forwarded to a child. Verify which grants applied before diagnosing a permission failure."
+review_sources: [scripts/agentctl/dispatch.py, scripts/spawn-specialist.py, scripts/tests/test_dispatch_project_settings.py]
+# The description records the original incident. Use guidance for current action.
 description: A spawned spawn:developer stage only ever got the fleet-wide, this-repo-scoped DEVELOPER_SETTINGS_ALLOW Bash grant; the target project's own already-declared .claude/settings.local.json permissions never reached the child's real --settings JSON, so a developer could implement + test a fix correctly but be unable to RUN the target project's own build/test command to attest it.
 type: reference
 schema: difficulty/v1
@@ -8,11 +11,18 @@ resolution_confirmed_by_user: "Сначала починить dispatch (Recomme
 refs: [2026-07-21-agentctl-dispatch-no-worktree-continuity-dependent-stages]
 plan_file: /Users/the0/.claude-agent/plans/the0fun-public-bot.toml
 created: 2026-09-23
-last_verified: 2026-09-23
+last_modified: 2026-12-24
+last_verified: 2026-12-24
 generalized_into: [a-process-boundary-carries-only-what-is-passed-across-it]
 ---
 
-# agentctl dispatch never forwarded a target project's own settings.local.json permissions to a spawned developer
+# Project settings
+
+## Current guidance
+
+For a dispatched developer, check the selected delivery venue and its settings file. Dispatch can pass `spawn-specialist.py --project-settings` with a validated source. Inspect which grants actually apply to the child. Never add broader grants to work around a denial.
+
+The dated cases below record earlier behavior and recovery attempts.
 
 ## Difficulty
 agentctl dispatch pins a spawned spawn:developer's cwd to the plan's delivery venue (state.resolve_check_venue(DELIVERY)) but only ever grants it the hardcoded, this-repo-scoped DEVELOPER_SETTINGS_ALLOW list (pytest, verify-all.py, verify-agentctl.py, gen_crutch_registry.py, ...) via spawn-specialist.py's build_child_settings. A target project that has already, deliberately, allow-listed its own build/test commands in its own .claude/settings.local.json gets no benefit from that: DEVELOPER_SETTINGS_ALLOW knows nothing about the target project. A pre-existing --project-permissions flag looked like exactly the needed mechanism but is a red herring: it only feeds permissions_digest, a PROSE summary of a permissions/*.json audit-log file (pattern/granted_at/context shape, managed by permissions-cli.py) embedded into the spawned child's PROMPT — it never reaches the --settings JSON the harness actually gates tool calls against. Confirmed by reading permissions_digest() and permissions-cli.py's digest command from scratch rather than trusting the inherited hypothesis that --project-permissions was already the fix.

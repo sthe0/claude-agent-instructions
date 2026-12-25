@@ -1,11 +1,13 @@
 ---
 name: 2026-06-04-verify-load-bearing-axis
+guidance: "Identify the assumption that would change the design if false. Verify that assumption against a real instance before committing to the design."
 description: Recurring difficulty — a surface signal (daemon status, a confident research/web claim, a green static check, a prior plan's assumption) is trusted as evidence of the load-bearing fact, while the axis that actually matters tells a different story. Fix is to observe that axis directly before concluding.
 type: reference
 schema: difficulty/v1
 resolution_confirmed_by_user: "<migrated 2026-06-11 to difficulty/v1; per-context confirmations preserved inline>"
 refs: [2026-05-26-agent-system-plan-vs-reality-drift]
 created: 2026-06-11
+last_modified: 2026-12-24
 last_verified: 2026-07-28
 generalized_into: [a-probe-observes-only-the-domain-it-reads]
 ---

@@ -1,8 +1,10 @@
 ---
 name: stop-gate-turn-delimitation-compaction-blind-spot
+guidance: "When a turn-end check misfires after compaction, inspect how it identifies real user turns and synthetic replay entries in that client version."
 description: "hook-turn-end-gate.py analyze() treats compaction-injected synthetic user-text entries (continuation summary + verbatim replay, incl. bare-text tool-result replays) as turn openers; on a compacted turn a Skill(self-improvement) invocation recorded before the last synthetic entry is invisible, and the gate false-blocks demanding the skill that already ran"
 type: reference
 created: 2026-12-10
+last_modified: 2026-12-24
 last_verified: 2026-12-10
 ---
 

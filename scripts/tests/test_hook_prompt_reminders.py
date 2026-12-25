@@ -498,6 +498,7 @@ def test_tracker_reminder_names_the_signals():
     assert "ticket key(s): ABC-123" in lines[0]
     assert "keyword" not in lines[0]
     assert "tracker-management" in lines[0]
+    assert "does not authorize publication" in lines[0]
 
 
 @pytest.mark.parametrize("prompt", [
@@ -610,6 +611,8 @@ def test_tracker_publish_nudges_outside_the_gate():
     assert len(lines) == 1
     assert lines[0].startswith("[tracker-publish-reminder] The tracker plugin is active")
     assert "result, status" in lines[0]
+    assert "authorized reporting scope" in lines[0]
+    assert "--skipped --note" in lines[0]
     assert "BLOCKED" not in lines[0]
 
 
@@ -619,6 +622,10 @@ def test_tracker_publish_is_loudest_at_the_resolution_gate():
     assert len(lines) == 1
     assert "resolution gate" in lines[0]
     assert "plan, result, status" in lines[0]
+    assert "without posting" in lines[0]
+    assert "--skip-solved-marker" in lines[0]
+    assert "--skipped --note" in lines[0]
+    assert "until each is posted" not in lines[0]
     assert "BLOCKED" in lines[0]
 
 

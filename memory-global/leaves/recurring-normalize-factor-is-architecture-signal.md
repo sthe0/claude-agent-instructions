@@ -1,5 +1,6 @@
 ---
 name: recurring-normalize-factor-is-architecture-signal
+guidance: "Repeated corrections in one category can indicate a missing structural check. Compare their causes before proposing a broader change."
 description: Two or more normalize cycles naming factors in the same underlying category means the earlier re-norming was cosmetic (an instance patch, not a cause fix) — the replanning task must surface a structural alternative to the user as an explicit option, not another patch.
 type: feedback
 schema: principle/v1
@@ -8,6 +9,7 @@ grounded_in: [regularity:a-fix-at-the-failing-site-leaves-siblings-of-the-same-f
 grounding_judged: 63c9a443606e09b1aeac996117b29f972a36d83c0994f16545d8ac628733ab62
 grounding_override: The leaf bundles several clauses resting on different regularities; across two judge rounds the judge alternately names a missing ground and then an irrelevant one among the added grounds, so no single grounded_in satisfies both; the repair is a per-clause split of the leaf, a content change outside this in-place conversion.
 created: 2026-09-04
+last_modified: 2026-12-24
 last_verified: 2026-09-04
 ---
 
@@ -49,6 +51,6 @@ This stays deliberately unmechanized. The quantitative half — "how many rounds
 
 ## See also
 
-- [[overcome-difficulty]] § 4 Normalization — the mechanism this leaf extends.
+- [the `overcome-difficulty` skill](../../skills/overcome-difficulty/SKILL.md) § 4 Normalization — the mechanism this leaf extends.
 - [[effort-divergence-trigger]] — the quantitative sibling: round-count/spend/wall-clock divergence the engine detects by itself. This leaf covers the case that count alone misses: a small number of rounds, each finding a genuinely distinct-looking defect, that are nonetheless all instances of one uncorrected category.
 - [[regex-not-for-semantic-classification]] — why the category check stays a model judgment, not a mechanized match.

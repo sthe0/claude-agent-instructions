@@ -2,8 +2,9 @@
 """Standalone reaper CLI: kill a process and its whole descendant subtree.
 
 Thin wrapper over ``proc_tree.kill_tree`` for tearing down a spawned ``claude -p``
-specialist (or any supervised tree) by pid from the shell. A bare ``kill <pid>``
-signals only the wrapper and orphans its children; this reaps the group.
+specialist (or another supervised tree) by pid from the shell. Use only for
+a verified target. A wrapper with teardown handlers may already clean up its
+child group on SIGTERM. Check for remaining processes before intervening.
 
   python3 scripts/kill-tree.py <pid> [--grace SECONDS] [--signal TERM|KILL]
 

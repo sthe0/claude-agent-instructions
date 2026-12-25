@@ -1,13 +1,14 @@
 ---
 name: option-space-spans-axes-from-functional-ground
-description: A complete option space for a design question spans orthogonal axes (passive-mechanism vs active-agent, batch vs continuous, mechanical-precedence vs synthesized-invariant) and is generated from the system's difficulty→generalization→invariant ontology, not enumerated from a familiar mechanism catalog.
+description: "Generate design options from the underlying difficulty. Vary independent axes and compare candidates against the same criteria."
 type: reference
 schema: principle/v1
 generality: 3
 grounded_in: [regularity:options-recalled-from-known-mechanisms-cluster-on-known-axes]
 grounding_judged: e8f6031e3d4bd64997506dbdd1b35b430d98df3f445d84b3d5c4cadebfbb7ec1
-grounding_override: user-approved 2026-11-03: the judge finds part of the rule ungrounded (the ontology ground function-place-difficulty and the dialectical-synthesis step; an ontology ground is not addable under r11); the remaining grounds cannot be removed and no non-thin regularity covers the gap under the r11 revision rules, so the defect is recorded rather than papered over; the repair is a per-clause split of the leaf or a new regularity, tracked as a follow-up issue.
+grounding_override: "user-approved 2026-11-03: the judge finds part of the rule ungrounded (the ontology ground function-place-difficulty and the dialectical-synthesis step; an ontology ground is not addable under r11); the remaining grounds cannot be removed and no non-thin regularity covers the gap under the r11 revision rules, so the defect is recorded rather than papered over; the repair is a per-clause split of the leaf or a new regularity, tracked as a follow-up issue."
 created: 2026-06-26
+last_modified: 2026-12-24
 last_verified: 2026-06-26
 ---
 
@@ -37,6 +38,6 @@ The principle fails its goal if option sets built by spanning axes from the func
 
 ## See also
 
-- `~/.claude-agent/CLAUDE.md` § Coordination — escalation; § Reasoning practices.
+- [Escalation to the user](../../../CLAUDE.md#escalation-to-the-user) covers choices that affect the goal, timeline or risk.
 - [[result-checked-against-its-result-image]] — the critique primitive applied to verification.
 - `docs/adr/0001-consensus-architecture.md` § *The single primitive* / § *Considered options*.

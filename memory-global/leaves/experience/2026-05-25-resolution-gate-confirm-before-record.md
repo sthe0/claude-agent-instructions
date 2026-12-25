@@ -1,16 +1,26 @@
 ---
 name: 2026-05-25-resolution-gate-confirm-before-record
+guidance: "Before claiming user acceptance, check what the user actually observed. A thank-you, a pause or a pushed diff alone cannot confirm the result."
+review_sources: [CLAUDE.md, scripts/hook-prompt-reminders.py]
+# The description records the original incident. Use guidance for current action.
 description: Recurring difficulty — at task resolution the agent treats a pushed diff / "thanks" as session-end and skips the confirm→record gate (records on assumption, never writes the leaf, or accepts verbal assent as empirical success). Fix is a mechanically-nudged gate shaped to the criterion type.
 type: reference
 schema: difficulty/v1
 resolution_confirmed_by_user: "<migrated 2026-06-11 to difficulty/v1; per-context confirmations preserved inline>"
 refs: [2026-05-26-agent-system-plan-vs-reality-drift]
 created: 2026-06-11
-last_verified: 2026-06-11
+last_modified: 2026-12-24
+last_verified: 2026-12-24
 generalized_into: [a-recorded-remedy-is-absent-at-the-act-it-governs]
 ---
 
-# Resolution gate: confirm before recording
+# Confirming the result
+
+## Current guidance
+
+For a substantive task, distinguish what was measured, what was delivered and what the user confirmed. Use the channel and completion rules of the active client. The original reminder and dialogue below describe that installation.
+
+The dated cases below record earlier behavior and recovery attempts.
 
 ## Difficulty
 When the work is done and the diff pushed, the agent treats the user's "thanks" (or its own "пауза") as session-end instead of as the cue to run the resolution gate: ask "resolved?" → on explicit confirmation write the experience leaf → trigger self-improvement. The failure has three surfaces: the leaf is never written; the leaf is written on assumed resolution; or verbal assent is accepted as evidence of *empirical* success when the user has not actually observed the fix work.

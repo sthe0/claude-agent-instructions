@@ -1,5 +1,6 @@
 ---
 name: a-coordinate-shifts-while-the-content-it-addressed-stays
+guidance: "A moving branch, a squash merge or an unrelated edit can change a reference even when the underlying content survives."
 description: A positional address of an artifact — a commit sha, a range off a base, a path:line pin, a branch tip — changes under squash merges, trunk advances and unrelated edits while the content it addressed is intact, and can stay fixed while the content changes.
 type: reference
 schema: regularity/v1
@@ -7,6 +8,7 @@ generality: 2
 domain: development
 induced_from: [2026-10-12-landed-state-identity-by-coordinate, 2026-06-29-agentctl-verify-venue-worktree-needs-substantive-replan, pushed-to-personal-branch-is-not-landed, 2026-08-11-sync-stash-identity-not-position]
 created: 2026-10-27
+last_modified: 2026-12-24
 last_verified: 2026-10-27
 ---
 # A positional address of an artifact

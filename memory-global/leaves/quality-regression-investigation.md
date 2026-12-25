@@ -1,5 +1,6 @@
 ---
 name: quality-regression-investigation
+guidance: "Use the quality rubric and observed signals. Distinguish the proposed rating from the user's response and investigate regressions on comparable tasks."
 description: Runbook for the task-quality tracking loop — how the 1-5 rating is proposed and confirmed at the resolution gate, the rating rubric, the in-flight signal inventory, and the investigation procedure (commit shortlist → hypothesis → fix ladder) when the scorecard flags a quality degradation after instruction edits.
 type: reference
 schema: principle/v1
@@ -11,6 +12,7 @@ refs:
   - policy-effectiveness-tracking
   - autocompact-threshold-policy
 created: 2026-07-03
+last_modified: 2026-12-24
 last_verified: 2026-07-03
 ---
 
@@ -44,13 +46,7 @@ attributing and fixing quality degradation caused by instruction edits
 
 ### 1. Rating flow at the resolution gate
 
-Every `agentctl resolve` requires `--quality 1..5` (refused without it). The rating is
-**agent-proposed, user-confirmed** — asked only after the work has landed into trunk
-(land before `verify-final`, then `agentctl verify-final`), inside the resolution
-`AskUserQuestion` marked `[resolution-ask]`, never a separate free-text question.
-The landing is its own earlier step, not an option of this ask. The engine refuses
-`resolve --quality` unless a `[resolution-ask]` was answered after `verify-final`
-(and refuses an unlanded git delivery branch):
+For approved trunk delivery, land before `verify-final`. For other orders verify the agreed endpoint and honor applicable exceptions. For managed resolution the engine requires a rating of 1–5. The agent proposes a rating and the user confirms or adjusts it. Where the resolution check applies, collect the answer with the `[resolution-ask]` marker after the latest `verify-final`. A waiver or alternate channel does not create a user reply. See [[resolve-by-user-needs-real-ask]].
 
 - Propose a rating from the rubric (§ 2) adjusted by this task's in-flight signals (§ 3).
 - Option labels (user's language): «Решена, оценка N (Recommended)» FIRST (N = the

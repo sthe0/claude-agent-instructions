@@ -1,8 +1,10 @@
 ---
 name: reasoning-and-task-solving
+guidance: "Check the goal, task class and authorization before acting. When blocked, compare the expected and actual outcomes and investigate the difference."
 description: How the root coordinator should reason on new tasks — understand before acting, plan and approval, when stuck, memory vs prompts, self-check before first production edit.
 type: reference
 created: 2026-05-22
+last_modified: 2026-12-24
 last_verified: 2026-07-13
 ---
 

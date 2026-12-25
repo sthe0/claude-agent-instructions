@@ -1,5 +1,6 @@
 ---
 name: 2026-12-03-child-contour-verify-bounded-by-handoff-rules
+guidance: "Check that every child verification command is covered by the parent's handoff and the allowed execution context before self-approval."
 description: In a linked child contour, self-approval resolves every engine-run command (verify_command, final_check, negative_control) against the parent handoff's rule_patterns ONLY; the child cannot add a runner the handoff lacks, so plan a child stage so that every claim is decided either by a handoff-covered check or by a hand-attested procedure step with evidence — and when a review demands a decider the handoff cannot grant, the fix belongs to the parent (wider handoff or re-dispatch), not the child.
 type: reference
 schema: difficulty/v1
@@ -8,6 +9,7 @@ generalized_into: []
 resolution_confirmed_by_user: "the0 (parent session 3bd536af directive, 2026-12-03)"
 refs: [https://home/the0/.claude-agent/own-plans/b127f320-62c8-456a-935e-0975ea49d1a8/plan.toml]
 created: 2026-12-03
+last_modified: 2026-12-24
 last_verified: 2026-12-03
 ---
 

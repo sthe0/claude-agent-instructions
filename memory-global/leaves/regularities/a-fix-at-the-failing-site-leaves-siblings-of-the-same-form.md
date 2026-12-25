@@ -1,5 +1,6 @@
 ---
 name: a-fix-at-the-failing-site-leaves-siblings-of-the-same-form
+guidance: "A local fix can leave the same defect at other sites that use the same mechanism."
 description: When a defect is the instance of a form (a control asserting a shared resource absolutely, a spawn passing an ungranted flag), fixing the site where it failed leaves the other sites carrying the same form in place, and they fail later on their own.
 type: reference
 schema: regularity/v1
@@ -7,6 +8,7 @@ generality: 2
 domain: planning
 induced_from: [2026-07-20-agentctl-premise-gate-blocks-venue-refinement-replan, 2026-06-29-agentctl-verify-venue-worktree-needs-substantive-replan, 2026-07-16-onboarding-drift-after-crosscutting-refactor-needs-mechanical-guard, 2026-08-27-self-attested-identity-field-needs-declared-principal-check]
 created: 2026-10-27
+last_modified: 2026-12-24
 last_verified: 2026-10-27
 ---
 # When a defect is the instance of a form (a control asserting a shared resource absolutely, a spawn passing an ungranted flag), fixing the site where it failed leaves the other sites carrying the same form in place, and they fail later on their own

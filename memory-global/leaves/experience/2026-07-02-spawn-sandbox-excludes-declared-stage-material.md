@@ -1,12 +1,14 @@
 ---
 name: 2026-07-02-spawn-sandbox-excludes-declared-stage-material
-description: A dispatched developer spawn is sandboxed to scripts/, but the plan stage declared docs/operations/cross-session-scope-isolation.md as material and its method required editing it; the spawn burned its $3 budget on 13 permission denials (doc reads via Read AND cat, pytest retries in several phrasings) and died on error_max_budget_usd after writing the code but before the report marker and the doc edit. The plan's own 'manager fallback for out-of-scope actions' condition existed but the spawn was not told which material was out of its reach, so it discovered the wall by burning budget. Rule: when authoring a stage for a sandboxed spawn, partition the material list explicitly — anything outside the sandbox is assigned to the manager in the stage method, and the spawn prompt names it as off-limits.
+guidance: "Before dispatch, compare declared stage inputs with the child's actual readable paths. Diagnose missing access before retrying or changing grants."
+description: "A dispatched developer spawn is sandboxed to scripts/, but the plan stage declared docs/operations/cross-session-scope-isolation.md as material and its method required editing it; the spawn burned its $3 budget on 13 permission denials (doc reads via Read AND cat, pytest retries in several phrasings) and died on error_max_budget_usd after writing the code but before the report marker and the doc edit. The plan's own 'manager fallback for out-of-scope actions' condition existed but the spawn was not told which material was out of its reach, so it discovered the wall by burning budget. Rule: when authoring a stage for a sandboxed spawn, partition the material list explicitly — anything outside the sandbox is assigned to the manager in the stage method, and the spawn prompt names it as off-limits."
 type: reference
 schema: difficulty/v1
 generality: 0
 resolution_confirmed_by_user: "Fedor (2026-07-02: clicked 'Да, решена (Recommended)' at the ghost-scope-fix resolution gate)"
 refs: [scripts/spawn-specialist.py, ~/.claude/plans/ghost-scope-fix.toml]
 created: 2026-07-02
+last_modified: 2026-12-24
 last_verified: 2026-09-01
 generalized_into: [a-process-boundary-carries-only-what-is-passed-across-it]
 ---

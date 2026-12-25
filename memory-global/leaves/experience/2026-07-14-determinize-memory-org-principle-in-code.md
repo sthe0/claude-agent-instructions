@@ -1,5 +1,6 @@
 ---
 name: 2026-07-14-determinize-memory-org-principle-in-code
+guidance: "Use deterministic checks for paths, schema and links. Review whether a lesson belongs in global or project memory using its actual scope."
 description: Requirement "maximally deterministic" + CLAUDE.md "separate rule from perception" demand the DECIDABLE part of a prose principle become a checkable code invariant; mechanize the FULL decidable set (not the obvious subset), keep the scanner flag-only (perception stays the model's), and model a new approved requirement surfaced at the resolution gate as reject→replan of the SAME task to preserve ONE delivery/ONE PR.
 type: reference
 schema: difficulty/v1
@@ -7,6 +8,7 @@ generality: 0
 resolution_confirmed_by_user: "fedor.solovyev@gmail.com"
 refs: [memory-hierarchy.md a-norm-is-transformed-by-the-same-activity-figure-as-any-material.md self-diagnose.py]
 created: 2026-07-14
+last_modified: 2026-12-24
 last_verified: 2026-07-14
 generalized_into: [a-recorded-remedy-is-absent-at-the-act-it-governs, a-judgement-call-contains-a-decidable-sub-decision]
 ---

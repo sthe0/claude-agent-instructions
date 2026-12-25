@@ -1,5 +1,8 @@
 ---
 name: 2026-09-29-tracker-publish-gate-missed-per-stage-artifacts
+guidance: "For authorized ticket updates, check which progress artifacts the current workflow requires. A ticket mention alone does not grant publication rights."
+review_sources: [skills/tracker-management/SKILL.md]
+# The description records the original incident. Use guidance for current action.
 description: The tracker plugin's resolution gate required plan/result/status to be published but had no notion of per-stage progress, so a stage that declared output_artifacts could pass silently unjournaled; a third-party ticket reader had to dig a buried figure out of a wall of calculations and publicly criticized the ticket's readability before the gap was even seen.
 type: reference
 schema: difficulty/v1
@@ -7,11 +10,18 @@ generality: 0
 resolution_confirmed_by_user: "user"
 refs: [https://github.com/sthe0/claude-agent-instructions (commit 8fab7835606e8b5da83ff1fe85637bf1f3e5d446), memory-global/leaves/artifact-complaint-dual-signal.md]
 created: 2026-09-29
+last_modified: 2026-12-24
 last_verified: 2026-10-01
 generalized_into: [a-probe-observes-only-the-domain-it-reads]
 ---
 
-# Tracker publish gate covered only whole-task phases, missed per-stage artifact-declaring work
+# Ticket progress
+
+## Current guidance
+
+Read-only investigation of a ticket has no publication requirement. For authorized tracking, inspect the enabled plugin and the agreed reporting scope before sending a plan, update or final comment.
+
+The dated cases below record earlier behavior and recovery attempts.
 
 ## Difficulty
 The tracker publish gate (_publish_gate in plugins_tracker.py) only ever checked three whole-task phases — plan, result, status — against bag["published_phases"]. Nothing in the engine required a stage that declared output_artifacts to actually be journaled to the tracker ticket as it happened. A ticket authored end-to-end by the agent reached its reviewer with its load-bearing number (a monthly cost figure) buried inside a paragraph of derivation instead of surfaced per-stage; the reviewer needed three comments to find it and publicly questioned whether the ticket had been machine-generated without review. This is the artifact-complaint-dual-signal pattern: fix the ticket AND diagnose why the publish/tech-writer gate let a structurally-complete-but-unreadable ticket through — the structural answer was that the gate's SCOPE was too coarse, not that the tech-writer pass itself was skipped.
@@ -33,6 +43,8 @@ Fix the ticket's readability, then close the gap that let it happen: extend the 
 - Working plan: the user flagged for a second time on the same ticket thread that its comments read as a bureaucratic log of internal plan-corrections and stage-transitions, after I had already fixed the artifact itself (consolidated 6 process-journaling comments into one results-focused comment). Diagnosis: publish_replan fired an unconditional "post what changed" directive on EVERY replan regardless of the engine's own kind classification (no_change/refinement/substantive) — so an internal plan correction with no reader-visible scope change still got drafted into a standalone ticket comment, and tech-writer rule 12 (fold bookkeeping into the next substantive entry) existed as prose the composing pass had to remember to apply rather than something the gate itself enforced. Same root shape as the 2026-09-29 context: a publish gate structurally present but scoped too coarsely to the content class that actually causes the complaint. Fix: branch _observe_replan on _last_replan_kind(state) — refinement/no_change now return a fold directive (record the skip via plugin-record --phase replan --skipped, fold one line into the next substantive entry) instead of a standalone-post directive; substantive keeps the original directive. Also hardened the substantive-progress directive text itself with an explicit prohibition on internal stage-number headings (a literal "### Stage N" pattern), since the fact-based publish gate proves a tech-writer pass ran, not that it caught this specific content defect. Added 4 new tests (39/39 passing) covering both branches plus the no-history fallback. Landed to origin/main as d04d2454 via land-on-main.sh after explicit push confirmation.
 
 ## Common core & variations
+
+> Historical analysis. Use the current guidance above for new work.
 **Common:** Both contexts share one functional ground: a tracker-publish gate verified a FACT about the pipeline (a phase got published / a tech-writer pass ran) instead of a PROPERTY of the content (does this artifact carry reader value, did the writer actually catch this content class) — so the gate was satisfiable by a structurally-complete-but-wrong post. The durable fix pattern is to move the branching decision upstream into the directive-selection logic itself (kind-aware directive construction) rather than trusting a downstream prose rule to be remembered at composition time.
 
 **Variations:** 2026-09-29: the gap was an entire missing obligation (no per-stage journal requirement existed at all) on the STATUS/RESULT axis. 2026-10-01: the obligation existed (publish_replan always fired) but was undifferentiated on the REPLAN axis — it could not tell a reader-irrelevant internal correction from a reader-relevant plan change, so every replan was treated as the latter.

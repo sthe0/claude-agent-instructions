@@ -1,8 +1,10 @@
 ---
 name: acting-without-asking
-description: Carve-outs that let the agent act without a per-action confirmation — side-effect-free classes, plan-scope-declared changes, and the budget for estimating an unknown tool's side-effect class. Substantive plan changes of a user-approved order are self-approved inside its autonomy boundary and go to the user outside it.
+description: "Check the actual operation, resource and authority. Reuse approval within scope. Repeated dialogs do not grant wider permissions."
+review_sources: [CLAUDE.md, scripts/hook-prompt-reminders.py, scripts/hook-resolution-reminder.py]
 type: reference
 created: 2026-05-26
+last_modified: 2026-12-24
 last_verified: 2026-09-27
 ---
 
@@ -14,7 +16,7 @@ User intent: **minimize per-action confirmation points** without losing safety. 
 
 ### 1. Side-effect-free actions are pre-authorized
 
-You may invoke these without `AskUserQuestion` / `PERMISSION-REQUEST:`, regardless of whether a plan has been approved:
+Use the following examples without a fresh approval only if the operation and its actual arguments stay within scope and have no external or persistent side effect. Honor explicit exclusions.
 
 | Class | Examples |
 |---|---|
@@ -22,11 +24,11 @@ You may invoke these without `AskUserQuestion` / `PERMISSION-REQUEST:`, regardle
 | Code/text search | `Grep`, `Glob`, `find` (read-only), `rg`, `codesearch`, `ast-index` |
 | Web / wiki / docs reads | `WebFetch`, `WebSearch`, wiki `GetPageDetails`, docs read, intrasearch read MCPs |
 | Tracker / system reads | `tracker-cli issues get/comments/links`, ABC reads, juggler/monium **read** (no write) |
-| Discovery & introspection | `ToolSearch`, any `--help`, any `--dry-run`, MCP describe / metadata calls |
+| Discovery & introspection | Tool schema, documentation and help with known read-only behavior. Check what `--dry-run` actually does. |
 | Pure compute | `jq` (over data already in context or in a temp file), `awk`/`sed` reading files, scripts that don't touch shared state |
-| Naming convention shortcut | MCP / CLI subcommands matching `get_*`, `list_*`, `search_*`, `find_*`, `describe_*`, `show_*`, `status`, `check_*`, `info` |
+| MCP and CLI verbs | Names such as `get_*` and `list_*` are clues. Inspect the resource, arguments and contract before relying on them. |
 
-These are pre-authorized even if no plan exists yet (exploration phase counts).
+Exploration can precede a plan. The same scope, access and confidentiality limits still apply.
 
 > **Canonical machine subset:** the verb-level form the `settings/base.json` linter actually enforces is `classify_action(tool, verb, subverb)` in `scripts/agentctl/classify.py` (`READONLY_BASH`/`READONLY_GIT`/`READONLY_ARC`, `MCP_READONLY_PREFIXES`, `_MUTATING_BASH`). The classes above are the broader **human-judgment** policy; the code is the conservative subset (it returns `unknown` for anything it doesn't recognize). When you add a read-only verb to the policy, add it to those sets too — single source, kept consistent.
 
@@ -36,8 +38,8 @@ Once the user has approved a plan (planner returned `PLAN-READY:` and the user s
 
 - **File edits** in any path listed under `## Reference files` `### To modify` or as a stage's `Output:`.
 - **Artifact creation** for outputs the plan declares (datasets, configs, generated files, PR drafts).
-- **VCS operations** declared in the plan's scope: a commit on the assigned branch; `push` to the declared remote and branch; `pr create` if the plan names a PR; **excludes** force-push to shared branches unless explicitly declared.
-- **External calls** named in the plan: API calls, MCP write tools, CLI commands listed in `Required resources` or stage bodies.
+- **VCS operations.** A local commit, a push, a PR and a merge are separate effects. A declared remote delivery authorizes the agreed personal branch push. Honor local-only and PR-only limits, shared-branch protections and the instructions repository's separate publication rules.
+- **External calls.** Require authority for the action, audience and resource. Reading an issue, drafting text or encountering a task key does not authorize creating an issue, uploading files, posting comments or changing its status.
 - **Side-effect-free actions** (see § 1) anywhere, plan or no plan.
 
 The boundary is the plan's **declared** scope. Action on a file or system the plan didn't mention → **not** covered; either replan (see § 5) or `PERMISSION-REQUEST:` for the one-off.
@@ -63,14 +65,14 @@ When you face a tool whose side-effect class is not obvious from its name / surr
 - `ToolSearch select:<name>` to fetch its full schema and description,
 - `Read` of its SKILL.md or man page if there's an obvious one.
 
-**Heuristic on the lookup output:**
+**Use verbs to locate the relevant part of a contract.**
 
 | Verbs in name / description | Likely class |
 |---|---|
-| `get`, `list`, `search`, `find`, `read`, `describe`, `show`, `status`, `check`, `info`, `inspect`, `query` | side-effect-free → § 1 |
+| `get`, `list`, `search`, `find`, `read`, `describe`, `show`, `status`, `check`, `info`, `inspect`, `query` | Verify actual read-only behavior before applying § 1. |
 | `create`, `update`, `delete`, `post`, `send`, `push`, `commit`, `write`, `run`, `upload`, `start`, `cancel`, `set`, `apply`, `grant`, `revoke`, `add-*`, `remove-*` | has side effects → either § 2 (if in plan) or ask |
 
-These verb lists are the human-judgment superset of the code's `classify_action` (see § 1) — the function recognizes a conservative subset and returns `unknown` for the rest, which is exactly the case the budget below handles.
+Treat `classify_action` as a conservative machine check. A name match cannot authorize an unknown effect. Check the real tool contract. If a necessary operation remains outside the grant, request that resource.
 
 After 1 lookup, if the class is **still unclear** (e.g. an MCP tool whose name is neutral and whose description doesn't disambiguate) → default to `PERMISSION-REQUEST:` with: tool name, what you'd run, what you don't know, the fallback if denied. **Do not** burn 3+ lookups trying to decide — the user's time is cheaper than your second lookup.
 
@@ -112,14 +114,14 @@ When the plan is at `PLAN_READY` and the user replies with an instruction to *ch
 
 ## "Approved plan" defined
 
-For a substantive root session the plan approval below is preceded by an earlier, separate act: the user's agreement of the order understanding through `order-agree`, on their chosen answer to an ask marked `[order-agree:<digest>]` ([planner policy](../../skills/specializations/planner/policy.md) § Order agreement). Agreeing the understanding does not approve any plan, and approving a plan does not agree the understanding.
+When the engine arms the order-agreement gate, obtain the user's agreement on the understanding via `order-agree` for the presented digest. This is separate from plan approval. Use the actual session and channel exemptions in [planner policy](../../skills/specializations/planner/policy.md).
 
 The carve-out phrase "after the plan is approved" (see § In-context carve-out below and CLAUDE.md § Classify task weight) means one of:
 
 - **(a)** a `~/.claude-agent/plans/<slug>.toml` file whose **essence was presented** and the user then **explicitly approved** — TWO SEPARATE ACTS:
   1. **Presentation.** The user acts on a **human-readable rendering in the language of the dialogue**, never the raw TOML (the TOML file stays English and is **not** run through tech-writer; tech-writer authors the renderings). Two renderings exist — an **essence** (self-contained, «замкнутым образом, без ссылок на полный план») and a **full** rendering (translates *every* stage); the first line of either is the **absolute path to the TOML plan**. The essence is registered with `agentctl present-plan --kind essence` and delivered as a **completed** turn's **final** message so the delivery hook can observe those exact bytes — the split into a separate approval turn is structurally forced by receipt-binding to `plan_sha256`, not by any client render behavior (the `sleep 2` timer split in [[ask-user-question-split-turn]]); neither a terse digest nor a raw plan-file dump counts. `cmd_approve` is engine-blocked until the delivery hook stamps a receipt bound to the current `plan_sha256` (`plan_presentation_blockers`); an ALLOW is not a stamp. If the gate cannot verify delivery, the only exit is the explicit, per-plan-version, audit-logged `agentctl confirm-delivery --session <id> --by <who> --note <why>` — never widen the gate.
   2. **Approval.** The user then explicitly approves via an `AskUserQuestion` that carries a distinct **"show the full plan"** option; choosing it re-presents via `agentctl present-plan --kind full` (re-running present→timer→final-message→ask) and **never** re-submits for approval.
-- **(b)** an in-conversation plan text the user has explicitly confirmed ("ok, proceed", "looks good", etc.).
+- **(b)** a conversational plan explicitly confirmed in the manual fallback when the engine is unavailable. In a managed session follow the presentation and approval checks for the exact version.
 - **(c)** a later version of an order already approved under (a) or (b), **self-approved** by the coordinator via `approve --by agent` after the engine returned `self_approve` (§ Substantive plan changes). Self-approval extends an existing user approval; it never creates the first one.
 
 **Backlog / audit-list approval is not plan approval.** When the user approves an enumerated backlog (audit items, P0–P3, «fix all gaps»), that act authorizes the *set of outcomes*, not an execution plan. You still owe presentation + explicit approval per (a) or (b) above before the first production edit — including when spawning a specialist: the spawn brief is not a substitute for showing the plan to the user.
@@ -130,7 +132,7 @@ Deciding what to do in your own head is **not** an approved plan, and not a self
 
 ## In-context carve-out — manager implements substantive work in-thread
 
-Referenced from CLAUDE.md § Classify task weight ("Carve-out for in-context substantive plans"). A substantive task whose individual implementation steps each fit the *small change* row (one cohesive change each, ≤ `small-change-max-lines` hand-written production lines per step, no irreversible action; definition in [inline-class.md](inline-class.md)) may be executed by the manager in-thread, **after the plan is approved**. Rationale: the plan/approval gate already protects against scope drift; the `developer` spawn primarily protects against context drift, which does not apply when the manager has explored the affected files this session. Default to spawning if any step exceeds those bounds, or if the manager has not read the target files in this session.
+Referenced from CLAUDE.md § Classify task weight ("Carve-out for in-context substantive plans"). Outside tracker assignments, a substantive task whose individual implementation steps each fit the *small change* row (one cohesive change each, ≤ `small-change-max-lines` hand-written production lines per step, no irreversible action; definition in [inline-class.md](inline-class.md)) may be executed by the manager in-thread, **after the plan is approved**. Rationale: the plan/approval gate already protects against scope drift; the `developer` spawn primarily protects against context drift, which does not apply when the manager has explored the affected files this session. Default to spawning if any step exceeds those bounds, or if the manager has not read the target files in this session.
 
 ### Exception — infrastructure-as-code (spawn anyway)
 
@@ -161,18 +163,18 @@ then in-thread execution can beat a cold spawn that would only re-derive the pre
 - **Treating "refinement" as cover for substantive change.** Adding a file to `Reference files` is substantive (§ 5), not refinement, even though it looks like "just an addition".
 - **Asking about a referenced file / script / skill without reading it first.** If the user mentions a file / script / skill you don't see in your working tree — `Read` it (and refresh the VCS view first if it's a tracked path that may have landed since your branch diverged — e.g. fetch the trunk/main ref then show the file at that path via your VCS's read commands). Only `AskUserQuestion` *after* you have the actual content. Asking "how do we adapt X?" before reading X is the inverse of § 1 (`Read` is pre-authorized).
 - **Surfacing the executor choice (manager in-thread vs `developer` spawn) to the user.** Who types the code is an *internal* routing decision (CLAUDE.md § Classify task weight + the in-context carve-out) — decide it yourself and proceed. The user approves the **plan and its scope**, not the implementer. An `AskUserQuestion` offering "in-thread vs developer-spawn" is friction, not a genuine user decision.
-- **Re-asking to commit an in-scope edit.** `commit` on the assigned branch is plan-scope-declared (§ 2) — commit and report it. Only **push** (or a commit to a shared / protected branch) is a separate gate. Asking "commit in-thread?" for a file the plan exists to change is the same over-ask as asking permission for the edit itself.
-- **Asking whether to file a backlog / tracker / issue record the agent can file itself.** Recording a difficulty (`file-difficulty.py`, a backlog ticket, an issue) is an additive, reversible bookkeeping act within standing authority — file it and report the key/link. Offering it as an `AskUserQuestion` option converts a zero-cost act into a user click (user: "Почему не предлагаешь сразу сделать? У тебя же есть все права", 2026-07-02).
+- **Re-asking to commit an in-scope edit.** Commit to the assigned branch if that is part of the task. Push only within the established publication scope. Reuse an existing approval for that destination without asking again.
+- **Confusing internal bookkeeping with external publication.** A durable note, public issue and message to another team have different audiences. A tracker reference or internal finding alone gives no authority to post. Respect report-only and read-only requests.
 - **Reading the user's diagnostic input as a go-ahead.** When you've asked an `AskUserQuestion` and the user replies with *analysis / hypotheses / new evidence* instead of picking an option, that is **diagnosis, not approval**. Fold their input into a revised proposal and re-ask; do not treat it as authorization to spawn a specialist, commit, or launch an irreversible / expensive action (GPU graph, external publish). Hypotheses answer "why", not "go". A bare factual answer to a `CLARIFY:` is the same — it unblocks analysis, it does not approve the fix.
 - **Treating a "don't touch `<path>`" constraint as a write-only exclusion.** § 1 pre-authorizes `Read`/`Grep` in general, but when a plan, checkpoint, or the user names a path as off-limits ("не трогать X", "do not touch X") without further qualification, default to reading that as full scope exclusion — no `Read`/`Grep`/diff-comparison either, and no delegating that reading to a subagent for reference or comparison. Only narrow it to a write-lock when the constraint itself says so ("don't edit", "read-only is fine"). (User correction 2026-08-25: a fork agent was told to `Read` a file under a standing off-limits path for comparison against a permitted sibling path — user: "вообще не надо туда лезть!")
 
 ## Policy ↔ settings.json alignment
 
-The carve-outs in § 1 are **policy**; the **harness** only honors them when the matching patterns are present in `~/.claude-agent/settings.json` `permissions.allow`. If you see permission prompts for items § 1 calls side-effect-free (`ls`, `head`, `cat`, `find`, `wc`, `grep`, `git status`, `git log`, etc.), the policy is current but the settings haven't caught up — add the patterns. Maintain global read-only Bash idioms in **global** settings.json (cross-machine, cross-project), and project-specific Edit/Write paths in `<cwd>/.claude/settings.local.json`. Audit habit: `Skill(skill="fewer-permission-prompts")` after a click-heavy session.
+Distinguish a question the model asks from a client permission dialog. For repeated dialogs, identify the installed client, actual command, scope and matching setting. Explain the mismatch. Never add allow patterns to make the denied action succeed. Treat any requested policy change as a separately authorized task and verify its least-privilege scope.
 
 ## See also
 
 - `~/.claude-agent/CLAUDE.md` § Acting without asking — the short pointer that loads this leaf.
 - `~/.claude-agent/CLAUDE.md` § On task resolution § Cost & effort — per-stage `Actual effort:` from the plan file is the breakdown referenced from the experience leaf.
-- `~/.claude-agent/skills/specializations/planner/SKILL.md` § Plan format — Required resources (optional) and the per-stage `Actual effort:` field.
+- `~/.claude-agent/skills/planner/SKILL.md` § Plan format — Required resources (optional) and the per-stage `Actual effort:` field.
 - `~/claude-agent-instructions/permissions/README.md` — for **specific named** persistent grants (`git push origin/main`), not for categorical pre-authorizations like the ones in this leaf.

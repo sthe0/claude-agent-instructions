@@ -10,7 +10,7 @@ Each spawn can itself spawn another (overcome-difficulty escape can recurse) up 
 
 ### Invocation
 
-Before spawning, verify the would-be `AGENT_RECURSION_DEPTH` does not exceed `max-recursion-depth` (see `~/.claude-agent/config.md`) — if it would, follow the hard depth cap below and do not spawn. Choose the budget tier per `~/.claude-agent/config.md` — `budget-medium-usd` is the default for overcome-difficulty escapes; `budget-large-usd` only when the difficulty likely needs deep exploration. The `spawn-specialist.py --kind manager` recipe (with the self-contained escape brief) and how it works: [policy.md](policy.md) § Invocation.
+Before launching an authorized escape, check the next `AGENT_RECURSION_DEPTH` against `max-recursion-depth`. Respect the hard depth cap below. Use `--budget medium` for the default size label, and `large` for expected deep exploration. Check any independent spending and call limits. For `spawn-specialist.py --kind manager` see [invocation](policy.md#invocation).
 
 ### Reading the result
 
@@ -19,7 +19,7 @@ The child returns one marker on stdout: **`RESOLVED:`** (apply + continue), **`I
 ### Safeguards
 
 - **Hard depth cap.** Before spawning, check `$AGENT_RECURSION_DEPTH`. If the spawn would push it **above** `max-recursion-depth` (see `~/.claude-agent/config.md`), **do not spawn**. Instead: stop, summarize the chain for the user (original task, where the recursion is now, what the next spawn would have done), ask whether to continue manually, restart with a clean approach, or accept a partial result. This cap is shared with the global one in `~/.claude-agent/config.md`.
-- Per-level budget, visible depth, loop sensitivity at depth ≥ `loop-sensitivity-depth`, persisted transcripts: [policy.md](policy.md) § Safeguards.
+- For per-level spending, depth, loop detection and available transcripts see [safeguards](policy.md#safeguards-beyond-the-inline-hard-depth-cap).
 
 ### When NOT to escalate
 

@@ -1,9 +1,7 @@
 """spawn-specialist.py runaway-ceiling decoupling (flat-budget-calibration P1).
 
-Under flat billing the per-tier budget-*-usd values are expected-size TELEMETRY
-LABELS, not money kill-caps. The applied `--max-budget-usd` is a single global
-runaway ceiling (spawn-runaway-ceiling-usd), so a spawn is never truncated on
-legitimate large work — only killed on a true runaway.
+The tier is an expected size label. The global ceiling or a lower caller
+limit supplies the applied `--max-budget-usd`.
 
 Covers:
 - runaway_ceiling() returns the config ceiling, falling back to the large tier
@@ -132,6 +130,16 @@ def test_dry_run_applies_runaway_ceiling_regardless_of_tier(tmp_path, tier):
 
 
 # ── e2e stub claude: cost row + soft-warn ───────────────────────────────────
+
+@pytestmark_posix
+def test_developer_label_floor_preserves_the_lower_caller_limit(tmp_path):
+    home = _setup_fake_home(tmp_path)
+    result = _dry_run(tmp_path, home, "small", "--max-budget-usd", "0.25")
+    assert result.returncode == 0, result.stderr
+    assert "records --budget small as medium" in result.stderr
+    assert "spend ceiling is unchanged" in result.stderr
+    assert "--max-budget-usd 0.25" in result.stdout
+
 
 @pytestmark_posix
 @pytest.mark.parametrize("request_usd", ["1.25", "100000"])

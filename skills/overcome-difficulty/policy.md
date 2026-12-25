@@ -4,9 +4,9 @@ Elaboration moved out of `SKILL.md` to keep that trigger surface lean. The skill
 
 ## Invocation
 
-Before spawning, verify the would-be `AGENT_RECURSION_DEPTH` does not exceed `max-recursion-depth` (see `~/.claude-agent/config.md`). If it would, follow § Safeguards § Hard depth cap and do not spawn.
+Check the next `AGENT_RECURSION_DEPTH` against `max-recursion-depth` in the active `config.md`. If the launch would exceed it, follow the [hard depth cap](escape.md#safeguards) and do not spawn.
 
-Choose the budget tier per `~/.claude-agent/config.md` — `budget-medium-usd` is the default for overcome-difficulty escapes; use `budget-large-usd` only when the difficulty likely needs deep exploration.
+Estimate the work before launching any authorized escape. The default `--budget medium` labels expected size. Use `large` only when the expected work warrants it. Respect the available quota and any explicit limit on calls.
 
 The escape is the **`manager` kind** of `scripts/spawn-specialist.py`: the empty specialization — a depth n+1 manager with no role `SKILL.md` and no appended marker protocol, so it is a vanilla root-manager process with your `CLAUDE.md`, memory and skills. Write the brief below to a file (any readable file; `--plan` inlines its text into the child's prompt), then:
 
@@ -61,10 +61,10 @@ If the child hits its budget cap (`--max-budget-usd`) without emitting a marker,
 
 ## Safeguards (beyond the inline hard depth cap)
 
-- **Per-level budget** — `--budget` is the tier label recorded for the spawn (default `medium` = `budget-medium-usd` for overcome-difficulty spawns); the wrapper passes the global `spawn-runaway-ceiling-usd` as the actual `--max-budget-usd` kill. Hitting the cap returns control to the caller.
+- **Per-level budget.** For a Claude launch, `--budget` labels expected size. The configured `spawn-runaway-ceiling-usd` sets a separate ceiling. The caller can lower it with `--max-budget-usd`. Check the selected host and effective limit before launching.
 - **Visible depth** — `AGENT_RECURSION_DEPTH` is in env and in the prompt; each level knows where it is in the stack.
 - **Loop sensitivity at depth ≥ `loop-sensitivity-depth`** (see `~/.claude-agent/config.md`) — the engine already refuses an unchanged re-delegation of an ancestor's norm (norm-loop) and, at this depth, hands the child the ancestors' titles and done criteria as `loop_self_check`. What stays judgment is whether the task is a re-framing of an ancestor's task; if yes, return `LOOP_DETECTED:` early rather than recursing further.
-- **Transcripts persist** — each spawned level leaves a session transcript at `~/.claude/projects/<cwd-hash>/<sid>.jsonl`. Useful for post-mortem if recursion was long.
+- **Transcripts.** Check which client and profile recorded the session and where its transcript was actually stored. Use the session metadata and permitted paths. Retention varies.
 
 ## Cursor (use spawn-cursor-escape.py)
 

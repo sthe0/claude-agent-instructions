@@ -1,5 +1,6 @@
 ---
 name: agentctl-ledger-gate-statement-text
+guidance: "For a reasoning or mixed deliverable, check the active ledger and match each material claim to evidence. Inspect the claim text before resolving it."
 description: "The agentctl ledger plugin (auto-activates on SUBSTANTIVE + deliverable_kind reasoning|mixed) blocks resolve until every load-bearing claim is enumerated and dispositioned, but no CLI surface (ledger-check, status) prints a raised candidate's actual statement text — only its bare enum-N id; the text lives only in state.plugins.ledger.candidates[].statement inside the raw session-state JSON."
 type: reference
 schema: regularity/v1
@@ -7,6 +8,7 @@ converted_from: leaf/v1
 given: doc
 given_source: scripts/agentctl/README.md
 created: 2026-10-01
+last_modified: 2026-12-24
 last_verified: 2026-10-01
 ---
 

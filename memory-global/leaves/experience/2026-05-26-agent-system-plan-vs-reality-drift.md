@@ -1,12 +1,15 @@
 ---
 name: 2026-05-26-agent-system-plan-vs-reality-drift
+guidance: "Check each promised capability against its real entry point, consumer and effect. Preserve a reproducer when the implementation drifts from its contract."
+review_sources: [scripts/verify-layout-contract.sh, scripts/lint-hooks-executable.py, scripts/lib/hook_wiring.py, scripts/tests/test_hook_wiring.py]
 description: Recurring difficulty — the agent system's described plan (instructions, structure contracts, declared capabilities, plan stages) silently diverges from its actual behavior; the general fix is a mechanism that enumerates reality and asserts it against the description.
 type: reference
 schema: difficulty/v1
 resolution_confirmed_by_user: "<migrated 2026-06-11 to difficulty/v1; per-context confirmations preserved inline>"
 refs: [2026-05-25-resolution-gate-confirm-before-record, 2026-06-04-verify-load-bearing-axis, systemic-pattern-scan]
 created: 2026-06-11
-last_verified: 2026-06-24
+last_modified: 2026-12-24
+last_verified: 2026-12-24
 generalized_into: [a-recorded-remedy-is-absent-at-the-act-it-governs, a-step-that-ran-is-not-thereby-a-step-that-worked]
 ---
 
@@ -46,7 +49,7 @@ Confirmed: "Да, решено". `hook-engine-start.py` was wired into `settings
 - *Warn vs hard-block* by action frequency/cost: hard block for high-frequency local mistakes (frontmatter sentinel); warn-only for rare high-cost external actions (push) where a false block is worse than a false pass.
 - *Code vs prose boundary:* enforce deterministic shape in code; leave genuinely cognitive gates (per-stage "did this really pass") in prose.
 - *Contract bidirectionality* (2026-06-11) vs *firing hook* (2026-05-26) vs *proactive scan discipline* (2026-05-27) — three surfaces of the same enumerate-and-assert principle.
-- *Silent-inert modes are plural:* a hook can be unlisted (2026-06-11 wiring gap) **or** listed-but-non-executable (2026-06-24 `+x` gap) — each needs its own enumerate-and-assert check (`verify-layout-contract.sh` for listing, `lint-hooks-executable.py` for runnability). Residual gap still open: the bidirectional check covers contract + README but not `install-reminder-hooks.sh` (canonical wiring), so a hook documented-but-unwired still slips to a fresh machine.
+- A hook can be unlisted, listed without execute permission, or absent from the active configuration. Check the inventory (`verify-layout-contract.sh`), executable bit (`lint-hooks-executable.py`) and wiring separately. For gate-bearing hooks, `test_hook_wiring.py` also compares the registry with installer intent. Check the installed configuration and exercise the relevant event before claiming it fires on a particular machine.
 - *Plan-design-time drift, not just system-time* (2026-06-29): the description that drifts can be a **task plan** written ahead of execution, not only the standing system. Two sub-shapes — (a) **forward-reference ordering**: a stage's deliverable references an artifact a *later* stage creates, and a full-tree guard (`verify-cross-refs`) reads it as broken before the producer runs → rule: *produce an artifact no later than the first stage whose deliverables reference it*; (b) **wrong target file**: a stage targets an assumed config site (`settings/base.json`) instead of the real one (`install-reminder-hooks.sh`) — this is the residual gap above firing at plan-design time. Both prevented by asserting the plan's cross-refs + target-file assumptions against the actual repo (full-mode `verify-cross-refs`; grep the peer's real registration site) **before** approval.
 
 ## Cost

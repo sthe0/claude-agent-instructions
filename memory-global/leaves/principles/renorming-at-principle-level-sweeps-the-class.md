@@ -1,5 +1,6 @@
 ---
 name: renorming-at-principle-level-sweeps-the-class
+guidance: "When correcting a general rule, check all relevant instances in the affected artifact. Record the reason for any exception that remains."
 description: A re-norming recorded at PRINCIPLE level is discharged by sweeping the whole class in the artefact being corrected — every site carrying the named form is fixed or explicitly exempted, as an executed step inside the corrected plan — not by fixing the single instance that failed.
 type: reference
 schema: principle/v1
@@ -8,6 +9,7 @@ domain: planning
 grounded_in: [regularity:a-fix-at-the-failing-site-leaves-siblings-of-the-same-form]
 grounding_judged: 49969f6c84ce6e34a33bbb0a1dd1477286d7e9b6d99851fce7886777649aa42a
 created: 2026-08-11
+last_modified: 2026-12-24
 last_verified: 2026-08-11
 ---
 

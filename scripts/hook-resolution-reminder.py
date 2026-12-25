@@ -112,45 +112,30 @@ SHARED_BRANCH_RE = re.compile(
 )
 
 BRANCH_HYGIENE_HINT = (
-    "Also — a working branch is cleanly landable into trunk: run "
-    "`python3 scripts/land-branch.py --check` to preview, then land and "
-    "delete it (a trunk that moved is merged by the landing, never rebased; "
-    "trunk-push needs explicit confirmation) before "
-    "the resolution AskUserQuestion — never bundle landing into that ask. "
-    "Don't leave the branch hanging. Full landing discipline: "
-    "memory-global/leaves/landing-discipline.md."
+    "A branch looks landable. Only for approved integration, preview with "
+    "`python3 scripts/land-branch.py --check` and land before the resolution AskUserQuestion. "
+    "Confirm trunk authority and check ownership before cleanup. Respect local-only and PR-only tasks. "
+    "See memory-global/leaves/landing-discipline.md."
 )
 
 MERGED_LEFTOVER_HINT = (
-    "Also — these local branches are already merged into trunk (tips reachable "
-    "from origin/{trunk}) but not deleted: {branches}. Branch deletion is PART "
-    "of landing, not a separate ask (CLAUDE.md § On task resolution): delete "
-    "them via `python3 scripts/land-branch.py` (which deletes by default) or "
-    "raw git (`git branch -D <br>` + `git push origin --delete <br>`). Full "
-    "landing discipline: memory-global/leaves/landing-discipline.md."
+    "Local branch tips reachable from origin/{trunk}: {branches}. "
+    "Check ownership, retained work and cleanup authorization. Preserve unrelated branches. "
+    "See memory-global/leaves/landing-discipline.md."
 )
 
 DIRECT_PUSH_NO_PR_HINT = (
-    "Also — this is the Core instructions repo and you hold direct push "
-    "rights to it with no distinct human reviewer gating merge. Per "
-    "memory-global/leaves/landing-discipline.md (\"review-gated is defined "
-    "by a distinct human reviewer, not surface type\"), land by DIRECT push "
-    "(`python3 scripts/land-branch.py`, which merges a trunk that moved) — "
-    "do NOT propose or open a PR here. A PR in this repo is the "
-    "[[capability-before-offload]] anti-pattern: an extra merge click "
-    "offloaded onto the user when you already hold the rights and no one "
-    "else must review."
+    "Core supports a direct landing without a separate human reviewer. "
+    "Only for an authorized integration, use the direct route under the repository's "
+    "confirmation rules. Push capability alone does not grant publication authority. "
+    "See memory-global/leaves/landing-discipline.md."
 )
 
 UNPUSHED_BRANCH_HINT = (
-    "Also — the current working branch has commits not on its remote "
-    "(unpushed / ahead of upstream, or no upstream yet). Per CLAUDE.md "
-    "§ On task resolution, deliver committed work to its terminal VCS state "
-    "proactively: push (and land) before the resolution AskUserQuestion, "
-    "never bundled into that ask — pushing a personal / working branch is "
-    "pre-authorized (§ Acting without asking #4). Never leave the push as a "
-    "passive 'tell me if you want to push'. Full landing discipline: "
-    "memory-global/leaves/landing-discipline.md."
+    "The working branch has unpushed commits. Honor a local-only order. "
+    "For an approved remote delivery, push only to the agreed branch "
+    "before the resolution AskUserQuestion. Check integration authority separately. "
+    "See memory-global/leaves/landing-discipline.md."
 )
 
 # Safe-by-default kill-switch for the PreToolUse judge consult: unset or any
@@ -176,34 +161,30 @@ _LANDING_DISCIPLINE_JUDGE_BUDGET_S = 22
 _LANDING_DISCIPLINE_JUDGE_MIN_CALL_S = 7
 
 _LANDING_DISCIPLINE_DENY_REASON = (
-    "this ask's menu appears to propose a pull-request / merge-review "
-    "delivery path, but this repo requires a direct push into "
-    "trunk with no distinct human reviewer gating merge (per "
-    "memory-global/leaves/landing-discipline.md). Rework the option(s) to "
-    "land by direct push (`python3 scripts/land-branch.py`) instead of "
-    "opening a PR."
+    "This menu appears to propose a PR for a direct-landing repository. "
+    "Check the requested destination and current authorization before choosing a delivery route. "
+    "Preserve local-only results and required reviews. See memory-global/leaves/landing-discipline.md."
 )
 
 LANDING_PENDING_MESSAGE = (
-    "[resolution-reminder] Every stage has passed but verify-final has not "
-    "run: the landing moment. Land the delivery branch into trunk now "
-    "(`python3 scripts/land-branch.py`, or the repo's PR route when review-"
-    "gated) before the resolution AskUserQuestion, then run `agentctl "
-    "verify-final`, and only then ask the resolution AskUserQuestion — carrying the literal marker "
-    + RESOLUTION_ASK_MARKER + " and the agent-proposed 1-5 quality rating as "
-    "its first option. Landing comes before the rating ask."
+    "[resolution-reminder] The stages are settled. Verify the agreed delivery target. "
+    "For approved integration, land before `agentctl verify-final`. "
+    "For a local-only or PR-only order respect that limit and check the applicable waiver. "
+    "Complete any authorized landing before the resolution AskUserQuestion with "
+    + RESOLUTION_ASK_MARKER + " and the proposed 1-5 quality rating as its first option."
 )
 
 PARKED_GATE_MESSAGE = (
     "[resolution-reminder] The agentctl session is parked at the "
     "resolution gate (node=RESOLUTION, not yet passed). Per CLAUDE.md "
     "§ On task resolution, do NOT close the task on this message "
-    "regardless of its wording. Landing should already be done; if a hint "
-    "below fires, land before the resolution AskUserQuestion. Give a "
+    "regardless of its wording. Respect the approved destination. A hint "
+    "does not authorize publication or cleanup. Verify delivery before the resolution AskUserQuestion. Give a "
     "one-line recap (`Requested: X. Delivered: Y.`) and ask the user to "
     "confirm explicitly via the resolution AskUserQuestion carrying the "
     "literal marker " + RESOLUTION_ASK_MARKER + ", then run `agentctl "
-    "resolve --by <user>` only after an unambiguous confirmation. Include "
+    "resolve --by <user>` only after an unambiguous confirmation. Add "
+    "`--skip-solved-marker` unless the external ticket tag is authorized. Include "
     "the agent-proposed 1-5 quality rating as the first resolution option "
     "(see leaves/quality-regression-investigation.md)."
 )
@@ -267,7 +248,7 @@ def resolution_gate_open(session_id: str) -> bool:
 
 
 def landing_pending(session_id: str) -> bool:
-    """True iff the state file says node==VERIFYING and every stage is PASSED —
+    """True iff the state file says node==VERIFYING and every stage is settled —
     the landing moment, before verify-final. Missing/corrupt state -> False."""
     if not session_id:
         return False
@@ -280,10 +261,20 @@ def landing_pending(session_id: str) -> bool:
             return False
         stages = data.get("stages") or []
         return bool(stages) and all(
-            ((s.get("outcome") or {}).get("status") or s.get("status")) == "PASSED"
+            ((s.get("outcome") or {}).get("status") or s.get("status")) in ("PASSED", "SKIPPED")
             for s in stages
         )
     except Exception:
+        return False
+
+
+def _landing_waived(session_id: str) -> bool:
+    """A plan that explicitly lands nothing needs neither VCS nudges nor a PR-menu check."""
+    try:
+        path = config_root.resolve_agentctl_state_file(session_id)
+        waiver = json.loads(path.read_text(encoding="utf-8")).get("landing_waiver") if path else None
+        return isinstance(waiver, str) and bool(waiver.strip())
+    except (OSError, ValueError, AttributeError):
         return False
 
 
@@ -492,7 +483,7 @@ def decide(payload: dict) -> tuple[str, str]:
     if payload.get("tool_name") != "AskUserQuestion":
         return "allow", ""
     session_id = payload.get("session_id") or ""
-    if not (landing_pending(session_id) or resolution_gate_open(session_id)):
+    if not (landing_pending(session_id) or resolution_gate_open(session_id)) or _landing_waived(session_id):
         return "allow", ""
     repo_dir = _delivery_repo_dir(
         session_id,
@@ -579,6 +570,10 @@ def main() -> int:
     session_id = payload.get("session_id") or ""
     pending = landing_pending(session_id)
     if pending or resolution_gate_open(session_id):
+        if _landing_waived(session_id):
+            print("[resolution-reminder] This plan has a landing waiver. Verify the agreed result "
+                  "with `agentctl verify-final` before the resolution ask." if pending else PARKED_GATE_MESSAGE)
+            return 0
         print(LANDING_PENDING_MESSAGE if pending else PARKED_GATE_MESSAGE)
         for hint in _collect_resolution_hints(
             session_id,

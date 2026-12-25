@@ -1,5 +1,6 @@
 ---
 name: investigate-cited-precedent
+guidance: "Inspect how the cited run, ticket or revision actually worked. Compare its inputs and environment with the current state before drawing conclusions."
 description: When the user points at a specific prior success/precedent (ticket, run, commit, PR) as evidence, read HOW that precedent actually did it before theorizing from the current code snapshot — the present state may have diverged from the precedent's. This includes the **implicit** precedent — when the current task repeats or extends measurement/analysis work in a ticket that already holds prior runs, read those prior artifacts before reconstructing the method from first principles, even if the user never explicitly pointed at them — and the **self-invoked** precedent, where you reach for a prior case unprompted to settle a decision (which queue/venue/channel/tool to route to, or which system/codebase actually owns an entity under investigation) purely by topical or surface similarity, and must re-derive the governing rule or verify ownership directly instead of repeating the destination.
 type: feedback
 schema: principle/v1
@@ -8,6 +9,7 @@ grounded_in: [regularity:a-held-view-of-a-source-keeps-looking-consistent-after-
 grounding_judged: fd78ac541eb6d315243da9a923f6404e700dca659a69a541d6afb004bd98a700
 grounding_override: The leaf bundles several clauses resting on different regularities; across two judge rounds the judge alternately names a missing ground and then an irrelevant one among the added grounds, so no single grounded_in satisfies both; the repair is a per-clause split of the leaf, a content change outside this in-place conversion.
 created: 2026-07-03
+last_modified: 2026-12-24
 last_verified: 2026-09-17
 ---
 

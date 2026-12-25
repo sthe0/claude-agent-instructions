@@ -8,6 +8,9 @@ from __future__ import annotations
 import argparse
 import importlib.util
 from pathlib import Path
+from types import SimpleNamespace
+
+import pytest
 
 SCRIPT = Path(__file__).resolve().parent.parent / "spawn-specialist.py"
 
@@ -20,6 +23,43 @@ def _load():
 
 
 MOD = _load()
+
+
+@pytest.mark.parametrize("layout", ["summary", "brief", "topo"])
+@pytest.mark.parametrize("continuation", [False, True])
+def test_retrieval_sees_the_actual_task_without_the_wrapper(tmp_path, layout, continuation):
+    from lib import memory_query
+
+    args = _args(
+        tmp_path,
+        continue_worktree="/work/unique_checkout" if continuation else None,
+        constraints="constraint_xyz", stage_index=4 if layout == "brief" else None,
+        done_criterion="diagnostic_xyz passed", criterion_type="acceptance_review",
+    )
+    body = "project_xyz " + " ".join(f"word{i}" for i in range(42))
+    prompt = MOD.assemble_prompt(
+        args, depth=2, permissions="grant_xyz", workdir="/work/scope_xyz",
+        site=SimpleNamespace(text=body), topo_bundle=body if layout == "topo" else None,
+    )
+    assert "grant_xyz" in prompt and "constraint_xyz" in prompt
+    terms = memory_query.query_terms(prompt, cap=25, minimum=3)
+    assert len(terms) == 25
+    assert {"project_xyz", "diagnostic_xyz", "passed"} <= set(terms)
+    assert ("continuation" in terms) == continuation
+    assert not set(terms).intersection({
+        "working", "plan", "review", "criterion", "scope_xyz", "constraint_xyz",
+        "grant_xyz", "unique_checkout", "acceptance_review", "agent_recursion_depth",
+    })
+    assert memory_query.query_terms(prompt.replace("\n", "\r\n"), cap=25, minimum=3) == terms
+
+
+def test_empty_projected_prompt_cannot_trigger_retrieval_on_its_own(tmp_path):
+    from lib import memory_query
+
+    prompt = MOD.assemble_prompt(
+        _args(tmp_path, done_criterion="ok"), depth=1, permissions="read and write", topo_bundle="",
+    )
+    assert memory_query.query_terms(prompt, cap=25, minimum=3) == []
 
 
 def _args(tmp_path, **overrides):

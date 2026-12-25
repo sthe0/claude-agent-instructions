@@ -1,94 +1,115 @@
 {
   "sample_source": "memory-corpus-leave-one-out",
-  "date": "2026-10-12",
+  "date": "2026-12-24",
   "corpus": {
     "root": "memory-global/leaves",
-    "leaves": 216
+    "leaves": 349
   },
-  "n_positive_pairs": 283,
-  "n_negative_prompts": 14,
+  "n_positive_pairs": 308,
+  "short_tasks_per_language": 12,
+  "short_recall_at_3": {
+    "en": 1.0,
+    "ru": 1.0
+  },
+  "prefix_selection": "mean of context and short task recall after cutoff, languages weighted equally",
+  "n_negative_prompts": 28,
   "top_k": 3,
   "query_terms": 10,
   "recall_at_3": {
-    "no_cutoff": 0.3,
-    "with_cutoff": 0.251
+    "no_cutoff": 0.253,
+    "with_cutoff": 0.205
   },
-  "min_score": 5.32,
-  "max_negative_score": 4.923,
+  "min_score": 6.58,
+  "max_negative_score": 5.735,
   "body_prefix_chars": 500,
   "prefix_sweep": [
     {
       "body_prefix_chars": 500,
-      "n_pairs": 283,
-      "recall_no_cutoff": 0.3,
-      "recall_ceiling_score": 5.321,
-      "cutoff": 5.32,
-      "recall_with_cutoff": 0.251,
-      "negative_max_score": 4.923,
-      "feasible": true
+      "n_pairs": 308,
+      "recall_no_cutoff": 0.253,
+      "recall_ceiling_score": 6.587,
+      "cutoff": 6.58,
+      "recall_with_cutoff": 0.205,
+      "negative_max_score": 5.735,
+      "feasible": true,
+      "short_en": 1.0,
+      "short_ru": 1.0,
+      "balanced_recall": 0.602
     },
     {
       "body_prefix_chars": 1000,
-      "n_pairs": 283,
-      "recall_no_cutoff": 0.314,
-      "recall_ceiling_score": 5.491,
-      "cutoff": 5.49,
-      "recall_with_cutoff": 0.265,
-      "negative_max_score": 6.725,
-      "feasible": false
+      "n_pairs": 308,
+      "recall_no_cutoff": 0.279,
+      "recall_ceiling_score": 6.559,
+      "cutoff": 6.55,
+      "recall_with_cutoff": 0.231,
+      "negative_max_score": 7.485,
+      "feasible": false,
+      "short_en": 1.0,
+      "short_ru": 0.917,
+      "balanced_recall": 0.594
     },
     {
       "body_prefix_chars": 2000,
-      "n_pairs": 283,
-      "recall_no_cutoff": 0.346,
-      "recall_ceiling_score": 5.662,
-      "cutoff": 5.66,
-      "recall_with_cutoff": 0.297,
-      "negative_max_score": 6.363,
-      "feasible": false
+      "n_pairs": 308,
+      "recall_no_cutoff": 0.325,
+      "recall_ceiling_score": 6.482,
+      "cutoff": 6.48,
+      "recall_with_cutoff": 0.276,
+      "negative_max_score": 7.317,
+      "feasible": false,
+      "short_en": 0.75,
+      "short_ru": 0.667,
+      "balanced_recall": 0.492
     },
     {
       "body_prefix_chars": 4000,
-      "n_pairs": 283,
-      "recall_no_cutoff": 0.385,
-      "recall_ceiling_score": 5.162,
-      "cutoff": 5.16,
-      "recall_with_cutoff": 0.336,
-      "negative_max_score": 5.857,
-      "feasible": false
+      "n_pairs": 308,
+      "recall_no_cutoff": 0.354,
+      "recall_ceiling_score": 6.211,
+      "cutoff": 6.21,
+      "recall_with_cutoff": 0.305,
+      "negative_max_score": 6.498,
+      "feasible": false,
+      "short_en": 0.75,
+      "short_ru": 0.667,
+      "balanced_recall": 0.507
     },
     {
       "body_prefix_chars": 8000,
-      "n_pairs": 283,
-      "recall_no_cutoff": 0.399,
-      "recall_ceiling_score": 5.185,
-      "cutoff": 5.18,
-      "recall_with_cutoff": 0.35,
-      "negative_max_score": 5.765,
-      "feasible": false
+      "n_pairs": 308,
+      "recall_no_cutoff": 0.37,
+      "recall_ceiling_score": 6.172,
+      "cutoff": 6.17,
+      "recall_with_cutoff": 0.321,
+      "negative_max_score": 5.919,
+      "feasible": true,
+      "short_en": 0.667,
+      "short_ru": 0.667,
+      "balanced_recall": 0.494
     }
   ],
   "recall_by_query_terms": {
     "5": {
-      "n_pairs": 283,
-      "no_cutoff": 0.155,
-      "with_cutoff": 0.067
+      "n_pairs": 308,
+      "no_cutoff": 0.143,
+      "with_cutoff": 0.039
     },
     "10": {
-      "n_pairs": 283,
-      "no_cutoff": 0.3,
-      "with_cutoff": 0.251
+      "n_pairs": 308,
+      "no_cutoff": 0.253,
+      "with_cutoff": 0.205
     },
     "25": {
-      "n_pairs": 283,
-      "no_cutoff": 0.544,
-      "with_cutoff": 0.544
+      "n_pairs": 308,
+      "no_cutoff": 0.445,
+      "with_cutoff": 0.445
     }
   },
   "latency_ms": {
-    "p50": 101.9,
-    "p95": 108.1,
+    "p50": 320.5,
+    "p95": 434.1,
     "runs": 15
   },
-  "bias": "Optimistic against live prompts: a context block is written in its leaf's own vocabulary and the other blocks of that leaf stay in the target, so this recall is an upper bound on what a free-form prompt achieves. The retrieval ledger measures live recall."
+  "bias": "Context blocks share vocabulary with their leaves. Short tasks are manually labelled calibration examples. These scores do not estimate live recall or quota savings."
 }

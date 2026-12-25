@@ -1,20 +1,28 @@
 ---
 name: instructions-repo-git-sync
-description: "Operational reference for the instructions-repo git-sync install surface: the opt-in background-pull cron (and its systemd-timer fallback), the git-hooks installer (post-commit reminder, no auto-push), and the sync-instructions-repo.sh script table. Elaboration relocated out of self-improvement/policy.md; the firing sync/commit/push rules stay in that skill."
+description: "Check the active sync scripts, hooks and local branch state. Scheduled sync examples are historical. Confirm authority before publishing."
+review_sources: [scripts/hook-prompt-reminders.py, scripts/sync-instructions-repo.sh, scripts/install-sync-cron.sh, scripts/install-sync-systemd-timer.sh, githooks/post-commit]
 type: reference
 schema: regularity/v1
 converted_from: leaf/v1
 given: code
 given_source: scripts/sync-instructions-repo.sh
 created: 2026-07-20
+last_modified: 2026-12-24
 last_verified: 2026-07-20
 ---
 
-# Instructions-repo git-sync install & scripts reference
+# Updating the instructions checkout
 
 ## Difficulty
 
-Desired — when setting up or operating the sync surface of `~/claude-agent-instructions/`, know how to install the optional background pull, install the git hooks, and what each `sync-instructions-repo.sh` verb does. Actual — these install commands and the script table are pure operational reference (no rule that must *fire* while editing an instruction file), so carrying them inline in `skills/self-improvement/policy.md` spent that skill's line budget (it sat past the linter's WARN threshold) without earning salience. The firing rules — pull-then-re-read before editing, commit-then-push-only-after-confirm, the author-machine carve-out, no-push-rights, serving-checkout-stays-on-`main`, the `[self-improvement-reviewed]` marker — stay in `policy.md § Git sync`; this leaf holds only the reference the model reads on demand, not on every load.
+A background update can conflict with local work. An older setup may still have a scheduled pull.
+
+## Current guidance
+
+Check the current branch, local changes, installed hooks and actual synchronization policy. The prompt reminder can offer a refresh. It does not itself merge changes. The old cron and systemd installers are deprecated. Avoid scheduling a new pull or changing an existing schedule without authority.
+
+Before an authorized update, preserve local work and check the intended source and destination. [Core's Git policy](../../../CLAUDE.md#instructions-repository-git) distinguishes a local commit from publication. The post-commit reminder does not publish. The details below document the older installation.
 
 ## Regularity
 
@@ -28,47 +36,12 @@ Given from code: `scripts/sync-instructions-repo.sh`. The statement is taken as 
 
 setup-symlinks.sh installs a background pull cron entry by default, or install-git-hooks.sh installs a post-commit hook that pushes automatically, or a listed script is absent from scripts/ or does what a different row of the table describes.
 
-## Guidance
+## Scripts and their effects
 
-### Background pull (opt-in, every 10 minutes)
-
-Background auto-pull is **not installed by default**; `setup-symlinks.sh` does not enable it. Install manually only if you want it:
-
-```bash
-~/claude-agent-instructions/scripts/install-sync-cron.sh
-```
-
-Cron line (repo path substituted on install): `*/10 * * * * …/sync-instructions-repo.sh pull`.
-Log: `~/.local/log/claude-agent-instructions-sync.log`.
-
-If `crontab` is forbidden (corp VM): `scripts/install-sync-systemd-timer.sh`.
-
-To disable later: `crontab -l | grep -v claude-agent-instructions | crontab -`.
-
-Cron pull does **not** replace the mandatory reconcile at the start of a session that will edit code or instructions (`policy.md § After pull`).
-
-### Git hooks
-
-```bash
-~/claude-agent-instructions/scripts/install-git-hooks.sh
-```
-
-`post-commit` only reminds that push needs user confirmation — it does **not** auto-push (see `policy.md § After editing`).
-
-### Scripts
-
-| Script | Purpose |
-|---|---|
-| `sync-instructions-repo.sh pull` | fetch + rebase / ff-only |
-| `sync-instructions-repo.sh push` | push if local commits exist |
-| `sync-instructions-repo.sh sync` | pull, then push |
-| `install-sync-cron.sh` | cron line (pull every 10 min) — opt-in, run manually if desired |
-| `install-sync-systemd-timer.sh` | user systemd timer (if cron unavailable) — opt-in |
-| `install-git-hooks.sh` | post-commit → reminder (no auto-push) |
-| `setup-symlinks.sh` | apply the runtime symlinks |
-| `setup-project-memory.sh` | per-project: symlink shared agent memory into the project tree |
-| `verify-instructions-sync.sh` | check symlinks and drift |
-| `verify-layout-contract.sh` | tree vs the layout in the policy document |
+- `scripts/sync-instructions-repo.sh` has operations that can change local or remote state. Check the selected operation, worktree and authorization first.
+- `scripts/install-git-hooks.sh` installs repository hooks. Check `core.hooksPath` and the actual files in `githooks/`.
+- `scripts/setup-symlinks.sh` and `scripts/setup-project-memory.sh` can change live paths. Check targets, ownership and sharing scope.
+- The historical cron and timer examples are preserved in this file at Git revision `309581c6`.
 
 ## See also
 

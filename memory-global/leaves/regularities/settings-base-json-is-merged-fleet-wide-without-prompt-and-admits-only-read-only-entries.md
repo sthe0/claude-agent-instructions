@@ -1,5 +1,6 @@
 ---
 name: settings-base-json-is-merged-fleet-wide-without-prompt-and-admits-only-read-only-entries
+guidance: "Shared allowlists can affect every profile that applies them. A structurally valid rule may still permit an operation with unintended effects."
 description: settings/base.json merges into every machine's allow list without a prompt, so it may hold only read-only entries; the grant validator checks rule shape, not what a rule admits
 type: reference
 schema: regularity/v1
@@ -8,6 +9,7 @@ induced_from: [settings-permission-tiers]
 rule_derived: "lifted from settings-permission-tiers; no experience leaf backs it"
 introduced_by: grounding-norm
 created: 2026-10-30
+last_modified: 2026-12-24
 last_verified: 2026-10-30
 ---
 

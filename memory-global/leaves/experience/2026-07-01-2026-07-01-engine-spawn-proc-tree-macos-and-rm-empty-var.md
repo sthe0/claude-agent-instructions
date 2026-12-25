@@ -1,5 +1,6 @@
 ---
 name: 2026-07-01-2026-07-01-engine-spawn-proc-tree-macos-and-rm-empty-var
+guidance: "Check process discovery on the target operating system. Validate cleanup paths and reject empty variables before any filesystem mutation."
 description: Two macOS-surfaced difficulties in one substantive task. (1) agentctl dispatch auto-spawns via spawn-specialist.py, whose proc_tree.py cleanup reads Linux-only /proc; on macOS kill_tree raises FileNotFoundError so every spawn returns rc=1 with no marker and the engine mis-reports a completed stage as a spawn failure. (2) A live-verification cleanup rm -rf built with an interpolated $HASH that turned out empty collapsed to rm -rf $HOME/.claude/projects/ and deleted the personal auto-memory + all transcripts.
 type: reference
 schema: difficulty/v1
@@ -7,6 +8,7 @@ generality: 0
 resolution_confirmed_by_user: "Да, решена"
 refs: [scripts/hook-guard-destructive-rm.py, scripts/proc_tree.py, 2026-06-24-developer-marker-not-on-line-1-false-block.md]
 created: 2026-07-01
+last_modified: 2026-12-24
 last_verified: 2026-07-01
 generalized_into: [a-name-from-position-or-an-empty-variable-designates-a-foreign-object, a-tool-relies-on-facilities-its-authors-host-supplies-unasked]
 ---

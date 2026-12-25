@@ -1,12 +1,14 @@
 ---
 name: 2026-07-04-arc-task-mount-teardown-forget
-description: Per-task arc mounts were torn down with plain arc unmount, which is a detach (store under ~/.arc/stores/ + registry entry in ~/.arc/mount-points persist by design) — 11 stale WARN registry entries and 4 unused stores (~6.3G) accumulated silently. Full teardown is arc unmount --forget; stale WARN entries (store already gone) additionally need --force. Before forgetting a materialized store, check unpushed state: the vcs branch -v --json listing (remote field = tracking ref), the vcs log --oneline <remote>..<branch> per branch, the vcs status -s. Sweep mechanized as junk/<user>/agents/common/scripts/arc-mounts-gc.sh (PR 14261429).
+guidance: "Distinguish detaching a mount from deleting retained storage. Verify ownership, pending work and authorization before any irreversible cleanup."
+description: "Per-task arc mounts were torn down with plain arc unmount, which is a detach (store under ~/.arc/stores/ + registry entry in ~/.arc/mount-points persist by design) — 11 stale WARN registry entries and 4 unused stores (~6.3G) accumulated silently. Full teardown is arc unmount --forget; stale WARN entries (store already gone) additionally need --force. Before forgetting a materialized store, check unpushed state: the vcs branch -v --json listing (remote field = tracking ref), the vcs log --oneline <remote>..<branch> per branch, the vcs status -s. Sweep mechanized as junk/<user>/agents/common/scripts/arc-mounts-gc.sh (PR 14261429)."
 type: reference
 schema: difficulty/v1
 generality: 0
 resolution_confirmed_by_user: "user"
 refs: [memory-global/leaves/system-knowledge/landing-changes-core-git-and-arc.md, https://<internal-review-host>/review/14261429]
 created: 2026-07-04
+last_modified: 2026-12-24
 last_verified: 2026-09-02
 generalized_into: []
 ---

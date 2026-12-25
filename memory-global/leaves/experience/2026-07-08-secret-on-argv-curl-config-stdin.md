@@ -1,12 +1,14 @@
 ---
 name: 2026-07-08-secret-on-argv-curl-config-stdin
-description: A shell script (the messaging-bridge watchdog) passed a Telegram bot token in the curl URL argument, so osquery captured the full token into Splunk and into a SECALERTS ticket (hunt fired risk 90, curl_exfiltration — a false positive for C2 but a real secret-on-argv leak). Fix: feed the token to curl via a printf-built '-K -' config stream on stdin so nothing sensitive reaches argv (mirroring the already-hardened sibling messaging-bridge topic-sweep script); rotate the compromised token in BotFather (a logged secret is compromised — hardening the emitter does not un-leak the past value); answer SOC and let them close as false-positive.
+guidance: "Keep credentials out of argv and logs. Use the tool's protected input channel and verify what a process observer can actually see."
+description: "A shell script (the messaging-bridge watchdog) passed a Telegram bot token in the curl URL argument, so osquery captured the full token into Splunk and into a SECALERTS ticket (hunt fired risk 90, curl_exfiltration — a false positive for C2 but a real secret-on-argv leak). Fix: feed the token to curl via a printf-built '-K -' config stream on stdin so nothing sensitive reaches argv (mirroring the already-hardened sibling messaging-bridge topic-sweep script); rotate the compromised token in BotFather (a logged secret is compromised — hardening the emitter does not un-leak the past value); answer SOC and let them close as false-positive."
 type: reference
 schema: difficulty/v1
 generality: 0
 resolution_confirmed_by_user: "user"
 refs: [SECALERTS-1123779, mirror-working-caller-before-bypass, verify-load-bearing-axis]
 created: 2026-07-08
+last_modified: 2026-12-24
 last_verified: 2026-07-08
 generalized_into: [a-value-emitted-to-an-external-channel-persists-beyond-recall]
 ---

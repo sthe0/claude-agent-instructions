@@ -17,9 +17,10 @@
 #     OFFLOAD_TAIL_LINES       default 20     — lines kept at the bottom
 #     OFFLOAD_SCRATCH_DIR      default /tmp/cc-scratch
 #
-# Exit code: pass through the upstream pipe's status when available; on dry
-# pass-through this is `0` from `cat`. The threshold check itself never
-# fails — disk full just yields the original output unmodified.
+# Exit code reports this helper's own success or failure, including I/O errors.
+# In the calling Bash shell, enable pipefail to catch producer failures or
+# save PIPESTATUS immediately after the pipeline for each individual status.
+# Line counts do not bound bytes when a single record is very large.
 
 set -euo pipefail
 

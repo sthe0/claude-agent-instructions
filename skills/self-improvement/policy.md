@@ -117,9 +117,9 @@ Every instruction here is a step in the plan for removing an arbitrary difficult
 A protected-Core artifact (`CLAUDE.md`, `config.md`, `skills/**`, `agents/**`, `cursor/**`, `*.mdc`, `scripts/agentctl/**`) can only be landed by a machine with Core commit authority. Before authoring such an edit, gate on `difficulty_channel.authority.is_author()` (a `git push --dry-run` capability probe):
 
 - **Author** → normal spine (`core-difficulty-digest.py` to review clustered difficulties, then `planner → approval → developer`).
-- **Non-author** → do **not** edit Core. Run `python3 ~/claude-agent-instructions/scripts/file-difficulty.py --target <artifact> --ground '<desired-vs-actual>' --severity <lvl> --cost '<estimate>'` (or `--cost-not-estimable '<reason>'` when a genuine estimate isn't possible — exactly one of the two is required) — the machine's channel is auto-selected from `~/.claude-agent/agent-identity.local`. Submission is decoupled from push; an author lands the change later from the accumulated digest. The script checks open records before filing: on a judged same-difficulty match it files nothing and comments the evidence on the matched record (exit 0), or with `--no-comment-on-match` refuses naming the ref (exit 3) — see [difficulty-channel-onboarding.md](../../docs/operations/difficulty-channel-onboarding.md). Non-Core targets (memory leaves, project files) are exempt — they are not edit-restricted.
+- **Non-author**. Route a protected Core proposal to the designated channel. Keep it as a draft unless filing is authorized. For an authorized report, use `python3 ~/claude-agent-instructions/scripts/file-difficulty.py --target <artifact> --ground '<desired-vs-actual>' --severity <lvl> --cost '<estimate>'`. Supply `--cost-not-estimable '<reason>'` in place of `--cost` if needed. Check the channel and audience first. The command can create a record or comment on an existing one.
 
-This is the propose-not-execute / no-veto driver: a non-author surfaces difficulties, never blocks or bypasses the human gate. SKILL.md § Non-author machines route Core difficulties to a channel is the operational beat.
+The capability probe is a routing signal. A negative result may reflect an unavailable remote. Check the user's authorization separately for each external action. See [the non-author procedure](SKILL.md#non-author-machines-route-core-difficulties-to-a-channel-adr-0001).
 
 ---
 
@@ -141,7 +141,7 @@ The model classifies the tier; `--queue`/`--stream` (or the resolved project fie
 
 *Difficulty removed: a queued difficulty records the desired-vs-actual as of filing time; the configuration keeps evolving, so planning work from the ticket text alone spends a full plan-approval-develop cycle on a divergence that may no longer exist.*
 
-Before planning any work on a backlog/report item (any tier), re-verify the recorded desired-vs-actual against the **current** artifact — a cheap subagent returning a `file:line` verdict per item is enough. Already-fixed → close the item citing the evidence (commit / current line), with no plan; still-present → the verdict becomes the plan's triage material. (User-stated rule, 2026-07-03.)
+Before working a queue item, verify the recorded problem against the current artifact. If it is fixed, cite the evidence and close the item only when authorized. Otherwise, use the evidence in planning. Delegate investigation only within the current scope.
 
 ### Author machine: fix-first, backlog-second
 
@@ -275,15 +275,15 @@ The repo at `~/claude-agent-instructions/` is the single source of truth. Symlin
 
 ### Before editing (mandatory)
 
-Two steps, in order. Both are required — the second is not implied by the first.
+For an audit preserve the requested revision. For approved edits establish the base and then read the target files again.
 
-**1. Pull origin/main:**
+**1. Verify the checkout.** Inspect `git status -sb`, `git rev-parse HEAD` and the local commits relative to the intended base. A local tracking ref can be stale. Keep a pinned or local-only base when requested. Protect the work of other sessions. For an authorized refresh of the canonical branch use
 
 ```bash
 ~/claude-agent-instructions/scripts/sync-instructions-repo.sh pull
 ```
 
-Fetches `origin/main`. On rebase conflict the script prefers **incoming** changes (`--theirs`); if that fails — resolve manually.
+The helper uses `CLAUDE_INSTRUCTIONS_REPO` (default `~/claude-agent-instructions`), `CLAUDE_INSTRUCTIONS_REMOTE` (default `origin`) and `CLAUDE_INSTRUCTIONS_BRANCH` (default the branch checked out there, or `main` for detached HEAD). A failed fetch can return success without an update. Verify the fetched revision. A pull can stash, rebase and reinstall hooks. During a rebase the helper's `--theirs` selects the **local commit being replayed**. The upstream side is `--ours`. Compare the result with both sides after an automatic conflict resolution.
 
 **2. Re-read the target files from disk** before reasoning about the edit. Conversation context can carry stale copies of any instruction file — loaded at session start or before an in-session edit. Use `Read` on each file you will touch (CLAUDE.md, the target agent/skill, this policy, memory leaves). On-disk content wins over what you remember in context; rebuild the edit on top of the current state.
 
@@ -298,20 +298,25 @@ When `pull` brought new commits:
    - adjust the plan or revert local tactical changes,
    - tell the user what conflicted (file / section) and which rule now applies.
 4. **Do not assume** the pre-pull mental model still holds for any gate.
-5. **Stash-pop conflicts.** `pull` stashes uncommitted work first and restores **only the entry it created, by sha** — never whatever happens to sit on top of the stack. If that restore conflicts, it puts the working tree back at HEAD, leaves your work parked on the stack, exits non-zero and prints the exact recovery command (`git -C <repo> stash apply <sha>`); it no longer leaves a conflicted tree behind, so do not go looking for one. What stays manual is reconciling the **content** once you re-apply it: if your local work *deletes/moves* a file (e.g. a rename/migration) that upstream *edited* — **port the upstream edit into the file's new location**, then `git rm` the old path and `git stash drop`. Do not blindly keep "theirs" (loses your migration) or "ours" (loses the upstream edit).
+5. **Stash restoration.** The helper identifies its own stash by SHA. If restoration fails, check the exit code, worktree, stash list and diagnostic before acting. Use the exact recorded identity and reconcile both versions, including upstream edits to moved files. Preserve the recovery copy until the restored work is verified. Never apply or drop another session's entry.
 
-If cron pull is enabled (opt-in, see below), it does **not** replace this reconcile at the start of a session that will edit code or instructions.
+A legacy scheduled pull may still exist. Check what ran and reconcile any new commits. The current prompt reminder can offer a refresh. It does not update the tree itself.
 
 ### After editing (mandatory)
 
 ```bash
 cd <worktree>   # NEVER ~/claude-agent-instructions — § Where to author Core edits
-git add -A && git commit -m "…"
-# push only after explicit user confirmation (see below)
-~/claude-agent-instructions/scripts/sync-instructions-repo.sh push
+git status --short
+git add -- <approved-paths>
+git diff --cached --check
+git diff --cached --stat
+git commit -m "<summary>"
+# Check the committed revision and working tree.
+git log -1 --oneline
+git status -sb
 ```
 
-*To achieve a recipe that does not itself produce the violation the next section forbids, the `cd` above names a worktree.* The primary checkout is denied by `hook-guard-canon-readonly.py`, so a plan authored from a recipe that opened with `cd ~/claude-agent-instructions` promised an impossible in-place edit — which is exactly what happened on 2026-08-10, costing a full difficulty cycle.
+The primary checkout serves live sessions. Author the change in the isolated worktree. Check the selected revision before integrating it. `sync-instructions-repo.sh push` publishes the configured branch (normally `main`) from its configured repository. Running it from a worktree does not select the worktree commit.
 
 **Editing this skill itself.** When the staged change touches any file under
 `skills/self-improvement/`, the `commit-msg` hook requires the literal marker
@@ -323,9 +328,9 @@ explicitly reviewed before it lands.
 **A new or reworded `CLAUDE.md` rule unit obliges a `scripts/rule-registry.toml` entry.** `rule-salience-report.py --check-registry`, wired into the pre-commit `verify-all`, enumerates every heading / bold lead / imperative bullet in `CLAUDE.md` and **fails the commit** unless some entry's `locator_phrase` is found verbatim inside it. *Difficulty removed: a plan that lists only the prose file promises a two-file diff the commit gate refuses, so count the registry among the change's artifacts while planning, not after the rejection.*
 
 1. **Commit** locally after every edit batch (message explains the change).
-2. **Prepare for push:** `git status`, `git log -1`, run verifiers if layout changed; tell the user the commit is ready and what will go to `origin/main`.
+2. **Check the destination.** A local-only request ends with the verified local commit. For remote delivery, inspect every outgoing commit, including earlier local work. Publish only the requested scope.
 3. **Push** only after the user explicitly confirms (e.g. «push», «да, пушь», «опубликуй инструкции»). Do **not** run `sync-instructions-repo.sh push` on your own after commit.
-4. **Pull the canonical checkout immediately after a successful push** — `sync-instructions-repo.sh pull` against `~/claude-agent-instructions`, in the same turn, not deferred to the next session's pre-edit pull or the background cron. This is what makes the change usable by `@`-imports in the *current* session, and it surfaces a conflicting concurrent push while this session still holds full context to resolve it, instead of discovering the divergence cold later.
+4. **Refresh after an authorized push.** Verify the intended commit actually reached the requested remote branch. After a successful push to the canonical branch, check for local work, run `sync-instructions-repo.sh pull` against the canonical checkout and reconcile in the same turn. Check the installed paths before assuming a running session reloaded anything.
 5. If the user declines or defers push — leave the commit local; do not push (step 4 does not apply — there is nothing new on origin to pull back).
 
 **Pre-land smoke gate.** A push to `main` that touches the instruction surface (anything outside `docs/`, `memory-global/`, `scripts/tests/` and the top-level README) needs an admitted `instruction-smoke/v1` record for that commit on the live `origin/main` tip: `githooks/pre-push` refuses the push without one, and `land-branch.py` produces or reuses the record before pushing. Run `scripts/instruction-smoke-gate.py run` (or `land-branch.py`) in the worktree; `--waiver`/`--smoke-waiver` covers only an UNAVAILABLE live launch, never a FAIL. *Difficulty removed: a change that passes every static check but breaks the next session's load reached `main` and was discovered by the next session.*
@@ -334,43 +339,28 @@ explicitly reviewed before it lands.
 
 **Pre-land suite gate.** Every push to `main` also needs a passing full-suite record for that commit on the live `origin/main` tip, unless the landing changes only `.md` files under `docs/` or `memory-global/`: `land-branch.py` runs or reuses it, and `githooks/pre-push` refuses a push without one. A failure the tip's own run also has does not count; `--suite-waiver` covers only an UNAVAILABLE run, never a FAIL. Run `scripts/suite-gate.py run` first to get the record without landing. *Difficulty removed: a change that passed review and its own tests broke a test elsewhere and reached `main` unseen.*
 
-**Author-machine carve-out (skip the PR + the second confirm for low-risk content).** On a machine with direct push rights (`difficulty_channel.authority.is_author()` true), an edit that is (a) already **content-approved** in the dialogue and (b) confined to the **memory-leaf / docs-only** class (`memory-global/leaves/**`, `docs/**`, README prose — content, not a loaded behavioral rule) lands **directly to `main`**: do not open a PR (that path is for machines *without* push rights, or when a review round is deliberately wanted), and **fold the push and the immediate pull-back into the same content-approval** — the single "Apply?" click authorizes landing, so steps 2–3's separate push-confirm does not apply. The **behavioral / executable surface** (`CLAUDE.md`, `skills/`, `agents/`, hooks, settings, scripts) keeps both the default push-path and the separate push-confirm of steps 1–5: those changes are higher-stakes and the deliberate second gate earns its cost. *Difficulty removed: a PR detour plus a second confirm on a cheap, already-approved, author-owned content edit spends the user's attention on ceremony the author's own merge rights make redundant.*
+**Author-machine carve-out.** For a delivery that includes publishing to Core, the author machine (`difficulty_channel.authority.is_author()`) can land approved memory-leaf or documentation-only content directly to `main` on the same content approval. This applies only to `memory-global/leaves/**`, `docs/**` and README prose. Check the full outgoing range and the applicable pre-push gates. Respect local-only, report-only and review-only requests. A change to a loaded behavioral rule, code or settings still requires separate push approval.
 
-If push is rejected (remote ahead): `pull` → resolve conflicts → ask for confirmation again → `push`.
+If the remote moved ahead, inspect the new tip, reconcile within scope and recheck the outgoing range and required approvals before retrying.
 
-**No push rights to the canonical repo.** Not every operator of these
-instructions can push to `origin/main` (read-only clone, untrusted machine, or
-simply not a collaborator on `sthe0/claude-agent-instructions`). This is a
-supported mode, not an error:
-
-1. Everything up to **commit** is identical — self-improvement edits land as
-   **local** commits and the system keeps working from them; push rights are
-   never required to *use* the instructions.
-2. `sync-instructions-repo.sh push` detects a permission/access failure and
-   **degrades to a graceful skip** (logs the reason, keeps the local commit)
-   rather than aborting — so a no-rights operator is never left with a cryptic
-   crash. Only genuine "remote moved ahead" failures still ask for a `pull`.
-3. To get local improvements **upstream** without push rights: fork
-   `sthe0/claude-agent-instructions`, push the commit to your fork, and open a
-   PR — or hand the commit/patch to someone who can push. Tell the user this is
-   the path instead of reporting the push as failed.
+**Without push rights** follow [the authority rule](#authority-before-a-core-edit-adr-0001) for protected changes. Keep permitted local work in its agreed location. The sync helper can skip a push on an access error. Check the actual remote result before claiming publication. A fork, a PR, a channel submission and sharing a patch each require authorization for their destination.
 
 ### Where to author Core edits — canonical checkouts are read-only
 
 *Difficulty removed: `~/claude-agent-instructions` is the **serving/primary** checkout — the tree `settings.json` hook commands point at — so its checked-out branch **is** the live hook code every session on the machine runs. Editing it directly, on any branch, makes live hooks execute code that hasn't landed yet and contaminates the shared working tree for parallel sessions. The same holds for the arc anchor mount (`~/task-mounts/main`).*
 
-**Both canonical checkouts — the Core repo and the arc anchor mount — are read-only to session edits, mutated only by `pull`.** ALL edits, including writes under `memory-global/` and project `agent-memory/`, go through a separate worktree (Core) or second mount (arc), then land back:
+Keep direct edits out of both the Core checkout and the anchor mount. Use a separate worktree for Core and a second mount for mounted projects. Include edits to global or project memory under those roots. Select the verified base, including required local commits, when creating the worktree.
 
 ```bash
-git -C ~/claude-agent-instructions worktree add -b <branch> <path> origin/main
+git -C ~/claude-agent-instructions worktree add -b <branch> <path> <verified-base>
 cd <path>   # author, test, and commit here
 ```
 
 - Enforced by `scripts/hook-guard-canon-readonly.py` (PreToolUse, renamed from `hook-guard-serving-checkout-offmain.py`): it **denies** an `Edit`/`Write` (or a `git commit`) whose target lands in a canonical checkout **on any branch** — no on-`main` carve-out, no `memory-global/` exemption. It fails open only for a **linked** worktree, a second mount, personal auto-memory under `~/.claude-agent`, and `/tmp`. Canon detection is org-neutral: a machine-local list (`~/.claude-agent/canon-roots.local`, via `config_root.canon_roots_file()`) names the canonical roots, so the public Core repo carries zero VCS-tool specifics — a mounted-VCS canon is opt-in per install.
-- **Operational consequence:** recording an experience / self-improvement leaf into `memory-global/` now requires a worktree — the primary Core checkout denies the write — then land.
+- Check resolved destinations. Global memory under the primary checkout uses the same isolated editing route. A path under a user profile may be linked to shared project memory.
 - The guard's deny message points at `session-isolate.sh` to relocate a session whose cwd sits inside a canon.
-- Land by fast-forwarding the worktree branch onto `origin/main` (per § After editing), then remove the worktree and delete the branch.
+- Integrate only at the agreed destination. Before cleanup, verify the commit is retained, the worktree is clean and the branch and worktree are yours to remove.
 
 ### Install & scripts reference
 
-Background-pull install (cron every 10 min, or the systemd-timer fallback), the git-hooks installer (`post-commit` reminder, **no** auto-push), and the `sync-instructions-repo.sh` script table are operational reference — moved to [instructions-repo-git-sync.md](../../memory-global/leaves/system-knowledge/instructions-repo-git-sync.md).
+The cron and systemd background-pull installers are deprecated. Check installed schedules only when relevant. Changing a schedule is a separate action. For current operations and earlier setups see [instructions-repo-git-sync.md](../../memory-global/leaves/system-knowledge/instructions-repo-git-sync.md).

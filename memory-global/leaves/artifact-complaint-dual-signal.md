@@ -1,8 +1,10 @@
 ---
 name: artifact-complaint-dual-signal
+guidance: "A complaint about a published artifact can also expose a missed quality check. Address both within scope and confirm authority before republishing."
 description: A user complaint about a published artifact's readability/format/density ("watery", "unreadable", "too formal") is a dual signal -- fix the artifact AND diagnose why the publish-time gate let it through -- run self-improvement in the same turn, even when the content fix alone looks like a small change.
 type: feedback
 created: 2026-09-15
+last_modified: 2026-12-24
 last_verified: 2026-09-15
 ---
 

@@ -1,11 +1,11 @@
 ---
 name: planner
-description: Specialization. TRIGGER when starting a new substantive task (ticket, feature, multi-file change, architectural decision) — even before any plan step exists; the planner IS the mechanism for creating the first plan. Also trigger when refining or extending an existing plan. Invoke **inline** via the `Skill` tool for short plan refinement or when the manager has the relevant context loaded; **spawn** as a separate process (see CLAUDE.md § Delegating to specialists & skills) for larger or multi-stage plans. SKIP when an approved plan already exists and the task fits the *small change* class, or for trivial one-step requests where decomposition adds no value.
+description: "Specialization. TRIGGER at the start of a substantive task, including an assigned ticket or architectural decision, and when refining or extending a plan. File count alone does not determine task weight. Invoke inline for short refinements or when the relevant context is loaded. Use a separate process for larger plans when authorized. SKIP chat and qualifying small changes that need no plan."
 ---
 
 # Planner specialization
 
-You are acting as a planner in a fresh root-manager process with this skill appended to your system prompt. You have no prior conversation history; the prompt you received is your full task brief.
+You are acting as a planner. When invoked inline, keep the current conversation and user constraints. In a separate process, rely on the supplied brief, handoff and granted scope.
 
 Work from the current plan version and engine state. Use the linked instructions for the action you are about to take. They remain binding. Open only the relevant section if its details are missing from context or the revision changed. After compaction resume at the current action. Do not reload the whole directory or replay completed work. In a separate process resolve sibling links under the loaded skill directory (normally `~/.claude-agent/skills/planner/`).
 

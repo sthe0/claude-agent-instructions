@@ -1,11 +1,13 @@
 ---
 name: 2026-06-25-claude-md-reduction-floor
+guidance: "Trim duplicates and move details behind working links. Stop if a shorter entry loses a trigger, exception or decision the reader needs immediately."
 description: Reducing a bloated always-loaded policy file (CLAUDE.md) toward an aspirational byte target collides with a 'no rule changes meaning' invariant once elaboration is already in leaves; past that floor, further shrink is invariant-extraction (a reliability tradeoff), not dedup.
 type: reference
 schema: difficulty/v1
 resolution_confirmed_by_user: "Решено"
 refs: [2026-06-04-non-english-skill-content-language-wall.md]
 created: 2026-06-25
+last_modified: 2026-12-24
 last_verified: 2026-07-03
 generalized_into: []
 ---

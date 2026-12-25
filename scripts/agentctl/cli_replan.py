@@ -2196,13 +2196,10 @@ def cmd_effort_check(args, *, store: StateStore, runner: Runner | None = None) -
     """Read-only effort-divergence report: where does this session stand against the
     norm its approved plan declared, on each of the four scales?
 
-    Exists because the trigger only ever fires INSIDE a command the coordinator chose
-    to run (`record-result`, `verify-final`, or the `gates.effort_fire_blockers` refusal
-    on `dispatch`/`submit-plan`/`replan`). A session that runs long WITHOUT reaching one
-    of those — a stage the coordinator keeps working, a specialist that never returns —
-    diverges unobserved, however far past the multiple it goes. This command is the
-    observation that does not depend on such a call arriving, and it is what the
-    UserPromptSubmit watch hook drives on every prompt.
+    This is an observation of the approved-plan counters. The current
+    spend/time decision uses the live segment and its judging acts, which
+    include prompt stamps. Inspect the ledger and the outstanding directive
+    before inferring which decision is due.
 
     STRICTLY READ-ONLY, and `ok=True` on every path including a refusal-shaped answer:
     it never transitions, never seeds a difficulty, never appends to `state.effort_fires`

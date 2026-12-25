@@ -1,8 +1,10 @@
 ---
 name: agent-decision-consumes-the-open-record
+guidance: "Check which open difficulty record supports the decision. A qualifying agent decision consumes that record and cannot reuse it for another decision."
 description: Each agent-authored agentctl decision (plan-review override, fire-acknowledge, renegotiation continue) consumes the OPEN difficulty record's content-id — one decision per record; on a release's reflection exit run the override while the nested record is still open, then difficulty-close, then fire-acknowledge, or the consumption retargets onto the parent and strands the later act.
 type: reference
 created: 2026-11-30
+last_modified: 2026-12-24
 last_verified: 2026-11-30
 ---
 

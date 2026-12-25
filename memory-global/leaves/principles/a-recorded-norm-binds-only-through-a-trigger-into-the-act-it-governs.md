@@ -1,14 +1,16 @@
 ---
 name: a-recorded-norm-binds-only-through-a-trigger-into-the-act-it-governs
+guidance: "When a known defect recurs, check whether the author sees the advice at the decision point. Automate the part that has a reliable observable condition."
 description: A remedy that lives in memory or in a warn-only advisory does not reach the moment the control is written; the author repeats the known defect or dismisses the fired warning, so the decidable part must be mechanized at the authoring act and the residual perception named.
 type: reference
 schema: principle/v1
 generality: 2
 grounded_in: [regularity:a-recorded-remedy-is-absent-at-the-act-it-governs]
 grounding_judged: 44e23c359abb4e11867b530c882f066580a2414f99fae019b4d78b67f01b464d
-grounding_override: Stamp: the leaf is not edited in this conversion and its grounded_in is fixed as the leaf states it; the judge finds the listed grounds support the central rule but not every clause, which a later curator split of the leaf can address.
+grounding_override: "Stamp: the leaf is not edited in this conversion and its grounded_in is fixed as the leaf states it; the judge finds the listed grounds support the central rule but not every clause, which a later curator split of the leaf can address."
 domain: development
 created: 2026-10-12
+last_modified: 2026-12-24
 last_verified: 2026-10-12
 ---
 

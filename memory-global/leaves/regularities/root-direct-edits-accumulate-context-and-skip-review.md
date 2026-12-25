@@ -1,5 +1,6 @@
 ---
 name: root-direct-edits-accumulate-context-and-skip-review
+guidance: "Direct production edits can enlarge the coordinator's context and miss a separate review. Consider the task size, permissions and required independence."
 description: Production work done directly by the root coordinator accumulates file reads and tool output in the one context every later turn pays for, and passes through no separate actor who could review it.
 type: reference
 schema: regularity/v1
@@ -8,6 +9,7 @@ domain: coordination
 induced_from: [coordinator-pitfalls]
 rule_derived: "Seed regularity lifted from a coordinator-pitfalls row (ADR-0001 S2.5); no experience leaf recorded."
 created: 2026-10-27
+last_modified: 2026-12-24
 last_verified: 2026-10-27
 ---
 # Production work done directly by the root coordinator accumulates file reads and tool output in the one context every later turn pays for, and passes through no separate actor who could review it

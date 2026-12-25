@@ -132,7 +132,21 @@ def changed_paths(repo: str | Path, base: str, candidate: str) -> list[str]:
 
 
 def path_in_tree(repo: str | Path, sha: str, path: str) -> bool:
-    return bool(_git_ok(repo, "ls-tree", "--name-only", sha, "--", path).strip())
+    """``path`` is named from the repository root and is read there whatever directory of ``repo``
+    git starts in: started in a subdirectory, a plain pathspec is read relative to it and matches
+    nothing, which would report a gated repository as having no gate."""
+    out = _git_ok(repo, "ls-tree", "--full-tree", "--name-only", sha, "--", f":(top){path}")
+    return bool(out.strip())
+
+
+def repo_root(directory: str | Path) -> str:
+    """The root of the work tree that holds ``directory``; outside a repository this is a usage
+    error, since no landing can be judged from there."""
+    proc = _git(directory, "rev-parse", "--show-toplevel")
+    if proc.returncode != 0:
+        raise GateError(f"{Path(directory).resolve()} is not inside a repository checkout; "
+                        "run from one or pass -C <repository directory>")
+    return proc.stdout.strip()
 
 
 def fetch_remote_tip(repo: str | Path, remote: str, trunk: str) -> str:

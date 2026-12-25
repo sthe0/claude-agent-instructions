@@ -1,5 +1,6 @@
 ---
 name: 2026-07-01-monitor-self-defeats-verify-its-own-run
+guidance: "Verify the monitor itself ran, produced current evidence and reported failures. Silence alone cannot distinguish a healthy system from a broken check."
 description: Recurring difficulty — a guard/monitor script crashes on every scheduled run and all its checks go silently dead while the guarded system and the monitor's mere existence both look healthy; the failure only shows in the monitor's own exit status, which nothing watches.
 type: reference
 schema: difficulty/v1
@@ -7,6 +8,7 @@ generality: 0
 resolution_confirmed_by_user: "user"
 refs: [2026-05-26-agent-system-plan-vs-reality-drift.md, macos-shell-portability-gotchas.md]
 created: 2026-07-01
+last_modified: 2026-12-24
 last_verified: 2026-07-06
 generalized_into: [a-controls-defects-surface-only-when-it-is-executed, a-two-valued-judge-absorbs-could-not-look]
 ---

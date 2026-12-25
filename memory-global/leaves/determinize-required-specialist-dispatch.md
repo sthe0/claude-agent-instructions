@@ -1,5 +1,6 @@
 ---
 name: determinize-required-specialist-dispatch
+guidance: "Check the required planner and developer reviews when the obligation appears. A dispatch reminder alone cannot satisfy a review gate."
 description: The review_dispatch plugin proactively names two engine-required, non-stage-actor specialist spawns (thinker @ plan-review, code-reviewer @ a spawn:developer stage) at the event that mints each obligation, in front of a pre-existing reactive gate it never weakens.
 schema: principle/v1
 converted_from: leaf/v1
@@ -8,6 +9,7 @@ grounding_judged: 9fe1268f0d52880645fc12e0ff3d7581c73796ee78ba3b235dffc2095b7dc5
 grounding_override: The leaf bundles several clauses resting on different regularities; across two judge rounds the judge alternately names a missing ground and then an irrelevant one among the added grounds, so no single grounded_in satisfies both; the repair is a per-clause split of the leaf, a content change outside this in-place conversion.
 type: reference
 created: 2026-07-22
+last_modified: 2026-12-24
 last_verified: 2026-07-22
 ---
 

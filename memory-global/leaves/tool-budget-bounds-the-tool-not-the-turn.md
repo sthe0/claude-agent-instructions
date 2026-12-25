@@ -1,8 +1,10 @@
 ---
 name: tool-budget-bounds-the-tool-not-the-turn
+guidance: "A tool-specific limit applies to that tool. Continue other permitted work when possible and respect the limit."
 description: A per-turn cap on one tool (cirp's once-per-turn check read, a ten-line log dump) bounds that tool alone and never licenses ending the turn — when the capped tool is spent, continue with the work that does not need it.
 type: feedback
 created: 2026-11-24
+last_modified: 2026-12-24
 last_verified: 2026-11-24
 ---
 

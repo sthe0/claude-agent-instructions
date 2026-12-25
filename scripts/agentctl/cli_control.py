@@ -741,12 +741,16 @@ def cmd_close(args, *, store: StateStore, runner: Runner | None = None) -> Direc
                                 quality_by=getattr(args, "quality_by", None),
                                 quality_note=getattr(args, "quality_note", None),
                                 landing_waiver=getattr(args, "landing_waiver", None),
+                                skip_solved_marker=getattr(args, "skip_solved_marker", False),
                                 resolution_ask_unverifiable=getattr(
                                     args, "resolution_ask_unverifiable", None))
         d = _run_step(cmd_resolve, rs, store=store, runner=runner, trace=trace)
         if d.ok:
+            data = {"trace": trace}
+            if "solved_marker" in d.data:
+                data["solved_marker"] = d.data["solved_marker"]
             return Directive(True, d.node, d.action, "close: task resolved",
-                             marker=d.marker, data={"trace": trace})
+                             marker=d.marker, data=data)
         # blocked: separate the gate-stop sentinels (confirmer + rating, both
         # supplied by the confirmed re-run itself; without a confirmer the resolution
         # ask cannot have happened yet either) from real blockers
@@ -924,6 +928,8 @@ def register(sub, add):
     sp.add_argument("--quality-note", dest="quality_note", default=None)
     sp.add_argument("--landing-waiver", dest="landing_waiver", default=None,
                     help="threaded to resolve (see resolve --landing-waiver)")
+    sp.add_argument("--skip-solved-marker", action="store_true",
+                    help="threaded to resolve (see resolve --skip-solved-marker)")
     sp.add_argument("--resolution-ask-unverifiable", dest="resolution_ask_unverifiable",
                     default=None,
                     help="threaded to resolve (see resolve --resolution-ask-unverifiable)")

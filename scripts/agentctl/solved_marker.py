@@ -3,9 +3,9 @@
 A task's tracker ticket, once the system resolves it, becomes a findable
 precedent (GitHub `?labels=solved_by_007`, or the equivalent tag on whatever
 tracker the machine's configured channel speaks) only if something stamps it.
-Whether to stamp is fully decidable from observed state (resolved + a known
-tracker key) — a rule, not a judgement — so it is mechanized here and invoked
-unconditionally at `cmd_resolve`, never left to the coordinator to remember.
+By default `cmd_resolve` calls this dispatcher after recording the local
+quality row. Use `--skip-solved-marker` when that external write is out of
+scope. The resolution checks and local quality record still apply.
 
 This module is pure dispatch: it reuses the difficulty_channel adapters'
 auth/HTTP (`add_tag` / `add_label`) rather than re-implementing a client, and it

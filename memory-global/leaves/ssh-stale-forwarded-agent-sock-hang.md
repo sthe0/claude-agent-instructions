@@ -1,5 +1,6 @@
 ---
 name: ssh-stale-forwarded-agent-sock-hang
+guidance: "A Git operation hanging during SSH authentication can point to a stale forwarded agent socket. Check the live connection and socket ownership."
 description: git fetch/push to github silently hangs forever (no error) when SSH_AUTH_SOCK points through ~/.ssh/ssh_auth_sock to a forwarded agent socket of a dead ssh session — the handshake completes and auth wedges at the agent query; fix env -u SSH_AUTH_SOCK (key is on disk), heals on the user's next login.
 type: reference
 schema: principle/v1
@@ -7,6 +8,7 @@ converted_from: leaf/v1
 grounded_in: [regularity:a-forwarded-agent-socket-of-a-dead-ssh-session-wedges-git-auth-silently, regularity:a-generic-failure-message-names-a-surface-shared-by-many-causes, regularity:a-child-process-reads-its-parents-ambient-root, regularity:a-success-condition-edited-by-the-party-it-judges-gets-no-independent-read, regularity:a-non-hermetic-read-fails-independently-of-the-artifact]
 grounding_judged: aa97bdc9541b2204d7567ebb98fb99af844fc2ac879a4879abda066387076687
 created: 2026-07-03
+last_modified: 2026-12-24
 last_verified: 2026-07-03
 ---
 

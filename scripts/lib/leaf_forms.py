@@ -10,6 +10,7 @@ Callers reach every seam as `leaf_forms.<name>` so a control can replace one at 
 """
 from __future__ import annotations
 
+import json
 import re
 from pathlib import Path
 
@@ -19,6 +20,7 @@ SCHEMA_AREAS = {"regularity/v1": "regularity", "principle/v1": "principle", "ont
 TIER_AREAS = {"regularities": "regularity", "principles": "principle", "ontology": "ontology"}
 CASES_DIR = Path("principles/cases")
 INDEX = "MEMORY.md"
+GUIDANCE_MAX_CHARS = 160  # One complete recommendation in a retrieval pointer.
 
 INDUCED_SECTIONS = ("## Regularity", "## Generality", "## Refutation", "## Induced from")
 GIVEN_SECTIONS = ("## Regularity", "## Given", "## Refutation")
@@ -34,8 +36,24 @@ def frontmatter_of(text: str) -> str:
     return found.group(1) if found else ""
 
 
+def guidance_text(value: str) -> str:
+    """Decode the single-line JSON string emitted for advice, preserving quoted flags."""
+    value = value.strip()
+    if value.startswith('"'):
+        try:
+            decoded = json.loads(value)
+        except ValueError:
+            pass
+        else:
+            if isinstance(decoded, str):
+                return decoded
+    return value.strip("\"'")
+
+
 def field(frontmatter: str, key: str) -> str | None:
     found = re.search(rf"^{re.escape(key)}[ \t]*:(.*)$", frontmatter, re.MULTILINE)
+    if found and key in {"guidance", "description", "grounding_override"}:
+        return guidance_text(found.group(1))
     return found.group(1).strip().strip("\"'") if found else None
 
 

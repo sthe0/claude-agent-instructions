@@ -1175,16 +1175,17 @@ def cmd_resolve(args, *, store: StateStore, runner: Runner | None = None) -> Dir
         **opencode_usage_fields(state),
     }
     _write_quality_row(quality_row)
-    # Whether to stamp is fully decidable from observed state (resolved + a known
-    # tracker key) — a rule, not a judgement — so it runs unconditionally here rather
-    # than being left for the coordinator to remember. Belt-and-suspenders around
-    # solved_marker.stamp's own fail-open contract: resolution has already happened
-    # and must never be undone by a marker failure.
-    try:
-        marker_status = solved_marker.stamp(tracker_key)
-    except Exception as exc:  # noqa: BLE001 - fail-open by design
+    # The local ledger keeps the key even when the external marker is out of
+    # scope. In that case do not load a tracker adapter or call its write path.
+    if getattr(args, "skip_solved_marker", False):
         marker_status = {"channel": None, "key": tracker_key, "stamped": False,
-                          "skipped_reason": str(exc)}
+                         "skipped_reason": "--skip-solved-marker"}
+    else:
+        try:
+            marker_status = solved_marker.stamp(tracker_key)
+        except Exception as exc:  # noqa: BLE001 - resolution is already saved
+            marker_status = {"channel": None, "key": tracker_key, "stamped": False,
+                             "skipped_reason": str(exc)}
     # Same shape as the marker stamp: resolution is already saved, so a cleanup fault
     # is reported, never allowed to undo it. Runs last of the post-resolve effects that
     # act on the working directory, because it may remove the very directory the engine
@@ -1323,6 +1324,9 @@ def register(sub, add):
     sp.add_argument("--cost-log", dest="cost_log", default=None,
                     help="override cost log path for tests (defaults to cost.COST_LOG)")
     sp = add("resolve"); sp.add_argument("--session", required=True); sp.add_argument("--by", required=True)
+    sp.add_argument("--skip-solved-marker", action="store_true",
+                    help="omit the external solved label/tag when outside the authorized scope. "
+                         "Preserve the local tracker key and all resolution checks.")
     sp.add_argument("--quality", type=int, choices=list(_VALID_QUALITY_RATINGS), default=None,
                     help="1-5 rating, agent-proposed and user-confirmed/adjusted in the "
                          "resolution AskUserQuestion; refused if absent")

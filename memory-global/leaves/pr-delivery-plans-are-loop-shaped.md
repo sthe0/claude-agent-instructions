@@ -1,8 +1,10 @@
 ---
 name: pr-delivery-plans-are-loop-shaped
+guidance: "When external review is required, plan how to address open findings and recheck the revision. Avoid guessing the number of rounds."
 description: A plan whose terminal stage puts work before a required external reviewer must be drafted loop-shaped (a fail-closed loop over the reviewer's open-issue list), not round-shaped (one stage per expected review round) — each actual round landing as a new tail stage is a substantive replan, and review cadence converts 1:1 into re-approval churn until effort-replan-absolute blocks execution.
 type: reference
 created: 2026-11-30
+last_modified: 2026-12-24
 last_verified: 2026-11-30
 ---
 

@@ -1,12 +1,14 @@
 ---
 name: 2026-07-17-reviewer-claim-accepted-on-authority
-description: A thinker review asserted that a stray double-prefixed remote ref was an 'alternative cause' of a hanging vcs pr create. I accepted it on authority and added a plan pre-step to DELETE that ref on the shared VCS review server. The reviewer later self-retracted, and two checks I could have run in seconds refuted it outright: the 9.70s SUCCESSFUL run produced the same double-prefix, and the trace showed the ref was CREATED by the first hang (SetRemoteRef TypeCreate at 22:50:30) — a consequence, not a cause. A review raises hypotheses at the same epistemic rank as my own; the asymmetry is that acting on a wrong one against shared state is not free.
+guidance: "Treat a reviewer's proposed cause as a hypothesis. Test a distinguishing prediction before changing a plan or repeating work on that basis."
+description: "A thinker review asserted that a stray double-prefixed remote ref was an 'alternative cause' of a hanging vcs pr create. I accepted it on authority and added a plan pre-step to DELETE that ref on the shared VCS review server. The reviewer later self-retracted, and two checks I could have run in seconds refuted it outright: the 9.70s SUCCESSFUL run produced the same double-prefix, and the trace showed the ref was CREATED by the first hang (SetRemoteRef TypeCreate at 22:50:30) — a consequence, not a cause. A review raises hypotheses at the same epistemic rank as my own; the asymmetry is that acting on a wrong one against shared state is not free."
 type: reference
 schema: difficulty/v1
 generality: 0
 resolution_confirmed_by_user: "fedor (AskUserQuestion, after asking 'Так а содержательно что ты поправил?' and being told the product behaviour did not change: 'Да, решена (Recommended)')"
 refs: ["PR 14483695", "PR 14483719"]
 created: 2026-07-17
+last_modified: 2026-12-24
 last_verified: 2026-07-17
 generalized_into: [a-probe-observes-only-the-domain-it-reads]
 ---

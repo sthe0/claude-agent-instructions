@@ -1,8 +1,10 @@
 ---
 name: verify-command-scope-and-frozen-revision
+guidance: "Scope the check to the fields the stage owns. Read historical claims from a pinned revision and verify current outcomes separately."
 description: a plan stage's verify_command must scope tolerance/strictness to ids/fields it itself changed, and read historical claims from a frozen revision, not the live tree
 type: feedback
 created: 2026-09-30
+last_modified: 2026-12-24
 last_verified: 2026-10-11
 ---
 

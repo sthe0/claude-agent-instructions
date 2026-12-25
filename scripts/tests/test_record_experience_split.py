@@ -244,6 +244,26 @@ def test_split_apply_moves_leave_source_front_matter_carried_to_clusters(env, tm
         assert "schema: difficulty/v1" in text
         assert re.search(r'^resolution_confirmed_by_user: ".+"$', text, re.MULTILINE)
         assert f"created: {DATE}" in text
+        assert f"last_modified: {DATE}" in text
+        assert "last_verified: unverified" in text
+    source = (root / SOURCE).read_text(encoding="utf-8")
+    assert f"last_modified: {DATE}" in source
+    assert "last_verified: 2026-03-01" in source
+
+
+def test_split_keeps_a_long_incident_behind_compact_advice(env, tmp_path):
+    root, manifest_path, manifest = fresh_work(tmp_path)
+    cluster = manifest["clusters"][0]
+    cluster["description"] = "Long incident. " * 22
+    write_manifest(manifest_path, manifest)
+    original = tree(root)
+    result = run(env, "split-apply", "--manifest", manifest_path, "--date", DATE)
+    _refused(result, root, original, "short guidance")
+    cluster["guidance"] = "Verify in the delivery checkout."
+    write_manifest(manifest_path, manifest)
+    run(env, "split-apply", "--manifest", manifest_path, "--date", DATE)
+    index = (root / "leaves/experience/MEMORY.md").read_text()
+    assert "[Verify in the delivery checkout.]" in index and "Long incident." not in index
 
 
 def test_split_apply_moves_indexes_the_new_leaves(env, tmp_path):

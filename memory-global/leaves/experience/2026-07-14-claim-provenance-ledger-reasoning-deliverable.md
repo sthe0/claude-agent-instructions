@@ -1,12 +1,14 @@
 ---
 name: 2026-07-14-claim-provenance-ledger-reasoning-deliverable
-description: A reasoning/research (non-code) deliverable had no engine-level done-axis, so the agent under-investigated and presented fabricated claims as facts. Fix: a claim-provenance ledger in agentctl — typed claims (axiom/derivation/assumption) with a fail-closed CLOSURE check (the mechanized RULE), enumeration of load-bearing claims kept with the model (PERCEPTION), regex rejected as a formal proxy that types strings not claims; deliverable_kind at classify arms the resolution gate.
+guidance: "Tie each material claim to an observation, source or explicit assumption. Record coverage and unresolved uncertainty before concluding an investigation."
+description: "A reasoning/research (non-code) deliverable had no engine-level done-axis, so the agent under-investigated and presented fabricated claims as facts. Fix: a claim-provenance ledger in agentctl — typed claims (axiom/derivation/assumption) with a fail-closed CLOSURE check (the mechanized RULE), enumeration of load-bearing claims kept with the model (PERCEPTION), regex rejected as a formal proxy that types strings not claims; deliverable_kind at classify arms the resolution gate."
 type: reference
 schema: difficulty/v1
 generality: 0
 resolution_confirmed_by_user: "fedor.solovyev@gmail.com"
 refs: [formalization-ladder-l1-l3.md, 2026-07-14-determinize-memory-org-principle-in-code.md, 2026-07-09-gate-must-execute-what-it-attests.md]
 created: 2026-07-14
+last_modified: 2026-12-24
 last_verified: 2026-07-15
 generalized_into: [a-judgement-call-contains-a-decidable-sub-decision, a-probe-observes-only-the-domain-it-reads]
 ---

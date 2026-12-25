@@ -1,5 +1,6 @@
 ---
 name: 2026-09-22-tool-scope-judged-by-contract-not-pattern
+guidance: "Judge a command by the actual operation, resource and arguments. Read the tool contract when its effect is unclear, even for a familiar prefix."
 description: A regex/keyword classifier used to judge whether a shell/git/python command was in-scope of an approved plan is the wrong axis -- scope must be grounded in the tool's actual contract (docs/tests/source), proactively at plan-construction time for standard tools, by content/contract for ad-hoc scripts; and this must be a systemic planner-process fix (every activity element traceable to an order requirement, plan review checks coherence not just presence, requirements derived by problematization not transcription), not a one-off.
 type: reference
 schema: difficulty/v1
@@ -7,6 +8,7 @@ generality: 0
 resolution_confirmed_by_user: "user"
 plan_file: /home/the0/.claude-agent/plans/planner-order-traceability.toml
 created: 2026-09-22
+last_modified: 2026-12-24
 last_verified: 2026-09-22
 generalized_into: []
 ---

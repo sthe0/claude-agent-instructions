@@ -1,17 +1,27 @@
 ---
 name: 2026-07-21-agentctl-acceptance-judge-stale-verdict-nested-claude-unavailable
-description: On a SUBSTANTIVE session with advisor-mode=substantive, record-result on an acceptance_review stage runs the fail-open acceptance judge (claude -p --model sonnet, 20s). Where nested claude -p cannot run (headless/sandboxed), the judge returns None, records NO fresh StageReview, and the gate (gates.acceptance_review_blockers) stays blocked as 'stale' against a leftover verdict bound to earlier observation bytes — every re-run of record-result reproduces 'stale' because the observation text keeps changing. Escape without gaming: record a manual stage-review --verdict pass --observation "$X" whose bytes are IDENTICAL to record-result --observation "$X"; the gate binds review.observation_sha256==sha(observation) and clears, and the None-returning auto-judge keeps the manual review instead of overwriting it. Editing the observation between stage-review and record-result is what re-staled it.
+guidance: "If an acceptance verdict is stale, check reviewer availability and the exact stage and evidence binding. Recover through the supported review path."
+review_sources: [scripts/agentctl/cli_results.py, scripts/agentctl/cli_review.py]
+# The description records the original incident. Use guidance for current action.
+description: "On a SUBSTANTIVE session with advisor-mode=substantive, record-result on an acceptance_review stage runs the fail-open acceptance judge (claude -p --model sonnet, 20s). Where nested claude -p cannot run (headless/sandboxed), the judge returns None, records NO fresh StageReview, and the gate (gates.acceptance_review_blockers) stays blocked as 'stale' against a leftover verdict bound to earlier observation bytes — every re-run of record-result reproduces 'stale' because the observation text keeps changing. Escape without gaming: record a manual stage-review --verdict pass --observation \"$X\" whose bytes are IDENTICAL to record-result --observation \"$X\"; the gate binds review.observation_sha256==sha(observation) and clears, and the None-returning auto-judge keeps the manual review instead of overwriting it. Editing the observation between stage-review and record-result is what re-staled it."
 type: reference
 schema: difficulty/v1
 generality: 0
 resolution_confirmed_by_user: "fedor.solovyev@gmail.com"
 refs: [gates.py:420-461, cli.py:1924-1954]
 created: 2026-07-21
+last_modified: 2026-12-24
 last_verified: 2026-11-30
 generalized_into: [a-two-valued-judge-absorbs-could-not-look]
 ---
 
-# Acceptance-judge stale-verdict deadlock when nested claude -p is unavailable — escape via byte-identical stage-review binding
+# Review availability
+
+## Current guidance
+
+Check the actual review outcome, bound digest, evidence and reviewer availability. Obtain a valid verdict for the active stage through the supported review path. The historical recovery below is specific to the engine and host used at that time.
+
+The dated cases below record earlier behavior and recovery attempts.
 
 ## Difficulty
 Acceptance-review stages could not be recorded PASSED: the fail-open sonnet judge never produced a verdict in this environment, so record-result blocked forever as 'acceptance judge verdict is stale', deadlocking the resolution of an otherwise-done track.
@@ -49,6 +59,8 @@ record-result --status passed --observation X (judge runs, fails open, no verdic
 - Where it arose: Core task core-gate-machine-independent (machine-independent landing gate: R1 free-disk, R2 NPROC own-tree, R3 live marker), substantive 7-stage plan v3, stage 7 (renorm of the plan check wrapper to --own-tasks); record-result --status passed on a fully green, artifact-backed stage
 - Working plan: Four successive revises each named ONE specific satisfiable missing claim: (1) no independent artifact - the observation restated the expected checklist; (2) the static legs of the stage check had no evidence, because grep -q is silent and the wrapper log was tail-truncated; (3) the observation silently omitted distinct claims in the stage record (done_criterion AND subject invariants: canonical-checkout venue, during-battery load growth, renorm-gate byte change); (4) no cleanup evidence (spawner killed, guarded mktemp removed). Converged on round 5: read the stage record, decompose the expected result into distinct claims, produce ONE evidence artifact per claim under agentctl evidence-dir --stage N, name each in the observation with path and sha. Discriminator vs the 2026-10-04 moving target: a revise that names a specific satisfiable claim is a CONVERGING round - fix the observation mechanically; only shifting or mutually-exclusive objections route to the human-override path. Same-environment trap found on the way: the first static-legs evidence log was produced by retyping the grep inline in the agent Bash tool, where grep is a shell function exec-ing ugrep (mid-pattern dollar is a BRE anchor there, so the literal pattern with double-quoted dollar-extra never matches and the log silently shows an empty leg), while the stage check itself, run from a script file in non-interactive bash, uses the real GNU grep where the same pattern matches - produce evidence by re-running the check own legs from a script file, never by retyping them inline.
 ## Common core & variations
+
+> Historical analysis. Use the current guidance above for new work.
 **Common:** The acceptance gate binds to the --observation bytes alone. Whatever goes into --actual is invisible to the judge, so a rich --actual plus a thin --observation reads to the judge exactly like an unverified claim.
 
 **Variations:** Distinct from the nested-claude-unavailable context above: here the judge RAN and returned a substantive 'revise' — 'the observation only confirms a command succeeded and an issue was created, but doesn't describe the actual content'. The fix is not a manual stage-review but a better observation: restate the artifact's own content against each element of the stage's expected_result_image. A second, unrelated trap followed immediately — the retry's judge subprocess exited non-zero (fail-open), which stores NO verdict yet still blocks as 'stale'; re-running the identical record-result command a second time succeeded, so a fail-open judge failure is worth one plain retry before reaching for stage-review.

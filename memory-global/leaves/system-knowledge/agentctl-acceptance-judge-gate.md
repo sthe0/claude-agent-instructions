@@ -1,13 +1,15 @@
 ---
 name: agentctl-acceptance-judge-gate
-description: "How agentctl's acceptance-judge gate on record-result --status passed actually works: a sonnet model (medium tier, lean isolation kept, since 2026-10-01; haiku before) compares --observation against stage.subject.result, verdicts live in state.stage_reviews (not an 'advisor' key); the predicted short-observation mitigation is now falsified; a FOURTH occurrence measured 20 blocks on 7 of 8 stages of one plan; a FIFTH occurrence post-R4-fix converged via resubmission instead of needing an override, suggesting specific-clause gaps converge while qualitative-adequacy gaps still goalpost-move; revise verdicts are not kept in engine history; a mitigation moved the judge to sonnet on 2026-10-01"
+description: "Check the actual observation, stage review and any recorded bypass. A failed judge call cannot erase a standing revision request for that observation."
+review_sources: [scripts/agentctl/cli_results.py, scripts/agentctl/cli_review.py, scripts/agentctl/advisor.py, scripts/agentctl/gates.py]
 type: reference
 schema: regularity/v1
 converted_from: leaf/v1
 given: code
-given_source: scripts/agentctl/cli.py
+given_source: scripts/agentctl/cli_results.py
 created: 2026-08-26
-last_verified: 2026-10-01
+last_modified: 2026-12-24
+last_verified: 2026-12-24
 ---
 
 ## Difficulty
@@ -19,19 +21,26 @@ judge's verdict and its stated reason actually live.
 
 ## Regularity
 
-In agentctl's record-result --status passed (scripts/agentctl/cli.py, around lines 4080-4200), the acceptance judge is a sonnet-model call (reviewer tag "judge:acceptance"; reviews recorded before 2026-10-01 carry "judge:haiku") that compares the submitted --observation against stage.subject.result, the stage's declared expected result. Its verdict is appended to the flat list state.stage_reviews, not to an "advisor" key, and only the latest StageReview of a stage is read by gates.acceptance_review_blockers. A genuine "revise" verdict blocks the pass; a judge call that fails (timeout, exception, unparseable output) records a JudgeBypass(kind="fail_open") and lets the pass proceed. Resubmitting observations that answer each stated gap has converged only when the gap named a specific missing clause; across the first four recorded occurrences (2026-08-26 to 2026-09-24), where the gaps were qualitative adequacy complaints, it did not converge and clearance came through stage-review --verdict override, which is available for every stage the gate can deadlock and is recorded in state.judge_bypassed. Every verdict is written to state.log as an acceptance_judge_verdict entry.
+When stage review is active and a passing result requires an observation, `cmd_record_result` calls the acceptance judge to compare the submitted observation with the declared stage result. It records the verdict and reason in `state.stage_reviews` with the stage index and observation digest. A revision request can require another observation and review. Failure of the judge call can produce a `fail_open` bypass bound to the same observation, but cannot clear a standing revision request bound to those bytes. The manual override is recorded separately.
 
 ## Given
 
-Given from code: `scripts/agentctl/cli.py`. The statement is taken as known from that source, not induced from recorded experience.
+Given from code: `scripts/agentctl/cli_results.py`, `cmd_record_result`. The decision is checked by `acceptance_review_blockers` in `scripts/agentctl/gates.py`.
 
 ## Refutation
 
-Read scripts/agentctl/cli.py cmd_record_result and gates.py acceptance_review_blockers: a verdict stored under a top-level advisor key, a judge that compares against something other than stage.subject.result, a failed judge call that blocks the pass instead of recording a fail_open bypass, or a stage the gate can deadlock on where stage-review --verdict override is refused, would show the statement false.
+A current acceptance path that accepts different observation bytes under an earlier verdict or lets an unavailable judge clear a matching standing revision would contradict this account.
 
-## Guidance
+## Current guidance
 
-Read from `agentctl/cli.py` directly (~lines 4080-4200):
+1. Check what the stage requires and whether stage review is active. For `agentctl record-result --status passed` include a concrete observation that addresses the declared result when required.
+2. Read the latest verdict for the correct stage, its reason and observation binding. Distinguish a real `revise` from an infrastructure error and a recorded bypass. Check the effective model through `scripts/agentctl/advisor.py` and the active host configuration.
+3. For `revise`, verify the artifact and supply any missing evidence. Repeating an unchanged assertion does not resolve a factual gap. Preserve a matching standing revision through an outage.
+4. Only use the override route with the required user authority, reviewer and reason. See `cmd_stage_review` in `scripts/agentctl/cli_review.py`. Disclose an override or bypass as such.
+
+## Historical implementation notes and examples
+
+The following observations describe builds from August through October 2026. Module names, reviewer tags, timing and model choices below are historical. The current files and decision rules are above.
 
 - **The required observation shape** (`cli.OBSERVATION_CONTRACT`, stated at every authoring point —
   `record-result --observation` help, `close --observation` help, and both observation-refusal

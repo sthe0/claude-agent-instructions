@@ -1,69 +1,46 @@
 ---
 name: memory-temporal-frontmatter
-description: Two-field temporal contract for every memory leaf — created (required, set once) and last_verified (required, bumped on revision) — plus the retired note for last_accessed (removed; validators now reject re-introduction).
+description: "Check the last verified date of a memory leaf separately from creation and edits. Adding an example does not renew verification."
+review_sources: [scripts/memory_dates.py, scripts/record-experience.py, scripts/stamp-memory-dates.py, scripts/memory-audit.py]
 type: reference
 schema: ontology/v1
 converted_from: leaf/v1
 created: 2026-06-29
-last_verified: 2026-06-30
+last_modified: 2026-12-24
+last_verified: 2026-12-24
 ---
 
-# Memory temporal frontmatter (`created` / `last_verified`)
+# Memory dates
 
 ## Difficulty
 
-A memory leaf with no temporal metadata cannot be reasoned about over time: you cannot tell how old a fact is or when its content was last confirmed still true. Without age you cannot detect staleness; without a last-confirmed date you cannot tell a verified fact from a guess that has drifted. Git records a file's create/modify dates mechanically, but those are commit-level events — the leaf needs its own authored-event stamps so tooling can require and verify them independently of git history.
+A new example, a mechanical edit or a file copied today can make obsolete advice look current. A recent date alone cannot establish that the recommendation still works.
 
 ## Distinction
 
-Separates two authored-event date stamps carried in every memory leaf's frontmatter, across all scopes and schemas, from git's commit-level create and modify dates. created is the date the fact was first recorded, set once at birth and never changed; last_verified is the date the content was last confirmed still true, equal to created at birth and bumped on re-confirmation or revision, never earlier than created. Together they separate the age of a fact from the time it was last confirmed true, so a verified fact can be told from a guess that has drifted. A third notion, last_accessed (the date of an explicit Read), is retired: no consumer read it, it only churned the working tree, and recall does not pass through the Read tool, so validators reject it if present.
+Creation records the first entry. Modification records a content edit, including another occurrence of a difficulty. Verification records a substantive check of the current recommendation against its sources, including relevant conditions and exceptions.
 
 ## Adequacy
 
-The distinction is inadequate if leaves whose last_verified is current are found to hold facts that had drifted, because last_verified is bumped on edits without re-confirmation and so does not separate verified from drifted; or if staleness questions are answered as well by git commit dates alone, so the authored stamps add nothing; or if a consumer appears that needs a recall or access date and cannot be served by the two fields.
+The distinction fails if extending a historical case advances the date of the last check or if a checkout resets the age of all facts. Both events must leave the prior verification intact.
 
-## Guidance
+## Current guidance
 
-Every memory leaf — across all three scopes (global engineering, project, personal auto-memory) and all schemas (`difficulty/v1`, `regularity/v1`, `principle/v1`, `ontology/v1`, and the bare auto-memory shape) — carries two required date fields in its YAML frontmatter. Both use ISO `YYYY-MM-DD` (day granularity, no time-of-day — this bounds churn).
+Use top-level fields on leaves in all scopes. Indexes have no temporal fields.
 
-| Field | Required | Written by | Meaning |
-|---|---|---|---|
-| `created` | yes | recording tooling, once | The date the fact was first recorded. Set once at birth and never changed. |
-| `last_verified` | yes | recording tooling / hand on revision | The date the leaf's content was last confirmed still true. Equals `created` at birth; bump it (`record-experience.py set-last-verified`, or by hand) whenever you re-confirm or revise the fact. Must be `>= created`. |
+| Field | Required | Meaning |
+|---|---|---|
+| `created` | yes | Date first recorded. Keep this value on revision. |
+| `last_modified` | optional for legacy data | Most recent content edit recorded by the writer or editor. |
+| `last_verified` | yes | Last substantive check, or `unverified` for legacy material without check evidence. |
 
-```
----
-name: <slug>
-description: <one line>
-type: reference | feedback | project | user
-# … any schema-specific keys (schema:, generality:, resolution_confirmed_by_user:, …) …
-created: 2026-06-29
-last_verified: 2026-06-29
----
-```
+Dates use ISO YYYY-MM-DD. Neither an edit nor a check can predate creation. Edits and checks may occur in either order.
 
-### Who writes what
+- `record-experience.py new` and `record-experience.py ticket` start with the record date for a confirmed case. `record-experience.py extend` adds a dated example and updates the content date. It preserves any existing check.
+- On a manual edit update `last_modified`. After checking the recommendation, relevant code and limits, record `record-experience.py set-last-verified --leaf <path> --date YYYY-MM-DD`. A typography change, automatic merge, comment or another example alone is insufficient.
+- `record-experience.py split-apply` keeps the source check date and creates derived leaves with `last_verified: unverified`. Check each derived recommendation separately.
+- For migration, `scripts/stamp-memory-dates.py` infers missing creation dates and labels missing checks `unverified`. The date of the last commit and filesystem timestamps provide no review evidence. Preserve prior checks, including old ones.
+- `scripts/memory-audit.py --stale-only` uses verification age for review candidates. Unknown checks need inspection. Recheck mutable facts when their sources change even if the date looks recent.
+- The retired `last_accessed` field is rejected. Reading memory never changes these dates.
 
-- `created` + `last_verified` are **authored-event** stamps on the **write** path → `scripts/record-experience.py` emits them on `new` / `extend`; `set-last-verified` bumps `last_verified`.
-
-### Enforcement & migration
-
-`scripts/verify-memory-index.py` requires `created` + `last_verified` (valid ISO dates, `last_verified >= created`) on every leaf. `scripts/hook-memory-consistency.py` (PreToolUse) reminds when the fields are missing or malformed. Existing leaves were backfilled by the `stamp-memory-dates.py` migration script under `scripts/` (created from the git add-date, else the `YYYY-MM-DD-` filename prefix, else file mtime; `last_verified` from the last commit touching the file, else mtime).
-
-### last_accessed — retired
-
-`last_accessed` was removed as a frontmatter field. It was stamped by a `PostToolUse(Read)` hook on every explicit Read, but:
-
-- No consumer ever read the field — no prune, audit, or report used it.
-- Its only effect was working-tree churn on every memory Read (one diff per leaf per day).
-- "Accessed" as *recall* is not implementable anyway — auto-recall does not pass through the `Read` tool and fires no hook event; a recall hook does not exist in the harness's hook surface.
-
-**Removal:** the writer hook (`hook-memory-accessed-stamp.py`) was deleted (Stage 1). All `last_accessed:` frontmatter lines were stripped from existing leaves (Stage 2). Validators now **reject** `last_accessed` if present (presence → retired-field error), so re-introduction is a hard validation failure. Do NOT re-add this field.
-
-## See also
-
-- [[leaf-schema]] — the retired `leaf/v1` section shape (these fields sat alongside its `name`/`description`/`type`/`schema`).
-- [[experience-leaf-schema]] — the `difficulty/v1` experience-leaf schema.
-- [[regularity-leaf-schema]] — the `regularity/v1` knowledge-leaf schema.
-- [[principle-leaf-schema]] — the `principle/v1` principle-leaf schema.
-- [[memory-usage]] — when to read / verify / write memory (the hygiene rules these dates instrument).
+See [experience schema](experience-leaf-schema.md), [usage](memory-usage.md) and [regularities](regularity-leaf-schema.md).

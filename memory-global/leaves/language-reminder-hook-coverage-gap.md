@@ -1,5 +1,6 @@
 ---
 name: language-reminder-hook-coverage-gap
+guidance: "A prompt hook can miss autonomous continuations. Carry the user's language through tool results and notifications."
 description: the language check in hook-prompt-reminders.py fires only on UserPromptSubmit — autonomous continuation turns (resuming after tool-only/task-notification turns, no fresh user prompt) get no language nudge and can silently lapse into English
 type: feedback
 schema: principle/v1
@@ -7,6 +8,7 @@ converted_from: leaf/v1
 grounded_in: [regularity:the-language-reminder-in-hook-prompt-reminders-fires-only-when-a-new-user-prompt-arrives]
 grounding_judged: 16b6ef8e3b058d74cffc04b78e1515938cf2e798300a36646a5917c4325b891c
 created: 2026-08-25
+last_modified: 2026-12-24
 last_verified: 2026-09-14
 ---
 

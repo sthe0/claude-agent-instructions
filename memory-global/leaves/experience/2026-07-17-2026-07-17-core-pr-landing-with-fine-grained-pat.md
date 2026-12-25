@@ -1,12 +1,14 @@
 ---
 name: 2026-07-17-2026-07-17-core-pr-landing-with-fine-grained-pat
-description: A fine-grained GitHub PAT that can create PRs and issues often CANNOT merge a PR (needs Contents:write), create a repo, or delete a branch — all return 403 'Resource not accessible by personal access token'. Land a Core PR git-natively instead: rebase the branch onto the (usually moved) origin/main, resolve conflicts, then fast-forward push branch:main via SSH — GitHub auto-closes the PR as merged when its commits land in main. Second trap met the same session: a guarded 'git stash list | grep -q . && git stash pop' will blindly pop a PRE-EXISTING unrelated stash left by another task/session (the list is global, not per-branch), conflicting into the tree; guard the intent, not just stash-non-emptiness.
+guidance: "Verify authorization and permissions for the exact remote action. The ability to open a pull request does not imply the ability to merge it."
+description: "A fine-grained GitHub PAT that can create PRs and issues often CANNOT merge a PR (needs Contents:write), create a repo, or delete a branch — all return 403 'Resource not accessible by personal access token'. Land a Core PR git-natively instead: rebase the branch onto the (usually moved) origin/main, resolve conflicts, then fast-forward push branch:main via SSH — GitHub auto-closes the PR as merged when its commits land in main. Second trap met the same session: a guarded 'git stash list | grep -q . && git stash pop' will blindly pop a PRE-EXISTING unrelated stash left by another task/session (the list is global, not per-branch), conflicting into the tree; guard the intent, not just stash-non-emptiness."
 type: reference
 schema: difficulty/v1
 generality: 0
 resolution_confirmed_by_user: "fedor.solovyev"
 refs: [solved-by-007-marker-and-usage-stats, agent-usage-telemetry, 2026-07-09-landed-not-deployed-checkout-parked-on-feature-branch, 2026-06-29-org-portable-core-internal-coupling-opt-in, 2026-08-11-sync-stash-identity-not-position]
 created: 2026-07-17
+last_modified: 2026-12-24
 last_verified: 2026-08-20
 generalized_into: [a-name-from-position-or-an-empty-variable-designates-a-foreign-object, a-credential-that-opens-a-pull-request-may-lack-the-right-to-merge-it]
 ---

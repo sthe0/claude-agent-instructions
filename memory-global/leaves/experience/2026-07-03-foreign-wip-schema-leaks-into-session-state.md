@@ -1,12 +1,14 @@
 ---
 name: 2026-07-03-foreign-wip-schema-leaks-into-session-state
-description: An unfinished foreign feature (plan_review gate) sitting uncommitted in the shared instructions repo both broke the stage verify suite and captured its own field into this session's engine state; when the WIP later vanished from the tree (owner session), the engine could no longer load the session. Isolation, not deletion: verify under the feature's own off-switch, migrate state with a backup.
+guidance: "Compare the session schema with the code that wrote it. Reproduce in a clean checkout before diagnosing a failure from another session's unfinished changes."
+description: "An unfinished foreign feature (plan_review gate) sitting uncommitted in the shared instructions repo both broke the stage verify suite and captured its own field into this session's engine state; when the WIP later vanished from the tree (owner session), the engine could no longer load the session. Isolation, not deletion: verify under the feature's own off-switch, migrate state with a backup."
 type: reference
 schema: difficulty/v1
 generality: 0
 resolution_confirmed_by_user: "the0"
 refs: [memory-global/leaves/experience/2026-07-03-engine-replan-artifact-discipline.md, memory-global/leaves/experience/2026-06-29-org-portable-core-internal-coupling-opt-in.md]
 created: 2026-07-03
+last_modified: 2026-12-24
 last_verified: 2026-08-10
 generalized_into: [a-shared-resource-moves-under-others-action]
 ---

@@ -1,11 +1,13 @@
 ---
 name: 2026-05-29-logical-pwd-self-locating-script
+guidance: "When a script edits a symlink it ran through, resolve the physical directory before changing the link. Test a second invocation through the same path."
 description: Difficulty — a script that derives its own base dir via logical pwd, invoked through a symlink it then rewrites, self-linked .claude (ELOOP) and broke a ticket worktree. Fix is to invoke by the real path (readlink -f) / pwd -P; recover when the source of truth is intact.
 type: reference
 schema: difficulty/v1
 resolution_confirmed_by_user: "Push и закрыть (Recommended)"
 created: 2026-06-11
-last_verified: 2026-06-11
+last_modified: 2026-12-24
+last_verified: 2026-12-24
 generalized_into: [a-generic-failure-message-names-a-surface-shared-by-many-causes]
 ---
 

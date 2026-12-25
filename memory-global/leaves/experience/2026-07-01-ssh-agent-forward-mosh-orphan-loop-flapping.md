@@ -1,12 +1,14 @@
 ---
 name: 2026-07-01-ssh-agent-forward-mosh-orphan-loop-flapping
-description: Keys 'fall off' inside a month-old mosh+tmux pane because agent forwarding needs a live origin connection mosh cannot keep; the fix is a persistent autossh forward + a single host-side writer of the stable ~/.ssh/ssh_auth_sock symlink. The non-obvious trap: a remote 'while :; do ln -sf ...; done' repoint loop launched over -T (no PTY) does NOT die on connection drop (sshd can't deliver SIGHUP without a controlling tty -> reparented to init), so every autossh reconnect accumulates one orphan; a dozen unguarded orphans then blindly repoint the symlink at their own dead sockets every 60s -> LIVE/DEAD flapping. Cure: give the daemon a forced PTY (autossh -tt -A host 'exec sleep infinity') so a hangup on disconnect kills the holder cleanly (no orphan) and it only holds a live forwarded socket without touching the symlink; make ONE guarded host-side writer (a systemd --user healer repointing to any live owned /tmp/ssh-*/agent.* every 10s) the sole symlink owner. Note -N -A creates NO forwarded socket (no session channel opened).
+guidance: "If SSH credentials disappear in a long-lived terminal, check the forwarded socket and current connection before changing authentication settings."
+description: "Keys 'fall off' inside a month-old mosh+tmux pane because agent forwarding needs a live origin connection mosh cannot keep; the fix is a persistent autossh forward + a single host-side writer of the stable ~/.ssh/ssh_auth_sock symlink. The non-obvious trap: a remote 'while :; do ln -sf ...; done' repoint loop launched over -T (no PTY) does NOT die on connection drop (sshd can't deliver SIGHUP without a controlling tty -> reparented to init), so every autossh reconnect accumulates one orphan; a dozen unguarded orphans then blindly repoint the symlink at their own dead sockets every 60s -> LIVE/DEAD flapping. Cure: give the daemon a forced PTY (autossh -tt -A host 'exec sleep infinity') so a hangup on disconnect kills the holder cleanly (no orphan) and it only holds a live forwarded socket without touching the symlink; make ONE guarded host-side writer (a systemd --user healer repointing to any live owned /tmp/ssh-*/agent.* every 10s) the sole symlink owner. Note -N -A creates NO forwarded socket (no session channel opened)."
 type: reference
 schema: difficulty/v1
 generality: 0
 resolution_confirmed_by_user: "fedor.solovyev@gmail.com (ssh-add -l in real messaging-bridge pane shows keys, no manual ssh the0)"
 tier: 1
 created: 2026-07-01
+last_modified: 2026-12-24
 last_verified: 2026-07-02
 generalized_into: [a-generic-failure-message-names-a-surface-shared-by-many-causes]
 ---

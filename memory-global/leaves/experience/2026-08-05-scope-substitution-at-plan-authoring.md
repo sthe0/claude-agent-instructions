@@ -1,5 +1,6 @@
 ---
 name: 2026-08-05-scope-substitution-at-plan-authoring
+guidance: "Map every requested outcome to a plan step and a check. Compare the complete plan with the original order before presenting it."
 description: A two-part order was answered by a plan covering only the second part, and nothing anywhere compared plan to order — CLAUDE.md's contraction rule catches only edits to an ALREADY-APPROVED plan and the replan-coverage gate compares a new plan to the critique — so all 19 verifiers, the thinker review and the approval itself were honestly green over a scope the user never asked for; fixed by making order elements records the plan_approval gate reads (covered-by-a-stage or cut-with-a-reason, empty bag itself a blocker — the opposite rule from the question bag) and by putting the coverage block, plan size included, inside the essence the user approves, re-derived from live state at gate time so a post-presentation cut cannot hide behind the plan_sha256 binding; the enumeration of the order stays unmechanized on purpose and is the largest residual.
 type: reference
 schema: difficulty/v1
@@ -9,6 +10,7 @@ tier: 1
 refs: [memory-global/leaves/question-provenance-gate.md, memory-global/leaves/principles/verdict-covers-the-evidence-domain-it-claims.md]
 plan_file: /Users/the0/.claude-agent/plans/scope-coverage-at-approval.toml
 created: 2026-08-05
+last_modified: 2026-12-24
 last_verified: 2026-08-05
 generalized_into: [a-probe-observes-only-the-domain-it-reads]
 ---

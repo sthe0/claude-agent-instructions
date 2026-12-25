@@ -1,13 +1,15 @@
 ---
 name: result-checked-against-its-result-image
-description: Every produced result is critiqued against the result-image its plan declared before it is accepted or advanced past — the critique primitive (commonality/difference) applied to one stage. Skipping the check is itself a difficulty.
+description: "Compare the actual outcome against the original criterion before accepting the work. Choose evidence proportionate to the task and consequences."
+review_sources: [CLAUDE.md]
 type: reference
 schema: principle/v1
 generality: 3
 grounded_in: [regularity:a-step-that-ran-is-not-thereby-a-step-that-worked]
 grounding_judged: 355130012200ef62e6d8786bbcaf2f9ce2ce2ab43816c6c9c23042c85af1b04e
 created: 2026-06-26
-last_verified: 2026-06-26
+last_modified: 2026-12-24
+last_verified: 2026-12-24
 ---
 
 # Every result is critiqued against its declared result-image
@@ -34,6 +36,10 @@ across all of them, which is why this sits at the top of the gradient.
 ## Refutation
 
 The principle fails its goal if steps accepted after a zero-difference comparison against their declared image are later found not to have removed their difficulty at a rate no lower than steps accepted without the comparison — the comparison then does not deliver the knowledge it is for, and the image or the comparison must be re-formed.
+
+## Current guidance
+
+A small correction may need only a direct observation and the focused regression check. An integration may require a check in its delivery environment. Preserve the actual agreed criterion and report any untested part.
 
 ## See also
 

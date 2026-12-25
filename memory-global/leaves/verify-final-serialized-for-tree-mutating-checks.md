@@ -1,13 +1,23 @@
 ---
 name: verify-final-serialized-for-tree-mutating-checks
-description: Any contour whose final checks mutate the delivery tree (negative-control perl mutations with trap-restore) must run verify-final with AGENTCTL_VERIFY_FINAL_PARALLEL=1 exported on the agentctl-cli invocation — root and child sessions alike; the engine default cap of 2 races byte-identical check sets against the same files and produces false verdicts plus a mutated tree. The engine reads exactly this env name (check_cache.py PARALLEL_ENV); the AGENTCTL_VERIFY_FINAL_PARALLEL_MAX lookalike is read by no engine code and serializes nothing.
+description: "When final checks mutate the same tree, prevent races. Isolate concurrent writers and run verify-final with AGENTCTL_VERIFY_FINAL_PARALLEL=1."
+review_sources: [scripts/agentctl/cli_final.py, scripts/agentctl/check_cache.py, config.md]
 type: feedback
 created: 2026-12-22
-last_verified: 2026-12-22
+last_modified: 2026-12-24
+last_verified: 2026-12-24
 ---
 
-# verify-final runs serialized whenever its checks mutate the tree
+# Serialize final checks that mutate a shared tree
 
-**Why:** A negative-control check set assumes exclusivity on the delivery tree: it applies a mutation, runs the named test, sees it redden, and restores the sources. The engine's `verify-final-parallel-max = 2` runs the stage verify_command and final_check (byte-identical sets) **concurrently**; their perl mutations and scratch restores interleave on the same files, each restore stomps the other's pending mutations, and the gate reports false ESCAPED verdicts, "the sources were not restored", and a failed final — while the same checks pass standalone. Witness (a round-8 review-fix child session, 2026-12-22): both check logs showed interleaved ESCAPED/reddened lines for the *same* mutations, and the delivery tree was left with the m23 public-emission block deleted from `scoped.go` — restored from version control. A second witness, same day: the "serialized" rerun exported the invented name `AGENTCTL_VERIFY_FINAL_PARALLEL_MAX`, which no engine code reads, so the cap stayed at 2 and the race reproduced byte-identically — both evidence logs finalized at one nanosecond, the escape sets complementary. The invented name came from this leaf's own first edition, recorded without checking the engine source.
+Concurrent checks can race when they modify and restore the same files. For example, one check may undo another's temporary mutation before its test runs. Prefer isolated working copies when checks need exclusive access.
 
-**How to apply:** Before any `verify-final` whose check commands apply tree mutations (grep the verify_command for `perl -pi`/mutation/restore patterns), export `AGENTCTL_VERIFY_FINAL_PARALLEL=1` **on the agentctl-cli invocation itself** (`AGENTCTL_VERIFY_FINAL_PARALLEL=1 python3 …/agentctl-cli.py verify-final …`) — for **child contours too**, not only the root session; a linked child inherits the same delivery tree and the same default cap. The engine reads `os.environ` of its own process, so a prefix inside a check command never reaches the cap; and the name is exactly `AGENTCTL_VERIFY_FINAL_PARALLEL` (check_cache.py `PARALLEL_ENV`) — a similar-looking `AGENTCTL_VERIFY_FINAL_PARALLEL_MAX` is read by no engine code and serializes nothing. If a parallel verify-final already failed with ESCAPED/no-restore symptoms, suspect the race first: restore the tree (restore each left-over mutated file from its committed copy), rerun serialized in a calm window.
+## Current guidance
+
+Set `AGENTCTL_VERIFY_FINAL_PARALLEL=1` on the process running `agentctl verify-final` for each affected parent or child. Setting it inside a check is too late. The cap applies within one invocation. Other processes and parallel workers inside each check need separate coordination.
+
+Before retrying, compare the working tree with a known pre-check snapshot. Preserve user edits and other sessions' work. Undo only changes you can attribute to the check and are authorized to revert. If ownership is unclear, keep the original and reproduce the failure in an isolated copy.
+
+## Incident on 2026-12-22
+
+Witness (a round-8 review-fix child session, 2026-12-22): both check logs showed interleaved ESCAPED/reddened lines for the *same* mutations, and the delivery tree was left with the m23 public-emission block deleted from `scoped.go` — restored from version control. A second witness, same day: the "serialized" rerun exported the invented name `AGENTCTL_VERIFY_FINAL_PARALLEL_MAX`, which no engine code reads, so the cap stayed at 2 and the race reproduced byte-identically — both evidence logs finalized at one nanosecond, the escape sets complementary. The invented name came from this leaf's own first edition, recorded without checking the engine source.

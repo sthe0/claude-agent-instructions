@@ -702,7 +702,7 @@ PRESCRIPTION_SCHEMAS = frozenset({"leaf/v1", "principle/v1"})
 # (induced_from), the temporal-frontmatter tooling, and the grounding judge's stamps -- including
 # grounding_unjudged, the marker a fail-open judge leaves when it could not judge the link.
 REGULARITY_PROVENANCE_KEYS = frozenset({
-    "induced_from", "created", "last_verified",
+    "induced_from", "created", "last_modified", "last_verified",
     "grounding_judged", "grounding_override", "grounding_unjudged",
 })
 STEP_HINTS = {

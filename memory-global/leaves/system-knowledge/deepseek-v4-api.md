@@ -1,20 +1,21 @@
 ---
 name: DeepSeek v4 API specifics
-description: Difficulty it removes — you need to call DeepSeek v4 but don't know the model ids, how to toggle thinking-mode, or the reasoning_effort levels. Fact — model identifiers, thinking-mode parameter shape (extra_body), and reasoning_effort levels for DeepSeek's OpenAI-compatible API as of 2026-05.
+description: "Verify provider model IDs, endpoint and reasoning controls for the selected API and SDK. The May 2026 DeepSeek example is historical."
 type: reference
 schema: regularity/v1
 converted_from: leaf/v1
 given: doc
 given_source: https://api-docs.deepseek.com/guides/thinking_mode
 created: 2026-05-29
+last_modified: 2026-12-24
 last_verified: 2026-06-24
 ---
 
-# DeepSeek v4 API specifics
+# DeepSeek API observations from May 2026
 
 ## Difficulty
 
-You need to call DeepSeek v4 but don't know the current model IDs, how to toggle thinking mode, or what values `reasoning_effort` accepts — documentation is sparse and the legacy model aliases (`deepseek-chat`, `deepseek-reasoner`) are misleading.
+Provider aliases, supported request fields and client forwarding rules can change independently.
 
 ## Regularity
 
@@ -28,15 +29,19 @@ Given from doc: `https://api-docs.deepseek.com/guides/thinking_mode`. The statem
 
 A call to https://api.deepseek.com/v1 with extra_body thinking type disabled still returns reasoning output, or the API rejects deepseek-v4-pro / deepseek-v4-flash as unknown models, or reasoning_effort accepts a level other than high and max, or the legacy aliases map to different models.
 
-## Guidance
+## Current guidance
 
-Verified 2026-05-29 against https://api-docs.deepseek.com/quick_start/pricing/ and https://api-docs.deepseek.com/guides/thinking_mode.
+Verify the account's supported models and current provider documentation for the selected endpoint. Check how the installed SDK serializes reasoning controls. Use a minimal authorized request only if necessary. Recheck any pricing or compatibility claim before relying on it.
 
-**Current models** (preferred):
+## Historical example, 2026-05-29
+
+The following request shape and names were recorded against the sources cited in the original case. They are retained for diagnosis of older calls.
+
+**Model names recorded at the time**
 - `deepseek-v4-pro` — higher-capability
 - `deepseek-v4-flash` — faster
 
-**Legacy** (to be deprecated): `deepseek-chat` → maps to v4-flash non-thinking; `deepseek-reasoner` → maps to v4-flash thinking.
+The old notes also refer to the aliases `deepseek-chat` and `deepseek-reasoner`. Resolve them against the provider before reuse.
 
 **API base URL**: `https://api.deepseek.com/v1` (OpenAI-compatible chat completions).
 
@@ -63,5 +68,3 @@ settings = ModelSettings(
 ```
 
 > verified by: docs fetch on 2026-05-29 and live smoke-test against `deepseek-v4-pro` (response payload included `provider_data={'model': 'deepseek-v4-pro', ...}` and a `ResponseReasoningItem` summary, confirming thinking mode active).
-
-## See also

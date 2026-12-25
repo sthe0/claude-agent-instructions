@@ -1,5 +1,6 @@
 ---
 name: compensation-is-designed-from-the-observed-failure-not-from-the-dependency-guarantees
+guidance: "A workaround based on a local failure can duplicate a dependency's own behavior. Check the installed version and its guarantees."
 description: Code that compensates for a dependency's misbehaviour (a parser, normalizer, retry, fallback) is written from the failure seen at the call site; the dependency's own current guarantees are not consulted, and once a template canonizes the compensation, later failures of the same kind are patched inside it.
 type: reference
 schema: regularity/v1
@@ -7,6 +8,7 @@ generality: 2
 induced_from: [regex-not-for-semantic-classification]
 rule_derived: "Audit behind Core issue #595: about 20 model judges each grew a hand-written format parser, normalizer or re-ask around claude -p free text, copied from the YES/NO template this rule leaf canonizes, while the CLI's --json-schema (a parsed structured_output) was never consulted; no experience leaf records it."
 created: 2026-11-17
+last_modified: 2026-12-24
 last_verified: 2026-11-17
 ---
 

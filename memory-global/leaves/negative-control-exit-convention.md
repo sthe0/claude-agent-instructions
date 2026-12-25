@@ -1,8 +1,10 @@
 ---
 name: negative-control-exit-convention
+guidance: "A negative control must exercise the intended failure. Preserve the checker's exit status and distinguish a failed launch from a detected defect."
 description: An agentctl negative control discriminates iff its exit code differs from the stage's expected_exit — a wrapper must propagate the checker's red exit (pytest 1), never translate "tests fell on the known-bad input" into exit 0; exit {126,127} means the control never ran (refused)
 type: feedback
 created: 2026-12-01
+last_modified: 2026-12-24
 last_verified: 2026-12-01
 ---
 

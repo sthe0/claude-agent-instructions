@@ -1,5 +1,6 @@
 ---
 name: a-fan-out-hook-that-re-fires-inside-its-children-multiplies-processes-instead-of-failing-a-test
+guidance: "A hook that launches children and runs again inside them can multiply the process count and exhaust the host."
 description: A process-spawning hook that evaluates true again in each child multiplies processes each generation and exhausts a no-swap host in seconds rather than failing an assertion
 type: reference
 schema: regularity/v1
@@ -8,6 +9,7 @@ induced_from: [fanout-trial-under-cap]
 rule_derived: "lifted from fanout-trial-under-cap (the 2026-10-07 xdist auto-enable incident); no experience leaf backs it"
 introduced_by: grounding-norm
 created: 2026-10-30
+last_modified: 2026-12-24
 last_verified: 2026-10-30
 ---
 

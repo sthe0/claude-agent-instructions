@@ -1,16 +1,26 @@
 ---
 name: 2026-06-24-gate-exemption-is-category-error-for-result-images
-description: Difficulty — a path is blanket-exempted from a process-gate because it 'isn't task output', but the artifact is in fact the result-image of a process the same gate governs (a plan is the output of planning). The unconditional exemption is then a category error: it lets the artifact be mutated in states where mutating it is exactly the thing the gate exists to catch. Fix: gate it with a phase/node-aware rule (writable only in the producing phase, frozen after), and resist weakening the gate to preserve an existing escape hatch — route the escape through the difficulty-overcoming path instead.
+guidance: "Before exempting a path from a gate, check what process produces the file. A plan is an output of planning and has its own write rules."
+review_sources: [scripts/hook-state-gate.py]
+# The description records the original incident. Use guidance for current action.
+description: "Difficulty — a path is blanket-exempted from a process-gate because it 'isn't task output', but the artifact is in fact the result-image of a process the same gate governs (a plan is the output of planning). The unconditional exemption is then a category error: it lets the artifact be mutated in states where mutating it is exactly the thing the gate exists to catch. Fix: gate it with a phase/node-aware rule (writable only in the producing phase, frozen after), and resist weakening the gate to preserve an existing escape hatch — route the escape through the difficulty-overcoming path instead."
 type: reference
 schema: difficulty/v1
 resolution_confirmed_by_user: "Решена (Recommended)"
 refs: [2026-06-24-prose-to-code-migration-consumer-and-superset, 2026-05-26-agent-system-plan-vs-reality-drift]
 created: 2026-06-24
-last_verified: 2026-06-24
+last_modified: 2026-12-24
+last_verified: 2026-12-24
 generalized_into: [a-step-that-ran-is-not-thereby-a-step-that-worked]
 ---
 
 # A process-gate exemption is suspect when the exempted artifact is itself a gated result-image
+
+## Current guidance
+
+Plan writes have their own node checks. Evaluate whether the file is the output of the process under review before generalizing any path exception.
+
+The dated cases below record earlier behavior and recovery attempts.
 
 ## Difficulty
 When codifying the rule 'all state-changing tasks flow through the coordination spine', a developer blanket-exempted ~/.claude/plans/ ('plans are authored before EXECUTING, gating them would break the planner'). But a plan IS the result-image of planning — the spine's own output. Exempting it unconditionally means a plan can be silently rewritten mid-execution, which is precisely a plan-vs-reality divergence the engine should treat as a difficulty. A second trap: the strict rule 'deny plan-writes outside the planning phase' appears to conflict with existing escape hatches (replan_refine: EXECUTING->BLOCKED->EXECUTING; CLAUDE.md in-thread plan refinements). The tempting fix is to weaken the gate (allow plan writes in the active stage too).

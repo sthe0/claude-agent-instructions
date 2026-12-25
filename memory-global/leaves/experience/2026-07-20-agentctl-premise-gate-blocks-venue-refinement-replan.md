@@ -1,17 +1,27 @@
 ---
 name: 2026-07-20-agentctl-premise-gate-blocks-venue-refinement-replan
-description: The premise-blocks-replan gate (digest includes verify_command) makes a venue-fixing refinement replan un-passable because question-enumerate binds enumerated_at to state.plan_path, not the corrected plan (chicken-and-egg); recipe: nudge gate-exempt state.plan_path to the corrected plan, re-enumerate, fold preserved invariants into a stage field for replan_coverage, re-review, then refinement replan carries the worktree verify_command into live state.
+guidance: "Premise gate blocking replan after a verify_command change? Standalone question-enumerate is retired. Check review candidates and their disposition."
+review_sources: [scripts/agentctl/cli_questions.py, scripts/agentctl/cli_review.py, scripts/agentctl/cli_replan.py]
+# The description records the original incident. Use guidance for current action.
+description: "The premise-blocks-replan gate (digest includes verify_command) makes a venue-fixing refinement replan un-passable because question-enumerate binds enumerated_at to state.plan_path, not the corrected plan (chicken-and-egg); recipe: nudge gate-exempt state.plan_path to the corrected plan, re-enumerate, fold preserved invariants into a stage field for replan_coverage, re-review, then refinement replan carries the worktree verify_command into live state."
 type: reference
 schema: difficulty/v1
 generality: 0
 resolution_confirmed_by_user: "user (Fedor Solovyev)"
 refs: [2026-06-29-agentctl-verify-venue-worktree-needs-substantive-replan, 2026-07-09-gate-must-execute-what-it-attests, 2026-07-03-engine-replan-artifact-discipline]
 created: 2026-07-20
-last_verified: 2026-10-01
+last_modified: 2026-12-24
+last_verified: 2026-12-24
 generalized_into: [a-fix-at-the-failing-site-leaves-siblings-of-the-same-form]
 ---
 
-# Premise gate blocks a verify_command-venue refinement replan — nudge plan_path + re-enumerate
+# Premise review
+
+## Current guidance
+
+Use the supported plan revision path. Reviews record questions via `agentctl plan-review --customer-question`. Inspect each resulting candidate and use `agentctl question-candidate-dispose` with an evidenced decision. The standalone enumeration commands now exit 2. Do not edit the live plan path or state to replay the old workaround.
+
+The dated cases below record earlier behavior and recovery attempts.
 
 ## Difficulty
 After a stage FAILED on the documented venue-mismatch (engine ran the stage verify_command in the serving checkout, which lacks the isolated-worktree commit), the standard remedy — a REFINEMENT replan re-pointing the verify_command/final_check cd to the worktree — was UN-PASSABLE through the normal engine path. The premise plugin (premise-blocks-replan, added 2026-07-09) recomputes _plan_content_digest over stage fields INCLUDING verify_command and requires enumerated_at == content_digest; but question-enumerate binds enumerated_at to state.plan_path, which still points at the OLD plan, so you cannot bind it to the corrected plan before the replan commits (chicken-and-egg) and premise staleness blocks the replan permanently. Compounding it: the no_change/refinement replan branches RE-MATERIALIZE verify_command from the plan FILE via _apply_refined_stage_fields, so a hand-patched state.json verify_command is clobbered by a replan reading a stale file.
@@ -65,6 +75,8 @@ Passable recipe: (1) nudge the gate-exempt state.plan_path to the corrected plan
 - Where it arose: Core agentctl engine, session 7dd14604; defects filed as GitHub issue #276
 - Working plan: A one-line refinement of stage 7 (empty material_refs filled for a pure push stage) re-armed whole-plan question enumeration: 134 candidates, all dismissed by a script (question-candidate-dispose --as dismissed). The stage-scoped review had to be re-recorded after the edit. The plan-review round-release wrapper masked the real blocker (stale plan path); calling gates._plan_review_blockers_coverage directly exposed it. The acceptance judge's repeated 'revise' reasons were visible only as acceptance_judge_verdict events in state history, not in record-result output.
 ## Common core & variations
+
+> Historical analysis. Use the current guidance above for new work.
 **Common:** Same recipe as the 2026-07-20 head context: a refinement replan that touches a stage verify_command re-stales BOTH the premise digest (re-run question-enumerate) AND the plan-review (fresh thinker review bound to the NEW sha256). replan_coverage then requires every critique.invariants_to_preserve item to substring-land (casefold+collapsed-ws) in a stage conditions/invariants field. After replan: next-stage -> EXECUTING -> record-result, engine re-runs the check itself (exit 0). The 2026-07-23 spawn-cwd/pytest occurrence confirms the recipe holds verbatim even when the replan TARGET is a genuinely separate plan file (v2->v3 full file swap), not an in-place venue edit — re-point the gate-exempt state.plan_path to the target file via the store API, re-enumerate to stamp the new digest, and rely on plan_snapshot_path protecting the coverage baseline.
 
 **Variations:** Nuances across occurrences. (1) COVERAGE gate has a SECOND clause: when critique.differences_to_remove is non-empty, replan_coverage_blockers ALSO requires the (means,method) multiset across stages to DIFFER from the approved snapshot — folding invariants into the invariants field is not enough; add a 'verification-means refinement' sentence to a stage method naming the change. Recipe step (3) should read: fold preserved invariants into conditions/invariants AND record the changed means in a stage means/method. (2) The mandatory plan-review SPAWN could not Read the plan at ~/.claude-agent/plans/<slug>.toml (PERMISSION-REQUEST) because spawn-specialist.py anchors the child's filesystem isolation on the LAUNCH cwd; remedy = launch spawn-specialist.py from a PARENT cwd that contains BOTH ~/.claude-agent/plans/ AND the repo — a simpler alternative to the venue leaf's --add-dir ~/.claude-agent/plans fix. (3) No state.json surgery needed when enumerate raises 0 candidates — the whole cycle goes through the normal CLI verbs (confirming the e987fe3 fix + clean-refinement path); delivered 6 canon writers stamping via edit_ledger.stamp, landed 127a26c. (4) Bootstrap wrinkle (spawn-cwd/pytest occurrence): a self-modifying fix granting a spawned developer a Bash allow (pytest) cannot have its own spawn:developer stages self-verify by running that command until the fix is live — resolved by the coordinator running the measurable verify itself (it holds the rights) while the FINAL stage proves runtime behaviour via a fresh live spawn launched through the now-fixed spawn-specialist.py, with a second pre-existing-allow probe (python3 -m json.tool) discriminating --settings MERGE (both run) from REPLACE (control blocks).
@@ -73,4 +85,6 @@ Passable recipe: (1) nudge the gate-exempt state.plan_path to the corrected plan
 Modest — most effort in diagnosing the premise digest binding across plugins_premise.py + cli.py cmd_replan + gates.py replan_coverage_blockers.
 
 ## Self-critique of the agent system
+
+> Recorded at the time of the incident. Check the current implementation before proposing a change.
 I first planned a full manual state.json patch (5+ fields: verify_command, final_check, status, difficulty, node) per the venue leaf's remedy (b). The cleaner engine-native path is a SINGLE gate-exempt plan_path nudge that lets the engine's own refinement replan do the field-reload + node transition with authoritative bookkeeping — fewer hand-edited fields, less drift risk. Meta: reach for the minimal state nudge that unblocks the engine's own transition, not a hand-replica of it.

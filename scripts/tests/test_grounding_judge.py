@@ -352,6 +352,7 @@ def test_given_checked_by_citer_passes():
 
 def test_given_currency_by_rule_not_model():
     gj = _gj()
+    assert gj.given_currency(dict(GIVEN, last_verified="unverified"), today=TODAY) is False
     assert gj.given_currency({"ref": "regularity:reg-a", "statement": "s"}, today=TODAY) is True
     assert gj.given_currency(dict(GIVEN, last_verified="2026-05-02"), today=TODAY) is True
     assert gj.given_currency(dict(GIVEN, last_verified="2026-04-01"), today=TODAY) is False

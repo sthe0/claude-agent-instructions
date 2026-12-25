@@ -1,11 +1,13 @@
 ---
 name: a-value-emitted-to-an-external-channel-persists-beyond-recall
+guidance: "Logs, arguments and published records can retain copies after a correction. Check sensitive data before emission."
 description: A value written to an external channel — a process argument list, a public commit history, a published ticket — is copied, logged or indexed beyond the writer's reach as it lands; later removal at the sink does not recall the copies.
 type: reference
 schema: regularity/v1
 generality: 2
 induced_from: [2026-07-08-secret-on-argv-curl-config-stdin, 2026-07-28-agent-emitted-value-leaks-org-key-into-public-history]
 created: 2026-10-27
+last_modified: 2026-12-24
 last_verified: 2026-10-27
 ---
 # A value written to an external channel

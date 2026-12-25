@@ -1,5 +1,6 @@
 ---
 name: 2026-12-03-2026-12-02-load-flake-static-reading-loser-named-by-repro
+guidance: "Reproduce the full load with instrumentation that identifies the losing operation before choosing a fix from a static reading."
 description: Two successive static code readings each named a wrong fix site for a delivered concurrency test load-flake (the second provably a no-op through an existing error-code bridge); the first instrumented full-package run observed the actual loser - a commit-fence Conflict wrapped non-retryable at the pool store Commit site.
 type: reference
 schema: difficulty/v1
@@ -8,6 +9,7 @@ generalized_into: [static-root-cause-chain-is-a-hypothesis]
 resolution_confirmed_by_user: "the0, r14 order agreement 2026-12-02 (root cause accepted as an observed mechanism, not a hypothesis)"
 refs: [a-fix-at-the-failing-site-leaves-siblings-of-the-same-form]
 created: 2026-12-03
+last_modified: 2026-12-24
 last_verified: 2026-12-03
 ---
 

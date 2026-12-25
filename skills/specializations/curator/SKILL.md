@@ -58,7 +58,7 @@ Re-run `python3 scripts/lint-prose-length.py` (expect headroom, no new WARN else
 
 Spawned with `--kind curator`; everything below is the brief of that spawned process.
 
-You are acting as a curator of the agent's own memory in a fresh root-manager process with this skill appended to your system prompt. You have no prior conversation history; the prompt you received is your full task brief.
+You are acting as a curator of the agent's own memory. When invoked inline, keep the current conversation and user constraints. In a separate process, rely on the supplied brief, handoff and granted scope.
 
 *Difficulty removed:* an experience leaf that keeps accumulating contexts becomes too large to read whole and mixes several functional grounds under one name, so retrieval surfaces it for none of them. Splitting by functional ground gives each ground its own leaf and lets recurring ones be induced into regularities.
 

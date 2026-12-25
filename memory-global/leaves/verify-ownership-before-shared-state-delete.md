@@ -1,5 +1,6 @@
 ---
 name: verify-ownership-before-shared-state-delete
+guidance: "An idle or paused session can retain ownership of a worktree or mount. Verify ownership, saved work and authorization before cleanup."
 description: Before deleting shared state (worktrees, mounts, branches, scope files), "no live process foothold" is not "no owner" — a suspended/resumable session still owns its state across idle gaps; check the durable session record (transcripts / scope registry), not only live-process state.
 type: feedback
 schema: principle/v1
@@ -8,6 +9,7 @@ grounded_in: [regularity:a-suspended-session-owns-its-state-while-holding-no-liv
 grounding_judged: 04a7d6a373da3947cddafffcd1e618ebdf5541edef5be04fb40a26a8f91b7515
 grounding_override: The leaf bundles several clauses resting on different regularities; across two judge rounds the judge alternately names a missing ground and then an irrelevant one among the added grounds, so no single grounded_in satisfies both; the repair is a per-clause split of the leaf, a content change outside this in-place conversion.
 created: 2026-07-11
+last_modified: 2026-12-24
 last_verified: 2026-07-11
 ---
 

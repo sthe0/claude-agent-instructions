@@ -1,5 +1,6 @@
 ---
 name: having-an-in-repo-caller-varies-independently-of-usefulness-to-other-developers
+guidance: "A file can be useful without an in-repository caller. Assess the intended audience and evidence of use before removing it."
 description: Whether a task-produced file has an in-repo caller does not predict whether other developers find it useful; callerless files can be valuable and called ones noise
 type: reference
 schema: regularity/v1
@@ -8,6 +9,7 @@ induced_from: [committed-files-earn-their-place]
 rule_derived: "lifted from committed-files-earn-their-place (Difficulty section); no experience leaf backs it"
 introduced_by: grounding-norm
 created: 2026-10-30
+last_modified: 2026-12-24
 last_verified: 2026-10-30
 ---
 

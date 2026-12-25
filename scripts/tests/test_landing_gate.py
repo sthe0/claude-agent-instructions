@@ -235,6 +235,27 @@ def test_path_in_tree_in_one_tree_and_not_the_other(repo):
     assert shared.path_in_tree(repo, before, "tools/run.sh") is False
 
 
+def test_a_path_is_read_from_the_repository_root_when_git_starts_in_a_subdirectory(repo):
+    before = git(repo, "rev-parse", "HEAD")
+    after = commit(repo, {"tools/run.sh": "#!/bin/sh\n"}, "add")
+    inside = repo / "tools"
+    assert shared.path_in_tree(inside, after, "tools/run.sh") is True
+    assert shared.path_in_tree(inside, before, "tools/run.sh") is False
+
+
+def test_repo_root_is_the_root_from_any_directory_inside_and_a_usage_error_outside(tmp_path, monkeypatch):
+    repo = make_repo(tmp_path / "repo")
+    (repo / "tools").mkdir()
+    assert shared.repo_root(repo) == str(repo.resolve())
+    assert shared.repo_root(repo / "tools") == str(repo.resolve())
+    outside = tmp_path / "outside"
+    outside.mkdir()
+    monkeypatch.setenv("GIT_CEILING_DIRECTORIES", str(tmp_path))
+    with pytest.raises(shared.GateError) as err:
+        shared.repo_root(outside)
+    assert not err.value.refused and "-C" in str(err.value)
+
+
 def test_is_ancestor_follows_history(repo):
     first = git(repo, "rev-parse", "HEAD")
     second = commit(repo, {"b.txt": "b\n"}, "second")

@@ -1,5 +1,6 @@
 ---
 name: ask-user-question-split-turn
+guidance: "For gated plan approval, present the agreed version through the supported channel and verify its delivery evidence before asking for approval."
 description: The plan-presentation delivery gate — the essence rendering must land as a completed turn's final message bound to plan_sha256 before cmd_approve, scoped by a fail-open classifier to the ask it identifies as the approval ask; hook-plan-delivery-gate.py enforcement, its two-prover split, its second (replan_diff) receipt kind and DIAGNOSING carve-out, and its residuals. (The former universal AskUserQuestion turn-split is retired — the client render bug it worked around is fixed on 2.1.216.)
 schema: regularity/v1
 converted_from: leaf/v1
@@ -7,6 +8,7 @@ given: code
 given_source: scripts/hook-plan-delivery-gate.py
 type: feedback
 created: 2026-07-14
+last_modified: 2026-12-24
 last_verified: 2026-08-27
 ---
 

@@ -1,11 +1,13 @@
 ---
 name: a-generated-artifact-is-overwritten-by-its-writer
+guidance: "The next generator or installer run can overwrite a manual correction or preserve an obsolete key during an additive merge."
 description: A config file, settings value or emitted field that a generator, installer or emitter writes is rewritten by that writer on its next run, so a hand edit of the artifact is undone or, with an additive writer, kept alongside the drift it was meant to remove.
 type: reference
 schema: regularity/v1
 generality: 2
 induced_from: [2026-07-31-generated-config-fix-the-generator-not-the-artifact, 2026-07-01-additive-settings-merge-cannot-prune-install-time-invariant, 2026-07-28-agent-emitted-value-leaks-org-key-into-public-history]
 created: 2026-10-27
+last_modified: 2026-12-24
 last_verified: 2026-10-27
 ---
 # A config file, settings value or emitted field that a generator, installer or emitter writes is rewritten by that writer on its next run, so a hand edit of the artifact is undone or, with an additive writer, kept alongside the drift it was meant to remove

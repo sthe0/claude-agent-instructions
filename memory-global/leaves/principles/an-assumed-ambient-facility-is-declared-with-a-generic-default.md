@@ -1,13 +1,15 @@
 ---
 name: an-assumed-ambient-facility-is-declared-with-a-generic-default
+guidance: "Identify which host facilities a tool assumes. Test the supported configuration and the behavior when the facility is absent."
 description: A tool that works on its author's host because of an ambient facility (a kernel filesystem, an internal service, a detected backend, a shared config file) breaks silently elsewhere; the facility must be a declared, opt-in dependency with a generic default.
 type: reference
 schema: principle/v1
 generality: 2
 grounded_in: [regularity:a-tool-relies-on-facilities-its-authors-host-supplies-unasked]
 grounding_judged: d85be6ae83635dbbb5abf36c3b9c68a9933026f0bf458b54f8d8e247c079cff1
-grounding_override: Stamp: the leaf is not edited in this conversion and its grounded_in is fixed as the leaf states it; the judge finds the listed grounds support the central rule but not every clause, which a later curator split of the leaf can address.
+grounding_override: "Stamp: the leaf is not edited in this conversion and its grounded_in is fixed as the leaf states it; the judge finds the listed grounds support the central rule but not every clause, which a later curator split of the leaf can address."
 created: 2026-10-21
+last_modified: 2026-12-24
 last_verified: 2026-10-21
 ---
 
