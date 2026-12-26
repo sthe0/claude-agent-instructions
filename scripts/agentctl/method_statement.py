@@ -112,11 +112,23 @@ WHOLE_RULE_TEXT = (
     "with its reason are not places."
 )
 
+_NOT_DIRECTIONS = (
+    "Not such directions: given material and sources, what already exists, prohibitions, named "
+    "constraints, the environment the work runs in, acceptance checks, that a finding must be obtained, "
+    "even in a stage of its own, because a decision rests on it, what makes a record in the result "
+    "trustworthy as evidence (its source, and that it was fixed before it was read), a whole test or "
+    "record moved or copied unchanged to another named place, and naming what will exist or run after "
+    "the work, even in a named file. These stay directions even when they are put as a result, unless "
+    "the text, or a condition given beside it, sets them as a named binding condition: dividing, merging "
+    "or rebuilding existing code, moving parts of it between files, prescribing how the work is cut into "
+    "stages, slices or commits, and the steps by which a finding is obtained."
+)
 STAGE_SIDE_READING = (
     "Directions to the executor (stage review): the title, place and result of a stage may name the "
-    "part the work concerns and what will exist or run after it. A direction which places of existing "
-    "code to change, how to split or rebuild them, or which steps to take stops the stage even when "
-    "its result is named, whatever the rule above says of the statement by itself."
+    "part the work concerns. A direction which places of existing code to change, how to split or "
+    "rebuild them, or which steps to take stops the stage even when its result is named, whatever the "
+    "rule above says of the statement by itself. " + _NOT_DIRECTIONS + " A method or how-built statement "
+    "that is no such direction may be noted, but does not stop a stage whose result is named."
 )
 
 TYPE_ENTRY_READING = (
@@ -181,11 +193,9 @@ _STAGE_SIDE_BLOCK = (
     'answer, separate from the verdict, as one more field of the JSON object: "customer_side": {{"free": '
     'true | false, "quotes": ["<a passage copied verbatim from one of those fields>"]}}. `free` is false '
     "when a requirement in any of those fields directs the executor which places of existing code to "
-    "change, how to split or rebuild them, or which steps to take; quote every such passage. Not such "
-    "directions: given material and sources, what already exists, prohibitions, named constraints, "
-    "acceptance checks, and naming what will exist or run after the work, even in a named file; such a "
-    "build statement is still a remark of the first answer. A text that names its result may still not "
-    "be free, and the other way round.\n\n"
+    "change, how to split or rebuild them, or which steps to take; quote every such passage. "
+    + _NOT_DIRECTIONS + " What is no direction may still be a remark of the first answer. A text that names "
+    "its result may still not be free, and the other way round.\n\n"
 )
 SIDE_NOT_FREE = "side_not_free"
 

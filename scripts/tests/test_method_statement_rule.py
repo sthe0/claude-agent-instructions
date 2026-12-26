@@ -715,6 +715,7 @@ def test_plan_review_prompt_carries_rule(tmp_path):
     assert M.RULE_TEXT in stage and M.TYPE_ENTRY_READING not in stage
     assert M.STAGE_SIDE_READING in stage and M.STAGE_SIDE_READING not in old_base
     assert M.RULE_TEXT not in old_base
+    assert M._NOT_DIRECTIONS in stage and M._NOT_DIRECTIONS in M._SIDES[M.STAGE_DESCRIPTION].block
 
     judge = WholeJudge(M.NO_RESULT)
     concerns = _topo().field_place_concerns(str(path), "unit:1", runner=judge)
