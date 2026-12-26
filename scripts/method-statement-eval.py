@@ -694,29 +694,35 @@ def whole_run(args, runner) -> dict:
                       carried_results_sha256=sha256_file(Path(args.carry_results)))
     added = [i for i, row in candidates.items() if carried_rows.get(i) != row]
     runner = runner if runner is not None else method_statement.default_runner()
-    total_first_asks = len(added) * args.runs
-    if total_first_asks > args.max_calls:
-        raise Unmet(f"{len(added)} items x {args.runs} runs = {total_first_asks} calls, "
+    sides = {i: method_statement.side_of(place, candidates[i]["fields"]) for i in added}
+    most = {i: method_statement.most_calls(place, sides[i]) for i in added}
+    without_repeats = sum(most.values()) * args.runs
+    if without_repeats > args.max_calls:
+        raise Unmet(f"{len(added)} items x {args.runs} runs = up to {without_repeats} calls, "
                     f"over --max-calls {args.max_calls}")
     calls = 0
+
+    def counted(*call, **options):
+        nonlocal calls
+        calls += 1
+        return runner(*call, **options)
+
     readings = []
     for i, row in candidates.items():
         if i not in added:
             readings.append(carried_readings[i])
             continue
         text = _whole_text(args.kind, row)
-        side = method_statement.side_of(place, row["fields"])
         reading = {"id": row["id"], "kind": row.get("kind", WHOLE_REAL_LABEL), **{k: [] for k in _TRIAL_KEYS}}
         for _ in range(args.runs):
             reply = None
-            if calls < args.max_calls:
+            for _attempt in range(2):  # an unread trial is asked once more
+                if calls + most[i] > args.max_calls:
+                    break
                 reply = method_statement.judge_text(text, place, conditions=row.get("conditions", ""),
-                                                    side=side, runner=runner, cache=None)
-                calls += 1
-                if reply["verdict"] == method_statement.COULD_NOT_READ and calls < args.max_calls:
-                    reply = method_statement.judge_text(text, place, conditions=row.get("conditions", ""),
-                                                        side=side, runner=runner, cache=None)
-                    calls += 1
+                                                    side=sides[i], runner=counted, cache=None)
+                if reply["verdict"] != method_statement.COULD_NOT_READ:
+                    break
             for key, value in _trial(reply).items():
                 reading[key].append(value)
         readings.append(reading)

@@ -24,6 +24,8 @@ from dataclasses import replace
 from pathlib import Path
 from types import SimpleNamespace
 
+import pytest
+
 from agentctl import grounding_judge as GJ
 from agentctl import method_statement as M
 from agentctl import render
@@ -120,9 +122,10 @@ def test_binding_conditions_never_in_judged_text(monkeypatch, tmp_path):
     monkeypatch.setattr(M, "cache_dir", lambda: tmp_path / "cache")
     judge = WholeJudge()
     render.stage_description_site_findings(doc, 1, runner=judge)
-    [(_, text)] = judge.calls
-    assert condition["text"] not in text
-    assert condition["text"] in judge.prompts[0], "the judge is given the conditions beside the text"
+    assert len(judge.calls) == 2, "the verdict and the second answer are asked apart"
+    for (_, text), prompt in zip(judge.calls, judge.prompts):
+        assert condition["text"] not in text
+        assert condition["text"] in prompt, "the judge is given the conditions beside the text"
 
 
 def test_customer_side_text_holds_acceptance_checks():
@@ -602,9 +605,11 @@ def test_brief_and_description_get_their_own_second_answer(tmp_path, monkeypatch
     assert render.stage_description_site_defects(_directed_doc(), 1, runner=judge) == []
     _order_findings(_order(), judge)
 
-    brief, description, order = judge.prompts
-    assert [place for place, _ in judge.calls] == [M.BRIEF, M.STAGE_DESCRIPTION, M.CUSTOMER_SIDE]
-    assert all(prompt.count(SIDE_ASKED) == 1 for prompt in judge.prompts)
+    brief_alone, brief, description_alone, description, order = judge.prompts
+    assert [place for place, _ in judge.calls] == [M.BRIEF] * 2 + [M.STAGE_DESCRIPTION] * 2 + [M.CUSTOMER_SIDE]
+    assert [prompt.count(SIDE_ASKED) for prompt in judge.prompts] == [0, 1, 0, 1, 1]
+    for alone in (brief_alone, description_alone):
+        assert "directs the executor" not in alone and "customer_side" not in alone
     assert "The fields `stage 1 title`, `stage 1 place`, `stage 1 result` of the text" in description
     for asked in (brief, description):
         assert "directs the executor" in asked and "the customer's side of an order" not in asked
@@ -614,6 +619,59 @@ def test_brief_and_description_get_their_own_second_answer(tmp_path, monkeypatch
     for findings, _, place in STAGE_SITES:
         [finding] = findings(_directed_doc(), 1, runner=WholeJudge(side=None))
         assert (finding.verdict, finding.place) == (M.COULD_NOT_READ, place)
+
+
+class _ApartJudge:
+    """Answers the request without the second question as `alone`, the one with it as `beside`."""
+
+    def __init__(self, alone: WholeJudge, beside: WholeJudge):
+        self.alone, self.beside = alone, beside
+
+    def __call__(self, argv, timeout=None, stdin=None):
+        return (self.beside if SIDE_ASKED in stdin else self.alone)(argv, timeout=timeout, stdin=stdin)
+
+
+APART_PLACES = pytest.mark.parametrize("place", [M.BRIEF, M.STAGE_DESCRIPTION])
+APART_TEXT = f"brief: The command tags a release. For that, {DIRECTION}."
+
+
+def _apart(place, judge, cache=None):
+    side = M.side_of(place, {"brief": APART_TEXT})
+    return M.judge_text(APART_TEXT, place, side=side, runner=judge, cache=cache)
+
+
+@APART_PLACES
+def test_verdict_and_remarks_come_from_the_request_without_the_second_question(place):
+    remark = {"quote": "The command tags a release", "verdict": M.METHOD, "reason": "beside"}
+    judge = _ApartJudge(WholeJudge(), WholeJudge(M.NO_RESULT, remarks=[remark], side=(False, [DIRECTION])))
+
+    reply = _apart(place, judge)
+
+    assert (reply["verdict"], reply["remarks"]) == (M.RESULT_NAMED, [])
+    assert reply["side"]["stops"] is True
+    assert (len(judge.alone.calls), len(judge.beside.calls)) == (1, 1)
+
+
+@APART_PLACES
+@pytest.mark.parametrize("alone", [WholeJudge(M.NO_RESULT), WholeJudge(fail=True)], ids=["no-result", "unread"])
+def test_second_question_is_asked_only_of_a_named_result(place, alone):
+    judge = _ApartJudge(alone, WholeJudge(side=(False, [DIRECTION])))
+
+    reply = _apart(place, judge)
+
+    assert reply["verdict"] in (M.NO_RESULT, M.COULD_NOT_READ) and reply["side"] is None
+    assert judge.beside.calls == []
+
+
+@APART_PLACES
+def test_unread_second_answer_leaves_the_text_unread(place, tmp_path):
+    """The first reading is stored all the same: the next attempt asks the second question alone."""
+    unread = _apart(place, _ApartJudge(WholeJudge(), WholeJudge(fail=True)), cache=tmp_path)
+    again = _ApartJudge(WholeJudge(), WholeJudge())
+
+    assert unread["verdict"] == M.COULD_NOT_READ
+    assert _apart(place, again, cache=tmp_path)["verdict"] == M.RESULT_NAMED
+    assert (len(again.alone.calls), len(again.beside.calls)) == (0, 1)
 
 
 def test_direction_to_the_executor_stops_a_brief_and_a_description(tmp_path, monkeypatch):

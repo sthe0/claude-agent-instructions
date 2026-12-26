@@ -172,12 +172,14 @@ _WHOLE_PROMPT = (
 class _Side:
     """The fields of a text the whole-text judge gives a second answer about, and how a stop on that
     answer reads. `forms` are the alternative sets of field names; the first with a filled field is
-    the one asked about."""
+    the one asked about. `apart`: the verdict is read by a request that does not hold this question,
+    since a question asked beside the verdict can move it."""
     block: str
     forms: tuple
     stopped: str
     advice: str
     elsewhere: str
+    apart: bool = False
 
 
 _SIDE_BLOCK = (
@@ -214,7 +216,8 @@ _STAGE_SIDE = _Side(
             "steps to take",
     advice="name the result and leave the way to it to the executor's sub-plan, or set a real constraint "
            "as a named binding condition",
-    elsewhere="quoted as a direction to the executor, found outside the fields that state the requirement")
+    elsewhere="quoted as a direction to the executor, found outside the fields that state the requirement",
+    apart=True)
 _SIDES = {CUSTOMER_SIDE: _ORDER_SIDE, BRIEF: _STAGE_SIDE, STAGE_DESCRIPTION: _STAGE_SIDE}
 
 
@@ -419,16 +422,38 @@ def _verified_remarks(remarks: list, text: str) -> list:
 def judge_text(text: str, place: str, *, conditions: str = "", site: str = "", side=None, runner=None,
                cache=None) -> dict:
     """The verdict on a whole text, read all at once rather than statement by statement:
-    `{"verdict", "reason", "remarks"}`. `verdict` is `result_named` unless the text, taken as a whole,
-    never names its result (`no_result`) or the judge could not read it (`could_not_read`, a defect
-    wherever a statement is judged and never cached). `remarks` holds every method/how-built statement
-    found inside a text that still names its result: a report beside the verdict, not a second stop.
-    `conditions` is read beside the text as context and never judged as part of it, the same as `site`.
-    A remark whose quote is not actually in the text is dropped. Read on a tier stronger than the
+    `{"verdict", "reason", "remarks", "unverified", "side"}`. `verdict` is `result_named` unless the
+    text, taken as a whole, never names its result (`no_result`) or the judge could not read it
+    (`could_not_read`, a defect wherever a statement is judged and never cached). `remarks` holds every
+    method/how-built statement found inside a text that still names its result: a report beside the
+    verdict, not a second stop. `conditions` is read beside the text as context and never judged as part
+    of it, the same as `site`. A remark whose quote is not actually in the text is dropped, and
+    `unverified` counts those of the reading the verdict comes from. Read on a tier stronger than the
     per-statement judge (`judge`), and cached by the digest of every input the verdict rests on.
     `side` (`side_of`) names the fields a second answer is asked about: only then is it asked, and
     `side` in the result is its `_side_reading` (None where it was not asked); a reply without the
-    answer it was asked for is `could_not_read`."""
+    answer it was asked for is `could_not_read`. Where that answer is asked `apart`, a first request
+    reads the text without its question, and only a text whose result that request finds named is put
+    to a second one, of which nothing but the second answer is kept."""
+    def read(side):
+        return _read_text(text, place, conditions=conditions, site=site, side=side, runner=runner, cache=cache)
+
+    if most_calls(place, side) == 1:
+        return read(side)
+    first = read(None)
+    if first["verdict"] != RESULT_NAMED:
+        return first
+    second = read(side)
+    return second if second["verdict"] == COULD_NOT_READ else {**first, "side": second["side"]}
+
+
+def most_calls(place: str, side) -> int:
+    """The most model calls one `judge_text` with this `side` can make."""
+    return 2 if side and _SIDES[place].apart else 1
+
+
+def _read_text(text: str, place: str, *, conditions: str, site: str, side, runner, cache) -> dict:
+    """One request of `judge_text`, or its stored reading."""
     site = site[:SITE_MAX_CHARS] if (site or "").strip() else ""
     inputs = _whole_inputs_text(text, place, conditions, site, side)
     digest = hashlib.sha256(inputs.encode("utf-8")).hexdigest()

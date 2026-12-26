@@ -31,7 +31,7 @@ from test_order_phase import (  # noqa: F401  (home and ostore are fixtures)
 )
 from test_dispatch_host import _capture_runner, _to_executing
 from test_order_two_sides import BESIDE, _agree_two_sided, _replacing, _sides
-from test_whole_text_judge import WholeJudge
+from test_whole_text_judge import SIDE_ASKED, WholeJudge
 
 SCRIPTS = Path(__file__).resolve().parents[1]
 FIXTURES = Path(__file__).resolve().parent / "fixtures" / "method_statement"
@@ -616,7 +616,8 @@ def test_dispatch_does_not_reuse_a_plan_reviews_statement_reading(store, venued_
     directive, spawned = _dispatch_on_new_form_plan(
         store, venued_fixtures_dir, tmp_path, judge, before=read_at_plan_review)
 
-    assert directive.ok and len(spawned) == 1 and len(judge.calls) == 1
+    assert directive.ok and len(spawned) == 1
+    assert [SIDE_ASKED in prompt for prompt in judge.prompts] == [False, True]
 
 
 def test_dispatch_on_an_old_form_plan_makes_no_judge_call(store, venued_fixtures_dir, tmp_path):

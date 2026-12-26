@@ -888,7 +888,7 @@ def test_whole_run_stops_a_description_and_a_free_brief_on_a_direction(ev, tmp_p
     candidates = _write_lines(tmp_path / "stages.jsonl", [
         {"id": i, "task": i, "source": i, "fields": fields, "conditions": ""} for i, fields in texts.items()])
 
-    result, runner = _run(ev, tmp_path, candidates, [_named(free=False, quotes=[direction])] * 3,
+    result, runner = _run(ev, tmp_path, candidates, [_named(), _named(free=False, quotes=[direction])] * 3,
                           kind="stage-descriptions")
 
     readings = ev.whole_readings(result, "stage-descriptions", candidates)
@@ -896,7 +896,41 @@ def test_whole_run_stops_a_description_and_a_free_brief_on_a_direction(ev, tmp_p
         "D0": [["customer_side"]], "D1": [[]], "D2.brief": [["customer_side"]]}
     assert readings["D0"]["quotes"] == [[{"field": "stage 2 result", "quote": direction}]]
     assert readings["D1"]["unconfirmed"] == [True] and direction in json.dumps(readings["D1"]["remarks"])
-    assert all("directs the executor" in prompt for prompt in runner.prompts)
+    assert ["directs the executor" in prompt for prompt in runner.prompts] == [False, True] * 3
+
+
+def _free_briefs(tmp_path, count):
+    return _write_lines(tmp_path / "briefs.jsonl", [
+        {"id": f"D{i}", "task": f"D{i}", "source": f"D{i}", "fields": {"brief": f"Tag release {i}."},
+         "conditions": ""} for i in range(count)])
+
+
+def test_whole_run_counts_every_request_of_a_text_asked_twice(ev, tmp_path):
+    """A text stopped by the first request costs one call, a text put to the second one two, and an
+    unread second request is repeated with the first."""
+    result, runner = _run(ev, tmp_path, _free_briefs(tmp_path, 3), [
+        _named(verdict="no_result"), _named(), _named(), _named(), "fail", _named(), _named()],
+        kind="stage-descriptions")
+
+    assert result["calls_used"] == runner.calls == 7
+    assert result["unasked"] == 0
+    assert [reading["stops"] for reading in result["readings"]] == [[True], [False], [False]]
+
+
+def test_whole_run_max_calls_bounds_requests_and_not_texts(ev, tmp_path):
+    """The bound covers both requests of every text before the first is sent, and a text whose two
+    requests could pass it is not started."""
+    command = ["whole-run", "--kind", "stage-descriptions", "--set", _free_briefs(tmp_path, 2), "--runs", "1",
+               "--out", tmp_path / "results.json", "--commit", "abc1234", "--max-calls"]
+    refused = QueueRunner([])
+    code, text = _main(ev, [*command, "3"], runner=refused)
+    assert code != 0 and "up to 4 calls" in text and refused.calls == 0
+
+    runner = QueueRunner([_named(), "fail", _named(), _named()])
+    code, text = _main(ev, [*command, "5"], runner=runner)
+    assert code == 0, text
+    result = json.loads((tmp_path / "results.json").read_text(encoding="utf-8"))
+    assert (result["calls_used"], runner.calls, result["unasked"]) == (4, 4, 1)
 
 
 def test_stop_on_both_answers_counted_under_each(ev, tmp_path):
@@ -1153,7 +1187,8 @@ def _finds(found: int, unread: int = 0) -> list:
 
 class ScheduledJudge:
     """A stand-in for the host-model runner: each text, known by its mark, gets its own trials in their
-    order; `asked` counts the calls a text cost."""
+    order; `asked` counts the calls a text cost. A trial whose result is named lasts until the request
+    that holds the second question."""
 
     def __init__(self, trials: dict):
         self.left = {name: [call for outcome in outcomes for call in ([outcome] * (1 + (outcome == "fail")))]
@@ -1163,7 +1198,11 @@ class ScheduledJudge:
     def __call__(self, argv, timeout=None, stdin=None):
         name = re.search(r"mark of (T\d+)", stdin)[1]
         self.asked[name] += 1
-        outcome = self.left[name].pop(0)
+        if not self.left[name]:
+            pytest.fail(f"{name} was asked for more trials than it was given")
+        outcome = self.left[name][0]
+        if "customer_side" in stdin or outcome not in ("pass", "side"):
+            self.left[name].pop(0)
         if outcome == "fail":
             return SimpleNamespace(returncode=1, stdout="", stderr="unavailable", timed_out=False)
         on_side = outcome in ("side", "joint")
