@@ -11,6 +11,7 @@ import importlib.util
 import inspect
 import json
 import os
+import re
 import shutil
 import sqlite3
 import subprocess
@@ -21,7 +22,7 @@ from pathlib import Path
 import pytest
 
 from agentctl import answer_ledger, norm_handoff
-from opencode_probe import core, isolated, record, subject_only
+from opencode_probe import core, coverage, isolated, record, subject_only
 from test_opencode_probe import run_behind_fake_box
 
 SCRIPTS = Path(__file__).resolve().parents[1]
@@ -96,6 +97,16 @@ def test_check_record_requires_pass_and_current_hash(tmp_path, monkeypatch):
     assert e2e.check_record_problems(tmp_path, e2e.STEPS, require_pass=True) == []
 
 
+def copied_hash_set(tmp_path):
+    """A tree under tmp_path holding a copy of every file the e2e hash reads, and the pin."""
+    fake = tmp_path / "repo"
+    for rel in {*e2e.e2e_files(), f"scripts/opencode_probe/{core.PIN_NAME}"}:
+        target = fake / rel
+        target.parent.mkdir(parents=True, exist_ok=True)
+        shutil.copyfile(REPO / rel, target)
+    return fake
+
+
 def test_pin_current_hash_set(tmp_path):
     files = set(e2e.e2e_files())
     for phase in core.discover_phases():
@@ -104,19 +115,39 @@ def test_pin_current_hash_set(tmp_path):
     assert "scripts/opencode-probe.py" in files
     assert f"scripts/opencode_probe/{core.PIN_NAME}" not in files
     assert "scripts/opencode_probe/subject_only.py" in files
-    fake = tmp_path / "repo"
-    for rel in files | {f"scripts/opencode_probe/{core.PIN_NAME}"}:
-        target = fake / rel
-        target.parent.mkdir(parents=True, exist_ok=True)
-        shutil.copyfile(REPO / rel, target)
+    fake = copied_hash_set(tmp_path)
     before = e2e.e2e_hash(fake)
     assert before == e2e.e2e_hash(fake)
     pin = fake / "scripts" / "opencode_probe" / core.PIN_NAME
     pin.write_text(pin.read_text(encoding="utf-8") + "\n# a later last_pass write\n", encoding="utf-8")
     assert e2e.e2e_hash(fake) == before
-    only = fake / sorted(subject_only.SUBJECT_ONLY)[0]
-    only.write_bytes(only.read_bytes() + b"\n")
-    assert e2e.e2e_hash(fake) != before
+
+
+def test_each_subject_file_stales_the_phases_that_list_it_and_no_other(tmp_path):
+    fake = copied_hash_set(tmp_path)
+    probe = fake / "scripts" / "opencode_probe"
+    phases = core.discover_phases(probe)
+    before = {phase.name: core.phase_hash(phase, probe) for phase in phases}
+    e2e_before = e2e.e2e_hash(fake)
+    for rel in sorted(set(subject_only.SUBJECT_ONLY).union(*(phase.subject_files for phase in phases))):
+        path = fake / rel
+        original = path.read_bytes()
+        path.write_bytes(original + b"\n")
+        moved = {phase.name for phase in phases if core.phase_hash(phase, probe) != before[phase.name]}
+        assert moved == {phase.name for phase in phases if rel in phase.subject_files}, rel
+        assert e2e.e2e_hash(fake) != e2e_before, rel
+        path.write_bytes(original)
+
+
+@pytest.mark.parametrize("rel", sorted(subject_only.SUBJECT_ONLY))
+def test_subject_only_file_is_covered_and_names_what_checks_it(rel, monkeypatch):
+    monkeypatch.setattr(coverage, "changed_files", lambda since, until: [rel])
+    assert coverage.uncovered("a", "b") == []
+    reason = subject_only.SUBJECT_ONLY[rel]
+    modules = re.findall(r"test_\w+\.py", reason)
+    assert modules or reason in (subject_only.E2E, subject_only.NO_BRANCH), reason
+    for module in modules:
+        assert (REPO / "scripts" / "tests" / module).is_file(), module
 
 
 def test_resolution_ask_carries_the_marker_in_an_option_and_resolve_needs_no_escape(tmp_path):

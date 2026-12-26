@@ -8,8 +8,11 @@ from __future__ import annotations
 import json
 from argparse import Namespace
 
-from agentctl import cli
-from lib.runtime_models import HOST_CLAUDE, HOST_CURSOR
+import pytest
+
+from agentctl import advisor, cli, plugins
+from agentctl.store import FileStateStore
+from lib.runtime_models import HOST_CLAUDE, HOST_CURSOR, HOST_OPENCODE
 
 
 def ns(**kw):
@@ -135,4 +138,45 @@ def test_cli_classify_conflicting_host_via_main_not_argparse(capsys, tmp_path):
     assert "already bound" in payload["detail"]
     assert HOST_CLAUDE in payload["detail"]
     assert HOST_CURSOR in payload["detail"]
+
+
+def test_reset_binds_the_explicit_host_of_the_new_task(tmp_path):
+    root = ["--state-root", str(tmp_path)]
+    assert cli.main([*root, "start", "--session", "r1", "--task", "t", "--host", HOST_CLAUDE]) == 0
+    assert cli.main([*root, "reset", "--session", "r1", "--task", "another", "--host", HOST_CURSOR,
+                     "--force"]) == 0
+    assert FileStateStore(tmp_path).load("r1").runtime_host == HOST_CURSOR
+
+
+# --- the bound host's own model answers the engine's judges ---------------------
+
+@pytest.mark.parametrize("host", [HOST_CLAUDE, HOST_OPENCODE])
+def test_advisory_judges_run_on_the_bound_host(store, venued_fixtures_dir, monkeypatch, host):
+    asked = {}
+    monkeypatch.setattr(advisor, "judge",
+                        lambda kind, *a, runtime_host, **k: asked.setdefault(kind, runtime_host) and [])
+    _start(store, "j1", host=host)
+    _classify(store, "j1", host=host)
+    cli.cmd_plan(ns(session="j1"), store=store)
+    cli.cmd_submit_plan(ns(session="j1", plan=str(venued_fixtures_dir / "plan_two_stage.toml")), store=store)
+    assert asked["weight_classification"] == host
+    assert asked["plan_completeness"] == host
+
+
+@pytest.mark.parametrize("artifact_is_a_plan", [False, True])
+def test_claim_enumeration_runs_on_the_bound_host(store, venued_fixtures_dir, tmp_path, monkeypatch,
+                                                  artifact_is_a_plan):
+    asked = []
+    monkeypatch.setattr(advisor, "enumerate_claims",
+                        lambda text, runner, *, runtime_host, **k: asked.append(runtime_host) or [])
+    _start(store, "j2", host=HOST_OPENCODE)
+    state = store.load("j2")
+    plugins.activate(state, "ledger")
+    store.save(state)
+    artifact = tmp_path / "deliverable.md"
+    artifact.write_text("approach A was chosen because latency spiked", encoding="utf-8")
+    if artifact_is_a_plan:
+        artifact = venued_fixtures_dir / "plan_two_stage.toml"
+    assert cli.cmd_ledger_enumerate(ns(session="j2", artifact=str(artifact)), store=store).ok
+    assert asked and set(asked) == {HOST_OPENCODE}
 

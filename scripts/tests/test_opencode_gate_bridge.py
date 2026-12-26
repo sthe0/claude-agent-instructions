@@ -2124,12 +2124,14 @@ def test_inert_install_targets_one_config_dir(tmp_path):
 
 
 def test_adapter_subject_files_cover_routed_hooks():
+    from opencode_probe import subject_only
+
     adapter, _, _ = _adapter()
     subject = set(adapter.SUBJECT_FILES)
     routed = {r["script"] for r in _table()["row"] if r.get("opencode") != hook_parity.NO_MECHANISM}
     assert routed
     for script in routed:
-        assert f"scripts/{script}" in subject, script
+        assert f"scripts/{script}" in subject | set(subject_only.SUBJECT_ONLY), script
     for path in subject:
         assert (REPO / path).is_file(), path
     for needed in ("integrations/opencode/plugin/agent-gates.ts", "integrations/opencode/plugin/package.json",

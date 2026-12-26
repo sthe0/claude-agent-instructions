@@ -5,6 +5,7 @@ phase packages, and the fake binary (``tests/fixtures/opencode-fake/opencode``) 
 binary. Every test here passes or fails on its own; the checks of the live record are in
 ``live_opencode_probe_record.py``, outside the default run.
 """
+import ast
 import contextlib
 import hashlib
 import json
@@ -35,6 +36,7 @@ from opencode_probe.mechanisms import (e01_ts_plugin, e02_user_shell_routes, e03
                                        e13_combined_credential_deny, e14_session_id_carrier)
 from opencode_probe.mechanisms import shared_e
 
+SCRIPTS = Path(__file__).resolve().parents[1]
 FAKE = Path(__file__).resolve().parent / "fixtures" / "opencode-fake" / "opencode"
 STUB_REQUEST = {"stream": False, "tools": [{"function": {"name": "t", "parameters": {}}}]}
 
@@ -597,6 +599,86 @@ def test_subject_only_set_counts_for_coverage_not_phases(monkeypatch):
     assert coverage.uncovered("a", "b") == []
     assert core.phase_hash(phase) == before
     assert "scripts/lib/new_thing.py" not in phase.subject_files
+
+
+BOUNDARY_ENTRIES = {
+    "adapter": ("opencode-gate-bridge.py", "opencode-view.py", "lib/opencode_launch.py",
+                "lib/opencode_host_config.py"),
+    "child": ("opencode-gate-bridge.py", "lib/opencode_spawn.py"),
+}
+LOADED_BUT_NOT_LISTED = {"adapter": set(), "child": {"scripts/lib/engine_session_binding.py"}}
+COMPUTED_IMPORT_CALLS = {"import_module", "spec_from_file_location", "__import__", "run_path", "run_module"}
+
+
+def module_files(dotted, scripts):
+    """The files importing a dotted name loads: each package's __init__ on the way and the module."""
+    files, base = [], scripts
+    for part in dotted.split("."):
+        base = base / part
+        if (base / "__init__.py").is_file():
+            files.append(base / "__init__.py")
+        elif base.with_suffix(".py").is_file():
+            return [*files, base.with_suffix(".py")]
+        elif not base.is_dir():
+            break
+    return files
+
+
+def imported_names(path, scripts):
+    """(dotted names a file imports anywhere, functions included; number of computed imports in it)."""
+    package = path.relative_to(scripts).parent.parts
+    names, computed = [], 0
+    for node in ast.walk(ast.parse(path.read_text(encoding="utf-8"))):
+        if isinstance(node, ast.Import):
+            names += [alias.name for alias in node.names]
+        elif isinstance(node, ast.ImportFrom):
+            prefix = package[:len(package) - node.level + 1] if node.level else ()
+            stem = [*prefix, *([node.module] if node.module else [])]
+            names += [".".join([*stem, alias.name]) for alias in node.names]
+        elif isinstance(node, ast.Call):
+            called = node.func.attr if isinstance(node.func, ast.Attribute) else getattr(node.func, "id", "")
+            computed += called in COMPUTED_IMPORT_CALLS
+    return names, computed
+
+
+def loaded_files(entries, scripts=SCRIPTS):
+    """(repo-relative files the entries load at any depth; {file: its computed imports})."""
+    seen, computed, todo = set(), {}, [scripts / entry for entry in entries]
+    while todo:
+        path = todo.pop()
+        rel = str(path.relative_to(scripts.parent))
+        if rel in seen:
+            continue
+        seen.add(rel)
+        names, unnamed = imported_names(path, scripts)
+        if unnamed:
+            computed[rel] = unnamed
+        for name in names:
+            todo += module_files(name, scripts)
+    return seen, computed
+
+
+@pytest.mark.parametrize("name", sorted(BOUNDARY_ENTRIES))
+def test_phase_lists_every_file_the_boundary_loads(name):
+    loaded, computed = loaded_files(BOUNDARY_ENTRIES[name])
+    # core.load_case loads the phase's own case files, which the phase hash holds already.
+    assert computed == {"scripts/opencode_probe/core.py": 1}
+    outside_core = {rel for rel in loaded if not rel.startswith("scripts/opencode_probe/")}
+    assert outside_core - set(core.get_phase(name).subject_files) == LOADED_BUT_NOT_LISTED[name]
+    assert LOADED_BUT_NOT_LISTED[name] <= set(subject_only.SUBJECT_ONLY)
+
+
+def test_loaded_files_follow_nested_relative_and_computed_imports(tmp_path):
+    scripts = tmp_path / "scripts"
+    (scripts / "pkg").mkdir(parents=True)
+    for rel, text in {"entry.py": "def f():\n    from pkg import one\n", "pkg/__init__.py": "",
+                      "pkg/one.py": "from . import two\nfrom .three import x\n", "pkg/two.py": "",
+                      "pkg/three.py": "import importlib\nx = importlib.import_module('p' + 'q')\n"}.items():
+        (scripts / rel).write_text(text, encoding="utf-8")
+    loaded, computed = loaded_files(["entry.py"], scripts)
+    assert loaded == {"scripts/entry.py", "scripts/pkg/__init__.py", "scripts/pkg/one.py", "scripts/pkg/two.py",
+                      "scripts/pkg/three.py"}
+    assert computed == {"scripts/pkg/three.py": 1}
 
 
 def test_isolated_env_unsets_integration_dirs(tmp_path):

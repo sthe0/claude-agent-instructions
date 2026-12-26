@@ -1,13 +1,14 @@
-"""Subject files that belong to no phase's hash (see ``subject-coverage``): {path: reason}.
+"""Subject files a change of which stales no phase that names them here (see ``subject-coverage``): {path: reason}.
 
-Every entry is a file only the end-to-end drive (``scripts/opencode-e2e.py``) exercises, so each one is part of
-the e2e hash and of no phase's."""
+A phase's own list holds what its cases need OpenCode for: the files that build what OpenCode receives or
+read what it returns. A file here is Core behind that boundary. Its reason names what does check it: the
+end-to-end drive (``scripts/opencode-e2e.py``) or an ordinary test module; a file the word OpenCode decides
+nothing in says ``no OpenCode branch``. Every entry is part of the e2e hash."""
 E2E = "end-to-end drive"
+NO_BRANCH = "no OpenCode branch"
 
 SUBJECT_ONLY: dict[str, str] = {
     "scripts/opencode-e2e.py": E2E,
-    "scripts/lib/host_stamp.py": E2E,
-    "scripts/lib/opencode_cost.py": E2E,
     "scripts/agent-report.py": E2E,
     "scripts/lib/agent_report/__init__.py": E2E,
     "scripts/lib/agent_report/host_comparison.py": E2E,
@@ -20,4 +21,58 @@ SUBJECT_ONLY: dict[str, str] = {
     "scripts/lib/telemetry/importer.py": E2E,
     "scripts/lib/telemetry/sync.py": E2E,
     "scripts/lib/telemetry/migrations/013_session_cost.sql": E2E,
+    # In the adapter phase's list; the child phase loads it and leaves it out.
+    "scripts/lib/engine_session_binding.py":
+        "child phase only: test_opencode_cost.py::test_reader_resolves_session_from_binding_file",
+    "scripts/spawn-specialist.py": "test_spawn_opencode.py",
+    "scripts/agentctl/dispatch.py": "test_dispatch_host.py",
+    "scripts/agentctl/cli_common.py": "test_host_takeover.py",
+    "scripts/agentctl/cli_plan.py": "test_order_agreement.py",
+    "scripts/agentctl/cli_session.py": "test_cli_runtime_host.py",
+    "scripts/agentctl/state.py": "test_host_stamps.py",
+    "scripts/canon_writers.toml": "test_verify_canon_writers.py",
+    "scripts/lib/unguarded_sink_allowlist.py": "test_no_semantic_unguarded.py",
+    "scripts/verify-layout-contract.sh": "test_extracted_skills.py",
+    "docs/operations/hook-unparsable-input-inventory.toml": "test_hook_unparsable_input_contract.py",
+    "docs/operations/lexical-meaning-inventory.toml": "test_lexical_meaning_inventory.py",
+    "scripts/timer_arm_detect.py": f"{NO_BRANCH}: test_timer_arm_detect.py",
+    "scripts/verify-experience-leaf.py": f"{NO_BRANCH}: test_verify_experience_leaf.py",
+    "scripts/verify-leaf-structure.py": f"{NO_BRANCH}: test_verify_leaf_structure.py",
+    "scripts/verify-no-conflict-markers.py": f"{NO_BRANCH}: test_no_conflict_markers.py",
+    "scripts/hook-branch-backup.py": f"{NO_BRANCH}: test_hook_branch_backup.py",
+    "scripts/hook-burn-rate-guard.py": f"{NO_BRANCH}: test_burn_rate_guard.py",
+    "scripts/hook-canon-guard-wired-check.py": f"{NO_BRANCH}: test_canon_guard_wired_check.py",
+    "scripts/hook-deferring-disposition-gate.py": f"{NO_BRANCH}: test_deferring_disposition_gate.py",
+    "scripts/hook-engine-start.py": f"{NO_BRANCH}: test_hook_engine_start.py",
+    "scripts/hook-escalation-diagnosis-gate.py": f"{NO_BRANCH}: test_hook_escalation_diagnosis_gate.py",
+    "scripts/hook-guard-agent-specialist-stand-in.py":
+        f"{NO_BRANCH}: test_hook_guard_agent_specialist_stand_in.py",
+    "scripts/hook-guard-bash-source-edit.py": f"{NO_BRANCH}: test_hook_guard_bash_source_edit.py",
+    "scripts/hook-guard-canon-readonly.py": f"{NO_BRANCH}: test_hook_guard_canon_readonly.py",
+    "scripts/hook-guard-destructive-rm.py": f"{NO_BRANCH}: test_hook_guard_destructive_rm.py",
+    "scripts/hook-guard-permission-surface.py": "test_hook_guard_permission_surface.py",
+    "scripts/hook-guard-subagent-destructive-action.py": NO_BRANCH,
+    "scripts/hook-long-job-arm.py": f"{NO_BRANCH}: test_hook_long_job_arm.py",
+    "scripts/hook-memory-consistency.py": f"{NO_BRANCH}: test_memory_hooks.py",
+    "scripts/hook-memory-retrieval.py": f"{NO_BRANCH}: test_hook_memory_retrieval.py",
+    "scripts/hook-multi-mount-search-guard.py": f"{NO_BRANCH}: test_multi_mount_search_guard.py",
+    "scripts/hook-plan-delivery-gate.py": f"{NO_BRANCH}: test_plan_delivery_gate_hook.py",
+    "scripts/hook-prompt-reminders.py": f"{NO_BRANCH}: test_hook_prompt_reminders.py",
+    "scripts/hook-published-text-writer-gate.py": f"{NO_BRANCH}: test_hook_published_text_gate.py",
+    "scripts/hook-reaper.py": f"{NO_BRANCH}: test_reaper_runner.py",
+    "scripts/hook-resolution-reminder.py": f"{NO_BRANCH}: test_hook_resolution_state.py",
+    "scripts/hook-retry-detector.py": f"{NO_BRANCH}: test_hook_retry_detector.py",
+    "scripts/hook-review-mergeable-guardian.py": f"{NO_BRANCH}: test_hook_review_mergeable_guardian.py",
+    "scripts/hook-review-monitor-arm.py": f"{NO_BRANCH}: test_hook_review_monitor_arm.py",
+    "scripts/hook-run-url-surfaced-reminder.py": f"{NO_BRANCH}: test_hook_run_url_surfaced_reminder.py",
+    "scripts/hook-scope-conflict.py": f"{NO_BRANCH}: test_hook_scope_conflict.py",
+    "scripts/hook-scope-track.py": f"{NO_BRANCH}: test_hook_scope_track.py",
+    "scripts/hook-self-critique-reminder.py": NO_BRANCH,
+    "scripts/hook-session-due.py": f"{NO_BRANCH}: test_hook_session_due.py",
+    "scripts/hook-si-freetext-answer.py": f"{NO_BRANCH}: test_si_freetext_answer_hook.py",
+    "scripts/hook-skill-first.py": f"{NO_BRANCH}: test_hook_skill_first.py",
+    "scripts/hook-state-gate.py": f"{NO_BRANCH}: test_hook_state_gate.py",
+    "scripts/hook-telemetry-session-end.py": f"{NO_BRANCH}: test_telemetry_transition.py",
+    "scripts/hook-term-neutrality.py": f"{NO_BRANCH}: test_commit_msg_terms.py",
+    "scripts/hook-turn-end-gate.py": f"{NO_BRANCH}: test_hook_turn_end_gate.py",
 }

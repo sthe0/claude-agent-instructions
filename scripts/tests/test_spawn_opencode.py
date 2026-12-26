@@ -12,6 +12,7 @@ line is compared with the golden ones in `fixtures/spawn_golden/`; the rows of
 """
 from __future__ import annotations
 
+import copy
 import fnmatch
 import json
 import os
@@ -23,7 +24,7 @@ from pathlib import Path
 
 import pytest
 
-from model_cli_path import path_with_arc_stub
+from model_cli_path import path_with_arc_stub, path_without_model_cli
 
 SCRIPTS = Path(__file__).resolve().parent.parent
 REPO = SCRIPTS.parent
@@ -56,9 +57,12 @@ config = Path(os.environ["OPENCODE_CONFIG"])
 rows = Path(os.environ[{rows_env!r}]) if os.environ.get({rows_env!r}) else None
 agent = args[args.index("--agent") + 1] if "--agent" in args else ""
 name = {record!r} if agent.startswith("specialist-") else "single-call-" + {record!r}
+if "-s" in args:
+    name = "resume-" + name
 (Path(os.environ["FAKE_RECORD"]) / name).write_text(json.dumps({{
     "argv": args,
     "stdin": sys.stdin.read(),
+    "cwd": os.getcwd(),
     "env": dict(os.environ),
     "config": json.loads(config.read_text()) if config.is_file() else None,
     "extra_rows": rows.read_text() if rows is not None and rows.is_file() else None,
@@ -177,8 +181,8 @@ class World:
         return subprocess.run(argv, env={**self.env, **(environ or {})}, cwd=self.root, capture_output=True,
                               text=True, timeout=240)
 
-    def opencode_record(self) -> dict | None:
-        path = self.records / OPENCODE_RECORD
+    def opencode_record(self, prefix: str = "") -> dict | None:
+        path = self.records / (prefix + OPENCODE_RECORD)
         return json.loads(path.read_text(encoding="utf-8")) if path.is_file() else None
 
     def claude_launched(self) -> bool:
@@ -234,7 +238,7 @@ def assert_refused(world: World, code: str, *extra: str) -> None:
 
 
 def test_spawn_under_opencode_launches_opencode_no_claude(world):
-    done = world.spawn("developer")
+    done = world.spawn("developer", environ={"CLAUDE_CODE_SESSION_ID": "cc_parent"})
     assert done.returncode == 0, f"BEHAVIOUR: rc={done.returncode} stderr={done.stderr[-600:]!r}"
     assert not world.claude_launched(), "BEHAVIOUR: a claude process was started under the OpenCode host"
     seen = world.opencode_record()
@@ -247,6 +251,21 @@ def test_spawn_under_opencode_launches_opencode_no_claude(world):
     assert seen["env"]["AGENTCTL_RUNTIME_HOST"] == "opencode"
     assert "OPENCODE_CONFIG_CONTENT" not in seen["env"]
     assert seen["config"]["agents"]["specialist-developer"]["permissions"]
+
+
+def test_session_bound_to_opencode_spawns_opencode_without_naming_the_host(world):
+    done = world.spawn("developer", host=None, environ={"AGENTCTL_RUNTIME_HOST": "opencode"})
+    assert done.returncode == 0, done.stderr[-600:]
+    assert world.opencode_record() is not None and not world.claude_launched()
+
+
+def test_probe_marker_row_reaches_the_child_only_when_the_probe_asks(world):
+    world.spawn("developer")
+    assert "hook-a8-patterns-marker" not in world.opencode_record()["extra_rows"]
+    world.spawn("developer", environ={"AGENT_OPENCODE_PROBE_PATTERNS_MARKER": "1"})
+    (row,) = tomllib.loads(world.opencode_record()["extra_rows"])["row"]
+    assert Path(row["script"]).name == "hook-a8-patterns-marker.py"
+    assert re.fullmatch(row["matcher"], "Edit") and re.fullmatch(row["matcher"], "Write")
 
 
 def test_unpriced_step_stops_the_process_before_a_second_step_or_marker_extraction(world):
@@ -316,6 +335,19 @@ def test_spawn_argv_matches_p7_shape(world):
     argv = world.opencode_record()["argv"]
     assert argv == ["run", "--standalone", "--auto", "--format", "json", "--model", "stub/m1",
                     "--agent", "specialist-thinker"]
+
+
+def test_child_model_comes_from_the_opencode_setting_of_the_complexity(world, monkeypatch):
+    settings = world.agent_home / "opencode.local.toml"
+    settings.write_text(settings.read_text(encoding="utf-8").replace(
+        'opencode-model-low = "stub/m1"', 'opencode-model-low = "stub/small"'), encoding="utf-8")
+    argv = spawner_argv(world, "--complexity", "low")
+    at = argv.index("--model")
+    del argv[at:at + 2]
+    Adapter(monkeypatch, [{"result": "COMPLETED: x"}], [0.25])
+    assert launching_spawner(world, monkeypatch).main(argv) == 0
+    seen = world.opencode_record()["argv"]
+    assert seen[seen.index("--model") + 1] == "stub/small"
 
 
 def test_child_single_calls_launch_opencode_not_claude(world, monkeypatch):
@@ -457,28 +489,187 @@ def spawner_argv(scratch: World, *extra: str, kind: str = "developer") -> list[s
             "--runtime-host", "opencode", "--model", "stub/m1", *extra]
 
 
-def test_grant_with_no_opencode_form_refuses_the_spawn(world, monkeypatch, capsys):
-    """A rule that cannot be mapped (here a single file outside every opened directory) is a refusal with
-    a named reason and a full `refused` row; no child is started and no layout is written."""
+class Adapter:
+    """`lib.opencode_spawn` and `lib.opencode_cost` as one spawn used them: what each builder first returned, copied
+    at the return, and the readers of a child's event stream replaced by ones that answer from `payloads` and
+    `costs`, one entry per child run."""
+
+    BUILDERS = ("launch_argv", "resume_argv", "child_env", "child_config", "extra_rows_text")
+
+    def __init__(self, monkeypatch, payloads: list[dict], costs: list[float]):
+        from lib import opencode_cost, opencode_spawn
+
+        self.returned: dict = {}
+        for name in self.BUILDERS:
+            monkeypatch.setattr(opencode_spawn, name, self._recording(name, getattr(opencode_spawn, name)))
+        payloads, costs = iter(payloads), iter(costs)
+
+        def payload(stdout, model=None):
+            assert '"sessionID": "ses_fake"' in stdout, f"not the child's event stream: {stdout!r}"
+            return {"type": "result", "is_error": False, "cost_usd": None, **next(payloads)}
+
+        def usage(*_args, **_kwargs):
+            return opencode_cost.Usage(cost=next(costs), models=["stub/reported"])
+
+        monkeypatch.setattr(opencode_spawn, "payload_from_events", payload)
+        monkeypatch.setattr(opencode_cost, "call_usage", usage)
+        monkeypatch.setattr(opencode_cost, "spawn_usage", usage)
+
+    def _recording(self, name, build):
+        def recorded(*args, **kwargs):
+            value = build(*args, **kwargs)
+            self.returned.setdefault(name, copy.deepcopy(value))
+            return value
+        return recorded
+
+
+def launching_spawner(scratch: World, monkeypatch):
+    """`inprocess_spawner` whose child launch really starts the stand-in `opencode` and which resumes a child that
+    returned no marker; the marker extractor, itself a model call, is left out."""
+    from proc_tree import launch_supervised
+
+    spawner = inprocess_spawner(scratch, monkeypatch)
+    monkeypatch.setenv("AGENTCTL_CHILD_NOANSWER_RECOVERY", "1")
+    monkeypatch.setattr(spawner.proc_tree, "launch_supervised", launch_supervised)
+    monkeypatch.setattr(spawner.proc_tree, "install_teardown", lambda proc: None)
+    monkeypatch.setattr(spawner, "_build_extraction", lambda text, kind: None)
+    return spawner
+
+
+def assert_child_got_what_the_adapter_built(seen: dict, argv: list[str], returned: dict) -> None:
+    assert seen["argv"] == argv[1:]
+    started = {k: v for k, v in seen["env"].items() if k != "LC_CTYPE"}
+    assert started == {k: v for k, v in returned["child_env"].items() if k != "LC_CTYPE"}
+    assert seen["config"] == returned["child_config"]
+    assert seen["extra_rows"] == returned["extra_rows_text"]
+
+
+def test_first_launch_and_resume_hand_the_child_exactly_what_the_adapter_built(world, monkeypatch, capsys):
+    """The spawner adds nothing of its own to the command line, the environment, the config or the hook rows
+    on the way to `opencode`, at the first launch or when it resumes a child that returned no marker."""
+    adapter = Adapter(monkeypatch, [{"result": "no marker", "session_id": "ses_first"},
+                                    {"result": "COMPLETED: done"}], [0.25])
+    spawner = launching_spawner(world, monkeypatch)
+    assert spawner.main(spawner_argv(world)) == 0, capsys.readouterr().err[-600:]
+    first, resumed = world.opencode_record(), world.opencode_record("resume-")
+    assert_child_got_what_the_adapter_built(first, adapter.returned["launch_argv"], adapter.returned)
+    assert_child_got_what_the_adapter_built(resumed, adapter.returned["resume_argv"], adapter.returned)
+    assert "row" not in tomllib.loads(first["extra_rows"]), "an unlinked child got a hook row"
+    assert resumed["argv"][-1] == "ses_first", "the resume names another session than the child's"
+    assert resumed["stdin"] == spawner.RESUME_FOR_MARKER_PROMPT
+    assert first["cwd"] == resumed["cwd"] == str(world.workdir.resolve())
+
+
+@pytest.mark.parametrize("cap", [(), ("--max-budget-usd", "5")], ids=["uncapped", "capped"])
+def test_answer_session_and_price_of_a_child_come_from_the_adapter_readers(world, monkeypatch, capsys, cap):
+    Adapter(monkeypatch, [{"result": "COMPLETED: read by the adapter", "session_id": "ses_read"}], [0.375])
+    spawner = launching_spawner(world, monkeypatch)
+    assert spawner.main(spawner_argv(world, *cap)) == 0
+    assert capsys.readouterr().out == "COMPLETED: read by the adapter\n"
+    [row] = [r for r in world.ledger() if r.get("event") == "spawn"]
+    assert (row["child_session_id"], row["cost_usd"], row["models"]) == ("ses_read", 0.375, ["stub/reported"])
+    assert world.opencode_record("resume-") is None
+
+
+def test_answer_and_price_of_a_resumed_child_come_from_the_adapter_readers(world, monkeypatch, capsys):
+    Adapter(monkeypatch, [{"result": "no marker", "session_id": "ses_read"},
+                          {"result": "COMPLETED: read on the resume"}], [0.25, 0.625])
+    spawner = launching_spawner(world, monkeypatch)
+    assert spawner.main(spawner_argv(world, "--max-budget-usd", "5")) == 0
+    assert capsys.readouterr().out == "COMPLETED: read on the resume\n"
+    [row] = [r for r in world.ledger() if r.get("event") == "spawn"]
+    assert (row["child_session_id"], row["cost_usd"]) == ("ses_read", 0.625)
+    assert row["resume"]["cost_usd"] == 0.375 and row["return_marker_source"] == spawner.MARKER_SOURCE_RESUME
+
+
+def test_child_reads_the_prompt_a_dry_run_shows(world):
+    shown = world.spawn("developer", dry_run=True).stdout
+    prompt = shown.split("=== assembled prompt (delivered via stdin) ===\n", 1)[1].split(
+        "\n\n=== command (not executed) ===", 1)[0]
+    assert world.spawn("developer").returncode == 0
+    assert "the child returns a marker" in prompt
+    assert world.opencode_record()["stdin"] == prompt
+
+
+def test_dry_run_shows_the_hook_rows_the_child_gets(world):
+    environ = {"AGENT_OPENCODE_PROBE_PATTERNS_MARKER": "1"}
+    shown = world.spawn("developer", dry_run=True, environ=environ).stdout
+    world.spawn("developer", environ=environ)
+    rows = world.opencode_record()["extra_rows"]
+    assert "[[row]]" in rows and rows in shown
+
+
+def test_opencode_child_starts_on_a_machine_without_claude(world):
+    (world.bin / "claude").unlink()
+    done = world.spawn("developer", environ={"PATH": path_without_model_cli(str(world.bin))})
+    assert done.returncode == 0, done.stderr[-600:]
+    assert world.opencode_record() is not None
+
+
+def test_marker_extraction_is_charged_to_the_childs_spend_limit(world, monkeypatch):
+    from lib import opencode_cost
+
+    Adapter(monkeypatch, [{"result": "no marker", "session_id": "ses_read"}, {"result": "COMPLETED: x"}], [0.25, 0.5])
+    spawner = launching_spawner(world, monkeypatch)
+    limits = []
+    monkeypatch.setattr(spawner, "_build_extraction",
+                        lambda text, kind: limits.append(opencode_cost.active_limit.get()))
+    assert spawner.main(spawner_argv(world, "--max-budget-usd", "5")) == 0
+    first, resumed = limits
+    assert first is not None and resumed is first
+    assert first.cap == 5
+
+
+def test_spawn_directory_is_new_per_spawn_and_gone_after_it(tmp_path, monkeypatch):
+    scratch = World(tmp_path, harness=False, record=True)
+    used = []
+    for _ in range(2):
+        with monkeypatch.context() as patch:
+            Adapter(patch, [{"result": "COMPLETED: x"}], [0.25])
+            assert launching_spawner(scratch, patch).main(spawner_argv(scratch)) == 0
+        used.append(Path(scratch.opencode_record()["env"]["OPENCODE_CONFIG"]).parent)
+        assert not used[-1].exists()
+    assert used[0] != used[1] and used[0].parent == used[1].parent == scratch.integration / "spawns"
+
+
+def test_spawn_directory_of_a_child_that_never_started_is_removed_at_exit(tmp_path, monkeypatch):
+    scratch = World(tmp_path, harness=False, record=True)
+    spawner = inprocess_spawner(scratch, monkeypatch)
+    at_exit = []
+    monkeypatch.setattr(spawner.atexit, "register", lambda call, *args: at_exit.append((call, args)))
+    with pytest.raises(ZeroDivisionError):
+        spawner.main(spawner_argv(scratch))
+    (directory,) = (scratch.integration / "spawns").iterdir()
+    for call, args in at_exit:
+        call(*args)
+    assert not directory.exists()
+
+
+@pytest.mark.parametrize("effect, rule, why", [
+    ("allow", "Read(//elsewhere/dir/one-file.txt)", "the grep and glob resource is the search pattern"),
+    ("deny", "Grep(x)", "")])
+def test_grant_with_no_opencode_form_refuses_the_spawn(world, monkeypatch, capsys, effect, rule, why):
+    """A rule that cannot be mapped (a single file outside every opened directory, a search pattern) is a refusal
+    with a named reason and a full `refused` row; no child is started and no layout is written."""
     spawner = inprocess_spawner(world, monkeypatch)
     real = spawner.child_permission_settings
 
-    def with_outside_file(*args, **kwargs):
+    def with_unmapped_rule(*args, **kwargs):
         settings = real(*args, **kwargs)
-        settings["permissions"]["allow"].append("Read(//elsewhere/dir/one-file.txt)")
+        settings["permissions"].setdefault(effect, []).append(rule)
         return settings
 
-    monkeypatch.setattr(spawner, "child_permission_settings", with_outside_file)
+    monkeypatch.setattr(spawner, "child_permission_settings", with_unmapped_rule)
     assert spawner.main(spawner_argv(world, "--session", "spawner-3")) == 4
     err = capsys.readouterr().err
-    assert "(unmapped-grant)" in err and "Read(//elsewhere/dir/one-file.txt)" in err
-    assert "the grep and glob resource is the search pattern" in err and "no Claude child is started" in err
+    assert "(unmapped-grant)" in err and f"{effect}: {rule}" in err
+    assert why in err and "no Claude child is started" in err
     assert spawner.launched == [] and not world.claude_launched()
     assert not (world.integration / "spawns").exists()
     (row,) = [r for r in world.ledger() if r.get("event") == "refused"]
     assert row["reason"] == "opencode-unmapped-grant" and row["code"] == "unmapped-grant"
     assert row["outcome"] == "refused" and row["denying"] is True and row["host"] == "opencode"
-    assert row["spawner_session"] == "spawner-3" and "one-file.txt" in row["detail"]
+    assert row["spawner_session"] == "spawner-3" and rule in row["detail"]
 
 
 @pytest.mark.parametrize("kind", ["developer", "thinker", "code-reviewer", "planner", "tech-writer"])
@@ -594,7 +785,7 @@ def test_child_subject_files_stale_child_record(tmp_path):
     current = write_child_record(state)
     assert opencode_spawn.probe_record_problem(state, pinned_version()) is None
     subject = core.get_phase("child").subject_files
-    assert {"scripts/spawn-specialist.py", "scripts/agentctl/dispatch.py", "scripts/lib/opencode_env.py",
+    assert {"scripts/lib/opencode_spawn.py", "scripts/lib/host_llm.py", "scripts/lib/opencode_env.py",
             "integrations/opencode/plugin/agent-gates.ts", "scripts/opencode-gate-bridge.py",
             "scripts/lib/opencode_events.py"} <= set(subject)
     current.unlink()
@@ -1426,6 +1617,44 @@ def test_linked_developer_with_write_add_dir_is_not_refused(linked):
     plan_dir = str(Path(own_plan(linked)).parent)
     assert any(e["action"] == "edit" and e["effect"] == "allow" and plan_dir in e["resource"]
                for e in agent_entries(linked_observation(linked)["config"])), plan_dir
+
+
+def refuse_handoff_writes(monkeypatch) -> None:
+    from agentctl import norm_handoff
+
+    def refuse(*_args, **_kwargs):
+        raise OSError("disk full")
+
+    monkeypatch.setattr(norm_handoff, "write_record", refuse)
+
+
+def test_child_left_unlinked_by_a_failed_handoff_gets_an_unlinked_childs_rules(tmp_path, monkeypatch):
+    adapter = Adapter(monkeypatch, [], [])
+    refuse_handoff_writes(monkeypatch)
+    with pytest.raises(AssertionError, match="the spawn is not linked"):
+        linked_scene(tmp_path, monkeypatch)
+    assert HANDOFF_ENV not in adapter.returned["child_env"] and OWN_ENV not in adapter.returned["child_env"]
+    entries = agent_entries(adapter.returned["child_config"])
+    assert allows(entries, "edit"), "the scene grants the child no edit at all"
+    assert not [e for e in entries if e["effect"] == "allow" and "agentctl-own.py" in e["resource"]], \
+        "a child with no engine session of its own may run the own channel"
+
+
+def test_rules_rebuilt_after_a_failed_handoff_are_refused_when_one_has_no_opencode_form(tmp_path, monkeypatch, capsys):
+    from lib import opencode_spawn
+
+    build, plans = opencode_spawn.permission_config, []
+
+    def unmapped_on_rebuild(*args, **kwargs):
+        plan = build(*args, **kwargs)
+        plans.append(plan._replace(unmapped=["allow: WebFetch(domain:example.org)"]) if plans else plan)
+        return plans[-1]
+
+    monkeypatch.setattr(opencode_spawn, "permission_config", unmapped_on_rebuild)
+    refuse_handoff_writes(monkeypatch)
+    with pytest.raises(AssertionError, match=r"did not reach the launch \(rc=4\)"):
+        linked_scene(tmp_path, monkeypatch)
+    assert "(unmapped-grant)" in capsys.readouterr().err
 
 
 def test_extra_rows_file_carries_resource_grant_hook(linked):

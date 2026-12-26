@@ -149,6 +149,18 @@ def test_binding_store_save_without_harness_id_binds_nothing(tmp_path, monkeypat
     assert not (tmp_path / "home" / "agentctl" / "engine-session-bindings" / ".json").exists()
 
 
+def test_binding_store_save_leaves_an_unbound_state_unbound(tmp_path, monkeypatch):
+    from agentctl import cli_common
+    from agentctl.state import SessionState
+    _main_session(monkeypatch, tmp_path, "ses_u")
+    monkeypatch.setenv("AGENTCTL_RUNTIME_HOST", "opencode")
+
+    cli_common._BindingStore("ses_u", "eng-u").save(SessionState(session_id="eng-u", task_id="t"))
+
+    state = _engine_state(tmp_path, "eng-u")
+    assert state.runtime_host is None and state.host_binds == []
+
+
 def test_a_state_bound_before_the_stamps_loads_with_a_leading_unknown_entry():
     from agentctl.state import HOST_BINDS_SCHEMA, SessionState
     state = SessionState(session_id="old", task_id="t", runtime_host="claude")

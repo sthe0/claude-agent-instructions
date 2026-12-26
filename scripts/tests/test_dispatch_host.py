@@ -24,7 +24,7 @@ from agentctl.dispatch import (
     spawn_cli_for,
 )
 from agentctl.state import Actor, Criterion, Means, Stage, Subject
-from lib.runtime_models import HOST_CLAUDE, HOST_CURSOR
+from lib.runtime_models import HOST_CLAUDE, HOST_CURSOR, HOST_OPENCODE
 
 
 def ns(**kw):
@@ -87,6 +87,12 @@ def test_build_argv_cursor_host_selects_cursor_wrapper():
 
 # --- dispatch_stage ----------------------------------------------------------------
 
+def test_dispatch_stage_defaults_to_claude_wrapper():
+    seen = []
+    dispatch_stage(_make_spawn_stage(), "/tmp/plan.toml", runner=_capture_runner(seen))
+    assert seen[0][1] == str(SPAWN_CLI)
+
+
 def test_dispatch_stage_claude_host_never_names_the_cursor_wrapper():
     stage = _make_spawn_stage()
     seen = []
@@ -101,6 +107,19 @@ def test_dispatch_stage_cursor_host_never_names_the_claude_wrapper():
     dispatch_stage(stage, "/tmp/plan.toml", runner=_capture_runner(seen), runtime_host=HOST_CURSOR)
     assert seen[0][1] == str(SPAWN_CLI_CURSOR)
     assert seen[0][1] != str(SPAWN_CLI)
+
+
+def test_only_an_opencode_dispatch_names_its_host_to_the_shared_wrapper():
+    """OpenCode and Claude children start through one wrapper, told apart by `--runtime-host` alone."""
+    argv = {}
+    for host in (HOST_OPENCODE, HOST_CLAUDE):
+        seen = []
+        dispatch_stage(_make_spawn_stage(), "/tmp/plan.toml", runner=_capture_runner(seen), runtime_host=host)
+        (argv[host],) = seen
+        assert argv[host][1] == str(SPAWN_CLI)
+    named = argv[HOST_OPENCODE]
+    assert named[named.index("--runtime-host") + 1] == HOST_OPENCODE
+    assert "--runtime-host" not in argv[HOST_CLAUDE]
 
 
 # --- cmd_dispatch integration: host threads from the bound session ---------------
