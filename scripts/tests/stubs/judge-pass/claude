@@ -1,6 +1,6 @@
 #!/bin/sh
-# The whole-text judge asks for its own verdict set, and on an order's customer side for a second
-# answer; every other judge takes the statement form.
+# The whole-text judge asks for its own verdict set, and on an order's customer side, a brief and a
+# stage description for a second answer; every other judge takes the statement form.
 prompt=$(cat)
 case "$prompt" in
   *'"customer_side": {"free"'*) echo '{"verdict": "result_named", "reason": "e2e stub", "remarks": [], "customer_side": {"free": true, "quotes": []}}' ;;

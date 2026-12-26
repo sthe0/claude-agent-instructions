@@ -1416,9 +1416,8 @@ def _unread_brief_refusal(state, stage, doc, unread, by: str) -> Directive | Non
 
 
 def _brief_method_refusal(state, stage, method_runner, unread_by: str = "") -> Directive | None:
-    """A refusal to dispatch a stage whose brief states a method or how the product is built where only
-    the result may stand (the method-statement rule at the brief site), or whose brief the judge did not
-    read. A plan on an old-form order, or one that does not load here, is not judged: other checks meet
+    """A refusal to dispatch a stage whose brief never names its result or directs the executor how to do
+    the work (the method-statement rule at the brief site), or whose brief the judge did not read. A plan on an old-form order, or one that does not load here, is not judged: other checks meet
     those."""
     try:
         doc = load_plan(state.plan_path or "")

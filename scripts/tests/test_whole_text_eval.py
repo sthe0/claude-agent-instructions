@@ -837,10 +837,10 @@ def _new_form_candidates(ev, tmp_path: Path, n: int = 1, name: str = "new.jsonl"
     return _write_lines(tmp_path / name, rows)
 
 
-def _run(ev, tmp_path, candidates, replies, runs=1, name="results.json", extra=()):
+def _run(ev, tmp_path, candidates, replies, runs=1, name="results.json", extra=(), kind="orders"):
     runner = QueueRunner(replies)
     out = tmp_path / name
-    code, text = _main(ev, ["whole-run", "--kind", "orders", "--set", candidates, "--runs", runs,
+    code, text = _main(ev, ["whole-run", "--kind", kind, "--set", candidates, "--runs", runs,
                             "--max-calls", "20", "--out", out, "--commit", "abc1234", *extra], runner=runner)
     assert code == 0, text
     return json.loads(out.read_text(encoding="utf-8")), runner
@@ -872,6 +872,31 @@ def test_whole_run_new_form_order_stopped_on_side_quote(ev, tmp_path):
     assert reading["answers"] == [[], ["customer_side"]]
     assert reading["quotes"][1] == [{"field": "customer side missing", "quote": "a command that tags it"}]
     assert reading["unconfirmed"] == [True, False]
+
+
+def test_whole_run_stops_a_description_and_a_free_brief_on_a_direction(ev, tmp_path):
+    """The measure of stage descriptions asks the second answer the engine asks: a direction quoted from
+    a stage's title, place or result, or from a free brief, stops the text; one quoted from another
+    field is kept as a remark. The recorded result is one the later commands accept."""
+    direction = "split cli.py into modules"
+    stage = {"stage 2 title": "a tagged release", "stage 2 place": "the release engine",
+             "stage 2 result": f"the command tags a release; {direction}",
+             "stage 2 done criterion": "the tag exists"}
+    elsewhere = {**stage, "stage 2 result": "the command tags a release",
+                 "stage 2 done criterion": f"the tag exists; {direction}"}
+    texts = {"D0": stage, "D1": elsewhere, "D2.brief": {"brief": f"Tag a release: {direction}."}}
+    candidates = _write_lines(tmp_path / "stages.jsonl", [
+        {"id": i, "task": i, "source": i, "fields": fields, "conditions": ""} for i, fields in texts.items()])
+
+    result, runner = _run(ev, tmp_path, candidates, [_named(free=False, quotes=[direction])] * 3,
+                          kind="stage-descriptions")
+
+    readings = ev.whole_readings(result, "stage-descriptions", candidates)
+    assert {i: reading["answers"] for i, reading in readings.items()} == {
+        "D0": [["customer_side"]], "D1": [[]], "D2.brief": [["customer_side"]]}
+    assert readings["D0"]["quotes"] == [[{"field": "stage 2 result", "quote": direction}]]
+    assert readings["D1"]["unconfirmed"] == [True] and direction in json.dumps(readings["D1"]["remarks"])
+    assert all("directs the executor" in prompt for prompt in runner.prompts)
 
 
 def test_stop_on_both_answers_counted_under_each(ev, tmp_path):
@@ -1512,6 +1537,9 @@ DAMAGES = {
     "a number for a flag": (lambda r: r["readings"][0]["unread"].__setitem__(0, 0), "no reply gives"),
     "a stop without an answer": (lambda r: r["readings"][-1]["stops"].__setitem__(2, True), "no reply gives"),
     "an answer of an unread trial": (lambda r: r["readings"][0]["unread"].__setitem__(0, True), "no reply gives"),
+    "a quote of an answer without one": (
+        lambda r: [r["readings"][0][key].__setitem__(1, value) for key, value in
+                   (("unconfirmed", True), ("quotes", [{"field": "goal", "quote": "a goal"}]))], "no reply gives"),
     "a wrong count of unasked trials": (lambda r: r.update(unasked=1), "never asked"),
     "no count of unasked trials": (lambda r: r.pop("unasked"), "never asked"),
 }

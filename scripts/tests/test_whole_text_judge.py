@@ -5,10 +5,11 @@ Difficulty removed: a per-statement judge stopped a customer-side order, a brief
 on a single method/how-built remark even when the text, taken as a whole, still named its result — the
 two misnamed `..._reported`/`..._is_defect` tests in `test_method_statement_rule.py` were the direct
 evidence (see `method_statement.py`'s stage-1 principle). `judge_text` fixes the unit of judgment at its
-source: it stops only on a text that never names its result at all, or one it could not read, and
+source: its verdict stops only a text that never names its result at all, or one it could not read, and
 carries every method/how-built remark found inside a text that does name its result as a report beside
-the verdict. On an order's customer side a second, separate answer is asked (`side_of`): it stops
-only where the judge says that side is not free and code finds a quote of it in one of its fields.
+the verdict. On an order's customer side, a brief and a stage description a second, separate answer is
+asked about the fields that state the requirement (`side_of`): it stops only where the judge says they
+are not free and code finds a quote in one of them.
 
 Every test here stubs the judge's runner; no paid model call is made.
 """
@@ -19,6 +20,7 @@ import importlib.util
 import io
 import json
 import re
+from dataclasses import replace
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -40,8 +42,7 @@ BINDING_TEXT = "no change to the release branch"
 class WholeJudge:
     """A stand-in for the host-model runner behind `judge_text`: records every (place, text) it is
     shown and always answers with `verdict` and `remarks`, or fails when `fail`. Where the prompt asks
-    the second answer on an order's customer side, it is `side` as `(free, quotes)`; `side=None`
-    leaves it out of the reply."""
+    a second answer, it is `side` as `(free, quotes)`; `side=None` leaves it out of the reply."""
 
     def __init__(self, verdict=M.RESULT_NAMED, *, remarks=None, fail=False, stdout=None, side=(True, ())):
         self.verdict = verdict
@@ -168,15 +169,15 @@ def test_judge_text_stop_only_without_result():
         {"quote": HOW_BUILT_QUOTE, "verdict": M.HOW_BUILT, "reason": "stub"},
         {"quote": "ships a tagged release", "verdict": M.METHOD, "reason": "stub"}])
 
-    finding, remarks = M.whole_site_finding("the brief", M.BRIEF, text, runner=named)
+    found, remarks = M.whole_site_findings("the brief", M.BRIEF, text, runner=named)
 
-    assert finding is None
+    assert found == []
     assert [(r.verdict, r.quote) for r in remarks] == [(M.HOW_BUILT, HOW_BUILT_QUOTE),
                                                        (M.METHOD, "ships a tagged release")]
 
-    finding, remarks = M.whole_site_finding("the brief", M.BRIEF, NO_RESULT_TEXT, runner=WholeJudge(M.NO_RESULT))
+    [finding], remarks = M.whole_site_findings("the brief", M.BRIEF, NO_RESULT_TEXT, runner=WholeJudge(M.NO_RESULT))
 
-    assert finding is not None and finding.verdict == M.NO_RESULT and remarks == []
+    assert finding.verdict == M.NO_RESULT and remarks == []
     assert M.is_defect(finding.verdict, finding.place)
     assert M.judge_text(NO_RESULT_TEXT, M.CUSTOMER_SIDE, runner=WholeJudge(M.NO_RESULT))["verdict"] == M.NO_RESULT
 
@@ -439,7 +440,7 @@ def test_old_form_order_stays_unjudged(ostore, tmp_path, monkeypatch):  # noqa: 
     _fresh_cache(monkeypatch, tmp_path, "cache")
     judge = CombinedJudge(whole_verdict_for=lambda place, text: (M.NO_RESULT, []))
     assert M.order_whole_text(Order()) == "" and M.order_conditions_text(Order()) == ""
-    assert M.whole_site_finding("customer side", M.CUSTOMER_SIDE, "", runner=judge) == (None, [])
+    assert M.whole_site_findings("customer side", M.CUSTOMER_SIDE, "", runner=judge) == ([], [])
 
     _start(ostore)
     assert _review(ostore, judge, target=str(_draft(tmp_path, omit=("customer_side",)))).ok
@@ -529,7 +530,7 @@ def test_engine_and_measure_read_the_same_text(tmp_path):
     assert rows["stage-descriptions"]["conditions"] == M.stage_conditions_text(doc, 1) != ""
 
 
-# --- the second answer on an order's customer side ------------------------------------------------------
+# --- the second answer: an order's customer side, a stage's requirement ---------------------------
 
 
 def _side(order) -> dict:
@@ -576,21 +577,99 @@ def test_order_review_refuses_pass_on_side_not_free(ostore, tmp_path, monkeypatc
     assert _review(ostore, CombinedJudge()).ok
 
 
-def test_brief_and_description_get_no_second_answer(tmp_path, monkeypatch):
-    """A brief and a stage description are not asked about a customer's side, and a reply without that
-    answer is read there as before."""
-    from test_method_statement_rule import _plan_file
+DIRECTION = "split cli.py into per-group modules"
+STAGE_SITES = ((render.brief_site_findings, render.brief_site_remarks, M.BRIEF),
+               (render.stage_description_site_findings, render.stage_description_site_remarks, M.STAGE_DESCRIPTION))
+
+
+def _directed_doc(field=None):
+    """A described stage whose `field` directs the executor, beside a binding condition."""
     from test_stage_order_subplan import _described_doc
 
+    condition = {"id": "BCZETA9", "text": BINDING_TEXT, "set_by": "user"}
+    return _described_doc(binding_conditions=[condition], **({field: f"a tagged release; {DIRECTION}"} if field else {}))
+
+
+def test_brief_and_description_get_their_own_second_answer(tmp_path, monkeypatch):
+    """A brief and a stage description are asked, about their title, place and result, whether the
+    parent directs the executor's work: another question than the one an order is asked. Free, it stops
+    nothing; left out of the reply, the text is unread."""
+    from test_method_statement_rule import _plan_file
+
     _fresh_cache(monkeypatch, tmp_path, "cache")
-    judge = WholeJudge(side=None)
-
+    judge = WholeJudge()
     assert render.brief_site_defects(load_plan(_plan_file(tmp_path)), 1, runner=judge) == []
-    assert render.stage_description_site_defects(_described_doc(), 1, runner=judge) == []
+    assert render.stage_description_site_defects(_directed_doc(), 1, runner=judge) == []
+    _order_findings(_order(), judge)
 
-    assert {place for place, _ in judge.calls} == {M.BRIEF, M.STAGE_DESCRIPTION}
-    assert not any(SIDE_ASKED in prompt for prompt in judge.prompts)
-    assert M.side_of(M.BRIEF, {"goal": "a goal"}) == {} and M.side_of(M.STAGE_DESCRIPTION, {"goal": "a goal"}) == {}
+    brief, description, order = judge.prompts
+    assert [place for place, _ in judge.calls] == [M.BRIEF, M.STAGE_DESCRIPTION, M.CUSTOMER_SIDE]
+    assert all(prompt.count(SIDE_ASKED) == 1 for prompt in judge.prompts)
+    assert "The fields `stage 1 title`, `stage 1 place`, `stage 1 result` of the text" in description
+    for asked in (brief, description):
+        assert "directs the executor" in asked and "the customer's side of an order" not in asked
+    assert "directs the executor" not in order and "the customer's side of an order" in order
+
+    _fresh_cache(monkeypatch, tmp_path, "left-out")
+    for findings, _, place in STAGE_SITES:
+        [finding] = findings(_directed_doc(), 1, runner=WholeJudge(side=None))
+        assert (finding.verdict, finding.place) == (M.COULD_NOT_READ, place)
+
+
+def test_direction_to_the_executor_stops_a_brief_and_a_description(tmp_path, monkeypatch):
+    """A direction quoted from the title, place or result stops a stage whose result is named, with its
+    own way out. Quoted from another field it is a remark; found only in a binding condition, or
+    nowhere, it is neither."""
+    judge = WholeJudge(side=(False, [DIRECTION]))
+    for findings, remarks, place in STAGE_SITES:
+        for field in ("title", "place", "expected_result_image"):
+            _fresh_cache(monkeypatch, tmp_path, f"{place}-{field}")
+            [finding] = findings(_directed_doc(field), 1, runner=judge)
+            assert (finding.verdict, finding.place) == (M.SIDE_NOT_FREE, place), field
+            assert DIRECTION in finding.reason and M.is_defect(finding.verdict, finding.place)
+            line = M.defect_line(finding)
+            assert "directs the executor" in line and "leave the way to it to the executor's sub-plan" in line
+            assert "customer" not in line
+            assert remarks(_directed_doc(field), 1, runner=judge) == []
+
+        _fresh_cache(monkeypatch, tmp_path, f"{place}-elsewhere")
+        assert findings(_directed_doc("done_criterion"), 1, runner=judge) == []
+        [line] = remarks(_directed_doc("done_criterion"), 1, runner=judge)
+        assert DIRECTION in line and "quoted as a direction to the executor" in line
+
+        for quote in (BINDING_TEXT, "a passage that stands nowhere"):
+            _fresh_cache(monkeypatch, tmp_path, f"{place}-{quote[:4]}")
+            absent = WholeJudge(side=(False, [quote]))
+            assert findings(_directed_doc(), 1, runner=absent) == []
+            assert remarks(_directed_doc(), 1, runner=absent) == []
+
+
+def test_free_brief_is_asked_about_its_whole_text():
+    """A brief written as one free text has no named fields, or blank ones: a direction anywhere in it
+    stops it."""
+    text = f"The command tags a release. For that, {DIRECTION}."
+    side = M.side_of(M.STAGE_DESCRIPTION, {"stage 1 title": " ", "brief": text})
+
+    [finding], _ = M.whole_site_findings("the brief", M.STAGE_DESCRIPTION, text, side=side,
+                                         runner=WholeJudge(side=(False, [DIRECTION])))
+
+    assert side == {"brief": text}
+    assert finding.verdict == M.SIDE_NOT_FREE
+
+
+def test_another_second_question_is_read_afresh(tmp_path, monkeypatch):
+    """A stored reading answers the question it was asked: under another wording of it the same text is
+    asked again."""
+    doc = _directed_doc()
+    _fresh_cache(monkeypatch, tmp_path, "cache")
+    render.brief_site_findings(doc, 1, runner=WholeJudge())
+    served = WholeJudge(fail=True)
+    assert render.brief_site_findings(doc, 1, runner=served) == [] and served.calls == []
+
+    monkeypatch.setitem(M._SIDES, M.BRIEF, replace(M._SIDES[M.BRIEF], block="Another question about {labels}.\n\n"))
+    again = WholeJudge(stdout="{}")
+    render.brief_site_findings(doc, 1, runner=again)
+    assert len(again.calls) >= 1
 
 
 def test_method_in_binding_condition_does_not_stop():

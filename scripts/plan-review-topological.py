@@ -313,11 +313,12 @@ def record_argv(sid: "str | None", plan_path: str, pair: str, verdict: str, dige
 
 def field_place_concerns(plan_path: str, pair: str, *, runner=None) -> list[str]:
     """The method-statement reading of the stage descriptions of `pair` (a pair id or `unit:<n>`): each
-    description is read as one whole text, a stage that never names its result or that the judge could
-    not read becomes a `blocking: stage:<n> ...` concern, and a method or how-built remark beside a
-    result still named becomes a `note: stage:<n> ...` concern instead, never a block. A plan on an
-    order in the old form is not judged and yields none, nor does a file that does not load as a plan
-    (the engine refuses its record)."""
+    description is read as one whole text; a stage that never names its result, that the judge could
+    not read or whose title, place or result directs the executor how to do the work becomes a
+    `blocking: stage:<n> ...` concern, and a method or how-built remark beside a result still named
+    becomes a `note: stage:<n> ...` concern instead, never a block. A plan on an order in the old form
+    is not judged and yields none, nor does a file that does not load as a plan (the engine refuses its
+    record)."""
     try:
         doc = plan.load_plan(plan_path)
     except plan.PlanError:

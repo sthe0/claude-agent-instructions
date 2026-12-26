@@ -1222,10 +1222,11 @@ def _grounding_pass_refusal(args, state: SessionState, store: StateStore, runner
 
 def _method_statement_plan_pass_refusal(args, state: SessionState, method_runner) -> Directive | None:
     """A refusal of a whole-plan or stage-scoped `pass` on a plan of a new-form order while a stage
-    description, read as one whole text, says how the work is done or how the product is built (the
-    reading a pair or unit review gets from `field_place_concerns`); a method or how-built remark beside
-    a result still named is reported, never a stop, and logged. A description the judge could not read
-    is a defect. A plan on an order in the old form is not judged."""
+    description, read as one whole text, never names its result or directs the executor in its title,
+    place or result how to do the work (the reading a pair or unit review gets from
+    `field_place_concerns`); any other method or how-built remark beside a result still named is
+    reported, never a stop, and logged. A description the judge could not read is a defect. A plan on
+    an order in the old form is not judged."""
     if args.verdict != gates._PLAN_REVIEW_PASS:
         return None
     scope = (getattr(args, "scope", None) or "").strip()

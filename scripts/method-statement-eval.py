@@ -579,10 +579,11 @@ _TRIAL_KEYS = ("stops", "unread", "reasons", "remarks", "answers", "unconfirmed"
 
 
 def _trial(reply: dict | None) -> dict:
-    """One trial of a reading: which answers stopped it (the verdict on the whole text, the customer's
-    side), whether that side was not free with no quote found in its fields, and the quotes found
-    there; a quote found only outside those fields is kept as a remark. An unread trial is a stop that
-    no answer made. None is a trial never asked: an unread one with no reason, written as None."""
+    """One trial of a reading: which answers stopped it (the verdict on the whole text, the second
+    answer on the fields `side_of` names), whether that second answer was not free with no quote found
+    in those fields, and the quotes found there; a quote found only outside those fields is kept as a
+    remark. An unread trial is a stop that no answer made. None is a trial never asked: an unread one
+    with no reason, written as None."""
     if reply is None or reply["verdict"] == method_statement.COULD_NOT_READ:
         return {"stops": True, "unread": True, "reasons": reply and reply.get("reason", ""), "remarks": [],
                 "answers": [], "unconfirmed": False, "quotes": []}
@@ -596,8 +597,9 @@ def _trial(reply: dict | None) -> dict:
             "unconfirmed": bool(side.get("unconfirmed")), "quotes": side.get("quotes", [])}
 
 
-def _trial_holds(kind: str, trial: dict) -> bool:
-    """Whether a recorded trial is one `_trial` writes for a text of `kind`."""
+def _trial_holds(trial: dict) -> bool:
+    """Whether the parts of a recorded trial agree as in one `_trial` writes; the text it is about, and
+    so which fields it was asked about, is not looked at."""
     flags = [trial[key] for key in ("stops", "unread", "unconfirmed")]
     answers, quotes, remarks, reason = (trial[key] for key in ("answers", "quotes", "remarks", "reasons"))
     if not all(isinstance(flag, bool) for flag in flags):
@@ -612,8 +614,7 @@ def _trial_holds(kind: str, trial: dict) -> bool:
         return False
     on_side = answers in ([SIDE_ANSWER], [VERDICT_ANSWER, SIDE_ANSWER])
     return ((on_side or answers in ([], [VERDICT_ANSWER])) and trial["stops"] == bool(answers)
-            and not (on_side and not quotes) and not (trial["unconfirmed"] and quotes)
-            and (kind == "orders" or not (on_side or quotes or trial["unconfirmed"])))
+            and not (on_side and not quotes) and not (trial["unconfirmed"] and quotes))
 
 
 def _by_id(rows, where, key: str = "id") -> dict:
@@ -642,7 +643,7 @@ def whole_readings(results: dict, kind: str, set_path=None) -> dict:
         vectors = [row.get(key) for key in _TRIAL_KEYS]
         if not all(isinstance(v, list) and len(v) == runs for v in vectors):
             raise Unmet(f"the reading of {i} is incomplete: it does not hold {runs} trials in every part")
-        if not all(_trial_holds(kind, dict(zip(_TRIAL_KEYS, trial))) for trial in zip(*vectors)):
+        if not all(_trial_holds(dict(zip(_TRIAL_KEYS, trial))) for trial in zip(*vectors)):
             raise Unmet(f"the reading of {i} holds a trial that no reply gives")
     never_asked = _never_asked(rows)
     if results.get("unasked") != never_asked:
@@ -740,8 +741,8 @@ def cmd_whole_run(args, runner, out) -> int:
 
 def _item(kind: str, row: dict, reading: dict) -> dict:
     """One task of the page: the whole text a human reads to label it, the answers that stopped it in
-    any trial, the quotes of the customer's side found in its fields, each with its field, and how many
-    of its trials no answer was read in."""
+    any trial, the quotes of the second answer found in the fields it was asked about, each with its
+    field, and how many of its trials no answer was read in."""
     quotes = []
     for found in reading["quotes"]:
         quotes += [q for q in found if q not in quotes]

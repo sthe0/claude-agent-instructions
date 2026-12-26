@@ -41,8 +41,9 @@ COULD_NOT_READ = "could_not_read"
 VERDICTS = (METHOD, HOW_BUILT, NEITHER, COULD_NOT_READ)
 
 # The whole-text judge (judge_text) reads one text all at once rather than statement by statement: it
-# stops only on a text that never names its result, or one it could not read, and reports every
-# method/how-built remark inside a text that still names its result instead of stopping on it.
+# stops on a text that never names its result, on one it could not read and, where a second answer is
+# asked (`side_of`), on a passage that answer quotes; every method/how-built remark inside a text that
+# still names its result is reported instead of stopping on it.
 RESULT_NAMED = "result_named"
 NO_RESULT = "no_result"
 WHOLE_VERDICTS = (RESULT_NAMED, NO_RESULT, COULD_NOT_READ)
@@ -111,6 +112,13 @@ WHOLE_RULE_TEXT = (
     "with its reason are not places."
 )
 
+STAGE_SIDE_READING = (
+    "Directions to the executor (stage review): the title, place and result of a stage may name the "
+    "part the work concerns and what will exist or run after it. A direction which places of existing "
+    "code to change, how to split or rebuild them, or which steps to take stops the stage even when "
+    "its result is named, whatever the rule above says of the statement by itself."
+)
+
 TYPE_ENTRY_READING = (
     "Type-entry reading (order review): read the order's type entry against its recorded search. A "
     "listed result that should have counted as the type is a concern; so is a named resolving record "
@@ -146,7 +154,20 @@ _WHOLE_PROMPT = (
     "`could_not_read` is for a text you cannot read at all.\n\n{rule}\n\n{side_block}The text stands in "
     "the place `{place}`.\n\n{conditions_block}{site_block}Text:\n{text}\n"
 )
-# Asked only where the caller names the fields that are the customer's side of an order (`side_of`).
+
+
+@dataclass(frozen=True)
+class _Side:
+    """The fields of a text the whole-text judge gives a second answer about, and how a stop on that
+    answer reads. `forms` are the alternative sets of field names; the first with a filled field is
+    the one asked about."""
+    block: str
+    forms: tuple
+    stopped: str
+    advice: str
+    elsewhere: str
+
+
 _SIDE_BLOCK = (
     "The fields {labels} of the text are the customer's side of an order. Give a second answer, "
     'separate from the verdict, as one more field of the JSON object: "customer_side": {{"free": true '
@@ -155,20 +176,46 @@ _SIDE_BLOCK = (
     "build, which the rule lets an order hold only as a named binding condition; quote every such "
     "passage. A side that names its result may still not be free, and the other way round.\n\n"
 )
+_STAGE_SIDE_BLOCK = (
+    "The fields {labels} of the text state what the parent requires of the executor's work. Give a second "
+    'answer, separate from the verdict, as one more field of the JSON object: "customer_side": {{"free": '
+    'true | false, "quotes": ["<a passage copied verbatim from one of those fields>"]}}. `free` is false '
+    "when a requirement in any of those fields directs the executor which places of existing code to "
+    "change, how to split or rebuild them, or which steps to take; quote every such passage. Not such "
+    "directions: given material and sources, what already exists, prohibitions, named constraints, "
+    "acceptance checks, and naming what will exist or run after the work, even in a named file; such a "
+    "build statement is still a remark of the first answer. A text that names its result may still not "
+    "be free, and the other way round.\n\n"
+)
 SIDE_NOT_FREE = "side_not_free"
-_SIDE_FIELDS = (("customer side step", "customer side missing", "customer side product"),
-                ("goal", "done_criterion"))
+
+_ORDER_SIDE = _Side(
+    block=_SIDE_BLOCK,
+    forms=(("customer side step", "customer side missing", "customer side product"),
+           ("goal", "done_criterion")),
+    stopped="its customer's side prescribes the executor's means, a way of working or the product's build",
+    advice="state the requirement in the language of the customer's own activity, or move the means, "
+           "the way of working or the build into a named binding condition",
+    elsewhere="quoted against the customer's side, found outside that side's fields")
+_STAGE_SIDE = _Side(
+    block=_STAGE_SIDE_BLOCK,
+    forms=(("title", "place", "result"), ("brief",)),
+    stopped="it directs the executor which existing code to change, how to split or rebuild it, or which "
+            "steps to take",
+    advice="name the result and leave the way to it to the executor's sub-plan, or set a real constraint "
+           "as a named binding condition",
+    elsewhere="quoted as a direction to the executor, found outside the fields that state the requirement")
+_SIDES = {CUSTOMER_SIDE: _ORDER_SIDE, BRIEF: _STAGE_SIDE, STAGE_DESCRIPTION: _STAGE_SIDE}
 
 
 def side_of(place: str, fields: dict) -> dict:
-    """The fields of a text that are the customer's side of an order, label to text: of a new-form
+    """The fields of a text at `place` the second answer is asked about, label to text: of a new-form
     order its step, what is missing and its product; of an old-form order (only the measure reads
-    one) its goal and its done criterion. Every other text — a brief, a stage description — has none,
-    and no second answer is asked about it."""
-    if place != CUSTOMER_SIDE:
-        return {}
-    for form in _SIDE_FIELDS:
-        named = {label: fields[label] for label in form if (fields.get(label) or "").strip()}
+    one) its goal and its done criterion; of a stage's brief or description its title, place and
+    result; of a free brief its whole text. Empty at every other place, where none is asked."""
+    for form in _SIDES[place].forms if place in _SIDES else ():
+        named = {label: body for name in form for label, body in fields.items()
+                 if _STAGE_LABEL.sub("", label) == name and (body or "").strip()}
         if named:
             return named
     return {}
@@ -197,10 +244,10 @@ class Finding:
 
 @dataclass(frozen=True)
 class Remark:
-    """A method or how-built statement judge_text found inside a whole text, or a passage it quoted
-    for the customer's side that stands outside that side's fields: a report beside the verdict. A
-    remark itself never stops (`is_defect`/`defect_line` are for a `Finding`); the customer's side of
-    an order is stopped by its own finding, on a quote code found in a field of that side."""
+    """A method or how-built statement judge_text found inside a whole text, or a passage its second
+    answer quoted from outside the fields it was asked about: a report beside the verdict. A remark
+    itself never stops (`is_defect`/`defect_line` are for a `Finding`); the second answer stops by its
+    own finding, on a quote code found in one of those fields (`side_of`)."""
     label: str
     place: str
     verdict: str
@@ -279,21 +326,21 @@ _SIDE_ANSWER = "a boolean `free` and a list of strings `quotes`"
 def _whole_inputs_text(text: str, place: str, conditions: str, site: str = "", side=None) -> str:
     """Everything a stored whole-text verdict rests on: the judged text, where it stands, the
     conditions read beside it, the rule, the prompt wrapper, the stronger model tier and, where a
-    second answer is asked, the fields named as the customer's side and the form that answer was
-    accepted in, so that an answer accepted in another form is read afresh."""
+    second answer is asked, the fields it is asked about, its question and the form that answer was
+    accepted in, so that an answer to another question or in another form is read afresh."""
     inputs = {"whole": True, "text": text, "place": place, "conditions": conditions,
               "rule": WHOLE_RULE_TEXT, "prompt": _WHOLE_PROMPT, "model": GJ._WHOLE_JUDGE_MODEL}
     if site:
         inputs.update(site=site, site_block=_SITE_BLOCK)
     if side:
-        inputs.update(side=side, side_block=_SIDE_BLOCK, side_answer=_SIDE_ANSWER)
+        inputs.update(side=side, side_block=_SIDES[place].block, side_answer=_SIDE_ANSWER)
     return json.dumps(inputs, sort_keys=True)
 
 
 def _whole_prompt(text: str, place: str, conditions: str, site: str, side=None) -> str:
     return _WHOLE_PROMPT.format(
         rule=WHOLE_RULE_TEXT, place=place, text=text,
-        side_block=_SIDE_BLOCK.format(labels=", ".join(f"`{label}`" for label in side)) if side else "",
+        side_block=_SIDES[place].block.format(labels=", ".join(f"`{label}`" for label in side)) if side else "",
         conditions_block=_CONDITIONS_BLOCK.format(conditions=conditions) if conditions else "",
         site_block=_SITE_BLOCK.format(site=site) if site else "")
 
@@ -369,9 +416,9 @@ def judge_text(text: str, place: str, *, conditions: str = "", site: str = "", s
     `conditions` is read beside the text as context and never judged as part of it, the same as `site`.
     A remark whose quote is not actually in the text is dropped. Read on a tier stronger than the
     per-statement judge (`judge`), and cached by the digest of every input the verdict rests on.
-    `side` (`side_of`) names the fields that are the customer's side of an order: only then is the
-    second answer asked, and `side` in the result is its `_side_reading` (None where it was not asked);
-    a reply without the answer it was asked for is `could_not_read`."""
+    `side` (`side_of`) names the fields a second answer is asked about: only then is it asked, and
+    `side` in the result is its `_side_reading` (None where it was not asked); a reply without the
+    answer it was asked for is `could_not_read`."""
     site = site[:SITE_MAX_CHARS] if (site or "").strip() else ""
     inputs = _whole_inputs_text(text, place, conditions, site, side)
     digest = hashlib.sha256(inputs.encode("utf-8")).hexdigest()
@@ -440,22 +487,14 @@ def site_defects(statements, *, runner=None, stop_on_unread=False) -> list[Findi
     return defects(statements, runner=runner, cache=cache_dir(), stop_on_unread=stop_on_unread)
 
 
-def whole_site_finding(label: str, place: str, text: str, *, conditions: str = "", runner=None,
-                       cache=None) -> tuple[Finding | None, list[Remark]]:
-    """judge_text on `text` at `place`: `(finding, remarks)`. `finding` is None unless the text, read
-    as a whole, never names its result or could not be read — the only two ways a text with no
-    customer's side (`side_of`) stops; `remarks` reports every method/how-built statement found inside
-    a text that does name its result, a report beside the verdict. Empty `text` is not judged."""
-    found, remarks = whole_site_findings(label, place, text, conditions=conditions, runner=runner, cache=cache)
-    return (found[0] if found else None), remarks
-
-
 def whole_site_findings(label: str, place: str, text: str, *, conditions: str = "", side=None,
                         runner=None, cache=None) -> tuple[list[Finding], list[Remark]]:
-    """`whole_site_finding` where `side` names the customer's side of an order: beside the finding on
-    the whole text there may be a second, separate one (`SIDE_NOT_FREE`) when the judge says that side
-    is not free and code finds a quote of it in one of its fields. A quote found only elsewhere in
-    the text is a remark."""
+    """judge_text on `text` at `place`: `(findings, remarks)`. One finding when the text, read as a
+    whole, never names its result or could not be read; where `side` (`side_of`) names fields, a second,
+    separate one (`SIDE_NOT_FREE`) when the judge says they are not free and code finds its quote in one
+    of them. `remarks` reports every method/how-built statement found inside a text that does name its
+    result, and a quote of the second answer found only elsewhere in the text. Empty `text` is not
+    judged."""
     if not (text or "").strip():
         return [], []
     reply = judge_text(text, place, conditions=conditions, side=side, runner=runner, cache=cache)
@@ -471,15 +510,9 @@ def whole_site_findings(label: str, place: str, text: str, *, conditions: str = 
     return found, remarks
 
 
-def site_whole_finding(label: str, place: str, text: str, *, conditions: str = "",
-                       runner=None) -> tuple[Finding | None, list[Remark]]:
-    """`whole_site_finding`, as every production site asks for it: judged through the digest cache."""
-    return whole_site_finding(label, place, text, conditions=conditions, runner=runner, cache=cache_dir())
-
-
 def site_whole_findings(label: str, place: str, text: str, *, conditions: str = "", side=None,
                         runner=None) -> tuple[list[Finding], list[Remark]]:
-    """`whole_site_findings` through the digest cache, as the order review asks for it."""
+    """`whole_site_findings`, as every production site asks for it: judged through the digest cache."""
     return whole_site_findings(label, place, text, conditions=conditions, side=side, runner=runner,
                                cache=cache_dir())
 
@@ -507,8 +540,7 @@ def _advice(finding: Finding) -> str:
     if finding.verdict == METHOD:
         return _METHOD_ADVICE.get(finding.place, _NAME_THE_RESULT)
     if finding.verdict == SIDE_NOT_FREE:
-        return ("state the requirement in the language of the customer's own activity, or move the means, "
-                "the way of working or the build into a named binding condition")
+        return _SIDES[finding.place].advice
     return _NAME_THE_RESULT
 
 
@@ -520,7 +552,7 @@ def defect_line(finding: Finding) -> str:
     elif finding.verdict == METHOD:
         what = "it states a method"
     elif finding.verdict == SIDE_NOT_FREE:
-        what = "its customer's side prescribes the executor's means, a way of working or the product's build"
+        what = _SIDES[finding.place].stopped
     else:
         what = "it states how the product is built"
     where = finding.place.replace("_", " ")
@@ -533,7 +565,7 @@ def remark_line(remark: Remark) -> str:
     that still names its result, beside the verdict rather than a stop."""
     what = "it states a method" if remark.verdict == METHOD else "it states how the product is built"
     if remark.verdict == SIDE_NOT_FREE:
-        what = "quoted against the customer's side, found outside that side's fields"
+        what = _SIDES[remark.place].elsewhere
     where = remark.place.replace("_", " ")
     quote = f' — "{remark.quote}"' if remark.quote else ""
     reason = f" — {remark.reason}" if remark.reason else ""

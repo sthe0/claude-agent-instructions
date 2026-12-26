@@ -3914,6 +3914,13 @@ hits = 1
 hit_classes = ["structural"]
 reviewed_by = "coordinator"
 
+[sites."scripts/agentctl/method_statement.py::side_of::pattern.sub"]
+class = "structural"
+ground = "_STAGE_LABEL.sub drops the 'stage N ' prefix the engine itself writes in a statement's label, so the label is compared by field name; fixed label syntax, the statement's text is not read."
+hits = 1
+hit_classes = ["structural"]
+reviewed_by = "coordinator"
+
 [sites."scripts/method-statement-eval.py::_imported_files::pattern.findall"]
 class = "structural"
 ground = "IMPORT_TOKEN.findall reads the '@<path>' import tokens out of an instruction file; fixed import syntax whose result is checked against the file system, not free-text meaning."

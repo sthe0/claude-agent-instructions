@@ -22,7 +22,7 @@ from types import SimpleNamespace
 
 import pytest
 
-from agentctl import cli, cli_order, cli_review, method_statement, plugins, render
+from agentctl import cli, cli_dispatch, cli_order, cli_review, method_statement, plugins, render
 from agentctl.plan import load_plan, review_pairs
 from order_agreement_mutants import mutant  # noqa: F401  (autouse fixture)
 from test_meta_order import _write_plan
@@ -713,6 +713,7 @@ def test_plan_review_prompt_carries_rule(tmp_path):
 
     assert M.RULE_TEXT in base and M.TYPE_ENTRY_READING in base
     assert M.RULE_TEXT in stage and M.TYPE_ENTRY_READING not in stage
+    assert M.STAGE_SIDE_READING in stage and M.STAGE_SIDE_READING not in old_base
     assert M.RULE_TEXT not in old_base
 
     judge = WholeJudge(M.NO_RESULT)
@@ -1041,6 +1042,23 @@ def test_a_pass_on_a_new_form_plan_is_refused_on_a_defect(ostore, tmp_path, scop
     assert not method.ok and method.action == "fix_plan" and "never names the result" in method.detail
     assert "stage 1" in method.detail and not unread.ok and unread.action == "fix_plan"
     assert "could not read" in unread.detail
+
+
+def test_a_direction_to_the_executor_stops_the_pass_the_driver_and_the_dispatch(ostore, tmp_path):
+    _start(ostore)
+    path = _plan_file(tmp_path)
+    stage = load_plan(path).stages[0]
+    state = ostore.load(SESSION)
+    state.plan_path = str(path)
+    judge = WholeJudge(side=(False, [stage.title]))
+
+    passed = _whole_plan_pass(ostore, path, judge)
+    [concern] = _topo().field_place_concerns(str(path), "unit:1", runner=judge)
+    dispatched = cli_dispatch._brief_method_refusal(state, stage, judge)
+
+    assert not passed.ok and "directs the executor" in passed.detail
+    assert concern.startswith("blocking: stage:1 ") and "directs the executor" in concern
+    assert not dispatched.ok and any("directs the executor" in line for line in dispatched.data["problems"])
 
 
 def test_a_pass_on_a_new_form_plan_reads_the_stage_descriptions(ostore, tmp_path):
