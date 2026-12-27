@@ -41,6 +41,8 @@ committed work reaching its terminal VCS state
 <!-- protected-action: push-trunk -->
 Trunk/main-push needs explicit confirmation. Check that approval covers the destination and commits. Permission to commit locally or push a personal branch is insufficient.
 
+**Exception: the user's personal area.** A shared repository can hold a directory that belongs to the user alone. When project or personal memory records the user's standing grant for that directory, the session merges its own request there itself, without a further question and without waiting for an approval mark. Before merging, read the request's file list: a single file outside the directory puts the whole request back under the rule above. Required automated checks still have to pass. Memory of the grant names the directory and the merge command. *(Difficulty removed: a finished request in the user's own directory waited for an approval and a confirmation nobody needed. User correction 2026-12-27.)*
+
 **For an authorized trunk delivery**, land in its own step before `verify-final`. Check the integrated result against the requested target. After the last successful verification, ask for explicit confirmation with the 1-5 quality rating. Where the engine requires it, use `[resolution-ask]` for the root or the child-specific marker in the driving conversation. Add `--skip-solved-marker` when writing a ticket label is outside scope. The following mechanics apply to authorized integration.
 
 - **(a)** For an authorized personal branch delivery, push the agreed commits to the declared remote. Check shared-branch protections and the separate Core confirmation policy before any trunk operation.

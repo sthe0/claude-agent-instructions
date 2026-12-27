@@ -2,9 +2,10 @@
 
 The `tracker-management` skill is a deterministic publish-workflow layered on top
 of coordination — it publishes the plan before approval, nudges the open->
-in-progress ticket transition once the plan is approved and work begins, posts a
-progress note at each stage boundary, a note when the plan is re-normed, and the
-final result before the task closes. Historically the skill's "Phase hooks" table told the *coordinator*
+in-progress ticket transition once the plan is approved and work begins, asks at
+each stage boundary for a progress record (a post only when the user wants interim
+updates, otherwise a skip), and publishes the final result before the task closes.
+A plan revision is recorded and never posted. Historically the skill's "Phase hooks" table told the *coordinator*
 to remember each of those moments. That is exactly the cognition the engine can
 own: this plugin OBSERVES the matching core transitions and surfaces a
 `publish_*` PluginDirective at each, and a gate keeps the task from closing until
@@ -200,10 +201,16 @@ def _observe_record_result(state, bag) -> list[PluginDirective]:
             f"comment of its own, then {record}`"
         )
     detail = f"{what}; {where}"
+    if not rolling:
+        detail = (
+            "the ticket gets the finished result only: unless the user asked for "
+            f"interim updates on it, post nothing and {record} --skipped --note "
+            f"\"result only\"`. If they did ask: {detail}"
+        )
     if journaled:
         detail += (
-            " — the resolution gate requires this exact per-stage entry before "
-            "the task can resolve. If this work will ship through a PR, record it "
+            " — the resolution gate requires this exact per-stage entry, or its "
+            "recorded skip, before the task can resolve. If this work will ship through a PR, record it "
             "once the PR exists (`plugin-record --plugin tracker --phase pr --pr "
             "<url>`): the per-stage entries are then waived, and a stage passed "
             "before that is closed with `--skipped --note <why>`"
@@ -226,26 +233,18 @@ def _last_replan_kind(state) -> str | None:
 
 
 def _observe_replan(state, bag) -> list[PluginDirective]:
-    # The engine already classifies every replan by `kind`; a `refinement` or
-    # `no_change` replan is an internal correction with no reader-visible scope
-    # change, so an unconditional "post what changed" directive here produces
-    # exactly the bureaucratic planning-journal entries tech-writer rule 12
-    # forbids — fold these instead of nudging a standalone post.
+    # `kind` describes the plan's structure, not what a ticket reader gains, so it
+    # never decides whether to post: a comment per plan revision is the planning
+    # journal tech-writer rule 12 forbids.
     kind = _last_replan_kind(state)
-    if kind in ("refinement", "no_change"):
-        detail = (
-            f"replan kind={kind}: an internal correction, no reader-visible "
-            "scope change. Do NOT post a standalone comment — fold one line "
-            "into the next substantive ticket entry (tech-writer rule 12), "
-            "then `plugin-record --plugin tracker --phase replan --skipped "
-            f"--note \"{kind} replan, folded into next entry\"`"
-        )
-    else:
-        detail = (
-            "replan kind=substantive: post what changed in the plan and why, "
-            "with a link to the revised plan, then `plugin-record --plugin "
-            "tracker --phase replan`"
-        )
+    label = kind or "unknown"
+    detail = (
+        f"replan kind={label}: do NOT post a comment about the plan revision. If it "
+        "changed the scope or the expected result for the reader, say so in one line "
+        "of the next ticket entry or of the final result (tech-writer rule 12). Then "
+        "`plugin-record --plugin tracker --phase replan --skipped --note "
+        f"\"{label} replan, no separate comment\"`"
+    )
     return [PluginDirective(
         "tracker", "publish_replan", detail,
         data={"tracker_key": _key(bag), "kind": kind},
@@ -371,9 +370,10 @@ def _journal_gate(state, bag) -> list[str]:
         return []
     stage_list = ", ".join(str(i) for i in missing)
     return [f"stage(s) {stage_list} passed with declared output_artifacts but carry no "
-            "per-stage ticket entry — post a substantive progress comment for each "
-            "(figures/caveats/artifacts, not a one-liner), then `plugin-record --plugin "
-            "tracker --phase progress --stage <n>`"]
+            "per-stage ticket entry — record each as skipped (`plugin-record --plugin "
+            "tracker --phase progress --stage <n> --skipped --note \"result only\"`), or, "
+            "if the user asked for interim updates, post a substantive progress comment "
+            "(figures/caveats/artifacts, not a one-liner) and record it without --skipped"]
 
 
 def _resolution_gate(state, bag) -> list[str]:

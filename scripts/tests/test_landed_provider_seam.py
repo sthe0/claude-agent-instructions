@@ -113,7 +113,8 @@ def test_broken_plugin_is_typed_and_cli_exits_97(tmp_path, monkeypatch, source):
 @pytest.mark.parametrize("verdict,code", [("True", 0), ("False", 1), ("None", 97)])
 def test_cli_maps_provider_verdict_to_exit_code(tmp_path, monkeypatch, verdict, code):
     plugin_dir = install_provider(tmp_path, monkeypatch, verdict=verdict)
-    result = run_check(env={"CLAUDE_LANDED_CHECK_PLUGIN_DIR": str(plugin_dir)})
+    result = run_check(env={"CLAUDE_LANDED_CHECK_PLUGIN_DIR": str(plugin_dir),
+                            "CLAUDE_LANDED_CHECK_RETRY_DELAYS_S": ""})
     assert result.returncode == code, result.stderr
 
 
@@ -346,6 +347,7 @@ def test_a_provider_name_with_a_trailing_newline_is_rejected():
 def test_landed_check_result_end_to_end_with_a_real_plugin(tmp_path, monkeypatch, verdict, ok, refused):
     from agentctl import cli
     install_provider(tmp_path, monkeypatch, verdict=verdict)
+    monkeypatch.setenv("CLAUDE_LANDED_CHECK_RETRY_DELAYS_S", "")
     stage = provider_stage(delivered_head="tok")
     state = SessionState(session_id="p8", task_id="t", stages=[stage], repo_root=str(tmp_path))
     got_ok, refusal, _result = cli._landed_check_result(state, stage.criterion.landed, None)
@@ -354,6 +356,44 @@ def test_landed_check_result_end_to_end_with_a_real_plugin(tmp_path, monkeypatch
     if refused:
         assert "fake" in refusal and "cannot decide" in refusal
         assert "origin" not in refusal
+
+
+SCRIPTED_PROVIDER = """\
+from pathlib import Path
+
+ANSWERS = {answers}
+CALLS = Path({calls!r})
+
+def freeze(venue):
+    return "tok"
+
+def is_landed(token, target):
+    asked = len(CALLS.read_text()) if CALLS.exists() else 0
+    CALLS.write_text("x" * (asked + 1))
+    answer = ANSWERS[min(asked, len(ANSWERS) - 1)]
+    if answer == "raise":
+        raise RuntimeError("broken")
+    return answer
+"""
+
+
+@pytest.mark.parametrize("answers,delays,exit_code,asked", [
+    ([None, True], "0,0", 0, 2),
+    ([None, None, False], "0,0", 1, 3),
+    ([None], "0,0", 97, 3),
+    ([None, True], "", 97, 1),
+    ([False, True], "0,0", 1, 1),
+    (["raise", True], "0,0", 97, 1),
+    ([None, True], "soon", 97, 1),
+])
+def test_only_an_undecided_provider_is_asked_again(
+        tmp_path, monkeypatch, answers, delays, exit_code, asked):
+    calls = tmp_path / "calls"
+    install_provider(tmp_path, monkeypatch,
+                     source=SCRIPTED_PROVIDER.format(answers=answers, calls=str(calls)))
+    result = run_check(env={"CLAUDE_LANDED_CHECK_RETRY_DELAYS_S": delays})
+    assert result.returncode == exit_code, result.stderr
+    assert len(calls.read_text()) == asked
 
 
 def test_a_missing_plugin_is_a_refusal_naming_the_provider_and_its_reason(tmp_path, monkeypatch):
