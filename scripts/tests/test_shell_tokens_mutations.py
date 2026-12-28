@@ -70,7 +70,7 @@ from test_shell_tokens_nonwidening import CASES, GRID_COMMANDS  # noqa: E402
 THIS_FILE = Path(__file__).resolve()
 SHELL_TOKENS_PATH = SCRIPTS_DIR / "lib" / "shell_tokens.py"
 BASH_WRITE_TARGETS_PATH = SCRIPTS_DIR / "lib" / "bash_write_targets.py"
-GUARD_HOOK_PATH = SCRIPTS_DIR / "hook-guard-canon-readonly.py"
+GUARD_HOOK_PATH = SCRIPTS_DIR / "lib" / "rules" / "canon_guard.py"
 
 # Pins the exact shape `_removal_regions` had when NARROWING_SITES_EXPECTED,
 # MUTATIONS_EXPECTED and MUTATION_CATALOGUE's anchor lines were measured. A
@@ -80,7 +80,7 @@ GUARD_HOOK_PATH = SCRIPTS_DIR / "hook-guard-canon-readonly.py"
 MODULE_CONTRACT_SHA256 = {
     SHELL_TOKENS_PATH: "2d07f4a1d40205218979db45b4553b6f4b55c611ad3cb0bebda3230677f6dd1b",
     BASH_WRITE_TARGETS_PATH: "1e803bb5568a621693341420671eb515010cba067a16967733510bd809cea6ab",
-    GUARD_HOOK_PATH: "c877e17b59906e592d7d66df7a26a758a4453557c63a90aa45eab82295712068",
+    GUARD_HOOK_PATH: "64b707e2388a84de2720da36076a5658c13b22ccee22aa3d82586b33a581faeb",
 }
 
 

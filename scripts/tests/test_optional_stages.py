@@ -861,7 +861,7 @@ ALLOWED_SINGLE_STAGE_SITES: "dict[tuple[str, str], str]" = {
         "lowercase hit on `getattr(state.resolution, \"passed\")`: the resolution gate's own "
         "flag, not a stage status"
     ),
-    ("hook-turn-end-gate.py", "resolution_turn_blockers"): (
+    ("lib/rules/turn_end.py", "resolution_turn_blockers"): (
         "lowercase hit on `getattr(resolution, \"passed\")`: the resolution gate's own flag; "
         "the stage-completeness question in this function goes through all_stages_passed, "
         "which is the settled predicate under its legacy name"

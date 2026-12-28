@@ -50,8 +50,8 @@ scripts/lib/judge_latency.py:210:0e117013  # 5.93->3.01 / 15.75->8.145 = binary_
 scripts/lib/judge_latency.py:213:803cde96  # 23.21s = binary_ask's merged max, one field call's outlier above the synthetic series' own max
 
 # --- scripts/hook-turn-end-gate.py -------------------------------------------
-scripts/hook-turn-end-gate.py:102:711b9358  # historical: the 5s registration and advisor's 8s default this hook used to run under — the defect record, not a current number
-scripts/hook-turn-end-gate.py:128:85411ac9  # 34.78s = the single outlier observation in silent_closure's latency sample (samples/judge-latency/silent-closure-sample.json), a genuine model call kept standing rather than trimmed, same discipline as the outage_escalation row's own single-observation max
+scripts/hook-turn-end-gate.py:104:711b9358  # historical: the 5s registration and advisor's 8s default this hook used to run under — the defect record, not a current number
+scripts/hook-turn-end-gate.py:130:85411ac9  # 34.78s = the single outlier observation in silent_closure's latency sample (samples/judge-latency/silent-closure-sample.json), a genuine model call kept standing rather than trimmed, same discipline as the outage_escalation row's own single-observation max
 
 # --- scripts/hook-deferring-disposition-gate.py ------------------------------
 scripts/hook-deferring-disposition-gate.py:80:ee896197  # 13.47/39.99/100.75 = deferring_disposition's merged median/p90/max (n=50, lib/judge_latency.py), quoted to show the fixed 300s budget has headroom over the merged row
@@ -176,5 +176,5 @@ live-run-evidence.md:97:0de45831  # 39.99 = max of the sampled deferring pool; 4
 live-run-evidence.md:98:ab2a9d29  # 5s = 45 - 39.99 rounded, the headroom the ceiling holds over the observed maximum; called thin because the live run consumed most of it
 live-run-evidence.md:109:f45cde0c  # 29.94/32.23/37.58/37.82 = the four standard estimators on the n=18 deferring sample; quoted to justify pinning nearest-rank, which is what lib/judge_latency.p90 implements
 live-run-evidence.md:170:e17da07e  # 71.96 = defer_yes max in lean-sample.json, the rejected lean prompt's tail; a SUPPORTING sample that feeds no row
-scripts/hook-turn-end-gate.py:133:0e47cfbc  # paraphrase of the 2026-09-28 user cap decision (300 s whole-gate wait), recorded in field-cap-decision.json
+scripts/hook-turn-end-gate.py:135:0e47cfbc  # paraphrase of the 2026-09-28 user cap decision (300 s whole-gate wait), recorded in field-cap-decision.json
 scripts/hook-deferring-disposition-gate.py:77:54c965fc  # paraphrase of the 2026-09-28 user cap decision (300 s whole-gate wait), recorded in field-cap-decision.json

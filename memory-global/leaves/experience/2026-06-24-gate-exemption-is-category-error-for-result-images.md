@@ -1,7 +1,7 @@
 ---
 name: 2026-06-24-gate-exemption-is-category-error-for-result-images
 guidance: "Before exempting a path from a gate, check what process produces the file. A plan is an output of planning and has its own write rules."
-review_sources: [scripts/hook-state-gate.py]
+review_sources: [scripts/hook-state-gate.py, scripts/lib/rules/plan_gate.py]
 # The description records the original incident. Use guidance for current action.
 description: "Difficulty — a path is blanket-exempted from a process-gate because it 'isn't task output', but the artifact is in fact the result-image of a process the same gate governs (a plan is the output of planning). The unconditional exemption is then a category error: it lets the artifact be mutated in states where mutating it is exactly the thing the gate exists to catch. Fix: gate it with a phase/node-aware rule (writable only in the producing phase, frozen after), and resist weakening the gate to preserve an existing escape hatch — route the escape through the difficulty-overcoming path instead."
 type: reference

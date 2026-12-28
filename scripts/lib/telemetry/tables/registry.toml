@@ -1264,7 +1264,7 @@ kind = "elementary"
 part_of = []
 place = "user_interaction"
 source_keys = ["judge:binary_ask"]
-calling_modules = ["scripts/hook-turn-end-gate.py"]
+calling_modules = ["scripts/hook-turn-end-gate.py", "scripts/lib/rules/turn_end.py"]
 
 [[members]]
 name = "judge:code_effects"
@@ -1300,7 +1300,7 @@ kind = "elementary"
 part_of = []
 place = "instruction_delivery"
 source_keys = ["judge:feedback_signal"]
-calling_modules = ["scripts/hook-turn-end-gate.py", "scripts/lib/prompt_judges.py"]
+calling_modules = ["scripts/hook-turn-end-gate.py", "scripts/lib/prompt_judges.py", "scripts/lib/rules/turn_end.py"]
 
 [[members]]
 name = "judge:grounding_link"
@@ -1345,7 +1345,7 @@ kind = "elementary"
 part_of = []
 place = "difficulty_handling"
 source_keys = ["judge:outage_escalation"]
-calling_modules = ["scripts/hook-escalation-diagnosis-gate.py", "scripts/hook-turn-end-gate.py"]
+calling_modules = ["scripts/hook-escalation-diagnosis-gate.py", "scripts/hook-turn-end-gate.py", "scripts/lib/rules/turn_end.py"]
 
 [[members]]
 name = "judge:published_attachment"
@@ -1399,7 +1399,7 @@ kind = "elementary"
 part_of = []
 place = "user_interaction"
 source_keys = ["judge:silent_closure"]
-calling_modules = ["scripts/hook-turn-end-gate.py"]
+calling_modules = ["scripts/hook-turn-end-gate.py", "scripts/lib/rules/turn_end.py"]
 
 [[members]]
 name = "judge:unattributed"

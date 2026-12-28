@@ -1,7 +1,7 @@
 ---
 name: 2026-06-25-state-gate-needs-acting-session-at-executing-via-toml
 guidance: "Check the writing session and file type. A small change can enter execution via next-stage without a TOML plan. Substantive changes follow the plan route."
-review_sources: [scripts/hook-state-gate.py, scripts/tests/test_walkthrough.py, scripts/agentctl/cli_approval.py]
+review_sources: [scripts/hook-state-gate.py, scripts/lib/rules/plan_gate.py, scripts/tests/test_walkthrough.py, scripts/agentctl/cli_approval.py]
 # The description records the original incident. Use guidance for current action.
 description: "Production Edit/Write is denied unless the engine state of the session that issues the write is at an execution node (EXECUTING). Two non-obvious consequences: (1) markdown plans are structure-verified but do NOT populate state.stages, so next-stage/dispatch never reach EXECUTING — only a .toml plan populates stages; (2) a spawned developer runs under its OWN fresh, unclassified session, so the parent being at EXECUTING does not authorize the child — the child is denied every write and burns its whole budget before dying."
 type: reference

@@ -728,7 +728,11 @@ def _hooks_that_call_a_judge() -> "set[str]":
     or `id`), which is what excludes `judge_budget.JudgeBudget(...)` — the called
     name there is `JudgeBudget` — without a special case, and which ignores every
     mention of a judge inside a docstring or comment. `_hook_scripts()` confines
-    the sweep to `scripts/hook-*.py`."""
+    the sweep to `scripts/hook-*.py`.
+
+    A hook that hands its judging to a shared rule (`from lib.rules import x` or
+    `from lib.rules.x import y`) is read together with that rule: the model call
+    still runs in the hook's process, under the hook's registered timeout."""
     found = set()
     for p in _hook_scripts():
         try:
@@ -737,7 +741,15 @@ def _hooks_that_call_a_judge() -> "set[str]":
             continue
         imports_advisor = False
         calls_judge = False
-        for node in ast.walk(tree):
+        nodes = list(ast.walk(tree))
+        imports = [n for n in nodes if isinstance(n, ast.ImportFrom) and n.module]
+        rules = {a.name for n in imports if n.module == "lib.rules" for a in n.names}
+        rules |= {n.module.removeprefix("lib.rules.") for n in imports
+                  if n.module.startswith("lib.rules.")}
+        for rule in sorted(rules):
+            source = (SCRIPTS / "lib" / "rules" / f"{rule}.py").read_text(encoding="utf-8")
+            nodes.extend(ast.walk(ast.parse(source)))
+        for node in nodes:
             if isinstance(node, ast.ImportFrom):
                 if node.module == "agentctl" and any(
                     a.name == "advisor" for a in node.names
@@ -757,6 +769,17 @@ def _hooks_that_call_a_judge() -> "set[str]":
         if imports_advisor and calls_judge:
             found.add(p.name)
     return found
+
+
+@pytest.mark.parametrize("form", [
+    "from lib.rules import turn_end",
+    "from lib.rules.turn_end import decide",
+])
+def test_a_hook_whose_rule_calls_a_judge_counts_as_a_judge_caller(form, tmp_path, monkeypatch):
+    hook = tmp_path / "hook-fixture.py"
+    hook.write_text(form + "\n", encoding="utf-8")
+    monkeypatch.setattr(sys.modules[__name__], "_hook_scripts", lambda: [hook])
+    assert _hooks_that_call_a_judge() == {hook.name}
 
 
 def test_timeout_requirements_scope_matches_every_judge_caller():

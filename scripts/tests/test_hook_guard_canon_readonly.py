@@ -22,6 +22,8 @@ import subprocess
 import sys
 from pathlib import Path
 
+import pytest
+
 SCRIPTS_DIR = Path(__file__).resolve().parent.parent
 HOOK_SCRIPT = SCRIPTS_DIR / "hook-guard-canon-readonly.py"
 
@@ -513,6 +515,29 @@ def test_malformed_stdin_allows(tmp_path):
     )
     assert proc.returncode == 0
     assert proc.stdout.strip() == ""
+
+
+def test_missing_command_denies_from_a_deleted_directory(tmp_path):
+    core = make_core(tmp_path)
+    gone = tmp_path / "gone"
+    gone.mkdir()
+    proc = subprocess.run(
+        [sys.executable, "-c", "import os, sys; os.rmdir(os.getcwd()); os.execv(sys.executable, sys.argv[1:])",
+         sys.executable, str(HOOK_SCRIPT)],
+        input=json.dumps({"tool_name": "Bash", "tool_input": {}}),
+        cwd=gone,
+        env={**os.environ, **GIT_ENV, "CLAUDE_INSTRUCTIONS_REPO": str(core)},
+        capture_output=True,
+        text=True,
+    )
+    assert _denied(proc), proc.stdout + proc.stderr
+
+
+@pytest.mark.parametrize("command", ["git commit -m x", "echo hi > a.py"])
+def test_relative_cwd_allows(tmp_path, command):
+    core = make_core(tmp_path)
+    proc = run_hook(core, {"tool_name": "Bash", "tool_input": {"command": command}, "cwd": "work"})
+    assert _allowed(proc), proc.stdout + proc.stderr
 
 
 # --- #44 residual: the bare-`git commit`-under-cwd-reset deny is CORRECT -------

@@ -53,10 +53,10 @@ KNOWN_UNGUARDED_HARD_SINKS = {
     ),
     "c66f1c838758119e": (
         "scripts/hook-guard-canon-readonly.py", "main",
-        "structural: this file has no local regex; its one-hop transitive "
-        "import lib.shell_tokens carries only shell-token-syntax regexes "
-        "(assignment-prefix / delimiter-word / definition patterns), never "
-        "natural-language meaning.",
+        "structural: the verdict comes from lib.rules.canon_guard, which has no "
+        "regex, like this file; its import lib.shell_tokens carries only "
+        "shell-token-syntax regexes (assignment-prefix / delimiter-word / "
+        "definition patterns), never natural-language meaning.",
     ),
     "6fd054ca18985f63": (
         "scripts/hook-guard-bash-source-edit.py", "main",
@@ -95,17 +95,17 @@ KNOWN_UNGUARDED_HARD_SINKS = {
     ),
     "c487fa3edf74bd84": (
         "scripts/hook-state-gate.py", "deny_with",
-        "structural: this file has no local regex; its one-hop transitive "
-        "import agentctl.exempt_paths carries only a file-extension "
-        "path-syntax regex (_PRODUCTION_FILE_RE), never natural-language "
-        "meaning.",
+        "structural: the verdict comes from lib.rules.plan_gate, which has no "
+        "regex, like this file; its import agentctl.exempt_paths carries only "
+        "a file-extension path-syntax regex (_PRODUCTION_FILE_RE), never "
+        "natural-language meaning.",
     ),
     "23f1443ae65073d6": (
         "scripts/hook-turn-end-gate.py", "decide",
-        "decide() calls build_context() (which runs every prefilter + judge_* "
-        "call and freezes the results) then collect_blockers() — the "
-        "propagation point where the judge-guarded booleans reach this "
-        "stop_block sink.",
+        "decide() calls lib.rules.turn_end.decide(), whose gather() runs every "
+        "prefilter + judge_* call and freezes the results before the checks "
+        "read them — the propagation point where the judge-guarded booleans "
+        "reach this stop_block sink.",
     ),
     "43ad016e7533db1e": (
         "scripts/hook-guard-agent-specialist-stand-in.py", "main",

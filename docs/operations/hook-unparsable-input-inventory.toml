@@ -155,7 +155,7 @@ fixture = "unreadable/canon_edit_relative_path.json"
 [[row]]
 hook = "hook-guard-canon-readonly.py"
 branch = "shlex cannot split the command, so no git commit and no write target is seen"
-location = "_is_git_commit, bash_write_targets.segments"
+location = "canon_guard._is_git_commit, bash_write_targets.segments"
 field = "tool_input.command"
 fed_by = "tool_argument"
 reachable_from_claude = true
@@ -165,8 +165,8 @@ bridge_note = "the bridge passes a string command through as it is, as Claude Co
 
 [[row]]
 hook = "hook-guard-canon-readonly.py"
-branch = "cwd is not a directory that exists, so a git commit is not placed in any checkout"
-location = "decide"
+branch = "cwd is not a directory that exists, so a git commit is not placed in any checkout and a relative write is not placed either"
+location = "canon_guard.decide"
 field = "cwd"
 fed_by = "payload"
 reachable_from_claude = false
@@ -353,6 +353,28 @@ reachable_from_claude = false
 disposition = "left"
 reason = "Edit and Write require a string file_path; the hook is not in the stage's two"
 bridge_call = { tool = "edit", args = { oldString = "a", newString = "b" } }
+
+[[row]]
+hook = "hook-state-gate.py"
+branch = "an Edit or Write file_path is relative and its reading against the process directory is not refused"
+location = "main"
+field = "tool_input.file_path"
+fed_by = "tool_argument"
+reachable_from_claude = true
+disposition = "left"
+reason = "the schema asks for an absolute path but its type is any string; the canon hook's row for the same input is not reachable_from_claude because that hook refuses such a call, while this one lets it pass, so a wrong guess that Claude Code never sends it would change a verdict; plan_gate answers that it cannot judge"
+bridge_note = "the bridge resolves a relative path against the session directory before the hook sees it"
+
+[[row]]
+hook = "hook-state-gate.py"
+branch = "session_id is missing or has no usable character, so the state of the writer is not known"
+location = "main"
+field = "session_id"
+fed_by = "payload"
+reachable_from_claude = false
+disposition = "left"
+reason = "Claude Code sends session_id; plan_gate answers that it cannot judge"
+bridge_note = "the bridge copies OpenCode's sessionID (a linked child's engine session id instead) and sends an empty id when there is none; every OpenCode tool hook names a session"
 
 # --- hook-scope-conflict.py -------------------------------------------------------------------------------
 

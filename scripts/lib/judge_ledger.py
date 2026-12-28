@@ -26,7 +26,7 @@ what was asked.
 
 Ambient state (invocation_id / source / current judge) exists because the
 six production ``runner(...)`` call sites inside the five judge functions
-and hook-turn-end-gate.py's ``_judged()`` helper are frozen by a concurrent
+and lib/rules/turn_end.py's ``_judged()`` helper are frozen by a concurrent
 change and cannot grow a ledger-context parameter — so each judge function
 sets ``set_current_judge(name)`` on the one line immediately before its
 existing (untouched) ``runner(...)`` call, and ``subprocess_runner`` reads it
