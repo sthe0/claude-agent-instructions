@@ -1,7 +1,7 @@
 ---
 name: spawning-specialists
 description: "Before you spawn a developer or other specialist for a stage, check the handoff, worktree, permissions, model and actual spending limit."
-review_sources: [scripts/spawn-specialist.py, scripts/agentctl/cli_dispatch.py, scripts/hook-state-gate.py, scripts/lib/kind_baselines.py, scripts/proc_tree.py, config.md]
+review_sources: [scripts/spawn-specialist.py, scripts/agentctl/cli_dispatch.py, scripts/hook-state-gate.py, scripts/lib/rules/plan_gate.py, scripts/lib/kind_baselines.py, scripts/proc_tree.py, config.md]
 type: reference
 created: 2026-06-04
 last_modified: 2026-12-24

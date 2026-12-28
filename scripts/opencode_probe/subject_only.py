@@ -75,4 +75,17 @@ SUBJECT_ONLY: dict[str, str] = {
     "scripts/hook-telemetry-session-end.py": f"{NO_BRANCH}: test_telemetry_transition.py",
     "scripts/hook-term-neutrality.py": f"{NO_BRANCH}: test_commit_msg_terms.py",
     "scripts/hook-turn-end-gate.py": f"{NO_BRANCH}: test_hook_turn_end_gate.py",
+    "scripts/lib/rules/__init__.py": f"{NO_BRANCH}: test_host_neutral_rules.py",
+    "scripts/lib/rules/event.py": f"{NO_BRANCH}: test_host_neutral_rules.py",
+    "scripts/lib/rules/plan_gate.py": f"{NO_BRANCH}: test_rules_other_hosts.py, test_hook_state_gate.py",
+    "scripts/lib/rules/canon_guard.py":
+        f"{NO_BRANCH}: test_rules_other_hosts.py, test_hook_guard_canon_readonly.py",
+    "scripts/lib/rules/turn_end.py": f"{NO_BRANCH}: test_rules_other_hosts.py, test_hook_turn_end_gate.py",
+    "scripts/verify-host-neutral-rules.py": f"{NO_BRANCH}: test_host_neutral_rules.py",
+    "scripts/crutch-inventory.py": f"{NO_BRANCH}: test_crutch_inventory.py",
+    "scripts/gen_crutch_registry.py": f"{NO_BRANCH}: test_canon_writers_routing.py",
+    "scripts/judge-prose-numbers-allowlist.txt": f"{NO_BRANCH}: test_verify_judge_prose_numbers.py",
+    "scripts/lib/judge_ledger.py": f"{NO_BRANCH}: test_hook_telemetry.py",
+    "scripts/lib/telemetry/tables/registry.toml": f"{NO_BRANCH}: test_telemetry_registry.py",
+    "scripts/self_diagnose_store.py": f"{NO_BRANCH}: test_self_diagnose_store.py",
 }

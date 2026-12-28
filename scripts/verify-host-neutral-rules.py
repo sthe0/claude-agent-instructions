@@ -80,7 +80,8 @@ TABLE: dict[tuple[str, str], str] = {
                "PostToolUse"),
     **_excused("agentctl/grants.py",
                "permission rules the engine writes for a spawned child and checks a "
-               "recorded denial against; a rule calls nothing here",
+               "recorded denial against; a rule reaches only the loading of stored "
+               "grants, which names no tool",
                "Bash", "Edit", "NotebookEdit", "Read", "Write", "tool_input", "tool_name"),
     **_excused("agentctl/plan_resources.py",
                "resolves the permission rules a plan declares, when it is submitted",
