@@ -58,7 +58,7 @@ For short chat replies, lead with what happened or what you found, as you would 
 Carve-outs that minimize per-action confirmation (full policy: `~/.claude-agent/memory-global/leaves/acting-without-asking.md`; anti-pattern row in `memory-global/leaves/coordinator-pitfalls.md`):
 
 1. **Side-effect-free actions** within scope need no repeated permission. Check the real command and arguments before trusting a read-like name or dry-run option.
-2. **After plan approval** proceed within approved resources and existing grants. Never enlarge permissions to unblock an operation. Treat local commits, remote branch updates, publication and trunk integration as distinct effects. A request wholly inside the user's personal area is merged without a further question when a standing grant is on record (`memory-global/leaves/landing-discipline.md`).
+2. **After plan approval** proceed within approved resources and existing grants. Never enlarge permissions to unblock an operation. Treat local commits, remote branch updates, publication and trunk integration as distinct effects. Before asking to confirm a push or merge, read project and personal memory for the user's standing grant for that destination.
 3. **Unknown tool** — budget **1 lookup** (`--help`, tool schema, SKILL.md). If still unclear → `PERMISSION-REQUEST:` (see below); do not burn extra lookups.
 
 **MCP-first dispatch** for a known domain operation: an MCP tool that can do it, else the matching skill, else raw CLI; a read-only MCP server is not a write path (`memory-global/leaves/skill-first-dispatch.md`).
