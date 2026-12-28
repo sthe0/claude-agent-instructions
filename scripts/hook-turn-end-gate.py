@@ -188,71 +188,22 @@ _load_agentctl_state = turn_end.load_agentctl_state
 # ---------------------------------------------------------------------------
 @dataclass(frozen=True)
 class TurnContext:
-    """Every fact a guardian may need, frozen by the shell so no guardian does I/O.
+    """`turn_end.Facts` under this hook's own names, with what only Claude Code reports.
 
-    last_user_text : the human-authored text of the message that opened this turn.
+    A field named as in `Facts` means what it means there. The others:
+
+    last_user_text : `turn.said_by_user`.
     invocations    : every tool name, `Skill` id and `subagent_type` the assistant
                      invoked after that message.
     transcript_path: the transcript this turn was read from.
-    session_key    : dedup identity of the conversation (harness session_id when
-                     present, else the transcript path).
-    agentctl_state : the engine's SessionState for this session, or None when no
-                     session is readable. Read once, here, by the shell.
-    closure_sought : whether this turn already seeks closure — it emitted an
-                     inline AskUserQuestion OR armed a deferral timer. Computed by
-                     the shell (transcript I/O) via the shared timer_arm_detect
-                     detector, so the resolution guardian stays pure.
-    long_job_launched : whether this turn ran a Bash command that looks like a
-                     detached / orchestrator long-job launch (shared long_job_detect
-                     scan over the turn's Bash commands). Computed by the shell.
-    autowake_armed : whether this turn armed a harness-tracked auto-wake (a
-                     `Bash(run_in_background:true)` waiter or `CronCreate`). Computed
-                     by the shell via the shared waiter_armed predicate.
-    outage_escalation_sought : whether this turn's assistant text surfaces an
-                     external-service failure to the user without a recorded
-                     diagnosis (shared outage_escalation_detect prefilter over
-                     the concatenated assistant text AND
-                     agentctl.advisor.judge_outage_escalation semantic model
-                     verdict). Computed by the shell.
-    difficulty_declared : whether the engine's SessionState carries a declared
-                     difficulty (`state.difficulty.declaration` set). Read once,
-                     here, by the shell from agentctl_state.
-    self_improvement_feedback : whether the user's message carried genuine
-                     agent-behavior feedback (shared si_feedback_detect.find_signals
-                     prefilter over the injection-stripped user text AND
-                     agentctl.advisor.judge_feedback_signal semantic model
-                     verdict). Computed by the shell.
-    prose_binary_ask : whether this turn's assistant text ENDS with a binary /
-                     confirm question posed in prose instead of via an
-                     AskUserQuestion click-gate (language-independent punctuation
-                     prefilter + agentctl.advisor.judge_binary_ask semantic model
-                     verdict over the concatenated assistant text). Computed by
-                     the shell.
-    silent_closure_sought : whether this turn's assistant text reaches CLOSURE —
-                     a decision taken at a fork point, or requested work declared
-                     complete — while posing no question anywhere in the text
-                     (shared silent_closure_detect prefilter over the
-                     concatenated assistant text AND
-                     agentctl.advisor.judge_silent_closure semantic model
-                     verdict). Computed by the shell. Distinct from
-                     prose_binary_ask (which fires only when a question IS
-                     posed, just not via AskUserQuestion) and from
-                     resolution_turn_blockers's narrower conjunction (a readable
-                     agentctl SessionState AND weight_class SUBSTANTIVE AND
-                     every stage PASSED) — this catches a silent decision or
-                     completion outside both of those shapes.
-    self_diagnose_findings : one pre-formatted line per distinct OPEN, ACTIONABLE
-                     self-diagnose CONDITION older than the store's debounce
-                     (rows differing only in directory collapse into one line),
-                     or empty when this session has already been blocked on them.
-                     The store read (and the per-session marker stat) happen in
-                     the shell; the guardian only reads the frozen tuple.
-    judges_skipped : names of the judges whose prefilter FIRED but whose call
-                     was dropped because the invocation's shared judge budget
-                     could no longer fit one. No guardian reads it — it exists
-                     so that "the judge never ran" is a recorded fact rather
-                     than indistinguishable from "the judge said no", which is
-                     precisely the confusion this hook was found living in.
+    session_key    : `turn.conversation` - the harness session_id when present, else
+                     the transcript path.
+    closure_sought : `turn.sought_closure` - an inline AskUserQuestion or a deferral
+                     timer (timer_arm_detect).
+    long_job_launched : `turn.started_long_job` - a Bash command long_job_detect
+                     takes for a detached / orchestrator launch.
+    autowake_armed : `turn.armed_wake_up` - a `Bash(run_in_background:true)` waiter
+                     or `CronCreate` (waiter_armed).
     """
 
     last_user_text: str

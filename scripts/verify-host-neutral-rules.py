@@ -23,9 +23,10 @@ tool's name is an ordinary English word; an entry that matches nothing is an err
 
 --require-every-field-read also reports, as `unread-field`, each field of a dataclass
 in the examined event.py that no other examined module given or in the package loads
-as an attribute: a neutral form holds nothing a rule does not use. A hook file is not
-in the package, so its reads do not count. The match is by the field's name alone, so
-a read of the same name on any other object satisfies it.
+as an attribute: a neutral form holds nothing a rule does not use. Only top-level
+dataclasses are seen. A hook file is not in the package, so its reads do not count.
+The match is by the field's name alone, so a read of the same name on any other
+object satisfies it.
 
 Exit 0 clean, 1 a hit, an unread field or an outdated entry, 2 could not check.
 """
@@ -67,7 +68,8 @@ def _excused(module: str, reason: str, *names: str) -> dict[tuple[str, str], str
 # (module relative to scripts/, name) -> why no host event passes through the hit
 TABLE: dict[tuple[str, str], str] = {
     **_excused("agentctl/advisor.py",
-               "prompts of the engine's model judges; a rule calls no judge",
+               "text of the prompts of the model judges, which the turn-end rule also "
+               "sends; the judge reads the name, no host event is read by it",
                "AskUserQuestion", "Write"),
     **_excused("agentctl/gates.py",
                "blocker texts of engine verbs; the only call from a rule is "

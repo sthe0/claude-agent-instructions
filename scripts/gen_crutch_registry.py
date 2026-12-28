@@ -479,45 +479,50 @@ CODE_ID_OVERRIDES = {
         "branch already decided -- no regex-classified free text reaches this "
         "sink.",
     ),
-    # hook-turn-end-gate.py: per-scope split against the prior audit's row
-    # granularity (regex-not-for-semantic-classification.md lists 5 of this
-    # file's TURN_GUARDIANS individually). The 4 scopes below actually consume
-    # a judge-computed ctx.* boolean (build_context() runs the real prefilter +
-    # judge_* call and freezes the result before any guardian runs) — confirmed
-    # by reading build_context() and each guardian body. The other 4 enumerated
-    # scopes in this file (collect_blockers, self_diagnose_findings_blockers,
-    # resolution_turn_blockers, long_job_autowake_blockers) read no semantic
-    # signal at all (store state / engine state / command shape) and correctly
-    # fall through to the hooks-default STRUCTURAL partition below — no
-    # override needed for them.
-    ("scripts/hook-turn-end-gate.py", "self_improvement_blockers"): (
+    # The turn-end checks. gather() in lib/rules/turn_end.py runs each prefilter and
+    # its judge_* call and freezes the verdict into Facts before any check runs; the
+    # 4 checks below read such a verdict. The other enumerated checks
+    # (self_diagnose_findings, resolution_turn, long_job_autowake) read store state,
+    # engine state and command shape, no semantic signal, and fall through to the
+    # STRUCTURAL default of their partition.
+    ("scripts/lib/rules/turn_end.py", "self_improvement_blockers"): (
         "semantic-guarded", "keep",
-        "Reads only ctx.self_improvement_feedback, which build_context() sets "
-        "from si_feedback_detect.find_signals (prefilter) gated by a semantic "
-        "judge — this guardian itself is pure boolean logic over that frozen "
-        "result, per its own docstring (\"Pure: reads only the frozen ctx "
-        "booleans\").",
+        "Reads facts.self_improvement_feedback, which gather() sets from "
+        "si_feedback_detect.find_signals (prefilter) gated by "
+        "advisor.judge_feedback_signal, and the skills used in the turn.",
     ),
-    ("scripts/hook-turn-end-gate.py", "escalation_without_diagnosis_blockers"): (
+    ("scripts/lib/rules/turn_end.py", "escalation_without_diagnosis_blockers"): (
         "semantic-guarded", "keep",
-        "Reads only ctx.outage_escalation_sought, which build_context() sets via "
+        "Reads facts.outage_escalation_sought, which gather() sets via "
         "advisor.judge_outage_escalation (fail-open semantic judge over the "
-        "outage_escalation_detect prefilter) — the Stop-hook backstop for the "
+        "outage_escalation_detect prefilter) — the turn-end backstop for the "
         "same judge-guarded PreToolUse gate in hook-escalation-diagnosis-gate.py.",
     ),
-    ("scripts/hook-turn-end-gate.py", "prose_binary_ask_blockers"): (
+    ("scripts/lib/rules/turn_end.py", "prose_binary_ask_blockers"): (
         "semantic-guarded", "keep",
-        "Reads only ctx.prose_binary_ask, which build_context() sets via "
-        "judge_binary_ask — the pre-existing exemplar the other two judge-backed "
-        "guardians in this file mirror (per the leaf's own description).",
+        "Reads facts.prose_binary_ask, which gather() sets via the binary-ask "
+        "judge the host adapter passes in, over a punctuation prefilter.",
     ),
+    ("scripts/lib/rules/turn_end.py", "silent_closure_blockers"): (
+        "semantic-guarded", "keep",
+        "Reads facts.silent_closure_sought, which gather() sets via "
+        "advisor.judge_silent_closure over the silent_closure_detect prefilter.",
+    ),
+    **{
+        ("scripts/hook-turn-end-gate.py", check): (
+            "semantic-guarded", "keep",
+            f"Returns the answer of {check}() in lib/rules/turn_end.py, which reads "
+            "a judge's verdict.",
+        )
+        for check in (
+            "self_improvement_blockers", "escalation_without_diagnosis_blockers",
+            "prose_binary_ask_blockers", "silent_closure_blockers",
+        )
+    },
     ("scripts/hook-turn-end-gate.py", "decide"): (
         "semantic-guarded", "keep",
-        "The dispatcher scope: calls build_context() (which runs every prefilter "
-        "+ judge_* call and freezes the results) then collect_blockers(); this is "
-        "the propagation point where the judge-guarded booleans reach the actual "
-        "Stop-block sink, so it inherits semantic-guarded rather than the file's "
-        "structural default.",
+        "Prints the refusal of decide() in lib/rules/turn_end.py, which rests on "
+        "the judge-guarded checks; the hook adds no classification of its own.",
     ),
     ("scripts/agentctl/cli_plan.py", "cmd_present_plan"): (
         "structural", "keep",
@@ -877,8 +882,8 @@ def render_registry(entries: list[dict]) -> str:
     lines.append("# Overrides on top of the partition table:")
     lines.append(f"#  - CODE_ID_OVERRIDES ({len(CODE_ID_OVERRIDES)} entries): 4 true regex+hard-sink same-scope pairings,")
     lines.append("#    individually inspected and confirmed to be FALSE pairings (the regex reads")
-    lines.append("#    structural syntax), plus 4 hook-turn-end-gate propagation overrides")
-    lines.append("#    (semantic-guarded — the judge_* calls run one scope up in build_context()),")
+    lines.append("#    structural syntax), plus the turn-end checks and the hook that relays them")
+    lines.append("#    (semantic-guarded — the judge_* calls run in gather() of lib/rules/turn_end.py),")
     lines.append("#    plus 4 writer_rules.py form-picker helpers (markdown line shapes and unit words);")
     lines.append("#    the remaining entries carry their own grounds in CODE_ID_OVERRIDES.")
     lines.append("#  - CLAUDE_MD_OVERRIDES: CLAUDE.md was read in full (37 statements); 5 of them")

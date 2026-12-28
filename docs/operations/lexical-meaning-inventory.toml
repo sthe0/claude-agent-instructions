@@ -2159,7 +2159,7 @@ reviewed_by = "developer"
 
 [sites."scripts/outage_escalation_detect.py::detect::pattern.search"]
 class = "candidate-generation"
-ground = "_FAILURE_RE (outage cue) and _ESCALATION_RE (escalation frame) nominate a text as an undiagnosed outage escalation; the callers (hook-escalation-diagnosis-gate, hook-turn-end-gate) then call advisor.judge_outage_escalation, a fail-open judge, to decide."
+ground = "_FAILURE_RE (outage cue) and _ESCALATION_RE (escalation frame) nominate a text as an undiagnosed outage escalation; the callers (hook-escalation-diagnosis-gate, the turn-end rule lib/rules/turn_end.py) then call advisor.judge_outage_escalation, a fail-open judge, to decide."
 hits = 2
 hit_classes = ["candidate-generation", "candidate-generation"]
 reviewed_by = "developer"
@@ -2598,7 +2598,7 @@ reviewed_by = "developer"
 
 [sites."scripts/si_feedback_detect.py::find_signals::pattern.search"]
 class = "candidate-generation"
-ground = "The self-improvement mention, strong correction, second-person pronoun gate and weak correction patterns only nominate a prompt as agent-behavior feedback: the advisory hook-prompt-reminders.py nudges the model, which decides, and the blocking use in hook-turn-end-gate and the scorecard goes through advisor.judge_feedback_signal."
+ground = "The self-improvement mention, strong correction, second-person pronoun gate and weak correction patterns only nominate a prompt as agent-behavior feedback: the advisory hook-prompt-reminders.py nudges the model, which decides, and the blocking use in the turn-end rule lib/rules/turn_end.py and the scorecard goes through advisor.judge_feedback_signal."
 hits = 4
 hit_classes = ["candidate-generation", "candidate-generation", "candidate-generation", "candidate-generation"]
 reviewed_by = "developer"
@@ -2632,14 +2632,14 @@ reviewed_by = "developer"
 
 [sites."scripts/silent_closure_detect.py::detect::pattern.search"]
 class = "candidate-generation"
-ground = "Decision-commitment and completion keyword regexes only nominate a turn; the sole consumer hook-turn-end-gate gates them with advisor.judge_silent_closure, which decides."
+ground = "Decision-commitment and completion keyword regexes only nominate a turn; the sole consumer, the turn-end rule lib/rules/turn_end.py, gates them with advisor.judge_silent_closure, which decides."
 hits = 2
 hit_classes = ["candidate-generation", "candidate-generation"]
 reviewed_by = "developer"
 
 [sites."scripts/silent_closure_detect.py::<module>::re.compile"]
 class = "candidate-generation"
-ground = "Compile the decision-commitment (EN/RU) and completion-cue keyword sets whose matches only nominate candidates for the fail-open judge_silent_closure in hook-turn-end-gate."
+ground = "Compile the decision-commitment (EN/RU) and completion-cue keyword sets whose matches only nominate candidates for the fail-open judge_silent_closure in the turn-end rule lib/rules/turn_end.py."
 hits = 2
 hit_classes = ["candidate-generation", "candidate-generation"]
 reviewed_by = "developer"

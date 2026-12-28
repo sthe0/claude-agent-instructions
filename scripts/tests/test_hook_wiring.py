@@ -730,9 +730,9 @@ def _hooks_that_call_a_judge() -> "set[str]":
     mention of a judge inside a docstring or comment. `_hook_scripts()` confines
     the sweep to `scripts/hook-*.py`.
 
-    A hook that hands its judging to a shared rule (`from lib.rules import x`) is
-    read together with that rule: the model call still runs in the hook's process,
-    under the hook's registered timeout."""
+    A hook that hands its judging to a shared rule (`from lib.rules import x` or
+    `from lib.rules.x import y`) is read together with that rule: the model call
+    still runs in the hook's process, under the hook's registered timeout."""
     found = set()
     for p in _hook_scripts():
         try:
@@ -742,8 +742,11 @@ def _hooks_that_call_a_judge() -> "set[str]":
         imports_advisor = False
         calls_judge = False
         nodes = list(ast.walk(tree))
-        for rule in [a.name for n in nodes if isinstance(n, ast.ImportFrom)
-                     and n.module == "lib.rules" for a in n.names]:
+        imports = [n for n in nodes if isinstance(n, ast.ImportFrom) and n.module]
+        rules = {a.name for n in imports if n.module == "lib.rules" for a in n.names}
+        rules |= {n.module.removeprefix("lib.rules.") for n in imports
+                  if n.module.startswith("lib.rules.")}
+        for rule in sorted(rules):
             source = (SCRIPTS / "lib" / "rules" / f"{rule}.py").read_text(encoding="utf-8")
             nodes.extend(ast.walk(ast.parse(source)))
         for node in nodes:

@@ -12,7 +12,7 @@ import hashlib
 import os
 import sys
 from collections.abc import Callable, Mapping
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from pathlib import Path
 from typing import Any
 
@@ -615,8 +615,9 @@ def _judge_check(name: str, check: Check, facts: Facts, host: Host) -> list[Deci
         found = [refuse(blocker) for blocker in check(facts, host) or []]
     except Exception:
         return []
-    # Only the engine state is looked up by session, and only this check cannot do
-    # without it. The check runs first: a refusal it can already make stands.
+    # Without a session there is no engine state. This check cannot answer then; the
+    # escalation check takes it as no diagnosis on record and refuses. The check runs
+    # first: a refusal it can already make stands.
     if not found and name == "resolution" and _unnamed(facts.turn.session_id):
         return [cannot_judge(["session_id"])]
     return found
@@ -678,6 +679,9 @@ def decide(
     silent = silence(event.repeated_stop)
     if silent is not None:
         return silent
+    # An empty name would give every unnamed conversation the same once-only marker.
+    if event.conversation == "":
+        event = replace(event, conversation=None)
     facts = gather(event, model=model, binary_ask_judge=binary_ask_judge,
                    load_state=load_state, limits=limits)
     answers = [

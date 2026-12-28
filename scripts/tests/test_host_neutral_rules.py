@@ -361,6 +361,16 @@ def test_a_missing_fact_does_not_withdraw_a_refusal_already_owed(decide_turn):
     assert (unmarkable.verdict, unmarkable.missing) == (CANNOT_JUDGE, ("conversation",))
 
 
+def test_an_outage_told_to_the_user_is_refused_when_no_session_can_show_a_diagnosis(decide_turn):
+    assert decide_turn(_turn(session_id=None), "outage").verdict == REFUSE
+
+
+@pytest.mark.parametrize("started_long_job", [False, True])
+def test_an_empty_conversation_name_is_a_missing_one(decide_turn, started_long_job):
+    decision = decide_turn(_turn(conversation="", started_long_job=started_long_job))
+    assert (decision.verdict, decision.missing) == (CANNOT_JUDGE, ("conversation",))
+
+
 def test_the_refusal_names_the_actions_of_the_host_it_is_given(decide_turn):
     host = Host(
         question_tool="ask_human", background_waiter="detached-wait", scheduled_job="timer",

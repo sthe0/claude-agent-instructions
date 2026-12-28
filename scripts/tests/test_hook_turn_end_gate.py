@@ -632,6 +632,10 @@ def test_long_job_autowake_registered_before_resolution():
     assert keys.index("long_job_autowake") < keys.index("resolution")
 
 
+def test_the_hook_runs_every_check_of_the_rule_in_the_rules_order():
+    assert list(_mod.TURN_GUARDIANS) == list(_mod.turn_end.CHECKS)
+
+
 def test_long_job_and_self_improvement_cofire_one_block(tmp_path, isolated_state):
     """A feedback-signal turn that also launched a detached job without a waiter
     produces ONE block naming BOTH obligations, self-improvement numbered first."""

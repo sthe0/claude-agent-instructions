@@ -55,7 +55,8 @@ class TurnEnd:
     """Whether the host is stopping again after a turn-end refusal."""
     session_id: str | None
     conversation: str | None
-    """What stays the same across the stops of one conversation."""
+    """What stays the same across the stops of one conversation. An adapter gives this
+    and session_id as text or None, never as another type the host reported."""
 
 
 @dataclass(frozen=True)

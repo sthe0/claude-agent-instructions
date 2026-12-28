@@ -87,7 +87,7 @@ Every `*_blockers` / `*_gate` function, and how its evaluation is logged:
 | `_is_followed_by_gate` | cli.py | not logged: a predicate on the engine-session binding, not a refusal |
 | `_with_writer_gate` | cli.py | not logged: attaches the `present-plan` writer-gate outcome to the directive it returns |
 | `verify_command_reachability_blockers`, `venue_declaration_blockers` | plan.py | not logged: plan validation at `submit-plan` |
-| `self_improvement_blockers`, `escalation_without_diagnosis_blockers`, `prose_binary_ask_blockers`, `silent_closure_blockers`, `self_diagnose_findings_blockers`, `resolution_turn_blockers`, `long_job_autowake_blockers`, `collect_blockers` | hook-turn-end-gate.py | the Stop hook's row (`hook-turn-end-gate`): `deny` when any blocker holds |
+| `self_improvement_blockers`, `escalation_without_diagnosis_blockers`, `prose_binary_ask_blockers`, `silent_closure_blockers`, `self_diagnose_findings_blockers`, `resolution_turn_blockers`, `long_job_autowake_blockers` | lib/rules/turn_end.py, called through the functions of the same names in hook-turn-end-gate.py | the Stop hook's row (`hook-turn-end-gate`): `deny` when the rule's `decide` refuses the turn's end |
 | `_smoke_gate`, `_suite_gate` | land-branch.py | not logged: land-time script verdicts, reported by exit code |
 | `_resolve_instruction_smoke_gate`, `_resolve_suite_gate` | agentctl/script_effects.py | not logged: resource resolvers for a permission check |
 | `_child_project_gate` | spawn-specialist.py | not logged: a refusal of the spawn script |
