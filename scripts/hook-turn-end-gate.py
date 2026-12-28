@@ -8,9 +8,12 @@ hook turns those advisories into a structural turn-boundary check.
 
 Architecture (mirrors agentctl/gates.py one level up):
 
-  - An IMPURE shell does all I/O: read the stdin payload, read the transcript,
-    stat/write the durable marker, load the agentctl session state. It freezes
-    every fact a decision needs into a frozen `TurnContext`.
+  - The obligations are a host-neutral rule, `lib/rules/turn_end.py`: it asks the
+    judges, loads the engine state, runs the checks, stats/writes the durable
+    marker and words the refusal.
+  - This file is its Claude Code side: it reads the stdin payload and the
+    transcript into the rule's `TurnEnd`, and the rule's answer back into the
+    Stop directive.
   - `TURN_GUARDIANS` maps a guardian name to a PURE `(TurnContext) -> list[str]`
     of blocker strings ([] == this obligation is met).
 
@@ -30,7 +33,7 @@ Contract (Claude Code Stop hook):
   - Otherwise: exit 0 with no output.
 
 Bounding the cost (never wedge the session). The three loop-safety properties
-live HERE, in the shell, exactly once — not once per obligation:
+live in the rule, exactly once — not once per obligation:
 
   1. The `stop_hook_active` guard caps a single stop cycle to one extra turn.
   2. A durable per-message marker (hash of session + triggering user text under
@@ -59,7 +62,6 @@ follow-up.
 """
 from __future__ import annotations
 
-import hashlib
 import json
 import os
 import sys
@@ -79,10 +81,7 @@ from lib.host_llm import JUDGE_CHILD_ENV_VAR  # noqa: E402
 # it is stdlib-only (see its own module docstring) and is what every other
 # import failure here needs a working ledger to be recorded against.
 try:
-    from si_feedback_detect import find_signals, strip_injected_context  # noqa: E402
     from long_job_detect import detect as _detect_long_job  # noqa: E402
-    from outage_escalation_detect import detect as _detect_outage  # noqa: E402
-    from silent_closure_detect import detect as _detect_silent_closure  # noqa: E402
     import transcript_read  # noqa: E402
     from timer_arm_detect import (  # noqa: E402
         closure_sought as _closure_sought,
@@ -92,6 +91,8 @@ try:
     from agentctl import advisor  # noqa: E402
     from agentctl.advisor import judge_binary_ask  # noqa: E402
     from lib import judge_budget  # noqa: E402
+    from lib.rules import turn_end  # noqa: E402
+    from lib.rules.event import REFUSE, Host, TurnEnd  # noqa: E402
 except BaseException as exc:
     judge_ledger.import_failed("turn_end", f"{type(exc).__name__}: {exc}")
     raise
@@ -159,7 +160,7 @@ _TURN_SILENT_CLOSURE_MIN_CALL_S = 7
 _TURN_OUTAGE_CALL_CAP_S = 55
 _TURN_OUTAGE_MIN_CALL_S = 26
 
-# The budget object's OWN floor, a fallback only: every call site below names its
+# The budget object's OWN floor, a fallback only: every judge call names its
 # judge's floor, so this is reached solely by a future call site that forgets to.
 # It is the smallest of the four deliberately — the least restrictive value. A
 # fallback that skipped a call the remainder could in fact have carried would be
@@ -168,31 +169,22 @@ _TURN_OUTAGE_MIN_CALL_S = 26
 # smallest, not feedback_signal's (18) as before.
 _TURN_JUDGE_MIN_CALL_S = _TURN_SILENT_CLOSURE_MIN_CALL_S
 
-try:
-    from lib import config_root  # noqa: E402
-except Exception:  # pragma: no cover - fail-open if the resolver is unavailable
-    config_root = None
+# The names the rule's refusal texts use for Claude Code's actions.
+_HOST = Host(
+    question_tool="AskUserQuestion",
+    background_waiter="Bash(run_in_background:true)",
+    scheduled_job="CronCreate",
+    wake_up_caveat="`ScheduleWakeup` no-ops outside /loop",
+    escalation_rule="CLAUDE.md § Escalation",
+)
 
-try:
-    import self_diagnose_store as _sd_store  # noqa: E402
-except Exception:  # pragma: no cover - fail-open if the store is unavailable
-    _sd_store = None
-
-# Kill-switches for the semantic judges: set to "0" to force a given judge off
-# without a code change. Direction is safe-by-default: an unset or
-# unrecognised value leaves the detector ENABLED, so a forgotten wire never
-# silently disables the obligation.
-_BINARY_ASK_KILLSWITCH_ENV = "CLAUDE_BINARY_ASK_SEMANTIC"
-_SI_FEEDBACK_KILLSWITCH_ENV = "CLAUDE_SI_FEEDBACK_SEMANTIC"
-_OUTAGE_ESCALATION_KILLSWITCH_ENV = "CLAUDE_OUTAGE_ESCALATION_SEMANTIC"
-_SILENT_CLOSURE_KILLSWITCH_ENV = "CLAUDE_SILENT_CLOSURE_SEMANTIC"
-
-# Skills whose invocation this turn satisfies the self-improvement discipline.
-_SATISFYING_SKILLS = frozenset({"self-improvement", "overcome-difficulty"})
+_sd_store = turn_end.self_diagnose_store
+_difficulty_declared = turn_end.difficulty_declared
+_load_agentctl_state = turn_end.load_agentctl_state
 
 
 # ---------------------------------------------------------------------------
-# The frozen fact bundle every guardian reads (built by the impure shell)
+# This hook's own record of a turn: the rule's facts beside the Claude Code ones
 # ---------------------------------------------------------------------------
 @dataclass(frozen=True)
 class TurnContext:
@@ -280,251 +272,87 @@ class TurnContext:
     judges_skipped: tuple[str, ...] = ()
 
 
+def _turn_context(
+    facts: turn_end.Facts, invocations: frozenset[str], transcript_path: str
+) -> TurnContext:
+    return TurnContext(
+        last_user_text=facts.turn.said_by_user,
+        invocations=invocations,
+        transcript_path=transcript_path,
+        session_key=facts.turn.conversation,
+        agentctl_state=facts.agentctl_state,
+        closure_sought=facts.turn.sought_closure,
+        long_job_launched=facts.turn.started_long_job,
+        autowake_armed=facts.turn.armed_wake_up,
+        outage_escalation_sought=facts.outage_escalation_sought,
+        difficulty_declared=facts.difficulty_declared,
+        self_improvement_feedback=facts.self_improvement_feedback,
+        prose_binary_ask=facts.prose_binary_ask,
+        silent_closure_sought=facts.silent_closure_sought,
+        self_diagnose_findings=facts.self_diagnose_findings,
+        judges_skipped=facts.judges_skipped,
+    )
+
+
+def _rule_facts(ctx: TurnContext) -> turn_end.Facts:
+    """What the rule's checks read. A TurnContext holds no more of the turn than
+    this, so the facts only `gather` needs stay None."""
+    return turn_end.Facts(
+        turn=TurnEnd(
+            said_by_user=ctx.last_user_text,
+            said_by_agent=None,
+            skills_used=ctx.invocations & turn_end.SATISFYING_SKILLS,
+            asked_user="AskUserQuestion" in ctx.invocations,
+            started_long_job=ctx.long_job_launched,
+            armed_wake_up=ctx.autowake_armed,
+            sought_closure=ctx.closure_sought,
+            repeated_stop=None,
+            session_id=None,
+            conversation=ctx.session_key,
+        ),
+        agentctl_state=ctx.agentctl_state,
+        difficulty_declared=ctx.difficulty_declared,
+        self_improvement_feedback=ctx.self_improvement_feedback,
+        outage_escalation_sought=ctx.outage_escalation_sought,
+        prose_binary_ask=ctx.prose_binary_ask,
+        silent_closure_sought=ctx.silent_closure_sought,
+        self_diagnose_findings=ctx.self_diagnose_findings,
+        judges_skipped=ctx.judges_skipped,
+    )
+
+
 # ---------------------------------------------------------------------------
-# Guardians — PURE: (TurnContext) -> list[str]. No subprocess, network, file I/O.
+# Guardians — the rule's checks, over this hook's record. PURE.
 # ---------------------------------------------------------------------------
 def self_improvement_blockers(ctx: TurnContext) -> list[str]:
-    """The user's message carried agent-behavior feedback (regex prefilter AND
-    semantic model judge, both resolved by the shell into self_improvement_feedback),
-    but neither the self-improvement nor the overcome-difficulty skill was engaged
-    this turn. Pure: reads only the frozen ctx booleans / the invocations set."""
-    if not ctx.self_improvement_feedback:
-        return []
-    if ctx.invocations & _SATISFYING_SKILLS:
-        return []
-    return [
-        "The user's message carried an agent-behavior-feedback signal, but "
-        "neither the self-improvement nor the overcome-difficulty skill was "
-        "engaged this turn. Invoke the self-improvement skill now, or "
-        "explicitly state in your reply why it does not apply."
-    ]
+    return turn_end.self_improvement_blockers(_rule_facts(ctx), _HOST)
 
 
 def escalation_without_diagnosis_blockers(ctx: TurnContext) -> list[str]:
-    """This turn surfaced an external-service failure to the user (a present-tense
-    outage cue plus a user-facing escalation frame) without a recorded diagnosis.
-    The PreToolUse hook-escalation-diagnosis-gate.py denies the same shape at
-    AskUserQuestion time; this is the Stop backstop for a TEXT escalation that
-    never went through an ask.
-
-    Fires only under the full conjunction, all read from the frozen context:
-      - outage_escalation_sought (the shell's outage_escalation_detect scan over
-        this turn's assistant text fired);
-      - overcome-difficulty was NOT invoked this turn; AND
-      - no declared difficulty exists (difficulty_declared).
-
-    Pure: reads only frozen ctx booleans / the invocations set.
-    """
-    if not ctx.outage_escalation_sought:
-        return []
-    if "overcome-difficulty" in ctx.invocations:
-        return []
-    if ctx.difficulty_declared:
-        return []
-    return [
-        "This turn surfaced an external-service failure to the user without a "
-        "recorded overcome-difficulty declare. Before ending the turn, reproduce "
-        "it with the real client and run overcome-difficulty (>=2 hypotheses, each "
-        "with a cheap falsifier); do not leave an unverified outage claim standing."
-    ]
+    return turn_end.escalation_without_diagnosis_blockers(_rule_facts(ctx), _HOST)
 
 
 def prose_binary_ask_blockers(ctx: TurnContext) -> list[str]:
-    """This turn ends with a binary / confirm decision posed to the user in PROSE
-    (a trailing "записать?", "публикуем v11?", "should I push?", "считаем
-    решённой?") instead of through an AskUserQuestion click-gate. CLAUDE.md
-    § Escalation mandates AskUserQuestion for every confirmation / defined-set
-    choice so the user clicks instead of typing; the recurring lapse is to type
-    the confirm as prose. No ask tool is called at all here, so only this Stop
-    text-scan can catch it.
-
-    Fires ONLY under the full conjunction, all read from the frozen context:
-      - prose_binary_ask (the shell's judge_binary_ask semantic scan over this
-        turn's assistant text fired: the final utterance is a confirm question,
-        not open-ended or rhetorical);
-      - no AskUserQuestion was invoked this turn (the click-gate the norm wants);
-      - the turn is not already seeking closure (ctx.closure_sought) — a turn
-        that already posed the ask inline must not be nagged.
-
-    Pure: reads only frozen ctx booleans / the invocations set.
-    """
-    if not ctx.prose_binary_ask:
-        return []
-    if "AskUserQuestion" in ctx.invocations:
-        return []
-    if ctx.closure_sought:
-        return []
-    return [
-        "This turn ends with a binary / confirm decision posed to the user in "
-        "prose instead of via AskUserQuestion. CLAUDE.md § Escalation mandates "
-        "AskUserQuestion for every confirmation / defined-set choice (apply/skip, "
-        "push, scope, resolution) so the user clicks instead of typing. Re-pose "
-        "the decision as an AskUserQuestion with the recommended option first — "
-        "it may share this turn with any preceding text and tool calls. If the "
-        "question is genuinely open-ended (a free-text name/path/sentence), state "
-        "in your reply why AskUserQuestion does not apply."
-    ]
+    return turn_end.prose_binary_ask_blockers(_rule_facts(ctx), _HOST)
 
 
 def silent_closure_blockers(ctx: TurnContext) -> list[str]:
-    """This turn reaches CLOSURE — a decision taken at a fork point (Cluster A),
-    or requested work declared complete (Cluster C) — while posing no question
-    anywhere in the text, and through neither of the two channels the other
-    guardians already cover.
-
-    Two gaps this closes, both outside what the existing guardians see:
-      - Cluster A: a turn that narrates a decision at an ambiguous fork point and
-        silently commits to it, posing no question at all.
-      - Cluster C's blind spot: a turn narrating completion of requested work
-        with no confirmation sought, OUTSIDE resolution_turn_blockers's narrow
-        conjunction (a readable agentctl SessionState AND weight_class
-        SUBSTANTIVE AND every stage PASSED) — e.g. no agentctl session, a
-        SMALL_CHANGE / CHAT turn, or a plan with an unpassed stage.
-
-    Fires ONLY under the full conjunction, all read from the frozen context:
-      - silent_closure_sought (the shell's silent_closure_detect prefilter AND
-        agentctl.advisor.judge_silent_closure semantic verdict both fired);
-      - no AskUserQuestion was invoked this turn;
-      - the turn is not already seeking closure via the timer-arm channel
-        (ctx.closure_sought) — an inline ask or an armed deferral already
-        satisfies the obligation this guardian exists to enforce;
-      - prose_binary_ask_blockers does NOT also fire on this turn — a turn that
-        already poses a question in prose (just not via AskUserQuestion) is
-        that guardian's obligation, not this one's, and firing both would
-        double-count one turn's single missing click-gate;
-      - resolution_turn_blockers does NOT also fire on this turn — a plan whose
-        every stage has PASSED is that guardian's narrower, more specific
-        obligation, and this guardian exists precisely for what falls OUTSIDE
-        its conjunction, not to duplicate it.
-
-    Pure: reads only frozen ctx booleans / the invocations set, and calls the
-    two sibling guardians above (themselves pure over the same frozen ctx) to
-    decide suppression — no I/O, no additional state.
-    """
-    if not ctx.silent_closure_sought:
-        return []
-    if "AskUserQuestion" in ctx.invocations:
-        return []
-    if ctx.closure_sought:
-        return []
-    if prose_binary_ask_blockers(ctx):
-        return []
-    if resolution_turn_blockers(ctx):
-        return []
-    return [
-        "This turn reaches closure — a decision taken at a fork point, or "
-        "requested work declared complete — without posing any question to the "
-        "user, in any form. Before ending the turn, either pose the decision or "
-        "the completion confirmation via AskUserQuestion (it may share this turn "
-        "with the preceding text), or state explicitly why no confirmation is "
-        "needed here."
-    ]
+    return turn_end.silent_closure_blockers(_rule_facts(ctx), _HOST)
 
 
 def self_diagnose_findings_blockers(ctx: TurnContext) -> list[str]:
-    """Open ACTIONABLE self-diagnose findings are still open at this turn boundary.
-
-    The SessionStart scan used to print its worklist to stderr, where it scrolled
-    away unread — the same broken hook registration every session for four days.
-    The findings now persist in a keyed store, and this guardian is what makes
-    them re-surface until each is closed.
-
-    Every gate that keeps this from becoming noise is applied by the shell before
-    the tuple is frozen: only kinds in the store's explicit ACTIONABLE table (never
-    `ceiling-proximity`, which already has its own debounced channel), only rows
-    older than ACTIONABLE_MIN_AGE_DAYS, only rows still `open` after ack/snooze
-    expiry, and at most once per session. Pure: reads only the frozen tuple.
-    """
-    if not ctx.self_diagnose_findings:
-        return []
-    listing = "\n".join(f"  - {f}" for f in ctx.self_diagnose_findings)
-    return [
-        "Open self-diagnose findings are still unclosed — each has been detected "
-        "on every scan and nothing has acted on it:\n"
-        f"{listing}\n"
-        "Fix each one (the remediation is named above), or dispose of it "
-        "explicitly: `python3 scripts/self_diagnose_store.py --ack <key> --reason "
-        "<why>` / `--snooze <key> --days N`."
-    ]
+    return turn_end.self_diagnose_findings_blockers(_rule_facts(ctx), _HOST)
 
 
 def resolution_turn_blockers(ctx: TurnContext) -> list[str]:
-    """A substantive plan whose every stage has PASSED sits at the resolution gate
-    with the gate still open, yet this turn shows no sign closure is being sought
-    (no AskUserQuestion, no armed deferral timer). The engine drives the closing
-    sequence but cannot make the model actually seek confirmation; this turns that
-    advisory into a turn-boundary check.
-
-    Fires ONLY under the full conjunction, all read from the frozen context:
-      - a readable agentctl SessionState exists (absent -> fail open, never fire);
-      - the session is not at CLOSED: a child closed by `agentctl close-child`
-        owes no resolution, its task having ended with the RESOLVED sibling;
-      - weight_class is SUBSTANTIVE (CHAT / SMALL_CHANGE never resolve this way);
-      - a plan is submitted AND every stage's outcome is PASSED
-        (all_stages_passed(): False for an empty plan or any unpassed stage);
-      - the resolution gate has NOT passed;
-      - the turn is not already seeking closure (ctx.closure_sought).
-
-    Named LAST in TURN_GUARDIANS so, when it co-fires with self_improvement, the
-    aggregated block numbers the resolution obligation last.
-    """
-    state = ctx.agentctl_state
-    if state is None:
-        return []
-    if getattr(state, "node", None) == "CLOSED":
-        return []
-    # weight_class is persisted as the plain WeightClass value string.
-    if getattr(state, "weight_class", None) != "SUBSTANTIVE":
-        return []
-    all_passed = getattr(state, "all_stages_passed", None)
-    if not callable(all_passed) or not all_passed():
-        return []
-    resolution = getattr(state, "resolution", None)
-    if resolution is None or getattr(resolution, "passed", False):
-        return []
-    if ctx.closure_sought:
-        return []
-    return [
-        "Every stage of this substantive plan has PASSED and the resolution gate "
-        "is still open, but this turn is not seeking closure. Run "
-        "`agentctl verify-final`, then confirm the task is resolved with the user "
-        "via an AskUserQuestion — it may share this turn with the recap text. Do "
-        "not close the task until the user confirms; on any verification failure, "
-        "run overcome-difficulty instead."
-    ]
+    return turn_end.resolution_turn_blockers(_rule_facts(ctx), _HOST)
 
 
 def long_job_autowake_blockers(ctx: TurnContext) -> list[str]:
-    """This turn launched a detached long-running external job but armed no
-    harness-tracked auto-wake, so the main thread would idle silently until the
-    user pings. The PreToolUse advisory `hook-long-job-arm.py` merely nudges at
-    launch time; this turns the deterministically-decidable part — a long-job
-    launch this turn WITHOUT a harness-tracked waiter — into a turn-boundary check.
-
-    Fires only under the conjunction, both read from the frozen context:
-      - a long-job launch was detected in this turn's Bash commands;
-      - no auto-wake was armed this turn (`waiter_armed`: no
-        `Bash(run_in_background:true)`, no `CronCreate`).
-
-    A detached poller alone does NOT satisfy it (it logs transitions but never
-    re-invokes the main thread), and neither does `ScheduleWakeup` (it no-ops
-    outside /loop). Pure: reads only frozen ctx booleans.
-    """
-    if not (ctx.long_job_launched and not ctx.autowake_armed):
-        return []
-    return [
-        "This turn launched a detached long-running external job but armed no "
-        "harness-tracked auto-wake, so the main thread will idle silently until the "
-        "user pings. Arm a harness-tracked `Bash(run_in_background:true)` waiter "
-        "that BLOCKS on the job (waits on its PID / polls to a terminal marker) so "
-        "the harness auto-wakes you when it exits — or a `CronCreate` peek. A "
-        "detached poller alone does NOT auto-wake (it only logs transitions), and "
-        "`ScheduleWakeup` no-ops outside /loop."
-    ]
+    return turn_end.long_job_autowake_blockers(_rule_facts(ctx), _HOST)
 
 
-# guardian name -> pure predicate. Order matters: format_reason numbers blockers
-# in iteration order, and the resolution obligation is named LAST.
+# guardian name -> pure predicate, in the order the rule numbers its obligations.
 TURN_GUARDIANS: dict[str, Callable[[TurnContext], list[str]]] = {
     "self_improvement": self_improvement_blockers,
     "escalation_without_diagnosis": escalation_without_diagnosis_blockers,
@@ -536,41 +364,9 @@ TURN_GUARDIANS: dict[str, Callable[[TurnContext], list[str]]] = {
 }
 
 
-def collect_blockers(ctx: TurnContext) -> list[str]:
-    """Run every guardian. A guardian that raises contributes no blocker — an
-    obligation is never worth a wedged turn boundary."""
-    out: list[str] = []
-    for guardian in TURN_GUARDIANS.values():
-        try:
-            out.extend(guardian(ctx) or [])
-        except Exception:
-            continue
-    return out
-
-
-def format_reason(blockers: list[str]) -> str:
-    """Aggregate every unmet obligation into one reason, so N obligations cost
-    exactly one extra model turn."""
-    if len(blockers) == 1:
-        return blockers[0]
-    lines = ["Unmet turn-boundary obligations — address each before ending the turn:"]
-    lines.extend(f"{i}. {b}" for i, b in enumerate(blockers, 1))
-    return "\n".join(lines)
-
-
 # ---------------------------------------------------------------------------
-# The impure shell: all I/O lives below this line
+# Reading Claude Code's payload and transcript
 # ---------------------------------------------------------------------------
-def _state_dir() -> Path:
-    """Durable marker dir: <agent-home>/state/turn-gate/ (created on demand)."""
-    if config_root is not None:
-        try:
-            return config_root.hook_state_dir("turn-gate")
-        except Exception:
-            pass
-    return Path.home() / ".claude-agent" / "state" / "turn-gate"
-
-
 # Transcript parsing is shared with the sibling Stop hooks — see
 # transcript_read.py for why it lives in an importable module. `_user_text` is
 # role-agnostic on purpose: the same `type=="text"` extraction is what the
@@ -643,61 +439,60 @@ def _latest_turn(newest_first: Iterable[dict]) -> _Turn | None:
     return None
 
 
-def _difficulty_declared(state) -> bool:
-    """True iff the SessionState carries a declared difficulty (a Difficulty whose
-    `.declaration` is set) — mirrors gates.difficulty_blockers' `d = state.difficulty;
-    d.declaration` access. False for None state or an empty/undeclared difficulty."""
-    if state is None:
-        return False
-    difficulty = getattr(state, "difficulty", None)
-    if difficulty is None:
-        return False
-    return getattr(difficulty, "declaration", None) is not None
-
-
-def _session_marker_path(session_key: str) -> Path:
-    """Per-SESSION marker for the self-diagnose guardian.
-
-    The generic marker keys on (session, triggering message), which caps a block
-    at one per MESSAGE — but a standing finding is present all session, so that
-    would fire on every message. This second, session-scoped marker is what makes
-    it once per session instead."""
-    digest = hashlib.sha256(session_key.encode("utf-8")).hexdigest()[:32]
-    return _state_dir() / f"selfdiag-{digest}"
-
-
-def _open_self_diagnose_findings(session_key: str) -> tuple[str, ...]:
-    """The open actionable findings this session has not yet been blocked on.
-
-    All the store I/O the guardian must not do. Fail-open in every direction: no
-    store module, an unreadable or corrupt store, or any unexpected error yields
-    an empty tuple and therefore no blocker."""
-    if _sd_store is None:
-        return ()
-    try:
-        if _session_marker_path(session_key).exists():
-            return ()
-        rows = _sd_store.load_rows()
-        return tuple(_sd_store.describe_rows(_sd_store.open_actionable(rows)))
-    except Exception:
-        return ()
-
-
-def _load_agentctl_state(session_id: str | None):
-    """Best-effort read of the engine's SessionState. None on any failure.
-
-    Imported lazily: agentctl.store computes its DEFAULT_ROOT at module import,
-    so importing it at hook-import time would freeze a root captured before the
-    environment (CLAUDE_AGENT_HOME) is in its final state.
-    """
-    if not session_id:
+def _read_turn(payload: dict) -> tuple[TurnEnd, frozenset[str], str] | None:
+    """The ended turn the payload points at, with every invocation and the
+    transcript path beside it, or None when it cannot be read (fail-open)."""
+    transcript_path = payload.get("transcript_path")
+    if not isinstance(transcript_path, str) or not transcript_path:
         return None
-    try:
-        from agentctl.store import FileStateStore
-
-        return FileStateStore().load(session_id)
-    except Exception:
+    path = Path(transcript_path).expanduser()
+    if not path.exists():
         return None
+
+    try:
+        turn = _latest_turn(transcript_read.iter_transcript_reverse(path))
+    except OSError:
+        return None
+    if turn is None:
+        return None
+
+    session_id = payload.get("session_id")
+    if not isinstance(session_id, str) or not session_id:
+        session_id = None
+    ended = TurnEnd(
+        said_by_user=turn.user_text,
+        said_by_agent=turn.assistant_text,
+        skills_used=turn.invocations & turn_end.SATISFYING_SKILLS,
+        asked_user="AskUserQuestion" in turn.invocations,
+        started_long_job=turn.long_job_launched,
+        armed_wake_up=turn.autowake_armed,
+        sought_closure=turn.closure_sought,
+        repeated_stop=bool(payload.get("stop_hook_active")),
+        session_id=session_id,
+        conversation=session_id or transcript_path,
+    )
+    return ended, turn.invocations, transcript_path
+
+
+# ---------------------------------------------------------------------------
+# Calling the rule and answering
+# ---------------------------------------------------------------------------
+def _open_budget() -> "judge_budget.JudgeBudget":
+    return judge_budget.JudgeBudget(
+        _TURN_JUDGE_BUDGET_S, _TURN_JUDGE_MIN_CALL_S, clock=time.monotonic
+    )
+
+
+def _limits(budget: "judge_budget.JudgeBudget") -> turn_end.Limits:
+    return turn_end.Limits(
+        budget=budget,
+        feedback_signal=turn_end.JudgeLimit(_TURN_FEEDBACK_CALL_CAP_S, _TURN_FEEDBACK_MIN_CALL_S),
+        binary_ask=turn_end.JudgeLimit(_TURN_BINARY_ASK_CALL_CAP_S, _TURN_BINARY_ASK_MIN_CALL_S),
+        silent_closure=turn_end.JudgeLimit(
+            _TURN_SILENT_CLOSURE_CALL_CAP_S, _TURN_SILENT_CLOSURE_MIN_CALL_S
+        ),
+        outage_escalation=turn_end.JudgeLimit(_TURN_OUTAGE_CALL_CAP_S, _TURN_OUTAGE_MIN_CALL_S),
+    )
 
 
 def build_context(
@@ -717,185 +512,21 @@ def build_context(
     (_TURN_JUDGE_BUDGET_S), and a deadline that opens only after parsing is done
     quietly spends part of that headroom without the budget ever knowing. main()
     passes its own budget through instead of relying on this default, so the
-    deadline covers the same span the harness actually times.
-
-    The four judges are evaluated SEQUENTIALLY against one _TURN_JUDGE_BUDGET_S
-    deadline, not as four eager arguments to the TurnContext constructor. As
-    constructor arguments they had no short circuit at all: Python evaluates
-    every one before the object exists, so four calls of unbounded length ran
-    on every turn that tripped their prefilters, and the harness killed the hook
-    somewhere in the middle. Sequential evaluation lets the budget drop the TAIL
-    instead — and the drop is RECORDED (`judges_skipped`) rather than swallowed,
-    because a judge that silently never ran is exactly the invisible failure
-    this whole change is about."""
+    deadline covers the same span the harness actually times."""
     if budget is None:
-        budget = judge_budget.JudgeBudget(
-            _TURN_JUDGE_BUDGET_S, _TURN_JUDGE_MIN_CALL_S, clock=time.monotonic
-        )
-
-    transcript_path = payload.get("transcript_path")
-    if not isinstance(transcript_path, str) or not transcript_path:
+        budget = _open_budget()
+    read = _read_turn(payload)
+    if read is None:
         return None
-    path = Path(transcript_path).expanduser()
-    if not path.exists():
-        return None
-
-    try:
-        turn = _latest_turn(transcript_read.iter_transcript_reverse(path))
-    except OSError:
-        return None
-    if turn is None:
-        return None
-
-    session_id = payload.get("session_id")
-    if not isinstance(session_id, str) or not session_id:
-        session_id = None
-    session_key = session_id or transcript_path
-    agentctl_state = _load_agentctl_state(session_id)
-    last_user_text = turn.user_text
-    assistant_text = turn.assistant_text
-
-    skipped: list[str] = []
-
-    def _judged(
-        name: str,
-        prefilter_fires: bool,
-        call: Callable[[float, float], bool],
-        *,
-        cap_s: int,
-        min_call_s: int,
-    ) -> bool:
-        """One budgeted judge call. Returns the verdict, or False (fail open,
-        the direction every judge here already fails in) when the prefilter did
-        not fire or the budget can no longer fit a call.
-
-        ``cap_s`` and ``min_call_s`` are per-CALL, not per-hook: the four judges
-        have measurably different latency distributions (lib/judge_latency.py),
-        so one shared pair would either cap the slow judge below its own ceiling
-        or hold the budget open for the fast one long past the point where it
-        could still have returned. The budget object stays shared — the whole
-        point is that the four calls draw down ONE deadline.
-
-        ``call`` now takes ``(timeout, remaining)`` — the remaining budget at
-        entry is handed to the judge function alongside the timeout so its own
-        ``decided()`` ledger write carries the (remaining, threshold, ceiling)
-        triple this stage's plan requires on every call decision."""
-        judge_ledger.entered(name, prefilter_fired=prefilter_fires)
-        if not prefilter_fires:
-            return False
-        remaining_before_call, call_timeout = budget.remaining_and_timeout(cap_s, min_call_s=min_call_s)
-        if call_timeout is None:
-            judge_ledger.decided(
-                name, stage="budget", verdict=False,
-                reason="budget exhausted before call (fail-open)",
-                remaining=remaining_before_call, threshold=None, ceiling=cap_s,
-            )
-            skipped.append(name)
-            return False
-        return call(call_timeout, remaining_before_call)
-
-    # Order is a priority order, since the budget drops from the tail. feedback
-    # first: its guardian blocks the turn on an obligation the user just raised
-    # and nothing else re-raises it. binary_ask second. silent_closure third —
-    # it has no PreToolUse backstop of its own, but it is strictly narrower than
-    # outage_escalation's audience (most turns never mention an outage; a
-    # meaningful fraction reach some kind of closure), so it sits ahead of the
-    # judge that already has an independent guard elsewhere. outage_escalation
-    # last — it is the only one of the four with a PreToolUse gate of its own
-    # (hook-escalation-diagnosis-gate.py), so losing it here costs a backstop
-    # rather than the sole guard.
-    self_improvement_feedback = _judged(
-        "feedback_signal",
-        bool(find_signals(last_user_text)),
-        lambda t, rem: advisor.judge_feedback_signal(
-            strip_injected_context(last_user_text),
-            runner,
-            enabled=os.environ.get(_SI_FEEDBACK_KILLSWITCH_ENV) != "0",
-            timeout=t,
-            remaining=rem,
-            ceiling=_TURN_FEEDBACK_CALL_CAP_S,
-        )[0],
-        cap_s=_TURN_FEEDBACK_CALL_CAP_S,
-        min_call_s=_TURN_FEEDBACK_MIN_CALL_S,
+    turn, invocations, transcript_path = read
+    facts = turn_end.gather(
+        turn,
+        model=runner,
+        binary_ask_judge=judge_binary_ask,
+        load_state=_load_agentctl_state,
+        limits=_limits(budget),
     )
-    prose_binary_ask = _judged(
-        "binary_ask",
-        advisor.binary_ask_prefilter(assistant_text),
-        lambda t, rem: judge_binary_ask(
-            assistant_text,
-            runner,
-            enabled=os.environ.get(_BINARY_ASK_KILLSWITCH_ENV) != "0",
-            timeout=t,
-            remaining=rem,
-            ceiling=_TURN_BINARY_ASK_CALL_CAP_S,
-        )[0],
-        cap_s=_TURN_BINARY_ASK_CALL_CAP_S,
-        min_call_s=_TURN_BINARY_ASK_MIN_CALL_S,
-    )
-    silent_closure_sought = _judged(
-        "silent_closure",
-        bool(_detect_silent_closure(assistant_text)),
-        lambda t, rem: advisor.judge_silent_closure(
-            assistant_text,
-            runner,
-            enabled=os.environ.get(_SILENT_CLOSURE_KILLSWITCH_ENV) != "0",
-            timeout=t,
-            remaining=rem,
-            ceiling=_TURN_SILENT_CLOSURE_CALL_CAP_S,
-        )[0],
-        cap_s=_TURN_SILENT_CLOSURE_CALL_CAP_S,
-        min_call_s=_TURN_SILENT_CLOSURE_MIN_CALL_S,
-    )
-    outage_escalation_sought = _judged(
-        "outage_escalation",
-        bool(_detect_outage(assistant_text)),
-        lambda t, rem: advisor.judge_outage_escalation(
-            assistant_text,
-            runner,
-            enabled=os.environ.get(_OUTAGE_ESCALATION_KILLSWITCH_ENV) != "0",
-            timeout=t,
-            remaining=rem,
-            ceiling=_TURN_OUTAGE_CALL_CAP_S,
-        )[0],
-        cap_s=_TURN_OUTAGE_CALL_CAP_S,
-        min_call_s=_TURN_OUTAGE_MIN_CALL_S,
-    )
-
-    if skipped:
-        # stderr, not stdout: stdout carries this hook's JSON directive to the
-        # harness and a stray line there would corrupt the contract. stderr
-        # reaches the human's terminal, which is where an "enforcement quietly
-        # degraded this turn" note belongs.
-        print(
-            "hook-turn-end-gate: judge budget exhausted, skipped: "
-            + ", ".join(skipped),
-            file=sys.stderr,
-        )
-
-    return TurnContext(
-        last_user_text=last_user_text,
-        invocations=turn.invocations,
-        transcript_path=transcript_path,
-        session_key=session_key,
-        agentctl_state=agentctl_state,
-        closure_sought=turn.closure_sought,
-        long_job_launched=turn.long_job_launched,
-        autowake_armed=turn.autowake_armed,
-        outage_escalation_sought=outage_escalation_sought,
-        difficulty_declared=_difficulty_declared(agentctl_state),
-        self_improvement_feedback=self_improvement_feedback,
-        prose_binary_ask=prose_binary_ask,
-        silent_closure_sought=silent_closure_sought,
-        self_diagnose_findings=_open_self_diagnose_findings(session_key),
-        judges_skipped=tuple(skipped),
-    )
-
-
-def _marker_path(session_key: str, user_text: str) -> Path:
-    digest = hashlib.sha256(
-        (session_key + "\0" + user_text).encode("utf-8")
-    ).hexdigest()[:32]
-    return _state_dir() / digest
+    return _turn_context(facts, invocations, transcript_path)
 
 
 def decide(
@@ -903,58 +534,33 @@ def decide(
 ) -> dict | None:
     """Core decision. Returns a block-directive dict, or None to allow.
 
-    ``runner`` and ``budget`` are threaded straight through to build_context();
-    see its docstring for what each means and defaults to."""
-    if payload.get("stop_hook_active"):
+    ``runner`` and ``budget`` mean what they mean in build_context()."""
+    # Asked before the transcript is opened, so a stop no check is put to reads
+    # nothing that could fail.
+    if turn_end.silence(bool(payload.get("stop_hook_active"))) is not None:
         return None
-
-    # Turn-end obligations (self-improvement discipline, resolution-seeking) are
-    # ROOT-coordinator obligations; a spawned specialist's turn-end contract is to
-    # emit its return marker. Inert in a specialist session (spawn-specialist.py
-    # exports AGENT_RECURSION_DEPTH>=1), else a brief that merely mentions
-    # "self-improvement" hijacks the marker into MALFORMED.
-    try:
-        if int(os.environ.get("AGENT_RECURSION_DEPTH", "0") or 0) >= 1:
-            return None
-    except ValueError:
-        pass
-
-    ctx = build_context(payload, runner=runner, budget=budget)
-    if ctx is None:
+    if budget is None:
+        budget = _open_budget()
+    read = _read_turn(payload)
+    if read is None:
         return None
+    turn, invocations, transcript_path = read
 
-    blockers = collect_blockers(ctx)
-    # No obligation unmet: write no marker, so a guardian that would fire on a
-    # later stop of the same message still gets its chance.
-    if not blockers:
+    def through(guardian: Callable[[TurnContext], list[str]]) -> turn_end.Check:
+        return lambda facts, host: guardian(_turn_context(facts, invocations, transcript_path))
+
+    decision = turn_end.decide(
+        turn,
+        _HOST,
+        model=runner,
+        binary_ask_judge=judge_binary_ask,
+        load_state=_load_agentctl_state,
+        limits=_limits(budget),
+        checks={name: through(guardian) for name, guardian in TURN_GUARDIANS.items()},
+    )
+    if decision.verdict != REFUSE:
         return None
-
-    # Block-once dedup, keyed on (session, triggering user text) — never on the
-    # set of guardians that fired.
-    marker = _marker_path(ctx.session_key, ctx.last_user_text)
-    try:
-        if marker.exists():
-            return None
-    except OSError:
-        pass  # cannot stat — rely on stop_hook_active guard, still block once
-    try:
-        marker.parent.mkdir(parents=True, exist_ok=True)
-        marker.touch()
-    except OSError:
-        pass  # best-effort; stop_hook_active still caps the loop
-
-    # A standing self-diagnose finding is present all session, so the per-message
-    # marker above would let it fire on every message. Consume its session-scoped
-    # marker here, once the block that carries it is actually issued.
-    if ctx.self_diagnose_findings:
-        try:
-            session_marker = _session_marker_path(ctx.session_key)
-            session_marker.parent.mkdir(parents=True, exist_ok=True)
-            session_marker.touch()
-        except OSError:
-            pass
-
-    return {"decision": "block", "reason": format_reason(blockers)}
+    return {"decision": "block", "reason": decision.reason}
 
 
 def main() -> int:

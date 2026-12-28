@@ -1390,7 +1390,8 @@ CLASSIFICATION = {
     "scripts/agentctl/cli_control.py": ("reader", "children lists each linked child's node; drive, block and close read the named session's own node", "test_children_listing_names_a_closed_child"),
     "scripts/agentctl/cli_common.py": ("reader", "lists a parent's children by their parent link alone; judge_on_parent follows a child's link to its parent and locks no parent that is closed", "test_an_act_of_a_child_of_a_closed_child_adds_no_file_beside_its_record"),
     "scripts/lib/rules/plan_gate.py": ("reader", "the edit gate denies a closed child with a reason that names the closure, and reports no closed child as the owner of a plan", "test_a_closed_child_owns_no_plan"),
-    "scripts/hook-turn-end-gate.py": ("reader", "the turn-end hook asks for `verify-final` from a session whose stages are settled and whose resolution gate is open; a closed child is asked for nothing", "test_turn_end_hook_asks_nothing_of_a_closed_child"),
+    "scripts/lib/rules/turn_end.py": ("reader", "the turn-end hook asks for `verify-final` from a session whose stages are settled and whose resolution gate is open; a closed child is asked for nothing", "test_turn_end_hook_asks_nothing_of_a_closed_child"),
+    "scripts/hook-turn-end-gate.py": ("neither", "carries the stored session state into its record of a turn and reads no node of it; the rule module does the reading", None),
     "scripts/spawn-specialist.py": ("reader", "resumes the child last spawned for a stage while its node is neither RESOLVED nor CLOSED", "test_spawner_does_not_resume_a_closed_child"),
     # readers that need no change: how a closed child appears to each
     "scripts/agentctl/child_runs.py": ("reader", "finds a dispatch's linked children by their parent link alone, so a closed child stays a child run", None),

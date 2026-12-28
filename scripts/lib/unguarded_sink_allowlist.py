@@ -102,10 +102,10 @@ KNOWN_UNGUARDED_HARD_SINKS = {
     ),
     "23f1443ae65073d6": (
         "scripts/hook-turn-end-gate.py", "decide",
-        "decide() calls build_context() (which runs every prefilter + judge_* "
-        "call and freezes the results) then collect_blockers() — the "
-        "propagation point where the judge-guarded booleans reach this "
-        "stop_block sink.",
+        "decide() calls lib.rules.turn_end.decide(), whose gather() runs every "
+        "prefilter + judge_* call and freezes the results before the checks "
+        "read them — the propagation point where the judge-guarded booleans "
+        "reach this stop_block sink.",
     ),
     "43ad016e7533db1e": (
         "scripts/hook-guard-agent-specialist-stand-in.py", "main",

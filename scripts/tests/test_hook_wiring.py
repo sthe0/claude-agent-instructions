@@ -728,7 +728,11 @@ def _hooks_that_call_a_judge() -> "set[str]":
     or `id`), which is what excludes `judge_budget.JudgeBudget(...)` — the called
     name there is `JudgeBudget` — without a special case, and which ignores every
     mention of a judge inside a docstring or comment. `_hook_scripts()` confines
-    the sweep to `scripts/hook-*.py`."""
+    the sweep to `scripts/hook-*.py`.
+
+    A hook that hands its judging to a shared rule (`from lib.rules import x`) is
+    read together with that rule: the model call still runs in the hook's process,
+    under the hook's registered timeout."""
     found = set()
     for p in _hook_scripts():
         try:
@@ -737,7 +741,12 @@ def _hooks_that_call_a_judge() -> "set[str]":
             continue
         imports_advisor = False
         calls_judge = False
-        for node in ast.walk(tree):
+        nodes = list(ast.walk(tree))
+        for rule in [a.name for n in nodes if isinstance(n, ast.ImportFrom)
+                     and n.module == "lib.rules" for a in n.names]:
+            source = (SCRIPTS / "lib" / "rules" / f"{rule}.py").read_text(encoding="utf-8")
+            nodes.extend(ast.walk(ast.parse(source)))
+        for node in nodes:
             if isinstance(node, ast.ImportFrom):
                 if node.module == "agentctl" and any(
                     a.name == "advisor" for a in node.names

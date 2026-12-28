@@ -8,6 +8,7 @@ from __future__ import annotations
 import importlib.util
 import json
 from pathlib import Path
+from types import SimpleNamespace
 
 import pytest
 from conftest import SCRIPTS_DIR, unexempt_dir
@@ -15,9 +16,10 @@ from test_hook_guard_canon_readonly import make_core
 
 from agentctl.norm_handoff import NORM_HANDOFF_ENV
 from agentctl.own_contour import OWN_SESSION_ENV
+from lib import judge_budget
 from lib.config_root import own_plans_dir
-from lib.rules import canon_guard, plan_gate
-from lib.rules.event import ALLOW, CANNOT_JUDGE, REFUSE, CommandRun, FileChange, Host
+from lib.rules import canon_guard, plan_gate, turn_end
+from lib.rules.event import ALLOW, CANNOT_JUDGE, REFUSE, CommandRun, FileChange, Host, TurnEnd
 
 _spec = importlib.util.spec_from_file_location(
     "verify_host_neutral_rules", SCRIPTS_DIR / "verify-host-neutral-rules.py")
@@ -130,6 +132,38 @@ def test_the_delivered_rules_hold_no_host_name(capsys):
     assert code == 0, capsys.readouterr().out
 
 
+_FORM = (
+    "from dataclasses import dataclass\n\n"
+    "@dataclass(frozen=True)\n"
+    "class Event:\n"
+    "    used: str\n"
+    "    unused: str\n\n"
+    "def helper(event):\n"
+    "    return event.unused\n"
+)
+
+
+def test_a_field_of_the_neutral_form_that_no_rule_reads_is_reported(tmp_path, capsys):
+    form = str(_sample(tmp_path, "event.py", _FORM))
+    rule = str(_sample(tmp_path, "rule.py", "def decide(event):\n    event.unused = 1\n    return event.used\n"))
+    every_field = ["--require-every-field-read", "--modules", form, rule]
+    assert check.main(every_field) == 1
+    assert capsys.readouterr().out == "unread-field event.py:6 Event.unused\n"
+    assert check.main(["--modules", form, rule]) == 0
+    other = str(_sample(tmp_path, "other.py", 'def f(event):\n    return getattr(event, "unused")\n'))
+    assert check.main([*every_field, other]) == 0
+
+
+def test_a_field_read_check_without_a_neutral_form_is_not_a_pass(tmp_path):
+    rule = str(_sample(tmp_path, "rule.py", "X = 1\n"))
+    assert check.main(["--require-every-field-read", "--modules", rule]) == 2
+
+
+def test_the_delivered_rules_read_every_field_of_their_events(capsys):
+    code = check.main(["--require-every-field-read"])
+    assert code == 0, capsys.readouterr().out
+
+
 @pytest.fixture
 def gate_home(tmp_path, monkeypatch):
     for name in ("CLAUDE_AGENT_HOME", "CLAUDE_CONFIG_DIR", "AGENT_RECURSION_DEPTH",
@@ -231,3 +265,107 @@ def test_the_plan_gate_refuses_an_unnamed_session_the_own_plan_of_another(gate_h
     decision = plan_gate.decide(FileChange((str(plan),), None), Host())
     assert decision.verdict == REFUSE
     assert "own plan of session s2" in decision.reason
+
+
+def _turn(**facts) -> TurnEnd:
+    """A turn that owes nothing, with `facts` in place of its own."""
+    quiet = dict(
+        said_by_user="hello", said_by_agent="hello", skills_used=frozenset(), asked_user=False,
+        started_long_job=False, armed_wake_up=False, sought_closure=False, repeated_stop=False,
+        session_id="s1", conversation="c1",
+    )
+    return TurnEnd(**{**quiet, **facts})
+
+
+_SETTLED_PLAN = SimpleNamespace(
+    node="EXECUTING", weight_class="SUBSTANTIVE", all_stages_passed=lambda: True,
+    resolution=SimpleNamespace(passed=False), difficulty=None,
+)
+
+
+@pytest.fixture
+def decide_turn(tmp_path, monkeypatch):
+    """The turn-end rule with no model and no store: the judges named in the call
+    find their text and answer yes."""
+    for name in ("CLAUDE_AGENT_HOME", "CLAUDE_CONFIG_DIR", "AGENT_RECURSION_DEPTH"):
+        monkeypatch.delenv(name, raising=False)
+    monkeypatch.setenv("HOME", str(tmp_path))
+    monkeypatch.setattr(turn_end, "self_diagnose_store", None)
+    found: set[str] = set()
+    monkeypatch.setattr(turn_end, "find_signals", lambda text: ["x"] if "feedback" in found else [])
+    monkeypatch.setattr(turn_end, "_detect_silent_closure", lambda text: "silent_closure" in found)
+    monkeypatch.setattr(turn_end, "_detect_outage", lambda text: "outage" in found)
+    monkeypatch.setattr(turn_end.advisor, "binary_ask_prefilter", lambda text: "binary_ask" in found)
+    for judge in ("judge_feedback_signal", "judge_silent_closure", "judge_outage_escalation"):
+        monkeypatch.setattr(turn_end.advisor, judge, lambda *args, **kwargs: (True,))
+
+    def decide(turn, *judges, state=None, host=Host()):
+        found.clear()
+        found.update(judges)
+        limit = turn_end.JudgeLimit(10, 1)
+        budget = judge_budget.JudgeBudget(300, 1, clock=lambda: 0.0)
+        return turn_end.decide(
+            turn, host, model=None, binary_ask_judge=lambda *args, **kwargs: (True,),
+            load_state=lambda session_id: state,
+            limits=turn_end.Limits(budget, limit, limit, limit, limit),
+        )
+
+    return decide
+
+
+@pytest.mark.parametrize(("facts", "judges", "state", "said"), [
+    ({}, ("feedback",), None, "agent-behavior-feedback"),
+    ({}, ("outage",), None, "external-service failure"),
+    ({"started_long_job": True}, (), None, "armed no harness-tracked auto-wake"),
+    ({}, ("binary_ask",), None, "to the user in prose"),
+    ({}, ("silent_closure",), None, "without posing any question"),
+    ({}, (), _SETTLED_PLAN, "resolution gate is still open"),
+])
+def test_each_turn_end_check_refuses_the_turn_that_owes_it_once(decide_turn, facts, judges, state, said):
+    decision = decide_turn(_turn(**facts), *judges, state=state)
+    assert decision.verdict == REFUSE
+    assert said in decision.reason
+    assert "Unmet turn-boundary obligations" not in decision.reason
+    assert decide_turn(_turn(**facts), *judges, state=state).verdict == ALLOW
+
+
+def test_open_findings_refuse_one_turn_of_a_conversation(decide_turn, monkeypatch):
+    store = SimpleNamespace(
+        load_rows=lambda: [], open_actionable=lambda rows: rows,
+        describe_rows=lambda rows: ["a hook is not wired"],
+    )
+    monkeypatch.setattr(turn_end, "self_diagnose_store", store)
+    decision = decide_turn(_turn())
+    assert decision.verdict == REFUSE
+    assert "a hook is not wired" in decision.reason
+    assert decide_turn(_turn(said_by_user="the next message")).verdict == ALLOW
+
+
+def test_a_turn_that_owes_nothing_may_end(decide_turn):
+    assert decide_turn(_turn()).verdict == ALLOW
+    assert decide_turn(_turn(started_long_job=True, repeated_stop=True)).verdict == ALLOW
+
+
+@pytest.mark.parametrize("fact", [
+    "said_by_user", "said_by_agent", "skills_used", "asked_user", "started_long_job",
+    "armed_wake_up", "sought_closure", "repeated_stop", "session_id", "conversation",
+])
+def test_the_turn_end_rule_names_the_fact_it_lacks(decide_turn, fact):
+    decision = decide_turn(_turn(**{fact: None}))
+    assert (decision.verdict, decision.missing) == (CANNOT_JUDGE, (fact,))
+
+
+def test_a_missing_fact_does_not_withdraw_a_refusal_already_owed(decide_turn):
+    assert decide_turn(_turn(started_long_job=True, session_id=None)).verdict == REFUSE
+    unmarkable = decide_turn(_turn(started_long_job=True, conversation=None))
+    assert (unmarkable.verdict, unmarkable.missing) == (CANNOT_JUDGE, ("conversation",))
+
+
+def test_the_refusal_names_the_actions_of_the_host_it_is_given(decide_turn):
+    host = Host(
+        question_tool="ask_human", background_waiter="detached-wait", scheduled_job="timer",
+        wake_up_caveat="a nap does not count", escalation_rule="Rule 7",
+    )
+    reason = decide_turn(_turn(started_long_job=True), "binary_ask", host=host).reason
+    for name in ("ask_human", "detached-wait", "timer", "a nap does not count", "Rule 7"):
+        assert name in reason

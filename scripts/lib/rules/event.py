@@ -35,8 +35,38 @@ class FileChange:
 
 
 @dataclass(frozen=True)
+class TurnEnd:
+    """An agent's turn that has ended and is about to hand control back."""
+
+    said_by_user: str | None
+    """The message that opened the turn."""
+    said_by_agent: str | None
+    """The agent's own text since that message."""
+    skills_used: frozenset[str] | None
+    """The Core skills used in the turn."""
+    asked_user: bool | None
+    """Whether the agent asked through the host's question tool."""
+    started_long_job: bool | None
+    armed_wake_up: bool | None
+    """Whether something will call the agent back when that job ends."""
+    sought_closure: bool | None
+    """Whether the turn already asked the user to close, or scheduled that question."""
+    repeated_stop: bool | None
+    """Whether the host is stopping again after a turn-end refusal."""
+    session_id: str | None
+    conversation: str | None
+    """What stays the same across the stops of one conversation."""
+
+
+@dataclass(frozen=True)
 class Host:
-    """The names of a host's actions that a refusal text mentions."""
+    """The names of a host's actions and rules that a refusal text mentions."""
+
+    question_tool: str = "ask-the-user action"
+    background_waiter: str = "background command"
+    scheduled_job: str = "scheduled job"
+    wake_up_caveat: str = "a scheduled wake-up does not count"
+    escalation_rule: str = "The escalation rule"
 
 
 @dataclass(frozen=True)

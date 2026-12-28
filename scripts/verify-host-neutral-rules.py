@@ -21,7 +21,13 @@ os.read.
 TABLE excuses the hits that no host event passes through, PROSE a sentence in which a
 tool's name is an ordinary English word; an entry that matches nothing is an error.
 
-Exit 0 clean, 1 a hit or an outdated entry, 2 could not check.
+--require-every-field-read also reports, as `unread-field`, each field of a dataclass
+in the examined event.py that no other examined module given or in the package loads
+as an attribute: a neutral form holds nothing a rule does not use. A hook file is not
+in the package, so its reads do not count. The match is by the field's name alone, so
+a read of the same name on any other object satisfies it.
+
+Exit 0 clean, 1 a hit, an unread field or an outdated entry, 2 could not check.
 """
 from __future__ import annotations
 
@@ -239,10 +245,46 @@ def examine(entries: list[Path]) -> list[tuple[str, int, str, str]]:
     return sorted(set(found))
 
 
+def _dataclass_fields(tree: ast.Module):
+    """(line, class, field) of every field of every dataclass of a module."""
+    for node in tree.body:
+        if not isinstance(node, ast.ClassDef):
+            continue
+        decorators = (d.func if isinstance(d, ast.Call) else d for d in node.decorator_list)
+        if any(_identifier(d) == "dataclass" for d in decorators):
+            for item in node.body:
+                if isinstance(item, ast.AnnAssign) and isinstance(item.target, ast.Name):
+                    yield item.lineno, node.name, item.target.id
+
+
+def _attributes_read(tree: ast.Module):
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Attribute) and isinstance(node.ctx, ast.Load):
+            yield node.attr
+        elif (isinstance(node, ast.Call) and isinstance(node.func, ast.Name) and node.func.id == "getattr"
+              and len(node.args) > 1 and isinstance(node.args[1], ast.Constant)):
+            yield node.args[1].value
+
+
+def unread_fields(entries: list[Path]) -> list[str] | None:
+    """One failure line per field of an event.py among `entries` that no other entry
+    reads, or None when there is no such field to look for."""
+    trees = {path: ast.parse(path.read_text(encoding="utf-8"), filename=str(path)) for path in entries}
+    forms = {path: tree for path, tree in trees.items() if path.name == "event.py"}
+    fields = [(path, *field) for path, tree in forms.items() for field in _dataclass_fields(tree)]
+    if not fields:
+        return None
+    read = {name for path, tree in trees.items() if path not in forms for name in _attributes_read(tree)}
+    return [f"unread-field {path.relative_to(_import_root(path)).as_posix()}:{line} {cls}.{name}"
+            for path, line, cls, name in fields if name not in read]
+
+
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     parser.add_argument("--modules", nargs="+", type=Path,
                         help="examine these files instead of the package")
+    parser.add_argument("--require-every-field-read", action="store_true",
+                        help="report a field of event.py's dataclasses that no rule reads")
     args = parser.parse_args(argv)
     given = [path.resolve() for path in args.modules or []]
     entries = given or sorted(PACKAGE.glob("*.py"))
@@ -251,8 +293,12 @@ def main(argv: list[str] | None = None) -> int:
         return 2
     try:
         hits = examine(entries)
+        unread = unread_fields(entries) if args.require_every_field_read else []
     except (OSError, SyntaxError, ValueError) as exc:
         print(f"could not check: {exc}", file=sys.stderr)
+        return 2
+    if unread is None:
+        print("could not check: no event.py with a dataclass field among the modules", file=sys.stderr)
         return 2
 
     failures = [f"{cls} {module}:{line} {name}"
@@ -263,6 +309,7 @@ def main(argv: list[str] | None = None) -> int:
         due = {key for key in due if key[0] in modules}
     stale = due - {(module, name) for module, _line, _cls, name in hits}
     failures += [f"stale-entry {module} {name}" for module, name in sorted(stale)]
+    failures += unread
 
     for failure in failures:
         print(failure)

@@ -462,8 +462,9 @@ def test_determinism_on_real_tree():
 # memory-global/leaves/regex-not-for-semantic-classification.md
 # ("Structural-vs-semantic audit of the hook suite"). `scope` is the exact
 # function name the audit table itself names via its own "-> functionname"
-# notation — all five such rows live in hook-turn-end-gate.py and are checked
-# against enumerate_code_sites at that exact scope. The other seven rows are
+# notation — all five such functions are the turn-end hook's checks, defined in
+# lib/rules/turn_end.py, and are checked against enumerate_code_sites at that
+# exact scope. The other seven rows are
 # NOT named by function in the audit table, because in each of those files the
 # dict/exit literal that actually fires is built in a DIFFERENT scope than any
 # local regex (or, for 5 of the 7 — all but hook-guard-destructive-rm.py and
@@ -491,11 +492,11 @@ _AUDITED_ROWS = [
     ("hook-scope-conflict.py (deny + Stop block)", "hook-scope-conflict.py", None, False),
     ("hook-plan-delivery-gate.py (deny)", "hook-plan-delivery-gate.py", None, False),
     ("hook-escalation-diagnosis-gate.py (deny)", "hook-escalation-diagnosis-gate.py", None, True),
-    ("hook-turn-end-gate.py -> self_improvement_blockers", "hook-turn-end-gate.py", "self_improvement_blockers", True),
-    ("hook-turn-end-gate.py -> escalation_without_diagnosis_blockers", "hook-turn-end-gate.py", "escalation_without_diagnosis_blockers", True),
-    ("hook-turn-end-gate.py -> prose_binary_ask_blockers", "hook-turn-end-gate.py", "prose_binary_ask_blockers", True),
-    ("hook-turn-end-gate.py -> resolution_turn_blockers", "hook-turn-end-gate.py", "resolution_turn_blockers", False),
-    ("hook-turn-end-gate.py -> long_job_autowake_blockers", "hook-turn-end-gate.py", "long_job_autowake_blockers", False),
+    ("hook-turn-end-gate.py -> self_improvement_blockers", "turn_end.py", "self_improvement_blockers", True),
+    ("hook-turn-end-gate.py -> escalation_without_diagnosis_blockers", "turn_end.py", "escalation_without_diagnosis_blockers", True),
+    ("hook-turn-end-gate.py -> prose_binary_ask_blockers", "turn_end.py", "prose_binary_ask_blockers", True),
+    ("hook-turn-end-gate.py -> resolution_turn_blockers", "turn_end.py", "resolution_turn_blockers", False),
+    ("hook-turn-end-gate.py -> long_job_autowake_blockers", "turn_end.py", "long_job_autowake_blockers", False),
 ]
 
 assert len(_AUDITED_ROWS) == 13
