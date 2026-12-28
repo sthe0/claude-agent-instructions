@@ -27,6 +27,7 @@ from conftest import SCRIPTS_DIR, unexempt_dir
 from test_opencode_gate_bridge import _call, _canon_home, _env, _event, _fixture, _text_data, _verdict
 
 import long_job_detect
+import timer_arm_detect
 from agentctl import advisor
 from agentctl.norm_handoff import NORM_HANDOFF_ENV
 from agentctl.store import FileStateStore
@@ -59,7 +60,13 @@ COUNTS_AS = {
 }
 """What "cannot be judged" amounts to when a program's event lacks a fact: an action that is
 not fully known does not run, a turn that is not fully known may end. The OpenCode rows are
-what the bridge does today; the Codex rows follow them."""
+what the bridge does today, `session_id` for an action only: no event here ends the turn of an
+unnamed session. The Codex rows are chosen by analogy; Codex has no adapter to compare with."""
+
+
+BRIDGE_REFUSAL_CLASS = {"path": "directory", "cwd": "directory", "command": "argument",
+                        "session_id": "rows-snapshot"}
+"""What the bridge says it refuses for when the rule lacks the fact."""
 
 
 @dataclass(frozen=True)
@@ -78,23 +85,28 @@ SUPPLIES = {
         "which the plugin looks up and can fail to find"),
     (CANON_GUARD, OPENCODE): Supply(
         True, frozenset({"path", "command", "cwd"}),
-        "as for the plan gate; `shell` carries the command and may name its own directory"),
+        "as for the plan gate; `shell` carries the command and may name its own directory, "
+        "`execute` carries its code"),
     (TURN_END, OPENCODE): Supply(
         True, frozenset({"repeated_stop"}),
         "the event itself carries the session only. What the turn held is known from the events "
         "before it, and a repeated stop from the plugin having held the turn, so a session has "
-        "to be watched from its prompt on"),
+        "to be watched from its prompt on. In one that was not, all of that is unknown; the rule "
+        "names only the repeated stop, which it asks about first"),
     (PLAN_GATE, CODEX): Supply(
         True, frozenset({"path"}),
         "`apply_patch` names its files in the headers `*** Add File:`, `*** Update File:`, "
-        "`*** Delete File:` and `*** Move to:`; what a relative one counts from is not documented"),
+        "`*** Delete File:` and `*** Move to:`. The rule decides when they are absolute; whether "
+        "Codex writes them so was not observed, and what a relative one counts from is not documented"),
     (CANON_GUARD, CODEX): Supply(
         True, frozenset({"path"}),
         "as for the plan gate; `Bash` carries the command"),
     (TURN_END, CODEX): Supply(
         False, frozenset(WHAT_THE_TURN_HELD),
-        "the event says whether the stop is repeated; the transcript path may be null and the "
-        "transcript's format is declared unstable, so what the turn held is not known"),
+        "from the `Stop` event alone: it says whether the stop is repeated and may give the last "
+        "message, not all the agent said; the transcript path may be null and the transcript's "
+        "format is declared unstable. Gathering the turn from the events before it, "
+        "`UserPromptSubmit` with the prompt and `PreToolUse` with the calls, was not tried"),
 }
 
 
@@ -110,14 +122,21 @@ def _opencode_path(given: str | None, directory: str | None) -> str:
 
 def _opencode_file_change(history: list[tuple[str, dict]]) -> FileChange:
     data = history[-1][1]
+    assert data["tool"] in ("write", "edit"), data["tool"]
     return FileChange((_opencode_path(data["input"].get("path"), data.get("cwd")),), data.get("sessionID"))
+
+
+_COMMAND_IN = {"shell": "command", "execute": "code"}
 
 
 def _opencode_action(history: list[tuple[str, dict]]) -> CommandRun | FileChange:
     data = history[-1][1]
-    if data["tool"] != "shell":
+    tool, args, directory = data["tool"], data["input"], data.get("cwd") or None
+    if tool not in _COMMAND_IN:
         return _opencode_file_change(history)
-    return CommandRun(data["input"].get("command"), data["input"].get("workdir") or data.get("cwd") or None)
+    if args.get("workdir") is not None:
+        directory = _opencode_path(args["workdir"], directory)
+    return CommandRun(args.get(_COMMAND_IN[tool]), directory)
 
 
 def _opencode_turn_end(history: list[tuple[str, dict]]) -> TurnEnd:
@@ -131,18 +150,19 @@ def _opencode_turn_end(history: list[tuple[str, dict]]) -> TurnEnd:
         return unknown
     turn = history[prompts[-1]:-1]
     calls = [(data["tool"], data["input"]) for name, data in turn if name == BEFORE]
-    shells = [args for tool, args in calls if tool == "shell"]
-    waiting = [args["command"] for args in shells if args.get("background") is True]
+    commands = [args[_COMMAND_IN[tool]] for tool, args in calls if tool in _COMMAND_IN]
+    waiting = [args["command"] for tool, args in calls if tool == "shell" and args.get("background") is True]
     asked = any(tool == "question" for tool, _ in calls)
+    called_by_name = {args["id" if tool == "skill" else "agent"] for tool, args in calls if tool in ("skill", "subagent")}
     return replace(
         unknown,
         said_by_user=turn[0][1]["prompt"]["text"],
         said_by_agent="\n".join(data["text"] for name, data in turn if name == oe.TEXT_EVENT),
-        skills_used=turn_end.SATISFYING_SKILLS & {args["id"] for tool, args in calls if tool == "skill"},
+        skills_used=turn_end.SATISFYING_SKILLS & called_by_name,
         asked_user=asked,
-        started_long_job=any(long_job_detect.detect(args["command"]) for args in shells),
+        started_long_job=any(long_job_detect.detect(command) for command in commands),
         armed_wake_up=bool(waiting),
-        sought_closure=asked or any(re.search(r"\bsleep\b", command) for command in waiting),
+        sought_closure=asked or any(timer_arm_detect._SLEEP_RE.search(command) for command in waiting),
         repeated_stop=any(name == HOLD for name, _ in turn),
     )
 
@@ -353,6 +373,10 @@ def _codex_runs(world, command, cwd=None) -> list[tuple[str, dict]]:
     return _codex(world, "PreToolUse", cwd=cwd, tool_name="Bash", tool_input={"command": command})
 
 
+def _codex_stops(world, repeated, **more) -> list[tuple[str, dict]]:
+    return _codex(world, "Stop", stop_hook_active=repeated, last_assistant_message="Here is the list.", **more)
+
+
 PLAIN_ASK = "list the files"
 FEEDBACK = "why did you skip the tests? you should have run them"
 QUESTION = "The branch is ready to go. Shall I push it?"
@@ -389,6 +413,13 @@ CASES = [
          "Refusing to run `git commit` in canon"),
     Case(CANON_GUARD, OPENCODE, "redirect into canon",
          lambda w: _runs(w, "echo hi > new.txt", workdir=str(w.canon)), REFUSE, IN_CANON),
+    Case(CANON_GUARD, OPENCODE, "redirect in a relative directory",
+         lambda w: _runs(w, "echo hi > new.txt", workdir="."), ALLOW),
+    Case(CANON_GUARD, OPENCODE, "redirect in a directory under home",
+         lambda w: _runs(w, "echo hi > new.txt", workdir="~/claude-agent-instructions"), REFUSE, IN_CANON),
+    Case(CANON_GUARD, OPENCODE, "commit from code in canon",
+         lambda w: [_acts(w, "execute", code="git commit -m x", cwd=w.canon)], REFUSE,
+         "Refusing to run `git commit` in canon"),
     Case(CANON_GUARD, OPENCODE, "status in canon",
          lambda w: _runs(w, "git status", workdir=str(w.canon)), ALLOW),
     Case(CANON_GUARD, OPENCODE, "recorded command",
@@ -410,6 +441,18 @@ CASES = [
     Case(TURN_END, OPENCODE, "feedback answered by the skill",
          lambda w: _turn(w, FEEDBACK, _acts(w, "skill", id="self-improvement"), _says(w, "Tests were slow.")),
          ALLOW, model_says="YES"),
+    Case(TURN_END, OPENCODE, "feedback answered by an agent of that name",
+         lambda w: _turn(w, FEEDBACK, _acts(w, "subagent", agent="self-improvement", description="d", prompt="p"),
+                         _says(w, "Tests were slow.")), ALLOW, model_says="YES"),
+    Case(TURN_END, OPENCODE, "decision asked by the tool and in prose",
+         lambda w: _turn(w, PLAIN_ASK, _acts(w, "question", questions=[]), _says(w, QUESTION)),
+         ALLOW, model_says="YES"),
+    Case(TURN_END, OPENCODE, "decision put off by a timer",
+         lambda w: _turn(w, PLAIN_ASK, *_runs(w, "sleep 2", background=True), _says(w, QUESTION)),
+         ALLOW, model_says="YES"),
+    Case(TURN_END, OPENCODE, "long job from code",
+         lambda w: _turn(w, PLAIN_ASK, _acts(w, "execute", code=LAUNCH), _says(w, "Started.")), REFUSE,
+         "armed no harness-tracked auto-wake"),
     Case(TURN_END, OPENCODE, "decision asked in prose",
          lambda w: _turn(w, PLAIN_ASK, _says(w, QUESTION)), REFUSE,
          "decision posed to the user in prose instead of via", model_says="YES"),
@@ -454,12 +497,12 @@ CASES = [
          lambda w: _codex_runs(w, "git status", cwd=w.canon), ALLOW),
 
     Case(TURN_END, CODEX, "no transcript",
-         lambda w: _codex(w, "Stop", stop_hook_active=False), CANNOT_JUDGE, missing=WHAT_THE_TURN_HELD),
+         lambda w: _codex_stops(w, False), CANNOT_JUDGE, missing=WHAT_THE_TURN_HELD),
     Case(TURN_END, CODEX, "transcript of an unstable format",
-         lambda w: _codex(w, "Stop", stop_hook_active=False, transcript_path=str(w.tmp_path / "rollout.jsonl")),
+         lambda w: _codex_stops(w, False, transcript_path=str(w.tmp_path / "rollout.jsonl")),
          CANNOT_JUDGE, missing=WHAT_THE_TURN_HELD),
     Case(TURN_END, CODEX, "repeated stop",
-         lambda w: _codex(w, "Stop", stop_hook_active=True), ALLOW),
+         lambda w: _codex_stops(w, True), ALLOW),
 ]
 OPENCODE_CASES = [case for case in CASES if case.program == OPENCODE]
 
@@ -474,12 +517,13 @@ def _rule_answers(world: World, case: Case, words: Host | None = None) -> list[D
     """The rule's answer to every event of the history it is asked about, in a hook's environment."""
     history = case.history(world)
     world.prepare_model(case.model_says)
-    world.forget_refusals()
     host = words or (_hook_words() if case.program == OPENCODE else Host())
     answers = []
     for number, (name, data) in enumerate(history, 1):
         if not _is_judged(case, name):
             continue
+        # Between two stops of one turn too: the second must pass for being a repeated one.
+        world.forget_refusals()
         event = TRANSLATE[case.rule, case.program](history[:number])
         directory = getattr(event, "cwd", None) or data.get("cwd") or str(world.elsewhere)
         with world.monkeypatch.context() as patch:
@@ -545,6 +589,9 @@ def test_the_rule_answers_an_opencode_event_as_the_bridge_does(world, case):
     for theirs, ours in zip(bridge, rule, strict=True):
         refused = _counts_as(OPENCODE, ours) == REFUSE
         assert theirs["decision"] == ("deny" if refused else "allow"), (theirs, ours)
+        if refused and ours.verdict == CANNOT_JUDGE:
+            [fact] = ours.missing
+            assert theirs["reason"].startswith(f"refused: {BRIDGE_REFUSAL_CLASS[fact]} ")
         if ours.verdict == REFUSE:
             hook = HOOK_OF[case.rule]
             assert theirs["script"] == hook
@@ -558,7 +605,19 @@ def test_the_model_is_asked_about_feedback_and_about_a_question(world):
     asking = {case.name for case in OPENCODE_CASES
               if case.rule == TURN_END and _rule_answers(world, case) and world.asked}
     assert asking == {"feedback unanswered", "no feedback in the model's view", "feedback answered by the skill",
-                      "decision asked in prose"}
+                      "feedback answered by an agent of that name", "decision asked in prose",
+                      "decision asked by the tool and in prose", "decision put off by a timer"}
+
+
+def test_a_question_and_a_timer_are_told_apart(world):
+    """Either one alone keeps the prose question unrefused, so the answers do not show both facts."""
+    def facts(*happened):
+        event = _opencode_turn_end(_turn(world, PLAIN_ASK, *happened))
+        return event.asked_user, event.sought_closure
+
+    assert facts() == (False, False)
+    assert facts(_acts(world, "question", questions=[])) == (True, True)
+    assert facts(*_runs(world, "sleep 2", background=True)) == (False, True)
 
 
 def test_no_translation_builds_a_claude_code_payload(world, monkeypatch):
