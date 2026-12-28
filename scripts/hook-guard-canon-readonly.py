@@ -43,7 +43,12 @@ def decide(payload: dict) -> str | None:
     if payload.get("tool_name", "") == "Bash":
         field = "command"
         command = tool_input.get("command")
-        event = CommandRun(command if isinstance(command, str) else None, payload.get("cwd") or os.getcwd())
+        if not isinstance(command, str):
+            command = None
+        # os.getcwd() raises in a deleted directory, which must not turn the refusal of a
+        # call without a command into an allowed one.
+        cwd = payload.get("cwd") or ("" if command is None else os.getcwd())
+        event = CommandRun(command, cwd)
     else:
         field = "file_path"
         file_path = tool_input.get("file_path")

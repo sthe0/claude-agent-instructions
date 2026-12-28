@@ -515,6 +515,22 @@ def test_malformed_stdin_allows(tmp_path):
     assert proc.stdout.strip() == ""
 
 
+def test_missing_command_denies_from_a_deleted_directory(tmp_path):
+    core = make_core(tmp_path)
+    gone = tmp_path / "gone"
+    gone.mkdir()
+    proc = subprocess.run(
+        [sys.executable, "-c", "import os, sys; os.rmdir(os.getcwd()); os.execv(sys.executable, sys.argv[1:])",
+         sys.executable, str(HOOK_SCRIPT)],
+        input=json.dumps({"tool_name": "Bash", "tool_input": {}}),
+        cwd=gone,
+        env={**os.environ, **GIT_ENV, "CLAUDE_INSTRUCTIONS_REPO": str(core)},
+        capture_output=True,
+        text=True,
+    )
+    assert _denied(proc), proc.stdout + proc.stderr
+
+
 # --- #44 residual: the bare-`git commit`-under-cwd-reset deny is CORRECT -------
 #
 # Verdict, procedure and the falsified alternative:
