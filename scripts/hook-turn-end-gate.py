@@ -571,9 +571,7 @@ def main() -> int:
     # honestly covers transcript parsing too — not only the judge calls. Under
     # its own try, matching every other step below.
     try:
-        budget = judge_budget.JudgeBudget(
-            _TURN_JUDGE_BUDGET_S, _TURN_JUDGE_MIN_CALL_S, clock=time.monotonic
-        )
+        budget = _open_budget()
     except Exception:
         return 0  # fail-open — a hook must never wedge the session
     try:
