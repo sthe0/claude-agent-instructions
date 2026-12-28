@@ -4,14 +4,18 @@ Examines every module of lib/rules and every repository module they import at an
 depth, on the syntax tree, and prints one hit per line, its class first:
 
   stdin          a read of standard input
-  payload-field  a field of Claude Code's hook payload, as an identifier or in a text
+  payload-field  a field of Claude Code's hook payload or the name of one of its events,
+                 as an identifier or in a text
   log-entry      an entry of Claude Code's session log, or a field only such an entry has
   tool-name      a Claude Code tool name as a whole word in a text
 
 Docstrings and comments are not examined. Only `import` statements are followed, so
 a module loaded by file path is not seen. The keys a log entry shares with any record
 (name, input, content, type) are not matched: code reaches them only through an entry
-it picked by one of the listed words.
+it picked by one of the listed words. Not seen either: the payload words the engine
+uses for its own things (file_path, command, cwd, session_id, permission_mode), the
+event name Stop, and standard input read through a renamed `sys` or by descriptor
+with os.read.
 
 TABLE excuses the hits that no host event passes through; an entry that matches
 nothing is an error.
@@ -32,6 +36,8 @@ PACKAGE = SCRIPTS / "lib" / "rules"
 PAYLOAD_FIELDS = (
     "tool_name", "tool_input", "tool_response", "transcript_path", "hook_event_name",
     "stop_hook_active", "hookSpecificOutput", "permissionDecision", "permissionDecisionReason",
+    "notebook_path", "PreToolUse", "PostToolUse", "UserPromptSubmit", "SessionStart",
+    "SubagentStop",
 )
 LOG_ENTRY_NAMES = (
     "tool_use", "tool_result", "tool_use_id", "toolUseResult", "is_error", "isMeta",
@@ -58,6 +64,9 @@ TABLE: dict[tuple[str, str], str] = {
                "blocker texts of engine verbs; the only call from a rule is "
                "difficulty_blockers, which names no tool",
                "AskUserQuestion", "Bash"),
+    **_excused("agentctl/gates.py",
+               "asks whether the answer hook is wired, for an engine verb",
+               "PostToolUse"),
     **_excused("agentctl/grants.py",
                "permission rules the engine writes for a spawned child and checks a "
                "recorded denial against; a rule calls nothing here",
@@ -78,24 +87,32 @@ TABLE: dict[tuple[str, str], str] = {
     **_excused("lib/argv_text.py",
                "the English verb in an engine message",
                "Write"),
+    **_excused("lib/hook_parity.py",
+               "the table of wired hooks and the OpenCode mechanism that carries each",
+               "PostToolUse", "PreToolUse", "SessionStart", "SubagentStop", "UserPromptSubmit"),
     **_excused("lib/hook_wiring.py",
                "the table of hooks each settings file registers, probed by engine verbs",
-               "Agent", "AskUserQuestion", "Bash", "Edit", "Task", "Write"),
+               "Agent", "AskUserQuestion", "Bash", "Edit", "PreToolUse", "Task",
+               "UserPromptSubmit", "Write"),
+    **_excused("lib/host_llm.py",
+               "names the hook each model call site belongs to, for the call-site registry",
+               "PreToolUse"),
     **_excused("lib/kind_baselines.py",
                "permission rules of each specialist kind, read when one is spawned",
                "Bash", "Grep", "Read", "Write"),
-    **_excused("lib/rules/canon_guard.py",
-               "the imperative verb of the advice 'Write the absolute path out literally'",
-               "Write"),
     **_excused("lib/opencode_events.py",
                "the OpenCode bridge's translation into Claude Code events; it runs "
                "before a hook file, and no rule calls it",
-               "Agent", "AskUserQuestion", "Bash", "Edit", "Glob", "Grep", "Read", "Skill",
+               "Agent", "AskUserQuestion", "Bash", "Edit", "Glob", "Grep", "PostToolUse",
+               "PreToolUse", "Read", "SessionStart", "Skill", "UserPromptSubmit",
                "WebFetch", "WebSearch", "Write", "hookSpecificOutput", "hook_event_name",
                "isMeta", "permissionDecision", "permissionDecisionReason", "queued_command",
                "stop_hook_active", "subagent_type", "tool_input", "tool_name",
                "tool_response", "tool_result", "tool_use", "tool_use_id", "transcript_path"),
 }
+
+# Sentences of a rule's text in which a tool's name is an ordinary English word.
+PROSE = re.compile("Write the absolute path out literally")
 
 _CLASS_OF = {
     name: cls
@@ -129,7 +146,8 @@ def _reads_stdin(node: ast.AST) -> bool:
         if node.func.id == "input":
             return True
         first = node.args[0] if node.args else None
-        return node.func.id == "open" and isinstance(first, ast.Constant) and first.value == 0
+        return (node.func.id == "open" and isinstance(first, ast.Constant)
+                and first.value in (0, "/dev/stdin"))
     return False
 
 
@@ -153,7 +171,7 @@ def _hits(tree: ast.Module):
         if identifier in _CLASS_OF and _CLASS_OF[identifier] != "tool-name":
             yield node.lineno, _CLASS_OF[identifier], identifier
         if isinstance(node, ast.Constant) and isinstance(node.value, str) and node not in docstrings:
-            for name in _WORD.findall(node.value):
+            for name in _WORD.findall(PROSE.sub("", node.value)):
                 yield node.lineno, _CLASS_OF[name], name
 
 

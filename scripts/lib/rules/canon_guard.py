@@ -268,6 +268,11 @@ def _canon_bash_write(command: str, payload_cwd: str) -> str | None:
     return None
 
 
+def _writes_relative_to_cwd(command: str) -> bool:
+    targets = bash_write_targets.command_write_targets(command, git_cwd.effective_git_cwd(command, ""))
+    return not all(os.path.isabs(target) for target in targets)
+
+
 def _unexpanded_variable_note(target: str) -> str:
     """The extra sentence a target still carrying a `$` needs, or "".
 
@@ -396,7 +401,9 @@ def decide(event: CommandRun | FileChange, host: Host) -> Decision:
     # safety net.
     command = shell_tokens.neutralize_heredoc_constructs(command)
     if _is_git_commit(command):
-        cwd = git_cwd.effective_git_cwd(command, event.cwd)
+        cwd = git_cwd.effective_git_cwd(command, event.cwd or "")
+        if event.cwd is None and not os.path.isabs(cwd):
+            return cannot_judge(["cwd"])
         target_dir = _nearest_existing_dir(cwd)
         if target_dir is None:
             return allow()
@@ -404,9 +411,11 @@ def decide(event: CommandRun | FileChange, host: Host) -> Decision:
             return refuse(_commit_deny_msg(os.path.realpath(str(_core_root()))))
         return allow()
     # Not a commit: best-effort deny of an in-place write into canon.
-    hit = _canon_bash_write(command, event.cwd)
+    hit = _canon_bash_write(command, event.cwd or "")
     if hit:
         return refuse(_deny_msg(hit))
+    if event.cwd is None and _writes_relative_to_cwd(command):
+        return cannot_judge(["cwd"])
     return allow()
 
 

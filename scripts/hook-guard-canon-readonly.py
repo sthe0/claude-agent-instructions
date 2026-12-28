@@ -47,12 +47,12 @@ def decide(payload: dict) -> str | None:
             command = None
         # os.getcwd() raises in a deleted directory, which must not turn the refusal of a
         # call without a command into an allowed one.
-        cwd = payload.get("cwd") or ("" if command is None else os.getcwd())
+        cwd = payload.get("cwd") or (None if command is None else os.getcwd())
         event = CommandRun(command, cwd)
     else:
         field = "file_path"
         file_path = tool_input.get("file_path")
-        event = FileChange((file_path if isinstance(file_path, str) else "",), payload.get("session_id", ""))
+        event = FileChange((file_path if isinstance(file_path, str) else "",), payload.get("session_id"))
 
     decision = canon_guard.decide(event, Host())
     if decision.verdict == CANNOT_JUDGE:

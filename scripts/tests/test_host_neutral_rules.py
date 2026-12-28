@@ -38,6 +38,9 @@ def _classes(out: str) -> set[str]:
     ('def f(data):\n    return data.get("tool_input")\n', "payload-field"),
     ('def f(tool_name):\n    return tool_name\n', "payload-field"),
     ('def f(out):\n    return out.hookSpecificOutput\n', "payload-field"),
+    ('def f(data):\n    return data["notebook_path"]\n', "payload-field"),
+    ('def f(kind):\n    return kind == "PreToolUse"\n', "payload-field"),
+    ('def f():\n    return open("/dev/stdin").read()\n', "stdin"),
     ('def f(block):\n    return block.get("type") == "tool_result"\n', "log-entry"),
     ('def f(block):\n    return block["tool_use_id"]\n', "log-entry"),
     ('def f(name):\n    return name == "AskUserQuestion"\n', "tool-name"),
@@ -82,6 +85,14 @@ def test_a_table_entry_excuses_its_hit_and_a_stale_one_is_an_error(tmp_path, cap
                                          ("sample.py", "Skill"): "gone"})
     assert check.main(["--modules", str(path)]) == 1
     assert "stale-entry sample.py Skill" in capsys.readouterr().out
+
+
+def test_an_excused_sentence_does_not_excuse_the_tool_name_beside_it(tmp_path, capsys):
+    sentence = "Write the absolute path out literally."
+    assert check.main(["--modules", str(_sample(tmp_path, "prose.py", f'A = "{sentence}"\n'))]) == 0
+    path = _sample(tmp_path, "both.py", f'A = "{sentence} Retry with Write."\n')
+    assert check.main(["--modules", str(path)]) == 1
+    assert _classes(capsys.readouterr().out) == {"tool-name"}
 
 
 def test_an_entry_for_a_module_not_given_is_not_stale(tmp_path, monkeypatch):
@@ -153,7 +164,29 @@ def test_one_canon_file_refuses_a_change_of_two(canon_repo, tmp_path):
     (CommandRun(None, "/"), "command"),
     (FileChange(("relative.py",), "s1"), "path"),
     (FileChange((), "s1"), "path"),
+    (CommandRun("git commit -m x", None), "cwd"),
+    (CommandRun("cd sub && git commit -m x", None), "cwd"),
+    (CommandRun("echo x > notes.txt", None), "cwd"),
+    (CommandRun("cd sub && echo x > notes.txt", None), "cwd"),
+    (CommandRun("diff <(sort a) b", None), "cwd"),
 ])
 def test_the_canon_guard_names_what_it_lacks(canon_repo, event, missing):
     decision = canon_guard.decide(event, Host())
     assert (decision.verdict, decision.missing) == (CANNOT_JUDGE, (missing,))
+
+
+def test_the_canon_guard_asks_for_no_directory_the_command_does_not_depend_on(canon_repo, tmp_path):
+    def verdict(command):
+        return canon_guard.decide(CommandRun(command, None), Host()).verdict
+
+    assert verdict("ls -la") == ALLOW
+    assert verdict(f"echo x > {tmp_path}/notes.txt") == ALLOW
+    assert verdict(f"echo x > {canon_repo}/rule.py") == REFUSE
+    assert verdict(f"cd {canon_repo} && git commit -m x") == REFUSE
+
+
+def test_the_plan_gate_does_not_release_production_code_of_an_unnamed_session(gate_home):
+    repo = unexempt_dir(gate_home, "repo")
+    decision = plan_gate.decide(FileChange((str(repo / "module.py"),), None), Host())
+    assert (decision.verdict, decision.missing) == (CANNOT_JUDGE, ("session_id",))
+    assert plan_gate.decide(FileChange((str(repo / "notes.txt"),), None), Host()).verdict == ALLOW

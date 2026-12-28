@@ -34,7 +34,7 @@ from agentctl.norm_handoff import NORM_HANDOFF_ENV
 from agentctl.own_contour import OWN_SESSION_ENV
 from agentctl.state import SessionState as _SessionState
 from lib import config_root, engine_session_binding
-from lib.rules.event import Decision, FileChange, Host, allow, cannot_judge, refuse, strictest
+from lib.rules.event import ALLOW, Decision, FileChange, Host, allow, cannot_judge, refuse, strictest
 
 # Current-vs-legacy-root fallback lookup lives in lib/config_root.py (shared
 # with the other state-reading hooks); resolve_state_path is a thin alias kept
@@ -278,10 +278,16 @@ def decide(event: FileChange, host: Host) -> Decision:
     return strictest(_decide_file(path, event.session_id) for path in event.paths or ("",))
 
 
-def _decide_file(file_path: str, session_id: str) -> Decision:
+def _decide_file(file_path: str, session_id: str | None) -> Decision:
     if not file_path:
         return cannot_judge(["path"])
+    decision = _decide_session_file(file_path, session_id or "")
+    if session_id is None and decision.verdict == ALLOW and is_gated_path(file_path):
+        return cannot_judge(["session_id"])
+    return decision
 
+
+def _decide_session_file(file_path: str, session_id: str) -> Decision:
     # A linked child's own plan (`own_plans_dir()/<sid>/plan.toml`) belongs to that child
     # alone. Decided before every early return below: a scratch-rooted alias or a writer
     # with no engine state must not slip past it.

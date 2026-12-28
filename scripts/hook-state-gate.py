@@ -50,11 +50,11 @@ def main() -> int:
 
     tool_input = payload.get("tool_input") or {}
     file_path = tool_input.get("file_path") or ""
-    session_id = payload.get("session_id") or ""
+    session_id = payload.get("session_id") or None
 
     decision = plan_gate.decide(FileChange((file_path,), session_id), Host())
-    # A change the rule cannot judge is allowed: Claude Code never sends an edit
-    # without a path, and this gate has always let such a call through.
+    # A change the rule cannot judge is allowed: Claude Code never sends an edit without
+    # a path or a session, and this gate has always let such a call through.
     if decision.verdict == REFUSE:
         deny_with(decision.reason)
     return 0

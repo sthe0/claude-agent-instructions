@@ -155,7 +155,7 @@ fixture = "unreadable/canon_edit_relative_path.json"
 [[row]]
 hook = "hook-guard-canon-readonly.py"
 branch = "shlex cannot split the command, so no git commit and no write target is seen"
-location = "_is_git_commit, bash_write_targets.segments"
+location = "canon_guard._is_git_commit, bash_write_targets.segments"
 field = "tool_input.command"
 fed_by = "tool_argument"
 reachable_from_claude = true

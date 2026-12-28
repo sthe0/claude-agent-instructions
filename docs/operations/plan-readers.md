@@ -47,7 +47,7 @@ to be exactly that set.
 | `scripts/agentctl/render.py`:`non_plan_brief_text` | not a plan | Reads a `--plan` file that already failed to load as a typed plan — a plain brief — and returns its text, refusing one past `NON_PLAN_BRIEF_MAX_CHARS`. |
 | `scripts/agentctl/task_accumulator.py`:`clear_since_user_decision` | not a plan | Reads the task ledger to advance the review window after a user decision. |
 | `scripts/check-exception-set-enumeration.py`:`_field_sentences` | index-only | A report-only line scanner over the index text (it needs line numbers); it never changes an exit code. A field held in a referenced file is not scanned. |
-| `scripts/hook-state-gate.py`:`diagnosing_plan_write_ok` | not a plan | Reads the session state (JSON) to decide whether a plan write is allowed. |
+| `scripts/lib/rules/plan_gate.py`:`diagnosing_plan_write_ok` | not a plan | Reads the session state (JSON) to decide whether a plan write is allowed. |
 | `scripts/lib/suite_gate.py`:`settle_reuse` | not a plan | Reads the pytest report and the tracer's per-test files of a suite run; the `plan` it takes is the run's reuse plan (which stored results to leave out), not a plan file. |
 | `scripts/lib/telemetry/sync.py`:`_artifact_texts` | index-only | Copies the session's plan file text, as written, into the telemetry record next to the stored renderings; a record of what the file held, never parsed or compared. A field held in a referenced file is not copied. |
 | `scripts/mandate_cycle/driver.py`:`Cycle.prepare_plans` | index-only | Checks the item norm rendered in memory before running the baseline suite. The template places every field inline and the engine checks the saved norm again on submission. |
