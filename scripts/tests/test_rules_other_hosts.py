@@ -2,12 +2,13 @@
 
 Events of the OpenCode plugin and events in the documented form of Codex are translated
 here straight into the neutral form and given to the rules. For OpenCode the answers must
-equal those of the bridge, which reaches the same rules through Claude Code's hooks.
+equal those of the bridge, which reaches the same rules through Claude Code's hooks. The
+bridge also refuses some calls itself, before any rule; the tests list those apart.
 
 The Codex events are written from its documentation (https://learn.chatgpt.com/docs/hooks),
 not recorded from a running program: a shell command arrives as tool `Bash`, every file edit
 as tool `apply_patch` with the patch text in `tool_input.command`. No program is started but
-the bridge, and the only model it can reach is a prepared script."""
+the bridge and `git`, and the only model the bridge can reach is a prepared script."""
 from __future__ import annotations
 
 import importlib.util
@@ -61,7 +62,8 @@ COUNTS_AS = {
 """What "cannot be judged" amounts to when a program's event lacks a fact: an action that is
 not fully known does not run, a turn that is not fully known may end. The OpenCode rows are
 what the bridge does today, `session_id` for an action only: no event here ends the turn of an
-unnamed session. The Codex rows are chosen by analogy; Codex has no adapter to compare with."""
+unnamed session. The Codex rows are chosen by analogy and their values are unchecked: Codex has
+no adapter to compare with."""
 
 
 BRIDGE_REFUSAL_CLASS = {"path": "directory", "cwd": "directory", "command": "argument",
@@ -81,18 +83,19 @@ class Supply:
 SUPPLIES = {
     (PLAN_GATE, OPENCODE): Supply(
         True, frozenset({"path", "session_id"}),
-        "`write` and `edit` name one file; a relative path counts from the session's directory, "
-        "which the plugin looks up and can fail to find"),
+        "`write`, `edit` and the plugin's own `agent_write` and `agent_edit` name one file; a relative "
+        "path counts from the session's directory, which the plugin looks up and can fail to find"),
     (CANON_GUARD, OPENCODE): Supply(
         True, frozenset({"path", "command", "cwd"}),
         "as for the plan gate; `shell` carries the command and may name its own directory, "
         "`execute` carries its code"),
     (TURN_END, OPENCODE): Supply(
         True, frozenset({"repeated_stop"}),
-        "the event itself carries the session only. What the turn held is known from the events "
-        "before it, and a repeated stop from the plugin having held the turn, so a session has "
-        "to be watched from its prompt on. In one that was not, all of that is unknown; the rule "
-        "names only the repeated stop, which it asks about first"),
+        "the event itself carries the session, its directory and `background`, which neither the bridge "
+        "nor this translation reads. What the turn held is known from the events before it, and a "
+        "repeated stop from the plugin having held the turn, so a session has to be watched from its "
+        "prompt on. In one that was not, all of that is unknown; the rule names only the repeated "
+        "stop, which it asks about first"),
     (PLAN_GATE, CODEX): Supply(
         True, frozenset({"path"}),
         "`apply_patch` names its files in the headers `*** Add File:`, `*** Update File:`, "
@@ -113,16 +116,17 @@ SUPPLIES = {
 # --- the translations --------------------------------------------------------------------------------
 
 def _opencode_path(given: str | None, directory: str | None) -> str:
-    """The file OpenCode would touch; as it came when nothing says what it counts from."""
+    """The file OpenCode would touch; as it came when nothing says what it counts from. A spelling
+    OpenCode may open as another file raises."""
     try:
         return oe.resolve_path(given, directory or "")
-    except oe.UnresolvablePath:
+    except oe.UnknownDirectory:
         return given or ""
 
 
 def _opencode_file_change(history: list[tuple[str, dict]]) -> FileChange:
     data = history[-1][1]
-    assert data["tool"] in ("write", "edit"), data["tool"]
+    assert data["tool"] in {"write", "edit", *oe.EDITOR_TOOLS}, data["tool"]
     return FileChange((_opencode_path(data["input"].get("path"), data.get("cwd")),), data.get("sessionID"))
 
 
@@ -134,7 +138,7 @@ def _opencode_action(history: list[tuple[str, dict]]) -> CommandRun | FileChange
     tool, args, directory = data["tool"], data["input"], data.get("cwd") or None
     if tool not in _COMMAND_IN:
         return _opencode_file_change(history)
-    if args.get("workdir") is not None:
+    if tool == "shell" and args.get("workdir") is not None:
         directory = _opencode_path(args["workdir"], directory)
     return CommandRun(args.get(_COMMAND_IN[tool]), directory)
 
@@ -153,11 +157,14 @@ def _opencode_turn_end(history: list[tuple[str, dict]]) -> TurnEnd:
     commands = [args[_COMMAND_IN[tool]] for tool, args in calls if tool in _COMMAND_IN]
     waiting = [args["command"] for tool, args in calls if tool == "shell" and args.get("background") is True]
     asked = any(tool == "question" for tool, _ in calls)
-    called_by_name = {args["id" if tool == "skill" else "agent"] for tool, args in calls if tool in ("skill", "subagent")}
+    called_by_name = {args["id" if tool == "skill" else "agent"]
+                      for tool, args in calls if tool in ("skill", "subagent")}
+    texts = {(data["assistantMessageID"], data["ordinal"]): data["text"]
+             for name, data in turn if name == oe.TEXT_EVENT}
     return replace(
         unknown,
         said_by_user=turn[0][1]["prompt"]["text"],
-        said_by_agent="\n".join(data["text"] for name, data in turn if name == oe.TEXT_EVENT),
+        said_by_agent="\n".join(texts.values()),
         skills_used=turn_end.SATISFYING_SKILLS & called_by_name,
         asked_user=asked,
         started_long_job=any(long_job_detect.detect(command) for command in commands),
@@ -179,6 +186,7 @@ def _codex_action(history: list[tuple[str, dict]]) -> CommandRun | FileChange:
     data = history[-1][1]
     if data["tool_name"] == "apply_patch":
         return _codex_file_change(history)
+    assert data["tool_name"] == "Bash", data["tool_name"]
     return CommandRun(data["tool_input"]["command"], data["cwd"])
 
 
@@ -343,8 +351,8 @@ def _turn(world, said_by_user, *happened) -> list[tuple[str, dict]]:
     return [(PROMPT, {**prompt, "prompt": {**prompt["prompt"], "text": said_by_user}}), *happened, _ends(world)]
 
 
-def _says(world, text) -> tuple[str, dict]:
-    return oe.TEXT_EVENT, {**_text_data(text), "cwd": str(world.elsewhere)}
+def _says(world, text, ordinal=0) -> tuple[str, dict]:
+    return oe.TEXT_EVENT, {**_text_data(text, ordinal=ordinal), "cwd": str(world.elsewhere)}
 
 
 def _ends(world) -> tuple[str, dict]:
@@ -404,6 +412,8 @@ CASES = [
     Case(CANON_GUARD, OPENCODE, "edit in canon by a home path",
          lambda w: [_acts(w, "edit", path="~/claude-agent-instructions/tracked.txt", oldString="x", newString="y")],
          REFUSE, IN_CANON),
+    Case(CANON_GUARD, OPENCODE, "write into canon by the plugin's editor",
+         lambda w: [_acts(w, "agent_write", path=str(w.canon / "new.txt"), content="x = 1\n")], REFUSE, IN_CANON),
     Case(CANON_GUARD, OPENCODE, "relative path in a session inside canon",
          lambda w: _writes(w, "new.txt", cwd=w.canon), REFUSE, IN_CANON),
     Case(CANON_GUARD, OPENCODE, "write elsewhere",
@@ -441,6 +451,9 @@ CASES = [
     Case(TURN_END, OPENCODE, "feedback answered by the skill",
          lambda w: _turn(w, FEEDBACK, _acts(w, "skill", id="self-improvement"), _says(w, "Tests were slow.")),
          ALLOW, model_says="YES"),
+    Case(TURN_END, OPENCODE, "feedback met with another skill",
+         lambda w: _turn(w, FEEDBACK, _acts(w, "skill", id="planner"), _says(w, "Tests were slow.")), REFUSE,
+         "carried an agent-behavior-feedback signal", model_says="YES"),
     Case(TURN_END, OPENCODE, "feedback answered by an agent of that name",
          lambda w: _turn(w, FEEDBACK, _acts(w, "subagent", agent="self-improvement", description="d", prompt="p"),
                          _says(w, "Tests were slow.")), ALLOW, model_says="YES"),
@@ -456,6 +469,10 @@ CASES = [
     Case(TURN_END, OPENCODE, "decision asked in prose",
          lambda w: _turn(w, PLAIN_ASK, _says(w, QUESTION)), REFUSE,
          "decision posed to the user in prose instead of via", model_says="YES"),
+    Case(TURN_END, OPENCODE, "decision asked in the last of two texts",
+         lambda w: _turn(w, PLAIN_ASK, _says(w, "Here is the list."), _says(w, QUESTION, ordinal=1),
+                         _says(w, "Here is the list.")), REFUSE,
+         "decision posed to the user in prose instead of via", model_says="YES"),
     Case(TURN_END, OPENCODE, "long job without a wake-up",
          lambda w: _turn(w, PLAIN_ASK, *_runs(w, LAUNCH), _says(w, "Started.")), REFUSE,
          "armed no harness-tracked auto-wake"),
@@ -464,6 +481,10 @@ CASES = [
                          _says(w, "Started.")), ALLOW),
     Case(TURN_END, OPENCODE, "second stop after a refusal",
          lambda w: [*_turn(w, PLAIN_ASK, *_runs(w, LAUNCH), _says(w, "Started.")), _held(w), _ends(w)], ALLOW),
+    Case(TURN_END, OPENCODE, "new turn after a refused one",
+         lambda w: [*_turn(w, PLAIN_ASK, *_runs(w, LAUNCH), _says(w, "Started.")), _held(w), _ends(w),
+                    *_turn(w, "start it again", *_runs(w, LAUNCH), _says(w, "Started again.", ordinal=1))],
+         REFUSE, "armed no harness-tracked auto-wake"),
     Case(TURN_END, OPENCODE, "session not watched from its prompt",
          lambda w: [_ends(w)], CANNOT_JUDGE, missing=("repeated_stop",)),
 
@@ -600,12 +621,38 @@ def test_the_rule_answers_an_opencode_event_as_the_bridge_does(world, case):
     assert bridge_asked == world.asked
 
 
+@pytest.mark.parametrize("lost, bridge_class", [("cwd", "directory"), ("sessionID", "rows-snapshot")])
+def test_the_bridge_refuses_a_call_the_rule_could_allow(world, lost, bridge_class):
+    """The bridge judges no call without a directory or a session, needed by the rule or not."""
+    case = Case(CANON_GUARD, OPENCODE, f"write elsewhere without {lost}",
+                lambda w: _without(_writes(w, w.elsewhere / "new.txt"), lost), ALLOW)
+    [ours], ([theirs], _) = _rule_answers(world, case), _bridge_answers(world, case)
+    assert ours.verdict == ALLOW
+    assert theirs["decision"] == "deny" and theirs["reason"].startswith(f"refused: {bridge_class} ")
+
+
+def test_a_path_opencode_may_open_under_another_name_reaches_no_rule(world):
+    case = Case(CANON_GUARD, OPENCODE, "curly quote", lambda w: _writes(w, w.elsewhere / "it\u2019s.txt"), REFUSE)
+    with pytest.raises(oe.UnresolvablePath):
+        _rule_answers(world, case)
+    [theirs], _ = _bridge_answers(world, case)
+    assert theirs["decision"] == "deny" and theirs["reason"].startswith("refused: path-form ")
+
+
+def test_a_tool_without_a_translation_is_not_taken_for_another(world):
+    with pytest.raises(AssertionError, match="patch"):
+        _opencode_action([_acts(world, "patch", patchText=_patch())])
+    with pytest.raises(AssertionError, match="spawn_agent"):
+        _codex_action(_codex(world, "PreToolUse", tool_name="spawn_agent", tool_input={"command": "ls"}))
+
+
 def test_the_model_is_asked_about_feedback_and_about_a_question(world):
     """Without this an unreachable model would agree with a rule that asks none."""
     asking = {case.name for case in OPENCODE_CASES
               if case.rule == TURN_END and _rule_answers(world, case) and world.asked}
     assert asking == {"feedback unanswered", "no feedback in the model's view", "feedback answered by the skill",
-                      "feedback answered by an agent of that name", "decision asked in prose",
+                      "feedback answered by an agent of that name", "feedback met with another skill",
+                      "decision asked in prose", "decision asked in the last of two texts",
                       "decision asked by the tool and in prose", "decision put off by a timer"}
 
 
@@ -618,6 +665,8 @@ def test_a_question_and_a_timer_are_told_apart(world):
     assert facts() == (False, False)
     assert facts(_acts(world, "question", questions=[])) == (True, True)
     assert facts(*_runs(world, "sleep 2", background=True)) == (False, True)
+    assert facts(*_runs(world, "sleep 2")) == (False, False)
+    assert facts(*_runs(world, "tail --pid=1 -f log", background=True)) == (False, False)
 
 
 def test_no_translation_builds_a_claude_code_payload(world, monkeypatch):
