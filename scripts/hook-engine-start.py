@@ -201,6 +201,18 @@ def _stamp_raw(data: dict, state_dir: Path, session_id: str, now: float) -> None
         data["effort_actuals"] = actuals
 
 
+def _mark_user_message(session_id: str, prompt: str) -> None:
+    """`last_user_prompt_ts` moves on a notification too; this mark only on the user's words."""
+    try:
+        from agentctl import turn_mark  # noqa: PLC0415 — hook survives its absence
+        from si_feedback_detect import written_by_user  # noqa: PLC0415
+
+        if written_by_user(prompt):
+            turn_mark.record_user_message(session_id, time.time())
+    except Exception:
+        pass
+
+
 def _task_slug(prompt: str) -> str:
     """Derive a short, stable task slug from the prompt's first few words."""
     words = re.findall(r"[a-z0-9]+", prompt.lower())[:6]
@@ -324,6 +336,7 @@ def main(argv: list[str] | None = None) -> int:
     if session_id and data is None:
         if _autostart(session_id, prompt):
             _stamp_prompt_ts(session_id, time.time())
+            _mark_user_message(session_id, prompt)
             print(
                 f"[engine-start] Auto-started agentctl session (task={_task_id(session_id, prompt)}). "
                 f"Classify before any production edit: `agentctl classify --session {session_id} "
@@ -332,6 +345,7 @@ def main(argv: list[str] | None = None) -> int:
             return 0
 
     _stamp_prompt_ts(session_id, time.time())
+    _mark_user_message(session_id, prompt)
     from lib import session_title
 
     title = session_title.for_hook(payload, data)

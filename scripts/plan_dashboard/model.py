@@ -27,7 +27,7 @@ SCHEMA = "plan-dashboard/v1"
 ACTIVE_WINDOW = dt.timedelta(minutes=30)
 HISTORY_TAIL = 20
 RETRY_PAUSE_S = 0.05
-DELIVERY_SUFFIX = ".delivery"
+SIDECAR_SUFFIXES = (".delivery", ".turn")
 DONE_STATUSES = frozenset({"PASSED", "SKIPPED"})
 REVIEW_EVENTS = frozenset({"plan_review", "plan_pair_review", "plan_review_compose"})
 _UNLINKED_SPAWN_TASK_PREFIX = "agent-recursion-depth-"
@@ -514,8 +514,9 @@ def _summary(stem: str, state: dict | None, reason, mtime, now, window, ledger) 
 
 def _is_sidecar(stem: str, state: dict | None) -> bool:
     """A JSON file in the state directory that is not a task: the engine's delivery record
-    (``<session>.delivery.json``) or any file naming another session than its own."""
-    if stem.endswith(DELIVERY_SUFFIX):
+    (``<session>.delivery.json``) and turn marks (``<session>.turn.json``), or any file naming
+    another session than its own."""
+    if stem.endswith(SIDECAR_SUFFIXES):
         return True
     owner = _dict(state).get("session_id")
     return isinstance(owner, str) and config_root.sanitize_session_id(owner) != stem

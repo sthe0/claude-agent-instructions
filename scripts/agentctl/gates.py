@@ -45,6 +45,7 @@ from typing import NamedTuple
 from lib import config_root
 from lib import hook_wiring
 from lib import principle_provenance as pp
+from lib.rules import plan_turn
 from lib.spawn_prompt_files import composed_prompt_files, skill_path
 
 from . import advisor as _advisor
@@ -53,6 +54,7 @@ from . import effort
 from . import effort_segments
 from . import resources as _resources
 from . import runtime_host
+from . import turn_mark
 from .config import Thresholds
 from .plan import (
     PlanError,
@@ -3151,6 +3153,28 @@ def _delivery_stamp_blocker(state: SessionState, receipt, probe) -> list[str]:
             "them, or confirm-delivery --by <you> --note <why> --escape-reason <reason>"
         ]
     return [f"delivery stamp source is {stamp.source!r} — expected 'hook', 'override' or 'channel'"]
+
+
+def approval_turn_problems(state: SessionState) -> tuple[list[str], list[str]]:
+    """What the turn marks say against approving now: the blockers, and the warnings.
+
+    A person's `confirm-delivery` of this very presentation answers the question the marks
+    only stand in for, so it clears both."""
+    if not plan_presentation_active(state):
+        return [], []
+    state_file = config_root.resolve_agentctl_state_file(state.session_id)
+    if state_file is None:
+        return [], [plan_turn.ENGINE_NOT_KNOWN]
+    receipt = _plan_presentation_for(state, _PLAN_PRESENTATION_KIND_ESSENCE)
+    if receipt is not None:
+        stamp = delivery.read_stamp(state_file, kind=receipt.kind)
+        if (stamp is not None and stamp.source == delivery.SOURCE_OVERRIDE
+                and not _delivery_stamp_blocker(state, receipt, None)):
+            return [], []
+    turn = plan_turn.turn_by_marks(state.plan_submitted_ts, turn_mark.read(state_file))
+    if turn == plan_turn.SAME_TURN:
+        return [plan_turn.ENGINE_REFUSAL], []
+    return [], [plan_turn.ENGINE_NOT_KNOWN] if turn == plan_turn.NOT_KNOWN else []
 
 
 def plan_presentation_blockers(

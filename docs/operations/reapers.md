@@ -244,6 +244,7 @@ What it deliberately keeps, and why:
 | State files at any node other than `CLASSIFIED`, `RESOLVED` included | `agentctl reset --reopen-reason` reopens a resolved session from its file, and reports such as the escape-hatch report read the history of past sessions |
 | `plan-approved-<digest>.toml`, `plan-version-*.toml` | approvals and plan versions are accumulators keyed by plan content; they outlive the session that wrote them |
 | `<session>.delivery.json` sidecars | the delivery record of a session is read after the session ends |
+| `<session>.turn.json` sidecars | the marks of the last turn and the last user message; `agentctl reset` deletes them, and until then a resumed session needs them to approve a plan |
 | `.bak-*`, `.SUPERSEDED.json`, `.PHANTOM-backup.json` and other dotted names | hand-made backups and repair records; whoever made them decides when they go |
 
 ## The `pytest-basetemp` reaper

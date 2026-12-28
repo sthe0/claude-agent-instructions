@@ -9,7 +9,7 @@ converted_from: leaf/v1
 given: code
 given_source: scripts/agentctl/cli.py
 created: 2026-10-26
-last_modified: 2026-12-24
+last_modified: 2026-12-29
 last_verified: 2026-10-26
 ---
 
@@ -76,7 +76,7 @@ preceding event it must follow, escape flag that bypasses it.
   - *Verb and call sites:* `record-landing`, one call site, `cli.py:2817` in `cmd_record_landing`.
   - *Logging:* none (no `_log_gate` label), so counts are n/a; the use is read from the code and from
     `test_landed_check_recorded_landing.py` (waiver cases at lines 574-626).
-- `approval_ask` (`hook-plan-delivery-gate.py:353` `gate_decision` with `_same_turn_denied`, `_delivery_observed`,
+- `approval_ask` (`hook-plan-delivery-gate.py:353` `gate_decision` with `plan_turn.refusal`, `_delivery_observed`,
   `_has_show_full_plan_option`, `_receipt_stale_reason`, `_judge_approval_ask`, `_decide_session`;
   `advisor.py:1651` `approval_ask_prefilter`, `advisor.py:1661` `judge_approval_ask`; `gates.py:2521`
   `plan_presentation_active`, `gates.py:2663` `plan_presentation_blockers`, `_delivery_stamp_blocker`
@@ -86,7 +86,8 @@ preceding event it must follow, escape flag that bypasses it.
     lexical prefilter (`advisor.py:1651`, `1661`), fail-open.
   - *Preceding event:* not an engine event but the plan's registered essence rendering landing as a
     completed turn's FINAL text (`delivered_final_texts`) after the presentation receipt (`_delivery_observed`),
-    with the plan not submitted in the same turn (`_same_turn_denied`) and the receipt bound to the current
+    with the plan not submitted in the same turn (`lib/rules/plan_turn.py`; `approve` itself also refuses
+    by the same rule, from the turn marks: `gates.approval_turn_problems`) and the receipt bound to the current
     plan version (`plan_sha256`, `_receipt_binding_blocker`). It checks the ask *before* it is asked, and not
     that it was answered.
   - *Escape:* `confirm-delivery --by --note --escape-reason` writes a delivery override stamp; env

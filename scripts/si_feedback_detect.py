@@ -87,6 +87,23 @@ def strip_injected_context(text: str) -> str:
     return text
 
 
+def only_injected_context(prompt: str) -> bool:
+    """A prompt with text, all of it harness-injected (a task-notification turn)."""
+    return bool(prompt.strip()) and not strip_injected_context(prompt).strip()
+
+
+_OTHER_AGENT_OPENINGS = (
+    "<agent-message", "<teammate-message", "Another Claude session sent a message:")
+
+
+def written_by_user(prompt: str) -> bool:
+    """Whether a prompt brings words of the user. One that opens with the message of another
+    agent does not, whatever follows it: where that message ends cannot be told."""
+    if not prompt.strip() or only_injected_context(prompt):
+        return False
+    return not strip_injected_context(prompt).lstrip().startswith(_OTHER_AGENT_OPENINGS)
+
+
 # Tier 1 — explicit self-improvement mention (any spacing/hyphenation variant)
 _TIER1_RE = re.compile(r"self.?improvement", re.IGNORECASE | re.UNICODE)
 

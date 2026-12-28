@@ -230,6 +230,7 @@ def test_a_parent_link_cycle_ends_the_walk_with_a_row(tmp_path):
 def test_sidecar_files_are_not_tasks(tmp_path):
     root = build_fixture_root(tmp_path, [make_state("real", history=[event("approve", at(hours=1))])], now=NOW)
     (root.state_root / "real.delivery.json").write_text("{}", encoding="utf-8")
+    (root.state_root / "real.turn.json").write_text("{}", encoding="utf-8")
     (root.state_root / "alias.json").write_text(json.dumps({"session_id": "real"}), encoding="utf-8")
     assert set(rows_by_session(collect(root, include_all=True))) == {"real"}
 

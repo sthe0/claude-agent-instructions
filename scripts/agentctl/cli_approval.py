@@ -600,9 +600,13 @@ def cmd_approve(args, *, store: StateStore, runner: Runner | None = None) -> Dir
         + review_blockers
         + gates.protected_grant_blockers(state, state.plan_path)
     )
+    turn_warnings: list[str] = []
     if not by_agent and not mandate_basis:
+        turn_blockers, turn_warnings = gates.approval_turn_problems(state)
+        echo_advice.extend(turn_warnings)
         blockers = (
             blockers
+            + turn_blockers
             + gates.plan_presentation_blockers(state, state.plan_path)
             + gates.grants_approval_blockers(state, state.plan_path, entries=_approved_entries)
         )
@@ -878,7 +882,7 @@ def cmd_approve(args, *, store: StateStore, runner: Runner | None = None) -> Dir
     store.save(state)
     return _with_advisories(Directive(
         True, state.node, "partition",
-        "approved; assess partition (M1–M4) before execution",
+        "; ".join(["approved; assess partition (M1–M4) before execution"] + turn_warnings),
     ), echo_advice)
 
 

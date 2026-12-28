@@ -29,7 +29,7 @@ Every time field is a recorded timestamp, never an age, so a snapshot says the s
 
 State files are written by other processes without any lock, so a read can catch one half-written. The model reads such a file a second time, after a pause of 50 ms for the writer to finish; if it still does not parse, the task stays in the listing with `readable: false`, a `reason`, and null values elsewhere (`detail` keeps its full key set). A task is never dropped for being unreadable. A state file that is valid but old, with keys missing, is still summarized.
 
-Files in the state directory that are not tasks are skipped: `<session>.delivery.json` sidecars, and any file whose `session_id` is not its own file name.
+Files in the state directory that are not tasks are skipped: `<session>.delivery.json` and `<session>.turn.json` sidecars, and any file whose `session_id` is not its own file name.
 
 ### Liveness
 

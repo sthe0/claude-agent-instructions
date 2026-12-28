@@ -15,6 +15,7 @@ from . import (
     plugins_ledger,
     runtime_host,
     task_accumulator,
+    turn_mark,
 )
 from .directive import Directive
 from .dispatch import Runner
@@ -186,6 +187,7 @@ def cmd_reset(args, *, store: StateStore, runner: Runner | None = None) -> Direc
     state_file = config_root.resolve_agentctl_state_file(args.session)
     if state_file is not None:
         delivery.delete_stamp(state_file)
+        turn_mark.delete(state_file)
     detail = (
         f"resolved task re-opened (reopen #{reentry_count + 1}); run classify"
         if reopening else "session re-armed for new task; run classify"

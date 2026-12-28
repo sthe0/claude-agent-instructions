@@ -46,7 +46,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 from lib import band_throttle, config_root, hook_telemetry  # noqa: E402
 from lib.host_llm import JUDGE_CHILD_ENV_VAR  # noqa: E402
 from si_feedback_detect import find_signals as find_feedback_signals  # noqa: E402
-from si_feedback_detect import strip_injected_context  # noqa: E402
+from si_feedback_detect import only_injected_context  # noqa: E402
 
 
 class Turn:
@@ -826,11 +826,6 @@ def _spawned_child() -> bool:
         return False
 
 
-def _only_injected_context(prompt: str) -> bool:
-    """A prompt with text, all of it harness-injected (a task-notification turn)."""
-    return bool(prompt.strip()) and not strip_injected_context(prompt).strip()
-
-
 def main() -> int:
     if os.environ.get(JUDGE_CHILD_ENV_VAR):
         return 0  # a sandboxed judge subprocess, not a real user turn — allow, no opinion
@@ -844,7 +839,7 @@ def main() -> int:
         return 0
 
     turn = Turn(payload)
-    if _only_injected_context(turn.prompt):
+    if only_injected_context(turn.prompt):
         return 0
     for check in CHECKS:
         try:

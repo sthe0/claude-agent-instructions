@@ -1,0 +1,134 @@
+"""A rule the engine and the hooks share stands in one place.
+
+A second copy of a rule answers like the first until one of them is edited. For the modules named
+in SHARED, this looks through every other script for a function with the same body, whatever its
+names, and for the same text or list of texts."""
+from __future__ import annotations
+
+import ast
+import copy
+from pathlib import Path
+
+import pytest
+from conftest import SCRIPTS_DIR
+
+WHOLE_MODULE = None
+SHARED = {
+    "lib/rules/plan_turn.py": WHOLE_MODULE,
+    "si_feedback_detect.py": {"only_injected_context", "written_by_user", "_OTHER_AGENT_OPENINGS"},
+}
+SHORTEST_TELLING_TEXT = 40
+
+
+class _NumberedNames(ast.NodeTransformer):
+    def __init__(self):
+        self.numbers: dict[str, int] = {}
+
+    def visit_Name(self, node: ast.Name) -> ast.Name:
+        return ast.Name(f"n{self.numbers.setdefault(node.id, len(self.numbers))}", node.ctx)
+
+
+def _body(function: ast.FunctionDef) -> str:
+    statements = function.body[1:] if ast.get_docstring(function) else function.body
+    return ast.dump(_NumberedNames().visit(ast.Module(copy.deepcopy(statements), [])))
+
+
+def _rule(source: str, names: set[str] | None) -> dict[str, str]:
+    """What a copy would repeat, each with the name it has in the rule."""
+    rule = {}
+    for node in ast.parse(source).body:
+        if isinstance(node, ast.FunctionDef):
+            name, content = node.name, _body(node)
+        elif isinstance(node, ast.Assign) and isinstance(node.targets[0], ast.Name):
+            name, content = node.targets[0].id, _text(node.value)
+        else:
+            continue
+        if content and (names is None or name in names):
+            rule[content] = name
+    return rule
+
+
+def _text(node: ast.AST) -> str | None:
+    if isinstance(node, ast.Constant) and isinstance(node.value, str):
+        return node.value if len(node.value) >= SHORTEST_TELLING_TEXT else None
+    if isinstance(node, (ast.Tuple, ast.List, ast.Set)):
+        texts = [item.value for item in node.elts if isinstance(item, ast.Constant)]
+        if texts and len(texts) == len(node.elts) and all(isinstance(text, str) for text in texts):
+            return repr(sorted(texts))
+    return None
+
+
+def _copies(root: Path) -> list[str]:
+    rules = {module: _rule((root / module).read_text(encoding="utf-8"), names)
+             for module, names in SHARED.items()}
+    for module, names in SHARED.items():
+        missing = (names or set()) - set(rules[module].values())
+        assert rules[module] and not missing, f"{module} no longer holds the rule: {sorted(missing)}"
+    found = []
+    for path in sorted(root.rglob("*.py")):
+        module = path.relative_to(root).as_posix()
+        if module.startswith("tests/"):
+            continue
+        for node in ast.walk(ast.parse(path.read_text(encoding="utf-8"))):
+            content = _body(node) if isinstance(node, ast.FunctionDef) else _text(node)
+            found += [f"{module}:{node.lineno} repeats {name} of {home}"
+                      for home, rule in rules.items() if home != module
+                      for text, name in rule.items() if text == content]
+    return found
+
+
+def test_no_script_holds_a_second_copy_of_a_shared_rule():
+    assert _copies(SCRIPTS_DIR) == []
+
+
+@pytest.fixture
+def shared_modules(tmp_path):
+    for module in SHARED:
+        target = tmp_path / module
+        target.parent.mkdir(parents=True, exist_ok=True)
+        target.write_bytes((SCRIPTS_DIR / module).read_bytes())
+    return tmp_path
+
+
+@pytest.mark.parametrize("copied", [
+    '''
+def _same_turn_denied(submitted, prompt, start):
+    """Another docstring."""
+    if start is not None:
+        return submitted >= start
+    if prompt is not None:
+        return submitted >= prompt
+    return False
+''',
+    '''
+class Hook:
+    def blank(self, text):
+        return bool(text.strip()) and not strip_injected_context(text).strip()
+''',
+    '''
+REASON = (
+    "the plan was submitted this same turn — it cannot have rendered to the user yet "
+    "(pre-tool-call text may never render); deliver the plan as this turn's FINAL text "
+    "message and ask for approval next turn")
+''',
+    '''
+def from_agent(text):
+    return text.startswith(("<teammate-message", "<agent-message", "Another Claude session sent a message:"))
+''',
+], ids=["renamed function", "method", "text", "list of texts"])
+def test_a_planted_copy_is_found(shared_modules, copied):
+    assert _copies(shared_modules) == []
+    (shared_modules / "hook-copy.py").write_text(copied, encoding="utf-8")
+    assert len(_copies(shared_modules)) == 1
+
+
+def test_a_shared_module_that_is_gone_is_a_failure(shared_modules):
+    (shared_modules / "lib/rules/plan_turn.py").unlink()
+    with pytest.raises(FileNotFoundError):
+        _copies(shared_modules)
+
+
+def test_a_rule_that_left_its_module_is_a_failure(shared_modules):
+    (shared_modules / "si_feedback_detect.py").write_text("def written_by_user(prompt):\n    return True\n")
+    with pytest.raises(AssertionError, match="only_injected_context"):
+        _copies(shared_modules)

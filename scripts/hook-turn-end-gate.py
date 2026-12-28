@@ -88,7 +88,7 @@ try:
         waiter_armed as _waiter_armed,
         iter_bash_commands as _iter_bash_commands,
     )
-    from agentctl import advisor  # noqa: E402
+    from agentctl import advisor, turn_mark  # noqa: E402
     from agentctl.advisor import judge_binary_ask  # noqa: E402
     from lib import judge_budget  # noqa: E402
     from lib.rules import turn_end  # noqa: E402
@@ -546,6 +546,11 @@ def main() -> int:
     except Exception as exc:
         judge_ledger.discarded(reason=repr(exc))
         return 0  # fail-open — a hook must never wedge the session
+    if not has_directive:
+        try:
+            turn_mark.record_turn_end(payload.get("session_id") or "", time.time())
+        except Exception:
+            pass
     return 0
 
 

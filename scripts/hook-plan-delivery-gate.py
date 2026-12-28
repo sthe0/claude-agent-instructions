@@ -15,7 +15,9 @@ and the finding that motivated this extension):
    attachment entry — the shape a background task-notification uses to open a
    new turn without firing UserPromptSubmit); the legacy last_user_prompt_ts/
    plan_submitted_ts state-timestamp pair is a fallback for when the
-   transcript is unavailable. This check is UNCHANGED below.
+   transcript is unavailable. The turn marks beside the state file are a
+   second observer, which the engine shares; the rule that weighs them is
+   lib/rules/plan_turn.py.
 
 2. NEVER-SHOWN ask (this extension's reason to exist): the same-turn check
    alone cannot tell "shown in an earlier turn" from "NEVER shown" — both are
@@ -83,6 +85,7 @@ try:
     from agentctl import advisor as _advisor  # noqa: E402
     from agentctl import delivery as _delivery  # noqa: E402
     from agentctl import gates as _gates  # noqa: E402
+    from agentctl import turn_mark as _turn_mark  # noqa: E402
     from agentctl.state import PLAN_PRESENTATION_KIND_ESSENCE as _KIND_ESSENCE  # noqa: E402
     from agentctl.state import PLAN_PRESENTATION_KIND_ORDER as _KIND_ORDER  # noqa: E402
     from agentctl.state import PLAN_PRESENTATION_KIND_REPLAN_DIFF as _KIND_REPLAN_DIFF  # noqa: E402
@@ -101,6 +104,7 @@ try:
     from lib import engine_session_binding  # noqa: E402
     from lib import judge_budget  # noqa: E402
     from lib.host_llm import JUDGE_CHILD_ENV_VAR  # noqa: E402
+    from lib.rules import plan_turn  # noqa: E402
     from lib.ask_text import flat_text  # noqa: E402
     from lib.transcript_turns import (  # noqa: E402
         delivered_final_texts,
@@ -166,11 +170,7 @@ _APPROVAL_ASK_JUDGE_MIN_CALL_S = 18
 # greppable in coordinator prompts/skills; the surrounding option
 # label/description text is free-form.
 
-_SAME_TURN_REASON = (
-    "the plan was submitted this same turn — it cannot have rendered to the "
-    "user yet (pre-tool-call text may never render); deliver the plan as this "
-    "turn's FINAL text message and ask for approval next turn"
-)
+_SAME_TURN_REASON = plan_turn.REFUSAL
 _NO_RECEIPT_REASON = (
     "no plan presentation is recorded for this plan — the plan must be shown "
     "to the user (present-plan --kind essence) before it can be approved"
@@ -231,23 +231,6 @@ def _receipt_stale_reason(state: _SessionState) -> str | None:
 
 def _has_show_full_plan_option(tool_input: dict) -> bool:
     return has_marker_option(tool_input, SHOW_FULL_PLAN_MARKER)
-
-
-def _same_turn_denied(
-    plan_submitted_ts: float | None,
-    last_user_prompt_ts: float | None,
-    turn_start_ts: float | None,
-) -> bool:
-    """The same-turn predicate, shared by gate_decision (which must still deny
-    on it) and decide() (which uses it to skip a judge call whose verdict
-    gate_decision would discard anyway — see decide()'s own comment on this).
-    plan_submitted_ts is None is deliberately NOT handled here: both callers
-    already have their own no-plan-yet early-out ahead of this check."""
-    if turn_start_ts is not None:
-        return plan_submitted_ts >= turn_start_ts
-    if last_user_prompt_ts is not None:
-        return plan_submitted_ts >= last_user_prompt_ts
-    return False
 
 
 def _delivery_observed(
@@ -316,6 +299,7 @@ def gate_decision(
     delivered_texts: list[tuple[str, float | None]] | None = None,
     has_show_full_plan_option: bool = False,
     is_approval_ask: bool,
+    marks: plan_turn.TurnMarks = plan_turn.NO_MARKS,
 ) -> tuple[str, str, bool]:
     """Pure decision. Returns ("allow"|"deny", reason, delivery_verified).
 
@@ -342,9 +326,9 @@ def gate_decision(
     of a delivery that was never observed, for a plan the session may not even
     have.
 
-    The same-turn check (unchanged from before this extension) runs first and
-    can only DENY; the presentation/delivery checks below are ADDITIVE — they
-    can add a further DENY but never relax the same-turn one.
+    The same-turn check (lib/rules/plan_turn.py) runs first and can only DENY;
+    the presentation/delivery checks below are ADDITIVE — they can add a
+    further DENY but never relax the same-turn one.
     """
     if node not in STAMP_NODES:
         return "allow", "", False
@@ -357,8 +341,9 @@ def gate_decision(
             return "allow", "", False
         return "allow", "", _delivery_observed(receipt, receipt_stale_reason, delivered_texts)
 
-    if _same_turn_denied(plan_submitted_ts, last_user_prompt_ts, turn_start_ts):
-        return "deny", _SAME_TURN_REASON, False
+    same_turn = plan_turn.refusal(plan_submitted_ts, last_user_prompt_ts, turn_start_ts, marks)
+    if same_turn:
+        return "deny", same_turn, False
     # Both turn_start_ts and last_user_prompt_ts missing: the same-turn check
     # itself has no observable, but delivered_texts below is an INDEPENDENT
     # observable (it re-reads the transcript on its own traversal), so we do
@@ -524,9 +509,13 @@ def _decide_session(
 
     raw = payload.get("transcript_path")
     path = Path(raw) if isinstance(raw, str) and raw else None
-    turn = latest_turn_start(path) if path and node == GATED_NODE and plan_ts is not None else None
-    if node == GATED_NODE and plan_ts is not None and _same_turn_denied(plan_ts, prompt_ts, turn):
-        return "deny", _SAME_TURN_REASON, sp, None
+    turn, marks = None, plan_turn.NO_MARKS
+    if node == GATED_NODE and plan_ts is not None:
+        turn = latest_turn_start(path) if path else None
+        marks = _turn_mark.read(sp)
+        same_turn = plan_turn.refusal(plan_ts, prompt_ts, turn, marks)
+        if same_turn:
+            return "deny", same_turn, sp, None
     state = _load_session_state(sp)
     if state is None or (not other and not _gates.plan_presentation_active(state)):
         return "allow", "", sp, None
@@ -570,7 +559,7 @@ def _decide_session(
         node, plan_ts, prompt_ts, turn, presentation_active=True,
         receipt=receipt, receipt_stale_reason=stale, delivered_texts=texts,
         has_show_full_plan_option=kind == _KIND_ESSENCE,
-        is_approval_ask=not observe_only and ask_judged["verdict"])
+        is_approval_ask=not observe_only and ask_judged["verdict"], marks=marks)
     return decision, reason, sp, receipt if verified else None
 
 

@@ -1455,6 +1455,7 @@ CLASSIFICATION = {
     "scripts/agentctl/store.py": (
         "neither", "loads and saves state files; reads the node of a record only to refuse the save of a closed one"),
     "scripts/agentctl/submission.py": ("neither", WORDS_ONLY + ": a plan document's node"),
+    "scripts/agentctl/turn_mark.py": ("neither", "writes the turn marks beside driven sessions' state files when a hook asks for it; reads no node"),
     "scripts/agentctl/task_accumulator.py": ("neither", "keeps its own per-task records; the node names appear in docstrings"),
     "scripts/escape-hatch-report.py": ("neither", "reads delivery sidecars, never state files"),
     "scripts/gen_crutch_registry.py": ("neither", WORDS_ONLY + ": registry prose"),
