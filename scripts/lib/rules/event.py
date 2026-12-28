@@ -4,7 +4,7 @@ A rule module is entered through `decide(event, host)`. The hook file translates
 host's event into one of the events below, and the Decision into the host's answer.
 
 A field is None when the host's event did not carry the fact. A rule that needs the
-fact then answers `cannot_judge` with its name; it never reads None as "no"."""
+fact answers `cannot_judge` with its name; turn_end names the one kept exception."""
 from __future__ import annotations
 
 from collections.abc import Iterable
