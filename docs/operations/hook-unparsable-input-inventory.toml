@@ -165,8 +165,8 @@ bridge_note = "the bridge passes a string command through as it is, as Claude Co
 
 [[row]]
 hook = "hook-guard-canon-readonly.py"
-branch = "cwd is not a directory that exists, so a git commit is not placed in any checkout"
-location = "decide"
+branch = "cwd is not a directory that exists, so a git commit is not placed in any checkout and a relative write is not placed either"
+location = "canon_guard.decide"
 field = "cwd"
 fed_by = "payload"
 reachable_from_claude = false
@@ -362,7 +362,7 @@ field = "tool_input.file_path"
 fed_by = "tool_argument"
 reachable_from_claude = true
 disposition = "left"
-reason = "the schema asks for an absolute path but its type is any string, so refusing could change a Claude verdict; plan_gate answers that it cannot judge"
+reason = "the schema asks for an absolute path but its type is any string; the canon hook's row for the same input is not reachable_from_claude because that hook refuses such a call, while this one lets it pass, so a wrong guess that Claude Code never sends it would change a verdict; plan_gate answers that it cannot judge"
 bridge_note = "the bridge resolves a relative path against the session directory before the hook sees it"
 
 [[row]]
@@ -374,7 +374,7 @@ fed_by = "payload"
 reachable_from_claude = false
 disposition = "left"
 reason = "Claude Code sends session_id; plan_gate answers that it cannot judge"
-bridge_note = "the bridge sets session_id on every payload"
+bridge_note = "the bridge copies OpenCode's sessionID (a linked child's engine session id instead) and sends an empty id when there is none; every OpenCode tool hook names a session"
 
 # --- hook-scope-conflict.py -------------------------------------------------------------------------------
 

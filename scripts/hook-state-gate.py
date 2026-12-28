@@ -53,8 +53,8 @@ def main() -> int:
     session_id = payload.get("session_id") or None
 
     decision = plan_gate.decide(FileChange((file_path,), session_id), Host())
-    # A change the rule cannot judge is allowed: Claude Code never sends an edit without
-    # a path or a session, and this gate has always let such a call through.
+    # A change the rule cannot judge is allowed: this gate has always let through an edit
+    # without a path or a session, and one with a relative path.
     if decision.verdict == REFUSE:
         deny_with(decision.reason)
     return 0
