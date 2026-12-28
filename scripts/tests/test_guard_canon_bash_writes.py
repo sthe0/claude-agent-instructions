@@ -18,6 +18,7 @@ from pathlib import Path
 
 SCRIPTS_DIR = Path(__file__).resolve().parent.parent
 HOOK_SCRIPT = SCRIPTS_DIR / "hook-guard-canon-readonly.py"
+RULE_MODULE = SCRIPTS_DIR / "lib" / "rules" / "canon_guard.py"
 
 GIT_ENV = {
     "GIT_AUTHOR_NAME": "Test",
@@ -406,7 +407,7 @@ def test_body_stripper_is_called_once_on_the_bash_path():
     `ast.Name` — matching only the first would leave exactly the kind of second
     consumer this test exists to catch invisible to it.
     """
-    tree = ast.parse(HOOK_SCRIPT.read_text())
+    tree = ast.parse(RULE_MODULE.read_text())
     calls = [
         node
         for node in ast.walk(tree)

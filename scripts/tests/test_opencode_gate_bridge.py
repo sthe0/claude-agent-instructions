@@ -2595,7 +2595,7 @@ def test_shell_scope_agrees_with_the_canon_hook_on_every_form_it_resolves(tmp_pa
     """The set this gate resolves holds the path the canon-readonly hook resolves for the same command line."""
     import importlib.util
 
-    spec = importlib.util.spec_from_file_location("canon_ro", REPO / "scripts" / "hook-guard-canon-readonly.py")
+    spec = importlib.util.spec_from_file_location("canon_ro", REPO / "scripts" / "lib" / "rules" / "canon_guard.py")
     canon = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(canon)
     world = _ScopeWorld(tmp_path, monkeypatch)

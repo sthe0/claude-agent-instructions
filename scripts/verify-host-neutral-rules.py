@@ -84,6 +84,9 @@ TABLE: dict[tuple[str, str], str] = {
     **_excused("lib/kind_baselines.py",
                "permission rules of each specialist kind, read when one is spawned",
                "Bash", "Grep", "Read", "Write"),
+    **_excused("lib/rules/canon_guard.py",
+               "the imperative verb of the advice 'Write the absolute path out literally'",
+               "Write"),
     **_excused("lib/opencode_events.py",
                "the OpenCode bridge's translation into Claude Code events; it runs "
                "before a hook file, and no rule calls it",

@@ -148,7 +148,6 @@
 "scripts/file-difficulty.py" = { disposition = "not-canon", category = "not-canon", reason = "writes only the caller-supplied --filing-preview path" }
 "scripts/hook-engine-start.py" = { disposition = "not-canon", category = "not-canon", reason = "per-session marker under the hook state dir" }
 "scripts/hook-guard-bash-source-edit.py" = { disposition = "not-canon", category = "not-canon", reason = "detects `sed -i`; appends to its guard log under ~/.local/log, edits no file itself" }
-"scripts/hook-guard-canon-readonly.py" = { disposition = "not-canon", category = "not-canon", reason = "the read-only guard: names `git commit`/`sed -i` as patterns to deny, writes no file" }
 "scripts/hook-guard-permission-surface.py" = { disposition = "not-canon", category = "not-canon", reason = "fire log under ~/.local/log/claude-permission-guard.jsonl" }
 "scripts/hook-long-job-arm.py" = { disposition = "not-canon", category = "not-canon", reason = "arm marker under the hook state dir" }
 "scripts/hook-prompt-reminders.py" = { disposition = "not-canon", category = "not-canon", reason = "per-session language-reminder stamp and the instructions-refresh stamp under the hook state dir" }
@@ -187,6 +186,7 @@
 "scripts/lib/published_body.py" = { disposition = "not-canon", category = "not-canon", reason = "append-only sink under ~/.local; `git commit` appears in a docstring" }
 "scripts/lib/resource_estimation_ledger.py" = { disposition = "not-canon", category = "not-canon", reason = "estimation ledger under ~/.local/log, rewritten atomically; writes no tracked file" }
 "scripts/lib/semantic_join.py" = { disposition = "not-canon", category = "not-canon", reason = "join cache under ~/.local, written atomically" }
+"scripts/lib/rules/canon_guard.py" = { disposition = "not-canon", category = "not-canon", reason = "the read-only guard: names `git commit`/`sed -i` as patterns to deny, writes no file" }
 "scripts/lib/shell_tokens.py" = { disposition = "not-canon", category = "not-canon", reason = "tokenizer that recognises `git apply`/`git commit` in command strings; writes no file" }
 "scripts/lib/telemetry/emit.py" = { disposition = "exempt", category = "exempt-config-root", reason = "creates the telemetry spool directory and appends session spools and drop markers under the config root" }
 "scripts/lib/telemetry/tables.py" = { disposition = "not-canon", category = "not-canon", reason = "add_member/retire_member rewrite the enumeration tables of a tables root chosen by the caller (a test copy, or the shipped tables on an explicit maintenance call); the record itself is under the config root" }

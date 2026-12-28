@@ -3092,6 +3092,18 @@ hit_classes = ["meaning-decision", "structural"]
 open_violation = "SIDE_DIFFICULTY_MARKER keywords alone decide prose names a side difficulty and yield a violation"
 reviewed_by = "developer"
 
+[sites."scripts/verify-host-neutral-rules.py::_hits::pattern.findall"]
+class = "structural"
+ground = "_WORD.findall over the string constants of a parsed module lists the whole-word occurrences of the host's fixed field, log-entry and tool names; a reasoned table excuses the legitimate ones, and no meaning of the text is decided."
+hits = 1
+reviewed_by = "developer"
+
+[sites."scripts/verify-host-neutral-rules.py::<module>::re.compile"]
+class = "structural"
+ground = "Compiles _WORD, a whole-word alternation of the closed lists of host identifiers declared in the same file."
+hits = 1
+reviewed_by = "developer"
+
 [sites."scripts/verify-judge-prose-numbers.py::find_occurrences::pattern.search"]
 class = "structural"
 ground = "_DURATION_RE (N seconds) and _STAT_RE (n/K/p90/median/min/max = N) match fixed numeric-with-unit spellings on prose lines to list occurrences for a human-reviewed allowlist; no meaning is decided."

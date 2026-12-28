@@ -11,11 +11,12 @@ from pathlib import Path
 
 import pytest
 from conftest import SCRIPTS_DIR, unexempt_dir
+from test_hook_guard_canon_readonly import make_core
 
 from agentctl.norm_handoff import NORM_HANDOFF_ENV
 from agentctl.own_contour import OWN_SESSION_ENV
-from lib.rules import plan_gate
-from lib.rules.event import ALLOW, CANNOT_JUDGE, REFUSE, FileChange, Host
+from lib.rules import canon_guard, plan_gate
+from lib.rules.event import ALLOW, CANNOT_JUDGE, REFUSE, CommandRun, FileChange, Host
 
 _spec = importlib.util.spec_from_file_location(
     "verify_host_neutral_rules", SCRIPTS_DIR / "verify-host-neutral-rules.py")
@@ -129,3 +130,30 @@ def test_a_change_that_names_no_file_cannot_be_judged_by_the_plan_gate(gate_home
     assert (decision.verdict, decision.missing) == (CANNOT_JUDGE, ("path",))
 
 
+@pytest.fixture
+def canon_repo(tmp_path, monkeypatch):
+    for name in ("CLAUDE_AGENT_HOME", "CLAUDE_CONFIG_DIR"):
+        monkeypatch.delenv(name, raising=False)
+    monkeypatch.setenv("HOME", str(tmp_path))
+    core = make_core(tmp_path)
+    monkeypatch.setenv("CLAUDE_INSTRUCTIONS_REPO", str(core))
+    return core
+
+
+def test_one_canon_file_refuses_a_change_of_two(canon_repo, tmp_path):
+    outside, inside = str(tmp_path / "scratch.py"), str(canon_repo / "rule.py")
+    assert canon_guard.decide(FileChange((outside,), "s1"), Host()).verdict == ALLOW
+    for paths in ((outside, inside), ("relative.py", inside)):
+        decision = canon_guard.decide(FileChange(paths, "s1"), Host())
+        assert decision.verdict == REFUSE
+        assert "rule.py" in decision.reason
+
+
+@pytest.mark.parametrize(("event", "missing"), [
+    (CommandRun(None, "/"), "command"),
+    (FileChange(("relative.py",), "s1"), "path"),
+    (FileChange((), "s1"), "path"),
+])
+def test_the_canon_guard_names_what_it_lacks(canon_repo, event, missing):
+    decision = canon_guard.decide(event, Host())
+    assert (decision.verdict, decision.missing) == (CANNOT_JUDGE, (missing,))
