@@ -3,7 +3,9 @@
 Events of the OpenCode plugin and events in the documented form of Codex are translated
 here straight into the neutral form and given to the rules. For OpenCode the answers must
 equal those of the bridge, which reaches the same rules through Claude Code's hooks. The
-bridge also refuses some calls itself, before any rule; the tests list those apart.
+bridge also refuses some calls itself, before any rule. Three such refusals are shown apart: no
+directory, no session, a path that may open as another file. The others, among them an inexact
+edit, an unclassified argument and a write into the config directory, are not covered here.
 
 The Codex events are written from its documentation (https://learn.chatgpt.com/docs/hooks),
 not recorded from a running program: a shell command arrives as tool `Bash`, every file edit
@@ -179,6 +181,7 @@ _PATCH_HEADER = re.compile(r"^\*\*\* (?:Add File|Update File|Delete File|Move to
 
 def _codex_file_change(history: list[tuple[str, dict]]) -> FileChange:
     data = history[-1][1]
+    assert data["tool_name"] == "apply_patch", data["tool_name"]
     return FileChange(tuple(_PATCH_HEADER.findall(data["tool_input"]["command"])), data["session_id"])
 
 
@@ -351,8 +354,8 @@ def _turn(world, said_by_user, *happened) -> list[tuple[str, dict]]:
     return [(PROMPT, {**prompt, "prompt": {**prompt["prompt"], "text": said_by_user}}), *happened, _ends(world)]
 
 
-def _says(world, text, ordinal=0) -> tuple[str, dict]:
-    return oe.TEXT_EVENT, {**_text_data(text, ordinal=ordinal), "cwd": str(world.elsewhere)}
+def _says(world, text, message="msg_0", ordinal=0) -> tuple[str, dict]:
+    return oe.TEXT_EVENT, {**_text_data(text, ordinal=ordinal, message=message), "cwd": str(world.elsewhere)}
 
 
 def _ends(world) -> tuple[str, dict]:
@@ -469,9 +472,9 @@ CASES = [
     Case(TURN_END, OPENCODE, "decision asked in prose",
          lambda w: _turn(w, PLAIN_ASK, _says(w, QUESTION)), REFUSE,
          "decision posed to the user in prose instead of via", model_says="YES"),
-    Case(TURN_END, OPENCODE, "decision asked in the last of two texts",
-         lambda w: _turn(w, PLAIN_ASK, _says(w, "Here is the list."), _says(w, QUESTION, ordinal=1),
-                         _says(w, "Here is the list.")), REFUSE,
+    Case(TURN_END, OPENCODE, "decision asked in a later message with the first text reported again",
+         lambda w: _turn(w, PLAIN_ASK, _says(w, "Here is the list."), _says(w, "It is long.", ordinal=1),
+                         _says(w, QUESTION, "msg_1"), _says(w, "Here is the list.")), REFUSE,
          "decision posed to the user in prose instead of via", model_says="YES"),
     Case(TURN_END, OPENCODE, "long job without a wake-up",
          lambda w: _turn(w, PLAIN_ASK, *_runs(w, LAUNCH), _says(w, "Started.")), REFUSE,
@@ -483,7 +486,7 @@ CASES = [
          lambda w: [*_turn(w, PLAIN_ASK, *_runs(w, LAUNCH), _says(w, "Started.")), _held(w), _ends(w)], ALLOW),
     Case(TURN_END, OPENCODE, "new turn after a refused one",
          lambda w: [*_turn(w, PLAIN_ASK, *_runs(w, LAUNCH), _says(w, "Started.")), _held(w), _ends(w),
-                    *_turn(w, "start it again", *_runs(w, LAUNCH), _says(w, "Started again.", ordinal=1))],
+                    *_turn(w, "start it again", *_runs(w, LAUNCH), _says(w, "Started again.", "msg_1"))],
          REFUSE, "armed no harness-tracked auto-wake"),
     Case(TURN_END, OPENCODE, "session not watched from its prompt",
          lambda w: [_ends(w)], CANNOT_JUDGE, missing=("repeated_stop",)),
@@ -644,6 +647,8 @@ def test_a_tool_without_a_translation_is_not_taken_for_another(world):
         _opencode_action([_acts(world, "patch", patchText=_patch())])
     with pytest.raises(AssertionError, match="spawn_agent"):
         _codex_action(_codex(world, "PreToolUse", tool_name="spawn_agent", tool_input={"command": "ls"}))
+    with pytest.raises(AssertionError, match="Bash"):
+        _codex_file_change(_codex_runs(world, _patch("Add File: /x.py")))
 
 
 def test_the_model_is_asked_about_feedback_and_about_a_question(world):
@@ -652,7 +657,8 @@ def test_the_model_is_asked_about_feedback_and_about_a_question(world):
               if case.rule == TURN_END and _rule_answers(world, case) and world.asked}
     assert asking == {"feedback unanswered", "no feedback in the model's view", "feedback answered by the skill",
                       "feedback answered by an agent of that name", "feedback met with another skill",
-                      "decision asked in prose", "decision asked in the last of two texts",
+                      "decision asked in prose",
+                      "decision asked in a later message with the first text reported again",
                       "decision asked by the tool and in prose", "decision put off by a timer"}
 
 
