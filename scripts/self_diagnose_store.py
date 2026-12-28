@@ -12,7 +12,7 @@ on, or deliberately deferred, so the detector fires and the finding dies.
 This module supplies the missing half. Each finding is keyed on the STABLE
 (kind, path) pair — already the identity of a `Difficulty` in self-diagnose's
 dataclass — so one standing finding is one row across sessions, and the row
-carries first_seen / times_surfaced / status. `hook-turn-end-gate.py` reads the
+carries first_seen / times_surfaced / status. `lib/rules/turn_end.py` reads the
 open ACTIONABLE rows and blocks the turn boundary once per session until each is
 closed; the advisory remainder reaches a channel with closure state instead of a
 stderr line.

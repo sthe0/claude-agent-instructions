@@ -771,6 +771,17 @@ def _hooks_that_call_a_judge() -> "set[str]":
     return found
 
 
+@pytest.mark.parametrize("form", [
+    "from lib.rules import turn_end",
+    "from lib.rules.turn_end import decide",
+])
+def test_a_hook_whose_rule_calls_a_judge_counts_as_a_judge_caller(form, tmp_path, monkeypatch):
+    hook = tmp_path / "hook-fixture.py"
+    hook.write_text(form + "\n", encoding="utf-8")
+    monkeypatch.setattr(sys.modules[__name__], "_hook_scripts", lambda: [hook])
+    assert _hooks_that_call_a_judge() == {hook.name}
+
+
 def test_timeout_requirements_scope_matches_every_judge_caller():
     """should-fix #3: nothing tied TIMEOUT_REQUIREMENTS' membership to its own
     stated scope -- 'every hook that calls a slow judge'. The set happens to

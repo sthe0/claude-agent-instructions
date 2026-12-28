@@ -169,9 +169,9 @@ def test_file_rollup_captures_judge_guard_from_non_candidate_scope(tmp_path):
     """A scope that only calls a judge_* function (no local regex, no local
     sink) is not itself a candidate site — enumerate_code_sites correctly
     drops it. But its judge_guarded signal must still surface in the file
-    rollup, because that is the ONLY place hook-turn-end-gate.py's
-    build_context() (which calls every judge_*/detect function in that file
-    but reaches no sink itself) is visible at all."""
+    rollup, because that is the ONLY place gather() of lib/rules/turn_end.py
+    (which calls every judge_*/detect function in that file but reaches no
+    sink itself) is visible at all."""
     fixture = '''
 def judge_something(text, runner):
     return False

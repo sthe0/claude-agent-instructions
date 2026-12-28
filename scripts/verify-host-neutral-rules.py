@@ -68,8 +68,8 @@ def _excused(module: str, reason: str, *names: str) -> dict[tuple[str, str], str
 # (module relative to scripts/, name) -> why no host event passes through the hit
 TABLE: dict[tuple[str, str], str] = {
     **_excused("agentctl/advisor.py",
-               "text of the prompts of the model judges, which the turn-end rule also "
-               "sends; the judge reads the name, no host event is read by it",
+               "text of the prompts of judges that only hooks call; the prompts "
+               "a rule sends name no tool",
                "AskUserQuestion", "Write"),
     **_excused("agentctl/gates.py",
                "blocker texts of engine verbs; the only call from a rule is "

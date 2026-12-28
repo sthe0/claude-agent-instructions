@@ -33,6 +33,7 @@ import socket
 import subprocess
 import sys
 import time
+from dataclasses import fields
 from pathlib import Path
 
 import pytest
@@ -634,6 +635,18 @@ def test_long_job_autowake_registered_before_resolution():
 
 def test_the_hook_runs_every_check_of_the_rule_in_the_rules_order():
     assert list(_mod.TURN_GUARDIANS) == list(_mod.turn_end.CHECKS)
+
+
+def test_every_check_of_the_rule_names_the_facts_it_needs():
+    assert set(_mod.turn_end._NEEDS) == set(_mod.turn_end.CHECKS)
+
+
+def test_the_hooks_context_loses_no_gathered_fact():
+    gathered = {f.name: object() for f in fields(_mod.turn_end.Facts) if f.name != "turn"}
+    turn = _mod.TurnEnd(**dict.fromkeys(f.name for f in fields(_mod.TurnEnd)))
+    context = _mod._turn_context(_mod.turn_end.Facts(turn=turn, **gathered), frozenset(), "")
+    returned = _mod._rule_facts(context)
+    assert {name: getattr(returned, name) for name in gathered} == gathered
 
 
 def test_long_job_and_self_improvement_cofire_one_block(tmp_path, isolated_state):
