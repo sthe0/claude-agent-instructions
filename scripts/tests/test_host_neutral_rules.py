@@ -15,6 +15,7 @@ from test_hook_guard_canon_readonly import make_core
 
 from agentctl.norm_handoff import NORM_HANDOFF_ENV
 from agentctl.own_contour import OWN_SESSION_ENV
+from lib.config_root import own_plans_dir
 from lib.rules import canon_guard, plan_gate
 from lib.rules.event import ALLOW, CANNOT_JUDGE, REFUSE, CommandRun, FileChange, Host
 
@@ -40,7 +41,11 @@ def _classes(out: str) -> set[str]:
     ('def f(out):\n    return out.hookSpecificOutput\n', "payload-field"),
     ('def f(data):\n    return data["notebook_path"]\n', "payload-field"),
     ('def f(kind):\n    return kind == "PreToolUse"\n', "payload-field"),
+    ('def f(kind):\n    return kind == "SessionEnd"\n', "payload-field"),
+    ('def f(out):\n    return out["additionalContext"]\n', "payload-field"),
     ('def f():\n    return open("/dev/stdin").read()\n', "stdin"),
+    ('def f():\n    return open(0).read()\n', "stdin"),
+    ('from pathlib import Path\n\ndef f():\n    return Path("/dev/fd/0").read_text()\n', "stdin"),
     ('def f(block):\n    return block.get("type") == "tool_result"\n', "log-entry"),
     ('def f(block):\n    return block["tool_use_id"]\n', "log-entry"),
     ('def f(name):\n    return name == "AskUserQuestion"\n', "tool-name"),
@@ -87,12 +92,23 @@ def test_a_table_entry_excuses_its_hit_and_a_stale_one_is_an_error(tmp_path, cap
     assert "stale-entry sample.py Skill" in capsys.readouterr().out
 
 
-def test_an_excused_sentence_does_not_excuse_the_tool_name_beside_it(tmp_path, capsys):
-    sentence = "Write the absolute path out literally."
+def test_an_excused_sentence_does_not_excuse_the_tool_name_beside_it(tmp_path, capsys, monkeypatch):
+    sentence = "Write the path out."
+    monkeypatch.setattr(check, "PROSE", {"prose.py": sentence, "both.py": sentence})
     assert check.main(["--modules", str(_sample(tmp_path, "prose.py", f'A = "{sentence}"\n'))]) == 0
     path = _sample(tmp_path, "both.py", f'A = "{sentence} Retry with Write."\n')
     assert check.main(["--modules", str(path)]) == 1
     assert _classes(capsys.readouterr().out) == {"tool-name"}
+
+
+def test_an_excused_sentence_holds_for_its_module_only_and_must_be_there(tmp_path, capsys, monkeypatch):
+    sentence = "Write the path out."
+    monkeypatch.setattr(check, "PROSE", {"prose.py": sentence})
+    other = _sample(tmp_path, "other.py", f'A = "{sentence}"\n')
+    assert check.main(["--modules", str(other)]) == 1
+    assert _classes(capsys.readouterr().out) == {"tool-name"}
+    assert check.main(["--modules", str(_sample(tmp_path, "prose.py", "A = 1\n"))]) == 1
+    assert _classes(capsys.readouterr().out) == {"stale-entry"}
 
 
 def test_an_entry_for_a_module_not_given_is_not_stale(tmp_path, monkeypatch):
@@ -141,6 +157,19 @@ def test_a_change_that_names_no_file_cannot_be_judged_by_the_plan_gate(gate_home
     assert (decision.verdict, decision.missing) == (CANNOT_JUDGE, ("path",))
 
 
+@pytest.mark.parametrize("in_scratch", [True, False])
+@pytest.mark.parametrize("path", ["module.py", "notes.txt", ".claude-agent/plans/p.toml"])
+def test_the_plan_gate_never_releases_a_relative_path(gate_home, monkeypatch, in_scratch, path):
+    monkeypatch.chdir(gate_home if in_scratch else "/")
+    decision = plan_gate.decide(FileChange((path,), "s1"), Host())
+    assert decision.verdict == REFUSE or decision.missing == ("path",)
+
+
+def test_the_plan_gate_keeps_its_refusal_of_a_relative_path(gate_home, monkeypatch):
+    monkeypatch.chdir("/")
+    assert plan_gate.decide(FileChange(("module.py",), "s1"), Host()).verdict == REFUSE
+
+
 @pytest.fixture
 def canon_repo(tmp_path, monkeypatch):
     for name in ("CLAUDE_AGENT_HOME", "CLAUDE_CONFIG_DIR"):
@@ -169,6 +198,10 @@ def test_one_canon_file_refuses_a_change_of_two(canon_repo, tmp_path):
     (CommandRun("echo x > notes.txt", None), "cwd"),
     (CommandRun("cd sub && echo x > notes.txt", None), "cwd"),
     (CommandRun("diff <(sort a) b", None), "cwd"),
+    (CommandRun("git commit -m x", "work"), "cwd"),
+    (CommandRun("git commit -m x", ""), "cwd"),
+    (CommandRun("echo x > notes.txt", "work"), "cwd"),
+    (CommandRun("echo x > notes.txt", ""), "cwd"),
 ])
 def test_the_canon_guard_names_what_it_lacks(canon_repo, event, missing):
     decision = canon_guard.decide(event, Host())
@@ -190,3 +223,10 @@ def test_the_plan_gate_does_not_release_production_code_of_an_unnamed_session(ga
     decision = plan_gate.decide(FileChange((str(repo / "module.py"),), None), Host())
     assert (decision.verdict, decision.missing) == (CANNOT_JUDGE, ("session_id",))
     assert plan_gate.decide(FileChange((str(repo / "notes.txt"),), None), Host()).verdict == ALLOW
+
+
+def test_the_plan_gate_refuses_an_unnamed_session_the_own_plan_of_another(gate_home):
+    plan = own_plans_dir() / "s2" / "plan.toml"
+    decision = plan_gate.decide(FileChange((str(plan),), None), Host())
+    assert decision.verdict == REFUSE
+    assert "own plan of session s2" in decision.reason

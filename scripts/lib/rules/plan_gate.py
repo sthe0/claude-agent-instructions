@@ -34,7 +34,7 @@ from agentctl.norm_handoff import NORM_HANDOFF_ENV
 from agentctl.own_contour import OWN_SESSION_ENV
 from agentctl.state import SessionState as _SessionState
 from lib import config_root, engine_session_binding
-from lib.rules.event import ALLOW, Decision, FileChange, Host, allow, cannot_judge, refuse, strictest
+from lib.rules.event import REFUSE, Decision, FileChange, Host, allow, cannot_judge, refuse, strictest
 
 # Current-vs-legacy-root fallback lookup lives in lib/config_root.py (shared
 # with the other state-reading hooks); resolve_state_path is a thin alias kept
@@ -279,10 +279,12 @@ def decide(event: FileChange, host: Host) -> Decision:
 
 
 def _decide_file(file_path: str, session_id: str | None) -> Decision:
-    if not file_path:
+    decision = _decide_session_file(file_path, session_id or "") if file_path else allow()
+    if decision.verdict == REFUSE:
+        return decision
+    if not os.path.isabs(file_path):
         return cannot_judge(["path"])
-    decision = _decide_session_file(file_path, session_id or "")
-    if session_id is None and decision.verdict == ALLOW and is_gated_path(file_path):
+    if session_id is None and is_gated_path(file_path):
         return cannot_judge(["session_id"])
     return decision
 

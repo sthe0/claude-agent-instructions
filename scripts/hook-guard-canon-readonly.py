@@ -5,7 +5,7 @@ Translates Claude Code's event for lib/rules/canon_guard.py and writes its answe
 
 A call whose required argument is absent, mistyped, or a relative file path is REFUSED, not allowed: the
 hook cannot tell what it writes (docs/operations/hook-unparsable-input-inventory.toml). A payload that is
-not a JSON object, and any error inside the rule, allow the call. Always exits 0 — a hook crash must never
+not a JSON object, a relative `cwd`, and any error inside the rule, allow the call. Always exits 0 — a hook crash must never
 wedge the workflow.
 
 DENY is signaled with the PreToolUse permissionDecision JSON on stdout (mirrors
@@ -55,7 +55,7 @@ def decide(payload: dict) -> str | None:
         event = FileChange((file_path if isinstance(file_path, str) else "",), payload.get("session_id"))
 
     decision = canon_guard.decide(event, Host())
-    if decision.verdict == CANNOT_JUDGE:
+    if decision.verdict == CANNOT_JUDGE and decision.missing != ("cwd",):
         return _unreadable_msg(field)
     return decision.reason if decision.verdict == REFUSE else None
 

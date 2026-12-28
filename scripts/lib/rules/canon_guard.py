@@ -367,8 +367,8 @@ def _deny_msg(target: str) -> str:
 
 
 def decide(event: CommandRun | FileChange, host: Host) -> Decision:
-    """Refuse a change of canon. Fail-open on any other unexpected shape; a missing command and a missing or
-    relative file path cannot be judged."""
+    """Refuse a change of canon. Fail-open on any other unexpected shape; a missing command, a missing or
+    relative file path, and a missing or relative working directory the command depends on cannot be judged."""
     if isinstance(event, FileChange):
         return strictest(_decide_file(path) for path in event.paths or ("",))
 
@@ -402,19 +402,15 @@ def decide(event: CommandRun | FileChange, host: Host) -> Decision:
     command = shell_tokens.neutralize_heredoc_constructs(command)
     if _is_git_commit(command):
         cwd = git_cwd.effective_git_cwd(command, event.cwd or "")
-        if event.cwd is None and not os.path.isabs(cwd):
-            return cannot_judge(["cwd"])
         target_dir = _nearest_existing_dir(cwd)
-        if target_dir is None:
-            return allow()
-        if _is_primary_core(target_dir):
+        if target_dir is not None and _is_primary_core(target_dir):
             return refuse(_commit_deny_msg(os.path.realpath(str(_core_root()))))
-        return allow()
+        return allow() if os.path.isabs(cwd) else cannot_judge(["cwd"])
     # Not a commit: best-effort deny of an in-place write into canon.
     hit = _canon_bash_write(command, event.cwd or "")
     if hit:
         return refuse(_deny_msg(hit))
-    if event.cwd is None and _writes_relative_to_cwd(command):
+    if not os.path.isabs(event.cwd or "") and _writes_relative_to_cwd(command):
         return cannot_judge(["cwd"])
     return allow()
 

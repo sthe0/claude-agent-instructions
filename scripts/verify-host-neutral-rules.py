@@ -12,13 +12,14 @@ depth, on the syntax tree, and prints one hit per line, its class first:
 Docstrings and comments are not examined. Only `import` statements are followed, so
 a module loaded by file path is not seen. The keys a log entry shares with any record
 (name, input, content, type) are not matched: code reaches them only through an entry
-it picked by one of the listed words. Not seen either: the payload words the engine
-uses for its own things (file_path, command, cwd, session_id, permission_mode), the
-event name Stop, and standard input read through a renamed `sys` or by descriptor
-with os.read.
+it picked by one of the listed words. The word lists are a selection, not every name
+the host has. Left out on purpose: the payload words the engine uses for its own
+things (file_path, command, cwd, session_id, permission_mode) and the event name Stop.
+Not seen either: standard input read through a renamed `sys` or by descriptor with
+os.read.
 
-TABLE excuses the hits that no host event passes through; an entry that matches
-nothing is an error.
+TABLE excuses the hits that no host event passes through, PROSE a sentence in which a
+tool's name is an ordinary English word; an entry that matches nothing is an error.
 
 Exit 0 clean, 1 a hit or an outdated entry, 2 could not check.
 """
@@ -37,8 +38,10 @@ PAYLOAD_FIELDS = (
     "tool_name", "tool_input", "tool_response", "transcript_path", "hook_event_name",
     "stop_hook_active", "hookSpecificOutput", "permissionDecision", "permissionDecisionReason",
     "notebook_path", "PreToolUse", "PostToolUse", "UserPromptSubmit", "SessionStart",
-    "SubagentStop",
+    "SubagentStop", "SubagentStart", "SessionEnd", "PermissionRequest", "PreCompact",
+    "Notification", "hookEventName", "additionalContext", "systemMessage",
 )
+STDIN_FILES = ("/dev/stdin", "/dev/fd/0", "/proc/self/fd/0")
 LOG_ENTRY_NAMES = (
     "tool_use", "tool_result", "tool_use_id", "toolUseResult", "is_error", "isMeta",
     "isSidechain", "queued_command", "subagent_type",
@@ -84,12 +87,16 @@ TABLE: dict[tuple[str, str], str] = {
     **_excused("agentctl/state.py",
                "commit trailer names written by engine verbs, not tools",
                "Agent", "Task"),
+    **_excused("agentctl/state.py",
+               "the engine's own record of a permission a child asked for",
+               "PermissionRequest"),
     **_excused("lib/argv_text.py",
                "the English verb in an engine message",
                "Write"),
     **_excused("lib/hook_parity.py",
                "the table of wired hooks and the OpenCode mechanism that carries each",
-               "PostToolUse", "PreToolUse", "SessionStart", "SubagentStop", "UserPromptSubmit"),
+               "PermissionRequest", "PostToolUse", "PreToolUse", "SessionEnd", "SessionStart",
+               "SubagentStop", "UserPromptSubmit"),
     **_excused("lib/hook_wiring.py",
                "the table of hooks each settings file registers, probed by engine verbs",
                "Agent", "AskUserQuestion", "Bash", "Edit", "PreToolUse", "Task",
@@ -104,15 +111,16 @@ TABLE: dict[tuple[str, str], str] = {
                "the OpenCode bridge's translation into Claude Code events; it runs "
                "before a hook file, and no rule calls it",
                "Agent", "AskUserQuestion", "Bash", "Edit", "Glob", "Grep", "PostToolUse",
-               "PreToolUse", "Read", "SessionStart", "Skill", "UserPromptSubmit",
-               "WebFetch", "WebSearch", "Write", "hookSpecificOutput", "hook_event_name",
-               "isMeta", "permissionDecision", "permissionDecisionReason", "queued_command",
-               "stop_hook_active", "subagent_type", "tool_input", "tool_name",
+               "PreToolUse", "Read", "SessionEnd", "SessionStart", "Skill", "UserPromptSubmit",
+               "WebFetch", "WebSearch", "Write", "additionalContext", "hookSpecificOutput",
+               "hook_event_name", "isMeta", "permissionDecision", "permissionDecisionReason",
+               "queued_command", "stop_hook_active", "subagent_type", "systemMessage",
+               "tool_input", "tool_name",
                "tool_response", "tool_result", "tool_use", "tool_use_id", "transcript_path"),
 }
 
-# Sentences of a rule's text in which a tool's name is an ordinary English word.
-PROSE = re.compile("Write the absolute path out literally")
+# module -> the sentence of its text in which a tool's name is an ordinary English word
+PROSE = {"lib/rules/canon_guard.py": "Write the absolute path out literally"}
 
 _CLASS_OF = {
     name: cls
@@ -142,12 +150,13 @@ def _reads_stdin(node: ast.AST) -> bool:
         return node.module == "sys" and any(alias.name in ("stdin", "__stdin__") for alias in node.names)
     if isinstance(node, ast.Import):
         return any(alias.name == "fileinput" for alias in node.names)
+    if isinstance(node, ast.Constant):
+        return node.value in STDIN_FILES
     if isinstance(node, ast.Call) and isinstance(node.func, ast.Name):
         if node.func.id == "input":
             return True
         first = node.args[0] if node.args else None
-        return (node.func.id == "open" and isinstance(first, ast.Constant)
-                and first.value in (0, "/dev/stdin"))
+        return node.func.id == "open" and isinstance(first, ast.Constant) and first.value == 0
     return False
 
 
@@ -161,9 +170,10 @@ def _docstrings(tree: ast.Module) -> set[ast.AST]:
     return found
 
 
-def _hits(tree: ast.Module):
-    """(line, class, name) for every hit in one module."""
+def _hits(tree: ast.Module, prose: str):
+    """(line, class, name) for every hit in one module; `prose` is its PROSE sentence or ""."""
     docstrings = _docstrings(tree)
+    prose_found = not prose
     for node in ast.walk(tree):
         if _reads_stdin(node):
             yield node.lineno, "stdin", "stdin"
@@ -171,8 +181,11 @@ def _hits(tree: ast.Module):
         if identifier in _CLASS_OF and _CLASS_OF[identifier] != "tool-name":
             yield node.lineno, _CLASS_OF[identifier], identifier
         if isinstance(node, ast.Constant) and isinstance(node.value, str) and node not in docstrings:
-            for name in _WORD.findall(PROSE.sub("", node.value)):
+            prose_found = prose_found or prose in node.value
+            for name in _WORD.findall(node.value.replace(prose, "") if prose else node.value):
                 yield node.lineno, _CLASS_OF[name], name
+    if not prose_found:
+        yield 1, "stale-entry", prose
 
 
 def _import_root(path: Path) -> Path:
@@ -221,7 +234,7 @@ def examine(entries: list[Path]) -> list[tuple[str, int, str, str]]:
         seen.add(path)
         tree = ast.parse(path.read_text(encoding="utf-8"), filename=str(path))
         module = path.relative_to(root).as_posix()
-        found.extend((module, *hit) for hit in _hits(tree))
+        found.extend((module, *hit) for hit in _hits(tree, PROSE.get(module, "")))
         queue.extend((imported, root) for imported in _imported_files(tree, path, root))
     return sorted(set(found))
 
