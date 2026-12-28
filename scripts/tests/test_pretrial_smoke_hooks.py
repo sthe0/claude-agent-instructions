@@ -164,7 +164,7 @@ def test_core_marker_probe_keeps_tools_disabled():
 
 
 def test_hook_deny_text_matches_the_state_gate_message():
-    gate = (SCRIPTS_DIR / "hook-state-gate.py").read_text()
+    gate = (SCRIPTS_DIR / "lib" / "rules" / "plan_gate.py").read_text()
     live = _load_live_script()
     assert 'f"agentctl session is in node=' in gate, "setup: the gate's deny message moved"
 
