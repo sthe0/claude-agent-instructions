@@ -18,7 +18,9 @@ legacy ~/.claude). A session file left behind by a not-yet-migrated root is stil
 resolve_state_path() checks the legacy root too — so the gate fails CLOSED (keeps
 blocking) rather than open during a half-migrated transition.
 
-Missing or corrupt state and non-production paths fall through to allow.
+A missing or relative path, or production code of a session with no usable id, cannot be
+judged unless it is refused anyway. Missing or corrupt state and non-production paths fall
+through to allow.
 """
 from __future__ import annotations
 
@@ -284,7 +286,8 @@ def _decide_file(file_path: str, session_id: str | None) -> Decision:
         return decision
     if not os.path.isabs(file_path):
         return cannot_judge(["path"])
-    if session_id is None and is_gated_path(file_path):
+    unnamed = config_root.sanitize_session_id(session_id) == config_root.sanitize_session_id(None)
+    if unnamed and is_gated_path(file_path):
         return cannot_judge(["session_id"])
     return decision
 

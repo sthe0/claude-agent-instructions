@@ -354,6 +354,28 @@ disposition = "left"
 reason = "Edit and Write require a string file_path; the hook is not in the stage's two"
 bridge_call = { tool = "edit", args = { oldString = "a", newString = "b" } }
 
+[[row]]
+hook = "hook-state-gate.py"
+branch = "an Edit or Write file_path is relative and its reading against the process directory is not refused"
+location = "main"
+field = "tool_input.file_path"
+fed_by = "tool_argument"
+reachable_from_claude = true
+disposition = "left"
+reason = "the schema asks for an absolute path but its type is any string, so refusing could change a Claude verdict; plan_gate answers that it cannot judge"
+bridge_note = "the bridge resolves a relative path against the session directory before the hook sees it"
+
+[[row]]
+hook = "hook-state-gate.py"
+branch = "session_id is missing or has no usable character, so the state of the writer is not known"
+location = "main"
+field = "session_id"
+fed_by = "payload"
+reachable_from_claude = false
+disposition = "left"
+reason = "Claude Code sends session_id; plan_gate answers that it cannot judge"
+bridge_note = "the bridge sets session_id on every payload"
+
 # --- hook-scope-conflict.py -------------------------------------------------------------------------------
 
 [[row]]

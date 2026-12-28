@@ -5,8 +5,8 @@ Translates Claude Code's event for lib/rules/canon_guard.py and writes its answe
 
 A call whose required argument is absent, mistyped, or a relative file path is REFUSED, not allowed: the
 hook cannot tell what it writes (docs/operations/hook-unparsable-input-inventory.toml). A payload that is
-not a JSON object, a relative `cwd`, and any error inside the rule, allow the call. Always exits 0 — a hook crash must never
-wedge the workflow.
+not a JSON object, a command whose answer depends on a relative `cwd`, and any error inside the rule are
+allowed. Always exits 0 — a hook crash must never wedge the workflow.
 
 DENY is signaled with the PreToolUse permissionDecision JSON on stdout (mirrors
 hook-guard-destructive-rm.py):

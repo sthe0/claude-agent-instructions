@@ -218,11 +218,12 @@ def test_the_canon_guard_asks_for_no_directory_the_command_does_not_depend_on(ca
     assert verdict(f"cd {canon_repo} && git commit -m x") == REFUSE
 
 
-def test_the_plan_gate_does_not_release_production_code_of_an_unnamed_session(gate_home):
+@pytest.mark.parametrize("session_id", [None, "", "///"])
+def test_the_plan_gate_does_not_release_production_code_of_an_unnamed_session(gate_home, session_id):
     repo = unexempt_dir(gate_home, "repo")
-    decision = plan_gate.decide(FileChange((str(repo / "module.py"),), None), Host())
+    decision = plan_gate.decide(FileChange((str(repo / "module.py"),), session_id), Host())
     assert (decision.verdict, decision.missing) == (CANNOT_JUDGE, ("session_id",))
-    assert plan_gate.decide(FileChange((str(repo / "notes.txt"),), None), Host()).verdict == ALLOW
+    assert plan_gate.decide(FileChange((str(repo / "notes.txt"),), session_id), Host()).verdict == ALLOW
 
 
 def test_the_plan_gate_refuses_an_unnamed_session_the_own_plan_of_another(gate_home):

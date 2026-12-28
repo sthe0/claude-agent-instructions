@@ -21,7 +21,8 @@ are NOT exempt here — the durable memory a session should write lives in
 personal auto-memory (~/.claude-agent/projects/<hash>/memory) or a linked
 worktree/second mount's project memory, never in canon directly.
 
-A missing command, or a missing or relative file path, cannot be judged.
+A missing command, a missing or relative file path, and a commit or a relative write from
+a missing or relative directory cannot be judged.
 
 Everything else is ALLOWED (fail-open): a linked worktree, a second mount, a
 path outside canon entirely, `/tmp`, and any git error or missing canon-roots
