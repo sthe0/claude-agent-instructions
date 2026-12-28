@@ -192,7 +192,7 @@ def decide(payload: dict, *, runner: Callable | None = None) -> str | None:
 
     ``runner`` is injected straight into agentctl.advisor.judge_outage_escalation
     (None -> that judge fails open to False, never denies) — the same contract
-    build_context follows in hook-turn-end-gate.py. The prefilter
+    gather() follows in lib/rules/turn_end.py. The prefilter
     (outage_escalation_detect.detect) runs first and short-circuits to None
     (allow) without ever invoking the judge when it doesn't fire.
 

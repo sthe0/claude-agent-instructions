@@ -64,9 +64,9 @@ propagation only 4 of 745 scope-local sites pair a regex and a hard sink in
 the SAME scope, because the real shape is usually a same-file call chain
 (`main()` builds the deny dict, `decide()` calls `_deny_msg()`, a sibling
 helper does the actual `re.sub(...)`) or a same-file dataflow through a
-shared object (hook-turn-end-gate.py's guardians read a frozen `TurnContext`
-field that `build_context()` — a different scope — populated by calling the
-judge; the guardian itself calls no regex/judge function at all).
+shared object (the turn-end checks in lib/rules/turn_end.py read a frozen
+`Facts` field that `gather()` — a different scope — populated by calling the
+judge; the check itself calls no regex/judge function at all).
 `enumerate_code_file_rollups` (below) closes that gap: it folds every scope's
 regex/sink/judge/import signal into ONE row per file, so the pairing a
 classifier needs exists even when no single scope carries both halves — at
@@ -340,9 +340,9 @@ class _ScopeCollector(ast.NodeVisitor):
             # The function's OWN name, not just names it calls — a `*_blockers`
             # function IS the sink even when its body only reads booleans off a
             # context object and calls nothing hard-behaviour-named itself
-            # (this repo's hook-turn-end-gate.py guardians: self_improvement_blockers
-            # et al. build no dict/exit/hard-behaviour call locally; the enforcement
-            # dict is built centrally in decide(), keyed off their return value).
+            # (this repo's lib/rules/turn_end.py checks: self_improvement_blockers
+            # et al. build no dict/exit/hard-behaviour call locally; the refusal
+            # is built centrally in decide(), keyed off their return value).
             data.sinks.append(("hard_behaviour", f"function named {node.name}()"))
         self.generic_visit(node)
         self._stack.pop()
@@ -513,9 +513,9 @@ def enumerate_code_file_rollups(root: Path) -> list[FileRollup]:
     (e.g. a scope that only calls a judge_* function): such a scope is not a
     CANDIDATE site on its own, but its judge_guarded signal is still real
     information about the file as a whole and must not be dropped — dropping
-    it is exactly how hook-turn-end-gate.py's build_context() (the only scope
-    that calls any judge_*/detect function in that file) would otherwise
-    vanish without a trace."""
+    it is exactly how lib/rules/turn_end.py's gather() (the only scope that
+    calls any judge_* function in that file) would otherwise vanish without a
+    trace."""
     rollups: list[FileRollup] = []
     for path in _list_py_files(root):
         collected = _collect_file(path)
