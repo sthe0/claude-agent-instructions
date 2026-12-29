@@ -22,7 +22,7 @@ from __future__ import annotations
 import os
 import sys
 import tempfile
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from pathlib import Path
 
 ACCEPTANCE_VERSION = "r49h"
@@ -110,12 +110,22 @@ def _guarded(name: str, label: str, work) -> Verdict:
     return Verdict(name, "proved", None, modes)
 
 
-def _production_writers() -> dict:
-    """The paths a production write would touch: the record, its side files and the spool."""
-    sys.path.insert(0, str(SCRIPTS))
-    from lib import config_root
+# Environment variables that redirect a run's record and spool away from the working ones.
+ISOLATION_ENV = ("AGENTCTL_TELEMETRY_SPOOL", "AGENTCTL_TELEMETRY_DB")
 
-    paths = [config_root.telemetry_db(), config_root.telemetry_spool_dir()]
+
+def _without_isolation(work):
+    """Call `work` with the record and spool resolved as the working profile resolves them,
+    whatever an isolation override points this run's own writes to."""
+    saved = {name: os.environ.pop(name, None) for name in ISOLATION_ENV}
+    try:
+        return work()
+    finally:
+        os.environ.update({name: value for name, value in saved.items() if value is not None})
+
+
+def _stated(paths) -> dict:
+    """Each path's size and modification time, None where nothing exists there."""
     out = {}
     for path in paths:
         try:
@@ -127,14 +137,39 @@ def _production_writers() -> dict:
     return out
 
 
+def _production_writers() -> dict:
+    """The working record and spool as they stand: the paths a production write would touch."""
+    sys.path.insert(0, str(SCRIPTS))
+    from lib import config_root
+
+    def paths():
+        return [config_root.telemetry_db(), config_root.telemetry_spool_dir()]
+
+    return _without_isolation(lambda: _stated(paths()))
+
+
 class OfflineGuard:
-    """Fails the run when anything the families did changed a production path."""
+    """Keeps a run away from the working record and spool, and fails it when either changed.
+
+    Inside the guard the record and spool resolve to a private directory of the run, so a
+    product path that resolves them implicitly writes there. The working paths are stated
+    before and after; a difference between the two states ends the run."""
 
     def __enter__(self) -> "OfflineGuard":
         self.before = _production_writers()
+        self._private = tempfile.TemporaryDirectory(prefix="telemetry-acceptance-profile-")
+        self._saved = {name: os.environ.get(name) for name in ISOLATION_ENV}
+        os.environ["AGENTCTL_TELEMETRY_DB"] = os.path.join(self._private.name, "telemetry.sqlite")
+        os.environ["AGENTCTL_TELEMETRY_SPOOL"] = os.path.join(self._private.name, "spool")
         return self
 
     def __exit__(self, *exc) -> None:
+        for name, value in self._saved.items():
+            if value is None:
+                os.environ.pop(name, None)
+            else:
+                os.environ[name] = value
+        self._private.cleanup()
         after = _production_writers()
         changed = [name for name in self.before if self.before[name] != after.get(name)]
         if changed:
@@ -236,9 +271,7 @@ def run_fault_matrix(spec: Spec, families: list) -> "tuple[int, dict]":
         if not spec.enabled(family):
             continue
         for fault in family.faults:
-            single = Spec(**{key: value for key, value in spec.__dict__.items()
-                             if key not in ("root", "fault", "fault_matrix")},
-                          **{"fault": fault, "fault_matrix": False})
+            single = replace(spec, fault=fault, fault_matrix=False, root=None)
             code, report = run_contracts(single, families)
             rows[fault] = {"exit": code, "family": family.name, "diagnostic": report.get("diagnostic")}
             if code != REJECTED:

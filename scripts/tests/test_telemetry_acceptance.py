@@ -1,0 +1,250 @@
+"""The acceptance command's own contract: which status each outcome gets, that an unknown
+clause, a missing input or a default is never a success, and that a run leaves the working
+record and spool alone. What the contract families judge about the product is their report;
+here the families are small stand-ins with a known outcome, so the status is read from a
+cause the test controls."""
+from __future__ import annotations
+
+import importlib.util
+import json
+import os
+from pathlib import Path
+
+import pytest
+
+SCRIPTS = Path(__file__).resolve().parents[1]
+
+
+def _load(name: str):
+    spec = importlib.util.spec_from_file_location(name.replace("-", "_"), SCRIPTS / f"{name}.py")
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module
+
+
+command = _load("telemetry-acceptance")
+
+# The same module object the command uses: loading the command put `scripts` on the path.
+from lib.telemetry import acceptance  # noqa: E402
+
+PROVED, REJECTED, MISSING = acceptance.PROVED, acceptance.REJECTED, acceptance.MISSING_EVIDENCE
+
+
+def _family(name, positive, negative=None, faults=(), flag=None):
+    return acceptance.Family(name, (flag or f"verify_{name}",), positive, negative, faults)
+
+
+def _spec(families, **options):
+    spec = acceptance.Spec(**options)
+    for family in families:
+        setattr(spec, family.flags[0], True)
+    return spec
+
+
+def _run(families, **options):
+    return acceptance.run_contracts(_spec(families, **options), families)
+
+
+def _prove(spec):
+    return {"ok": True}
+
+
+def _reject(spec):
+    return {"ok": False, "diagnostic": "the product left the contract"}
+
+
+def _refuse(spec, fault):
+    return {"rejected": [f"{fault}: refused as the order requires"], "fault": fault}
+
+
+def _escape(spec, fault):
+    return {"rejected": [], "fault": fault}
+
+
+# --- the status of each outcome ------------------------------------------------------------
+
+def test_a_proving_family_is_proved_and_a_rejecting_one_is_the_rejection():
+    good, bad = _family("good", _prove), _family("bad", _reject)
+    assert _run([good])[0] == PROVED
+    code, report = _run([bad])
+    assert (code, report["diagnostic"]) == (REJECTED, "the product left the contract")
+
+
+def test_no_enabled_family_and_an_unknown_fault_are_not_a_success():
+    assert _run([]) == (MISSING, {"ok": False, "acceptance": acceptance.ACCEPTANCE_VERSION,
+                                  "diagnostic": "no contract family is enabled"})
+    code, report = _run([_family("good", _prove)], fault="no-such-fault")
+    assert code == MISSING and "unknown fault 'no-such-fault'" in report["diagnostic"]
+
+
+@pytest.mark.parametrize("outcome", [{"unavailable": True, "diagnostic": "the live record is closed"},
+                                     {"defect": True, "diagnostic": "the fixture was not built"}])
+def test_an_unavailable_or_defective_check_is_missing_evidence(outcome):
+    code, report = _run([_family("absent", lambda spec: outcome)])
+    assert code == MISSING
+    assert report["diagnostic"].startswith("missing evidence: absent: ")
+    assert "the live record is closed" in report["diagnostic"] or "the fixture was not built" in report["diagnostic"]
+
+
+def test_a_check_that_crashes_cannot_judge_anything():
+    def crash(spec):
+        raise RuntimeError("fixture root removed")
+
+    code, report = _run([_family("crashed", crash)])
+    assert code == MISSING and "harness defect" in report["diagnostic"]
+
+
+def test_a_paired_negative_passes_when_its_fault_is_refused_and_fails_when_it_escapes():
+    caught = _family("caught", _prove, _refuse, ("altered",))
+    code, report = _run([caught], all_modes=True)
+    assert code == PROVED
+    assert [f["kind"] for f in report["families"]] == ["proved", "proved"]
+    assert "fault 'altered' rejected" in report["families"][1]["diagnostic"]
+    escaped = _family("escaped", _prove, _escape, ("altered",))
+    code, report = _run([escaped], all_modes=True)
+    assert code == REJECTED
+    assert report["diagnostic"] == "the paired negative control failed: fault escaped detection in escaped"
+
+
+def test_a_named_fault_is_the_rejection_only_when_it_is_the_sole_cause():
+    caught = _family("caught", _prove, _refuse, ("altered",))
+    bystander = _family("bystander", _prove)
+    code, report = _run([caught, bystander], fault="altered")
+    assert code == REJECTED and report["diagnostic"] == "altered: refused as the order requires"
+    assert [f["kind"] for f in report["families"]] == ["rejected", "proved"]
+
+    code, report = _run([caught, _family("bad", _reject)], fault="altered")
+    assert code == MISSING and report["diagnostic"] == "the fault 'altered' is not the sole cause"
+
+    code, report = _run([_family("escaped", _prove, _escape, ("altered",))], fault="altered")
+    assert code == PROVED and report["diagnostic"] == "fault 'altered' escaped detection in escaped"
+
+
+def test_a_negative_check_that_cannot_run_is_missing_evidence():
+    def crash(spec, fault):
+        raise RuntimeError("fixture root removed")
+
+    code, report = _run([_family("crashed", _prove, crash, ("altered",))], fault="altered")
+    assert code == MISSING and "harness defect" in report["diagnostic"]
+
+
+def test_the_fault_matrix_passes_only_when_every_fault_is_refused_alone():
+    # The matrix copies the command line per fault, so a stand-in family is enabled by a
+    # flag the command line knows.
+    caught = _family("caught", _prove, _refuse, ("first", "second"), flag="verify_projection")
+    code, report = acceptance.run_fault_matrix(_spec([caught]), [caught])
+    assert code == PROVED and (report["ok"], report["escaped"], report["diagnostic"]) == (True, [], None)
+    assert sorted(report["faults"]) == ["first", "second"]
+    assert {row["exit"] for row in report["faults"].values()} == {REJECTED}
+
+    escaped = _family("escaped", _prove, _escape, ("third",), flag="verify_populations")
+    code, report = acceptance.run_fault_matrix(_spec([caught, escaped]), [caught, escaped])
+    assert code == REJECTED and report["escaped"] == ["third"]
+    assert report["faults"]["third"]["exit"] == PROVED
+
+
+# --- the command line ----------------------------------------------------------------------
+
+def _parse(argv):
+    return command.build_parser().parse_args(argv)
+
+
+def test_the_version_names_the_interface(capsys):
+    with pytest.raises(SystemExit) as stopped:
+        command.main(["--version"])
+    assert stopped.value.code == 0
+    assert capsys.readouterr().out.strip() == "telemetry-acceptance r49h"
+
+
+def test_an_unknown_option_or_two_fault_modes_are_refused():
+    for argv in (["contracts", "--no-such-option"], ["contracts", "--offline", "--fault", "a",
+                                                      "--fault-matrix"]):
+        with pytest.raises(SystemExit) as stopped:
+            command.main(argv)
+        assert stopped.value.code == MISSING
+
+
+@pytest.mark.parametrize("subcommand", command.PENDING_SUBCOMMANDS)
+def test_a_subcommand_of_a_later_stage_is_reported_as_not_delivered(subcommand):
+    code, report = command.run(_parse([subcommand]))
+    assert code == MISSING and report["ok"] is False
+    assert report["diagnostic"] == f"the {subcommand!r} subcommand is not delivered in this version"
+
+
+def test_an_unknown_subcommand_is_refused_by_the_command_line():
+    with pytest.raises(SystemExit) as stopped:
+        command.main(["no-such-command"])
+    assert stopped.value.code == MISSING
+    with pytest.raises(SystemExit):
+        command.main([])
+
+
+def test_contracts_without_a_family_are_not_a_success():
+    code, report = command.run(_parse(["contracts", "--offline"]))
+    assert code == MISSING and report["diagnostic"] == "no contract family is enabled"
+
+
+def _owing():
+    """(family, the arguments of one of its flags) for each family that owes live evidence."""
+    return [(family, ["--deadline-scope", "sessions-and-explicit-tasks"] if name == "deadline_scope"
+             else ["--" + name.replace("_", "-")])
+            for family in command.FAMILIES if family.live for name in family.flags]
+
+
+@pytest.mark.parametrize("family,flag", _owing(), ids=lambda value: getattr(value, "name", value))
+def test_each_live_obligation_is_a_missing_input_unless_the_run_is_offline(family, flag):
+    code, report = command.run(_parse(["contracts", *flag]))
+    assert code == MISSING and report["ok"] is False
+    assert report["missing_inputs"] == [{"family": family.name, "obligation": obligation}
+                                        for obligation in family.live]
+    assert report["diagnostic"].startswith(f"missing input: live evidence for {family.name}: ")
+
+    code, report = command.run(_parse(["contracts", "--offline", *flag]))
+    assert code != MISSING or "missing evidence" in report["diagnostic"]
+    assert set(report["live_evidence"]) == set(family.live)
+
+
+def test_the_report_is_json_on_stdout(capsys):
+    assert command.main(["contracts", "--offline", "--verify-projection", "--fault", "no-such-fault"]) == MISSING
+    report = json.loads(capsys.readouterr().out)
+    assert report["command"] == "contracts" and report["acceptance"] == "r49h"
+
+
+# --- the run stays away from the working record and spool -----------------------------------
+
+def _resolvers():
+    import sys
+    sys.path.insert(0, str(SCRIPTS))
+    from lib import config_root
+    return config_root.telemetry_db, config_root.telemetry_spool_dir
+
+
+def test_inside_a_run_the_record_and_spool_resolve_to_a_private_directory(monkeypatch):
+    record, spool = _resolvers()
+    monkeypatch.setenv("AGENTCTL_TELEMETRY_DB", "/elsewhere/record.sqlite")
+    with acceptance.OfflineGuard() as guard:
+        assert record() == Path(guard._private.name) / "telemetry.sqlite"
+        assert spool() == Path(guard._private.name) / "spool"
+    assert os.environ["AGENTCTL_TELEMETRY_DB"] == "/elsewhere/record.sqlite"
+    monkeypatch.delenv("AGENTCTL_TELEMETRY_DB")
+    with acceptance.OfflineGuard():
+        pass
+    assert "AGENTCTL_TELEMETRY_DB" not in os.environ
+
+
+def test_the_guard_fails_the_run_when_a_working_path_changed(monkeypatch):
+    states = iter([{"record": (10, 1)}, {"record": (12, 2)}])
+    monkeypatch.setattr(acceptance, "_production_writers", lambda: next(states))
+    with pytest.raises(acceptance.ContractError, match="production paths changed during the run: \\['record'\\]"):
+        with acceptance.OfflineGuard():
+            pass
+
+
+def test_the_working_paths_are_stated_as_the_profile_resolves_them_not_as_this_run_does(monkeypatch):
+    record, spool = _resolvers()
+    monkeypatch.setenv("AGENTCTL_TELEMETRY_DB", "/private/record.sqlite")
+    monkeypatch.setenv("AGENTCTL_TELEMETRY_SPOOL", "/private/spool")
+    stated = acceptance._production_writers()
+    working = acceptance._without_isolation(lambda: [str(record()), str(spool())])
+    assert set(stated) == set(working)
+    assert not any(name.startswith("/private/") for name in stated)

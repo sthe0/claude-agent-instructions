@@ -1,14 +1,16 @@
 """Privacy and portability contract families for the r49h acceptance run (R3, R9, R11).
 
-`projection` — a transferred cause carries explicit field state and the version of every
-enumerated table it was validated against; a projection without them is refused, `unknown`
-is the mechanism of an imported machinery-induced row only, and a transfer alone cannot
-infer it. `note-binding` — the product binds a withheld note's value at capture (a keyed
-commitment under a per-row random salt), the default export carries the omission marker
-and the binding but never the prose or the opening, an enriched merge fills the stored
-marker row by row exactly once, refusing a wrong value, an altered opening, a replaced
-binding, a replay under another origin, an absent note and a stored real note before any
-write, and the binding of an unbound legacy row is the controlled migration's alone.
+`projection` — the R3 rules at creation (the order's eleven categories, the note rules
+including the refusal of an omission marker, the boolean, the registry mechanism and its
+derived place, the fixture-only unknown), the R12 version record across a retirement, and
+the R9 validation of a transferred cause. `note-binding` — the product binds a withheld
+note's value at capture (a keyed commitment under a per-row random salt), the default
+export carries the omission marker and the binding but never the prose or the opening, an
+enriched merge fills the stored marker row by row exactly once, refusing a wrong value, an
+altered opening, a replaced binding, a replay under another origin, an absent note, a
+stored real note and a first delivery of text without a proving opening before any write,
+leaving the note withheld under a redacted relay or an unavailable opening, and the binding
+of an unbound legacy row is the controlled migration's alone.
 `source-merge` — two independently built stores of the same
 opening merge in both orders, a replay adds nothing, one source and one epoch survive and
 an abandoned epoch is never resurrected.
@@ -57,17 +59,21 @@ def _bound_record(root: Path, name: str) -> "tuple[Path, dict]":
     return record, row
 
 
-def _rewrite_export(path, note: "str | None" = None, salt: "str | None" = None) -> None:
-    """Rewrite the causes row of an export in place: the export as a faulted artifact (a
-    leak or an alteration) would read, re-serialized byte-honestly as gzip jsonl."""
+_EXPORT_ALIASES = {"note": "cause_note", "salt": "note_binding_salt"}
+
+
+def _rewrite_export(path, drop: tuple = (), **columns) -> None:
+    """Rewrite the causes row of an export in place: `columns` replaces a column (`note` and
+    `salt` stand for the note and its opening), `drop` removes columns. The export as a
+    faulted artifact (a leak or an alteration) is re-serialized byte-honestly as gzip jsonl."""
     with gzip.open(path, "rt") as handle:
         objects = [json.loads(line) for line in handle if line.strip()]
     for obj in objects[1:]:
         if obj.get("table") == "causes":
-            if note is not None:
-                obj["row"]["cause_note"] = note
-            if salt is not None:
-                obj["row"]["note_binding_salt"] = salt
+            for column in drop:
+                obj["row"].pop(column, None)
+            for name, value in columns.items():
+                obj["row"][_EXPORT_ALIASES.get(name, name)] = value
     with gzip.open(path, "wt") as handle:
         for obj in objects:
             handle.write(json.dumps(obj) + "\n")
@@ -78,6 +84,27 @@ def _faulted_copy(source: Path, name: str, **change) -> Path:
     shutil.copy(source, out)
     _rewrite_export(out, **change)
     return out
+
+
+def _merge_altered(source: Path, label: str, **change) -> dict:
+    """Merge one altered copy of the exported cause into an empty private record. Returns the
+    merge's outcome: `refused` names the refusal, `crashed` a failure that is no refusal."""
+    from lib.telemetry import portability, store
+
+    export = _faulted_copy(source, f"{label}.jsonl.gz", **change)
+    conn = store.open_scratch(source.parent / f"{label}.sqlite")
+    try:
+        outcome = portability.merge(conn, export)
+        rows = conn.execute("SELECT cause_category, machinery_induced, mechanism, functional_place "
+                            "FROM causes").fetchall()
+        conn.commit()
+        return {"merged": outcome.get("added"), "causes": [list(row) for row in rows]}
+    except portability.Refused as err:
+        return {"refused": str(err)}
+    except Exception as err:
+        return {"crashed": f"{type(err).__name__}: {err}"}
+    finally:
+        conn.close()
 
 
 def _leaks(path) -> list:
@@ -125,87 +152,147 @@ def _seed_task(conn, origin: str, task_id: str, epoch: str, status: str = "resol
 
 # --- family: projection --------------------------------------------------------------------
 
+# The cause categories the order names (R3); the table under test must hold exactly these.
+R3_CATEGORIES = frozenset({
+    "review_budget_gate_friction", "check_authoring_defect", "flaky_or_loaded_verify",
+    "effort_trigger_overrun", "implementation_defect", "wrong_premise_environment",
+    "trunk_drift_landing", "spec_shift_or_underspecified", "parent_norm_defect",
+    "dispatch_or_procedure_precondition", "other"})
+_VERSION_COLUMNS = {"cause_category_table_version": "categories", "mechanism_table_version": "registry",
+                    "functional_place_table_version": "places"}
+
+
+def _private_tables(root: Path) -> Path:
+    """A private data root holding a copy of the versioned tables and their version history.
+    A family that retires a member works there, so the repository's own tables stay as they are."""
+    (root / "tables").mkdir(parents=True)
+    for table in sorted(TABLES_ROOT.iterdir()):
+        shutil.copy(table, root / "tables" / table.name)
+    shutil.copy(TABLES_ROOT.parent / "tables.snapshot.json", root / "tables.snapshot.json")
+    return root
+
+
+def _source_export(root: Path) -> Path:
+    """An export of one private record holding one cause captured with a real note."""
+    from lib.telemetry import portability
+
+    root.mkdir(parents=True)
+    record, _ = _bound_record(root, "source")
+    source = root / "source.jsonl.gz"
+    portability.export(record, source)
+    return source
+
+
 def projection_positive(spec) -> dict:
-    """The R3 projection contract: explicit field state and version, derived place, the
-    unknown-mechanism rule and the retirement boundary, all against a private table copy."""
+    """The R3 rules at creation, the R12 version record across a retirement and the R9
+    validation of a transferred cause. Every expected result below is the one the order's
+    text states, read before the product is called."""
     from lib.telemetry import cause, tables
 
-    root = Path(spec.root) / "projection"
-    shutil.copytree(TABLES_ROOT, root)
+    root = _private_tables(Path(spec.root) / "projection")
     modes, violations = {}, []
-    cause_ok = {"cause_category": "implementation_defect", "machinery_induced": False,
-                "mechanism": "none", "functional_place": "execution", "cause_note": None}
-    stored, refused = cause.complete_cause(cause_ok, root=root)
-    modes["non_induced_cause"] = {"stored": bool(stored), "refused": refused}
-    if stored is None:
-        violations.append(f"the valid non-induced cause was refused: {refused}")
-    else:
-        for table, column in {"categories": "cause_category_table_version",
-                              "places": "functional_place_table_version"}.items():
-            if stored.get(column) != tables.load(table, root).version:
-                violations.append(f"the stored cause's {column} is not the {table} version")
-    missing = [name for name in ("mechanism_table_version", "cause_category_table_version",
-                                 "functional_place_table_version") if name not in (stored or {})]
-    if missing:
-        violations.append(f"the transferred projection has no explicit version column(s) {missing}")
-    induced, refused = cause.complete_cause(
-        {"cause_category": "review_budget_gate_friction", "machinery_induced": True,
-         "mechanism": None, "functional_place": None}, root=root)
-    modes["induced_without_mechanism"] = {"refused": refused}
-    if induced is not None:
-        violations.append("a machinery-induced cause without a mechanism was accepted")
-    wrong_place, refused = cause.complete_cause(
-        {"cause_category": "review_budget_gate_friction", "machinery_induced": True,
-         "mechanism": None, "functional_place": None}, root=root)
-    del wrong_place
-    imported_unknown, refused = cause.complete_cause(
-        {"cause_category": "spec_shift_or_underspecified", "machinery_induced": True,
-         "mechanism": "unknown", "functional_place": "order_agreement"}, imported=True, root=root)
-    modes["imported_unknown"] = {"refused": refused}
-    if imported_unknown is None:
-        violations.append(f"the imported unknown mechanism was refused: {refused}")
-    live_unknown, refused = cause.complete_cause(
-        {"cause_category": "spec_shift_or_underspecified", "machinery_induced": True,
-         "mechanism": "unknown", "functional_place": "order_agreement"}, imported=False, root=root)
-    modes["live_unknown"] = {"refused": refused}
-    if live_unknown is not None:
-        violations.append("a transfer alone inferred the unknown mechanism on a live row")
-    other_no_note, refused = cause.complete_cause(
-        {"cause_category": "other", "machinery_induced": False, "mechanism": "none",
-         "functional_place": "execution", "cause_note": None}, root=root)
-    modes["other_without_note"] = {"refused": refused}
-    if other_no_note is not None:
-        violations.append("an `other` cause without a note was accepted")
+
+    def create(label: str, fields: dict, must_store: bool, **options) -> None:
+        stored, refused = cause.complete_cause(fields, root=root, **options)
+        modes[label] = {"stored": bool(stored), "refused": refused}
+        if must_store and stored is None:
+            violations.append(f"{label}: a valid cause was refused: {refused}")
+        if not must_store and stored is not None:
+            violations.append(f"{label}: a cause the order refuses was accepted")
+
+    plain = {"cause_category": "implementation_defect", "machinery_induced": False,
+             "mechanism": "none", "functional_place": "execution", "cause_note": None}
+    live = {m.name for m in tables.load("categories", root).members.values() if m.retired_since is None}
+    modes["baseline_categories"] = {"live": sorted(live), "named_by_the_order": sorted(R3_CATEGORIES)}
+    if live != R3_CATEGORIES:
+        violations.append("the live cause categories are not the eleven the order names")
+
+    create("non_induced_cause", plain, True)
+    create("other_without_note", {**plain, "cause_category": "other"}, False)
+    create("other_with_blank_note", {**plain, "cause_category": "other", "cause_note": "  "}, False)
+    create("other_with_note", {**plain, "cause_category": "other", "cause_note": "a gap in the vocabulary"}, True)
+    for category in ("other", "implementation_defect"):
+        create(f"note_is_omission_marker:{category}", {**plain, "cause_category": category,
+                                                      "cause_note": cause.OMITTED_NOTE}, False)
+    create("machinery_is_text", {**plain, "machinery_induced": "true"}, False)
+    create("non_induced_with_registry_mechanism", {**plain, "mechanism": _a_registry_mechanism(root)}, False)
+    create("induced_without_mechanism", {**plain, "cause_category": "review_budget_gate_friction",
+                                         "machinery_induced": True, "mechanism": None, "functional_place": None}, False)
+    mechanism = _a_registry_mechanism(root)
+    registry_place = cause.registry_place(mechanism, root)
+    induced = {**plain, "cause_category": "review_budget_gate_friction", "machinery_induced": True,
+               "mechanism": mechanism}
+    create("induced_place_derived", {**induced, "functional_place": None}, True)
+    modes["induced_place_derived"]["registry_place"] = registry_place
+    create("induced_with_conflicting_place", {**induced, "functional_place": _another_place(root, registry_place)},
+           False)
+    create("induced_with_place_none", {**induced, "functional_place": "none"}, False)
+    fixture_unknown = {**plain, "cause_category": "spec_shift_or_underspecified", "machinery_induced": True,
+                       "mechanism": "unknown"}
+    create("fixture_unknown", {**fixture_unknown, "functional_place": "order_agreement"}, True, imported=True)
+    create("live_unknown", {**fixture_unknown, "functional_place": "order_agreement"}, False)
+
+    stored, _ = cause.complete_cause(plain, root=root)
+    stored = stored or {}
+    for column, table in _VERSION_COLUMNS.items():
+        if stored.get(column) != tables.load(table, root).version:
+            violations.append(f"the stored cause's {column} is not the {table} version it was validated against")
     retired = tables.retire_member("places", "execution", root=root)
-    modes["retired_place"] = {"version": retired}
-    stale_ok = cause.validate_cause(cause_ok, root=root)
-    live_refused = cause.validate_cause(cause_ok, root=None)
-    modes["retirement"] = {"stale_version_rows_resolve": not stale_ok,
-                           "new_rows_refuse": bool(live_refused)}
-    if stale_ok or not live_refused:
-        violations.append("the retirement boundary does not separate stale rows from new critiques")
+    _, new_row = cause.complete_cause(plain, root=root)
+    modes["retirement"] = {
+        "version": retired,
+        # A row written under the earlier table keeps its value and its version.
+        "earlier_row_resolves": tables.resolves("places", stored.get("functional_place"), root=root)
+        and tables.known_version("places", stored.get("functional_place_table_version"), root=root),
+        "new_row_refused": new_row}
+    if not modes["retirement"]["earlier_row_resolves"]:
+        violations.append("a row written under an earlier table stopped resolving once a member was retired")
+    if not new_row:
+        violations.append("a new critique named a retired place and was accepted")
+
+    source = _source_export(Path(spec.root) / "projection-transfer")
+
+    def transferred(label: str, must_refuse: bool, **change) -> None:
+        outcome = _merge_altered(source, label, **change)
+        modes[f"transfer:{label}"] = outcome
+        if must_refuse != ("refused" in outcome):
+            violations.append(f"transfer:{label}: {'accepted' if must_refuse else 'refused'} against the order")
+
+    transferred("intact", False)
+    transferred("unknown_category", True, cause_category="no_such_category")
+    transferred("unknown_mechanism_outside_the_fixture", True, mechanism="unknown")
+    transferred("induced_without_registry_mechanism", True, machinery_induced=1, mechanism="none")
     return {"ok": not violations, "diagnostic": violations[0] if violations else None, **modes}
 
 
+def _a_registry_mechanism(root: Path) -> str:
+    from lib.telemetry import tables
+
+    return sorted(name for name, member in tables.load("registry", root).members.items()
+                  if member.retired_since is None)[0]
+
+
+def _another_place(root: Path, place: "str | None") -> str:
+    from lib.telemetry import tables
+
+    return sorted(name for name, member in tables.load("places", root).members.items()
+                  if member.retired_since is None and name != place)[0]
+
+
 def projection_negative(spec, fault: str) -> dict:
-    """`unknown-field-state`: the same projection validator over a transferred projection
-    whose version column was stripped — the transfer must be refused."""
+    """`unknown-field-state`: the same merge over an export whose cause lost the table version
+    of one enumerated field. The field's state is then unknown and the transfer must be
+    refused, naming that version, before any write."""
     if fault != "unknown-field-state":
         raise ContractError(f"the projection family knows no fault {fault!r}")
-    from lib.telemetry import cause, tables
 
-    root = Path(spec.root) / "projection-fault"
-    shutil.copytree(TABLES_ROOT, root)
-    stripped = {"cause_category": "implementation_defect", "machinery_induced": False,
-                "mechanism": "none", "functional_place": "execution", "cause_note": None,
-                "cause_category_table_version": tables.load("categories", root).version,
-                "functional_place_table_version": tables.load("places", root).version}
-    del stripped["mechanism_table_version"]
-    rejected = []
-    _, refused = cause.complete_cause(stripped, root=root)
-    if refused:
-        rejected.append(f"unknown-field-state: a projection without its mechanism version was refused: {refused[0]}")
-    return {"rejected": rejected, "fault": fault}
+    source = _source_export(Path(spec.root) / "projection-fault")
+    outcome = _merge_altered(source, "stripped", drop=("mechanism_table_version",))
+    reason = outcome.get("refused")
+    if reason and "mechanism_table_version" in reason:
+        return {"rejected": [f"unknown-field-state: {reason}"], "fault": fault}
+    return {"rejected": [], "fault": fault,
+            "escaped": f"the transfer of a cause without its mechanism version was not refused: {outcome}"}
 
 
 # --- family: note binding ------------------------------------------------------------------
@@ -281,6 +368,55 @@ def note_binding_positive(spec) -> dict:
     elif again.get("notes_filled") != 0 or repeated.get("cause_note") != NOTE:
         violations.append("a repeated enriched merge changed the filled row")
 
+    after_fill = root / "after-fill.jsonl.gz"
+    portability.export(root / "fill.sqlite", after_fill)
+    modes["default_export_after_fill"] = {"leaks": _leaks(after_fill)}
+    if _leaks(after_fill):
+        violations.append(f"the default export leaked after an enriched import: {_leaks(after_fill)}")
+
+    # A record that holds the omission only: a redacted relay and a text without its opening
+    # change nothing, and the note can still be filled later by a valid opening.
+    relay = _faulted_copy(text, "text-without-opening.jsonl.gz", drop=("note_binding_salt",))
+    for label, export in (("redacted_relay", plain), ("unavailable_opening", relay)):
+        conn = store.open_scratch(root / f"relay-{label}.sqlite")
+        try:
+            portability.merge(conn, plain)
+            offered = portability.merge(conn, export)
+            row = _cause_row(conn)
+            later = portability.merge(conn, text)
+            conn.commit()
+        finally:
+            conn.close()
+        modes[label] = {"note": row.get("cause_note"), "filled": offered.get("notes_filled"),
+                        "filled_later_by_a_valid_opening": later.get("notes_filled")}
+        if row.get("cause_note") != portability.OMITTED_NOTE or offered.get("notes_filled"):
+            violations.append(f"{label}: a relay without proof changed the withheld note: {modes[label]}")
+        if later.get("notes_filled") != 1:
+            violations.append(f"{label}: a valid opening no longer fills the withheld note afterwards")
+
+    # A record that holds nothing yet (a first delivery): text is stored only with an
+    # opening that proves its own binding.
+    refusals = {}
+    first = (
+        ("first_delivery_with_text_and_opening", {}, False),
+        ("first_delivery_with_text_without_opening", {"drop": ("note_binding_salt",)}, True),
+        ("first_delivery_with_text_under_another_opening", {"salt": "00" * 32}, True),
+    )
+    for label, change, must_refuse in first:
+        export = text if not change else _faulted_copy(text, f"{label}.jsonl.gz", **change)
+        conn = store.open_scratch(root / f"{label}.sqlite")
+        try:
+            if must_refuse:
+                refusals[label] = refuse(conn, export, "its own note")
+            else:
+                portability.merge(conn, export)
+                row = _cause_row(conn)
+                conn.commit()
+                refusals[label] = ("stored" if row.get("cause_note") == NOTE
+                                   else f"the text was not stored: {row.get('cause_note')!r}")
+        finally:
+            conn.close()
+
     wrong = _faulted_copy(text, "text-wrong.jsonl.gz", note="a different prose with the same identifiers")
     altered = _faulted_copy(text, "text-altered.jsonl.gz", salt="00" * 32)
     cases = (
@@ -292,7 +428,6 @@ def note_binding_positive(spec) -> dict:
         ("absent_note", ("UPDATE causes SET cause_note = NULL", ()), text, "absent optional note"),
         ("replaced_note", ("UPDATE causes SET cause_note = ?", ("receiver prose",)), text, "never replaced"),
     )
-    refusals = {}
     for label, prepare, export, expected in cases:
         conn = store.open_scratch(root / f"refuse-{label}.sqlite")
         try:
@@ -307,8 +442,11 @@ def note_binding_positive(spec) -> dict:
         finally:
             conn.close()
     modes["refusals"] = refusals
+    expected = {label: reason for label, _, _, reason in cases}
+    expected.update({label: "stored" for label, _, refuses in first if not refuses})
+    expected.update({label: "its own note" for label, _, refuses in first if refuses})
     for label, outcome in refusals.items():
-        if outcome != dict((l, e) for l, _, _, e in cases)[label]:
+        if outcome != expected[label]:
             violations.append(f"{label}: {outcome}")
 
     conn = store.open_scratch(root / "legacy.sqlite")
