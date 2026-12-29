@@ -29,4 +29,5 @@ Three rules served as the trial: the production-edit gate (`hook-state-gate.py`)
 - `scripts/tests/test_rules_other_hosts.py` translates OpenCode events and Codex's documented events into neutral ones. All three rules reach both of their outcomes on OpenCode. On Codex the first two do; the turn-end rule does not, because the documented `Stop` event does not carry what happened in the turn.
 - No Codex session was run. The Codex result rests on its public documentation, and support for Codex is not installed.
 - A new hook that judges an action or a turn should keep its rule in `scripts/lib/rules/` from the start.
+- `plan_turn.py` and `task_reminders.py` in the same directory hold conditions and texts that the engine and a hook share. They depend on the engine's state and recorded times, not on a host's event, so they are called directly and have no `decide`.
 - Assumption: the neutral events fit a third host because Codex's documented events could be translated into them. Running a real third host is what would refute it.
