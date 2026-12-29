@@ -63,9 +63,11 @@ MUTANTS = [
      "replacement": "        usage=None,\n",
      "tests": [_T + "test_judge_ledger_call_records_usage_from_response"]},
     {"name": "usageless_judge_rows_fail_coverage", "file": _TOKENS,
-     "anchor": '    ok = conserved and not gaps["missing_judge_call"] and not missing_births\n',
-     "replacement": ('    ok = conserved and not gaps["missing_judge_call"] and not missing_births '
-                     'and not gaps["judge_rows_without_usage"]\n'),
+     "anchor": ('    ok = (conserved and not gaps["missing_judge_call"] and not gaps["judge_usage_conflict"]\n'
+                '          and not gaps["judge_session_shared"] and not missing_births)\n'),
+     "replacement": ('    ok = (conserved and not gaps["missing_judge_call"] and not gaps["judge_usage_conflict"]\n'
+                     '          and not gaps["judge_session_shared"] and not missing_births '
+                     'and not gaps["judge_rows_without_usage"])\n'),
      "tests": [_T + "test_check_tokens_lists_judge_rows_without_usage_separately"]},
     {"name": "post_change_usageless_line_passes", "file": _TOKENS,
      "anchor": '        elif obj.get("usage_reason"):\n', "replacement": "        elif True:\n",

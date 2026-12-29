@@ -524,13 +524,6 @@ def _judge_events(conn, keys: list) -> list:
         f"WHERE kind = 'judge' AND event_id IN ({marks}) ORDER BY time, event_id", sorted(ids))]
 
 
-def _sum(conn, table: str, epochs: set) -> dict:
-    marks = ",".join("?" for _ in epochs)
-    row = conn.execute(f"SELECT {', '.join(f'COALESCE(SUM({c}), 0)' for c in TOKEN_COLUMNS)} FROM {table} "
-                       f"WHERE task_epoch IN ({marks})", list(epochs)).fetchone()
-    return dict(zip(TOKEN_COLUMNS, row))
-
-
 def _add(total: dict, counts: dict) -> None:
     for column in TOKEN_COLUMNS:
         total[column] += counts[column]
@@ -540,14 +533,21 @@ def check_task(conn, task_id: str, require_spawn: bool = False, require_compacti
     """Conservation of one task's tokens: the (role, phase) cells of its token rows against the
     message ids whose winning line, read up to each transcript's tokens offset, falls in its epochs
     (a source deleted after its last committed read contributes its rows to expected under the
-    named loss source_deleted_after_read, listed per session in deleted_sources)."""
+    named loss source_deleted_after_read, listed per session in deleted_sources). The judge sum is
+    the ledger-only subtotal: a call whose ledger line and a child session's transcript both
+    report usage is counted once, from the transcript, and listed under judge_rows_in_both_sources;
+    usage the two report differently is listed under the gap judge_usage_conflict and fails. The
+    transcript's usage of an attempt is what the child session its event names holds, so a session
+    two attempts name proves neither: both are listed under the gap judge_session_shared and
+    fail."""
     keys = [tuple(r) for r in conn.execute("SELECT origin, task_id, epoch FROM tasks WHERE task_id = ?", (task_id,))]
     if not keys:
         return {"ok": False, "usage_error": f"no task {task_id!r} in the record"}
     epochs = {key[2] for key in keys}
     who = _Attribution(conn)
     gaps = {"no_open_epoch": [], "owned_by_another_task": [], "grown_since_read": [], "missing_judge_call": [],
-            "unexpected_judge_rows": [], "judge_rows_without_usage": 0, DELETED_SOURCE_LOSS: []}
+            "unexpected_judge_rows": [], "judge_rows_without_usage": 0, "judge_usage_conflict": [],
+            "judge_session_shared": [], DELETED_SOURCE_LOSS: []}
     best, vanished = {}, []
     task_sessions = sorted(_task_sessions(conn, epochs))
     for path, session, _ in transcripts(task_sessions):
@@ -590,15 +590,15 @@ def check_task(conn, task_id: str, require_spawn: bool = False, require_compacti
     actual = dict.fromkeys(TOKEN_COLUMNS, 0)
     for counts in cells.values():
         _add(actual, counts)
-    judge = _sum(conn, "judge_usage", epochs)
-    _add(expected, judge)
-    _add(actual, judge)
-
-    ledger_rows = {r[0]: r[1] for r in conn.execute(
-        f"SELECT ledger_row_id, has_usage FROM judge_usage WHERE task_epoch IN ({marks})", list(epochs))}
+    ledger_rows = {r[0]: (r[1], dict(zip(TOKEN_COLUMNS, r[2:]))) for r in conn.execute(
+        f"SELECT ledger_row_id, has_usage, {', '.join(TOKEN_COLUMNS)} FROM judge_usage "
+        f"WHERE task_epoch IN ({marks})", list(epochs))}
     all_ledger_ids = {r[0] for r in conn.execute("SELECT ledger_row_id FROM judge_usage")}
     judge_events = _judge_events(conn, keys)
-    named = set()
+    attempts_naming = {}
+    for _, _, named_session, _ in judge_events:
+        attempts_naming[named_session] = attempts_naming.get(named_session, 0) + 1
+    named, in_both = set(), {}
     for event_id, backref_id, child, source_key in judge_events:
         ledger_id = backref_id or event_id
         named.add(ledger_id)
@@ -606,17 +606,45 @@ def check_task(conn, task_id: str, require_spawn: bool = False, require_compacti
             "SELECT 1 FROM token_usage WHERE session_id = ? LIMIT 1", (child,)).fetchone() is not None
         if ledger_id not in all_ledger_ids and not has_transcript:
             gaps["missing_judge_call"].append({"event_id": event_id, "source_key": source_key})
+        if child is None or ledger_id not in ledger_rows or not ledger_rows[ledger_id][0]:
+            continue
+        found = {"event_id": event_id, "ledger_row_id": ledger_id, "child_session_id": child}
+        # A session two attempts name holds their usage together, of neither alone.
+        if attempts_naming[child] > 1:
+            gaps["judge_session_shared"].append(found)
+            continue
+        # Rows count, not their sum: a transcript's explicit zeros disagree with a ledger's usage.
+        rows = conn.execute(
+            f"SELECT COUNT(*), {', '.join(f'COALESCE(SUM({c}), 0)' for c in TOKEN_COLUMNS)} FROM token_usage "
+            f"WHERE session_id = ? AND task_epoch IN ({marks})", (child, *epochs)).fetchone()
+        if rows[0]:
+            in_both[ledger_id] = {**found, "ledger": ledger_rows[ledger_id][1],
+                                  "transcript": dict(zip(TOKEN_COLUMNS, rows[1:]))}
+    for found in in_both.values():
+        if found["ledger"] != found["transcript"]:
+            gaps["judge_usage_conflict"].append(found)
+    # A call its ledger line and a transcript both report is counted once, from the transcript's
+    # rows already in the cells; the judge sum is the ledger-only subtotal.
+    judge = dict.fromkeys(TOKEN_COLUMNS, 0)
+    for ledger_id, (has, counts) in ledger_rows.items():
+        if has and ledger_id not in in_both:
+            _add(judge, counts)
+    _add(expected, judge)
+    _add(actual, judge)
+
     gaps["unexpected_judge_rows"] = sorted(r for r in ledger_rows if r not in named)
-    gaps["judge_rows_without_usage"] = sum(1 for has in ledger_rows.values() if not has)
+    gaps["judge_rows_without_usage"] = sum(1 for has, _ in ledger_rows.values() if not has)
 
     births = {r[0]: r[1] for r in conn.execute(
         f"SELECT kind, COUNT(*) FROM context_births WHERE task_epoch IN ({marks}) GROUP BY kind", list(epochs))}
     missing_births = [kind for kind, wanted in (("spawn", require_spawn), ("compaction", require_compaction))
                       if wanted and not births.get(kind)]
     conserved = expected == actual
-    ok = conserved and not gaps["missing_judge_call"] and not missing_births
+    ok = (conserved and not gaps["missing_judge_call"] and not gaps["judge_usage_conflict"]
+          and not gaps["judge_session_shared"] and not missing_births)
     return {"ok": ok, "task_id": task_id, "epochs": sorted(epochs), "conserved": conserved, "expected": expected,
             "actual": actual, "cells": cells, "judge_usage": judge, "judge_calls": len(judge_events),
+            "judge_rows_in_both_sources": list(in_both.values()),
             "unexpected_judge_count": len(gaps["unexpected_judge_rows"]), "births": births,
             "missing_births": missing_births, "gaps": gaps, "vanished": vanished, "deleted_sources": deleted_sources}
 

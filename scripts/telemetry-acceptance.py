@@ -42,6 +42,7 @@ from lib.telemetry import acceptance_modes  # noqa: E402
 from lib.telemetry.acceptance_coverage import FAMILIES as COVERAGE_FAMILIES  # noqa: E402
 from lib.telemetry.acceptance_history import FAMILIES as HISTORY_FAMILIES  # noqa: E402
 from lib.telemetry.acceptance_safety import FAMILIES as SAFETY_FAMILIES  # noqa: E402
+from lib.telemetry import acceptance_tokens  # noqa: E402
 
 FAMILIES = (*SAFETY_FAMILIES, *COVERAGE_FAMILIES, *HISTORY_FAMILIES)
 
@@ -106,7 +107,8 @@ MODES = {
 # The adapter of each mode this delivery runs: a function of the parsed arguments returning the
 # exit code and the report, behind the existing command that holds the check. A mode absent
 # here is not delivered in this version.
-ADAPTERS: dict = {"budget": acceptance_modes.budget, "privacy": acceptance_modes.privacy}
+ADAPTERS: dict = {"budget": acceptance_modes.budget, "privacy": acceptance_modes.privacy,
+                  "tokens": acceptance_tokens.tokens}
 
 
 def undelivered() -> tuple:

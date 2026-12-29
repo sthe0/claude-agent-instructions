@@ -13,6 +13,7 @@ _SYNC = "scripts/lib/telemetry/sync.py"
 _IMPORTER = "scripts/lib/telemetry/importer.py"
 _MIGRATION = "scripts/lib/telemetry/migrations/006_tokens.sql"
 _K = "scripts/tests/test_telemetry_tokens.py::"
+_A = "scripts/tests/test_telemetry_acceptance_tokens.py::"
 
 _COLLECTOR_ANCHOR = "    collected = tokens.collect([s for s in stems if s != SYNC_SESSION])"
 _TOKEN_ROW_ANCHOR = '"message_id": message_id, "session_id": session, "role"'
@@ -45,10 +46,37 @@ MUTANTS = [
      "replacement": "pass",
      "tests": [_K + "test_judge_ledger_rows_counted_and_missing_judge_call_listed_as_gap"]},
     {"name": "check_tokens_exit_0_on_gap", "file": _TOKENS,
-     "anchor": 'ok = conserved and not gaps["missing_judge_call"] and not missing_births',
-     "replacement": "ok = conserved and not missing_births",
+     "anchor": ('    ok = (conserved and not gaps["missing_judge_call"] and not gaps["judge_usage_conflict"]\n'
+                '          and not gaps["judge_session_shared"] and not missing_births)'),
+     "replacement": "    ok = (conserved and not missing_births)",
      "tests": [_K + "test_judge_ledger_rows_counted_and_missing_judge_call_listed_as_gap",
                _K + "test_check_tokens_exit_codes"]},
+    {"name": "explicit_zeros_in_a_transcript_read_as_usage", "file": _TOKENS,
+     "anchor": "        if rows[0]:", "replacement": "        if any(rows[1:]):",
+     "tests": [_K + "test_a_transcript_of_explicit_zeros_against_the_ledger_usage_of_one_judge_call_fails",
+               _A + "test_each_world_answers_what_its_line_names"
+                    "[explicit-zeros-in-a-transcript-against-a-line-with-usage]"]},
+    {"name": "child_session_two_attempts_name_proves_the_first", "file": _TOKENS,
+     "anchor": "        if attempts_naming[child] > 1:", "replacement": "        if False:",
+     "tests": [_K + "test_two_judge_attempts_naming_one_child_session_prove_the_usage_of_neither",
+               _A + "test_each_world_answers_what_its_line_names[two-attempts-whose-events-name-one-child-session]"]},
+    {"name": "judge_call_in_both_sources_counted_twice", "file": _TOKENS,
+     "anchor": "        if has and ledger_id not in in_both:", "replacement": "        if has:",
+     "tests": [_K + "test_a_judge_call_its_ledger_and_a_transcript_both_report_is_counted_once",
+               _A + "test_each_world_answers_what_its_line_names[a-judge-attempt-its-two-sources-report-alike]"]},
+    {"name": "judge_usage_conflict_ignored", "file": _TOKENS,
+     "anchor": '        if found["ledger"] != found["transcript"]:', "replacement": "        if False:",
+     "tests": [_K + "test_usage_the_ledger_and_the_transcript_of_one_judge_call_report_differently_fails",
+               _A + "test_each_world_answers_what_its_line_names[a-judge-attempt-its-ledger-line-and-a-transcript-"
+                    "report-differently]"]},
+    {"name": "judge_usage_conflict_outside_the_verdict", "file": _TOKENS,
+     "anchor": '    ok = (conserved and not gaps["missing_judge_call"] and not gaps["judge_usage_conflict"]',
+     "replacement": '    ok = (conserved and not gaps["missing_judge_call"]',
+     "tests": [_K + "test_usage_the_ledger_and_the_transcript_of_one_judge_call_report_differently_fails"]},
+    {"name": "judge_session_shared_outside_the_verdict", "file": _TOKENS,
+     "anchor": '          and not gaps["judge_session_shared"] and not missing_births)',
+     "replacement": "          and not missing_births)",
+     "tests": [_K + "test_two_judge_attempts_naming_one_child_session_prove_the_usage_of_neither"]},
     {"name": "judge_events_not_read", "file": _TOKENS, "anchor": "judge_events = _judge_events(conn, keys)",
      "replacement": "judge_events = []",
      "tests": [_K + "test_judge_ledger_rows_counted_and_missing_judge_call_listed_as_gap",

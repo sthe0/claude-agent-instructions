@@ -121,12 +121,11 @@ def test_no_skip_option_fails_a_run_with_a_skipped_test(tmp_path):
     assert without_option.returncode == 0, without_option.stdout[-500:]
 
 
-def test_every_declared_mutant_is_applicable_and_names_existing_tests():
-    mutants = control.discover(ROOT)
-    assert len(mutants) == len({m["name"] for m in mutants}) >= 26
+def _problems(root: Path, mutants: list) -> list:
+    """Why a declared mutant cannot be applied, or names no test."""
     problems = []
     for mutant in mutants:
-        target = ROOT / mutant["file"]
+        target = root / mutant["file"]
         if not target.is_file():
             problems.append(f"{mutant['name']}: no file {mutant['file']}")
         elif target.read_text(encoding="utf-8").count(mutant["anchor"]) != 1:
@@ -144,10 +143,56 @@ def test_every_declared_mutant_is_applicable_and_names_existing_tests():
                 problems.append(f"{mutant['name']}: replacement does not parse ({exc.msg})")
         for node in mutant["tests"]:
             path, _, test = node.partition("::")
-            source = (ROOT / path)
-            if not source.is_file() or f"def {test}(" not in source.read_text(encoding="utf-8"):
+            source = root / path
+            # A parametrized test is named by its function and one of its parameters. The function
+            # is what the catalogue can look for; a parameter pytest does not collect gives no
+            # verdict when the mutant is run.
+            function = test.partition("[")[0]
+            if not source.is_file() or f"def {function}(" not in source.read_text(encoding="utf-8"):
                 problems.append(f"{mutant['name']}: no test {node}")
-    assert problems == []
+    return problems
+
+
+def test_every_declared_mutant_is_applicable_and_names_existing_tests():
+    mutants = control.discover(ROOT)
+    assert len(mutants) == len({m["name"] for m in mutants}) >= 26
+    assert _problems(ROOT, mutants) == []
+
+
+def test_a_mutant_names_one_parameter_of_a_parametrized_test(tmp_path):
+    """A parametrized test is named by its function and one of its parameters: a collected
+    parameter gives its verdict, a parameter pytest does not collect gives none, and a function
+    that is not there is a problem of the catalogue."""
+    root = _synthetic_root(tmp_path)
+    with open(root / "scripts" / "tests" / "test_unit.py", "a") as handle:
+        handle.write(textwrap.dedent("""\
+
+            @pytest.mark.parametrize("given", [1])
+            def test_given(given):
+                assert unit.VALUE == given
+        """))
+    (root / "scripts" / "tests" / "telemetry_mutants" / "parameter.py").write_text(textwrap.dedent("""\
+        MUTANTS = [
+            {"name": "one_parameter", "file": "scripts/unit.py", "anchor": "VALUE = 1",
+             "replacement": "VALUE = 2", "tests": ["scripts/tests/test_unit.py::test_given[1]"]},
+            {"name": "parameter_not_collected", "file": "scripts/unit.py", "anchor": "VALUE = 1",
+             "replacement": "VALUE = 2", "tests": ["scripts/tests/test_unit.py::test_given[2]"]},
+            {"name": "no_such_function", "file": "scripts/unit.py", "anchor": "VALUE = 1",
+             "replacement": "VALUE = 2", "tests": ["scripts/tests/test_unit.py::test_gives[1]"]},
+        ]
+    """))
+
+    def run(*args):
+        return subprocess.run([sys.executable, str(HARNESS), "--root", str(root), *args],
+                              capture_output=True, text=True, env=_child_env(), timeout=300).returncode
+
+    named = [m["name"] for m in control.discover(root) if m["name"] in {"one_parameter", "parameter_not_collected",
+                                                                         "no_such_function"}]
+    assert len(named) == 3
+    assert _problems(root, [m for m in control.discover(root) if m["name"] in set(named)]) == [
+        "no_such_function: no test scripts/tests/test_unit.py::test_gives[1]"]
+    assert run("--mutant", "one_parameter") == 3
+    assert run("--mutant", "parameter_not_collected") == 6
 
 
 class _WaitExpired(Exception):

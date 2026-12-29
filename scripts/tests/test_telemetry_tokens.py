@@ -7,6 +7,7 @@ import sqlite3
 import uuid
 from pathlib import Path
 from types import SimpleNamespace
+from unittest.mock import ANY
 
 import pytest
 
@@ -291,6 +292,76 @@ def test_expected_judge_calls_are_the_judge_events(world, capsys):
     assert out["judge_calls"] == 2
     assert out["gaps"]["unexpected_judge_rows"] == [stray]
     assert out["gaps"]["judge_rows_without_usage"] == 1
+
+
+def _judge_in_both_sources(world, ledger_counts: dict, counts=((4, 2), (6, 3))) -> None:
+    """A task whose one judge call its ledger line and a child session's transcript both report:
+    the judge event names the ledger row and the child session, whose messages are the task's and
+    carry `counts`."""
+    key = open_task("s", "task-both", 0)
+    put("sessions", {"session_id": "judge-child", "task_origin": key[0], "task_id": key[1], "task_epoch": key[2]})
+    spawn("s", "judge-child", 1)
+    row = ledger_call(world, "s", 5, "plan-review", ledger_counts)
+    event("s", "judge", 5, source_key="judge:plan-review", backref_id=row, child_session_id="judge-child")
+    world.transcript("judge-child", [usage(5 + index, f"c{index}", "judge-child", inp=inp, out=out)
+                                     for index, (inp, out) in enumerate(counts, 1)])
+    tokens.collect()
+
+
+def test_a_transcript_of_explicit_zeros_against_the_ledger_usage_of_one_judge_call_fails(world, capsys):
+    _judge_in_both_sources(world, {"input_tokens": 10, "output_tokens": 5}, counts=((0, 0), (0, 0)))
+    rc, out = check(capsys, "--task", "task-both")
+    zeros = dict.fromkeys(tokens.TOKEN_COLUMNS, 0)
+    assert rc == 1 and out["conserved"] is True
+    # Rows count, not their sum: the transcript's rows are present, and they disagree.
+    [found] = out["gaps"]["judge_usage_conflict"]
+    assert out["judge_rows_in_both_sources"] == [found]
+    assert (found["ledger"]["input_tokens"], found["transcript"]) == (10, zeros)
+    assert out["judge_usage"] == zeros
+
+
+def test_two_judge_attempts_naming_one_child_session_prove_the_usage_of_neither(world, capsys):
+    key = open_task("s", "task-shared", 0)
+    put("sessions", {"session_id": "judge-child", "task_origin": key[0], "task_id": key[1], "task_epoch": key[2]})
+    spawn("s", "judge-child", 1)
+    for second, judge in ((4, "j-a"), (5, "j-b")):
+        row = ledger_call(world, "s", second, judge, {"input_tokens": 4, "output_tokens": 1})
+        event("s", "judge", second, source_key=f"judge:{judge}", backref_id=row, child_session_id="judge-child")
+    world.transcript("judge-child", [usage(6, "c1", "judge-child", inp=4, out=1),
+                                      usage(7, "c2", "judge-child", inp=2, out=1)])
+    tokens.collect()
+    rc, out = check(capsys, "--task", "task-shared")
+    assert rc == 1 and out["conserved"] is True
+    assert out["judge_rows_in_both_sources"] == [] and out["gaps"]["judge_usage_conflict"] == []
+    shared = [(found["event_id"], found["child_session_id"]) for found in out["gaps"]["judge_session_shared"]]
+    assert shared == [(ANY, "judge-child"), (ANY, "judge-child")]
+    assert out["judge_usage"] == {"input_tokens": 8, "output_tokens": 2, "cache_write_tokens": 0,
+                                  "cache_read_tokens": 0}
+
+
+def test_a_judge_call_its_ledger_and_a_transcript_both_report_is_counted_once(world, capsys):
+    _judge_in_both_sources(world, {"input_tokens": 10, "output_tokens": 5})
+    rc, out = check(capsys, "--task", "task-both")
+    same = {"input_tokens": 10, "output_tokens": 5, "cache_write_tokens": 0, "cache_read_tokens": 0}
+    assert rc == 0 and out["gaps"]["judge_usage_conflict"] == []
+    assert out["judge_usage"] == dict.fromkeys(tokens.TOKEN_COLUMNS, 0)
+    assert out["judge_rows_in_both_sources"] == [{"event_id": ANY, "ledger_row_id": ANY,
+                                                  "child_session_id": "judge-child", "ledger": same,
+                                                  "transcript": same}]
+    assert out["actual"] == same
+
+
+def test_usage_the_ledger_and_the_transcript_of_one_judge_call_report_differently_fails(world, capsys):
+    """The same attempt's usage reported differently by its two sources is listed and fails, where the
+    two sums of the record alone still agree with each other."""
+    _judge_in_both_sources(world, {"input_tokens": 9, "output_tokens": 5})
+    rc, out = check(capsys, "--task", "task-both")
+    assert rc == 1 and out["conserved"] is True
+    assert out["judge_usage"] == dict.fromkeys(tokens.TOKEN_COLUMNS, 0)
+    [found] = out["gaps"]["judge_usage_conflict"]
+    assert (found["child_session_id"], found["ledger"]["input_tokens"], found["transcript"]["input_tokens"]) == (
+        "judge-child", 9, 10)
+    assert found["event_id"] == out["judge_rows_in_both_sources"][0]["event_id"]
 
 
 # --- the standing surface -------------------------------------------------------------------
