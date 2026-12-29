@@ -2706,6 +2706,44 @@ ground = "DENY_DETAIL.match reads the script name from the gate log's `deny: <sc
 hits = 1
 reviewed_by = "developer"
 
+[sites."scripts/opencode-rule-compare.py::<module>::re.compile"]
+class = "structural"
+ground = "Compiles CLAUDE_CODE_NAME, Claude Code's own tool and argument names, and WAKES_THE_AGENT, the fixed words in which the rules' texts say that a job wakes the agent; both are searched for in texts this repository writes."
+hits = 2
+hit_classes = ["structural", "structural"]
+reviewed_by = "developer"
+
+[sites."scripts/opencode-rule-compare.py::texts_that_can_differ::pattern.search"]
+class = "structural"
+ground = "Finds the tool names of Claude Code among the string constants of the rules' source; identifiers in code, no meaning is decided."
+hits = 1
+reviewed_by = "developer"
+
+[sites."scripts/opencode-rule-compare.py::bad_pairs::pattern.search"]
+class = "structural"
+ground = "A replacement may not itself hold a tool name of Claude Code; an identifier in the tool's own table."
+hits = 1
+reviewed_by = "developer"
+
+[sites."scripts/opencode-rule-compare.py::bad_pairs::pattern.fullmatch"]
+class = "structural"
+ground = "What is replaced has to be one tool name of Claude Code and nothing else; an identifier in the tool's own table."
+hits = 1
+reviewed_by = "developer"
+
+[sites."scripts/opencode-rule-compare.py::bad_pairs::re.search"]
+class = "structural"
+ground = "A text dropped without replacement has to name one of the two tools OpenCode has no counterpart for; an identifier in the tool's own table."
+hits = 1
+reviewed_by = "developer"
+
+[sites."scripts/opencode-rule-compare.py::differences::pattern.search"]
+class = "structural"
+ground = "Finds tool names of Claude Code in the event's own strings, which a refusal may quote, and in a refusal, which may not name them otherwise; identifiers, no meaning is decided."
+hits = 2
+hit_classes = ["structural", "structural"]
+reviewed_by = "developer"
+
 [sites."scripts/opencode_probe/mechanisms/e13_combined_credential_deny.py::_gate_checks::re.findall"]
 class = "structural"
 ground = "Counts the fixed `  Line N: ` match lines of the built-in grep's output text to compare with its recomputed `Found N matches` header; an output format, not a meaning."

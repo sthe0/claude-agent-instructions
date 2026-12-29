@@ -9,6 +9,8 @@ NO_BRANCH = "no OpenCode branch"
 
 SUBJECT_ONLY: dict[str, str] = {
     "scripts/opencode-e2e.py": E2E,
+    "scripts/lib/opencode_event_forms.py": E2E,
+    "scripts/opencode-rule-compare.py": "test_opencode_rule_compare.py",
     "scripts/agent-report.py": E2E,
     "scripts/lib/agent_report/__init__.py": E2E,
     "scripts/lib/agent_report/host_comparison.py": E2E,

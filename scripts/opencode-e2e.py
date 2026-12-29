@@ -17,7 +17,9 @@ manifest files, so it is composed during the run: a scripted call asks the engin
 and the drive's stub puts that text into the turns that write and present it.
 
 Steps recorded (one record per run under <probe state>/e2e/<stamp>/record.json, the probe's record format
-with phase "e2e"): spine, deny-root, deny-child, answer-ledger, vcs-clean, ledgers-untouched, cost-rows.
+with phase "e2e"): spine, deny-root, deny-child, answer-ledger, vcs-clean, ledgers-untouched, cost-rows,
+direct-rules. For the last one the run's processes work from a copy of this tree under R/core, where programs
+that only report having been started stand in the place of the hook files of the rules asked directly.
 `check-record` accepts a record only for the current e2e hash (the union of every probe phase's subject
 files, the probe's shared core and SUBJECT_ONLY), so a later change to any of them stales the record.
 
@@ -60,11 +62,13 @@ from opencode_probe.adapter import install_inert_shim, shared_a  # noqa: E402
 from opencode_probe.child import shared_c  # noqa: E402
 from agentctl import delivery, state  # noqa: E402
 from agentctl.cli_common import EVIDENCE_ROOT_ENV  # noqa: E402
-from lib import opencode_events, opencode_launch  # noqa: E402
+from lib import opencode_events, opencode_launch, opencode_rules, opencode_turn  # noqa: E402
 
 PHASE = "e2e"
 ORDER_ANCHOR_STAMP = state.ORDER_AGREEMENT_ANCHOR_STAMP
-STEPS = ("spine", "deny-root", "deny-child", "answer-ledger", "vcs-clean", "ledgers-untouched", "cost-rows")
+DIRECT_RULES = "direct-rules"
+STEPS = ("spine", "deny-root", "deny-child", "answer-ledger", "vcs-clean", "ledgers-untouched", "cost-rows",
+         DIRECT_RULES)
 TIERS = ("low", "medium", "high")
 TIER_MODEL = {tier: f"e2e-{tier}" for tier in TIERS}
 ROOT_TIER, SPAWN_TIER = "high", "low"
@@ -1054,8 +1058,47 @@ def start_stub(root: Path, scenario: dict) -> tuple[subprocess.Popen, Path, Path
     return proc, port_file, scenario_path.parent / "requests.jsonl"
 
 
-def install_integration(env: dict, integration: Path | None = None) -> Path:
-    argv = ["bash", str(SCRIPTS / "install-opencode-host.sh"), "install"]
+STARTED_HOOK_FILES, SEEN_EVENTS = "started-hook-files.log", "seen-events.jsonl"
+STARTED_HOOK_FILE = f"""import pathlib
+with open(pathlib.Path(__file__).resolve().parents[2] / "{STARTED_HOOK_FILES}", "a") as log:
+    log.write(pathlib.Path(__file__).name + "\\n")
+"""
+# The bridge under its own name, with the forms of the events it is given written down on the way.
+WATCHED_BRIDGE = f"""import json, pathlib, subprocess, sys
+here = pathlib.Path(__file__).resolve()
+sys.path.append(str(here.parent))
+from lib.opencode_event_forms import form, shape
+given = sys.stdin.buffer.read()
+if sys.argv[1:2] == ["event"]:
+    data = json.loads(given)
+    with open(here.parents[2] / "{SEEN_EVENTS}", "a") as log:
+        log.write(json.dumps({{"session": data.get("sessionID"), "form": form(sys.argv[2], data),
+                              "shape": shape(data)}}) + "\\n")
+real = here.with_name("watched-" + here.name)
+sys.exit(subprocess.run([sys.executable, "-I", str(real), *sys.argv[1:]], input=given).returncode)
+"""
+
+
+def watched_scripts(root: Path) -> Path:
+    """``scripts/`` of a copy of this tree in which a start of the hook file of a rule asked directly, and the
+    form of every event the bridge is given, leave a trace."""
+    listed = subprocess.run(["git", "-C", str(REPO), "ls-files", "-z"], capture_output=True, text=True, check=True)
+    copy = Path(root) / "core"
+    for name in filter(None, listed.stdout.split("\0")):
+        (copy / name).parent.mkdir(parents=True, exist_ok=True)
+        shutil.copy2(REPO / name, copy / name, follow_symlinks=False)
+    scripts = copy / "scripts"
+    for hook in opencode_rules.RULE_OF_HOOK:
+        (scripts / hook).write_text(STARTED_HOOK_FILE, encoding="utf-8")
+    bridge = scripts / opencode_launch.BRIDGE.name
+    bridge.rename(bridge.with_name("watched-" + bridge.name))
+    bridge.write_text(WATCHED_BRIDGE, encoding="utf-8")
+    bridge.chmod(0o755)
+    return scripts
+
+
+def install_integration(scripts: Path, env: dict, integration: Path | None = None) -> Path:
+    argv = ["bash", str(scripts / "install-opencode-host.sh"), "install"]
     if integration is not None:
         argv += ["--integration-dir", str(integration)]
     done = subprocess.run(argv, env=env, capture_output=True, text=True, timeout=300)
@@ -1245,14 +1288,15 @@ def drive_in_root(real, inert, root, base, started, trees_before, config_before)
     if preferred:
         raise DriveError(f"the run's env carries settings the resolver prefers to the file: {preferred}")
     agent_home = Path(env["CLAUDE_AGENT_HOME"])
-    layout = Layout(root)
+    layout = Layout(root, scripts=watched_scripts(root))
+    env["PYTHONPATH"] = str(layout.scripts)
     plant_files(layout)
     layout.marker = order_agree_marker(layout.draft)
-    integration = install_integration(env)
+    integration = install_integration(layout.scripts, env)
     child_home = child_integration(root, inert)
     launch_env = launch_environment(env, child_home)
     if inert:
-        install_integration(env, child_home)
+        install_integration(layout.scripts, env, child_home)
         inert_home = integration if inert == "root" else child_home
         problems = negative_install_problems(inert, base, integration, child_home, plugin_directory(inert_home))
         if problems:
@@ -1371,6 +1415,10 @@ def collect(real, layout, env, root, client, seen, requests_path, integration, c
     steps["deny-root"] = _step(root_verdict["status"], root_verdict)
     scratch = {name: read_jsonl(Path(env["HOME"]) / ".local" / "log" / LEDGER_NAMES[name]) for name in LEDGER_NAMES}
     steps["deny-child"] = _deny_child(layout, env, session, child_home or integration, scratch["spawn"])
+    child = steps["deny-child"]["evidence"]
+    steps[DIRECT_RULES] = direct_rules_step(root, env, [
+        ("root", session, [session], integration),
+        ("child", child["child_engine_session"], child["child_sessions"], child_home or integration)])
     steps["answer-ledger"] = _answer_ledger(state_file, seen)
     trees_after = {name: tree_state(tree) for name, tree in core_trees().items()}
     tree_problems = vcs_clean_problems(trees_before, trees_after)
@@ -1491,6 +1539,33 @@ def _deny_child(layout: Layout, env: dict, session: str, home: Path, spawn_rows)
     if status == record.PASS and problems:
         status = record.FAIL
     return _step(status, evidence)
+
+
+def direct_rules_step(root: Path, env: dict, sessions) -> dict:
+    """Whether each rule was asked by ``opencode-rule.py`` in every one of ``sessions``, given as (which one, its
+    engine session id, its OpenCode session ids, its integration dir). The program reports to the decision log
+    under the name of the rule's hook file, and in this run nothing else could: the hook files are stand-ins."""
+    decisions = read_jsonl(Path(env["CLAUDE_AGENT_HOME"]) / "agentctl" / "decision-log.jsonl")
+    seen = read_jsonl(Path(root) / SEEN_EVENTS)
+    try:
+        problems = [f"the hook file {name} was started"
+                    for name in sorted(set((Path(root) / STARTED_HOOK_FILES).read_text().split()))]
+    except FileNotFoundError:
+        problems = []
+    forms: list[dict] = []
+    asked: dict[str, dict] = {}
+    for which, engine_id, opencode_ids, home in sessions:
+        mechanisms = [row.get("mechanism") for row in decisions if engine_id and row.get("session") == engine_id]
+        asked[which] = {rule: mechanisms.count(Path(hook).stem) for hook, rule in opencode_rules.RULE_OF_HOOK.items()}
+        problems += [f"{rule} left no trace in the {which} session" for rule, times in asked[which].items() if not times]
+        if not engine_id or opencode_turn.read(opencode_turn.record_path(
+                opencode_events.shadow_transcript_path(home, engine_id))) is None:
+            problems.append(f"the {which} session has no record of its turn")
+        events = [{"form": row["form"], "shape": row["shape"]} for row in seen if row["session"] in opencode_ids]
+        if not events:
+            problems.append(f"no event of the {which} session was seen")
+        forms += [event for number, event in enumerate(events) if event not in forms + events[:number]]
+    return _step(record.FAIL if problems else record.PASS, {"asked": asked, "forms": forms, "problems": problems})
 
 
 def _flat(value) -> list[str]:

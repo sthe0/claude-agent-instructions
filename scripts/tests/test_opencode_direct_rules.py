@@ -252,6 +252,8 @@ def test_nothing_but_an_argument_of_the_caller_selects_the_hook_files():
     for path in SCRIPTS_DIR.rglob("*.py"):
         if "tests" in path.parts or "rules_through_hooks" not in (source := path.read_text(encoding="utf-8")):
             continue
+        if path == SCRIPTS_DIR / "opencode-rule-compare.py":
+            continue
         assert path == SCRIPTS_DIR / "opencode-gate-bridge.py"
         functions = {node.name: node for node in ast.walk(ast.parse(source)) if isinstance(node, ast.FunctionDef)}
         for name, function in functions.items():

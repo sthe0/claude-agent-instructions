@@ -1167,6 +1167,116 @@ def test_deny_child_fails_when_the_allowed_edit_did_not_happen(tmp_path):
     assert any("allowed edit" in p for p in step["evidence"]["problems"])
 
 
+def direct_world(tmp_path):
+    """What a run leaves behind when both of its sessions asked every rule directly."""
+    root, agent_home = tmp_path / "run", tmp_path / "agent"
+    (agent_home / "agentctl").mkdir(parents=True)
+    sessions, decisions, seen = [], [], []
+    for which in ("root", "child"):
+        home = root / f"{which}-integration"
+        turn = e2e.opencode_turn.record_path(e2e.opencode_events.shadow_transcript_path(home, f"{which}-engine"))
+        turn.parent.mkdir(parents=True)
+        e2e.opencode_turn.note(turn, "session.prompt", {"prompt": {"text": "go"}})
+        sessions.append((which, f"{which}-engine", [f"{which}-opencode"], home))
+        decisions += [{"mechanism": Path(hook).stem, "session": f"{which}-engine"}
+                      for hook in e2e.opencode_rules.RULE_OF_HOOK]
+        seen += 2 * [{"session": f"{which}-opencode", "form": "experimental.idle", "shape": {"sessionID": "str"}}]
+    write_lines(agent_home / "agentctl" / "decision-log.jsonl", decisions)
+    write_lines(root / e2e.SEEN_EVENTS, seen)
+    return root, {"CLAUDE_AGENT_HOME": str(agent_home)}, sessions
+
+
+def write_lines(path, rows):
+    path.write_text("".join(json.dumps(row) + "\n" for row in rows), encoding="utf-8")
+
+
+def test_direct_rules_passes_when_both_sessions_asked_every_rule(tmp_path):
+    step = e2e.direct_rules_step(*direct_world(tmp_path))
+    assert step["status"] == record.PASS, step
+    once_each = dict.fromkeys(e2e.opencode_rules.RULE_OF_HOOK.values(), 1)
+    assert step["evidence"]["asked"] == {"root": once_each, "child": once_each}
+    assert step["evidence"]["forms"] == [{"form": "experimental.idle", "shape": {"sessionID": "str"}}]
+
+
+def _start_a_hook_file(root, env, sessions):
+    (root / e2e.STARTED_HOOK_FILES).write_text("hook-state-gate.py\n", encoding="utf-8")
+
+
+def _silence_one_rule_in_the_child(root, env, sessions):
+    log = Path(env["CLAUDE_AGENT_HOME"]) / "agentctl" / "decision-log.jsonl"
+    write_lines(log, e2e.read_jsonl(log)[:-1])
+
+
+def _lose_the_childs_turn(root, env, sessions):
+    _, engine_id, _, home = sessions[1]
+    e2e.opencode_turn.record_path(e2e.opencode_events.shadow_transcript_path(home, engine_id)).unlink()
+
+
+def _see_nothing(root, env, sessions):
+    (root / e2e.SEEN_EVENTS).unlink()
+
+
+def _see_only(which):
+    def spoil(root, env, sessions):
+        write_lines(root / e2e.SEEN_EVENTS, [row for row in e2e.read_jsonl(root / e2e.SEEN_EVENTS)
+                                            if row["session"] == f"{which}-opencode"])
+    return spoil
+
+
+def _have_no_child(root, env, sessions):
+    sessions[1] = ("child", None, [], sessions[1][3])
+
+
+@pytest.mark.parametrize("spoil, problems", [
+    (_start_a_hook_file, ["the hook file hook-state-gate.py was started"]),
+    (_silence_one_rule_in_the_child, ["turn_end left no trace in the child session"]),
+    (_lose_the_childs_turn, ["the child session has no record of its turn"]),
+    (_see_nothing, ["no event of the root session was seen", "no event of the child session was seen"]),
+    (_see_only("root"), ["no event of the child session was seen"]),
+    (_see_only("child"), ["no event of the root session was seen"]),
+    (_have_no_child, ["plan_gate left no trace in the child session", "canon_guard left no trace in the child session",
+                      "turn_end left no trace in the child session", "the child session has no record of its turn",
+                      "no event of the child session was seen"]),
+])
+def test_direct_rules_fails_when_a_trace_is_missing_or_a_hook_file_ran(tmp_path, spoil, problems):
+    root, env, sessions = direct_world(tmp_path)
+    spoil(root, env, sessions)
+    step = e2e.direct_rules_step(root, env, sessions)
+    assert (step["status"], step["evidence"]["problems"]) == (record.FAIL, problems)
+
+
+def test_the_watched_copy_reports_a_started_hook_file_and_the_forms_the_bridge_is_given(tmp_path, monkeypatch):
+    repo = tmp_path / "repo"
+    given = {"sessionID": "ses_1", "cwd": "/w", "tool": "write", "input": {"path": "/w/x", "content": "text"}}
+    hook = next(iter(e2e.opencode_rules.RULE_OF_HOOK))
+    for name, text in {
+        f"scripts/{hook}": "raise SystemExit('the real hook file')\n",
+        "scripts/opencode-gate-bridge.py": "import sys\nprint(sys.argv[1:], sys.stdin.read())\nsys.exit(3)\n",
+        "scripts/lib/opencode_event_forms.py":
+            (SCRIPTS / "lib" / "opencode_event_forms.py").read_text(encoding="utf-8"),
+    }.items():
+        (repo / name).parent.mkdir(parents=True, exist_ok=True)
+        (repo / name).write_text(text, encoding="utf-8")
+    git(repo, "init", "-q")
+    git(repo, "add", ".")
+    (repo / "scripts" / "not-listed.py").write_text("", encoding="utf-8")
+    monkeypatch.setattr(e2e, "REPO", repo)
+    monkeypatch.setattr(e2e.opencode_rules, "RULE_OF_HOOK", {hook: "plan_gate"})
+
+    root = tmp_path / "run"
+    scripts = e2e.watched_scripts(root)
+    assert not (scripts / "not-listed.py").exists()
+    asked = subprocess.run([sys.executable, "-I", str(scripts / "opencode-gate-bridge.py"), "event",
+                            "tool.execute.before"], input=json.dumps(given), capture_output=True, text=True)
+    assert (asked.returncode, asked.stdout) == (3, f"['event', 'tool.execute.before'] {json.dumps(given)}\n"), asked
+    assert e2e.read_jsonl(root / e2e.SEEN_EVENTS) == [
+        {"session": "ses_1", "form": "tool.execute.before write(content,path)",
+         "shape": {"sessionID": "str", "tool": "str", "input.path": "str", "input.content": "str"}}]
+    assert not (root / e2e.STARTED_HOOK_FILES).exists()
+    assert subprocess.run([sys.executable, str(scripts / hook)]).returncode == 0
+    assert (root / e2e.STARTED_HOOK_FILES).read_text(encoding="utf-8") == f"{hook}\n"
+
+
 def ledger_rows(*answers, questions=None):
     return [answer_ledger.AnswerRecord(at=float(i), questions=questions or [], answers=a)
             for i, a in enumerate(answers)]
