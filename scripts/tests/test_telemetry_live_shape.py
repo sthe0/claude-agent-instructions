@@ -43,6 +43,14 @@ def no_fixture_causes(monkeypatch, tmp_path):
     monkeypatch.setattr(align, "FIXTURES", tmp_path / "no-fixtures")
 
 
+@pytest.fixture(autouse=True)
+def recording_on_in_the_isolated_record(monkeypatch):
+    """The report rows and the command rows of an interrupted verb exist only while recording
+    is on: the profile's switch (kept off) must not reach a test of the isolated record, nor
+    the CLI a test spawns, which inherits this environment."""
+    monkeypatch.delenv(live.SWITCH_ENV, raising=False)
+
+
 def untimed(session, kind="command", source_key="cli:plan", provenance="imported") -> None:
     put("events", {"event_id": f"{session}-{kind}-{source_key}-untimed", "session_id": session, "kind": kind,
                    "source_key": source_key, "provenance": provenance, "time": "", "fields": "{}"})

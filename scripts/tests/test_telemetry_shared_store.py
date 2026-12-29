@@ -29,6 +29,13 @@ HEAD = "hL"
 NOT_REQUESTED = host_llm.USAGE_NOT_REQUESTED
 
 
+@pytest.fixture(autouse=True)
+def recording_on_in_the_isolated_record(monkeypatch):
+    """A row the recorder writes exists only while recording is on: the profile's switch (kept
+    off) must not reach a test of the isolated record. A test that needs it off sets it."""
+    monkeypatch.delenv(live.SWITCH_ENV, raising=False)
+
+
 def landing(tmp_path, landed_at=None, seconds=LANDED, name="landing.json") -> str:
     """A land:landed event of HEAD at `seconds` and a landing record claiming `landed_at`."""
     event("s-land", "landing", seconds, {"tip": HEAD}, "land:landed")
