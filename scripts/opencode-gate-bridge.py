@@ -1,4 +1,4 @@
-"""Bridge from OpenCode hook events to Core's unchanged Claude-shaped hook scripts.
+"""Bridge from OpenCode hook events to Core's rules and to its unchanged Claude-shaped hook scripts.
 
     opencode-gate-bridge.py event <name>          one OpenCode hook input (JSON) on stdin, one verdict on stdout
     opencode-gate-bridge.py replay --event E --payload FILE [--layer-root DIR]...
@@ -25,8 +25,13 @@ input, so a text before it is not taken for the text a turn ended with.
 The rows are the Core parity table's, plus each non-home layer root's, plus the table-shaped file named by
 ``AGENT_GATE_EXTRA_ROWS``, read once at the session's first event into a snapshot; the answer's ``digest`` names
 it and the shim sends it back with every later event (``rowsDigest``). A parity table without a PreToolUse row
-for the OpenCode host is an error (exit 2), not an allow-all. Plugin shim, rows and combination:
-``lib/opencode_events.py``.
+for the OpenCode host is an error (exit 2), not an allow-all.
+
+Three Core rows (``lib/opencode_rules.py``, ``RULE_OF_HOOK``) are not given a Claude payload: the bridge asks
+their rule about OpenCode's own event through ``opencode-rule.py``, and reports the answer under the name of the
+hook. What the end-of-turn rule asks about the turn is kept in ``lib/opencode_turn.py``.
+
+Plugin shim, rows and combination: ``lib/opencode_events.py``.
 """
 from __future__ import annotations
 
@@ -39,7 +44,7 @@ from pathlib import Path
 # The shim starts this script with ``-I``, which leaves the script directory off ``sys.path``. Appended, so
 # the standard library and the installed packages win over a module of the same name in this directory.
 sys.path.append(str(Path(__file__).resolve().parent))
-from lib import config_root, opencode_events as oe  # noqa: E402
+from lib import config_root, opencode_events as oe, opencode_rules, opencode_turn  # noqa: E402
 from lib.opencode_events import editor_file_unchanged  # noqa: E402
 
 REFUSING_EVENTS = ("tool.execute.before", "session.prompt")
@@ -60,8 +65,21 @@ def _read_json(source) -> dict:
     return data
 
 
+def _asked_directly(rows: list[oe.Row], data: dict, session: str,
+                    transcript: Path | None) -> dict[oe.Row, tuple[str, dict]]:
+    """The rows of Core whose rule is asked without its hook file, each with the rule and the rule's event. A
+    layer's row runs its own script, whatever that script is called."""
+    asked = {}
+    for row in rows:
+        rule = opencode_rules.RULE_OF_HOOK.get(os.path.basename(row.script)) if row.origin == "core" else None
+        if rule is not None:
+            turn = opencode_turn.read(opencode_turn.record_path(transcript)) if transcript is not None else None
+            asked[row] = (rule, opencode_rules.dump(opencode_rules.rule_event(rule, data, session, turn)))
+    return asked
+
+
 def _decide_call(event: str, data: dict, rows: list[oe.Row], plugin: frozenset[str], transcript: Path | None,
-                 environ=None, declared: dict | None = None) -> oe.Decision:
+                 environ=None, declared: dict | None = None, rules_through_hooks: bool = False) -> oe.Decision:
     directory = data.get("cwd") or ""
     declared = oe.declared_config(environ) if declared is None else declared
     servers = frozenset(declared["mcp_servers"])
@@ -76,13 +94,18 @@ def _decide_call(event: str, data: dict, rows: list[oe.Row], plugin: frozenset[s
                                environ=environ, servers=servers, directory=directory, declared=declared,
                                row_scripts=[row.script for row in rows])
     if transcript is not None:
+        # before the transcript: if only one of the two is written, the turn must not look complete without the event
+        opencode_turn.note(opencode_turn.record_path(transcript), event, data)
         oe.append_transcript(transcript, oe.transcript_records(event, {**data, "cwd": directory},
                                                                 payload["session_id"], plugin=plugin,
                                                                 servers=servers))
     matched = oe.rows_for(rows, payload["hook_event_name"], payload.get("tool_name"))
-    decision = oe.run_rows(matched, payload)
+    direct = {} if rules_through_hooks else _asked_directly(matched, {**data, "cwd": directory},
+                                                            payload["session_id"], transcript)
+    decision = oe.run_rows(matched, payload, direct)
     decision.rows = [os.path.basename(row.script) for row in matched]
     if decision.deny and event == "tool.execute.before" and transcript is not None:
+        opencode_turn.forget_call(opencode_turn.record_path(transcript), data.get("id"))
         oe.redact_transcript_call(transcript, data.get("id"))
     if event == "experimental.idle" and not decision.deny and transcript is not None:
         # after the rows: a Stop row reads the turn it ends as the open one, as on Claude Code
@@ -91,11 +114,12 @@ def _decide_call(event: str, data: dict, rows: list[oe.Row], plugin: frozenset[s
 
 
 def _decide(event: str, data: dict, rows: list[oe.Row], plugin: frozenset[str], roots: list[Path],
-            transcript: Path | None, environ=None, declared: dict | None = None) -> oe.Decision:
+            transcript: Path | None, environ=None, declared: dict | None = None,
+            rules_through_hooks: bool = False) -> oe.Decision:
     if event == "tool.execute.before":
         oe.require_pretool_rows(rows)
     try:
-        decision = _decide_call(event, data, rows, plugin, transcript, environ, declared)
+        decision = _decide_call(event, data, rows, plugin, transcript, environ, declared, rules_through_hooks)
     except oe.UnshowableCall as error:
         if event in REFUSING_EVENTS:
             return oe.refusal(error.cls, str(error))
@@ -114,9 +138,11 @@ def _output(decision: oe.Decision, digest: str | None) -> dict:
             "script": decision.script, "context": decision.context, "digest": digest, "rows": decision.rows}
 
 
-def bridge_event(name: str, data: dict, roots: list[Path], *, environ=None) -> dict:
+def bridge_event(name: str, data: dict, roots: list[Path], *, environ=None, rules_through_hooks: bool = False) -> dict:
     """The verdict of one event of a session. ``data["rowsDigest"]`` is the digest of the session's rows snapshot
-    the shim holds; without it the snapshot is built from the sources and replaces the stored one."""
+    the shim holds; without it the snapshot is built from the sources and replaces the stored one.
+    ``rules_through_hooks`` runs the hook file of every row, also where the rule can be asked directly; it is
+    for comparing the two and no session sets it."""
     env = os.environ if environ is None else environ
     data = dict(data)
     digest = data.pop("rowsDigest", None)
@@ -124,11 +150,14 @@ def bridge_event(name: str, data: dict, roots: list[Path], *, environ=None) -> d
     transcript = oe.shadow_transcript_path(oe.integration_dir(), session) if session else None
     if name == oe.TEXT_EVENT:
         if transcript is not None:
+            opencode_turn.note(opencode_turn.record_path(transcript), name, data)
             oe.append_transcript(transcript, oe.transcript_records(name, data, session), once_by=oe.TEXT_KEY)
         return _output(oe.Decision(), digest)
     if name == oe.REFUSED_EVENT:
-        if transcript is not None and not oe.redact_transcript_call(transcript, data.get("id")):
-            oe.append_transcript(transcript, oe.transcript_records(name, data, session))
+        if transcript is not None:
+            opencode_turn.forget_call(opencode_turn.record_path(transcript), data.get("id"))
+            if not oe.redact_transcript_call(transcript, data.get("id")):
+                oe.append_transcript(transcript, oe.transcript_records(name, data, session))
         return _output(oe.Decision(), digest)
     try:
         if name in REFUSING_EVENTS:
@@ -140,7 +169,7 @@ def bridge_event(name: str, data: dict, roots: list[Path], *, environ=None) -> d
             return _output(oe.refusal(error.cls, str(error)), digest)
         return _output(oe.Decision(), digest)
     return _output(_decide(name, data, snapshot.rows, snapshot.plugin_tools, roots, transcript, env,
-                           snapshot.declared), snapshot.digest)
+                           snapshot.declared, rules_through_hooks), snapshot.digest)
 
 
 def cmd_event(args) -> int:

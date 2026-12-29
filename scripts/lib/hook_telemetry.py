@@ -233,9 +233,11 @@ def _read_capture(capture) -> bytes:
         capture.close()
 
 
-def run(main, *, mechanism: str, layer: str = "core"):
+def run(main, *, mechanism: str, layer: str = "core", subject: tuple[str, str] | None = None):
     """Run ``main`` and return its result; stdout and the exit code reach the caller
-    exactly as ``main`` produced them. Use as ``sys.exit(run(main, mechanism=...))``."""
+    exactly as ``main`` produced them. Use as ``sys.exit(run(main, mechanism=...))``.
+    ``subject`` is the (event, session) to record for a program whose stdin is not a
+    hook payload that names them."""
     redirected = _redirect_stdout()
     if redirected is None:
         return main()
@@ -264,9 +266,12 @@ def run(main, *, mechanism: str, layer: str = "core"):
             status = _exit_status(failure.code)
         else:
             status = 1
-        payload = _payload(recorder.text)
-        session = payload.get("session_id") or os.environ.get("CLAUDE_CODE_SESSION_ID") or "unknown"
-        event = payload.get("hook_event_name") or "unknown"
+        if subject is None:
+            payload = _payload(recorder.text)
+            session = payload.get("session_id") or os.environ.get("CLAUDE_CODE_SESSION_ID") or "unknown"
+            event = payload.get("hook_event_name") or "unknown"
+        else:
+            event, session = subject
         record(mechanism, event, decision_class(captured.decode("utf-8", errors="replace"), status), session, layer=layer)
     except Exception:
         pass

@@ -2945,9 +2945,9 @@ ground = "_SLEEP_RE compiles a word-boundary match for the shell token 'sleep' i
 hits = 1
 reviewed_by = "developer"
 
-[sites."scripts/timer_arm_detect.py::timer_armed::pattern.search"]
+[sites."scripts/timer_arm_detect.py::sleeps::pattern.search"]
 class = "structural"
-ground = "_SLEEP_RE.search tests whether a Bash tool_use command contains the shell token 'sleep' (plus run_in_background flag) to detect an armed timer; shell-command token, not natural-language meaning."
+ground = "_SLEEP_RE.search tests whether a shell command contains the token 'sleep', which with a background start is an armed timer; shell-command token, not natural-language meaning."
 hits = 1
 reviewed_by = "developer"
 

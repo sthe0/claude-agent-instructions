@@ -257,7 +257,7 @@ def shadow_transcript_path(directory: Path, session: str) -> Path:
 
 
 @contextmanager
-def _transcript_lock(path: Path):
+def transcript_lock(path: Path):
     path.parent.mkdir(parents=True, exist_ok=True)
     with open(path.parent / ".lock", "a", encoding="utf-8") as handle:
         fcntl.flock(handle, fcntl.LOCK_EX)
@@ -283,7 +283,7 @@ def _recorded_values(path: Path, key: str) -> set:
 def append_transcript(path: Path, records: list[dict], *, once_by: str | None = None) -> None:
     """Append ``records``; with ``once_by`` a record whose value for that key is already in the transcript is
     left out (a record without the key is always written)."""
-    with _transcript_lock(path):
+    with transcript_lock(path):
         if once_by:
             seen = _recorded_values(path, once_by)
             records = [r for r in records if r.get(once_by) is None or r[once_by] not in seen]
@@ -299,7 +299,7 @@ def redact_transcript_call(path: Path, tool_use_id) -> bool:
     if tool_use_id is None:
         return False
     found = False
-    with _transcript_lock(path):
+    with transcript_lock(path):
         try:
             lines = path.read_text(encoding="utf-8").splitlines()
         except OSError:
@@ -881,7 +881,7 @@ def require_exact_edit(file_path: str, old_string: str, replace_all: bool = Fals
                                    f"rows see")
 
 
-def _atomic_write(file_path: str, data: bytes) -> None:
+def atomic_write(file_path: str, data: bytes) -> None:
     """Write ``data`` to ``file_path`` with a single visible change: a sibling temp file, then ``os.replace``."""
     directory = os.path.dirname(file_path) or "."
     fd, tmp_path = tempfile.mkstemp(dir=directory, prefix=".agent-editor-")
@@ -904,17 +904,17 @@ def _apply_edit(file_path: str, old_string: str, new_string: str, replace_all: b
     documents OpenCode itself takes it."""
     require_exact_edit(file_path, old_string, replace_all)
     if not old_string:
-        _atomic_write(file_path, new_string.encode("utf-8"))
+        atomic_write(file_path, new_string.encode("utf-8"))
         return
     with os.fdopen(os.open(file_path, os.O_RDONLY | os.O_NONBLOCK | os.O_NOFOLLOW), "rb") as handle:
         data = handle.read(EDIT_FILE_MAX_BYTES + 1)
     needle, replacement = old_string.encode("utf-8"), new_string.encode("utf-8")
-    _atomic_write(file_path, data.replace(needle, replacement, -1 if replace_all else 1))
+    atomic_write(file_path, data.replace(needle, replacement, -1 if replace_all else 1))
 
 
 def _apply_write(file_path: str, content: str) -> None:
     os.makedirs(os.path.dirname(file_path) or ".", exist_ok=True)
-    _atomic_write(file_path, content.encode("utf-8"))
+    atomic_write(file_path, content.encode("utf-8"))
 
 
 def editor_snapshot(file_path: str) -> tuple[bool, int, int, int]:
@@ -1251,12 +1251,13 @@ def combine(decisions: list[Decision]) -> Decision:
 HOOK_INTERPRETER_FLAGS = ("-E", "-s")
 
 
-def command_of(row: Row) -> list[str]:
-    path = Path(row.script)
+def command_of(row: Row, rule: str | None = None) -> list[str]:
+    """The command of ``row``; with ``rule``, the one that asks this rule in place of the row's hook file."""
+    path = Path(row.script) if rule is None else Path(row.script).with_name("opencode-rule.py")
     if not path.is_file():
         raise MissingScript(str(path))
     argv = [sys.executable, *HOOK_INTERPRETER_FLAGS, str(path)] if path.suffix == ".py" else [str(path)]
-    return argv + shlex.split(row.args)
+    return argv + (shlex.split(row.args) if rule is None else [rule])
 
 
 def hook_env(session_id: str, cwd: str) -> dict:
@@ -1265,11 +1266,10 @@ def hook_env(session_id: str, cwd: str) -> dict:
     return env
 
 
-def run_row(row: Row, payload: dict, env: dict) -> Decision:
-    argv = command_of(row)
+def run_row(row: Row, argv: list[str], given: dict, cwd: str, env: dict) -> Decision:
     try:
-        proc = subprocess.run(argv, input=json.dumps(payload), capture_output=True, text=True,
-                              timeout=row.timeout_s, env=env, cwd=payload["cwd"])
+        proc = subprocess.run(argv, input=json.dumps(given), capture_output=True, text=True,
+                              timeout=row.timeout_s, env=env, cwd=cwd)
     except subprocess.TimeoutExpired:
         return Decision()  # Claude Code treats a timed-out hook as a non-blocking error: the call runs
     decision = parse_hook_output(proc.returncode, proc.stdout, proc.stderr)
@@ -1277,18 +1277,21 @@ def run_row(row: Row, payload: dict, env: dict) -> Decision:
     return decision
 
 
-def run_rows(rows: list[Row], payload: dict) -> Decision:
-    """Run ``rows`` against ``payload`` side by side and combine their decisions in row order. The hooks run in
-    the payload's ``cwd``, which must be a directory: this process's own is never a stand-in."""
+def run_rows(rows: list[Row], payload: dict, direct: dict[Row, tuple[str, dict]] | None = None) -> Decision:
+    """Run ``rows`` against ``payload`` side by side and combine their decisions in row order. A row in ``direct``
+    is answered by its rule, given the rule's own event, instead of by its hook file. The hooks run in the
+    payload's ``cwd``, which must be a directory: this process's own is never a stand-in."""
+    runs = []
     for row in rows:
-        command_of(row)
+        rule, given = (direct or {}).get(row, (None, payload))
+        runs.append((row, command_of(row, rule), given))
     if not rows:
         return Decision()
     if not payload.get("cwd"):
         raise UnknownDirectory("the directory the session runs in is unknown, so no hook can be run in it")
     env = hook_env(payload.get("session_id", ""), payload["cwd"])
     with ThreadPoolExecutor(max_workers=min(len(rows), 8)) as pool:
-        decisions = list(pool.map(lambda r: run_row(r, payload, env), rows))
+        decisions = list(pool.map(lambda run: run_row(*run, payload["cwd"], env), runs))
     return combine(decisions)
 
 

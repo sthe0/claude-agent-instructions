@@ -606,7 +606,16 @@ BOUNDARY_ENTRIES = {
                 "lib/opencode_host_config.py"),
     "child": ("opencode-gate-bridge.py", "lib/opencode_spawn.py"),
 }
-LOADED_BUT_NOT_LISTED = {"adapter": set(), "child": {"scripts/lib/engine_session_binding.py"}}
+# What the end-of-turn rule asks of a command, wherever the command came from.
+BEHIND_THE_TURN_RECORD = {
+    "scripts/difficulty_channel/__init__.py", "scripts/difficulty_channel/adapters/__init__.py",
+    "scripts/difficulty_channel/adapters/external.py", "scripts/difficulty_channel/adapters/github.py",
+    "scripts/difficulty_channel/authority.py", "scripts/difficulty_channel/port.py", "scripts/lib/plugin_dir.py",
+    "scripts/lib/rules/__init__.py", "scripts/lib/rules/event.py", "scripts/long_job_detect.py",
+    "scripts/timer_arm_detect.py",
+}
+LOADED_BUT_NOT_LISTED = {"adapter": BEHIND_THE_TURN_RECORD,
+                         "child": {*BEHIND_THE_TURN_RECORD, "scripts/lib/engine_session_binding.py"}}
 COMPUTED_IMPORT_CALLS = {"import_module", "spec_from_file_location", "__import__", "run_path", "run_module"}
 
 
@@ -661,8 +670,9 @@ def loaded_files(entries, scripts=SCRIPTS):
 @pytest.mark.parametrize("name", sorted(BOUNDARY_ENTRIES))
 def test_phase_lists_every_file_the_boundary_loads(name):
     loaded, computed = loaded_files(BOUNDARY_ENTRIES[name])
-    # core.load_case loads the phase's own case files, which the phase hash holds already.
-    assert computed == {"scripts/opencode_probe/core.py": 1}
+    # core.load_case loads the phase's own case files, which the phase hash holds already; plugin_dir loads
+    # the operator's plugins, which are not this repository's.
+    assert computed == {"scripts/opencode_probe/core.py": 1, "scripts/lib/plugin_dir.py": 1}
     outside_core = {rel for rel in loaded if not rel.startswith("scripts/opencode_probe/")}
     assert outside_core - set(core.get_phase(name).subject_files) == LOADED_BUT_NOT_LISTED[name]
     assert LOADED_BUT_NOT_LISTED[name] <= set(subject_only.SUBJECT_ONLY)

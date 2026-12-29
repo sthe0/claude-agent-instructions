@@ -57,13 +57,16 @@ TOL = 0.005  # claims are written to 2dp; anything closer than half a unit match
 CEILING_CONST = {
     ("hook-deferring-disposition-gate.py", "deferring_disposition"): "_ASK_JUDGE_BUDGET_S",
     ("hook-escalation-diagnosis-gate.py", "outage_escalation"): "_JUDGE_BUDGET_S",
-    ("hook-turn-end-gate.py", "feedback_signal"): "_TURN_FEEDBACK_CALL_CAP_S",
-    ("hook-turn-end-gate.py", "binary_ask"): "_TURN_BINARY_ASK_CALL_CAP_S",
-    ("hook-turn-end-gate.py", "silent_closure"): "_TURN_SILENT_CLOSURE_CALL_CAP_S",
-    ("hook-turn-end-gate.py", "outage_escalation"): "_TURN_OUTAGE_CALL_CAP_S",
+    ("hook-turn-end-gate.py", "feedback_signal"): "TURN_FEEDBACK_CALL_CAP_S",
+    ("hook-turn-end-gate.py", "binary_ask"): "TURN_BINARY_ASK_CALL_CAP_S",
+    ("hook-turn-end-gate.py", "silent_closure"): "TURN_SILENT_CLOSURE_CALL_CAP_S",
+    ("hook-turn-end-gate.py", "outage_escalation"): "TURN_OUTAGE_CALL_CAP_S",
     ("hook-plan-delivery-gate.py", "approval_ask"): "_APPROVAL_ASK_JUDGE_BUDGET_S",
     ("hook-resolution-reminder.py", "landing_discipline"): "_LANDING_DISCIPLINE_JUDGE_BUDGET_S",
 }
+
+# A hook whose ceilings are written in a module it shares with other callers.
+CEILING_SOURCE = {"hook-turn-end-gate.py": "lib/turn_end_run.py"}
 
 
 # --- estimators ---------------------------------------------------------------
@@ -165,7 +168,7 @@ def _latencies(pairs: list[tuple[str, str]], fails: list[str], where: str) -> li
 
 
 def _hook_constant(hook: str, name: str) -> int | None:
-    src = (ROOT / "scripts" / hook).read_text(encoding="utf-8")
+    src = (ROOT / "scripts" / CEILING_SOURCE.get(hook, hook)).read_text(encoding="utf-8")
     for node in ast.parse(src).body:
         if isinstance(node, ast.Assign):
             for tgt in node.targets:

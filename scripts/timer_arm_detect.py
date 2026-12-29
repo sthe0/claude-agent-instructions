@@ -42,6 +42,11 @@ _SLEEP_RE = re.compile(r"\bsleep\b", re.IGNORECASE)
 _TIMER_TOOL_NAMES = frozenset({"ScheduleWakeup", "CronCreate"})
 
 
+def sleeps(command: str) -> bool:
+    """True when a shell command waits by `sleep`; whether it runs in the background is the caller's to know."""
+    return bool(_SLEEP_RE.search(command))
+
+
 def _content_items(message: dict) -> list:
     """The content blocks of a message, normalizing a bare string to one text
     block. Inlined (not imported from lib) so this detector stays dependency-free,
@@ -89,7 +94,7 @@ def timer_armed(entries: list[dict]) -> bool:
         if not isinstance(tool_input, dict):
             continue
         command = tool_input.get("command")
-        if not isinstance(command, str) or not _SLEEP_RE.search(command):
+        if not isinstance(command, str) or not sleeps(command):
             continue
         if tool_input.get("run_in_background") is True:
             return True

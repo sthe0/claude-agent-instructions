@@ -107,6 +107,19 @@ KNOWN_UNGUARDED_HARD_SINKS = {
         "read them — the propagation point where the judge-guarded booleans "
         "reach this stop_block sink.",
     ),
+    "c50971142206d097": (
+        "scripts/opencode-rule.py", "turn_end.refusal",
+        "the same propagation point as hook-turn-end-gate.py's decide(): "
+        "lib.rules.turn_end.decide() is given the model and runs every "
+        "prefilter + judge_* call before this sink reads its verdict.",
+    ),
+    "e121ae82da5672b8": (
+        "scripts/opencode-rule.py", "_deny_call",
+        "structural: the verdicts come from lib.rules.plan_gate and "
+        "lib.rules.canon_guard, on the grounds given above for "
+        "hook-state-gate.py and hook-guard-canon-readonly.py — path and "
+        "shell-token syntax, never natural-language meaning.",
+    ),
     "43ad016e7533db1e": (
         "scripts/hook-guard-agent-specialist-stand-in.py", "main",
         "structural: main() calls decide(), which matches a literal "

@@ -1,11 +1,11 @@
 """The hook rules in lib/rules judge events of programs other than Claude Code.
 
-Events of the OpenCode plugin and events in the documented form of Codex are translated
-here straight into the neutral form and given to the rules. For OpenCode the answers must
-equal those of the bridge, which reaches the same rules through Claude Code's hooks. The
-bridge also refuses some calls itself, before any rule. Three such refusals are shown apart: no
-directory, no session, a path that may open as another file. The others, among them an inexact
-edit, an unclassified argument and a write into the config directory, are not covered here.
+Events of the OpenCode plugin are given to the rules in the form lib/opencode_rules.py makes of
+them, and the answers must equal those of the bridge, which asks the same rules from a program
+of their own. Events in the documented form of Codex are translated here. The bridge also
+refuses some calls itself, before any rule. Three such refusals are shown apart: no directory,
+no session, a path that may open as another file. The others, among them an inexact edit, an
+unclassified argument and a write into the config directory, are not covered here.
 
 The Codex events are written from its documentation (https://learn.chatgpt.com/docs/hooks),
 not recorded from a running program: a shell command arrives as tool `Bash`, every file edit
@@ -13,28 +13,27 @@ as tool `apply_patch` with the patch text in `tool_input.command`. No program is
 the bridge and `git`, and the only model the bridge can reach is a prepared script."""
 from __future__ import annotations
 
-import importlib.util
 import json
 import os
 import re
 import shutil
 import sys
+import tempfile
 import time
 from collections import defaultdict
 from collections.abc import Callable
-from dataclasses import dataclass, field, replace
+from dataclasses import dataclass, field
+from functools import partial
 from pathlib import Path
 
 import pytest
-from conftest import SCRIPTS_DIR, unexempt_dir
+from conftest import unexempt_dir
 from test_opencode_gate_bridge import _call, _canon_home, _env, _event, _fixture, _text_data, _verdict
 
-import long_job_detect
-import timer_arm_detect
 from agentctl import advisor
 from agentctl.norm_handoff import NORM_HANDOFF_ENV
 from agentctl.store import FileStateStore
-from lib import config_root, judge_budget
+from lib import config_root, judge_budget, opencode_rules, opencode_turn
 from lib import opencode_events as oe
 from lib.host_llm import JUDGE_CHILD_ENV_VAR
 from lib.rules import canon_guard, plan_gate, turn_end
@@ -57,9 +56,8 @@ COUNTS_AS = {
     (OPENCODE, "command"): REFUSE,
     (OPENCODE, "cwd"): REFUSE,
     (OPENCODE, "session_id"): REFUSE,
-    (OPENCODE, "repeated_stop"): ALLOW,
     (CODEX, "path"): REFUSE,
-    **{(CODEX, fact): ALLOW for fact in WHAT_THE_TURN_HELD},
+    **{(program, fact): ALLOW for program in (OPENCODE, CODEX) for fact in WHAT_THE_TURN_HELD},
 }
 """What "cannot be judged" amounts to when a program's event lacks a fact: an action that is
 not fully known does not run, a turn that is not fully known may end. The OpenCode rows are
@@ -92,12 +90,12 @@ SUPPLIES = {
         "as for the plan gate; `shell` carries the command and may name its own directory, "
         "`execute` carries its code"),
     (TURN_END, OPENCODE): Supply(
-        True, frozenset({"repeated_stop"}),
-        "the event itself carries the session, its directory and `background`, which neither the bridge "
-        "nor this translation reads. What the turn held is known from the events before it, and a "
-        "repeated stop from the plugin having held the turn, so a session has to be watched from its "
-        "prompt on. In one that was not, all of that is unknown; the rule names only the repeated "
-        "stop, which it asks about first"),
+        True, frozenset(WHAT_THE_TURN_HELD),
+        "the event itself carries the session, its directory and `background`, which the bridge does not "
+        "read. What the turn held is known from the events before it, so a session has to be watched from "
+        "its prompt on; in one that was not, all of that is unknown. The plugin does not say that it held "
+        "the turn, so the bridge takes every stop for a first one, and a second refusal of the same "
+        "message is prevented by the mark the rule leaves"),
     (PLAN_GATE, CODEX): Supply(
         True, frozenset({"path"}),
         "`apply_patch` names its files in the headers `*** Add File:`, `*** Update File:`, "
@@ -117,63 +115,18 @@ SUPPLIES = {
 
 # --- the translations --------------------------------------------------------------------------------
 
-def _opencode_path(given: str | None, directory: str | None) -> str:
-    """The file OpenCode would touch; as it came when nothing says what it counts from. A spelling
-    OpenCode may open as another file raises."""
-    try:
-        return oe.resolve_path(given, directory or "")
-    except oe.UnknownDirectory:
-        return given or ""
-
-
-def _opencode_file_change(history: list[tuple[str, dict]]) -> FileChange:
-    data = history[-1][1]
-    assert data["tool"] in {"write", "edit", *oe.EDITOR_TOOLS}, data["tool"]
-    return FileChange((_opencode_path(data["input"].get("path"), data.get("cwd")),), data.get("sessionID"))
-
-
-_COMMAND_IN = {"shell": "command", "execute": "code"}
-
-
-def _opencode_action(history: list[tuple[str, dict]]) -> CommandRun | FileChange:
-    data = history[-1][1]
-    tool, args, directory = data["tool"], data["input"], data.get("cwd") or None
-    if tool not in _COMMAND_IN:
-        return _opencode_file_change(history)
-    if tool == "shell" and args.get("workdir") is not None:
-        directory = _opencode_path(args["workdir"], directory)
-    return CommandRun(args.get(_COMMAND_IN[tool]), directory)
-
-
-def _opencode_turn_end(history: list[tuple[str, dict]]) -> TurnEnd:
-    """The turn is what the program reported since the last prompt. `history` holds only calls
-    that were let through; without a prompt in it the turn's beginning was not seen."""
-    session = history[-1][1].get("sessionID")
-    unknown = TurnEnd(**dict.fromkeys(WHAT_THE_TURN_HELD), repeated_stop=None,
-                      session_id=session, conversation=session)
-    prompts = [number for number, (name, _) in enumerate(history) if name == PROMPT]
-    if not prompts:
-        return unknown
-    turn = history[prompts[-1]:-1]
-    calls = [(data["tool"], data["input"]) for name, data in turn if name == BEFORE]
-    commands = [args[_COMMAND_IN[tool]] for tool, args in calls if tool in _COMMAND_IN]
-    waiting = [args["command"] for tool, args in calls if tool == "shell" and args.get("background") is True]
-    asked = any(tool == "question" for tool, _ in calls)
-    called_by_name = {args["id" if tool == "skill" else "agent"]
-                      for tool, args in calls if tool in ("skill", "subagent")}
-    texts = {(data["assistantMessageID"], data["ordinal"]): data["text"]
-             for name, data in turn if name == oe.TEXT_EVENT}
-    return replace(
-        unknown,
-        said_by_user=turn[0][1]["prompt"]["text"],
-        said_by_agent="\n".join(texts.values()),
-        skills_used=turn_end.SATISFYING_SKILLS & called_by_name,
-        asked_user=asked,
-        started_long_job=any(long_job_detect.detect(command) for command in commands),
-        armed_wake_up=bool(waiting),
-        sought_closure=asked or any(timer_arm_detect._SLEEP_RE.search(command) for command in waiting),
-        repeated_stop=any(name == HOLD for name, _ in turn),
-    )
+def _opencode_event(rule: str, history: list[tuple[str, dict]]) -> CommandRun | FileChange | TurnEnd:
+    """What the bridge gives its rule program for the last event, after the way there and back as text.
+    `history` holds only calls that were let through."""
+    data = dict(history[-1][1])
+    with tempfile.TemporaryDirectory() as directory:
+        record = Path(directory) / "turn.json"
+        for name, earlier in history[:-1]:
+            opencode_turn.note(record, name, earlier)
+            if name in (PROMPT, HOLD):
+                data["stop_hook_active"] = name == HOLD
+        event = opencode_rules.rule_event(rule, data, data.get("sessionID"), opencode_turn.read(record))
+    return opencode_rules.load(rule, json.loads(json.dumps(opencode_rules.dump(event))))
 
 
 _PATCH_HEADER = re.compile(r"^\*\*\* (?:Add File|Update File|Delete File|Move to): (.+)$", re.MULTILINE)
@@ -200,9 +153,7 @@ def _codex_turn_end(history: list[tuple[str, dict]]) -> TurnEnd:
 
 
 TRANSLATE = {
-    (PLAN_GATE, OPENCODE): _opencode_file_change,
-    (CANON_GUARD, OPENCODE): _opencode_action,
-    (TURN_END, OPENCODE): _opencode_turn_end,
+    **{(rule, OPENCODE): partial(_opencode_event, rule) for rule in (PLAN_GATE, CANON_GUARD, TURN_END)},
     (PLAN_GATE, CODEX): _codex_file_change,
     (CANON_GUARD, CODEX): _codex_action,
     (TURN_END, CODEX): _codex_turn_end,
@@ -210,18 +161,6 @@ TRANSLATE = {
 
 
 # --- a machine of its own for the bridge and the rules -------------------------------------------------
-
-def _hook_words() -> Host:
-    """The names of actions that today's refusals carry to OpenCode."""
-    spec = importlib.util.spec_from_file_location("turn_end_hook_words", SCRIPTS_DIR / HOOK_OF[TURN_END])
-    module = importlib.util.module_from_spec(spec)
-    sys.modules[spec.name] = module
-    try:
-        spec.loader.exec_module(module)
-    finally:
-        del sys.modules[spec.name]
-    return module._HOST
-
 
 PREPARED_MODEL = """#!{python}
 import json, pathlib, sys
@@ -466,6 +405,9 @@ CASES = [
     Case(TURN_END, OPENCODE, "decision put off by a timer",
          lambda w: _turn(w, PLAIN_ASK, *_runs(w, "sleep 2", background=True), _says(w, QUESTION)),
          ALLOW, model_says="YES"),
+    Case(TURN_END, OPENCODE, "decision put off by a sleep in the foreground",
+         lambda w: _turn(w, PLAIN_ASK, *_runs(w, "sleep 2"), _says(w, QUESTION)),
+         REFUSE, "decision posed to the user in prose instead of via", model_says="YES"),
     Case(TURN_END, OPENCODE, "long job from code",
          lambda w: _turn(w, PLAIN_ASK, _acts(w, "execute", code=LAUNCH), _says(w, "Started.")), REFUSE,
          "armed no harness-tracked auto-wake"),
@@ -482,6 +424,9 @@ CASES = [
     Case(TURN_END, OPENCODE, "long job with a waiter",
          lambda w: _turn(w, PLAIN_ASK, *_runs(w, LAUNCH), *_runs(w, "tail --pid=1 -f log", background=True),
                          _says(w, "Started.")), ALLOW),
+    Case(TURN_END, OPENCODE, "long job with a waiter in the foreground",
+         lambda w: _turn(w, PLAIN_ASK, *_runs(w, LAUNCH), *_runs(w, "tail --pid=1 -f log"),
+                         _says(w, "Started.")), REFUSE, "armed no harness-tracked auto-wake"),
     Case(TURN_END, OPENCODE, "second stop after a refusal",
          lambda w: [*_turn(w, PLAIN_ASK, *_runs(w, LAUNCH), _says(w, "Started.")), _held(w), _ends(w)], ALLOW),
     Case(TURN_END, OPENCODE, "new turn after a refused one",
@@ -489,7 +434,7 @@ CASES = [
                     *_turn(w, "start it again", *_runs(w, LAUNCH), _says(w, "Started again.", "msg_1"))],
          REFUSE, "armed no harness-tracked auto-wake"),
     Case(TURN_END, OPENCODE, "session not watched from its prompt",
-         lambda w: [_ends(w)], CANNOT_JUDGE, missing=("repeated_stop",)),
+         lambda w: [_ends(w)], CANNOT_JUDGE, missing=WHAT_THE_TURN_HELD),
 
     Case(PLAN_GATE, CODEX, "two files one of them code before approval",
          lambda w: _patches(w, f"Update File: {w.repo}/notes.txt", f"Add File: {w.repo}/module.py", session=PLANNING),
@@ -537,11 +482,11 @@ def _is_judged(case: Case, name: str) -> bool:
     return name in ({IDLE, "Stop"} if case.rule == TURN_END else {BEFORE, "PreToolUse"})
 
 
-def _rule_answers(world: World, case: Case, words: Host | None = None) -> list[Decision]:
+def _rule_answers(world: World, case: Case) -> list[Decision]:
     """The rule's answer to every event of the history it is asked about, in a hook's environment."""
     history = case.history(world)
     world.prepare_model(case.model_says)
-    host = words or (_hook_words() if case.program == OPENCODE else Host())
+    host = opencode_rules.HOST if case.program == OPENCODE else Host()
     answers = []
     for number, (name, data) in enumerate(history, 1):
         if not _is_judged(case, name):
@@ -643,8 +588,9 @@ def test_a_path_opencode_may_open_under_another_name_reaches_no_rule(world):
 
 
 def test_a_tool_without_a_translation_is_not_taken_for_another(world):
-    with pytest.raises(AssertionError, match="patch"):
-        _opencode_action([_acts(world, "patch", patchText=_patch())])
+    for rule in (PLAN_GATE, CANON_GUARD):
+        with pytest.raises(ValueError, match="patch"):
+            _opencode_event(rule, [_acts(world, "patch", patchText=_patch())])
     with pytest.raises(AssertionError, match="spawn_agent"):
         _codex_action(_codex(world, "PreToolUse", tool_name="spawn_agent", tool_input={"command": "ls"}))
     with pytest.raises(AssertionError, match="Bash"):
@@ -659,13 +605,14 @@ def test_the_model_is_asked_about_feedback_and_about_a_question(world):
                       "feedback answered by an agent of that name", "feedback met with another skill",
                       "decision asked in prose",
                       "decision asked in a later message with the first text reported again",
-                      "decision asked by the tool and in prose", "decision put off by a timer"}
+                      "decision asked by the tool and in prose", "decision put off by a timer",
+                      "decision put off by a sleep in the foreground"}
 
 
 def test_a_question_and_a_timer_are_told_apart(world):
     """Either one alone keeps the prose question unrefused, so the answers do not show both facts."""
     def facts(*happened):
-        event = _opencode_turn_end(_turn(world, PLAIN_ASK, *happened))
+        event = _opencode_event(TURN_END, _turn(world, PLAIN_ASK, *happened))
         return event.asked_user, event.sought_closure
 
     assert facts() == (False, False)
@@ -700,11 +647,10 @@ def test_every_way_to_count_a_missing_fact_is_used_by_an_event():
     assert set(COUNTS_AS) == {(case.program, fact) for case in CASES for fact in case.missing}
 
 
-def test_a_refusal_can_name_opencodes_own_question_tool(world):
-    """Today's refusals reach OpenCode with Claude Code's names; the rule takes them from the host."""
-    [case] = [case for case in OPENCODE_CASES if case.name == "decision asked in prose"]
-    [today] = _rule_answers(world, case)
-    [named] = _rule_answers(world, case, Host(question_tool="question"))
-    assert today.verdict == named.verdict == REFUSE
-    assert "via AskUserQuestion." in today.reason
-    assert "via question." in named.reason and "AskUserQuestion" not in named.reason
+def test_a_refused_turn_names_opencodes_own_tools(world):
+    refused = {case.name: _rule_answers(world, case)[-1].reason for case in OPENCODE_CASES
+               if case.rule == TURN_END and case.verdict == REFUSE}
+    assert "OpenCode `question` call" in refused["decision asked in prose"]
+    assert "shell(background:true)" in refused["long job without a wake-up"]
+    for reason in refused.values():
+        assert not re.search(r"AskUserQuestion|CronCreate|ScheduleWakeup|Monitor|run_in_background", reason)

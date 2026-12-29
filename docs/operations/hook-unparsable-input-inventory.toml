@@ -117,7 +117,7 @@ fed_by = "stdin"
 reachable_from_claude = false
 disposition = "left"
 reason = "not a tool argument; Claude Code always sends a JSON object, and the bridge serialises a dict"
-bridge_note = "opencode_events.build_payload returns a dict that the bridge dumps as JSON"
+bridge_note = "the bridge does not run this hook for OpenCode: it asks the rule directly (lib/opencode_rules.py)"
 
 [[row]]
 hook = "hook-guard-canon-readonly.py"
@@ -341,7 +341,7 @@ fed_by = "stdin"
 reachable_from_claude = false
 disposition = "left"
 reason = "not a tool argument; Claude Code always sends a JSON object"
-bridge_note = "opencode_events.build_payload returns a dict that the bridge dumps as JSON"
+bridge_note = "the bridge does not run this hook for OpenCode: it asks the rule directly (lib/opencode_rules.py)"
 
 [[row]]
 hook = "hook-state-gate.py"

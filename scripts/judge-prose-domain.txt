@@ -17,9 +17,9 @@
 scripts/lib/judge_latency.py
 scripts/lib/judge_budget.py
 
-# Judge-calling hooks: each holds its own budget, ceiling and floor constants
-# and explains them in comments.
-scripts/hook-turn-end-gate.py
+# Judge-calling hooks, and the module that runs the end-of-turn judges for a hook:
+# each holds its own budget, ceiling and floor constants and explains them in comments.
+scripts/lib/turn_end_run.py
 scripts/hook-deferring-disposition-gate.py
 scripts/hook-escalation-diagnosis-gate.py
 scripts/hook-resolution-reminder.py

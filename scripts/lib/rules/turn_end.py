@@ -18,7 +18,7 @@ from typing import Any
 
 from agentctl import advisor
 from lib import judge_ledger
-from lib.rules.event import REFUSE, Decision, Host, TurnEnd, allow, cannot_judge, refuse
+from lib.rules.event import REFUSE, SATISFYING_SKILLS, Decision, Host, TurnEnd, allow, cannot_judge, refuse
 from outage_escalation_detect import detect as _detect_outage
 from si_feedback_detect import find_signals, strip_injected_context
 from silent_closure_detect import detect as _detect_silent_closure
@@ -41,9 +41,6 @@ _BINARY_ASK_KILLSWITCH_ENV = "CLAUDE_BINARY_ASK_SEMANTIC"
 _SI_FEEDBACK_KILLSWITCH_ENV = "CLAUDE_SI_FEEDBACK_SEMANTIC"
 _OUTAGE_ESCALATION_KILLSWITCH_ENV = "CLAUDE_OUTAGE_ESCALATION_SEMANTIC"
 _SILENT_CLOSURE_KILLSWITCH_ENV = "CLAUDE_SILENT_CLOSURE_SEMANTIC"
-
-# Skills whose invocation this turn satisfies the self-improvement discipline.
-SATISFYING_SKILLS = frozenset({"self-improvement", "overcome-difficulty"})
 
 
 @dataclass(frozen=True)
@@ -316,14 +313,15 @@ def long_job_autowake_blockers(facts: Facts, host: Host) -> list[str]:
     """
     if not (facts.turn.started_long_job and not facts.turn.armed_wake_up):
         return []
+    peek = f" — or a `{host.scheduled_job}` peek" if host.scheduled_job else ""
+    caveat = f", and {host.wake_up_caveat}" if host.scheduled_job else ""
     return [
         "This turn launched a detached long-running external job but armed no "
         "harness-tracked auto-wake, so the main thread will idle silently until the "
         f"user pings. Arm a harness-tracked `{host.background_waiter}` waiter "
         "that BLOCKS on the job (waits on its PID / polls to a terminal marker) so "
-        f"the harness auto-wakes you when it exits — or a `{host.scheduled_job}` peek. A "
-        "detached poller alone does NOT auto-wake (it only logs transitions), and "
-        f"{host.wake_up_caveat}."
+        f"the harness auto-wakes you when it exits{peek}. A "
+        f"detached poller alone does NOT auto-wake (it only logs transitions){caveat}."
     ]
 
 

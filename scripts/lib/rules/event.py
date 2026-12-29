@@ -17,6 +17,9 @@ REFUSE = "refuse"
 
 _BY_WEIGHT = (ALLOW, REMIND, CANNOT_JUDGE, REFUSE)
 
+# Skills whose use in a turn satisfies the self-improvement discipline.
+SATISFYING_SKILLS = frozenset({"self-improvement", "overcome-difficulty"})
+
 
 @dataclass(frozen=True)
 class CommandRun:
@@ -61,11 +64,14 @@ class TurnEnd:
 
 @dataclass(frozen=True)
 class Host:
-    """The names of a host's actions and rules that a refusal text mentions."""
+    """The names of a host's actions and rules that a refusal text mentions.
+
+    `scheduled_job` is None on a host that has no scheduler: a text then advises none,
+    and leaves out the caveat about scheduled wake-ups with it."""
 
     question_tool: str = "ask-the-user action"
     background_waiter: str = "background command"
-    scheduled_job: str = "scheduled job"
+    scheduled_job: str | None = "scheduled job"
     wake_up_caveat: str = "a scheduled wake-up does not count"
     escalation_rule: str = "The escalation rule"
 
