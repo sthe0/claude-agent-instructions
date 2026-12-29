@@ -5,9 +5,20 @@ families for the r49h acceptance run.
 never hides its unranked history: one epoch per task key, the first store's end
 boundary kept as its own, every event still counted, and a session bound to a
 task that is not in the record is named, not silently attributed.
-`metering` — the meter deadline covers sessions and explicit tasks alike, every
-metered wait stays under it, the counters move between two runs (a flat counter
-is refused), and the phase weights follow the runs' own measured split.
+`metering` — the meter over a stream the product's own writers append to after
+initialization: one pass makes every complete record visible exactly once for a
+session bound to no task and an explicit task alike, its clock running from the
+append to the committed reading within the meter deadline (a late reading, a
+reading with no progress of the collector and a flat counter are refused), and
+the meter's own report shows the same work. The same family holds the order's
+two clocks of the automatic delivery on private records, each read through the
+product's own reader of the marks: a session's ending is shown within the
+deadline of its becoming eligible to end, the queue before its first trigger
+included, and each recorded task termination (a resolution or an explicit
+abandonment, never an inactivity) within the deadline of its act, whatever its
+session does afterwards; no task ending raises the number of session endings.
+The product's own latency rule counts a session's ending from its first trigger
+and holds no clock for a task termination, so the limit is applied here.
 `difficulty-scope` — the recomputed scope a difficulty review requires is the
 root's own end minute (root ends minute 1, child spans 2→9: require 1), never
 the child's opening. `fixture-identity` — the acceptance corpus is pinned by its
@@ -25,12 +36,8 @@ run nor as a timed command pair. The order asks more of this family than it
 reads here: simultaneous waiters sharing one run, a wait recorded per caller,
 an obsolete queued revision and an adjusted worker count are not checked.
 
-Three of these families do not reach the product's own record, and a pass in them is not a
-statement about the product: `metering` reads runs described by numbers written in this module,
-`difficulty-scope` computes the scope with a function written in this module, and
-`authorization-chain` checks its chain with a rule written in this module. Each proves that a
-fixture and a rule written here agree with each other. Rebuilding them on the product's own path
-is still owed; until then their result is evidence of the harness alone.
+Each family's verdict goes through the product's own readers (`Family.entries`); what a family
+derives here is only the expected result, from the fixture's own sources.
 
 Every fixture is private (under the run's disposable root) and source-independent:
 the expected results are derived here, not read from the code under test. No
@@ -45,10 +52,12 @@ import copy
 import hashlib
 import json
 import os
+import re
 import subprocess
+import time
 import uuid
 from dataclasses import dataclass, field
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
 import tomllib
@@ -73,11 +82,15 @@ def _task(conn, origin: str, task_id: str, epoch: str, opened_at: str = MOMENT,
                      ("origin", "task_id", "epoch"), "ignore")
 
 
-def _event(conn, session: str, fields: dict, moment: str = MOMENT, provenance: str = "live") -> None:
+def _event(conn, session: str, fields: dict, moment: str = MOMENT, provenance: str = "live",
+           kind: str = "command") -> str:
+    """One event of a session's stream in a private record; returns its id, which is the epoch of
+    the task it opens."""
+    event_id = str(uuid.uuid4())
     conn.execute("INSERT INTO events (event_id, session_id, kind, source_key, provenance, time, fields) "
                  "VALUES (?, ?, ?, ?, ?, ?, ?)",
-                 (str(uuid.uuid4()), session, "command", "fixture:step", provenance, moment,
-                  json.dumps(fields)))
+                 (event_id, session, kind, "fixture:step", provenance, moment, json.dumps(fields)))
+    return event_id
 
 
 def _bind_session(conn, session: str, key: "tuple[str, str, str]") -> None:
@@ -218,104 +231,1034 @@ def epoch_conservation_negative(spec, fault: str) -> dict:
 
 # --- family: metering ------------------------------------------------------------------------
 
-PHASE_WEIGHTS = {"order": 0.2, "planning": 0.3, "execution": 0.5}
+# The job rows of the stream: (the engine session, its explicit task or None when the session is
+# bound to no task, what the command did, the node it reached, its outcome).
+METER_COMMANDS = (
+    ("engine-task", "task-one", "status", "EXECUTING", "ok"),
+    ("engine-task", "task-one", "replan", "DIAGNOSING", "failed"),
+    ("engine-task", "task-one", "approve", "APPROVED", "ok"),
+    ("engine-plain", None, "status", "EXECUTING", "ok"),
+    ("engine-plain", None, "verify-final", "EXECUTING", "ok"),
+)
+METER_PROFILE_ENV = ("CLAUDE_AGENT_HOME", "CLAUDE_CONFIG_DIR", "HOME")
+METER_LEDGER_ENV = ("AGENTCTL_JUDGE_LEDGER", "AGENTCTL_GATE_LOG", "AGENTCTL_DECISION_LOG")
+METER_TOKENS = (("input", "input_tokens"), ("output", "output_tokens"),
+                ("cache_read", "cache_read_input_tokens"), ("cache_write", "cache_creation_input_tokens"))
+METER_CLASSES = ("an explicit task's", "a session bound to no task's")
+METER_COUNTS = (100, 7, 2000, 300)  # a message's input, output, cache-read and cache-write tokens
+METER_PRECISION = 1e-6  # seconds; the writers round what they record, so sums agree to this bound
+METER_COPY = "activity-20000101.jsonl"  # a second ledger holding the first one's records again
+METER_FIELDS = ("duration_s", "cpu_s", "wait_s")
 
 
-def _meter_runs(deadline_s: int) -> list:
-    """Two metered runs over sessions and explicit tasks: every wait under the deadline,
-    the counters moving between the runs, each run's phases split by the weights."""
-    counts = {"order": 2, "planning": 3, "execution": 5}
-    return [
-        {"waits": {"session:alpha": 90.0, "task:explicit-1": 120.0},
-         "counters": {"events": 10, "spawns": 2}, "phases": dict(counts)},
-        {"waits": {"session:alpha": 150.0, "task:explicit-1": 200.0, "session:beta": deadline_s},
-         "counters": {"events": 20, "spawns": 5}, "phases": {k: 2 * v for k, v in counts.items()}},
-    ]
+@contextlib.contextmanager
+def _meter_profile(root: Path):
+    """A profile of the fixture's own for the meter, so that the store it keeps, the journals it
+    reads and the transcripts it discovers are under `root` and the working profile is neither
+    read nor written. The opt-in switch of the meter is never created: while the fixture runs,
+    its writer takes this profile for an opted-in one, as the meter's own tests do, and the
+    suite records of the delivery tree stay out of its stream."""
+    from lib.telemetry.meter import activity, sources
+
+    home = root / "home"
+    (home / "working" / "projects" / "project").mkdir(parents=True)
+    held = {name: os.environ.get(name) for name in (*METER_PROFILE_ENV, *METER_LEDGER_ENV)}
+    switched = (activity.enabled, sources.suite_root)
+    try:
+        for name in METER_PROFILE_ENV[:2]:
+            os.environ[name] = str(home / "working")
+        os.environ["HOME"] = str(home)
+        for name in METER_LEDGER_ENV:
+            os.environ.pop(name, None)
+        activity.enabled = lambda: True
+        sources.suite_root = lambda: None
+        yield home / "working"
+    finally:
+        activity.enabled, sources.suite_root = switched
+        for name, value in held.items():
+            if value is None:
+                os.environ.pop(name, None)
+            else:
+                os.environ[name] = value
 
 
-def _meter_rejections(runs: list, deadline_s: int, scope: str) -> list:
+def _meter_jobs(profile: Path, commands=METER_COMMANDS, wait_s=None) -> None:
+    """Job rows through the meter's own writers into the activity ledger of the profile."""
+    from types import SimpleNamespace
+
+    from lib import suite_gate
+    from lib.telemetry.meter import activity
+
+    for engine, task, name, node, outcome in commands:
+        activity.command(activity.start(), SimpleNamespace(command=name, session=engine), "meter-window",
+                         SimpleNamespace(task_id=task, session_id=engine),
+                         SimpleNamespace(ok=outcome == "ok", node=node, action="run"))
+    if wait_s is not None:
+        activity.suite(suite_gate.SuiteRun(0, (), "a" * 40, timeout_started_at="2026-12-01T00:00:00Z",
+                                          reuse_active=True, cpu_s=11, duration_s=4, ran_tests=("x",),
+                                          reused={"y": "abc"}, reused_test_s=33.5, slots_held=3,
+                                          slot_wait_s=wait_s))
+
+
+def _meter_messages(transcript: Path, first: int, count: int) -> None:
+    """Usage records as the harness writes them to a transcript: `count` messages numbered from `first`."""
+    names = ("input_tokens", "output_tokens", "cache_read_input_tokens", "cache_creation_input_tokens")
+    with transcript.open("ab") as out:
+        for number in range(first, first + count):
+            usage = dict(zip(names, METER_COUNTS))
+            usage["input_tokens"] += number
+            out.write((json.dumps({"type": "assistant", "timestamp": datetime.now(timezone.utc).isoformat(),
+                                    "sessionId": "alpha", "message": {
+                                        "id": f"msg_{number}", "model": "glm-5", "content": "private text",
+                                        "usage": usage}}) + "\n").encode())
+
+
+def _meter_sources(files: dict) -> dict:
+    """What the stream's sources hold, totalled here without the meter: a job record once by its
+    id and a message once by its id, each with the class it belongs to; the jobs by class, kind,
+    name and outcome (count, elapsed seconds, CPU seconds, seconds of wait) and the messages by
+    the four token counters."""
+    jobs, messages = {}, {}
+    for path, kind in files.items():
+        for raw in path.read_bytes().splitlines(keepends=True):
+            # The meter's writer puts a blank line before each record, so that a torn append
+            # never joins two of them; a line without its end is not input yet.
+            if not raw.endswith(b"\n") or not raw.strip():
+                continue
+            row = json.loads(raw)
+            if kind == "activity":
+                jobs[row["id"]] = row
+            elif isinstance(row.get("message"), dict) and isinstance(row["message"].get("usage"), dict):
+                usage = row["message"]["usage"]
+                messages[row["message"]["id"]] = [usage.get(column) or 0 for _, column in METER_TOKENS]
+    totals = {}
+    for row in jobs.values():
+        key = (not row.get("task"), row["kind"], row["name"], row["outcome"])
+        cells = totals.setdefault(key, [0, 0.0, 0.0, 0.0])
+        cells[0] += 1
+        for index, column in enumerate(METER_FIELDS, start=1):
+            cells[index] += row.get(column) or 0.0
+    return {"jobs": totals, "job_ids": set(jobs), "messages": messages}
+
+
+def _meter_store() -> dict:
+    """What the meter's store holds: each source's position, the jobs by class, kind, name and
+    outcome as the sources are totalled, and one row a message by the four counters."""
+    from lib.telemetry.meter import db
+
+    with db.connect() as conn:
+        positions = {(row["kind"], row["source"]): (row["size"], row["pos"], row["pending"])
+                     for row in conn.execute("SELECT kind,source,size,pos,pending FROM inputs")}
+        jobs = {(bool(row[0]), *row[1:4]): list(row[4:]) for row in conn.execute(
+            "SELECT task IS NULL,kind,name,outcome,count(*),coalesce(sum(duration_s),0),coalesce(sum(cpu_s),0),"
+            "coalesce(sum(wait_s),0) FROM jobs GROUP BY 1,kind,name,outcome")}
+        messages = {row[0]: list(row[1:]) for row in conn.execute(
+            "SELECT mid,input,output,cache_read,cache_write FROM usage")}
+        ids = {row[0] for row in conn.execute("SELECT id FROM jobs")}
+    return {"positions": positions, "jobs": jobs, "messages": messages, "job_ids": ids}
+
+
+def _meter_end(path: Path) -> int:
+    """Where the last complete line of a source ends."""
+    return path.read_bytes().rfind(b"\n") + 1
+
+
+def _meter_files(transcript: Path) -> dict:
+    """The stream's sources: every ledger the meter's own writers append to, a copy of one
+    included, and the transcript."""
+    from lib.telemetry.meter import db
+
+    return {path: "activity" for path in db.root().glob("activity-*.jsonl")} | {transcript: "transcript"}
+
+
+def _meter_judged(passed: dict | None, files: dict, deadline_s: int, available: float, seen: float) -> list:
+    """The order's rules on what the meter's store holds after a pass, with the stream totalled
+    from its own sources: every source read to the end of its last complete line, every job
+    counted once with its outcome, elapsed time, CPU and wait, every message once with its four
+    counters, a session bound to no task served like an explicit task, and all of it visible in
+    a committed reading no later than the meter deadline after the stream began to arrive.
+    `available` and `seen` are readings of an independent clock, the first taken before the
+    stream's first record was appended and the second after the reading."""
+    return _meter_rejections(_meter_reading(passed, files, available, seen), _meter_sources(files), deadline_s)
+
+
+def _meter_reading(passed: dict | None, files: dict, available: float, seen: float) -> dict:
+    """A committed reading of the meter's store after a pass (`None` when no pass ran), beside
+    where each source's last complete line ends and how long the independent clock says lay
+    between the stream's first append and the reading."""
+    from lib.telemetry.meter import sources
+
+    return {**_meter_store(),
+            "ends": {(kind, sources.Source(path, kind).key): _meter_end(path) for path, kind in files.items()},
+            "limit": passed.get("limit") if passed else None,
+            "waiting": passed["queue"]["sources"] if passed else 0,
+            "waited": seen - available}
+
+
+def _meter_rejections(reading: dict, held: dict, deadline_s: int) -> list:
+    """One line for each way the reading departs from the sources, and one for the clock once the
+    deadline has passed, whether or not the stream is visible by then. A pass that stopped at
+    its limit with sources waiting is judged no further: what it read says nothing about them."""
+    if reading["limit"] is not None and reading["waiting"]:
+        return [f"the pass stopped at its {reading['limit']} limit with {reading['waiting']} source(s) "
+                "waiting: what it read is no evidence about them"]
     rejections = []
-    parts = scope.split("-and-")
-    if "sessions" not in parts or "explicit-tasks" not in parts:
-        rejections.append(f"the deadline scope does not cover sessions and explicit tasks: {scope!r}")
-    for index, run in enumerate(runs):
-        if not any(waiter.startswith("session:") for waiter in run["waits"]) \
-                or not any(waiter.startswith("task:") for waiter in run["waits"]):
-            rejections.append(f"run {index} meters no session or no explicit task: {sorted(run['waits'])}")
-        over = [waiter for waiter, wait in run["waits"].items() if wait > deadline_s]
-        if over:
-            rejections.append(f"run {index} waits past the meter deadline: {over}")
-        total = sum(run["phases"].values())
-        for phase, weight in PHASE_WEIGHTS.items():
-            if abs(run["phases"].get(phase, 0) / total - weight) > 1e-9:
-                rejections.append(f"run {index} phase {phase} is not its weight's share")
-    for earlier, later in zip(runs, runs[1:]):
-        flat = [name for name in earlier["counters"]
-                if later["counters"].get(name, 0) <= earlier["counters"][name]]
-        if flat:
-            rejections.append(f"a counter did not move between two runs: {flat}")
+    visible = True
+    for (kind, key), end in sorted(reading["ends"].items()):
+        position = reading["positions"].get((kind, key))
+        if position is None:
+            visible = False
+            rejections.append(f"a source of the stream is in no position record: {kind} {key[:8]}")
+        elif position[1] != end:
+            visible = False
+            rejections.append(f"the position of source {kind} {key[:8]} is {position[1]} where its last "
+                              f"complete line ends at {end}")
+    for key in sorted(set(reading["jobs"]) | set(held["jobs"]), key=repr):
+        given, rows = reading["jobs"].get(key), held["jobs"].get(key)
+        if (given is None or rows is None or given[0] != rows[0]
+                or any(abs(got - want) > METER_PRECISION for got, want in zip(given[1:], rows[1:]))):
+            rejections.append(f"the jobs {key[1]} {key[2]} {key[3]!r} of {METER_CLASSES[key[0]]} work are "
+                              f"counted {given} where its complete records hold {rows}")
+    for mid in sorted(set(reading["messages"]) | set(held["messages"])):
+        if reading["messages"].get(mid) != held["messages"].get(mid):
+            rejections.append(f"message {mid} is counted {reading['messages'].get(mid)} where its "
+                              f"line holds {held['messages'].get(mid)}")
+    if reading["waited"] > deadline_s:
+        state = "is not visible" if not visible else "became visible"
+        rejections.append(f"the stream {state} {reading['waited']} s after it began to arrive where the meter "
+                          f"deadline is {deadline_s} s")
     return rejections
 
 
+def _meter_delta_refusals(passed: dict, store: dict, after: dict) -> list:
+    """The counters a pass reports against what it was given: a record or a message the store
+    did not hold is counted once, and one it already held adds nothing."""
+    given = (passed["counts"].get("jobs", 0), passed["counts"].get("winners", 0))
+    owed = (len(after["job_ids"] - store["job_ids"]), len(set(after["messages"]) - set(store["messages"])))
+    return [] if given == owed else [f"the pass counts {given[0]} jobs and {given[1]} messages where it "
+                                     f"was given {owed[0]} records and {owed[1]} messages it did not hold"]
+
+
+def _meter_scope_refusals(scope: str) -> list:
+    """The meter deadline's scope as given: one pass serves a session bound to no task and an
+    explicit task alike, so a scope must name both."""
+    named = set(scope.split("-and-"))
+    if named == {"sessions", "explicit-tasks"}:
+        return []
+    return [f"the meter deadline's scope {scope!r} does not name sessions and explicit tasks alike"]
+
+
+def _meter_report_refusals(shown: dict, held: dict) -> list:
+    """The meter's own report against the sources: its totals carry the four token counters and
+    the messages once each, and each group of jobs its runs, elapsed seconds, CPU seconds and
+    seconds of wait, at the report's precision of five decimals."""
+    lines = []
+    totals = shown["totals"]
+    counted = [sum(row[index] for row in held["messages"].values()) for index in range(len(METER_TOKENS))]
+    if [totals.get(name) for name, _ in METER_TOKENS] != counted or totals.get("messages") != len(held["messages"]):
+        lines.append(f"the report's totals {totals} are not the {counted} tokens and {len(held['messages'])} "
+                     "messages the sources hold")
+    expected = {}
+    for (_, kind, name, outcome), cells in held["jobs"].items():
+        group = expected.setdefault((kind, name, outcome), [0, 0.0, 0.0, 0.0])
+        for index, value in enumerate(cells):
+            group[index] += value
+    for key in sorted(expected):
+        if key not in {(row["kind"], row["name"], row["outcome"]) for row in shown["resources"]}:
+            lines.append(f"the report leaves out the jobs {key}")
+    for row in shown["resources"]:
+        key = (row["kind"], row["name"], row["outcome"])
+        if key not in expected:
+            lines.append(f"the report shows jobs the sources do not hold: {key}")
+    for row in shown["resources"]:
+        key = (row["kind"], row["name"], row["outcome"])
+        if key in expected and (row.get("runs") != expected[key][0] or any(
+                row.get(field, 0.0) != round(want, 5)
+                for field, want in zip(METER_FIELDS, expected[key][1:]))):
+            lines.append(f"the report shows {key} as {row} where the sources hold {expected[key]}")
+    return lines
+
+
 def metering_positive(spec) -> dict:
-    """The meter contract: the deadline covers sessions and explicit tasks, every wait under
-    it, the counters move, the phases follow the weights."""
-    runs = _meter_runs(spec.meter_deadline_s)
-    modes = {"deadline_s": spec.meter_deadline_s, "scope": spec.deadline_scope,
-             "waits": [sorted(run["waits"]) for run in runs]}
-    rejections = _meter_rejections(runs, spec.meter_deadline_s, spec.deadline_scope)
-    return {"ok": not rejections, "diagnostic": rejections[0] if rejections else None, **modes}
+    """The meter over a stream the product's own writers append to after initialization. One
+    pass makes each complete record visible: its source is read to the end of its last complete
+    line and the counters move by exactly what the pass was given, for a session bound to no task
+    and for an explicit task alike, within the meter deadline. A pass over nothing new, over
+    records the sources already hold and over a line completed after a torn one moves nothing or
+    moves once. The clock of a record runs from its append to the committed reading that shows
+    it, not from the pass alone: a reading exactly at the deadline is in time, one later is
+    refused, and a reading that shows no progress of the collector refuses the stream. A pass
+    stopped at its limit is refused as incomplete evidence, the same reading distorted one
+    element at a time is refused, and the meter's own report shows the same work."""
+    from lib.telemetry.meter import collect, db, report
+
+    root = Path(spec.root) / "metering"
+    root.mkdir()
+    deadline = spec.meter_deadline_s
+    if not isinstance(spec.deadline_scope, str) or not spec.deadline_scope:
+        # the scope is an input of the family, and a run without it has nothing to judge
+        raise ContractError("missing input: --deadline-scope names the waiters the meter deadline covers")
+    violations = _meter_scope_refusals(spec.deadline_scope)
+    modes = {"deadline_s": deadline, "scope": spec.deadline_scope, "passes": [], "waits": []}
+    tail = []  # what the cut record still lacks
+
+    def ledgers() -> list:
+        return [path for path in sorted(db.root().glob("activity-*.jsonl")) if path.name != METER_COPY]
+
+    def torn(profile: Path) -> None:
+        """A record cut before its end, as an append torn by a crash would leave it."""
+        _meter_jobs(profile, commands=(("engine-task", "task-one", "next-stage", "EXECUTING", "ok"),))
+        data = ledgers()[0].read_bytes()
+        cut = data.rfind(b"\n") + 41
+        tail[:] = [data[cut:]]
+        ledgers()[0].write_bytes(data[:cut])
+
+    def completed() -> None:
+        with ledgers()[0].open("ab") as out:
+            out.write(tail[0])
+
+    def copied() -> None:
+        (db.root() / METER_COPY).write_bytes(ledgers()[0].read_bytes())
+
+    with _meter_profile(root) as profile:
+        transcript = profile / "projects" / "project" / "alpha.jsonl"
+
+        def files() -> dict:
+            return _meter_files(transcript)
+
+        def step(note: str, owed: int, *append, budget=None) -> None:
+            """Append to the stream, pass the meter once and refuse anything but `owed`
+            rejections of the store. A pass that stopped at its limit is owed one; a complete
+            pass is held to the counters it reports as well."""
+            store = _meter_store()
+            available = time.monotonic()
+            for add in append:
+                add()
+            run = collect.collect(budget=budget) if budget else collect.collect()
+            refused = _meter_judged(run, files(), deadline, available, time.monotonic())
+            modes["passes"].append(note)
+            if owed:
+                if len(refused) != 1 or not refused[0].startswith("the pass stopped at its bytes limit"):
+                    violations.append(f"{note}: refused as {refused} where one incomplete pass is owed")
+                return
+            modes["waits"].append({"after": note, "waited_s": round(time.monotonic() - available, 6)})
+            violations.extend(f"{note}: {line}" for line in refused)
+            violations.extend(f"{note}: {line}" for line in _meter_delta_refusals(run, store, _meter_store()))
+
+        if db.file().exists():
+            raise ContractError("the fixture's own profile already holds a meter store")
+        collect.collect(initialize=True)
+        step("the first stream", 0, lambda: _meter_jobs(profile, wait_s=44.0),
+             lambda: _meter_messages(transcript, 0, 6))
+        step("nothing appended", 0)
+        step("records the sources already hold", 0, copied, lambda: _meter_messages(transcript, 0, 1))
+        step("a record cut before its end", 0, lambda: torn(profile))
+        step("the cut record completed", 0, completed)
+        step("a pass under a budget", 1, lambda: _meter_jobs(profile, commands=METER_COMMANDS * 8),
+             budget=collect.Budget(max_bytes=2048))
+        step("the records that pass left waiting", 0)
+
+        stream, held = files(), _meter_sources(files())
+        sound = _meter_reading(None, stream, 1000.0, 1000.0)
+        passed = next(key for key in sound["jobs"] if key[1:] == ("command", "status", "ok"))
+        suite = next(key for key in sound["jobs"] if key[1] == "suite")
+        source = next(key for key in sound["ends"] if key[0] == "transcript")
+        message = sorted(sound["messages"])[0]
+
+        def short(reading):
+            size, position, _ = reading["positions"][source]
+            reading["positions"][source] = (size, position - 1, None)
+
+        def relabelled(reading):
+            reading["jobs"][passed][0] -= 1
+            reading["jobs"][(False, "command", "replan", "failed")][0] += 1
+
+        def miscounted(reading):
+            reading["messages"][message][0] += 1
+
+        def invented(reading):
+            reading["messages"]["msg_none"] = [1, 1, 1, 1]
+
+        def left_waiting(reading):
+            reading.update(limit="bytes", waiting=1)
+
+        def moved(group: str, index: int, by: float):
+            """A reading with one figure of a job group off by `by`."""
+
+            def change(reading):
+                reading["jobs"][group][index] += by
+            return change
+
+        def late(reading):
+            reading["waited"] = deadline + 1
+
+        for note, owed, change in (
+                ("a source read short of its end", 1, short),
+                ("a job counted twice", 1, moved(passed, 0, 1)),
+                ("a job moved to another outcome", 2, relabelled),
+                ("elapsed time changed", 1, moved(passed, 1, 0.5)),
+                ("CPU time changed", 1, moved(passed, 2, 0.5)),
+                ("a wait shortened", 1, moved(suite, 3, -1)),
+                ("a message's counter changed", 1, miscounted),
+                ("a message the sources do not hold", 1, invented),
+                ("a pass left sources waiting", 1, left_waiting),
+                ("a stream visible after the deadline", 1, late)):
+            reading = copy.deepcopy(sound)
+            change(reading)
+            refused = _meter_rejections(reading, held, deadline)
+            if len(refused) != owed:
+                violations.append(f"a reading with {note} is refused as {refused}")
+        # The clock runs from the stream's arrival to the committed reading, not from the pass:
+        # the pass may be short and still late.
+        def timed(available: float, seen: float) -> list:
+            return _meter_rejections({**sound, "waited": seen - available}, held, deadline)
+
+        for seen, owed in ((1000.0 + deadline, 0), (1000.0 + deadline + 1e-6, 1), (1000.0 + deadline + 1, 1)):
+            refused = timed(1000.0, seen)
+            if len(refused) != owed or any("meter deadline" not in line for line in refused):
+                violations.append(f"a stream visible {seen - 1000.0} s after it began to arrive is refused as {refused}")
+        run = collect.collect()  # short: nothing is new
+        late_by = _meter_judged(run, files(), deadline, 1000.0, 1000.0 + deadline + 1)
+        if run["wall_s"] >= 1 or len(late_by) != 1 or "meter deadline" not in late_by[0]:
+            violations.append(f"a short pass reading the stream {deadline + 1} s after it began to arrive is refused as {late_by}")
+        _meter_jobs(profile, commands=(("engine-plain", None, "status", "EXECUTING", "ok"),))
+        for seen in (1000.5, 1000.0 + deadline + 1):
+            unseen = _meter_judged(None, files(), deadline, 1000.0, seen)
+            if (not any(line.startswith("the position of source") for line in unseen)
+                    or any("not visible" not in line for line in unseen if "meter deadline" in line)):
+                violations.append(f"a reading taken before any pass, {seen - 1000.0} s after the stream began to "
+                                   f"arrive, is refused as {unseen}")
+        # The stream's own clock: a wait longer than a deadline of one second, then a short pass.
+        available = time.monotonic()
+        _meter_jobs(profile, commands=(("engine-plain", None, "status", "EXECUTING", "ok"),))
+        time.sleep(1.5)
+        run = collect.collect()
+        seen = time.monotonic()
+        late_by = _meter_judged(run, files(), 1, available, seen)
+        if run["wall_s"] >= 1 or len(late_by) != 1 or "meter deadline is 1 s" not in late_by[0]:
+            violations.append(f"a short pass after a wait of over a second is refused under a deadline of 1 s as {late_by}")
+        in_time = _meter_judged(run, files(), deadline, available, seen)
+        if in_time:
+            violations.append(f"a wait of {seen - available:.3f} s is refused under the meter deadline of "
+                               f"{deadline} s: {in_time}")
+        if len(_meter_scope_refusals("sessions")) != 1:
+            violations.append("a scope that names sessions only is not refused")
+        held = _meter_sources(files())
+        violations.extend(f"the meter's report: {line}" for line in _meter_report_refusals(report.report(1, 100), held))
+        for made, what in ((db.root() / "enabled", "an opt-in switch"), (db.root().parent / "telemetry.sqlite", "an archive")):
+            if made.exists():
+                raise ContractError(f"the fixture left {what} behind in its own profile")
+    owed, readings = _clock_cases(Path(spec.root) / "clocks", deadline)
+    violations.extend(f"the two clocks, case {line}" for line in owed)
+    return {"ok": not violations, "diagnostic": violations[0] if violations else None, **modes,
+            "clocks": {"deadline_s": deadline, "cases": readings}}
 
 
 def metering_negative(spec, fault: str) -> dict:
-    """`counters-flat`: the same meter over a second run whose counters did not move —
-    the flat counter must be refused."""
+    """`counters-flat`: the same stream through the meter with the link that counts a consumed
+    line taken out for the pass that should make the stream visible. The positions move to the
+    ends of the sources and no counter does; that reading must be refused.
+    `termination-waits-for-the-ending`: a sound record with the one change of a delivery that
+    waits for a session's ending to show a task's termination. The session's own clock stays in
+    time and the task's must refuse the record."""
+    if fault == "termination-waits-for-the-ending":
+        return _clock_waited_fault(Path(spec.root) / "metering-clocks-fault", spec.meter_deadline_s)
     if fault != "counters-flat":
         raise ContractError(f"the metering family knows no fault {fault!r}")
+    from lib.telemetry.meter import collect, db, ingest
 
-    runs = _meter_runs(spec.meter_deadline_s)
-    runs[1]["counters"] = dict(runs[0]["counters"])
-    rejected = [f"counters-flat: {reason}" for reason in
-                _meter_rejections(runs, spec.meter_deadline_s, spec.deadline_scope)]
-    return {"rejected": rejected, "fault": fault}
+    root = Path(spec.root) / "metering-fault"
+    root.mkdir()
+    with _meter_profile(root) as profile:
+        transcript = profile / "projects" / "project" / "alpha.jsonl"
+        collect.collect(initialize=True)
+        available = time.monotonic()
+        _meter_jobs(profile, wait_s=44.0)
+        _meter_messages(transcript, 0, 6)
+        counting = ingest.consume
+        ingest.consume = lambda *args, **kwargs: None
+        try:
+            run = collect.collect()
+        finally:
+            ingest.consume = counting
+        refused = _meter_judged(run, _meter_files(transcript), spec.meter_deadline_s, available, time.monotonic())
+        if not run["bytes"] or any(line.startswith("the position of source") or "in no position record" in line
+                                   or "not visible" in line for line in refused):
+            raise ContractError(f"the control took the reading out, not only the counting: {refused}")
+        escaped = None if refused else "a pass whose counters stayed flat while its positions moved"
+    return {"rejected": [f"counters-flat: {line}" for line in refused], "fault": fault, "escaped": escaped}
+
+
+# --- the two clocks of the automatic delivery ---------------------------------------------
+
+CLOCK_DAY = datetime(2026, 12, 1, tzinfo=timezone.utc)
+CLOCK_ACTS = {"resolved": "resolution", "abandoned": "abandonment"}
+CLOCK_STREAM = (
+    ("root", "task", {"action": "open", "task_id": "one"}, 10),
+    ("root", "command", {"command": "next-stage", "task_epoch": "@"}, 20),
+    ("side", "task", {"action": "open", "task_id": "two"}, 15),
+    ("side", "task", {"action": "abandon", "epoch": "@"}, 50),
+    ("root", "command", {"command": "resolve", "task_epoch": "@", "node_after": "RESOLVED"}, 60),
+    ("root", "command", {"command": "status", "node_after": "EXECUTING"}, 200))
+CLOCK_END = ("trigger.start", {"kind": "session_end", "session": "root"}, 400.0)
+
+
+def _clock_moment(second: float) -> str:
+    return (CLOCK_DAY + timedelta(seconds=second)).isoformat(timespec="microseconds")
+
+
+def _clock_record(path: Path, acts: list, rows: list = (), filed: tuple = ()) -> None:
+    """A private record of what a delivery left of `acts`. Each act (the session, the kind of
+    event, its fields, the second from the record's first day) is one event of the session's
+    stream, where `@` stands for the epoch of the task the same session opened. Each row of `rows`
+    (the kind of the delivery's own row, its fields, the second) is a `trigger.start` or
+    `sync.commit` the delivery wrote. Each entry of `filed` (the session whose task it is, the
+    status, the second) is a task row filed as ended with no act in the stream. The other task
+    rows are the product's own writer's, read from the stream, and a session is bound to the task
+    it opened."""
+    from lib.telemetry import store, sync
+
+    path.parent.mkdir(parents=True, exist_ok=True)
+    conn = store.open_scratch(path)
+    try:
+        epochs, opened = {}, []
+        for session, kind, fields, second in acts:
+            fields = {name: epochs[session] if value == "@" else value for name, value in fields.items()}
+            event_id = _event(conn, session, fields, _clock_moment(second), kind=kind)
+            if kind == "task" and fields.get("action") == "open":
+                epochs[session] = event_id
+                opened.append((session, fields["task_id"]))
+        origin = conn.execute("SELECT value FROM meta WHERE key = 'origin'").fetchone()[0]
+        for session, task_id in opened:
+            _bind_session(conn, session, (origin, task_id, epochs[session]))
+        for session in sorted({session for session, *_ in acts}):
+            sync._file_task_rows(conn, origin, session)
+        for session, status, second in filed:
+            conn.execute("UPDATE tasks SET status = ?, ended_at = ? WHERE origin = ? AND task_id = ? AND epoch = ?",
+                         (status, _clock_moment(second), origin, next(
+                             task for held, task in opened if held == session), epochs[session]))
+        for kind, fields, second in rows:
+            row = sync._own_event(kind, fields, CLOCK_DAY + timedelta(seconds=second))
+            conn.execute("INSERT INTO events (event_id, session_id, kind, source_key, provenance, time, fields) "
+                         "VALUES (?, ?, ?, ?, ?, ?, ?)",
+                         (row["event_id"], row["session_id"], row["kind"], row["source_key"], row["provenance"],
+                          row["time"], json.dumps(row["fields"])))
+        conn.commit()
+    finally:
+        conn.close()
+
+
+def clock_refusals(conn, now: datetime, deadline_s: float, known: tuple = ()) -> dict:
+    """The order's two clocks over a record read at `now`, the marks of each session taken by the
+    product's own reader. A session's ending is shown by the first commit of its spool at or
+    after the session became eligible to end, and its clock runs from that eligibility, the queue
+    before the first trigger included. A recorded task termination, a resolution or an explicit
+    abandonment and never an inactivity, is shown by the commits that make it and every event of
+    the task's sessions through that boundary visible, and its clock runs from the act, whatever
+    its session does afterwards. `known` are terminations (the task's id, the act's time) that
+    the stream holds; one the record does not file by its deadline is late. Returns the refusals,
+    the terminations filed with no act to judge them by, the number of session endings, which no
+    task ending raises, and the number of recorded terminations."""
+    from lib.telemetry import sync
+
+    def shown(session: str, since: str):
+        row = conn.execute("SELECT MIN(time) FROM events WHERE kind = ? AND json_extract(fields, '$.session') = ? "
+                           "AND time >= ?", (sync.SYNC_COMMIT, session, since)).fetchone()
+        return sync.parse_time(row[0])
+
+    refusals, owed = [], []
+    ended = conn.execute(
+        "SELECT json_extract(fields, '$.session') FROM events WHERE kind = ? AND "
+        "json_extract(fields, '$.kind') = 'session_end' AND json_extract(fields, '$.session') IS NOT NULL "
+        "GROUP BY 1", (sync.TRIGGER_START,)).fetchall()
+    for (session,) in ended:
+        eligible, _, commit = sync.latency_marks(conn, session)
+        waited = None if commit is None else (commit - eligible).total_seconds()
+        if waited is not None and waited > deadline_s:
+            refusals.append(f"the ending of session {session} is shown {waited} s after it became eligible, the "
+                            f"queue before its first trigger included, where the limit is {deadline_s} s")
+        elif waited is None and (now - eligible).total_seconds() > deadline_s:
+            refusals.append(f"the ending of session {session} is in no commit {(now - eligible).total_seconds()} s "
+                            f"after it became eligible where the limit is {deadline_s} s")
+    filed = conn.execute("SELECT origin, task_id, epoch, status, ended_at FROM tasks "
+                         "WHERE ended_at IS NOT NULL AND status IN ('resolved', 'abandoned')").fetchall()
+    for origin, task_id, epoch, status, ended_at in filed:
+        act_at = sync.parse_time(ended_at)
+        act = conn.execute(
+            "SELECT session_id FROM events WHERE time = ? AND ((kind = 'task' AND json_extract(fields, '$.action') "
+            "= 'abandon' AND json_extract(fields, '$.epoch') = ?) OR (kind = 'command' AND "
+            "json_extract(fields, '$.node_after') = 'RESOLVED' AND json_extract(fields, '$.task_epoch') = ?)) "
+            "LIMIT 1", (ended_at, epoch, epoch)).fetchone()
+        if act is None:
+            owed.append(f"the {status} task {task_id} is filed as ended at {ended_at} with no act in the record")
+            continue
+        holders = {act[0], *(row[0] for row in conn.execute(
+            "SELECT session_id FROM sessions WHERE task_origin = ? AND task_id = ? AND task_epoch = ?",
+            (origin, task_id, epoch)))}
+        for holder in sorted(holders):
+            last = conn.execute("SELECT MAX(time) FROM events WHERE session_id = ? AND time <= ?",
+                                (holder, ended_at)).fetchone()[0]
+            commit = None if last is None else shown(holder, last)
+            waited = None if commit is None else (commit - act_at).total_seconds()
+            if waited is not None and waited > deadline_s:
+                refusals.append(f"the {CLOCK_ACTS[status]} of task {task_id} and its work in session {holder} through "
+                                f"it are shown {waited} s after the act where the limit is {deadline_s} s")
+            elif waited is None and (now - act_at).total_seconds() > deadline_s:
+                refusals.append(f"the work of task {task_id} in session {holder} through its {CLOCK_ACTS[status]} at "
+                                f"{ended_at} is in no commit {(now - act_at).total_seconds()} s after the act where "
+                                f"the limit is {deadline_s} s")
+    for task_id, ended_at in known:
+        filed_row = conn.execute("SELECT 1 FROM tasks WHERE task_id = ? AND ended_at = ? AND status IN "
+                                 "('resolved', 'abandoned')", (task_id, ended_at)).fetchone()
+        act_at = sync.parse_time(ended_at)
+        if filed_row is None and (now - act_at).total_seconds() > deadline_s:
+            refusals.append(f"the termination of task {task_id} at {ended_at} that the stream holds is in no row "
+                            f"{(now - act_at).total_seconds()} s after the act where the limit is {deadline_s} s")
+    return {"refusals": refusals, "owed": owed, "floor": len(ended), "terminations": len(filed)}
+
+
+def _clock_reading(root: Path, name: str, acts: list, rows: list = (), filed: tuple = (), now: float = 1000.0,
+                   known: tuple = (), deadline: float = 600.0) -> "tuple[dict, Path]":
+    """The validator's reading of one private record built for a case."""
+    from lib.telemetry import store
+
+    path = root / f"{name}.sqlite"
+    _clock_record(path, acts, rows, filed)
+    conn = store.open_record_readonly(path)
+    try:
+        return clock_refusals(conn, CLOCK_DAY + timedelta(seconds=now), deadline, known), path
+    finally:
+        conn.close()
+
+
+def _clock_cases(root: Path, deadline: int) -> "tuple[list, list]":
+    """Each case of the order's two clocks on its own private record, with the reading the order
+    requires of it. Returns (the violations, the readings)."""
+    root.mkdir()
+    commits = [("sync.commit", {"session": "root"}, 100.0), ("sync.commit", {"session": "side"}, 80.0)]
+    violations, readings = [], []
+
+    def case(name: str, owed: int, acts=CLOCK_STREAM, rows=(CLOCK_END,), filed=(), now=1000.0, known=(),
+             needle: str = "", floor: "int | None" = None, terminations: "int | None" = None,
+             unproved: int = 0) -> dict:
+        """Build and read one case; it is refused exactly `owed` times (once by a line holding
+        `needle`), with `unproved` terminations filed with no act, unless the reading says else."""
+        reading, _ = _clock_reading(root, name, list(acts), list(rows), filed, now, known, deadline)
+        readings.append({"case": name, **reading})
+        if (len(reading["refusals"]) != owed or bool(needle) and not any(needle in line for line in reading["refusals"])
+                or len(reading["owed"]) != unproved
+                or floor is not None and reading["floor"] != floor
+                or terminations is not None and reading["terminations"] != terminations):
+            violations.append(f"{name} is read as {reading}")
+        return reading
+
+    # In time on both clocks: the task's ending is shown while its session goes on, and two
+    # task endings leave the count of session endings at one.
+    case("both clocks in time", 0, rows=commits + [CLOCK_END, ("sync.commit", {"session": "root"}, 420.0)],
+         floor=1, terminations=2)
+    # A task ended at 60 and shown only with its session's ending: late by the task's clock alone.
+    case("a task ending shown only with its session's ending", 1,
+         rows=[commits[1], CLOCK_END, ("sync.commit", {"session": "root"}, 700.0)], needle="640.0 s after the act")
+    case("a task ending in no commit", 1, rows=[commits[1], CLOCK_END], needle="940.0 s after the act")
+    case("neither clock's commit by its limit", 2, rows=[commits[1], CLOCK_END], now=1001.0,
+         needle="after it became eligible")
+    # A session bound to no task, queued before its first trigger: the clock runs from the end.
+    solo = [("solo", "command", {"command": "status"}, 10)]
+    queued = [("trigger.start", {"kind": "session_end", "session": "solo"}, 400.0),
+              ("trigger.start", {"kind": "sweep"}, 900.0)]
+    case("a session queued before its first trigger", 1, acts=solo, rows=queued + [("sync.commit", {"session": "solo"}, 1100.0)],
+         needle="700.0 s after it became eligible", floor=1, terminations=0)
+    case("a session shown exactly at its limit", 0, acts=solo,
+         rows=queued + [("sync.commit", {"session": "solo"}, 1000.0)])
+    case("a session shown just past its limit", 1, acts=solo,
+         rows=queued + [("sync.commit", {"session": "solo"}, 1000.001)], needle="600.001 s")
+    # A task silent for nine days: an inactivity ends nothing and starts no clock.
+    quiet = [("quiet", "task", {"action": "open", "task_id": "three"}, 10),
+             ("quiet", "command", {"command": "status", "task_epoch": "@"}, 20)]
+    case("inactivity alone", 0, acts=quiet, rows=(), now=9 * 24 * 3600.0, floor=0, terminations=0)
+    # The termination the stream holds and the record does not file.
+    unfiled = [act for act in CLOCK_STREAM if act[2].get("node_after") != "RESOLVED"]
+    for now, owed in ((300.0, 0), (700.0, 1)):
+        case(f"a termination the record does not file, read at {now:.0f} s", owed, acts=unfiled,
+             rows=commits + [CLOCK_END], now=now, known=(("one", _clock_moment(60.0)),),
+             needle="is in no row" if owed else "")
+    # A termination filed with no act in the record is evidence the validator cannot judge.
+    case("a filed termination with no act", 0, acts=unfiled, rows=commits, filed=(("root", "resolved", 60.0),),
+         unproved=1, terminations=2)
+    return violations, readings
+
+
+def _clock_waited_fault(root: Path, deadline_s: int) -> dict:
+    """The record of a delivery that waits for a session's ending to show a task's termination,
+    judged by the same validator: refused by the task's clock and by nothing else."""
+    root.mkdir()
+    reading, _ = _clock_reading(root, "waited", list(CLOCK_STREAM),
+                                [("sync.commit", {"session": "side"}, 80.0), CLOCK_END,
+                                 ("sync.commit", {"session": "root"}, 700.0)], deadline=deadline_s)
+    owed = [line for line in reading["refusals"] if "after the act" in line]
+    escaped = None if len(reading["refusals"]) == 1 and owed else f"a task ending shown only with its session's ending: {reading}"
+    return {"rejected": [f"termination-waits-for-the-ending: {line}" for line in owed], "fault": "termination-waits-for-the-ending",
+            "escaped": escaped}
 
 
 # --- family: difficulty scope ----------------------------------------------------------------
 
-def required_scope(root_end_minute: float, child: "tuple[float, float]") -> float:
-    """The recomputed scope a difficulty review requires: the root's own end minute. The
-    child's window opens after it (its end never widens the requirement)."""
-    child_start, child_until = child
-    if not root_end_minute <= child_start < child_until:
-        raise ContractError(f"the child window {child} does not open after the root's end "
-                            f"{root_end_minute}")
-    return root_end_minute
+SCOPE_DAY = datetime(2026, 12, 1, tzinfo=timezone.utc)
+SCOPE_KEY = ("fixture:origin", "fixture:task", "fixture:epoch")
+SCOPE_ABANDON_DAYS = 7.0
+WEEK_MINUTES = 7 * 24 * 60
+ENTER = {"command": "verify", "node_before": "EXECUTING", "node_after": "DIAGNOSING"}
+LEAVE = {"command": "replan", "node_before": "DIAGNOSING", "node_after": "EXECUTING"}
+END = {"command": "resolve", "node_before": "RESOLUTION", "node_after": "RESOLVED"}
+ACT = {"command": "status"}
+
+# What the order asks the readers to weigh, each on its own private record at the cutoff named
+# in it: (the case, the task's status, the acts (session, what the command did, the minute from
+# the record's first day), the cutoff in minutes, what each difficulty weighs). The values are
+# the order's own rules, written here before the readers are consulted: a closed difficulty
+# weighs 1 below 10 minutes, 2 from 10 to below 60 and 3 from 60; one left open when its task
+# ends weighs 3; one still open in a running task weighs nothing yet; silence strictly over
+# seven days ends a task for this weighing alone, and a later act takes that ending back.
+SCOPE_CASES = (
+    ("the root ends at minute 1 and a child enters at 2 and exits at 9", "resolved",
+     (("root", END, 1), ("child", ENTER, 2), ("child", LEAVE, 9)), 10, {"child#0": ["closed", 1]}),
+    ("a child already in diagnosis when the root ends", "resolved",
+     (("child", ENTER, 0.5), ("root", END, 1), ("child", LEAVE, 9)), 10, {"child#0": ["closed", 1]}),
+    ("the root's own act in flight when it ends", "resolved",
+     (("root", ENTER, 0.5), ("root", END, 1), ("root", LEAVE, 3)), 4, {"root#0": ["closed", 1]}),
+    ("an ongoing child", "open", (("child", ENTER, 2), ("child", ACT, 35)), 40, {"child#0": ["open_running", None]}),
+    ("the task ends with the difficulty still open", "resolved",
+     (("root", ENTER, 0.5), ("root", END, 1)), 2, {"root#0": ["never_closed", 3]}),
+    ("seven days of silence exactly", "open", (("child", ENTER, 2),), 2 + WEEK_MINUTES,
+     {"child#0": ["open_running", None]}),
+    ("silence strictly over seven days", "open", (("child", ENTER, 2),), 2 + WEEK_MINUTES + 1 / 60,
+     {"child#0": ["never_closed", 3]}),
+    ("a session that acts again after the silence", "open",
+     (("child", ENTER, 2), ("child", ACT, 2 + WEEK_MINUTES + 1440)), 2 + WEEK_MINUTES + 2880,
+     {"child#0": ["open_running", None]}),
+    ("equal ordinals on unrelated sessions", "open",
+     (("a", ENTER, 1), ("b", ENTER, 2), ("a", LEAVE, 3), ("b", LEAVE, 4)), 5,
+     {"a#0": ["closed", 1], "b#0": ["closed", 1]}),
+    ("several critiques of one session", "open",
+     (("a", ENTER, 1), ("a", LEAVE, 3), ("a", ENTER, 5), ("a", LEAVE, 70)), 71,
+     {"a#0": ["closed", 1], "a#1": ["closed", 3]}),
+)
+# Causes filed on the first case's record: (the place, how the cause entered the record). A
+# "live" cause is filed by the product's own writer from a critique of the child's difficulty,
+# an "aligned" one is an imported proxy aligned to that same difficulty and an "unaligned" one
+# an imported proxy aligned to none. Expected: what each difficulty weighs, the places ranked
+# with their masses and the number of tasks read. The place `none` is counted and never ranked,
+# a proxy aligned to a proved critique is not counted beside it, and one aligned to none weighs
+# the historical fallback of 2 and invents no task.
+SCOPE_CAUSE_CASES = (
+    ("a cause at place none is counted and never ranked", (("none", "live"),),
+     {"child#0": ("closed", 1)}, {}, 1),
+    ("a cause at a ranked place is credited to it once", (("execution", "live"),),
+     {"child#0": ("closed", 1)}, {"execution": 1}, 1),
+    ("an imported proxy aligned to the proved critique is not counted beside it",
+     (("execution", "live"), ("execution", "aligned")), {"child#0": ("closed", 1)}, {"execution": 1}, 1),
+    ("an imported proxy aligned to no difficulty weighs the fallback and invents no task",
+     (("execution", "unaligned"),),
+     {"child#0": ("closed", 1), "fixture:unaligned": ("interval_unknown", 2)}, {"execution": 2}, 1),
+)
+# What the order asks of the R5 rules, each on its own private record. The readings are the
+# order's own words, written here before the readers are consulted: a child's difficulty is
+# judged at the proved end of its own execution and never at its task's, so its work is deferred
+# until that end and weighs 3 there without an exit; a live difficulty whose exit is not covered
+# is of unknown interval and weighs nothing, and the number 2 is the imported history's alone; a
+# session bound to no task is read under no task, by the same rule as any other, and is never
+# given a task of its own. The readers hold no rule for these yet: a run names what they give
+# instead as owed, and the stage that gives them the rule moves each case whose reading then
+# agrees into SCOPE_CASES. `owed` is the line of SCOPE_OWED the case belongs to.
+SCOPE_RULE_CASES = (
+    {"name": "a child whose execution continues past its task's end", "owed": 0, "status": "resolved",
+     "acts": (("child", ENTER, 2), ("root", END, 5)), "ends": (("child", 9),),
+     "required": {4: {"child#0": ("open_running", None)}, 6: {"child#0": ("open_running", None)},
+                  10: {"child#0": ("never_closed", 3)}}},
+    {"name": "a child in diagnosis when its own execution ends without an exit", "owed": 0, "status": "open",
+     "acts": (("child", ENTER, 2),), "ends": (("child", 9),),
+     "required": {10: {"child#0": ("never_closed", 3)}}},
+    {"name": "a live difficulty whose exit is not covered", "owed": 1, "status": "open",
+     "acts": (("child", ENTER, 2),), "losses": (("child", "torn_event", 1),),
+     "required": {10: {"child#0": ("interval_unknown", None)}}},
+    {"name": "a session bound to no task", "owed": 2, "status": "open",
+     "acts": (("lost", ENTER, 2), ("lost", LEAVE, 9)), "unbound": ("lost",),
+     "required": {10: {"lost#0": ("closed", 1)}}},
+)
+# Readings the order forbids for a rule case: (the case, the cutoff in minutes, the reading). A
+# child's work weighed at its task's end or left weighing nothing at its own, a gap read as
+# open, never closed or closed work, a live unknown carrying the imported history's fallback,
+# and a session without a task dropped from the reading as though its work were missing.
+SCOPE_MASKED = (
+    (0, 6, {"child#0": ("never_closed", 3)}),
+    (0, 10, {"child#0": ("open_running", None)}),
+    (1, 10, {"child#0": ("open_running", None)}),
+    (2, 10, {"child#0": ("open_running", None)}),
+    (2, 10, {"child#0": ("never_closed", 3)}),
+    (2, 10, {"child#0": ("closed", 1)}),
+    (2, 10, {"child#0": ("interval_unknown", 2)}),
+    (3, 10, {}),
+)
+# What the readers hold no rule for yet. A run names each as owed until the readers give the
+# reading the order requires, and never counts it as coverage: it is live evidence of the
+# product's own reading of a real execution, which this run cannot give.
+SCOPE_OWED = ("the proved end of a child's own execution: its difficulty is judged by its task's end alone",
+              "a live difficulty whose exit is not covered: no rule reads the coverage from the entry to "
+              "the first exit",
+              "a session bound to no task: its difficulty is in no count")
+
+
+def _scope_moment(minute: float) -> str:
+    return (SCOPE_DAY + timedelta(minutes=minute)).isoformat(timespec="microseconds")
+
+
+def _scope_record(path: Path, status: str, acts: list, causes: list = (), unbound: "tuple[str, ...]" = (),
+                  ends: "tuple[tuple[str, float], ...]" = (), losses: "tuple[tuple[str, str, int], ...]" = ()) -> None:
+    """A private record of one task and of the sessions that acted in it. Each act is (the
+    session, what its command did, the minute from the record's first day); a session named in
+    `unbound` acts with no task binding. Each cause enters the record as SCOPE_CAUSE_CASES
+    describes, through the writer the product uses for a cause of that kind. A session of `ends`
+    has its execution proved ended at its minute: the record holds the row the product's own
+    writer builds for a session's end. A loss of `losses` enters the record through the product's
+    writer for it."""
+    from lib.telemetry import cause, importer, store, sync, tables
+
+    path.parent.mkdir(parents=True, exist_ok=True)
+    conn = store.open_scratch(path)
+    try:
+        _task(conn, *SCOPE_KEY, status=status)
+        for session, fields, minute in acts:
+            if session not in unbound:
+                _bind_session(conn, session, SCOPE_KEY)
+            _event(conn, session, fields, moment=_scope_moment(minute))
+        for session, minute in ends:
+            # The row the product's own writer builds for a session's end, in the record the
+            # product's own reader of it searches.
+            row = sync._own_event(sync.TRIGGER_START, {"kind": "session_end", "session": session},
+                                  SCOPE_DAY + timedelta(minutes=minute))
+            conn.execute("INSERT INTO events (event_id, session_id, kind, source_key, provenance, time, fields) "
+                         "VALUES (?, ?, ?, ?, ?, ?, ?)",
+                         (row["event_id"], row["session_id"], row["kind"], row["source_key"], row["provenance"],
+                          row["time"], json.dumps(row["fields"])))
+        for index, (place, kind) in enumerate(causes):
+            versions = [tables.load(table).version for table, _ in cause.VERSION_FIELDS.values()]
+            if kind == "live":
+                fields = {"difficulty_index": 0, "cause_category": "implementation_defect",
+                          "cause_category_table_version": versions[0], "machinery_induced": False,
+                          "mechanism": cause.NO_MECHANISM, "mechanism_table_version": versions[1],
+                          "functional_place": place, "functional_place_table_version": versions[2],
+                          "cause_note": None}
+                moment = _scope_moment(3)
+                event_id = str(uuid.uuid4())
+                conn.execute("INSERT INTO events (event_id, session_id, kind, source_key, provenance, time, fields) "
+                             "VALUES (?, 'child', 'critique', 'fixture:critique', 'live', ?, ?)",
+                             (event_id, moment, json.dumps(fields)))
+                sync._file_causes(conn, "fixture:scope", "child", [(event_id, "critique", moment, fields)])
+                continue
+            cause_id = f"fixture:{kind}"
+            aligned = kind == "aligned"
+            conn.execute(importer._FIXTURE_INSERT, (
+                cause_id, cause_id, None, "implementation_defect", versions[0], 0, cause.NO_MECHANISM,
+                versions[1], place, versions[2], None, "fixture:scope", "fixture:scope", "0" * 64, index, None, None,
+                "child" if aligned else None, 0 if aligned else None, None, 1))
+        for session, mode, count in losses:
+            store.add_loss(conn, session, mode, count)
+        conn.commit()
+    finally:
+        conn.close()
+
+
+def _scope_read(path: Path, cutoff: float) -> dict:
+    """What the product's own readers make of a private record at a cutoff, in minutes from the
+    record's first day: what each difficulty weighs, the status read for the task, the places
+    ranked with their masses and the number of tasks read."""
+    from lib.telemetry import report, store, substrate
+
+    now = SCOPE_DAY + timedelta(minutes=cutoff)
+    severity = substrate.load_severity()
+    conn = store.open_record_readonly(path)
+    try:
+        task_events = report.tasks_with_events(conn)
+        difficulties = report.difficulties(conn, task_events=task_events)
+        result = substrate.compute([task for task, _ in task_events], difficulties, now, SCOPE_ABANDON_DAYS,
+                                   severity=severity)
+    finally:
+        conn.close()
+    return {"weighed": {d["difficulty"]: substrate.severity_of(d, result["by_task"].get(d["task"]), now,
+                                                             SCOPE_ABANDON_DAYS, severity)
+                        for d in difficulties},
+            "status": {task["task"]: task["status"] for task, _ in task_events},
+            "places": {place: data["mass"] for place, data in result["places"].items()},
+            "tasks": len(task_events)}
+
+
+def _scope_mismatches(name: str, observed: dict, required: dict) -> list:
+    """Why a record's readers disagree with the order on one case."""
+    if observed == required:
+        return []
+    return [f"{name}: the readers give {observed}, not {required}"]
+
+
+def _scope_inputs(path: Path, ends: "tuple[tuple[str, float], ...]", losses: "tuple[tuple[str, str, int], ...]") -> list:
+    """Why a private rule case's record does not hold what the product's writers filed, read
+    back through the product's own reader of a session's end: a proved end it does not find at
+    its minute, and a loss the record does not hold for its session."""
+    from lib.telemetry import store, sync
+
+    violations = []
+    conn = store.open_record_readonly(path)
+    try:
+        for session, minute in ends:
+            ended = sync.latency_marks(conn, session)[0]
+            if ended != SCOPE_DAY + timedelta(minutes=minute):
+                violations.append(f"the product finds the end of the execution of {session} at {ended}, "
+                                  f"not at minute {minute}")
+        for session, mode, count in losses:
+            held = conn.execute("SELECT count FROM losses WHERE session_id = ? AND loss_mode = ?",
+                                (session, mode)).fetchone()
+            if not held or held[0] != count:
+                violations.append(f"the record holds {held[0] if held else None} of {mode} for {session}, "
+                                  f"not {count}")
+    finally:
+        conn.close()
+    return violations
+
+
+def reading_gaps(observed: dict, required: dict) -> set:
+    """Where a reading of what each difficulty weighs differs from what the order requires, one
+    difference named on its own: (difficulty, `dropped`) for one the reading does not hold,
+    (difficulty, `extra`) for one the record does not hold, and (difficulty, `case`) or
+    (difficulty, `mass`) where the reading differs in that part alone."""
+    gaps = set()
+    for name in set(observed) | set(required):
+        if name not in observed:
+            gaps.add((name, "dropped"))
+        elif name not in required:
+            gaps.add((name, "extra"))
+        else:
+            observed_case, observed_mass = observed[name]
+            wanted_case, wanted_mass = required[name]
+            gaps.update({(name, part) for part, same in (("case", observed_case == wanted_case),
+                                                         ("mass", observed_mass == wanted_mass)) if not same})
+    return gaps
+
+
+def _gap_lines(observed: dict, required: dict) -> list:
+    return sorted(f"{name} is read {observed.get(name)} where the order requires {required.get(name)} ({part})"
+                  for name, part in reading_gaps(observed, required))
+
+
+def scope_validator_refusals(name: str, required: dict, masked: "list[dict]") -> list:
+    """Why the validator of what difficulties weigh would not tell the reading the order
+    requires from one that differs. It is judged on both decisions on one rule case's required
+    reading: that reading is admitted, and then one part of it is altered alone — a difficulty
+    dropped from the reading, one the record does not hold, another case, another mass — and each
+    reading the order forbids for the case is put in its place; every one must be refused for
+    what it alters. The validator reads readings, never records: that it agrees with itself is
+    no evidence about the product, whose own readers of these cases are owed."""
+    if reading_gaps(required, required):
+        return [f"{name}: the validator refuses the reading the order requires"]
+    admitted = []
+    for difficulty, (case, mass) in sorted(required.items()):
+        other_case = "never_closed" if case != "never_closed" else "closed"
+        for label, altered, gap in (
+                ("a difficulty dropped from the reading", {k: v for k, v in required.items() if k != difficulty},
+                 (difficulty, "dropped")),
+                ("a difficulty the record does not hold", {**required, "fixture:extra": (case, mass)},
+                 ("fixture:extra", "extra")),
+                ("another case", {**required, difficulty: (other_case, mass)}, (difficulty, "case")),
+                ("another mass", {**required, difficulty: (case, None if mass is not None else 3)},
+                 (difficulty, "mass"))):
+            if reading_gaps(altered, required) != {gap}:
+                admitted.append(f"{name}: {label} of {difficulty} reads as {reading_gaps(altered, required)}, "
+                                f"not {gap}")
+    for reading in masked:
+        if not reading_gaps(reading, required):
+            admitted.append(f"{name}: the reading the order forbids, {reading}, is admitted")
+    return admitted
+
+
+def _scope_rules(root: Path) -> "tuple[dict, list, list]":
+    """The rule cases of SCOPE_RULE_CASES on their private records: the inputs the product's
+    writers filed and its own reader finds, the validator's two decisions on each required
+    reading, and what the product's readers give where the order requires otherwise. Returns
+    (what the readers gave per case and cutoff, the rejections, the owed readings)."""
+    given, rejections = {}, []
+    owed_readings = [set() for _ in SCOPE_OWED]
+    for index, case in enumerate(SCOPE_RULE_CASES):
+        name = case["name"]
+        path = root / f"rule-{index}.sqlite"
+        _scope_record(path, case["status"], case["acts"], unbound=case.get("unbound", ()), ends=case.get("ends", ()),
+                      losses=case.get("losses", ()))
+        rejections += [f"{name}: {reason}" for reason in _scope_inputs(path, case.get("ends", ()), case.get("losses", ()))]
+        for cutoff, required in sorted(case["required"].items()):
+            masked = [reading for case_index, at, reading in SCOPE_MASKED if at == cutoff and case_index == index]
+            rejections += scope_validator_refusals(f"{name}, minute {cutoff}", required, masked)
+            observed = _scope_read(path, cutoff)["weighed"]
+            given[f"{name}, minute {cutoff}"] = observed
+            if reading_gaps(observed, required):
+                owed_readings[case["owed"]].add(repr(sorted(observed.items())))
+    owed = [f"{line}: the readers give {sorted(readings)}" for line, readings in zip(SCOPE_OWED, owed_readings) if readings]
+    return given, rejections, owed
 
 
 def difficulty_scope_positive(spec) -> dict:
-    """R5 recomputed: the root ends minute 1, the child spans 2→9, and the required scope is
-    1 — never 3."""
-    modes, violations = {}, []
-    required = required_scope(1.0, (2.0, 9.0))
-    modes["required"] = required
-    if required != 1.0:
-        violations.append(f"the recomputed scope is {required}, not the root's end 1")
-    if required == 3.0:
-        violations.append("the child's opening was required instead of the root's end")
-    return {"ok": not violations, "diagnostic": violations[0] if violations else None, **modes}
+    """Each case of the order, read by the product's own readers on its own private record and
+    weighed as the order says; the first is its own sentence: the root ends at minute 1 and a
+    child enters at 2 and exits at 9, which weighs 1 and never 3. The readers must also leave
+    the task as its record holds it: an inactivity that ends a task for this weighing does not
+    end the task. The rules the readers hold no rule for yet are checked as the validator alone
+    over private inputs: what the readers give there instead is named as owed, never weighed."""
+    root = Path(spec.root) / "difficulty-scope"
+    violations = []
+    for index, (name, status, acts, cutoff, required) in enumerate(SCOPE_CASES):
+        path = root / f"case-{index}.sqlite"
+        _scope_record(path, status, acts)
+        observed = _scope_read(path, cutoff)
+        violations += _scope_mismatches(name, observed["weighed"], {k: tuple(v) for k, v in required.items()})
+        wanted_status = "RESOLVED" if status == "resolved" else "open"
+        if observed["status"].get(SCOPE_KEY) != wanted_status:
+            violations.append(f"{name}: the task reads {observed['status'].get(SCOPE_KEY)}, not {wanted_status}")
+    first = SCOPE_CASES[0]
+    for index, (name, causes, weighed, places, tasks) in enumerate(SCOPE_CAUSE_CASES):
+        path = root / f"cause-{index}.sqlite"
+        _scope_record(path, first[1], first[2], causes=causes)
+        observed = _scope_read(path, first[3])
+        violations += _scope_mismatches(f"{name} (weighed)", observed["weighed"], weighed)
+        violations += _scope_mismatches(f"{name} (places)", observed["places"], places)
+        if observed["tasks"] != tasks:
+            violations.append(f"{name}: the readers hold {observed['tasks']} tasks, not {tasks}")
+    given, refused, owed = _scope_rules(root)
+    violations += refused
+    return {"ok": not violations, "diagnostic": violations[0] if violations else None, "owed": owed,
+            "cases": len(SCOPE_CASES) + len(SCOPE_CAUSE_CASES), "rules": given}
 
 
 def difficulty_scope_negative(spec, fault: str) -> dict:
-    """`scope-inflated`: the same recompute over a fixture that required the child's opening
-    (3) instead of the root's end (1) — the inflation must be refused."""
+    """`scope-inflated`: the same readers and the same comparison as in the positive mode, over
+    the record of the order's own sentence with one act moved. The child's exit is filed at
+    minute 70 instead of 9: its difficulty now spans 68 minutes and the readers weigh 3 where
+    the order requires 1. The comparison must refuse that weight; a comparison that accepts 3
+    lets the fault escape. The record with the act where it was is the control and is weighed 1."""
     if fault != "scope-inflated":
         raise ContractError(f"the difficulty-scope family knows no fault {fault!r}")
 
-    inflated = 2.0 + 1.0
-    honest = required_scope(1.0, (2.0, 9.0))
-    rejected = [f"scope-inflated: {inflated} required where the root's end is {honest}"] \
-        if inflated != honest else []
-    return {"rejected": rejected, "fault": fault}
+    root = Path(spec.root) / "difficulty-scope-fault"
+    name, status, acts, cutoff, required = SCOPE_CASES[0]
+    control = root / "control.sqlite"
+    _scope_record(control, status, acts)
+    if _scope_mismatches(name, _scope_read(control, cutoff)["weighed"], {k: tuple(v) for k, v in required.items()}):
+        raise ContractError("the control is not weighed as the order requires")
+    moved = tuple((session, fields, 70 if fields is LEAVE else minute) for session, fields, minute in acts)
+    altered = root / "altered.sqlite"
+    _scope_record(altered, status, moved)
+    observed = _scope_read(altered, cutoff)
+    inflated = {"child#0": ("closed", 3)}
+    if observed["weighed"] != inflated:
+        return {"rejected": [], "fault": fault,
+                "escaped": f"the exit moved to minute 70 is weighed {observed['weighed']}, not {inflated}"}
+    return {"rejected": [f"scope-inflated: the child's exit filed at minute 70 weighs {observed['weighed']['child#0']}, "
+                         "not the 1 the order requires for minutes 2 to 9"], "fault": fault}
 
 
 # --- family: fixture identity ----------------------------------------------------------------
@@ -497,13 +1440,27 @@ def fixture_identity_negative(spec, fault: str) -> dict:
 
 # --- family: authorization chain -------------------------------------------------------------
 
-def _git(repo: Path, *args: str, dates: "tuple[str, str] | None" = None) -> str:
-    """Git in a private repository: this user's configuration (hooks, signing, templates)
-    and keys stay out of it."""
+def _git_env(objects: "Path | None" = None) -> dict:
+    """Git's environment in a private repository: this user's configuration (hooks, signing,
+    templates, trailer rules) and keys stay out of it. With `objects`, a private object
+    directory, Git writes the objects it computes there and reads the repository's own through
+    an alternate: nothing is added to the repository under reading."""
     env = {**os.environ, "GIT_CONFIG_GLOBAL": os.devnull, "GIT_CONFIG_NOSYSTEM": "1",
            "GIT_AUTHOR_NAME": "fixture", "GIT_AUTHOR_EMAIL": "fixture@example.invalid",
            "GIT_COMMITTER_NAME": "fixture", "GIT_COMMITTER_EMAIL": "fixture@example.invalid"}
     env.pop("SSH_AUTH_SOCK", None)
+    if objects is not None:
+        objects.mkdir(parents=True, exist_ok=True)
+        env["GIT_OBJECT_DIRECTORY"] = str(objects)
+        env["GIT_ALTERNATE_OBJECT_DIRECTORIES"] = str(objects.parent / "repo" / ".git" / "objects")
+    return env
+
+
+def _git(repo: Path, *args: str, dates: "tuple[str, str] | None" = None,
+         objects: "Path | None" = None) -> str:
+    """Git's output in a private repository, as text without its surrounding whitespace.
+    A command that fails is a defect of the input, and names Git's own reason."""
+    env = _git_env(objects)
     if dates:
         env["GIT_AUTHOR_DATE"], env["GIT_COMMITTER_DATE"] = dates
     done = subprocess.run(["git", "-C", str(repo), *args], capture_output=True, text=True, env=env)
@@ -512,84 +1469,587 @@ def _git(repo: Path, *args: str, dates: "tuple[str, str] | None" = None) -> str:
     return done.stdout.strip()
 
 
-def _chain_fixture(root: Path, side_trailer: bool) -> "tuple[Path, str]":
-    """A private repository: BASE, a trailed delivery on the first parent, a side branch
-    merged as the second parent (trailed only when `side_trailer`), the whole chain the
-    exact set `git rev-list BASE..HEAD` names, in first-parent chronology."""
+def _ancestor(repo: Path, earlier: str, later: str, objects: "Path | None" = None) -> bool:
+    """Whether `earlier` is `later` or one of its ancestors, in a complete walk."""
+    done = subprocess.run(["git", "-C", str(repo), "merge-base", "--is-ancestor", earlier, later],
+                          capture_output=True, env=_git_env(objects))
+    if done.returncode not in (0, 1):
+        raise ContractError(f"git merge-base --is-ancestor {earlier} {later} failed: "
+                            f"{done.stderr.decode().strip()}")
+    return done.returncode == 0
+
+
+def _git_bytes(repo: Path, *args: str) -> bytes:
+    """Git's output in a private repository, byte for byte (a walk of the messages)."""
+    done = subprocess.run(["git", "-C", str(repo), *args], capture_output=True, env=_git_env())
+    if done.returncode != 0:
+        raise ContractError(f"git {' '.join(args)} failed: {done.stderr.decode().strip()}")
+    return done.stdout
+
+
+def parsed_trailers(message: str) -> "list[tuple[str, str]]":
+    """`[(key, value)]`: the trailers of one commit message as Git itself tells the trailer
+    block from the rest of the message. A line that looks like a trailer but stands before a
+    paragraph that follows is no trailer. The parse runs outside any repository and without
+    this user's Git configuration, which could add or rewrite keys."""
+    command = ("interpret-trailers", "--parse")
+    done = subprocess.run(["git", *command], input=message, capture_output=True, text=True, env=_git_env())
+    if done.returncode != 0:
+        raise ContractError(f"git {' '.join(command)} failed: {done.stderr.strip()}")
+    return [(key, value.strip()) for key, sep, value in (line.partition(": ") for line in done.stdout.splitlines())
+            if sep]
+
+
+def task_trailer(message: str) -> "str | None":
+    """The value of the Task trailer of one commit message, or None when the message carries
+    no Task trailer, an empty one or more than one."""
+    values = [value for key, value in parsed_trailers(message) if key == "Task"]
+    return values[0] if len(values) == 1 and values[0] else None
+
+
+def walked_trailers(repo: Path, base: str) -> "dict[str, str | None]":
+    """{full commit: the value of its Task trailer, or None} for every commit of `base..HEAD`,
+    in a complete walk: every parent is traversed, with no replacement and no path filter, so
+    a commit that only a merge's second parent reaches is listed beside the merge. This is
+    the read the acceptance CLI's deliveries check makes of a branch. A repository that is
+    shallow, a base it does not hold and a base that is no object name are defects of the
+    input: each is refused and none is read as a clean history."""
+    if not re.fullmatch(r"[0-9a-f]{4,40}", base):
+        raise ContractError(f"the base {base!r} is no object name")
+    if _git(repo, "rev-parse", "--is-shallow-repository") != "false":
+        raise ContractError("the repository is shallow: the history between the commits is not complete")
+    if subprocess.run(["git", "-C", str(repo), "cat-file", "-e", f"{base}^{{commit}}"],
+                       capture_output=True, env=_git_env()).returncode != 0:
+        raise ContractError(f"the repository does not hold the base {base}")
+    walked = {}
+    # Each record is the commit's full id, its message and a zero byte no message can hold.
+    for record in _git_bytes(repo, "log", "--format=%H%x01%B%x00", f"{base}..HEAD").split(b"\x00"):
+        record = record.lstrip(b"\n")
+        if record:
+            commit, message = record.split(b"\x01", 1)
+            walked[commit.decode()] = task_trailer(message.decode())
+    return walked
+
+
+def chain_refusals(walked: dict, recorded: "dict | None" = None, agreed: tuple = ()) -> list:
+    """Why the commits a delivery would land are not authorized. Every commit of the walk
+    outside `agreed` — the cases the customer agreed to by full id, and no other — must carry
+    one non-empty Task trailer. `recorded`, the per-commit results a delivery recorded, must
+    name the walked commits exactly: a commit without a result and a result without a commit
+    are each refused on their own."""
+    refusals = []
+    if recorded is not None:
+        missing = sorted(set(walked) - set(recorded))
+        extra = sorted(set(recorded) - set(walked))
+        if missing:
+            refusals.append(f"{len(missing)} walked commit(s) have no recorded result: "
+                            f"{[commit[:12] for commit in missing]}")
+        if extra:
+            refusals.append(f"{len(extra)} recorded result(s) name no walked commit: "
+                            f"{[commit[:12] for commit in extra]}")
+    refusals.extend(f"{commit[:12]} carries no Task trailer"
+                    for commit in sorted(walked) if commit not in agreed and not walked[commit])
+    return refusals
+
+
+# How the side delivery and the merge of the fixture carry their Task trailer.
+SIDE_MESSAGES = {
+    "trailered": "Side\n\nTask: fixture\n",
+    "missing": "Side\n",
+    "empty": "Side\n\nTask:   \n",
+    "outside": "Side\n\nTask: fixture\n\nA paragraph follows the Task line, which is no trailer then.\n"}
+MERGE_MESSAGES = {"trailered": "Merge\n\nTask: fixture\n", "missing": "Merge\n"}
+CHAIN_DAY = "2026-12-0{}T00:00:00 +0000"
+
+
+def _chain_fixture(root: Path, side: str = "trailered", merge: str = "trailered") -> "tuple[Path, str, str]":
+    """A private repository: BASE, a delivery on the first parent that carries its Task
+    trailer, a side delivery that only the merge's second parent reaches, and the merge. The
+    two deliveries and the merge say what their messages say (`SIDE_MESSAGES`, `MERGE_MESSAGES`).
+    Returns (the repository, BASE, the side delivery's full id)."""
     root.mkdir(parents=True, exist_ok=True)
     repo = root / "repo"
     repo.mkdir()
     _git(repo, "init", "-q")
     (repo / "base.txt").write_text("base\n")
     _git(repo, "add", "-A")
-    _git(repo, "commit", "-m", "BASE", dates=("2026-12-01T00:00:00 +0000", "2026-12-01T00:00:00 +0000"))
+    _git(repo, "commit", "-m", "BASE", dates=(CHAIN_DAY.format(1),) * 2)
     base = _git(repo, "rev-parse", "HEAD")
     (repo / "delivery.txt").write_text("delivery\n")
     _git(repo, "add", "-A")
-    _git(repo, "commit", "-m", "Delivery\n\nTask: fixture\n",
-         dates=("2026-12-02T00:00:00 +0000", "2026-12-02T00:00:00 +0000"))
+    _git(repo, "commit", "-m", "Delivery\n\nTask: fixture\n", dates=(CHAIN_DAY.format(2),) * 2)
     trunk = _git(repo, "branch", "--show-current")
     _git(repo, "checkout", "-q", "-b", "side", base)
     (repo / "side.txt").write_text("side\n")
     _git(repo, "add", "-A")
-    side_message = "Side\n\nTask: fixture\n" if side_trailer else "Side\n"
-    _git(repo, "commit", "-m", side_message,
-         dates=("2026-12-03T00:00:00 +0000", "2026-12-03T00:00:00 +0000"))
+    _git(repo, "commit", "-m", SIDE_MESSAGES[side], dates=(CHAIN_DAY.format(3),) * 2)
+    side_delivery = _git(repo, "rev-parse", "HEAD")
     _git(repo, "checkout", "-q", trunk)
-    _git(repo, "merge", "--no-ff", "-m", "Merge\n\nTask: fixture\n", "side")
-    return repo, base
-
-
-def _chain_rejections(repo: Path, base: str) -> list:
-    """Why the delivery chain is not authorized: the exact set of `rev-list` resolving to
-    full commits, first-parent order as the chronology, and every delivery outside the three
-    verified K1 cases carrying a non-empty Task trailer."""
-    revs = _git(repo, "rev-list", f"{base}..HEAD").split()
-    parents = {line.split()[0]: line.split()[1:] for line in
-               _git(repo, "rev-list", "--parents", f"{base}..HEAD").splitlines()}
-    rejections = []
-    if sorted(parents) != sorted(revs):
-        rejections.append("the recorded pairs do not resolve to the exact rev-list set")
-    times = [int(_git(repo, "show", "-s", "--format=%ct", rev))
-             for rev in _git(repo, "rev-list", "--first-parent", f"{base}..HEAD").split()]
-    if times != sorted(times, reverse=True):
-        rejections.append("first-parent order is not the chronology")
-    return rejections if rejections else _trailer_rejections(repo, revs)
-
-
-def _trailer_rejections(repo: Path, revs: list) -> list:
-    rejections = []
-    for rev in revs:
-        if rev in VERIFIED_K1:
-            continue
-        message = _git(repo, "show", "-s", "--format=%B", rev)
-        trailer = next((line for line in message.splitlines() if line.startswith("Task:")), None)
-        if trailer is None or not trailer.split("Task:", 1)[1].strip():
-            rejections.append(f"{rev[:12]} carries no Task trailer")
-    return rejections
+    _git(repo, "merge", "--no-ff", "-m", MERGE_MESSAGES[merge], "side")
+    return repo, base, side_delivery
 
 
 def authorization_chain_positive(spec) -> dict:
-    """The scoped chain, positively: recorded pairs resolved to full commits, the exact
-    rev-list set, first-parent chronology, every trailer present."""
-    root = Path(spec.root) / "authorization-chain"
-    repo, base = _chain_fixture(root, side_trailer=True)
-    rejections = _chain_rejections(repo, base)
-    modes = {"revs": len(_git(repo, "rev-list", f"{base}..HEAD").split()),
-             "verified_k1": len(VERIFIED_K1)}
+    """A delivery chain the walk admits: the first-parent delivery, a side delivery that only
+    the merge's second parent reaches, and the merge itself, each carrying its own Task
+    trailer; the walk is the exact set `git rev-list BASE..HEAD` names; and per-commit results
+    naming exactly the walked commits are admitted, while no Task trailer is excused. `excused`
+    counts the commits the agreement excuses in this walk and `agreed` the historical
+    deliveries it covers: the first is 0 here, the second is not."""
+    repo, base, side = _chain_fixture(Path(spec.root) / "authorization-chain")
+    walked = walked_trailers(repo, base)
+    listed = _git(repo, "rev-list", f"{base}..HEAD").split()
+    first_parent = _git(repo, "rev-list", "--first-parent", f"{base}..HEAD").split()
+    rejections = chain_refusals(walked) + chain_refusals(walked, recorded=walked)
+    if sorted(walked) != sorted(listed):
+        rejections.append(f"the walk holds {len(walked)} commit(s) and rev-list names {len(listed)}")
+    if side not in walked or side in first_parent:
+        rejections.append("the fixture's side delivery is not reached by the second parent alone")
+    # The agreement covers three historical deliveries by full id; what it excuses in this
+    # walk is only a commit the walk holds, and a private fixture holds none of them.
+    excused = sorted(set(VERIFIED_K1) & set(walked))
+    if excused:
+        rejections.append("a private fixture holds one of the verified historical deliveries")
+    modes = {"commits": len(walked), "trailed": sum(1 for trailer in walked.values() if trailer),
+             "second_parent_only": 1, "excused": len(excused), "agreed": len(VERIFIED_K1)}
+    # The three pinned merges, each read as its pin says in a private repository and each part
+    # of the reading, of the pin and of the agreement varied alone; and the proofs that open
+    # ongoing operation, the valid chain first and each variation after it.
+    rejections += merge_pin_refusals(Path(spec.root) / "authorization-chain-pins")
+    rejections += operation_chain_refusals()
+    modes.update(pins=len(HISTORICAL_MERGES), operation=len(PROOF_ORDER))
     return {"ok": not rejections, "diagnostic": rejections[0] if rejections else None, **modes}
 
 
 def authorization_chain_negative(spec, fault: str) -> dict:
-    """`missing-task-trailer`: the same chain with the side branch's delivery carrying no
-    Task trailer — a merged side branch without one must be refused."""
+    """`missing-task-trailer`: the same walk over private chains that each lack one Task
+    trailer in one place, and over per-commit results that do not name the whole walk. A side
+    delivery without a trailer under a merge with a valid one, a merge without one, an empty
+    one and a Task line outside the trailer block must each be refused for its own commit; a
+    partial result set, a result naming an unknown commit and an agreement that excuses no
+    fourth commit must be refused as well. A chain or a result set that is admitted lets the
+    fault escape.
+    `altered-merge`: a merge edited by hand after the merge, though its pin names the tree it
+    has, is refused because that tree is not the automatic merge of its parents; the same
+    reading of the automatic merge is the control and must be admitted.
+    `scope-replay`: the pilot's approval used again as the operating authorization, and one
+    replayed from another scope, are each refused; the valid chain is the control."""
+    rejected, escaped = [], None
+    if fault == "altered-merge":
+        root = Path(spec.root) / "authorization-chain-altered"
+        wanted = "a private merge: its tree is not the automatic merge of its parents"
+        readings = []
+        for edited in (False, True):
+            case = root / ("edited" if edited else "automatic")
+            model = _merge_model(case, hand_edited=edited)
+            delivery = (model["base"], model["head"])
+            reading = merge_reading(case, model["head"], delivery)
+            pin = ("a private merge", model["head"], (model["trunk"], model["side"]), reading["tree"],
+                   delivery, reading["receipt"])
+            readings.append(merge_refusals(reading, pin, (model["head"],)))
+        if readings[0]:
+            escaped = f"the control, the automatic merge, is refused: {readings[0][0]}"
+        elif readings[1] == [wanted]:
+            rejected.append(f"altered-merge: {wanted}")
+        else:
+            escaped = f"a merge edited by hand gives {readings[1]}, not [{wanted!r}]"
+        return {"rejected": rejected, "fault": fault, "escaped": escaped}
+    if fault == "scope-replay":
+        reused = [{**OPERATING_PROOFS[0], "kind": "operation_authorization", "version": OPERATING_VERSION}]
+        replayed = [{**OPERATING_PROOFS[2], "scope": "fixture:another-profile"}]
+        wanted = ("operation_authorization: it is the pilot's approval used again",
+                  "operation_authorization: it authorizes fixture:another-profile")
+        if operation_refusals(OPERATING_PROOFS):
+            escaped = f"the control, the valid chain, is refused: {operation_refusals(OPERATING_PROOFS)[0]}"
+        else:
+            for name, proofs, line in (("the pilot's approval used again", reused, wanted[0]),
+                                      ("an authorization replayed from another scope", replayed, wanted[1])):
+                if line in operation_refusals(proofs):
+                    rejected.append(f"scope-replay: {name}: {line}")
+            if len(rejected) != 2:
+                escaped = "an authorization used again or replayed from another scope is admitted"
+        return {"rejected": rejected, "fault": fault, "escaped": escaped}
     if fault != "missing-task-trailer":
         raise ContractError(f"the authorization-chain family knows no fault {fault!r}")
 
     root = Path(spec.root) / "authorization-chain-fault"
-    repo, base = _chain_fixture(root, side_trailer=False)
-    rejected = [f"missing-task-trailer: {reason}" for reason in _chain_rejections(repo, base)]
-    return {"rejected": rejected, "fault": fault}
+    cases = (("a side delivery without a Task trailer under a merge with a valid one", "missing", "trailered", "side"),
+             ("a merge without a Task trailer", "trailered", "missing", "merge"),
+             ("an empty Task trailer", "empty", "trailered", "side"),
+             ("a Task line outside the trailer block", "outside", "trailered", "side"))
+    for index, (name, side_kind, merge_kind, unlabelled) in enumerate(cases):
+        repo, base, side = _chain_fixture(root / f"case-{index}", side_kind, merge_kind)
+        walked = walked_trailers(repo, base)
+        merge = _git(repo, "rev-parse", "HEAD")
+        # The commit that lacks its trailer, and the other one an agreement could excuse instead.
+        bare, other = (side, merge) if unlabelled == "side" else (merge, side)
+        refusal = f"{bare[:12]} carries no Task trailer"
+        strangers = {**walked, "0" * 40: None}
+        without = {commit: trailer for commit, trailer in walked.items() if commit != bare}
+        reads = (("its walk", chain_refusals(walked), [refusal]),
+                 ("the three verified exceptions", chain_refusals(walked, agreed=VERIFIED_K1), [refusal]),
+                 ("a one-case agreement", chain_refusals(walked, agreed=(other,)), [refusal]),
+                 ("per-commit results without the untrailed commit's",
+                  chain_refusals(walked, recorded=without)[:1],
+                  [f"1 walked commit(s) have no recorded result: ['{bare[:12]}']"]),
+                 ("per-commit results naming no walked commit",
+                  chain_refusals(walked, recorded=strangers)[:1],
+                  ["1 recorded result(s) name no walked commit: ['000000000000']"]))
+        admitted = [f"{label} gave {refusals}, not {wanted}" for label, refusals, wanted in reads
+                    if refusals != wanted]
+        if admitted:
+            escaped = escaped or f"{name}: {admitted[0]}"
+        else:
+            rejected.append(f"missing-task-trailer: {name}: {refusal}")
+    return {"rejected": rejected, "fault": fault, "escaped": escaped}
+
+
+# --- the pinned merges and the chain that opens ongoing operation ----------------------------
+
+# The three automatic merges the order pins by full id: (the delivery, the merge commit, its
+# parents in order, its tree, the range of the delivery it belongs to, the SHA256 of the task
+# receipt). They are also the agreement's three historical Task-trailer exceptions; the
+# agreement before this one covered the first alone.
+HISTORICAL_MERGES = (
+    ("PR 11 correction, stage 28", "07b8ade729c03ed2d80145e8b3920700324af602",
+     ("4a91536f9c18dee2b29900ec2d808b62910b6bce", "74758b25eaec4747161ec5f79417733d7c9de689"),
+     "a7d5f05a26e337f4972227fb93cd31f4fc52c447",
+     ("74758b25eaec4747161ec5f79417733d7c9de689", "07b8ade729c03ed2d80145e8b3920700324af602"),
+     "3cd81ec0200ee64a97a11f3b43ed632dd3e49bea375415db9a7da0282a8bb7c6"),
+    ("PR 14, the first side merge, stage 39", "4febe7ad20c4551bef2e12492c761a18f14e7454",
+     ("b85a466511cc0459e07e894a695b4ab62fd5ae57", "55245b0301e2fb83667abce9153433e63e636463"),
+     "de5255eeebb586d91d6f0b1104224369564d0d62",
+     ("55245b0301e2fb83667abce9153433e63e636463", "32ad9bd40b484600f9bfd1c6ced05ad66079ff4a"),
+     "2d11ce4cfad85ca03e42fd1386a3769f9606f0a5e5c3fc1ad6cf51f87effbb04"),
+    ("PR 14, the second side merge, stage 39", "b85a466511cc0459e07e894a695b4ab62fd5ae57",
+     ("fec91759a8cdd9bc0ebe0864c3a9c383c81fb017", "34ae4d9b0b846db532d08959ca301550278e9b8e"),
+     "50d3732179c435b8b55678373d562d4652edd4f6",
+     ("55245b0301e2fb83667abce9153433e63e636463", "32ad9bd40b484600f9bfd1c6ced05ad66079ff4a"),
+     "2d11ce4cfad85ca03e42fd1386a3769f9606f0a5e5c3fc1ad6cf51f87effbb04"),
+)
+
+# The distinct proofs ongoing automatic operation rests on, checked in this order against
+# their own source records: the customer's explicit approval of the pilot; a successful load
+# check of the same build on the same evidence; a later explicit authorization of the exact
+# ongoing scope and version; and, for a scope broader than the pilot's, a safety proof of its
+# own. An agreement to the order or to its plan is no operating authority.
+PROOF_ORDER = ("pilot_approval", "load_check", "operation_authorization", "safety_proof")
+OPERATING_VERSION = "fixture:version-1"
+
+
+def _merge_model(root: Path, hand_edited: bool = False, mark: str = "") -> dict:
+    """A private repository shaped like one pinned merge, with the private files a reading of
+    it needs. BASE, a trunk delivery and a side delivery — each carrying its Task trailer —
+    and their merge, on a `core` branch that stands for the Core record. The merge is the
+    automatic merge of its parents unless `hand_edited`: then it also carries a change neither
+    parent holds. `mark` is written into BASE, so models built for different merges hold
+    different commits. The task receipt names the delivery's range and the hook's record names
+    the merge it checked. Returns the full ids and the receipt's SHA256."""
+    root.mkdir(parents=True, exist_ok=True)
+    repo = root / "repo"
+    repo.mkdir()
+
+    def commit(message: str, day: int) -> str:
+        _git(repo, "add", "-A")
+        _git(repo, "commit", "-q", "-m", message, dates=(CHAIN_DAY.format(day),) * 2)
+        return _git(repo, "rev-parse", "HEAD")
+
+    _git(repo, "init", "-q")
+    (repo / "base.txt").write_text(f"base {mark}\n")
+    base = commit("BASE", 1)
+    (repo / "trunk.txt").write_text("trunk\n")
+    trunk = commit("Trunk\n\nTask: fixture\n", 2)
+    _git(repo, "checkout", "-q", "-b", "side", base)
+    (repo / "side.txt").write_text("side\n")
+    side = commit("Side\n\nTask: fixture\n", 3)
+    _git(repo, "checkout", "-q", trunk)
+    _git(repo, "merge", "-q", "--no-ff", "-m", "Merge\n\nTask: fixture\n", "side")
+    if hand_edited:
+        (repo / "hand.txt").write_text("neither parent holds this line\n")
+        _git(repo, "add", "-A")
+        _git(repo, "commit", "-q", "--amend", "--no-edit", dates=(CHAIN_DAY.format(4),) * 2)
+    head = _git(repo, "rev-parse", "HEAD")
+    _git(repo, "branch", "core")
+    receipt = json.dumps({"base": base, "head": head, "landed_at": "2026-12-04T00:00:00Z"},
+                        sort_keys=True)
+    (root / "receipt.json").write_text(receipt)
+    (root / "hook-checks").write_text(f"{head}\n")
+    return {"base": base, "trunk": trunk, "side": side, "head": head,
+            "receipt": hashlib.sha256(receipt.encode()).hexdigest()}
+
+
+def merge_reading(root: Path, commit: str, delivery: "tuple[str, str]") -> dict:
+    """What the private repository under `root` says of one merge `commit` in the delivery
+    `delivery` (its base and head): the full id, the parents in order, the tree and the tree
+    Git computes for the automatic merge of those parents, whether the commit lies in the
+    delivery and on the `core` branch, the SHA256 of the task receipt, and whether the hook's
+    record names it. The tree Git computes is written apart from the repository's objects."""
+    repo, objects = root / "repo", root / "objects"
+    full = _git(repo, "rev-parse", "--verify", f"{commit}^{{commit}}", objects=objects)
+    parents = _git(repo, "show", "-s", "--format=%P", full, objects=objects).split()
+    if len(parents) != 2:
+        raise ContractError(f"{full[:12]} is no merge: it has {len(parents)} parent(s)")
+    tree = _git(repo, "show", "-s", "--format=%T", full, objects=objects)
+    automatic = _git(repo, "merge-tree", "--write-tree", *parents, objects=objects).split("\n")[0]
+    base, head = delivery
+    inside = _ancestor(repo, base, full, objects) and _ancestor(repo, full, head, objects)
+    receipt = root / "receipt.json"
+    return {"commit": full, "parents": parents, "tree": tree, "automatic": automatic,
+            "in_range": inside and not _ancestor(repo, full, base, objects),
+            "in_core": _ancestor(repo, full, "core", objects),
+            "receipt": hashlib.sha256(receipt.read_bytes()).hexdigest() if receipt.exists() else None,
+            "hook_check": full in (root / "hook-checks").read_text().split()}
+
+
+def merge_refusals(reading: dict, pin: tuple, agreed: tuple) -> list:
+    """Why a merge read from a repository is not one of the deliveries the agreement admits.
+    The reading must be the pinned merge in every part the order names — its identity, each
+    parent in order, its tree, which is the automatic merge of its parents, its delivery, its
+    task receipt, the Core record holding it and the hook's check of it — and the agreement
+    must name it by full id. A part that differs is refused for that part alone."""
+    name, commit, parents, tree, delivery, receipt = pin
+    refusals = []
+    if reading["commit"] != commit:
+        refusals.append(f"{name}: the repository names {reading['commit'][:12]}, not the pinned {commit[:12]}")
+    if reading["parents"] != list(parents):
+        order = " in the other order" if sorted(reading["parents"]) == sorted(parents) else ""
+        refusals.append(f"{name}: its parents are {[p[:12] for p in reading['parents']]}{order}, "
+                        f"not {[p[:12] for p in parents]}")
+    if reading["tree"] != tree:
+        refusals.append(f"{name}: its tree is {reading['tree'][:12]}, not the pinned {tree[:12]}")
+    if reading["automatic"] != reading["tree"]:
+        refusals.append(f"{name}: its tree is not the automatic merge of its parents")
+    if not reading["in_range"]:
+        refusals.append(f"{name}: the commit lies outside the delivery {delivery[0][:12]}..{delivery[1][:12]}")
+    if reading["receipt"] != receipt:
+        refusals.append(f"{name}: the task receipt hashes to {reading['receipt']}, not the pinned {receipt}")
+    if not reading["in_core"]:
+        refusals.append(f"{name}: the Core record does not hold the commit")
+    if not reading["hook_check"]:
+        refusals.append(f"{name}: the hook's check of the merge is missing")
+    if commit not in agreed:
+        refusals.append(f"{name}: the commit is outside the agreed exceptions")
+    return refusals
+
+
+def _merge_pins(root: Path) -> "list[tuple[Path, dict, dict, tuple]]":
+    """(the model's root, its ids, what its merge reads as, the pin describing it exactly), one
+    private model per pinned merge."""
+    pins = []
+    for index in range(len(HISTORICAL_MERGES)):
+        case = root / f"merge-{index}"
+        model = _merge_model(case, mark=HISTORICAL_MERGES[index][0])
+        delivery = (model["base"], model["head"])
+        reading = merge_reading(case, model["head"], delivery)
+        pin = (HISTORICAL_MERGES[index][0], model["head"], (model["trunk"], model["side"]),
+               reading["tree"], delivery, reading["receipt"])
+        pins.append((case, model, reading, pin))
+    return pins
+
+
+def merge_pin_refusals(root: Path) -> list:
+    """Why the reading of a pinned merge, or the agreement on it, would not be refused when it
+    differs in one part. Each model's merge is read exactly as its pin says and admitted;
+    then one part of the pin, of the reading or of the agreement is varied alone, and each
+    variation must be refused for that part alone: a parent, the order of the parents, the
+    pinned tree, the automatic tree, the delivery, the receipt, the commit's identity, the
+    consent and the hook's check. A merge edited by hand is refused though its pin names
+    its tree, and a fourth merge that no agreement names is refused for the agreement alone.
+    The agreement before this one, which covered its first merge alone, admits that model
+    and refuses the other two."""
+    pins = _merge_pins(root)
+    agreed = tuple(pin[1] for _, _, _, pin in pins)
+    admitted = []
+    for _, _, reading, pin in pins:
+        admitted += merge_refusals(reading, pin, agreed)
+    name, commit, parents, tree, delivery, receipt = pins[0][3]
+    _, model, reading, _ = pins[0]
+
+    def varied(label: str, *, pin_change: dict = {}, reading_change: dict = {}, consent: tuple = agreed,
+               reading_value: "dict | None" = None) -> list:
+        altered_pin = (name, pin_change.get("commit", commit), pin_change.get("parents", parents),
+                       pin_change.get("tree", tree), pin_change.get("delivery", delivery),
+                       pin_change.get("receipt", receipt))
+        refusals = merge_refusals({**reading, **reading_change} if reading_value is None else reading_value,
+                                  altered_pin, consent)
+        return ([] if len(refusals) == 1
+                else [f"{label}: {len(refusals)} refusal(s) where one is needed: {refusals}"])
+
+    # The delivery is not a field of the pin the reading is compared with: the merge is read
+    # again as the only commit of its delivery, which it cannot be.
+    # A pin naming another commit is consented to for this variation alone, so the identity is
+    # the only part that differs.
+    # Each pinned merge is varied alone. The delivery is not a field of the pin the reading is
+    # compared with: the merge is read again as the only commit of its delivery, which it
+    # cannot be. A pin naming another commit is consented to for that variation alone, so its
+    # identity is the only part that differs.
+    for case, model, reading, pin in pins:
+        name, commit, parents, tree, delivery, receipt = pin
+        for label, arguments in (
+                ("the delivery", {"reading_value": merge_reading(case, commit, (commit, commit))}),
+                ("the first parent", {"pin_change": {"parents": (delivery[0], parents[1])}}),
+                ("the second parent", {"pin_change": {"parents": (parents[0], delivery[0])}}),
+                ("the order of the parents", {"pin_change": {"parents": parents[::-1]}}),
+                ("the pinned tree", {"pin_change": {"tree": "0" * 40}}),
+                ("the automatic tree", {"reading_change": {"automatic": "0" * 40}}),
+                ("the receipt", {"pin_change": {"receipt": "0" * 64}}),
+                ("the commit's identity", {"pin_change": {"commit": model["trunk"]},
+                                          "consent": agreed + (model["trunk"],)}),
+                ("the consent", {"consent": ()}),
+                ("the hook's check", {"reading_change": {"hook_check": False}})):
+            admitted += varied(f"{name}: {label}", **arguments)
+    for label, edited, mark in (("a merge edited by hand", True, "edited"), ("a fourth merge", False, "fourth")):
+        case = root / ("merge-edited" if edited else "merge-fourth")
+        extra = _merge_model(case, hand_edited=edited, mark=mark)
+        extra_delivery = (extra["base"], extra["head"])
+        extra_reading = merge_reading(case, extra["head"], extra_delivery)
+        extra_pin = (name, extra["head"], (extra["trunk"], extra["side"]), extra_reading["tree"],
+                     extra_delivery, extra_reading["receipt"])
+        wanted = ("its tree is not the automatic merge of its parents" if edited
+                  else "the commit is outside the agreed exceptions")
+        # The merge edited by hand is consented to, so its tree is the only part that differs;
+        # the fourth merge is whole but was never agreed.
+        refusals = merge_refusals(extra_reading, extra_pin, agreed + (extra["head"],) if edited else agreed)
+        if refusals != [f"{name}: {wanted}"]:
+            admitted.append(f"{label} gives {refusals}, not [{name}: {wanted}]")
+    for index, (_, _, later, pin) in enumerate(pins[1:], start=1):
+        refusals = merge_refusals(later, pin, agreed[:1])
+        if len(refusals) != 1 or "outside the agreed exceptions" not in refusals[0]:
+            admitted.append(f"the one-merge agreement gives {refusals} for the merge {index + 1}")
+    return admitted
+
+
+# An ongoing operation and the three proofs that open it. Each proof carries its kind, its own
+# id, who issued it and when it was issued; an approval or an authorization names the scope
+# it opens; the load check names its outcome, the build and the evidence it checked.
+OPERATION = {"scope": "fixture:profile", "version": OPERATING_VERSION, "build": "fixture:build-1",
+             "evidence": "fixture:evidence-1", "pilot_scope": "fixture:pilot", "broader": False,
+             "collection_started_at": "2026-12-10T00:00:00Z", "activation_at": "2026-12-20T00:00:00Z"}
+OPERATING_PROOFS = (
+    {"kind": "pilot_approval", "id": "fixture:approval-1", "scope": "fixture:pilot", "issuer": "customer",
+     "at": "2026-12-09T00:00:00Z"},
+    {"kind": "load_check", "id": "fixture:check-1", "outcome": "success", "build": "fixture:build-1",
+     "evidence": "fixture:evidence-1", "at": "2026-12-12T00:00:00Z"},
+    {"kind": "operation_authorization", "id": "fixture:authority-1", "scope": "fixture:profile",
+     "version": OPERATING_VERSION, "issuer": "customer", "at": "2026-12-15T00:00:00Z"})
+
+
+def operation_refusals(proofs: list, operation: dict = OPERATION) -> list:
+    """Why the proofs a chain holds do not open the ongoing automatic operation that
+    `operation` describes. Each proof of PROOF_ORDER is read once and in that order: the
+    approval of the pilot before the pilot's collection began; a successful load check of the
+    operating build on the operating evidence; an authorization of the operating scope and
+    version issued later than both, by the customer, before activation and not by using the
+    pilot's approval again; and a safety proof of its own when the scope is broader than the
+    pilot's. An agreement to the order or to its plan is refused as operating authority."""
+    refusals = []
+    found = {kind: [proof for proof in proofs if proof["kind"] == kind] for kind in PROOF_ORDER}
+    for kind in ("order_agreement", "plan_approval"):
+        if any(proof["kind"] == kind for proof in proofs):
+            refusals.append(f"{kind}: it is no operating authority")
+    for kind in PROOF_ORDER:
+        if len(found[kind]) != 1 and (kind != "safety_proof" or operation["broader"]):
+            refusals.append(f"{kind}: {len(found[kind])} proof(s) where one is needed")
+    if any(len(found[kind]) != 1 for kind in PROOF_ORDER[:3]):
+        return refusals
+    approval, check, authority = (found[kind][0] for kind in PROOF_ORDER[:3])
+    if approval["scope"] != operation["pilot_scope"]:
+        refusals.append(f"pilot_approval: it approves {approval['scope']}, not the pilot's "
+                        f"{operation['pilot_scope']}")
+    if approval["at"] >= operation["collection_started_at"]:
+        refusals.append("pilot_approval: it is dated after the pilot's collection began")
+    if check["outcome"] != "success":
+        refusals.append(f"load_check: its outcome is {check['outcome']}, not success")
+    if (check["build"], check["evidence"]) != (operation["build"], operation["evidence"]):
+        refusals.append(f"load_check: it checks {check['build']} on {check['evidence']}, not the "
+                        f"operating {operation['build']} on {operation['evidence']}")
+    if (authority["scope"], authority["version"]) != (operation["scope"], operation["version"]):
+        refusals.append(f"operation_authorization: it authorizes {authority['scope']} at "
+                        f"{authority['version']}, not the operating {operation['scope']} at "
+                        f"{operation['version']}")
+    if authority["at"] <= approval["at"]:
+        refusals.append("operation_authorization: it is dated no later than the pilot's approval")
+    if authority["at"] <= check["at"]:
+        refusals.append("operation_authorization: it is dated no later than the load check")
+    if authority["at"] >= operation["activation_at"]:
+        refusals.append("operation_authorization: it is dated after the activation")
+    if authority["id"] == approval["id"]:
+        refusals.append("operation_authorization: it is the pilot's approval used again")
+    if authority["issuer"] != "customer":
+        refusals.append(f"operation_authorization: it is issued by {authority['issuer']}, not by the customer")
+    return refusals
+
+
+def operation_chain_refusals() -> list:
+    """Why the validator of an operating chain would not refuse a chain that lacks, replaces,
+    replays outside its scope or misorders a proof. The valid private chain is admitted
+    first. Then each proof is left out; the load check is replaced by a second approval of the
+    pilot; each proof is replayed from another scope, another version, another build or another
+    pilot; the proofs are misordered in each way the order forbids; the operating authority is
+    an agreement to the order or to its plan; the pilot's approval is used again; the
+    authorization is issued by the service itself; and a broader scope stands with and without
+    its own safety proof. Each variation must be refused for that variation alone: the lines
+    the order gives for it, and no other."""
+    admitted = operation_refusals(OPERATING_PROOFS)
+
+    def varied(proofs: list, *lines: str, operation: dict = OPERATION) -> list:
+        """Why a varied chain is not refused for its variation alone: the refusals must be the
+        lines named and no other."""
+        given = operation_refusals(proofs, operation)
+        return [] if given == list(lines) else [f"{lines} is not what is refused: {given}"]
+
+    missing = lambda kind: f"{kind}: 0 proof(s) where one is needed"
+    for proof in OPERATING_PROOFS:
+        admitted += varied([p for p in OPERATING_PROOFS if p["kind"] != proof["kind"]], missing(proof["kind"]))
+    # The load check's place is taken by a second approval of the pilot: the check is missing
+    # and the approval is no longer one.
+    second_approval = [p for p in OPERATING_PROOFS if p["kind"] != "load_check"]
+    second_approval.append({**OPERATING_PROOFS[0], "id": "fixture:approval-2"})
+    admitted += varied(second_approval, f"pilot_approval: 2 proof(s) where one is needed", missing("load_check"))
+    version = f"{OPERATING_VERSION}, not the operating {OPERATION['scope']} at {OPERATING_VERSION}"
+    for kind, change, *lines in (
+            ("pilot_approval", {"scope": "fixture:another-pilot"},
+             f"pilot_approval: it approves fixture:another-pilot, not the pilot's {OPERATION['pilot_scope']}"),
+            ("pilot_approval", {"at": OPERATION["collection_started_at"]},
+             "pilot_approval: it is dated after the pilot's collection began"),
+            ("load_check", {"outcome": "failed"}, "load_check: its outcome is failed, not success"),
+            ("load_check", {"build": "fixture:build-0"},
+             f"load_check: it checks fixture:build-0 on {OPERATION['evidence']}, not the operating "
+             f"{OPERATION['build']} on {OPERATION['evidence']}"),
+            ("load_check", {"evidence": "fixture:evidence-0"},
+             f"load_check: it checks {OPERATION['build']} on fixture:evidence-0, not the operating "
+             f"{OPERATION['build']} on {OPERATION['evidence']}"),
+            ("operation_authorization", {"scope": "fixture:another-profile"},
+             f"operation_authorization: it authorizes fixture:another-profile at {version}"),
+            ("operation_authorization", {"version": "fixture:version-0"},
+             f"operation_authorization: it authorizes {OPERATION['scope']} at fixture:version-0, "
+             f"not the operating {OPERATION['scope']} at {OPERATING_VERSION}"),
+            # Dated before the approval, such an authorization is before the load check as well.
+            ("operation_authorization", {"at": OPERATING_PROOFS[0]["at"]},
+             "operation_authorization: it is dated no later than the pilot's approval",
+             "operation_authorization: it is dated no later than the load check"),
+            ("operation_authorization", {"at": OPERATING_PROOFS[1]["at"]},
+             "operation_authorization: it is dated no later than the load check"),
+            ("operation_authorization", {"at": OPERATION["activation_at"]},
+             "operation_authorization: it is dated after the activation"),
+            ("operation_authorization", {"id": OPERATING_PROOFS[0]["id"]},
+             "operation_authorization: it is the pilot's approval used again"),
+            ("operation_authorization", {"issuer": "service"},
+             "operation_authorization: it is issued by service, not by the customer")):
+        chain = [{**p, **change} if p["kind"] == kind else p for p in OPERATING_PROOFS]
+        admitted += varied(chain, *lines)
+    # An agreement to the order or to its plan stands where the authorization should: it is no
+    # authority, and the authorization is missing.
+    for authority in ("order_agreement", "plan_approval"):
+        borrowed = [*OPERATING_PROOFS[:2], {**OPERATING_PROOFS[2], "kind": authority}]
+        admitted += varied(borrowed, f"{authority}: it is no operating authority", missing("operation_authorization"))
+    broader = {**OPERATION, "broader": True}
+    # A broader scope needs a safety proof of its own; the pilot's own scope needs none.
+    safety = {"kind": "safety_proof", "id": "fixture:safety-1", "issuer": "customer", "at": "2026-12-16T00:00:00Z"}
+    admitted += varied(OPERATING_PROOFS, missing("safety_proof"), operation=broader)
+    admitted += varied([*OPERATING_PROOFS, safety], operation=broader)
+    return admitted
+
 
 
 # --- family: suite accounting -----------------------------------------------------------------
@@ -716,31 +2176,41 @@ FAILED_PAIR = 7
 MEASURED = ("ok", "refused_pairs", "failures", "command_excess_p95_ms")
 
 
+def _bench_row(bench, command: str) -> dict:
+    """The spool row a recording-on run of a bench command leaves when it did its work."""
+    return {"kind": "command", "session_id": bench.BENCH_SESSION,
+            "fields": {"command": command, "outcome": "ok", "node_after": bench.REACHED[command]}}
+
+
 def _measured(bench, runs: list) -> dict:
     """The bench's verdict over the family's own timing. `runs` gives each pair's recording-on
-    and recording-off runs in pair order, as the bench's own timing would read them. The family
-    stands where the bench's timing stands and nowhere else: which pairs are timed, what their
-    excess is and whether the run passes stay the bench's own reading."""
-    def timed(verb, env, root):
-        if verb == bench.REGISTER:
-            return 0.0, 0.0, 0  # the bench's own preparation; the pairs are laid out after it
+    and recording-off runs in pair order, as (CPU ms, wall ms, exit code). The family stands in
+    for what the bench observes of one timed run and nowhere else: which pairs are timed, what
+    their excess is and whether the run passes stay the bench's own reading. A run is reported
+    as one that reached the node its command reaches and, with recording on, appended its row;
+    whether the bench reads that from a real run is what the bench's own tests show."""
+    def timed_run(verb, env, registered, base):
         index = len(asked)  # a pair's recording-on run first, then its recording-off run
         asked.append(env)
-        return runs[index // 2][index % 2]
+        recorded = env.get(bench.OFF_ENV) != "off"
+        return {"cost": runs[index // 2][index % 2], "node": bench.REACHED[verb[0]],
+                "rows": [_bench_row(bench, verb[0])] if recorded else []}
 
     asked = []
-    kept = bench.hook_run, bench.command_run
+    kept = bench.hook_run, bench.timed_run
     bench.hook_run = lambda env: (1.0, 1.0)
-    bench.command_run = timed
-    # The bench refuses an environment with recording off (see `_off_refusal`). Nothing is
-    # timed here: both of its sources are replaced above, so no process starts. For the
-    # measurement the switch of this process reads as on, and it is put back whatever happens.
+    bench.timed_run = timed_run
+    # The bench refuses an environment with recording off (see `_off_refusal`). No command of
+    # the sequence starts here: what the bench reads of each timed run is replaced above. The
+    # one process it still starts is its own registration of its session, with recording off, in
+    # a private state root under a temp directory it removes. For the measurement the switch of
+    # this process reads as on, and it is put back whatever happens.
     try:
         measured = _with_switch(bench, "on", bench.bench, hook_runs=1, pairs=BENCH_PAIRS,
                                 hook_bound_ms=BENCH_BOUNDS[0], command_bound_ms=BENCH_BOUNDS[1],
                                 sequence=((BENCH_VERB,),))
     finally:
-        bench.hook_run, bench.command_run = kept
+        bench.hook_run, bench.timed_run = kept
     if len(asked) != 2 * len(runs):
         raise ContractError(f"the bench timed {len(asked) // 2} pair(s), and this family laid out {len(runs)}")
     return measured
@@ -928,18 +2398,27 @@ FAMILIES = (
            epoch_conservation_negative, ("hidden-unranked",),
            ("the conserved epoch of a task landed live",),
            entries=("lib.telemetry.portability.merge", "lib.telemetry.portability.export")),
-    Family("metering", ("deadline_scope", "require_counter_deltas",
-                         "verify_phase_weights"), metering_positive, metering_negative,
-           ("counters-flat",), ("the production meter's own counters",)),
+    Family("metering", ("deadline_scope", "require_counter_deltas"), metering_positive, metering_negative,
+           ("counters-flat", "termination-waits-for-the-ending"),
+           ("the meter's own worker meeting the deadline under the admitted load",
+            "the automatic delivery showing each session ending and each task termination within the deadline"),
+           entries=("lib.telemetry.meter.collect.collect", "lib.telemetry.meter.report.report",
+                    "lib.telemetry.sync.latency_marks")),
     Family("difficulty-scope", ("verify_difficulty_scope",), difficulty_scope_positive,
-           difficulty_scope_negative, ("scope-inflated",)),
+           difficulty_scope_negative, ("scope-inflated",), SCOPE_OWED,
+           entries=("lib.telemetry.report.difficulties", "lib.telemetry.substrate.severity_of",
+                    "lib.telemetry.sync.latency_marks")),
     Family("fixture-identity", ("verify_fixture_identity",), fixture_identity_positive,
            fixture_identity_negative, ("fixture-drift",),
            entries=("lib.telemetry.importer._import_fixture_causes", "lib.telemetry.report.difficulties",
                     "lib.telemetry.substrate.compute")),
     Family("authorization-chain", ("verify_authorization_chain",), authorization_chain_positive,
-           authorization_chain_negative, ("missing-task-trailer",),
-           ("the three verified K1 deliveries",)),
+           authorization_chain_negative, ("missing-task-trailer", "altered-merge", "scope-replay"),
+           ("the three verified K1 deliveries in the delivery tree",),
+           entries=("lib.telemetry.acceptance_history.walked_trailers",
+                    "lib.telemetry.acceptance_history.chain_refusals",
+                    "lib.telemetry.acceptance_history.merge_refusals",
+                    "lib.telemetry.acceptance_history.operation_refusals")),
     Family("suite-accounting", ("verify_suite_accounting",), suite_accounting_positive,
            suite_accounting_negative, ("failed-command-counted",),
            ("the working suite gate store's own records",),

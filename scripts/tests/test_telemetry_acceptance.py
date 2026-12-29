@@ -49,9 +49,12 @@ def _family(name, positive, negative=None, faults=(), flag=None):
 
 
 def _spec(families, **options):
+    """The spec of a run that enables each family by its first flag, as the command line gives it:
+    a switch is on, and the one flag that takes a value carries the order's scope."""
     spec = acceptance.Spec(**options)
     for family in families:
-        setattr(spec, family.flags[0], True)
+        setattr(spec, family.flags[0], "sessions-and-explicit-tasks" if family.flags[0] == "deadline_scope"
+                else True)
     return spec
 
 
@@ -173,7 +176,10 @@ def test_an_entry_that_cannot_be_reached_is_no_verdict_either(entry, reason):
 # The families that once compared a fixture written in the harness with a rule written beside
 # it, and now read the product's own record of the fixture (family, the option that enables it).
 REBUILT = (("fixture-identity", "--verify-fixture-identity"),
-           ("suite-accounting", "--verify-suite-accounting"))
+           ("suite-accounting", "--verify-suite-accounting"),
+           ("difficulty-scope", "--verify-difficulty-scope"),
+           ("authorization-chain", "--verify-authorization-chain"),
+           ("metering", "--require-counter-deltas --deadline-scope sessions-and-explicit-tasks"))
 
 
 def test_no_family_judges_only_a_fixture_of_its_own():
@@ -187,7 +193,7 @@ def test_a_rebuilt_family_reads_the_product_and_refuses_its_own_fault(name, opti
     """The family proves through the product in its positive mode, and refuses its fault when
     the private record the product reads is altered."""
     family = next(family for family in command.FAMILIES if family.name == name)
-    argv = ["contracts", "--offline", option]
+    argv = ["contracts", "--offline", *option.split()]
     code, report = command.run(_parse(argv))
     assert (code, report.get("diagnostic")) == (PROVED, None), report
     code, report = command.run(_parse([*argv, "--fault", family.faults[0]]))
@@ -199,7 +205,8 @@ def test_the_suite_accounting_family_sees_a_failed_command_counted_as_a_timed_pa
     """With the bench's own rule counting a pair whose command failed, the family reports the
     fault as escaped: its refusal is the product's, and not a rule of the family's own."""
     bench = acceptance.load_script("telemetry-bench")
-    monkeypatch.setattr(bench, "pair_excess", lambda verb, on, off: (on[0] - off[0], None))
+    monkeypatch.setattr(bench, "pair_excess",
+                        lambda verb, on, off: (on["cost"][0] - off["cost"][0], None))
     code, report = command.run(_parse(["contracts", "--offline", "--verify-suite-accounting",
                                        "--fault", "failed-command-counted"]))
     assert code == PROVED, report  # an escaped fault proves, and so fails the negative control
@@ -474,6 +481,16 @@ def test_an_unknown_subcommand_is_refused_by_the_command_line():
 def test_contracts_without_a_family_are_not_a_success():
     code, report = command.run(_parse(["contracts", "--offline"]))
     assert code == MISSING and report["diagnostic"] == "no contract family is enabled"
+
+
+def test_the_metering_family_without_its_scope_is_a_missing_input():
+    """The scope of the meter deadline is an input of its family. A run that enables the family
+    and names no scope has nothing to judge and says which input it lacks; it does not refuse
+    the empty scope as though the product had failed."""
+    code, report = command.run(_parse(["contracts", "--offline", "--require-counter-deltas"]))
+    assert code == MISSING and report["ok"] is False
+    assert report["diagnostic"] == ("missing evidence: metering: positive: missing input: --deadline-scope names "
+                                    "the waiters the meter deadline covers")
 
 
 def _owing():
