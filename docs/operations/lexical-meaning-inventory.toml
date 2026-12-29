@@ -1387,23 +1387,41 @@ hit_classes = ["meaning-decision", "meaning-decision"]
 open_violation = "GRATITUDE_RE and META_RE keywords alone decide a prompt is a question about the resolution gate"
 reviewed_by = "developer"
 
-[sites."scripts/hook-resolution-reminder.py::merged_leftover_hint::pattern.match"]
-class = "structural"
-ground = "SHARED_BRANCH_RE.match tests a git branch name against trunk/shared name prefixes (identifier)."
-hits = 1
-reviewed_by = "developer"
-
 [sites."scripts/hook-resolution-reminder.py::<module>::re.compile"]
 class = "meaning-decision"
-ground = "SHARED_BRANCH_RE is a branch-name pattern; GRATITUDE_RE and META_RE are multilingual keyword sets deciding gratitude / resolution-meta-question meaning; WORD_RE is a word-count tokenizer."
-hits = 4
-hit_classes = ["structural", "meaning-decision", "meaning-decision", "structural"]
+ground = "GRATITUDE_RE and META_RE are multilingual keyword sets deciding gratitude / resolution-meta-question meaning; WORD_RE is a word-count tokenizer."
+hits = 3
+hit_classes = ["meaning-decision", "meaning-decision", "structural"]
 open_violation = "the compiled GRATITUDE_RE and META_RE multilingual keyword sets behind the resolution nudge"
 reviewed_by = "developer"
 
-[sites."scripts/hook-resolution-reminder.py::unpushed_branch_hint::pattern.match"]
+[sites."scripts/lib/rules/task_reminders.py::<module>::re.compile"]
 class = "structural"
-ground = "SHARED_BRANCH_RE.match tests the current git branch name against trunk/shared name prefixes (identifier)."
+ground = "SHARED_BRANCH is a pattern of trunk/shared git branch name prefixes (identifier)."
+hits = 1
+reviewed_by = "developer"
+
+[sites."scripts/lib/rules/task_reminders.py::leftover_advice::pattern.match"]
+class = "structural"
+ground = "SHARED_BRANCH.match tests a git branch name against trunk/shared name prefixes (identifier)."
+hits = 1
+reviewed_by = "developer"
+
+[sites."scripts/lib/rules/task_reminders.py::unpushed_advice::pattern.match"]
+class = "structural"
+ground = "SHARED_BRANCH.match tests the current git branch name against trunk/shared name prefixes (identifier)."
+hits = 1
+reviewed_by = "developer"
+
+[sites."scripts/agentctl/closing_reminders.py::<module>::re.compile"]
+class = "structural"
+ground = "PUSH_DENIED lists fixed refusal messages of git and its remotes, which git prints untranslated under LC_ALL=C."
+hits = 1
+reviewed_by = "developer"
+
+[sites."scripts/agentctl/closing_reminders.py::_GitWithinLimit.push_exit_code::pattern.search"]
+class = "structural"
+ground = "PUSH_DENIED.search tells an access refusal in the error output of `git push --dry-run` from a failure of git itself; it reads program output, not prose."
 hits = 1
 reviewed_by = "developer"
 

@@ -10,6 +10,10 @@ Guards the two surfaces against silent regression:
 """
 from __future__ import annotations
 
+import json
+import os
+import subprocess
+import sys
 from pathlib import Path
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
@@ -27,7 +31,18 @@ def test_claude_md_resolution_region_names_quality_rating():
     assert "1-5 quality rating" in region
 
 
-def test_resolution_hook_print_names_quality_rating_and_leaf():
-    src = RESOLUTION_HOOK.read_text(encoding="utf-8")
-    assert "quality rating" in src
-    assert "quality-regression-investigation" in src
+def test_resolution_hook_print_names_quality_rating_and_leaf(tmp_path):
+    state = tmp_path / "root" / "agentctl" / "state" / "parked.json"
+    state.parent.mkdir(parents=True)
+    state.write_text(json.dumps({"node": "RESOLUTION", "resolution": {"passed": False}}), encoding="utf-8")
+    env = {k: v for k, v in os.environ.items() if k != "CLAUDE_CONFIG_DIR"}
+    env.update(CLAUDE_AGENT_HOME=str(tmp_path / "root"), HOME=str(tmp_path / "home"))
+
+    done = subprocess.run(
+        [sys.executable, str(RESOLUTION_HOOK)], cwd=tmp_path, env=env, capture_output=True, text=True,
+        input=json.dumps({"session_id": "parked", "cwd": str(tmp_path), "prompt": "thanks"}),
+    )
+
+    assert done.returncode == 0, done.stderr
+    assert "1-5 quality rating" in done.stdout
+    assert "quality-regression-investigation" in done.stdout

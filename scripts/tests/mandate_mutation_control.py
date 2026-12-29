@@ -714,8 +714,8 @@ CATALOGUE: "dict[str, Mutant]" = {
     ),
     "basis-skips-only-under-mandate": Mutant(
         CLI,
-        "    if not by_agent and not mandate_basis:\n        blockers = (\n",
-        "    if False:\n        blockers = (\n",
+        "    if not by_agent and not mandate_basis:\n        turn_blockers, turn_warnings =",
+        "    if False:\n        turn_blockers, turn_warnings =",
         _ids(T_BASIS, "test_a_non_mandate_approval_still_requires_presentation_and_grants_approval[user]"),
     ),
     "basis-exact-norm": Mutant(
