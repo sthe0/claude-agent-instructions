@@ -1084,6 +1084,20 @@ def test_engine_start_hook_says_the_closed_child_is_closed(world, monkeypatch, c
     assert stamped == []
 
 
+def test_a_closed_child_gets_no_turn_mark(world):
+    from agentctl import turn_mark
+
+    store = FileStateStore(world)
+    closed, live = (_session(name, parent="parent-1", stages=[_stage()]) for name in ("child-a", "child-b"))
+    write_closure(closed, "sib-1")
+    for child in (closed, live):
+        store.save(child)
+        turn_mark.record_turn_end(child.session_id, 5.0)
+        turn_mark.record_user_message(child.session_id, 6.0)
+
+    assert [turn_mark.path_for(store.path(child.session_id)).exists() for child in (closed, live)] == [False, True]
+
+
 def test_closed_child_cannot_name_the_driving_pane(world, monkeypatch):
     from lib import engine_session_binding, session_title
 
@@ -1455,7 +1469,7 @@ CLASSIFICATION = {
     "scripts/agentctl/store.py": (
         "neither", "loads and saves state files; reads the node of a record only to refuse the save of a closed one"),
     "scripts/agentctl/submission.py": ("neither", WORDS_ONLY + ": a plan document's node"),
-    "scripts/agentctl/turn_mark.py": ("neither", "writes the turn marks beside driven sessions' state files when a hook asks for it; reads no node"),
+    "scripts/agentctl/turn_mark.py": ("reader", "writes the turn marks beside driven sessions' state files when a hook asks for it; a closed child gets none", "test_a_closed_child_gets_no_turn_mark"),
     "scripts/agentctl/closing_reminders.py": ("neither", OWN_SESSION),
     "scripts/lib/rules/task_reminders.py": ("neither", "reads the state of one session its caller loaded, and returns texts"),
     "scripts/agentctl/task_accumulator.py": ("neither", "keeps its own per-task records; the node names appear in docstrings"),

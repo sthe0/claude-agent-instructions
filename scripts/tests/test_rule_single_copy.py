@@ -35,17 +35,21 @@ def _body(function: ast.FunctionDef) -> str:
 
 
 def _rule(source: str, names: set[str] | None) -> dict[str, str]:
-    """What a copy would repeat, each with the name it has in the rule."""
+    """What a copy would repeat, each with the name it has in the rule. The fixed parts of a text
+    with values in it count each on its own."""
     rule = {}
     for node in ast.parse(source).body:
         if isinstance(node, ast.FunctionDef):
-            name, content = node.name, _body(node)
+            docstring = node.body[0].value if ast.get_docstring(node) else None
+            name = node.name
+            contents = [_body(node), *(_text(part) for part in ast.walk(node)
+                                       if isinstance(part, ast.Constant) and part is not docstring)]
         elif isinstance(node, ast.Assign) and isinstance(node.targets[0], ast.Name):
-            name, content = node.targets[0].id, _text(node.value)
+            name, contents = node.targets[0].id, [_text(node.value)]
         else:
             continue
-        if content and (names is None or name in names):
-            rule[content] = name
+        if names is None or name in names:
+            rule |= {content: name for content in contents if content}
     return rule
 
 
@@ -116,7 +120,12 @@ REASON = (
 def from_agent(text):
     return text.startswith(("<teammate-message", "<agent-message", "Another Claude session sent a message:"))
 ''',
-], ids=["renamed function", "method", "text", "list of texts"])
+    '''
+def nudge(tool):
+    print(f"Push first, then {tool}. Check integration authority separately. "
+          "See memory-global/leaves/landing-discipline.md.")
+''',
+], ids=["renamed function", "method", "text", "list of texts", "text with a value in it"])
 def test_a_planted_copy_is_found(shared_modules, copied):
     assert _copies(shared_modules) == []
     (shared_modules / "hook-copy.py").write_text(copied, encoding="utf-8")

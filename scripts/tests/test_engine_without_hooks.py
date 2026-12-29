@@ -19,6 +19,7 @@ from model_cli_path import path_with_arc_stub
 
 SCRIPTS = Path(__file__).resolve().parent.parent
 SESSION = "no-hooks"
+STARTUP_ALLOWANCE_SEC = 60
 PLAN = """[meta]
 weight_class = "small_change"
 task_id = "no-hooks"
@@ -71,10 +72,16 @@ class Engine:
         self.path = path_with_arc_stub()
         self.home.mkdir()
         self.plan = home / "plan.toml"
+        self.leave_and_delete = None
 
     def _run(self, script, *args, stdin=""):
+        command = [sys.executable, str(script), *args]
+        if self.leave_and_delete:
+            self.leave_and_delete.mkdir()
+            command = ["/bin/sh", "-c", 'cd "$0" && /bin/rmdir "$0" && exec "$@"',
+                       str(self.leave_and_delete), *command]
         done = subprocess.run(
-            [sys.executable, str(script), *args], input=stdin,
+            command, input=stdin,
             capture_output=True, text=True, cwd=self.home, timeout=120,
             env=os.environ | {
                 "PATH": self.path, "HOME": str(self.home), "CLAUDE_AGENT_HOME": str(self.home),
@@ -267,9 +274,11 @@ def test_a_hanging_git_is_cut_off_with_its_children_and_reported(engine, tmp_pat
     engine.to_settled()
     children = tmp_path / "children"
     stub_git(engine, tmp_path, f"sleep 600 &\necho $! >> '{children}'\nwait")
+    from agentctl.closing_reminders import GIT_LIMIT_SEC
+
     asked = time.monotonic()
     git_silence(engine("status"))
-    assert time.monotonic() - asked < 100
+    assert time.monotonic() - asked < GIT_LIMIT_SEC + STARTUP_ALLOWANCE_SEC
     started = children.read_text(encoding="utf-8").split()
     assert started
     ends = time.monotonic() + 30
@@ -286,6 +295,41 @@ def test_a_git_that_gives_no_answer_is_reported(engine, tmp_path, failure):
     else:
         engine.path = str(tmp_path / "empty")
     git_silence(engine("status"))
+
+
+def test_a_deleted_working_directory_takes_no_answer_away(engine, tmp_path):
+    engine.to_settled()
+    usual = engine("status")
+    engine.leave_and_delete = tmp_path / "gone"
+    assert engine("status") == usual
+    engine.edit(repo_root="", delivery_worktree="")
+    git_silence(engine("status"))
+
+
+def test_a_repository_without_the_remote_trunk_is_not_a_failure_of_git(engine, repo):
+    git(repo, "branch", "merged", "origin/main")
+    engine.to_settled()
+    assert any("merged" in text for text in engine("status")["data"]["vcs_advice"])
+    git(repo, "remote", "remove", "origin")
+    advice = engine("status")["data"]["vcs_advice"]
+    assert advice and not any("merged" in text or text.startswith("Git failed") for text in advice)
+
+
+@pytest.mark.parametrize("stderr, may_push, silent", [
+    ("! [rejected] HEAD -> HEAD (non-fast-forward)", True, False),
+    ("git@host: Permission denied (publickey).", False, False),
+    ("remote: Permission to a/b.git denied to c.", False, False),
+    ("ssh: Could not resolve hostname host: Temporary failure in name resolution", False, True),
+])
+def test_a_push_probe_that_proves_nothing_is_reported(monkeypatch, stderr, may_push, silent):
+    from agentctl import closing_reminders
+    from agentctl.checkrun import RunResult
+
+    monkeypatch.setattr(closing_reminders, "_default_runner",
+                        lambda left: lambda argv: RunResult(128, "", stderr))
+    questions = closing_reminders._GitWithinLimit()
+    assert (questions.push_exit_code(["git", "push", "--dry-run"]) == 0) is may_push
+    assert questions.silent is silent
 
 
 @pytest.mark.parametrize("broken", range(4))

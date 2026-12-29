@@ -44,10 +44,11 @@ def record_user_message(harness_session: str, now: float) -> None:
 
 
 def _record(harness_session: str, field: str, now: float) -> None:
-    """Mark every engine session the conversation drives, or its own when it is bound to none."""
+    """Mark every open engine session the conversation drives, or its own when it is bound to
+    none. A closed child's state directory takes no new file."""
     for session in engine_session_binding.driven_sessions(harness_session) or [harness_session]:
         state_file = config_root.resolve_agentctl_state_file(session)
-        if state_file is None:
+        if state_file is None or delivery._read(state_file).get("node") == "CLOSED":
             continue
         try:
             _write(path_for(state_file), field, now)

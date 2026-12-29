@@ -5,6 +5,7 @@ program without hooks still hears it at the moment it happens.
 """
 from __future__ import annotations
 
+import re
 import sys
 import time
 from pathlib import Path
@@ -19,6 +20,8 @@ from .state import RESOLUTION_ASK_MARKER, SessionState
 GIT_LIMIT_SEC = 10
 LAND_BRANCH_SCRIPT = Path(__file__).resolve().parents[1] / "land-branch.py"
 HOST = Host()
+PUSH_DENIED = re.compile(
+    r"permission\b.*\bdenied|authentication failed|could not read username|\b403\b", re.IGNORECASE)
 NO_ANSWER_FROM_GIT = (
     f"Git failed or gave no full answer within {GIT_LIMIT_SEC} seconds, so advice about branches "
     "that wait for landing, a push or cleanup may be missing here."
@@ -79,11 +82,16 @@ class _GitWithinLimit:
         return done.stdout.strip() if done.returncode == 0 else None
 
     def push_exit_code(self, argv: list[str]) -> int:
-        """A push refused for an old branch still shows the right to push."""
+        """A push refused for an old branch still shows the right to push. One the remote denied
+        shows there is none. Any other failure shows neither."""
         done = self._run(["git", "-C", str(authority.REPO_ROOT), *argv[1:]])
         if done is None:
             return 1
-        return 0 if "[rejected]" in done.stderr else done.returncode
+        if done.returncode == 0 or "[rejected]" in done.stderr:
+            return 0
+        if not PUSH_DENIED.search(done.stderr):
+            self.silent = True
+        return done.returncode
 
 
 def branch_advice(state: SessionState) -> list[str]:
@@ -97,12 +105,19 @@ def branch_advice(state: SessionState) -> list[str]:
     def may_push() -> bool:
         return authority.is_author(lambda: authority.probe_push_capability(git.push_exit_code))
 
+    def leftover(tree: str) -> str | None:
+        """Without a remote trunk no branch can be merged into it. Git would fail on every
+        comparison, and that would pass for a missing answer."""
+        if not git.ask(["git", "-C", tree, "rev-parse", "--verify", "--quiet", "origin/main"], (0, 1)):
+            return None
+        return task_reminders.leftover_advice(git.ask, tree, "main", "origin")
+
     found = task_reminders.branch_advice(
-        task_reminders.delivery_dir(raw, str(Path.cwd())),
+        task_reminders.delivery_dir(raw, "."),
         lambda tree: task_reminders.landable_advice(
             git.ask, [sys.executable, str(LAND_BRANCH_SCRIPT)], tree, HOST),
         lambda tree: task_reminders.unpushed_advice(git.ask, tree, HOST),
-        lambda tree: task_reminders.leftover_advice(git.ask, tree, "main", "origin"),
+        leftover,
         lambda tree: task_reminders.direct_push_advice(tree, authority.REPO_ROOT, may_push),
     )
     return [*found, NO_ANSWER_FROM_GIT] if git.silent else found
