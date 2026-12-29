@@ -23,6 +23,14 @@ reuse is not a proof), simultaneous waiters share one run, a worker's cost is
 counted once, waits are per caller, and a failed command is never counted as a
 passing run.
 
+Four of these families do not reach the product's own record, and a pass in them is not a
+statement about the product: `metering` reads runs described by numbers written in this module,
+`difficulty-scope` computes the scope with a function written in this module,
+`fixture-identity` builds its corpus from the identity it then compares it with, and
+`suite-accounting` reads a ledger written for it. Each proves that a fixture and a rule written
+here agree with each other. Rebuilding them on the product's own path is still owed; until then
+their result is evidence of the harness alone.
+
 Every fixture is private (under the run's disposable root) and source-independent:
 the expected results are derived here, not read from the code under test. No
 approval receipt is ever created. Stdlib, `lib.telemetry.{acceptance,portability,store}`
@@ -461,6 +469,10 @@ def _ledger() -> list:
             {"command": "suite lint", "exit": 0, "worker_cost_ms": 50, "waiters": ["caller-1"]}]
 
 
+LEDGER_BASIS = ("a ledger written for this family, read by a rule written for this family: the gate "
+                "store's own run records (suite-run/v1) are not read")
+
+
 def _accounting_rejections(ledger: list, counted: list) -> list:
     """Why the suite's account is wrong: a command counted without a run that actually
     executed (an intention to reuse is not a proof, a failed command is never a passing run),
@@ -496,23 +508,23 @@ def suite_accounting_positive(spec) -> dict:
     modes = {"executed": len(counted),
              "worker_cost_ms": sum(run["worker_cost_ms"] for run in ledger if run.get("exit") == 0),
              "waits": _waits(ledger)}
-    return {"ok": not rejections, "diagnostic": rejections[0] if rejections else None, **modes}
+    return {"ok": not rejections, "diagnostic": rejections[0] if rejections else None, **modes,
+            "basis": LEDGER_BASIS}
 
 
 def suite_accounting_negative(spec, fault: str) -> dict:
-    """`failed-command-counted`: the same accounting over a ledger where a failed command
-    (exit 2) and a mere intention to reuse stand counted among the executed — both must be
-    refused."""
+    """`failed-command-counted`: the same accounting over the same ledger with one failed
+    command (exit 2) counted among the executed. Nothing else differs from the passing run,
+    so that single cause must be the whole rejection."""
     if fault != "failed-command-counted":
         raise ContractError(f"the suite-accounting family knows no fault {fault!r}")
 
     ledger = _ledger()
     ledger.append({"command": "suite types", "exit": 2, "worker_cost_ms": 10, "waiters": ["caller-1"]})
-    ledger.append({"command": "suite reuse", "intent": "reuse", "worker_cost_ms": 0, "waiters": []})
-    counted = ["suite pytest", "suite lint", "suite types", "suite reuse"]
+    counted = [run["command"] for run in ledger if run.get("exit") == 0] + ["suite types"]
     rejected = [f"failed-command-counted: {reason}"
                 for reason in _accounting_rejections(ledger, counted)]
-    return {"rejected": rejected, "fault": fault}
+    return {"rejected": rejected, "fault": fault, "basis": LEDGER_BASIS}
 
 
 FAMILIES = (
