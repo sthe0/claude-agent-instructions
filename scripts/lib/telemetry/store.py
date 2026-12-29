@@ -1053,6 +1053,19 @@ def merge_rows(conn: sqlite3.Connection, table: str, rows, key_columns, mode: st
             conn, lambda: sum(_merge_row(conn, table, row, columns, keys, mode, owner) for row in chunk))
 
 
+def fill_omitted_notes(conn: sqlite3.Connection, pairs, omitted_marker: str) -> int:
+    """Fill a stored cause note holding the omission marker (or NULL, a redacted export
+    merged into an empty record) with the real text an enriched export carries, per cause
+    id. A stored real note is never replaced. Returns the notes filled; the caller reports
+    a pair whose stored note differs as a conflict."""
+    filled = 0
+    for cause_id, note in pairs:
+        filled += conn.execute(
+            "UPDATE causes SET cause_note = ? WHERE cause_id = ? "
+            "AND (cause_note IS NULL OR cause_note = ?)", (note, cause_id, omitted_marker)).rowcount
+    return filled
+
+
 # --- spool replay ------------------------------------------------------------------
 
 def _inode(stat: os.stat_result) -> int:

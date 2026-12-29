@@ -1,0 +1,238 @@
+"""Offline acceptance contracts for the telemetry record (interface r49h).
+
+Each contract family derives its expected results from fixtures it builds itself in a
+private disposable root, never from the output of the code it judges, and then drives the
+same decision path over an altered copy when a fault is named. The exit protocol is fixed:
+
+- 0: every enabled family proved its positive modes and, where required, its paired
+     negative modes behaved (the validators rejected the bad fixtures, naming why).
+- 1: one named substantive rejection. Under ``--fault NAME`` the family owning the fault
+     ran on the altered private input and rejected it; the fault is the sole cause (every
+     other family still proved). A fault that escapes detection returns 0 and thereby
+     fails the external negative control.
+- 2: missing evidence or a harness defect (an unknown fault name, a prerequisite the
+     harness could not provide, more than one rejecting family under a fault).
+
+No family writes the production record, launches a worker, calls a model or creates an
+approval receipt. Inputs are read-only copies; every alteration lands under a private
+``tempfile`` root. Stdlib and ``lib.telemetry`` only.
+"""
+from __future__ import annotations
+
+import os
+import sys
+import tempfile
+from dataclasses import dataclass, field
+from pathlib import Path
+
+ACCEPTANCE_VERSION = "r49h"
+PROVED, REJECTED, MISSING_EVIDENCE = 0, 1, 2
+EXIT_HARNESS_DEFECT = 2
+
+SCRIPTS = Path(__file__).resolve().parents[2]
+
+
+@dataclass
+class Verdict:
+    """What one contract family observed: `kind` is proved / rejected / missing."""
+
+    name: str
+    kind: str
+    diagnostic: "str | None" = None
+    modes: dict = field(default_factory=dict)
+
+
+class ContractError(Exception):
+    """A harness defect: the family cannot run at all (bad prerequisite, missing tool)."""
+
+
+@dataclass
+class Family:
+    """One contract family: the flags that enable it, its decision path and its faults.
+
+    ``positive(spec) -> {ok, diagnostic?, ...evidence}`` runs the family's validators over
+    its private fixture. ``negative(spec, fault)`` drives the *same* validators over the
+    fixture altered for ``fault`` and must return ``{rejected: [...]}`` — the rejection is
+    the pass condition of a negative mode; an empty list is an escaped fault.
+    """
+
+    name: str
+    flags: tuple
+    positive: object
+    negative: "object | None" = None
+    faults: tuple = ()
+    live: tuple = ()  # obligations that need live evidence this run cannot provide
+
+
+@dataclass
+class Spec:
+    """The parsed command line of `telemetry-acceptance.py contracts`."""
+
+    offline: bool = True
+    all_modes: bool = False
+    require_positive_and_negative: bool = False
+    task_epoch: bool = False
+    conserve_versions: bool = False
+    require_class_coverage: bool = False
+    deadline_scope: str = ""
+    meter_deadline_s: int = 600
+    require_counter_deltas: bool = False
+    verify_phase_weights: bool = False
+    verify_projection: bool = False
+    verify_populations: bool = False
+    verify_common_mask: bool = False
+    verify_difficulty_scope: bool = False
+    verify_fixture_identity: bool = False
+    verify_note_binding: bool = False
+    verify_source_merge: bool = False
+    verify_authorization_chain: bool = False
+    verify_suite_accounting: bool = False
+    fault: "str | None" = None
+    fault_matrix: bool = False
+    root: "Path | None" = None  # the private fixture root, set by run_contracts
+
+    def enabled(self, family: Family) -> bool:
+        return any(getattr(self, flag, False) for flag in family.flags)
+
+
+def _guarded(name: str, label: str, work) -> Verdict:
+    """One family mode through the common exit mapping. `work` returns the mode's dict."""
+    try:
+        modes = work()
+    except ContractError as err:
+        return Verdict(name, "missing", f"{label}: {err}", {label: "unavailable"})
+    except Exception as err:  # a check that crashes cannot judge anything
+        return Verdict(name, "missing", f"{label}: harness defect: {err!r}", {label: "defect"})
+    if modes.get("unavailable"):
+        return Verdict(name, "missing", f"{label}: {modes.get('diagnostic', 'unavailable')}", modes)
+    if modes.get("defect"):
+        return Verdict(name, "missing", f"{label}: harness defect: {modes.get('diagnostic')!r}", modes)
+    return Verdict(name, "proved", None, modes)
+
+
+def _production_writers() -> dict:
+    """The paths a production write would touch: the record, its side files and the spool."""
+    sys.path.insert(0, str(SCRIPTS))
+    from lib import config_root
+
+    paths = [config_root.telemetry_db(), config_root.telemetry_spool_dir()]
+    out = {}
+    for path in paths:
+        try:
+            stat = os.stat(path)
+        except OSError:
+            out[str(path)] = None
+        else:
+            out[str(path)] = (stat.st_size, stat.st_mtime_ns)
+    return out
+
+
+class OfflineGuard:
+    """Fails the run when anything the families did changed a production path."""
+
+    def __enter__(self) -> "OfflineGuard":
+        self.before = _production_writers()
+        return self
+
+    def __exit__(self, *exc) -> None:
+        after = _production_writers()
+        changed = [name for name in self.before if self.before[name] != after.get(name)]
+        if changed:
+            raise ContractError(f"production paths changed during the run: {sorted(changed)}")
+
+
+def _positive_verdict(family: Family, spec: Spec) -> Verdict:
+    verdict = _guarded(family.name, "positive", lambda: family.positive(spec))
+    if verdict.kind == "proved" and not verdict.modes.get("ok"):
+        return Verdict(family.name, "rejected", verdict.modes.get("diagnostic", "the positive mode failed"),
+                       verdict.modes)
+    return verdict
+
+
+def _negative_verdict(family: Family, spec: Spec, fault: str) -> Verdict:
+    """The faulted family's verdict: rejection passes, an escaped fault proves (and thereby
+    fails the external negative control), a validator that cannot run is missing evidence."""
+    if family.negative is None:
+        return Verdict(family.name, "missing", f"family {family.name} declares fault {fault!r} but no path")
+    verdict = _guarded(family.name, f"fault:{fault}", lambda: family.negative(spec, fault))
+    if verdict.kind != "proved":
+        return verdict
+    rejected = verdict.modes.get("rejected", [])
+    if rejected:
+        return Verdict(family.name, "rejected", rejected[0], verdict.modes)
+    return Verdict(family.name, "proved", None,
+                   {**verdict.modes, "escaped": f"fault {fault!r} was not detected"})
+
+
+def run_contracts(spec: Spec, families: list) -> "tuple[int, dict]":
+    """Run every enabled family. Returns (exit code, report). Under `spec.fault` the family
+    owning the fault runs on the altered private input; the named rejection must be that
+    family's alone, or the run is a harness defect, not a rejection. With
+    `--all-modes` or `--require-positive-and-negative` every fault of an enabled family also
+    runs as a paired negative assertion: the validator must reject the altered fixture."""
+    enabled = [f for f in families if spec.enabled(f)]
+    if not enabled:
+        return EXIT_HARNESS_DEFECT, {"ok": False, "acceptance": ACCEPTANCE_VERSION,
+                                    "diagnostic": "no contract family is enabled"}
+    faults = {fault: family for family in enabled for fault in family.faults}
+    if spec.fault is not None and spec.fault not in faults:
+        return EXIT_HARNESS_DEFECT, {"ok": False, "acceptance": ACCEPTANCE_VERSION,
+                                    "diagnostic": f"unknown fault {spec.fault!r}; known: {sorted(faults)}"}
+    paired = spec.all_modes or spec.require_positive_and_negative or spec.fault is not None
+    verdicts: list = []
+    try:
+        with tempfile.TemporaryDirectory(prefix="telemetry-acceptance-") as root:
+            spec.root = Path(root)
+            for family in enabled:
+                if spec.fault is not None and spec.fault in family.faults:
+                    verdicts.append(_negative_verdict(family, spec, spec.fault))
+                else:
+                    verdicts.append(_positive_verdict(family, spec))
+                if spec.fault is None and paired:
+                    for fault in family.faults:
+                        verdicts.append(_negative_verdict(family, spec, fault))
+    except ContractError as err:
+        return EXIT_HARNESS_DEFECT, {"ok": False, "acceptance": ACCEPTANCE_VERSION, "diagnostic": str(err)}
+    report = {"acceptance": ACCEPTANCE_VERSION, "fault": spec.fault, "ok": True,
+              "live_evidence": sorted({o for f in enabled for o in f.live}) or None,
+              "families": [{"family": v.name, "kind": v.kind, "diagnostic": v.diagnostic, "modes": v.modes}
+                           for v in verdicts]}
+    missing = [v for v in verdicts if v.kind == "missing"]
+    if missing:
+        return EXIT_HARNESS_DEFECT, {**report, "ok": False,
+                                     "diagnostic": f"missing evidence: {missing[0].name}: {missing[0].diagnostic}"}
+    if spec.fault is not None:
+        faulted = faults[spec.fault]
+        verdict = next(v for v in verdicts if v.name == faulted.name)
+        if verdict.kind == "rejected":
+            others = [v for v in verdicts if v.name != faulted.name]
+            if all(v.kind == "proved" for v in others):
+                return REJECTED, {**report, "ok": False, "diagnostic": verdict.diagnostic}
+            return EXIT_HARNESS_DEFECT, {**report, "ok": False,
+                                         "diagnostic": f"the fault {spec.fault!r} is not the sole cause"}
+        return PROVED, {**report, "diagnostic": f"fault {spec.fault!r} escaped detection in {faulted.name}"}
+    rejected = [v for v in verdicts if v.kind == "rejected"]
+    if rejected:
+        diagnostic = rejected[0].diagnostic
+        if "escaped" in str(diagnostic):
+            diagnostic = f"the paired negative control failed: {diagnostic}"
+        return REJECTED, {**report, "ok": False, "diagnostic": diagnostic}
+    return PROVED, report
+
+
+def run_fault_matrix(spec: Spec, families: list) -> "tuple[int, dict]":
+    """`--fault-matrix`: every registered fault must be detected (exit 1) when run alone.
+    The matrix exits 0 only when every fault was caught by its own family."""
+    rows, escaped = {}, []
+    for family in families:
+        for fault in family.faults:
+            single = Spec(**{key: value for key, value in spec.__dict__.items() if key != "root"},
+                          **{"fault": fault, "fault_matrix": False})
+            code, report = run_contracts(single, families)
+            rows[fault] = {"exit": code, "family": family.name, "diagnostic": report.get("diagnostic")}
+            if code != REJECTED:
+                escaped.append(fault)
+    return (PROVED if not escaped else REJECTED), {"acceptance": ACCEPTANCE_VERSION, "ok": not escaped,
+                                                   "faults": rows, "escaped": escaped,
+                                                   "diagnostic": None if not escaped else
+                                                   f"faults escaped detection: {escaped}"}

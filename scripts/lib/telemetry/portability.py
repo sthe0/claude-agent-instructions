@@ -8,7 +8,10 @@ An export is a gzip JSON-lines file created 0600: a header (the record's random 
 taken_at, the version of every enumeration table, the fixture revision of the imported
 causes, per-table row counts), then one line per row, grouped by table in MERGE_KEYS order,
 with the row's own origin (null when the exporting record cannot resolve it). Text artifacts
-are exported only with `with_text`. A merge reads the export twice, one line at a time: the
+and the free-text note of a cause row are exported only with `with_text`; a default export
+carries the omission marker (OMITTED_NOTE) in a withheld note's place, and a merge fills a
+stored marker back from an enriched export without ever replacing a stored real note.
+A merge reads the export twice, one line at a time: the
 first pass validates the header and every line (table, columns, table versions, per-table
 counts against the header) and writes nothing; the second applies each row by its table's
 merge key (MERGE_KEYS, the identity table of the record), store.MERGE_CHUNK_ROWS rows per
@@ -68,6 +71,11 @@ MERGE_MODE = {
 }
 LOCAL_ONLY = store.INTERNAL_TABLES | {"session_head_marks"}
 TEXT_TABLES = frozenset({"artifacts"})
+# The free-text note of a cause row (R3/R9 text boundary): a default export carries the
+# omission marker in its place, never the prose; only `--with-text` exports the text, and a
+# merge fills a stored marker back from an enriched export without ever replacing a real note.
+TEXT_COLUMNS = {"causes": ("cause_note",)}
+OMITTED_NOTE = "<telemetry:text-omitted>"
 LOCAL_ROWID_COLUMNS = {"artifacts": ("artifact_id",)}
 _TABLE_ORDER = {table: position for position, table in enumerate(MERGE_KEYS)}
 
@@ -134,6 +142,18 @@ def _exported(table: str, row: dict) -> dict:
     return {k: v for k, v in row.items() if k not in LOCAL_ROWID_COLUMNS.get(table, ())}
 
 
+def _redacted(table: str, row: dict, with_text: bool) -> dict:
+    """The row as a default export carries it: free-text columns hold the omission marker,
+    their text withheld unless `with_text` explicitly opted in."""
+    if with_text or table not in TEXT_COLUMNS:
+        return row
+    row = dict(row)
+    for column in TEXT_COLUMNS[table]:
+        if row.get(column) is not None:
+            row[column] = OMITTED_NOTE
+    return row
+
+
 def export(record, out, with_text: bool = False, taken_at: "str | None" = None) -> dict:
     """Write the record's structured rows (and text artifacts with `with_text`) into the new file
     `out`, created 0600; the record is read quietly (store.read_record_quietly). A failed export
@@ -161,7 +181,8 @@ def _write_export(conn, out: Path, with_text: bool, taken_at: str) -> dict:
                 handle.write(json.dumps(header, sort_keys=True) + "\n")
                 for table in names:
                     for row_origin, row in store.export_rows(conn, table, ROW_ORIGIN[table]):
-                        line = {"table": table, "origin": row_origin, "row": _exported(table, row)}
+                        line = {"table": table, "origin": row_origin,
+                                "row": _redacted(table, _exported(table, row), with_text)}
                         handle.write(json.dumps(line, sort_keys=True, separators=(",", ":")) + "\n")
         except BaseException:
             out.unlink(missing_ok=True)
@@ -269,9 +290,11 @@ def _flush(conn, pending: dict, source: str) -> None:
     pending.clear()
 
 
-def _apply(conn, path, source: str, fresh: bool) -> None:
-    """The second pass: apply the rows table by table, at most store.MERGE_CHUNK_ROWS held at once."""
+def _apply(conn, path, source: str, fresh: bool) -> "list[tuple[str, str]]":
+    """The second pass: apply the rows table by table, at most store.MERGE_CHUNK_ROWS held at
+    once. Returns the (cause_id, note) pairs an enriched export carries for the text boundary."""
     pending: "dict[tuple[str, str], list[dict]]" = {}
+    enriched: "list[tuple[str, str]]" = []
     current = None
     lines = read_export(path)
     next(lines)
@@ -281,17 +304,21 @@ def _apply(conn, path, source: str, fresh: bool) -> None:
             _flush(conn, pending, source)
             current = table
         upsert = fresh and MERGE_MODE[table] == "upsert" and line["origin"] == source
+        if table in TEXT_COLUMNS and line["row"].get("cause_note") not in (None, OMITTED_NOTE):
+            enriched.append((line["row"]["cause_id"], line["row"]["cause_note"]))
         batch = pending.setdefault((table, "upsert" if upsert else "ignore"), [])
         batch.append(line["row"])
         if len(batch) >= store.MERGE_CHUNK_ROWS:
             _flush(conn, pending, source)
     _flush(conn, pending, source)
+    return enriched
 
 
 def merge(conn, path) -> dict:
     """Merge the export at `path` into the record behind the writable `conn`. Returns the
     origin, whether the export was fresh (its own rows replace stored ones), the rows added
-    per table and the imported rows superseded. Raises Refused before writing anything."""
+    per table, the imported rows superseded and the stored omission markers an enriched
+    export filled. Raises Refused before writing anything."""
     header = _validate(conn, path)
     source = header["origin"]
     watermark = store.merge_watermark(conn, source)
@@ -299,12 +326,13 @@ def merge(conn, path) -> dict:
         watermark is None or _instant(header["taken_at"]) > _instant(watermark))
     names = [t for t in MERGE_KEYS if t in store.table_names(conn)]
     before = store.table_counts(conn, names)
-    _apply(conn, path, source, fresh)
+    enriched = _apply(conn, path, source, fresh)
+    filled = store.fill_omitted_notes(conn, enriched, OMITTED_NOTE)
     superseded = store.delete_superseded_imported_events(conn)
     if fresh:
         store.set_merge_watermark(conn, source, header["taken_at"])
     after = store.table_counts(conn, names)
-    return {"origin": source, "fresh": fresh, "superseded": superseded,
+    return {"origin": source, "fresh": fresh, "superseded": superseded, "notes_filled": filled,
             "added": {t: after[t] - before[t] for t in names if after[t] != before[t]}}
 
 
@@ -339,6 +367,10 @@ def check_roundtrip(workdir, record) -> dict:
     lines = read_export(export_path)
     next(lines)
     text_rows = sum(1 for line in lines if line["table"] in TEXT_TABLES)
-    return {"ok": not mismatches and not again["added"] and not text_rows, "mismatches": mismatches,
+    note_leaks = sum(1 for line in lines
+                     if line["table"] in TEXT_COLUMNS
+                     and line["row"].get("cause_note") not in (None, OMITTED_NOTE))
+    return {"ok": not mismatches and not again["added"] and not text_rows and not note_leaks,
+            "mismatches": mismatches,
             "first_merge_added": first["added"], "second_merge_added": again["added"], "text_rows": text_rows,
-            "export": str(export_path)}
+            "note_leaks": note_leaks, "export": str(export_path)}

@@ -17,7 +17,9 @@ child's own CPU time (time.process_time around the import and the emit) must sta
 --hook-bound-ms. Commands: for each command of the synthetic sequence, R paired runs, one with
 recording on and one with AGENTCTL_TELEMETRY=off, each timed by the user+system CPU time of the
 child (resource.getrusage(RUSAGE_CHILDREN) before and after); the p95 (nearest rank) of the
-per-pair excess must stay within --command-bound-ms. R below 20 is refused: with fewer pairs the
+per-pair excess must stay within --command-bound-ms. A pair whose command exits nonzero on
+either side is not timed and fails the run: a command without a valid target would otherwise be
+measured as if it had done its work. R below 20 is refused: with fewer pairs the
 nearest-rank p95 is the maximum, not a percentile.
 
 Exit 0 when every bound holds, 1 when one is exceeded, 2 on a refused argument.
@@ -60,11 +62,11 @@ def _children_cpu_ms() -> float:
     return (usage.ru_utime + usage.ru_stime) * 1000
 
 
-def _timed(command: list, env: dict) -> "tuple[float, float]":
-    """(CPU ms, wall ms) of one child run: its user+system time and its elapsed time."""
+def _timed(command: list, env: dict) -> "tuple[float, float, int]":
+    """(CPU ms, wall ms, exit code) of one child run: its user+system time, elapsed time and status."""
     cpu, started = _children_cpu_ms(), time.perf_counter()
-    subprocess.run(command, env=env, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, check=False)
-    return _children_cpu_ms() - cpu, (time.perf_counter() - started) * 1000
+    done = subprocess.run(command, env=env, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, check=False)
+    return _children_cpu_ms() - cpu, (time.perf_counter() - started) * 1000, done.returncode
 
 
 def hook_run(env: dict) -> "tuple[float, float]":
@@ -79,11 +81,22 @@ def hook_run(env: dict) -> "tuple[float, float]":
     return cpu, wall
 
 
-def command_run(verb: tuple, env: dict, state_root: str) -> "tuple[float, float]":
+def command_run(verb: tuple, env: dict, state_root: str) -> "tuple[float, float, int]":
     return _timed([sys.executable, str(SCRIPTS / "agentctl-cli.py"), "--state-root", state_root, *verb], env)
 
 
-def bench(hook_runs: int, pairs: int, hook_bound_ms: float, command_bound_ms: float) -> dict:
+def pair_excess(verb: tuple, on: tuple, off: tuple) -> "tuple[float | None, str | None]":
+    """(the pair's CPU-ms excess, a failure naming why the pair cannot be timed). A pair whose
+    command fails on either side is refused, never timed: its time measures a failing CLI, not
+    the recording overhead of the command's work."""
+    for side, run in (("recording-on", on), ("recording-off", off)):
+        if run[2] != 0:
+            return None, f"'{' '.join(verb)}' exited {run[2]} on the {side} side: not timed"
+    return on[0] - off[0], None
+
+
+def bench(hook_runs: int, pairs: int, hook_bound_ms: float, command_bound_ms: float,
+          sequence: tuple = SEQUENCE) -> dict:
     if pairs < MIN_PAIRS:
         raise ValueError(f"--pairs {pairs} is below {MIN_PAIRS}")
     env = dict(os.environ)
@@ -91,18 +104,31 @@ def bench(hook_runs: int, pairs: int, hook_bound_ms: float, command_bound_ms: fl
     hooks = [hook_run(env) for _ in range(hook_runs)]
     hook = p95([cpu for cpu, _ in hooks])
     hook_wall = p95([wall for _, wall in hooks])
-    commands, commands_wall = {}, {}
+    commands, commands_wall, refused = {}, {}, {}
     with tempfile.TemporaryDirectory(prefix="telemetry-bench-") as state_root:
-        for verb in SEQUENCE:
+        for verb in sequence:
             runs = [(command_run(verb, env, state_root), command_run(verb, off, state_root)) for _ in range(pairs)]
-            commands[" ".join(verb)] = p95([on[0] - off[0] for on, off in runs])
-            commands_wall[" ".join(verb)] = p95([on[1] - off[1] for on, off in runs])
+            excesses, walls, failures = [], [], []
+            for on, off_run in runs:
+                excess, failure = pair_excess(verb, on, off_run)
+                if failure:
+                    failures.append(failure)
+                    continue
+                excesses.append(excess)
+                walls.append(on[1] - off_run[1])
+            name = " ".join(verb)
+            refused[name] = failures
+            if excesses:
+                commands[name] = p95(excesses)
+                commands_wall[name] = p95(walls)
     failures = ([f"hook emission p95 {hook:.1f} ms > {hook_bound_ms} ms"] if hook > hook_bound_ms else [])
     failures += [f"{name} excess p95 {ms:.1f} ms > {command_bound_ms} ms"
                  for name, ms in commands.items() if ms > command_bound_ms]
+    failures += [f"{name}: {reason}" for name, reasons in refused.items() for reason in reasons]
     return {"ok": not failures, "clock": CLOCK, "hook_p95_ms": hook, "hook_wall_p95_ms": hook_wall,
-            "command_excess_p95_ms": commands, "command_excess_wall_p95_ms": commands_wall, "pairs": pairs,
-            "hook_runs": hook_runs, "failures": failures}
+            "command_excess_p95_ms": commands, "command_excess_wall_p95_ms": commands_wall,
+            "refused_pairs": {k: len(v) for k, v in refused.items()},
+            "pairs": pairs, "hook_runs": hook_runs, "failures": failures}
 
 
 def main(argv=None) -> int:
