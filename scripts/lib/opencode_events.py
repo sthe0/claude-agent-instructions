@@ -280,13 +280,18 @@ def _recorded_values(path: Path, key: str) -> set:
     return values
 
 
+def not_in_transcript(path: Path, records: list[dict], key: str) -> list[dict]:
+    """``records`` without those whose value for ``key`` the transcript has already; a record without the key
+    stays."""
+    seen = _recorded_values(path, key)
+    return [r for r in records if r.get(key) is None or r[key] not in seen]
+
+
 def append_transcript(path: Path, records: list[dict], *, once_by: str | None = None) -> None:
-    """Append ``records``; with ``once_by`` a record whose value for that key is already in the transcript is
-    left out (a record without the key is always written)."""
+    """Append ``records``; with ``once_by`` only those ``not_in_transcript`` by that key."""
     with transcript_lock(path):
         if once_by:
-            seen = _recorded_values(path, once_by)
-            records = [r for r in records if r.get(once_by) is None or r[once_by] not in seen]
+            records = not_in_transcript(path, records, once_by)
         with path.open("a", encoding="utf-8") as handle:
             for record in records:
                 handle.write(json.dumps(record) + "\n")

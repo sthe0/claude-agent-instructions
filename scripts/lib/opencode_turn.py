@@ -39,7 +39,8 @@ def note(path: Path, event: str, data: dict) -> None:
             _change(path, lambda _: {"said_by_user": text, "calls": [], "texts": {}})
     elif event == "tool.execute.before":
         # A list, not a table by id: the id comes from the model's provider, which may give two calls the same.
-        call = {"id": data.get("id"), **_facts_of_call(data["tool"], data.get("input") or {})}
+        given = data.get("input")
+        call = {"id": data.get("id"), **_facts_of_call(data["tool"], given if isinstance(given, dict) else {})}
         _change(path, lambda turn: turn and {**turn, "calls": [*turn["calls"], call]})
     elif event == oe.TEXT_EVENT:
         text = data.get("text")

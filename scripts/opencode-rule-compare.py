@@ -148,6 +148,27 @@ def _goes_on_without_a_message(case: Case) -> bool:
     return BEFORE in names and IDLE in names and PROMPT not in names
 
 
+def _judged_once(case: Case) -> bool:
+    """A stop after a refused one is let go whatever the turn held, so only the first stop shows what was known."""
+    return [event for event in case.events if event.name == IDLE] == [case.last]
+
+
+def _judged_once_with(tool: str, **given: object) -> Callable[[Case], bool]:
+    return lambda case: _judged_once(case) and any(
+        event.name == BEFORE and event.data["tool"] == tool and given.items() <= event.data["input"].items()
+        for event in case.events)
+
+
+def _texts_since_the_message(case: Case) -> int:
+    names = [event.name for event in case.events]
+    return names[max((n for n, name in enumerate(names) if name == PROMPT), default=0):].count(oe.TEXT_EVENT)
+
+
+def _announces_a_text_again(case: Case) -> bool:
+    texts = [event.data["assistantMessageID"] for event in case.events if event.name == oe.TEXT_EVENT]
+    return _judged_once(case) and len(set(texts)) < len(texts)
+
+
 SITUATIONS: dict[str, Callable[[Case], bool]] = {
     **{f"{rule} {decision}": lambda case, rule=rule, decision=decision:
        case.rule == rule and case.last.decision == decision
@@ -161,6 +182,13 @@ SITUATIONS: dict[str, Callable[[Case], bool]] = {
     "a call refused earlier in the turn": _refused_call_before_the_end,
     "a second stop": lambda case: _after_a_refused_stop(case) == [IDLE],
     "a turn going on without a new message": _goes_on_without_a_message,
+    "a question by the tool before the only stop": _judged_once_with("question"),
+    "a background sleep before the only stop": _judged_once_with("shell", command="sleep 2", background=True),
+    "a job started from code": _judged_once_with("execute"),
+    "a skill run as an agent": _judged_once_with("subagent", agent="self-improvement"),
+    "two texts in one turn": lambda case: _judged_once(case) and _texts_since_the_message(case) > 1,
+    "a second message": lambda case: _judged_once(case) and [e.name for e in case.events].count(PROMPT) > 1,
+    "a text of an earlier turn announced again": _announces_a_text_again,
 }
 
 
@@ -516,6 +544,8 @@ def _commit() -> str:
 
 
 def run(cases: list[Case], spoil: str | None = None) -> list[str]:
+    if not cases:
+        raise BadSet("the set has no history")
     problems = bad_pairs(IN_OPENCODE_TERMS)
     seconds: dict[str, list[float]] = {OLD: [], NEW: []}
     with tempfile.TemporaryDirectory(prefix="opencode-rule-compare-") as root:

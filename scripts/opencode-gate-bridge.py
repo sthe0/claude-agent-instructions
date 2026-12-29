@@ -150,8 +150,11 @@ def bridge_event(name: str, data: dict, roots: list[Path], *, environ=None, rule
     transcript = oe.shadow_transcript_path(oe.integration_dir(), session) if session else None
     if name == oe.TEXT_EVENT:
         if transcript is not None:
-            opencode_turn.note(opencode_turn.record_path(transcript), name, data)
-            oe.append_transcript(transcript, oe.transcript_records(name, data, session), once_by=oe.TEXT_KEY)
+            records = oe.transcript_records(name, data, session)
+            # a restarted OpenCode announces the texts of earlier turns again
+            if oe.not_in_transcript(transcript, records, oe.TEXT_KEY):
+                opencode_turn.note(opencode_turn.record_path(transcript), name, data)
+            oe.append_transcript(transcript, records, once_by=oe.TEXT_KEY)
         return _output(oe.Decision(), digest)
     if name == oe.REFUSED_EVENT:
         if transcript is not None:

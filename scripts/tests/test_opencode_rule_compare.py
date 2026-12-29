@@ -127,6 +127,11 @@ def test_a_spoil_that_finds_nothing_to_damage_is_no_agreement():
         compare.run([case(REFUSED_WRITE)], "judge-input")
 
 
+def test_two_ways_asked_nothing_do_not_agree():
+    with pytest.raises(compare.BadSet, match="no history"):
+        compare.run([])
+
+
 def test_a_judge_the_set_has_no_answer_for_fails_the_run():
     unanswered = dataclasses.replace(up_to_the_first_refusal(case(PROSE_QUESTION)), answers={})
     assert "NO ANSWER a question in prose, then the tool: the set has none for the judge binary_ask" \

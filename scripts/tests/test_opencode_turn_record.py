@@ -107,6 +107,30 @@ def test_a_text_reported_again_keeps_its_place_and_wording(world, record):  # no
     assert list(turn["texts"].values()) == ["First.", "Second."]
 
 
+def test_a_new_message_leaves_nothing_of_the_turn_before(world, record):  # noqa: F811
+    before = [_turn(world, "List the files.")[0], _acts(world, "question", questions=[]), *_runs(world, LAUNCH),
+              _says(world, "Started.")]
+    assert _played(record, [*before, _turn(world, PLAIN_ASK)[0]]) == {
+        "said_by_user": PLAIN_ASK, "calls": [], "texts": {}}
+
+
+@pytest.mark.parametrize("opened_before_the_record", [False, True])
+def test_a_text_of_an_earlier_turn_announced_again_is_no_part_of_this_one(world, opened_before_the_record):  # noqa: F811
+    old = _says(world, "Two files.")
+    _tell_the_bridge(world, [_turn(world, "List the files.")[0], old])
+    if opened_before_the_record:
+        _held_by_the_bridge(world).unlink()
+    _tell_the_bridge(world, [_turn(world, PLAIN_ASK)[0], _says(world, "Built.", "msg_1"), old])
+    assert list(opencode_turn.read(_held_by_the_bridge(world))["texts"].values()) == ["Built."]
+
+
+@pytest.mark.parametrize("given", [[1], "abc", None])
+def test_a_call_whose_input_is_no_object_is_noted_as_one_that_owes_nothing(world, record, given):  # noqa: F811
+    name, call = _acts(world, "some_tool")
+    turn = _played(record, [_turn(world, PLAIN_ASK)[0], (name, {**call, "input": given})])
+    assert [any(value for key, value in noted.items() if key != "id") for noted in turn["calls"]] == [False]
+
+
 def test_two_texts_without_an_id_are_two_texts(world, record):  # noqa: F811
     name, data = _says(world, "Same.")
     unnamed = {key: value for key, value in data.items() if key != "assistantMessageID"}
