@@ -27,9 +27,14 @@ def _attach_by_rowid(table: str) -> str:
         '                r["task_origin"], r["task_id"], r["task_epoch"] = local[exported.index(k)]\n') + _APPEND
 
 
+_FAMILY = "scripts/tests/test_telemetry_acceptance.py::test_the_source_merge_family_reads_the_product_merge_and_its_three_refusals"
+
+
 def _mutant(name, anchor, replacement, *tests, file=_PORTABILITY):
+    """`tests` are pytest node ids that must go red: a test's name in the portability tests, or a
+    node id from its `scripts/` path, as one of a contract family that reads the merge."""
     return {"name": name, "file": file, "anchor": anchor, "replacement": replacement,
-            "tests": [_T + t for t in tests]}
+            "tests": [t if t.startswith("scripts/") else _T + t for t in tests]}
 
 
 MUTANTS = [
@@ -228,4 +233,32 @@ MUTANTS = [
             "    if free < needed:",
             "    if False:",
             "test_check_roundtrip_refuses_without_free_disk"),
+    _mutant("task_epoch_shared_with_the_record_accepted",
+            "        if epoch in bindings and (origin, task_id) != bindings[epoch]:\n",
+            "        if False:\n",
+            "test_merge_refuses_an_epoch_the_record_holds_under_another_task", _FAMILY),
+    _mutant("task_epoch_shared_inside_the_export_accepted",
+            "    if bindings.setdefault(epoch, binding) != binding:\n",
+            "    if False:\n",
+            "test_merge_refuses_an_epoch_two_tasks_of_the_export_share", _FAMILY),
+    _mutant("task_row_twice_in_one_export_accepted",
+            "    if key in keys:\n",
+            "    if False:\n",
+            "test_merge_refuses_a_task_row_twice_in_one_export"),
+    _mutant("second_ending_of_an_ended_epoch_accepted",
+            '    if stored and stored[0] in TERMINAL_TASK_STATUSES and stored[0] != row["status"]:\n',
+            "    if False:\n",
+            "test_merge_refuses_a_second_ending_of_an_ended_epoch"),
+    _mutant("ended_epoch_reopened_by_a_newer_export",
+            "    if stored[0] in TERMINAL_TASK_STATUSES:\n",
+            "    if False:\n",
+            "test_merge_keeps_the_ending_of_an_epoch_whatever_the_order_and_time_of_the_imports", _FAMILY),
+    _mutant("ending_of_an_older_export_dropped",
+            '    if row.get("status") in TERMINAL_TASK_STATUSES and row["origin"] == source:\n',
+            "    if False:\n",
+            "test_merge_keeps_the_ending_of_an_epoch_whatever_the_order_and_time_of_the_imports", _FAMILY),
+    _mutant("ending_from_a_row_of_another_origin_written",
+            '    if row.get("status") in TERMINAL_TASK_STATUSES and row["origin"] == source:\n',
+            '    if row.get("status") in TERMINAL_TASK_STATUSES:\n',
+            "test_merge_writes_no_ending_a_row_of_another_origin_carries"),
 ]

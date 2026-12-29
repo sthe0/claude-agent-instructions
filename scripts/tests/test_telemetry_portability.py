@@ -81,12 +81,15 @@ def live_record():
     conn.close()
 
 
-def task(origin, task_id="t", epoch="1", **extra) -> dict:
-    return {"origin": origin, "task_id": task_id, "epoch": epoch, "status": "open", **extra}
+def task(origin, task_id="t", epoch=None, **extra) -> dict:
+    """An open task row. The epoch is the id of the opening event, so each task opens by its own
+    unless the test names one."""
+    return {"origin": origin, "task_id": task_id, "epoch": epoch or f"{task_id}-open",
+            "status": "open", **extra}
 
 
-def key(origin, task_id="t", epoch="1") -> dict:
-    return {"task_origin": origin, "task_id": task_id, "task_epoch": epoch}
+def key(origin, task_id="t", epoch=None) -> dict:
+    return {"task_origin": origin, "task_id": task_id, "task_epoch": epoch or f"{task_id}-open"}
 
 
 def session(session_id, origin, task_key=None, **extra) -> dict:
@@ -134,6 +137,20 @@ def rewrite_export(path: Path, header_change=None, row_change=None, out: "Path |
             row_change(line)
     (out or path).unlink(missing_ok=True)
     with gzip.open(out or path, "wt", encoding="utf-8") as handle:
+        for obj in [header, *lines]:
+            handle.write(json.dumps(obj) + "\n")
+
+
+def repeat_export_row(path: Path, table: str, **change) -> None:
+    """Write the export's last `table` row a second time, the copy's row changed by `change`,
+    where the table's lines stand."""
+    header, lines = export_lines(path)
+    index = max(i for i, line in enumerate(lines) if line["table"] == table)
+    copy = json.loads(json.dumps(lines[index]))
+    copy["row"].update(change)
+    lines.insert(index + 1, copy)
+    header["counts"][table] += 1
+    with gzip.open(path, "wt", encoding="utf-8") as handle:
         for obj in [header, *lines]:
             handle.write(json.dumps(obj) + "\n")
 
@@ -261,11 +278,11 @@ def test_reimport_adds_no_row(records):
 
 def test_merge_keeps_unrelated_same_slug_tasks_of_two_origins_apart(records):
     a, b = records("a"), records("b")
-    a.put("tasks", task(a.origin, "slug", "1"), task(a.origin, "slug", "2"))
-    b.put("tasks", task(b.origin, "slug", "1"))
+    a.put("tasks", task(a.origin, "slug", "a-open-1"), task(a.origin, "slug", "a-open-2"))
+    b.put("tasks", task(b.origin, "slug", "b-open-1"))
     b.merge(a.export("a", T1))
     assert sorted(b.rows("SELECT origin, epoch FROM tasks WHERE task_id = 'slug'")) == sorted(
-        [(a.origin, "1"), (a.origin, "2"), (b.origin, "1")])
+        [(a.origin, "a-open-1"), (a.origin, "a-open-2"), (b.origin, "b-open-1")])
     a.merge(b.export("b", T1))
     assert len(a.rows("SELECT 1 FROM tasks WHERE task_id = 'slug'")) == 3
 
@@ -397,6 +414,86 @@ def test_merge_of_own_older_export_restores_no_row_its_replay_deleted(world, tmp
     conn.close()
 
 
+def test_merge_refuses_an_epoch_two_tasks_of_the_export_share(records):
+    a, b = records("a"), records("b")
+    a.put("tasks", task(a.origin, "first", "E"), task(a.origin, "second", "E"))
+    before = b.counts()
+    with pytest.raises(portability.Refused, match="epoch 'E' names task .*first.* and .*second.* in this export"):
+        b.merge(a.export("shared", T1))
+    assert b.counts() == before
+
+
+def test_merge_refuses_an_epoch_the_record_holds_under_another_task(records):
+    """The refusal comes before any write: the export's other row, which the record lacks and
+    which stands first, is not written either."""
+    a, b = records("a"), records("b")
+    a.put("tasks", task(a.origin, "new", "A-open"), task(a.origin, "other", "E"))
+    b.put("tasks", task(b.origin, "held", "E"))
+    before = b.counts()
+    with pytest.raises(portability.Refused, match="epoch 'E' is the opening of task .*'held'.* in this "
+                                                 "record and of .*'other'.* in the export"):
+        b.merge(a.export("clash", T1))
+    assert b.counts() == before
+
+
+def test_merge_refuses_a_task_row_twice_in_one_export(records):
+    """An export altered to carry one task and epoch twice, open and then abandoned, is not left to
+    the storage to decide which of the two it keeps."""
+    a, b = records("a"), records("b")
+    a.put("tasks", task(a.origin, "t"))
+    export = a.export("twice", T1)
+    repeat_export_row(export, "tasks", status="abandoned", ended_at=T1)
+    before = b.counts()
+    with pytest.raises(portability.Refused, match=r"names task \('.*', 't'\) epoch 't-open' more than once"):
+        b.merge(export)
+    assert b.counts() == before
+
+
+def test_merge_refuses_a_second_ending_of_an_ended_epoch(records):
+    a, b = records("a"), records("b")
+    a.put("tasks", task(a.origin, "t"))
+    b.merge(a.export("open", T1))
+    a.set("tasks", task(a.origin, "t", status="abandoned", ended_at=T1))
+    b.merge(a.export("abandoned", T2))
+    assert b.rows("SELECT status, ended_at FROM tasks") == [("abandoned", T1)]
+    a.set("tasks", task(a.origin, "t", status="resolved", ended_at=T2))
+    with pytest.raises(portability.Refused, match="is abandoned in this record and resolved in the export"):
+        b.merge(a.export("resolved", T3))
+    assert b.rows("SELECT status, ended_at FROM tasks") == [("abandoned", T1)]
+
+
+def test_merge_keeps_the_ending_of_an_epoch_whatever_the_order_and_time_of_the_imports(records):
+    """A record rebuilt from older events can be exported later than the record that saw the
+    epoch end, and still show it open. The ending this record holds stays, and the ending an
+    export carries arrives whether or not that export is the newer one."""
+    a = records("a")
+    a.put("tasks", task(a.origin, "t"))
+    late_open = a.export("late-open", T3)
+    a.set("tasks", task(a.origin, "t", status="abandoned", ended_at=T2))
+    ended = a.export("ended", T2)
+    for name, order in (("ending-first", (ended, late_open)), ("open-first", (late_open, ended))):
+        b = records(name)
+        for export in order:
+            b.merge(export)
+        assert b.rows("SELECT status, ended_at FROM tasks") == [("abandoned", T2)], name
+
+
+def test_merge_writes_no_ending_a_row_of_another_origin_carries(records):
+    """A record that imported another origin's task exports that row too. The export of that
+    record is not the export of the row's own origin, and its row changes nothing here, the
+    ending included: the epoch ends with an export of the origin that opened it."""
+    a, relay, c = records("a"), records("relay"), records("c")
+    a.put("tasks", task(a.origin, "t"))
+    c.merge(a.export("open", T1))
+    a.set("tasks", task(a.origin, "t", status="abandoned", ended_at=T2))
+    relay.merge(a.export("ended", T2))
+    assert relay.rows("SELECT status FROM tasks") == [("abandoned",)]
+    c.merge(relay.export("relayed", T3))
+    assert c.rows("SELECT status, ended_at FROM tasks") == [("open", None)]
+    c.merge(a.export("ended-again", T2))
+    assert c.rows("SELECT status, ended_at FROM tasks") == [("abandoned", T2)]
+
+
 def test_merged_session_attaches_to_its_own_task_across_origins(records):
     a, b = records("a"), records("b")
     b.put("tasks", task(b.origin, "b-task"))
@@ -419,7 +516,8 @@ def test_merged_session_attaches_to_its_own_task_across_origins(records):
         a.put(table, row)
     b.merge(a.export("a", T1, with_text=True))
     for table in rows:
-        assert b.rows(f"SELECT task_origin, task_id, task_epoch FROM {table}") == [(a.origin, "a-task", "1")], table
+        assert b.rows(f"SELECT task_origin, task_id, task_epoch FROM {table}") == [
+            (a.origin, "a-task", "a-task-open")], table
 
 
 def test_merge_insert_runs_past_the_command_path_deadline(records, monkeypatch):

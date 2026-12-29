@@ -18,7 +18,11 @@ is not a delivery of a withheld note. A cause row is checked as a whole before a
 against the enumeration tables at the versions the row itself states: a value that is no
 member at its version, a field without its version, a mechanism that contradicts the
 `machinery_induced` flag, or the fixture's `unknown` mechanism on a row that is not a row of
-the fixture this Core holds, each refuses the export.
+the fixture this Core holds, each refuses the export. A task row names one opening: an epoch
+found under two tasks, here or in the export, is refused. An epoch that ended in this record
+is neither reopened nor ended again by a merge, and two different endings of one epoch refuse
+the export; an ending the export carries is written whatever the order or the time of the
+imports, so the final state of an epoch does not depend on either.
 A merge reads the export twice, one line at a time: the
 first pass validates the header and every line (table, columns, table versions, per-table
 counts against the header) and writes nothing; the second applies each row by its table's
@@ -394,6 +398,67 @@ def _transferred_cause_reason(row: dict) -> "str | None":
             f"functional_place: must be {expected!r}, the place of registry entry {mechanism!r}, got {place!r}")
 
 
+# The statuses in which an epoch has ended. The product ends an epoch only from `open`
+# (lib/telemetry/sync.py), so none of them is ever left again.
+TERMINAL_TASK_STATUSES = frozenset({"resolved", "abandoned"})
+
+
+def _validate_task_line(conn, path, row: dict, bindings: dict, keys: set) -> None:
+    """The opening a transferred task row names (R1, R9), checked before any write. The epoch is
+    the id of the opening event and names one task of one origin: an export that names one task
+    and epoch twice, or one epoch under two tasks, counts one opening twice. An epoch ends by
+    one act: a second, different ending of an epoch that already ended here is conflicting
+    content. The epoch against the tasks of this record is _validate_task_epochs, which runs
+    once the export has named them all."""
+    binding = (row["origin"], row["task_id"])
+    epoch = row["epoch"]
+    key = binding + (epoch,)
+    if key in keys:
+        raise Refused(f"{path}: the export names task {binding} epoch {epoch!r} more than once")
+    keys.add(key)
+    if bindings.setdefault(epoch, binding) != binding:
+        raise Refused(f"{path}: epoch {epoch!r} names task {bindings[epoch]} and {binding} in this "
+                      f"export: one opening is one epoch")
+    if row.get("status") not in TERMINAL_TASK_STATUSES:
+        return
+    stored = conn.execute("SELECT status FROM tasks WHERE origin IS ? AND task_id IS ? AND epoch IS ?",
+                          (*binding, epoch)).fetchone()
+    if stored and stored[0] in TERMINAL_TASK_STATUSES and stored[0] != row["status"]:
+        raise Refused(f"{path}: task {binding} epoch {epoch!r} is {stored[0]} in this record and "
+                      f"{row['status']} in the export: an epoch ends by one act")
+
+
+def _validate_task_epochs(conn, path, bindings: dict) -> None:
+    """No task of this record holds an epoch the export names under another task. The product
+    reads a task by its epoch alone (lib/telemetry/sync.py, _task_row), so such a record would
+    answer with either of two tasks."""
+    for origin, task_id, epoch in conn.execute("SELECT origin, task_id, epoch FROM tasks"):
+        if epoch in bindings and (origin, task_id) != bindings[epoch]:
+            raise Refused(f"{path}: epoch {epoch!r} is the opening of task {(origin, task_id)} in this "
+                          f"record and of {bindings[epoch]} in the export: one opening is one epoch")
+
+
+def _apply_task_row(conn, row: dict, upsert: bool, source: str) -> tuple:
+    """The task row as a merge may write it, and whether it may replace the stored row. An ending
+    this record holds is kept whole, as the product keeps it (lib/telemetry/importer.py), so a
+    later export does not reopen the epoch or end it again; an ending the export carries is
+    written while this record still shows the epoch open and the row is the export's own (a row
+    of another origin changes nothing here, as in the rest of the merge), whether or not the rest
+    of the row may replace the stored one, so that the outcome does not depend on the order or
+    the time of the imports."""
+    key = (row["origin"], row["task_id"], row["epoch"])
+    stored = conn.execute("SELECT status, ended_at FROM tasks WHERE origin = ? AND task_id = ? "
+                          "AND epoch = ?", key).fetchone()
+    if stored is None:
+        return row, upsert
+    if stored[0] in TERMINAL_TASK_STATUSES:
+        return {**row, "status": stored[0], "ended_at": stored[1]}, upsert
+    if row.get("status") in TERMINAL_TASK_STATUSES and row["origin"] == source:
+        conn.execute("UPDATE tasks SET status = ?, ended_at = ? WHERE origin = ? AND task_id = ? "
+                     "AND epoch = ?", (row["status"], row.get("ended_at"), *key))
+    return row, upsert
+
+
 def _validate(conn, path) -> dict:
     """The first pass: every check a merge makes, over the whole export, before any write.
     Returns the header."""
@@ -408,6 +473,8 @@ def _validate(conn, path) -> dict:
         raise Refused(f"fixture revision {sorted(theirs)} differs from this record's {sorted(ours)}")
     columns: "dict[str, set[str]]" = {}
     counts: "dict[str, int]" = {}
+    bindings: "dict[str, tuple]" = {}
+    task_keys: set = set()
     last = -1
     for line in lines:
         table = line.get("table") if isinstance(line, dict) else None
@@ -436,12 +503,15 @@ def _validate(conn, path) -> dict:
             reason = _transferred_cause_reason(row)
             if reason is not None:
                 raise Refused(f"{path}: cause {row.get('cause_id')!r}: {reason}")
+        if table == "tasks":
+            _validate_task_line(conn, path, row, bindings, task_keys)
         if table in TEXT_COLUMNS:
             _validate_note_line(conn, path, line)
         counts[table] = counts.get(table, 0) + 1
     declared = {table: n for table, n in header["counts"].items() if n}
     if counts != declared:
         raise Refused(f"{path} holds {counts} rows, its header declares {declared}: truncated or altered")
+    _validate_task_epochs(conn, path, bindings)
     return header
 
 
@@ -475,6 +545,8 @@ def _apply(conn, path, source: str, fresh: bool) -> int:
             if binding is not None:
                 filled += store.fill_omitted_note(conn, row["cause_id"], row["cause_note"],
                                                    row.get("note_binding_salt"), binding, OMITTED_NOTE)
+        if table == "tasks":
+            line["row"], upsert = _apply_task_row(conn, line["row"], upsert, source)
         batch = pending.setdefault((table, "upsert" if upsert else "ignore"), [])
         batch.append(line["row"])
         if len(batch) >= store.MERGE_CHUNK_ROWS:
