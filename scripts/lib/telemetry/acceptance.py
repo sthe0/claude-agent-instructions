@@ -190,7 +190,14 @@ def run_contracts(spec: Spec, families: list) -> "tuple[int, dict]":
                     verdicts.append(_positive_verdict(family, spec))
                 if spec.fault is None and paired:
                     for fault in family.faults:
-                        verdicts.append(_negative_verdict(family, spec, fault))
+                        negative = _negative_verdict(family, spec, fault)
+                        if negative.kind == "rejected":
+                            # the paired negative caught its fault: that is its pass condition
+                            verdicts.append(Verdict(family.name, "proved",
+                                                    f"fault {fault!r} rejected: {negative.diagnostic}",
+                                                    negative.modes))
+                        else:
+                            verdicts.append(negative)
     except ContractError as err:
         return EXIT_HARNESS_DEFECT, {"ok": False, "acceptance": ACCEPTANCE_VERSION, "diagnostic": str(err)}
     report = {"acceptance": ACCEPTANCE_VERSION, "fault": spec.fault, "ok": True,
@@ -211,12 +218,13 @@ def run_contracts(spec: Spec, families: list) -> "tuple[int, dict]":
             return EXIT_HARNESS_DEFECT, {**report, "ok": False,
                                          "diagnostic": f"the fault {spec.fault!r} is not the sole cause"}
         return PROVED, {**report, "diagnostic": f"fault {spec.fault!r} escaped detection in {faulted.name}"}
+    escaped = [v for v in verdicts if v.modes.get("escaped")]
+    if escaped:
+        return REJECTED, {**report, "ok": False,
+                          "diagnostic": f"the paired negative control failed: fault escaped detection in {escaped[0].name}"}
     rejected = [v for v in verdicts if v.kind == "rejected"]
     if rejected:
-        diagnostic = rejected[0].diagnostic
-        if "escaped" in str(diagnostic):
-            diagnostic = f"the paired negative control failed: {diagnostic}"
-        return REJECTED, {**report, "ok": False, "diagnostic": diagnostic}
+        return REJECTED, {**report, "ok": False, "diagnostic": rejected[0].diagnostic}
     return PROVED, report
 
 
@@ -225,8 +233,11 @@ def run_fault_matrix(spec: Spec, families: list) -> "tuple[int, dict]":
     The matrix exits 0 only when every fault was caught by its own family."""
     rows, escaped = {}, []
     for family in families:
+        if not spec.enabled(family):
+            continue
         for fault in family.faults:
-            single = Spec(**{key: value for key, value in spec.__dict__.items() if key != "root"},
+            single = Spec(**{key: value for key, value in spec.__dict__.items()
+                             if key not in ("root", "fault", "fault_matrix")},
                           **{"fault": fault, "fault_matrix": False})
             code, report = run_contracts(single, families)
             rows[fault] = {"exit": code, "family": family.name, "diagnostic": report.get("diagnostic")}

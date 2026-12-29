@@ -3,10 +3,13 @@
 `projection` — a transferred cause carries explicit field state and the version of every
 enumerated table it was validated against; a projection without them is refused, `unknown`
 is the mechanism of an imported machinery-induced row only, and a transfer alone cannot
-infer it. `note-binding` — a withheld note's proof is a keyed commitment (a per-capture
-random salt, never an exposed deterministic digest), stable through export and re-export,
-refused on a wrong value with correct ids, and a default export carries the omission
-marker, never the prose. `source-merge` — two independently built stores of the same
+infer it. `note-binding` — the product binds a withheld note's value at capture (a keyed
+commitment under a per-row random salt), the default export carries the omission marker
+and the binding but never the prose or the opening, an enriched merge fills the stored
+marker row by row exactly once, refusing a wrong value, an altered opening, a replaced
+binding, a replay under another origin, an absent note and a stored real note before any
+write, and the binding of an unbound legacy row is the controlled migration's alone.
+`source-merge` — two independently built stores of the same
 opening merge in both orders, a replay adds nothing, one source and one epoch survive and
 an abandoned epoch is never resurrected.
 
@@ -16,8 +19,7 @@ is ever created. Stdlib, `lib.telemetry.{acceptance,cause,store,tables,portabili
 """
 from __future__ import annotations
 
-import hashlib
-import hmac
+import gzip
 import json
 import os
 import shutil
@@ -27,35 +29,73 @@ from lib.telemetry import acceptance
 from lib.telemetry.acceptance import ContractError, Family
 
 TABLES_ROOT = Path(__file__).resolve().parent / "tables"
-BINDING_SALT_BYTES = 32
+NOTE = "the withheld prose of the fixture cause"
 
 
-# --- R9: the opaque value binding of a withheld note ---------------------------------------
+# --- R9: the value binding of a withheld cause note ----------------------------------------
 
-def make_binding(note: str) -> "tuple[str, str]":
-    """(salt hex, binding hex) of a withheld note: a keyed commitment under a salt generated
-    once at capture, never an exposed deterministic digest of the note."""
-    salt = os.urandom(BINDING_SALT_BYTES)
-    return salt.hex(), _binding_of(note, salt)
-
-
-def _binding_of(note: str, salt: bytes) -> str:
-    return hmac.new(salt, note.encode("utf-8"), hashlib.sha256).hexdigest()
+def _cause_row(conn, cause_id: str = "fixture:cause-1") -> dict:
+    columns = [d[1] for d in conn.execute("PRAGMA table_info(causes)").fetchall()]
+    row = conn.execute("SELECT * FROM causes WHERE cause_id = ?", (cause_id,)).fetchone()
+    return dict(zip(columns, row)) if row is not None else {}
 
 
-def verify_binding(note: "str | None", salt_hex: "str | None", binding: "str | None") -> "str | None":
-    """None when the binding proves the note, else the reason it does not."""
-    if salt_hex is None or binding is None:
-        return "the binding proof is missing"
+def _bound_record(root: Path, name: str) -> "tuple[Path, dict]":
+    """(the record path, its stored causes row): the fixture cause is captured with a real
+    note through the product's own merge path, so the row — binding, salt and all — is read
+    back from the record, never composed here."""
+    from lib.telemetry import store
+
+    record = root / f"{name}.sqlite"
+    conn = store.open_scratch(record)
     try:
-        salt = bytes.fromhex(salt_hex)
-    except ValueError:
-        return "the binding salt is not hex"
-    if note is None:
-        return "the note is unavailable"
-    if len(salt) < BINDING_SALT_BYTES:
-        return "the binding salt is too short"
-    return None if hmac.compare_digest(_binding_of(note, salt), binding) else "the bound value differs"
+        _seed_cause(conn, "fixture:cause-1", NOTE)
+        conn.commit()
+        row = _cause_row(conn)
+    finally:
+        conn.close()
+    return record, row
+
+
+def _rewrite_export(path, note: "str | None" = None, salt: "str | None" = None) -> None:
+    """Rewrite the causes row of an export in place: the export as a faulted artifact (a
+    leak or an alteration) would read, re-serialized byte-honestly as gzip jsonl."""
+    with gzip.open(path, "rt") as handle:
+        objects = [json.loads(line) for line in handle if line.strip()]
+    for obj in objects[1:]:
+        if obj.get("table") == "causes":
+            if note is not None:
+                obj["row"]["cause_note"] = note
+            if salt is not None:
+                obj["row"]["note_binding_salt"] = salt
+    with gzip.open(path, "wt") as handle:
+        for obj in objects:
+            handle.write(json.dumps(obj) + "\n")
+
+
+def _faulted_copy(source: Path, name: str, **change) -> Path:
+    out = source.parent / name
+    shutil.copy(source, out)
+    _rewrite_export(out, **change)
+    return out
+
+
+def _leaks(path) -> list:
+    """The causes rows of a default export that carry real prose or a binding opening."""
+    from lib.telemetry import portability
+
+    leaks = []
+    lines = portability.read_export(path)
+    next(lines)
+    for line in lines:
+        if line["table"] != "causes":
+            continue
+        row = line["row"]
+        if row.get("cause_note") not in (None, portability.OMITTED_NOTE):
+            leaks.append(f"real prose {row.get('cause_note')!r}")
+        if row.get("note_binding_salt") is not None:
+            leaks.append("a binding opening")
+    return leaks
 
 
 # --- private fixture records ---------------------------------------------------------------
@@ -81,29 +121,6 @@ def _seed_task(conn, origin: str, task_id: str, epoch: str, status: str = "resol
     store.merge_rows(conn, "tasks", [{"origin": origin, "task_id": task_id, "epoch": epoch,
                                       "status": status, "synthetic": 0}], ("origin", "task_id", "epoch"),
                      "ignore")
-
-
-def _exported_note(root: Path, name: str, with_text: bool) -> "tuple[str | None, str]":
-    """(the exported note of the fixture cause, the export path): a private record holds one
-    cause with a real note; the export is taken with and without the text."""
-    from lib.telemetry import portability, store
-
-    record = root / f"{name}.sqlite"
-    conn = store.open_scratch(record)
-    try:
-        _seed_cause(conn, "fixture:cause-1", "the withheld prose of the fixture cause")
-        conn.commit()
-    finally:
-        conn.close()
-    out = root / f"{name}.jsonl.gz"
-    portability.export(record, out, with_text=with_text)
-    note = None
-    lines = portability.read_export(out)
-    next(lines)
-    for line in lines:
-        if line["table"] == "causes":
-            note = line["row"]["cause_note"]
-    return note, str(out)
 
 
 # --- family: projection --------------------------------------------------------------------
@@ -194,55 +211,165 @@ def projection_negative(spec, fault: str) -> dict:
 # --- family: note binding ------------------------------------------------------------------
 
 def note_binding_positive(spec) -> dict:
-    """The R9 binding contract: a fresh commitment proves the note, survives export and
-    re-export unchanged, refuses a wrong value, an altered binding and a missing proof, and
-    the default export carries the marker — the prose never leaves by default."""
-    from lib.telemetry import portability
+    """The R9 binding contract through the product's own path: the value is bound at capture
+    under a per-row random salt, the default export carries the marker and the binding but
+    never the prose or the opening, an enriched merge fills the stored marker row by row
+    exactly once, every faulted replay is refused before any write, and the binding of an
+    unbound legacy row is the controlled migration's alone."""
+    from lib.telemetry import cause, emit, portability, store
 
+    root = Path(spec.root) / "note-binding"
+    root.mkdir()
     modes, violations = {}, []
-    note = "the withheld prose of the fixture cause"
-    salt_hex, binding = make_binding(note)
-    modes["fresh_binding"] = {"reason": verify_binding(note, salt_hex, binding)}
-    if verify_binding(note, salt_hex, binding) is not None:
-        violations.append("a fresh binding does not prove its own note")
-    modes["reexport_stable"] = {"reason": verify_binding(note, salt_hex, binding)}
-    if not hmac.compare_digest(binding, binding):
-        violations.append("the binding is not deterministic under its salt")
-    wrong = verify_binding("a different prose with the same identifiers", salt_hex, binding)
-    modes["wrong_value"] = {"reason": wrong}
-    if wrong is None:
-        violations.append("a wrong value with correct identifiers was accepted")
-    altered = verify_binding(note, salt_hex, hashlib.sha256(binding.encode()).hexdigest())
-    modes["altered_binding"] = {"reason": altered}
-    if altered is None:
-        violations.append("an altered binding was accepted")
-    missing = verify_binding(note, None, binding)
-    modes["missing_proof"] = {"reason": missing}
-    if missing is None:
-        violations.append("a missing proof was accepted")
-    marker_note, _ = _exported_note(Path(spec.root), "default-export", with_text=False)
-    modes["default_export"] = {"note": marker_note,
-                                "withheld": marker_note == portability.OMITTED_NOTE}
-    if marker_note != portability.OMITTED_NOTE:
-        violations.append(f"the default export leaked the note: {marker_note!r}")
-    text_note, _ = _exported_note(Path(spec.root), "text-export", with_text=True)
-    modes["opt_in_export"] = {"note": text_note, "carried": text_note == note}
-    if text_note != note:
-        violations.append("the opted-in export did not carry the note")
+
+    def refuse(conn, export, expected: str) -> str:
+        try:
+            portability.merge(conn, export)
+        except portability.Refused as err:
+            return expected if expected in str(err).lower() else f"refused, but not as {expected!r}: {err}"
+        conn.rollback()
+        return f"the faulted export was merged: {expected}"
+
+    record, bound = _bound_record(root, "capture")
+    _, other = _bound_record(root, "capture-other")
+    salt, binding = bound.get("note_binding_salt"), bound.get("note_binding")
+    proof = cause.verify_note_binding(bound.get("cause_note"), salt, binding)
+    modes["capture"] = {"bound": bool(binding), "proof": proof,
+                        "opening_random": salt != other.get("note_binding_salt")}
+    if not binding or not salt:
+        violations.append("the captured cause row is not bound")
+    elif proof is not None:
+        violations.append(f"the stored binding does not prove its own note: {proof}")
+    elif salt == other.get("note_binding_salt"):
+        violations.append("two captures of one note share a salt")
+
+    plain, text = root / "plain.jsonl.gz", root / "text.jsonl.gz"
+    portability.export(record, plain)
+    portability.export(record, text, with_text=True)
+    leaks = _leaks(plain)
+    modes["default_export"] = {"leaks": leaks}
+    if leaks:
+        violations.append(f"the default export leaked: {leaks}")
+    carried = None
+    lines = portability.read_export(text)
+    next(lines)
+    for line in lines:
+        if line["table"] == "causes":
+            carried = line["row"]
+    if not carried or carried.get("cause_note") != NOTE or carried.get("note_binding_salt") != salt:
+        violations.append(f"the enriched export does not carry the note under its opening: {carried}")
+
+    conn = store.open_scratch(root / "fill.sqlite")
+    try:
+        portability.merge(conn, plain)
+        withheld = _cause_row(conn)
+        fill = portability.merge(conn, text)
+        filled = _cause_row(conn)
+        again = portability.merge(conn, text)
+        repeated = _cause_row(conn)
+        conn.commit()
+    finally:
+        conn.close()
+    modes["merge_fill"] = {"withheld": withheld.get("cause_note"),
+                           "first": fill.get("notes_filled"), "again": again.get("notes_filled")}
+    if withheld.get("cause_note") != portability.OMITTED_NOTE or withheld.get("note_binding_salt") is not None:
+        violations.append(f"the plain merge did not keep the omission withheld: {withheld}")
+    elif fill.get("notes_filled") != 1 or filled.get("cause_note") != NOTE:
+        violations.append(f"the enriched merge did not fill the marker exactly once: {fill}")
+    elif filled.get("note_binding_salt") != salt:
+        violations.append("the filled row does not carry the opening it was filled under")
+    elif again.get("notes_filled") != 0 or repeated.get("cause_note") != NOTE:
+        violations.append("a repeated enriched merge changed the filled row")
+
+    wrong = _faulted_copy(text, "text-wrong.jsonl.gz", note="a different prose with the same identifiers")
+    altered = _faulted_copy(text, "text-altered.jsonl.gz", salt="00" * 32)
+    cases = (
+        ("wrong_value", (), wrong, "does not prove the stored binding"),
+        ("altered_opening", (), altered, "does not prove the stored binding"),
+        ("replaced_binding", ("UPDATE causes SET note_binding = ?", ("ee" * 32,)), text,
+         "does not prove the stored binding"),
+        ("other_origin", None, text, "stored under origin"),
+        ("absent_note", ("UPDATE causes SET cause_note = NULL", ()), text, "absent optional note"),
+        ("replaced_note", ("UPDATE causes SET cause_note = ?", ("receiver prose",)), text, "never replaced"),
+    )
+    refusals = {}
+    for label, prepare, export, expected in cases:
+        conn = store.open_scratch(root / f"refuse-{label}.sqlite")
+        try:
+            if prepare is None:
+                _seed_cause(conn, "fixture:cause-1", NOTE, origin="fixture:receiver")
+            else:
+                portability.merge(conn, plain)
+                if prepare:
+                    conn.execute(*prepare)
+            refusals[label] = refuse(conn, export, expected)
+            conn.commit()
+        finally:
+            conn.close()
+    modes["refusals"] = refusals
+    for label, outcome in refusals.items():
+        if outcome != dict((l, e) for l, _, _, e in cases)[label]:
+            violations.append(f"{label}: {outcome}")
+
+    conn = store.open_scratch(root / "legacy.sqlite")
+    try:
+        _seed_cause(conn, "fixture:legacy", NOTE)
+        conn.execute("UPDATE causes SET note_binding = NULL, note_binding_salt = NULL")
+        conn.commit()
+        legacy_plain = root / "legacy-plain.jsonl.gz"
+        portability.export(root / "legacy.sqlite", legacy_plain)
+        exported_binding = None
+        lines = portability.read_export(legacy_plain)
+        next(lines)
+        for line in lines:
+            if line["table"] == "causes":
+                exported_binding = line["row"].get("note_binding")
+        bound_count = store.migrate_note_bindings(conn)
+        migrated = _cause_row(conn, "fixture:legacy")
+        conn.execute("UPDATE causes SET note_binding = NULL, note_binding_salt = NULL")
+        conn.commit()
+        os.environ[emit.FAULT_ENV] = "binding_interrupt"
+        try:
+            store.migrate_note_bindings(conn)
+            interrupted = "the interrupted migration returned"
+        except OSError:
+            interrupted = None
+        finally:
+            os.environ.pop(emit.FAULT_ENV, None)
+        rolled_back = _cause_row(conn, "fixture:legacy")
+        conn.commit()
+    finally:
+        conn.close()
+    modes["legacy_export"] = {"binding": exported_binding}
+    modes["migration"] = {"bound": bound_count,
+                          "proof": cause.verify_note_binding(migrated.get("cause_note"),
+                                                              migrated.get("note_binding_salt"),
+                                                              migrated.get("note_binding"))}
+    modes["migration_interrupt"] = {"raised": interrupted is None,
+                                     "rolled_back": not rolled_back.get("note_binding")}
+    if exported_binding is not None:
+        violations.append("the read-only export generated a binding")
+    if bound_count != 1 or not migrated.get("note_binding") or modes["migration"]["proof"] is not None:
+        violations.append(f"the migration did not bind the unbound row: {modes['migration']}")
+    if interrupted is not None or rolled_back.get("note_binding"):
+        violations.append("the interrupted binding migration left a written row")
     return {"ok": not violations, "diagnostic": violations[0] if violations else None, **modes}
 
 
 def note_binding_negative(spec, fault: str) -> dict:
-    """`note-leak`: the same boundary over an export taken with the text where it must be
-    withheld — the leak must be detected and named."""
+    """`note-leak`: the same withholding boundary over a default export whose causes row was
+    made to carry real prose — the leak the contract exists to prevent must be named."""
     if fault != "note-leak":
         raise ContractError(f"the note-binding family knows no fault {fault!r}")
     from lib.telemetry import portability
 
-    leaked, export = _exported_note(Path(spec.root), "fault-export", with_text=True)
-    rejected = []
-    if leaked not in (None, portability.OMITTED_NOTE):
-        rejected.append(f"note-leak: the default boundary carried real text {leaked!r} from {export}")
+    root = Path(spec.root) / "note-binding-fault"
+    root.mkdir()
+    record, _ = _bound_record(root, "capture")
+    leaked = root / "leaked.jsonl.gz"
+    portability.export(record, leaked)
+    _rewrite_export(leaked, note=NOTE)
+    rejected = [f"note-leak: the default export carried {leak}" for leak in _leaks(leaked)]
     return {"rejected": rejected, "fault": fault}
 
 
@@ -254,6 +381,7 @@ def _merge_stores(root: Path, enriched_first: bool) -> dict:
     merges the other in one order here; the replay merges A's export again."""
     from lib.telemetry import portability, store
 
+    root.mkdir(parents=True, exist_ok=True)
     record_a, record_b = root / "a.sqlite", root / "b.sqlite"
     conn = store.open_scratch(record_a)
     try:
@@ -323,6 +451,7 @@ def source_merge_negative(spec, fault: str) -> dict:
     from lib.telemetry import portability, store
 
     root = Path(spec.root) / "merge-fault"
+    root.mkdir()
     record_a, record_b = root / "a.sqlite", root / "b.sqlite"
     conn = store.open_scratch(record_a)
     try:
