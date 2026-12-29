@@ -18,9 +18,18 @@ checked here, against the tables, with no member list in code:
 A member retired from its table is refused on a new critique; rows that already name it stay
 valid, because each stored field carries the table version it was validated against.
 
+The free-text note of a cause row carries a value binding (R9): a keyed commitment under a
+per-row random salt, generated once at capture or by the controlled migration, never by the
+read-only export. A default export carries the omission marker in the note's place; the
+prose and the salt (the opening) leave the record only with an explicit opt-in.
+
 Stdlib and `lib.telemetry.tables` only.
 """
 from __future__ import annotations
+
+import hashlib
+import hmac
+import os
 
 from lib.telemetry import tables
 
@@ -28,6 +37,8 @@ NO_MECHANISM = "none"
 NO_PLACE = "none"
 UNKNOWN_MECHANISM = "unknown"
 OTHER_CATEGORY = "other"
+OMITTED_NOTE = "<telemetry:text-omitted>"
+NOTE_BINDING_SALT_BYTES = 32
 
 CAUSE_FIELDS = ("cause_category", "machinery_induced", "mechanism", "functional_place")
 NOTE_FIELD = "cause_note"
@@ -36,6 +47,36 @@ VERSION_FIELDS = {
     "mechanism": ("registry", "mechanism_table_version"),
     "functional_place": ("places", "functional_place_table_version"),
 }
+
+
+def note_binding_value(note: str, salt: bytes) -> str:
+    """The commitment a note binds to under `salt`: HMAC-SHA256, a standard randomized
+    commitment, never an exposed deterministic digest of the note."""
+    return hmac.new(salt, note.encode("utf-8"), hashlib.sha256).hexdigest()
+
+
+def make_note_binding(note: str) -> "tuple[str, str]":
+    """(salt hex, binding hex) for a note at capture: the salt is fresh per-row random
+    opening data, generated once where the row is first written or migrated."""
+    salt = os.urandom(NOTE_BINDING_SALT_BYTES)
+    return salt.hex(), note_binding_value(note, salt)
+
+
+def verify_note_binding(note: "str | None", salt_hex: "str | None",
+                        binding: "str | None") -> "str | None":
+    """None when the opening (the salt) proves `note` against `binding`, else the reason
+    it does not."""
+    if salt_hex is None or binding is None:
+        return "the binding proof is missing"
+    try:
+        salt = bytes.fromhex(salt_hex)
+    except ValueError:
+        return "the binding salt is not hex"
+    if note is None:
+        return "the note is unavailable"
+    if len(salt) < NOTE_BINDING_SALT_BYTES:
+        return "the binding salt is too short"
+    return None if hmac.compare_digest(note_binding_value(note, salt), binding) else "the bound value differs"
 
 
 def parse_machinery_flag(value) -> "bool | None":

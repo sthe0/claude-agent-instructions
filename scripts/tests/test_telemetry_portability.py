@@ -23,7 +23,7 @@ import pytest
 
 import telemetry
 from lib import config_root
-from lib.telemetry import portability, store, tables
+from lib.telemetry import cause, portability, store, tables
 from telemetry_import_support import world  # noqa: F401  (fixture)
 
 T1, T2, T3 = "2026-03-01T10:00:00.000000+00:00", "2026-03-02T10:00:00.000000+00:00", "2026-03-03T10:00:00.000000+00:00"
@@ -483,6 +483,178 @@ def test_merge_refuses_an_export_with_another_fixture_revision(world, monkeypatc
     with pytest.raises(portability.Refused, match="fixture revision"):
         b.merge(export)
     assert b.rows("SELECT COUNT(*) FROM causes") == [(1,)]
+
+
+# --- cause note binding (R9) -------------------------------------------------------
+
+def cause_row(origin, cause_id="c", note=None, **extra):
+    return {"cause_id": cause_id, "session": "s", "cause_category": "x",
+            "cause_category_table_version": tables.load("categories").version,
+            "machinery_induced": 0, "mechanism": "none",
+            "mechanism_table_version": tables.load("registry").version,
+            "functional_place": "none",
+            "functional_place_table_version": tables.load("places").version,
+            "cause_note": note, "origin": origin, **extra}
+
+
+def _note_row(line: dict) -> dict:
+    return line["row"] if line.get("table") == "causes" else {}
+
+
+def _on_causes(row_change):
+    return lambda line: row_change(line["row"]) if line.get("table") == "causes" else None
+
+
+def test_capture_binds_a_real_note_never_a_marker_or_an_absent_note(records):
+    a = records("a")
+    a.put("causes", cause_row(a.origin, note="the prose"))
+    a.put("causes", cause_row(a.origin, "marker", note=cause.OMITTED_NOTE))
+    a.put("causes", cause_row(a.origin, "absent"))
+    salt, binding = a.rows("SELECT note_binding_salt, note_binding FROM causes WHERE cause_id = 'c'")[0]
+    assert salt and binding
+    assert len(bytes.fromhex(salt)) == cause.NOTE_BINDING_SALT_BYTES
+    assert cause.verify_note_binding("the prose", salt, binding) is None
+    assert cause.verify_note_binding("other prose", salt, binding) == "the bound value differs"
+    assert cause.verify_note_binding("the prose", "00" * 32, binding) == "the bound value differs"
+    assert a.rows("SELECT note_binding, note_binding_salt FROM causes WHERE cause_id != 'c'"
+                  ) == [(None, None), (None, None)]
+
+
+def test_default_export_carries_the_binding_not_the_text_or_the_opening(records):
+    a = records("a")
+    a.put("causes", cause_row(a.origin, note="the prose"))
+    _, lines = export_lines(a.export("plain"))
+    row = _note_row(lines[0])
+    assert row["cause_note"] == cause.OMITTED_NOTE
+    assert row["note_binding_salt"] is None
+    assert row["note_binding"] and "the prose" not in json.dumps(lines)
+
+
+def test_enriched_merge_fills_the_stored_omission_once_and_leaks_nothing_after(records):
+    a, b = records("a"), records("b")
+    a.put("causes", cause_row(a.origin, note="the prose"))
+    salt, binding = a.rows("SELECT note_binding_salt, note_binding FROM causes")[0]
+    assert b.merge(a.export("plain"))["added"] == {"causes": 1}
+    assert b.rows("SELECT cause_note, note_binding_salt, note_binding FROM causes"
+                  ) == [(cause.OMITTED_NOTE, None, binding)]
+    text = a.export("text", with_text=True)
+    result = b.merge(text)
+    assert result["notes_filled"] == 1
+    assert b.rows("SELECT cause_note, note_binding_salt, note_binding FROM causes"
+                  ) == [("the prose", salt, binding)]
+    again = b.merge(text)
+    assert again["notes_filled"] == 0 and again["added"] == {}
+    _, relay = export_lines(b.export("relay"))
+    row = _note_row(relay[0])
+    assert row["cause_note"] == cause.OMITTED_NOTE and row["note_binding_salt"] is None
+    assert "the prose" not in json.dumps(relay) and salt not in json.dumps(relay)
+
+
+def test_merge_refuses_a_wrong_value_under_correct_identifiers(records):
+    a, b = records("a"), records("b")
+    a.put("causes", cause_row(a.origin, note="the prose"))
+    b.merge(a.export("plain"))
+    text = a.export("text", with_text=True)
+    rewrite_export(text, row_change=_on_causes(lambda row: row.update(cause_note="other prose")))
+    with pytest.raises(portability.Refused, match="does not prove the stored binding"):
+        b.merge(text)
+    assert b.rows("SELECT cause_note FROM causes") == [(cause.OMITTED_NOTE,)]
+
+
+def test_merge_refuses_an_altered_opening(records):
+    a, b = records("a"), records("b")
+    a.put("causes", cause_row(a.origin, note="the prose"))
+    b.merge(a.export("plain"))
+    text = a.export("text", with_text=True)
+    rewrite_export(text, row_change=_on_causes(lambda row: row.update(note_binding_salt="00" * 32)))
+    with pytest.raises(portability.Refused, match="does not prove the stored binding"):
+        b.merge(text)
+    assert b.rows("SELECT cause_note FROM causes") == [(cause.OMITTED_NOTE,)]
+
+
+def test_merge_refuses_a_replaced_stored_binding(records):
+    a, b = records("a"), records("b")
+    a.put("causes", cause_row(a.origin, note="the prose"))
+    b.merge(a.export("plain"))
+    b.conn.execute("UPDATE causes SET note_binding = ?", ("ee" * 32,))
+    with pytest.raises(portability.Refused, match="does not prove the stored binding"):
+        b.merge(a.export("text", with_text=True))
+    assert b.rows("SELECT cause_note FROM causes") == [(cause.OMITTED_NOTE,)]
+
+
+def test_merge_refuses_a_replay_of_a_cause_under_another_origin(records):
+    a, c = records("a"), records("c")
+    a.put("causes", cause_row(a.origin, note="the prose"))
+    c.put("causes", cause_row(c.origin, note="c prose"))
+    with pytest.raises(portability.Refused, match="stored under origin"):
+        c.merge(a.export("text", with_text=True))
+    assert c.rows("SELECT cause_note FROM causes") == [("c prose",)]
+
+
+def test_first_delivery_with_text_binds_the_row_as_delivered(records):
+    a, b = records("a"), records("b")
+    a.put("causes", cause_row(a.origin, note="the prose"))
+    salt, binding = a.rows("SELECT note_binding_salt, note_binding FROM causes")[0]
+    assert b.merge(a.export("text", with_text=True))["added"] == {"causes": 1}
+    assert b.rows("SELECT cause_note, note_binding_salt, note_binding FROM causes"
+                  ) == [("the prose", salt, binding)]
+
+
+def test_a_redacted_relay_still_fills_from_a_later_enriched_export(records):
+    a, b, c = records("a"), records("b"), records("c")
+    a.put("causes", cause_row(a.origin, note="the prose"))
+    b.merge(a.export("plain"))
+    assert c.merge(b.export("relay"))["added"] == {"causes": 1}
+    assert c.rows("SELECT cause_note FROM causes") == [(cause.OMITTED_NOTE,)]
+    assert c.merge(a.export("text", with_text=True))["notes_filled"] == 1
+    assert c.rows("SELECT cause_note FROM causes") == [("the prose",)]
+
+
+def test_an_unavailable_opening_keeps_the_omission_withheld(records):
+    a, b = records("a"), records("b")
+    a.put("causes", cause_row(a.origin, note="the prose"))
+    b.merge(a.export("plain"))
+    text = a.export("text", with_text=True)
+    rewrite_export(text, row_change=_on_causes(lambda row: row.update(note_binding_salt=None)))
+    assert b.merge(text)["notes_filled"] == 0
+    assert b.rows("SELECT cause_note, note_binding_salt FROM causes"
+                  ) == [(cause.OMITTED_NOTE, None)]
+
+
+def test_an_absent_note_is_never_filled_by_identifiers_alone(records):
+    a, b = records("a"), records("b")
+    a.put("causes", cause_row(a.origin, note="the prose"))
+    b.merge(a.export("plain"))
+    b.conn.execute("UPDATE causes SET cause_note = NULL")
+    with pytest.raises(portability.Refused, match="absent optional note"):
+        b.merge(a.export("text", with_text=True))
+    assert b.rows("SELECT cause_note FROM causes") == [(None,)]
+
+
+def test_a_stored_real_note_is_never_replaced(records):
+    a, b = records("a"), records("b")
+    a.put("causes", cause_row(a.origin, note="the prose"))
+    b.merge(a.export("plain"))
+    b.conn.execute("UPDATE causes SET cause_note = 'b prose'")
+    with pytest.raises(portability.Refused, match="never replaced"):
+        b.merge(a.export("text", with_text=True))
+    assert b.rows("SELECT cause_note FROM causes") == [("b prose",)]
+
+
+def test_an_interrupted_binding_migration_writes_nothing(records, monkeypatch):
+    a = records("a")
+    a.put("causes", cause_row(a.origin, note="the prose"))
+    a.put("causes", cause_row(a.origin, "marker", note=cause.OMITTED_NOTE))
+    a.conn.execute("UPDATE causes SET note_binding = NULL, note_binding_salt = NULL")
+    monkeypatch.setenv("AGENTCTL_TELEMETRY_FAULT", "binding_interrupt")
+    with pytest.raises(OSError, match="binding migration interruption"):
+        store.migrate_note_bindings(a.conn)
+    monkeypatch.delenv("AGENTCTL_TELEMETRY_FAULT")
+    assert a.rows("SELECT note_binding, note_binding_salt FROM causes") == [(None, None), (None, None)]
+    assert store.migrate_note_bindings(a.conn) == 1
+    salt, binding = a.rows("SELECT note_binding_salt, note_binding FROM causes WHERE cause_id = 'c'")[0]
+    assert cause.verify_note_binding("the prose", salt, binding) is None
+    assert a.rows("SELECT note_binding FROM causes WHERE cause_id = 'marker'") == [(None,)]
 
 
 # --- check-roundtrip ---------------------------------------------------------------

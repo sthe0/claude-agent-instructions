@@ -37,7 +37,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 
 from lib import config_root
-from lib.telemetry import emit, tables
+from lib.telemetry import cause, emit, tables
 
 DEADLINE_S = 0.25
 LOCK_POLL_S = 0.005
@@ -542,6 +542,19 @@ def _table_columns(conn: sqlite3.Connection, table: str) -> "set[str]":
     return columns
 
 
+def _bound_cause_row(row: dict, columns: "set[str]") -> dict:
+    """Capture: a causes row with a real note and no binding gets one here. The omission
+    marker, an absent note and a row that already carries a binding never bind, and no
+    binding is generated where the record holds no binding columns (a record from before
+    migration 14 must first take the controlled migration)."""
+    note = row.get("cause_note")
+    if ("note_binding" not in columns or "note_binding_salt" not in columns
+            or note is None or note == cause.OMITTED_NOTE or row.get("note_binding") is not None):
+        return row
+    salt_hex, binding = cause.make_note_binding(note)
+    return {**row, "note_binding_salt": salt_hex, "note_binding": binding}
+
+
 def _prepare_row(table: str, row: dict, columns: "set[str]") -> dict:
     unknown = set(row) - columns
     if unknown:
@@ -552,6 +565,8 @@ def _prepare_row(table: str, row: dict, columns: "set[str]") -> dict:
     for column, (table_name, version_column) in ENUM_COLUMNS.get(table, {}).items():
         if prepared.get(column) is not None:
             prepared[version_column] = tables.validate(table_name, prepared[column])
+    if table == "causes":
+        prepared = _bound_cause_row(prepared, columns)
     return prepared
 
 
@@ -1007,6 +1022,8 @@ def _merge_row(conn, table: str, row: dict, columns: "set[str]", keys: "list[str
     unknown = set(row) - columns
     if unknown:
         raise ValueError(f"{table} has no column(s) {sorted(unknown)}")
+    if table == "causes":
+        row = _bound_cause_row(row, columns)
     values = {c: json.dumps(v, separators=(",", ":")) if isinstance(v, (dict, list)) else v for c, v in row.items()}
     match = " AND ".join(f'"{k}" IS ?' for k in keys)
     key_values = [values.get(k) for k in keys]
@@ -1053,17 +1070,43 @@ def merge_rows(conn: sqlite3.Connection, table: str, rows, key_columns, mode: st
             conn, lambda: sum(_merge_row(conn, table, row, columns, keys, mode, owner) for row in chunk))
 
 
-def fill_omitted_notes(conn: sqlite3.Connection, pairs, omitted_marker: str) -> int:
-    """Fill a stored cause note holding the omission marker (or NULL, a redacted export
-    merged into an empty record) with the real text an enriched export carries, per cause
-    id. A stored real note is never replaced. Returns the notes filled; the caller reports
-    a pair whose stored note differs as a conflict."""
-    filled = 0
-    for cause_id, note in pairs:
-        filled += conn.execute(
-            "UPDATE causes SET cause_note = ? WHERE cause_id = ? "
-            "AND (cause_note IS NULL OR cause_note = ?)", (note, cause_id, omitted_marker)).rowcount
-    return filled
+def stored_note_binding(conn: sqlite3.Connection, cause_id: str, omitted_marker: str) -> "str | None":
+    """The commitment of a stored cause-note omission; None when the row holds no omission
+    (a real note, an absent note or no row at all)."""
+    row = conn.execute("SELECT note_binding FROM causes WHERE cause_id = ? AND cause_note = ?",
+                       (cause_id, omitted_marker)).fetchone()
+    return row[0] if row and row[0] else None
+
+
+def fill_omitted_note(conn: sqlite3.Connection, cause_id: str, note: str, salt_hex: str,
+                      binding: str, omitted_marker: str) -> int:
+    """Fill one stored cause-note omission with the text an enriched export carries, together
+    with its opening, where that opening proves the stored binding (the caller checked it
+    before any write). The guarded update touches only a stored omission: a real note, an
+    absent note and a row whose binding differs are left untouched. Returns 0 or 1."""
+    return conn.execute(
+        "UPDATE causes SET cause_note = ?, note_binding_salt = ? WHERE cause_id = ? "
+        "AND cause_note = ? AND note_binding = ? AND note_binding_salt IS NULL",
+        (note, salt_hex, cause_id, omitted_marker, binding)).rowcount
+
+
+def migrate_note_bindings(conn: sqlite3.Connection) -> int:
+    """The controlled migration of existing cause rows: give every stored real note without a
+    binding one, in a single transaction. An interrupted migration (the binding_interrupt
+    fault) writes nothing. Returns the rows bound."""
+    def work() -> int:
+        bound = 0
+        for cause_id, note in conn.execute(
+                "SELECT cause_id, cause_note FROM causes WHERE cause_note IS NOT NULL "
+                f"AND cause_note != ? AND note_binding IS NULL", (cause.OMITTED_NOTE,)).fetchall():
+            salt_hex, binding = cause.make_note_binding(note)
+            bound += conn.execute(
+                "UPDATE causes SET note_binding_salt = ?, note_binding = ? WHERE cause_id = ? "
+                "AND note_binding IS NULL", (salt_hex, binding, cause_id)).rowcount
+            if emit.fault_active("binding_interrupt"):
+                raise OSError("injected binding migration interruption")
+        return bound
+    return _merge_transaction(conn, work)
 
 
 # --- spool replay ------------------------------------------------------------------

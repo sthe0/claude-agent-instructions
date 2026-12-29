@@ -15,7 +15,8 @@ fails the loss is uncounted. This module imports neither sqlite3 nor store.
 `AGENTCTL_TELEMETRY_FAULT` is a test-only comma list of fault tokens read here and in
 store: `emit_fail` (emission raises internally), `enospc_spool` (the spool append fails
 with ENOSPC), `enospc_record` (the store's writes fail with ENOSPC), `enospc_marker` (the
-drop marker fails too) and `enospc` (all three ENOSPC tokens).
+drop marker fails too), `binding_interrupt` (the cause-note binding migration stops mid-way)
+and `enospc` (all three ENOSPC tokens).
 
 Stdlib and config_root only.
 """

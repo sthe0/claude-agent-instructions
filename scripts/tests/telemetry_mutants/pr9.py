@@ -51,8 +51,8 @@ MUTANTS = [
      "replacement": "    hook = p95([wall for _, wall in hooks])",
      "tests": [_B + "test_bench_judges_hook_cpu_time_not_wall_clock"]},
     {"name": "bench_command_judges_wall_clock", "file": _BENCH,
-     "anchor": "p95([on[0] - off[0] for on, off in runs])",
-     "replacement": "p95([on[1] - off[1] for on, off in runs])",
+     "anchor": "commands[name] = p95(excesses)",
+     "replacement": "commands[name] = p95(walls)",
      "tests": [_B + "test_bench_judges_command_cpu_excess_not_wall_clock"]},
 
     # the sync: reads outside the write transaction, waiting marks, sync.end

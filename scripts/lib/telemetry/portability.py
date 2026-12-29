@@ -9,8 +9,10 @@ taken_at, the version of every enumeration table, the fixture revision of the im
 causes, per-table row counts), then one line per row, grouped by table in MERGE_KEYS order,
 with the row's own origin (null when the exporting record cannot resolve it). Text artifacts
 and the free-text note of a cause row are exported only with `with_text`; a default export
-carries the omission marker (OMITTED_NOTE) in a withheld note's place, and a merge fills a
-stored marker back from an enriched export without ever replacing a stored real note.
+carries the omission marker (OMITTED_NOTE) in a withheld note's place together with the
+note's value binding, never the prose and never the opening (the binding salt), and a merge
+fills a stored marker back only where an enriched export carries the text together with the
+opening of that same stored binding, never replacing a stored real note.
 A merge reads the export twice, one line at a time: the
 first pass validates the header and every line (table, columns, table versions, per-table
 counts against the header) and writes nothing; the second applies each row by its table's
@@ -32,7 +34,7 @@ import shutil
 from datetime import datetime, timezone
 from pathlib import Path
 
-from lib.telemetry import store, tables
+from lib.telemetry import cause, store, tables
 
 FORMAT = "telemetry-export/1"
 EXPORT_MODE = 0o600
@@ -72,10 +74,12 @@ MERGE_MODE = {
 LOCAL_ONLY = store.INTERNAL_TABLES | {"session_head_marks"}
 TEXT_TABLES = frozenset({"artifacts"})
 # The free-text note of a cause row (R3/R9 text boundary): a default export carries the
-# omission marker in its place, never the prose; only `--with-text` exports the text, and a
-# merge fills a stored marker back from an enriched export without ever replacing a real note.
+# omission marker in its place, never the prose and never the opening (the binding salt);
+# only `--with-text` exports the text together with the opening, and a merge fills a stored
+# marker back only where that opening proves the stored binding.
 TEXT_COLUMNS = {"causes": ("cause_note",)}
-OMITTED_NOTE = "<telemetry:text-omitted>"
+OPENING_COLUMNS = {"causes": ("note_binding_salt",)}
+OMITTED_NOTE = cause.OMITTED_NOTE
 LOCAL_ROWID_COLUMNS = {"artifacts": ("artifact_id",)}
 _TABLE_ORDER = {table: position for position, table in enumerate(MERGE_KEYS)}
 
@@ -143,14 +147,17 @@ def _exported(table: str, row: dict) -> dict:
 
 
 def _redacted(table: str, row: dict, with_text: bool) -> dict:
-    """The row as a default export carries it: free-text columns hold the omission marker,
-    their text withheld unless `with_text` explicitly opted in."""
+    """The row as a default export carries it: free-text columns hold the omission marker and
+    the opening (the binding salt) is withheld, the text carried only with `with_text`
+    explicitly opted in."""
     if with_text or table not in TEXT_COLUMNS:
         return row
     row = dict(row)
     for column in TEXT_COLUMNS[table]:
         if row.get(column) is not None:
             row[column] = OMITTED_NOTE
+    for column in OPENING_COLUMNS.get(table, ()):
+        row[column] = None
     return row
 
 
@@ -181,8 +188,8 @@ def _write_export(conn, out: Path, with_text: bool, taken_at: str) -> dict:
                 handle.write(json.dumps(header, sort_keys=True) + "\n")
                 for table in names:
                     for row_origin, row in store.export_rows(conn, table, ROW_ORIGIN[table]):
-                        line = {"table": table, "origin": row_origin,
-                                "row": _redacted(table, _exported(table, row), with_text)}
+                        line = {"table": table, "origin": row_origin, "row":
+                                _redacted(table, _exported(table, row), with_text)}
                         handle.write(json.dumps(line, sort_keys=True, separators=(",", ":")) + "\n")
         except BaseException:
             out.unlink(missing_ok=True)
@@ -237,6 +244,54 @@ class _Versions:
             raise Refused(f"unknown version {version!r} of table {name!r}")
 
 
+def _validate_note_line(conn, path, line: dict) -> None:
+    """The R9 note boundary of a causes line, checked before any write: an offered text with
+    its opening must prove itself against the stored row's binding; a conflict with a stored
+    real note, a wrong value under correct identifiers, an altered opening, a replaced binding
+    and a row merged under another origin are refused. Where the opening is unavailable the
+    stored omission stays withheld."""
+    row = line["row"]
+    note = row.get("cause_note")
+    if note is None or note == OMITTED_NOTE:
+        return
+    stored = conn.execute("SELECT cause_note, note_binding, origin FROM causes WHERE cause_id = ?",
+                         (row["cause_id"],)).fetchone()
+    if stored is None:
+        # A first delivery: the opening travels with the row; an internally inconsistent row
+        # (its own binding contradicts its opening) is malformed.
+        salt, binding = row.get("note_binding_salt"), row.get("note_binding")
+        if salt is not None and binding is not None:
+            reason = cause.verify_note_binding(note, salt, binding)
+            if reason is not None:
+                raise Refused(f"{path}: the opening of cause {row['cause_id']!r} does not prove "
+                              f"its own note: {reason}")
+        return
+    stored_note, stored_binding, stored_origin = stored
+    if line.get("origin") != stored_origin:
+        raise Refused(f"{path}: cause {row['cause_id']!r} is stored under origin {stored_origin!r}, "
+                      f"the export carries it under {line.get('origin')!r}")
+    if stored_note is None:
+        raise Refused(f"{path}: cause {row['cause_id']!r} holds an absent optional note, not an "
+                      f"omission; identifiers alone cannot fill it")
+    salt = row.get("note_binding_salt")
+    if salt is None:
+        # No opening: nothing can be filled; only a conflict with a stored real note is refused.
+        if stored_note != OMITTED_NOTE and stored_note != note:
+            raise Refused(f"{path}: cause {row['cause_id']!r} offers a note that conflicts with "
+                           f"its stored real note")
+        return
+    if stored_binding is None:
+        raise Refused(f"{path}: the stored omission of cause {row['cause_id']!r} carries no "
+                      f"binding to prove the offered text")
+    reason = cause.verify_note_binding(note, salt, stored_binding)
+    if reason is not None:
+        raise Refused(f"{path}: the opening of cause {row['cause_id']!r} does not prove the stored "
+                      f"binding: {reason}")
+    if stored_note != OMITTED_NOTE and stored_note != note:
+        raise Refused(f"{path}: a stored real note is never replaced; cause {row['cause_id']!r} "
+                      f"offers a different text")
+
+
 def _validate(conn, path) -> dict:
     """The first pass: every check a merge makes, over the whole export, before any write.
     Returns the header."""
@@ -275,6 +330,8 @@ def _validate(conn, path) -> dict:
         for column, name in VERSION_COLUMNS.items():
             if row.get(column) is not None:
                 versions.require(name, row[column])
+        if table in TEXT_COLUMNS:
+            _validate_note_line(conn, path, line)
         counts[table] = counts.get(table, 0) + 1
     declared = {table: n for table, n in header["counts"].items() if n}
     if counts != declared:
@@ -290,11 +347,12 @@ def _flush(conn, pending: dict, source: str) -> None:
     pending.clear()
 
 
-def _apply(conn, path, source: str, fresh: bool) -> "list[tuple[str, str]]":
+def _apply(conn, path, source: str, fresh: bool) -> int:
     """The second pass: apply the rows table by table, at most store.MERGE_CHUNK_ROWS held at
-    once. Returns the (cause_id, note) pairs an enriched export carries for the text boundary."""
+    once. An offered note is filled row by row, never collected in a list, as its line is
+    reached. Returns the count of stored omission markers filled from this export."""
     pending: "dict[tuple[str, str], list[dict]]" = {}
-    enriched: "list[tuple[str, str]]" = []
+    filled = 0
     current = None
     lines = read_export(path)
     next(lines)
@@ -304,14 +362,19 @@ def _apply(conn, path, source: str, fresh: bool) -> "list[tuple[str, str]]":
             _flush(conn, pending, source)
             current = table
         upsert = fresh and MERGE_MODE[table] == "upsert" and line["origin"] == source
-        if table in TEXT_COLUMNS and line["row"].get("cause_note") not in (None, OMITTED_NOTE):
-            enriched.append((line["row"]["cause_id"], line["row"]["cause_note"]))
+        row = line["row"]
+        if (table in TEXT_COLUMNS and row.get("note_binding_salt") is not None
+                and row.get("cause_note") not in (None, OMITTED_NOTE)):
+            binding = store.stored_note_binding(conn, row["cause_id"], OMITTED_NOTE)
+            if binding is not None:
+                filled += store.fill_omitted_note(conn, row["cause_id"], row["cause_note"],
+                                                   row.get("note_binding_salt"), binding, OMITTED_NOTE)
         batch = pending.setdefault((table, "upsert" if upsert else "ignore"), [])
         batch.append(line["row"])
         if len(batch) >= store.MERGE_CHUNK_ROWS:
             _flush(conn, pending, source)
     _flush(conn, pending, source)
-    return enriched
+    return filled
 
 
 def merge(conn, path) -> dict:
@@ -326,8 +389,7 @@ def merge(conn, path) -> dict:
         watermark is None or _instant(header["taken_at"]) > _instant(watermark))
     names = [t for t in MERGE_KEYS if t in store.table_names(conn)]
     before = store.table_counts(conn, names)
-    enriched = _apply(conn, path, source, fresh)
-    filled = store.fill_omitted_notes(conn, enriched, OMITTED_NOTE)
+    filled = _apply(conn, path, source, fresh)
     superseded = store.delete_superseded_imported_events(conn)
     if fresh:
         store.set_merge_watermark(conn, source, header["taken_at"])
