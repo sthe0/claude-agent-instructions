@@ -861,3 +861,162 @@ def test_a_process_that_began_before_the_run_is_not_charged_to_the_run(tmp_path,
         assert acceptance._WATCHED is None  # the watch ended with the run
     finally:
         neighbour.wait(timeout=10)
+
+
+# --- mode adapters --------------------------------------------------------------------------
+
+PRIVACY = ["privacy", "--owner", "--file-mode", "0600", "--directory-mode", "0700"]
+
+
+def _private_profile(tmp_path, monkeypatch) -> Path:
+    """A private profile whose telemetry directory is as the order requires it: the profile
+    root stands for the working one, and each entry is made here with its mode, the meter's
+    pipe as the meter's worker makes it. The check itself is allowed to change none."""
+    home = tmp_path / "profile"
+    working = _profile(tmp_path, monkeypatch)
+    (working / "meter").mkdir()
+    os.mkfifo(working / "meter" / "notify", 0o600)
+    for path, mode in ((working, 0o700), (working / "meter", 0o700), (working / "spool", 0o700),
+                       (working / "telemetry.sqlite", 0o600), (working / "spool" / "unknown.jsonl", 0o600)):
+        os.chmod(path, mode)
+    return home
+
+
+def _modes(root: Path) -> dict:
+    """The mode of every entry under `root`, by its path from `root`."""
+    import stat
+
+    return {path.relative_to(root).as_posix(): oct(stat.S_IMODE(path.lstat().st_mode))
+            for path in sorted(root.rglob("*"))}
+
+
+def test_the_privacy_mode_admits_a_private_profile_and_what_the_product_creates(tmp_path, monkeypatch):
+    """A profile that holds its record as the order requires is admitted, the meter's own pipe
+    among its entries, and the files the product's own writers create on a disposable copy are
+    owner-only. The profile's own entries are the same files with the same modes after the
+    check."""
+    home = _private_profile(tmp_path, monkeypatch)
+    before = _modes(home)
+    code, report = command.run(_parse(PRIVACY))
+    assert (code, report["diagnostic"], report["refused"]) == (PROVED, None, []), report
+    assert (report["root"], report["directory"]) == (str(home), str(home / "telemetry"))
+    assert _modes(home) == before
+    assert (home / "telemetry" / "telemetry.sqlite").read_bytes() == b""
+    assert "privacy" not in command.undelivered()
+
+
+@pytest.mark.parametrize("change, refused", [
+    (lambda working: os.chmod(working / "telemetry.sqlite", 0o644),
+     "telemetry.sqlite: its mode is 0644, not 0600 (the owner-only file mode)"),
+    (lambda working: os.chmod(working / "spool", 0o755),
+     "spool: its mode is 0755, not 0700 (the private directory mode)"),
+    (lambda working: os.symlink("telemetry.sqlite", working / "copy.sqlite"),
+     "copy.sqlite: it is a link, and not a regular file or a directory"),
+    (lambda working: os.mkfifo(working / "pipe", 0o644),
+     "pipe: it is neither a regular file nor a directory, and it is of mode 0644, not owner-only"),
+])
+def test_the_privacy_mode_refuses_a_readable_entry_a_public_directory_and_a_link(tmp_path, monkeypatch,
+                                                                                 change, refused):
+    home = _private_profile(tmp_path, monkeypatch)
+    change(home / "telemetry")
+    code, report = command.run(_parse(PRIVACY))
+    assert code == REJECTED, report
+    assert refused in report["refused"], report
+    assert report["diagnostic"] == report["refused"][0]
+
+
+def test_the_record_must_be_a_regular_file_inside_a_directory(tmp_path, monkeypatch):
+    """What stands in the place of the record or in the place of its directory is refused for
+    what it is, whatever its mode."""
+    import shutil
+    import stat
+
+    home = _private_profile(tmp_path, monkeypatch)
+    working = home / "telemetry"
+    (working / "telemetry.sqlite").unlink()
+    (working / "telemetry.sqlite").mkdir(mode=0o700)
+    assert stat.S_IMODE(os.lstat(working / "telemetry.sqlite").st_mode) == 0o700
+    code, report = command.run(_parse(PRIVACY))
+    assert (code, report["diagnostic"]) == (REJECTED, "telemetry.sqlite: it is not a regular file"), report
+    shutil.rmtree(working)
+    working.touch(mode=0o600)
+    code, report = command.run(_parse(PRIVACY))
+    assert (code, report["diagnostic"]) == (REJECTED, ".: it is not a directory"), report
+    assert "telemetry.sqlite: it cannot be read: Not a directory" in report["refused"], report
+
+
+def test_the_owner_is_read_for_every_entry_when_the_owner_is_asked(tmp_path, monkeypatch):
+    """With an owner asked for, every entry is read for its owner, the meter's pipe among them;
+    without it no owner is read. Another user is put in the place of the reading user: the
+    check has no right to change who owns a file of the profile."""
+    home = _private_profile(tmp_path, monkeypatch)
+    uid = os.geteuid()
+    monkeypatch.setattr(os, "geteuid", lambda: uid + 1)
+    code, report = command.run(_parse(PRIVACY))
+    assert code == REJECTED, report
+    owned = f": it is owned by user {uid}, not by {uid + 1}"
+    assert report["refused"] == [name + owned for name in (".", "meter", "meter/notify", "spool",
+                                                             "spool/unknown.jsonl", "telemetry.sqlite")]
+    assert command.run(_parse([option for option in PRIVACY if option != "--owner"]))[0] == PROVED
+
+
+def test_a_redirected_record_is_refused_and_a_missing_one_is_a_missing_input(tmp_path, monkeypatch):
+    home = _private_profile(tmp_path, monkeypatch)
+    elsewhere = tmp_path / "elsewhere" / "telemetry.sqlite"
+    monkeypatch.setenv("AGENTCTL_TELEMETRY_DB", str(elsewhere))
+    code, report = command.run(_parse(PRIVACY))
+    assert (code, report["redirected"]) == (REJECTED, {"AGENTCTL_TELEMETRY_DB": str(elsewhere)})
+    assert report["diagnostic"] == ("the record or the spool is redirected from the profile's own: "
+                                     f"AGENTCTL_TELEMETRY_DB names {elsewhere}")
+    monkeypatch.delenv("AGENTCTL_TELEMETRY_DB")
+    (home / "telemetry" / "telemetry.sqlite").unlink()
+    code, report = command.run(_parse(PRIVACY))
+    assert code == MISSING, report
+    assert report["diagnostic"] == ("missing input: the record cannot be read: "
+                                    f"{home}/telemetry/telemetry.sqlite: No such file or directory")
+
+
+@pytest.mark.parametrize("changed, name", [("telemetry.sqlite", "telemetry.sqlite"), ("", ".")])
+def test_a_record_or_its_directory_that_changes_while_it_is_read_gives_stale_evidence(tmp_path,
+                                                                                       monkeypatch,
+                                                                                       changed, name):
+    """The modes are read from files that must still be the same files when the reading ends.
+    Every reading after the first sees the file as it would be after a write in between."""
+    home = _private_profile(tmp_path, monkeypatch)
+    path = home / "telemetry" / changed
+    lstat, reads = os.lstat, []
+
+    def later(target, *args, **kwargs):
+        state = lstat(target, *args, **kwargs)
+        if Path(target) == path:
+            reads.append(1)
+            if reads != [1]:
+                fields = list(state)
+                fields[8] += 1  # st_mtime
+                return os.stat_result(fields)
+        return state
+
+    monkeypatch.setattr(os, "lstat", later)
+    code, report = command.run(_parse(PRIVACY))
+    assert code == REJECTED, report
+    assert report["refused"] == [f"{name}: it changed while it was read; its evidence is stale"]
+
+
+def test_a_file_the_product_creates_readable_is_refused_as_the_products(tmp_path, monkeypatch):
+    """The rule for what the product creates is read from the product's own writer: with the
+    record's creation mode changed to a readable one, the scratch record it writes and its
+    side file are refused."""
+    from lib.telemetry import store
+
+    home = _private_profile(tmp_path, monkeypatch)
+    monkeypatch.setattr(store, "RECORD_MODE", 0o644)
+    code, report = command.run(_parse(PRIVACY))
+    assert code == REJECTED, report
+    readable = ": its mode is 0644, not 0600 (the owner-only file mode)"
+    assert report["refused"] == [f"created: scratch.sqlite{readable}", f"created: scratch.sqlite.origin{readable}"]
+
+
+@pytest.mark.parametrize("value", ["600x", "", "77777", "0o600"])
+def test_a_mode_that_is_no_four_octal_digits_is_no_option_value(value):
+    code, report = command.run(_parse(["privacy", "--owner", "--file-mode", value, "--directory-mode", "0700"]))
+    assert code == MISSING and report["diagnostic"].startswith("unrecognized option value: "), report

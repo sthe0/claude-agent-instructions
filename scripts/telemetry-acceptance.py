@@ -38,6 +38,7 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 from lib.telemetry import acceptance  # noqa: E402
+from lib.telemetry import acceptance_modes  # noqa: E402
 from lib.telemetry.acceptance_coverage import FAMILIES as COVERAGE_FAMILIES  # noqa: E402
 from lib.telemetry.acceptance_history import FAMILIES as HISTORY_FAMILIES  # noqa: E402
 from lib.telemetry.acceptance_safety import FAMILIES as SAFETY_FAMILIES  # noqa: E402
@@ -105,7 +106,7 @@ MODES = {
 # The adapter of each mode this delivery runs: a function of the parsed arguments returning the
 # exit code and the report, behind the existing command that holds the check. A mode absent
 # here is not delivered in this version.
-ADAPTERS: dict = {}
+ADAPTERS: dict = {"privacy": acceptance_modes.privacy}
 
 
 def undelivered() -> tuple:
