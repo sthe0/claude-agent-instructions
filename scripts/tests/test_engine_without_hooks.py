@@ -316,6 +316,35 @@ def test_a_tree_without_branches_is_not_a_failure_of_git(engine, tmp_path, has_g
     assert engine("status")["data"]["vcs_advice"] == []
 
 
+def test_a_git_that_speaks_another_language_is_understood(engine, tmp_path):
+    engine.to_settled()
+    engine.edit(repo_root=str(tmp_path), delivery_worktree="")
+    stub_git(engine, tmp_path, "[ \"$LC_ALL\" = C ] || { echo 'fatal: kein Git-Repository' >&2; exit 128; }\n"
+             "echo 'fatal: not a git repository (or any of the parent directories): .git' >&2; exit 128")
+    assert engine("status")["data"]["vcs_advice"] == []
+
+
+def test_a_git_that_fails_at_a_later_question_takes_no_other_advice_away(engine, tmp_path):
+    engine.to_settled()
+    stub_git(engine, tmp_path, "case \" $* \" in *' for-each-ref '*) exit 3;; esac\n"
+             f"exec '{shutil.which('git')}' \"$@\"")
+    answer = engine("status")
+    git_silence(answer)
+    assert any("looks landable" in text for text in answer["data"]["vcs_advice"])
+
+
+def test_a_damaged_repository_is_reported(engine, repo):
+    engine.to_settled()
+    (repo / ".git" / "HEAD").unlink()
+    git_silence(engine("status"))
+
+
+def test_a_tree_that_cannot_be_looked_at_is_reported(engine):
+    engine.to_settled()
+    engine.edit(repo_root="/" + "x" * 5000, delivery_worktree="")
+    git_silence(engine("status"))
+
+
 def test_a_deleted_working_directory_takes_no_answer_away(engine, tmp_path):
     engine.to_settled()
     usual = engine("status")

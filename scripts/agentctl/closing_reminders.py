@@ -6,6 +6,7 @@ more: it also checks the progress reports of single stages.
 """
 from __future__ import annotations
 
+import os
 import re
 import sys
 import time
@@ -86,12 +87,15 @@ class _GitWithinLimit:
 
     def has_commits(self, tree: str) -> bool:
         """Whether `tree` is a git work tree with a commit. Git ends with 128 both outside a
-        repository and in one it cannot open, and only its message tells them apart."""
+        repository and in one it cannot open. Its message tells them apart, except for a damaged
+        repository, which only its `.git` gives away. On a branch without a commit other branches
+        get no advice either."""
         inside = self._run(["git", "-C", tree, "rev-parse", "--is-inside-work-tree"])
         if inside is None:
             return False
         if inside.returncode != 0:
-            self.silent = OUTSIDE_ANY_REPOSITORY not in inside.stderr
+            self.silent = (OUTSIDE_ANY_REPOSITORY not in inside.stderr
+                           or os.path.lexists(os.path.join(tree, ".git")))
             return False
         return bool(inside.stdout.strip() == "true"
                     and self.ask(["git", "-C", tree, "rev-parse", "--verify", "--quiet", "HEAD"], (0, 1)))
@@ -116,7 +120,10 @@ def branch_advice(state: SessionState) -> list[str]:
             task_reminders.landing_pending(raw) or task_reminders.resolution_open(raw)):
         return []
     git = _GitWithinLimit()
-    delivery_tree = task_reminders.delivery_dir(raw, ".")
+    try:
+        delivery_tree = task_reminders.delivery_dir(raw, ".")
+    except OSError:  # a dead mount, or a directory closed to this user
+        return [NO_ANSWER_FROM_GIT]
     if not git.has_commits(delivery_tree):
         return [NO_ANSWER_FROM_GIT] if git.silent else []
 

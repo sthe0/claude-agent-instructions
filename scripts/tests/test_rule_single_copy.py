@@ -7,6 +7,7 @@ from __future__ import annotations
 
 import ast
 import copy
+import re
 from pathlib import Path
 
 import pytest
@@ -42,15 +43,26 @@ def _rule(source: str, names: set[str] | None) -> dict[str, str]:
         if isinstance(node, ast.FunctionDef):
             docstring = node.body[0].value if ast.get_docstring(node) else None
             name = node.name
-            contents = [_body(node), *(_text(part) for part in ast.walk(node)
-                                       if isinstance(part, ast.Constant) and part is not docstring)]
+            contents = [_body(node), *(text for part in ast.walk(node)
+                                       if isinstance(part, ast.Constant) and part is not docstring
+                                       for text in _fixed_texts(part))]
         elif isinstance(node, ast.Assign) and isinstance(node.targets[0], ast.Name):
-            name, contents = node.targets[0].id, [_text(part) for part in ast.walk(node.value)]
+            name = node.targets[0].id
+            contents = [text for part in ast.walk(node.value) for text in _fixed_texts(part)]
         else:
             continue
         if names is None or name in names:
-            rule |= {content: name for content in contents if content}
+            rule |= dict.fromkeys(contents, name)
     return rule
+
+
+def _fixed_texts(node: ast.AST) -> list[str]:
+    """The text of `node`, or of a template the parts between its placeholders."""
+    text = _text(node)
+    if text is None:
+        return []
+    parts = re.split(r"\{\w+\}", text)
+    return [text] if len(parts) == 1 else [part for part in parts if len(part) >= SHORTEST_TELLING_TEXT]
 
 
 def _text(node: ast.AST) -> str | None:
@@ -137,8 +149,14 @@ UNPUSHED_BRANCH_HINT = (
     '''
 OWN_BRANCHES = re.compile(r"^(trunk|master|main|develop|release[-/]|releases[-/]|stable)")
 ''',
+    '''
+def leftovers(names):
+    return (f"Local branch tips reachable from origin/main: {names}. "
+            "Check ownership, retained work and cleanup authorization. Preserve unrelated branches. "
+            "See memory-global/leaves/landing-discipline.md.")
+''',
 ], ids=["renamed function", "method", "text", "list of texts", "text with a value in it",
-        "text with the value written out", "regular expression"])
+        "text with the value written out", "regular expression", "template filled in place"])
 def test_a_planted_copy_is_found(shared_modules, copied):
     assert _copies(shared_modules) == []
     (shared_modules / "hook-copy.py").write_text(copied, encoding="utf-8")
