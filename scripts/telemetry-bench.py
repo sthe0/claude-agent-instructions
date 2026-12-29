@@ -14,7 +14,9 @@ not judged here; read them in hook_wall_p95_ms, and judge lock contention with
 
 Hook emission: N fresh interpreters each import the emitter and emit one event; the p95 of that
 child's own CPU time (time.process_time around the import and the emit) must stay within
---hook-bound-ms. Commands: for each command of the synthetic sequence, R paired runs, one with
+--hook-bound-ms. A child that failed or appended no line gives no time, and each such emission
+fails the run: one emission in a thousand is below the p95, which alone would let it through.
+Commands: for each command of the synthetic sequence, R paired runs, one with
 recording on and one with AGENTCTL_TELEMETRY=off, each timed by the user+system CPU time of the
 child (resource.getrusage(RUSAGE_CHILDREN) before and after); the p95 (nearest rank) of the
 per-pair excess must stay within --command-bound-ms. Every command runs on a private state root
@@ -57,8 +59,8 @@ OFF_ENV = "AGENTCTL_TELEMETRY"
 CLOCK = "cpu"
 EMIT_SNIPPET = ("import sys, time; sys.path.insert(0, %r); c = time.process_time(); t = time.perf_counter(); "
                 "from lib.telemetry import live; "
-                "live.emit_event('telemetry:bench', 'decision', 'telemetry:recorder', {'bench': True}); "
-                "print((time.process_time() - c) * 1000, (time.perf_counter() - t) * 1000)")
+                "e = live.emit_event('telemetry:bench', 'decision', 'telemetry:recorder', {'bench': True}); "
+                "print((time.process_time() - c) * 1000, (time.perf_counter() - t) * 1000, e is not None)")
 BENCH_SESSION = "telemetry-bench"
 # The bench's session, registered once in a private state root: the state each command of the
 # sequence needs to have a target. Every command names it: a command without --session acts on
@@ -91,14 +93,23 @@ def _timed(command: list, env: dict) -> "tuple[float, float, int]":
 
 def hook_run(env: dict) -> "tuple[float, float]":
     """(CPU ms, wall ms) of the emission in a fresh interpreter (the import of the emitter
-    included, the interpreter's start-up not)."""
-    out = subprocess.run([sys.executable, "-c", EMIT_SNIPPET % str(SCRIPTS)], env=env, capture_output=True,
-                         text=True, check=False).stdout.strip().splitlines()
+    included, the interpreter's start-up not). A child that failed or whose emitter appended no
+    line is not timed: it answers no time, whether it printed one before failing or none."""
+    done = subprocess.run([sys.executable, "-c", EMIT_SNIPPET % str(SCRIPTS)], env=env, capture_output=True,
+                         text=True, check=False)
+    if done.returncode != 0:
+        return math.inf, math.inf
+    out = done.stdout.strip().splitlines()
     try:
-        cpu, wall = (float(v) for v in out[-1].split())
+        cpu, wall, appended = out[-1].split()
     except (IndexError, ValueError):
         return math.inf, math.inf
-    return cpu, wall
+    if appended != "True":
+        return math.inf, math.inf
+    try:
+        return float(cpu), float(wall)
+    except ValueError:
+        return math.inf, math.inf
 
 
 def command_run(verb: tuple, env: dict, state_root: str) -> "tuple[float, float, int]":
@@ -226,7 +237,9 @@ def bench(hook_runs: int, pairs: int, hook_bound_ms: float, command_bound_ms: fl
             if excesses:
                 commands[name] = p95(excesses)
                 commands_wall[name] = p95(walls)
+    untimed = sum(1 for sample in hooks if not all(math.isfinite(value) for value in sample))
     failures = ([f"hook emission p95 {hook:.1f} ms > {hook_bound_ms} ms"] if hook > hook_bound_ms else [])
+    failures += [f"{untimed} of the {hook_runs} hook emission(s) gave no time"] * (untimed > 0)
     failures += [f"{name} excess p95 {ms:.1f} ms > {command_bound_ms} ms"
                  for name, ms in commands.items() if ms > command_bound_ms]
     failures += [f"{name}: {reason}" for name, reasons in refused.items() for reason in reasons]

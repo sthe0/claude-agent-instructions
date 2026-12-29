@@ -8,10 +8,11 @@ the event id the emitter assigned, and the byte offset reached is committed in t
 transaction as the inserts, so a retried, concurrent or interrupted replay can only
 re-insert the same keys. Exactly-once follows from at-least-once delivery.
 
-Every call runs under one monotonic deadline (DEADLINE_S): the per-spool flock is polled
-with LOCK_NB until it, then BEGIN IMMEDIATE runs with busy_timeout set to the time left.
-On expiry the call returns and the spool waits for the next trigger (deferral, not loss).
-A failure of the store (read-only, corrupt, full disk) is caught at the boundary
+Every call runs under one monotonic deadline: DEADLINE_S less WAKE_RESERVE_S for a call that
+names no deadline of its own, and a deadline the caller names as named. The per-spool flock
+is polled with LOCK_NB until it, then BEGIN IMMEDIATE runs with busy_timeout set to the time
+left. On expiry the call returns and the spool waits for the next trigger (deferral, not
+loss). A failure of the store (read-only, corrupt, full disk) is caught at the boundary
 (`_guarded`); the spool and its offset stay as they were.
 
 The record is SQLite in WAL mode (sqlite.org/wal.html: one writer, concurrent readers),
@@ -40,6 +41,13 @@ from lib import config_root
 from lib.telemetry import cause, emit, tables
 
 DEADLINE_S = 0.25
+# A call that names no deadline of its own gives up this long before DEADLINE_S. A process
+# wakes from a sleep later than it asked, and a wait SQLite is asked for is later still, as
+# its sleeps are late one after another: on the development VM (2026-12-29) a last wake-up
+# came 22 ms late and a wait SQLite was asked for lasted 35 ms longer under contention. The
+# wait of an interactive path for a lock must end within DEADLINE_S in elapsed time, so the
+# time left when the product gives up on its clock is what waking may be late by.
+WAKE_RESERVE_S = 0.05
 LOCK_POLL_S = 0.005
 PREFIX_LINES = 500
 READ_CHUNK = 1 << 20
@@ -89,7 +97,9 @@ class _Deferred(Exception):
 
 class _Deadline:
     def __init__(self, seconds: "float | None" = None):
-        self.end = _clock() + (DEADLINE_S if seconds is None else seconds)
+        if seconds is None:
+            seconds = max(DEADLINE_S - WAKE_RESERVE_S, DEADLINE_S / 2)
+        self.end = _clock() + seconds
 
     def remaining(self) -> float:
         return self.end - _clock()
@@ -98,9 +108,11 @@ class _Deadline:
         return self.remaining() <= 0
 
     def busy_ms(self) -> int:
+        """The whole milliseconds left, which SQLite may wait and no more. With less than one
+        millisecond left it asks for none, and the statement answers at once."""
         if self.expired():
             raise _Deferred()
-        return max(1, int(self.remaining() * 1000))
+        return int(self.remaining() * 1000)
 
 
 def _is_busy(exc: sqlite3.OperationalError) -> bool:
@@ -1296,9 +1308,12 @@ def _acquire_lock(spool: str, deadline: _Deadline) -> int:
                 fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
                 return fd
             except BlockingIOError:
-                if deadline.expired():
+                left = deadline.remaining()
+                if left <= 0:
                     raise _Deferred()
-                _sleep(LOCK_POLL_S)
+                # The last sleep ends on the deadline. The deadline began a moment before the
+                # first attempt, so whole steps alone would end the wait that moment later.
+                _sleep(min(LOCK_POLL_S, left))
     except BaseException:
         os.close(fd)
         raise

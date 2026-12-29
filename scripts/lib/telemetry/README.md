@@ -123,9 +123,14 @@ the first non-empty line) or an offset past the end restarts at offset 0. When a
 carries a back-reference to a row the importer wrote from a file ledger, replay deletes
 that imported row (live wins).
 
-**Deadline and fail-open.** Every call shares one monotonic 250 ms deadline across the
-lock wait and the SQLite busy wait. When it passes the call returns `deferred` and the
-spool waits for the next trigger. A store failure (read-only, corrupt, full disk) never
+**Deadline and fail-open.** Every call shares one monotonic deadline across the
+lock wait and the SQLite busy wait. A call that names no deadline of its own ends its
+waiting 50 ms before the 250 ms bound (`WAKE_RESERVE_S`): a process wakes from a sleep
+later than it asked, and the waits of SQLite are late one after another, so a wait
+that ended at 250 ms on the product's clock would end past it in elapsed time. A
+deadline the caller names is kept as named. SQLite is asked for the whole
+milliseconds left and no more. When the deadline passes the call returns `deferred`
+and the spool waits for the next trigger. A store failure (read-only, corrupt, full disk) never
 reaches the caller; the spool and its offset stay as they were. The two hook-path ledger
 writers, `hook_telemetry` and `judge_ledger`, import `live` guarded (a failed import turns
 their event emission off and leaves their own ledger line as it was) and evaluate every

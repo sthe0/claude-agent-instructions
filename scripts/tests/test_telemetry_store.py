@@ -345,6 +345,84 @@ def test_lock_wait_and_busy_wait_share_one_deadline_then_deferred(monkeypatch):
         os.close(holder)
 
 
+@pytest.mark.parametrize("delay_ms", [0.0, 1.0])
+@pytest.mark.parametrize("before_ms", [0.0, 0.4, 3.0, 12.0])
+def test_a_lock_wait_ends_on_the_deadline_however_late_each_sleep_returns(monkeypatch, delay_ms, before_ms):
+    """A sleep returns no sooner than it was asked for and a little later. The lateness of each
+    sleep is taken off the time left to wait, so whatever time passes before the first attempt,
+    the wait for a lock held elsewhere ends one machine delay after the deadline. Whole polling
+    steps alone would end it as much as a step later."""
+    _emit_many("ends", 2)
+    _create_record()
+    lock_path = config_root.telemetry_spool_dir() / "ends.lock"
+    holder = os.open(lock_path, os.O_RDWR | os.O_CREAT, 0o600)
+    fcntl.flock(holder, fcntl.LOCK_EX)
+    try:
+        with monkeypatch.context() as patch:
+            fake = _FakeTime(patch)
+            fake.advance(before_ms / 1000)
+            sleeps = []
+
+            def late_sleep(seconds):
+                sleeps.append(seconds)
+                fake.advance(seconds + delay_ms / 1000)
+
+            patch.setattr(store, "_sleep", late_sleep)
+            waited = store.replay("ends", deadline_s=0.25)
+        assert (waited["deferred"], waited["drained"], waited["inserted"], waited["failed"]) == (
+            True, False, 0, False)
+        assert sum(sleeps) + (len(sleeps) - 1) * delay_ms / 1000 == pytest.approx(0.25)
+        assert fake.now == pytest.approx((before_ms + 250 + delay_ms) / 1000)
+    finally:
+        fcntl.flock(holder, fcntl.LOCK_UN)
+        os.close(holder)
+    assert store.replay("ends")["inserted"] == 2
+
+
+def test_a_call_naming_no_deadline_keeps_a_reserve_for_the_delay_of_waking(monkeypatch):
+    """A process wakes from a sleep later than it asked, so a wait that ends at DEADLINE_S on
+    the clock ends after it in elapsed time. A call naming no deadline of its own therefore
+    gives up WAKE_RESERVE_S before DEADLINE_S, and a deadline the caller names is kept as
+    named. A lock that is free is taken as before and the waiting line is applied."""
+    _emit_many("reserve", 2)
+    _create_record()
+    monkeypatch.setattr(store, "DEADLINE_S", 0.25)
+    lock_path = config_root.telemetry_spool_dir() / "reserve.lock"
+    holder = os.open(lock_path, os.O_RDWR | os.O_CREAT, 0o600)
+    fcntl.flock(holder, fcntl.LOCK_EX)
+    try:
+        with monkeypatch.context() as patch:
+            fake = _FakeTime(patch)
+            patch.setattr(store, "_sleep", fake.advance)
+            assert store.replay("reserve")["deferred"] is True
+            gave_up = fake.now
+            assert store.replay("reserve", deadline_s=0.25)["deferred"] is True
+        assert gave_up == pytest.approx(0.25 - store.WAKE_RESERVE_S)
+        assert fake.now - gave_up == pytest.approx(0.25)
+    finally:
+        fcntl.flock(holder, fcntl.LOCK_UN)
+        os.close(holder)
+    assert store.replay("reserve")["inserted"] == 2
+
+
+def test_sqlite_is_asked_to_wait_no_longer_than_the_whole_milliseconds_left(monkeypatch):
+    """SQLite is asked for the whole milliseconds left and no more. Asked for a millisecond
+    with less than one left, it could wait past the deadline; with none left it is not asked
+    at all."""
+    now = [0.0]
+    monkeypatch.setattr(store, "_clock", lambda: now[0])
+    deadline = store._Deadline(0.25)
+    now[0] = 0.2496
+    assert deadline.busy_ms() == 0
+    now[0] = 0.2486
+    assert deadline.busy_ms() == 1
+    now[0] = 0.0
+    assert deadline.busy_ms() == 250
+    now[0] = 0.25
+    with pytest.raises(store._Deferred):
+        deadline.busy_ms()
+
+
 def test_store_failure_never_raises_and_keeps_the_spool(monkeypatch):
     _emit_many("keep", 5)
     before = _spool_bytes("keep")

@@ -45,12 +45,13 @@ def _fake(monkeypatch, hook, command_on, command_off=(0.0, 0.0, 0)):
     that did its work: the bench's session stands where the command leaves it, and a
     recording-on run appended its own row. The ambient switch (a session may run the suite with
     recording off) is dropped: the on side is decided by the env bench() builds, not by what
-    the harness session carries."""
+    the harness session carries. `hook` is the time every hook run answers, or a function that
+    answers the time of each call by its environment."""
     def timed_run(verb, env, registered, base):
         on = env.get(bench.OFF_ENV) != "off"
         return _run(verb, command_on if on else command_off, rows=[_own_row(verb)] if on else ())
     monkeypatch.delenv(bench.OFF_ENV, raising=False)
-    monkeypatch.setattr(bench, "hook_run", lambda env: hook)
+    monkeypatch.setattr(bench, "hook_run", hook if callable(hook) else (lambda env: hook))
     monkeypatch.setattr(bench, "timed_run", timed_run)
 
 
@@ -235,11 +236,50 @@ def test_bench_refuses_an_environment_with_recording_off(monkeypatch, capsys):
     assert bench.bench(1, 20, 20.0, 250.0)["ok"]
     assert len(runs) == 1 + 1 + 2 * len(bench.SEQUENCE) * 20  # a hook run, the registration, the pairs
 
-def test_hook_snippet_reports_cpu_then_wall(monkeypatch):
+def test_hook_snippet_reports_cpu_then_wall_and_whether_it_appended(monkeypatch):
+    """The child prints its CPU time, its elapsed time and whether the emitter appended a line."""
     class Done:
-        stdout = "noise\n12.5 40.0\n"
+        stdout = "noise\n12.5 40.0 True\n"
+        returncode = 0
     monkeypatch.setattr(bench.subprocess, "run", lambda *a, **k: Done())
     assert bench.hook_run({}) == (12.5, 40.0)
     Done.stdout = ""
     assert bench.hook_run({}) == (float("inf"), float("inf"))
-    assert "process_time" in bench.EMIT_SNIPPET
+    assert "process_time" in bench.EMIT_SNIPPET and "e is not None" in bench.EMIT_SNIPPET
+
+
+def test_a_hook_child_whose_emitter_appended_nothing_is_not_timed(monkeypatch):
+    """The emitter answers None when it appended no line and never raises. A time measured around
+    such a call is not the time of an emission."""
+    class Done:
+        stdout = "12.5 40.0 None\n"
+        returncode = 0
+    monkeypatch.setattr(bench.subprocess, "run", lambda *a, **k: Done())
+    assert bench.hook_run({}) == (float("inf"), float("inf"))
+
+
+def test_a_hook_child_that_failed_is_not_timed_though_it_printed_a_time(monkeypatch):
+    """The interpreter that emits may print its time and then fail. What it printed is not the
+    time of an emission: the failed child answers no time, as one that printed none does."""
+    class Done:
+        stdout = "noise\n12.5 40.0 True\n"
+        returncode = 2
+    monkeypatch.setattr(bench.subprocess, "run", lambda *a, **k: Done())
+    assert bench.hook_run({}) == (float("inf"), float("inf"))
+
+
+def test_bench_fails_when_one_hook_emission_of_many_gave_no_time(monkeypatch):
+    """One emission in a thousand is not in the 95th percentile. A verdict that reads the
+    percentile alone passes over it, so each emission that gave no time fails the run."""
+    calls = []
+
+    def hook(env):
+        calls.append(env)
+        return (float("inf"), float("inf")) if len(calls) == 500 else (2.0, 3.0)
+    _fake(monkeypatch, hook=hook, command_on=(1.0, 1.0, 0))
+    result = bench.bench(1000, 20, 20.0, 250.0)
+    assert (result["hook_p95_ms"], result["ok"]) == (2.0, False)
+    assert result["failures"] == ["1 of the 1000 hook emission(s) gave no time"]
+    # The fault is placed again, so that the run the command makes has its own emission without a time.
+    calls.clear()
+    assert bench.main(["--hook-runs", "1000"]) == 1

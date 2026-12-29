@@ -106,7 +106,7 @@ MODES = {
 # The adapter of each mode this delivery runs: a function of the parsed arguments returning the
 # exit code and the report, behind the existing command that holds the check. A mode absent
 # here is not delivered in this version.
-ADAPTERS: dict = {"privacy": acceptance_modes.privacy}
+ADAPTERS: dict = {"budget": acceptance_modes.budget, "privacy": acceptance_modes.privacy}
 
 
 def undelivered() -> tuple:

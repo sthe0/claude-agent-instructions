@@ -26,7 +26,7 @@ def _load(name: str):
 command = _load("telemetry-acceptance")
 
 # The same module object the command uses: loading the command put `scripts` on the path.
-from lib.telemetry import acceptance  # noqa: E402
+from lib.telemetry import acceptance, acceptance_modes as modes, emit, live  # noqa: E402
 
 PROVED, REJECTED, MISSING = acceptance.PROVED, acceptance.REJECTED, acceptance.MISSING_EVIDENCE
 
@@ -957,7 +957,7 @@ def test_the_privacy_mode_admits_a_private_profile_and_what_the_product_creates(
     home = _private_profile(tmp_path, monkeypatch)
     before = _modes(home)
     code, report = command.run(_parse(PRIVACY))
-    assert (code, report["diagnostic"], report["refused"]) == (PROVED, None, []), report
+    assert (code, report.get("diagnostic"), report.get("refused")) == (PROVED, None, []), report
     assert (report["root"], report["directory"]) == (str(home), str(home / "telemetry"))
     assert _modes(home) == before
     assert (home / "telemetry" / "telemetry.sqlite").read_bytes() == b""
@@ -1079,3 +1079,751 @@ def test_a_file_the_product_creates_readable_is_refused_as_the_products(tmp_path
 def test_a_mode_that_is_no_four_octal_digits_is_no_option_value(value):
     code, report = command.run(_parse(["privacy", "--owner", "--file-mode", value, "--directory-mode", "0700"]))
     assert code == MISSING and report["diagnostic"].startswith("unrecognized option value: "), report
+
+
+# --- the budget mode -----------------------------------------------------------------------
+
+BUDGET = ["budget", "--offline", "--hook-runs", "1000", "--hook-cpu-ms", "20", "--pairs", "20",
+          "--command-cpu-ms", "250", "--lock-wait-ms", "250"]
+STATUS = "status --session telemetry-bench"
+CLASSIFY = "classify --session telemetry-bench --title bench"
+HELD = {"inserted": 0, "deferred": True, "torn": 0, "superseded": 0, "drained": False, "failed": False}
+APPLIED = {"inserted": 1, "deferred": False, "torn": 0, "superseded": 0, "drained": True, "failed": False}
+NO_LINE = ("1 of the 1000 hook emission(s) the bench made appended other than one line of its own to the run's "
+           "private spool; the first is emission 500")
+BOUNDED_DEADLINE_S = 0.25
+
+
+def _own_row(verb: tuple) -> dict:
+    """The spool row a recording-on run of `verb` leaves when it did its work."""
+    bench = acceptance.load_script("telemetry-bench")
+    return {"kind": "command", "session_id": bench.BENCH_SESSION,
+            "fields": {"command": verb[0], "outcome": "ok", "node_after": bench.REACHED[verb[0]]}}
+
+
+def _stand_in_bench(monkeypatch, hook=lambda call: (2.0, 3.0), on=(300.0, 400.0, 0), off=(280.0, 390.0, 0),
+                    emitter=None):
+    """The bench with what it reads of each run replaced by an answer of this test. Each hook
+    call appends to the private spool what `emitter(call)` appends (by default one line of the
+    bench's own, as its fresh interpreter does) and answers `hook`; a command run answers its
+    cost with recording on or off and leaves one row with recording on and none with it off.
+    Each run is made in a real copy of a stand-in registered state, as the bench's own
+    preparation would have it."""
+    bench = acceptance.load_script("telemetry-bench")
+    emitter = emitter or (lambda call: live.emit_event(modes.HOOK_SESSION, "decision", modes.HOOK_SOURCE,
+                                                      {"bench": True}))
+    calls = []
+
+    def emission(env):
+        call = len(calls) + 1
+        emitter(call)
+        calls.append(1)
+        return hook(call)
+
+    def timed(verb, env, registered, base):
+        bench.fresh(registered, base)
+        recorded = env.get(bench.OFF_ENV) != "off"
+        return {"cost": on if recorded else off, "node": bench.REACHED[verb[0]],
+                "rows": [_own_row(verb)] if recorded else []}
+
+    def registered(_off, base):
+        (base / "registered").mkdir()
+        return base / "registered"
+
+    from lib.telemetry import store
+
+    # The suite's fixture gives every store call made in a test 30 s to reach a lock instead of the
+    # product's deadline, so that a loaded machine does not lose a write. A mode that reads that
+    # deadline would refuse every run of the test for the fixture's value and none for the product's.
+    monkeypatch.setattr(store, "DEADLINE_S", BOUNDED_DEADLINE_S)
+    monkeypatch.setattr(bench, "hook_run", emission)
+    monkeypatch.setattr(bench, "timed_run", timed)
+    monkeypatch.setattr(bench, "registered_root", registered)
+    return bench
+
+
+def _own_clock_call(delay_ms: float, left_waits_at_ms: float = 200.0) -> dict:
+    """A call of the interactive path read on the product's own clock as the test states it for
+    the product, which keeps WAKE_RESERVE_S of DEADLINE_S in reserve: `delay_ms` passed before
+    its first attempt at the spool lock, which it leaves `left_waits_at_ms` into the call,
+    answering that the line is left for later."""
+    return {"delay_ms": delay_ms, "answer": dict(HELD), "deadline_ms": 200.0, "wait_ms": left_waits_at_ms,
+            "left_waits_at_ms": left_waits_at_ms, "busy": [], "call_ms": None}
+
+
+def _real_call(answer: dict, wait_ms: float, busy=(), deadline_ms: float = 200.0) -> dict:
+    """A call of the interactive path read in elapsed time as the test states it: it waited
+    `wait_ms` for the lock and answered `answer`; it asked SQLite for each wait named in
+    `busy`, as (how far into the call it asked, the wait in ms)."""
+    return {"answer": answer, "deadline_ms": deadline_ms, "wait_ms": wait_ms, "left_waits_at_ms": wait_ms,
+            "busy": [list(pair) for pair in busy], "call_ms": wait_ms + 1.5}
+
+
+def _lock_reading(monkeypatch, **changes) -> list:
+    """The waits of an interactive path for its two locks as the test states them instead of
+    the measured ones, each within the bound, for the product, which keeps 50 ms of the 250 ms
+    in reserve and gives up 200 ms into a call: on the product's own clock it gives up on the
+    spool lock 200 ms into the call whatever time passed before its first attempt; in elapsed
+    time it answers that the line is left for later while a lock is held elsewhere, which it
+    waits for a little past 200 ms, and applies that line in full on the next call; and let go
+    100 ms into the call, halfway through the time it gives up after, it gets the lock after
+    waiting 103 ms and applies the new line in full. A change named for a lock (`spool_lock`
+    or `record_lock`) is applied to that lock's reading alone; one named for a reading of a
+    lock (`own_clock`, `held`, `after` or `released`) is applied to that reading of both
+    locks."""
+    waits = []
+    for name, session, spool in modes.LOCK_WAITS:
+        waits.append({
+            "lock": name, "session": session,
+            "own_clock": [_own_clock_call(delay_ms) for delay_ms in modes.FIRST_ATTEMPT_MS] if spool else [],
+            "held": _real_call(dict(HELD), 200.4 if spool else 201.1, () if spool else [[0.5, 199], [1.8, 198]]),
+            "after": {"answer": dict(APPLIED)},
+            "released": {"let_go_after_ms": 100.0, "let_go_at_ms": 100.3, **_real_call(
+                dict(APPLIED), 103.0, [[103.3, 96], [104.5, 95]] if spool else [[0.5, 199]])}})
+    for name, change in changes.items():
+        if name in ("spool_lock", "record_lock"):
+            index = 0 if name == "spool_lock" else 1
+            waits[index] = {**waits[index], **{part: alter(waits[index][part]) for part, alter in change.items()}}
+        else:
+            for wait in waits:
+                wait[name] = change(wait[name])
+    monkeypatch.setattr(modes, "_lock_waits", lambda lock_wait_ms: waits)
+    return waits
+
+
+def _budget(tmp_path, monkeypatch, argv=BUDGET) -> "tuple[int, dict]":
+    """One run of the mode on a profile of the test's own whose telemetry directory stands
+    for the working one."""
+    _profile(tmp_path, monkeypatch)
+    return command.run(_parse(argv))
+
+
+def _asking(option: str, value: str) -> list:
+    """The mode's command line with the value of one option that takes a number replaced."""
+    return [value if BUDGET[index - 1] == option else word for index, word in enumerate(BUDGET)]
+
+
+def _other_report(bench, monkeypatch, change):
+    """The bench as it is, except that one figure of the report it gives is changed by `change`."""
+    real = bench.bench
+    monkeypatch.setattr(bench, "bench", lambda **arguments: change(real(**arguments)))
+
+
+def _assert_asked_waits_are_the_time_left(call: dict) -> None:
+    """Each wait the product asked SQLite for in this call is the whole milliseconds left until
+    the call's deadline, as the product worked the wait out. Worked out no later than the moment
+    read before the product's own reading of the clock, the wait ends by the deadline; set no
+    earlier than the moment read when it was set, it ends less than a millisecond before it."""
+    deadline_ms, asked = call["deadline_ms"], call["busy"]
+    assert len(call["worked_out_ms"]) == len(asked), call
+    for (set_at_ms, busy_ms), worked_out_ms in zip(asked, call["worked_out_ms"]):
+        assert type(busy_ms) is int and 0 <= busy_ms, call
+        assert worked_out_ms <= set_at_ms, call
+        assert worked_out_ms + busy_ms <= deadline_ms + modes.ROUNDING_MS, call
+        assert set_at_ms + busy_ms > deadline_ms - 1 - modes.ROUNDING_MS, call
+
+
+def test_the_budget_mode_reads_the_bench_s_own_run_and_the_real_lock_waits(tmp_path, monkeypatch):
+    """The bench's figures are the readings of the runs it took, each percentile counted again
+    here, and each of its 1,000 hook emissions left one line of its own in the private spool
+    and a time; the bench's own rule refuses each pair it must not time and refuses recording
+    switched off before its first run; the interactive path, measured for real on the run's
+    private record, gives up on the spool lock at the deadline on its own clock whatever time
+    passed before its first attempt, applies nothing while either lock is held elsewhere and
+    the waiting line in full once it is free, and gets either lock let go before it gives up,
+    within the bound. The wait is read apart from the whole call, and the moment a lock is let
+    go apart from the call too. The working record of the test is not written and the switch is
+    as it was."""
+    from lib.telemetry import store
+
+    _stand_in_bench(monkeypatch)
+    working = _profile(tmp_path, monkeypatch)
+    before = _bytes(working)
+    switch = os.environ.get("AGENTCTL_TELEMETRY")
+    code, report = command.run(_parse(BUDGET))
+    assert (code, report.get("diagnostic"), report.get("refused")) == (PROVED, None, []), report
+    assert report["asked"] == {"hook_runs": 1000, "hook_cpu_ms": 20, "pairs": 20, "command_cpu_ms": 250,
+                               "lock_wait_ms": 250}
+    assert report["emissions"] == {"made": 1000, "timed": 1000, "own": 1000, "distinct": 1000}
+    assert report["measured"] == {
+        "ok": True, "clock": "cpu", "failures": [], "hook_p95_ms": 2.0, "hook_wall_p95_ms": 3.0, "hook_runs": 1000,
+        "pairs": 20, "command_excess_p95_ms": {STATUS: 20.0, CLASSIFY: 20.0},
+        "command_excess_wall_p95_ms": {STATUS: 10.0, CLASSIFY: 10.0}, "refused_pairs": {STATUS: 0, CLASSIFY: 0}}
+    for name, node in ((STATUS, "CLASSIFIED"), (CLASSIFY, "ROUTED")):
+        assert report["controls"][name] == {
+            "as it ran": (20.0, None),
+            "a failed command": (None, f"'{name}' exited 2 on the recording-on side: not timed"),
+            "a command that did not reach its node": (
+                None, f"'{name}' left the bench's session at None, not '{node}', on the recording-on side: "
+                      "not timed"),
+            "no positive emission": (
+                None, f"'{name}' appended 0 command row(s) of its own at '{node}' and 0 of another run with "
+                      "recording on, where 1 and 0 are due: not timed"),
+            "a disabled control that recorded": (None, f"'{name}' appended 1 row(s) with recording off: not timed")}
+    assert report["switch"] == {
+        "refused": True, "runs": 0, "switch": "AGENTCTL_TELEMETRY",
+        "diagnostic": "recording is off in this environment (AGENTCTL_TELEMETRY=off): the recording-on side "
+                      "would run with recording off as well, and nothing of the recording would be timed"}
+    waits = {wait["lock"]: wait for wait in report["lock_waits"]}
+    assert list(waits) == [name for name, _, _ in modes.LOCK_WAITS]
+    # The product keeps WAKE_RESERVE_S of DEADLINE_S in reserve for the delay of waking: a call
+    # which names no deadline of its own gives up that long before DEADLINE_S.
+    gives_up_after_ms = (store.DEADLINE_S - store.WAKE_RESERVE_S) * 1000
+    for name, wait in waits.items():
+        assert (wait["held"]["answer"], wait["after"]["answer"], wait["released"]["answer"]) == (
+            HELD, APPLIED, APPLIED), wait
+        for call in (wait["held"], wait["released"]):
+            # The deadline is read as two readings of the clock, a few microseconds apart.
+            assert call["deadline_ms"] == pytest.approx(gives_up_after_ms, abs=0.1), call
+            # The wait is a part of the call, which is longer by the call's other work.
+            assert 0 < call["wait_ms"] <= call["call_ms"] + modes.ROUNDING_MS, call
+            # Each wait the product asks SQLite for is the time left until its own deadline.
+            _assert_asked_waits_are_the_time_left(call)
+        # With the lock held elsewhere the call lasts until the deadline it read, so that the
+        # wait is the longest one the product makes, and that wait is within the bound.
+        assert gives_up_after_ms - 0.5 <= wait["held"]["call_ms"], wait
+        assert 0 < wait["held"]["wait_ms"] <= report["asked"]["lock_wait_ms"], wait
+        released = wait["released"]
+        # A lock let go in time is let go halfway through the time the call gives up after, and
+        # no later than halfway through the bound. The moment is read no earlier than that and
+        # before the deadline, and the call takes the lock and applies its line.
+        assert released["let_go_after_ms"] == pytest.approx(
+            min(report["asked"]["lock_wait_ms"], wait["held"]["deadline_ms"]) / 2, abs=0.01), released
+        # The holder's timer starts a moment before the call does, so the lock is let go a moment
+        # before the time planned from the call's start, and never at once: the call waited for it.
+        assert released["let_go_after_ms"] / 2 <= released["let_go_at_ms"] <= released["deadline_ms"], released
+        assert 0 < released["wait_ms"] <= report["asked"]["lock_wait_ms"], released
+    # The spool lock is polled, so a call waiting for it never reaches the record; the wait for
+    # the record's lock is SQLite's, asked for twice in a call: on opening the record and at
+    # BEGIN IMMEDIATE.
+    assert waits["spool lock"]["held"]["busy"] == [], waits["spool lock"]["held"]
+    assert len(waits["record lock"]["held"]["busy"]) == 2, waits["record lock"]["held"]
+    assert len(waits["spool lock"]["own_clock"]) == len(modes.FIRST_ATTEMPT_MS)
+    assert waits["record lock"]["own_clock"] == []
+    for own in waits["spool lock"]["own_clock"]:
+        assert (own["answer"], own["call_ms"]) == (HELD, None)
+        assert own["left_waits_at_ms"] == pytest.approx(gives_up_after_ms), own
+    assert report["live_evidence"] == [{"obligation": modes.LIVE[0], "status": "unavailable"}]
+    assert "budget" not in command.undelivered()
+    assert _bytes(working) == before
+    assert os.environ.get("AGENTCTL_TELEMETRY") == switch
+
+
+@pytest.mark.parametrize("change, refused", [
+    (lambda result: {**result, "hook_p95_ms": result["hook_p95_ms"] + 1},
+     "the bench's hook_p95_ms is 3.0, and the nearest rank of the CPU time of its 1000 hook emission(s) is 2.0"),
+    (lambda result: {**result, "hook_wall_p95_ms": result["hook_wall_p95_ms"] + 1},
+     "the bench's hook_wall_p95_ms is 4.0, and the nearest rank of the elapsed time of its 1000 hook "
+     "emission(s) is 3.0"),
+    (lambda result: {**result, "command_excess_p95_ms": dict(result["command_excess_p95_ms"], **{STATUS: 21.0})},
+     f"the bench's command_excess_p95_ms of '{STATUS}' is 21.0, and the nearest rank of the CPU excess of "
+     "its 20 timed pair(s) is 20.0"),
+    (lambda result: {**result, "command_excess_wall_p95_ms": dict(result["command_excess_wall_p95_ms"],
+                                                                 **{CLASSIFY: 11.0})},
+     f"the bench's command_excess_wall_p95_ms of '{CLASSIFY}' is 11.0, and the nearest rank of the elapsed "
+     "excess of its 20 timed pair(s) is 10.0"),
+    (lambda result: {**result, "hook_runs": result["hook_runs"] - 1},
+     "the bench reports 999 hook emission(s) and made 1000, where the command line asks for 1000"),
+    (lambda result: {**result, "pairs": result["pairs"] - 1},
+     "the bench reports 19 pair(s), where the command line asks for 20"),
+    (lambda result: {**result, "refused_pairs": dict(result["refused_pairs"], **{STATUS: 1})},
+     [f"'{STATUS}' has a pair the bench could not time",
+      f"the bench reports 1 pair(s) of '{STATUS}' it could not time, where it refused 0",
+      "the bench names 0 failure(s), and 1 breach(es) are counted here",
+      "the bench's verdict ok is True over 1 breach(es) counted here"]),
+], ids=["hook-cpu", "hook-elapsed", "command-cpu", "command-elapsed", "hook-runs", "pairs", "refused-pairs"])
+def test_a_figure_of_the_bench_s_report_that_its_runs_do_not_say_is_refused(tmp_path, monkeypatch, change,
+                                                                               refused):
+    """One figure of the bench's report is changed after the bench made it. Each percentile and
+    each count is counted again here from what the bench's own calls gave, and the changed
+    figure, with what follows from it, is refused; nothing else is."""
+    _lock_reading(monkeypatch)
+    bench = _stand_in_bench(monkeypatch)
+    _other_report(bench, monkeypatch, change)
+    code, report = _budget(tmp_path, monkeypatch)
+    assert (code, report["refused"]) == (REJECTED, refused if isinstance(refused, list) else [refused]), report
+
+
+@pytest.mark.parametrize("hook, on, argv, refused", [
+    ((21.0, 30.0), (300.0, 400.0, 0), BUDGET,
+     ["the hook emission's p95 is 21.0 ms of CPU, above the 20 ms bound"]),
+    ((2.0, 3.0), (305.0, 400.0, 0), _asking("--command-cpu-ms", "20"),
+     [f"'{name}' adds a p95 of 25.0 ms of CPU over its disabled control, above the 20 ms bound"
+      for name in (STATUS, CLASSIFY)]),
+], ids=["hook-emission", "commands"])
+def test_what_recording_costs_above_the_bound_of_the_command_line_is_refused(tmp_path, monkeypatch, hook, on,
+                                                                            argv, refused):
+    """A cost above the bound of the command line is refused here once for each figure that is
+    above it, with the bound it is above; the bench's own verdict names the same breaches."""
+    _stand_in_bench(monkeypatch, hook=lambda call: hook, on=on)
+    _lock_reading(monkeypatch)
+    code, report = _budget(tmp_path, monkeypatch, argv)
+    assert (code, report["refused"]) == (REJECTED, refused), report
+    assert (report["measured"]["ok"], len(report["measured"]["failures"])) == (False, len(refused))
+
+
+def test_a_bench_that_passes_a_run_over_a_breach_is_refused(tmp_path, monkeypatch):
+    """The bench's verdict is read against the breaches counted here: a bench that reports no
+    failure over an emission above its bound is refused, for the breach and for its verdict."""
+    bench = _stand_in_bench(monkeypatch, hook=lambda call: (21.0, 30.0))
+    real = bench.bench
+    monkeypatch.setattr(bench, "bench", lambda **arguments: {**real(**arguments), "ok": True, "failures": []})
+    _lock_reading(monkeypatch)
+    code, report = _budget(tmp_path, monkeypatch)
+    assert code == REJECTED, report
+    assert report["refused"] == [
+        "the hook emission's p95 is 21.0 ms of CPU, above the 20 ms bound",
+        "the bench names 0 failure(s), and 1 breach(es) are counted here",
+        "the bench's verdict ok is True over 1 breach(es) counted here"]
+
+
+def _undone(case: str, verb: tuple, on: dict, off: dict) -> tuple:
+    """The pair with the fault of `case` undone, as the bench's rule would read it if it had
+    forgotten that fault."""
+    if case == "a failed command":
+        return {**on, "cost": (*on["cost"][:2], 0)}, off
+    if case == "a command that did not reach its node":
+        return {**on, "node": _own_row(verb)["fields"]["node_after"]}, off
+    if case == "no positive emission":
+        return {**on, "rows": [_own_row(verb)]}, off
+    return on, {**off, "rows": []}
+
+
+@pytest.mark.parametrize("case", [entry[0] for entry in modes.UNTIMABLE])
+def test_a_rule_of_the_bench_that_times_a_pair_it_must_not_time_is_refused(tmp_path, monkeypatch, case):
+    """Each way a pair must not be timed is read from the bench's own rule, asked about a pair it
+    really ran with one field changed. A rule that forgot one of these ways and timed the pair
+    is refused for that way alone, for each command."""
+    bench = _stand_in_bench(monkeypatch)
+    real = bench.pair_excess
+    monkeypatch.setattr(bench, "pair_excess", lambda verb, on, off: real(verb, *_undone(case, verb, on, off)))
+    _lock_reading(monkeypatch)
+    code, report = _budget(tmp_path, monkeypatch)
+    assert code == REJECTED, report
+    assert report["refused"] == [f"'{name}': {case} is timed at 20.0 ms, and not refused"
+                                for name in (STATUS, CLASSIFY)]
+
+
+def test_a_bench_that_runs_on_with_recording_switched_off_around_it_is_refused(tmp_path, monkeypatch):
+    """The bench must refuse an environment with recording switched off before its first run:
+    there the recording-on side would run with recording off as well. The bench is asked for
+    that answer with every source it reads replaced by a count, so that nothing is timed and
+    nothing records. A bench that runs on is refused for the runs it made."""
+    bench = _stand_in_bench(monkeypatch)
+    real = bench.bench
+
+    def recording_anyway(**arguments):
+        with modes._recording(bench, "on"):
+            return real(**arguments)
+
+    monkeypatch.setattr(bench, "bench", recording_anyway)
+    _lock_reading(monkeypatch)
+    code, report = _budget(tmp_path, monkeypatch)
+    runs = modes.MINIMUM_HOOK_RUNS + 2 * modes.MINIMUM_PAIRS * 2
+    assert (code, report["refused"]) == (
+        REJECTED, [f"with recording switched off around it the bench made {runs} run(s) and refused nothing"]), report
+
+
+def test_a_bench_that_refuses_recording_switched_off_without_naming_the_switch_is_refused(tmp_path, monkeypatch):
+    """A refusal of an environment with recording switched off must name the switch: a bench
+    that refuses it for another reason has not shown that it knows what it refuses."""
+    bench = _stand_in_bench(monkeypatch)
+    real = bench.bench
+
+    def refuses_otherwise(**arguments):
+        if os.environ.get(bench.OFF_ENV) == "off":
+            raise ValueError("no target")
+        return real(**arguments)
+
+    monkeypatch.setattr(bench, "bench", refuses_otherwise)
+    _lock_reading(monkeypatch)
+    code, report = _budget(tmp_path, monkeypatch)
+    assert (code, report["refused"]) == (
+        REJECTED, ["the bench refused an environment with recording off as 'no target', and did not name the "
+                   "switch"]), report
+    assert report["switch"] == {"refused": True, "runs": 0, "switch": "AGENTCTL_TELEMETRY",
+                                "diagnostic": "no target"}
+
+
+@pytest.mark.parametrize("name", modes.INHERITED)
+def test_a_switch_the_bench_would_inherit_is_refused_before_anything_is_measured(tmp_path, monkeypatch, name):
+    """A switch that would change what a recording child does is refused before the bench is
+    asked to run: what it would then time is not the recording."""
+    bench = _stand_in_bench(monkeypatch)
+    monkeypatch.setattr(bench, "bench", lambda **arguments: pytest.fail("the bench was asked to run"))
+    monkeypatch.setenv(name, "1")
+    code, report = _budget(tmp_path, monkeypatch)
+    assert (code, report["diagnostic"]) == (REJECTED, f"the bench would inherit {name}='1'"), report
+    assert (report["inherited"], "measured" in report) == ({name: "1"}, False)
+
+
+@pytest.mark.parametrize("argv, expected, diagnostic", [
+    (["budget", "--offline"], MISSING, "unrecognized option value: --hook-runs is not given"),
+    (_asking("--hook-runs", "500"), MISSING, "unrecognized option value: --hook-runs 500 is below the order's 1000"),
+    (_asking("--pairs", "19"), MISSING, "unrecognized option value: --pairs 19 is below the order's 20"),
+    (_asking("--hook-cpu-ms", "0"), MISSING, "unrecognized option value: --hook-cpu-ms 0 is no bound above zero"),
+    (_asking("--command-cpu-ms", "0"), MISSING,
+     "unrecognized option value: --command-cpu-ms 0 is no bound above zero"),
+    (_asking("--lock-wait-ms", "0"), MISSING, "unrecognized option value: --lock-wait-ms 0 is no bound above zero"),
+    ([word for word in BUDGET if word != "--offline"], MISSING,
+     "missing input: live evidence for budget: " + modes.LIVE[0]),
+], ids=["not-given", "hook-runs", "pairs", "hook-cpu-ms", "command-cpu-ms", "lock-wait-ms", "not-offline"])
+def test_a_number_below_the_order_s_or_not_given_and_a_run_that_is_not_offline_are_no_measurement(
+        tmp_path, monkeypatch, argv, expected, diagnostic):
+    """No number of the command line has a default, none below the order's is accepted and the
+    bench is asked to run only offline: each answers a missing input before any run."""
+    bench = _stand_in_bench(monkeypatch)
+    monkeypatch.setattr(bench, "bench", lambda **arguments: pytest.fail("the bench was asked to run"))
+    code, report = _budget(tmp_path, monkeypatch, argv)
+    assert (code, report["diagnostic"]) == (expected, diagnostic), report
+    if diagnostic.startswith("missing input:"):
+        assert report["missing_inputs"] == [{"obligation": modes.LIVE[0]}]
+
+
+FAILED = dict(HELD, failed=True)
+DRAINED_WHILE_HELD = dict(HELD, inserted=1, deferred=False, drained=True)
+
+
+@pytest.mark.parametrize("lock, change, refused", [
+    ("spool_lock", {"own_clock": lambda own: [{**own[0], "left_waits_at_ms": 250.5}, *own[1:]]},
+     "the spool lock held elsewhere with 0 ms passing before the first attempt: the interactive path gave "
+     "up 250.500 ms into the call on its own clock, above the 250 ms bound"),
+    ("spool_lock", {"own_clock": lambda own: [{**own[0], "deadline_ms": 400.0}, *own[1:]]},
+     "the interactive path gives up waiting for a lock after 400 ms, above the 250 ms bound"),
+    ("spool_lock", {"own_clock": lambda own: [*own[:2], {**own[2], "answer": dict(FAILED)}, *own[3:]]},
+     "the spool lock held elsewhere on the product's own clock: the interactive path answered "
+     f"{FAILED}, where nothing is applied and nothing fails"),
+    ("spool_lock", {"held": lambda held: {**held, "answer": dict(FAILED)}},
+     f"the spool lock held elsewhere: the interactive path answered {FAILED}, where nothing is applied and "
+     "nothing fails"),
+    ("spool_lock", {"held": lambda held: {**held, "answer": dict(DRAINED_WHILE_HELD)}},
+     "the spool lock held elsewhere: the interactive path answered "
+     f"{DRAINED_WHILE_HELD}, where nothing is applied and nothing fails"),
+    ("spool_lock", {"held": lambda held: {**held, "wait_ms": 250.001}},
+     "the spool lock held elsewhere: the interactive path waited 250.001 ms for the lock, above the 250 ms "
+     "bound"),
+    ("record_lock", {"held": lambda held: {**held, "busy": [[130.0, 249]]}},
+     "the record lock held elsewhere: the interactive path asked SQLite to wait 249 ms 130.000 ms into the "
+     "call, which ends after the 250 ms bound"),
+    ("record_lock", {"released": lambda let_go: {**let_go, "wait_ms": 250.5}},
+     "the record lock let go in time: the interactive path waited 250.5 ms for the lock, above the 250 ms bound"),
+    ("spool_lock", {"after": lambda after: {**after, "answer": dict(HELD)}},
+     "the spool lock let go after the call gave up: the interactive path answered "
+     f"{HELD} on the next call, where the one line left for later is applied in full"),
+    ("record_lock", {"released": lambda let_go: {**let_go, "answer": dict(APPLIED, failed=True)}},
+     "the record lock let go: the interactive path answered "
+     f"{dict(APPLIED, failed=True)}, where the one waiting line is applied in full or left for later and "
+     "nothing fails"),
+], ids=["gave-up-after-the-bound", "deadline-of-a-call-above-the-bound", "applied-on-own-clock",
+        "failed-while-held", "drained-while-held", "waited-250.001-ms-while-held",
+        "asked-sqlite-past-the-deadline", "waited-too-long-when-let-go", "line-not-applied-after-give-up",
+        "failed-when-let-go"])
+def test_a_lock_wait_outside_the_bound_is_refused(tmp_path, monkeypatch, lock, change, refused):
+    """One reading of one lock is changed. The deadline a call runs under, the moment it gives
+    up on the product's own clock, the wait it asks SQLite for and each wait in elapsed time,
+    whether it ends in giving up or in getting the lock, must all stay within the bound and
+    never go past it, by a thousandth of a millisecond too; a call with the lock held
+    elsewhere must apply and fail nothing, a call with the lock free must apply the one line
+    left for later in full, and a call whose lock is let go while it waits must apply the
+    waiting line or leave it for later and fail nothing. The changed reading alone is refused."""
+    _stand_in_bench(monkeypatch)
+    _lock_reading(monkeypatch, **{lock: change})
+    code, report = _budget(tmp_path, monkeypatch)
+    assert (code, report["refused"]) == (REJECTED, [refused]), report
+
+
+def test_a_wait_which_ends_exactly_at_the_bound_is_within_it(tmp_path, monkeypatch):
+    """Nothing is added to the bound of 250 ms and nothing is taken from it. A wait is within
+    it which ends at exactly 250 ms on the product's own clock, which lasts exactly 250 ms in
+    elapsed time while the lock is held elsewhere and again while it is let go in time, and
+    which asks SQLite for a wait ending exactly at the bound."""
+    _stand_in_bench(monkeypatch)
+    _lock_reading(
+        monkeypatch,
+        own_clock=lambda own: [{**call, "deadline_ms": 250.0, "left_waits_at_ms": 250.0} for call in own],
+        held=lambda held: {**held, "deadline_ms": 250.0, "wait_ms": 250.0, "busy": [[1.0, 249]]},
+        released=lambda let_go: {
+            **let_go, "deadline_ms": 250.0, "wait_ms": 250.0, "let_go_at_ms": 249.0, "busy": [[1.0, 249]]})
+    code, report = _budget(tmp_path, monkeypatch)
+    assert (code, report["refused"]) == (PROVED, []), report
+
+
+def test_a_product_with_a_deadline_longer_than_the_bound_is_refused_as_read(tmp_path, monkeypatch):
+    """The interactive path must give up waiting for a lock within the bound of the command
+    line. The readings of a product whose call runs under 390 ms are refused for that deadline,
+    for giving up after the bound on its own clock, for the wait it asks SQLite for, which ends
+    after the bound, and for its wait in elapsed time while the lock is held elsewhere. A lock
+    let go in time is let go halfway through the time such a call gives up after."""
+    _stand_in_bench(monkeypatch)
+    _lock_reading(
+        monkeypatch,
+        own_clock=lambda own: [{**call, "deadline_ms": 390.0, "left_waits_at_ms": 390.0} for call in own],
+        held=lambda held: {**held, "deadline_ms": 390.0, "wait_ms": 390.5, "busy": [[0.1, 389]]},
+        released=lambda let_go: {**let_go, "deadline_ms": 390.0, "let_go_after_ms": 195.0, "let_go_at_ms": 195.2})
+    own = ("the spool lock held elsewhere with {delay:g} ms passing before the first attempt: the interactive "
+           "path gave up 390.000 ms into the call on its own clock, above the 250 ms bound")
+    waited = "the {name} held elsewhere: the interactive path waited 390.5 ms for the lock, above the 250 ms bound"
+    asked = ("the {name} held elsewhere: the interactive path asked SQLite to wait 389 ms 0.100 ms into the call, "
+             "which ends after the 250 ms bound")
+    names = [name for name, _, _ in modes.LOCK_WAITS]
+    code, report = _budget(tmp_path, monkeypatch)
+    assert (code, report["refused"]) == (REJECTED, [
+        "the interactive path gives up waiting for a lock after 390 ms, above the 250 ms bound",
+        *(own.format(delay=delay) for delay in modes.FIRST_ATTEMPT_MS), waited.format(name=names[0]),
+        asked.format(name=names[0]), waited.format(name=names[1]), asked.format(name=names[1])]), report
+
+
+def test_a_product_which_really_waits_longer_than_the_bound_is_refused_by_its_real_waits(
+        tmp_path, monkeypatch):
+    """The same refusal on the waits the product really makes: the product is given a deadline
+    of 400 ms and its waits are measured on the run's private record. It is refused for the
+    deadline read from its call, for giving up after the bound on its own clock, for its calls
+    while a lock is held elsewhere, which last until that deadline, for the waits for the lock
+    in them, which last longer than the bound, and for each wait it asks SQLite for, which ends
+    after the bound. What it answers is as it must be, so no answer is refused."""
+    from lib.telemetry import store
+
+    _stand_in_bench(monkeypatch)
+    monkeypatch.setattr(store, "DEADLINE_S", 0.4)
+    code, report = _budget(tmp_path, monkeypatch)
+    assert code == REJECTED, report
+    waits = {wait["lock"]: wait for wait in report["lock_waits"]}
+    gives_up_after_ms = (0.4 - store.WAKE_RESERVE_S) * 1000
+    assert all(wait["held"]["deadline_ms"] == pytest.approx(gives_up_after_ms, abs=0.1)
+               for wait in waits.values()), report["lock_waits"]
+    assert all(wait["held"]["call_ms"] >= gives_up_after_ms - 0.5 for wait in waits.values()), report["lock_waits"]
+    # A lock is let go in time in this run as well: halfway through the bound, the shorter of
+    # the two, and the call takes it.
+    assert all((wait["released"]["answer"], wait["released"]["let_go_after_ms"]) == (APPLIED, 125.0)
+               for wait in waits.values()), report["lock_waits"]
+    assert all(0 < wait["released"]["let_go_at_ms"] <= wait["released"]["deadline_ms"]
+               for wait in waits.values()), report["lock_waits"]
+    # Each wait the product asks SQLite for is the time left until its deadline, which is past
+    # the bound, and so ends after the bound.
+    asked = [(into_call, busy_ms) for wait in waits.values() for call in (wait["held"], wait["released"])
+             for into_call, busy_ms in call["busy"]]
+    for wait in waits.values():
+        for call in (wait["held"], wait["released"]):
+            _assert_asked_waits_are_the_time_left(call)
+            assert all(into_call + busy_ms > 250 for into_call, busy_ms in call["busy"]), call
+    assert asked
+    # The refusal names the longest deadline read from any call; each was read as 350 ms within
+    # a tenth of a millisecond.
+    deadlines = [call["deadline_ms"] for wait in waits.values()
+                 for call in (*wait["own_clock"], wait["held"], wait["released"])]
+    assert all(gives_up_after_ms - 0.1 < deadline <= gives_up_after_ms + 0.1 for deadline in deadlines), deadlines
+    expected = [f"the interactive path gives up waiting for a lock after {max(deadlines):g} "
+                "ms, above the 250 ms bound"]
+    expected += [f"the spool lock held elsewhere with {delay:g} ms passing before the first attempt: the "
+                  "interactive path gave up 350.000 ms into the call on its own clock, above the 250 ms bound"
+                  for delay in modes.FIRST_ATTEMPT_MS]
+    for name, wait in waits.items():
+        for case, key in (("held elsewhere", "held"), ("let go in time", "released")):
+            call = wait[key]
+            if call["wait_ms"] > 250:
+                expected.append(f"the {name} {case}: the interactive path waited {call['wait_ms']:g} ms for the "
+                                 "lock, above the 250 ms bound")
+            expected += [f"the {name} {case}: the interactive path asked SQLite to wait {wait_ms:g} ms "
+                         f"{into_call:.3f} ms into the call, which ends after the 250 ms bound"
+                         for into_call, wait_ms in call["busy"]]
+    assert report["refused"] == expected, report["refused"]
+
+
+@pytest.mark.parametrize("reading, gap", [
+    ({"held": lambda held: {**held, "wait_ms": float("nan")}}, "a wait for the spool lock has no length"),
+    ({"held": lambda held: {**held, "call_ms": None}},
+     "the call with the spool lock held elsewhere has no length in elapsed time"),
+    ({"released": lambda let_go: {**let_go, "call_ms": None}},
+     "the call with the spool lock let go in time has no length in elapsed time"),
+    ({"held": lambda held: {**held, "deadline_ms": None}},
+     "the deadline of a call waiting for the spool lock was not read"),
+    ({"own_clock": lambda own: []}, "the spool lock was not measured on the product's own clock"),
+    ({"released": lambda let_go: {**let_go, "let_go_at_ms": None}},
+     "the moment the spool lock was let go was not read"),
+], ids=["wait-not-a-number", "call-with-the-lock-held-not-timed", "call-with-the-lock-let-go-not-timed",
+        "deadline-not-read", "own-clock-not-measured", "let-go-not-read"])
+def test_a_lock_wait_which_was_not_measured_is_missing_evidence(tmp_path, monkeypatch, reading, gap):
+    """A wait the rule reads which has no measurement is not a wait within the bound. The run
+    has a measurement of the bench and no complete evidence."""
+    _stand_in_bench(monkeypatch)
+    _lock_reading(monkeypatch, **{"spool_lock": reading})
+    code, report = _budget(tmp_path, monkeypatch)
+    assert (code, report["diagnostic"]) == (MISSING, f"the lock waits could not be measured: {gap}"), report
+    assert report["measured"]["ok"] is True and report["lock_waits"][0]["lock"] == "spool lock"
+
+
+@pytest.mark.parametrize("failure, diagnostic", [
+    (ValueError("no command then has a target"), "the bench refused to run: no command then has a target"),
+    (KeyError("node"), "the bench could not be measured: KeyError: 'node'"),
+])
+def test_a_bench_that_cannot_run_or_crashes_is_missing_evidence(tmp_path, monkeypatch, failure, diagnostic):
+    """A bench that refuses to run or crashes gave no report to read. That is missing evidence
+    and not a measurement, whether it refused for a reason of its own or failed in its code."""
+    bench = _stand_in_bench(monkeypatch)
+    monkeypatch.setattr(bench, "registered_root", lambda off, base: (_ for _ in ()).throw(failure))
+    _lock_reading(monkeypatch)
+    code, report = _budget(tmp_path, monkeypatch)
+    assert (code, report["diagnostic"]) == (MISSING, diagnostic), report
+
+
+def test_a_lock_wait_that_cannot_be_measured_is_missing_evidence(tmp_path, monkeypatch):
+    """The waits of the interactive path are a part of what the order asks. A run that measured
+    the bench and not them has a measurement and no complete evidence."""
+    _stand_in_bench(monkeypatch)
+    monkeypatch.setattr(modes, "_lock_waits", lambda lock_wait_ms: (_ for _ in ()).throw(OSError("no spool")))
+    code, report = _budget(tmp_path, monkeypatch)
+    assert (code, report["diagnostic"]) == (MISSING, "the lock waits could not be measured: OSError: no spool")
+    assert report["measured"]["ok"] is True
+
+
+@pytest.mark.parametrize("let_go_at_ms, expected, answer, text", [
+    (200.0, PROVED, APPLIED, ""),
+    (199.9, MISSING, HELD, "the spool lock was let go by 199.900 ms into the call, before the 200 ms the "
+                           "interactive path gives up after, and the call still did not take it: a lock let go "
+                           "early enough for the call to take it was not measured"),
+    (200.001, MISSING, HELD, "the spool lock was let go 200.001 ms into the call at the latest, later than the 200 ms "
+                            "the interactive path gives up after: a lock let go in time was not measured"),
+    (200.001, MISSING, APPLIED, "the spool lock was let go 200.001 ms into the call at the latest, later than the 200 "
+                                "ms the interactive path gives up after: a lock let go in time was not measured"),
+    (100.3, MISSING, HELD, "the spool lock was let go by 100.300 ms into the call, before the 200 ms the "
+                           "interactive path gives up after, and the call still did not take it: a lock let go "
+                           "early enough for the call to take it was not measured"),
+    (100.3, REJECTED, FAILED, ""),
+], ids=["let-go-on-the-deadline-and-taken", "let-go-in-time-and-not-taken", "let-go-after-the-deadline",
+        "let-go-after-the-deadline-and-taken", "let-go-early-and-left-for-later", "let-go-in-time-and-failed"])
+def test_a_lock_let_go_only_after_the_product_gives_up_is_no_control_of_one_let_go_in_time(
+        tmp_path, monkeypatch, let_go_at_ms, expected, answer, text):
+    """A lock let go in time is one let go by the time the product gives up after, and then
+    taken by the call. Let go a thousandth of a millisecond later, the reading says nothing
+    about a lock let go in time, whether the call took it or left its line for later: that is
+    no measurement of one, and the run has no complete evidence. Let go by that time and still
+    not taken, it does not tell a lock let go too late for the call to see it from a call which
+    does not take one: that is missing evidence as well, and the answer of a line left for
+    later is not refused on top of it. A call which fails with its lock let go is refused."""
+    _stand_in_bench(monkeypatch)
+    _lock_reading(monkeypatch, spool_lock={"released": lambda let_go: {
+        **let_go, "let_go_at_ms": let_go_at_ms, "answer": dict(answer)}})
+    code, report = _budget(tmp_path, monkeypatch)
+    if expected == MISSING:
+        assert (code, report["diagnostic"]) == (MISSING, f"the lock waits could not be measured: {text}"), report
+    elif expected == REJECTED:
+        assert (code, report["refused"]) == (
+            REJECTED, [f"the spool lock let go: the interactive path answered {FAILED}, where the one waiting line "
+                       "is applied in full or left for later and nothing fails"]), report
+    else:
+        assert (code, report["refused"], report["diagnostic"]) == (PROVED, [], None), report
+
+
+def test_a_refusal_read_from_a_measurement_is_not_hidden_by_a_reading_which_is_missing(
+        tmp_path, monkeypatch):
+    """One wait measured as longer than the bound is refused, though another reading was not
+    taken: the refusal is read from what was measured, and the reading which is missing is
+    named with it. Only where nothing measured was refused does the missing reading leave the
+    evidence incomplete."""
+    _stand_in_bench(monkeypatch)
+    waited = ("the spool lock held elsewhere: the interactive path waited 250.001 ms for the lock, above the "
+              "250 ms bound")
+    _lock_reading(monkeypatch, spool_lock={"held": lambda held: {**held, "wait_ms": 250.001}},
+                  record_lock={"released": lambda let_go: {**let_go, "let_go_at_ms": None}})
+    code, report = _budget(tmp_path, monkeypatch)
+    assert (code, report["refused"], report["diagnostic"]) == (REJECTED, [waited], waited), report
+    assert report["unmeasured"] == ["the moment the record lock was let go was not read"], report
+
+
+def test_what_the_bench_measured_is_refused_though_the_lock_waits_could_not_be_measured(
+        tmp_path, monkeypatch):
+    """The bench measured a cost above the bound and the lock waits could not be measured at
+    all. The cost measured is refused: that the waits were not measured takes nothing from it."""
+    _stand_in_bench(monkeypatch, hook=lambda call: (21.0, 30.0))
+    monkeypatch.setattr(modes, "_lock_waits", lambda lock_wait_ms: (_ for _ in ()).throw(OSError("no spool")))
+    refused = ["the hook emission's p95 is 21.0 ms of CPU, above the 20 ms bound"]
+    code, report = _budget(tmp_path, monkeypatch)
+    assert (code, report["refused"], report["diagnostic"]) == (REJECTED, refused, refused[0]), report
+    assert report["lock_waits"] == []
+
+
+def test_an_emitter_that_appends_no_line_for_a_lock_control_is_missing_evidence(tmp_path, monkeypatch):
+    """Each lock control of the interactive path needs one waiting line. An emitter that appends
+    none leaves the control unmeasured."""
+    _stand_in_bench(monkeypatch)
+    monkeypatch.setattr(live, "emit_event", lambda *arguments: None)
+    code, report = _budget(tmp_path, monkeypatch)
+    assert (code, report["diagnostic"]) == (
+        MISSING, "the emitter appended no line for the spool lock control to the run's private spool"), report
+
+
+def _one_line(call: int):
+    """What the bench's fresh interpreter appends for one hook emission."""
+    return live.emit_event(modes.HOOK_SESSION, "decision", modes.HOOK_SOURCE, {"bench": True})
+
+
+def _first_line_again(call: int):
+    """The first line of the bench's hook session in the run's private spool, appended once more
+    in place of the emission of one call."""
+    if call != 500:
+        return _one_line(call)
+    stream = emit.spool_path(modes.HOOK_SESSION)
+    with open(stream, "rb") as handle:
+        first = next(line for line in handle.read().split(b"\n") if line.strip())
+    with open(stream, "ab") as handle:
+        handle.write(b"\n" + first + b"\n")
+    return None
+
+
+@pytest.mark.parametrize("emitter, refused", [
+    (lambda call: None if call == 500 else _one_line(call), NO_LINE),
+    (lambda call: live.emit_event(modes.HOOK_SESSION, "note", modes.HOOK_SOURCE, {"bench": True})
+     if call == 500 else _one_line(call), NO_LINE),
+    (lambda call: [_one_line(call) for _ in range(2)] if call == 500 else _one_line(call), NO_LINE),
+    (_first_line_again, "1 line(s) the hook emissions appended carry the event id of an earlier line; the first is "
+                        "emission 500"),
+], ids=["no-line", "line-of-another-kind", "two-lines", "line-left-earlier"])
+def test_one_hook_emission_that_left_no_line_of_its_own_is_refused(tmp_path, monkeypatch, emitter, refused):
+    """Each hook emission the bench made must leave one line of its own in the run's private
+    spool. One that left none, one of another kind or two, or a line an earlier emission already
+    left, is refused though its time reads like the others': a percentile alone would let it
+    disappear among them."""
+    _lock_reading(monkeypatch)
+    _stand_in_bench(monkeypatch, emitter=emitter)
+    code, report = _budget(tmp_path, monkeypatch)
+    assert (code, report["refused"]) == (REJECTED, [refused]), report
+
+
+def test_a_hook_child_that_failed_is_refused_though_it_printed_a_time(tmp_path, monkeypatch):
+    """The bench's own reading of a fresh interpreter is asked for one emission with a program
+    that prints a time and then fails. What it printed is no time of an emission: the reading
+    here refuses that emission instead of letting it disappear among the others."""
+    bench = acceptance.load_script("telemetry-bench")
+    real = bench.hook_run
+    _stand_in_bench(monkeypatch, hook=lambda call: real(dict(os.environ)) if call == 7 else (2.0, 3.0))
+    monkeypatch.setattr(bench, "EMIT_SNIPPET", "print('%r'); import sys; sys.exit(2)")
+    _lock_reading(monkeypatch)
+    code, report = _budget(tmp_path, monkeypatch)
+    assert (code, report["refused"]) == (
+        REJECTED, ["1 of the 1000 hook emission(s) the bench made gave no time; the first is emission 7"]), report
+
+
+def test_a_hook_emission_whose_time_is_not_a_finite_number_is_refused(tmp_path, monkeypatch):
+    """A hook emission that answered a time which is no finite number is refused as one that
+    gave no time. A percentile over such a sample would read the bound as kept where nothing
+    was measured."""
+    _lock_reading(monkeypatch)
+    _stand_in_bench(monkeypatch, hook=lambda call: (float("inf"), 3.0) if call == 500 else (2.0, 3.0))
+    code, report = _budget(tmp_path, monkeypatch)
+    assert (code, report["refused"]) == (
+        REJECTED, ["1 of the 1000 hook emission(s) the bench made gave no time; the first is emission 500"]), report
+
+
+def test_a_command_the_order_asks_for_that_the_bench_did_not_run_is_refused(tmp_path, monkeypatch):
+    """The commands the bench must time are named in the mode and not read from the bench's own
+    sequence. A bench whose sequence lost one of them is refused for that command alone: read
+    against its own run and report, it would pass with the command missing."""
+    bench = _stand_in_bench(monkeypatch)
+    real = bench.bench
+    monkeypatch.setattr(bench, "bench",
+                        lambda **arguments: real(**{**arguments, "sequence": bench.SEQUENCE[1:]}))
+    _lock_reading(monkeypatch)
+    code, report = _budget(tmp_path, monkeypatch)
+    assert (code, report["refused"]) == (
+        REJECTED, [f"the bench did not run '{STATUS}', which the order asks it to time"]), report
+    assert list(report["controls"]) == [CLASSIFY]
