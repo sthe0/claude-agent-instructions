@@ -34,16 +34,10 @@ intention.
 """
 from __future__ import annotations
 
+from lib.rules.task_reminders import PUBLICATION_PHASES as MANDATORY_PHASES, unpublished_phases
+
 from .plugins import Plugin, PluginDirective, register
 from .state import Node, StageStatus, WeightClass
-
-# Phases the gate insists on before a tracker task may resolve: the plan, the
-# final result, and the ticket status transition are the ticket's minimum honest
-# record. Progress posts are gated separately, PER STAGE INSTANCE rather than as
-# a fixed phase name here — see _journal_gate below: every PASSED stage that
-# declared output_artifacts owes its own "progress:<index>" entry, not merely "a
-# progress phase somewhere in the task".
-MANDATORY_PHASES = ("plan", "result", "status")
 
 
 def _auto_activate(state) -> bool:
@@ -335,9 +329,13 @@ def _observe_resolve(state, bag) -> list[PluginDirective]:
 
 # --- gate: block resolution until the mandatory phases are recorded -----------
 
+# The plan, the final result, and the ticket status transition are the ticket's
+# minimum honest record. Progress posts are gated separately, PER STAGE INSTANCE
+# rather than as a fixed phase name — see _journal_gate below: every PASSED stage
+# that declared output_artifacts owes its own "progress:<index>" entry, not merely
+# "a progress phase somewhere in the task".
 def _publish_gate(state, bag) -> list[str]:
-    pub = _published(bag)
-    missing = [p for p in MANDATORY_PHASES if p not in pub]
+    missing = unpublished_phases(bag)
     if not missing:
         return []
     return [f"mandatory tracker publication(s) not yet recorded: {', '.join(missing)} "

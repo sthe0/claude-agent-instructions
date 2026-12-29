@@ -21,18 +21,16 @@ must carry a `--note` reason (enforced by cmd_plugin_record).
 """
 from __future__ import annotations
 
+from lib.rules.task_reminders import missing_experience_phases
+
 from .plugins import Plugin, PluginDirective, register
 from .state import WeightClass
-
-
-def _complete(bag) -> bool:
-    return bool(bag.get("searched")) and bool(bag.get("recorded") or bag.get("skipped"))
 
 
 # --- observer: nudge on the resolve attempt until the flow is complete --------
 
 def _observe_resolve(state, bag) -> list[PluginDirective]:
-    if _complete(bag):
+    if not missing_experience_phases(bag):
         return []
     return [PluginDirective(
         "experience", "record_experience",
@@ -47,13 +45,9 @@ def _observe_resolve(state, bag) -> list[PluginDirective]:
 # --- gate: block resolution until searched AND (recorded OR skipped) -----------
 
 def _experience_gate(state, bag) -> list[str]:
-    if _complete(bag):
+    missing = missing_experience_phases(bag)
+    if not missing:
         return []
-    missing = []
-    if not bag.get("searched"):
-        missing.append("searched")
-    if not (bag.get("recorded") or bag.get("skipped")):
-        missing.append("recorded|skipped")
     return [f"experience leaf flow incomplete — missing: {', '.join(missing)} "
             f"(run `record-experience.py search ...`, then `agentctl plugin-record "
             f"--plugin experience --phase <searched|recorded|skipped>`; a skip needs --note)"]

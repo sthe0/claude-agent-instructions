@@ -1,0 +1,305 @@
+"""The engine alone tells a task's next step and what the task still owes.
+
+A copy of the engine with no hook file runs its real commands from an empty home, so whatever the
+answers say comes from the engine. The shared rules are loaded inside the cases: on a tree without
+them a case then fails on what the engine answered.
+"""
+import json
+import os
+import shutil
+import subprocess
+import sys
+import time
+from pathlib import Path
+
+import pytest
+
+from agentctl.state import GateRecord, Node, SessionState
+from model_cli_path import path_with_arc_stub
+
+SCRIPTS = Path(__file__).resolve().parent.parent
+SESSION = "no-hooks"
+PLAN = """[meta]
+weight_class = "small_change"
+task_id = "no-hooks"
+goal = "Write a module and its test"
+done_criterion = "both stages passed"
+criterion_type = "measurable"
+repo_root = {repo}
+"""
+STAGE = """
+[[stage]]
+index = {index}
+title = "{title}"
+executor = "in_thread"
+expected_result_image = "{title}: done"
+criterion_type = "measurable"
+done_criterion = "{title}: seen"
+"""
+
+
+def git(repo, *args):
+    subprocess.run(["git", "-C", str(repo), "-c", "user.name=t", "-c", "user.email=t@t", *args],
+                   check=True, capture_output=True)
+
+
+@pytest.fixture(scope="session")
+def engine_copy(tmp_path_factory):
+    copy = tmp_path_factory.mktemp("engine") / "scripts"
+    shutil.copytree(SCRIPTS, copy, ignore=shutil.ignore_patterns("tests", "hook-*.py", "__pycache__"))
+    shutil.copy(SCRIPTS.parent / "config.md", copy.parent)
+    return copy
+
+
+@pytest.fixture
+def repo(tmp_path):
+    """A personal branch with a commit its remote does not have."""
+    remote, repo = tmp_path / "remote.git", tmp_path / "repo"
+    subprocess.run(["git", "init", "-q", "--bare", str(remote)], check=True, capture_output=True)
+    subprocess.run(["git", "init", "-q", "-b", "main", str(repo)], check=True, capture_output=True)
+    git(repo, "remote", "add", "origin", str(remote))
+    git(repo, "commit", "-q", "--allow-empty", "-m", "base")
+    git(repo, "push", "-q", "-u", "origin", "main")
+    git(repo, "checkout", "-q", "-b", "work", "--no-track")
+    git(repo, "commit", "-q", "--allow-empty", "-m", "work")
+    return repo
+
+
+class Engine:
+    def __init__(self, scripts, home, repo):
+        self.scripts, self.home, self.repo = scripts, home, repo
+        self.path = path_with_arc_stub()
+        self.home.mkdir()
+        self.plan = home / "plan.toml"
+
+    def _run(self, script, *args, stdin=""):
+        done = subprocess.run(
+            [sys.executable, str(script), *args], input=stdin,
+            capture_output=True, text=True, cwd=self.home, timeout=120,
+            env=os.environ | {
+                "PATH": self.path, "HOME": str(self.home), "CLAUDE_AGENT_HOME": str(self.home),
+                "CLAUDE_CONFIG_DIR": str(self.home), "AGENT_TELEMETRY_TEST": "1",
+                "PYTHONDONTWRITEBYTECODE": "1"})
+        assert "Traceback" not in done.stderr, done.stderr
+        return done.stdout
+
+    def __call__(self, command, *args, ok=True):
+        answer = json.loads(self._run(self.scripts / "agentctl-cli.py", command, "--session", SESSION, *args))
+        assert answer["ok"] is ok, answer
+        return answer
+
+    def hint_of_the_prompt_hook(self):
+        said = self._run(SCRIPTS / "hook-engine-start.py", stdin=json.dumps(
+            {"hook_event_name": "UserPromptSubmit", "session_id": SESSION, "prompt": "go on"}))
+        return said.split(" Next: ", 1)[1]
+
+    @property
+    def state_file(self):
+        return self.home / "agentctl" / "state" / f"{SESSION}.json"
+
+    def edit(self, **fields):
+        state = json.loads(self.state_file.read_text(encoding="utf-8")) | fields
+        self.state_file.write_text(json.dumps(state), encoding="utf-8")
+
+    def status(self):
+        """The full answer, after checking that the short one says the same."""
+        full, short = self("status"), self("status", "--brief")
+        assert full["data"].get("next"), f"NEXT-STEP-MISSING at {full['node']}"
+        assert full["data"]["next"] == short["data"]["next"]
+        assert full["data"]["next"] in full["detail"]
+        for answer in (full, short):
+            assert "reminders" in answer["data"], f"REMINDER-MISSING at {full['node']}"
+            assert all(text in answer["detail"] for text in answer["data"]["reminders"])
+        assert full["data"]["reminders"] == short["data"]["reminders"]
+        assert "vcs_advice" not in short["data"]
+        return full
+
+    def to_plan(self, *classify):
+        self("start", "--task", "no-hooks", "--goal", "g", "--done-criterion", "d",
+             "--criterion-type", "measurable")
+        self("classify", "--changed-lines", "300", "--architectural", "--host", "claude", *classify)
+        self.plan.write_text(
+            PLAN.format(repo=json.dumps(str(self.repo)))
+            + STAGE.format(index=1, title="Write the module") + STAGE.format(index=2, title="Write the test"),
+            encoding="utf-8")
+
+    def to_settled(self, *classify):
+        """Every stage passed; returns the answers of the commands that approve and settle."""
+        self.to_plan(*classify)
+        self("plan")
+        self("submit-plan", "--plan", str(self.plan))
+        approved = self("approve", "--by", "user")
+        self("partition")
+        passed = []
+        for observation in ("mod.py is on disk and imports", "pytest ran one case and it passed"):
+            self("next-stage")
+            passed.append(self("record-result", "--status", "passed", "--actual", observation,
+                               "--control", "read the diff", "--observation", observation))
+        return approved, *passed
+
+
+@pytest.fixture
+def engine(engine_copy, tmp_path, repo):
+    return Engine(engine_copy, tmp_path / "home", repo)
+
+
+def about(answer):
+    """Which reminders an answer carries, each by its opening words."""
+    assert "reminders" in answer["data"], f"REMINDER-MISSING at {answer['node']}"
+    words = {"publication": "[tracker-publish-reminder]", "experience": "[experience-record-reminder]",
+             "landing": "The stages are settled.", "closing": "parked at the resolution gate"}
+    texts = answer["data"]["reminders"]
+    named = [name for name, opening in words.items() for text in texts if opening in text]
+    assert len(named) == len(texts), texts
+    return named
+
+
+def test_a_ticket_task_is_told_each_step_and_debt_to_its_closing(engine):
+    started = engine("start", "--task", "no-hooks", "--goal", "g", "--done-criterion", "d",
+                     "--criterion-type", "measurable")
+    assert "reminders" not in started["data"]
+    assert about(engine.status()) == []
+
+    approved, first, last = engine.to_settled("--tracker-key", "DEMO-1")
+    assert about(approved) == ["publication"]
+    assert "record: plan." in approved["data"]["reminders"][0]
+    assert approved["data"]["reminders"][0] in approved["detail"]
+    assert "reminders" not in first["data"]
+    assert about(last) == ["publication", "experience", "landing"]
+
+    settled = engine.status()
+    assert about(settled) == ["publication", "experience", "landing"]
+    assert "verify-final" in settled["data"]["next"]
+    assert ["looks landable" in text for text in settled["data"]["vcs_advice"]] == [True]
+    assert all(text in settled["detail"] for text in settled["data"]["vcs_advice"])
+
+    checked = engine("verify-final")
+    assert about(checked) == ["closing"]
+    assert about(engine.status()) == ["publication", "experience", "closing"]
+
+    refused = engine("resolve", "--by", "user", "--quality", "4", "--quality-by", "user-confirmed",
+                     "--skip-solved-marker", ok=False)
+    assert "reminders" not in refused["data"]
+
+    for phase in ("plan", "result", "status"):
+        recorded = engine("plugin-record", "--plugin", "tracker", "--phase", phase,
+                          "--skipped", "--note", "outside the order")
+        assert "reminders" not in recorded["data"]
+    assert about(engine.status()) == ["experience", "closing"]
+    engine("plugin-record", "--plugin", "experience", "--phase", "searched")
+    engine("plugin-record", "--plugin", "experience", "--phase", "skipped", "--note", "one-off")
+    assert about(engine.status()) == ["closing"]
+
+    engine("resolve", "--by", "user", "--quality", "4", "--quality-by", "user-confirmed",
+           "--skip-solved-marker")
+    closed = engine.status()
+    assert about(closed) == [] and "Closed" in closed["data"]["next"]
+
+
+def test_a_waived_landing_is_not_asked_for(engine):
+    engine.to_settled()
+    engine.edit(landing_waiver="the order ends with a local commit")
+    settled = engine("status")
+    assert about(settled) == ["experience"]
+    assert settled["data"]["vcs_advice"] == []
+
+
+def test_a_task_without_a_plan_gets_one_command_from_the_engine_and_the_hook(engine):
+    engine.to_plan()
+    assert "submit-plan" in engine.status()["data"]["next"]
+    assert "submit-plan" in engine.hint_of_the_prompt_hook()
+    engine.edit(order_agreement_armed=True, order_agreement_exemption="")
+    assert "order-list" in engine.status()["data"]["next"]
+    assert "order-list" in engine.hint_of_the_prompt_hook()
+    assert "next-stage" not in engine.hint_of_the_prompt_hook()
+
+
+@pytest.mark.parametrize("node", [node.value for node in Node])
+def test_both_forms_name_the_same_step_at_every_node(engine, node):
+    from agentctl.brief import build
+    from agentctl.store import FileStateStore
+
+    def saved(at):
+        state = SessionState(session_id=SESSION, task_id="t", weight_class="SUBSTANTIVE",
+                             node=at, repo_root=str(engine.repo),
+                             approval=GateRecord("approval", passed=at == "EXECUTING"),
+                             resolution=GateRecord("resolution", passed=at == "RESOLVED"),
+                             parent_link={"parent_session": "p"} if at == "CLOSED" else None)
+        engine.state_file.parent.mkdir(parents=True, exist_ok=True)
+        engine.state_file.write_text(state.to_json(), encoding="utf-8")
+        return state
+
+    fallback = build(FileStateStore(engine.state_file.parent), saved("NO-SUCH-NODE"))["next"]
+    saved(node)
+    step = engine.status()["data"]["next"]
+    assert step != fallback
+    if node in ("RESOLVED", "CLOSED"):
+        assert "Closed" in step
+
+
+def test_a_missing_task_is_said_in_both_forms(engine):
+    assert engine("status") == engine("status", "--brief")
+    assert "no session state" in engine("status")["detail"]
+
+
+def stub_git(engine, tmp_path, body):
+    stubs = tmp_path / "stubs"
+    stubs.mkdir()
+    (stubs / "git").write_text(f"#!/bin/sh\n{body}\n", encoding="utf-8")
+    (stubs / "git").chmod(0o755)
+    engine.path = path_with_arc_stub(str(stubs))
+
+
+def git_silence(answer):
+    said = [text for text in answer["data"].get("vcs_advice", []) if text.startswith("Git failed")]
+    assert said, f"GIT-SILENCE-NOT-REPORTED at {answer['node']}"
+    assert said[0] in answer["detail"]
+
+
+def alive(pid):
+    try:
+        return Path(f"/proc/{pid}/stat").read_text(encoding="utf-8").rsplit(")", 1)[1].split()[0] != "Z"
+    except (FileNotFoundError, ProcessLookupError):
+        return False
+
+
+def test_a_hanging_git_is_cut_off_with_its_children_and_reported(engine, tmp_path):
+    engine.to_settled()
+    children = tmp_path / "children"
+    stub_git(engine, tmp_path, f"sleep 600 &\necho $! >> '{children}'\nwait")
+    asked = time.monotonic()
+    git_silence(engine("status"))
+    assert time.monotonic() - asked < 100
+    started = children.read_text(encoding="utf-8").split()
+    assert started
+    ends = time.monotonic() + 30
+    while any(map(alive, started)) and time.monotonic() < ends:
+        time.sleep(0.05)
+    assert not any(map(alive, started))
+
+
+@pytest.mark.parametrize("failure", ["fails", "is absent"])
+def test_a_git_that_gives_no_answer_is_reported(engine, tmp_path, failure):
+    engine.to_settled()
+    if failure == "fails":
+        stub_git(engine, tmp_path, "exit 3")
+    else:
+        engine.path = str(tmp_path / "empty")
+    git_silence(engine("status"))
+
+
+@pytest.mark.parametrize("broken", range(4))
+def test_one_advice_that_breaks_takes_no_other_with_it(broken):
+    from lib.rules.task_reminders import branch_advice
+
+    def broken_advice(repo_dir):
+        raise OSError(repo_dir)
+
+    advisers = [lambda _, text=text: text for text in ("land", "push", "clean up", "no request")]
+    advisers[broken] = broken_advice
+    assert branch_advice("/repo", *advisers) == [
+        ["push", "clean up", "no request"],
+        ["land", "clean up", "no request"],
+        ["land", "no request"],
+        ["land", "clean up"],
+    ][broken]

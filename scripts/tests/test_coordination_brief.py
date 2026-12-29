@@ -132,7 +132,9 @@ def test_session_start_after_compaction_uses_binding_and_preserves_state(profile
     assert not run("startup") and not run("resume")
     context = run("compact")
     assert SID in context and "unrelated" not in context and "private-" not in context
-    assert json.loads(context.splitlines()[-1]) == brief(profile)
+    status = brief(profile)
+    del status["reminders"]
+    assert json.loads(context.splitlines()[-1]) == status
     assert p.read_bytes() == before
     monkeypatch.setenv("AGENTCTL_COMPACT_BRIEF", "0")
     assert not run("compact")

@@ -828,14 +828,13 @@ ALLOWED_SINGLE_STAGE_SITES: "dict[tuple[str, str], str]" = {
         "asks which stages produced artifacts a ticket reader must be told about; a declined "
         "stage produced none, so PASSED is the exact set"
     ),
-    ("hook-resolution-reminder.py", "landing_pending"): (
-        "KNOWN GAP, not a legitimate narrower question: it asks 'is every stage done?' of a "
-        "state file read as JSON and so cannot import is_settled; the file is outside this "
-        "change's edit grant. With a SKIPPED stage at VERIFYING it fails to fire its nudge "
-        "AND its result switches off the PreToolUse landing-discipline judge (`decide()`), "
-        "which can then let an AskUserQuestion proposing a PR on a direct-push repo through; "
-        "at RESOLUTION `resolution_gate_open` takes over both paths. Fix is the one-line "
-        "`in (\"PASSED\", \"SKIPPED\")`; remove this entry with it"
+    ("lib/rules/task_reminders.py", "stages_settled"): (
+        "asks 'is every stage done?' of a state read as JSON, which has no Stage objects for "
+        "is_settled; it names SKIPPED beside PASSED, so a declined stage counts as done"
+    ),
+    ("lib/rules/task_reminders.py", "resolution_open"): (
+        "lowercase hit on `resolution.get(\"passed\")`: the resolution gate's own flag, not a "
+        "stage status"
     ),
     ("agentctl/cli_results.py", "_record_result"): (
         "`args.status == \"passed\"` is the incoming result's own verdict on the one stage "

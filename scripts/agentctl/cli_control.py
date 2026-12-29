@@ -12,7 +12,7 @@ import json
 import time
 from pathlib import Path
 from session_scope import registry
-from . import effort, effort_segments, gates
+from . import brief, closing_reminders, effort, effort_segments, gates
 from .directive import Directive
 from .dispatch import Runner
 from .machine import transition
@@ -168,19 +168,27 @@ def cmd_status(args, *, store: StateStore, runner: Runner | None = None) -> Dire
     state = store.load(args.session) if getattr(args, "session", None) else None
     if state is None:
         return Directive(True, "(none)", "start", "no session state; run start")
+    reminders = [r.text for r in closing_reminders.due(state)]
     if getattr(args, "brief", False):
-        from .brief import build
         from lib.engine_session_binding import harness_session_id
         harness = None if getattr(args, "state_root", None) else harness_session_id()
-        return Directive(True, state.node, "inspect", "Current coordination summary. Read-only.",
-                         data=build(store, state, harness=harness))
+        return Directive(True, state.node, "inspect",
+                         "\n".join(["Current coordination summary. Read-only.", *reminders]),
+                         data=brief.build(store, state, harness=harness) | {"reminders": reminders})
+    next_step, vcs_advice = brief.next_step(state), closing_reminders.branch_advice(state)
     parent = (state.parent_link or {}).get("parent_session")
     escalations = _escalation_rows(state, parent, _load_or_none(store, parent)) if parent else []
     return Directive(
         True, state.node, "inspect",
-        f"{state.task_id}: {state.weight_class}/{state.route}"
-        + "".join(f"; escalation {e['child_uid']}={e['status']}" for e in escalations),
+        "\n".join([
+            f"{state.task_id}: {state.weight_class}/{state.route}"
+            + "".join(f"; escalation {e['child_uid']}={e['status']}" for e in escalations),
+            f"Next: {next_step}", *reminders, *vcs_advice,
+        ]),
         data={
+            "next": next_step,
+            "reminders": reminders,
+            "vcs_advice": vcs_advice,
             "escalations": escalations,
             "weight_class": state.weight_class,
             "route": state.route,

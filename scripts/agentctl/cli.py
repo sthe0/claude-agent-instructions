@@ -30,6 +30,7 @@ from . import (
     plan_convert,
     plan_edit,
     brief,
+    closing_reminders,
     plan_refs,
     plan_resources,
     pr_round,
@@ -457,6 +458,7 @@ def main(argv: list[str] | None = None, *, allow_abbrev: bool = True) -> int:
     previous_handlers = _install_interrupt_handlers()
     saves = _track_saves(store)
     prior = brief.before(args, store)
+    owed = closing_reminders.owed_before(args, store)
     recording = None
     measure = activity.start()
     try:
@@ -470,6 +472,7 @@ def main(argv: list[str] | None = None, *, allow_abbrev: bool = True) -> int:
         else:
             _fire_plugins(args, store, directive)
         brief.remember(args, store, prior, saves.get("state"), directive)
+        closing_reminders.add_new(args, owed, saves.get("state"), directive)
         recorder.finish(recording, args, store, directive)
         activity.command(measure, args, harness, saves.get("state"), directive)
     except Interrupted as stop:

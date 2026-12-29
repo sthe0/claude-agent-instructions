@@ -85,6 +85,8 @@ try:
     from lib import judge_budget  # noqa: E402
     from lib.host_llm import JUDGE_CHILD_ENV_VAR  # noqa: E402
     from lib.ask_text import flat_text  # noqa: E402
+    from lib.rules import task_reminders  # noqa: E402
+    from lib.rules.event import Host  # noqa: E402
     from agentctl import advisor as _advisor  # noqa: E402
 except BaseException as exc:
     judge_ledger.import_failed("landing_discipline", f"{type(exc).__name__}: {exc}")
@@ -101,42 +103,15 @@ except Exception:
     authority = None  # degrade silently — the direct-push-no-PR hint just won't fire
 
 LAND_BRANCH_SCRIPT = Path(__file__).resolve().parent / "land-branch.py"
-LAND_BRANCH_TIMEOUT_SEC = 5
 GIT_TIMEOUT_SEC = 5
 
-# Branch names that are trunk / shared — a push to these needs explicit
-# confirmation, so we do NOT nudge a proactive push for them.
-SHARED_BRANCH_RE = re.compile(
-    r"^(trunk|master|main|develop|release[-/]|releases[-/]|stable)",
-    re.IGNORECASE,
-)
-
-BRANCH_HYGIENE_HINT = (
-    "A branch looks landable. Only for approved integration, preview with "
-    "`python3 scripts/land-branch.py --check` and land before the resolution AskUserQuestion. "
-    "Confirm trunk authority and check ownership before cleanup. Respect local-only and PR-only tasks. "
-    "See memory-global/leaves/landing-discipline.md."
-)
-
-MERGED_LEFTOVER_HINT = (
-    "Local branch tips reachable from origin/{trunk}: {branches}. "
-    "Check ownership, retained work and cleanup authorization. Preserve unrelated branches. "
-    "See memory-global/leaves/landing-discipline.md."
-)
-
-DIRECT_PUSH_NO_PR_HINT = (
-    "Core supports a direct landing without a separate human reviewer. "
-    "Only for an authorized integration, use the direct route under the repository's "
-    "confirmation rules. Push capability alone does not grant publication authority. "
-    "See memory-global/leaves/landing-discipline.md."
-)
-
-UNPUSHED_BRANCH_HINT = (
-    "The working branch has unpushed commits. Honor a local-only order. "
-    "For an approved remote delivery, push only to the agreed branch "
-    "before the resolution AskUserQuestion. Check integration authority separately. "
-    "See memory-global/leaves/landing-discipline.md."
-)
+_HOST = Host(question_tool="AskUserQuestion")
+BRANCH_HYGIENE_HINT = task_reminders.landable_text(_HOST)
+MERGED_LEFTOVER_HINT = task_reminders.MERGED_LEFTOVER_ADVICE
+DIRECT_PUSH_NO_PR_HINT = task_reminders.DIRECT_PUSH_ADVICE
+UNPUSHED_BRANCH_HINT = task_reminders.unpushed_text(_HOST)
+LANDING_PENDING_MESSAGE = task_reminders.landing_reminder(_HOST, RESOLUTION_ASK_MARKER)
+PARKED_GATE_MESSAGE = task_reminders.closing_reminder(_HOST, RESOLUTION_ASK_MARKER)
 
 # Safe-by-default kill-switch for the PreToolUse judge consult: unset or any
 # value other than "0" leaves the classifier enabled, matching every other
@@ -164,29 +139,6 @@ _LANDING_DISCIPLINE_DENY_REASON = (
     "This menu appears to propose a PR for a direct-landing repository. "
     "Check the requested destination and current authorization before choosing a delivery route. "
     "Preserve local-only results and required reviews. See memory-global/leaves/landing-discipline.md."
-)
-
-LANDING_PENDING_MESSAGE = (
-    "[resolution-reminder] The stages are settled. Verify the agreed delivery target. "
-    "For approved integration, land before `agentctl verify-final`. "
-    "For a local-only or PR-only order respect that limit and check the applicable waiver. "
-    "Complete any authorized landing before the resolution AskUserQuestion with "
-    + RESOLUTION_ASK_MARKER + " and the proposed 1-5 quality rating as its first option."
-)
-
-PARKED_GATE_MESSAGE = (
-    "[resolution-reminder] The agentctl session is parked at the "
-    "resolution gate (node=RESOLUTION, not yet passed). Per CLAUDE.md "
-    "§ On task resolution, do NOT close the task on this message "
-    "regardless of its wording. Respect the approved destination. A hint "
-    "does not authorize publication or cleanup. Verify delivery before the resolution AskUserQuestion. Give a "
-    "one-line recap (`Requested: X. Delivered: Y.`) and ask the user to "
-    "confirm explicitly via the resolution AskUserQuestion carrying the "
-    "literal marker " + RESOLUTION_ASK_MARKER + ", then run `agentctl "
-    "resolve --by <user>` only after an unambiguous confirmation. Add "
-    "`--skip-solved-marker` unless the external ticket tag is authorized. Include "
-    "the agent-proposed 1-5 quality rating as the first resolution option "
-    "(see leaves/quality-regression-investigation.md)."
 )
 
 MAX_WORDS = 6
@@ -229,242 +181,73 @@ def is_resolution_meta_question(prompt: str) -> bool:
     return bool(GRATITUDE_RE.search(prompt) and META_RE.search(prompt))
 
 
-def resolution_gate_open(session_id: str) -> bool:
-    """True iff an agentctl state file says node==RESOLUTION and the resolution
-    gate has not passed. Missing/corrupt state -> False (fall back to prose)."""
-    if not session_id:
-        return False
-    path = config_root.resolve_agentctl_state_file(session_id)
+def _state(session_id: str) -> dict:
+    """The session's state file, or {} when it is missing or corrupt."""
+    path = config_root.resolve_agentctl_state_file(session_id) if session_id else None
     if path is None:
-        return False
+        return {}
     try:
-        data = json.loads(path.read_text(encoding="utf-8"))
+        return json.loads(path.read_text(encoding="utf-8"))
     except Exception:
-        return False
-    if data.get("node") != "RESOLUTION":
-        return False
-    resolution = data.get("resolution") or {}
-    return not bool(resolution.get("passed"))
+        return {}
+
+
+def resolution_gate_open(session_id: str) -> bool:
+    return task_reminders.resolution_open(_state(session_id))
 
 
 def landing_pending(session_id: str) -> bool:
-    """True iff the state file says node==VERIFYING and every stage is settled —
-    the landing moment, before verify-final. Missing/corrupt state -> False."""
-    if not session_id:
-        return False
-    path = config_root.resolve_agentctl_state_file(session_id)
-    if path is None:
-        return False
     try:
-        data = json.loads(path.read_text(encoding="utf-8"))
-        if data.get("node") != "VERIFYING":
-            return False
-        stages = data.get("stages") or []
-        return bool(stages) and all(
-            ((s.get("outcome") or {}).get("status") or s.get("status")) in ("PASSED", "SKIPPED")
-            for s in stages
-        )
+        return task_reminders.landing_pending(_state(session_id))
     except Exception:
         return False
 
 
 def _landing_waived(session_id: str) -> bool:
     """A plan that explicitly lands nothing needs neither VCS nudges nor a PR-menu check."""
-    try:
-        path = config_root.resolve_agentctl_state_file(session_id)
-        waiver = json.loads(path.read_text(encoding="utf-8")).get("landing_waiver") if path else None
-        return isinstance(waiver, str) and bool(waiver.strip())
-    except (OSError, ValueError, AttributeError):
-        return False
+    return task_reminders.landing_waived(_state(session_id))
 
 
 def _delivery_repo_dir(session_id: str, cwd: str) -> str:
-    """The repo the resolution landing-probes should key off. When the active
-    agentctl session declares a delivery tree (its plan's [meta] delivery_worktree,
-    else repo_root — where the work actually lands), probe THAT tree, not the
-    session cwd, so Core delivery coordinated from an unrelated project session
-    still gets the correct land-vs-PR nudge. Falls back to cwd when there is no
-    session state, no declared tree, or the declared path is gone. Reads the same
-    state file as resolution_gate_open; the whole body is guarded so a non-dict
-    JSON body or a non-str field value degrades to cwd rather than raising — the
-    hook must never crash a resolution turn."""
-    if not session_id:
-        return cwd
+    """The tree to probe. A field no path can be made of degrades to cwd: the hook
+    must never crash a resolution turn."""
     try:
-        path = config_root.resolve_agentctl_state_file(session_id)
-        if path is None:
-            return cwd
-        data = json.loads(path.read_text(encoding="utf-8"))
-        for key in ("delivery_worktree", "repo_root"):
-            val = data.get(key)
-            if val and Path(val).is_dir():
-                return val
+        return task_reminders.delivery_dir(_state(session_id), cwd)
     except Exception:
         return cwd
-    return cwd
+
+
+def _ask(argv: list[str], expected: tuple[int, ...] = (0,)) -> str | None:
+    """Stripped stdout, or None on any failure. A hint is best-effort, so an exit
+    code outside `expected` is silent like the rest."""
+    try:
+        proc = subprocess.run(argv, capture_output=True, text=True, timeout=GIT_TIMEOUT_SEC)
+    except Exception:
+        return None
+    return proc.stdout.strip() if proc.returncode == 0 else None
 
 
 def landable_branch_hint(repo_dir: str) -> str | None:
-    """Best-effort: BRANCH_HYGIENE_HINT if `land-branch.py --check` reports
-    LANDABLE in repo_dir, else None. Any failure (missing script, timeout,
-    non-zero exit, exception) degrades silently to None."""
-    try:
-        proc = subprocess.run(
-            [sys.executable, str(LAND_BRANCH_SCRIPT), "--check", "-C", repo_dir],
-            capture_output=True,
-            text=True,
-            timeout=LAND_BRANCH_TIMEOUT_SEC,
-        )
-    except Exception:
-        return None
-    if proc.returncode != 0:
-        return None
-    return BRANCH_HYGIENE_HINT
-
-
-def _git(repo_dir: str, *args: str) -> str | None:
-    """Best-effort `git -C repo_dir <args>` -> stripped stdout, or None on any
-    failure (non-zero exit, timeout, git absent, exception)."""
-    try:
-        proc = subprocess.run(
-            ["git", "-C", repo_dir, *args],
-            capture_output=True,
-            text=True,
-            timeout=GIT_TIMEOUT_SEC,
-        )
-    except Exception:
-        return None
-    if proc.returncode != 0:
-        return None
-    return proc.stdout.strip()
+    return task_reminders.landable_advice(_ask, [sys.executable, str(LAND_BRANCH_SCRIPT)], repo_dir, _HOST)
 
 
 def unpushed_branch_hint(repo_dir: str) -> str | None:
-    """Best-effort UNPUSHED_BRANCH_HINT when the current branch is a personal
-    working branch (not trunk/shared) carrying commits that are not on its
-    remote — either ahead of its upstream, or with no upstream configured
-    while local commits exist. Any failure degrades silently to None so the
-    hook never breaks a resolution turn."""
-    branch = _git(repo_dir, "rev-parse", "--abbrev-ref", "HEAD")
-    if not branch or branch == "HEAD":  # empty repo / detached HEAD
-        return None
-    if SHARED_BRANCH_RE.match(branch):
-        return None
-    # Upstream configured? If so, compare ahead-count; else treat any local
-    # commit as unpushed.
-    upstream = _git(repo_dir, "rev-parse", "--abbrev-ref", "--symbolic-full-name", "@{u}")
-    if upstream:
-        ahead = _git(repo_dir, "rev-list", "--count", "@{u}..HEAD")
-        if ahead and ahead.isdigit() and int(ahead) > 0:
-            return UNPUSHED_BRANCH_HINT
-        return None
-    # No upstream — is there at least one commit to push?
-    head = _git(repo_dir, "rev-list", "--count", "HEAD")
-    if head and head.isdigit() and int(head) > 0:
-        return UNPUSHED_BRANCH_HINT
-    return None
+    return task_reminders.unpushed_advice(_ask, repo_dir, _HOST)
 
 
 def direct_push_no_pr_hint(repo_dir: str) -> str | None:
-    """Best-effort DIRECT_PUSH_NO_PR_HINT when repo_dir is at or under the Core
-    instructions repo root AND the current machine holds direct push rights to
-    it (authority.is_author(), a git push --dry-run capability probe). Matches
-    on "at or under" rather than exact equality since a session's cwd is often
-    a subdirectory (e.g. scripts/) — same semantics as the `git -C repo_dir`
-    calls in the sibling hint functions above, which resolve correctly from
-    any subdirectory of the repo. The probe is timeout-bounded by
-    authority.probe_push_capability's own default runner, so a network stall
-    cannot hang the turn; this hint therefore needs no runner of its own. Any
-    failure (authority unimportable, repo_dir not resolvable, probe
-    exception/timeout) degrades silently to None so the hook never breaks a
-    resolution turn."""
+    """The push probe is time-bounded by authority.probe_push_capability's own runner,
+    so a network stall cannot hang the turn."""
     if authority is None:
         return None
     try:
-        resolved = Path(repo_dir).resolve()
-        root = authority.REPO_ROOT.resolve()
-        if resolved != root and not resolved.is_relative_to(root):
-            return None
-        if not authority.is_author():
-            return None
+        return task_reminders.direct_push_advice(repo_dir, authority.REPO_ROOT, authority.is_author)
     except Exception:
         return None
-    return DIRECT_PUSH_NO_PR_HINT
 
 
 def merged_leftover_hint(repo_dir: str, trunk: str = "main", remote: str = "origin") -> str | None:
-    """Best-effort MERGED_LEFTOVER_HINT naming local branches whose tips are
-    already reachable from <remote>/<trunk> (i.e. merged/landed) but not yet
-    deleted. Shared/trunk branch names are excluded; caps the list at 5.
-
-    Known limitation: the ancestry test uses the LOCAL <remote>/<trunk>
-    tracking ref, which can be stale without a fetch — a merged branch may be
-    missed until the next fetch. False negatives are acceptable for a
-    best-effort nudge. Any git failure -> None (silent degradation)."""
-    listing = _git(repo_dir, "for-each-ref", "--format=%(refname:short)", "refs/heads")
-    if not listing:
-        return None
-    leftovers = []
-    for branch in listing.splitlines():
-        branch = branch.strip()
-        if not branch or branch == trunk or SHARED_BRANCH_RE.match(branch):
-            continue
-        # merge-base --is-ancestor exits 0 iff the branch tip is reachable from
-        # the trunk tracking ref (merged). _git returns None on any non-zero
-        # exit, so an empty string ("" from a clean exit) marks "is ancestor".
-        anc = _git(repo_dir, "merge-base", "--is-ancestor", branch, f"{remote}/{trunk}")
-        if anc is not None:
-            leftovers.append(branch)
-        if len(leftovers) >= 5:
-            break
-    if not leftovers:
-        return None
-    return MERGED_LEFTOVER_HINT.format(trunk=trunk, branches=", ".join(leftovers))
-
-
-def _collect_resolution_hints(session_id: str, cwd: str) -> list[str]:
-    """Best-effort resolution-gate hints, in the exact precedence the
-    UserPromptSubmit branch has always printed them: landable-branch (or, if
-    not landable, unpushed-branch as its fallback), then merged-leftover, then
-    direct-push-no-PR. Each computation is independently best-effort; any
-    failure degrades that hint to absent rather than raising, so this never
-    breaks a resolution turn."""
-    repo_dir = _delivery_repo_dir(session_id, cwd)
-    hints: list[str] = []
-    try:
-        hint = landable_branch_hint(repo_dir)
-    except Exception:
-        hint = None
-    if hint:
-        hints.append(hint)
-    else:
-        # Only nudge the plain push when the branch is not cleanly
-        # landable (else the landable hint already covers delivery).
-        try:
-            push_hint = unpushed_branch_hint(repo_dir)
-        except Exception:
-            push_hint = None
-        if push_hint:
-            hints.append(push_hint)
-    # Independent of the landable/unpushed nudges: name any already-merged
-    # local branches still hanging around, so deletion (part of landing)
-    # isn't skipped.
-    try:
-        leftover_hint = merged_leftover_hint(repo_dir)
-    except Exception:
-        leftover_hint = None
-    if leftover_hint:
-        hints.append(leftover_hint)
-    # Independent of the above: when this machine holds direct push rights to
-    # this exact (Core) repo, name the anti-PR default so a review-gated-repo
-    # assumption doesn't leak in from context.
-    try:
-        no_pr_hint = direct_push_no_pr_hint(repo_dir)
-    except Exception:
-        no_pr_hint = None
-    if no_pr_hint:
-        hints.append(no_pr_hint)
-    return hints
+    return task_reminders.leftover_advice(_ask, repo_dir, trunk, remote)
 
 
 def decide(payload: dict) -> tuple[str, str]:
@@ -571,13 +354,12 @@ def main() -> int:
     pending = landing_pending(session_id)
     if pending or resolution_gate_open(session_id):
         if _landing_waived(session_id):
-            print("[resolution-reminder] This plan has a landing waiver. Verify the agreed result "
-                  "with `agentctl verify-final` before the resolution ask." if pending else PARKED_GATE_MESSAGE)
+            print(task_reminders.WAIVED_LANDING_REMINDER if pending else PARKED_GATE_MESSAGE)
             return 0
         print(LANDING_PENDING_MESSAGE if pending else PARKED_GATE_MESSAGE)
-        for hint in _collect_resolution_hints(
-            session_id,
-            payload.get("cwd") or str(Path(__file__).resolve().parent),
+        for hint in task_reminders.branch_advice(
+            _delivery_repo_dir(session_id, payload.get("cwd") or str(Path(__file__).resolve().parent)),
+            landable_branch_hint, unpushed_branch_hint, merged_leftover_hint, direct_push_no_pr_hint,
         ):
             print(hint)
         return 0

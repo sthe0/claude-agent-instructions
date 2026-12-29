@@ -15,6 +15,7 @@ from conftest import SCRIPTS_DIR
 WHOLE_MODULE = None
 SHARED = {
     "lib/rules/plan_turn.py": WHOLE_MODULE,
+    "lib/rules/task_reminders.py": WHOLE_MODULE,
     "si_feedback_detect.py": {"only_injected_context", "written_by_user", "_OTHER_AGENT_OPENINGS"},
 }
 SHORTEST_TELLING_TEXT = 40

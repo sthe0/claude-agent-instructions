@@ -39,6 +39,7 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 from lib import config_root, hook_telemetry  # noqa: E402
+from lib.rules import task_reminders  # noqa: E402
 
 SCRIPTS_DIR = Path(__file__).resolve().parent  # `python3 -m agentctl` runs from here
 
@@ -250,10 +251,12 @@ def _autostart(session_id: str, prompt: str) -> bool:
         return False
 
 
-def _next_hint(node: str) -> str:
+def _next_hint(state: dict) -> str:
+    if task_reminders.plan_is_missing(state):
+        return task_reminders.NO_PLAN_YET_STEP
+    node = state.get("node")
     if node == "ROUTED":
-        # ROUTED is shared by CHAT (terminal) and SMALL_CHANGE (advances to EXECUTING);
-        # the live-session branch only reaches here for SMALL_CHANGE (CHAT@ROUTED is closed).
+        # CHAT ends at ROUTED and never comes here; SMALL_CHANGE has no plan to submit.
         return "`agentctl next-stage` to enter EXECUTING"
     return _NEXT_HINTS.get(node, "")
 
@@ -289,7 +292,7 @@ def build_message(session_id: str) -> str:
             f"--goal '<goal>'`. Otherwise ignore this line."
         )
 
-    hint = _next_hint(node or "")
+    hint = _next_hint(data)
     line = f"[engine-start] Live session: task={task} node={node} weight={weight}."
     if hint:
         line += f" Next: {hint}."

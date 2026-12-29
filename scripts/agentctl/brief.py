@@ -11,6 +11,7 @@ import stat
 from pathlib import Path
 
 from lib import config_root, engine_session_binding
+from lib.rules import task_reminders
 from lib.state_file import replace_state
 
 from . import forecast, gates, plan
@@ -154,7 +155,7 @@ def _pending(state):
 
 
 def _next(state, stage, pending, review):
-    if state.node == "RESOLVED":
+    if state.node in ("RESOLVED", "CLOSED"):
         return "Closed. Check whether a new order is needed."
     if "permission" in pending:
         return "Inspect stage-grants and the pending permission request before resuming."
@@ -170,6 +171,8 @@ def _next(state, stage, pending, review):
         return "Inspect plan-review-delta --brief. Reconcile this version before execution."
     if "order" in pending:
         return "Check order-list and the outstanding order agreement."
+    if task_reminders.plan_is_missing(state.to_dict()):
+        return "Author the plan, then submit-plan."
     if state.node in ("PLANNING", "PLAN_READY"):
         if review.get("whole") or review.get("stages"):
             return "Inspect plan-review-delta --brief before another review or presentation."
@@ -196,6 +199,10 @@ def _next(state, stage, pending, review):
         "VERIFYING": "Check final evidence and outstanding reviews before verify-final.",
         "RESOLUTION": "Check acceptance evidence and outstanding obligations before resolve.",
     }.get(state.node, "Inspect full status.")
+
+
+def next_step(state):
+    return _next(state, state.active_stage(), _pending(state), _review(state))
 
 
 def build(store, state, *, harness=None):

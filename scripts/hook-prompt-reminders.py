@@ -45,6 +45,12 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 
 from lib import band_throttle, config_root, hook_telemetry  # noqa: E402
 from lib.host_llm import JUDGE_CHILD_ENV_VAR  # noqa: E402
+from lib.rules.task_reminders import (  # noqa: E402
+    experience_reminder,
+    missing_experience_phases,
+    publication_reminder,
+    unpublished_phases,
+)
 from si_feedback_detect import find_signals as find_feedback_signals  # noqa: E402
 from si_feedback_detect import only_injected_context  # noqa: E402
 
@@ -393,50 +399,9 @@ def check_ticket_plan_sync(turn: Turn) -> list[str]:
 # agentctl plugin phases: tracker-publish, experience-record
 # ---------------------------------------------------------------------------
 
-# Must mirror plugins_tracker.MANDATORY_PHASES. Duplicated (not imported) so the
-# hook never imports the engine.
-TRACKER_MANDATORY_PHASES = ("plan", "result", "status")
-
-
-def unpublished_phases(bag: dict | None) -> list[str]:
-    """Reporting phases without either a publication record or a documented skip."""
-    if bag is None:
-        return []
-    published = bag.get("published_phases") or {}
-    return [p for p in TRACKER_MANDATORY_PHASES if p not in published]
-
-
 def check_tracker_publish(turn: Turn) -> list[str]:
     missing = unpublished_phases(turn.plugin_bag("tracker"))
-    if not missing:
-        return []
-    phases = ", ".join(missing)
-    if turn.at_resolution_gate:
-        return [
-            "[tracker-publish-reminder] The session is at the resolution gate and "
-            f"the tracker plugin still needs a record for {phases}. "
-            "`agentctl resolve` will be BLOCKED until these phases are addressed. "
-            "Record actual authorized posts via `agentctl plugin-record --plugin tracker --phase <p>`. "
-            "For an out-of-scope phase add `--skipped --note <why>` without posting. "
-            "Use `--skip-solved-marker` at resolution unless labeling the ticket is authorized."
-        ]
-    return [
-        "[tracker-publish-reminder] The tracker plugin is active with "
-        f"phase(s) still to record: {phases}. Only publish within the authorized "
-        "reporting scope. Record actual publications via `agentctl "
-        "plugin-record --plugin tracker --phase <p>`. For out-of-scope phases "
-        "record a skip with `--skipped --note <why>`."
-    ]
-
-
-def missing_experience_phases(bag: dict) -> list[str]:
-    """Phases not yet recorded. Empty list means the flow is complete."""
-    phases = []
-    if not bag.get("searched"):
-        phases.append("searched")
-    if not (bag.get("recorded") or bag.get("skipped")):
-        phases.append("recorded|skipped")
-    return phases
+    return [publication_reminder(missing, at_resolution_gate=turn.at_resolution_gate)] if missing else []
 
 
 def check_experience_record(turn: Turn) -> list[str]:
@@ -444,26 +409,7 @@ def check_experience_record(turn: Turn) -> list[str]:
     if bag is None:
         return []  # plugin inactive (non-substantive or not yet activated)
     missing = missing_experience_phases(bag)
-    if not missing:
-        return []
-    phases = ", ".join(missing)
-    if turn.at_resolution_gate:
-        return [
-            "[experience-record-reminder] The session is at the resolution gate and "
-            f"the experience leaf flow is incomplete — missing phase(s): {phases}. "
-            "`agentctl resolve` will be BLOCKED until `searched` AND "
-            "(`recorded` OR `skipped`) are recorded. "
-            "Run `record-experience.py search <keywords>` first, then either "
-            "`agentctl plugin-record --plugin experience --phase recorded` or "
-            "`agentctl plugin-record --plugin experience --phase skipped --note <reason>`."
-        ]
-    return [
-        "[experience-record-reminder] The experience leaf flow has "
-        f"incomplete phase(s): {phases}. Before the task closes, run "
-        "`record-experience.py search <keywords>` to check for an existing "
-        "leaf, then record or skip via `agentctl plugin-record --plugin "
-        "experience --phase <searched|recorded|skipped>` (skip needs --note)."
-    ]
+    return [experience_reminder(missing, at_resolution_gate=turn.at_resolution_gate)] if missing else []
 
 
 # ---------------------------------------------------------------------------
