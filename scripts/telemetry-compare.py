@@ -17,7 +17,9 @@ session's transcript through the same phases.py functions.
 hold imported rows; the transcripts come from the snapshot (streamed member by member, never the
 frozen reference aggregate). A task is left out of both sides, and counted, when a root,
 spawned-specialist or Agent-tool contour has no transcript in the snapshot, has one the record
-never imported, or a session of it was only partly recorded; a judge contour needs no transcript.
+never imported, a session of it was only partly recorded or is placed by the reconstruction and
+the live record together, a session holds a row of an unnamed source, or its recorded input is
+not fully replayed; a judge contour needs no transcript.
 
 --live: non-synthetic, ended tasks whose every session is live from its first event (no
 transcript-derived event row other than spawn-cost and judge rows), with a transcript for every
@@ -58,7 +60,8 @@ LIVE_KEYS = ("live_tasks_synthetic", "live_tasks_imported_only", "live_tasks_mix
              "live_tasks_without_transcript", "live_tasks_partially_recorded", "live_tasks_open",
              "live_tasks_spool_uncommitted")
 HISTORICAL_KEYS = ("historical_tasks_without_transcript", "historical_tasks_transcript_not_imported",
-                   "historical_tasks_partially_recorded")
+                   "historical_tasks_partially_recorded", "historical_tasks_mixed_source",
+                   "historical_tasks_unresolved_provenance", "historical_tasks_spool_uncommitted")
 
 
 # --- phase ms over a window ---------------------------------------------------------------
@@ -206,6 +209,27 @@ def _transcript_derived(conn, session: str) -> bool:
         (session, *TRANSCRIPT_DERIVED, *LIVE_EXEMPT_KINDS)).fetchone() is not None
 
 
+def _provenances(conn, session: str) -> set:
+    return {row[0] for row in conn.execute("SELECT DISTINCT provenance FROM events WHERE session_id = ?",
+                                           (session,))}
+
+
+def _mixed_source(conn, session: str) -> bool:
+    """The session is placed by the reconstruction and by the live record together: neither
+    source alone says where its time went."""
+    held = _provenances(conn, session)
+    return bool(held & set(TRANSCRIPT_DERIVED)) and "live" in held
+
+
+def _unresolved_provenance(conn, session: str) -> bool:
+    """The session holds a row whose source is none a record names."""
+    return bool(_provenances(conn, session) - set(RECORDED))
+
+
+def _unreplayed(conn, sessions) -> bool:
+    return any(sync.unreplayed_bytes(conn, s) for s in sessions)
+
+
 def _partially_recorded(conn, sessions) -> bool:
     return any(conn.execute("SELECT 1 FROM losses WHERE session_id = ? AND loss_mode = ? AND count > 0 LIMIT 1",
                             (s, PARTIAL_LOSS)).fetchone() for s in sessions)
@@ -239,7 +263,7 @@ def live_set(conn, transcripts: dict, chosen_synthetic=frozenset()) -> "tuple[li
             reason = "live_tasks_partially_recorded"
         elif status not in ENDED:
             reason = "live_tasks_open"
-        elif any(sync.unreplayed_bytes(conn, s) for s in sessions):
+        elif _unreplayed(conn, sessions):
             reason = "live_tasks_spool_uncommitted"
         else:
             chosen.append((key, windows))
@@ -266,8 +290,14 @@ def historical_set(conn, cutoff_ms: int, stems: set) -> "tuple[list, dict]":
             counts["historical_tasks_without_transcript"] += 1
         elif any(not _has_rows(conn, s, RECORDED) for s in required):
             counts["historical_tasks_transcript_not_imported"] += 1
+        elif any(_mixed_source(conn, s) for s in required):
+            counts["historical_tasks_mixed_source"] += 1
+        elif any(_unresolved_provenance(conn, s) for s in required):
+            counts["historical_tasks_unresolved_provenance"] += 1
         elif _partially_recorded(conn, windows):
             counts["historical_tasks_partially_recorded"] += 1
+        elif _unreplayed(conn, required):
+            counts["historical_tasks_spool_uncommitted"] += 1
         else:
             chosen.append((key, windows))
     return chosen, counts

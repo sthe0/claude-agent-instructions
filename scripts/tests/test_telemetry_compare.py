@@ -267,6 +267,36 @@ def test_historical_task_with_unimported_transcript_left_out_of_both_sides(world
     assert payload["historical_tasks_transcript_not_imported"] == 1
 
 
+def test_historical_task_whose_session_two_sources_place_left_out_of_both_sides(world):
+    historical_task("t1")
+    key = historical_task("t2", offset=2000)
+    event("s-t2", "command", 2050, {"node_after": "EXECUTING", "task_epoch": key[2]}, "live")
+    status, payload = run_historical(world, {"s-t1": transcript_lines(), "s-t2": transcript_lines(2000)})
+    assert status == 0, payload
+    assert payload["tasks"] == 1
+    assert payload["historical_tasks_mixed_source"] == 1
+
+
+def test_historical_task_whose_session_holds_a_row_of_an_unnamed_source_left_out(world):
+    historical_task("t1")
+    key = historical_task("t2", offset=2000)
+    event("s-t2", "command", 2050, {"node_after": "EXECUTING", "task_epoch": key[2]}, "fixture:unresolved")
+    status, payload = run_historical(world, {"s-t1": transcript_lines(), "s-t2": transcript_lines(2000)})
+    assert status == 0, payload
+    assert payload["tasks"] == 1
+    assert payload["historical_tasks_unresolved_provenance"] == 1
+
+
+def test_historical_task_with_unreplayed_input_left_out_of_both_sides(world, monkeypatch):
+    historical_task("t1")
+    historical_task("t2", offset=2000)
+    monkeypatch.setattr(store, "spool_state", lambda stem: (4096, "fixture:new-generation") if stem == "s-t2" else None)
+    status, payload = run_historical(world, {"s-t1": transcript_lines(), "s-t2": transcript_lines(2000)})
+    assert status == 0, payload
+    assert payload["tasks"] == 1
+    assert payload["historical_tasks_spool_uncommitted"] == 1
+
+
 def test_historical_task_with_transcriptless_judge_contour_stays_in_both_sides(world):
     key = historical_task("t1")
     _bind("s-t1-judge", key, role=compare.JUDGE_ROLE)
@@ -309,6 +339,15 @@ def test_live_side_excludes_tasks_with_an_imported_session(world):
     chosen, counts = chosen_live()
     assert [k for k, _ in chosen] == [kept]
     assert counts["live_tasks_mixed_provenance"] == 1
+
+
+def test_live_task_with_unreplayed_input_left_out_of_both_sides(world, monkeypatch):
+    kept = live_task(world, "t1")
+    live_task(world, "t2")
+    monkeypatch.setattr(store, "spool_state", lambda stem: (4096, "fixture:new-generation") if stem == "s-t2" else None)
+    chosen, counts = chosen_live()
+    assert [k for k, _ in chosen] == [kept]
+    assert counts["live_tasks_spool_uncommitted"] == 1
 
 
 def test_live_task_without_transcript_left_out_of_both_sides(world):

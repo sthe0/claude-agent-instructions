@@ -38,6 +38,7 @@ from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from unittest import mock
 
+from lib.telemetry import acceptance
 from lib.telemetry.acceptance import ContractError, Family, load_script
 
 ORIGIN = "fixture:origin"
@@ -48,9 +49,11 @@ WEIGHTS = ("small", "medium", "large")
 PARTIAL = "partial_session_before_first_live_event"
 STEP_VERBS = {"ROUTED": "classify", "PLANNING": "plan", "APPROVED": "approve"}
 LIVE_REASONS = ("live_tasks_synthetic", "live_tasks_imported_only", "live_tasks_mixed_provenance",
-                "live_tasks_without_transcript", "live_tasks_partially_recorded", "live_tasks_open")
+                "live_tasks_without_transcript", "live_tasks_partially_recorded", "live_tasks_open",
+                "live_tasks_spool_uncommitted")
 HISTORICAL_REASONS = ("historical_tasks_without_transcript", "historical_tasks_transcript_not_imported",
-                      "historical_tasks_partially_recorded")
+                      "historical_tasks_partially_recorded", "historical_tasks_mixed_source",
+                      "historical_tasks_unresolved_provenance", "historical_tasks_spool_uncommitted")
 
 
 def _at(seconds: float) -> str:
@@ -66,12 +69,42 @@ def _put(conn, table: str, row: dict) -> None:
                  tuple(row.values()))
 
 
+@contextlib.contextmanager
+def _spool_at(path: Path):
+    """The product's spool readers find `path` as the spool while the block runs. A fixture file
+    is written there and nowhere else, whether or not the caller isolated this run."""
+    path.mkdir(parents=True, exist_ok=True)
+    saved = os.environ.get("AGENTCTL_TELEMETRY_SPOOL")
+    os.environ["AGENTCTL_TELEMETRY_SPOOL"] = str(path)
+    try:
+        yield path
+    finally:
+        if saved is None:
+            os.environ.pop("AGENTCTL_TELEMETRY_SPOOL", None)
+        else:
+            os.environ["AGENTCTL_TELEMETRY_SPOOL"] = saved
+
+
+def _unreplayed_spool(session: str) -> None:
+    """A spool file of `session` that the record has not replayed: one complete line, under a
+    generation other than the one the record's offset row names. It is written only inside
+    `_spool_at`, so that it never lands in the working spool."""
+    from lib import config_root
+    from lib.telemetry import emit
+
+    working = acceptance._without_isolation(lambda: config_root.telemetry_spool_dir())
+    if config_root.telemetry_spool_dir() == working:
+        raise ContractError("the spool resolves to the working one: the unreplayed-input fixture is not built")
+    emit.spool_path(session).write_text('{"fixture": "one recorded line"}\n', encoding="utf-8")
+
+
 def _open_epoch(conn, spec: dict) -> tuple:
     """Open one task epoch in the product's schema and return its full key. Its command events
     stand 100, 200 and 300 seconds after the opening, each in the node its transcript call
     names later; `step_provenance` makes them reconstructed rows, `live_row` adds one live row
-    to a reconstructed session, `child` binds a second session that holds no row, `partial`
-    records a partial-recording loss."""
+    to a reconstructed session, `unresolved_row` one of an unnamed source, `unreplayed` a spool
+    input the record has not replayed, `child` binds a second session that holds no row,
+    `partial` records a partial-recording loss."""
     task = spec["task"]
     session = spec.get("session", f"s-{task}")
     provenance = spec.get("provenance", "live")
@@ -95,6 +128,15 @@ def _open_epoch(conn, spec: dict) -> tuple:
         _put(conn, "events", {"event_id": f"{epoch}:live", "session_id": session, "kind": "command",
                               "source_key": "test:command", "provenance": "live", "time": _at(start + 4),
                               "fields": json.dumps({"node_after": "EXECUTING", "task_epoch": epoch})})
+    if spec.get("unresolved_row"):
+        _put(conn, "events", {"event_id": f"{epoch}:unresolved", "session_id": session, "kind": "command",
+                              "source_key": "test:command", "provenance": "fixture:unresolved",
+                              "time": _at(start + 5),
+                              "fields": json.dumps({"node_after": "EXECUTING", "task_epoch": epoch})})
+    if spec.get("unreplayed"):
+        _unreplayed_spool(session)
+        _put(conn, "spool_offsets", {"spool": session, "generation": "fixture:another-generation",
+                                    "byte_offset": 0})
     conn.execute("UPDATE sessions SET task_origin = ?, task_id = ?, task_epoch = ? WHERE session_id = ?",
                  (*key, session))
     if spec.get("child"):
@@ -233,24 +275,29 @@ def _live_epochs() -> tuple:
                 {"task": "live-mixed", "step_provenance": "imported"},
                 {"task": "live-no-transcript", "no_transcript": True},
                 {"task": "live-partial", "partial": True},
-                {"task": "live-open", "status": "open"}]
+                {"task": "live-open", "status": "open"},
+                {"task": "live-unreplayed", "unreplayed": True}]
     return _plain("live", 6, "live"), excluded
 
 
 def _historical_epochs() -> tuple:
-    """Five eligible reconstructed epochs and four the census must leave out: a session whose
+    """Five eligible reconstructed epochs and six the census must leave out: a session whose
     transcript is not in the snapshot, a contour the record never imported, a partly recorded
-    session, and an epoch with a reconstructed and a live row in one session (mixed source)."""
+    session, an epoch with a reconstructed and a live row in one session (mixed source), a
+    session holding a row of an unnamed source, and an epoch whose recorded input the record
+    has not replayed."""
     excluded = [{"task": "hist-no-transcript", "provenance": "imported", "no_transcript": True},
                 {"task": "hist-unrecorded", "provenance": "imported", "child": True},
                 {"task": "hist-partial", "provenance": "imported", "partial": True},
-                {"task": "hist-mixed", "provenance": "imported", "live_row": True}]
+                {"task": "hist-mixed", "provenance": "imported", "live_row": True},
+                {"task": "hist-unresolved", "provenance": "imported", "unresolved_row": True},
+                {"task": "hist-unreplayed", "provenance": "imported", "unreplayed": True}]
     return _plain("hist", 5, "imported", 50.0), excluded
 
 
 HISTORICAL_OUTSIDE = ({"task": "hist-late", "provenance": "imported", "start": LATE_S},
                       {"task": "hist-synthetic", "provenance": "imported", "synthetic": True})
-NOT_EXERCISED = ("an event whose provenance is unresolved", "a transcript that matches no session")
+NOT_EXERCISED = ("a transcript that matches no session",)
 
 
 def populations_positive(spec) -> dict:
@@ -258,9 +305,14 @@ def populations_positive(spec) -> dict:
     exclusion counted under its own reason, each epoch opened inside the frame standing in its
     census, and five needed in each population on its own. The two exclusions in `NOT_EXERCISED`
     have no fixture here and are named, not claimed."""
-    compare = load_script("telemetry-compare")
     root = Path(spec.root) / "populations"
     root.mkdir()
+    with _spool_at(root / "spool"):
+        return _populations(root)
+
+
+def _populations(root: Path) -> dict:
+    compare = load_script("telemetry-compare")
     modes, violations = {}, []
 
     plain, excluded = _live_epochs()
@@ -354,16 +406,17 @@ def populations_negative(spec, fault: str) -> dict:
     root.mkdir()
     plain, excluded = _live_epochs()
     path = root / "record.sqlite"
-    _record(path, plain + excluded)
-    conn = sqlite3.connect(str(path))
-    try:
-        conn.execute("DELETE FROM tasks WHERE task_id = ?", (plain[0]["task"],))
-        conn.commit()
-        chosen, counts = compare.live_set(conn, _live_transcripts(root, plain + excluded))
-        rejected = [f"shortened-census: {gap}" for gap in _census_gaps(conn, chosen, counts)]
-    finally:
-        conn.close()
-    return {"rejected": rejected, "fault": fault}
+    with _spool_at(root / "spool"):
+        _record(path, plain + excluded)
+        conn = sqlite3.connect(str(path))
+        try:
+            conn.execute("DELETE FROM tasks WHERE task_id = ?", (plain[0]["task"],))
+            conn.commit()
+            chosen, counts = compare.live_set(conn, _live_transcripts(root, plain + excluded))
+            gaps = _census_gaps(conn, chosen, counts)
+        finally:
+            conn.close()
+    return {"rejected": [f"shortened-census: {gap}" for gap in gaps], "fault": fault}
 
 
 # --- family: common mask ---------------------------------------------------------------------

@@ -393,18 +393,23 @@ def note_binding_positive(spec) -> dict:
 
     # A record that holds nothing yet (a first delivery): text is stored only with an
     # opening that proves its own binding.
+    # Each refusal names its own reason: an opening that is absent proves nothing, and an
+    # opening that proves another value proves nothing for this text.
     refusals = {}
+    unproven = "offers text that no opening proves"
     first = (
-        ("first_delivery_with_text_and_opening", {}, False),
-        ("first_delivery_with_text_without_opening", {"drop": ("note_binding_salt",)}, True),
-        ("first_delivery_with_text_under_another_opening", {"salt": "00" * 32}, True),
+        ("first_delivery_with_text_and_opening", {}, None),
+        ("first_delivery_with_text_without_opening", {"drop": ("note_binding_salt",)},
+         f"{unproven}: the binding proof is missing"),
+        ("first_delivery_with_text_under_another_opening", {"salt": "00" * 32},
+         f"{unproven}: the bound value differs"),
     )
-    for label, change, must_refuse in first:
+    for label, change, refusal in first:
         export = text if not change else _faulted_copy(text, f"{label}.jsonl.gz", **change)
         conn = store.open_scratch(root / f"{label}.sqlite")
         try:
-            if must_refuse:
-                refusals[label] = refuse(conn, export, "its own note")
+            if refusal:
+                refusals[label] = refuse(conn, export, refusal)
             else:
                 portability.merge(conn, export)
                 row = _cause_row(conn)
@@ -440,8 +445,8 @@ def note_binding_positive(spec) -> dict:
             conn.close()
     modes["refusals"] = refusals
     expected = {label: reason for label, _, _, reason in cases}
-    expected.update({label: "stored" for label, _, refuses in first if not refuses})
-    expected.update({label: "its own note" for label, _, refuses in first if refuses})
+    expected.update({label: "stored" for label, _, refusal in first if not refusal})
+    expected.update({label: refusal for label, _, refusal in first if refusal})
     for label, outcome in refusals.items():
         if outcome != expected[label]:
             violations.append(f"{label}: {outcome}")
