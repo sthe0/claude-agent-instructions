@@ -54,6 +54,30 @@ MUTANTS = [
      "anchor": "commands[name] = p95(excesses)",
      "replacement": "commands[name] = p95(walls)",
      "tests": [_B + "test_bench_judges_command_cpu_excess_not_wall_clock"]},
+    {"name": "bench_times_recording_off_against_recording_off", "file": _BENCH,
+     "anchor": ("    if not live.enabled():\n"
+                "        raise ValueError(f\"recording is off in this environment ({OFF_ENV}=off): the "
+                "recording-on side \"\n"
+                "                         \"would run with recording off as well, and nothing of the recording "
+                "would be timed\")\n"),
+     "replacement": "",
+     "tests": [_B + "test_bench_refuses_an_environment_with_recording_off"]},
+
+    # the benchmark's target: a run is timed only when its command did its work
+    {"name": "bench_times_a_command_that_names_no_session", "file": _BENCH,
+     "anchor": "SEQUENCE = ((\"status\", \"--session\", BENCH_SESSION),",
+     "replacement": "SEQUENCE = ((\"status\",),",
+     "tests": [_B + "test_no_command_of_the_bench_acts_on_the_callers_session",
+               _B + "test_every_command_of_the_sequence_names_the_bench_session"]},
+    {"name": "bench_pair_ignores_the_node_a_run_left", "file": _BENCH,
+     "anchor": "        if run[\"node\"] != expected:",
+     "replacement": "        if False:",
+     "tests": [_B + "test_a_recording_off_run_that_did_not_reach_the_node_is_not_timed",
+               _B + "test_a_run_that_exited_zero_on_a_session_without_state_is_not_timed"]},
+    {"name": "bench_pair_times_a_run_that_recorded_nothing", "file": _BENCH,
+     "anchor": "    if len(recorded) != 1 or len(commands) != len(recorded):",
+     "replacement": "    if False:",
+     "tests": [_B + "test_a_pair_whose_recording_on_run_recorded_nothing_is_not_timed"]},
 
     # the sync: reads outside the write transaction, waiting marks, sync.end
     {"name": "materialize_reads_inside_write_transaction", "file": _SYNC,

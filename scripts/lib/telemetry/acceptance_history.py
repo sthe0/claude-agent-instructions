@@ -18,34 +18,42 @@ placed scoring 230 at fallback 2, exactly 102/40/28 by kind at the cutoff of 28,
 chain is the exact set `git rev-list BASE..HEAD` names, first-parent order is the
 chronology, and every delivery outside the three verified K1 cases carries a
 non-empty Task trailer — a merged side branch without one is refused.
-`suite-accounting` — a run counts only as it actually executed (an intention to
-reuse is not a proof), simultaneous waiters share one run, a worker's cost is
-counted once, waits are per caller, and a failed command is never counted as a
-passing run.
+`suite-accounting` — a run counts only as it executed, its measured cost is
+counted once, a later caller is served from a stored result only when that
+result admits, and a failed or cancelled command is never counted as a passing
+run nor as a timed command pair. The order asks more of this family than it
+reads here: simultaneous waiters sharing one run, a wait recorded per caller,
+an obsolete queued revision and an adjusted worker count are not checked.
 
-Four of these families do not reach the product's own record, and a pass in them is not a
+Three of these families do not reach the product's own record, and a pass in them is not a
 statement about the product: `metering` reads runs described by numbers written in this module,
-`difficulty-scope` computes the scope with a function written in this module,
-`fixture-identity` builds its corpus from the identity it then compares it with, and
-`suite-accounting` reads a ledger written for it. Each proves that a fixture and a rule written
-here agree with each other. Rebuilding them on the product's own path is still owed; until then
-their result is evidence of the harness alone.
+`difficulty-scope` computes the scope with a function written in this module, and
+`authorization-chain` checks its chain with a rule written in this module. Each proves that a
+fixture and a rule written here agree with each other. Rebuilding them on the product's own path
+is still owed; until then their result is evidence of the harness alone.
 
 Every fixture is private (under the run's disposable root) and source-independent:
 the expected results are derived here, not read from the code under test. No
-approval receipt is ever created. Stdlib, `lib.telemetry.{acceptance,portability,store}`
-only.
+approval receipt is ever created. Stdlib and the product's own readers
+(`lib.telemetry.{acceptance,portability,store,importer,report,substrate}`, `lib.suite_gate`,
+`lib.landing_gate`, and the command file `telemetry-bench`) only, each on a private record.
 """
 from __future__ import annotations
 
+import contextlib
+import copy
+import hashlib
 import json
 import os
-import sqlite3
 import subprocess
 import uuid
+from dataclasses import dataclass, field
+from datetime import datetime, timezone
 from pathlib import Path
 
-from lib.telemetry.acceptance import ContractError, Family
+import tomllib
+
+from lib.telemetry.acceptance import ContractError, Family, load_script
 
 MOMENT = "2026-12-01T00:00:00.000000+00:00"
 LATER = "2026-12-02T00:00:00.000000+00:00"
@@ -85,7 +93,9 @@ def _conservation_rejections(record: Path, expected_events: int, expected_opened
                              key: "tuple[str, str, str]") -> list:
     """Why the merged record does not conserve the epoch: more than one epoch for the task
     key, an end boundary not the first-merged store's own, or hidden unranked history."""
-    conn = sqlite3.connect(str(record))
+    from lib.telemetry import store
+
+    conn = store.open_record_readonly(record)
     try:
         epochs = [row[0] for row in conn.execute(
             "SELECT DISTINCT epoch FROM tasks WHERE origin = ? AND task_id = ?", key[:2]).fetchall()]
@@ -107,7 +117,9 @@ def _conservation_rejections(record: Path, expected_events: int, expected_opened
 def _unlinked_sessions(record: Path) -> list:
     """The sessions bound to a task key the record does not hold: named, never silently
     attributed."""
-    conn = sqlite3.connect(str(record))
+    from lib.telemetry import store
+
+    conn = store.open_record_readonly(record)
     try:
         return [row[0] for row in conn.execute(
             "SELECT s.session_id FROM sessions s LEFT JOIN tasks t "
@@ -189,7 +201,9 @@ def epoch_conservation_negative(spec, fault: str) -> dict:
     root.mkdir()
     key = ("fixture:origin", "fixture:task", "fixture:epoch")
     record, expected, opened = _merged_epoch_record(root, False)
-    conn = sqlite3.connect(str(record))
+    from lib.telemetry import store
+
+    conn = store.open_for_merge(record)
     try:
         row = conn.execute("SELECT rowid FROM events WHERE json_extract(fields, '$.rank') IS NULL "
                            "LIMIT 1").fetchone()
@@ -306,73 +320,190 @@ def difficulty_scope_negative(spec, fault: str) -> dict:
 
 # --- family: fixture identity ----------------------------------------------------------------
 
+# The identity the order pins for the versioned cause fixture: 235 unaligned rows of unknown
+# time, 22 explicit overrides of their category's machinery baseline, 118 candidate replans that
+# pair with none of the rows. 115 placed rows score 230 at the fallback of 2; at the threshold
+# of 28 exactly plan_review, effort_control and verification qualify; the 120 rows without a
+# place stay in the counts only. The current report is never forced into this distribution.
+FIXTURE_SHA256 = "713d5e49d05a155bbc988c9ac568b71e9a72c0f116e5e2d053388a9af8e8dd6b"
 IDENTITY = {"unaligned_rows": 235, "explicit_overrides": 22, "candidate_replans": 118,
-            "placed": 115, "placed_score": 230, "fallback": 2,
-            "at_28": {"plan_review": 102, "effort_control": 40, "verification": 28},
-            "unplaced_counted_only": 120}
+           "placed": 115, "placed_score": 230, "fallback": 2, "unplaced_counted_only": 120,
+           "mass_at_28": {"plan_review": 102, "effort_control": 40, "verification": 28},
+           "mass_below_28": {"mandate_cycle": 24, "dispatch": 20, "order_agreement": 10, "landing": 6}}
+THRESHOLD = 28
+_PROFILE_ENV = ("AGENTCTL_TELEMETRY_DB", "AGENTCTL_TELEMETRY_SPOOL")
 
 
-def _corpus() -> "tuple[list, list, list]":
-    """(rows, candidates, unplaced): the acceptance corpus of the pinned identity. The rows
-    are unaligned, 22 carry explicit overrides; 170 sit at or before the cutoff of 28 split
-    exactly 102/40/28 by kind; of the 118 candidate replans the first 115 are placed scoring
-    `fallback` each; the 120 unplaced appear in counts only."""
-    rows, plan, effort, verify = [], [], [], []
-    for index in range(IDENTITY["at_28"]["plan_review"]):
-        plan.append({"kind": "plan_review", "minute": float(index % 28 + 1), "override": index < 10})
-    for index in range(IDENTITY["at_28"]["effort_control"]):
-        effort.append({"kind": "effort_control", "minute": float(index % 28 + 1), "override": index < 6})
-    for index in range(IDENTITY["at_28"]["verification"]):
-        verify.append({"kind": "verification", "minute": float(index % 28 + 1), "override": index < 6})
-    rows = plan + effort + verify
-    for index in range(IDENTITY["unaligned_rows"] - len(rows)):
-        rows.append({"kind": "unplaced", "minute": float(29 + index), "override": False})
-    candidates = [{"placed": index < IDENTITY["placed"]} for index in range(IDENTITY["candidate_replans"])]
-    unplaced = [{"id": index} for index in range(IDENTITY["unplaced_counted_only"])]
-    return rows, candidates, unplaced
+@contextlib.contextmanager
+def _private_profile(root: "Path | None"):
+    """The product's record and spool inside one private directory for the duration of the
+    block, whoever calls the family: a product path that resolves them writes there."""
+    if root is None:
+        raise ContractError("the family needs the run's private root")
+    record = root / "profile" / "telemetry.sqlite"
+    record.parent.mkdir(parents=True, exist_ok=True)
+    saved = {name: os.environ.get(name) for name in _PROFILE_ENV}
+    os.environ["AGENTCTL_TELEMETRY_DB"] = str(record)
+    os.environ["AGENTCTL_TELEMETRY_SPOOL"] = str(record.parent / "spool")
+    try:
+        yield record
+    finally:
+        for name, value in saved.items():
+            if value is None:
+                os.environ.pop(name, None)
+            else:
+                os.environ[name] = value
 
 
-def _identity(rows: list, candidates: list, unplaced: list) -> dict:
-    placed = [c for c in candidates if c["placed"]]
-    return {"unaligned_rows": len(rows),
-            "explicit_overrides": sum(1 for row in rows if row["override"]),
-            "candidate_replans": len(candidates),
-            "placed": len(placed),
-            "placed_score": sum(IDENTITY["fallback"] for _ in placed),
-            "at_28": {kind: sum(1 for row in rows if row["kind"] == kind and row["minute"] <= 28)
-                      for kind in ("plan_review", "effort_control", "verification")},
-            "unplaced_counted_only": len(unplaced)}
+def _expected_identity() -> "tuple[dict, list]":
+    """(identity, drift): what the fixture files say, read against the versioned category
+    baselines and the archived hand counts, and where the fixture itself leaves its identity."""
+    here = Path(__file__).resolve().parent
+    fixture = here / "fixtures" / "replan_causes_2026_11_03.jsonl"
+    raw = fixture.read_bytes()
+    rows = [json.loads(line) for line in raw.decode("utf-8").splitlines() if line.strip()]
+    with open(here / "tables" / "category_defaults.toml", "rb") as handle:
+        baselines = {row["name"]: (row["machinery_induced"], row["place"])
+                     for row in tomllib.load(handle)["categories"]}
+    hand = json.loads((here / "fixtures" / "replan_causes_2026_11_03.counts.json")
+                     .read_text(encoding="utf-8"))
+    drift, overrides, mass = [], 0, {}
+    counted = {}
+    for row in rows:
+        machinery, place = baselines[row["category"]]
+        agrees = row["machinery_induced"] == machinery
+        overrides += bool(row["machinery_override"])
+        name = f"{row['category']}:{int(row['machinery_induced'])}"
+        counted[name] = counted.get(name, 0) + 1
+        if bool(row["machinery_override"]) == agrees:
+            drift.append(f"row {row['i']} is marked an override where it "
+                         f"{'agrees with' if agrees else 'differs from'} its category baseline")
+        wanted = place if row["machinery_induced"] else "none"
+        if row["functional_place"] != wanted:
+            drift.append(f"row {row['i']} is placed at {row['functional_place']} where its "
+                         f"baseline places it at {wanted}")
+        if not row["interval_unknown"] or row["interval_minutes"] is not None:
+            drift.append(f"row {row['i']} carries a duration")
+        if row["alignment"] is not None or row["aligned_category"] is not None:
+            drift.append(f"row {row['i']} is paired with a replan")
+        if row["replans_found"] != IDENTITY["candidate_replans"]:
+            drift.append(f"row {row['i']} names {row['replans_found']} candidate replans")
+        if row["machinery_induced"]:
+            mass[place] = mass.get(place, 0) + IDENTITY["fallback"]
+    for category, counts in hand["categories"].items():
+        for flag, count in counts.items():
+            name = f"{category}:{int(flag == 'true')}"
+            if counted.get(name, 0) != count:
+                drift.append(f"the hand count of {name} is {count}, the fixture holds {counted.get(name, 0)}")
+    if overrides != IDENTITY["explicit_overrides"]:
+        drift.append(f"the fixture marks {overrides} overrides, not {IDENTITY['explicit_overrides']}")
+    if hand["total"] != len(rows) or sum(mass.values()) != IDENTITY["placed_score"]:
+        drift.append(f"the archived hand counts total {hand['total']} rows scoring {sum(mass.values())}")
+    digest = hashlib.sha256(raw).hexdigest()
+    if digest != FIXTURE_SHA256:
+        drift.append(f"the fixture content is {digest}, not the pinned {FIXTURE_SHA256}")
+    identity = {"rows": len(rows), "unknown_time": len(rows), "aligned": 0, "hand_rows": hand["total"],
+                "without_place": len(rows) - sum(mass.values()) // IDENTITY["fallback"],
+                "placed_score": sum(mass.values()), "mass": mass, "by_category": dict(sorted(counted.items())),
+                "ranked_at_28": sorted(place for place, value in mass.items() if value >= THRESHOLD),
+                "content": "pinned-by-content"}
+    return identity, drift
+
+
+def _filed(shorten: int = 0) -> dict:
+    """The fixture as the product files and reads it back: the importer's own path files the
+    rows in the private record, its own check validates them, the report lists each as a
+    difficulty of unknown time and the substrate ranks them. `shorten` rows are then lost from
+    the private record, as a census silently shortened between filing and reading."""
+    from lib.telemetry import importer, report, store, substrate
+
+    importer._import_fixture_causes(importer._Run("fixture:identity", None))
+    if shorten:
+        conn = store.open_for_merge()
+        try:
+            for index in range(shorten):
+                conn.execute("DELETE FROM causes WHERE fixture_row = ?", (index,))
+            conn.commit()
+        finally:
+            conn.close()
+    check = importer.check_fixture_causes(IDENTITY["unaligned_rows"])
+    conn = store.open_readonly()
+    if conn is None:
+        raise ContractError("the private record holds nothing after filing")
+    try:
+        rows = report.difficulties(conn)
+        result = substrate.compute([], rows, datetime.now(timezone.utc), 7.0)
+    finally:
+        conn.close()
+    causes = [row["cause"] for row in rows]
+    mass = {place: data["mass"] for place, data in result["places"].items()}
+    return {"rows": len(rows), "aligned": sum(1 for row in rows if row["entry_at"] is not None),
+            "unknown_time": sum(1 for cause in causes if cause["interval_unknown"]),
+            "without_place": result["counts"]["unplaced"],
+            "hand_rows": check["count"] if check["ok"] else -1,
+            "placed_score": sum(mass.values()), "mass": mass,
+            "ranked_at_28": sorted(finding["place"] for finding in substrate.findings(result, THRESHOLD)),
+            "content": _content_id(rows),
+            "by_category": dict(sorted(_by_category(causes).items()))}
+
+
+def _by_category(causes: list) -> dict:
+    """{category and machinery flag: rows}: the count the archived hand counts are compared with."""
+    counted = {}
+    for cause in causes:
+        name = f"{cause['category']}:{int(bool(cause['machinery_induced']))}"
+        counted[name] = counted.get(name, 0) + 1
+    return counted
+
+
+def _content_id(rows: list) -> str:
+    """The content the row ids are derived from: row 0's id is a function of the fixture's
+    digest and its index, whichever origin filed it."""
+    return "pinned-by-content" if rows and all(
+        row["difficulty"] == str(uuid.uuid5(uuid.NAMESPACE_URL, f"{FIXTURE_SHA256}:{index}"))
+        for index, row in enumerate(rows)) else "not the fixture's own row ids"
+
+
+def _identity_rejections(observed: dict, expected: dict) -> list:
+    """Why the record's census of the fixture is not the fixture's identity."""
+    return [f"{name} is {observed.get(name)}, not {value}"
+            for name, value in expected.items() if observed.get(name) != value]
 
 
 def fixture_identity_positive(spec) -> dict:
-    """The corpus recomputes to its pinned identity: 235/22/118/115/230, exactly 102/40/28
-    at the cutoff of 28, and the 120 unplaced standing in counts only."""
-    modes = _identity(*_corpus())
-    violations = [f"{name} is {value}, not {expected}"
-                  for name, expected in IDENTITY.items() if name != "fallback"
-                  for value in [modes.get(name)] if value != expected]
-    return {"ok": not violations, "diagnostic": violations[0] if violations else None, **modes}
+    """The record's census of the fixture is the fixture's identity: every row filed and
+    validated, none paired with a replan, 115 placed rows scoring 230, exactly three places
+    ranked at 28, and the 120 rows without a place counted and ranked nowhere."""
+    expected, drift = _expected_identity()
+    with _private_profile(Path(spec.root) / "fixture-identity"):
+        observed = _filed()
+    rejections = drift + _identity_rejections(observed, expected)
+    return {"ok": not rejections, "diagnostic": rejections[0] if rejections else None,
+            "expected": expected, "observed": observed}
 
 
 def fixture_identity_negative(spec, fault: str) -> dict:
-    """`fixture-drift`: the same identity over a corpus with one row silently deleted — the
-    drift must be refused."""
+    """`fixture-drift`: the same read of a private record with one row silently lost after
+    filing — the shortened census must be refused."""
     if fault != "fixture-drift":
         raise ContractError(f"the fixture-identity family knows no fault {fault!r}")
 
-    rows, candidates, unplaced = _corpus()
-    rows = rows[1:]
-    drifted = _identity(rows, candidates, unplaced)
-    rejected = [f"fixture-drift: {name} drifted to {drifted[name]} from {IDENTITY[name]}"
-                for name in IDENTITY if name in drifted and drifted[name] != IDENTITY[name]]
-    return {"rejected": rejected, "fault": fault}
+    expected, _ = _expected_identity()
+    with _private_profile(Path(spec.root) / "fixture-identity-fault"):
+        observed = _filed(shorten=1)
+    rejected = [f"fixture-drift: {reason}" for reason in _identity_rejections(observed, expected)]
+    return {"rejected": rejected, "fault": fault, "observed": observed}
 
 
 # --- family: authorization chain -------------------------------------------------------------
 
 def _git(repo: Path, *args: str, dates: "tuple[str, str] | None" = None) -> str:
-    env = {**os.environ, "GIT_AUTHOR_NAME": "fixture", "GIT_AUTHOR_EMAIL": "fixture@example.invalid",
+    """Git in a private repository: this user's configuration (hooks, signing, templates)
+    and keys stay out of it."""
+    env = {**os.environ, "GIT_CONFIG_GLOBAL": os.devnull, "GIT_CONFIG_NOSYSTEM": "1",
+           "GIT_AUTHOR_NAME": "fixture", "GIT_AUTHOR_EMAIL": "fixture@example.invalid",
            "GIT_COMMITTER_NAME": "fixture", "GIT_COMMITTER_EMAIL": "fixture@example.invalid"}
+    env.pop("SSH_AUTH_SOCK", None)
     if dates:
         env["GIT_AUTHOR_DATE"], env["GIT_COMMITTER_DATE"] = dates
     done = subprocess.run(["git", "-C", str(repo), *args], capture_output=True, text=True, env=env)
@@ -463,68 +594,333 @@ def authorization_chain_negative(spec, fault: str) -> dict:
 
 # --- family: suite accounting -----------------------------------------------------------------
 
-def _ledger() -> list:
-    """The gate's accounting ledger: runs as they actually executed, waiters by caller."""
-    return [{"command": "suite pytest", "exit": 0, "worker_cost_ms": 100, "waiters": ["caller-1", "caller-2"]},
-            {"command": "suite lint", "exit": 0, "worker_cost_ms": 50, "waiters": ["caller-1"]}]
+SUITE_NOW = "2026-12-20T00:00:00Z"
+WORKER_COST_S = 7.5
+FAILED_TEST = "tests/test_one.py::test_it"
+UNFINISHED_RUN = {"runs": 1, "runs_at_tip": 0, "selected_runs": 0, "status": "UNAVAILABLE",
+                  "cpu_s": WORKER_COST_S, "new_failures": [], "admitted": False,
+                  "later_runs": 2, "later_admitted": False}
 
 
-LEDGER_BASIS = ("a ledger written for this family, read by a rule written for this family: the gate "
-                "store's own run records (suite-run/v1) are not read")
+@dataclass
+class _Worker:
+    """Stands where pytest stands and keeps its own journal of what it was asked and what its
+    command did. What the suite gate made of the runs is read from the gate's own store and
+    from its own decision, and is judged against this journal."""
+    exit_code: "int | None" = 0  # what the command exited; None when the timeout cancelled it
+    cancelled: bool = False
+    unscheduled: str = ""  # why the runner got no worker slots, as the runner reports it
+    cpu_s: float = WORKER_COST_S
+    calls: list = field(default_factory=list)  # (the revision asked of it, the ids selected)
+
+    def __call__(self, repo, sha, root, *, select, timeout_s):
+        from lib.suite_gate import SuiteRun
+
+        self.calls.append((sha, tuple(select)))
+        failed = (FAILED_TEST,) if self.exit_code == 1 else ()
+        # a command the timeout cancelled or that never got its workers has no exit of its own
+        return SuiteRun(None if self.cancelled or self.unscheduled else self.exit_code, failed, sha,
+                        cpu_s=self.cpu_s,
+                        duration_s=30.0, log_tail="log line\n", timed_out=self.cancelled,
+                        slots_unavailable=self.unscheduled, timeout_started_at=SUITE_NOW)
 
 
-def _accounting_rejections(ledger: list, counted: list) -> list:
-    """Why the suite's account is wrong: a command counted without a run that actually
-    executed (an intention to reuse is not a proof, a failed command is never a passing run),
-    or one command given more than one run where its simultaneous waiters share one."""
-    rejections = []
-    executed = [run for run in ledger if run.get("exit") == 0]
-    runs_of = {}
-    for run in executed:
-        runs_of.setdefault(run["command"], []).append(run)
-    for command, runs in runs_of.items():
-        if len(runs) > 1:
-            rejections.append(f"{command}: simultaneous waiters were given {len(runs)} runs, not one")
-    for command in counted:
-        if command not in runs_of:
-            rejections.append(f"{command}: counted without a run that actually executed")
-    return rejections
+class _Delivery:
+    """A base commit (the tip) and one commit delivered on it, in a repository of this run. The
+    suite gate runs on the delivery through the private worker and writes its records under
+    this repository's own git directory."""
+
+    def __init__(self, root: Path):
+        root.mkdir(parents=True, exist_ok=True)
+        self.root = root
+        self.repo = root / "repo"
+        self.repo.mkdir()
+        (root / "sandbox").mkdir()  # the gate creates its sandbox roots only under an existing parent
+        _git(self.repo, "init", "-q")
+        _git(self.repo, "commit", "-q", "--allow-empty", "-m", "BASE")
+        self.tip = _git(self.repo, "rev-parse", "HEAD")
+        _git(self.repo, "commit", "-q", "--allow-empty", "-m", "DELIVERY")
+        self.candidate = _git(self.repo, "rev-parse", "HEAD")
+
+    def gate(self, worker: "_Worker", **options):
+        """One caller asking the suite gate about the delivery."""
+        from lib import suite_gate
+
+        return suite_gate.run_suite(self.repo, self.candidate, self.tip, runner=worker, timeout_s=60,
+                                    clock=lambda: SUITE_NOW, sandbox_parent=self.root / "sandbox", **options)
+
+    def record(self) -> "dict | None":
+        """What the gate's store holds for the delivery."""
+        from lib import landing_gate, suite_gate
+
+        return suite_gate.candidate_record(landing_gate.git_common_dir(self.repo), self.candidate)
 
 
-def _waits(ledger: list) -> dict:
-    waits = {}
-    for run in (run for run in ledger if run.get("exit") == 0):
-        for waiter in run["waiters"]:
-            waits[waiter] = waits.get(waiter, 0) + 1
-    return waits
+def _account(worker: "_Worker", delivery: "_Delivery", later_caller: bool = False) -> dict:
+    """The gate's account of one delivery through one worker, read from the gate's own store and
+    its own decisions. A first caller runs the gate; with `later_caller` a second one asks the
+    gate to reuse the stored result."""
+    outcome = delivery.gate(worker)
+    record = delivery.record() or {}
+    account = {"runs": len(worker.calls), "runs_at_tip": sum(1 for sha, _ in worker.calls if sha == delivery.tip),
+               "selected_runs": sum(1 for _, select in worker.calls if select),
+               **{name: record.get(name) for name in ("pytest_exit", "status", "cpu_s", "new_failures",
+                                                     "unavailable_reason")},
+               "admitted": outcome.decision.admitted}
+    if later_caller:
+        again = delivery.gate(worker, reuse=True)
+        account.update(later_runs=len(worker.calls), later_admitted=again.decision.admitted)
+    return account
+
+
+def _mismatches(account: dict, expected: dict) -> list:
+    """Where the gate's account differs from what the worker's journal and the order require."""
+    return [f"{field} is {account.get(field)!r}, not {value!r}" for field, value in expected.items()
+            if account.get(field) != value]
+
+
+# What the gate must make of each delivery, drawn from the worker's journal and from the
+# order's rules before the gate's account is read: a run counts only as it executed, its
+# measured cost is recorded once, a later caller is served from a result that admits and from
+# nothing else, and a command that did not finish as a test run is an unavailable result, never
+# a test outcome and never a pass.
+EXECUTED = {"runs": 1, "runs_at_tip": 0, "selected_runs": 0, "pytest_exit": 0, "status": "PASS",
+            "cpu_s": WORKER_COST_S, "new_failures": [], "unavailable_reason": "", "admitted": True,
+            "later_runs": 1, "later_admitted": True}
+FAILING_ON_TIP_TOO = {"runs": 2, "runs_at_tip": 1, "selected_runs": 0, "pytest_exit": 1, "status": "PASS",
+                      "cpu_s": WORKER_COST_S, "new_failures": [], "unavailable_reason": "",
+                      "admitted": True, "later_runs": 2, "later_admitted": True}
+# (how the command fell short, the worker's fields, what its exit is recorded as, the words the
+# gate's reason must carry). Nothing failed as a test on these, so the tip is never run for them.
+UNFINISHED = (("a failed command", {"exit_code": 2}, 2, "exited 2"),
+              ("a cancelled command", {"cancelled": True}, None, "did not finish"),
+              ("a run that got no worker slots", {"unscheduled": "the wait for worker slots expired"},
+               None, "the wait for worker slots expired"))
+
+
+# Commands whose record the fault relabels as a pass: a failed one, a cancelled one, and a
+# cancelled one whose exit is spelled as text instead of recorded.
+COUNTED_AS_PASS = (("a failed command", {"exit_code": 2}, {}),
+                   ("a cancelled command", {"cancelled": True}, {}),
+                   ("a cancelled command whose exit is written as text", {"cancelled": True},
+                    {"pytest_exit": "0"}))
+
+
+# The bench's command pair as its own timing reads one run: (CPU ms, wall ms, exit code).
+BENCH_PAIRS = 20  # the bench's own floor: below it the nearest-rank p95 is the maximum
+BENCH_BOUNDS = (20.0, 250.0)  # the hook emission's and the command excess's bounds, in CPU ms
+BENCH_VERB = "status"
+ON_RUN, OFF_RUN = (300.0, 400.0, 0), (280.0, 390.0, 0)  # an excess of 20 ms on every pair
+FAILED_RUN = (40.0, 90.0, 2)  # a command without a valid target returns at once
+FAILED_PAIR = 7
+MEASURED = ("ok", "refused_pairs", "failures", "command_excess_p95_ms")
+
+
+def _measured(bench, runs: list) -> dict:
+    """The bench's verdict over the family's own timing. `runs` gives each pair's recording-on
+    and recording-off runs in pair order, as the bench's own timing would read them. The family
+    stands where the bench's timing stands and nowhere else: which pairs are timed, what their
+    excess is and whether the run passes stay the bench's own reading."""
+    def timed(verb, env, root):
+        if verb == bench.REGISTER:
+            return 0.0, 0.0, 0  # the bench's own preparation; the pairs are laid out after it
+        index = len(asked)  # a pair's recording-on run first, then its recording-off run
+        asked.append(env)
+        return runs[index // 2][index % 2]
+
+    asked = []
+    kept = bench.hook_run, bench.command_run
+    bench.hook_run = lambda env: (1.0, 1.0)
+    bench.command_run = timed
+    # The bench refuses an environment with recording off (see `_off_refusal`). Nothing is
+    # timed here: both of its sources are replaced above, so no process starts. For the
+    # measurement the switch of this process reads as on, and it is put back whatever happens.
+    try:
+        measured = _with_switch(bench, "on", bench.bench, hook_runs=1, pairs=BENCH_PAIRS,
+                                hook_bound_ms=BENCH_BOUNDS[0], command_bound_ms=BENCH_BOUNDS[1],
+                                sequence=((BENCH_VERB,),))
+    finally:
+        bench.hook_run, bench.command_run = kept
+    if len(asked) != 2 * len(runs):
+        raise ContractError(f"the bench timed {len(asked) // 2} pair(s), and this family laid out {len(runs)}")
+    return measured
+
+
+def _with_switch(bench, value: str, call, **arguments):
+    """`call(**arguments)` while the recording switch of this process reads `value`; the switch
+    is put back afterwards, also when the call raises."""
+    ambient = os.environ.get(bench.OFF_ENV)
+    os.environ[bench.OFF_ENV] = value
+    try:
+        return call(**arguments)
+    finally:
+        if ambient is None:
+            os.environ.pop(bench.OFF_ENV, None)
+        else:
+            os.environ[bench.OFF_ENV] = ambient
+
+
+def _off_refusal(bench) -> dict:
+    """The bench's own account of an environment with recording off, where its recording-on
+    side would run with recording off as well: it refuses before its first run and names the
+    switch. Around the refusal the switch of this process reads as off, and both of the bench's
+    sources are replaced, so nothing is timed and nothing records."""
+    asked = []
+    kept = bench.hook_run, bench.command_run
+    bench.hook_run = lambda env: asked.append("hook") or (1.0, 1.0)
+    bench.command_run = lambda verb, env, root: asked.append(verb) or ON_RUN
+    try:
+        try:
+            _with_switch(bench, "off", bench.bench, hook_runs=1, pairs=BENCH_PAIRS,
+                         hook_bound_ms=BENCH_BOUNDS[0], command_bound_ms=BENCH_BOUNDS[1],
+                         sequence=((BENCH_VERB,),))
+        except ValueError as error:
+            account = {"refused": True, "diagnostic": str(error)}
+        else:
+            account = {"refused": False, "diagnostic": None}
+    finally:
+        bench.hook_run, bench.command_run = kept
+    account["runs"] = len(asked)
+    return account
+
+
+def _measurement_mismatches(runs: list, measured: dict) -> list:
+    """Where the bench's verdict differs from what the runs say, counted here: a pair whose two
+    commands both exited 0 is timed at the excess of their costs, and a pair with a command that
+    did not exit 0 is refused, with that command's exit and side named as not timed."""
+    timed = [pair for pair in runs if all(run[2] == 0 for run in pair)]
+    excesses = {on[0] - off[0] for on, off in timed}
+    if len(excesses) > 1:
+        raise ContractError("this family reads a percentile of equal excesses only")
+    expected = []
+    for on, off in runs:
+        for side, run in (("recording-on", on), ("recording-off", off)):
+            if run[2] != 0:
+                expected.append((f"'{BENCH_VERB}' exited {run[2]} on the {side} side", "not timed"))
+                break
+    refused = len(runs) - len(timed)
+    mismatches = []
+    if measured["refused_pairs"] != {BENCH_VERB: refused}:
+        mismatches.append(f"the bench refused {measured['refused_pairs']}, not {refused} of {len(runs)} pairs")
+    if len(measured["failures"]) != len(expected):
+        mismatches.append(f"the bench names {len(measured['failures'])} refusal(s), not {len(expected)}")
+    else:
+        for failure, (words, ending) in zip(measured["failures"], expected):
+            if words not in failure or not failure.endswith(ending):
+                mismatches.append(f"the bench's refusal {failure!r} does not name {words!r} as {ending}")
+    p95 = {BENCH_VERB: excesses.pop()} if timed else {}
+    if measured["command_excess_p95_ms"] != p95:
+        mismatches.append(f"the bench's excess p95 is {measured['command_excess_p95_ms']}, not {p95}")
+    if measured["ok"] is not (not expected):
+        mismatches.append(f"the bench's verdict ok is {measured['ok']} over {len(expected)} refused pair(s)")
+    return mismatches
+
+
+def _judged(root: Path, name: str, worker: "_Worker", expected: dict, reason_words: str = "") -> "tuple[dict, list]":
+    """The gate's account of one delivery beside what it must be: (the account, the rejections)."""
+    account = _account(worker, _Delivery(root / name), later_caller=True)
+    rejections = [f"{name}: {mismatch}" for mismatch in _mismatches(account, expected)]
+    if reason_words and reason_words not in (account["unavailable_reason"] or ""):
+        rejections.append(f"{name}: the gate's reason is {account['unavailable_reason']!r}, which does "
+                          f"not name the cause ({reason_words!r})")
+    return account, rejections
 
 
 def suite_accounting_positive(spec) -> dict:
-    """Runs counted as executed, waiters sharing one run, worker cost once, waits per
-    caller."""
-    ledger = _ledger()
-    counted = [run["command"] for run in ledger if run.get("exit") == 0]
-    rejections = _accounting_rejections(ledger, counted)
-    modes = {"executed": len(counted),
-             "worker_cost_ms": sum(run["worker_cost_ms"] for run in ledger if run.get("exit") == 0),
-             "waits": _waits(ledger)}
-    return {"ok": not rejections, "diagnostic": rejections[0] if rejections else None, **modes,
-            "basis": LEDGER_BASIS}
+    """Five deliveries through the suite gate's own path, and the bench's command pair through
+    its own. A run that executed is counted once at the cost the worker measured, and a later
+    caller is served from the stored result without a second run. Tests failing on the tip as
+    well are not new failures: the tip is run once as the baseline and nothing is rerun. A
+    command that failed, was cancelled or never got its slots is an unavailable result: the tip
+    is not run for it, it is not admitted, and a later caller is not served from it but gets a
+    run of its own. A pair whose two commands ran is timed, and the run passes. A bench with
+    recording off around it refuses before its first run."""
+    root = Path(spec.root)
+    accounts, rejections = {}, []
+    for name, worker, expected in (("a run that executed", _Worker(), EXECUTED),
+                                   ("tests failing on the tip as well", _Worker(exit_code=1), FAILING_ON_TIP_TOO)):
+        accounts[name], refused = _judged(root, f"suite-accounting-{len(accounts)}", worker, expected)
+        rejections.extend(refused)
+    for index, (name, fields, exit_code, reason_words) in enumerate(UNFINISHED, start=2):
+        accounts[name], refused = _judged(root, f"suite-accounting-{index}", _Worker(**fields),
+                                          {**UNFINISHED_RUN, "pytest_exit": exit_code}, reason_words)
+        rejections.extend(refused)
+    runs = [(ON_RUN, OFF_RUN)] * BENCH_PAIRS
+    bench = load_script("telemetry-bench")
+    measured = _measured(bench, runs)
+    name = "a command timed on every pair"
+    accounts[name] = {field: measured[field] for field in MEASURED}
+    rejections.extend(f"{name}: {mismatch}" for mismatch in _measurement_mismatches(runs, measured))
+    name = "the bench with recording off around it"
+    accounts[name] = off = _off_refusal(bench)
+    if not off["refused"] or bench.OFF_ENV not in off["diagnostic"] or off["runs"]:
+        rejections.append(f"{name}: the bench refused it as {off['refused']} with {off['runs']} run(s) "
+                          f"before the refusal, and named the switch as {off['diagnostic']!r}")
+    return {"ok": not rejections, "diagnostic": rejections[0] if rejections else None, "accounts": accounts}
 
 
 def suite_accounting_negative(spec, fault: str) -> dict:
-    """`failed-command-counted`: the same accounting over the same ledger with one failed
-    command (exit 2) counted among the executed. Nothing else differs from the passing run,
-    so that single cause must be the whole rejection."""
+    """`failed-command-counted`: the same gate, the same store and the same readers as in the
+    positive mode, with the one private input altered. The positive mode is proved first.
+    Then, for each command in `COUNTED_AS_PASS`, its record is replaced in the gate's own
+    store by the same record claiming the passing status; every other field stays as the
+    gate wrote it. The gate's readers (the record's admission and a later caller asking to
+    reuse) must refuse each one for its command, a later caller must run again, and the same
+    record with the exit of a finished run must be admitted: the failed or cancelled command
+    is the one cause of the refusal. A record that is counted lets the fault escape.
+
+    The bench's command pair takes the same substitution: in one pair the command on the
+    recording-on side is a failed command, as a command without a valid target would be. The
+    bench must leave that pair out of its timing and fail the run naming the command, its exit
+    and its side, with every other pair still timed: its small cost is no measurement of the
+    recording's. A pair that is counted lets the fault escape."""
     if fault != "failed-command-counted":
         raise ContractError(f"the suite-accounting family knows no fault {fault!r}")
+    from lib import landing_gate, suite_gate
 
-    ledger = _ledger()
-    ledger.append({"command": "suite types", "exit": 2, "worker_cost_ms": 10, "waiters": ["caller-1"]})
-    counted = [run["command"] for run in ledger if run.get("exit") == 0] + ["suite types"]
-    rejected = [f"failed-command-counted: {reason}"
-                for reason in _accounting_rejections(ledger, counted)]
-    return {"rejected": rejected, "fault": fault, "basis": LEDGER_BASIS}
+    root = Path(spec.root)
+    control_spec = copy.copy(spec)
+    control_spec.root = root / "control"  # the control's deliveries are its own, apart from the fault's
+    control = suite_accounting_positive(control_spec)
+    if not control["ok"]:
+        # a rejection read over a baseline that is not proved says nothing about the fault
+        raise ContractError(f"the valid control is not proved first: {control['diagnostic']}")
+    rejected, escaped = [], None
+    for index, (name, command, exit_as_written) in enumerate(COUNTED_AS_PASS):
+        worker = _Worker(**command)
+        delivery = _Delivery(root / f"suite-accounting-fault-{index}")
+        delivery.gate(worker)
+        written = delivery.record()
+        altered = {**written, "status": suite_gate.PASS, "unavailable_reason": "", **exit_as_written}
+        relabelled = {"status", "unavailable_reason", *exit_as_written}
+        if sorted(field for field in written if altered[field] != written[field]) != sorted(relabelled):
+            raise ContractError(f"the record of {name} was not relabelled as intended")
+        landing_gate.write_record(landing_gate.git_common_dir(delivery.repo), suite_gate.RECORD_DIR,
+                                  delivery.candidate, altered)
+        admitted, reason = suite_gate.record_admits(delivery.record(), delivery.candidate, delivery.tip)
+        later = delivery.gate(worker, reuse=True)
+        if admitted or later.decision.admitted:
+            escaped = name
+            break
+        if repr(altered["pytest_exit"]) not in reason or len(worker.calls) != 2:
+            # a refusal for another reason would hide whether the failed command itself is seen,
+            # and a later caller that did not run again reused something
+            raise ContractError(f"the altered record of {name} was refused as {reason!r}, which does not "
+                                f"name its command, or the later caller ran {len(worker.calls) - 1} more time(s)")
+        if not suite_gate.record_admits({**altered, "pytest_exit": 0}, delivery.candidate, delivery.tip)[0]:
+            raise ContractError(f"the record of {name} with the exit of a finished run is refused too "
+                                f"({reason!r}): the refusal names another cause")
+        rejected.append(f"failed-command-counted: {name}: {reason}")
+    runs = [(ON_RUN, OFF_RUN)] * BENCH_PAIRS
+    runs[FAILED_PAIR] = (FAILED_RUN, OFF_RUN)
+    measured = _measured(load_script("telemetry-bench"), runs)
+    untimed = _measurement_mismatches(runs, measured)
+    if untimed:
+        escaped = escaped or "a measured pair whose command failed"
+    else:
+        rejected.append(f"failed-command-counted: a measured pair whose command failed: "
+                        f"{measured['failures'][0]}")
+    return {"rejected": rejected, "fault": fault, "escaped": escaped, "control": sorted(control["accounts"])}
 
 
 FAMILIES = (
@@ -538,11 +934,15 @@ FAMILIES = (
     Family("difficulty-scope", ("verify_difficulty_scope",), difficulty_scope_positive,
            difficulty_scope_negative, ("scope-inflated",)),
     Family("fixture-identity", ("verify_fixture_identity",), fixture_identity_positive,
-           fixture_identity_negative, ("fixture-drift",)),
+           fixture_identity_negative, ("fixture-drift",),
+           entries=("lib.telemetry.importer._import_fixture_causes", "lib.telemetry.report.difficulties",
+                    "lib.telemetry.substrate.compute")),
     Family("authorization-chain", ("verify_authorization_chain",), authorization_chain_positive,
            authorization_chain_negative, ("missing-task-trailer",),
            ("the three verified K1 deliveries",)),
     Family("suite-accounting", ("verify_suite_accounting",), suite_accounting_positive,
            suite_accounting_negative, ("failed-command-counted",),
-           ("the gate store's own accounting",)),
+           ("the working suite gate store's own records",),
+           entries=("lib.suite_gate.run_suite", "lib.suite_gate.record_admits",
+                    "telemetry-bench.pair_excess")),
 )

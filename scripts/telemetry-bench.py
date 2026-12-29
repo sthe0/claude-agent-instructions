@@ -17,12 +17,22 @@ child's own CPU time (time.process_time around the import and the emit) must sta
 --hook-bound-ms. Commands: for each command of the synthetic sequence, R paired runs, one with
 recording on and one with AGENTCTL_TELEMETRY=off, each timed by the user+system CPU time of the
 child (resource.getrusage(RUSAGE_CHILDREN) before and after); the p95 (nearest rank) of the
-per-pair excess must stay within --command-bound-ms. A pair whose command exits nonzero on
-either side is not timed and fails the run: a command without a valid target would otherwise be
-measured as if it had done its work. R below 20 is refused: with fewer pairs the
-nearest-rank p95 is the maximum, not a percentile.
+per-pair excess must stay within --command-bound-ms. Every command runs on a private state root
+of its own that holds a copy of the registered state the bench's session was given once: a
+command moves the state it acts on, and a second run on the moved state has no work to do.
+A pair whose command did not do its work on either side is not timed and fails the run. A command
+without a valid target would otherwise be measured as if it had done its work, and it can exit 0:
+one run without a session of its own acts on the session the caller's environment names, finds no
+state for it in the private root and answers "(none)". So each command names the bench's session,
+and after a run the bench reads what the run left: the session must stand at the node the command
+reaches, the recording-on run must have appended one row of that command at that node to the
+session's spool stream, and the recording-off run must have appended none. R below 20 is
+refused: with fewer pairs the nearest-rank p95 is the maximum, not a percentile.
 
-Exit 0 when every bound holds, 1 when one is exceeded, 2 on a refused argument.
+Exit 0 when every bound holds, 1 when one is exceeded, 2 on a refused argument, when the bench's
+session cannot be registered (no command then has a target) and when recording is off in the
+environment the bench runs in: the recording-on side would then run with recording off as
+well, and the run would pass on a difference that is not the recording's.
 """
 from __future__ import annotations
 
@@ -31,6 +41,7 @@ import json
 import math
 import os
 import resource
+import shutil
 import subprocess
 import sys
 import tempfile
@@ -38,7 +49,7 @@ import time
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
-from lib.telemetry import report  # noqa: E402
+from lib.telemetry import live, report  # noqa: E402
 
 SCRIPTS = Path(__file__).resolve().parent
 MIN_PAIRS = 20
@@ -48,7 +59,16 @@ EMIT_SNIPPET = ("import sys, time; sys.path.insert(0, %r); c = time.process_time
                 "from lib.telemetry import live; "
                 "live.emit_event('telemetry:bench', 'decision', 'telemetry:recorder', {'bench': True}); "
                 "print((time.process_time() - c) * 1000, (time.perf_counter() - t) * 1000)")
-SEQUENCE = (("status",), ("classify", "--title", "bench"))
+BENCH_SESSION = "telemetry-bench"
+# The bench's session, registered once in a private state root: the state each command of the
+# sequence needs to have a target. Every command names it: a command without --session acts on
+# the session the caller's environment names, which holds no state in the bench's roots.
+REGISTER = ("start", "--session", BENCH_SESSION, "--task", "telemetry-bench")
+SEQUENCE = (("status", "--session", BENCH_SESSION),
+            ("classify", "--session", BENCH_SESSION, "--title", "bench"))
+REGISTERED_NODE = "CLASSIFIED"
+# The node each command leaves the bench's session at, on a fresh copy of the registered state.
+REACHED = {"status": REGISTERED_NODE, "classify": "ROUTED"}
 
 
 def p95(values: list) -> float:
@@ -85,29 +105,114 @@ def command_run(verb: tuple, env: dict, state_root: str) -> "tuple[float, float,
     return _timed([sys.executable, str(SCRIPTS / "agentctl-cli.py"), "--state-root", state_root, *verb], env)
 
 
-def pair_excess(verb: tuple, on: tuple, off: tuple) -> "tuple[float | None, str | None]":
+def pair_excess(verb: tuple, on: dict, off: dict) -> "tuple[float | None, str | None]":
     """(the pair's CPU-ms excess, a failure naming why the pair cannot be timed). A pair whose
-    command fails on either side is refused, never timed: its time measures a failing CLI, not
-    the recording overhead of the command's work."""
+    command did not do its work on either side is refused, never timed: its time would measure
+    a failing CLI or a command without a target, not the recording overhead of the command's
+    work. `on` and `off` are the two runs as `timed_run` reports them."""
+    name, expected = " ".join(verb), REACHED[verb[0]]
     for side, run in (("recording-on", on), ("recording-off", off)):
-        if run[2] != 0:
-            return None, f"'{' '.join(verb)}' exited {run[2]} on the {side} side: not timed"
-    return on[0] - off[0], None
+        if run["cost"][2] != 0:
+            return None, f"'{name}' exited {run['cost'][2]} on the {side} side: not timed"
+        if run["node"] != expected:
+            return None, (f"'{name}' left the bench's session at {run['node']!r}, not "
+                          f"{expected!r}, on the {side} side: not timed")
+    commands = [row for row in on["rows"] if row.get("kind") == "command"]
+    recorded = [row for row in commands if _names(row, verb[0], expected)]
+    if len(recorded) != 1 or len(commands) != len(recorded):
+        return None, (f"'{name}' appended {len(recorded)} command row(s) of its own at {expected!r} "
+                      f"and {len(commands) - len(recorded)} of another run with recording on, "
+                      "where 1 and 0 are due: not timed")
+    if off["rows"]:
+        return None, f"'{name}' appended {len(off['rows'])} row(s) with recording off: not timed"
+    return on["cost"][0] - off["cost"][0], None
+
+
+def _names(row: dict, command: str, node: str) -> bool:
+    """Whether a spool row is the `command` row of one successful run of `command` that left
+    the bench's session at `node`."""
+    fields = row.get("fields") or {}
+    return (row.get("kind") == "command" and row.get("session_id") == BENCH_SESSION
+            and fields.get("command") == command and fields.get("outcome") == "ok"
+            and fields.get("node_after") == node)
+
+
+def timed_run(verb: tuple, env: dict, registered: Path, base: Path) -> dict:
+    """One command run on a fresh copy of the registered state, with what it left behind:
+    its CPU and wall time with its exit code, the node the bench's session stands at afterwards
+    and the rows it appended to the session's spool stream."""
+    stream = live.spool_dir() / f"{BENCH_SESSION}.jsonl"
+    try:
+        offset = stream.stat().st_size
+    except OSError:
+        offset = 0
+    root = fresh(registered, base)
+    cost = command_run(verb, env, root)
+    return {"cost": cost, "node": node_in(root), "rows": rows_from(stream, offset)}
+
+
+def node_in(state_root: str) -> "str | None":
+    """The node the bench's session stands at in one private state root, read from the state
+    file itself; None when the file is missing or cannot be read."""
+    try:
+        with open(Path(state_root) / f"{BENCH_SESSION}.json", encoding="utf-8") as handle:
+            return json.load(handle)["node"]
+    except (OSError, ValueError, KeyError):
+        return None
+
+
+def rows_from(stream: Path, offset: int) -> list:
+    """The rows a spool stream holds beyond its first `offset` bytes; none when the stream
+    cannot be read or holds an unfinished line."""
+    try:
+        with open(stream, "rb") as handle:
+            handle.seek(offset)
+            return [json.loads(line) for line in handle.read().decode("utf-8").splitlines() if line.strip()]
+    except (OSError, ValueError):
+        return []
+
+
+def registered_root(off: dict, base: Path) -> Path:
+    """A private state root holding the bench's session in its registered state. The
+    registration is the bench's own preparation and is never timed. Without it no command of
+    the sequence has a target, which is a defect of the bench and not a cost of recording."""
+    root = base / "registered"
+    root.mkdir()
+    command = " ".join(REGISTER)
+    exit_code = command_run(REGISTER, off, str(root))[2]
+    node = node_in(str(root))
+    if exit_code != 0 or node != REGISTERED_NODE:
+        raise ValueError(f"the bench's session could not be registered in a private state root "
+                         f"({command} exited {exit_code} and left the session at {node!r}, not "
+                         f"{REGISTERED_NODE!r}): no command then has a target")
+    return root
+
+
+def fresh(registered: Path, base: Path) -> str:
+    """A new private state root holding a copy of the registered one, for one command run."""
+    root = Path(tempfile.mkdtemp(dir=base))
+    shutil.copytree(registered, root, dirs_exist_ok=True)
+    return str(root)
 
 
 def bench(hook_runs: int, pairs: int, hook_bound_ms: float, command_bound_ms: float,
           sequence: tuple = SEQUENCE) -> dict:
     if pairs < MIN_PAIRS:
         raise ValueError(f"--pairs {pairs} is below {MIN_PAIRS}")
+    if not live.enabled():
+        raise ValueError(f"recording is off in this environment ({OFF_ENV}=off): the recording-on side "
+                         "would run with recording off as well, and nothing of the recording would be timed")
     env = dict(os.environ)
     off = {**env, OFF_ENV: "off"}
     hooks = [hook_run(env) for _ in range(hook_runs)]
     hook = p95([cpu for cpu, _ in hooks])
     hook_wall = p95([wall for _, wall in hooks])
     commands, commands_wall, refused = {}, {}, {}
-    with tempfile.TemporaryDirectory(prefix="telemetry-bench-") as state_root:
+    with tempfile.TemporaryDirectory(prefix="telemetry-bench-") as base:
+        registered = registered_root(off, Path(base))
         for verb in sequence:
-            runs = [(command_run(verb, env, state_root), command_run(verb, off, state_root)) for _ in range(pairs)]
+            runs = [(timed_run(verb, env, registered, Path(base)),
+                     timed_run(verb, off, registered, Path(base))) for _ in range(pairs)]
             excesses, walls, failures = [], [], []
             for on, off_run in runs:
                 excess, failure = pair_excess(verb, on, off_run)
@@ -115,7 +220,7 @@ def bench(hook_runs: int, pairs: int, hook_bound_ms: float, command_bound_ms: fl
                     failures.append(failure)
                     continue
                 excesses.append(excess)
-                walls.append(on[1] - off_run[1])
+                walls.append(on["cost"][1] - off_run["cost"][1])
             name = " ".join(verb)
             refused[name] = failures
             if excesses:

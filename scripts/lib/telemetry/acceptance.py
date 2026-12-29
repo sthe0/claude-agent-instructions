@@ -163,56 +163,132 @@ def _without_isolation(work):
         os.environ.update({name: value for name, value in saved.items() if value is not None})
 
 
-def _stated(paths) -> dict:
-    """Each path's size and modification time, None where nothing exists there."""
-    out = {}
-    for path in paths:
-        try:
-            stat = os.stat(path)
-        except OSError:
-            out[str(path)] = None
-        else:
-            out[str(path)] = (stat.st_size, stat.st_mtime_ns)
-    return out
-
-
-def _production_writers() -> dict:
-    """The working record and spool as they stand: the paths a production write would touch."""
+def _working_telemetry_dir() -> str:
+    """The working telemetry directory as the profile resolves it: record, spools, meter, locks."""
     sys.path.insert(0, str(SCRIPTS))
     from lib import config_root
 
-    def paths():
-        return [config_root.telemetry_db(), config_root.telemetry_spool_dir()]
+    return str(config_root.telemetry_dir())
 
-    return _without_isolation(lambda: _stated(paths()))
+
+# The open flags that make an open a write. An appending open is a writing open as well, so the
+# append flag need not be named here.
+WRITE_FLAGS = os.O_WRONLY | os.O_RDWR | os.O_CREAT | os.O_TRUNC
+# The events of this process that would change something under the watched directory, by the
+# paths each one names: one path, both paths of a move, or the link a link event creates.
+ONE_PATH = ("open", "os.remove", "os.rmdir", "os.mkdir", "sqlite3.connect", "shutil.rmtree")
+LINK = ("os.link", "os.symlink")
+# The events at which a child process starts. The last argument of each is the environment the
+# child starts with, or None to inherit this process's.
+LAUNCH_EVENTS = ("subprocess.Popen", "os.exec", "os.posix_spawn", "os.spawn")
+_WATCHED: "dict | None" = None  # the working telemetry directory watched, and the attempts on it
+_WATCH_INSTALLED = False
+
+
+def _attempt(event, path) -> "str | None":
+    """The attempt an event names under the watched directory, or None when it names another
+    path. A name is taken as it stands when it already lies under the directory and is resolved
+    by the system otherwise."""
+    text = os.fsdecode(path)
+    if event == "sqlite3.connect" and text.startswith("file:"):
+        text = text[len("file:"):].split("?", 1)[0]
+    root = _WATCHED["root"] + os.sep
+    if not text.startswith(root):
+        real = os.path.realpath(text)
+        if real != _WATCHED["root"] and not real.startswith(root):
+            return None
+    return f"{event} {text}"
+
+
+def _audit(event, args) -> None:
+    """Refuses an attempt of this process on the working telemetry before it takes effect, and
+    records it in `_WATCHED["hits"]`; the guard then fails the run naming every attempt, also
+    when the run's own code caught the refusal and went on."""
+    watched = _WATCHED
+    if watched is None:
+        return
+    if event in LAUNCH_EVENTS:
+        env = args[-1]  # a child started with this process's environment inherits the private paths
+        if env is not None and any(env.get(name) != os.environ.get(name) for name in ISOLATION_ENV):
+            attempt = f"{event}: a child would start without the run's private paths"
+        else:
+            return
+    elif event == "open":
+        path, mode, flags = args
+        if isinstance(path, int) or not (isinstance(flags, int) and flags & WRITE_FLAGS):
+            return
+        attempt = _attempt(event, path)
+    elif event == "os.rename":
+        attempt = _attempt(event, args[0]) or _attempt(event, args[1])
+    else:
+        attempt = _attempt(event, args[1] if event in LINK else args[0]) if event in ONE_PATH + LINK else None
+    if attempt is None:
+        return
+    if attempt not in watched["hits"]:
+        watched["hits"].append(attempt)
+    raise ContractError(f"{attempt}: refused, the working telemetry is not the run's to write")
 
 
 class OfflineGuard:
-    """Keeps a run away from the working record and spool, and fails it when either changed.
+    """Keeps a run away from the working telemetry: the run's own process cannot write it, and a
+    child the run starts writes it by no path a profile resolves.
 
-    Inside the guard the record and spool resolve to a private directory of the run, so a
-    product path that resolves them implicitly writes there. The working paths are stated
-    before and after; a difference between the two states ends the run."""
+    Inside the guard the record and the spool resolve to a private directory of the run, so a
+    product path that resolves them implicitly writes there. What the run's own process would
+    still change under the working directory is refused as it is attempted, before anything
+    changes: an open for writing (an append included), a move, a removal, a directory made or
+    removed, a database connection, a link made. A child of the run inherits the private paths,
+    and a launch that would give the child another environment starts only when that
+    environment carries them as well. Each refused attempt fails the run and is named in its
+    diagnostic, also when the run's own code caught the refusal and went on.
+
+    What is not seen is not charged. The watch follows the paths an operation names, so an
+    operation that names only a descriptor, or a name relative to an open directory, is not
+    resolved. No operation of another process is watched, whether a session beside the run or
+    a child that was given the working path by name. The directory's state before and after the
+    run is not compared for them: the sessions beside a run write there as well, and such a
+    state cannot tell their writes from the run's."""
 
     def __enter__(self) -> "OfflineGuard":
-        self.before = _production_writers()
         self._private = tempfile.TemporaryDirectory(prefix="telemetry-acceptance-profile-")
         self._saved = {name: os.environ.get(name) for name in ISOLATION_ENV}
         os.environ["AGENTCTL_TELEMETRY_DB"] = os.path.join(self._private.name, "telemetry.sqlite")
         os.environ["AGENTCTL_TELEMETRY_SPOOL"] = os.path.join(self._private.name, "spool")
+        global _WATCHED, _WATCH_INSTALLED
+        if not _WATCH_INSTALLED:
+            sys.addaudithook(_audit)
+            _WATCH_INSTALLED = True
+        root = os.path.realpath(_without_isolation(_working_telemetry_dir))
+        self._outer, _WATCHED = _WATCHED, {"root": root, "hits": []}
+        self._hits = _WATCHED["hits"]
         return self
 
     def __exit__(self, *exc) -> None:
+        global _WATCHED
+        hits, _WATCHED = self._hits, self._outer
         for name, value in self._saved.items():
             if value is None:
                 os.environ.pop(name, None)
             else:
                 os.environ[name] = value
         self._private.cleanup()
-        after = _production_writers()
-        changed = [name for name in self.before if self.before[name] != after.get(name)]
-        if changed:
-            raise ContractError(f"production paths changed during the run: {sorted(changed)}")
+        if hits:
+            raise ContractError(f"production paths the run tried to write; each attempt was refused: {hits}")
+
+
+def _unentered(family: Family) -> "str | None":
+    """Why the family's verdict goes through no product path it can reach, or None: it names no
+    entry point, or one it names is neither importable nor an attribute of its module."""
+    if not family.entries:
+        return NO_ENTRY
+    for entry in family.entries:
+        try:
+            module, attribute = resolve(entry)
+            if not hasattr(module, attribute):
+                return f"entry {entry!r} names no attribute of its module"
+        except Exception as err:  # an entry the run cannot import is evidence it cannot reach
+            return f"entry {entry!r} cannot be resolved: {err!r}"
+    return None
 
 
 def _positive_verdict(family: Family, spec: Spec) -> Verdict:
@@ -231,11 +307,14 @@ def _negative_verdict(family: Family, spec: Spec, fault: str) -> Verdict:
     verdict = _guarded(family.name, f"fault:{fault}", lambda: family.negative(spec, fault))
     if verdict.kind != "proved":
         return verdict
-    rejected = verdict.modes.get("rejected", [])
-    if rejected:
+    rejected, admitted = verdict.modes.get("rejected", []), verdict.modes.get("escaped")
+    # A path the product admitted is the finding. The fault is refused only when no path admitted
+    # it; refusals on the other paths do not make it so.
+    if rejected and not admitted:
         return Verdict(family.name, "rejected", rejected[0], verdict.modes)
+    escaped = f"fault {fault!r} was not detected"
     return Verdict(family.name, "proved", None,
-                   {**verdict.modes, "escaped": f"fault {fault!r} was not detected"})
+                   {**verdict.modes, "escaped": f"{escaped}: {admitted}" if admitted else escaped})
 
 
 def run_contracts(spec: Spec, families: list) -> "tuple[int, dict]":
@@ -258,9 +337,10 @@ def run_contracts(spec: Spec, families: list) -> "tuple[int, dict]":
         with tempfile.TemporaryDirectory(prefix="telemetry-acceptance-") as root:
             spec.root = Path(root)
             for family in enabled:
-                if not family.entries:
+                unentered = _unentered(family)
+                if unentered:
                     # a verdict that goes through no product path judges the harness alone
-                    verdicts.append(Verdict(family.name, "missing", f"family {family.name} {NO_ENTRY}"))
+                    verdicts.append(Verdict(family.name, "missing", f"family {family.name} {unentered}"))
                     continue
                 if spec.fault is None and paired and not family.faults:
                     # a result required in both modes owes its paired negative: skipping the
@@ -323,7 +403,7 @@ def run_fault_matrix(spec: Spec, families: list) -> "tuple[int, dict]":
             continue
         if not family.faults:
             unarmed.append(family.name)
-        if not family.entries:
+        if _unentered(family):
             unentered.append(family.name)
         for fault in family.faults:
             single = replace(spec, fault=fault, fault_matrix=False, root=None)

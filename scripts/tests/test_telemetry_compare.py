@@ -760,12 +760,24 @@ def test_trace_classifies_hook_and_command_path_processes(tmp_path):
 
 def _fake_runs(monkeypatch, hook_ms, excess):
     """hook_run costs hook_ms; each recording-on command run costs the next value of `excess`
-    over its recording-off pair (CPU and wall-clock time alike), every run exiting 0."""
+    over its recording-off pair (CPU and wall-clock time alike), every run exiting 0. Each run
+    is reported as one that did its work: the bench's session stands where its command leaves
+    it, and a recording-on run appended its own row. The bench's registration of its session,
+    a process of its own, is not started."""
     values = iter(excess)
+
+    def timed_run(verb, env, registered, base):
+        on = env.get(bench.OFF_ENV) != "off"
+        reached = bench.REACHED[verb[0]]
+        row = {"kind": "command", "session_id": bench.BENCH_SESSION,
+               "fields": {"command": verb[0], "outcome": "ok", "node_after": reached}}
+        return {"cost": (lambda v: (v, v, 0))(next(values)) if on else (0.0, 0.0, 0),
+                "node": reached, "rows": [row] if on else []}
+
     monkeypatch.delenv(bench.OFF_ENV, raising=False)
     monkeypatch.setattr(bench, "hook_run", lambda env: (hook_ms, hook_ms))
-    monkeypatch.setattr(bench, "command_run", lambda verb, env, root: (
-        (0.0, 0.0, 0) if env.get(bench.OFF_ENV) == "off" else (lambda v: (v, v, 0))(next(values))))
+    monkeypatch.setattr(bench, "registered_root", lambda off, base: base / "registered")
+    monkeypatch.setattr(bench, "timed_run", timed_run)
 
 
 def test_both_sides_in_one_call_report_each_and_exit_with_the_worse(tmp_path, monkeypatch, capsys):
@@ -801,5 +813,5 @@ def test_bench_command_excess_is_p95_over_at_least_20_pairs(monkeypatch):
     assert bench.main(["--hook-runs", "1", "--pairs", "19"]) == 2
     _fake_runs(monkeypatch, 1.0, [float(v) for v in range(1, 21)] * 2)
     result = bench.bench(1, 20, 10.0, 250.0)
-    assert result["command_excess_p95_ms"] == {"status": 19.0, "classify --title bench": 19.0}
+    assert result["command_excess_p95_ms"] == {" ".join(verb): 19.0 for verb in bench.SEQUENCE}
     assert result["pairs"] == 20

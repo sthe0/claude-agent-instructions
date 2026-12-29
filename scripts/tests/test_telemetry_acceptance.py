@@ -31,9 +31,16 @@ from lib.telemetry import acceptance  # noqa: E402
 PROVED, REJECTED, MISSING = acceptance.PROVED, acceptance.REJECTED, acceptance.MISSING_EVIDENCE
 
 
-# A stand-in names an entry it never calls: its status is read from a cause the test controls,
-# and the product is judged by the real families (test_a_verdict_needs_the_product_entry_...).
-_AN_ENTRY = "lib.telemetry.fixture.entry"
+def stand_in_entry(*args, **kwargs):
+    """The entry a stand-in names. Nothing calls it: a stand-in's status is read from a cause
+    the test controls, and the product is judged by the real families
+    (test_a_verdict_needs_the_product_entry_the_family_names). The name is one the run can
+    reach, so that a stand-in is judged by its outcome and not sent away for an unreachable
+    entry."""
+
+
+# A family may name only an entry the run can reach; a stand-in names this test module's own.
+_AN_ENTRY = f"{__name__}.stand_in_entry"
 
 
 def _family(name, positive, negative=None, faults=(), flag=None):
@@ -149,21 +156,67 @@ def test_a_family_that_reaches_no_product_entry_has_no_verdict_to_give():
                                    "['unreached']")
 
 
-def test_the_families_that_reach_no_product_entry_are_named_until_they_reach_it():
-    """The families whose fixture and rule are both written in the harness. A run that enables
-    one of them reports missing evidence, so that their agreement with themselves is never
-    read as a statement about the product."""
-    owed = [family.name for family in command.FAMILIES if not family.entries]
-    assert owed == ["metering", "difficulty-scope", "fixture-identity", "authorization-chain",
-                    "suite-accounting"]
-    argv = ["contracts", "--offline", "--deadline-scope=sessions-and-explicit-tasks",
-            "--verify-difficulty-scope", "--verify-fixture-identity", "--verify-authorization-chain",
-            "--verify-suite-accounting"]
+@pytest.mark.parametrize("entry, reason", [
+    ("lib.telemetry.store.no_such_attribute", "names no attribute of its module"),
+    ("lib.telemetry.no_such_module.entry", "cannot be resolved"),
+])
+def test_an_entry_that_cannot_be_reached_is_no_verdict_either(entry, reason):
+    """A name that resolves to nothing is a family reaching no product path: the same missing
+    evidence as no name at all, naming the entry."""
+    unreachable = acceptance.Family("unreachable", ("verify_projection",), _prove, _refuse,
+                                    ("altered",), (), (entry,))
+    code, report = _run([unreachable])
+    assert code == MISSING and entry in report["diagnostic"] and reason in report["diagnostic"]
+    assert _run([unreachable], fault="altered")[0] == MISSING
+
+
+# The families that once compared a fixture written in the harness with a rule written beside
+# it, and now read the product's own record of the fixture (family, the option that enables it).
+REBUILT = (("fixture-identity", "--verify-fixture-identity"),
+           ("suite-accounting", "--verify-suite-accounting"))
+
+
+def test_no_family_judges_only_a_fixture_of_its_own():
+    """Every family reaches the product: one that names no product entry point has no verdict
+    to give, and a run that enables it reports missing evidence instead of a result."""
+    assert not [family.name for family in command.FAMILIES if not family.entries]
+
+
+@pytest.mark.parametrize("name, option", REBUILT)
+def test_a_rebuilt_family_reads_the_product_and_refuses_its_own_fault(name, option):
+    """The family proves through the product in its positive mode, and refuses its fault when
+    the private record the product reads is altered."""
+    family = next(family for family in command.FAMILIES if family.name == name)
+    argv = ["contracts", "--offline", option]
     code, report = command.run(_parse(argv))
-    assert code == MISSING
-    assert [(family["family"], family["kind"]) for family in report["families"]] == \
-        [(name, "missing") for name in owed]
-    assert all(family["diagnostic"].endswith(acceptance.NO_ENTRY) for family in report["families"])
+    assert (code, report.get("diagnostic")) == (PROVED, None), report
+    code, report = command.run(_parse([*argv, "--fault", family.faults[0]]))
+    assert code == REJECTED, report
+    assert report["diagnostic"].startswith(f"{family.faults[0]}: "), report["diagnostic"]
+
+
+def test_the_suite_accounting_family_sees_a_failed_command_counted_as_a_timed_pair(monkeypatch):
+    """With the bench's own rule counting a pair whose command failed, the family reports the
+    fault as escaped: its refusal is the product's, and not a rule of the family's own."""
+    bench = acceptance.load_script("telemetry-bench")
+    monkeypatch.setattr(bench, "pair_excess", lambda verb, on, off: (on[0] - off[0], None))
+    code, report = command.run(_parse(["contracts", "--offline", "--verify-suite-accounting",
+                                       "--fault", "failed-command-counted"]))
+    assert code == PROVED, report  # an escaped fault proves, and so fails the negative control
+    assert "escaped detection in suite-accounting" in report["diagnostic"]
+
+
+def test_a_fault_refused_on_one_path_and_admitted_on_another_has_not_been_rejected():
+    """Refusals on the other paths do not make the negative command pass: a path the product
+    admitted is the finding."""
+
+    def partly(spec, fault):
+        return {"rejected": [f"{fault}: one record was refused"], "escaped": "another record was admitted"}
+
+    code, report = _run([_family("partly", _prove, partly, ("counted",))], fault="counted")
+    assert code == PROVED, report
+    assert report["diagnostic"] == "fault 'counted' escaped detection in partly"
+    assert "another record was admitted" in json.dumps(report)
 
 
 # --- the status of each outcome ------------------------------------------------------------
@@ -306,17 +359,51 @@ def test_the_mask_keeps_the_order_s_cases_in_milliseconds():
     assert set(coverage.masked_widths(apart).values()) == {100000.0, 60000.0}
 
 
+def _census_laid_out_by_fixture() -> dict:
+    """What the census must count in the mask fixture: every live reason, each left-out
+    epoch under its reason."""
+    counts = dict.fromkeys(coverage.LIVE_REASONS, 0)
+    for reason in coverage.MASK_LEFT_OUT.values():
+        counts[reason] += 1
+    return counts
+
+
 def test_a_rejection_names_the_epoch_whose_time_is_not_what_the_mask_leaves():
-    windows = _stated_windows()
-    given = {name: value[1] - value[0] for name, value in windows.items()}
-    # Every epoch keeps its whole window, as the product does without the mask.
-    reasons = coverage._mask_rejections(windows, given)
-    assert "mask-a is given 100000 ms where the mask leaves 80000 ms of its 100000 ms" in reasons
-    assert "mask-inner keeps no time under the mask yet stays in the census" in reasons
-    assert not any(reason.startswith("mask-touch") for reason in reasons)
+    # Every epoch but one keeps its whole window, as the product does without the mask: the time
+    # the mask removes is still there, so each epoch that lost a span is refused for what it kept.
+    # The one left out is an epoch with common time that the census lost.
+    widths = {name[0][1]: value[1] - value[0] for name, value in _stated_windows().items()
+              if name[0][1] != "mask-kept"}
+    whole = {task: {"paths": coverage._kept(order=width), "removed": []} for task, width in widths.items()}
+    reasons = coverage._mask_rejections(coverage.MASK_KEPT, coverage.MASK_LEFT_OUT, whole,
+                                        _census_laid_out_by_fixture())
+    assert "mask-a is given {'order': 100000.0} on the record path where the mask leaves {'order': 80000}" in reasons
+    # Four seconds of the call path that the mask takes off a touching window are refused there.
+    assert ("mask-touch-b is given {'order': 20000.0} on the call path where the mask leaves "
+            "{'order': 19996, 'execution': 4}") in reasons
+    assert "mask-inner is chosen though the census must leave it out under live_tasks_without_common_time" in reasons
+    assert "mask-excluded is chosen though the census must leave it out under live_tasks_synthetic" in reasons
+    # Windows that only touch remove nothing, and the epochs the fixture adds beyond the stated
+    # windows are missing rather than agreed.
+    assert not any(reason.startswith("mask-touch-a") for reason in reasons)
+    assert "mask-kept has common time yet leaves the census" in reasons
+    assert "mask-uncovered has common time yet leaves the census" in reasons
+    assert sum(reason.endswith("has common time yet leaves the census") for reason in reasons) == 6
+    assert not any(reason.startswith("the census counts") for reason in reasons)
+    # A census that loses one of the epochs left out is refused with what the fixture lays out.
+    shortened = dict(_census_laid_out_by_fixture(), live_tasks_without_common_time=1)
+    reasons = coverage._mask_rejections(coverage.MASK_KEPT, coverage.MASK_LEFT_OUT, whole, shortened)
+    assert [reason for reason in reasons if reason.startswith("the census counts")] == [
+        f"the census counts {shortened} where the fixture lays out {_census_laid_out_by_fixture()}"]
     # Only the epochs that still have time, each with the masked span, raise no rejection.
-    masked = coverage.masked_widths(windows)
-    assert coverage._mask_rejections(windows, {name: width for name, width in masked.items() if width}) == []
+    masked = {task: {"paths": sides[0], "removed": sides[1]} for task, sides in coverage.MASK_KEPT.items()}
+    assert coverage._mask_rejections(coverage.MASK_KEPT, coverage.MASK_LEFT_OUT, masked,
+                                     _census_laid_out_by_fixture()) == []
+    # The right time with the removed span left unreported is refused as well.
+    unreported = dict(masked, **{"mask-a": {"paths": masked["mask-a"]["paths"], "removed": []}})
+    assert coverage._mask_rejections(coverage.MASK_KEPT, coverage.MASK_LEFT_OUT, unreported,
+                                     _census_laid_out_by_fixture()) == [
+        "mask-a has [] removed where the mask removes [('epoch_overlap', 80000, 100000)]"]
 
 
 def test_a_census_accounts_for_every_epoch_opened_inside_the_frame():
@@ -437,19 +524,162 @@ def test_inside_a_run_the_record_and_spool_resolve_to_a_private_directory(monkey
     assert "AGENTCTL_TELEMETRY_DB" not in os.environ
 
 
-def test_the_guard_fails_the_run_when_a_working_path_changed(monkeypatch):
-    states = iter([{"record": (10, 1)}, {"record": (12, 2)}])
-    monkeypatch.setattr(acceptance, "_production_writers", lambda: next(states))
-    with pytest.raises(acceptance.ContractError, match="production paths changed during the run: \\['record'\\]"):
+def test_inside_a_run_the_meter_records_nothing(monkeypatch):
+    """The resource meter keeps a run out by the same private paths. With the harness's marker
+    gone, a command outside the run would be recorded in the working journal; inside it, none."""
+    from lib.telemetry.meter import activity
+
+    monkeypatch.delenv("PYTEST_CURRENT_TEST")  # the meter keeps tests out by this name alone
+    for name in ("AGENTCTL_METER", "AGENT_TELEMETRY_TEST", "AGENTCTL_TELEMETRY_SYNTHETIC",
+                 *acceptance.ISOLATION_ENV):  # whatever the session around the test carries
+        monkeypatch.delenv(name, raising=False)
+    assert activity.allowed() is True
+    with acceptance.OfflineGuard():
+        assert activity.allowed() is False
+    assert activity.allowed() is True
+
+
+def _profile(tmp_path, monkeypatch):
+    """A profile of the test's own whose telemetry directory stands for the working one, with a
+    record and a spool entry a run could append to. The test's real files stand in for the
+    working ones, so the guard is driven by a change and not by a state handed to it."""
+    home = tmp_path / "profile"
+    working = home / "telemetry"
+    (working / "spool").mkdir(parents=True)
+    (working / "spool" / "unknown.jsonl").write_text("{}\n")
+    (working / "telemetry.sqlite").touch()
+    monkeypatch.setenv("CLAUDE_CONFIG_DIR", str(home))
+    for name in acceptance.ISOLATION_ENV:
+        monkeypatch.delenv(name, raising=False)
+    return working
+
+
+def _bytes(root) -> dict:
+    """The bytes of every file under a root, as a run finds them."""
+    return {str(path.relative_to(root)): path.read_bytes()
+            for path in sorted(root.rglob("*")) if path.is_file()}
+
+
+@pytest.mark.parametrize("act", [
+    lambda root: open(root / "spool" / "unknown.jsonl", "a").write("{}\n"),
+    lambda root: open(root / "telemetry.sqlite-wal", "a").write("x"),
+    lambda root: sqlite3.connect(root / "telemetry.sqlite").close(),
+    lambda root: (root / "spool" / "new.jsonl").write_text("{}\n"),
+    lambda root: os.replace(root / "spool" / "unknown.jsonl", root / "spool" / "moved.jsonl"),
+    lambda root: os.remove(root / "spool" / "unknown.jsonl"),
+    lambda root: (root / "spool" / "entry").mkdir(),
+], ids=["append to a spool entry", "write beside the record", "connect to the record",
+        "create a spool entry", "move a spool entry", "remove a spool entry", "make a directory"])
+def test_an_act_of_the_run_on_the_working_telemetry_is_refused_before_it_writes(tmp_path, monkeypatch, act):
+    root = _profile(tmp_path, monkeypatch)
+    before = _bytes(root)
+    with pytest.raises(acceptance.ContractError, match="each attempt was refused: \\[") as failed:
         with acceptance.OfflineGuard():
+            with pytest.raises(acceptance.ContractError, match="refused"):
+                act(root)
+    assert _bytes(root) == before
+    assert str(root) in str(failed.value)
+
+
+def test_a_refusal_the_run_hides_still_leaves_the_file_as_it_was_and_fails_the_run(tmp_path, monkeypatch):
+    root = _profile(tmp_path, monkeypatch)
+    entry = root / "spool" / "unknown.jsonl"
+
+    def hidden():
+        try:
+            with open(entry, "a") as stream:
+                stream.write("{}\n")
+        except Exception:  # the run's own code hides an error and goes on
             pass
 
+    with pytest.raises(acceptance.ContractError, match="each attempt was refused: \\['open "):
+        with acceptance.OfflineGuard():
+            hidden()
+    assert entry.read_bytes() == b"{}\n"
 
-def test_the_working_paths_are_stated_as_the_profile_resolves_them_not_as_this_run_does(monkeypatch):
+
+def test_a_run_may_read_the_working_directory_and_writes_where_its_own_paths_resolve(tmp_path, monkeypatch):
+    root = _profile(tmp_path, monkeypatch)
     record, spool = _resolvers()
-    monkeypatch.setenv("AGENTCTL_TELEMETRY_DB", "/private/record.sqlite")
-    monkeypatch.setenv("AGENTCTL_TELEMETRY_SPOOL", "/private/spool")
-    stated = acceptance._production_writers()
-    working = acceptance._without_isolation(lambda: [str(record()), str(spool())])
-    assert set(stated) == set(working)
-    assert not any(name.startswith("/private/") for name in stated)
+    with acceptance.OfflineGuard():
+        assert (root / "spool" / "unknown.jsonl").read_text() == "{}\n"  # a read reaches no write
+        spool().mkdir()
+        (spool() / "unknown.jsonl").write_text("{}\n")
+        sqlite3.connect(record()).close()
+        assert acceptance._WATCHED["hits"] == []
+
+
+CHILD_WRITE = (
+    "import os, sys\n"
+    "sys.path.insert(0, sys.argv[1])\n"
+    "from lib import config_root\n"
+    "os.makedirs(config_root.telemetry_spool_dir(), exist_ok=True)\n"
+    "with open(config_root.telemetry_spool_dir() / 'child.jsonl', 'a') as stream:\n"
+    "    stream.write('{}\\n')\n"
+)
+
+
+def test_a_child_of_the_run_writes_where_the_paths_it_inherits_resolve(tmp_path, monkeypatch):
+    """A child inherits the run's private paths: what it appends by the product's own spool
+    path lands in the private directory, and the working files keep their bytes."""
+    import subprocess
+    import sys
+
+    root = _profile(tmp_path, monkeypatch)
+    before = _bytes(root)
+    with acceptance.OfflineGuard() as guard:
+        subprocess.run([sys.executable, "-c", CHILD_WRITE, str(SCRIPTS)], check=True)
+        assert (Path(guard._private.name) / "spool" / "child.jsonl").read_bytes() == b"{}\n"
+    assert _bytes(root) == before
+
+
+def test_a_child_that_would_start_without_the_private_paths_does_not_start(tmp_path, monkeypatch):
+    """A launch that replaces the environment leaves the private paths out unless it carries
+    them: such a child would resolve the working telemetry, so the launch is refused. A launch
+    that inherits this process's environment starts."""
+    import subprocess
+    import sys
+
+    root = _profile(tmp_path, monkeypatch)
+    before = _bytes(root)
+    started = tmp_path / "started"
+
+    def launch(environment):
+        return subprocess.run([sys.executable, "-c", f"open({str(started)!r}, 'w').close()"],
+                              env=environment, check=True)
+
+    with pytest.raises(acceptance.ContractError, match="a child would start without") as failed:
+        with acceptance.OfflineGuard():
+            launch({"PATH": os.environ["PATH"]})
+    assert not started.exists() and _bytes(root) == before
+    with acceptance.OfflineGuard():
+        launch(None)
+    assert started.exists() and _bytes(root) == before
+
+
+def test_a_process_that_began_before_the_run_is_not_charged_to_the_run(tmp_path, monkeypatch):
+    """A process started outside the run is no child of it. Its write to the stand-in's spool
+    entry is neither watched nor charged: no state of the directory could tell it from a
+    write of the run, and the guard compares none."""
+    import subprocess
+    import sys
+    import time
+
+    root = _profile(tmp_path, monkeypatch)
+    entry = root / "spool" / "unknown.jsonl"
+    signal = tmp_path / "write-now"
+    neighbour = subprocess.Popen([sys.executable, "-c", (
+        "import os, sys, time\n"
+        "while not os.path.exists(sys.argv[1]):\n"
+        "    time.sleep(0.01)\n"
+        "open(sys.argv[2], 'a').write('{}\\n')\n"), signal, str(entry)])
+    try:
+        with acceptance.OfflineGuard():
+            signal.touch()
+            deadline = time.monotonic() + 10
+            while entry.read_text() == "{}\n" and time.monotonic() < deadline:
+                time.sleep(0.01)
+            assert entry.read_text() == "{}\n{}\n"  # the neighbour wrote while the run was on
+        assert acceptance._WATCHED is None  # the watch ended with the run
+    finally:
+        neighbour.wait(timeout=10)
