@@ -161,10 +161,10 @@ that mechanism was seen to refuse.
   only when it closes a finished turn. A call the shim refuses itself (setup, project config, denied tool, unknown directory, grep path),
   or whose verdict failed, is sent to the bridge as `tool.refused`, which makes sure the transcript holds that
   call with an empty input: a text before a refused call is then not the text a turn ended with. A refused
-  call carries `refused: true`, so the turn-end guardians do not count a refused question as an ask. The call
-  is also taken out of the record of the turn, so the turn-end rule does not count it either. Case A7
+  call carries `refused: true`, so the turn-end guardians do not count a refused question as an ask. Case A7
   of the adapter probe phase observes this: a stand-in `PreToolUse` row for the question tool and a `Stop`
-  row record the texts the transcript holds when they run.
+  row record the texts the transcript holds when they run. The refused call is also taken out of the record
+  of the turn, so the turn-end rule does not count it either.
 - **The idle hook reads the session before it asks for a verdict.** Under `opencode serve` 2.3.2, a live
   session (ten runs, A7's observation report) shows `ctx.session.context` at idle-hook entry already holding
   the turn's final text 11-31 ms before the subscription delivers that same text's `session.text.ended` — so
