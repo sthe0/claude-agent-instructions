@@ -2,6 +2,7 @@
 option the verify command relies on, and that every declared mutant is applicable."""
 from __future__ import annotations
 
+import ast
 import importlib.util
 import os
 import subprocess
@@ -132,6 +133,15 @@ def test_every_declared_mutant_is_applicable_and_names_existing_tests():
             problems.append(f"{mutant['name']}: anchor not exactly once in {mutant['file']}")
         if mutant["anchor"] == mutant["replacement"]:
             problems.append(f"{mutant['name']}: replacement equals anchor")
+        elif target.is_file() and target.suffix == ".py":
+            # A replacement that breaks the syntax stops the test file before its test runs: the
+            # control then reports no verdict, which is not a killed mutant. Targets in other
+            # languages (shell, SQL) are read by other programs and are not parsed here.
+            text = target.read_text(encoding="utf-8").replace(mutant["anchor"], mutant["replacement"])
+            try:
+                ast.parse(text, filename=mutant["file"])
+            except SyntaxError as exc:
+                problems.append(f"{mutant['name']}: replacement does not parse ({exc.msg})")
         for node in mutant["tests"]:
             path, _, test = node.partition("::")
             source = (ROOT / path)

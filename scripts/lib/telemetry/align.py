@@ -32,6 +32,7 @@ import json
 import re
 import tarfile
 import tomllib
+import uuid
 from datetime import datetime
 from pathlib import Path
 
@@ -64,6 +65,12 @@ class AlignmentError(Exception):
 
 def fixture_path(name: str = "") -> Path:
     return FIXTURES / f"{STEM}{name}"
+
+
+def fixture_cause_id(fixture_sha256: str, index: int) -> str:
+    """The row id of fixture row `index`: a function of the fixture content and the index, not of
+    the path or the record's origin, so a copy of the same fixture adds nothing."""
+    return str(uuid.uuid5(uuid.NAMESPACE_URL, f"{fixture_sha256}:{index}"))
 
 
 def sha256_file(path) -> str:

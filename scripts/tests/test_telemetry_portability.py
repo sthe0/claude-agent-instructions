@@ -10,6 +10,7 @@ import hashlib
 import itertools
 import json
 import os
+import re
 import shutil
 import socket
 import sqlite3
@@ -123,15 +124,16 @@ def export_lines(path: Path) -> "tuple[dict, list]":
     return lines[0], lines[1:]
 
 
-def rewrite_export(path: Path, header_change=None, row_change=None) -> None:
+def rewrite_export(path: Path, header_change=None, row_change=None, out: "Path | None" = None) -> None:
+    """Change an export in place, or write the changed copy to `out` and keep the source."""
     header, lines = export_lines(path)
     if header_change:
         header_change(header)
     if row_change:
         for line in lines:
             row_change(line)
-    path.unlink()
-    with gzip.open(path, "wt", encoding="utf-8") as handle:
+    (out or path).unlink(missing_ok=True)
+    with gzip.open(out or path, "wt", encoding="utf-8") as handle:
         for obj in [header, *lines]:
             handle.write(json.dumps(obj) + "\n")
 
@@ -488,13 +490,23 @@ def test_merge_refuses_an_export_with_another_fixture_revision(world, monkeypatc
 # --- cause note binding (R9) -------------------------------------------------------
 
 def cause_row(origin, cause_id="c", note=None, **extra):
-    return {"cause_id": cause_id, "session": "s", "cause_category": "x",
+    """A cause row as a live critique stores it: members of the real tables at the versions
+    this Core holds, since a transfer reads every field against them."""
+    return {"cause_id": cause_id, "session": "s", "cause_category": "implementation_defect",
             "cause_category_table_version": tables.load("categories").version,
             "machinery_induced": 0, "mechanism": "none",
             "mechanism_table_version": tables.load("registry").version,
-            "functional_place": "none",
+            "functional_place": "verification",
             "functional_place_table_version": tables.load("places").version,
             "cause_note": note, "origin": origin, **extra}
+
+
+def _newest_registry_entry() -> "tuple[str, str, int]":
+    """(mechanism, place, table version it appeared at) of the live registry entry added last."""
+    registry = tables.load("registry")
+    name = max((n for n, m in registry.members.items() if m.live_at(registry.version) and m.attrs.get("place")),
+               key=lambda n: registry.members[n].since)
+    return name, registry.members[name].attrs["place"], registry.members[name].since
 
 
 def _note_row(line: dict) -> dict:
@@ -598,6 +610,116 @@ def test_first_delivery_with_text_binds_the_row_as_delivered(records):
     assert b.merge(a.export("text", with_text=True))["added"] == {"causes": 1}
     assert b.rows("SELECT cause_note, note_binding_salt, note_binding FROM causes"
                   ) == [("the prose", salt, binding)]
+
+
+def test_first_delivery_refuses_text_that_no_opening_proves(records):
+    """A first full transfer is held to the same proof (R9): text alone, text under a
+    foreign opening, or text under an opening that proves nothing writes no row."""
+    a, b = records("a"), records("b")
+    a.put("causes", cause_row(a.origin, note="the prose"), cause_row(a.origin, "other", note="c prose"))
+    text = a.export("text", with_text=True)
+    other_salt, other_binding = a.rows("SELECT note_binding_salt, note_binding FROM causes WHERE cause_id = 'other'")[0]
+    for number, opening in enumerate(({"note_binding_salt": None}, {"note_binding": None},
+                                      {"note_binding_salt": "00" * 32}, {"note_binding_salt": other_salt},
+                                      {"note_binding_salt": other_salt, "note_binding": other_binding})):
+        changed = text.with_name(f"changed-{number}.jsonl.gz")
+        rewrite_export(text, out=changed, row_change=_on_causes(
+            lambda row: row.update(opening) if row["cause_id"] == "c" else None))
+        with pytest.raises(portability.Refused, match="offers text that no opening proves"):
+            b.merge(changed)
+        assert b.rows("SELECT COUNT(*) FROM causes") == [(0,)]
+
+
+@pytest.mark.parametrize("change, reason", [
+    ({"cause_category": "x"}, "cause_category: 'x' is not a member of categories at version"),
+    ({"functional_place": "x"}, "functional_place: 'x' is not a member of places at version"),
+    ({"machinery_induced": 1, "mechanism": "unknown"}, "'unknown' belongs to the historical fixture alone"),
+    ({"machinery_induced": 1, "mechanism": "none"}, "a registry id is required when machinery_induced is true"),
+    ({"machinery_induced": 1, "mechanism": "cli:no-such-entry"}, "a registry id is required when machinery_induced is true"),
+    ({"cause_category": "other", "cause_note": None}, "cause_note: required when cause_category is 'other'"),
+])
+def test_merge_refuses_a_cause_whose_structured_fields_break_a_rule(records, change, reason):
+    """R9 on a transfer: every structured R3 field is validated before any write."""
+    a, b = records("a"), records("b")
+    a.put("causes", cause_row(a.origin))
+    export = a.export("plain")
+    rewrite_export(export, row_change=_on_causes(lambda row: row.update(change)))
+    with pytest.raises(portability.Refused, match=reason):
+        b.merge(export)
+    assert b.rows("SELECT COUNT(*) FROM causes") == [(0,)]
+
+
+def test_transfer_reads_a_mechanism_and_its_place_by_the_registry(records, tmp_path):
+    """A transferred mechanism follows its flag and the place of its registry entry."""
+    a, b = records("a"), records("b")
+    mechanism, place, _ = _newest_registry_entry()
+    registry = tables.load("registry")
+    other_place = next(m.attrs["place"] for n, m in sorted(registry.members.items())
+                       if m.live_at(registry.version) and m.attrs.get("place") not in (None, place))
+    a.put("causes", cause_row(a.origin, "valid", machinery_induced=1, mechanism=mechanism, functional_place=place))
+    base = a.export("base")
+    for number, (change, expected) in enumerate((
+            ({"machinery_induced": 0, "mechanism": mechanism},
+             f"mechanism: must be 'none' when machinery_induced is false, got {mechanism!r}"),
+            ({"machinery_induced": 1, "mechanism": mechanism, "functional_place": other_place},
+             f"functional_place: must be {place!r}, the place of registry entry"))):
+        changed = tmp_path / f"changed-{number}.jsonl.gz"
+        rewrite_export(base, out=changed, row_change=_on_causes(lambda row: row.update(change)))
+        with pytest.raises(portability.Refused, match=re.escape(expected)):
+            b.merge(changed)
+        assert b.rows("SELECT COUNT(*) FROM causes") == [(0,)]
+    assert b.merge(a.export("valid"))["added"] == {"causes": 1}
+    assert b.rows("SELECT cause_id FROM causes") == [("valid",)]
+
+
+def test_transfer_reads_each_field_at_the_version_the_row_states(records, tmp_path):
+    """A value the stated table version does not hold, or a field without its version,
+    is refused; the same value is valid under the version that holds it."""
+    a, b = records("a"), records("b")
+    mechanism, place, since = _newest_registry_entry()
+    assert since > 1
+    a.put("causes", cause_row(a.origin, machinery_induced=1, mechanism=mechanism, functional_place=place))
+    base = a.export("base")
+    for number, (change, reason) in enumerate((
+            ({"mechanism_table_version": since - 1}, "is not a member of registry"),
+            ({"cause_category_table_version": None}, "is no version of categories"))):
+        changed = tmp_path / f"stated-{number}.jsonl.gz"
+        rewrite_export(base, out=changed, row_change=_on_causes(lambda row: row.update(change)))
+        with pytest.raises(portability.Refused, match=reason):
+            b.merge(changed)
+        assert b.rows("SELECT COUNT(*) FROM causes") == [(0,)]
+    assert b.merge(a.export("valid"))["added"] == {"causes": 1}
+    assert b.rows("SELECT mechanism, mechanism_table_version FROM causes"
+                  ) == [(mechanism, tables.load("registry").version)]
+
+
+def test_transfer_grants_the_fixture_privilege_to_a_fixture_row_and_to_no_claim(world, monkeypatch, tmp_path,
+                                                                              records):
+    """The fixture's `unknown` mechanism survives a transfer on the fixture's own rows only.
+    A row that claims the fixture without being one of its rows, or carries other fields than
+    its fixture row, is refused and writes nothing."""
+    first = tmp_path / "one" / "telemetry.sqlite"
+    _import_fixture_into(world, monkeypatch, first)
+    export = tmp_path / "fixture.jsonl.gz"
+    portability.export(first, export, taken_at=T1)
+    b = records("b")
+    assert b.merge(export)["added"]["causes"] == 235
+    assert b.rows("SELECT COUNT(*) FROM causes WHERE mechanism = 'unknown'") == [(115,)]
+    fixture_rows = [line["row"] for line in export_lines(export)[1] if line.get("table") == "causes"]
+    induced = next(row for row in fixture_rows if row["machinery_induced"] == 1)
+    plain = next(row for row in fixture_rows if row["machinery_induced"] == 0)
+    mechanism, _, _ = _newest_registry_entry()
+    for number, (row, change, reason) in enumerate((
+            (induced, {"cause_id": "a-claim"}, "is no row of the fixture this Core holds"),
+            (plain, {"cause_id": "a-claim"}, "is no row of the fixture this Core holds"),
+            (induced, {"machinery_induced": 1, "mechanism": mechanism}, "fields the fixture does not hold"),
+            (plain, {"machinery_induced": 1, "mechanism": "unknown"}, "fields the fixture does not hold"))):
+        changed = tmp_path / f"changed-{number}.jsonl.gz"
+        rewrite_export(export, out=changed, row_change=_on_causes(
+            lambda cause: cause.update(change) if cause["cause_id"] == row["cause_id"] else None))
+        with pytest.raises(portability.Refused, match=reason):
+            b.merge(changed)
+        assert b.rows("SELECT COUNT(*) FROM causes") == [(235,)]
 
 
 def test_a_redacted_relay_still_fills_from_a_later_enriched_export(records):

@@ -11,6 +11,8 @@ checked here, against the tables, with no member list in code:
 - A cause that is not machinery-induced names the place whose filling should have caught it,
   or `none` when no place is implicated.
 - `other` needs a free-text note.
+- A note equal to the omission marker is refused on any row: the marker says that a note was
+  withheld, and a note that equals it could not be told from a withholding.
 - `unknown` is the mechanism of a machinery-induced cause the recorded text does not identify;
   it is accepted only on an imported row, and its place must be a member other than `none`
   (which one is the importer's mapping rule).
@@ -130,7 +132,12 @@ def validate_cause(fields: dict, imported: bool = False, root=None) -> "list[str
         reason = _live_member("places", place, root)
         if reason:
             violated.append(f"functional_place: {reason}")
-    if category == OTHER_CATEGORY and not str(fields.get(NOTE_FIELD) or "").strip():
+    note = str(fields.get(NOTE_FIELD) or "").strip()
+    if note == OMITTED_NOTE:
+        # R3: the marker says that a note was withheld; a note that equals it could not be
+        # told from a withholding, on any row, an imported one included.
+        violated.append(f"cause_note: the omission marker {OMITTED_NOTE!r} is not a note")
+    if category == OTHER_CATEGORY and not note:
         violated.append(f"cause_note: required when cause_category is {OTHER_CATEGORY!r}")
     return violated
 

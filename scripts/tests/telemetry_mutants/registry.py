@@ -21,6 +21,7 @@ _R = "scripts/tests/test_telemetry_registry.py::"
 _NONE_IFF = _C + "test_mechanism_none_iff_not_machinery_induced"
 _PLACE_DERIVED = _C + "test_functional_place_derived_from_registry_and_mismatch_refused"
 _OTHER_NOTE = _C + "test_other_category_requires_note"
+_MARKER_NOTE = _C + "test_a_note_equal_to_the_omission_marker_is_refused_on_every_row"
 _UNKNOWN_IMPORTED = _C + "test_validate_cause_accepts_unknown_only_when_imported"
 _UNKNOWN_LIVE = _C + "test_unknown_mechanism_refused_on_live_critique"
 _VERSION_STORED = _C + "test_cause_row_stores_table_version"
@@ -44,9 +45,13 @@ MUTANTS = [
      "replacement": "    expected = place",
      "tests": [_PLACE_DERIVED]},
     {"name": "other_without_note", "file": _CAUSE,
-     "anchor": '    if category == OTHER_CATEGORY and not str(fields.get(NOTE_FIELD) or "").strip():',
+     "anchor": "    if category == OTHER_CATEGORY and not note:",
      "replacement": "    if False:",
      "tests": [_OTHER_NOTE]},
+    {"name": "marker_accepted_as_a_note", "file": _CAUSE,
+     "anchor": "    if note == OMITTED_NOTE:",
+     "replacement": "    if False:",
+     "tests": [_MARKER_NOTE]},
     {"name": "unknown_on_live_critique", "file": _CAUSE,
      "anchor": "        if not imported:",
      "replacement": "        if False:",

@@ -12,7 +12,13 @@ and the free-text note of a cause row are exported only with `with_text`; a defa
 carries the omission marker (OMITTED_NOTE) in a withheld note's place together with the
 note's value binding, never the prose and never the opening (the binding salt), and a merge
 fills a stored marker back only where an enriched export carries the text together with the
-opening of that same stored binding, never replacing a stored real note.
+opening of that same stored binding, never replacing a stored real note. Text of a note
+that is not yet stored is taken only together with the opening that proves it: text alone
+is not a delivery of a withheld note. A cause row is checked as a whole before any write,
+against the enumeration tables at the versions the row itself states: a value that is no
+member at its version, a field without its version, a mechanism that contradicts the
+`machinery_induced` flag, or the fixture's `unknown` mechanism on a row that is not a row of
+the fixture this Core holds, each refuses the export.
 A merge reads the export twice, one line at a time: the
 first pass validates the header and every line (table, columns, table versions, per-table
 counts against the header) and writes nothing; the second applies each row by its table's
@@ -257,14 +263,14 @@ def _validate_note_line(conn, path, line: dict) -> None:
     stored = conn.execute("SELECT cause_note, note_binding, origin FROM causes WHERE cause_id = ?",
                          (row["cause_id"],)).fetchone()
     if stored is None:
-        # A first delivery: the opening travels with the row; an internally inconsistent row
-        # (its own binding contradicts its opening) is malformed.
+        # A first full transfer verifies the binding too (R9): the text is stored only with the
+        # opening of its own binding, and that opening must prove it. Text alone, or text under
+        # an opening that proves nothing, is unsolicited prose.
         salt, binding = row.get("note_binding_salt"), row.get("note_binding")
-        if salt is not None and binding is not None:
-            reason = cause.verify_note_binding(note, salt, binding)
-            if reason is not None:
-                raise Refused(f"{path}: the opening of cause {row['cause_id']!r} does not prove "
-                              f"its own note: {reason}")
+        reason = cause.verify_note_binding(note, salt, binding)
+        if reason is not None:
+            raise Refused(f"{path}: the first delivery of cause {row['cause_id']!r} offers text "
+                          f"that no opening proves: {reason}")
         return
     stored_note, stored_binding, stored_origin = stored
     if line.get("origin") != stored_origin:
@@ -290,6 +296,102 @@ def _validate_note_line(conn, path, line: dict) -> None:
     if stored_note != OMITTED_NOTE and stored_note != note:
         raise Refused(f"{path}: a stored real note is never replaced; cause {row['cause_id']!r} "
                       f"offers a different text")
+
+
+def _member_at(name: str, value, version) -> bool:
+    """True when `value` is a member of `name` at `version`, one retired since included."""
+    history = tables.snapshot().get(name, {}).get(str(version), {})
+    return isinstance(value, str) and value in history.get("members", ())
+
+
+def _fixture_provenance() -> str:
+    from lib.telemetry import align
+
+    return align.SOURCE
+
+
+_FIXTURE: dict = {}
+
+
+def _fixture_row(row: dict) -> "dict | None":
+    """The row of the historical fixture that a causes row naming the fixture names, None when
+    it is no row of the fixture this Core holds (another content, no such index, another id)."""
+    from lib.telemetry import align
+
+    path = align.fixture_path(".jsonl")
+    try:
+        stat = path.stat()
+    except OSError:
+        return None
+    key = (str(path), stat.st_mtime_ns, stat.st_size)
+    if _FIXTURE.get("key") != key:
+        _FIXTURE.update(key=key, loaded=(align.sha256_file(path), align.read_jsonl(path)))
+    digest, rows = _FIXTURE["loaded"]
+    index = row.get("fixture_row")
+    if (row.get("fixture_sha256") != digest or not isinstance(index, int) or isinstance(index, bool)
+            or not 0 <= index < len(rows)):
+        return None
+    if row.get("cause_id") != align.fixture_cause_id(digest, index):
+        return None
+    return rows[index]
+
+
+def _transferred_cause_reason(row: dict) -> "str | None":
+    """Why a transferred cause row is refused; None when it is valid (R9: the declared format
+    and every structured R3 field are validated before any write). Each enumerated field is
+    read at the table version the row itself states, so a row written under an earlier table
+    stays valid, and a value absent at that version, or a field without its version, is
+    refused. The rules between the fields are those of creation (cause.validate_cause). The
+    one privilege of the historical fixture, an induced cause whose mechanism is `unknown`,
+    is granted by content — a row that is a fixture row of the fixture this Core holds, field
+    for field — never by a row's claim to the fixture's provenance. A category is refused
+    unless its note or the omission marker travels with it in the same export."""
+    fields = {name: row.get(name) for name in cause.CAUSE_FIELDS}
+    versions = {}
+    for field, (name, column) in cause.VERSION_FIELDS.items():
+        version = row.get(column)
+        if not tables.known_version(name, version):
+            return f"{column}: {version!r} is no version of {name}; the state of {field} is unknown"
+        versions[field] = version
+    machinery, mechanism, place = (fields[name] for name in ("machinery_induced", "mechanism",
+                                                             "functional_place"))
+    if machinery not in (0, 1):
+        return f"machinery_induced: must be 0 or 1, got {machinery!r}"
+    fixture = None
+    if row.get("imported") == 1 and row.get("provenance") == _fixture_provenance():
+        fixture = _fixture_row(row)
+        if fixture is None:
+            return ("provenance: the row claims the historical fixture and is no row of the "
+                    "fixture this Core holds")
+        held = {"cause_category": fixture["category"], "machinery_induced": fixture["machinery_induced"],
+                "mechanism": fixture["mechanism"], "functional_place": fixture["functional_place"]}
+        if any(fields[name] != held[name] for name in cause.CAUSE_FIELDS):
+            return "a row that claims the historical fixture with fields the fixture does not hold"
+    for field in ("cause_category", "functional_place"):
+        name, version = cause.VERSION_FIELDS[field][0], versions[field]
+        if not _member_at(name, fields[field], version):
+            return f"{field}: {fields[field]!r} is not a member of {name} at version {version}"
+    if fields["cause_category"] == cause.OTHER_CATEGORY and row.get("cause_note") is None:
+        return (f"cause_note: required when cause_category is {cause.OTHER_CATEGORY!r}; the row "
+                "carries neither a note nor the omission marker")
+    if machinery == 0:
+        return (None if mechanism == cause.NO_MECHANISM else
+                f"mechanism: must be {cause.NO_MECHANISM!r} when machinery_induced is false, got {mechanism!r}")
+    if mechanism == cause.UNKNOWN_MECHANISM:
+        if fixture is None:
+            return (f"mechanism: {cause.UNKNOWN_MECHANISM!r} belongs to the historical fixture alone; "
+                    "a cause outside it names a registry id")
+        return None
+    if mechanism == cause.NO_MECHANISM:
+        return f"mechanism: a registry id is required when machinery_induced is true, got {mechanism!r}"
+    if not _member_at("registry", mechanism, versions["mechanism"]):
+        return (f"mechanism: {mechanism!r} is not a member of registry at version "
+                f"{versions['mechanism']}; a registry id is required when machinery_induced is true")
+    # A registry entry's place is fixed when the entry is added: the tables grow and retire
+    # members and never edit one, so the entry's place now is its place at the row's version.
+    expected = cause.registry_place(mechanism)
+    return (None if place == expected else
+            f"functional_place: must be {expected!r}, the place of registry entry {mechanism!r}, got {place!r}")
 
 
 def _validate(conn, path) -> dict:
@@ -330,6 +432,10 @@ def _validate(conn, path) -> dict:
         for column, name in VERSION_COLUMNS.items():
             if row.get(column) is not None:
                 versions.require(name, row[column])
+        if table == "causes":
+            reason = _transferred_cause_reason(row)
+            if reason is not None:
+                raise Refused(f"{path}: cause {row.get('cause_id')!r}: {reason}")
         if table in TEXT_COLUMNS:
             _validate_note_line(conn, path, line)
         counts[table] = counts.get(table, 0) + 1

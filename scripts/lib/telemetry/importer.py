@@ -33,12 +33,12 @@ import os
 import re
 import resource
 import time
-import uuid
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
 from lib import config_root, judge_ledger
 from lib.telemetry import emit, live, phases, snapshot, store, sync, tables
+from lib.telemetry.align import fixture_cause_id
 
 BATCH_LINES = 1000
 BACKOFF_FIRST_S = 1.0
@@ -841,12 +841,6 @@ _FIXTURE_INSERT = (
     "cause_note, origin, imported, provenance, fixture_sha256, fixture_row, mechanism_basis, place_basis, "
     "alignment_session, alignment_difficulty_index, interval_minutes, interval_unknown) "
     "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 1, ?, ?, ?, ?, ?, ?, ?, ?, ?)")
-
-
-def fixture_cause_id(fixture_sha256: str, index: int) -> str:
-    """The row id of fixture row `index`: a function of the fixture content and the index, not of
-    the path or the record's origin, so a copy of the same fixture adds nothing."""
-    return str(uuid.uuid5(uuid.NAMESPACE_URL, f"{fixture_sha256}:{index}"))
 
 
 def _fixture_causes() -> "tuple[str, list] | None":

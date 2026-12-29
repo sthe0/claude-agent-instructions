@@ -117,6 +117,17 @@ def test_other_category_requires_note():
     assert violated == [] and stored["cause_note"] == "a stray cause"
 
 
+def test_a_note_equal_to_the_omission_marker_is_refused_on_every_row():
+    """The marker says that a note was withheld (R9); a note equal to it could not be told
+    from a withholding, on a live critique or on an imported row, under `other` or not."""
+    for fields in (VALID_FIELDS, {**VALID_FIELDS, "cause_category": cause.OTHER_CATEGORY}):
+        for imported in (False, True):
+            violated = cause.validate_cause({**fields, "cause_note": cause.OMITTED_NOTE}, imported=imported)
+            assert any("is not a note" in v for v in violated), (fields["cause_category"], imported)
+    assert cause.complete_cause({**VALID_FIELDS, "cause_note": cause.OMITTED_NOTE})[0] is None
+    assert "the omission marker" not in " ".join(cause.validate_cause(VALID_FIELDS))
+
+
 def test_validate_cause_accepts_unknown_only_when_imported():
     row = _machinery(cause.UNKNOWN_MECHANISM, functional_place="execution")
     live_violations = cause.validate_cause(row)

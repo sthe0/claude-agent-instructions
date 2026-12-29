@@ -81,7 +81,7 @@ MUTANTS = [
      "anchor": '(UNKNOWN, base["place"]) if machinery else (NONE, defaults["non_machinery_place"])',
      "replacement": '(UNKNOWN, base["place"]) if machinery else (NONE, base["place"])',
      "tests": [_NON_MACHINERY]},
-    {"name": "fixture_id_from_path", "file": _IMPORTER,
+    {"name": "fixture_id_from_path", "file": _ALIGN,
      "anchor": 'return str(uuid.uuid5(uuid.NAMESPACE_URL, f"{fixture_sha256}:{index}"))',
      "replacement": 'return str(uuid.uuid5(uuid.NAMESPACE_URL, f"{__file__}:{index}"))',
      "tests": [_IDS]},
