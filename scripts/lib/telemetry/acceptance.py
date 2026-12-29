@@ -32,6 +32,23 @@ EXIT_HARNESS_DEFECT = 2
 SCRIPTS = Path(__file__).resolve().parents[2]
 
 
+_SCRIPTS: dict = {}
+
+
+def load_script(name: str):
+    """One of the product's command files (`telemetry-compare`), loaded once from `scripts/` so a
+    family calls the command's real path instead of a copy of its rules."""
+    if name not in _SCRIPTS:
+        import importlib.util
+
+        path = SCRIPTS / f"{name}.py"
+        spec = importlib.util.spec_from_file_location(name.replace("-", "_"), path)
+        module = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(module)
+        _SCRIPTS[name] = module
+    return _SCRIPTS[name]
+
+
 @dataclass
 class Verdict:
     """What one contract family observed: `kind` is proved / rejected / missing."""
@@ -219,6 +236,12 @@ def run_contracts(spec: Spec, families: list) -> "tuple[int, dict]":
         with tempfile.TemporaryDirectory(prefix="telemetry-acceptance-") as root:
             spec.root = Path(root)
             for family in enabled:
+                if spec.fault is None and paired and not family.faults:
+                    # a result required in both modes owes its paired negative: skipping the
+                    # assertion for want of a fault is a defect of this harness, not a proof
+                    verdicts.append(Verdict(family.name, "missing",
+                                            f"family {family.name} declares no fault for its paired negative"))
+                    continue
                 if spec.fault is not None and spec.fault in family.faults:
                     verdicts.append(_negative_verdict(family, spec, spec.fault))
                 else:
@@ -265,17 +288,25 @@ def run_contracts(spec: Spec, families: list) -> "tuple[int, dict]":
 
 def run_fault_matrix(spec: Spec, families: list) -> "tuple[int, dict]":
     """`--fault-matrix`: every registered fault must be detected (exit 1) when run alone.
-    The matrix exits 0 only when every fault was caught by its own family."""
-    rows, escaped = {}, []
+    The matrix exits 0 only when every fault was caught by its own family. A matrix with no
+    fault in it proves nothing: an enabled family that declares no fault is a harness defect."""
+    rows, escaped, unarmed = {}, [], []
     for family in families:
         if not spec.enabled(family):
             continue
+        if not family.faults:
+            unarmed.append(family.name)
         for fault in family.faults:
             single = replace(spec, fault=fault, fault_matrix=False, root=None)
             code, report = run_contracts(single, families)
             rows[fault] = {"exit": code, "family": family.name, "diagnostic": report.get("diagnostic")}
             if code != REJECTED:
                 escaped.append(fault)
+    if not rows or unarmed:
+        return EXIT_HARNESS_DEFECT, {"acceptance": ACCEPTANCE_VERSION, "ok": False, "faults": rows,
+                                     "faultless_families": unarmed, "escaped": [],
+                                     "diagnostic": "the fault matrix ran no fault" if not rows else
+                                     f"enabled families that declare no fault: {unarmed}"}
     return (PROVED if not escaped else REJECTED), {"acceptance": ACCEPTANCE_VERSION, "ok": not escaped,
                                                    "faults": rows, "escaped": escaped,
                                                    "diagnostic": None if not escaped else

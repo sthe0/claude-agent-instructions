@@ -8,6 +8,7 @@ from __future__ import annotations
 import importlib.util
 import json
 import os
+import sqlite3
 from pathlib import Path
 
 import pytest
@@ -141,6 +142,106 @@ def test_the_fault_matrix_passes_only_when_every_fault_is_refused_alone():
     code, report = acceptance.run_fault_matrix(_spec([caught, escaped]), [caught, escaped])
     assert code == REJECTED and report["escaped"] == ["third"]
     assert report["faults"]["third"]["exit"] == PROVED
+
+
+def test_a_matrix_or_a_family_with_no_fault_to_run_proves_nothing():
+    code, report = acceptance.run_fault_matrix(_spec([]), [])
+    assert (code, report["diagnostic"]) == (MISSING, "the fault matrix ran no fault")
+    faultless = _family("faultless", _prove)
+    code, report = acceptance.run_fault_matrix(_spec([faultless]), [faultless])
+    assert code == MISSING and report["faultless_families"] == ["faultless"]
+
+    # Without a fault the paired negative would be skipped, so its result is owed and missing.
+    assert _run([faultless])[0] == PROVED
+    for option in ("all_modes", "require_positive_and_negative"):
+        code, report = _run([faultless], **{option: True})
+        assert code == MISSING and report["diagnostic"].startswith("missing evidence: faultless: ")
+
+
+# --- the expected results the coverage families judge the product against ------------------
+# Computed here by hand from the order's text, never read from the code under judgement.
+
+from lib.telemetry import acceptance_coverage as coverage  # noqa: E402
+
+
+def test_the_common_mask_drops_only_the_span_another_epoch_of_the_same_session_covers():
+    # [0, 100000) and [80000, 140000) ms in one session: both sides lose [80000, 100000) once.
+    assert coverage.mask_width((0, 100000), [(80000, 140000)]) == 80000
+    assert coverage.mask_width((80000, 140000), [(0, 100000)]) == 40000
+    # Windows that only touch remove nothing.
+    assert coverage.mask_width((200000, 300000), [(300000, 320000)]) == 100000
+    # A window inside another loses all of its time; the outer one keeps the rest.
+    assert coverage.mask_width((400000, 500000), [(420000, 440000)]) == 80000
+    assert coverage.mask_width((420000, 440000), [(400000, 500000)]) == 0
+    # Three overlapping windows, counted once each.
+    assert coverage.mask_width((600000, 700000), [(680000, 740000), (690000, 710000)]) == 80000
+    assert coverage.mask_width((680000, 740000), [(600000, 700000), (690000, 710000)]) == 30000
+    assert coverage.mask_width((690000, 710000), [(600000, 700000), (680000, 740000)]) == 0
+    assert coverage.mask_width((0, 100000), []) == 100000
+
+
+def _stated_windows():
+    """The mask fixture's windows in milliseconds as the order states them, per (epoch, session)."""
+    stated = {}
+    for task, lo, hi, session in (("mask-a", 0, 100, "s-overlap"), ("mask-b", 80, 140, "s-overlap"),
+                                  ("mask-touch-a", 200, 300, "s-touch"), ("mask-touch-b", 300, 320, "s-touch"),
+                                  ("mask-outer", 400, 500, "s-contained"), ("mask-inner", 420, 440, "s-contained"),
+                                  ("mask-triple-a", 600, 700, "s-triple"), ("mask-triple-b", 680, 740, "s-triple"),
+                                  ("mask-triple-c", 690, 710, "s-triple"),
+                                  ("mask-kept", 800, 900, "s-excluded"), ("mask-excluded", 880, 940, "s-excluded")):
+        stated[(("fixture", task, "epoch"), session)] = (float(1000 * lo), float(1000 * hi))
+    return stated
+
+
+def test_the_mask_keeps_the_order_s_cases_in_milliseconds():
+    masked = {name[0][1]: width for name, width in coverage.masked_widths(_stated_windows()).items()}
+    assert masked == coverage.MASKED_MS
+    # The same two windows in two sessions do not mask each other.
+    apart = {(("fixture", "one", "epoch"), "s-1"): (0.0, 100000.0),
+             (("fixture", "two", "epoch"), "s-2"): (80000.0, 140000.0)}
+    assert set(coverage.masked_widths(apart).values()) == {100000.0, 60000.0}
+
+
+def test_a_rejection_names_the_epoch_whose_time_is_not_what_the_mask_leaves():
+    windows = _stated_windows()
+    given = {name: value[1] - value[0] for name, value in windows.items()}
+    # Every epoch keeps its whole window, as the product does without the mask.
+    reasons = coverage._mask_rejections(windows, given)
+    assert "mask-a is given 100000 ms where the mask leaves 80000 ms of its 100000 ms" in reasons
+    assert "mask-inner keeps no time under the mask yet stays in the census" in reasons
+    assert not any(reason.startswith("mask-touch") for reason in reasons)
+    # Only the epochs that still have time, each with the masked span, raise no rejection.
+    masked = coverage.masked_widths(windows)
+    assert coverage._mask_rejections(windows, {name: width for name, width in masked.items() if width}) == []
+
+
+def test_a_census_accounts_for_every_epoch_opened_inside_the_frame():
+    conn = sqlite3.connect(":memory:")
+    conn.execute("CREATE TABLE events (kind TEXT)")
+    conn.executemany("INSERT INTO events VALUES ('task')", [()] * 14)
+    chosen = [(("fixture", f"chosen-{index}", "epoch"), {}) for index in range(5)]
+    assert coverage._census_gaps(conn, chosen, {"a": 6, "b": 1}, outside=2) == []
+    # One excluded epoch is no longer counted: 5 chosen and 6 excluded stand for 12 opened.
+    assert coverage._census_gaps(conn, chosen, {"a": 6}, outside=2) == [
+        "12 epochs are opened inside the frame and the census accounts for 11 of them: 5 chosen and 6 excluded"]
+    assert coverage._census_gaps(conn, chosen[:4], {"a": 7}, outside=2) == [
+        "12 epochs are opened inside the frame and the census accounts for 11 of them: 4 chosen and 7 excluded"]
+
+
+def test_a_class_is_covered_only_by_an_epoch_that_ended_by_the_cutoff():
+    arrived, late = {("h1", "small"): 1, ("h1", "medium"): 1}, {("h1", "large")}
+    shown = {("h1", "small"): 1, ("h1", "medium"): 1, ("h1", "large"): 1}
+    assert coverage._coverage_rejections(shown, arrived, late) == [
+        "large under h1 stands covered only by an epoch that ended after the cutoff"]
+    assert coverage._coverage_rejections(arrived, arrived, late) == []
+    assert coverage._coverage_rejections({**arrived, ("h1", "large"): 2}, arrived, late) == [
+        "large under h1 stands covered only by an epoch that ended after the cutoff"]
+    counted_twice = {**shown, ("h1", "small"): 2}
+    assert coverage._coverage_rejections(counted_twice, arrived, late) == [
+        "large under h1 stands covered only by an epoch that ended after the cutoff",
+        "small under h1 counts 2 epochs where 1 ended by the cutoff"]
+    assert coverage._coverage_rejections({("h1", "medium"): 1}, arrived, late) == [
+        "small under h1 counts 0 epochs where 1 ended by the cutoff"]
 
 
 # --- the command line ----------------------------------------------------------------------
