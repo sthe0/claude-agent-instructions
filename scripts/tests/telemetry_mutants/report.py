@@ -135,17 +135,20 @@ MUTANTS = [
      "tests": [_C + "test_compare_refuses_a_snapshot_with_another_sha256"]},
 
     {"name": "historical_transcript_side_reads_frozen_aggregate", "file": _COMPARE,
-     "anchor": "calls = snapshot_calls(snapshot, {s for _, windows in chosen for s in windows})",
-     "replacement": "calls = {s: file_calls(p) for s, p in local_transcripts().items()}",
+     "anchor": ("    calls = snapshot_calls(snapshot, stems & {s for by in windows_of.values() for s in by})\n"
+                "    paths = Paths(conn, lambda s: calls.get(s, ([], 0)))"),
+     "replacement": ("    calls = {s: file_calls(p) for s, p in local_transcripts().items()}\n"
+                     "    paths = Paths(conn, lambda s: calls.get(s, ([], 0)))"),
      "tests": [_C + "test_historical_transcript_side_computed_over_the_record_side_task_set"]},
 
     {"name": "historical_snapshot_holds_parsed_lines", "file": _COMPARE,
      "anchor": ("            collector = collectors.setdefault(stem, _CallCollector())\n"
                 "            for obj in _parsed(tar.extractfile(member)):\n"
                 "                collector.feed(obj)\n"
-                "    return {stem: collector.calls for stem, collector in collectors.items()}"),
+                "    return {stem: collector.finish() for stem, collector in collectors.items()}"),
      "replacement": ("            collectors.setdefault(stem, []).extend(_parsed(tar.extractfile(member)))\n"
-                     "    return {stem: transcript_calls(lines) for stem, lines in collectors.items()}"),
+                     "    return {stem: (transcript_calls(lines), sum(o is _UNREADABLE for o in lines)) "
+                     "for stem, lines in collectors.items()}"),
      "tests": [_C + "test_historical_snapshot_reading_peak_memory_is_bounded_by_calls_not_lines"]},
 
     {"name": "historical_snapshot_holds_one_member_parsed", "file": _COMPARE,
@@ -158,15 +161,80 @@ MUTANTS = [
      "replacement": "if False:",
      "tests": [_C + "test_historical_task_missing_from_the_snapshot_left_out_of_both_sides"]},
 
-    {"name": "historical_passes_on_empty_join", "file": _COMPARE,
-     "anchor": 'payload["ok"] = False\n        payload["error"] = f"{len(chosen)} task(s) join',
-     "replacement": 'payload["error"] = f"{len(chosen)} task(s) join',
+    {"name": "too_few_tasks_pass", "file": _COMPARE,
+     "anchor": 'return EXIT_PREMISE, {**payload, "ok": False, "error": f"{count} {what}, fewer than {min_tasks}"}',
+     "replacement": 'return EXIT_OK, {**payload, "ok": True, "error": f"{count} {what}, fewer than {min_tasks}"}',
+     "tests": [_C + "test_historical_side_fails_when_no_task_joins_the_snapshot",
+               _C + "test_an_epoch_left_without_common_time_is_counted_before_the_tasks_are"]},
+    {"name": "too_few_task_sample_without_error", "file": _COMPARE,
+     "anchor": '"ok": False, "error": f"{count} {what}, fewer than {min_tasks}"',
+     "replacement": '"error": f"{count} {what}, fewer than {min_tasks}"',
      "tests": [_C + "test_historical_side_fails_when_no_task_joins_the_snapshot"]},
 
     {"name": "historical_transcript_side_counts_whole_session", "file": _COMPARE,
-     "anchor": "return phase_ms(phases.bash_points(rows), landing, window)",
-     "replacement": "return phase_ms(phases.bash_points(rows), landing, (0, 2**62))",
+     "anchor": "_add(total, masked_phase_ms(spans, *view[name]))",
+     "replacement": '_add(total, masked_phase_ms([(window[0], 2**62)] if name != "record" else spans, *view[name]))',
      "tests": [_C + "test_historical_transcript_side_splits_a_session_at_task_boundaries"]},
+
+    # the common time mask
+    {"name": "mask_keeps_epoch_overlap", "file": _COMPARE,
+     "anchor": "kept = _outside([(lo, hi)], others)",
+     "replacement": "kept = [(lo, hi)] if lo < hi else []",
+     "tests": [_C + "test_time_another_epoch_of_the_session_covers_is_dropped_once_on_every_path",
+               _C + "test_historical_side_drops_the_same_time_from_the_same_windows"]},
+    {"name": "mask_keeps_time_one_path_lacks", "file": _COMPARE,
+     "anchor": "kept = _outside(kept, spans)",
+     "replacement": "kept = kept",
+     "tests": [_C + "test_time_before_one_path_s_first_point_is_dropped_from_all_three",
+               _C + "test_a_point_without_a_time_makes_the_time_around_it_unknown_on_every_path"]},
+    {"name": "landing_overlap_counted_twice", "file": _COMPARE,
+     "anchor": "inside = sum(b2 - a2 for a2, b2 in _union(",
+     "replacement": "inside = sum(b2 - a2 for a2, b2 in (",
+     "tests": [_C + "test_landing_time_is_the_union_of_its_intervals_and_only_in_the_time_that_remains"]},
+    {"name": "live_zero_time_epoch_counted_as_task", "file": _COMPARE,
+     "anchor": 'elif not _has_common_time(key, windows, by_session, paths):\n            reason = "live_tasks_without_common_time"',
+     "replacement": 'elif False:\n            reason = "live_tasks_without_common_time"',
+     "tests": [_C + "test_an_epoch_left_without_common_time_is_counted_before_the_tasks_are",
+               _C + "test_touching_and_concurrent_windows_keep_their_time_and_a_covered_epoch_keeps_none"]},
+    {"name": "historical_zero_time_epoch_counted_as_task", "file": _COMPARE,
+     "anchor": 'elif not _has_common_time(key, windows, by_session, paths):\n            counts["historical_tasks_without_common_time"] += 1',
+     "replacement": 'elif False:\n            counts["historical_tasks_without_common_time"] += 1',
+     "tests": [_C + "test_an_epoch_left_without_common_time_is_counted_before_the_tasks_are"]},
+
+    # the shares: time weighs, exact ratios, missing evidence apart
+    {"name": "share_weighs_tasks_equally", "file": _COMPARE,
+     "anchor": "a, b, archive = at_use.get(phase, _NO_SHARE), at_result.get(phase, _NO_SHARE), _ratio(rec.get(phase, _NO_SHARE))",
+     "replacement": ("a, b, archive = at_use.get(phase, _NO_SHARE), at_result.get(phase, _NO_SHARE), "
+                     "sum((Fraction(p.get(phase, 0), sum(p.values())) for p in record if sum(p.values())), Fraction(0)) "
+                     "/ max(len([p for p in record if sum(p.values())]), 1)"),
+     "tests": [_C + "test_shares_are_weighed_by_time_and_come_with_the_exact_ms_they_are_made_of"]},
+    {"name": "tolerance_excludes_its_edge", "file": _COMPARE,
+     "anchor": "passed = stat[\"difference\"] <= stat[\"tolerance\"]",
+     "replacement": "passed = stat[\"difference\"] < stat[\"tolerance\"]",
+     "tests": [_C + "test_a_difference_past_the_tolerance_fails_and_one_exactly_on_it_passes"]},
+    {"name": "missing_time_read_as_difference", "file": _COMPARE,
+     "anchor": 'if "error" in result:\n        return EXIT_PREMISE',
+     "replacement": 'if "error" in result:\n        return EXIT_DIFFER',
+     "tests": [_C + "test_no_classified_time_is_missing_evidence_not_a_difference"]},
+    {"name": "no_classified_time_loses_its_reason", "file": _COMPARE,
+     "anchor": 'return {"ok": False, "error": NO_TIME, "phases": {}}',
+     "replacement": 'return {"ok": False, "phases": {}}',
+     "tests": [_C + "test_no_classified_time_is_missing_evidence_not_a_difference"]},
+
+    # unreadable evidence leaves a task out under its own count, or is missing evidence
+    {"name": "unreadable_line_ignored", "file": _COMPARE,
+     "anchor": "if obj is _UNREADABLE:\n            self.unreadable += 1\n            return",
+     "replacement": "if obj is _UNREADABLE:\n            return",
+     "tests": [_C + "test_a_transcript_line_no_reader_parses_leaves_its_task_out_under_its_own_count",
+               _C + "test_historical_task_whose_snapshot_member_holds_an_unreadable_line_is_left_out"]},
+    {"name": "call_without_result_gets_its_call_time", "file": _COMPARE,
+     "anchor": 'call = [obj.get("timestamp"), None, importer._bash_fields(',
+     "replacement": 'call = [obj.get("timestamp"), obj.get("timestamp"), importer._bash_fields(',
+     "tests": [_C + "test_a_call_that_never_got_its_result_leaves_its_time_unknown_at_result_time"]},
+    {"name": "transcript_drops_a_verb_no_table_names", "file": _COMPARE,
+     "anchor": 'if f.get("program") == "agentctl-cli.py" and f.get("verb")]',
+     "replacement": 'if f.get("program") == "agentctl-cli.py" and f.get("verb") in phases.VERB_NODE]',
+     "tests": [_C + "test_a_timed_node_no_table_names_counts_as_other_on_the_record_and_the_transcript"]},
 
     {"name": "historical_partially_recorded_task_kept", "file": _COMPARE,
      "anchor": "elif _partially_recorded(conn, windows):",

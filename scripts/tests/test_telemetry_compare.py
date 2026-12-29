@@ -100,7 +100,7 @@ def live_task(world, task_id, transcript=True, **kwargs):
 
 def chosen_live(conn=None):
     conn = conn or store.open_readonly()
-    return compare.live_set(conn, compare.local_transcripts())
+    return compare.live_set(conn, compare.local_transcripts(), compare._live_paths(conn))
 
 
 # --- the historical side ---------------------------------------------------------------------
@@ -151,6 +151,302 @@ def test_compare_fails_above_tolerance():
     assert near["ok"]
 
 
+def _weighted(record, call, result):
+    """One task of 100 s beside four of 5 s, planning on the long task alone."""
+    short = {"execution": 5_000}
+    return compare.agreement([record] + [dict(short)] * 4, [call] + [dict(short)] * 4,
+                             [result] + [dict(short)] * 4)
+
+
+def test_shares_are_weighed_by_time_and_come_with_the_exact_ms_they_are_made_of():
+    result = _weighted({"planning": 60_000, "execution": 40_000}, {"planning": 54_000, "execution": 46_000},
+                       {"planning": 66_000, "execution": 34_000})
+    assert result["ok"], result
+    planning = result["phases"]["planning"]
+    assert (planning["record_ms"], planning["transcript_ms"]) == ([60_000, 120_000], [54_000, 120_000])
+    assert (planning["record"], planning["transcript"], planning["lo"], planning["hi"]) == pytest.approx((0.5, 0.45, 0.45, 0.55))
+    assert (planning["difference"], planning["difference_at_result"]) == pytest.approx((0.05, 0.05))
+    assert planning["tolerance"] == pytest.approx(0.05) and planning["ok"]
+    # the per-task shares, 54% of the long task's own time and four of 0, give the SE; it is
+    # reported and adds nothing to the tolerance
+    assert planning["se"] == pytest.approx(0.108)
+    assert compare.side_shares([{"planning": 60_000, "execution": 40_000}] + [{"execution": 5_000}] * 4)["planning"]["se"] == \
+        pytest.approx(0.12)
+
+
+def test_a_difference_past_the_tolerance_fails_and_one_exactly_on_it_passes():
+    call, result = {"planning": 60_000, "execution": 46_000}, {"planning": 72_000, "execution": 34_000}
+    within = _weighted({"planning": 66_000, "execution": 40_000}, call, result)
+    assert within["phases"]["planning"]["record_ms"] == [66_000, 126_000]
+    assert within["phases"]["planning"]["tolerance"] == pytest.approx(6000 / 126_000)
+    assert within["phases"]["planning"]["difference"] == pytest.approx(6000 / 126_000)
+    assert within["ok"]
+    # a millisecond moved from one phase to the other leaves both a millisecond past the tolerance
+    beyond = _weighted({"planning": 66_001, "execution": 39_999}, call, result)
+    assert not beyond["ok"]
+    assert [phase for phase, stat in beyond["phases"].items() if not stat["ok"]] == ["execution", "planning"]
+    assert compare.verdict(beyond) == compare.EXIT_DIFFER
+
+
+def test_no_classified_time_is_missing_evidence_not_a_difference():
+    empty = compare.agreement([], [], [])
+    assert empty == {"ok": False, "error": compare.NO_TIME, "phases": {}}
+    assert compare.verdict(empty) == compare.EXIT_PREMISE
+    assert compare.verdict({"ok": True, "phases": {}}) == compare.EXIT_OK
+
+
+# --- the common time mask ---------------------------------------------------------------------
+
+VERB = {"ROUTED": "classify", "PLANNING": "plan", "APPROVED": "approve", "VERIFYING": "record-result"}
+AGENTCTL = "python3 ~/claude-agent-instructions/scripts/agentctl-cli.py {}"
+BASE_MS = compare.time_profile.epoch_or_iso_ms(at(0))
+OVERLAP = [("a", [(0, "ROUTED"), (0.100, "PLANNING")], 0), ("b", [(0.080, "APPROVED"), (0.140, "VERIFYING")], 0)]
+
+
+def _call(seconds, call_id, verb):
+    return bash_call(seconds, call_id, AGENTCTL.format(verb))
+
+
+def shared_session(world, session, tasks, provenance="live"):
+    """`tasks`: [(task_id, [(seconds, node), …], synthetic)], epochs whose acts all lie in
+    `session`, each row naming its own epoch and none bound to the session. An act is a
+    recorded command event and a transcript call of the verb that leaves its node, its result
+    at the same time. Returns ({task_id: key}, transcript lines); a live session's transcript
+    is written out."""
+    lines, keys = [], {}
+    for task_id, acts, synthetic in tasks:
+        keys[task_id] = make_task(task_id, provenance, acts[0][0], session, bind=False, synthetic=synthetic)
+        for n, (seconds, node) in enumerate(acts):
+            event(session, "command", seconds, {"node_after": node, "task_epoch": keys[task_id][2]}, provenance)
+            lines += [_call(seconds, f"{task_id}-{n}", VERB[node]), bash_result(seconds, f"{task_id}-{n}")]
+    lines = sorted(lines, key=lambda o: o["timestamp"])
+    if provenance == "live":
+        world.transcript(session, lines)
+    return keys, lines
+
+
+def masked_live(keys):
+    """(counts, {task_id: (record, call-time, result-time) ms}, removed spans) of the live side."""
+    conn = store.open_readonly()
+    paths = compare._live_paths(conn)
+    chosen, counts = compare.live_set(conn, compare.local_transcripts(), paths)
+    record, early, late, removed = compare.sides(chosen, paths, compare.session_windows(compare.epoch_windows(conn)))
+    by_key = {key: (rec, use, result) for (key, _), rec, use, result in zip(chosen, record, early, late)}
+    return counts, {task: by_key[key] for task, key in keys.items() if key in by_key}, removed
+
+
+def _ms(paths):
+    return [sum(part.values()) for part in paths]
+
+
+def test_time_another_epoch_of_the_session_covers_is_dropped_once_on_every_path(world):
+    """Task a holds [0, 100) ms of the session and b [80, 140): each keeps its own part alone."""
+    keys, _ = shared_session(world, "s-overlap", OVERLAP)
+    counts, sides, removed = masked_live(keys)
+    assert counts["live_tasks_without_common_time"] == 0
+    assert {task: _ms(paths) for task, paths in sides.items()} == {"a": [80] * 3, "b": [40] * 3}
+    assert [(s["task"][1], s["reason"], s["start"] - BASE_MS, s["end"] - BASE_MS) for s in removed] == [
+        ("a", "epoch_overlap", 80, 100), ("b", "epoch_overlap", 80, 100)]
+    assert compare.excluded_ms(removed) == {"epoch_overlap": 40}
+
+
+def test_the_window_of_an_epoch_left_out_of_the_set_still_takes_its_time(world):
+    keys, _ = shared_session(world, "s-excluded", [("a", OVERLAP[0][1], 0), ("b", OVERLAP[1][1], 1)])
+    counts, sides, removed = masked_live(keys)
+    assert counts["live_tasks_synthetic"] == 1
+    assert _ms(sides["a"]) == [80] * 3
+    assert compare.excluded_ms(removed) == {"epoch_overlap": 20}
+
+
+def test_historical_side_drops_the_same_time_from_the_same_windows(world):
+    _, lines = shared_session(world, "s-overlap", OVERLAP, provenance="imported")
+    status, payload = run_historical(world, {"s-overlap": lines})
+    assert status == 0, payload
+    assert payload["tasks"] == 2
+    assert payload["excluded_ms"] == {"epoch_overlap": 40}
+    assert {phase: (p["record_ms"], p["transcript_ms"]) for phase, p in payload["phases"].items()} == {
+        "order": ([80, 120], [80, 120]), "planning": ([40, 120], [40, 120])}
+
+
+def test_touching_and_concurrent_windows_keep_their_time_and_a_covered_epoch_keeps_none(world):
+    keys, _ = shared_session(world, "s-touch", [
+        ("a", [(0, "ROUTED"), (0.100, "PLANNING")], 0), ("b", [(0.100, "APPROVED"), (0.120, "VERIFYING")], 0),
+        ("outer", [(0.200, "ROUTED"), (0.300, "PLANNING")], 0), ("inner", [(0.240, "APPROVED"), (0.260, "VERIFYING")], 0),
+        ("first", [(0.400, "ROUTED"), (0.500, "PLANNING")], 0), ("second", [(0.480, "APPROVED"), (0.540, "VERIFYING")], 0),
+        ("third", [(0.490, "APPROVED"), (0.510, "VERIFYING")], 0)])
+    keys.update(shared_session(world, "s-parallel", [("alone", [(0, "ROUTED"), (0.100, "PLANNING")], 0)])[0])
+    counts, sides, removed = masked_live(keys)
+    assert counts["live_tasks_without_common_time"] == 2
+    assert {task: _ms(paths) for task, paths in sides.items()} == {
+        "a": [100] * 3, "b": [20] * 3, "outer": [80] * 3, "first": [80] * 3, "second": [30] * 3, "alone": [100] * 3}
+    assert not [s for s in removed if s["task"][1] in ("a", "b", "alone")]
+
+
+def test_time_before_one_path_s_first_point_is_dropped_from_all_three(world):
+    key = make_task("a", "live", 0, "s-late", bind=False)
+    for seconds, node in ((0, "ROUTED"), (0.100, "PLANNING")):
+        event("s-late", "command", seconds, {"node_after": node, "task_epoch": key[2]}, "live")
+    world.transcript("s-late", [_call(0.030, "c1", "classify"), bash_result(0.030, "c1")])
+    counts, sides, removed = masked_live({"a": key})
+    assert _ms(sides["a"]) == [70] * 3
+    # only the call path lacks the time; a path that lacks none is not named
+    assert compare.excluded_ms(removed) == {"uncovered": {"call": 30}}
+
+
+def test_a_point_without_a_time_makes_the_time_around_it_unknown_on_every_path(world):
+    key = make_task("a", "live", 0, "s-untimed", bind=False)
+    acts = ((0, "ROUTED"), (0.100, "PLANNING"), (0.200, "APPROVED"), (0.300, "VERIFYING"))
+    lines = []
+    for n, (seconds, node) in enumerate(acts):
+        event("s-untimed", "command", seconds, {"node_after": node, "task_epoch": key[2]}, "live")
+        call = _call(seconds, f"c{n}", VERB[node])
+        lines += [dict(call, timestamp=None) if n == 1 else call, bash_result(seconds, f"c{n}")]
+    world.transcript("s-untimed", lines)
+    counts, sides, removed = masked_live({"a": key})
+    assert _ms(sides["a"]) == [100] * 3
+    assert compare.excluded_ms(removed) == {"ambiguous": {"call": 200}}
+
+
+def test_a_timed_node_no_table_names_counts_as_other_on_the_record_and_the_transcript(world):
+    key = make_task("a", "live", 0, "s-other", bind=False)
+    acts = ((0, "PLANNING"), (0.100, "SOME_LATER_NODE"), (0.200, "PLANNING"), (0.300, "VERIFYING"))
+    lines = []
+    verbs = ("plan", "status", "plan", "record-result")
+    for n, ((seconds, node), verb) in enumerate(zip(acts, verbs)):
+        event("s-other", "command", seconds, {"node_after": node, "task_epoch": key[2]}, "live")
+        lines += [_call(seconds, f"c{n}", verb), bash_result(seconds, f"c{n}")]
+    world.transcript("s-other", lines)
+    _, sides, _ = masked_live({"a": key})
+    result = compare.agreement(*[[part] for part in sides["a"]])
+    assert result["ok"], result
+    assert [result["phases"]["other"][field] for field in ("record_ms", "transcript_ms")] == [[100, 300]] * 2
+
+
+def test_an_epoch_left_without_common_time_is_counted_before_the_tasks_are(world):
+    keys, lines = shared_session(world, "s-contained", [
+        ("outer", [(0, "ROUTED"), (0.100, "PLANNING")], 0), ("inner", [(0.040, "APPROVED"), (0.060, "VERIFYING")], 0)])
+    chosen, counts = chosen_live()
+    assert [k for k, _ in chosen] == [keys["outer"]]
+    assert counts["live_tasks_without_common_time"] == 1
+    status, payload = compare.live(2, False, 0)
+    assert status == compare.EXIT_PREMISE
+    assert (payload["tasks"], payload["live_tasks_without_common_time"], payload["ok"]) == (1, 1, False)
+    assert "phases" not in payload
+    _, lines = shared_session(world, "s-imported", [("outer", [(2, "ROUTED"), (2.100, "PLANNING")], 0),
+                                                    ("inner", [(2.040, "APPROVED"), (2.060, "VERIFYING")], 0)],
+                              provenance="imported")
+    status, payload = run_historical(world, {"s-imported": lines}, min_tasks=2)
+    assert status == compare.EXIT_PREMISE
+    assert (payload["tasks"], payload["historical_tasks_without_common_time"], payload["ok"]) == (1, 1, False)
+    status, payload = run_historical(world, {"s-imported": lines})
+    assert status == 0, payload
+    # 40 ms before the inner epoch's window and 40 after it, the latter still in the phase the
+    # inner epoch's last act named
+    assert {phase: p["record_ms"] for phase, p in payload["phases"].items()} == {
+        "order": [40, 80], "verification": [40, 80]}
+
+
+def test_a_transcript_line_no_reader_parses_leaves_its_task_out_under_its_own_count(world):
+    kept = live_task(world, "t1")
+    live_task(world, "t2", transcript=False)
+    path = world.transcript("s-t2", transcript_lines())
+    with open(path, "ab") as handle:
+        handle.write(b"not a json line\n\n")
+    assert compare.file_calls(path) == (compare.transcript_calls(transcript_lines()), 1)
+    chosen, counts = chosen_live()
+    assert [k for k, _ in chosen] == [kept]
+    assert counts["live_tasks_transcript_corrupt"] == 1
+
+
+def test_historical_task_whose_snapshot_member_holds_an_unreadable_line_is_left_out(world):
+    historical_task("t1")
+    historical_task("t2", offset=2000)
+    path = world.tmp / "corrupt.tar.gz"
+    _gz_tar(path, [("p/s-t1.jsonl", _jsonl(transcript_lines())),
+                   ("p/s-t2.jsonl", _jsonl(transcript_lines(2000)) + b"not a json line\n")])
+    premises = {"transcript_snapshot_sha256": _sha(path), "analysis_cutoff": at(10_000)}
+    conn = store.open_readonly()
+    try:
+        status, payload = compare.historical(conn, premises, path, 1)
+    finally:
+        conn.close()
+    assert status == 0, payload
+    assert (payload["tasks"], payload["historical_tasks_transcript_corrupt"]) == (1, 1)
+
+
+def test_a_transcript_that_cannot_be_read_is_missing_evidence_not_a_left_out_task(world):
+    live_task(world, "t1", transcript=False)
+    (world.projects / "p" / "s-t1.jsonl").mkdir(parents=True)
+    status, payload = compare.live(1, False, 0)
+    assert status == compare.EXIT_PREMISE
+    assert "cannot be read" in payload["error"]
+
+
+def test_a_call_that_never_got_its_result_leaves_its_time_unknown_at_result_time(world):
+    key = make_task("a", "live", 0, "s-unfinished", bind=False)
+    for seconds, node in ((0, "ROUTED"), (0.100, "PLANNING"), (0.200, "VERIFYING")):
+        event("s-unfinished", "command", seconds, {"node_after": node, "task_epoch": key[2]}, "live")
+    world.transcript("s-unfinished", [_call(0, "c0", "classify"), bash_result(0, "c0"), _call(0.100, "c1", "plan"),
+                                      _call(0.200, "c2", "record-result"), bash_result(0.200, "c2")])
+    counts, sides, removed = masked_live({"a": key})
+    # before the call that got no result every path places the time; from its call on the result
+    # path cannot say when the session left the node, to the end of the window
+    assert counts["live_tasks_without_common_time"] == 0
+    assert list(sides["a"]) == [{"order": 100}] * 3
+    assert _ms(sides["a"]) == [100] * 3
+    assert compare.excluded_ms(removed) == {"ambiguous": {"result": 100}}
+
+
+def test_landing_time_is_the_union_of_its_intervals_and_only_in_the_time_that_remains():
+    points, landing = [(0, "PLANNING"), (1000, "APPROVED")], [
+        {"task": "t", "branch": "b", "start": 200, "end": 500}, {"task": "t", "branch": "b", "start": 400, "end": 700}]
+    assert compare.phase_ms(points, landing, (0, 1000)) == {"planning": 500, "landing": 500}
+    assert compare.masked_phase_ms([(0, 300), (600, 800)], points, landing) == {"planning": 300, "landing": 200}
+
+
+def test_a_landing_call_bounds_its_interval_on_both_transcript_paths():
+    """A transcript's landing calls reach the interval finder with the times the transcript
+    wrote, as the transcript reader hands them out: the finder converts a time itself and reads
+    none that already came as milliseconds, which leaves a session without landing time."""
+    land = "python3 scripts/land-branch.py --task t"
+    calls = compare.transcript_calls([
+        _call(0, "c0", "classify"), bash_result(0, "c0"), _call(5, "c1", "approve"), bash_result(5, "c1"),
+        bash_call(10, "c2", land), bash_result(12, "c2", "Exit code 1"),
+        bash_call(40, "c3", land), bash_result(42, "c3"), _call(100, "c4", "execute"), bash_result(100, "c4")])
+    ms = compare.time_profile.epoch_or_iso_ms
+    for at_result, bounds in ((False, (10, 40)), (True, (12, 42))):
+        points, landing = compare.call_path(calls, at_result)
+        assert [(i["start"], i["end"]) for i in landing] == [(ms(at(bounds[0])), ms(at(bounds[1])))]
+        # the interval is counted once, out of the phase it covers
+        phases = compare.phase_ms(points, landing, (ms(at(0)), ms(at(100))))
+        assert phases == {"order": 5000, "landing": 30000, "execution": 65000}
+
+
+def test_results_at_one_time_keep_the_order_of_their_calls():
+    """Two commands answered at one time leave the session in the node of the later call on
+    either timing: at result time the node names must not decide which came last."""
+    lines = [_call(0, "c0", "classify"), bash_result(0, "c0"),
+             _call(10, "c1", "record-result"), _call(10, "c2", "execute"),
+             bash_result(10, "c1"), bash_result(10, "c2"), _call(50, "c3", "resolve"), bash_result(50, "c3")]
+    window = tuple(compare.time_profile.epoch_or_iso_ms(at(seconds)) for seconds in (0, 60))
+    for at_result in (False, True):
+        points, _ = compare.call_path(compare.transcript_calls(lines), at_result)
+        assert compare.phase_ms(points, [], window) == {"order": 10000, "execution": 40000, "resolution": 10000}
+
+
+def test_tied_points_add_no_time_and_reversed_windows_hold_none():
+    tied = [(0, "PLANNING"), (100, "APPROVED"), (100, "DIAGNOSING")]
+    assert compare.phase_ms(tied, [], (0, 200)) == {"planning": 100, "difficulty": 100}
+    full = {"record": [(0, "PLANNING"), (1000, "PLANNING")]}
+    kept, removed = compare.common_mask((100, 50), [], full)
+    assert kept == [] and not any(removed.values())
+    assert compare.common_mask((0, 1000), [(900, 100)], full)[0] == [(0, 1000)]
+    # the time around a point without one is taken out of what remains alone, whole where it
+    # lies inside and cut at the edges
+    assert compare._inside([(0, 100), (200, 300)], [(50, 250)]) == [(50, 100), (200, 250)]
+    assert compare._inside([(0, 100)], []) == []
+
+
 # --- the historical side ---------------------------------------------------------------------
 
 def test_historical_transcript_side_computed_over_the_record_side_task_set(world):
@@ -187,7 +483,7 @@ def test_historical_snapshot_reading_peak_memory_is_bounded_by_calls_not_lines(w
         wanted.add(session)
     path = world.tmp / "big.tar.gz"
     _gz_tar(path, members)
-    expected = {name[2:-6]: compare.transcript_calls(json.loads(row) for row in data.splitlines())
+    expected = {name[2:-6]: (compare.transcript_calls(json.loads(row) for row in data.splitlines()), 0)
                 for name, data in members}
     del members
     tracemalloc.start()
@@ -198,7 +494,7 @@ def test_historical_snapshot_reading_peak_memory_is_bounded_by_calls_not_lines(w
         tracemalloc.stop()
     assert peak < 8 * 1024 * 1024, peak
     assert got == expected
-    assert all(len(calls) == len(transcript_lines()) // 2 for calls in got.values())
+    assert all(len(calls) == len(transcript_lines()) // 2 for calls, _ in got.values())
 
 
 def test_historical_snapshot_pairs_a_call_split_across_two_members_of_one_session(world):
@@ -207,8 +503,8 @@ def test_historical_snapshot_pairs_a_call_split_across_two_members_of_one_sessio
     path = world.tmp / "split.tar.gz"
     _gz_tar(path, [("p/a/s-t1.jsonl", _jsonl(first)), ("p/b/s-t1.jsonl", _jsonl(second))])
     got = compare.snapshot_calls(path, {"s-t1"})
-    assert got == {"s-t1": compare.transcript_calls(lines)}
-    assert len(got["s-t1"]) == len(lines) // 2
+    assert got == {"s-t1": (compare.transcript_calls(lines), 0)}
+    assert len(got["s-t1"][0]) == len(lines) // 2
 
 
 def test_compare_refuses_a_snapshot_with_another_sha256(world):
@@ -230,9 +526,11 @@ def test_historical_task_missing_from_the_snapshot_left_out_of_both_sides(world)
 def test_historical_side_fails_when_no_task_joins_the_snapshot(world):
     historical_task("t1")
     status, payload = run_historical(world, {"s-other": transcript_lines()})
-    assert status == compare.EXIT_DIFFER
+    assert status == compare.EXIT_PREMISE
     assert payload["tasks"] == 0
+    assert payload["ok"] is False
     assert "fewer than 1" in payload["error"]
+    assert "phases" not in payload
 
 
 def test_historical_transcript_side_splits_a_session_at_task_boundaries(world):
@@ -242,8 +540,9 @@ def test_historical_transcript_side_splits_a_session_at_task_boundaries(world):
     assert status == 0, payload
     assert payload["tasks"] == 2
     assert shares_agree(payload)
-    # t2's window opens 10 s inside the verification t1 left open: 600 + 600 of 990 + 1000.
-    assert payload["phases"]["execution"]["record"] == pytest.approx(1200 / 1990)
+    # t2's window opens 10 s inside the verification t1 left open, and the second before t1's
+    # first result lies on no result-time path: 600 + 600 of 989 + 1000.
+    assert payload["phases"]["execution"]["record"] == pytest.approx(1200 / 1989)
 
 
 def test_historical_task_with_partially_recorded_session_left_out_of_both_sides(world):
@@ -357,7 +656,8 @@ def test_live_task_without_transcript_left_out_of_both_sides(world):
     chosen, counts = chosen_live(conn)
     assert [k for k, _ in chosen] == [kept]
     assert counts["live_tasks_without_transcript"] == 1
-    record, early, late = compare.sides(conn, chosen, lambda s: compare.file_calls(compare.local_transcripts()[s]))
+    paths = compare._live_paths(conn)
+    record, early, late, _ = compare.sides(chosen, paths, compare.session_windows(compare.epoch_windows(conn)))
     assert len(record) == len(early) == len(late) == 1
     assert compare.agreement(record, early, late)["ok"]
 
@@ -388,7 +688,7 @@ def test_synthesize_tops_up_to_min_tasks(world, monkeypatch):
     assert status == 0, payload
     assert (payload["tasks"], payload["synthesized"]) == (3, 2)
     status, payload = compare.live(6, True, 1)
-    assert status == compare.EXIT_DIFFER
+    assert status == compare.EXIT_PREMISE
     assert payload["synthesized"] == 1
     assert payload["live_tasks_synthetic"] == 2
     assert len(made) == 3
