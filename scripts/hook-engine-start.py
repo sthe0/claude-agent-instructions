@@ -17,11 +17,12 @@ Besides auto-start (idempotent `start --if-absent`; never classify — weight is
 call the gate still enforces), this hook stamps three keys into the live session's state file
 on every prompt. The typed engine handles live states. A locked atomic JSON patch
 preserves unknown fields when only a raw dictionary is available. The keys are
-`last_user_prompt_ts` (the plan-delivery gate compares it against `plan_submitted_ts`),
+`last_user_prompt_ts` (the plan-delivery gate falls back to it when there is no session log),
 `user_prompt_count` and `effort_actuals['active_minutes']`, the two
-hook-stamped effort-divergence actuals (see `_stamp_prompt_ts`).
+hook-stamped effort-divergence actuals (see `_stamp_prompt_ts`). When the user wrote the prompt,
+it also marks the time in `<session>.turn.json` beside the state file (agentctl/turn_mark.py).
 
-Both mutations are best-effort: any failure is swallowed so a hook crash can never wedge the
+Every write is best-effort: any failure is swallowed so a hook crash can never wedge the
 workflow. Corrupt/unreadable state behaves like "no state". Always exits 0.
 
 UserPromptSubmit stdin JSON carries session_id / cwd / prompt; stdout becomes additional

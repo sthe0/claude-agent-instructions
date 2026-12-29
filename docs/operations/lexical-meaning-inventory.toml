@@ -1415,7 +1415,7 @@ reviewed_by = "developer"
 
 [sites."scripts/agentctl/closing_reminders.py::<module>::re.compile"]
 class = "structural"
-ground = "PUSH_DENIED lists fixed refusal messages of git and its remotes, which git prints untranslated under LC_ALL=C."
+ground = "PUSH_DENIED lists fixed refusal messages of git, which LC_ALL=C keeps untranslated, and of its remotes, whose text the locale does not govern."
 hits = 1
 reviewed_by = "developer"
 

@@ -2883,11 +2883,9 @@ class SessionState:
     # Turn-boundary timestamps (time.time(), schema 10) backing the plan-delivery
     # gate (hook-plan-delivery-gate.py): last_user_prompt_ts is stamped by
     # hook-engine-start.py on every UserPromptSubmit; plan_submitted_ts is stamped
-    # by cmd_submit_plan. plan_submitted_ts >= last_user_prompt_ts at node PLAN_READY
-    # means the plan was submitted THIS turn — the user cannot have seen it yet, so
-    # a same-turn approval AskUserQuestion is denied. Both None on legacy states
-    # (absent key -> dataclass default via from_dict's cls(**data)): the gate then
-    # has no observable and fails open (allow).
+    # by cmd_submit_plan. How they are weighed with the session log and the turn
+    # marks: lib/rules/plan_turn.py. Both None on legacy states (absent key ->
+    # dataclass default via from_dict's cls(**data)).
     last_user_prompt_ts: float | None = None
     plan_submitted_ts: float | None = None
     # The immutable snapshot of the plan AS APPROVED (#8): cmd_approve copies the
