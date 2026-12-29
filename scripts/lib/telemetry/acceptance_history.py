@@ -530,7 +530,8 @@ def suite_accounting_negative(spec, fault: str) -> dict:
 FAMILIES = (
     Family("epoch-conservation", ("task_epoch", "conserve_versions"), epoch_conservation_positive,
            epoch_conservation_negative, ("hidden-unranked",),
-           ("the conserved epoch of a task landed live",)),
+           ("the conserved epoch of a task landed live",),
+           entries=("lib.telemetry.portability.merge", "lib.telemetry.portability.export")),
     Family("metering", ("deadline_scope", "require_counter_deltas",
                          "verify_phase_weights"), metering_positive, metering_negative,
            ("counters-flat",), ("the production meter's own counters",)),

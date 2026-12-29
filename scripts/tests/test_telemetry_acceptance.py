@@ -31,8 +31,14 @@ from lib.telemetry import acceptance  # noqa: E402
 PROVED, REJECTED, MISSING = acceptance.PROVED, acceptance.REJECTED, acceptance.MISSING_EVIDENCE
 
 
+# A stand-in names an entry it never calls: its status is read from a cause the test controls,
+# and the product is judged by the real families (test_a_verdict_needs_the_product_entry_...).
+_AN_ENTRY = "lib.telemetry.fixture.entry"
+
+
 def _family(name, positive, negative=None, faults=(), flag=None):
-    return acceptance.Family(name, (flag or f"verify_{name}",), positive, negative, faults)
+    return acceptance.Family(name, (flag or f"verify_{name}",), positive, negative, faults,
+                              (), (_AN_ENTRY,))
 
 
 def _spec(families, **options):
@@ -60,6 +66,104 @@ def _refuse(spec, fault):
 
 def _escape(spec, fault):
     return {"rejected": [], "fault": fault}
+
+
+# --- a family judges the product, not a stand-in ------------------------------------------
+
+def test_the_source_merge_family_reads_the_product_merge_and_its_three_refusals(tmp_path):
+    """The family's evidence is the product's merge: the two orders end in the oracle's
+    state; the opening under two tasks is refused by the product's own rule; a child linked
+    to no task and a message counted twice are found in the merged record in both orders of
+    the imports, in the facts named and in no other, with as many rows in each table as the
+    sound merge holds."""
+    from lib.telemetry import acceptance_safety
+
+    def run(mode, name: str, fault: str = None):
+        root = tmp_path / name
+        root.mkdir()
+        spec = acceptance.Spec(verify_source_merge=True, root=root)
+        return mode(spec) if fault is None else mode(spec, fault)
+
+    positive = run(acceptance_safety.source_merge_positive, "positive")
+    assert positive["ok"], positive["diagnostic"]
+    doubled = run(acceptance_safety.source_merge_negative, "doubled", "duplicate-epoch")["rejected"]
+    assert len(doubled) == 2 and all("one opening is one epoch" in line for line in doubled), doubled
+    sound = acceptance_safety._merged(acceptance_safety._two_sources(tmp_path / "sound"))
+    sound = sound["live_first"]["states"][-1]["rows"]
+    for fault, facts in (("orphaned-child", ["links", "unattached"]),
+                         ("double-counted-total", ["token_total", "tokens"])):
+        result = run(acceptance_safety.source_merge_negative, fault, fault)
+        assert len(result["rejected"]) == 2, result
+        assert all(form["differing"] == facts and form["rows"] == sound
+                   for form in result["forms"].values()), result["forms"]
+
+
+def _named_entries():
+    """(family, product entry) for every entry a family of the command names."""
+    return [(family, name) for family in command.FAMILIES for name in family.entries]
+
+
+def _entry_id(case) -> str:
+    return f"{case[0].name}:{case[1]}"
+
+
+@pytest.mark.parametrize("case", _named_entries(), ids=_entry_id)
+def test_a_verdict_needs_the_product_entry_the_family_names(monkeypatch, case):
+    """The verdict is the product's. With the function the family names replaced by one that
+    fails, the family has no evidence to give: it may neither prove nor reject, in its positive
+    mode or in any paired negative one. Each mode without the replacement reaches the product,
+    and the replacement is reached in at least one mode, so that nothing here passes by not
+    looking."""
+    family, name = case
+    reached = []
+    for fault in (None, *family.faults):
+        assert _run([family], fault=fault)[0] in (PROVED, REJECTED)
+        module, attribute = acceptance.resolve(name)
+        calls = []
+
+        def failing(*args, **kwargs):
+            calls.append(1)
+            raise RuntimeError(f"the product entry {name} is replaced")
+
+        monkeypatch.setattr(module, attribute, failing)
+        try:
+            code, report = _run([family], fault=fault)
+        finally:
+            monkeypatch.undo()
+        if calls:
+            reached.append(fault)
+            assert code == MISSING and name in report["diagnostic"], report["diagnostic"]
+    assert reached, "no mode reaches the entry the family names"
+
+
+def test_a_family_that_reaches_no_product_entry_has_no_verdict_to_give():
+    unreached = acceptance.Family("unreached", ("verify_projection",), _prove, _refuse, ("altered",))
+    code, report = _run([unreached])
+    assert (code, report["diagnostic"]) == (MISSING, "missing evidence: unreached: family unreached "
+                                                  f"{acceptance.NO_ENTRY}")
+    for option in ({"fault": "altered"}, {"all_modes": True}):
+        assert _run([unreached], **option)[0] == MISSING
+    code, report = acceptance.run_fault_matrix(_spec([unreached]), [unreached])
+    assert code == MISSING and report["families_without_entry"] == ["unreached"]
+    assert report["diagnostic"] == ("enabled families that name no product entry point or no fault: "
+                                   "['unreached']")
+
+
+def test_the_families_that_reach_no_product_entry_are_named_until_they_reach_it():
+    """The families whose fixture and rule are both written in the harness. A run that enables
+    one of them reports missing evidence, so that their agreement with themselves is never
+    read as a statement about the product."""
+    owed = [family.name for family in command.FAMILIES if not family.entries]
+    assert owed == ["metering", "difficulty-scope", "fixture-identity", "authorization-chain",
+                    "suite-accounting"]
+    argv = ["contracts", "--offline", "--deadline-scope=sessions-and-explicit-tasks",
+            "--verify-difficulty-scope", "--verify-fixture-identity", "--verify-authorization-chain",
+            "--verify-suite-accounting"]
+    code, report = command.run(_parse(argv))
+    assert code == MISSING
+    assert [(family["family"], family["kind"]) for family in report["families"]] == \
+        [(name, "missing") for name in owed]
+    assert all(family["diagnostic"].endswith(acceptance.NO_ENTRY) for family in report["families"])
 
 
 # --- the status of each outcome ------------------------------------------------------------

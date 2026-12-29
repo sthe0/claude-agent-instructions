@@ -11,9 +11,12 @@ altered opening, a replaced binding, a replay under another origin, an absent no
 stored real note and a first delivery of text without a proving opening before any write,
 leaving the note withheld under a redacted relay or an unavailable opening, and the binding
 of an unbound legacy row is the controlled migration's alone.
-`source-merge` — two independently built stores of the same
-opening merge in both orders, a replay adds nothing, one source and one epoch survive and
-an abandoned epoch is never resurrected.
+`source-merge` — the reconstruction and the live
+record of one opening, merged in both orders and replayed through the product's merge, end
+in the state an oracle names: one task row with the epoch of the opening event, ended as the
+live record saw it whatever the order or the time of the exports, no row left without its
+task, each row of either record once and the token total as their sum. The product's merge
+refuses an opening counted under two tasks.
 
 Every fixture is private (under the run's disposable root) and source-independent: the
 expected results are derived here, not read from the code under test. No approval receipt
@@ -27,7 +30,8 @@ import os
 import shutil
 from pathlib import Path
 
-from lib.telemetry import acceptance
+from lib import time_profile
+from lib.telemetry import acceptance, cause
 from lib.telemetry.acceptance import ContractError, Family
 
 TABLES_ROOT = Path(__file__).resolve().parent / "tables"
@@ -88,7 +92,8 @@ def _faulted_copy(source: Path, name: str, **change) -> Path:
 
 def _merge_altered(source: Path, label: str, **change) -> dict:
     """Merge one altered copy of the exported cause into an empty private record. Returns the
-    merge's outcome: `refused` names the refusal, `crashed` a failure that is no refusal."""
+    merge's outcome: `refused` names the refusal. A failure that is no refusal leaves the
+    family nothing to judge with: it is a missing input of the mode, never an acceptance."""
     from lib.telemetry import portability, store
 
     export = _faulted_copy(source, f"{label}.jsonl.gz", **change)
@@ -102,7 +107,7 @@ def _merge_altered(source: Path, label: str, **change) -> dict:
     except portability.Refused as err:
         return {"refused": str(err)}
     except Exception as err:
-        return {"crashed": f"{type(err).__name__}: {err}"}
+        raise ContractError(f"the merge of {label} failed without refusing: {type(err).__name__}: {err}")
     finally:
         conn.close()
 
@@ -140,14 +145,6 @@ def _seed_cause(conn, cause_id: str, note: "str | None", category: str = "implem
            "cause_note": note, "origin": origin}
     del cause
     store.merge_rows(conn, "causes", [row], ("cause_id",), "ignore")
-
-
-def _seed_task(conn, origin: str, task_id: str, epoch: str, status: str = "resolved") -> None:
-    from lib.telemetry import store
-
-    store.merge_rows(conn, "tasks", [{"origin": origin, "task_id": task_id, "epoch": epoch,
-                                      "status": status, "synthetic": 0}], ("origin", "task_id", "epoch"),
-                     "ignore")
 
 
 # --- family: projection --------------------------------------------------------------------
@@ -513,123 +510,346 @@ def note_binding_negative(spec, fault: str) -> dict:
 
 # --- family: source merge ------------------------------------------------------------------
 
-def _merge_stores(root: Path, enriched_first: bool) -> dict:
-    """Two private stores of one opening merged both ways. Store A is built from the
-    fixture export, B from the same export enriched with its own session row, then each
-    merges the other in one order here; the replay merges A's export again."""
+# One opening as two sources of one machine hold it. The epoch is the id of the opening event,
+# and every row of the opening names the one origin the record was opened under.
+_TASK, _OTHER_TASK, _EPOCH = "fixture:task", "fixture:other-task", "fixture:opening-event"
+_OTHER_OPENING, _SHARED_MESSAGE = "fixture:another-opening-event", "fixture:message-shared"
+_SESSION, _CHILD, _RECONSTRUCTED_CHILD = "fixture:session", "fixture:child", "fixture:reconstructed-child"
+_T0, _T1, _T2, _T3 = ("2026-03-01T10:00:00.000000+00:00", "2026-03-02T10:00:00.000000+00:00",
+                      "2026-03-03T10:00:00.000000+00:00", "2026-03-04T10:00:00.000000+00:00")
+# The session's command events of each source: (time, the node the command left the session in).
+# The reconstruction files older events without a node; the live record files two, twenty and
+# ten minutes before the ending, in execution and then in verification.
+_T_COMMANDS = {"reconstruction": (_T0, _T0), "live": (_T1.replace("T10:00", "T09:40"),
+                                                      _T1.replace("T10:00", "T09:50"))}
+_LIVE_NODES = ("EXECUTING", "VERIFYING")
+_WINDOW = (_T1.replace("T10:00", "T09:30"), _T1)
+# Each source's record of the run that wrote it: (the time the run ended, its duration in seconds).
+_T_RUN = {"reconstruction": _T1.replace("T10:00", "T09:00"), "live": _T1}
+_RUN_DURATION = {"reconstruction": 0.75, "live": 1.5}
+
+# What the two sources merged must hold, stated here from the rows the two sources are given
+# and the contract of the merge: the ending one source saw, every row of either source once
+# (the message both sources hold once), the token total as their sum over the messages, each
+# run of an import with the time bounds it was written with and the latest complete run
+# still the live record's whatever the order of the imports, and the session's time by phase
+# over _WINDOW as the live events alone place it (the product reads the points of a session
+# from its live events when it has any): ten minutes each.
+_SOURCE_ORACLE = {
+    "tasks": [("<origin>", _TASK, _EPOCH, "abandoned", _T1)],
+    "unattached": [],
+    "sessions": sorted([(_CHILD, _SESSION, "<origin>"), (_RECONSTRUCTED_CHILD, _SESSION, "<origin>"),
+                        (_SESSION, "None", "<origin>")]),
+    "events": sorted(
+        [("fixture:live-1", "live", "command"), ("fixture:live-2", "live", "command"),
+         ("fixture:reconstruction-1", "imported", "command"), ("fixture:reconstruction-2", "imported", "command"),
+         ("fixture:run-live", "live", "import.run"), ("fixture:run-reconstruction", "live", "import.run")]),
+    "tokens": [("fixture:message-live", "5"), ("fixture:message-reconstruction", "3"),
+               (_SHARED_MESSAGE, "4")],
+    "token_total": 12,
+    "imports": [("fixture:run-live", _T_RUN["live"], "1.5"),
+                ("fixture:run-reconstruction", _T_RUN["reconstruction"], "0.75")],
+    "latest_import": _T1,
+    "phases": {"execution": 600000, "verification": 600000},
+    "links": [("<origin>", _TASK, _EPOCH)],
+    "judges": [("fixture:judge-1", _EPOCH)],
+    "losses": [("partial_session_before_first_live_event", "7"), ("torn_event", "2")],
+    "versions": [("h1",), ("h2",)],
+    "causes": [("fixture:cause-1", cause.OMITTED_NOTE)],
+    "watermark": [("<origin>", _T2)],
+}
+
+
+def _source_record(path: Path, origin: "Path | None", live: bool, task_id: str = _TASK,
+                   child_epoch: str = _EPOCH, doubled: bool = False) -> None:
+    """A record holding one source of the opening, its rows written by the row path the
+    product's import writes by. `live`: the record the sync files from the session's live
+    events; it alone saw the epoch end, and holds a judge row and the link of a child
+    session. Otherwise the record rebuilt from events the importer files; it alone holds a
+    token row of its own and the link of a second child session. Both hold the opening with
+    the session's link to it, two of the session's events as their source files them, a
+    token row of their own and the one message both sources hold, one loss marker, one version of
+    the Core the machine stood at, and the record of the run that wrote them. `origin`: the
+    record of the origin this record shares; the product leaves a record's origin side file in
+    place when it rebuilds the record (store.move_record_aside), so the copy of that file
+    beside the new record is how it is opened under the same origin. `task_id`: the task the
+    opening is filed under. `child_epoch`: the opening the child is linked to.
+    `doubled`: the reconstruction files the message both sources hold a second time under
+    another id, in place of the message only it held."""
+    from lib.telemetry import portability, store, tables
+
+    if origin is not None:
+        shutil.copyfile(origin.with_name(origin.name + ".origin"), path.with_name(path.name + ".origin"))
+    source = "live" if live else "reconstruction"
+    conn = store.open_scratch(path)
+    try:
+        owner = store.record_origin(conn)
+        key = {"task_origin": owner, "task_id": task_id, "task_epoch": _EPOCH}
+        ending = {"status": "abandoned", "ended_at": _T1} if live else {"status": "open"}
+        loss_mode, count = (("partial_session_before_first_live_event", 7) if live else ("torn_event", 2))
+        own_message = ({"message_id": "fixture:message-live", "session_id": _SESSION, **key, "input_tokens": 5}
+                       if live else None if doubled else
+                       {"message_id": "fixture:message-reconstruction", "session_id": _SESSION, **key,
+                        "input_tokens": 3})
+        rows = {
+            "tasks": [{"origin": owner, "task_id": task_id, "epoch": _EPOCH, "synthetic": 0,
+                       "opened_at": _T0, **ending}],
+            "sessions": [{"session_id": _SESSION, "origin": owner, **key, "started_at": _T0},
+                         {"session_id": _CHILD, "origin": owner, "parent_session": _SESSION,
+                          **{**key, "task_epoch": child_epoch}, "depth": 1}]
+                        + ([] if live else [{"session_id": _RECONSTRUCTED_CHILD, "origin": owner,
+                                             "parent_session": _SESSION, **key, "depth": 1}]),
+            "events": [{"event_id": f"fixture:{source}-{n}", "session_id": _SESSION, "kind": "command",
+                        "provenance": "live" if live else "imported", "time": moment,
+                        "fields": json.dumps({"task_epoch": _EPOCH,
+                                              **({"node_after": node} if live else {})})}
+                       for n, (moment, node) in enumerate(zip(_T_COMMANDS[source], _LIVE_NODES),
+                                                          start=1)]
+                       + [{"event_id": f"fixture:run-{source}", "session_id": "fixture:importer",
+                           "kind": "import.run", "source_key": f"fixture:source-{source}",
+                           "provenance": "live", "time": _T_RUN[source],
+                           "fields": json.dumps({"source_key": f"fixture:source-{source}",
+                                                  "rows_added": 1, "errors": 0, "malformed_lines": 0,
+                                                  "complete": 1, "duration_s": _RUN_DURATION[source],
+                                                  "origin": owner})}],
+            "token_usage": ([own_message] if own_message else [])
+                           + [{"message_id": "fixture:message-filed-again" if doubled else _SHARED_MESSAGE,
+                               "session_id": _SESSION, **key, "input_tokens": 4}],
+            "judge_usage": [{"usage_id": "fixture:judge-1", "session_id": _CHILD, "judge": "thinker",
+                             "has_usage": 1, "input_tokens": 11, **key}] if live else [],
+            "losses": [{"session_id": _SESSION, "loss_mode": loss_mode, "count": count,
+                        "loss_mode_table_version": tables.load("loss_modes").version}],
+            "standing_surface": [{"origin": owner, "core_head": "h2" if live else "h1", "bytes": 1,
+                                  "static_bytes": 1, "hook_bytes": 1, "session_id": _SESSION}],
+        }
+        if not live:
+            _seed_cause(conn, "fixture:cause-1", NOTE, origin=owner)
+        for table, table_rows in rows.items():
+            if table_rows:
+                store.merge_rows(conn, table, table_rows, portability.MERGE_KEYS[table], "ignore")
+        conn.commit()
+    finally:
+        conn.close()
+
+
+def _two_sources(root: Path, **altered) -> dict:
+    """The reconstruction and the live record of one origin, each exported as the product
+    exports a record. The reconstruction is exported after the live record although its
+    events are the older ones: by the time of its export alone, a merge takes its open
+    epoch for the newer state. `child_epoch` and `doubled` alter the sources as a fault
+    mode needs (_source_record); the opening the child is linked to is altered in both, as a
+    row both sources hold ends in the record as the source of the later export gives it."""
+    from lib.telemetry import portability
+
+    root.mkdir()
+    reconstruction, live = root / "reconstruction.sqlite", root / "live.sqlite"
+    _source_record(reconstruction, None, live=False, doubled=altered.get("doubled", False),
+                   child_epoch=altered.get("child_epoch", _EPOCH))
+    _source_record(live, reconstruction, live=True, child_epoch=altered.get("child_epoch", _EPOCH))
+    exports = {}
+    for record, taken_at in ((live, _T1), (reconstruction, _T2)):
+        exports[record.stem] = record.with_name(f"{record.stem}.jsonl.gz")
+        portability.export(record, exports[record.stem], taken_at=taken_at)
+    return {**exports, "origin": (root / "reconstruction.sqlite.origin").read_text(encoding="ascii").strip()}
+
+
+def _merged_state(conn, origin: str) -> dict:
+    """The facts of a merged record the contract names, read by plain SQL, with the record's
+    origin written as <origin> so that records of other origins compare alike."""
     from lib.telemetry import portability, store
 
-    root.mkdir(parents=True, exist_ok=True)
-    record_a, record_b = root / "a.sqlite", root / "b.sqlite"
-    conn = store.open_scratch(record_a)
+    def rows(sql: str) -> list:
+        return sorted(tuple(str(value).replace(origin, "<origin>") for value in row) for row in conn.execute(sql))
+
+    links = sorted({key for table in portability.MERGE_KEYS if "task_origin" in store.table_columns(conn, table)
+                    for key in rows(f"SELECT DISTINCT task_origin, task_id, task_epoch FROM {table} "
+                                   "WHERE task_origin IS NOT NULL")})
+    held = {task[:3] for task in rows("SELECT origin, task_id, epoch FROM tasks")}
+    return {
+        "tasks": rows("SELECT origin, task_id, epoch, status, ended_at FROM tasks"),
+        "links": links,
+        "unattached": sorted(set(links) - held),
+        "sessions": rows("SELECT session_id, parent_session, origin FROM sessions"),
+        "events": rows("SELECT event_id, provenance, kind FROM events"),
+        "tokens": rows("SELECT message_id, input_tokens FROM token_usage"),
+        "token_total": conn.execute("SELECT COALESCE(SUM(input_tokens), 0) FROM token_usage").fetchone()[0],
+        "imports": rows("SELECT event_id, time, json_extract(fields, '$.duration_s') FROM events "
+                        "WHERE kind = 'import.run'"),
+        "latest_import": conn.execute(
+            "SELECT MAX(time) FROM events WHERE kind = 'import.run' "
+            "AND json_extract(fields, '$.complete') = 1 AND json_extract(fields, '$.origin') = ?",
+            (origin,)).fetchone()[0],
+        "phases": acceptance.load_script("telemetry-compare").record_phase_ms(
+            conn, _SESSION, [time_profile.epoch_or_iso_ms(moment) for moment in _WINDOW]),
+        "judges": rows("SELECT usage_id, task_epoch FROM judge_usage"),
+        "losses": rows("SELECT loss_mode, count FROM losses"),
+        "versions": rows("SELECT core_head FROM standing_surface"),
+        "causes": rows("SELECT cause_id, cause_note FROM causes"),
+        "watermark": rows("SELECT origin, taken_at FROM merge_state"),
+        "rows": store.table_counts(conn, [t for t in portability.MERGE_KEYS if t in store.table_names(conn)]),
+    }
+
+
+def _merge_into(destination: Path, order: tuple, origin: str) -> "tuple[list, list]":
+    """(what each import returned, the record's state after each commit) for the imports of
+    `order` into a fresh destination."""
+    from lib.telemetry import portability, store
+
+    conn = store.open_scratch(destination)
     try:
-        _seed_cause(conn, "fixture:cause-1", "the withheld prose of the fixture cause")
-        _seed_task(conn, "fixture:origin", "fixture:task", "fixture:epoch")
-        conn.commit()
+        imports, states = [], []
+        for export in order:
+            imports.append(portability.merge(conn, export))
+            conn.commit()
+            states.append(_merged_state(conn, origin))
     finally:
         conn.close()
-    export_a = root / "a.jsonl.gz"
-    portability.export(record_a, export_a)
-    conn = store.open_scratch(record_b)
-    try:
-        first = portability.merge(conn, export_a)
-        _seed_task(conn, "fixture:origin", "fixture:task", "fixture:epoch", status="abandoned")
-        conn.commit()
-    finally:
-        conn.close()
-    export_b = root / "b.jsonl.gz"
-    portability.export(record_b, export_b)
-    order = [export_a, export_b] if enriched_first else [export_b, export_a]
-    conn = store.open_scratch(root / "ab.sqlite")
-    try:
-        first_merge = portability.merge(conn, order[0])
-        second_merge = portability.merge(conn, order[1])
-        replay = portability.merge(conn, order[0])
-        tasks = conn.execute("SELECT origin, task_id, epoch, status FROM tasks").fetchall()
-        causes = conn.execute("SELECT cause_id, cause_note FROM causes").fetchall()
-        conn.commit()
-    finally:
-        conn.close()
-    return {"tasks": tasks, "causes": causes, "first": first_merge, "second": second_merge,
-            "replay": replay, "order": [str(p) for p in order]}
+    return imports, states
+
+
+_ORDERS = {"reconstruction_first": ("reconstruction", "live"), "live_first": ("live", "reconstruction")}
+
+
+def _merged(sources: dict) -> dict:
+    """For each order of the imports of the two sources into a fresh destination, the first
+    export imported once more after them: what each import returned, the record's state after
+    each commit, and the oracle facts the final state differs in."""
+    out = {}
+    for label, order in _ORDERS.items():
+        imports, states = _merge_into(sources[order[0]].parent / f"merged-{label}.sqlite",
+                                      tuple(sources[name] for name in order) + (sources[order[0]],),
+                                      sources["origin"])
+        final = {name: fact for name, fact in states[-1].items() if name in _SOURCE_ORACLE}
+        out[label] = {"imports": imports, "states": states, "final": final,
+                      "differing": sorted(name for name, fact in _SOURCE_ORACLE.items()
+                                          if final[name] != fact)}
+    return out
 
 
 def source_merge_positive(spec) -> dict:
-    """Both merge orders of the same opening agree: one source per task key, one epoch, the
-    replay adds nothing, the abandoned epoch is not resurrected and the cause keeps its note
-    once. The two orders are compared to each other as the independent oracle."""
-    modes, violations = {}, []
-    both = {}
-    for label, enriched_first in (("partial_first", True), ("complete_first", False)):
-        result = _merge_stores(Path(spec.root) / f"merge-{label}", enriched_first)
-        both[label] = result
-        epochs = {(origin, task): epoch for origin, task, epoch, _ in result["tasks"]}
-        statuses = {(origin, task): status for origin, task, _, status in result["tasks"]}
-        modes[label] = {"epochs": len(set(epochs.values())),
-                        "replay_added": result["replay"]["added"],
-                        "statuses": sorted(set(statuses.values()))}
-        if list(epochs.values()) != ["fixture:epoch"]:
-            violations.append(f"{label}: the task key carries more than one epoch: {sorted(set(epochs.values()))}")
-        if "resolved" in statuses.values():
-            violations.append(f"{label}: the abandoned epoch was resurrected: {statuses}")
-        if result["replay"]["added"]:
-            violations.append(f"{label}: the replay added rows: {result['replay']['added']}")
-        if len(result["causes"]) != 1:
-            violations.append(f"{label}: the cause row is not single: {result['causes']}")
-    if both["partial_first"]["tasks"] != both["complete_first"]["tasks"]:
-        violations.append("the two merge orders disagree on the final task state")
+    """The two sources of one opening, each merged into a fresh destination in one order and
+    then replayed, end in the state _SOURCE_ORACLE names. The epoch is one task row of one
+    origin, ended by the ending the live record saw whatever the order and the time of the
+    exports; no row's task link points at a task the record does not hold; each row of either
+    source stands once and the token total is their sum; each import's run is kept with the time
+    bounds it was written with; the session's time by phase is what the live events place; a
+    default export carries no prose."""
+    sources = _two_sources(Path(spec.root) / "source-merge")
+    modes, violations, finals = {}, [], {}
+    for label, merged in _merged(sources).items():
+        epoch_at_each_commit = [state["tasks"][0][3] if state["tasks"] else None for state in merged["states"]]
+        modes[label] = {"differing": merged["differing"], "epoch_at_each_commit": epoch_at_each_commit,
+                        "replay_added": merged["imports"][-1]["added"]}
+        finals[label] = merged["final"]
+        if merged["differing"]:
+            violations.append(f"{label}: the merged record differs from the oracle in "
+                              f"{merged['differing']}")
+        if "abandoned" not in epoch_at_each_commit or \
+                "open" in epoch_at_each_commit[epoch_at_each_commit.index("abandoned"):]:
+            violations.append(f"{label}: the epoch is open at a commit that follows its ending, "
+                              f"or never ends: {epoch_at_each_commit}")
+        if merged["imports"][-1]["added"]:
+            violations.append(f"{label}: the replay added rows: {merged['imports'][-1]['added']}")
+    if finals["reconstruction_first"] != finals["live_first"]:
+        violations.append("the two orders of the imports end in different records")
+    leaks = _leaks(sources["reconstruction"]) + _leaks(sources["live"])
+    if leaks:
+        violations.append(f"a default export carried {leaks[0]}")
     return {"ok": not violations, "diagnostic": violations[0] if violations else None, **modes}
 
 
-def source_merge_negative(spec, fault: str) -> dict:
-    """`duplicate-epoch`: the same merge validator over a fixture whose second store carries
-    a second epoch for the same task key — the duplicate must be refused by the contract."""
-    if fault != "duplicate-epoch":
-        raise ContractError(f"the source-merge family knows no fault {fault!r}")
+# The altered sources of the two faults read in the merged record, and the oracle facts the
+# altered merge is wrong in, and those alone.
+_ALTERED = {
+    "orphaned-child": ({"child_epoch": _OTHER_OPENING}, ["links", "unattached"]),
+    "double-counted-total": ({"doubled": True}, ["token_total", "tokens"]),
+}
+
+
+def _duplicate_epoch(root: Path) -> dict:
+    """`duplicate-epoch`: the id of the opening event is put under a second task row, in a
+    record that also holds the opening and in one that holds it in the opening's place
+    alone. The product's merge must refuse both records' exports by its own rule and write
+    nothing; which of two tasks an epoch names would otherwise be anyone's guess."""
     from lib.telemetry import portability, store
 
-    root = Path(spec.root) / "merge-fault"
     root.mkdir()
-    record_a, record_b = root / "a.sqlite", root / "b.sqlite"
-    conn = store.open_scratch(record_a)
+    sources = _two_sources(root / "sources")
+    doubled = root / "doubled.sqlite"
+    _source_record(doubled, root / "sources" / "reconstruction.sqlite", live=True)
+    conn = store.open_for_merge(doubled)
     try:
-        _seed_task(conn, "fixture:origin", "fixture:task", "fixture:epoch")
+        store.merge_rows(conn, "tasks", [{"origin": sources["origin"], "task_id": _OTHER_TASK,
+                                          "epoch": _EPOCH, "status": "open", "synthetic": 0}],
+                         portability.MERGE_KEYS["tasks"], "ignore")
         conn.commit()
     finally:
         conn.close()
-    export_a = root / "a.jsonl.gz"
-    portability.export(record_a, export_a)
-    conn = store.open_scratch(record_b)
-    try:
-        portability.merge(conn, export_a)
-        _seed_task(conn, "fixture:origin", "fixture:task", "fixture:epoch:second")
-        conn.commit()
-    finally:
-        conn.close()
-    export_b = root / "b.jsonl.gz"
-    portability.export(record_b, export_b)
-    conn = store.open_scratch(root / "ab.sqlite")
-    rejected = []
-    try:
-        portability.merge(conn, export_a)
-        portability.merge(conn, export_b)
-        epochs = {row[2] for row in conn.execute("SELECT origin, task_id, epoch FROM tasks").fetchall()}
-        conn.commit()
-    finally:
-        conn.close()
-    if len(epochs) != 1:
-        rejected.append(f"duplicate-epoch: one task key carries {len(epochs)} epochs after the merge: "
-                        f"{sorted(epochs)}")
-    return {"rejected": rejected, "fault": fault}
+    misfiled = root / "misfiled.sqlite"
+    _source_record(misfiled, root / "sources" / "reconstruction.sqlite", live=True, task_id=_OTHER_TASK)
+    forms = {}
+    for record, held in ((doubled, ()), (misfiled, (sources["reconstruction"],))):
+        export = record.with_name(f"{record.stem}.jsonl.gz")
+        portability.export(record, export, taken_at=_T3)
+        conn = store.open_scratch(root / f"{record.stem}-destination.sqlite")
+        try:
+            for earlier in held:
+                portability.merge(conn, earlier)
+            conn.commit()
+            before = _merged_state(conn, sources["origin"])
+            try:
+                portability.merge(conn, export)
+                outcome = "the merge accepted the export"
+            except portability.Refused as err:
+                outcome = str(err)
+            conn.commit()
+            forms[record.stem] = {"outcome": outcome,
+                                  "written": _merged_state(conn, sources["origin"]) != before}
+        finally:
+            conn.close()
+    return forms
+
+
+def source_merge_negative(spec, fault: str) -> dict:
+    """`duplicate-epoch` (see _duplicate_epoch). `orphaned-child`: the live record's child is
+    linked to another opening than the one its session and task name, so the merged record
+    holds a child whose link names no task. `double-counted-total`: the reconstruction files
+    the message both sources hold a second time under another id, so the merged record counts
+    that message twice. For each altered source the reading of the positive mode must find the
+    record wrong in the named facts and in no other, in both orders of the imports: the
+    number of rows in each table is then what the sound merge holds, so a reading of the
+    counts of the rows alone would pass both records."""
+    if fault == "duplicate-epoch":
+        forms = _duplicate_epoch(Path(spec.root) / f"source-merge-{fault}")
+        rejected = [f"duplicate-epoch: the merge refused the opening under two tasks ({name}): "
+                    f"{form['outcome']}"
+                    for name, form in forms.items()
+                    if "one opening is one epoch" in form["outcome"] and not form["written"]]
+        return {"rejected": rejected if len(rejected) == len(forms) else [], "forms": forms, "fault": fault}
+    if fault not in _ALTERED:
+        raise ContractError(f"the source-merge family knows no fault {fault!r}")
+    alteration, expected = _ALTERED[fault]
+    forms = {label: {"differing": outcome["differing"], "rows": outcome["states"][-1]["rows"]}
+             for label, outcome in _merged(_two_sources(Path(spec.root) / f"source-merge-{fault}",
+                                                        **alteration)).items()}
+    rejected = [f"{fault} ({label}): the merged record is wrong in {expected} and in no other oracle "
+                f"fact" for label, form in forms.items() if form["differing"] == expected]
+    return {"rejected": rejected if len(rejected) == len(forms) else [], "forms": forms, "fault": fault}
 
 
 FAMILIES = (
     Family("projection", ("verify_projection",), projection_positive, projection_negative,
-           ("unknown-field-state",)),
+           ("unknown-field-state",),
+           entries=("lib.telemetry.cause.complete_cause", "lib.telemetry.cause.registry_place",
+                    "lib.telemetry.portability.merge")),
     Family("note-binding", ("verify_note_binding",), note_binding_positive, note_binding_negative,
-           ("note-leak",)),
+           ("note-leak",),
+           entries=("lib.telemetry.cause.verify_note_binding", "lib.telemetry.portability.export",
+                    "lib.telemetry.portability.merge", "lib.telemetry.store.migrate_note_bindings")),
     Family("source-merge", ("verify_source_merge",), source_merge_positive, source_merge_negative,
-           ("duplicate-epoch",)),
+           ("duplicate-epoch", "orphaned-child", "double-counted-total"),
+           entries=("lib.telemetry.portability.merge", "lib.telemetry.portability.export",
+                    "telemetry-compare.record_phase_ms")),
 )
 
 

@@ -568,9 +568,17 @@ def class_coverage_negative(spec, fault: str) -> dict:
 
 FAMILIES = (
     Family("populations", ("verify_populations",), populations_positive, populations_negative,
-           ("shortened-census",)),
+           ("shortened-census",),
+           entries=("telemetry-compare.live_set", "telemetry-compare.historical_set",
+                    "telemetry-compare.snapshot_stems", "telemetry-compare.live",
+                    "telemetry-compare.historical")),
     Family("common-mask", ("verify_common_mask",), common_mask_positive, common_mask_negative,
-           ("overlap-kept",)),
+           ("overlap-kept",),
+           entries=("telemetry-compare.live_set", "telemetry-compare.record_phase_ms",
+                    "telemetry-compare._task_rows", "telemetry-compare._windows",
+                    "lib.telemetry.report.task_event_rows")),
     Family("class-coverage", ("require_class_coverage",), class_coverage_positive,
-           class_coverage_negative, ("late-class",)),
+           class_coverage_negative, ("late-class",),
+           entries=("lib.telemetry.report.core_version", "lib.telemetry.report.tasks",
+                    "lib.telemetry.report._head")),
 )

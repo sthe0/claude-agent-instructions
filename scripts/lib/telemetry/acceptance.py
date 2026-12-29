@@ -71,6 +71,11 @@ class Family:
     its private fixture. ``negative(spec, fault)`` drives the *same* validators over the
     fixture altered for ``fault`` and must return ``{rejected: [...]}`` — the rejection is
     the pass condition of a negative mode; an empty list is an escaped fault.
+
+    ``entries`` names the product's functions the verdict goes through (`module.function`, a
+    command file of `scripts/` loaded as a family loads it). A verdict is the product's only
+    when the product took part: a family that names none judges the harness alone, and the run
+    reports it as missing evidence rather than a result.
     """
 
     name: str
@@ -79,6 +84,23 @@ class Family:
     negative: "object | None" = None
     faults: tuple = ()
     live: tuple = ()  # obligations that need live evidence this run cannot provide
+    entries: tuple = ()  # the product's functions the verdict goes through
+
+
+NO_ENTRY = "names no product entry point: its verdict is the harness's own, not a statement about the product"
+
+
+def resolve(entry: str) -> "tuple[object, str]":
+    """The module and the attribute a family's entry names. A command file of `scripts/`
+    (`telemetry-compare`) is the module a family loads; anything else is imported by name."""
+    module_name, _, attribute = entry.rpartition(".")
+    if (SCRIPTS / f"{module_name}.py").exists():
+        return load_script(module_name), attribute
+    import importlib
+
+    if str(SCRIPTS) not in sys.path:
+        sys.path.insert(0, str(SCRIPTS))
+    return importlib.import_module(module_name), attribute
 
 
 @dataclass
@@ -236,6 +258,10 @@ def run_contracts(spec: Spec, families: list) -> "tuple[int, dict]":
         with tempfile.TemporaryDirectory(prefix="telemetry-acceptance-") as root:
             spec.root = Path(root)
             for family in enabled:
+                if not family.entries:
+                    # a verdict that goes through no product path judges the harness alone
+                    verdicts.append(Verdict(family.name, "missing", f"family {family.name} {NO_ENTRY}"))
+                    continue
                 if spec.fault is None and paired and not family.faults:
                     # a result required in both modes owes its paired negative: skipping the
                     # assertion for want of a fault is a defect of this harness, not a proof
@@ -289,24 +315,31 @@ def run_contracts(spec: Spec, families: list) -> "tuple[int, dict]":
 def run_fault_matrix(spec: Spec, families: list) -> "tuple[int, dict]":
     """`--fault-matrix`: every registered fault must be detected (exit 1) when run alone.
     The matrix exits 0 only when every fault was caught by its own family. A matrix with no
-    fault in it proves nothing: an enabled family that declares no fault is a harness defect."""
-    rows, escaped, unarmed = {}, [], []
+    fault in it proves nothing: an enabled family that declares no fault is a harness defect,
+    and so is one whose verdict goes through no product entry point."""
+    rows, escaped, unarmed, unentered = {}, [], [], []
     for family in families:
         if not spec.enabled(family):
             continue
         if not family.faults:
             unarmed.append(family.name)
+        if not family.entries:
+            unentered.append(family.name)
         for fault in family.faults:
             single = replace(spec, fault=fault, fault_matrix=False, root=None)
             code, report = run_contracts(single, families)
             rows[fault] = {"exit": code, "family": family.name, "diagnostic": report.get("diagnostic")}
             if code != REJECTED:
                 escaped.append(fault)
-    if not rows or unarmed:
+    if not rows or unarmed or unentered:
+        if not rows:
+            diagnostic = "the fault matrix ran no fault"
+        else:
+            silent = [name for name in unentered + unarmed]
+            diagnostic = f"enabled families that name no product entry point or no fault: {sorted(silent)}"
         return EXIT_HARNESS_DEFECT, {"acceptance": ACCEPTANCE_VERSION, "ok": False, "faults": rows,
-                                     "faultless_families": unarmed, "escaped": [],
-                                     "diagnostic": "the fault matrix ran no fault" if not rows else
-                                     f"enabled families that declare no fault: {unarmed}"}
+                                     "faultless_families": unarmed, "families_without_entry": unentered,
+                                     "escaped": [], "diagnostic": diagnostic}
     return (PROVED if not escaped else REJECTED), {"acceptance": ACCEPTANCE_VERSION, "ok": not escaped,
                                                    "faults": rows, "escaped": escaped,
                                                    "diagnostic": None if not escaped else
