@@ -1655,10 +1655,18 @@ def authorization_chain_negative(spec, fault: str) -> dict:
             escaped = f"a merge edited by hand gives {readings[1]}, not [{wanted!r}]"
         return {"rejected": rejected, "fault": fault, "escaped": escaped}
     if fault == "scope-replay":
-        reused = [{**OPERATING_PROOFS[0], "kind": "operation_authorization", "version": OPERATING_VERSION}]
-        replayed = [{**OPERATING_PROOFS[2], "scope": "fixture:another-profile"}]
+        # Each faulty chain is the valid chain with its authorization changed in one respect, so
+        # that the refusal read is the rule the fault names; a chain that holds the changed
+        # proof alone is refused for the proofs it lacks before the authorization is read.
+        def with_authority(change: dict) -> list:
+            return [{**proof, **change} if proof["kind"] == "operation_authorization" else proof
+                    for proof in OPERATING_PROOFS]
+
+        reused = with_authority({"id": OPERATING_PROOFS[0]["id"]})
+        replayed = with_authority({"scope": "fixture:another-profile"})
         wanted = ("operation_authorization: it is the pilot's approval used again",
-                  "operation_authorization: it authorizes fixture:another-profile")
+                  f"operation_authorization: it authorizes fixture:another-profile at {OPERATING_VERSION}, "
+                  f"not the operating {OPERATION['scope']} at {OPERATING_VERSION}")
         if operation_refusals(OPERATING_PROOFS):
             escaped = f"the control, the valid chain, is refused: {operation_refusals(OPERATING_PROOFS)[0]}"
         else:

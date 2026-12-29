@@ -22,6 +22,12 @@ Exit codes are part of the interface:
 
 `--fault-matrix` runs every fault of the enabled families alone, each through the same command,
 and exits 0 only when each was rejected with exit 1.
+
+The other modes the order names (`MODES` below) take the options of the approved plan's
+invocations. A mode runs through the adapter this delivery provides for it; a mode without one
+reports that it is not delivered in this version and exits 2, because a result it cannot reach
+is not a result. An option outside its mode's table is refused by the command line, and so is
+an abbreviation of one.
 """
 from __future__ import annotations
 
@@ -38,8 +44,92 @@ from lib.telemetry.acceptance_safety import FAMILIES as SAFETY_FAMILIES  # noqa:
 
 FAMILIES = (*SAFETY_FAMILIES, *COVERAGE_FAMILIES, *HISTORY_FAMILIES)
 
-# Subcommands the order names for the stages that follow; each is delivered by its own stage.
-PENDING_SUBCOMMANDS = ("automatic", "integration", "pilot-evidence", "report", "safety", "service")
+# The interface the order names: each mode and the options the approved plan's invocations carry.
+# A switch takes no value, an option ending in `=` takes a text and one ending in `#` an integer.
+# `contracts` is declared by `FAMILY_FLAGS` and two more options below and is listed here so
+# that this table is the whole interface; every other mode is declared from this table.
+MODES = {
+    "automatic": "--conserve-versions --deadline-scope= --fault= --fault-matrix --isolate "
+                 "--meter-deadline-s# --offline --preserve-meter --require-class-coverage "
+                 "--require-counter-deltas --require-singleton --task-epoch --verify-difficulty-scope "
+                 "--verify-fixture-identity --verify-phase-weights --verify-suite-accounting",
+    "budget": "--command-cpu-ms# --hook-cpu-ms# --hook-runs# --lock-wait-ms# --offline --pairs#",
+    "contracts": "--all-modes --conserve-versions --deadline-scope= --fault= --fault-matrix "
+                  "--meter-deadline-s# --offline --require-class-coverage --require-counter-deltas "
+                  "--require-positive-and-negative --task-epoch --verify-authorization-chain "
+                  "--verify-common-mask --verify-difficulty-scope --verify-fixture-identity "
+                  "--verify-note-binding --verify-phase-weights --verify-populations --verify-projection "
+                  "--verify-source-merge --verify-suite-accounting",
+    "cost": "--by-delivery --require-resource-coverage --task= --through-pr# "
+            "--verify-suite-accounting",
+    "deliveries": "--require-agreed-k1 --task= --through-pr#",
+    "events": "--require-loss-evidence --sealed --task= --verify-stage-history",
+    "history": "--cause-count# --full-once --max-rss-mib# --reconcile --repeat --require-slice "
+               "--slice-after-pr# --timeout-s# --verify-fixture-identity",
+    "hook-trace": "--offline --require-detection",
+    "integration": "--import-receipts= --meter-deadline-s# --read-only --recheck-current-health "
+                   "--require-counter-deltas --require-representative-demand --require-safety "
+                   "--service-evidence= --terminal-state= --verify-authorization-chain --verify-rollback",
+    "judge": "--authorization= --deadline-s# --deadline-scope= --fault= --hold-ms# --hours# "
+             "--meter-deadline-s# --observation= --read-only --require-class-coverage "
+             "--require-counter-deltas --require-representative-demand --safety= --sessions#",
+    "pilot-evidence": "--authorization= --deadline-scope= --fault= --meter-deadline-s# --observation= "
+                      "--read-only --require-class-coverage --require-continuity --require-counter-deltas "
+                      "--require-representative-demand --safety=",
+    "portability": "--all-tables --private --repeat --require-fallback --verify-note-binding "
+                   "--verify-projection --verify-source-merge",
+    "premerge": "--expect-failed-test= --offline --private-copy --source=",
+    "privacy": "--directory-mode= --file-mode= --owner",
+    "report": "--deadline-s# --deadline-scope= --historical --hold-ms# --hours# --live "
+              "--min-historical-tasks# --min-tasks# --recheck-pilot --require-class-coverage "
+              "--require-representative-demand --sessions# --verify-common-mask --verify-phase-weights "
+              "--verify-populations",
+    "safety": "--deadline-scope= --evidence= --fault= --meter-deadline-s# --read-only "
+              "--require-baseline --require-class-coverage --require-counter-deltas "
+              "--require-representative-demand --require-rollback --verify-admitted-load",
+    "service": "--authorization-and-evidence= --deadline-s# --fault= --hold-ms# --meter-deadline-s# "
+               "--observation= --read-only --require-active-profile --require-singleton --safety= "
+               "--verify-authorization-chain",
+    "signal-integrity": "--command-recorder --fault= --marker-only --offline",
+    "substrate": "--above-max --boundary --calibration --expect-threshold= --fault= --independent "
+                 "--min-calibration-findings# --require-exit-coverage --verify-difficulty-scope "
+                 "--verify-fixture-identity",
+    "suite": "--all-telemetry --deny-skip --offline --require-baseline --require-shared-root-controls "
+             "--verify-executed-nodes",
+    "tokens": "--bound-pr# --imported-coverage --require-compaction --require-spawn --task= "
+              "--task-epoch-totals",
+    "versions": "--conserve-versions --min-heads# --no-synthetic --registry --require-other --task-epoch",
+    "writer-compatibility": "--historical-bound-pr# --min-original-deliveries# --offline --pinned-judge-count#",
+}
+
+# The adapter of each mode this delivery runs: a function of the parsed arguments returning the
+# exit code and the report, behind the existing command that holds the check. A mode absent
+# here is not delivered in this version.
+ADAPTERS: dict = {}
+
+
+def undelivered() -> tuple:
+    """The modes the order names for which this delivery has no adapter, in alphabetical order;
+    `contracts` is run by the command itself."""
+    return tuple(sorted(mode for mode in MODES if mode != "contracts" and mode not in ADAPTERS))
+
+
+def _declare(commands, mode: str, options: str) -> None:
+    """The subparser of one mode declared by `MODES`."""
+    delivered = mode == "contracts" or mode in ADAPTERS
+    sub = commands.add_parser(mode, allow_abbrev=False,
+                              help="run the contract families" if mode == "contracts" else
+                              None if delivered else "not delivered in this version")
+    for option in () if mode == "contracts" else options.split():
+        name = option.rstrip("=#")
+        kind = option[len(name):]
+        if kind == "#":
+            sub.add_argument(name, type=int)
+        elif kind == "=":
+            sub.add_argument(name)
+        else:
+            sub.add_argument(name, action="store_true")
+
 
 FAMILY_FLAGS = {
     "all_modes": "--all-modes",
@@ -63,15 +153,14 @@ FAMILY_FLAGS = {
 
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(prog="telemetry-acceptance.py", description=__doc__,
-                                     formatter_class=argparse.RawDescriptionHelpFormatter)
+                                     formatter_class=argparse.RawDescriptionHelpFormatter, allow_abbrev=False)
     parser.add_argument("--version", action="version",
                         version=f"telemetry-acceptance {acceptance.ACCEPTANCE_VERSION}")
     commands = parser.add_subparsers(dest="command", metavar="COMMAND", required=True)
-    contracts = commands.add_parser("contracts", help="run the contract families")
-    # Named by the order for the stages that follow; each is delivered by its own stage, so
-    # the command reports the missing interface instead of refusing to know the name.
-    for name in PENDING_SUBCOMMANDS:
-        commands.add_parser(name, help="a later stage delivers this command; not available in this version")
+    for mode, options in MODES.items():
+        _declare(commands, mode, options)
+    # The flags of the contract families; `contracts` takes them beside the options of its row.
+    contracts = commands.choices["contracts"]
     contracts.add_argument("--offline", action="store_true",
                            help="run with no external service; obligations that need live "
                                 "evidence are reported, not required")
@@ -104,11 +193,15 @@ def run(args: argparse.Namespace) -> "tuple[int, dict]":
     missing interface, never a success."""
     base = {"acceptance": acceptance.ACCEPTANCE_VERSION, "command": args.command}
     if args.command != "contracts":
-        pending = args.command in PENDING_SUBCOMMANDS
-        return acceptance.MISSING_EVIDENCE, {
-            **base, "ok": False,
-            "diagnostic": (f"the {args.command!r} subcommand is not delivered in this version"
-                           if pending else f"unknown subcommand {args.command!r}")}
+        adapter = ADAPTERS.get(args.command)
+        if adapter is None:
+            return acceptance.MISSING_EVIDENCE, {
+                **base, "ok": False,
+                "diagnostic": f"the {args.command!r} subcommand is not delivered in this version"}
+        try:
+            return adapter(args)
+        except acceptance.ContractError as error:
+            return acceptance.MISSING_EVIDENCE, {**base, "ok": False, "diagnostic": str(error)}
     fields = {name: getattr(args, name) for name in ("offline", "deadline_scope", "meter_deadline_s",
                                                      *FAMILY_FLAGS)}
     spec = acceptance.Spec(**fields, fault=args.fault, fault_matrix=args.fault_matrix)

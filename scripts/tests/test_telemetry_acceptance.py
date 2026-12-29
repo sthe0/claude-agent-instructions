@@ -201,6 +201,21 @@ def test_a_rebuilt_family_reads_the_product_and_refuses_its_own_fault(name, opti
     assert report["diagnostic"].startswith(f"{family.faults[0]}: "), report["diagnostic"]
 
 
+def _every_fault():
+    return [(family, fault) for family in command.FAMILIES for fault in family.faults]
+
+
+@pytest.mark.parametrize("family, fault", _every_fault(), ids=lambda value: getattr(value, "name", value))
+def test_every_fault_a_family_declares_is_refused_alone_through_the_command(family, fault):
+    """Each fault a family declares, and not only the first of a family, is refused when it is
+    run alone: the rejection names that fault first, with or without the order it showed in."""
+    flags = [command.FAMILY_FLAGS[flag] for flag in family.flags if flag in command.FAMILY_FLAGS]
+    code, report = command.run(_parse(["contracts", "--offline", *flags, "--deadline-scope",
+                                       "sessions-and-explicit-tasks", "--fault", fault]))
+    assert code == REJECTED, report
+    assert report["diagnostic"].split(":", 1)[0].split(" ", 1)[0] == fault, report["diagnostic"]
+
+
 def test_the_suite_accounting_family_sees_a_failed_command_counted_as_a_timed_pair(monkeypatch):
     """With the bench's own rule counting a pair whose command failed, the family reports the
     fault as escaped: its refusal is the product's, and not a rule of the family's own."""
@@ -463,11 +478,157 @@ def test_an_unknown_option_or_two_fault_modes_are_refused():
         assert stopped.value.code == MISSING
 
 
-@pytest.mark.parametrize("subcommand", command.PENDING_SUBCOMMANDS)
-def test_a_subcommand_of_a_later_stage_is_reported_as_not_delivered(subcommand):
-    code, report = command.run(_parse([subcommand]))
-    assert code == MISSING and report["ok"] is False
-    assert report["diagnostic"] == f"the {subcommand!r} subcommand is not delivered in this version"
+# Every argument set the approved plan invokes, one per line and in the plan's order. `I` is the
+# directory of the order's inputs and `$V` the threshold the calibration reads from the
+# configuration. The plan makes 39 invocations with these 35 argument sets: `events` is one set
+# on five stages.
+I = "/home/the0/claude-agent-instructions-core-telemetry-db.inputs/core-telemetry-db.r49h"
+CLOCK = "--deadline-scope sessions-and-explicit-tasks --meter-deadline-s 600"
+DEMAND = f"--require-class-coverage {CLOCK} --require-counter-deltas --require-representative-demand"
+VERIFY = ("--offline --all-modes --require-positive-and-negative --task-epoch --conserve-versions "
+          "--require-class-coverage --deadline-scope sessions-and-explicit-tasks --meter-deadline-s 600 "
+          "--require-counter-deltas --verify-phase-weights --verify-projection --verify-populations "
+          "--verify-common-mask --verify-difficulty-scope --verify-fixture-identity --verify-note-binding "
+          "--verify-source-merge --verify-authorization-chain --verify-suite-accounting")
+AUTOMATIC = ("--offline --isolate --fault-matrix --require-singleton --preserve-meter --task-epoch "
+             f"--conserve-versions --require-class-coverage {CLOCK} --require-counter-deltas "
+             "--verify-phase-weights --verify-difficulty-scope --verify-fixture-identity "
+             "--verify-suite-accounting")
+PILOT_INPUTS = f"--authorization {I}/pilot.json --observation {I}/observation.json --safety {I}/safety.json"
+INVOCATIONS = (
+    f"signal-integrity --offline --command-recorder --marker-only",
+    "signal-integrity --offline --command-recorder --marker-only --fault missing-recorder",
+    "substrate --calibration --expect-threshold $V --min-calibration-findings 3 --independent",
+    "substrate --calibration --fault missed-qualifying-place",
+    "events --task core-telemetry-db --sealed --require-loss-evidence --verify-stage-history",
+    "history --slice-after-pr 1 --repeat --reconcile --max-rss-mib 256",
+    "writer-compatibility --offline --historical-bound-pr 6 --pinned-judge-count 15 "
+    "--min-original-deliveries 6",
+    f"judge {PILOT_INPUTS} --hours 24 --sessions 50 --deadline-s 600 --hold-ms 5000 --read-only {DEMAND}",
+    f"judge {PILOT_INPUTS} --hours 24 --sessions 50 --deadline-s 600 --hold-ms 5000 --read-only "
+    f"{DEMAND} --fault queue-601s-instant-transfer",
+    "premerge --offline --private-copy --source 7a85cb09 --expect-failed-test "
+    "test_launcher_limits_old_checkouts_without_their_own_conftest",
+    "premerge --offline --private-copy --source e0d3cf33 --expect-failed-test "
+    "test_only_large_automatic_requests_can_start_up_to_two_short_after_waiting",
+    f"contracts {VERIFY}",
+    f"contracts {VERIFY} --fault failed-command-counted",
+    f"automatic {AUTOMATIC}",
+    f"automatic {AUTOMATIC} --fault overlapping-writers",
+    f"safety --evidence {I}/safety.json --read-only --require-baseline --require-rollback {DEMAND} "
+    "--verify-admitted-load",
+    f"safety --evidence {I}/safety.json --read-only --require-baseline --require-rollback {DEMAND} "
+    "--verify-admitted-load --fault hold-5001ms",
+    f"pilot-evidence {PILOT_INPUTS} --read-only --require-continuity {DEMAND}",
+    f"pilot-evidence {PILOT_INPUTS} --read-only --require-continuity {DEMAND} --fault omitted-end",
+    f"service --authorization-and-evidence {I}/service.json --observation {I}/observation.json "
+    f"--safety {I}/safety.json --read-only --require-active-profile --require-singleton "
+    "--deadline-s 600 --hold-ms 5000 --meter-deadline-s 600 --verify-authorization-chain",
+    f"service --authorization-and-evidence {I}/service.json --observation {I}/observation.json "
+    f"--safety {I}/safety.json --read-only --require-active-profile --require-singleton "
+    "--deadline-s 600 --hold-ms 5000 --meter-deadline-s 600 --verify-authorization-chain "
+    "--fault stale-receipt-stopped-owner",
+    "deliveries --task core-telemetry-db --through-pr 16 --require-agreed-k1",
+    "suite --all-telemetry --require-baseline --deny-skip --offline --require-shared-root-controls "
+    "--verify-executed-nodes",
+    "hook-trace --offline --require-detection",
+    "events --task core-telemetry-db --sealed --require-loss-evidence",
+    "tokens --task core-telemetry-db --require-spawn --require-compaction --imported-coverage "
+    "--bound-pr 7 --task-epoch-totals",
+    "substrate --independent --calibration --boundary --above-max --require-exit-coverage "
+    "--verify-difficulty-scope --verify-fixture-identity",
+    "report --historical --live --min-tasks 5 --min-historical-tasks 5 --recheck-pilot --hours 24 "
+    "--sessions 50 --deadline-s 600 --hold-ms 5000 --require-class-coverage "
+    "--deadline-scope sessions-and-explicit-tasks --verify-phase-weights --require-representative-demand "
+    "--verify-populations --verify-common-mask",
+    "history --full-once --reconcile --cause-count 235 --max-rss-mib 256 --timeout-s 9000 "
+    "--require-slice --verify-fixture-identity",
+    "portability --all-tables --repeat --require-fallback --private --verify-projection "
+    "--verify-note-binding --verify-source-merge",
+    "privacy --owner --file-mode 0600 --directory-mode 0700",
+    "budget --hook-runs 1000 --hook-cpu-ms 20 --pairs 20 --command-cpu-ms 250 --lock-wait-ms 250 --offline",
+    "cost --task core-telemetry-db --through-pr 16 --by-delivery --require-resource-coverage "
+    "--verify-suite-accounting",
+    "integration --import-receipts 1,2,3 --require-safety --verify-rollback --read-only "
+    "--meter-deadline-s 600 --require-counter-deltas --require-representative-demand "
+    f"--terminal-state active-profile --service-evidence {I}/service.json --recheck-current-health "
+    "--verify-authorization-chain",
+    "versions --min-heads 2 --require-other --no-synthetic --registry --task-epoch --conserve-versions",
+)
+
+
+def _options(mode: str) -> set:
+    return {option.rstrip("=#") for option in command.MODES[mode].split()}
+
+
+def _argv(mode: str, *without: str) -> list:
+    """The command line of a mode that switches on each option of its row, a value where the
+    row asks one, and leaves out the options named."""
+    argv = [mode]
+    for option in command.MODES[mode].split():
+        name = option.rstrip("=#")
+        if name in without:
+            continue
+        argv += [name, "600" if option.endswith("#") else "x"] if option[-1] in "=#" else [name]
+    return argv
+
+
+def test_the_modes_the_plan_invokes_and_their_options_are_the_command_s_interface():
+    """Every argument set of the approved plan is the command line of a mode, and the table of
+    modes holds exactly the modes and the option names those sets use."""
+    modes, options = set(), set()
+    for invocation in INVOCATIONS:
+        words = invocation.replace("$V", "28").split()
+        modes.add(_parse(words).command)
+        options.update(word for word in words if word.startswith("--"))
+    assert (len(modes), len(options), len(INVOCATIONS)) == (23, 107, 35)
+    assert modes == set(command.MODES)
+    assert options == set().union(*(_options(mode) for mode in command.MODES))
+
+
+@pytest.mark.parametrize("mode", sorted(command.MODES))
+def test_a_mode_parses_the_options_of_its_row_and_no_other(mode):
+    """The command line of a mode takes each option of its row with the kind of value the row
+    names, and refuses an option of another mode and an abbreviation of its own."""
+    # the two fault modes of `contracts` are exclusive, so one of them is left out of its line
+    argv = _argv(mode, *(("--fault-matrix",) if mode == "contracts" else ()))
+    assert _parse(argv).command == mode
+    with pytest.raises(SystemExit) as stopped:
+        _parse([*argv, "--no-such-option"])
+    assert stopped.value.code == MISSING
+    foreign = next(option for other in sorted(command.MODES) if other != mode
+                  for option in _options(other) if option not in _options(mode))
+    switch = next(option.rstrip("=#") for option in command.MODES[mode].split()
+                  if option[-1] not in "=#")
+    for refused in (foreign, switch[:6]):
+        with pytest.raises(SystemExit) as stopped:
+            command.main([mode, refused])
+        assert stopped.value.code == MISSING
+
+
+def test_the_options_a_mode_declares_are_those_of_its_row():
+    """The parsers are built from the table, `contracts` by hand: its parser takes what its row
+    names, an integer where the row marks one, and its two fault modes stay exclusive."""
+    choices = command.build_parser()._subparsers._group_actions[0].choices
+    for mode, sub in choices.items():
+        assert set(sub._option_string_actions) == _options(mode) | {"-h", "--help"}
+    assert _parse(["contracts", "--meter-deadline-s", "7"]).meter_deadline_s == 7
+    assert _parse(["budget", "--pairs", "20", "--lock-wait-ms", "250"]).pairs == 20
+    assert _parse(["privacy", "--file-mode", "0600"]).file_mode == "0600"
+    with pytest.raises(SystemExit) as stopped:
+        _parse(["contracts", "--meter-deadline-s", "soon"])
+    assert stopped.value.code == MISSING
+
+
+@pytest.mark.parametrize("subcommand", command.undelivered())
+def test_a_mode_without_an_adapter_is_reported_as_not_delivered(subcommand):
+    """A mode this delivery cannot run reports that, whichever options it was given: a result
+    the command cannot reach is not a success."""
+    for argv in ([subcommand], _argv(subcommand)):
+        code, report = command.run(_parse(argv))
+        assert code == MISSING and report["ok"] is False
+        assert report["diagnostic"] == (f"the {subcommand!r} subcommand is not delivered in this "
+                                        "version")
 
 
 def test_an_unknown_subcommand_is_refused_by_the_command_line():
