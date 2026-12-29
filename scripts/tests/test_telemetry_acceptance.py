@@ -216,16 +216,75 @@ def test_every_fault_a_family_declares_is_refused_alone_through_the_command(fami
     assert report["diagnostic"].split(":", 1)[0].split(" ", 1)[0] == fault, report["diagnostic"]
 
 
-def test_the_suite_accounting_family_sees_a_failed_command_counted_as_a_timed_pair(monkeypatch):
-    """With the bench's own rule counting a pair whose command failed, the family reports the
-    fault as escaped: its refusal is the product's, and not a rule of the family's own."""
+SUITE_FAULT = ["contracts", "--offline", "--verify-suite-accounting", "--fault"]
+
+
+def _suite_family(report: dict) -> dict:
+    return next(entry for entry in report["families"] if entry["family"] == "suite-accounting")
+
+
+def test_a_bench_that_times_a_failed_command_lets_the_fault_escape_and_refuses_nothing_else(
+        monkeypatch):
+    """With the bench's own rule timing a pair whose command failed, the family reports the
+    fault as escaped and names the pair: its refusal is the product's and not a rule of the
+    family's own, and the gate's sound refusals of an unfinished command are no refusal of this
+    fault's."""
     bench = acceptance.load_script("telemetry-bench")
     monkeypatch.setattr(bench, "pair_excess",
                         lambda verb, on, off: (on["cost"][0] - off["cost"][0], None))
-    code, report = command.run(_parse(["contracts", "--offline", "--verify-suite-accounting",
-                                       "--fault", "failed-command-counted"]))
+    code, report = command.run(_parse([*SUITE_FAULT, "failed-command-counted"]))
     assert code == PROVED, report  # an escaped fault proves, and so fails the negative control
-    assert "escaped detection in suite-accounting" in report["diagnostic"]
+    assert report["diagnostic"] == "fault 'failed-command-counted' escaped detection in suite-accounting"
+    modes = _suite_family(report)["modes"]
+    assert modes["rejected"] == [] and modes["escaped"] == (
+        "fault 'failed-command-counted' was not detected: a measured pair whose command failed: "
+        "the bench refused {'status': 0}, not 1 of 20 pairs"), modes
+
+
+@pytest.mark.parametrize("fault, name, exit_as_written", [
+    ("failed-command-as-pass", "a failed command", "exited 2"),
+    ("cancelled-command-as-pass", "a cancelled command", "exited None"),
+    ("cancelled-exit-as-text", "a cancelled command whose exit is written as text", "exited '0'"),
+])
+def test_an_unfinished_command_claiming_a_pass_is_refused_for_its_command_alone(fault, name, exit_as_written):
+    """Each of the three records the fault relabels is refused alone and for its command: the
+    family's one line of rejection is the gate's own, naming the exit the record carries."""
+    code, report = command.run(_parse([*SUITE_FAULT, fault]))
+    assert code == REJECTED, report
+    modes = _suite_family(report)["modes"]
+    assert modes["rejected"] == [report["diagnostic"]] and modes["escaped"] is None, modes
+    assert report["diagnostic"].startswith(
+        f"{fault}: {name}: record claims PASS for a test command that {exit_as_written}: "), report["diagnostic"]
+
+
+def test_a_record_the_gate_reads_as_a_pass_lets_its_fault_escape(monkeypatch):
+    """With the gate's rule that reads a pass replaced by one that asks nothing of the command,
+    the relabelled record is admitted and the fault escapes: the refusal read in the sound case
+    is that rule's."""
+    from lib import suite_gate
+
+    monkeypatch.setattr(suite_gate, "_pass_has_a_test_result", lambda record: True)
+    code, report = command.run(_parse([*SUITE_FAULT, "cancelled-exit-as-text"]))
+    assert code == PROVED, report
+    assert report["diagnostic"] == ("fault 'cancelled-exit-as-text' escaped detection "
+                                    "in suite-accounting")
+    assert _suite_family(report)["modes"]["escaped"] == (
+        "fault 'cancelled-exit-as-text' was not detected: "
+        "a cancelled command whose exit is written as text")
+
+
+def test_the_order_s_negative_command_is_refused_for_the_timing_of_the_failed_command_alone():
+    """The negative command of the order as it is written: exit 1, with the timing of the pair
+    whose command failed as the one cause at the top. The family refuses nothing else, and
+    every other family proves over the same command."""
+    code, report = command.run(_parse(INVOCATIONS[12].split()))
+    assert code == REJECTED, report
+    assert report["diagnostic"] == ("failed-command-counted: a measured pair whose command failed: "
+                                    "status: 'status' exited 2 on the recording-on side: not timed")
+    modes = _suite_family(report)["modes"]
+    assert modes["rejected"] == [report["diagnostic"]] and modes["escaped"] is None, modes
+    assert all(entry["kind"] == "proved" for entry in report["families"]
+               if entry["family"] != "suite-accounting"), [e for e in report["families"] if e["kind"] != "proved"]
 
 
 def test_a_fault_refused_on_one_path_and_admitted_on_another_has_not_been_rejected():

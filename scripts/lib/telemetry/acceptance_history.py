@@ -2166,12 +2166,15 @@ UNFINISHED = (("a failed command", {"exit_code": 2}, 2, "exited 2"),
                None, "the wait for worker slots expired"))
 
 
-# Commands whose record the fault relabels as a pass: a failed one, a cancelled one, and a
-# cancelled one whose exit is spelled as text instead of recorded.
-COUNTED_AS_PASS = (("a failed command", {"exit_code": 2}, {}),
-                   ("a cancelled command", {"cancelled": True}, {}),
-                   ("a cancelled command whose exit is written as text", {"cancelled": True},
-                    {"pytest_exit": "0"}))
+# The faults that relabel, in the gate's own store, the record of a command that did not finish
+# as a pass, each for one command: a failed one, a cancelled one, and a cancelled one whose
+# exit is spelled as text instead of recorded. (the fault: how the command fell short, the
+# worker's fields, the exit the record carries in place of its own) The gate's readers must
+# refuse each one for its command.
+PASS_FOR_UNFINISHED = {"failed-command-as-pass": ("a failed command", {"exit_code": 2}, {}),
+                       "cancelled-command-as-pass": ("a cancelled command", {"cancelled": True}, {}),
+                       "cancelled-exit-as-text": ("a cancelled command whose exit is written as text",
+                                                  {"cancelled": True}, {"pytest_exit": "0"})}
 
 
 # The bench's command pair as its own timing reads one run: (CPU ms, wall ms, exit code).
@@ -2337,68 +2340,82 @@ def suite_accounting_positive(spec) -> dict:
     return {"ok": not rejections, "diagnostic": rejections[0] if rejections else None, "accounts": accounts}
 
 
-def suite_accounting_negative(spec, fault: str) -> dict:
-    """`failed-command-counted`: the same gate, the same store and the same readers as in the
-    positive mode, with the one private input altered. The positive mode is proved first.
-    Then, for each command in `COUNTED_AS_PASS`, its record is replaced in the gate's own
-    store by the same record claiming the passing status; every other field stays as the
-    gate wrote it. The gate's readers (the record's admission and a later caller asking to
-    reuse) must refuse each one for its command, a later caller must run again, and the same
-    record with the exit of a finished run must be admitted: the failed or cancelled command
-    is the one cause of the refusal. A record that is counted lets the fault escape.
-
-    The bench's command pair takes the same substitution: in one pair the command on the
-    recording-on side is a failed command, as a command without a valid target would be. The
-    bench must leave that pair out of its timing and fail the run naming the command, its exit
-    and its side, with every other pair still timed: its small cost is no measurement of the
-    recording's. A pair that is counted lets the fault escape."""
-    if fault != "failed-command-counted":
-        raise ContractError(f"the suite-accounting family knows no fault {fault!r}")
-    from lib import landing_gate, suite_gate
-
-    root = Path(spec.root)
+def _control(spec, root: Path) -> dict:
+    """The positive mode over deliveries of their own under `root`. A rejection read over a
+    baseline that is not proved says nothing about the fault, so it is proved first."""
     control_spec = copy.copy(spec)
-    control_spec.root = root / "control"  # the control's deliveries are its own, apart from the fault's
+    control_spec.root = root / "control"
     control = suite_accounting_positive(control_spec)
     if not control["ok"]:
-        # a rejection read over a baseline that is not proved says nothing about the fault
         raise ContractError(f"the valid control is not proved first: {control['diagnostic']}")
-    rejected, escaped = [], None
-    for index, (name, command, exit_as_written) in enumerate(COUNTED_AS_PASS):
-        worker = _Worker(**command)
-        delivery = _Delivery(root / f"suite-accounting-fault-{index}")
-        delivery.gate(worker)
-        written = delivery.record()
-        altered = {**written, "status": suite_gate.PASS, "unavailable_reason": "", **exit_as_written}
-        relabelled = {"status", "unavailable_reason", *exit_as_written}
-        if sorted(field for field in written if altered[field] != written[field]) != sorted(relabelled):
-            raise ContractError(f"the record of {name} was not relabelled as intended")
-        landing_gate.write_record(landing_gate.git_common_dir(delivery.repo), suite_gate.RECORD_DIR,
-                                  delivery.candidate, altered)
-        admitted, reason = suite_gate.record_admits(delivery.record(), delivery.candidate, delivery.tip)
-        later = delivery.gate(worker, reuse=True)
-        if admitted or later.decision.admitted:
-            escaped = name
-            break
-        if repr(altered["pytest_exit"]) not in reason or len(worker.calls) != 2:
-            # a refusal for another reason would hide whether the failed command itself is seen,
-            # and a later caller that did not run again reused something
-            raise ContractError(f"the altered record of {name} was refused as {reason!r}, which does not "
-                                f"name its command, or the later caller ran {len(worker.calls) - 1} more time(s)")
-        if not suite_gate.record_admits({**altered, "pytest_exit": 0}, delivery.candidate, delivery.tip)[0]:
-            raise ContractError(f"the record of {name} with the exit of a finished run is refused too "
-                                f"({reason!r}): the refusal names another cause")
-        rejected.append(f"failed-command-counted: {name}: {reason}")
+    return control
+
+
+def _failed_command_counted(fault: str, control: dict) -> dict:
+    """One of the bench's command pairs with a failed command on its recording-on side, as a
+    command without a valid target would be. The bench must leave that pair out of its timing
+    and fail the run naming the command, its exit and its side, with every other pair still
+    timed: the failed command's small cost is no measurement of the recording's. The pair is
+    the fault's one alteration, so the refusal is read from the timing alone. A pair that the
+    bench counts lets the fault escape."""
     runs = [(ON_RUN, OFF_RUN)] * BENCH_PAIRS
     runs[FAILED_PAIR] = (FAILED_RUN, OFF_RUN)
     measured = _measured(load_script("telemetry-bench"), runs)
     untimed = _measurement_mismatches(runs, measured)
-    if untimed:
-        escaped = escaped or "a measured pair whose command failed"
-    else:
-        rejected.append(f"failed-command-counted: a measured pair whose command failed: "
-                        f"{measured['failures'][0]}")
-    return {"rejected": rejected, "fault": fault, "escaped": escaped, "control": sorted(control["accounts"])}
+    refused = [] if untimed else [f"{fault}: a measured pair whose command failed: {measured['failures'][0]}"]
+    return {"rejected": refused, "fault": fault,
+            "escaped": f"a measured pair whose command failed: {untimed[0]}" if untimed else None,
+            "measured": {field: measured[field] for field in MEASURED},
+            "control": sorted(control["accounts"])}
+
+
+def _unfinished_command_as_pass(root: Path, fault: str, control: dict) -> dict:
+    """The record of one command that did not finish, replaced in the gate's own store by the
+    same record claiming the passing status; every other field stays as the gate wrote it. The
+    gate's readers (the record's admission and a later caller asking to reuse) must refuse it
+    for its command, a later caller must run again, and the same record with the exit of a
+    finished run must be admitted: the unfinished command is the one cause of the refusal. A
+    record that is counted lets the fault escape."""
+    from lib import landing_gate, suite_gate
+
+    name, command, exit_as_written = PASS_FOR_UNFINISHED[fault]
+    worker = _Worker(**command)
+    delivery = _Delivery(root / "delivery")
+    delivery.gate(worker)
+    written = delivery.record()
+    altered = {**written, "status": suite_gate.PASS, "unavailable_reason": "", **exit_as_written}
+    relabelled = {"status", "unavailable_reason", *exit_as_written}
+    if sorted(field for field in written if altered[field] != written[field]) != sorted(relabelled):
+        raise ContractError(f"the record of {name} was not relabelled as intended")
+    landing_gate.write_record(landing_gate.git_common_dir(delivery.repo), suite_gate.RECORD_DIR,
+                              delivery.candidate, altered)
+    admitted, reason = suite_gate.record_admits(delivery.record(), delivery.candidate, delivery.tip)
+    later = delivery.gate(worker, reuse=True)
+    if admitted or later.decision.admitted:
+        return {"rejected": [], "fault": fault, "escaped": name, "control": sorted(control["accounts"])}
+    if repr(altered["pytest_exit"]) not in reason or len(worker.calls) != 2:
+        # a refusal for another reason would hide whether the unfinished command itself is
+        # seen, and a later caller that did not run again reused something
+        raise ContractError(f"the altered record of {name} was refused as {reason!r}, which does not "
+                            f"name its command, or the later caller ran {len(worker.calls) - 1} more time(s)")
+    if not suite_gate.record_admits({**altered, "pytest_exit": 0}, delivery.candidate, delivery.tip)[0]:
+        raise ContractError(f"the record of {name} with the exit of a finished run is refused too "
+                            f"({reason!r}): the refusal names another cause")
+    return {"rejected": [f"{fault}: {name}: {reason}"], "fault": fault, "escaped": None,
+            "control": sorted(control["accounts"])}
+
+
+def suite_accounting_negative(spec, fault: str) -> dict:
+    """The same gate, the same store, the same bench and the same readers as in the positive
+    mode, with one private input altered for each fault. The positive mode is proved first
+    over deliveries of its own, and each fault is one alteration: its refusal is read for
+    that alteration alone."""
+    if fault == "failed-command-counted":
+        return _failed_command_counted(fault, _control(spec, Path(spec.root) / fault))
+    if fault not in PASS_FOR_UNFINISHED:
+        raise ContractError(f"the suite-accounting family knows no fault {fault!r}")
+    root = Path(spec.root) / fault
+    return _unfinished_command_as_pass(root, fault, _control(spec, root))
 
 
 FAMILIES = (
@@ -2428,7 +2445,9 @@ FAMILIES = (
                     "lib.telemetry.acceptance_history.merge_refusals",
                     "lib.telemetry.acceptance_history.operation_refusals")),
     Family("suite-accounting", ("verify_suite_accounting",), suite_accounting_positive,
-           suite_accounting_negative, ("failed-command-counted",),
+           suite_accounting_negative,
+           ("failed-command-counted", "failed-command-as-pass", "cancelled-command-as-pass",
+            "cancelled-exit-as-text"),
            ("the working suite gate store's own records",),
            entries=("lib.suite_gate.run_suite", "lib.suite_gate.record_admits",
                     "telemetry-bench.pair_excess")),
