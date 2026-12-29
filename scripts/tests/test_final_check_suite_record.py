@@ -225,6 +225,7 @@ def _write_suite_record(work, head, base, **fields):
         "base_sha": base,
         "sandbox_core_sha": head,
         "status": suite_gate.PASS,
+        "pytest_exit": 0,  # the gate writes the test command's exit into every record it stores
         "new_failures": [],
         "unavailable_reason": "",
         "waiver": None,

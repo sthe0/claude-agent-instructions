@@ -455,8 +455,35 @@ def admission_summary(record: dict) -> str:
     return str(record.get("status"))
 
 
+SETTLED = ("confirmed", "unconfirmed")
+
+
+def _pass_has_a_test_result(record: dict) -> bool:
+    """Whether the recorded test command's own result can stand behind a pass.
+
+    ``classify`` reads a test command's ids only when it finished (exit 0 or 1); any other exit
+    is an unavailable run. The one exception is a run cut short after collection. Its record
+    accounts for each id it left unfinished (``_execute``, ``_rerun_detail``): the id fails on
+    the tip as well, or a rerun settled it and the record says how.
+    """
+    exit_code = record.get("pytest_exit")
+    if isinstance(exit_code, int) and not isinstance(exit_code, bool) and exit_code in (0, 1):
+        return True
+    unfinished = record.get("unfinished")
+    on_tip, reruns = record.get("baseline_failures"), record.get("reruns")
+    if not (isinstance(unfinished, list) and unfinished
+            and isinstance(on_tip, list) and isinstance(reruns, dict)):
+        return False
+    return all(i in on_tip or (isinstance(reruns.get(i), dict) and reruns[i].get("result") in SETTLED)
+               for i in unfinished)
+
+
 def record_admits(record: object, candidate_sha: str, tip: str) -> tuple[bool, str]:
-    """(admitted, reason). Binds the record to the candidate and to the live remote tip."""
+    """(admitted, reason). Binds the record to the candidate and to the live remote tip.
+
+    A pass is read only from a record whose test command finished or left nothing unaccounted
+    for: the status alone does not make a failed or cancelled command a pass.
+    """
     if not isinstance(record, dict):
         return False, "record is not a JSON object"
     bound, why_not = shared.check_binding(
@@ -477,6 +504,10 @@ def record_admits(record: object, candidate_sha: str, tip: str) -> tuple[bool, s
         more = f", +{len(new_failures) - 3} more" if len(new_failures) > 3 else ""
         return False, f"the candidate adds {len(new_failures)} test failure(s) absent on the tip: {shown}{more}"
     if status == PASS:
+        if not _pass_has_a_test_result(record):
+            return False, (f"record claims PASS for a test command that exited {record.get('pytest_exit')!r}: "
+                           "a pass is read only from a command that finished (exit 0 or 1), or from "
+                           "unfinished tests the record shows failing on the tip or settled by reruns")
         return True, PASS
     if not _waiver_ok(record.get("waiver")):
         return False, (

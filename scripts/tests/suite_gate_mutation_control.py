@@ -131,6 +131,31 @@ CATALOGUE: "dict[str, Mutant]" = {
             "test_an_unavailable_run_without_a_waiver_is_refused",
         ),
     ),
+    "suite-pass-needs-a-finished-command": Mutant(
+        LIB,
+        "        if not _pass_has_a_test_result(record):",
+        "        if False:",
+        _ids(
+            "test_a_pass_record_without_its_command_s_exit_is_refused",
+            "test_a_stored_pass_over_a_failed_command_makes_the_landing_run_the_suite_again",
+        ),
+    ),
+    "suite-pass-keeps-a-run-settled-by-reruns": Mutant(
+        LIB,
+        "    return all(i in on_tip or (isinstance(reruns.get(i), dict) and reruns[i].get(\"result\") in SETTLED)",
+        "    return all(False and i in on_tip or (isinstance(reruns.get(i), dict) and reruns[i].get(\"result\") in SETTLED)",
+        _ids("test_a_pass_is_read_only_from_a_command_that_finished_or_a_run_settled_by_reruns"),
+    ),
+    "suite-pass-needs-each-unfinished-test-settled": Mutant(
+        LIB,
+        "    return all(i in on_tip or (isinstance(reruns.get(i), dict) and reruns[i].get(\"result\") in SETTLED)\n"
+        "               for i in unfinished)",
+        "    return all(True for i in on_tip)",
+        _ids(
+            "test_a_cut_short_run_naming_no_unfinished_test_lends_a_pass_no_exit",
+            "test_a_cut_short_run_leaving_an_unfinished_test_unsettled_lends_a_pass_no_exit",
+        ),
+    ),
     "suite-collection-errors-count": Mutant(
         LIB,
         "    def pytest_collectreport(self, report):",

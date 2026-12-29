@@ -206,13 +206,23 @@ def world_no_gate(tmp_path, monkeypatch):
     return build_world(tmp_path, monkeypatch, with_gate=False)
 
 
-def make_record(candidate, tip, *, status=gate.PASS, new=(), reason="", waiver=None, sandbox=None):
+_UNSPECIFIED = object()  # an exit the caller did not choose: the one its status stands for
+
+
+def make_record(candidate, tip, *, status=gate.PASS, new=(), reason="", waiver=None, sandbox=None,
+                pytest_exit=_UNSPECIFIED, unfinished=(), reruns=None, baseline_failures=()):
+    """A record as the gate writes one: it says how its test command exited, and for each id it
+    left unfinished what became of it. A pass names a command that finished (exit 0 or 1)."""
     return {
         "schema": gate.SCHEMA,
         "candidate_sha": candidate,
         "base_sha": tip,
         "sandbox_core_sha": sandbox or candidate,
         "status": status,
+        "pytest_exit": pytest_exit if pytest_exit is not _UNSPECIFIED else (0 if status == gate.PASS else 1),
+        "unfinished": list(unfinished),
+        "baseline_failures": list(baseline_failures),
+        "reruns": dict(reruns or {}),
         "new_failures": list(new),
         "unavailable_reason": reason,
         "waiver": waiver,
@@ -857,6 +867,57 @@ def test_a_record_whose_status_contradicts_its_failure_lists_is_refused():
     assert not gate.record_admits(make_record(SHA_A, SHA_B, new=[FAILED_A]), SHA_A, SHA_B)[0]
     assert not gate.record_admits(make_record(SHA_A, SHA_B, reason="timeout"), SHA_A, SHA_B)[0]
     assert not gate.record_admits(make_record(SHA_A, SHA_B, status=gate.FAIL), SHA_A, SHA_B)[0]
+
+
+def test_a_pass_is_read_only_from_a_command_that_finished_or_a_run_settled_by_reruns():
+    assert gate.record_admits(make_record(SHA_A, SHA_B), SHA_A, SHA_B) == (True, gate.PASS)
+    # tests the tip fails as well: the command exited 1, and no failure is new
+    assert gate.record_admits(make_record(SHA_A, SHA_B, pytest_exit=1), SHA_A, SHA_B) == (True, gate.PASS)
+    # a run cut short after collection: each id it left unfinished was rerun (``_rerun_detail``
+    # says how) or fails on the tip as well; its exit is neither 0 nor 1
+    settled = {"first_run": "unfinished", "failed_rounds": [], "result": "unconfirmed"}
+    cut_short = make_record(SHA_A, SHA_B, pytest_exit=-9, unfinished=[FAILED_A, FAILED_B],
+                            reruns={FAILED_A: settled}, baseline_failures=[FAILED_B])
+    assert gate.record_admits(cut_short, SHA_A, SHA_B) == (True, gate.PASS)
+
+
+@pytest.mark.parametrize("exit_code", [2, 5, None, "0", 1.0, True])
+def test_a_pass_is_not_read_from_a_failed_or_cancelled_command(exit_code):
+    ok, reason = gate.record_admits(make_record(SHA_A, SHA_B, pytest_exit=exit_code), SHA_A, SHA_B)
+    assert not ok and f"exited {exit_code!r}" in reason
+
+
+def test_a_pass_record_without_its_command_s_exit_is_refused():
+    record = make_record(SHA_A, SHA_B)
+    del record["pytest_exit"]
+    ok, reason = gate.record_admits(record, SHA_A, SHA_B)
+    assert not ok and "exited None" in reason
+
+
+def test_a_cut_short_run_naming_no_unfinished_test_lends_a_pass_no_exit():
+    for unfinished in ([], "", {}, 3, [None]):  # no id, no list, or a name that is no test id
+        record = {**make_record(SHA_A, SHA_B, pytest_exit=-9), "unfinished": unfinished}
+        ok, reason = gate.record_admits(record, SHA_A, SHA_B)
+        assert not ok and "exited -9" in reason, unfinished
+
+
+def test_a_cut_short_run_leaving_an_unfinished_test_unsettled_lends_a_pass_no_exit():
+    rerun = {"first_run": "unfinished", "failed_rounds": [], "result": "unconfirmed"}
+    for fields in ({}, {"reruns": {FAILED_B: rerun}}, {"reruns": {FAILED_A: {}}},
+                   {"baseline_failures": [FAILED_B]}):
+        record = make_record(SHA_A, SHA_B, pytest_exit=-9, unfinished=[FAILED_A], **fields)
+        ok, reason = gate.record_admits(record, SHA_A, SHA_B)
+        assert not ok and "exited -9" in reason, fields
+
+
+def test_a_stored_pass_over_a_failed_command_makes_the_landing_run_the_suite_again(world):
+    cand = world.code_commit()
+    world.store(make_record(cand, world.base, pytest_exit=2))
+    assert not world.decide(cand).admitted
+    runner = FakeRunner({cand: ()})
+    decision = gate.evaluate_landing(world.work, cand, world.base, runner=runner,
+                                     sandbox_parent=str(world.sandbox))
+    assert decision.admitted and runner.shas() == [cand]
 
 
 def test_a_fail_record_is_refused_even_with_a_waiver_attached():
@@ -1815,7 +1876,7 @@ def test_the_suite_library_uses_the_shared_layer_and_not_the_smoke_gate():
 def test_the_catalogue_control_is_green_and_every_anchor_matches_once():
     import suite_gate_mutation_control as control
 
-    assert len(control.CATALOGUE) == 49
+    assert len(control.CATALOGUE) == 52
     for name, mutant in control.CATALOGUE.items():
         source = (control.SCRIPTS_DIR.parent / mutant.relpath).read_text(encoding="utf-8")
         assert source.count(mutant.anchor) == 1, name
