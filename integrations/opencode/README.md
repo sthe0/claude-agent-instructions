@@ -14,8 +14,11 @@ that mechanism was seen to refuse.
 - `scripts/tests/test_hook_parity.py` and `scripts/tests/fixtures/hook_parity/` — the tests and the
   one-row fixtures that prove each strict rule fires.
 - `plugin/` — the gate shim (`agent-gates.ts`) that OpenCode loads: it forwards each tool, prompt,
-  shell and idle event to `scripts/opencode-gate-bridge.py`, which runs Core's unchanged hook
-  scripts and answers allow or deny. A deny makes the shim throw, so the call is refused. The
+  shell and idle event to `scripts/opencode-gate-bridge.py`, which answers allow or deny. The bridge
+  asks three rules directly and runs Core's unchanged hook scripts for the other rows. The three are
+  the production-edit gate, the canonical-checkout guard and the turn-end gate; they are asked through
+  `scripts/opencode-rule.py`, and `scripts/opencode-rule-compare.py run` compares their answers with
+  those of the hook files. A deny makes the shim throw, so the call is refused. The
   directory's `package.json` must carry both `main` and `exports`; with `main` alone OpenCode
   2.3.2 does not load the plugin and nothing is refused. Tests:
   `scripts/tests/test_opencode_gate_bridge.py`; live cases: `opencode-probe.py run --phase adapter`.
@@ -147,11 +150,12 @@ that mechanism was seen to refuse.
   last-match-wins order, since a wildcard entry interleaved between an `edit` entry and its twin can
   otherwise resolve the two to opposite verdicts.
 - **Assistant text.** The shim forwards the text an assistant message ended with (`session.text.ended`) to the
-  bridge, which only appends it to the shadow transcript as an assistant text record (once for a message id and
-  part ordinal); no row runs for it. The text, the session's `session.created` / `session.deleted` and the
+  bridge, which appends it to the shadow transcript as an assistant text record (once for a message id and
+  part ordinal) and to the record of the turn that the turn-end rule is asked about; no row runs for it. The
+  text, the session's `session.created` / `session.deleted` and the
   refusals below are forwarded one after another per session, in the order they arrived, and the hooks that
   decide (`tool.execute.before`, `session.prompt`, `experimental.idle`) wait for that chain first, so a gate
-  that reads the transcript (plan delivery, turn end) finds what was said before the call or turn end it
+  that asks what was said (plan delivery, turn end) finds what was said before the call or turn end it
   decides. A turn end no `Stop` row holds appends a turn boundary after the rows ran: OpenCode continues a
   session after a background shell or an answered form without a prompt, and a gate counts a text as delivered
   only when it closes a finished turn. A call the shim refuses itself (setup, project config, denied tool, unknown directory, grep path),

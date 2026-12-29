@@ -112,7 +112,10 @@ SUBJECT_ONLY: dict[str, str] = {
     "scripts/crutch-inventory.py": f"{NO_BRANCH}: test_crutch_inventory.py",
     "scripts/gen_crutch_registry.py": f"{NO_BRANCH}: test_canon_writers_routing.py",
     "scripts/judge-prose-numbers-allowlist.txt": f"{NO_BRANCH}: test_verify_judge_prose_numbers.py",
+    "scripts/judge-prose-domain.txt": f"{NO_BRANCH}: test_verify_judge_prose_numbers.py",
     "scripts/lib/judge_ledger.py": f"{NO_BRANCH}: test_hook_telemetry.py",
+    "scripts/lib/hook_telemetry.py": f"{NO_BRANCH}: test_hook_telemetry.py",
+    "scripts/check-live-run-evidence.py": f"{NO_BRANCH}: test_check_live_run_evidence.py",
     "scripts/lib/telemetry/tables/registry.toml": f"{NO_BRANCH}: test_telemetry_registry.py",
     "scripts/self_diagnose_store.py": f"{NO_BRANCH}: test_self_diagnose_store.py",
 }

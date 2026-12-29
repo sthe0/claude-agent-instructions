@@ -16,17 +16,19 @@ Three rules served as the trial: the production-edit gate (`hook-state-gate.py`)
 3. **The hook file is the translator.** It turns its host's event into a neutral one and the decision into the answer its host understands. It also owns what exists only on that host, such as the reader of Claude Code's session log. Names a person must recognise in a refusal, such as the tool that asks the user, are passed to the rule by the hook.
 4. **What a host did not say is `None`, and a rule that needs it answers "cannot be judged".** The answer names the missing facts. One exception is kept from the old behaviour: without a session id the turn-end rule takes an unexplained failure as one with no diagnosis on record, and refuses. What to do next is the hook's choice, because hosts differ in what they can safely do; the three Claude Code hooks keep the behaviour they had.
 5. **Rules move one at a time, when a host needs them.** The operations page says for each hook whether a move is possible and what stands in its way. A move does not make a host supply a fact it lacks.
+6. **OpenCode asks the three rules directly.** The bridge describes OpenCode's own event in the rule's terms (`scripts/lib/opencode_rules.py`) and asks the rule through `scripts/opencode-rule.py`. The turn-end rule learns what the turn held from a record the bridge keeps as the turn goes on (`scripts/lib/opencode_turn.py`), not from the imitated session log. The other hooks stay behind the bridge, which builds events in Claude Code's form for them. On OpenCode the way through the three hook files remains only so that `scripts/opencode-rule-compare.py run` can put the same events to both ways and report every difference.
 
 ## Rejected alternatives
 
 - **Rewriting the rules for each host.** Rejected: the copies drift apart. ADR-0015 rejected native OpenCode plugins for the same reason.
 - **Designing the complete event model for all 39 hooks first.** Rejected: fields that no rule reads would be guesses about hosts nobody has tried. The check reports a field that no rule reads.
-- **Moving the live OpenCode bridge to neutral events now.** Rejected: it would put a working path at risk and require new live probes before it is clear that the approach pays off. The bridge still feeds the hooks events in Claude Code's form.
+- **Taking every hook off the bridge in one step.** Rejected: the bridge is the live path, and a change of all hooks at once could not be compared with the old behaviour rule by rule.
 
 ## Consequences
 
 - A rule can be tested with a plain event, without a host's payload or session log.
 - `scripts/tests/test_rules_other_hosts.py` translates OpenCode events and Codex's documented events into neutral ones. All three rules reach both of their outcomes on OpenCode. On Codex the first two do; the turn-end rule does not, because the documented `Stop` event does not carry what happened in the turn.
+- The imitation did not shrink when OpenCode began to ask the three rules directly: the other hooks still read it. A part of it can be removed only when the last hook that reads that part has moved.
 - No Codex session was run. The Codex result rests on its public documentation, and support for Codex is not installed.
 - A new hook that judges an action or a turn should keep its rule in `scripts/lib/rules/` from the start.
 - `plan_turn.py` and `task_reminders.py` in the same directory hold conditions and texts that the engine and a hook share. They depend on the engine's state and recorded times, not on a host's event, so they are called directly and have no `decide`.
