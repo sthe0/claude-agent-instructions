@@ -10,6 +10,11 @@ the one elementary registry entry holding its source key and rolls the count up 
 `--task T` adds the self cost of one task: recorder overhead beside its bound, landing minutes
 over per-PR landing intervals and land-branch attempts; `--check-self-cost` fails unless all of
 them are present and every self-measurement entry fired over the task's sessions.
+
+`--cutoff T` reads the view at the analysis cutoff T: a head's rows then hold exactly the epochs
+whose own end (`tasks.ended_at`) lies at or before T, each under the weight class its task row
+holds. An act recorded later under such an epoch reopens nothing; an epoch still open at T, one
+ended after T and one whose end is recorded without its time are counted apart, never in a row.
 """
 from __future__ import annotations
 
@@ -210,6 +215,24 @@ def _head(conn, key: tuple) -> str:
         if row and row[0]:
             return row[0]
     return UNKNOWN_HEAD
+
+
+def epochs_ended_by(conn, cutoff_ms: int) -> "tuple[set, dict]":
+    """(keys of the epochs that ended by `cutoff_ms`, counts of the other task rows). An epoch
+    ends where its task row says it did: an act recorded later under it reopens nothing. An
+    epoch still open at the cutoff and one ended after it are counted apart, and so is one whose
+    end is recorded without its time, which no cutoff can place."""
+    ended, apart = set(), {"open_at_cutoff": 0, "ended_later": 0, "ended_without_time": 0}
+    for origin, task_id, epoch, status, stamp in conn.execute(
+            "SELECT origin, task_id, epoch, status, ended_at FROM tasks"):
+        moment = phases._ms(stamp)
+        if moment is None:
+            apart["open_at_cutoff" if status == "open" else "ended_without_time"] += 1
+        elif moment <= cutoff_ms:
+            ended.add((origin, task_id, epoch))
+        else:
+            apart["ended_later"] += 1
+    return ended, apart
 
 
 def _flakes(checks: list) -> int:
@@ -476,11 +499,20 @@ def losses(conn) -> dict:
     return {"counted": counted, "uncounted_modes": sorted(importer._uncounted_modes())}
 
 
-def core_version(conn, include_synthetic: bool = False) -> dict:
+def core_version(conn, include_synthetic: bool = False, cutoff_ms: "int | None" = None) -> dict:
+    """The view over every task of the record or, with `cutoff_ms`, over the epochs that ended
+    by it alone (see epochs_ended_by); the measures of a counted epoch keep all its recorded
+    acts, and the report then names the cutoff and the rows it left out."""
     registry = _registry()
     heads: dict = {}
     synthetic = 0
+    apart = None
     for task in tasks(conn, include_synthetic):
+        if cutoff_ms is not None:
+            if apart is None:
+                ended, apart = epochs_ended_by(conn, cutoff_ms)
+            if task["task"] not in ended:
+                continue
         synthetic += task["synthetic"]
         task_events = task_event_rows(conn, task["task"])
         head = heads.setdefault(_head(conn, task["task"]), {"tasks": [], "events": [], "sessions": set()})
@@ -503,7 +535,8 @@ def core_version(conn, include_synthetic: bool = False) -> dict:
     return {"heads": out_heads, "losses": losses(conn),
             "unattributed_contours": sync.unattached_contour_count(conn),
             "unresolved_source_keys": unresolved, "imported_unresolved_source_keys": imported_unresolved,
-            "synthetic_tasks_counted": synthetic}
+            "synthetic_tasks_counted": synthetic,
+            **({"cutoff": {"analysis_cutoff_ms": cutoff_ms, **apart}} if cutoff_ms is not None else {})}
 
 
 # --- one task's self cost -------------------------------------------------------------------
@@ -1047,8 +1080,8 @@ def _print(payload: dict, fmt: str) -> None:
                   f"red_rate={row['verify_red_rate']} flakes={row['flakes']} minutes={row['minutes']:.1f} "
                   f"spend=${row['spend_usd']:.2f}")
     for name in ("losses", "unattributed_contours", "unresolved_source_keys",
-                 "imported_unresolved_source_keys", "synthetic_tasks_counted", sync.NO_TIME_ROWS, "self_cost",
-                 "failures", "excused", FOREIGN_HOOK, "self_cost_failures"):
+                 "imported_unresolved_source_keys", "synthetic_tasks_counted", "cutoff", sync.NO_TIME_ROWS,
+                 "self_cost", "failures", "excused", FOREIGN_HOOK, "self_cost_failures"):
         if name in payload:
             print(f"{name}: {json.dumps(payload[name], sort_keys=True, default=str)}")
 
@@ -1064,10 +1097,16 @@ def main(argv=None) -> int:
     parser.add_argument("--min-landing-intervals", type=int, default=1)
     parser.add_argument("--test-leak-until-landing", metavar="F",
                         help="with --check: landing record bounding the fix of the test-run leak")
+    parser.add_argument("--cutoff", metavar="T",
+                        help="read the view at this analysis cutoff: ISO 8601 or epoch milliseconds")
     parser.add_argument("--json", action="store_true", help="same as --format json")
     args = parser.parse_args(argv)
     if args.check_self_cost and not args.task:
         parser.error("--check-self-cost needs --task")
+    cutoff_ms = phases._ms(args.cutoff) if args.cutoff else None
+    if args.cutoff and cutoff_ms is None:
+        print(f"core-version: --cutoff {args.cutoff!r} names no time", file=sys.stderr)
+        return 2
     try:
         landing = None
         if args.test_leak_until_landing:
@@ -1084,7 +1123,7 @@ def main(argv=None) -> int:
     try:
         emit_usage("core-version", conn, args.task)
         bound = outage_end_from_landing(conn, landing) if landing is not None else None
-        payload = core_version(conn, args.include_synthetic)
+        payload = core_version(conn, args.include_synthetic, cutoff_ms)
         payload[sync.NO_TIME_ROWS] = unstamped_row_count(conn)
         if args.check:
             payload.update(classify_unresolved(conn, payload["unresolved_source_keys"], bound))

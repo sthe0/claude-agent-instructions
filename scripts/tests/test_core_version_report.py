@@ -11,9 +11,16 @@ import uuid
 import pytest
 
 from lib import config_root
-from lib.telemetry import report, store, sync, tables
+from lib.telemetry import live, report, store, sync, tables
 from telemetry_import_support import at, put, reply, world  # noqa: F401  (world is a fixture)
 from telemetry_live_support import spool_events
+
+
+@pytest.fixture(autouse=True)
+def recording_on_in_the_isolated_record(monkeypatch):
+    """A row the recorder writes exists only while recording is on: the profile's switch (kept
+    off) must not reach a test of the isolated record. A test that needs it off sets it."""
+    monkeypatch.delenv(live.SWITCH_ENV, raising=False)
 
 
 def event(session, kind, seconds, fields=None, source_key=None, provenance="live") -> str:
