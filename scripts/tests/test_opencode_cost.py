@@ -28,7 +28,7 @@ import pytest
 
 from lib import engine_session_binding, opencode_cost, opencode_env, opencode_spawn
 from lib.telemetry import store as telemetry_store, sync as telemetry_sync
-from opencode_probe import core
+from opencode_probe import core, record
 from test_host_launch import ENGINE, REPLY, SITE_KEY, STAND_IN, Rig, drive_one, model_of
 from test_spawn_opencode import World
 
@@ -547,10 +547,8 @@ def test_store_fixture_names_the_pinned_record():
     assert EXTRACT["missing"] == []
 
 
-def test_store_fixture_schema_matches_p6_record(machine):
-    pinned = core.read_pin()["last_pass"]["mechanisms"]
-
-    path = build_store(machine.data)
+def test_store_fixture_schema_matches_the_extract(tmp_path):
+    path = build_store(tmp_path)
     con = sqlite3.connect(path)
     try:
         built = {name: kind for _, name, kind, *_ in con.execute(f"pragma table_info({opencode_cost.USAGE_TABLE})")}
@@ -561,16 +559,22 @@ def test_store_fixture_schema_matches_p6_record(machine):
         assert field in built
     assert {"id", "parent_id", "cost", "model"} <= set(built)
 
-    from opencode_probe import record
 
-    found = record.pinned_record(core.state_dir(), pinned)
+def test_extract_values_are_those_of_the_pinned_record():
+    """Without the `machine` fixture: its temporary HOME would hide the record and skip this check everywhere."""
+    found = record.pinned_record(core.state_dir(), core.read_pin()["last_pass"]["mechanisms"])
     if found is None:
         pytest.skip("the pinned mechanisms record is not on this machine: the extract is checked against the "
                     "pin's hash only (test_store_fixture_names_the_pinned_record)")
     evidence = found[1]["cases"][opencode_cost.P6_CASE]["evidence"]
-    assert evidence["store"]["columns"] == built
+    assert evidence["store"]["columns"] == EXTRACT["store"]["columns"]
     assert evidence["missing"] == EXTRACT["missing"]
-    assert evidence["child_session"]["parent_row"]["id"] == ROOT_ID
+    assert evidence["model_switch"]["assistant_messages"] == EXTRACT["model_switch"]["assistant_messages"]
+    recorded, extracted = evidence["child_session"], EXTRACT["child_session"]
+    assert len(recorded["child_rows"]) == len(extracted["child_rows"])
+    for full, kept in zip([recorded["parent_row"], *recorded["child_rows"]],
+                          [extracted["parent_row"], *extracted["child_rows"]]):
+        assert {name: full.get(name) for name in kept} == kept
 
 
 # --- which store a row writer reads, and what a sync may overwrite -------------------------------

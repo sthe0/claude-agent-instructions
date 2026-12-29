@@ -26,7 +26,7 @@ Seven hooks also ask a language model for a judgement: `hook-deferring-dispositi
 
 `move` is not an order to start. OpenCode already runs these hooks through its bridge, so a move pays off when support for a third program is ordered. Until then its only gain is that the rule can be tested without a program's event.
 
-**Sources.** Line numbers refer to commit `858f3604`. What the engine took over later is named by file, without a line number. A line of `integrations/opencode/parity.toml` is the registration of that hook for OpenCode, and the bridge that builds its event is `scripts/lib/opencode_events.py`. The Codex column rests on the public documentation, read on 2026-12-28. No Codex session was run, so an entry there says what is documented, not what was observed.
+**Sources.** Line numbers refer to commit `858f3604`. What the engine or the bridge took over later is named by file, without a line number. A line of `integrations/opencode/parity.toml` is the registration of that hook for OpenCode, and the bridge that builds its event is `scripts/lib/opencode_events.py`. For the three moved rules the bridge now builds a neutral event in `scripts/lib/opencode_rules.py` and does not start the hook. The Codex column rests on the public documentation, read on 2026-12-28. No Codex session was run, so an entry there says what is documented, not what was observed.
 
 ## Table
 
