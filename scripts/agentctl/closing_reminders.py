@@ -1,7 +1,8 @@
 """The reminders of lib/rules/task_reminders.py in the engine's own answers.
 
-`status` lists everything the session owes. Any other command adds what became owed by it, so a
-program without hooks still hears it at the moment it happens.
+`status` lists every reminder that holds now. Any other command adds those that came to hold by it,
+so a program without hooks still hears them at the moment it happens. A refusal to resolve can name
+more: it also checks the progress reports of single stages.
 """
 from __future__ import annotations
 
@@ -20,6 +21,8 @@ from .state import RESOLUTION_ASK_MARKER, SessionState
 GIT_LIMIT_SEC = 10
 LAND_BRANCH_SCRIPT = Path(__file__).resolve().parents[1] / "land-branch.py"
 HOST = Host()
+UNTRANSLATED = ("env", "LC_ALL=C")
+OUTSIDE_ANY_REPOSITORY = "not a git repository (or any"
 PUSH_DENIED = re.compile(
     r"permission\b.*\bdenied|authentication failed|could not read username|\b403\b", re.IGNORECASE)
 NO_ANSWER_FROM_GIT = (
@@ -65,7 +68,7 @@ class _GitWithinLimit:
     def _run(self, argv: list[str]):
         left = self._deadline - time.monotonic()
         try:
-            done = _default_runner(left)(argv) if left > 0 else None
+            done = _default_runner(left)([*UNTRANSLATED, *argv]) if left > 0 else None
         except OSError:
             done = None
         if done is None or done.timed_out:
@@ -80,6 +83,18 @@ class _GitWithinLimit:
         if done.returncode not in expected:
             self.silent = True
         return done.stdout.strip() if done.returncode == 0 else None
+
+    def has_commits(self, tree: str) -> bool:
+        """Whether `tree` is a git work tree with a commit. Git ends with 128 both outside a
+        repository and in one it cannot open, and only its message tells them apart."""
+        inside = self._run(["git", "-C", tree, "rev-parse", "--is-inside-work-tree"])
+        if inside is None:
+            return False
+        if inside.returncode != 0:
+            self.silent = OUTSIDE_ANY_REPOSITORY not in inside.stderr
+            return False
+        return bool(inside.stdout.strip() == "true"
+                    and self.ask(["git", "-C", tree, "rev-parse", "--verify", "--quiet", "HEAD"], (0, 1)))
 
     def push_exit_code(self, argv: list[str]) -> int:
         """A push refused for an old branch still shows the right to push. One the remote denied
@@ -101,6 +116,12 @@ def branch_advice(state: SessionState) -> list[str]:
             task_reminders.landing_pending(raw) or task_reminders.resolution_open(raw)):
         return []
     git = _GitWithinLimit()
+    delivery_tree = task_reminders.delivery_dir(raw, ".")
+    if not git.has_commits(delivery_tree):
+        return [NO_ANSWER_FROM_GIT] if git.silent else []
+
+    def an_advice_is_missing() -> None:
+        git.silent = True
 
     def may_push() -> bool:
         return authority.is_author(lambda: authority.probe_push_capability(git.push_exit_code))
@@ -113,11 +134,12 @@ def branch_advice(state: SessionState) -> list[str]:
         return task_reminders.leftover_advice(git.ask, tree, "main", "origin")
 
     found = task_reminders.branch_advice(
-        task_reminders.delivery_dir(raw, "."),
+        delivery_tree,
         lambda tree: task_reminders.landable_advice(
             git.ask, [sys.executable, str(LAND_BRANCH_SCRIPT)], tree, HOST),
         lambda tree: task_reminders.unpushed_advice(git.ask, tree, HOST),
         leftover,
         lambda tree: task_reminders.direct_push_advice(tree, authority.REPO_ROOT, may_push),
+        on_error=an_advice_is_missing,
     )
     return [*found, NO_ANSWER_FROM_GIT] if git.silent else found

@@ -45,7 +45,7 @@ def _rule(source: str, names: set[str] | None) -> dict[str, str]:
             contents = [_body(node), *(_text(part) for part in ast.walk(node)
                                        if isinstance(part, ast.Constant) and part is not docstring)]
         elif isinstance(node, ast.Assign) and isinstance(node.targets[0], ast.Name):
-            name, contents = node.targets[0].id, [_text(node.value)]
+            name, contents = node.targets[0].id, [_text(part) for part in ast.walk(node.value)]
         else:
             continue
         if names is None or name in names:
@@ -69,17 +69,19 @@ def _copies(root: Path) -> list[str]:
     for module, names in SHARED.items():
         missing = (names or set()) - set(rules[module].values())
         assert rules[module] and not missing, f"{module} no longer holds the rule: {sorted(missing)}"
-    found = []
+    found = {}
     for path in sorted(root.rglob("*.py")):
         module = path.relative_to(root).as_posix()
         if module.startswith("tests/"):
             continue
         for node in ast.walk(ast.parse(path.read_text(encoding="utf-8"))):
-            content = _body(node) if isinstance(node, ast.FunctionDef) else _text(node)
-            found += [f"{module}:{node.lineno} repeats {name} of {home}"
+            is_function = isinstance(node, ast.FunctionDef)
+            content = _body(node) if is_function else _text(node) or ""
+            found |= {f"{module}:{node.lineno} repeats {name} of {home}": None
                       for home, rule in rules.items() if home != module
-                      for text, name in rule.items() if text == content]
-    return found
+                      for part, name in rule.items()
+                      if part == content or (not is_function and part in content)}
+    return list(found)
 
 
 def test_no_script_holds_a_second_copy_of_a_shared_rule():
@@ -125,7 +127,18 @@ def nudge(tool):
     print(f"Push first, then {tool}. Check integration authority separately. "
           "See memory-global/leaves/landing-discipline.md.")
 ''',
-], ids=["renamed function", "method", "text", "list of texts", "text with a value in it"])
+    '''
+UNPUSHED_BRANCH_HINT = (
+    "The working branch has unpushed commits. Honor a local-only order. "
+    "For an approved remote delivery, push only to the agreed branch "
+    "before the resolution AskUserQuestion. Check integration authority separately. "
+    "See memory-global/leaves/landing-discipline.md.")
+''',
+    '''
+OWN_BRANCHES = re.compile(r"^(trunk|master|main|develop|release[-/]|releases[-/]|stable)")
+''',
+], ids=["renamed function", "method", "text", "list of texts", "text with a value in it",
+        "text with the value written out", "regular expression"])
 def test_a_planted_copy_is_found(shared_modules, copied):
     assert _copies(shared_modules) == []
     (shared_modules / "hook-copy.py").write_text(copied, encoding="utf-8")

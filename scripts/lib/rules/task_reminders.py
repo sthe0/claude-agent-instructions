@@ -280,12 +280,15 @@ def direct_push_advice(repo_dir: str, core_root: Path, may_push: Callable[[], bo
 
 
 def branch_advice(repo_dir: str, landable: Callable, unpushed: Callable,
-                  leftover: Callable, direct_push: Callable) -> list[str]:
-    """The advice in its fixed order. A branch that can land needs no advice to push it."""
+                  leftover: Callable, direct_push: Callable,
+                  on_error: Callable[[], None] = lambda: None) -> list[str]:
+    """The advice in its fixed order. A branch that can land needs no advice to push it. One that
+    breaks takes no other with it, and `on_error` hears of it."""
     def best_effort(advise: Callable[[str], str | None]) -> str | None:
         try:
             return advise(repo_dir)
         except Exception:
+            on_error()
             return None
 
     found = [best_effort(landable) or best_effort(unpushed),

@@ -86,6 +86,7 @@ class Engine:
             env=os.environ | {
                 "PATH": self.path, "HOME": str(self.home), "CLAUDE_AGENT_HOME": str(self.home),
                 "CLAUDE_CONFIG_DIR": str(self.home), "AGENT_TELEMETRY_TEST": "1",
+                "GIT_CEILING_DIRECTORIES": str(self.home.parent),
                 "PYTHONDONTWRITEBYTECODE": "1"})
         assert "Traceback" not in done.stderr, done.stderr
         return done.stdout
@@ -277,8 +278,10 @@ def test_a_hanging_git_is_cut_off_with_its_children_and_reported(engine, tmp_pat
     from agentctl.closing_reminders import GIT_LIMIT_SEC
 
     asked = time.monotonic()
-    git_silence(engine("status"))
+    answer = engine("status")
+    git_silence(answer)
     assert time.monotonic() - asked < GIT_LIMIT_SEC + STARTUP_ALLOWANCE_SEC
+    assert any("within 10 seconds" in text for text in answer["data"]["vcs_advice"])
     started = children.read_text(encoding="utf-8").split()
     assert started
     ends = time.monotonic() + 30
@@ -287,14 +290,30 @@ def test_a_hanging_git_is_cut_off_with_its_children_and_reported(engine, tmp_pat
     assert not any(map(alive, started))
 
 
-@pytest.mark.parametrize("failure", ["fails", "is absent"])
-def test_a_git_that_gives_no_answer_is_reported(engine, tmp_path, failure):
+@pytest.mark.parametrize("stub", [
+    "exit 3",
+    "echo \"fatal: detected dubious ownership in repository at '/repo'\" >&2; exit 128",
+    "echo 'fatal: not a git repository: /gone/.git/worktrees/repo' >&2; exit 128",
+    None,
+], ids=["fails", "distrusts the owner", "lost the repository of a worktree", "is absent"])
+def test_a_git_that_gives_no_answer_is_reported(engine, tmp_path, stub):
     engine.to_settled()
-    if failure == "fails":
-        stub_git(engine, tmp_path, "exit 3")
+    if stub:
+        stub_git(engine, tmp_path, stub)
     else:
         engine.path = str(tmp_path / "empty")
     git_silence(engine("status"))
+
+
+@pytest.mark.parametrize("has_git", [False, True], ids=["plain directory", "no commit yet"])
+def test_a_tree_without_branches_is_not_a_failure_of_git(engine, tmp_path, has_git):
+    engine.to_settled()
+    tree = tmp_path / "tree"
+    tree.mkdir()
+    if has_git:
+        git(tree, "init", "-q")
+    engine.edit(repo_root=str(tree), delivery_worktree="")
+    assert engine("status")["data"]["vcs_advice"] == []
 
 
 def test_a_deleted_working_directory_takes_no_answer_away(engine, tmp_path):
@@ -341,9 +360,23 @@ def test_one_advice_that_breaks_takes_no_other_with_it(broken):
 
     advisers = [lambda _, text=text: text for text in ("land", "push", "clean up", "no request")]
     advisers[broken] = broken_advice
-    assert branch_advice("/repo", *advisers) == [
-        ["push", "clean up", "no request"],
-        ["land", "clean up", "no request"],
-        ["land", "no request"],
-        ["land", "clean up"],
+    lost = []
+    # A branch that can land needs no advice to push, so a broken one is not asked.
+    assert (branch_advice("/repo", *advisers, on_error=lambda: lost.append(1)), len(lost)) == [
+        (["push", "clean up", "no request"], 1),
+        (["land", "clean up", "no request"], 0),
+        (["land", "no request"], 1),
+        (["land", "clean up"], 1),
     ][broken]
+
+
+def test_an_advice_that_breaks_is_reported_as_missing(monkeypatch, repo):
+    from agentctl import closing_reminders
+
+    def broken_advice(*_):
+        raise ValueError
+
+    monkeypatch.setattr(closing_reminders.task_reminders, "direct_push_advice", broken_advice)
+    state = SessionState(session_id=SESSION, task_id="t", weight_class="SUBSTANTIVE", node="RESOLUTION",
+                         repo_root=str(repo), resolution=GateRecord("resolution", passed=False))
+    assert closing_reminders.NO_ANSWER_FROM_GIT in closing_reminders.branch_advice(state)
