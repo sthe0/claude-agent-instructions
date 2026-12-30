@@ -67,7 +67,7 @@ ENUM_COLUMNS = {
     "losses": {"loss_mode": ("loss_modes", "loss_mode_table_version")},
 }
 INTERNAL_TABLES = frozenset({"meta", "schema_migrations", "spool_offsets", "import_offsets", "merge_state",
-                             "sqlite_sequence"})
+                             "merge_undo", "merge_done", "sqlite_sequence"})
 # A merge is a foreground command the user starts and can interrupt, not a command-path call:
 # it waits on the write lock with SQLite's longest busy timeout instead of DEADLINE_S.
 MERGE_BUSY_MS = 2 ** 31 - 1
@@ -545,6 +545,33 @@ def table_columns(conn: sqlite3.Connection, table: str) -> "set[str]":
     return {row[1] for row in conn.execute(f'PRAGMA table_info("{table}")')}
 
 
+def required_columns(conn: sqlite3.Connection, table: str) -> "tuple[tuple[str, ...], frozenset[str]]":
+    """What a row must carry for the record to store it in `table`: the columns declared NOT NULL
+    without a default, which a row that leaves one out cannot be stored without (an insert that
+    names no value for such a column supplies none), and every column declared NOT NULL, which a
+    row may not carry as NULL. A column with a default is left out of a row, never written as
+    NULL. A merge checks a transferred row against these before any write, so that a row the
+    record cannot store for want of a value is refused there, and not by an insert that fails
+    after rows before it were written."""
+    absent, never_null = [], []
+    # table_info yields (cid, name, type, notnull, dflt_value, pk).
+    for _, name, _, not_null, default, _ in conn.execute(f'PRAGMA table_info("{table}")'):
+        if not_null:
+            never_null.append(name)
+            if default is None:
+                absent.append(name)
+    return tuple(absent), frozenset(never_null)
+
+
+def record_file(conn: sqlite3.Connection) -> "str | None":
+    """The path of the file behind the record's main database; None where the record has no
+    file of its own (a memory database)."""
+    for _, name, file in conn.execute("PRAGMA database_list"):
+        if name == "main":
+            return file or None
+    return None
+
+
 def _table_columns(conn: sqlite3.Connection, table: str) -> "set[str]":
     if table in INTERNAL_TABLES or table.startswith("artifacts_fts"):
         raise ValueError(f"{table!r} is not a data table of the record")
@@ -561,9 +588,10 @@ def _bound_cause_row(row: dict, columns: "set[str]") -> dict:
     migration 14 must first take the controlled migration)."""
     note = row.get("cause_note")
     if ("note_binding" not in columns or "note_binding_salt" not in columns
-            or note is None or note == cause.OMITTED_NOTE or row.get("note_binding") is not None):
+            or note is None or cause.is_omitted(note) or row.get("note_binding") is not None):
         return row
-    salt_hex, binding = cause.make_note_binding(note)
+    # The binding holds the note to the field of this row under the origin that records it.
+    salt_hex, binding = cause.make_note_binding(note, row.get("origin"), row.get("cause_id"))
     return {**row, "note_binding_salt": salt_hex, "note_binding": binding}
 
 
@@ -894,6 +922,29 @@ def open_scratch(path) -> sqlite3.Connection:
     return _connect_writable(record, _unbounded())
 
 
+def open_writable(path) -> sqlite3.Connection:
+    """A writable connection to the record at `path`, for a check that changes a private record
+    after the product wrote it. SQLite's own defaults hold: a 5 s wait for the write lock and a
+    transaction for each block. The record must exist; none is created and none is migrated."""
+    record = Path(path)
+    if not record.is_file():
+        raise FileNotFoundError(errno.ENOENT, os.strerror(errno.ENOENT), str(record))
+    return sqlite3.connect(str(record))
+
+
+# The program of the process that holds the write lock of the record named on its command line,
+# as the import holds it, until a line reaches its standard input; then it ends its transaction
+# and says on the clock of elapsed time when that ended, which is when its lock ended at the
+# latest. A check starts it as the stand-in for a writer of another process.
+RECORD_HOLDER = ("import sqlite3, sys, time\n"
+                 "conn = sqlite3.connect(sys.argv[1], timeout=0, isolation_level=None)\n"
+                 "conn.execute('BEGIN IMMEDIATE')\n"
+                 "print('held', flush=True)\n"
+                 "sys.stdin.readline()\n"
+                 "conn.execute('ROLLBACK')\n"
+                 "print(time.perf_counter(), flush=True)\n")
+
+
 def backup(src_conn: sqlite3.Connection, dest_path) -> None:
     """Copy the record behind `src_conn` into the new file `dest_path` (0600) with the SQLite backup API."""
     dest = Path(dest_path)
@@ -994,12 +1045,6 @@ def merge_watermark(conn: sqlite3.Connection, origin: str) -> "str | None":
     return row[0] if row else None
 
 
-def set_merge_watermark(conn: sqlite3.Connection, origin: str, taken_at: str) -> None:
-    _merge_transaction(conn, lambda: conn.execute(
-        "INSERT INTO merge_state (origin, taken_at) VALUES (?, ?) "
-        "ON CONFLICT (origin) DO UPDATE SET taken_at = excluded.taken_at", (origin, taken_at)))
-
-
 # Imported event rows a live row of the record supersedes: one whose id a live row
 # back-references, and an imported spawn-cost row whose child session a live spawn event names.
 _SUPERSEDED_IMPORTED_EVENTS = (
@@ -1009,19 +1054,27 @@ _SUPERSEDED_IMPORTED_EVENTS = (
     "WHERE kind = 'spawn' AND provenance <> 'imported' AND child_session_id IS NOT NULL)))")
 
 
-def delete_superseded_imported_events(conn: sqlite3.Connection) -> int:
+def delete_superseded_imported_events(conn: sqlite3.Connection, undo: "MergeUndo | None" = None) -> int:
     """Delete every imported event row a live row supersedes, MERGE_CHUNK_ROWS per transaction.
     Each chunk of ids is selected outside the write transaction, since the select scans the
     events table and the write lock must stay short for hook writers. Superseding only grows
     (live rows are never deleted), so an id selected before the transaction stays superseded.
-    Returns the rows deleted."""
+    With `undo` the transaction holds each row it deletes in that record first. Returns the
+    rows deleted."""
     deleted = 0
     while True:
         ids = [row[0] for row in conn.execute(f"{_SUPERSEDED_IMPORTED_EVENTS} LIMIT {MERGE_CHUNK_ROWS}")]
         if not ids:
             return deleted
-        deleted += _merge_transaction(conn, lambda: conn.executemany(
-            "DELETE FROM events WHERE provenance = 'imported' AND event_id = ?", [(i,) for i in ids]).rowcount)
+
+        def work() -> int:
+            if undo is not None:
+                undo.step()
+                undo.hold_matching("events", ("event_id",), "provenance = 'imported' AND event_id IN "
+                                      f"({', '.join('?' for _ in ids)})", ids)
+            return conn.executemany(
+                "DELETE FROM events WHERE provenance = 'imported' AND event_id = ?", [(i,) for i in ids]).rowcount
+        deleted += _merge_transaction(conn, work)
 
 
 def _merge_transaction(conn: sqlite3.Connection, work):
@@ -1068,13 +1121,16 @@ def _merge_row(conn, table: str, row: dict, columns: "set[str]", keys: "list[str
         [*values.values(), *guard]).rowcount
 
 
-def merge_rows(conn: sqlite3.Connection, table: str, rows, key_columns, mode: str, owner=None) -> int:
+def merge_rows(conn: sqlite3.Connection, table: str, rows, key_columns, mode: str, owner=None,
+                undo: "MergeUndo | None" = None) -> int:
     """Apply the iterable `rows` to a data table by its merge key, MERGE_CHUNK_ROWS rows per
     transaction, waiting on the write lock without the command-path deadline: `ignore` inserts a
     row whose key is absent, `upsert` also replaces the stored row's other columns, `delete`
     removes the row with the key. With `owner` = (origin SQL over the stored row aliased `t`,
     origin), an upsert replaces only a stored row of that origin. Rows are stored verbatim.
-    Returns the rows changed; raises on failure, keeping the chunks already committed."""
+    With `undo`, each transaction also holds in that record what its rows change, so that the
+    merge takes them back when it fails. Returns the rows changed; raises on failure. Without
+    `undo` the chunks already committed stay where a later one fails."""
     if mode not in MERGE_MODES:
         raise ValueError(f"unknown merge mode {mode!r}")
     columns = _table_columns(conn, table)
@@ -1085,28 +1141,220 @@ def merge_rows(conn: sqlite3.Connection, table: str, rows, key_columns, mode: st
         chunk = list(itertools.islice(rows, MERGE_CHUNK_ROWS))
         if not chunk:
             return changed
-        changed += _merge_transaction(
-            conn, lambda: sum(_merge_row(conn, table, row, columns, keys, mode, owner) for row in chunk))
+
+        def work() -> int:
+            if undo is not None:
+                undo.step()
+            changed = 0
+            for row in chunk:
+                if undo is not None:
+                    undo.hold_written(table, row, keys, mode, owner)
+                changed += _merge_row(conn, table, row, columns, keys, mode, owner)
+            return changed
+        changed += _merge_transaction(conn, work)
 
 
-def stored_note_binding(conn: sqlite3.Connection, cause_id: str, omitted_marker: str) -> "str | None":
-    """The commitment of a stored cause-note omission; None when the row holds no omission
+def unfinished_merge(conn: sqlite3.Connection) -> bool:
+    """Whether the record holds the writes of a merge that did not reach the mark that keeps
+    them: rows held for undo, and no mark. Until a merge takes them back, such a record holds
+    part of an export among its rows, and what it holds is not one delivery. Read alone, in
+    the read transaction of the caller: taking the writes back is a write, which belongs to
+    the next merge."""
+    if not {"merge_undo", "merge_done"} <= set(table_names(conn)):
+        return False
+    return (conn.execute("SELECT 1 FROM merge_undo LIMIT 1").fetchone() is not None
+            and conn.execute("SELECT 1 FROM merge_done").fetchone() is None)
+
+
+class MergeUndo:
+    """What one merge holds in the record, in the `merge_undo` table, to take its writes back
+    when it fails: for every row a write changes, the row that was stored before it, or the key
+    alone where none was. Each write holds that in the same transaction as itself, and every
+    write of a merge is one transaction among short ones, so hook writers still get the write
+    lock between them. A merge that fails before it marked its writes kept takes all of them
+    back, the last one first, and leaves nothing of itself in the record; from that mark on
+    its writes stay whole, and a merge that ends keeps them and drops what it held. A merge
+    holds the record alone while it runs (lib/telemetry/portability.py,
+    _one_merge_at_a_time), so what is held when one starts belongs to a merge that did not
+    end: it is taken back, or dropped where that merge had kept its writes, before any
+    write."""
+
+    def __init__(self, conn: sqlite3.Connection):
+        self.conn = conn
+        self.steps = 0
+
+    def step(self) -> None:
+        """The writes that follow are held under a number above every one held before, so they
+        are taken back before those."""
+        self.steps += 1
+
+    def begin(self) -> int:
+        """The start of a merge: what a merge that did not end left in the record is taken back
+        or dropped, by restore. Returns the rows taken back."""
+        return self.restore()
+
+    def restore(self) -> int:
+        """The one boundary of a merge is the transaction in which it marks its writes kept
+        (finish), after every write of its export and with the watermark. Before that boundary
+        a merge that fails or dies, and a merge that finds what such a one left, takes every
+        write held back, the last one first, in one transaction per write. From the boundary on
+        the writes stay: what is left of the rows held for undo is dropped, MERGE_CHUNK_ROWS per
+        transaction, and the mark with them, so a failure or a death in that dropping leaves the
+        delivery whole, never one part of it taken back and another kept. Returns the rows taken
+        back. A failure leaves the rest as it found it, for the next merge."""
+        if self.conn.execute("SELECT 1 FROM merge_done").fetchone() is not None:
+            _drop_undo(self.conn)
+            _merge_transaction(self.conn, lambda: self.conn.execute("DELETE FROM merge_done"))
+            return 0
+        restored = 0
+        while True:
+            top = self.conn.execute("SELECT MAX(step) FROM merge_undo").fetchone()[0]
+            if top is None:
+                return restored
+            restored += _merge_transaction(self.conn, lambda: _restore_step(self.conn, top))
+
+    def finish(self, watermark: "tuple[str, str] | None") -> None:
+        """The end of a merge. One transaction holds and stores the `watermark` (origin, taken_at)
+        of a fresh export, or stores nothing, and marks every write the merge held as kept, so an
+        interruption from here on drops those rows without taking them back. The rows are then
+        dropped, MERGE_CHUNK_ROWS per transaction, and the mark with them."""
+        def keep() -> None:
+            self.step()
+            if watermark is not None:
+                self._hold_key_or_row("merge_state", ("origin",), "origin = ?", (watermark[0],))
+                self.conn.execute(
+                    "INSERT INTO merge_state (origin, taken_at) VALUES (?, ?) "
+                    "ON CONFLICT (origin) DO UPDATE SET taken_at = excluded.taken_at", watermark)
+            self.conn.execute("INSERT INTO merge_done (id) VALUES (1)")
+        _merge_transaction(self.conn, keep)
+        _drop_undo(self.conn)
+        _merge_transaction(self.conn, lambda: self.conn.execute("DELETE FROM merge_done"))
+
+    def hold_written(self, table: str, row: dict, keys, mode: str, owner) -> None:
+        """Hold what the write of one row by its merge key changes. An `ignore` write inserts the
+        row where its key is absent and leaves a stored row as it is: it holds the key alone
+        where none is stored, and nothing where one is. An `upsert` write replaces the stored
+        row of the key, or only a stored row of the owner's origin where an owner guards it: it
+        holds that stored row, or the key alone where none is stored (behind an owner, a stored
+        row of another origin stays as it is and is not held). A `delete` write removes the
+        stored row of the key and holds it."""
+        key = {name: row.get(name) for name in keys}
+        names = list(key)
+        match = " AND ".join(f'"{name}" IS ?' for name in names)
+        held = json.dumps(key, separators=(",", ":"))
+        if mode == "ignore":
+            self.conn.execute(
+                f"INSERT INTO merge_undo (step, table_name, key, old_row) SELECT ?, ?, ?, NULL "
+                f'WHERE NOT EXISTS (SELECT 1 FROM "{table}" WHERE {match})',
+                (self.steps, table, held, *key.values()))
+            return
+        where, guard = (f" AND ({owner[0]}) IS ?", [owner[1]]) if owner is not None else ("", [])
+        # The owner's expression is written over the stored row aliased t (ROW_ORIGIN).
+        found = self.conn.execute(f'SELECT * FROM "{table}" AS t WHERE {match}{where}', [*key.values(), *guard])
+        stored = found.fetchone()
+        if stored is None:
+            # Behind an owner, a stored row of the key that is of another origin stays as it is.
+            if owner is None or self.conn.execute(
+                    f'SELECT 1 FROM "{table}" WHERE {match}', list(key.values())).fetchone() is None:
+                self._hold(table, held, None)
+            return
+        self._hold(table, held, {column[0]: value for column, value in zip(found.description, stored)})
+
+    def hold_matching(self, table: str, keys, where: str, params) -> None:
+        """Hold every stored row of `table` that the condition `where` with `params` names, for
+        a write that changes columns of rows by a condition (update_row, a delete by id)."""
+        found = self.conn.execute(f'SELECT * FROM "{table}" WHERE {where}', params)
+        names = [column[0] for column in found.description]
+        for stored in found:
+            row = dict(zip(names, stored))
+            self._hold(table, json.dumps({name: row[name] for name in keys}, separators=(",", ":")), row)
+
+    def _hold_key_or_row(self, table: str, keys, where: str, params) -> None:
+        """Hold the stored row of `table` that the condition `where` with `params` names by its
+        merge key `keys`, or the key alone where none is stored, for a write that stores a row
+        by its key."""
+        found = self.conn.execute(f'SELECT * FROM "{table}" WHERE {where}', params)
+        stored = found.fetchone()
+        if stored is None:
+            self._hold(table, json.dumps(dict(zip(keys, params)), separators=(",", ":")), None)
+            return
+        row = dict(zip((column[0] for column in found.description), stored))
+        self._hold(table, json.dumps({name: row[name] for name in keys}, separators=(",", ":")), row)
+
+    def _hold(self, table: str, key: str, row: "dict | None") -> None:
+        self.conn.execute("INSERT INTO merge_undo (step, table_name, key, old_row) VALUES (?, ?, ?, ?)",
+                         (self.steps, table, key,
+                          None if row is None else json.dumps(row, separators=(",", ":"))))
+
+
+def update_row(conn: sqlite3.Connection, undo: "MergeUndo | None", table: str, keys, changes: dict,
+               where: str, params) -> int:
+    """Change the columns in `changes` of the rows of `table` that the condition `where` with
+    `params` names, in one transaction; with `undo` the transaction first holds in that record
+    each row it changes, by its merge key `keys`. Returns the rows changed."""
+    def work() -> int:
+        if undo is not None:
+            undo.step()
+            undo.hold_matching(table, keys, where, params)
+        assignments = ", ".join(f'"{name}" = ?' for name in changes)
+        return conn.execute(f'UPDATE "{table}" SET {assignments} WHERE {where}',
+                            [*changes.values(), *params]).rowcount
+    return _merge_transaction(conn, work)
+
+
+def _restore_step(conn: sqlite3.Connection, step: int) -> int:
+    """Take back every write held under `step` and drop them from the record; returns the rows
+    taken back."""
+    restored = 0
+    for (table,) in conn.execute("SELECT DISTINCT table_name FROM merge_undo WHERE step = ?", (step,)).fetchall():
+        for key, old_row in conn.execute("SELECT key, old_row FROM merge_undo WHERE step = ? AND table_name = ?",
+                                         (step, table)):
+            names = json.loads(key)
+            match = " AND ".join(f'"{name}" IS ?' for name in names)
+            if old_row is None:
+                conn.execute(f'DELETE FROM "{table}" WHERE {match}', list(names.values()))
+            else:
+                old = json.loads(old_row)
+                columns = ", ".join(f'"{name}"' for name in old)
+                changes = ", ".join(f'"{name}" = excluded."{name}"' for name in old)
+                conn.execute(
+                    f'INSERT INTO "{table}" ({columns}) VALUES ({", ".join("?" for _ in old)}) '
+                    f"ON CONFLICT DO UPDATE SET {changes}", list(old.values()))
+            restored += 1
+    conn.execute("DELETE FROM merge_undo WHERE step = ?", (step,))
+    return restored
+
+
+def _drop_undo(conn: sqlite3.Connection) -> None:
+    """Drop every row held in the record's undo table, MERGE_CHUNK_ROWS per transaction."""
+    while _merge_transaction(conn, lambda: conn.execute(
+            "DELETE FROM merge_undo WHERE (step, table_name, key) IN "
+            "(SELECT step, table_name, key FROM merge_undo LIMIT ?)", (MERGE_CHUNK_ROWS,)).rowcount):
+        pass
+
+
+def stored_note_binding(conn: sqlite3.Connection, cause_id: str,
+                        omitted_marker: str) -> "tuple[str | None, str | None]":
+    """The commitment of a stored cause-note omission and the origin its row is stored under,
+    the two a fill proves the offered text against; (None, None) when the row holds no omission
     (a real note, an absent note or no row at all)."""
-    row = conn.execute("SELECT note_binding FROM causes WHERE cause_id = ? AND cause_note = ?",
+    row = conn.execute("SELECT note_binding, origin FROM causes WHERE cause_id = ? AND cause_note = ?",
                        (cause_id, omitted_marker)).fetchone()
-    return row[0] if row and row[0] else None
+    return (row[0], row[1]) if row and row[0] else (None, None)
 
 
 def fill_omitted_note(conn: sqlite3.Connection, cause_id: str, note: str, salt_hex: str,
-                      binding: str, omitted_marker: str) -> int:
+                      binding: str, omitted_marker: str, undo: "MergeUndo | None" = None) -> int:
     """Fill one stored cause-note omission with the text an enriched export carries, together
     with its opening, where that opening proves the stored binding (the caller checked it
     before any write). The guarded update touches only a stored omission: a real note, an
-    absent note and a row whose binding differs are left untouched. Returns 0 or 1."""
-    return conn.execute(
-        "UPDATE causes SET cause_note = ?, note_binding_salt = ? WHERE cause_id = ? "
-        "AND cause_note = ? AND note_binding = ? AND note_binding_salt IS NULL",
-        (note, salt_hex, cause_id, omitted_marker, binding)).rowcount
+    absent note and a row whose binding differs are left untouched. With `undo` the row it
+    changes is held in that record first, so that the merge takes the fill back when it fails.
+    Returns 0 or 1."""
+    return update_row(
+        conn, undo, "causes", ("cause_id",), {"cause_note": note, "note_binding_salt": salt_hex},
+        "cause_id = ? AND cause_note = ? AND note_binding = ? AND note_binding_salt IS NULL",
+        (cause_id, omitted_marker, binding))
 
 
 def migrate_note_bindings(conn: sqlite3.Connection) -> int:
@@ -1115,10 +1363,10 @@ def migrate_note_bindings(conn: sqlite3.Connection) -> int:
     fault) writes nothing. Returns the rows bound."""
     def work() -> int:
         bound = 0
-        for cause_id, note in conn.execute(
-                "SELECT cause_id, cause_note FROM causes WHERE cause_note IS NOT NULL "
-                f"AND cause_note != ? AND note_binding IS NULL", (cause.OMITTED_NOTE,)).fetchall():
-            salt_hex, binding = cause.make_note_binding(note)
+        unbound = conn.execute("SELECT cause_id, cause_note, origin FROM causes WHERE cause_note IS NOT "
+                               "NULL AND note_binding IS NULL").fetchall()
+        for cause_id, note, origin in (row for row in unbound if not cause.is_omitted(row[1])):
+            salt_hex, binding = cause.make_note_binding(note, origin, cause_id)
             bound += conn.execute(
                 "UPDATE causes SET note_binding_salt = ?, note_binding = ? WHERE cause_id = ? "
                 "AND note_binding IS NULL", (salt_hex, binding, cause_id)).rowcount

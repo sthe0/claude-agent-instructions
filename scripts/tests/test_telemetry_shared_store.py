@@ -10,7 +10,7 @@ import io
 import json
 import subprocess
 import uuid
-from datetime import timedelta
+from datetime import datetime, timedelta
 from pathlib import Path
 
 import pytest
@@ -18,7 +18,7 @@ import pytest
 from agentctl import advisor, procedure
 from lib import config_root, host_llm, judge_ledger
 from lib.telemetry import emit, live, report, store, sync, tokens
-from telemetry_import_support import BASE, at, world  # noqa: F401  (world is a fixture)
+from telemetry_import_support import BASE, at, put_as_recorded, world  # noqa: F401  (world is a fixture)
 from telemetry_live_support import query, spool_events
 from test_core_version_report import S, appeared, event, put, task, trigger, view
 from test_telemetry_live_shape import ENVELOPE, judge_line, last_call
@@ -271,8 +271,15 @@ def _window_seconds(index: int) -> float:
     return (sync.parse_time(report.SCALE_MEASUREMENT_WINDOW[index]) - BASE).total_seconds()
 
 
-def scale_row(seconds) -> None:
-    event("s-scale", "decision", seconds, {"n": 1}, report.SCALE_MEASUREMENT_KEY)
+def _scale_row(seconds, key) -> dict:
+    """A decision row of the pinned manual scale measurement, as its writer left it in the live
+    record: source key "test", no structural test or layer field (lib/telemetry/report.py)."""
+    return {"event_id": str(uuid.uuid4()), "session_id": "s-scale", "kind": "decision",
+            "source_key": key, "provenance": "live", "time": at(seconds), "fields": json.dumps({"n": 1})}
+
+
+def scale_row(seconds, key=report.SCALE_MEASUREMENT_KEY) -> None:
+    put_as_recorded(_scale_row(seconds, key))
 
 
 def test_scale_measurement_window_edges_hold_and_a_row_past_them_fails():
@@ -299,6 +306,28 @@ def test_scale_measurement_count_above_pinned_fails(monkeypatch):
     scale_row(_window_seconds(0) + 2)
     rc, payload = check_version()
     assert rc == 1 and classes(payload) == [("above_pinned_count", report.SCALE_MEASUREMENT_KEY)]
+
+
+# The pinned manual scale measurement as the product pins it (lib/telemetry/report.py), named
+# here from the record as it was read when the pin was written, not from the module: a test that
+# took these values from the module would move its expectation with a changed constant.
+SCALE_KEY, SCALE_COUNT = "test", 5481
+SCALE_WINDOW = ("2026-11-01T00:00:00.000000+00:00", "2026-11-01T01:23:20.000000+00:00")
+
+
+def test_scale_measurement_at_its_recorded_count_is_excused_and_one_row_more_fails():
+    """The pinned count is the number of rows the record held: every one of them is the counted
+    loss, and one row more is a failure the pinned loss does not cover."""
+    assert (report.SCALE_MEASUREMENT_KEY, report.SCALE_MEASUREMENT_ROWS,
+            report.SCALE_MEASUREMENT_WINDOW) == (SCALE_KEY, SCALE_COUNT, SCALE_WINDOW)
+    first, last = ((datetime.fromisoformat(edge) - BASE).total_seconds() for edge in SCALE_WINDOW)
+    moments = [first + (last - first) * index / (SCALE_COUNT - 1) for index in range(SCALE_COUNT)]
+    put_as_recorded(*(_scale_row(moment, SCALE_KEY) for moment in moments))
+    rc, payload = check_version()
+    assert rc == 0 and payload["excused"]["scale_measurement:test"] == SCALE_COUNT
+    scale_row(last, SCALE_KEY)
+    rc, payload = check_version()
+    assert rc == 1 and classes(payload) == [("above_pinned_count", SCALE_KEY)]
 
 
 # --- the pinned judge rows another task's runner left in the record ------------------------------

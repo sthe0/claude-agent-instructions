@@ -47,7 +47,6 @@ import io
 import json
 import os
 import shutil
-import sqlite3
 import tempfile
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
@@ -470,8 +469,14 @@ def _read(world, route: str, asked: dict) -> "tuple[int, object, str]":
 def _change(sql: str, *params):
     """The private record changed after the collector's committed read."""
     def applied(world: _World) -> None:
-        with sqlite3.connect(world.record) as conn:
-            conn.execute(sql, params)
+        from lib.telemetry import store
+
+        conn = store.open_writable(world.record)
+        try:
+            with conn:
+                conn.execute(sql, params)
+        finally:
+            conn.close()
     return applied
 
 
@@ -492,12 +497,18 @@ def _appended(unread: bool):
             handle.write(_raw(_usage_line(LATE, ROOT)))
             size = handle.tell()
         if not unread:
-            with sqlite3.connect(world.record) as conn:
-                read = conn.execute("SELECT read_size FROM import_offsets WHERE source = ? AND consumer = "
-                                    "'tokens'", (str(path),)).fetchone()[0]
-                world.grown = [{"bytes": size - read, "transcript": str(path)}]
-                conn.execute("UPDATE import_offsets SET read_size = ?, read_outcome = 'deferred' "
-                             "WHERE source = ? AND consumer = 'tokens'", (size, str(path)))
+            from lib.telemetry import store
+
+            conn = store.open_writable(world.record)
+            try:
+                with conn:
+                    read = conn.execute("SELECT read_size FROM import_offsets WHERE source = ? AND consumer = "
+                                        "'tokens'", (str(path),)).fetchone()[0]
+                    world.grown = [{"bytes": size - read, "transcript": str(path)}]
+                    conn.execute("UPDATE import_offsets SET read_size = ?, read_outcome = 'deferred' "
+                                 "WHERE source = ? AND consumer = 'tokens'", (size, str(path)))
+            finally:
+                conn.close()
     return applied
 
 

@@ -80,7 +80,6 @@ import contextlib
 import hashlib
 import json
 import os
-import sqlite3
 import tempfile
 import traceback
 from collections import Counter
@@ -407,16 +406,18 @@ class World:
             self.gate.write_bytes(b"".join(json.dumps(row).encode("utf-8") + b"\n" for row in gates))
         with _resolved(self):
             conn = store.open_scratch(self.record)
-            with conn:
-                conn.execute("INSERT INTO tasks VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
-                             (ORIGIN, self.task, EPOCH, "resolved", "medium", 0, self.at(6000), self.at(2400)))
-                for session in (ROOT, CHILD):
-                    conn.execute("INSERT INTO sessions (session_id, task_origin, task_id, task_epoch, started_at) "
-                                 "VALUES (?, ?, ?, ?, ?)", (session, ORIGIN, self.task, EPOCH, self.at(3600)))
-                conn.execute("INSERT INTO events (event_id, session_id, kind, source_key, provenance, time, fields) "
-                             "VALUES (?, ?, 'task', 'test:task', 'live', ?, ?)",
-                             (EPOCH, ROOT, self.at(3600), json.dumps({"action": "open", "task_id": self.task})))
-            conn.close()
+            try:
+                with conn:
+                    conn.execute("INSERT INTO tasks VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+                                 (ORIGIN, self.task, EPOCH, "resolved", "medium", 0, self.at(6000), self.at(2400)))
+                    for session in (ROOT, CHILD):
+                        conn.execute("INSERT INTO sessions (session_id, task_origin, task_id, task_epoch, started_at) "
+                                     "VALUES (?, ?, ?, ?, ?)", (session, ORIGIN, self.task, EPOCH, self.at(3600)))
+                    conn.execute("INSERT INTO events (event_id, session_id, kind, source_key, provenance, time, fields) "
+                                 "VALUES (?, ?, 'task', 'test:task', 'live', ?, ?)",
+                                 (EPOCH, ROOT, self.at(3600), json.dumps({"action": "open", "task_id": self.task})))
+            finally:
+                conn.close()
             self.spool.mkdir(parents=True, exist_ok=True)
             # One row the spool holds torn, when a control asks for it: the product's replay files
             # it as a loss and the record then holds no row for that act.
@@ -436,7 +437,10 @@ class World:
                 if self.alter.get("again") == index:
                     lines[session].append(line)
                 elif self.alter.get("conflict") == index:
-                    lines[session].append(_line({**json.loads(line), "kind": "again"}))
+                    # The same event with another duration: a line an event of its kind may carry,
+                    # so the replay's refusal of the second line is the replay's own.
+                    lines[session].append(_line({**json.loads(line),
+                                                 "fields": {**json.loads(line)["fields"], "duration_s": 9.0}}))
             for session, rows in lines.items():
                 if session != self.alter.get("no_rows"):
                     (emit.spool_path(session)).write_bytes(b"".join(rows))
@@ -503,8 +507,10 @@ class World:
 def _altered(world: World):
     """A writing connection to the world's own record, for an alteration a control makes after the
     product's replay built it."""
+    from lib.telemetry import store
+
     with _resolved(world):
-        conn = sqlite3.connect(world.record)
+        conn = store.open_writable(world.record)
         try:
             with conn:
                 yield conn

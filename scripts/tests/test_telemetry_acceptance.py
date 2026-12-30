@@ -108,6 +108,99 @@ def test_the_source_merge_family_reads_the_product_merge_and_its_three_refusals(
                    for form in result["forms"].values()), result["forms"]
 
 
+def _run_epochs(mode, tmp_path: Path, name: str, fault: str = None):
+    root = tmp_path / name
+    root.mkdir()
+    spec = acceptance.Spec(task_epoch=True, root=root)
+    return mode(spec) if fault is None else mode(spec, fault)
+
+
+def test_the_epoch_family_reads_each_event_a_source_held_in_both_merge_orders(tmp_path):
+    """The family's evidence is the product's merge: in either order the merged record keeps
+    the first-merged store's boundary, one epoch and every event each source held as it was
+    held. A deleted event is refused by its absence and by the count; an event replaced by
+    another, which leaves the count as it was, is refused by its absence and by the row no
+    source held — so the count alone does not stand for the identity of each event. The rows
+    the family writes are the recorder's own shape."""
+    import re
+    import time
+    from types import SimpleNamespace
+
+    from lib.telemetry import acceptance_history as history, recorder
+
+    sound = _run_epochs(history.epoch_conservation_positive, tmp_path, "sound")
+    assert sound["ok"], sound["diagnostic"]
+    assert set(sound) == {"ok", "diagnostic", "a_first", "b_first"}, sorted(sound)
+    for order, opened in (("a_first", history.MOMENT), ("b_first", history.LATER)):
+        assert sound[order] == {"events": 4, "first_opened": opened, "kept": {"a": 3, "b": 1},
+                                "unlinked": ["s-unlinked"]}, sound[order]
+
+    hidden = _run_epochs(history.epoch_conservation_negative, tmp_path, "hidden", "hidden-event")
+    replaced = _run_epochs(history.epoch_conservation_negative, tmp_path, "replaced", "replaced-event")
+    moment = f"s-a1 at {history.MOMENT}"
+    lost = re.compile(r"the merged record holds no event source a held: event [0-9a-f-]{36} of " + re.escape(moment))
+    foreign = re.compile(r"the merged record holds an event no source held: event [0-9a-f-]{36} of " + re.escape(moment))
+    counted = "the merged record holds 3 events where the sources held 4"
+    assert (hidden["fault"], replaced["fault"]) == ("hidden-event", "replaced-event")
+
+    def reasons(result: dict, fault: str) -> dict:
+        """The reason of every line the family refused, by the merge order it was read in; a line
+        of another fault or another order is no line of this result."""
+        by_order = {label: [] for label, _ in history.EPOCH_ORDERS}
+        for line in result["rejected"]:
+            named, _, rest = line.partition(": ")
+            label, _, reason = rest.partition(": ")
+            assert named == fault and label in by_order, line
+            by_order[label].append(reason)
+        return by_order
+
+    hidden_by_order, replaced_by_order = reasons(hidden, "hidden-event"), reasons(replaced, "replaced-event")
+    for label, _ in history.EPOCH_ORDERS:
+        # A deleted event: its absence, then the count the sources do not hold.
+        lost_lines = [reason for reason in hidden_by_order[label] if lost.fullmatch(reason)]
+        assert len(lost_lines) == 1 and hidden_by_order[label] == lost_lines + [counted], hidden
+        # An event replaced by another at the same count: its absence and the row no source
+        # held, and no line about the count.
+        lost_there = [reason for reason in replaced_by_order[label] if lost.fullmatch(reason)]
+        foreign_lines = [reason for reason in replaced_by_order[label] if foreign.fullmatch(reason)]
+        assert (len(lost_there) == 1 and len(foreign_lines) == 1
+                and sorted((lost_there + foreign_lines)) == sorted(replaced_by_order[label])), replaced
+
+    # The recorder's writer of a command row names the members of the rows here; the weight
+    # class is the one member it adds to the row of a classify verb alone.
+    written = recorder._command_fields(
+        SimpleNamespace(verb="status", node_before=history.CLASSIFIED, started=time.perf_counter(),
+                       recorder_base=live.recorder_total()), "ok", history.CLASSIFIED)
+    assert set(written) == {"command", "outcome", "node_before", "node_after", "duration_s", "recorder_s"}
+    _, sources = history._merged_epoch_record(tmp_path / "shape", False)
+    beyond = sorted(tuple(sorted(set(json.loads(event[-1])) - set(written))) for event in sources["a"].values())
+    assert beyond == [(), (), ("weight_class",)], beyond
+    assert [json.loads(event[-1])["weight_class"] for event in sources["b"].values()] == ["substantive"]
+
+
+def test_the_epoch_family_names_a_changed_event_by_its_session_and_time_and_never_by_its_payload(tmp_path):
+    """An event a source held is refused when the merged record holds it otherwise under the
+    same id: the refusal names the id, the session and the time of the event, and carries no
+    member of the payload it holds."""
+    from lib.telemetry import acceptance_history as history, store
+
+    record, sources = history._merged_epoch_record(tmp_path, False)
+    (event_id,), = [(event_id,) for event_id, event in sources["a"].items()
+                      if json.loads(event[-1])["command"] == "status"]
+    conn = store.open_for_merge(record)
+    try:
+        conn.execute("UPDATE events SET fields = ? WHERE event_id = ?",
+                     (json.dumps({"command": "A-PHRASE-NO-REFUSAL-MAY-CARRY"}), event_id))
+        conn.commit()
+    finally:
+        conn.close()
+    rejections = history._conservation_rejections(record, history.EPOCH_KEY, history._first_opened(False),
+                                                  sources)
+    assert rejections == [f"the merged record holds an event of source a otherwise: "
+                          f"event {event_id} of s-a1 at {history.MOMENT}"], rejections
+    assert "A-PHRASE-NO-REFUSAL-MAY-CARRY" not in " ".join(rejections)
+
+
 def _named_entries():
     """(family, product entry) for every entry a family of the command names."""
     return [(family, name) for family in command.FAMILIES for name in family.entries]
@@ -697,7 +790,7 @@ AUTOMATIC = ("--offline --isolate --fault-matrix --require-singleton --preserve-
              "--verify-suite-accounting")
 PILOT_INPUTS = f"--authorization {I}/pilot.json --observation {I}/observation.json --safety {I}/safety.json"
 INVOCATIONS = (
-    f"signal-integrity --offline --command-recorder --marker-only",
+    "signal-integrity --offline --command-recorder --marker-only",
     "signal-integrity --offline --command-recorder --marker-only --fault missing-recorder",
     "substrate --calibration --expect-threshold $V --min-calibration-findings 3 --independent",
     "substrate --calibration --fault missed-qualifying-place",
@@ -1067,7 +1160,7 @@ def test_a_child_that_would_start_without_the_private_paths_does_not_start(tmp_p
         return subprocess.run([sys.executable, "-c", f"open({str(started)!r}, 'w').close()"],
                               env=environment, check=True)
 
-    with pytest.raises(acceptance.ContractError, match="a child would start without") as failed:
+    with pytest.raises(acceptance.ContractError, match="a child would start without"):
         with acceptance.OfflineGuard():
             launch({"PATH": os.environ["PATH"]})
     assert not started.exists() and _bytes(root) == before
@@ -1131,11 +1224,35 @@ def _modes(root: Path) -> dict:
             for path in sorted(root.rglob("*"))}
 
 
-def test_the_privacy_mode_admits_a_private_profile_and_what_the_product_creates(tmp_path, monkeypatch):
+@pytest.fixture(params=[0o022, 0o077], ids=["mask-022", "mask-077"])
+def creation_mask(request):
+    """The file creation mask of the process for one test. Every entry a creating call makes is
+    cut down by it, as it would be on a user's shell: 022 is the common mask and 077 the
+    strictest one. The mask is the process's own setting, so the one found here is put back
+    when the test ends, whichever way it ends."""
+    found = os.umask(request.param)
+    try:
+        yield request.param
+    finally:
+        os.umask(found)
+
+
+def _readable_pipe(working: Path) -> Path:
+    """A pipe under `working` that all users may read, as a careless writer might leave one. Its
+    mode is set after the making: the creating call is cut down by the mask of the process, and
+    on a strict one the refusal staged here would not exist."""
+    pipe = working / "pipe"
+    os.mkfifo(pipe, 0o644)
+    os.chmod(pipe, 0o644)
+    return pipe
+
+
+def test_the_privacy_mode_admits_a_private_profile_and_what_the_product_creates(tmp_path, monkeypatch,
+                                                                               creation_mask):
     """A profile that holds its record as the order requires is admitted, the meter's own pipe
     among its entries, and the files the product's own writers create on a disposable copy are
-    owner-only. The profile's own entries are the same files with the same modes after the
-    check."""
+    owner-only, under the common mask and under the strictest one. The profile's own entries
+    are the same files with the same modes after the check."""
     home = _private_profile(tmp_path, monkeypatch)
     before = _modes(home)
     code, report = command.run(_parse(PRIVACY))
@@ -1153,11 +1270,15 @@ def test_the_privacy_mode_admits_a_private_profile_and_what_the_product_creates(
      "spool: its mode is 0755, not 0700 (the private directory mode)"),
     (lambda working: os.symlink("telemetry.sqlite", working / "copy.sqlite"),
      "copy.sqlite: it is a link, and not a regular file or a directory"),
-    (lambda working: os.mkfifo(working / "pipe", 0o644),
+    (lambda working: _readable_pipe(working),
      "pipe: it is neither a regular file nor a directory, and it is of mode 0644, not owner-only"),
 ])
 def test_the_privacy_mode_refuses_a_readable_entry_a_public_directory_and_a_link(tmp_path, monkeypatch,
+                                                                                 creation_mask,
                                                                                  change, refused):
+    """A readable record, a public directory, a link and a readable pipe are refused, each by
+    its own mode or kind, under either mask: the refusals are staged by the entries themselves
+    and not by the mask the test began with."""
     home = _private_profile(tmp_path, monkeypatch)
     change(home / "telemetry")
     code, report = command.run(_parse(PRIVACY))
@@ -1190,7 +1311,7 @@ def test_the_owner_is_read_for_every_entry_when_the_owner_is_asked(tmp_path, mon
     """With an owner asked for, every entry is read for its owner, the meter's pipe among them;
     without it no owner is read. Another user is put in the place of the reading user: the
     check has no right to change who owns a file of the profile."""
-    home = _private_profile(tmp_path, monkeypatch)
+    _private_profile(tmp_path, monkeypatch)
     uid = os.geteuid()
     monkeypatch.setattr(os, "geteuid", lambda: uid + 1)
     code, report = command.run(_parse(PRIVACY))
@@ -1243,15 +1364,24 @@ def test_a_record_or_its_directory_that_changes_while_it_is_read_gives_stale_evi
     assert report["refused"] == [f"{name}: it changed while it was read; its evidence is stale"]
 
 
-def test_a_file_the_product_creates_readable_is_refused_as_the_products(tmp_path, monkeypatch):
+def test_a_file_the_product_creates_readable_is_refused_as_the_products(tmp_path, monkeypatch,
+                                                                        creation_mask):
     """The rule for what the product creates is read from the product's own writer: with the
     record's creation mode changed to a readable one, the scratch record it writes and its
-    side file are refused."""
+    side file are refused. The product makes the record by a creating call, which the mask of
+    the process cuts down: for the while of the creation the mask is the test's own, none, so
+    that the readable record is the product's mode and not the caller's mask, whatever mask
+    the test began with. The product's own requirement is not changed: its record is made
+    owner-only."""
     from lib.telemetry import store
 
-    home = _private_profile(tmp_path, monkeypatch)
+    _private_profile(tmp_path, monkeypatch)
     monkeypatch.setattr(store, "RECORD_MODE", 0o644)
-    code, report = command.run(_parse(PRIVACY))
+    found = os.umask(0)
+    try:
+        code, report = command.run(_parse(PRIVACY))
+    finally:
+        os.umask(found)
     assert code == REJECTED, report
     readable = ": its mode is 0644, not 0600 (the owner-only file mode)"
     assert report["refused"] == [f"created: scratch.sqlite{readable}", f"created: scratch.sqlite.origin{readable}"]

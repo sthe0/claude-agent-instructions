@@ -147,7 +147,9 @@ def privacy(args) -> "tuple[int, dict]":
                           "the record or the spool is redirected from the profile's own: " + "; ".join(
                               f"{name} names {value}" for name, value in sorted(redirected.items()))}
     # Where the product itself resolves the record; nothing redirects it here.
-    record = config_root.telemetry_db()
+    from lib.telemetry import store
+
+    record = store.record_path()
     home = record.parent
     report = {**base, "root": str(config_root.agent_home()), "directory": str(home),
               "file_mode": f"{file_mode:04o}", "directory_mode": f"{directory_mode:04o}", "refused": []}
@@ -215,17 +217,6 @@ FIRST_ATTEMPT_MS = (0.0, 0.5, 4.9, 17.0)
 LOCK_SAFETY_S = 10.0
 # What two times added as floating point numbers may differ from their sum by.
 ROUNDING_MS = 1e-6
-# Holds the write lock of the record named on the command line from another process, as the
-# import holds it, until a line reaches its standard input; then it ends its transaction and
-# says on the clock of elapsed time when that ended, which is when its lock ended at the
-# latest.
-RECORD_HOLDER = ("import sqlite3, sys, time\n"
-                 "conn = sqlite3.connect(sys.argv[1], timeout=0, isolation_level=None)\n"
-                 "conn.execute('BEGIN IMMEDIATE')\n"
-                 "print('held', flush=True)\n"
-                 "sys.stdin.readline()\n"
-                 "conn.execute('ROLLBACK')\n"
-                 "print(time.perf_counter(), flush=True)\n")
 # The session the bench's hook emission is written under, who writes it and the mark its line
 # carries, named here and not read from the bench: a bench that emitted under another name, or
 # without the mark, would otherwise be read against itself alone.
@@ -588,7 +579,9 @@ class _LockHeld:
                 self._descriptor = None
                 raise
             return
-        self._holder = subprocess.Popen([sys.executable, "-c", RECORD_HOLDER, str(config_root.telemetry_db())],
+        from lib.telemetry import store
+
+        self._holder = subprocess.Popen([sys.executable, "-c", store.RECORD_HOLDER, str(store.record_path())],
                                         stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True)
         if self._holder.stdout.readline() != "held\n":
             self._holder.kill()

@@ -906,9 +906,11 @@ def _anchor_and_reader():
 def _accumulate_wal() -> None:
     """Grow the WAL to hundreds of pages through the real store code: WAL_AUTOCHECKPOINT_PAGES
     is 0, so no COMMIT runs a pass, no sync is running, so no runner exists, and the anchor
-    connection held by the caller keeps the last close from folding the WAL back."""
-    pad = '{"pad":"%s"}' % ("x" * _ACCUMULATE_PAD)
-    rows = [_event(f"walfill-{n:04d}", "walfill", "note", n, pad) for n in range(_ACCUMULATE_ROWS)]
+    connection held by the caller keeps the last close from folding the WAL back. Each row is a
+    check event whose reason holds the pad: a member the export's allowlist classifies, of the
+    size the row had, so the frames written to the WAL are the same."""
+    pad = '{"reason":"%s"}' % ("x" * _ACCUMULATE_PAD)
+    rows = [_event(f"walfill-{n:04d}", "walfill", "check", n, pad) for n in range(_ACCUMULATE_ROWS)]
     assert store.insert_rows("events", rows)["inserted"] == _ACCUMULATE_ROWS
 
 

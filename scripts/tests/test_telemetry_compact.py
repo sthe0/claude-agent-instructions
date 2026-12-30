@@ -22,11 +22,13 @@ from pathlib import Path
 import pytest
 
 from lib import config_root
-from lib.telemetry import compact, emit, importer, store
+from lib.telemetry import allowlist, compact, emit, importer, store
 
 REAL_SCRIPTS = Path(__file__).resolve().parent.parent
 
-PAD = 2048
+# A gate payload is five identifiers (lib/telemetry/allowlist.py). Each is written at the
+# allowlist's limit, so a fixture row is large and carries no member an export would refuse.
+WIDE = "w" * allowlist.IDENT_LIMIT
 
 
 def _event(kind: str, days_old: float, session: str = "compact") -> dict:
@@ -34,7 +36,8 @@ def _event(kind: str, days_old: float, session: str = "compact") -> dict:
     stamp = when.isoformat(timespec="microseconds")
     return {"event_id": emit.uuid7(), "session_id": session, "kind": kind,
             "source_key": "test:compact", "provenance": "live", "time": stamp,
-            "fields": {"source_key": "test:compact", "time": stamp, "pad": "x" * PAD}}
+            "fields": {"session": WIDE, "verb": WIDE, "gate": WIDE, "outcome": WIDE, "time": stamp,
+                       "source_key": WIDE}}
 
 
 def _seed(counts: "dict[str, tuple[int, int]]") -> None:

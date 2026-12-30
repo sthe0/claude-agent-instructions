@@ -44,7 +44,8 @@ def event(session, kind, seconds, fields, source_key) -> str:
 def task(task_id, status="resolved", synthetic=0) -> tuple:
     session = f"s-{task_id}"
     put("sessions", {"session_id": session, "core_head": "h1", "started_at": at(0)})
-    epoch = event(session, "task", 0, {"action": "open", "task_id": task_id, "synthetic": bool(synthetic)},
+    epoch = event(session, "task", 0,
+                  {"action": "open", "task_id": task_id, "synthetic": int(bool(synthetic)), "task_epoch": None},
                   "cli:start")
     origin = store.origin_id()
     put("tasks", {"origin": origin, "task_id": task_id, "epoch": epoch, "opened_at": at(0),

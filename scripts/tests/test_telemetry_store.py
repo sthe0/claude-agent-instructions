@@ -44,8 +44,14 @@ def _event_ids() -> list:
     return sorted(r["event_id"] for r in _query("SELECT event_id FROM events"))
 
 
-def _emit_many(session: str, count: int, kind: str = "tick", start: int = 0) -> list:
-    ids = [emit.emit(session, kind, {"i": start + i}) for i in range(count)]
+def _payload(number: int) -> dict:
+    """The payload of a stand-in event of the suite, one an export may carry: every event a
+    writer stores in a test is held to lib/telemetry/allowlist.py by scripts/tests/conftest.py."""
+    return {"check": "stand-in", "duration_s": float(number)}
+
+
+def _emit_many(session: str, count: int, kind: str = "check", start: int = 0) -> list:
+    ids = [emit.emit(session, kind, _payload(start + i)) for i in range(count)]
     assert None not in ids
     return ids
 
@@ -209,7 +215,7 @@ def test_append_racing_replay_loses_nothing():
 
     def writer():
         for i in range(300):
-            emitted.append(emit.emit("race", "tick", {"i": i}))
+            emitted.append(emit.emit("race", "check", _payload(i)))
         done.set()
 
     thread = threading.Thread(target=writer)
@@ -226,10 +232,10 @@ def test_append_racing_replay_loses_nothing():
 
 
 def test_torn_line_followed_by_append_loses_only_the_torn_event():
-    first = emit.emit("torn", "tick", {"n": 1})
+    first = emit.emit("torn", "check", _payload(1))
     with open(emit.spool_path("torn"), "ab") as spool:
         spool.write(b'{"event_id": "0190-partial", "kind": "ti')
-    second = emit.emit("torn", "tick", {"n": 2})
+    second = emit.emit("torn", "check", _payload(2))
     result = store.replay("torn")
     assert (result["inserted"], result["torn"]) == (2, 1)
     assert sorted(r[0] for r in _query("SELECT event_id FROM events")) == sorted([first, second])
@@ -244,7 +250,7 @@ def test_two_sessions_and_importer_writing_lose_and_duplicate_nothing():
 
     def session(name):
         for i in range(100):
-            emitted[name].append(emit.emit(name, "tick", {"i": i}))
+            emitted[name].append(emit.emit(name, "check", _payload(i)))
             if i % 25 == 24:
                 store.replay(name, deadline_s=1.0)
         for _ in range(100):
@@ -254,7 +260,7 @@ def test_two_sessions_and_importer_writing_lose_and_duplicate_nothing():
 
     def importer():
         for start in range(0, len(imported), 10):
-            rows = [{"event_id": event_id, "session_id": "ledger", "kind": "tick", "provenance": "imported",
+            rows = [{"event_id": event_id, "session_id": "ledger", "kind": "check", "provenance": "imported",
                      "time": "2026-01-01T00:00:00+00:00"} for event_id in imported[start:start + 10]]
             for _ in range(100):
                 outcome = store.insert_rows("events", rows, deadline_s=2.0)
@@ -452,19 +458,19 @@ def test_store_failure_never_raises_and_keeps_the_spool(monkeypatch):
 
 def test_emit_failure_never_raises_and_is_counted(monkeypatch):
     monkeypatch.setenv(emit.FAULT_ENV, "emit_fail")
-    assert emit.emit("faulty", "tick", {}) is None
+    assert emit.emit("faulty", "check", {}) is None
     assert emit.drop_count("faulty") == 1
     monkeypatch.setenv(emit.FAULT_ENV, "enospc_spool")
-    assert emit.emit("faulty", "tick", {}) is None
+    assert emit.emit("faulty", "check", {}) is None
     assert emit.drop_count("faulty") == 2
     assert not emit.spool_path("faulty").exists()
     monkeypatch.setenv(emit.FAULT_ENV, "enospc")
-    assert emit.emit("faulty", "tick", {}) is None
+    assert emit.emit("faulty", "check", {}) is None
     assert emit.drop_count("faulty") == 2
     monkeypatch.delenv(emit.FAULT_ENV)
     for bad in (None, "", ".", "..", "a/b", "a\0b", 7):
-        assert emit.emit(bad, "tick", {}) is None
-    assert emit.emit("faulty", "tick", {}) is not None
+        assert emit.emit(bad, "check", {}) is None
+    assert emit.emit("faulty", "check", {}) is not None
 
 
 def test_fts5_probe_falls_back_to_plain_table(monkeypatch):
@@ -518,6 +524,37 @@ def test_migration_1_creates_the_r1_tables_and_columns():
     assert store.insert_rows("tasks", [{"origin": "o", "task_id": "t", "epoch": "e", "synthetic": 1}])["inserted"] == 1
 
 
+def test_the_undo_journal_of_a_merge_is_internal_and_its_own_service_tables():
+    """The migration that gives a merge its undo journal creates it under one number for each
+    write of the merge, a table, the key of the row written and the row as it was stored
+    before the write (nothing where the record held no row of that key), and beside it the
+    mark that a merge sets once it keeps its writes. Both are tables of the record's own
+    service and not tables a row is written into by name."""
+    conn = store.open_record()
+    assert conn is not None
+    try:
+        assert 15 in store.applied_migrations(conn)
+        # table_info yields (cid, name, type, notnull, dflt_value, pk).
+        journal = [(r[1], r[2], r[3], r[5]) for r in conn.execute('PRAGMA table_info("merge_undo")')]
+        assert journal == [("step", "INTEGER", 1, 1), ("table_name", "TEXT", 1, 2),
+                           ("key", "TEXT", 1, 3), ("old_row", "TEXT", 0, 0)]
+        assert [(r[1], r[2], r[5]) for r in conn.execute('PRAGMA table_info("merge_done")')] \
+            == [("id", "INTEGER", 1)]
+        assert {"merge_undo", "merge_done"} <= store.INTERNAL_TABLES
+        assert {"merge_undo", "merge_done"} <= set(store.table_names(conn))
+        for table in ("merge_undo", "merge_done"):
+            with pytest.raises(ValueError, match=f"{table!r} is not a data table of the record"):
+                store._table_columns(conn, table)
+        # Nothing is held and no merge is marked in a record that no merge wrote into.
+        assert conn.execute("SELECT * FROM merge_undo").fetchall() == []
+        assert conn.execute("SELECT * FROM merge_done").fetchall() == []
+    finally:
+        conn.close()
+    # A row is not stored into either by its table's name.
+    assert store.insert_rows("merge_undo", [{"step": 1, "table_name": "tasks", "key": "{}"}])["failed"] == 1
+    assert _query("SELECT * FROM merge_undo") == [] and _query("SELECT * FROM merge_done") == []
+
+
 def test_migrations_apply_in_numeric_order_gaps_allowed_and_once(tmp_path, monkeypatch):
     directory = tmp_path / "migrations"
     directory.mkdir()
@@ -540,11 +577,11 @@ def test_migrations_apply_in_numeric_order_gaps_allowed_and_once(tmp_path, monke
 
 
 def test_newline_terminated_unparsable_line_counted_once_as_torn():
-    first = emit.emit("junk", "tick", {})
+    first = emit.emit("junk", "check", {})
     with open(emit.spool_path("junk"), "ab") as spool:
         spool.write(b"\nthis is not json\n")
         spool.write(b'\n{"kind": "no-id", "time": "t"}\n')
-    last = emit.emit("junk", "tick", {})
+    last = emit.emit("junk", "check", {})
     result = store.replay("junk")
     assert (result["inserted"], result["torn"], result["drained"]) == (2, 2, True)
     again = store.replay("junk")
@@ -554,23 +591,23 @@ def test_newline_terminated_unparsable_line_counted_once_as_torn():
 
 
 BAD_BUT_JSON = [
-    {"event_id": ["a"], "kind": "tick", "time": "2026-01-01T00:00:00+00:00"},
+    {"event_id": ["a"], "kind": "check", "time": "2026-01-01T00:00:00+00:00"},
     {"event_id": "e1", "kind": 7, "time": "2026-01-01T00:00:00+00:00"},
-    {"event_id": "e2", "kind": "tick", "time": "yesterday"},
-    {"event_id": "e3", "kind": "tick", "time": "2026-01-01T00:00:00+00:00", "fields": [1]},
-    {"event_id": "e4", "kind": "tick", "time": "2026-01-01T00:00:00+00:00", "session_id": {"x": 1}},
-    {"event_id": "e5", "kind": "tick", "time": "2026-01-01T00:00:00+00:00", "backref": {"path": 1}},
-    {"event_id": "e6", "kind": "tick", "time": "2026-01-01T00:00:00+00:00", "fields": {"source_key": 3}},
-    {"event_id": "\ud800", "kind": "tick", "time": "2026-01-01T00:00:00+00:00"},
+    {"event_id": "e2", "kind": "check", "time": "yesterday"},
+    {"event_id": "e3", "kind": "check", "time": "2026-01-01T00:00:00+00:00", "fields": [1]},
+    {"event_id": "e4", "kind": "check", "time": "2026-01-01T00:00:00+00:00", "session_id": {"x": 1}},
+    {"event_id": "e5", "kind": "check", "time": "2026-01-01T00:00:00+00:00", "backref": {"path": 1}},
+    {"event_id": "e6", "kind": "check", "time": "2026-01-01T00:00:00+00:00", "fields": {"source_key": 3}},
+    {"event_id": "\ud800", "kind": "check", "time": "2026-01-01T00:00:00+00:00"},
 ]
 
 
 def test_a_parsable_line_with_unusable_fields_is_one_loss_and_never_rolls_back_its_batch():
-    first = emit.emit("bad", "tick", {})
+    first = emit.emit("bad", "check", {})
     with open(emit.spool_path("bad"), "ab") as spool:
         for event in BAD_BUT_JSON:
             spool.write(b"\n" + json.dumps(event).encode() + b"\n")
-    last = emit.emit("bad", "tick", {})
+    last = emit.emit("bad", "check", {})
     result = store.replay("bad")
     assert (result["inserted"], result["torn"], result["drained"], result["failed"]) == (
         2, len(BAD_BUT_JSON), True, False)
@@ -625,7 +662,7 @@ def test_stored_offset_beyond_size_restarts_at_offset_zero():
     parts = path.read_bytes().split(b"\n")
     keep = b"\n".join(parts[:4]) + b"\n"
     os.truncate(path, len(keep))
-    late = emit.emit("short", "tick", {"late": True})
+    late = emit.emit("short", "check", _payload(9))
     assert path.stat().st_size < _query("SELECT byte_offset FROM spool_offsets WHERE spool = 'short'")[0][0]
     result = store.replay("short")
     assert (result["inserted"], result["drained"]) == (1, True)
@@ -649,12 +686,12 @@ def test_live_event_replayed_after_import_deletes_the_imported_row():
     ledger = "/ledgers/decisions.jsonl"
     imported_id = store.imported_row_id(ledger, 128, SHA)
     assert store.insert_rows("events", [
-        {"event_id": imported_id, "session_id": "live", "kind": "tick", "provenance": "imported", "time": "t"},
+        {"event_id": imported_id, "session_id": "live", "kind": "check", "provenance": "imported", "time": "t"},
         {"event_id": "imported-cost", "session_id": "ledger", "kind": "spawn_cost", "provenance": "imported",
          "time": "t", "child_session_id": "child-7"},
-        {"event_id": "bystander", "session_id": "ledger", "kind": "tick", "provenance": "imported", "time": "t"},
+        {"event_id": "bystander", "session_id": "ledger", "kind": "check", "provenance": "imported", "time": "t"},
     ])["inserted"] == 3
-    mirrored = emit.emit("live", "tick", {"n": 1}, backref=(ledger, 128, SHA))
+    mirrored = emit.emit("live", "check", _payload(1), backref=(ledger, 128, SHA))
     spawned = emit.emit("live", "spawn", {"child_session_id": "child-7"})
     result = store.replay("live")
     assert (result["inserted"], result["superseded"], result["drained"]) == (2, 2, True)
@@ -662,7 +699,7 @@ def test_live_event_replayed_after_import_deletes_the_imported_row():
     row = _query("SELECT backref_id FROM events WHERE event_id = ?", mirrored)[0]
     assert row["backref_id"] == imported_id
     assert _query("SELECT child_session_id FROM events WHERE event_id = ?", spawned)[0][0] == "child-7"
-    alone = emit.emit("live", "tick", {}, backref=("/nowhere", 1, SHA))
+    alone = emit.emit("live", "check", {}, backref=("/nowhere", 1, SHA))
     assert store.replay("live")["superseded"] == 0
     assert alone in _event_ids()
 
@@ -679,7 +716,7 @@ def test_imported_row_id_is_the_one_id_function_of_replay_and_importer(tmp_path)
     assert store.imported_row_id(real, 42, SHA.upper()) == expected
     assert store.imported_row_id(real, 43, SHA) != expected
     assert store.imported_row_id(real, 42, SHA, origin=str(uuid.uuid4())) != expected
-    event_id = emit.emit("ids", "tick", {}, backref=(str(link), 42, SHA))
+    event_id = emit.emit("ids", "check", {}, backref=(str(link), 42, SHA))
     store.replay("ids")
     assert _query("SELECT backref_id FROM events WHERE event_id = ?", event_id)[0][0] == expected
 
@@ -691,7 +728,7 @@ def test_first_emit_creates_telemetry_and_spool_dirs_with_mode_0700(tmp_path, mo
     monkeypatch.setenv("CLAUDE_CONFIG_DIR", str(home))
     old_umask = os.umask(0o022)
     try:
-        assert emit.emit("first", "tick", {}) is not None
+        assert emit.emit("first", "check", {}) is not None
     finally:
         os.umask(old_umask)
     assert oct((home / "telemetry").stat().st_mode & 0o777) == oct(0o700)
@@ -700,8 +737,11 @@ def test_first_emit_creates_telemetry_and_spool_dirs_with_mode_0700(tmp_path, mo
 
 
 def test_emitted_fields_survive_replay_in_the_fields_column():
-    fields = {"a": 1, "nested": {"b": [1, 2, {"c": None}]}, "source_key": "k-9", "text": "naïve ✓"}
-    event_id = emit.emit("fields", "tick", fields)
+    """The payload an event was emitted with is stored member by member: its numbers keep their
+    type, its text keeps its characters and its source key is stored in the column of its own."""
+    fields = {"check": "suite_gate", "venue": "local", "duration_s": 1.5, "exit": 0,
+              "reason": "naïve ✓ — \"quoted\", commas too", "source_key": "k-9"}
+    event_id = emit.emit("fields", "check", fields)
     store.replay("fields")
     row = _query("SELECT fields, source_key, provenance, session_id FROM events WHERE event_id = ?", event_id)[0]
     assert json.loads(row["fields"]) == {**fields, emit.WRITER_MARKER: 1}

@@ -31,6 +31,7 @@ from __future__ import annotations
 
 import hashlib
 import hmac
+import json
 import os
 
 from lib.telemetry import tables
@@ -39,8 +40,28 @@ NO_MECHANISM = "none"
 NO_PLACE = "none"
 UNKNOWN_MECHANISM = "unknown"
 OTHER_CATEGORY = "other"
-OMITTED_NOTE = "<telemetry:text-omitted>"
+# The marker a transfer carries in the place of a withheld note. The marker names its own
+# version: a reader that does not hold that version refuses the marker as one it cannot read
+# and never takes it for prose. Markers written before the marker carried its version are
+# still read as omissions.
+OMITTED_MARKER_PREFIX = "<telemetry:text-omitted"
+OMITTED_NOTE = OMITTED_MARKER_PREFIX + "/1>"
+LEGACY_OMITTED_NOTES = (OMITTED_MARKER_PREFIX + ">",)
 NOTE_BINDING_SALT_BYTES = 32
+# The form of what a binding holds a note to beside the note (note_binding_domain).
+NOTE_BINDING_DOMAIN_VERSION = 1
+
+
+def is_omitted(note) -> bool:
+    """Whether `note` is the omission marker, of this version or of one written before the
+    marker carried a version."""
+    return note in (OMITTED_NOTE,) + LEGACY_OMITTED_NOTES
+
+
+def unknown_omission(note) -> bool:
+    """Whether `note` is an omission marker of a version this Core does not hold: the marker's
+    family, and no marker this Core reads. A note is never written in that family."""
+    return isinstance(note, str) and note.startswith(OMITTED_MARKER_PREFIX) and not is_omitted(note)
 
 CAUSE_FIELDS = ("cause_category", "machinery_induced", "mechanism", "functional_place")
 NOTE_FIELD = "cause_note"
@@ -51,23 +72,36 @@ VERSION_FIELDS = {
 }
 
 
-def note_binding_value(note: str, salt: bytes) -> str:
-    """The commitment a note binds to under `salt`: HMAC-SHA256, a standard randomized
-    commitment, never an exposed deterministic digest of the note."""
-    return hmac.new(salt, note.encode("utf-8"), hashlib.sha256).hexdigest()
+def note_binding_domain(origin: str, cause_id: str, field: str = NOTE_FIELD) -> bytes:
+    """What a note's binding holds the note to besides the note itself: the field that
+    carries it, the immutable row (by its cause id) and the origin that recorded it, in one
+    fixed form. Two rows never share a form, whatever their parts hold."""
+    return json.dumps([NOTE_BINDING_DOMAIN_VERSION, field, cause_id, origin], ensure_ascii=True,
+                      separators=(",", ":")).encode("ascii")
 
 
-def make_note_binding(note: str) -> "tuple[str, str]":
-    """(salt hex, binding hex) for a note at capture: the salt is fresh per-row random
-    opening data, generated once where the row is first written or migrated."""
+def note_binding_value(note: str, salt: bytes, domain: bytes) -> str:
+    """The commitment a note binds to under `salt`: HMAC-SHA256 over the domain the note is
+    bound in (lib/telemetry/cause.py, note_binding_domain), its length before it and the note:
+    a standard randomized commitment, never an exposed deterministic digest of the note. It
+    proves that note for that one field of that one row under that one origin alone."""
+    message = len(domain).to_bytes(8, "big") + domain + note.encode("utf-8")
+    return hmac.new(salt, message, hashlib.sha256).hexdigest()
+
+
+def make_note_binding(note: str, origin: str, cause_id: str) -> "tuple[str, str]":
+    """(salt hex, binding hex) for a note at capture, bound to the field, the row and the
+    origin that hold it: the salt is fresh per-row random opening data, generated once where
+    the row is first written or migrated."""
     salt = os.urandom(NOTE_BINDING_SALT_BYTES)
-    return salt.hex(), note_binding_value(note, salt)
+    return salt.hex(), note_binding_value(note, salt, note_binding_domain(origin, cause_id))
 
 
-def verify_note_binding(note: "str | None", salt_hex: "str | None",
-                        binding: "str | None") -> "str | None":
-    """None when the opening (the salt) proves `note` against `binding`, else the reason
-    it does not."""
+def verify_note_binding(note: "str | None", salt_hex: "str | None", binding: "str | None",
+                        origin: str, cause_id: str) -> "str | None":
+    """None when the opening (the salt) proves `note` against `binding` for the field of the
+    immutable row `cause_id` under `origin`, else the reason it does not. The same text of
+    another row or under another origin is another value to this binding."""
     if salt_hex is None or binding is None:
         return "the binding proof is missing"
     try:
@@ -78,7 +112,8 @@ def verify_note_binding(note: "str | None", salt_hex: "str | None",
         return "the note is unavailable"
     if len(salt) < NOTE_BINDING_SALT_BYTES:
         return "the binding salt is too short"
-    return None if hmac.compare_digest(note_binding_value(note, salt), binding) else "the bound value differs"
+    proven = note_binding_value(note, salt, note_binding_domain(origin, cause_id))
+    return None if hmac.compare_digest(proven, binding) else "the bound value differs"
 
 
 def parse_machinery_flag(value) -> "bool | None":
@@ -133,9 +168,10 @@ def validate_cause(fields: dict, imported: bool = False, root=None) -> "list[str
         if reason:
             violated.append(f"functional_place: {reason}")
     note = str(fields.get(NOTE_FIELD) or "").strip()
-    if note == OMITTED_NOTE:
+    if note == OMITTED_NOTE or note.startswith(OMITTED_MARKER_PREFIX):
         # R3: the marker says that a note was withheld; a note that equals it could not be
-        # told from a withholding, on any row, an imported one included.
+        # told from a withholding, on any row, an imported one included. A text in the marker's
+        # family is refused alike, whatever version it names.
         violated.append(f"cause_note: the omission marker {OMITTED_NOTE!r} is not a note")
     if category == OTHER_CATEGORY and not note:
         violated.append(f"cause_note: required when cause_category is {OTHER_CATEGORY!r}")

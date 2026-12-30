@@ -33,34 +33,34 @@ def _tasks() -> list:
 
 
 def test_imported_reset_continues_open_epoch_until_resolved(world):
-    world.state("s1", [start_entry(0), start_entry(10, "classify", weight_class="small")], task="T1")
+    world.state("s1", [start_entry(0), start_entry(10, "classify", weight_class="small_change")], task="T1")
     world.state("s2", [start_entry(100, "reset")], task="T1")
     world.run()
-    assert _tasks() == [("T1", "open", "small")]
+    assert _tasks() == [("T1", "open", "small_change")]
     epochs = {r[0]: r[1] for r in query("SELECT session_id, task_epoch FROM sessions WHERE session_id IN ('s1','s2')")}
     assert epochs["s1"] == epochs["s2"] and epochs["s1"]
 
 
 def test_imported_reset_after_resolved_opens_new_epoch(world):
-    world.state("s1", [start_entry(0), start_entry(10, "classify", weight_class="small"),
+    world.state("s1", [start_entry(0), start_entry(10, "classify", weight_class="small_change"),
                        start_entry(20, "resolve", node="RESOLVED")], task="T1")
     world.state("s2", [start_entry(100, "reset")], task="T1")
     world.run()
-    assert _tasks() == [("T1", "resolved", "small"), ("T1", "open", None)]
+    assert _tasks() == [("T1", "resolved", "small_change"), ("T1", "open", None)]
     epochs = {r[0]: r[1] for r in query("SELECT session_id, task_epoch FROM sessions WHERE session_id IN ('s1','s2')")}
     assert epochs["s1"] != epochs["s2"]
 
 
 def test_imported_contours_carry_role_and_tasks_weight_class(world):
-    world.state("R", [start_entry(0), start_entry(10, "classify", weight_class="small")], task="T")
+    world.state("R", [start_entry(0), start_entry(10, "classify", weight_class="small_change")], task="T")
     world.state("C", [start_entry(20)], task="T", parent="R", depth=1)
     world.add(world.spawn, {"ts": at(30), "event": "spawn", "child_session_id": "K", "spawner_session": "R",
                             "kind": "developer", "depth": 1, "cost_usd": 0.5})
     world.add(world.judge, {"ts": at(40), "kind": "call", "source": "R", "judge": "jd", "duration": 2.0})
     world.run()
     rows = query("SELECT role, weight_class, task_id FROM contours ORDER BY role")
-    assert [tuple(r) for r in rows] == [("judge", "small", "T"), ("linked-child", "small", "T"),
-                                         ("root", "small", "T"), ("spawned-child", "small", "T")]
+    assert [tuple(r) for r in rows] == [("judge", "small_change", "T"), ("linked-child", "small_change", "T"),
+                                         ("root", "small_change", "T"), ("spawned-child", "small_change", "T")]
 
 
 def test_imported_session_head_from_quality_stamp_else_derived_from_commit_log(world):
@@ -230,7 +230,7 @@ def _shape() -> dict:
 
 
 def _populate(world):
-    world.state("R", [start_entry(0), start_entry(10, "classify", weight_class="small")], task="T")
+    world.state("R", [start_entry(0), start_entry(10, "classify", weight_class="small_change")], task="T")
     world.add(world.gate, world.gate_line("R"), world.gate_line("R", "exec", False, 20))
     world.add(world.decision, {"ts": at(5), "mechanism": "m", "session": "R", "event": "e", "decision": "allow"})
     world.live_event("LIVE", "command", "cli:status", {"node_before": "ROUTED", "node_after": "ROUTED"})
@@ -344,7 +344,7 @@ def test_prune_settles_leaving_the_kept_latency_marks_stable(world):
 
 def test_prune_removes_old_decision_rows_keeps_task_aggregates(world, monkeypatch, tmp_path):
     pin_prune_config(monkeypatch, tmp_path, "gate=14, decision=14")
-    world.state("R", [start_entry(0), start_entry(10, "classify", weight_class="small")], task="T")
+    world.state("R", [start_entry(0), start_entry(10, "classify", weight_class="small_change")], task="T")
     world.add(world.decision, {"ts": at(5), "mechanism": "m", "session": "R", "event": "e", "decision": "allow"})
     world.add(world.gate, world.gate_line("R"))
     world.run()
@@ -369,11 +369,14 @@ def test_prune_keeps_sync_deferred_row_while_its_spool_holds_unreplayed_bytes(wo
 
 
 STATUS = {"node_before": "ROUTED", "node_after": "ROUTED"}
+# A spool line made long by the longest identifiers a command event may carry: the suite's guard
+# holds every stored event to lib/telemetry/allowlist.py, so no member stands in for padding.
+PADDED = {"node_before": "P" * 128, "node_after": "P" * 128}
 
 
 def _ended_replayed_spool(world, session: str, events: int = 1) -> None:
     for _ in range(events):
-        world.live_event(session, "command", "cli:status", {**STATUS, "pad": "x" * 200})
+        world.live_event(session, "command", "cli:status", PADDED)
     world.replay(session)
     live.end_marker_path(session).write_text("")
 
@@ -476,7 +479,7 @@ def test_write_epoch_creates_the_sidecar_owner_only_and_leaves_no_temp_file(worl
 # --- sync, import, sync ---------------------------------------------------------------------------
 
 def test_real_sync_import_sync_attaches_running_session_to_imported_row(world):
-    world.state("RUN", [start_entry(0), start_entry(10, "classify", weight_class="small")], task="TASK")
+    world.state("RUN", [start_entry(0), start_entry(10, "classify", weight_class="small_change")], task="TASK")
     world.live_event("RUN", "command", "cli:status", {"node_before": "ROUTED", "node_after": "ROUTED"})
     sync.run()
     assert world.count("sessions", "session_id = 'RUN'") == 1
@@ -484,7 +487,7 @@ def test_real_sync_import_sync_attaches_running_session_to_imported_row(world):
     report = world.run()
     assert report["complete"]
     sync.run()
-    assert _tasks() == [("TASK", "open", "small")]
+    assert _tasks() == [("TASK", "open", "small_change")]
     row = query("SELECT task_id, task_epoch FROM sessions WHERE session_id = 'RUN'")[0]
     assert row["task_id"] == "TASK" and row["task_epoch"] == world.one("SELECT epoch FROM tasks")
     assert world.one("SELECT task_id FROM contours WHERE contour_id = 'RUN'") == "TASK"

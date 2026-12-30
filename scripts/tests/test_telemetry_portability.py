@@ -5,6 +5,7 @@ and the other machines' records are scratch records beside it."""
 from __future__ import annotations
 
 import ast
+import contextlib
 import gzip
 import hashlib
 import itertools
@@ -14,6 +15,8 @@ import re
 import shutil
 import socket
 import sqlite3
+import subprocess
+import sys
 import threading
 import time
 import tracemalloc
@@ -23,8 +26,8 @@ from pathlib import Path
 import pytest
 
 import telemetry
-from lib import config_root
-from lib.telemetry import cause, emit, portability, store, sync, tables
+from lib import config_root, opencode_cost
+from lib.telemetry import allowlist, cause, emit, importer, live, portability, store, sync, tables
 from telemetry_import_support import world  # noqa: F401  (fixture)
 
 T1, T2, T3 = "2026-03-01T10:00:00.000000+00:00", "2026-03-02T10:00:00.000000+00:00", "2026-03-03T10:00:00.000000+00:00"
@@ -555,19 +558,140 @@ def _import_fixture_into(world, monkeypatch, path: Path) -> None:
     world.run()
 
 
-def test_merge_of_two_origins_keeps_235_fixture_causes(world, monkeypatch, tmp_path):
+def _fixture_rows(rec: Rec) -> "list[dict]":
+    """The rows of the fixture a record holds, column by column, in one fixed order."""
+    cursor = rec.conn.execute("SELECT * FROM causes WHERE fixture_sha256 IS NOT NULL ORDER BY cause_id")
+    names = [column[0] for column in cursor.description]
+    return [dict(zip(names, row)) for row in cursor.fetchall()]
+
+
+def _two_records_with_the_fixture(world, monkeypatch, tmp_path) -> "tuple[Rec, Path, str]":
+    """The fixture imported into two records, so that both hold its 235 rows under two origins,
+    and an export of the first record. Returns the second record opened for a merge, the export
+    and the origin the export is taken under."""
     first, second = tmp_path / "one" / "telemetry.sqlite", tmp_path / "two" / "telemetry.sqlite"
     _import_fixture_into(world, monkeypatch, first)
     _import_fixture_into(world, monkeypatch, second)
     export = tmp_path / "one.jsonl.gz"
     portability.export(first, export, taken_at=T1)
-    conn = store.open_for_merge(second)
+    return Rec(second, store.open_for_merge(second)), export, export_lines(export)[0]["origin"]
+
+
+def test_merge_of_two_origins_keeps_235_fixture_causes(world, monkeypatch, tmp_path):
+    """Each record that imported the fixture files its rows under the origin of its own import,
+    so two records hold the same 235 rows under two origins. A merge of the one record's export
+    into the other keeps the stored copy of every row, the origin of the receiving record
+    included, and the one fixture revision the record holds; a merge of the export again
+    changes nothing. A row of the fixture offered with other content under its identifiers is
+    refused before any write."""
+    rec, export, origin = _two_records_with_the_fixture(world, monkeypatch, tmp_path)
     try:
-        assert store.record_origin(conn) != export_lines(export)[0]["origin"]
-        portability.merge(conn, export)
-        assert conn.execute("SELECT COUNT(*) FROM causes WHERE fixture_sha256 IS NOT NULL").fetchone()[0] == 235
+        assert store.record_origin(rec.conn) != origin
+        assert store.fixture_revisions(rec.conn) == set(export_lines(export)[0]["fixture_sha256"])
+        before = _fixture_rows(rec)
+        assert len(before) == 235 and {row["origin"] for row in before} == {rec.origin}
+        offered = [line["row"] for line in export_lines(export)[1] if line["table"] == "causes"]
+        assert len(offered) == 235 and {row["origin"] for row in offered} == {origin}
+        for _ in range(2):
+            portability.merge(rec.conn, export)
+            assert len(_fixture_rows(rec)) == 235 and _fixture_rows(rec) == before
+        other = export.with_name("other-content.jsonl.gz")
+
+        def other_content(line) -> None:
+            if line["table"] == "causes" and line["row"]["fixture_row"] == 0:
+                line["row"]["interval_minutes"] = 987654321
+        rewrite_export(export, out=other, row_change=other_content)
+        with pytest.raises(portability.Refused, match="immutable content conflicts"):
+            portability.merge(rec.conn, other)
+        assert _fixture_rows(rec) == before
     finally:
-        conn.close()
+        rec.conn.close()
+
+
+@pytest.mark.parametrize("failure", [sqlite3.OperationalError("disk I/O error"), KeyboardInterrupt()],
+                         ids=["write-error", "interrupt"])
+def test_a_merge_that_fails_over_the_235_shared_fixture_rows_leaves_them_as_they_were(
+        world, monkeypatch, tmp_path, failure):
+    """The 235 rows two records share are written by a merge as rows it does not replace, two
+    rows at a time; a row a merge leaves as it is is not held for undo, so of them none is held:
+    only the row of the export the record lacks and the watermark are. A merge that fails before
+    its writes are kept takes what it wrote back and leaves the rows as they were, in their
+    places, under the origin of the receiving record; one that fails from the mark on leaves
+    the export whole: the row the record lacked, its watermark, no row held for undo and no
+    mark, and the 235 rows as they were. The source record and the export are left as they
+    were, and the merge without a failure then stores the export whole."""
+    monkeypatch.setattr(store, "MERGE_CHUNK_ROWS", 2)
+    rec, export, origin = _two_records_with_the_fixture(world, monkeypatch, tmp_path)
+    try:
+        with _reopened(tmp_path / "one" / "telemetry.sqlite") as first:
+            source = _all_rows(first)
+        assert len(source["causes"]) == 235
+        before, service, file = _all_rows(rec), _bookkeeping(rec), digest(export)
+        assert len(before["causes"]) == 235 and service == ([], [], [])
+        twin = tmp_path / "twin.sqlite"
+        store.backup(rec.conn, twin)
+        real = store._merge_transaction
+        seen = []
+
+        def recording(conn, work):
+            value = real(conn, work)
+            seen.append(conn.execute("SELECT 1 FROM merge_done").fetchone() is not None and
+                         conn.execute("SELECT table_name, COUNT(*) FROM merge_undo "
+                                      "GROUP BY table_name").fetchall())
+            return value
+        monkeypatch.setattr(store, "_merge_transaction", recording)
+        with _reopened(twin) as other:
+            result = other.merge(export)
+            delivered, kept = _sorted_rows(other), _bookkeeping(other)
+        monkeypatch.setattr(store, "_merge_transaction", real)
+        writes = len(seen)
+        boundary = next(n for n, held in enumerate(seen, 1) if held)
+        added = {table: len(rows) - len(before[table]) for table, rows in delivered.items()
+                 if len(rows) != len(before[table])}
+        # Two rows of the causes at a time, each of the 235 already stored: none of them is held.
+        assert boundary == 120 and result["added"] == added == {"events": 1}
+        assert dict(seen[boundary - 1]) == {"events": 1, "merge_state": 1}
+        points = sorted({1, 2, 3, boundary // 2, boundary - 1, boundary, boundary + 1,
+                         (boundary + writes) // 2, writes - 1, writes})
+        copies = 0
+        for fail_at in points:
+            copies += 1
+            copy = tmp_path / f"failed-{copies}.sqlite"
+            store.backup(rec.conn, copy)
+            calls = 0
+
+            def failing(conn, work):
+                nonlocal calls
+                calls += 1
+                if calls == fail_at:
+                    raise failure
+                return real(conn, work)
+            monkeypatch.setattr(store, "_merge_transaction", failing)
+            with _reopened(copy) as merged:
+                with pytest.raises(type(failure)):
+                    merged.merge(export)
+                assert len(_fixture_rows(merged)) == 235, fail_at
+                assert _fixture_rows(merged) == _fixture_rows(rec), fail_at
+                if fail_at > boundary:
+                    assert _sorted_rows(merged) == delivered, fail_at
+                else:
+                    # What was not written is not taken back either: the shared rows keep their
+                    # places in the record.
+                    assert _all_rows(merged) == before, fail_at
+                assert _bookkeeping(merged) == (kept if fail_at > boundary else service), fail_at
+                with _reopened(copy) as reopened:
+                    assert _sorted_rows(reopened) == _sorted_rows(merged), fail_at
+                    assert _bookkeeping(reopened) == _bookkeeping(merged), fail_at
+            assert digest(export) == file, fail_at
+        monkeypatch.setattr(store, "_merge_transaction", real)
+        with _reopened(tmp_path / "one" / "telemetry.sqlite") as first:
+            assert _all_rows(first) == source
+        result = rec.merge(export)
+        assert result["added"] == {"events": 1} and _sorted_rows(rec) == delivered
+        assert _bookkeeping(rec) == kept == ([(origin, T1)], [], [])
+        assert len(store.fixture_revisions(rec.conn)) == 1
+    finally:
+        rec.conn.close()
 
 
 def test_merge_refuses_an_export_with_another_fixture_revision(world, monkeypatch, tmp_path, records):
@@ -615,6 +739,17 @@ def _on_causes(row_change):
     return lambda line: row_change(line["row"]) if line.get("table") == "causes" else None
 
 
+def _cause_line_changed(change: dict, cause_id: str = "c"):
+    """Change the causes line of the row `cause_id` by `change`. A causes line names the
+    origin of the row it carries, so the line follows a changed row origin."""
+    def change_line(line) -> None:
+        if line.get("table") == "causes" and line["row"]["cause_id"] == cause_id:
+            line["row"].update(change)
+            if "origin" in change:
+                line["origin"] = change["origin"]
+    return change_line
+
+
 def test_capture_binds_a_real_note_never_a_marker_or_an_absent_note(records):
     a = records("a")
     a.put("causes", cause_row(a.origin, note="the prose"))
@@ -623,9 +758,13 @@ def test_capture_binds_a_real_note_never_a_marker_or_an_absent_note(records):
     salt, binding = a.rows("SELECT note_binding_salt, note_binding FROM causes WHERE cause_id = 'c'")[0]
     assert salt and binding
     assert len(bytes.fromhex(salt)) == cause.NOTE_BINDING_SALT_BYTES
-    assert cause.verify_note_binding("the prose", salt, binding) is None
-    assert cause.verify_note_binding("other prose", salt, binding) == "the bound value differs"
-    assert cause.verify_note_binding("the prose", "00" * 32, binding) == "the bound value differs"
+    assert cause.verify_note_binding("the prose", salt, binding, a.origin, "c") is None
+    assert cause.verify_note_binding("other prose", salt, binding, a.origin, "c") == "the bound value differs"
+    assert cause.verify_note_binding("the prose", "00" * 32, binding, a.origin, "c") == "the bound value differs"
+    # The binding holds the note to one field of one row under one origin: the same opening
+    # proves the same text for no other row and under no other origin.
+    for origin, cause_id in (("another-origin", "c"), (a.origin, "another-row")):
+        assert cause.verify_note_binding("the prose", salt, binding, origin, cause_id) == "the bound value differs"
     assert a.rows("SELECT note_binding, note_binding_salt FROM causes WHERE cause_id != 'c'"
                   ) == [(None, None), (None, None)]
 
@@ -728,6 +867,59 @@ def test_first_delivery_refuses_text_that_no_opening_proves(records):
         assert b.rows("SELECT COUNT(*) FROM causes") == [(0,)]
 
 
+def test_a_first_delivery_is_refused_where_the_opening_belongs_to_another_row_or_origin(records):
+    """A first full delivery is held to the row and to the origin as well (R9): the opening of
+    a note proves that note for the field of one row under the origin that recorded it. Offered
+    as the note of another row, or under another origin, the same opening proves nothing and no
+    row is written. Two rows that hold one text each have an opening of their own."""
+    a, b = records("a"), records("b")
+    a.put("causes", cause_row(a.origin, note="the prose"), cause_row(a.origin, "twin", note="the prose"))
+    text = a.export("text", with_text=True)
+    (salt, binding), (twin_salt, twin_binding) = a.rows(
+        "SELECT note_binding_salt, note_binding FROM causes ORDER BY cause_id")
+    assert len({salt, twin_salt}) == 2 and binding != twin_binding
+    for number, change in enumerate(({"cause_id": "free"}, {"origin": "another-origin"},
+                                    {"note_binding_salt": twin_salt, "note_binding": twin_binding})):
+        changed = text.with_name(f"moved-{number}.jsonl.gz")
+        rewrite_export(text, out=changed, row_change=_cause_line_changed(change))
+        with pytest.raises(portability.Refused, match="offers text that no opening proves: the bound value differs"):
+            b.merge(changed)
+        assert b.rows("SELECT COUNT(*) FROM causes") == [(0,)]
+
+
+def test_the_opening_of_one_of_two_equal_notes_proves_nothing_for_the_other(records):
+    """Two causes hold one text, each bound under an opening of its own. The opening of the first
+    offered to the second proves nothing for the second, though the text is the one it withholds:
+    the merge is refused and both notes stay withheld."""
+    a, c = records("a"), records("c")
+    a.put("causes", cause_row(a.origin, note="the prose"), cause_row(a.origin, "twin", note="the prose"))
+    assert c.merge(a.export("plain"))["added"] == {"causes": 2}
+    (salt, binding), _ = a.rows("SELECT note_binding_salt, note_binding FROM causes ORDER BY cause_id")
+    swapped = a.path.with_name("swapped.jsonl.gz")
+    rewrite_export(a.export("text", with_text=True), out=swapped, row_change=_on_causes(
+        lambda row: row.update(note_binding_salt=salt, note_binding=binding) if row["cause_id"] == "twin"
+        else None))
+    with pytest.raises(portability.Refused, match="does not prove the stored binding"):
+        c.merge(swapped)
+    assert c.rows("SELECT cause_note FROM causes") == [(cause.OMITTED_NOTE,), (cause.OMITTED_NOTE,)]
+
+
+def test_text_under_its_own_opening_proves_nothing_for_a_relocated_omission(records):
+    """A stored omission filed under another origin than the one that bound its note: the
+    opening made for the original origin proves nothing for it, though the line names the
+    origin the row stands under now, and the note stays withheld."""
+    a, b = records("a"), records("b")
+    a.put("causes", cause_row(a.origin, note="the prose"))
+    assert b.merge(a.export("plain"))["added"] == {"causes": 1}
+    b.conn.execute("UPDATE causes SET origin = ?", ("elsewhere",))
+    b.conn.commit()
+    moved = a.path.with_name("relocated.jsonl.gz")
+    rewrite_export(a.export("text", with_text=True), out=moved, row_change=_cause_line_changed({"origin": "elsewhere"}))
+    with pytest.raises(portability.Refused, match="does not prove the stored binding"):
+        b.merge(moved)
+    assert b.rows("SELECT cause_note FROM causes") == [(cause.OMITTED_NOTE,)]
+
+
 @pytest.mark.parametrize("change, reason", [
     ({"cause_category": "x"}, "cause_category: 'x' is not a member of categories at version"),
     ({"functional_place": "x"}, "functional_place: 'x' is not a member of places at version"),
@@ -780,7 +972,12 @@ def test_transfer_reads_each_field_at_the_version_the_row_states(records, tmp_pa
     base = a.export("base")
     for number, (change, reason) in enumerate((
             ({"mechanism_table_version": since - 1}, "is not a member of registry"),
-            ({"cause_category_table_version": None}, "is no version of categories"))):
+            # A field without its version is a NULL in a column the record declares NOT
+            # NULL, so the line is refused as a row the record could not store, and named.
+            ({"cause_category_table_version": None}, r"NULL in \['cause_category_table_version'\]"),
+            # A table version this Core does not hold is refused by the first pass, before the
+            # value is read at it.
+            ({"cause_category_table_version": 99}, r"unknown version 99 of table 'categories'"))):
         changed = tmp_path / f"stated-{number}.jsonl.gz"
         rewrite_export(base, out=changed, row_change=_on_causes(lambda row: row.update(change)))
         with pytest.raises(portability.Refused, match=reason):
@@ -794,8 +991,9 @@ def test_transfer_reads_each_field_at_the_version_the_row_states(records, tmp_pa
 def test_transfer_grants_the_fixture_privilege_to_a_fixture_row_and_to_no_claim(world, monkeypatch, tmp_path,
                                                                               records):
     """The fixture's `unknown` mechanism survives a transfer on the fixture's own rows only.
-    A row that claims the fixture without being one of its rows, or carries other fields than
-    its fixture row, is refused and writes nothing."""
+    A row that claims the fixture without being one of its rows — with the labels of a row
+    and another id, or with no labels at all — or carries other fields than its fixture row,
+    is refused and writes nothing."""
     first = tmp_path / "one" / "telemetry.sqlite"
     _import_fixture_into(world, monkeypatch, first)
     export = tmp_path / "fixture.jsonl.gz"
@@ -811,13 +1009,132 @@ def test_transfer_grants_the_fixture_privilege_to_a_fixture_row_and_to_no_claim(
             (induced, {"cause_id": "a-claim"}, "is no row of the fixture this Core holds"),
             (plain, {"cause_id": "a-claim"}, "is no row of the fixture this Core holds"),
             (induced, {"machinery_induced": 1, "mechanism": mechanism}, "fields the fixture does not hold"),
-            (plain, {"machinery_induced": 1, "mechanism": "unknown"}, "fields the fixture does not hold"))):
+            (plain, {"machinery_induced": 1, "mechanism": "unknown"}, "fields the fixture does not hold"),
+            (induced, {"fixture_sha256": None, "fixture_row": None}, "is no row of the fixture this Core "
+             "holds"))):
         changed = tmp_path / f"changed-{number}.jsonl.gz"
         rewrite_export(export, out=changed, row_change=_on_causes(
             lambda cause: cause.update(change) if cause["cause_id"] == row["cause_id"] else None))
         with pytest.raises(portability.Refused, match=reason):
             b.merge(changed)
         assert b.rows("SELECT COUNT(*) FROM causes") == [(235,)]
+
+
+def _a_fixture_row(export: Path) -> dict:
+    """A row of the fixture as an export of a record that imported it carries it."""
+    return next(line["row"] for line in export_lines(export)[1] if line.get("table") == "causes")
+
+
+@pytest.mark.parametrize("labels", [
+    {"fixture_sha256": "D", "fixture_row": 0}, {"fixture_sha256": "D", "fixture_row": None},
+    {"fixture_sha256": "f" * 64, "fixture_row": None}, {"fixture_sha256": None, "fixture_row": 0}],
+    ids=["a-fixture-rows-labels", "the-digest-alone", "another-digest", "an-index-alone"])
+@pytest.mark.parametrize("holds_fixture", [False, True], ids=["fresh-record", "record-holding-the-fixture"])
+def test_an_ordinary_row_that_carries_the_labels_of_a_fixture_row_is_refused_before_any_write(
+        world, monkeypatch, tmp_path, records, labels, holds_fixture):
+    """The labels of a fixture row belong to the rows of the fixture alone (R5). An ordinary row
+    that carries them is refused before any write, whether the receiving record holds the
+    fixture or not. Stored, such a row would take the one exception from the origin of a
+    stored row, which is the fixture row's, and a row with a digest of its own would enter the
+    fixture revisions the record holds, which every export of the record names and every later
+    merge into it is held to."""
+    digest = importer._fixture_causes()[0]
+    labels = {column: digest if value == "D" else value for column, value in labels.items()}
+    a = records("a")
+    a.put("causes", cause_row(a.origin, "ordinary"))
+    labeled = a.export("labels")
+    rewrite_export(labeled, row_change=_on_causes(lambda row: row.update(labels)))
+    rec = records("b") if not holds_fixture else _two_records_with_the_fixture(
+        world, monkeypatch, tmp_path)[0]
+    try:
+        before, service = _all_rows(rec), _bookkeeping(rec)
+        revisions = store.fixture_revisions(rec.conn)
+        with pytest.raises(portability.Refused, match="labels of a row of the fixture"):
+            rec.merge(labeled)
+        assert _all_rows(rec) == before and _bookkeeping(rec) == service
+        assert store.fixture_revisions(rec.conn) == revisions
+    finally:
+        rec.conn.close()
+
+
+def test_the_origin_of_a_stored_row_is_excused_for_a_row_of_the_fixture_alone(world, monkeypatch,
+                                                                              tmp_path):
+    """A line that reaches a stored row names the origin the row is stored under, with one
+    exception: the row is a row of the fixture this Core holds, by its digest, its index and
+    the id that is a function of the two. Labels alone, whichever of the two a row carries,
+    do not make a row one of them."""
+    rec, export, _ = _two_records_with_the_fixture(world, monkeypatch, tmp_path)
+    try:
+        genuine = _a_fixture_row(export)
+        assert portability._same_fixture_row(genuine, genuine)
+        digest = genuine["fixture_sha256"]
+        for carried in ({"fixture_row": genuine["fixture_row"]}, {"fixture_row": None}):
+            row = cause_row(rec.origin, "ordinary", imported=0, fixture_sha256=digest, **carried)
+            assert not portability._same_fixture_row(row, row)
+            rec.put("causes", row)
+            under_another = {**row, "origin": "another-origin"}
+            with pytest.raises(portability.Refused, match="is stored under origin"):
+                portability._validate_note_line(rec.conn, "labeled.jsonl.gz",
+                                                {"table": "causes", "origin": "another-origin",
+                                                 "row": under_another},
+                                                store.table_columns(rec.conn, "causes"))
+    finally:
+        rec.conn.close()
+
+
+def test_a_row_of_the_fixture_receives_no_note(world, monkeypatch, tmp_path, records):
+    """A row of the fixture holds no note in a record that imported it: the note is an absent
+    optional value there. A line that offers such a row a text, under an opening that proves it
+    for that row under the origin the line names, is refused before any write where the record
+    holds the row and where it holds none yet: in neither may one of the 235 rows a record
+    shares with another come to hold a note of its own. The same export without a note on the
+    row merges into both records."""
+    rec, _, _ = _two_records_with_the_fixture(world, monkeypatch, tmp_path)
+    fresh = records("fresh")
+    try:
+        first = tmp_path / "one" / "telemetry.sqlite"
+        kept = _fixture_rows(rec)
+        assert {row["cause_note"] for row in kept} == {None}
+        text = first.with_name("one-text.jsonl.gz")
+        portability.export(first, text, with_text=True, taken_at=T1)
+        offered = text.with_name("offered.jsonl.gz")
+
+        def a_foreign_text(row: dict) -> None:
+            if row["fixture_row"] == 0:
+                salt, binding = cause.make_note_binding("a foreign text", _a_fixture_row(text)["origin"],
+                                                        row["cause_id"])
+                row.update(cause_note="a foreign text", note_binding_salt=salt, note_binding=binding)
+
+        rewrite_export(text, out=offered, row_change=_on_causes(a_foreign_text))
+        for target, before in ((rec, kept), (fresh, [])):
+            with pytest.raises(portability.Refused, match="a row of the fixture holds no note"):
+                target.merge(offered)
+            assert _fixture_rows(target) == before
+            assert target.rows("SELECT COUNT(*) FROM causes") == [(len(before),)]
+        assert rec.merge(text)["notes_filled"] == 0 and _fixture_rows(rec) == kept
+        assert fresh.merge(text)["added"]["causes"] == 235
+        assert len(_fixture_rows(fresh)) == 235 and {row["cause_note"] for row in _fixture_rows(fresh)} == {None}
+    finally:
+        rec.conn.close()
+
+
+def test_a_merge_in_either_direction_keeps_the_235_shared_rows(world, monkeypatch, tmp_path):
+    """Two records that imported the fixture hold the same 235 rows, each under the origin of
+    its own import. The export of either record merges into the other and leaves every one of
+    the 235 rows as it was, under the origin of the record that holds it."""
+    first, second = tmp_path / "one" / "telemetry.sqlite", tmp_path / "two" / "telemetry.sqlite"
+    _import_fixture_into(world, monkeypatch, first)
+    _import_fixture_into(world, monkeypatch, second)
+    for source, target, taken in ((first, second, T1), (second, first, T2)):
+        export = source.with_name(f"{source.parent.name}-to-{target.parent.name}.jsonl.gz")
+        portability.export(source, export, taken_at=taken)
+        with _reopened(target) as rec:
+            before = _fixture_rows(rec)
+            assert len(before) == 235 and {row["origin"] for row in before} == {rec.origin}
+            rec.merge(export)
+            assert _fixture_rows(rec) == before
+            assert rec.rows("SELECT COUNT(*) FROM causes") == [(235,)]
+            assert store.fixture_revisions(rec.conn) == set(export_lines(export)[0]["fixture_sha256"])
 
 
 def test_a_redacted_relay_still_fills_from_a_later_enriched_export(records):
@@ -861,6 +1178,123 @@ def test_a_stored_real_note_is_never_replaced(records):
     assert b.rows("SELECT cause_note FROM causes") == [("b prose",)]
 
 
+@pytest.mark.parametrize("stored", [False, True], ids=["first-delivery", "stored-row"])
+def test_a_transfer_with_text_still_refuses_an_opening_beside_a_withheld_note(records, stored):
+    """The opt-in of a transfer lets text through, not an opening on its own. A line that holds
+    the omission marker, or no note at all, beside an opening is refused before any write, in a
+    first delivery and in a line that reaches a row the record stores."""
+    a, b = records("a"), records("b")
+    a.put("causes", cause_row(a.origin, note="the prose"), cause_row(a.origin, "absent"))
+    ((salt, binding),) = a.rows("SELECT note_binding_salt, note_binding FROM causes WHERE cause_id = 'c'")
+    text = a.export("text", with_text=True)
+    if stored:
+        assert b.merge(a.export("plain"))["added"] == {"causes": 2}
+    before, service = _all_rows(b), _bookkeeping(b)
+    withheld = (lambda row: row.update(cause_note=cause.OMITTED_NOTE) if row["cause_id"] == "c" else None,
+                lambda row: row.update(note_binding_salt=salt) if row["cause_id"] == "absent" else None,
+                lambda row: row.update(note_binding_salt=salt, note_binding=binding)
+                if row["cause_id"] == "absent" else None)
+    for number, change in enumerate(withheld):
+        changed = text.with_name(f"opening-without-text-{number}.jsonl.gz")
+        rewrite_export(text, out=changed, row_change=_on_causes(change))
+        with pytest.raises(portability.Refused, match="carries the opening of a binding without text"):
+            b.merge(changed)
+    assert _all_rows(b) == before and _bookkeeping(b) == service
+
+
+def test_a_first_delivery_refuses_a_binding_that_comes_without_a_note(records):
+    """The binding of a note belongs to a note: a withheld note carries its binding through a
+    relay of default transfers, and a line that holds a binding and no note at all is refused
+    before any write."""
+    a, b = records("a"), records("b")
+    a.put("causes", cause_row(a.origin, note="the prose"), cause_row(a.origin, "absent"))
+    ((binding,),) = a.rows("SELECT note_binding FROM causes WHERE cause_id = 'c'")
+    plain = a.export("plain")
+    changed = plain.with_name("binding-without-note.jsonl.gz")
+    rewrite_export(plain, out=changed, row_change=_on_causes(
+        lambda row: row.update(note_binding=binding) if row["cause_id"] == "absent" else None))
+    with pytest.raises(portability.Refused, match="carries a binding without a note"):
+        b.merge(changed)
+    assert not any(b.counts().values()) and _bookkeeping(b) == ([], [], [])
+    assert b.merge(plain)["added"] == {"causes": 2}
+    assert b.rows("SELECT cause_note, note_binding FROM causes ORDER BY cause_id"
+                  ) == [(None, None), (cause.OMITTED_NOTE, binding)]
+
+
+def test_text_offered_to_a_stored_omission_whose_binding_was_lost_is_refused(records):
+    """A stored omission that lost its binding cannot be filled: text offered to it is refused
+    before any write, and the omission stays withheld."""
+    a, b = records("a"), records("b")
+    a.put("causes", cause_row(a.origin, note="the prose"))
+    assert b.merge(a.export("plain"))["added"] == {"causes": 1}
+    b.conn.execute("UPDATE causes SET note_binding = NULL")
+    with pytest.raises(portability.Refused, match="carries no binding to prove the offered text"):
+        b.merge(a.export("text", with_text=True))
+    assert b.rows("SELECT cause_note, note_binding_salt, note_binding FROM causes"
+                  ) == [(cause.OMITTED_NOTE, None, None)]
+
+
+def test_text_under_a_foreign_opening_is_not_the_delivery_of_a_stored_real_note(records):
+    """A stored real note keeps the opening of its own binding. Text offered to it under another
+    opening proves nothing for that binding and is refused before any write."""
+    a, b = records("a"), records("b")
+    a.put("causes", cause_row(a.origin, note="the prose"))
+    assert b.merge(a.export("text", with_text=True))["added"] == {"causes": 1}
+    stored = b.rows("SELECT cause_note, note_binding_salt, note_binding FROM causes")
+    assert stored[0][1] is not None and stored[0][2] is not None
+    text = a.export("again", with_text=True)
+    rewrite_export(text, row_change=_on_causes(lambda row: row.update(note_binding_salt="00" * 32)))
+    with pytest.raises(portability.Refused, match="does not prove the stored binding"):
+        b.merge(text)
+    assert b.rows("SELECT cause_note, note_binding_salt, note_binding FROM causes") == stored
+
+
+def test_the_binding_of_a_stored_note_is_never_replaced(records):
+    """A relay carries the binding of a withheld note, so that a later full transfer is matched
+    against it. A line that brings the same cause under another binding is refused before any
+    write, a marker and a text alike."""
+    a, b = records("a"), records("b")
+    a.put("causes", cause_row(a.origin, note="the prose"))
+    assert b.merge(a.export("plain"))["added"] == {"causes": 1}
+    ((binding,),) = a.rows("SELECT note_binding FROM causes")
+    for number, export in enumerate((a.export("again"), a.export("again-text", with_text=True))):
+        changed = export.with_name(f"other-binding-{number}.jsonl.gz")
+        rewrite_export(export, out=changed,
+                       row_change=_on_causes(lambda row: row.update(note_binding="ee" * 32)))
+        with pytest.raises(portability.Refused, match="the binding of a note is never replaced"):
+            b.merge(changed)
+    assert b.rows("SELECT cause_note, note_binding_salt, note_binding FROM causes"
+                  ) == [(cause.OMITTED_NOTE, None, binding)]
+
+
+@pytest.mark.parametrize("first", ["text", "relay"])
+def test_a_full_transfer_and_a_redacted_relay_of_one_cause_end_in_one_row_with_its_text(records, first):
+    """A third record may receive the full transfer of causes and the relay of their redacted
+    copies in either order. It holds one row per cause with the text and the binding of the
+    first capture, and its own default export withholds the text and the opening again."""
+    a, b, c = records("a"), records("b"), records("c")
+    a.put("causes", cause_row(a.origin, note="the prose"), cause_row(a.origin, "later", note="later prose"))
+    text = a.export("text", with_text=True)
+    assert b.merge(text)["added"] == {"causes": 2}
+    relay = b.export("relay")
+    assert "prose" not in json.dumps(export_lines(relay)[1])
+    if first == "text":
+        assert c.merge(text)["added"] == {"causes": 2}
+        relayed = c.merge(relay)
+        assert relayed["added"] == {} and relayed["notes_filled"] == 0
+    else:
+        assert c.merge(relay)["added"] == {"causes": 2}
+        assert c.merge(relay)["added"] == {}
+        assert c.merge(text)["notes_filled"] == 2
+    columns = "SELECT cause_id, cause_note, note_binding_salt, note_binding FROM causes ORDER BY cause_id"
+    assert c.rows(columns) == a.rows(columns) == b.rows(columns)
+    assert c.rows("SELECT COUNT(*) FROM causes") == [(2,)]
+    _, lines = export_lines(c.export("own"))
+    assert [(row["cause_id"], row["cause_note"], row["note_binding_salt"]) for row in map(_note_row, lines)
+            if row] == [("c", cause.OMITTED_NOTE, None), ("later", cause.OMITTED_NOTE, None)]
+    assert "prose" not in json.dumps(lines)
+
+
 def test_an_interrupted_binding_migration_writes_nothing(records, monkeypatch):
     a = records("a")
     a.put("causes", cause_row(a.origin, note="the prose"))
@@ -873,7 +1307,9 @@ def test_an_interrupted_binding_migration_writes_nothing(records, monkeypatch):
     assert a.rows("SELECT note_binding, note_binding_salt FROM causes") == [(None, None), (None, None)]
     assert store.migrate_note_bindings(a.conn) == 1
     salt, binding = a.rows("SELECT note_binding_salt, note_binding FROM causes WHERE cause_id = 'c'")[0]
-    assert cause.verify_note_binding("the prose", salt, binding) is None
+    # The migration binds the note to the row's own id under the origin the row is stored in.
+    assert cause.verify_note_binding("the prose", salt, binding, a.origin, "c") is None
+    assert cause.verify_note_binding("the prose", salt, binding, "another-origin", "c") == "the bound value differs"
     assert a.rows("SELECT note_binding FROM causes WHERE cause_id = 'marker'") == [(None,)]
 
 
@@ -963,9 +1399,10 @@ def _drop(fields: dict, name: str) -> None:
 def test_the_sync_binds_the_note_of_a_live_critique_at_capture(records):
     a = records("a")
     live_cause_pair(a)
-    note, salt, binding = a.rows("SELECT cause_note, note_binding_salt, note_binding FROM causes")[0]
+    note, salt, binding, origin, cause_id = a.rows(
+        "SELECT cause_note, note_binding_salt, note_binding, origin, cause_id FROM causes")[0]
     assert note == NOTE_SENTINEL and salt and binding
-    assert cause.verify_note_binding(NOTE_SENTINEL, salt, binding) is None
+    assert cause.verify_note_binding(NOTE_SENTINEL, salt, binding, origin, cause_id) is None
 
 
 def test_a_default_export_withholds_the_note_a_critique_event_carries(records):
@@ -977,7 +1414,7 @@ def test_a_default_export_withholds_the_note_a_critique_event_carries(records):
     carried = critique_payload(lines)
     assert carried.pop("cause_note") == cause.OMITTED_NOTE
     assert carried == {name: value for name, value in payload.items() if name != "cause_note"}
-    assert portability.OMITTED_FIELDS not in carried
+    assert header["payload_version"] == allowlist.PAYLOAD_VERSION
     cause_line = next(line for line in lines if line["table"] == "causes")
     assert cause_line["row"]["cause_note"] == cause.OMITTED_NOTE
     assert cause_line["row"]["note_binding_salt"] is None and cause_line["row"]["note_binding"]
@@ -990,21 +1427,34 @@ def test_a_default_export_keeps_the_absent_note_of_a_critique_event_absent(recor
     a = records("a")
     live_cause_pair(a, note=None, cause_category="implementation_defect")
     carried = critique_payload(export_lines(a.export("plain"))[1])
-    assert carried["cause_note"] is None and portability.OMITTED_FIELDS not in carried
+    assert carried["cause_note"] is None
     assert a.rows("SELECT cause_note, note_binding FROM causes") == [(None, None)]
 
 
-def test_a_default_export_withholds_an_unclassified_member_and_counts_it(records):
+def _stored_payload(rec: Rec, change) -> dict:
+    """Change the payload of the critique event stored in `rec` by `change`, written past every
+    product writer: a stored row no writer of this Core would store."""
+    ((event_id, fields),) = rec.rows("SELECT event_id, fields FROM events WHERE kind = 'critique'")
+    payload = json.loads(fields)
+    change(payload)
+    rec.conn.execute("UPDATE events SET fields = ? WHERE event_id = ?",
+                     (json.dumps(payload, sort_keys=True, separators=(",", ":")), event_id))
+    return payload
+
+
+def test_an_export_refuses_a_member_the_allowlist_does_not_classify(records):
+    """A stored payload is checked as stored, before anything is projected: a member nobody
+    classified refuses the whole export by the member's name, never by its value, and leaves
+    no file, whether or not the export opted in to text."""
     a = records("a")
-    payload = live_cause_pair(a, free_form=FREE_SENTINEL)
-    path = a.export("plain")
-    assert NOTE_SENTINEL not in every_text(path) and FREE_SENTINEL not in every_text(path)
-    carried = critique_payload(export_lines(path)[1])
-    assert carried.pop("omitted_fields") == 1
-    assert carried.pop("cause_note") == cause.OMITTED_NOTE
-    assert carried == {name: value for name, value in payload.items()
-                       if name not in ("cause_note", "free_form")}
-    assert critique_payload(export_lines(a.export("text", with_text=True))[1]) == payload
+    live_cause_pair(a)
+    _stored_payload(a, lambda fields: fields.update(free_form=FREE_SENTINEL))
+    for name, with_text in (("plain", False), ("text", True)):
+        with pytest.raises(portability.Refused, match=r"carries field\(s\) \['free_form'\]") as refused:
+            a.export(name, with_text=with_text)
+        assert FREE_SENTINEL not in str(refused.value) and NOTE_SENTINEL not in str(refused.value)
+        assert not (a.path.parent / f"{name}.jsonl.gz").exists()
+    assert a.rows("SELECT count(*) FROM events") == [(1,)]
 
 
 def test_an_opt_in_export_carries_the_note_in_both_of_its_places(records):
@@ -1018,16 +1468,16 @@ def test_an_opt_in_export_carries_the_note_in_both_of_its_places(records):
 
 def test_a_merged_critique_event_leaks_no_note_before_or_after_an_enriched_import(records):
     a, b = records("a"), records("b")
-    live_cause_pair(a, free_form=FREE_SENTINEL)
+    live_cause_pair(a)
     assert b.merge(a.export("plain"))["notes_filled"] == 0
     relay = b.export("relay")
     carried = critique_payload(export_lines(relay)[1])
-    assert carried.pop("cause_note") == cause.OMITTED_NOTE and carried.pop("omitted_fields") == 1
-    assert NOTE_SENTINEL not in every_text(relay) and FREE_SENTINEL not in every_text(relay)
+    assert carried.pop("cause_note") == cause.OMITTED_NOTE
+    assert NOTE_SENTINEL not in every_text(relay)
     assert b.merge(a.export("text", with_text=True))["notes_filled"] == 1
     assert b.rows("SELECT cause_note FROM causes") == [(NOTE_SENTINEL,)]
     after = every_text(b.export("after"))
-    assert NOTE_SENTINEL not in after and FREE_SENTINEL not in after
+    assert NOTE_SENTINEL not in after
     ((salt,),) = b.rows("SELECT note_binding_salt FROM causes")
     assert salt and salt not in after
     assert {t: n for t, n in b.counts().items() if n} == {"events": 1, "causes": 1}
@@ -1035,23 +1485,23 @@ def test_a_merged_critique_event_leaks_no_note_before_or_after_an_enriched_impor
 
 def test_merge_refuses_a_critique_event_that_breaks_the_text_boundary(records, tmp_path):
     """A transfer that did not opt in to text carries the classified members of a critique
-    event's payload alone: the note's text, a member this record does not classify or a count
-    of withheld members that is no count refuses the whole export before any write."""
+    event's payload alone: the note's text, a member the allowlist does not classify or a
+    value outside its class refuses the whole export before any write, by name and never by
+    value."""
     a, b = records("a"), records("b")
     live_cause_pair(a)
     base = a.export("base")
     changes = (
-        (lambda f: f.update(cause_note=NOTE_SENTINEL),
-         "carries its note's text in a transfer that did not opt in to text"),
-        (lambda f: f.update(free_form="x"), "'free_form'.*this record does not classify"),
-        (lambda f: f.update(omitted_fields=0), "which is no count of one or more"),
-        (lambda f: f.update(omitted_fields="1"), "which is no count of one or more"),
-        (lambda f: f.update(omitted_fields=True), "which is no count of one or more"),
+        (lambda f: f.update(cause_note=NOTE_SENTINEL), "carries its text in 'cause_note'"),
+        (lambda f: f.update(free_form=FREE_SENTINEL), r"carries field\(s\) \['free_form'\]"),
+        (lambda f: f.update(difficulty_index="0"), r"carries 'difficulty_index', which is no number"),
+        (lambda f: f.update(machinery_induced=2), r"carries 'machinery_induced', which is no flag"),
     )
     for number, (change, reason) in enumerate(changes):
         changed = _payload_changed(base, tmp_path / f"boundary-{number}.jsonl.gz", change)
-        with pytest.raises(portability.Refused, match=reason):
+        with pytest.raises(portability.Refused, match=reason) as refused:
             b.merge(changed)
+        assert NOTE_SENTINEL not in str(refused.value) and FREE_SENTINEL not in str(refused.value)
         assert not any(b.counts().values())
 
 
@@ -1100,18 +1550,32 @@ def test_export_refuses_a_critique_event_whose_payload_is_no_object(records):
 
 
 def test_a_note_inside_a_critique_event_counts_as_a_leak():
-    """A cause's note text leaks from the note column of a row or from the payload of a
-    critique event. A marker, an absent note, a payload that is no object and an event of
-    another kind leak nothing."""
+    """A reader of a default export counts as a leak a note's text in the note column of a row
+    or in the payload of a critique event, the text of any other kind, a member, a kind, a
+    column or a value the allowlist does not admit, and a payload that is no object, the JSON
+    text `null` among them. A marker, an absent optional value, an event without a payload and
+    a classified payload, an empty object among them, leak nothing."""
     critique = {"kind": "critique", "fields": json.dumps({"cause_note": "the prose"})}
-    for table, row in (("causes", {"cause_note": "the prose"}), ("events", critique)):
-        assert portability._note_leaked(table, row) is True
     for table, row in (
-            ("causes", {"cause_note": cause.OMITTED_NOTE}), ("causes", {"cause_note": None}),
+            ("causes", {"cause_note": "the prose"}),
+            ("events", critique),
+            ("events", {"kind": "check", "fields": json.dumps({"check": "suite_gate", "reason": "prose"})}),
+            ("events", {"kind": "gate", "fields": json.dumps({"verb": "classify", "free_form": "x"})}),
+            ("events", {"kind": "tool", "fields": None}),
+            ("events", {"kind": "gate", "fields": "null"}),
+            ("events", {"kind": "gate", "fields": json.dumps({"verb": ["classify"]})}),
+            ("events", {"kind": ["gate"], "fields": None}),
+            ("causes", {"cause_note": None, "unheard_of": "x"}),
+            ("causes", {"cause_note": None, "difficulty_index": "0"})):
+        assert portability._note_leaked(table, row) is True, (table, row)
+    for table, row in (
+            ("causes", {"cause_note": cause.OMITTED_NOTE, "note_binding_salt": None}),
+            ("causes", {"cause_note": None}),
             ("events", {"kind": "critique", "fields": json.dumps({"cause_note": cause.OMITTED_NOTE})}),
             ("events", {"kind": "critique", "fields": json.dumps({"cause_note": None})}),
-            ("events", {"kind": "critique", "fields": "null"}),
-            ("events", {"kind": "gate", "fields": critique["fields"]})):
+            ("events", {"kind": "gate", "fields": None}),
+            ("events", {"kind": "gate", "fields": json.dumps({"verb": "classify"})}),
+            ("events", {"kind": "gate", "fields": "{}"})):
         assert portability._note_leaked(table, row) is False, (table, row)
 
 
@@ -1179,12 +1643,457 @@ def test_check_roundtrip_refuses_without_free_disk(live_record, tmp_path, monkey
     assert telemetry.main(["check-roundtrip", "--workdir", str(tmp_path / "D2")]) == 2
 
 
+# --- the text boundary of every position, not of a critique's note alone ----------------
+#
+# A short phrase is no identifier, and a position that is not text admits none: a value the
+# allowlist does not admit refuses the whole transfer by the name of its position, before any
+# write, whichever side reads it (lib/telemetry/allowlist.py names the classes).
+
+PHRASE = "a usual short phrase"
+REASON = "SENTINEL reason of a check 71bd"
+USAGE_SQL = ("UPDATE sessions SET tokens = COALESCE(?, tokens), models = COALESCE(?, models) "
+             "WHERE session_id = ?")
+
+
+def _exported_row(path: Path, table: str, pick=lambda row: True) -> dict:
+    return next(line["row"] for line in export_lines(path)[1]
+                if line["table"] == table and pick(line["row"]))
+
+
+def _column_set(path: Path, out: Path, table: str, column: str, value) -> Path:
+    """A copy of the export whose rows of `table` carry `value` in `column`."""
+
+    def alter(line) -> None:
+        if line["table"] == table:
+            line["row"][column] = value
+
+    rewrite_export(path, out=out, row_change=alter)
+    return out
+
+
+def _stored_column(rec: Rec, table: str, column: str, value) -> None:
+    """Store `value` in one column past every product writer: a stored row no writer of this
+    Core would store."""
+    rec.conn.execute(f"UPDATE {table} SET {column} = ?", (value,))
+
+
+def _stored_event(rec: Rec, kind: str, fields: dict, event_id: str = "free") -> dict:
+    """Store an event of `kind` whose payload is `fields` past every product writer; the payload
+    is written as the writers write it. Returns `fields`."""
+    rec.conn.execute("DELETE FROM events WHERE event_id = ?", (event_id,))
+    rec.conn.execute("INSERT INTO events (event_id, session_id, kind, source_key, provenance, time, fields) "
+                     "VALUES (?, 's', ?, 'k', 'imported', ?, ?)",
+                     (event_id, kind, T1, json.dumps(fields, sort_keys=True, separators=(",", ":"))))
+    return fields
+
+
+def _payload_of(lines: list, kind: str) -> dict:
+    return json.loads(next(line["row"]["fields"] for line in lines
+                           if line["table"] == "events" and line["row"]["kind"] == kind))
+
+
+def test_the_usage_of_a_session_crosses_both_sides_as_the_sync_writes_it(records, tmp_path):
+    """`sessions.tokens` holds the token counts of a session as JSON text with a space after
+    each comma, a count or null under the name of each of the five token fields;
+    `sessions.models` holds the names of its models as a JSON list of identifiers
+    (lib/telemetry/sync.py). Both leave a record as they are stored and reach the receiver's
+    row byte for byte. The column is read as JSON before it is judged (lib/telemetry/allowlist.py,
+    json_value): a name outside the token fields, a name that occurs twice at any depth whatever
+    its values, a nested value, a phrase, a bare value, a number that is no finite count and a
+    text that is no JSON refuse the whole transfer by the column's name, on either side and
+    before any write; the value is never named in a refusal. The same row is stored again
+    before each case, so every case is refused for its own value alone."""
+    a, b = records("a"), records("b")
+    tokens = dict(zip(opencode_cost.TOKEN_FIELDS, (12, 3, None, 0, 7)))
+    a.put("sessions", session("s", a.origin))
+    # The statement the sync runs, on the shapes its readers return.
+    a.conn.execute(USAGE_SQL, (json.dumps(tokens, sort_keys=True), json.dumps(["m-1", "m-2"]), "s"))
+    stored = ('{"cache_read": 0, "cache_write": 7, "input": 12, "output": 3, "reasoning": null}',
+              '["m-1", "m-2"]')
+    assert a.rows("SELECT tokens, models FROM sessions") == [stored]
+    base = a.export("base")
+    exported = _exported_row(base, "sessions")
+    assert (exported["tokens"], exported["models"]) == stored
+    assert portability._note_leaked("sessions", exported) is False
+    assert b.merge(base)["added"] == {"sessions": 1}
+    assert b.rows("SELECT tokens, models FROM sessions") == [stored]
+    assert json.loads(stored[0]) == tokens
+    # A count every row leaves NULL stays unknown (None), not 0, and a compact text is read
+    # as the same JSON: the shape of the text does not decide what crosses.
+    a.conn.execute(USAGE_SQL, ('{"cache_read":0,"cache_write":null,"input":12.5,"output":0,"reasoning":null}',
+                              '["m-3"]', "s"))
+    compact = a.rows("SELECT tokens, models FROM sessions")[0]
+    assert json.loads(compact[0]) == {"cache_read": 0, "cache_write": None, "input": 12.5, "output": 0,
+                                      "reasoning": None}
+    assert b.merge(a.export("compact"))["added"] == {}
+    assert b.rows("SELECT tokens, models FROM sessions") == [compact]
+    a.conn.execute(USAGE_SQL, (stored[0], stored[1], "s"))
+    # A session whose usage the sync does not know leaves both columns absent.
+    a.put("sessions", session("t", a.origin))
+    absent = _exported_row(a.export("absent"), "sessions", lambda row: row["session_id"] == "t")
+    assert (absent["tokens"], absent["models"]) == (None, None)
+    assert portability._note_leaked("sessions", absent) is False
+    assert b.merge(a.path.parent / "absent.jsonl.gz")["added"] == {"sessions": 1}
+    assert b.rows("SELECT tokens, models FROM sessions ORDER BY session_id") == [stored, (None, None)]
+
+    sentinel = "SENTINEL usage " + "x" * 20
+    refused = (("tokens", json.dumps({"two words": 1})), ("tokens", '{"input": "two words"}'),
+               ("tokens", '{"input": {"nested": 1}}'), ("tokens", '{"input": [1]}'),
+               ("tokens", '{"input": -1}'), ("tokens", '{"input": true}'), ("tokens", "12"),
+               ("tokens", PHRASE), ("tokens", '{"input": 1'), ("tokens", sentinel),
+               # A name twice: a reader that keeps the last name would read a valid count,
+               # and never the text the first one holds.
+               ("tokens", '{"input": 1, "input": 2}'), ("tokens", '{"input": "%s", "input": 2}' % sentinel),
+               ("tokens", '{"input": 1, "input": "%s"}' % sentinel),
+               ("tokens", '{"input": 2, "cache_read": 1, "input": 3}'),
+               ("tokens", '{"input": {"x": 1, "x": 2}}'),
+               ("tokens", '{"input": NaN}'), ("tokens", '{"input": Infinity}'),
+               ("tokens", '{"input": 1e999}'),
+               ("models", '["two words"]'), ("models", '{"model": "m-1"}'), ("models", "m-1"),
+               ("models", '["m-1", ["m-2"]]'), ("models", '["m-1", "SENTINEL usage", "m-1"]'),
+               ("models", sentinel))
+    c = records("c")
+    for number, (column, text) in enumerate(refused):
+        _stored_column(a, "sessions", column, text)
+        try:
+            with pytest.raises(portability.Refused, match=rf"sessions\.{column}") as refusal:
+                a.export(f"stored-{number}")
+            assert text not in str(refusal.value)
+            assert not (a.path.parent / f"stored-{number}.jsonl.gz").exists()
+        finally:
+            _stored_column(a, "sessions", column, exported[column])
+        assert a.rows(f"SELECT {column} FROM sessions WHERE session_id = 's'") == [(exported[column],)]
+        assert portability._note_leaked("sessions", exported | {column: text}) is True
+        changed = _column_set(base, tmp_path / f"usage-{number}.jsonl.gz", "sessions", column, text)
+        with pytest.raises(portability.Refused, match=rf"sessions\.{column}") as refusal:
+            c.merge(changed)
+        assert text not in str(refusal.value) and not any(c.counts().values())
+    # The stored row is the row the sync wrote again, and it crosses.
+    assert _exported_row(a.export("restored"), "sessions")["tokens"] == stored[0]
+
+
+def test_a_phrase_is_refused_where_core_fixes_a_name(records, tmp_path, _hold_event_writers_to_the_allowlist):
+    """The weight class of a task, of a contour and of a command, and the purpose of a note are
+    names Core fixes in code: a name outside them refuses the transfer by its position, on
+    either side and before any write; a fixed name crosses as it is. No writer of this Core
+    stores a payload that carries such a name."""
+    a, b = records("a"), records("b")
+    a.put("tasks", task(a.origin, "t", weight_class="substantive"))
+    a.put("contours", {"contour_id": "c", "parent_session": "s", **key(a.origin, "t"),
+                       "weight_class": "small_change"})
+    a.put("sessions", session("s", a.origin, **key(a.origin, "t")))
+    a.put("events", event("command", "s", kind="command", fields=json.dumps(
+        {"command": "classify", "outcome": "ok", "weight_class": "chat"})))
+    a.put("events", event("note", "s", kind="note", fields=json.dumps({"purpose": "lock wait"})))
+    base = a.export("base")
+    assert _exported_row(base, "tasks")["weight_class"] == "substantive"
+    assert _exported_row(base, "contours")["weight_class"] == "small_change"
+    assert _payload_of(export_lines(base)[1], "command")["weight_class"] == "chat"
+    assert _payload_of(export_lines(base)[1], "note")["purpose"] == "lock wait"
+    assert b.merge(base)["added"] == {"tasks": 1, "contours": 1, "sessions": 1, "events": 2}
+
+    stored = (("tasks", "weight_class", "substantive"), ("contours", "weight_class", "small_change"))
+    for number, (table, column, name) in enumerate(stored):
+        _stored_column(a, table, column, PHRASE)
+        try:
+            with pytest.raises(portability.Refused, match=rf"{table}\.{column} holds a value that is no"):
+                a.export(f"stored-{number}")
+        finally:
+            _stored_column(a, table, column, name)
+        assert portability._note_leaked(table, _exported_row(base, table) | {column: PHRASE}) is True
+    payload = (("command", {"command": "classify", "weight_class": PHRASE}, "'weight_class'"),
+               ("command", {"command": PHRASE, "weight_class": "chat"}, "'command'"),
+               ("note", {"purpose": PHRASE}, "'purpose'"))
+    # One stored event stands for every case in turn, so each case is refused for its own value.
+    for number, (kind, fields, position) in enumerate(payload):
+        _stored_event(a, kind, fields)
+        with pytest.raises(portability.Refused, match=f"carries {position}, which is no") as refusal:
+            a.export(f"stored-payload-{number}")
+        assert PHRASE not in str(refusal.value)
+        def to_phrase(line) -> None:
+            # The event of the kind under test alone carries the phrase; every other line stays
+            # as exported, so the refusal is the one of this value.
+            if line["table"] == "events" and line["row"]["kind"] == kind:
+                line["row"]["fields"] = json.dumps(fields)
+        changed = tmp_path / f"phrase-{number}.jsonl.gz"
+        rewrite_export(base, row_change=to_phrase, out=changed)
+        with pytest.raises(portability.Refused, match=f"carries {position}, which is no") as refusal:
+            b.merge(changed)
+        assert PHRASE not in str(refusal.value)
+        assert portability._note_leaked("events", {**event("e", "s", kind=kind), "fields": json.dumps(fields)}
+                                       ) is True
+        conn = store.open_scratch(tmp_path / f"side-{number}.sqlite")
+        try:
+            for write in (lambda: store._insert_live_event(
+                              conn, {"event_id": "e", "session_id": "s", "kind": kind, "provenance": "live",
+                                     "time": T1, "fields": fields}, "s", "o"),
+                          lambda: importer._put_event(conn, "e", "s", kind, "k", T1, fields)):
+                with pytest.raises(AssertionError, match="does not classify"):
+                    write()
+            assert conn.execute("SELECT count(*) FROM events").fetchone()[0] == 0
+        finally:
+            conn.close()
+    # The guard keeps every refusal for the end of the test; this test refused two per case on
+    # purpose, one by each of the two writers.
+    assert len(_hold_event_writers_to_the_allowlist) == 2 * len(payload)
+    _hold_event_writers_to_the_allowlist.clear()
+
+
+def test_the_stamp_of_the_live_writer_is_the_integer_one(records, tmp_path):
+    """The writer marker a live emitter stamps on its payload is the integer 1. A boolean and a
+    float are other values in JSON and refuse the payload, on either side."""
+    a, b = records("a"), records("b")
+    a.put("sessions", session("s", a.origin))
+    a.put("events", event("stamped", "s", kind="gate", fields=json.dumps(
+        {**{name: None for name in allowlist.ANY_MEMBERS}, "verb": "classify", emit.WRITER_MARKER: 1})))
+    base = a.export("base")
+    assert _payload_of(export_lines(base)[1], "gate")[emit.WRITER_MARKER] == 1
+    assert b.merge(base)["added"] == {"sessions": 1, "events": 1}
+    for number, marker in enumerate((True, 1.0, 2, "1")):
+        _stored_event(a, "gate", {"verb": "classify", emit.WRITER_MARKER: marker}, event_id=f"stamp-{number}")
+        with pytest.raises(portability.Refused, match=rf"carries '{emit.WRITER_MARKER}', which is no"):
+            a.export(f"stored-{number}")
+        changed = _column_set(base, tmp_path / f"stamp-{number}.jsonl.gz", "events", "fields",
+                              json.dumps({"verb": "classify", emit.WRITER_MARKER: marker}))
+        with pytest.raises(portability.Refused, match=rf"carries '{emit.WRITER_MARKER}', which is no"):
+            b.merge(changed)
+    assert b.counts()["events"] == 1
+
+
+def test_an_opening_crosses_only_in_a_transfer_that_opted_in_to_text(records, tmp_path):
+    """The salt of a note's binding (the opening) is withheld by default. A default transfer
+    that carries it is refused before any write, and an independent reader of the transfer's
+    lines marks it as a leak. Through a relay of default transfers no opening reaches the last
+    record; a receiver of a transfer with text stores the opening, and neither of its default
+    exports carries it."""
+    a, b, c = records("a"), records("b"), records("c")
+    a.put("causes", cause_row(a.origin, note="the prose"))
+    ((salt, binding),) = a.rows("SELECT note_binding_salt, note_binding FROM causes")
+    plain = a.export("plain")
+    clean = _exported_row(plain, "causes")
+    assert clean["note_binding_salt"] is None and portability._note_leaked("causes", clean) is False
+    carrying = clean | {"note_binding_salt": salt}
+    assert portability._note_leaked("causes", carrying) is True
+    # A default transfer that carries the opening is refused before any write, whatever else
+    # its line holds.
+    for number, (note, opening) in enumerate(((cause.OMITTED_NOTE, salt), (None, salt),
+                                             (cause.OMITTED_NOTE, "ab" * 16))):
+        changed = tmp_path / f"opening-{number}.jsonl.gz"
+        rewrite_export(plain, out=changed, row_change=_on_causes(
+            lambda row, note=note, opening=opening: row.update(cause_note=note, note_binding_salt=opening)))
+        with pytest.raises(portability.Refused,
+                           match=r"causes\.note_binding_salt carries the opening") as refusal:
+            b.merge(changed)
+        assert salt not in str(refusal.value) and not any(b.counts().values())
+    assert b.merge(plain)["added"] == {"causes": 1}
+    assert b.rows("SELECT cause_note, note_binding_salt FROM causes") == [(cause.OMITTED_NOTE, None)]
+    relay = b.export("relay")
+    assert c.merge(relay)["added"] == {"causes": 1}
+    assert c.rows("SELECT cause_note, note_binding_salt, note_binding FROM causes"
+                  ) == [(cause.OMITTED_NOTE, None, binding)]
+    assert salt not in every_text(relay)
+    with_text = a.export("text", with_text=True)
+    assert _exported_row(with_text, "causes")["note_binding_salt"] == salt
+    assert b.merge(with_text)["notes_filled"] == 1
+    assert b.rows("SELECT cause_note, note_binding_salt FROM causes") == [("the prose", salt)]
+    after_plain, after_text = b.export("after-plain"), b.export("after-text", with_text=True)
+    assert _exported_row(after_plain, "causes")["note_binding_salt"] is None
+    assert _exported_row(after_text, "causes")["note_binding_salt"] == salt
+    assert salt not in every_text(after_plain)
+    assert c.merge(after_plain)["notes_filled"] == 0
+    assert c.rows("SELECT cause_note, note_binding_salt FROM causes") == [(cause.OMITTED_NOTE, None)]
+
+
+def test_the_text_of_any_kind_is_withheld_by_default_and_carried_with_text(records):
+    """A member classified as text (the reason of a check) is withheld by a default transfer and
+    carried by one that opted in to text. A transfer that did not opt in to text and carries
+    it is refused before any write. An event without a payload crosses as it is."""
+    a, b, c = records("a"), records("b"), records("c")
+    a.put("sessions", session("s", a.origin))
+    a.put("events", event("check", "s", kind="check", fields=json.dumps(
+        {"check": "suite_gate", "reason": REASON, "exit": 1})))
+    a.put("events", event("bare", "s", kind="report", fields=None))
+    plain = a.export("plain")
+    lines = export_lines(plain)[1]
+    assert _payload_of(lines, "check") == {"check": "suite_gate", "reason": cause.OMITTED_NOTE, "exit": 1}
+    assert REASON not in every_text(plain)
+    assert _exported_row(plain, "events", lambda row: row["event_id"] == "bare")["fields"] is None
+    assert all(portability._note_leaked(line["table"], line["row"]) is False for line in lines)
+    assert b.merge(plain)["added"] == {"sessions": 1, "events": 2}
+    assert json.loads(b.rows("SELECT fields FROM events WHERE event_id = 'check'")[0][0]
+                      )["reason"] == cause.OMITTED_NOTE
+    text = a.export("text", with_text=True)
+    assert _payload_of(export_lines(text)[1], "check")["reason"] == REASON
+    assert c.merge(text)["added"] == {"sessions": 1, "events": 2}
+    assert json.loads(c.rows("SELECT fields FROM events WHERE event_id = 'check'")[0][0]
+                      )["reason"] == REASON
+    assert REASON not in every_text(c.export("after"))
+
+
+def test_a_value_outside_its_class_refuses_the_transfer_before_any_write(records, tmp_path):
+    """A column that holds a value outside its class refuses the transfer by the column's
+    name on either side, before any write."""
+    a, b = records("a"), records("b")
+    populate(a)
+    base = a.export("base")
+    outside = (("sessions", "depth", "many"), ("tasks", "synthetic", 2), ("tasks", "status", PHRASE),
+               ("token_usage", "transcript", " a"), ("events", "time", PHRASE),
+               ("events", "source_key", PHRASE))
+    for number, (table, column, value) in enumerate(outside):
+        changed = _column_set(base, tmp_path / f"class-{number}.jsonl.gz", table, column, value)
+        with pytest.raises(portability.Refused,
+                           match=rf"{table}\.{column} holds a value that is no") as refusal:
+            b.merge(changed)
+        assert PHRASE not in str(refusal.value) and not any(b.counts().values())
+        if (table, column) == ("tasks", "synthetic"):
+            # The record itself refuses to hold a flag that is no flag, so no export of a
+            # stored row can ever carry this value.
+            with pytest.raises(sqlite3.IntegrityError, match="CHECK constraint failed"):
+                _stored_column(a, table, column, value)
+            continue
+        try:
+            _stored_column(a, table, column, value)
+            with pytest.raises(portability.Refused, match=rf"{table}\.{column} holds a value that is no"):
+                a.export(f"stored-{number}")
+        finally:
+            # The row is put back as it was, so the next case is refused for its own value.
+            _stored_column(a, table, column, _exported_row(base, table)[column])
+        assert portability._note_leaked(table, _exported_row(base, table) | {column: value}) is True
+
+
+def test_merge_refuses_a_payload_version_this_core_does_not_hold(records, tmp_path):
+    """The header names the version of the allowlist its lines are read by. A version this
+    Core does not hold, or one that is not a whole number, refuses the whole export before
+    any write. An export taken before the payload was versioned names none and is read as
+    version 1."""
+    a, b = records("a"), records("b")
+    populate(a)
+    base = a.export("base")
+    assert export_lines(base)[0]["payload_version"] == allowlist.PAYLOAD_VERSION
+    for number, version in enumerate((2, 0, "1", True, None, 1.5)):
+        def change(header, version=version) -> None:
+            header["payload_version"] = version
+        changed = tmp_path / f"version-{number}.jsonl.gz"
+        rewrite_export(base, out=changed, header_change=change)
+        with pytest.raises(portability.Refused, match="payload version"):
+            b.merge(changed)
+        assert not any(b.counts().values())
+    legacy = tmp_path / "legacy.jsonl.gz"
+    rewrite_export(base, out=legacy, header_change=lambda header: header.pop("payload_version"))
+    assert b.merge(legacy)["added"]
+
+
+def test_check_roundtrip_reads_again_every_line_of_a_default_transfer(records, tmp_path):
+    """The round-trip check reads the export it made a second time, as a reader of the
+    transfer would: usage, a payload with text, a bound note and an event without a payload
+    hold nothing a default transfer withholds, and a transfer a later export of that copy
+    made is refused when a line of it carries what a default transfer withholds."""
+    a = records("a")
+    populate(a)
+    live_cause_pair(a)
+    a.put("sessions", session("used", a.origin, tokens='{"input": 1, "output": null}', models='["m-1"]'))
+    a.put("events", event("check", "a-s", kind="check", fields=json.dumps({"check": "c", "reason": "why"})),
+          event("bare", "a-s", kind="report", fields=None))
+    result = portability.check_roundtrip(tmp_path / "roundtrip", a.path)
+    assert result["ok"] and result["note_leaks"] == 0 and result["text_rows"] == 0, result
+
+
+def _world_with_withheld_text(records, name="a") -> Rec:
+    """A private record holding one row of most tables, a text artifact, a bound critique note,
+    an event whose payload holds text and an event without a payload."""
+    a = records(name)
+    populate(a)
+    live_cause_pair(a)
+    a.put("sessions", session("used", a.origin, tokens='{"input": 1, "output": null}', models='["m-1"]'))
+    a.put("events", event("check", "a-s", kind="check", fields=json.dumps({"check": "c", "reason": "why"})),
+          event("bare", "a-s", kind="report", fields=None))
+    return a
+
+
+# Each one line of a default export changed in one way a reader of the transfer must refuse.
+# `pick` tells the changed line, `change` alters it in place.
+_CHANGED_LINES = [
+    ("real prose in the place of a withheld note",
+     lambda line: line["table"] == "causes",
+     lambda line: line["row"].__setitem__("cause_note", NOTE_SENTINEL)),
+    ("a payload that keeps its text",
+     lambda line: line["row"].get("event_id") == "check",
+     lambda line: line["row"].__setitem__("fields", json.dumps({"check": "c", "reason": "why"}))),
+    ("a member of the line this format does not declare",
+     lambda line: line["table"] == "stages",
+     lambda line: line.__setitem__("extra", 1)),
+    ("an origin that is no identifier",
+     lambda line: line["table"] == "contours",
+     lambda line: line.__setitem__("origin", "an origin with spaces")),
+    ("a note under another origin than its row's",
+     lambda line: line["table"] == "causes",
+     lambda line: line.__setitem__("origin", "fixture:other")),
+    ("a structured column holding a value of the wrong kind",
+     lambda line: line["table"] == "token_usage",
+     lambda line: line["row"].__setitem__("input_tokens", "three")),
+]
+
+
+def _roundtrip_with(records, tmp_path, monkeypatch, changes, name="a") -> dict:
+    """The product's round-trip check on a private record, where the export the check made
+    was changed in place by `changes` — each on the lines it picks — after its two merges,
+    before the check reads it a last time."""
+    a = _world_with_withheld_text(records, name)
+    real = portability.merge
+    merges = []
+
+    def merge(conn, path):
+        outcome = real(conn, path)
+        merges.append(outcome)
+        if len(merges) == 2 and changes:
+            def alter(line) -> None:
+                for pick, change in changes:
+                    if pick(line):
+                        change(line)
+            rewrite_export(path, row_change=alter)
+        return outcome
+    monkeypatch.setattr(portability, "merge", merge)
+    return portability.check_roundtrip(tmp_path / f"roundtrip-{name}", a.path)
+
+
+@pytest.mark.parametrize("name, pick, change", _CHANGED_LINES, ids=[case[0] for case in _CHANGED_LINES])
+def test_check_roundtrip_counts_one_changed_line_of_a_default_export(records, tmp_path, monkeypatch, name, pick,
+                                                                   change):
+    """A line of the export a round trip made that carries what a default transfer withholds,
+    in each way the reader of a transfer refuses, is counted once by the reading after the
+    merges, and the round trip is not ok."""
+    result = _roundtrip_with(records, tmp_path, monkeypatch, [(pick, change)])
+    # (lines counted, the verdict) as the check returned them.
+    assert (result["note_leaks"], result["ok"]) == (1, False), (name, result["note_leaks"], result["ok"])
+
+
+def test_check_roundtrip_counts_every_changed_line_and_nothing_else(records, tmp_path, monkeypatch):
+    """Five lines changed, and the lines left alone, count none: a line changed in two ways —
+    the causes line here — still counts once."""
+    none = _roundtrip_with(records, tmp_path, monkeypatch, [], "none")
+    assert (none["note_leaks"], none["ok"]) == (0, True), none
+    every = _roundtrip_with(records, tmp_path, monkeypatch, [(pick, change) for _, pick, change in _CHANGED_LINES],
+                            "every")
+    # The six changes fall on five lines: the note's prose and its origin change one line.
+    assert (every["note_leaks"], every["ok"]) == (5, False), (every["note_leaks"], every["ok"])
+
+
+def test_check_roundtrip_counts_a_text_row_of_an_export_made_with_text(records, tmp_path, monkeypatch):
+    """An export made with the opt-in carries the artifact table; the check counts its row."""
+    real = portability.export
+    monkeypatch.setattr(portability, "export", lambda record, out, with_text=False, taken_at=None: real(
+        record, out, with_text=True, taken_at=taken_at))
+    a = _world_with_withheld_text(records)
+    result = portability.check_roundtrip(tmp_path / "roundtrip", a.path)
+    assert (result["text_rows"], result["ok"]) == (1, False), (result["text_rows"], result["ok"])
+
+
 # --- streaming and validation before any write ---------------------------------------
 
 def _events_record(records, name: str, n: int) -> Rec:
     rec = records(name)
     rec.put("sessions", session("s", rec.origin))
-    store.merge_rows(rec.conn, "events", (event(f"{name}-{i:07d}", "s", source_key="k" * 200) for i in range(n)),
+    store.merge_rows(rec.conn, "events", (event(f"{name}-{i:07d}", "s", source_key="k") for i in range(n)),
                      portability.MERGE_KEYS["events"], "ignore")
     return rec
 
@@ -1251,6 +2160,23 @@ def test_merge_refuses_an_unknown_column_before_writing(records):
                    if line["table"] == "sessions" else None)
     before = b.counts()
     with pytest.raises(portability.Refused, match="future_col"):
+        b.merge(newer)
+    assert b.counts() == before
+
+
+def test_merge_refuses_a_column_the_record_itself_cannot_store_before_writing(records):
+    """A column this Core classifies, in a record whose table lacks it, is refused by the merge
+    before any write and by its name: the check is not left to the storage, whose error would
+    come after rows before it were written. No record of this Core lacks such a column (its
+    migrations add every one), so the record is made by hand, on the private copy of a test."""
+    a, b = records("a"), records("b")
+    populate(a)
+    newer = a.export("newer", T1)
+    b.conn.execute("ALTER TABLE sessions DROP COLUMN core_head")
+    assert "core_head" not in store.table_columns(b.conn, "sessions")
+    assert allowlist.column_class("sessions", "core_head") is not None
+    before = b.counts()
+    with pytest.raises(portability.Refused, match=r"sessions has no column\(s\) \['core_head'\] here"):
         b.merge(newer)
     assert b.counts() == before
 
@@ -1411,6 +2337,1062 @@ def test_export_removes_a_partial_file_on_error(records, monkeypatch):
     with pytest.raises(FileExistsError):
         portability.export(a.path, out)
     assert out.read_bytes() == b"kept"
+
+
+# --- merge: the second pass stores what the first pass checked, and nothing else ----------
+
+def _all_rows(rec: Rec) -> dict:
+    """Every row of every merged table of the record, as it is stored, in storage order."""
+    return {t: rec.rows(f'SELECT * FROM "{t}" ORDER BY rowid') for t in portability.MERGE_KEYS
+            if t in store.table_names(rec.conn)}
+
+
+def _sorted_rows(rec: Rec) -> dict:
+    """Every row of every merged table of the record, each table's rows in one fixed order: what
+    the record holds, whatever order the rows are stored in (a row that a merge deleted and
+    the taking back of its writes stores again gets a new row number, and so its place)."""
+    return {t: sorted(rows, key=repr) for t, rows in _all_rows(rec).items()}
+
+
+def _nothing_stored(rec: Rec) -> bool:
+    """Whether the record holds no row in any merged table."""
+    return not any(_all_rows(rec).values())
+
+
+def _watermarks(rec: Rec) -> list:
+    """The exports of which the record holds that they were merged, as (origin, taken_at)."""
+    return rec.rows("SELECT origin, taken_at FROM merge_state ORDER BY origin")
+
+
+def _held_for_undo(rec: Rec) -> list:
+    """What a merge holds in the record for undo, as (step, table, key, stored row before the write)."""
+    return rec.rows("SELECT step, table_name, key, old_row FROM merge_undo ORDER BY step, table_name, key")
+
+
+def _bookkeeping(rec: Rec) -> tuple:
+    """What the record holds beside the rows of its tables, in the order (exports merged, rows held
+    for undo, the end mark of a merge that kept its writes)."""
+    return (_watermarks(rec), _held_for_undo(rec), rec.rows("SELECT id FROM merge_done"))
+
+
+@contextlib.contextmanager
+def _reopened(path: Path):
+    """The record at `path`, opened anew for as long as the block runs: what the next process
+    finds there."""
+    conn = store.open_for_merge(path)
+    try:
+        yield Rec(path, conn)
+    finally:
+        conn.close()
+
+
+def _column_changed(path: Path, table: str, column: str, missing: bool) -> Path:
+    """A copy of the export whose rows of `table` leave `column` out (`missing`), or carry NULL
+    in its place."""
+    def change(line) -> None:
+        if line["table"] == table:
+            if missing:
+                line["row"].pop(column, None)
+            else:
+                line["row"][column] = None
+    out = path.with_name(f"{path.stem}-{column}-{'absent' if missing else 'null'}.jsonl.gz")
+    rewrite_export(path, out=out, row_change=change)
+    return out
+
+
+def _rows_a_row_cannot_leave_out(rec: Rec) -> None:
+    """One row in every table that holds a column its rows can neither leave out nor carry as
+    NULL."""
+    populate(rec)
+    rec.put("causes", cause_row(rec.origin, note="a note"))
+    rec.put("context_births", {"birth_id": "b", "session_id": "a-s", "kind": "spawn", "born_at": T1})
+    rec.put("judge_usage", {"usage_id": "u", "session_id": "a-s", "judge": "advisor", "ts": T1,
+                            "has_usage": 1})
+    rec.put("standing_surface", {"origin": rec.origin, "core_head": "h1", "bytes": 1,
+                                "static_bytes": 1, "hook_bytes": 0})
+
+
+@pytest.mark.parametrize("with_text", [False, True])
+def test_merge_refuses_a_row_the_record_could_not_store_before_any_write(records, with_text):
+    """A line that leaves out a column the table holds as NOT NULL without a default, or carries
+    NULL in one it holds as NOT NULL, is refused by the first pass. Left to the insert, the
+    same line failed behind the rows of the lines before it. Every such column of the record
+    that the export carries is tried both ways. A column the table declares with a default is
+    the one exception: a line of an earlier export leaves it out, because the table did not
+    hold it yet, and the record reads the line with that default; NULL in the same column is
+    refused like NULL in any other."""
+    a, kept = records("a"), records("kept")
+    _rows_a_row_cannot_leave_out(a)
+    export = a.export("full", T1, with_text=with_text)
+    added = kept.merge(export)["added"]
+    assert "standing_surface" in added
+    assert ("artifacts" in added) is with_text
+    present = {(line["table"], column) for line in export_lines(export)[1] for column in line["row"]}
+    b = records("b")
+    checked, defaulted = set(), set()
+    for table in portability.MERGE_KEYS:
+        needed, never_null = store.required_columns(a.conn, table)
+        for column in sorted(set(needed) | never_null | set(portability.MERGE_KEYS[table])):
+            if (table, column) not in present:
+                continue
+            if column in portability.MERGE_KEYS[table]:
+                expected = {True: r"has no merge-key column", False: r"NULL in its merge-key column"}
+            elif column in needed:
+                expected = {True: r"carries no value for required column",
+                            False: r"carries no value for required column\(s\) \[\] and NULL in \["}
+                if table == "causes" and column == "origin":
+                    # A causes line names the origin of its row; a row that leaves the origin out
+                    # or holds NULL in it stands under none, and that rule refuses it first.
+                    expected = {missing: r"carries its row under another origin than the row names"
+                                for missing in (True, False)}
+            else:
+                # NOT NULL with a default: left out it is read with the default; NULL is refused.
+                expected = {False: r"carries no value for required column\(s\) \[\] and NULL in \["}
+                defaulted.add(f"{table}.{column}")
+                earlier = records(f"earlier-{table}-{column}")
+                assert earlier.merge(_column_changed(export, table, column, True))["added"] == added
+                names = [d[1] for d in kept.conn.execute(f"PRAGMA table_info({table})")]
+                (full,), (read,) = (rec.rows(f"SELECT * FROM {table}") for rec in (kept, earlier))
+                # Each of the four is declared DEFAULT 0: the line is stored as the full one was,
+                # with that one value replaced by the default.
+                at = names.index(column)
+                assert read == full[:at] + (0,) + full[at + 1:]
+            for missing in expected:
+                with pytest.raises(portability.Refused, match=expected[missing]) as refused:
+                    b.merge(_column_changed(export, table, column, missing))
+                assert column in str(refused.value)
+                assert _nothing_stored(b), (table, column, missing)
+            checked.add(f"{table}.{column}")
+    assert {"events.session_id", "events.time", "events.event_id", "causes.origin",
+            "context_births.kind", "judge_usage.has_usage", "standing_surface.bytes",
+            "tasks.synthetic", "losses.count"} <= checked
+    assert {"causes.imported", "causes.interval_unknown", "tasks.synthetic", "losses.count"} <= defaulted
+    assert ("artifacts.text" in checked) is with_text
+
+
+def test_a_refusal_behind_the_first_chunk_stores_nothing_and_fills_nothing(records, monkeypatch):
+    """A line the export holds behind its first chunk of rows, at the real store.MERGE_CHUNK_ROWS,
+    is refused before any write: no chunk of the lines before it is stored, the omission the
+    valid export of the same source would fill stays withheld, and the source is not marked
+    anew. The merge of the valid export then shows where the refused line stands: its events are
+    stored in more than one chunk, and the omission is filled before the table of that line is
+    reached."""
+    a, b = records("a"), records("b")
+    populate(a)
+    a.put("causes", cause_row(a.origin, note="the prose"))
+    store.merge_rows(a.conn, "events",
+                     (event(f"e-{i:07d}", "a-s", source_key="k")
+                      for i in range(store.MERGE_CHUNK_ROWS + 1)),
+                     portability.MERGE_KEYS["events"], "ignore")
+    assert store.MERGE_CHUNK_ROWS >= 50_000
+    plain = a.export("plain", T1)
+    assert b.merge(plain)["added"]["causes"] == 1
+    withheld = b.rows("SELECT cause_note, note_binding_salt FROM causes")
+    assert withheld == [(cause.OMITTED_NOTE, None)]
+    enriched = a.export("enriched", T2, with_text=True)
+    log = []
+    real_rows, real_fill = store.merge_rows, store.fill_omitted_note
+
+    def rows(conn, table, *args, **kwargs):
+        log.append(("rows", table))
+        return real_rows(conn, table, *args, **kwargs)
+
+    def fill(conn, cause_id, *args, **kwargs):
+        log.append(("fill", cause_id))
+        return real_fill(conn, cause_id, *args, **kwargs)
+    monkeypatch.setattr(store, "merge_rows", rows)
+    monkeypatch.setattr(store, "fill_omitted_note", fill)
+    late = _column_changed(enriched, "losses", "loss_mode_table_version", missing=True)
+    before, mark, file = _all_rows(b), store.merge_watermark(b.conn, a.origin), digest(late)
+    assert mark is not None
+    with pytest.raises(portability.Refused, match="a losses row loss_mode is not a member of loss_modes "
+                                                 "at the loss_mode_table_version the row states"):
+        b.merge(late)
+    assert log == []
+    assert _all_rows(b) == before
+    assert b.rows("SELECT cause_note, note_binding_salt FROM causes") == withheld
+    assert store.merge_watermark(b.conn, a.origin) == mark
+    assert digest(late) == file
+    with _reopened(b.path) as reopened:
+        assert _bookkeeping(reopened) == ([(a.origin, T1)], [], [])
+    assert b.merge(enriched)["notes_filled"] == 1
+    chunk_stores = [n for n, entry in enumerate(log) if entry == ("rows", "events")]
+    assert len(chunk_stores) >= 2
+    assert chunk_stores[-1] < log.index(("fill", "c")) < log.index(("rows", "losses"))
+
+
+def test_merge_stores_nothing_of_a_file_replaced_after_it_was_checked(records, monkeypatch):
+    a, b = records("a"), records("b")
+    populate(a)
+    export = a.export("e", T1)
+    real = portability._validate
+    identities = []
+
+    def checked_then_replaced(conn, path):
+        checked = real(conn, path)
+        identities.append(portability._file_identity(path))
+        rewrite_export(export, out=export.with_name("replaced.jsonl.gz"),
+                       row_change=lambda line: line["row"].update(core_head="h2")
+                       if line["table"] == "sessions" else None)
+        export.with_name("replaced.jsonl.gz").replace(export)
+        return checked
+    monkeypatch.setattr(portability, "_validate", checked_then_replaced)
+    # The file that stands there after the check is another file, of another size.
+    with pytest.raises(portability.Refused, match="changed after it was checked: nothing of it was stored"):
+        b.merge(export)
+    assert portability._file_identity(export)[2] != identities[0][2]
+    assert _nothing_stored(b)
+
+
+def test_the_second_pass_refuses_where_it_reads_other_bytes_than_it_checked(records, monkeypatch):
+    """The file is read a second time for the writes, and a chunk is stored only where the
+    bytes that pass reads are the bytes the first pass checked. Where its lines from a table on
+    are other bytes (an export rewritten in place, of the same size and time, stands there as
+    the same file), the merge refuses there. The rows of the tables before that one were stored
+    by then, each chunk in a transaction of its own: the merge takes them back, and the record,
+    opened anew, holds nothing of the file and no service mark."""
+    a, b, c, d = records("a"), records("b"), records("c"), records("d")
+    populate(a)
+    export = a.export("e", T1)
+    stored = []
+    real = store.merge_rows
+
+    def rows(conn, table, *args, **kwargs):
+        stored.append(table)
+        return real(conn, table, *args, **kwargs)
+    monkeypatch.setattr(store, "merge_rows", rows)
+    real_lines = portability._read_lines
+
+    def lines_whose_second_pass_reads_other_bytes_from(table):
+        """A reader of the export for the two passes of one merge: the second pass reads other
+        bytes from the lines of `table` on, so that the file no longer holds what was checked."""
+        passes = []
+
+        def lines(path):
+            passes.append(path)
+            second = len(passes) == 2
+            other = False
+            for raw, line in real_lines(path):
+                other = other or (second and line.get("table") == table)
+                yield (raw + b" " if other else raw), line
+        return lines
+
+    monkeypatch.setattr(portability, "_read_lines", lines_whose_second_pass_reads_other_bytes_from("losses"))
+    with pytest.raises(portability.Refused, match="its rows from losses on are not the rows that were checked"):
+        b.merge(export)
+    # The refusal came in the second pass, behind the tables the export holds before losses.
+    assert stored and "losses" not in stored and stored[-1] == "token_usage", stored
+    with _reopened(b.path) as reopened:
+        assert _nothing_stored(reopened)
+        assert _bookkeeping(reopened) == ([], [], [])
+    stored.clear()
+    monkeypatch.setattr(portability, "_read_lines", lines_whose_second_pass_reads_other_bytes_from("tasks"))
+    with pytest.raises(portability.Refused, match="its rows from tasks on are not the rows that were checked"):
+        c.merge(export)
+    assert stored == []
+    with _reopened(c.path) as reopened:
+        assert _nothing_stored(reopened)
+        assert _bookkeeping(reopened) == ([], [], [])
+    # The export whose bytes both passes read alike is stored table by table, as many rows of
+    # each table as its header declares.
+    stored.clear()
+    added = d.merge(export)["added"]
+    assert stored == [t for t in portability.MERGE_KEYS if t in added]
+    assert added == {t: n for t, n in export_lines(export)[0]["counts"].items() if n}
+
+
+@pytest.mark.parametrize("count", [2 ** 63, -2 ** 63 - 1])
+def test_merge_refuses_an_integer_the_record_cannot_store_before_any_write(records, count):
+    """A count that the allowlist's number class admits and the record cannot store (outside the
+    range of a SQLite integer) failed at the insert, behind the rows of the lines before it. The
+    first pass refuses it, naming the column."""
+    a, b = records("a"), records("b")
+    populate(a)
+    export = a.export("e", T1)
+    wide = export.with_name("wide.jsonl.gz")
+    rewrite_export(export, out=wide, row_change=lambda line: line["row"].update(count=count)
+                   if line["table"] == "losses" else None)
+    assert allowlist.column_violation("losses", "count", count) is None
+    with pytest.raises(portability.Refused,
+                       match=r"an integer outside the range the record stores in column\(s\) \['count'\]"):
+        b.merge(wide)
+    with _reopened(b.path) as reopened:
+        assert _nothing_stored(reopened)
+        assert _bookkeeping(reopened) == ([], [], [])
+    assert b.merge(export)["added"]["losses"] == 1
+
+
+def _filling_merge(records, with_text: bool) -> tuple:
+    """A source record, the export of it that a receiving record already merged without text,
+    and a receiving record that merged it: it holds the withheld cause, an imported event a live
+    row of its own supersedes only after that live row arrives, and the watermark of the source.
+    The enriched export, merged into it, replaces stored rows, stores new ones, fills the omission
+    and deletes the superseded event."""
+    a, b = records("a"), records("b")
+    populate(a)
+    a.put("causes", cause_row(a.origin, note="the prose"))
+    plain = a.export("plain", T1)
+    b.merge(plain)
+    b.put("sessions", session("b-s", b.origin))
+    b.put("events", event("live-1", "b-s", backref_id="a-e2"))
+    return a, b, plain, a.export("enriched", T2, with_text=with_text)
+
+
+def _delivered(rec: Rec) -> tuple:
+    """What shows that the export of _filling_merge is stored in the record, in a form equal
+    for the receiving record and for its twin, whose rows of its own carry its own origin."""
+    return ({t: len(rows) for t, rows in _all_rows(rec).items()},
+            rec.rows("SELECT event_id FROM events ORDER BY event_id"),
+            rec.rows("SELECT cause_id, cause_note, note_binding IS NOT NULL, note_binding_salt IS NOT NULL "
+                     "FROM causes"))
+
+
+@pytest.mark.parametrize("failure", [sqlite3.OperationalError("disk I/O error"), KeyboardInterrupt()],
+                         ids=["write-error", "interrupt"])
+def test_a_merge_that_fails_stores_all_of_its_export_or_none(records, tmp_path, monkeypatch, failure):
+    """Every write transaction of one merge is failed in turn, from the first table's to the
+    last one behind the watermark and the mark that keeps the writes: a write error, and an
+    interrupt of the process. The rows a merge holds for undo are dropped two at a time, so
+    that dropping takes several writes. A failure before the mark leaves the record, on the
+    connection that merged and opened anew alike, with the rows it held before, its watermarks
+    and no row held for undo. A failure from the mark on, behind a chunk of the held rows
+    dropped and in the next write among them, leaves the export whole in the record: its rows,
+    its watermark, the omitted note filled, no row held for undo and no mark. The source
+    record and the export are left as they were. The merge without a failure then stores the
+    export whole."""
+    monkeypatch.setattr(store, "MERGE_CHUNK_ROWS", 2)
+    a, b, plain, enriched = _filling_merge(records, with_text=True)
+    before, service, source, file = _sorted_rows(b), _bookkeeping(b), _all_rows(a), digest(enriched)
+    real = store._merge_transaction
+    twin = records("twin")
+    twin.merge(plain)
+    twin.put("sessions", session("b-s", twin.origin))
+    twin.put("events", event("live-1", "b-s", backref_id="a-e2"))
+
+    def recording(conn, work):
+        value = real(conn, work)
+        recording.after.append((conn.execute("SELECT COUNT(*) FROM merge_undo").fetchone()[0],
+                                conn.execute("SELECT 1 FROM merge_done").fetchone() is not None))
+        return value
+    recording.after = []
+    monkeypatch.setattr(store, "_merge_transaction", recording)
+    expected = twin.merge(enriched)
+    monkeypatch.setattr(store, "_merge_transaction", real)
+    writes = len(recording.after)
+    # The merge writes more than its tables' rows: the watermark with the mark, and dropping
+    # what it held, are among them. The mark is the one boundary: the writes before it go back
+    # when a later one fails, those from it on stay.
+    boundary = next(n for n, (_, marked) in enumerate(recording.after, 1) if marked)
+    held = recording.after[boundary - 1][0]
+    assert recording.after[-1] == (0, False)
+    # A chunk of two rows after the other, then the empty chunk, then the removal of the mark.
+    assert [rows for rows, _ in recording.after[boundary:]] == [*range(held - 2, -1, -2), 0, 0]
+    assert len(recording.after) - boundary >= 5
+    copies = 0
+    for fail_at in range(1, writes + 1):
+        copies += 1
+        copy = tmp_path / f"failed-{copies}.sqlite"
+        store.backup(b.conn, copy)
+        seen = []
+
+        def failing(conn, work):
+            seen.append(tuple(conn.execute("SELECT COUNT(*), COUNT(DISTINCT step) FROM merge_undo").fetchone()))
+            if len(seen) == fail_at:
+                raise failure
+            return real(conn, work)
+        monkeypatch.setattr(store, "_merge_transaction", failing)
+        with _reopened(copy) as merged:
+            with pytest.raises(type(failure)):
+                merged.merge(enriched)
+            if fail_at <= boundary:
+                # The failing merge takes what it held back itself, one write for each of the
+                # writes it held, the last one first.
+                steps = seen[fail_at - 1][1]
+                assert [held_steps for _, held_steps in seen[fail_at:]] == list(range(steps, 0, -1)), seen
+                assert _sorted_rows(merged) == before and _bookkeeping(merged) == service, fail_at
+            else:
+                assert seen[fail_at - 1][0] == max(held - 2 * (fail_at - boundary - 1), 0), fail_at
+                # From the mark on the failing merge only drops what was held for undo, then the mark.
+                left = [held_rows for held_rows, _ in seen[fail_at:]]
+                assert left and left == sorted(left, reverse=True) and left[-1] == 0, fail_at
+                assert _delivered(merged) == _delivered(twin), fail_at
+                assert _bookkeeping(merged) == ([(a.origin, T2)], [], []), fail_at
+            with _reopened(copy) as reopened:
+                assert _all_rows(reopened) == _all_rows(merged), fail_at
+                assert _bookkeeping(reopened) == _bookkeeping(merged), fail_at
+        assert digest(enriched) == file and _all_rows(a) == source
+    monkeypatch.setattr(store, "_merge_transaction", real)
+    result = b.merge(enriched)
+    assert result["added"] == expected["added"] and result["notes_filled"] == 1
+    assert result["superseded"] == expected["superseded"] == 1 and result["undone"] == 0
+    with _reopened(b.path) as reopened:
+        assert _delivered(reopened) == _delivered(twin)
+        assert reopened.rows("SELECT event_id FROM events WHERE event_id = 'a-e2'") == []
+        assert reopened.rows("SELECT cause_note, note_binding_salt IS NOT NULL FROM causes") \
+            == [("the prose", 1)]
+        assert _bookkeeping(reopened) == ([(a.origin, T2)], [], [])
+    assert digest(enriched) == file and _all_rows(a) == source
+
+
+# A merge in a process of its own, which dies where its arguments name: before its Nth write
+# transaction (where = transaction), after the Nth row it wrote inside one (where = row), or
+# before its Nth write transaction behind the mark that keeps its writes (where = cleanup). Its
+# other arguments are the record, the export, the directory of the package and, where a test
+# needs the merge to write in small chunks, how many rows it holds and drops at once.
+_DYING_MERGE = """import os
+import sys
+
+sys.path.insert(0, sys.argv[3])
+from lib.telemetry import portability, store  # noqa: E402
+
+where, at = sys.argv[4], int(sys.argv[5])
+if len(sys.argv) > 6:
+    # What the merge holds at once and drops at once, as small as the test that runs it set it.
+    store.MERGE_CHUNK_ROWS = int(sys.argv[6])
+if where == "transaction":
+    real = store._merge_transaction
+
+    def dying(conn, work):
+        dying.seen += 1
+        if dying.seen == at:
+            os._exit(137)
+        return real(conn, work)
+
+    dying.seen = 0
+    store._merge_transaction = dying
+elif where == "cleanup":
+    real = store._merge_transaction
+
+    def dying(conn, work):
+        # The mark is stored: the writes that drop what the merge held for undo follow.
+        if conn.execute("SELECT 1 FROM merge_done").fetchone() is not None:
+            dying.dropped += 1
+            if dying.dropped == at:
+                os._exit(137)
+        return real(conn, work)
+
+    dying.dropped = 0
+    store._merge_transaction = dying
+else:
+    real = store._merge_row
+
+    def dying(*args, **kwargs):
+        dying.written += 1
+        if dying.written == at:
+            os._exit(137)
+        return real(*args, **kwargs)
+
+    dying.written = 0
+    store._merge_row = dying
+conn = store.open_for_merge(sys.argv[1])
+portability.merge(conn, sys.argv[2])
+"""
+
+
+def _killed_merge(tmp_path, rec: Rec, export: Path, where: str, at: int, chunk: "int | None" = None) -> list:
+    """Merge `export` into the record of `rec` in a process of its own that dies where `where`
+    and `at` name, holding and dropping at most `chunk` rows at once where that is given, and
+    return what the record then holds for undo, read through a connection opened anew."""
+    script = tmp_path / "dying-merge.py"
+    script.write_text(_DYING_MERGE, encoding="utf-8")
+    child = subprocess.run(
+        [sys.executable, str(script), str(rec.path), str(export), str(Path(store.__file__).parents[2]),
+         where, str(at), *([str(chunk)] if chunk is not None else [])],
+        env={**os.environ, "PYTHONDONTWRITEBYTECODE": "1"}, timeout=60, check=False)
+    assert child.returncode == 137, child.stderr
+    with _reopened(rec.path) as reopened:
+        return _held_for_undo(reopened)
+
+
+@pytest.mark.parametrize("received, where, at, written", [
+    ("no row", "transaction", 2, ["tasks"]),
+    ("its rows", "row", 5, ["tasks", "sessions", "contours"]),
+], ids=["row-stored-where-none-was", "stored-rows-replaced"])
+def test_what_a_merge_whose_process_died_left_is_taken_back_whole(
+        records, tmp_path, received, where, at, written):
+    """A merge in a process of its own dies, so the taking back a failing merge runs itself
+    does not: before its second write transaction, or after a row it wrote inside one. The
+    receiving record held no row of the export before, or the rows of an earlier export of the
+    same source, which the later export changes. Opened anew, the record then holds what the
+    dead merge committed (a row it wrote inside the transaction that was open is not there),
+    what its writes changed held for undo under one number for each write, and neither an end
+    mark nor a watermark of the export. Taking the held rows back, the last write first, gives
+    the record its rows and its service marks back. After the same death once more, a merge
+    through the record's own entry point takes them back before it stores anything (the hold
+    that kept the record for one merge alone died with the process) and ends as the merge that
+    did not die. The export and the source record are not changed."""
+    a, b, twin = records("a"), records("b"), records("twin")
+    populate(a)
+    plain = a.export("plain", T1)
+    a.set("sessions", session("a-s", a.origin, key(a.origin, "a-task"), core_head="h2"))
+    export = plain if received == "no row" else a.export("later", T2)
+    if received == "its rows":
+        b.merge(plain)
+        twin.merge(plain)
+    before, marks, source, file = _all_rows(b), _bookkeeping(b), _all_rows(a), digest(export)
+    expected = twin.merge(export)
+
+    def seen(rec: Rec) -> list:
+        """What shows in the rows of the record that the merge wrote into it."""
+        return rec.rows("SELECT task_id FROM tasks") if received == "no row" \
+            else rec.rows("SELECT core_head FROM sessions")
+
+    was = [] if received == "no row" else [("h1",)]
+    now = [("a-task",)] if received == "no row" else [("h2",)]
+    assert seen(b) == was
+    for taking_back in range(2):
+        held = _killed_merge(tmp_path, b, export, where, at)
+        with _reopened(b.path) as reopened:
+            assert seen(reopened) == now
+            # One number for each write of the dead merge, in the order of its tables. A row
+            # that the merge stored where the record held none is held by its key alone.
+            assert [(step, table, old is None) for step, table, _, old in held] \
+                == [(n, table, received == "no row") for n, table in enumerate(written, 1)]
+            assert reopened.rows("SELECT id FROM merge_done") == []
+            assert _watermarks(reopened) == marks[0]
+        if taking_back == 0:
+            with _reopened(b.path) as reopened:
+                assert store.MergeUndo(reopened.conn).restore() == len(written)
+                assert _all_rows(reopened) == before and seen(reopened) == was
+                assert _bookkeeping(reopened) == marks
+    result = b.merge(export)
+    assert result["undone"] == len(written) and result["added"] == expected["added"]
+    with _reopened(b.path) as reopened:
+        assert _all_rows(reopened) == _all_rows(twin)
+        assert _bookkeeping(reopened) == _bookkeeping(twin)
+    assert digest(export) == file and _all_rows(a) == source
+
+
+def test_what_a_merge_whose_process_died_after_its_writes_were_kept_left_is_dropped_whole(
+        records, tmp_path, monkeypatch):
+    """A merge in a process of its own dies while it drops what it held for undo, behind one
+    chunk of two rows and before the next: its rows and its watermark are stored, and its
+    writes are marked kept. The record holds then the export whole, the mark and the rest of
+    what the merge held, on the connection that was open while it died and on one opened
+    anew. The next merge through the record's own entry point takes no row back: it drops the
+    rest and the mark before it stores anything, and the record then holds what the merge that
+    did not die leaves, rows and service marks alike. The export and the source record are not
+    changed."""
+    monkeypatch.setattr(store, "MERGE_CHUNK_ROWS", 2)
+    a, b, plain, enriched = _filling_merge(records, with_text=True)
+    source, file = _all_rows(a), digest(enriched)
+    twin = records("twin")
+    twin.merge(plain)
+    twin.put("sessions", session("b-s", twin.origin))
+    twin.put("events", event("live-1", "b-s", backref_id="a-e2"))
+    real = store._merge_transaction
+
+    def recording(conn, work):
+        value = real(conn, work)
+        recording.after.append(conn.execute("SELECT COUNT(*) FROM merge_undo").fetchone()[0])
+        return value
+    recording.after = []
+    monkeypatch.setattr(store, "_merge_transaction", recording)
+    twin.merge(enriched)
+    monkeypatch.setattr(store, "_merge_transaction", real)
+    # The most the merge held is what it held when it marked its writes kept.
+    held = max(recording.after)
+    assert held >= 6 and recording.after[-1] == 0
+    # What a second merge of the same export ends with where no merge died.
+    again = twin.merge(enriched)
+    left = _killed_merge(tmp_path, b, enriched, "cleanup", 2, chunk=2)
+    assert len(left) == held - 2
+    with _reopened(b.path) as reopened:
+        assert _delivered(reopened) == _delivered(twin)
+        assert _bookkeeping(reopened) == ([(a.origin, T2)], left, [(1,)])
+    assert _bookkeeping(b) == ([(a.origin, T2)], left, [(1,)])
+    result = b.merge(enriched)
+    assert result["undone"] == 0
+    for count in ("added", "superseded", "notes_filled"):
+        assert result[count] == again[count], count
+    with _reopened(b.path) as reopened:
+        assert _delivered(reopened) == _delivered(twin)
+        assert _bookkeeping(reopened) == ([(a.origin, T2)], [], [])
+    assert digest(enriched) == file and _all_rows(a) == source
+
+
+def _row_written_in_two_writes(records, case: str) -> tuple:
+    """The source record, a receiving record, an export whose merge into it writes one row in two
+    of its writes, the table of that row and its merge key. `case` names the two ways a merge does
+    that: an imported event a live row of the receiving record supersedes is stored by the merge
+    and then deleted by it, where the record held no row of the export before; the ending of a
+    task the export carries is written into the stored row, which the export's own row then
+    replaces, where the record held the task open."""
+    a, b = records("a"), records("b")
+    populate(a)
+    plain = a.export("plain", T1)
+    if case == "superseded-event":
+        b.put("sessions", session("b-s", b.origin))
+        b.put("events", event("live-1", "b-s", backref_id="a-e2"))
+        return a, b, plain, "events", {"event_id": "a-e2"}
+    b.merge(plain)
+    a.set("tasks", task(a.origin, "a-task", status="abandoned", ended_at=T2))
+    return a, b, a.export("ended", T2), "tasks", {"origin": a.origin, "task_id": "a-task", "epoch": "a-task-open"}
+
+
+@pytest.mark.parametrize("failure", [sqlite3.OperationalError("disk I/O error"), KeyboardInterrupt()],
+                         ids=["write-error", "interrupt"])
+@pytest.mark.parametrize("case", ["superseded-event", "ended-task"])
+def test_a_merge_that_wrote_one_row_in_two_of_its_writes_takes_the_later_write_back_first(
+        records, tmp_path, monkeypatch, case, failure):
+    """One merge can write one row in two of its writes: the later write then holds the row as the
+    earlier one left it, and the earlier one holds the row the record stored before, or the key
+    alone where none was stored. Taking the writes back from the last one to the first leaves the
+    record as it was; taking them the other way round stores what the earlier write wrote and
+    leaves it there. A merge that fails after the second of the two writes and before the mark
+    that keeps its writes (a write error, and an interrupt of the process), and a merge in a
+    process that dies there, are both taken back that way, on the connection that merged and
+    opened anew. The source record and the export are not changed, and the merge without a
+    failure then ends as the merge into a like record that did not fail."""
+    a, b, export, table, row_key = _row_written_in_two_writes(records, case)
+    held = json.dumps({name: row_key[name] for name in portability.MERGE_KEYS[table]}, separators=(",", ":"))
+    before, service, source, file = _sorted_rows(b), _bookkeeping(b), _all_rows(a), digest(export)
+    twin = tmp_path / "twin.sqlite"
+    store.backup(b.conn, twin)
+    real = store._merge_transaction
+
+    def recording(conn, work):
+        value = real(conn, work)
+        recording.after.append((conn.execute("SELECT 1 FROM merge_done").fetchone() is not None,
+                                [step for (step,) in conn.execute(
+                                    "SELECT step FROM merge_undo WHERE table_name = ? AND key = ? ORDER BY step",
+                                    (table, held))]))
+        return value
+
+    recording.after = []
+    monkeypatch.setattr(store, "_merge_transaction", recording)
+    with _reopened(twin) as delivered:
+        delivered.merge(export)
+    monkeypatch.setattr(store, "_merge_transaction", real)
+    boundary = next(n for n, (marked, _) in enumerate(recording.after, 1) if marked)
+    second, steps = next((n, steps) for n, (_, steps) in enumerate(recording.after, 1) if len(steps) == 2)
+    assert second < boundary and len(set(steps)) == 2
+    early, late = steps
+    restored = []
+    real_step = store._restore_step
+
+    def recording_step(conn, step):
+        restored.append(step)
+        return real_step(conn, step)
+
+    monkeypatch.setattr(store, "_restore_step", recording_step)
+    for fail_at in range(second + 1, boundary + 1):
+        copy = tmp_path / f"failed-{fail_at}.sqlite"
+        store.backup(b.conn, copy)
+        calls = 0
+
+        def failing(conn, work):
+            nonlocal calls
+            calls += 1
+            if calls == fail_at:
+                raise failure
+            return real(conn, work)
+
+        monkeypatch.setattr(store, "_merge_transaction", failing)
+        restored.clear()
+        with _reopened(copy) as merged:
+            with pytest.raises(type(failure)):
+                merged.merge(export)
+            assert restored == sorted(set(restored), reverse=True), (fail_at, restored)
+            assert restored.index(late) < restored.index(early), (fail_at, restored)
+            assert _sorted_rows(merged) == before and _bookkeeping(merged) == service, fail_at
+            with _reopened(copy) as reopened:
+                assert _sorted_rows(reopened) == before and _bookkeeping(reopened) == service, fail_at
+        assert digest(export) == file and _all_rows(a) == source, fail_at
+    monkeypatch.setattr(store, "_merge_transaction", real)
+    left = _killed_merge(tmp_path, b, export, "transaction", second + 1)
+    restored.clear()
+    with _reopened(b.path) as reopened:
+        assert reopened.rows("SELECT step FROM merge_undo WHERE table_name = ? AND key = ? ORDER BY step",
+                             table, held) == [(early,), (late,)]
+        assert store.MergeUndo(reopened.conn).restore() == len(left)
+        assert restored == sorted(set(restored), reverse=True), restored
+        assert restored.index(late) < restored.index(early), restored
+        assert _sorted_rows(reopened) == before and _bookkeeping(reopened) == service
+    result = b.merge(export)
+    assert result["superseded"] == (1 if case == "superseded-event" else 0) and result["undone"] == 0
+    with _reopened(b.path) as reopened, _reopened(twin) as delivered:
+        assert _sorted_rows(reopened) == _sorted_rows(delivered)
+        assert _bookkeeping(reopened) == _bookkeeping(delivered)
+    assert digest(export) == file and _all_rows(a) == source
+
+
+@pytest.mark.parametrize("failure", [sqlite3.OperationalError("disk I/O error"), KeyboardInterrupt()],
+                         ids=["write-error", "interrupt"])
+def test_a_write_that_fails_inside_its_transaction_leaves_nothing_of_it(records, tmp_path, monkeypatch,
+                                                                          failure):
+    """A write fails inside the transaction that holds it, behind the rows of two earlier write
+    transactions of the same merge: a write error, and an interrupt of the process. Nothing of
+    the open transaction is stored, the writes of the transactions before it are taken back with
+    the rest of what the merge held, the connection is left with no transaction open, and the
+    error raised is the one that was given. The record, on the connection that merged and opened
+    anew, holds what it held before, with its service marks and no row held for undo. The source
+    record and the export are not changed, and the merge without a failure then delivers the
+    export whole."""
+    monkeypatch.setattr(store, "MERGE_CHUNK_ROWS", 2)
+    a, b, plain, enriched = _filling_merge(records, with_text=True)
+    before, service, source, file = _sorted_rows(b), _bookkeeping(b), _all_rows(a), digest(enriched)
+    twin = records("twin")
+    twin.merge(plain)
+    twin.put("sessions", session("b-s", twin.origin))
+    twin.put("events", event("live-1", "b-s", backref_id="a-e2"))
+    twin.merge(enriched)
+    copy = tmp_path / "failed-inside.sqlite"
+    store.backup(b.conn, copy)
+    real, real_row = store._merge_transaction, store._merge_row
+    seen = {"transactions": 0, "rows": 0, "first": 0}
+
+    def counting(conn, work):
+        seen["transactions"] += 1
+        seen["first"] = seen["rows"]
+        return real(conn, work)
+
+    def failing(conn, table, row, columns, keys, mode, owner):
+        seen["rows"] += 1
+        if seen["transactions"] == 3 and seen["rows"] == seen["first"] + 1:
+            # The row before this one of the same chunk is written in the transaction that is open.
+            assert conn.in_transaction and seen["first"] >= 2
+            failing.reached = True
+            raise failure
+        return real_row(conn, table, row, columns, keys, mode, owner)
+
+    failing.reached = False
+    monkeypatch.setattr(store, "_merge_transaction", counting)
+    monkeypatch.setattr(store, "_merge_row", failing)
+    with _reopened(copy) as merged:
+        with pytest.raises(type(failure)):
+            merged.merge(enriched)
+        assert failing.reached and not merged.conn.in_transaction
+        assert _sorted_rows(merged) == before and _bookkeeping(merged) == service
+        with _reopened(copy) as reopened:
+            assert _sorted_rows(reopened) == before and _bookkeeping(reopened) == service
+    assert digest(enriched) == file and _all_rows(a) == source
+    monkeypatch.setattr(store, "_merge_transaction", real)
+    monkeypatch.setattr(store, "_merge_row", real_row)
+    result = b.merge(enriched)
+    assert result["notes_filled"] == 1 and result["superseded"] == 1 and result["undone"] == 0
+    with _reopened(b.path) as reopened, _reopened(twin.path) as delivered:
+        assert _delivered(reopened) == _delivered(delivered)
+        assert _bookkeeping(reopened) == _bookkeeping(delivered) == ([(a.origin, T2)], [], [])
+    assert digest(enriched) == file and _all_rows(a) == source
+
+
+@pytest.mark.parametrize("kept", [False, True], ids=["before-the-mark", "behind-the-mark"])
+def test_an_export_refuses_a_record_whose_merge_did_not_end(records, tmp_path, kept):
+    """A merge in a process of its own dies in a receiving record before the transaction that
+    marks its writes kept, or behind it while it drops what it held for undo. Opened anew, the
+    record then holds the rows the dead merge committed, and before the mark what it held for
+    undo with no mark; behind the mark what it held and the mark. Before the mark those rows are
+    part of an export, not a delivery: an export of that record, made to pass it on to a third
+    record, is refused and leaves no file. The refused export only reads the record: its rows,
+    what it holds for undo, the mark and the files beside the record are as they were. The next
+    merge takes the rows back before it stores anything and ends as the same merge into a like
+    record that lost no merge; the export taken from the record after it carries the rows the
+    export of the like record carries, and a third record that merges it holds what the like
+    record holds. Behind the mark the writes are one delivery already: an export taken at once
+    carries those rows."""
+    a, b, twin = records("a"), records("b"), records("twin")
+    populate(a)
+    export = a.export("plain", T1)
+    source, file = _all_rows(a), digest(export)
+    added = twin.merge(export)["added"]
+    dying = ("cleanup", 1) if kept else ("transaction", 3)
+    left = _killed_merge(tmp_path, b, export, *dying)
+    with _reopened(b.path) as reopened:
+        state, stored = _bookkeeping(reopened), _sorted_rows(reopened)
+        assert state[1] and len(state[1]) == len(left) and state[2] == ([(1,)] if kept else [])
+        # Before the mark the record holds the rows of the first writes of the dead merge alone;
+        # behind it, every row of the export.
+        assert stored and (stored == _sorted_rows(twin)) is kept
+    # The files of the record alone, by name and size: an export takes the merge lease of the
+    # record it reads, which makes the lock file beside a record that had no merge before.
+    def files_of_the_record():
+        return sorted((path.name, path.stat().st_size) for path in tmp_path.iterdir()
+                      if path.name.startswith("b.sqlite"))
+
+    own = files_of_the_record()
+    at_once = tmp_path / "at-once.jsonl.gz"
+    if kept:
+        portability.export(b.path, at_once, taken_at=T2)
+        assert export_lines(at_once)[1] == export_lines(twin.export("like-at-once", T2))[1]
+    else:
+        with pytest.raises(portability.Refused, match="the record holds the rows of a merge that did not end"):
+            portability.export(b.path, at_once, taken_at=T2)
+        assert not at_once.exists()
+    assert files_of_the_record() == own
+    with _reopened(b.path) as reopened:
+        assert _bookkeeping(reopened) == state and _sorted_rows(reopened) == stored
+    assert digest(export) == file and _all_rows(a) == source
+    result = b.merge(export)
+    assert result["undone"] == (0 if kept else len(left))
+    assert result["added"] == ({} if kept else added)
+    relay = b.export("relay", T2)
+    assert export_lines(relay)[1] == export_lines(twin.export("like", T2))[1]
+    third = records("third")
+    third.merge(relay)
+    assert _sorted_rows(third) == _sorted_rows(twin) == _sorted_rows(b)
+    assert digest(export) == file and _all_rows(a) == source
+
+
+def test_a_record_is_merged_by_one_merge_at_a_time(records, monkeypatch):
+    """While a merge of a record runs, a second merge of that record through another
+    connection is refused before it writes or takes back anything, and leaves the record as
+    the first merge has it at that moment: the writes it committed, what they hold for undo,
+    no watermark and no end mark. The first merge is not disturbed and ends as it would
+    alone. After it ended, a merge of the record runs again."""
+    a, b, twin = records("a"), records("b"), records("twin")
+    populate(a)
+    export = a.export("e", T1)
+    real = store._merge_transaction
+    paused, resume = threading.Event(), threading.Event()
+
+    def pausing(conn, work):
+        pausing.calls += 1
+        if pausing.calls == 2:
+            paused.set()
+            if not resume.wait(30):
+                raise RuntimeError("the merge was not let to go on")
+        return real(conn, work)
+    pausing.calls = 0
+    monkeypatch.setattr(store, "_merge_transaction", pausing)
+    outcome = {}
+
+    def first() -> None:
+        conn = store.open_for_merge(b.path)
+        try:
+            outcome["result"] = portability.merge(conn, export)
+        except BaseException as error:
+            outcome["error"] = error
+        finally:
+            conn.close()
+    thread = threading.Thread(target=first)
+    thread.start()
+    other = store.open_for_merge(b.path)
+    try:
+        assert paused.wait(30) or "error" not in outcome, outcome
+        during = Rec(b.path, other)
+        # The first merge committed its first table's rows and holds what they changed.
+        assert during.rows("SELECT task_id FROM tasks") == [("a-task",)]
+        marks = _bookkeeping(during)
+        assert [(step, table, old is None) for step, table, _, old in marks[1]] == [(1, "tasks", True)]
+        assert marks[0] == [] and marks[2] == []
+        with pytest.raises(portability.Refused, match="another merge of the record .* is running"):
+            portability.merge(other, export)
+        assert _bookkeeping(during) == marks
+    finally:
+        resume.set()
+        thread.join(30)
+        other.close()
+    assert not thread.is_alive() and "error" not in outcome, outcome
+    assert outcome["result"]["undone"] == 0
+    twin.merge(export)
+    with _reopened(b.path) as reopened:
+        assert _all_rows(reopened) == _all_rows(twin)
+        assert _bookkeeping(reopened) == ([(a.origin, T1)], [], [])
+    other = store.open_for_merge(b.path)
+    try:
+        assert portability.merge(other, export)["added"] == {}
+    finally:
+        other.close()
+
+
+@pytest.mark.parametrize("table, change", [("sessions", {}), ("sessions", {"core_head": "h2"}),
+                                           ("events", {}), ("losses", {})])
+def test_merge_refuses_a_row_the_export_names_twice_before_any_write(records, table, change):
+    """A row of one merge key twice in one export, as the same bytes or with other content, is
+    refused by the first pass, whatever the table's merge mode."""
+    a, b = records("a"), records("b")
+    populate(a)
+    export = a.export("twice", T1)
+    repeat_export_row(export, table, **change)
+    with pytest.raises(portability.Refused, match="more than once"):
+        b.merge(export)
+    assert _nothing_stored(b)
+    alone = a.export("alone", T1)
+    assert b.merge(alone)["added"][table] == (2 if table == "events" else 1)
+
+
+@pytest.mark.parametrize("blank", ["", " ", "\n\t "])
+def test_merge_refuses_a_cause_whose_note_is_empty_or_blank_before_any_write(records, blank):
+    """A note that is empty or blank is no note: an absent optional note is NULL, and a cause of
+    category `other` needs the text of its note. Such a text is refused where it is offered, in
+    a cause row and in the payload of a critique event, and where it is stored, at the export."""
+    a, b = records("a"), records("b")
+    a.put("causes", cause_row(a.origin, note="the prose"))
+    live_cause_pair(a, event_id="critique-a")
+    a.put("sessions", session("s", a.origin))
+    text = a.export("text", with_text=True)
+
+    def blank_out(line) -> None:
+        if line["table"] == "causes":
+            line["row"]["cause_note"] = blank
+        if line["table"] == "events" and line["row"]["kind"] == "critique":
+            fields = json.loads(line["row"]["fields"])
+            fields["cause_note"] = blank
+            line["row"]["fields"] = json.dumps(fields, sort_keys=True, separators=(",", ":"))
+    offered = text.with_name("blank.jsonl.gz")
+    rewrite_export(text, out=offered, row_change=blank_out)
+    with pytest.raises(portability.Refused, match="an empty or blank text is no note"):
+        b.merge(offered)
+    assert _nothing_stored(b)
+    stored = records("stored")
+    stored.put("causes", cause_row(stored.origin, note=blank))
+    with pytest.raises(portability.Refused, match="an empty or blank text is no note"):
+        stored.export("stored-causes")
+    # No writer of this Core stores such a payload (the test suite's own guard refuses it): the
+    # row is written past every writer, as a stored row of an older or other Core would stand.
+    event = records("event")
+    live_cause_pair(event)
+    _stored_payload(event, lambda fields: fields.update(cause_note=blank))
+    with pytest.raises(portability.Refused, match="an empty or blank text is no note"):
+        event.export("stored-event")
+
+
+@pytest.mark.parametrize("marker", ["<telemetry:text-omitted/2>", "<telemetry:text-omitted",
+                                    "<telemetry:text-omitted/0> x", "<telemetry:text-omitted/1> "])
+def test_an_omission_marker_of_a_version_this_core_does_not_hold_is_refused(records, marker):
+    """A marker is read by its version: one this Core does not hold names no state of a note, so
+    it is refused in a cause row and in the payload of a critique event, where a transfer offers
+    it (with or without the opt-in to text) and where a stored row carries it, at the export.
+    The two markers this Core holds (the versioned one and the one of the earlier format) are
+    carried."""
+    for held in (cause.OMITTED_NOTE, *cause.LEGACY_OMITTED_NOTES):
+        assert allowlist.column_violation("causes", "cause_note", held, with_text=False) is None
+    a, b = records("a"), records("b")
+    a.put("causes", cause_row(a.origin, note="the prose"))
+    live_cause_pair(a, event_id="critique-a")
+    a.put("sessions", session("s", a.origin))
+    for name, with_text in (("plain", False), ("text", True)):
+        source = a.export(name, with_text=with_text)
+
+        def future_marker(line) -> None:
+            if line["table"] == "causes":
+                line["row"]["cause_note"] = marker
+            if line["table"] == "events" and line["row"]["kind"] == "critique":
+                fields = json.loads(line["row"]["fields"])
+                fields["cause_note"] = marker
+                line["row"]["fields"] = json.dumps(fields, sort_keys=True, separators=(",", ":"))
+        offered = source.with_name(f"future-{name}.jsonl.gz")
+        rewrite_export(source, out=offered, row_change=future_marker)
+        with pytest.raises(portability.Refused,
+                           match="an omission marker of a version this Core does not hold"):
+            b.merge(offered)
+        assert _nothing_stored(b)
+    stored = records("stored")
+    stored.put("causes", cause_row(stored.origin, note=marker))
+    with pytest.raises(portability.Refused,
+                       match="an omission marker of a version this Core does not hold"):
+        stored.export("stored-causes")
+    # No writer of this Core stores such a payload (the test suite's own guard refuses it): the
+    # row is written past every writer, as a stored row of an older or other Core would stand.
+    event = records("event")
+    live_cause_pair(event)
+    _stored_payload(event, lambda fields: fields.update(cause_note=marker))
+    with pytest.raises(portability.Refused,
+                       match="an omission marker of a version this Core does not hold"):
+        event.export("stored-event")
+    assert b.merge(a.export("carried"))["notes_filled"] == 0
+    carried = [row[0] for row in b.rows("SELECT cause_note FROM causes")]
+    assert carried and set(carried) == {cause.OMITTED_NOTE}, carried
+
+
+def test_a_fill_is_refused_where_the_stored_binding_changed_after_the_check(records, monkeypatch):
+    """The opening is proven against the binding the record holds when the line is applied, not
+    only against the one it held when the line was checked. Where the stored binding is another
+    one by then, the omission stays withheld and the row is otherwise left as it is."""
+    a, b = records("a"), records("b")
+    a.put("causes", cause_row(a.origin, note="the prose"))
+    b.merge(a.export("plain"))
+    text = a.export("text", with_text=True)
+    real = portability._validate
+
+    def checked_then_altered(conn, path):
+        checked = real(conn, path)
+        conn.execute("UPDATE causes SET note_binding = ? WHERE cause_id = 'c'", ("0" * 64,))
+        conn.commit()
+        return checked
+    monkeypatch.setattr(portability, "_validate", checked_then_altered)
+    columns = [d[1] for d in b.conn.execute("PRAGMA table_info(causes)")]
+    before = b.rows("SELECT * FROM causes ORDER BY rowid")[0]
+    assert b.merge(text)["notes_filled"] == 0
+    after = b.rows("SELECT * FROM causes ORDER BY rowid")[0]
+    # The one column that differs is the one this test changed between the two passes.
+    assert [c for c, (x, y) in zip(columns, zip(before, after)) if x != y] == ["note_binding"]
+
+
+def test_a_landing_recovery_keeps_both_of_its_moments_across_a_transfer(live_record, records, monkeypatch):
+    """A landing event a session re-emitted after the push it records carries the instant of that
+    push (`pushed_at`) and says it is a recovery; the event's own time is the later instant of
+    the emission. A default transfer carries both instants and the flag as they were stored, and
+    a merge stores every column of the row as the export carried it. The live writer is on in
+    this process alone, for the spool and the record the suite gives this test; the switch the
+    machine holds is left as it is."""
+    monkeypatch.delenv(live.SWITCH_ENV, raising=False)
+    event_id = live.emit_landing("landed", "s1", {"branch": "core-telemetry-db", "tip": "e" * 40,
+                                                  "pushed_head": "e" * 40, "fetched_base": "f" * 40,
+                                                  "pushed_at": "2026-12-04T15:39:26Z", "recovery": True})
+    assert event_id is not None
+    taken = store.replay("s1")
+    assert (taken["inserted"], taken["failed"]) == (1, False)
+    columns = [d[1] for d in live_record.conn.execute("PRAGMA table_info(events)")]
+    stored = dict(zip(columns, live_record.rows("SELECT * FROM events WHERE kind = 'landing'")[0]))
+    emitted = json.loads(stored["fields"])
+    assert (emitted["pushed_at"], emitted["recovery"]) == ("2026-12-04T15:39:26Z", True)
+    assert stored["time"] > "2026-12-04T15:39:26Z"
+    assert allowlist.member_class("landing", "pushed_at") is allowlist.IDENT
+    assert allowlist.member_class("landing", "recovery") is allowlist.FLAG
+    export = live_record.export("landing")
+    exported = _exported_row(export, "events", pick=lambda row: row["kind"] == "landing")
+    # Every column as stored; the payload is the same object in the one form a transfer writes
+    # it in, its members sorted and without a space.
+    assert exported == {**stored, "fields": json.dumps(emitted, sort_keys=True, separators=(",", ":"))}
+    b = records("b")
+    b.merge(export)
+    merged = dict(zip(columns, b.rows("SELECT * FROM events WHERE kind = 'landing'")[0]))
+    assert merged == exported
+
+
+def _landing_fields() -> dict:
+    return {"branch": "core-telemetry-db", "tip": "e" * 40, "pushed_head": "e" * 40,
+            "fetched_base": "f" * 40, "pushed_at": "2026-12-04T15:39:26Z", "recovery": True}
+
+
+def _landing_event(event_id: str, fields: dict) -> dict:
+    return event(event_id, "s", kind="landing", source_key="land:landed",
+                fields=json.dumps(fields, sort_keys=True, separators=(",", ":")))
+
+
+@pytest.mark.parametrize("member, value", [("recovery", "true"), ("recovery", 1.0), ("recovery", 2),
+                                           ("pushed_at", "2026-12-04T15:39:26 Z"),
+                                           ("pushed_at", " 2026-12-04T15:39:26Z"),
+                                           ("recovered_at", "2026-12-04T15:39:26Z")])
+def test_a_landing_recovery_member_of_another_type_is_refused(records, member, value):
+    """The two members are typed, an instant and a flag, and a member the lists do not name is
+    refused as such. A value of another type is refused with the member named, both where a
+    stored row is exported and where a line is merged."""
+    a, b = records("a"), records("b")
+    a.put("sessions", session("s", a.origin))
+    a.put("events", _landing_event("land-1", _landing_fields()))
+    export = a.export("landing")
+    assert b.merge(export)["added"]["events"] == 1
+    # The writers of this Core store no such row; a record that holds one is written past them.
+    _stored_event(a, "landing", {**_landing_fields(), member: value}, event_id="land-2")
+    with pytest.raises(portability.Refused) as refused:
+        a.export("stored")
+    assert f"'{member}'" in str(refused.value)
+
+    def alter(line) -> None:
+        if line["table"] == "events":
+            carried = json.loads(line["row"]["fields"])
+            carried[member] = value
+            line["row"]["fields"] = json.dumps(carried, sort_keys=True, separators=(",", ":"))
+    altered = export.with_name("altered.jsonl.gz")
+    rewrite_export(export, out=altered, row_change=alter)
+    before = _all_rows(b)
+    with pytest.raises(portability.Refused) as refused:
+        b.merge(altered)
+    assert f"'{member}'" in str(refused.value)
+    assert _all_rows(b) == before
 
 
 def test_portability_opens_the_record_only_through_store():

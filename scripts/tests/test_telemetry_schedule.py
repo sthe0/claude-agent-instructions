@@ -39,7 +39,7 @@ def _event(kind: str, days_old: float, session: str = "schedule") -> dict:
     stamp = when.isoformat(timespec="microseconds")
     return {"event_id": emit.uuid7(), "session_id": session, "kind": kind,
             "source_key": "test:schedule", "provenance": "live", "time": stamp,
-            "fields": {"source_key": "test:schedule", "time": stamp}}
+            "fields": {"source_key": "test:schedule"}}
 
 
 @pytest.fixture

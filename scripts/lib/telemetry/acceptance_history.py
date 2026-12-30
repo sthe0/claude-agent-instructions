@@ -2,9 +2,11 @@
 families for the r49h acceptance run.
 
 `epoch-conservation` — a merge of two sources never reopens a task's epoch and
-never hides its unranked history: one epoch per task key, the first store's end
-boundary kept as its own, every event still counted, and a session bound to a
-task that is not in the record is named, not silently attributed.
+never hides its history: one epoch per task key, the first store's end boundary
+kept as its own, every event still counted and every event each source held still
+the row it held (an event is not replaced by another at the same count), and a
+session bound to a task that is not in the record is named, not silently
+attributed.
 `metering` — the meter over a stream the product's own writers append to after
 initialization: one pass makes every complete record visible exactly once for a
 session bound to no task and an explicit task alike, its clock running from the
@@ -102,10 +104,45 @@ def _bind_session(conn, session: str, key: "tuple[str, str, str]") -> None:
 
 # --- family: epoch conservation -------------------------------------------------------------
 
-def _conservation_rejections(record: Path, expected_events: int, expected_opened: str,
-                             key: "tuple[str, str, str]") -> list:
-    """Why the merged record does not conserve the epoch: more than one epoch for the task
-    key, an end boundary not the first-merged store's own, or hidden unranked history."""
+A_SESSION, B_SESSION = "s-a1", "s-b1"
+CLASSIFIED = "CLASSIFIED"
+EPOCH_ORDERS = (("a_first", False), ("b_first", True))
+EPOCH_FAULTS = ("hidden-event", "replaced-event")
+EPOCH_KEY = ("fixture:origin", "fixture:task", "fixture:epoch")
+
+
+def _command_row(verb: str, outcome: str, before, after, duration_s: float, recorder_s: float,
+                 **extra) -> dict:
+    """A command row in the shape the recorder writes it (lib/telemetry/recorder.py,
+    _command_fields): the verb, its outcome, the nodes it went between and its two durations.
+    The row of the classify verb also carries the weight class of the task it classified."""
+    return {"command": verb, "outcome": outcome, "node_before": before, "node_after": after,
+            "duration_s": duration_s, "recorder_s": recorder_s, **extra}
+
+
+def _events_held(conn) -> dict:
+    """The events a private record holds, each by its id: the columns a transfer carries of the
+    event besides the id (its session, kind, source, provenance and time) and its payload read
+    as JSON and written with its names in order, so a text written with other spaces is the
+    payload it holds."""
+    return {row[0]: (*row[1:6], json.dumps(json.loads(row[6]), sort_keys=True)) for row in conn.execute(
+        "SELECT event_id, session_id, kind, source_key, provenance, time, fields FROM events")}
+
+
+def _named(event_id: str, event: tuple) -> str:
+    """An event named by its id, the session it was recorded for and its time; its payload is
+    never written into a refusal."""
+    return f"event {event_id} of {event[0]} at {event[4]}"
+
+
+def _conservation_rejections(record: Path, key: "tuple[str, str, str]", expected_opened: str,
+                             sources: dict) -> list:
+    """Why the merged record does not conserve the epoch and the history of its sources, each
+    reason a line of its own: more than one epoch for the task key, an end boundary not the
+    first-merged store's own, an event a source held that the record does not hold as it was
+    held, an event no source held, and a count of events the sources did not hold. `sources`
+    names each store and the events it held (`_events_held` of it). The count is asked apart
+    from the identity of each event: an event replaced by another leaves the count as it was."""
     from lib.telemetry import store
 
     conn = store.open_record_readonly(record)
@@ -114,16 +151,27 @@ def _conservation_rejections(record: Path, expected_events: int, expected_opened
             "SELECT DISTINCT epoch FROM tasks WHERE origin = ? AND task_id = ?", key[:2]).fetchall()]
         opened = conn.execute("SELECT opened_at FROM tasks WHERE origin = ? AND task_id = ? AND epoch = ?",
                               (key[0], key[1], epochs[0] if epochs else "")).fetchone()
-        events = conn.execute("SELECT COUNT(*) FROM events").fetchone()[0]
+        held = _events_held(conn)
     finally:
         conn.close()
+    source_of = {event_id: source for source, events in sources.items() for event_id in events}
     rejections = []
     if len(epochs) != 1 or epochs != [key[2]]:
         rejections.append(f"the task key carries {len(epochs)} epochs: {epochs}")
     if opened and opened[0] != expected_opened:
         rejections.append(f"the merged task's boundary is not the first-merged store's own: {opened[0]}")
-    if events != expected_events:
-        rejections.append(f"the merged record hides unranked history: {events} of {expected_events} events")
+    for source, events in sources.items():
+        for event_id, event in events.items():
+            if event_id not in held:
+                rejections.append(f"the merged record holds no event source {source} held: {_named(event_id, event)}")
+            elif held[event_id] != event:
+                rejections.append(
+                    f"the merged record holds an event of source {source} otherwise: {_named(event_id, event)}")
+    for event_id, event in held.items():
+        if event_id not in source_of:
+            rejections.append(f"the merged record holds an event no source held: {_named(event_id, event)}")
+    if len(held) != len(source_of):
+        rejections.append(f"the merged record holds {len(held)} events where the sources held {len(source_of)}")
     return rejections
 
 
@@ -142,23 +190,27 @@ def _unlinked_sessions(record: Path) -> list:
         conn.close()
 
 
-def _merged_epoch_record(root: Path, second_order: bool) -> "tuple[Path, int, str]":
-    """Two private stores of one task, merged in one order here: A opened the task with one
-    ranked and two unranked events, B holds the same key and epoch with a later boundary and
-    one event of its own. A third session is bound in the merged record to a task key no
-    store holds. Returns (the merged record, its event count, the first-merged boundary)."""
+def _merged_epoch_record(root: Path, second_order: bool) -> "tuple[Path, dict]":
+    """Two private stores of one task, merged in the order `second_order` names: A holds three
+    command rows of one session — the classify row, which carries the weight class of the task,
+    and two rows carrying none —, B holds the same key and epoch with a later boundary and one
+    classify row of a session of its own at a later time. A third session is bound in the merged
+    record to a task key no store holds. Returns (the merged record, the events each source
+    held, by source)."""
     from lib.telemetry import portability, store
 
-    key = ("fixture:origin", "fixture:task", "fixture:epoch")
+    key = EPOCH_KEY
     root.mkdir(parents=True, exist_ok=True)
     conn = store.open_scratch(root / "a.sqlite")
     try:
         _task(conn, *key)
-        _event(conn, "s-a1", {"rank": 1})
-        _event(conn, "s-a1", {})
-        _event(conn, "s-a1", {})
-        _bind_session(conn, "s-a1", key)
+        _event(conn, A_SESSION, _command_row("classify", "ok", None, CLASSIFIED, 0.5, 0.25,
+                                             weight_class="substantive"))
+        _event(conn, A_SESSION, _command_row("status", "ok", CLASSIFIED, CLASSIFIED, 1.25, 0.5))
+        _event(conn, A_SESSION, _command_row("replan", "refused", CLASSIFIED, CLASSIFIED, 2.5, 0.75))
+        _bind_session(conn, A_SESSION, key)
         conn.commit()
+        held_a = _events_held(conn)
     finally:
         conn.close()
     export_a = root / "a.jsonl.gz"
@@ -166,9 +218,11 @@ def _merged_epoch_record(root: Path, second_order: bool) -> "tuple[Path, int, st
     conn = store.open_scratch(root / "b.sqlite")
     try:
         _task(conn, *key, opened_at=LATER)
-        _event(conn, "s-b1", {"rank": 1}, LATER)
-        _bind_session(conn, "s-b1", key)
+        _event(conn, B_SESSION, _command_row("classify", "ok", None, CLASSIFIED, 3.5, 1.0,
+                                             weight_class="substantive"), LATER)
+        _bind_session(conn, B_SESSION, key)
         conn.commit()
+        held_b = _events_held(conn)
     finally:
         conn.close()
     export_b = root / "b.jsonl.gz"
@@ -182,21 +236,40 @@ def _merged_epoch_record(root: Path, second_order: bool) -> "tuple[Path, int, st
         conn.commit()
     finally:
         conn.close()
-    return merged, 4, LATER if second_order else MOMENT
+    return merged, {"a": held_a, "b": held_b}
+
+
+def _first_opened(second_order: bool) -> str:
+    """The boundary of the store merged first: the one the merged task must keep as its own."""
+    return LATER if second_order else MOMENT
+
+
+def _kept(record: Path, sources: dict) -> dict:
+    """How many events each source held that the merged record still holds as they were held."""
+    from lib.telemetry import store
+
+    conn = store.open_record_readonly(record)
+    try:
+        held = _events_held(conn)
+    finally:
+        conn.close()
+    return {source: sum(held.get(event_id) == event for event_id, event in events.items())
+            for source, events in sources.items()}
 
 
 def epoch_conservation_positive(spec) -> dict:
-    """One epoch per task key through both merge orders, the first-merged store's boundary
-    kept as its own, no unranked history hidden, and the unlinked session named — both
-    boundaries standing independently, neither reopening the epoch."""
+    """One epoch per task key through both merge orders, the first-merged store's boundary kept
+    as its own, every event each source held still held as it was held, and the unlinked session
+    named — both boundaries standing independently, neither reopening the epoch."""
     root = Path(spec.root) / "epoch-conservation"
-    key = ("fixture:origin", "fixture:task", "fixture:epoch")
     modes, violations = {}, []
-    for label, second_order in (("a_first", False), ("b_first", True)):
-        record, expected, opened = _merged_epoch_record(root / label, second_order)
-        rejections = _conservation_rejections(record, expected, opened, key)
+    for label, second_order in EPOCH_ORDERS:
+        record, sources = _merged_epoch_record(root / label, second_order)
+        opened = _first_opened(second_order)
+        rejections = _conservation_rejections(record, EPOCH_KEY, opened, sources)
         unlinked = _unlinked_sessions(record)
-        modes[label] = {"events": expected, "first_opened": opened, "unlinked": unlinked}
+        modes[label] = {"events": sum(len(events) for events in sources.values()), "first_opened": opened,
+                       "kept": _kept(record, sources), "unlinked": unlinked}
         if rejections:
             violations.append(f"{label}: {rejections[0]}")
         if unlinked != ["s-unlinked"]:
@@ -205,27 +278,39 @@ def epoch_conservation_positive(spec) -> dict:
 
 
 def epoch_conservation_negative(spec, fault: str) -> dict:
-    """`hidden-unranked`: the same conservation validator over a merged record with one
-    unranked event deleted — the hidden history must be refused."""
-    if fault != "hidden-unranked":
+    """The same conservation validator over a merged record altered for the fault, in each merge
+    order. `hidden-event`: the status row of A, one of the two rows of A that carry no weight
+    class, is deleted. `replaced-event`: that row gives way to another command row of the same
+    session at the same time, so the record holds as many events as the sources held while one of
+    them is no event a source held. The altered history must be refused."""
+    if fault not in EPOCH_FAULTS:
         raise ContractError(f"the epoch-conservation family knows no fault {fault!r}")
 
-    root = Path(spec.root) / "epoch-conservation-fault"
-    root.mkdir()
-    key = ("fixture:origin", "fixture:task", "fixture:epoch")
-    record, expected, opened = _merged_epoch_record(root, False)
+    root = Path(spec.root) / f"epoch-conservation-{fault}"
+    key = EPOCH_KEY
+    rejected = []
     from lib.telemetry import store
 
-    conn = store.open_for_merge(record)
-    try:
-        row = conn.execute("SELECT rowid FROM events WHERE json_extract(fields, '$.rank') IS NULL "
-                           "LIMIT 1").fetchone()
-        conn.execute("DELETE FROM events WHERE rowid = ?", row)
-        conn.commit()
-    finally:
-        conn.close()
-    rejected = [f"hidden-unranked: {reason}"
-                for reason in _conservation_rejections(record, expected, opened, key)]
+    for label, second_order in EPOCH_ORDERS:
+        record, sources = _merged_epoch_record(root / label, second_order)
+        conn = store.open_for_merge(record)
+        try:
+            row = conn.execute(
+                "SELECT rowid FROM events WHERE session_id = ? AND json_extract(fields, '$.command') = 'status' "
+                "AND json_extract(fields, '$.weight_class') IS NULL", (A_SESSION,)).fetchone()
+            if row is None:
+                raise ContractError("the private store A holds no status row carrying no weight class")
+            conn.execute("DELETE FROM events WHERE rowid = ?", (row[0],))
+            if fault == "replaced-event":
+                conn.execute("INSERT INTO events (event_id, session_id, kind, source_key, provenance, time, fields) "
+                             "VALUES (?, ?, ?, ?, ?, ?, ?)",
+                             (str(uuid.uuid4()), A_SESSION, "command", "fixture:step", "live", MOMENT,
+                              json.dumps(_command_row("approve", "refused", CLASSIFIED, CLASSIFIED, 4.0, 1.5))))
+            conn.commit()
+        finally:
+            conn.close()
+        rejected += [f"{fault}: {label}: {reason}" for reason in
+                     _conservation_rejections(record, key, _first_opened(second_order), sources)]
     return {"rejected": rejected, "fault": fault}
 
 
@@ -2426,7 +2511,7 @@ def suite_accounting_negative(spec, fault: str) -> dict:
 
 FAMILIES = (
     Family("epoch-conservation", ("task_epoch", "conserve_versions"), epoch_conservation_positive,
-           epoch_conservation_negative, ("hidden-unranked",),
+           epoch_conservation_negative, EPOCH_FAULTS,
            ("the conserved epoch of a task landed live",),
            entries=("lib.telemetry.portability.merge", "lib.telemetry.portability.export")),
     Family("metering", ("deadline_scope", "require_counter_deltas"), metering_positive, metering_negative,

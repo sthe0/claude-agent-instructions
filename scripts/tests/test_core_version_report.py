@@ -33,7 +33,8 @@ def event(session, kind, seconds, fields=None, source_key=None, provenance="live
 def task(task_id, head="h1", weight="small", seconds=0, synthetic=0, session=None, status="resolved") -> tuple:
     session = session or f"s-{task_id}"
     put("sessions", {"session_id": session, "core_head": head, "started_at": at(seconds)})
-    epoch = event(session, "task", seconds, {"action": "open", "task_id": task_id, "synthetic": bool(synthetic)},
+    epoch = event(session, "task", seconds,
+                  {"action": "open", "task_id": task_id, "synthetic": int(bool(synthetic)), "task_epoch": None},
                   "cli:start")
     origin = store.origin_id()
     put("tasks", {"origin": origin, "task_id": task_id, "epoch": epoch, "opened_at": at(seconds),
@@ -294,7 +295,7 @@ def landing(key, seconds, source_key, branch="b1"):
 def self_measured(key):
     """A task whose sessions carry every self-measurement entry, a recorder overhead and one landing."""
     command(key, 5, "status", recorder_s=0.004)
-    event(f"s-{key[1]}", "recorder", 6, {}, "telemetry:recorder")
+    event(f"s-{key[1]}", "decision", 6, {"bench": True}, "telemetry:recorder")
     event("telemetry:sync", "sync.commit", 7, {"session": f"s-{key[1]}"}, "telemetry:sync")
     event(f"s-{key[1]}", "report", 8, {"session": f"s-{key[1]}"}, "telemetry:report")
     landing(key, 100, "land:start")

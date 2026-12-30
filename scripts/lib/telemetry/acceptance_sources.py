@@ -58,11 +58,9 @@ import io
 import json
 import os
 import resource
-import sqlite3
 import tempfile
 import time
 import traceback
-import urllib.parse
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from unittest import mock
@@ -124,7 +122,7 @@ LIVE_WHY = "a full import of the working sources is a load the order authorizes 
 _clock = time.monotonic
 
 
-class _Unreadable(Exception):
+class Unreadable(Exception):
     """The stand cannot give a reading its input: no verdict of the product is read from it."""
 
 
@@ -200,6 +198,14 @@ class World:
         self.landing.write_text(json.dumps({"pr": delivery, "head": "1" * 40, "landed_at": datetime.fromtimestamp(
             written, timezone.utc).isoformat()}), encoding="utf-8")
 
+    def write_session(self, session: str, befores) -> None:
+        """A transcript of one message for each number of `befores`, written that many seconds
+        before the world was made, for the session the ledgers name: once the record holds
+        that session's command events, a profile reads them from the record."""
+        self.transcript.with_name(f"{session}.jsonl").write_bytes(
+            b"".join(_line(self._usage(f"{session}-m{index}", before))
+                     for index, before in enumerate(befores, 1)))
+
     def expected(self, name: str) -> dict:
         """The rows each source yields, as the world counts them, into a record that holds nothing
         yet: of a copy of every source (`copy`), of one taken since the landing (`slice`) and of
@@ -260,7 +266,7 @@ def _rows(stats: dict) -> dict:
 
 def _complete(stats: dict, what: str) -> None:
     if not stats["complete"]:
-        raise _Unreadable(f"{what} did not complete: {stats['errors']} failed and "
+        raise Unreadable(f"{what} did not complete: {stats['errors']} failed and "
                           f"{stats['malformed_lines']} malformed; the product keeps no cause")
 
 
@@ -275,7 +281,9 @@ def _differ(what: str, stats: dict, expected: dict) -> list:
 def _read(record: Path, sql: str, args=()) -> list:
     """Rows of `record`, read by a reader of this module and not by the product's: SQLite refuses
     every write through it."""
-    conn = sqlite3.connect(f"file:{urllib.parse.quote(str(record))}?mode=ro", uri=True)
+    from lib.telemetry import store
+
+    conn = store.open_record_readonly(record)
     try:
         return conn.execute(sql, args).fetchall()
     finally:
@@ -391,16 +399,16 @@ def _take(world: World, directory: Path, since=None) -> "tuple[int, dict, str]":
 
 
 def _snapshot(world: World, directory: Path, since=None) -> list:
-    """A whole copy of the world's sources in `directory`, through the product. `_Unreadable` when
+    """A whole copy of the world's sources in `directory`, through the product. `Unreadable` when
     the product could not copy a source whole. What it returns is why a copy the product listed
     is not byte for byte the source of the world, which nothing writes during the copy."""
     code, result, why = _take(world, directory, since)
     if code != 0:
         named = ", ".join(entry["error"] for entry in result.get("skipped", []))
-        raise _Unreadable(f"the product's snapshot-sources exited {code} on the private world: "
+        raise Unreadable(f"the product's snapshot-sources exited {code} on the private world: "
                           f"{why or named or 'a source could not be copied'}")
     if result.get("vanished"):
-        raise _Unreadable(f"a transcript vanished before it was copied: {result['vanished'][0]}")
+        raise Unreadable(f"a transcript vanished before it was copied: {result['vanished'][0]}")
     found = []
     for entry in _files(directory):
         source, copy = Path(entry["live"]).read_bytes(), (directory / entry["copy"]).read_bytes()
@@ -446,7 +454,7 @@ def _cut_control(stand) -> "tuple[list, dict]":
                 mock.patch.object(Path, "stat", noted_stat), _resolved(cut_world):
             code, result, _ = _take(cut_world, directory)
         if calls[:1] != [("measure", held)] or calls.count("cut") != 1 or source.stat().st_size != cut:
-            raise _Unreadable("the stand could not cut a source after the product's measure of it and "
+            raise Unreadable("the stand could not cut a source after the product's measure of it and "
                               "before its copy")
         try:
             entries = _files(directory)
@@ -456,7 +464,7 @@ def _cut_control(stand) -> "tuple[list, dict]":
         entry = next((entry for entry in entries if entry["live"] == str(source)), None)
         if entry:
             if (directory / entry["copy"]).stat().st_size == held:
-                raise _Unreadable("the cut came after the product had copied the source: no copy was cut")
+                raise Unreadable("the cut came after the product had copied the source: no copy was cut")
             found.append(f"{cut_source} is listed as copied, of {entry['size']} bytes: {name}")
             continue
         named = [entry["error"] for entry in result.get("skipped", []) if entry["live"] == str(source)]
@@ -481,7 +489,7 @@ def _apart(before: float, asked: dict, what: str) -> None:
     bound."""
     bound = asked["max_rss_mib"]
     if bound is not None and before > bound:
-        raise _Unreadable(f"the stand's own memory already passes the bound: {before:.1f} MiB of {bound} MiB "
+        raise Unreadable(f"the stand's own memory already passes the bound: {before:.1f} MiB of {bound} MiB "
                           f"before {what}, so the import's own peak cannot be read apart")
 
 
@@ -532,13 +540,13 @@ def _landing_record(stand) -> "tuple[list, dict]":
     try:
         landed = phases._ms(load_script("telemetry")._read_json_file(str(record), "landed_at"))
     except FileNotFoundError:
-        raise _Unreadable(f"the plans directory holds no landing record of delivery {stand.delivery}: "
+        raise Unreadable(f"the plans directory holds no landing record of delivery {stand.delivery}: "
                           f"{record.name} is not there") from None
     except (OSError, ValueError, KeyError, TypeError) as error:
-        raise _Unreadable(f"{record.name} is no landing record the product reads: "
+        raise Unreadable(f"{record.name} is no landing record the product reads: "
                           f"{type(error).__name__}: {error}") from error
     if landed is None:
-        raise _Unreadable(f"{record.name} names no time of landing the product reads")
+        raise Unreadable(f"{record.name} names no time of landing the product reads")
     return [], {"record": record.name, "landed_ms": landed}
 
 
@@ -549,7 +557,7 @@ def _reconciled(scratch: Path, sources: Path, what: str) -> "tuple[list, dict]":
     try:
         code, result = reconcile.check(scratch, sources)
     except (reconcile.ReconcileInputError, OSError, ValueError) as error:
-        raise _Unreadable(f"the product's check-reconcile could not read {what}: {error}") from error
+        raise Unreadable(f"the product's check-reconcile could not read {what}: {error}") from error
     kinds = result["kinds"]
     found = [f"{what}: {detail['missing']} rows of the scratch import of source kind {kind} are missing "
              f"from the record" for kind, detail in sorted(kinds.items()) if detail["missing"]]
@@ -702,35 +710,46 @@ class _Stand:
         return tuple(name for name in ("import", "slice") if self.readings[name]["asked"])
 
     def reading(self, name: str, work, needs: "tuple[str, ...]" = ()) -> None:
-        """One asked reading through the product's own path. A reading reads what other readings
-        proved — the record of an import, a copy — and is not read until they are."""
-        entry = self.readings[name]
-        if not entry["asked"]:
-            return
-        unproved = [f"{needed} was not proved: {self.readings[needed].get('why') or '; '.join(self.readings[needed]['found'])}"
-                    for needed in needs if self.readings[needed]["status"] != "proved"]
-        if unproved:
-            entry.update(status="not read", why=f"it reads what an earlier reading did not prove: {unproved}")
-            return
-        try:
-            found, observed = work(self)
-        except _Unreadable as error:
-            self.unreadable.append(f"{name}: {error}")
-            entry.update(status="unreadable", why=str(error))
-            return
-        except Exception as error:  # a path that raised gave no reading
-            self.unreadable.append(f"{name}: {_raised(error)}")
-            entry.update(status="unreadable", why=_raised(error))
-            return
-        self.found += found
-        entry.update(status="rejected" if found else "proved", found=found, observed=observed)
+        read_one(self, name, work, needs)
+
+
+def read_one(stand, name: str, work, needs: "tuple[str, ...]" = ()) -> None:
+    """One asked reading of a stand, through the product's own path. A reading reads what other
+    readings proved — the record of an import, a copy, a merged record — and is not read until
+    they are. The stand holds `readings` by name, and collects what was found and what it could
+    not read."""
+    entry = stand.readings[name]
+    if not entry["asked"]:
+        return
+    unproved = [f"{needed} was not proved: {stand.readings[needed].get('why') or '; '.join(stand.readings[needed]['found'])}"
+                for needed in needs if stand.readings[needed]["status"] != "proved"]
+    if unproved:
+        entry.update(status="not read", why=f"it reads what an earlier reading did not prove: {unproved}")
+        return
+    try:
+        found, observed = work(stand)
+    except Unreadable as error:
+        stand.unreadable.append(f"{name}: {error}")
+        entry.update(status="unreadable", why=str(error))
+        return
+    except Exception as error:  # a path that raised gave no reading
+        stand.unreadable.append(f"{name}: {_raised(error)}")
+        entry.update(status="unreadable", why=_raised(error))
+        return
+    stand.found += found
+    entry.update(status="rejected" if found else "proved", found=found, observed=observed)
+
+
+# The modules whose raise is a stand's own and not the product's: this mode's stand and the
+# stand of the portability mode, which reads its world by the same step.
+STAND_FILES = frozenset({"acceptance_sources.py", "acceptance_portability.py"})
 
 
 def _raised(error: BaseException) -> str:
-    """What a reading raised and whose path raised it — the product's, or this module's own — so
+    """What a reading raised and whose path raised it — the product's, or a stand's own — so
     that a fault of the stand is not laid to the product."""
     frames = traceback.extract_tb(error.__traceback__)
-    own = frames and Path(frames[-1].filename).name == Path(__file__).name
+    own = frames and Path(frames[-1].filename).name in STAND_FILES
     return f"{'the stand' if own else 'the product'} raised {type(error).__name__}: {error}"
 
 
@@ -792,8 +811,8 @@ def history(args) -> "tuple[int, dict]":
     refused = option_refusals(asked)
     if refused:
         return MISSING, {**report, "ok": False, "refused": refused, "diagnostic": refused[0]}
-    found, unreadable = _identity(report["readings"]["fixture_identity"]) if asked["verify_fixture_identity"] \
-        else ([], [])
+    found, unreadable = read_family(report["readings"]["fixture_identity"], FAMILY, "fixture_identity") \
+        if asked["verify_fixture_identity"] else ([], [])
     world_read = any(entry["asked"] for name, entry in report["readings"].items()
                      if name not in ("fixture_identity", "landing_record"))
     if world_read:
@@ -813,19 +832,21 @@ def history(args) -> "tuple[int, dict]":
                       "diagnostic": f"missing input: live evidence for history: {owed[0]['obligation']}"}
 
 
-def _identity(entry: dict) -> "tuple[list, list]":
-    """The fixture-identity family, as `contracts` runs it: what it found and what it could not read."""
+def read_family(entry: dict, family, name: str) -> "tuple[list, list]":
+    """One contract family, as `contracts` runs it, alone under its own flag: what it found
+    and what could not be read. The history mode reads the fixture identity so; the portability
+    mode its three families."""
     entry["asked"] = True
     try:
-        code, run = acceptance.run_guarded(acceptance.Spec(verify_fixture_identity=True), (FAMILY,))
+        code, run = acceptance.run_guarded(acceptance.Spec(**{family.flags[0]: True}), (family,))
     except Exception as error:  # the harness itself gave no verdict
         entry.update(status="unreadable", why=str(error))
-        return [], [f"fixture_identity: the harness raised {type(error).__name__}: {error}"]
+        return [], [f"{name}: the harness raised {type(error).__name__}: {error}"]
     if code == REJECTED:
         entry.update(status="rejected", found=[run["diagnostic"]])
         return [run["diagnostic"]], []
     if code != PROVED:
         entry.update(status="unreadable", why=run["diagnostic"])
-        return [], [f"fixture_identity: {run['diagnostic']}"]
+        return [], [f"{name}: {run['diagnostic']}"]
     entry.update(status="proved", families=run["families"])
     return [], []

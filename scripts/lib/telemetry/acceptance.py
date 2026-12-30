@@ -19,6 +19,8 @@ approval receipt. Inputs are read-only copies; every alteration lands under a pr
 """
 from __future__ import annotations
 
+import contextlib
+import contextvars
 import os
 import sys
 import tempfile
@@ -33,6 +35,29 @@ SCRIPTS = Path(__file__).resolve().parents[2]
 
 
 _SCRIPTS: dict = {}
+
+# The events a family feeds a product writer on purpose, each as (kind, member, value): the row
+# of a control that the export allowlist (lib/telemetry/allowlist.py) does not classify.
+_FED_EVENTS: contextvars.ContextVar[tuple] = contextvars.ContextVar("fed_events", default=())
+
+
+@contextlib.contextmanager
+def fed_events(*shapes: tuple):
+    """Inside the block a product writer may store, on purpose, an event of each shape given as
+    (kind, member, value): a control writes a row the export allowlist classifies no member of.
+    The suite's guard (scripts/tests/conftest.py) admits, inside the block alone, a row of that
+    kind which holds that member explicitly with exactly that value and whose other members the
+    allowlist classifies; every other row it refuses there as it refuses every row outside."""
+    token = _FED_EVENTS.set(_FED_EVENTS.get() + tuple(shapes))
+    try:
+        yield
+    finally:
+        _FED_EVENTS.reset(token)
+
+
+def fed_event_shapes() -> tuple:
+    """The shapes declared for the context the caller runs in; none outside any block."""
+    return _FED_EVENTS.get()
 
 
 def load_script(name: str):

@@ -68,7 +68,8 @@ _EXPORT_ALIASES = {"note": "cause_note", "salt": "note_binding_salt"}
 
 def _rewrite_export(path, drop: tuple = (), **columns) -> None:
     """Rewrite the causes row of an export in place: `columns` replaces a column (`note` and
-    `salt` stand for the note and its opening), `drop` removes columns. The export as a
+    `salt` stand for the note and its opening; `line_origin` the origin the line names, which
+    a causes line states beside its row), `drop` removes columns. The export as a
     faulted artifact (a leak or an alteration) is re-serialized byte-honestly as gzip jsonl."""
     with gzip.open(path, "rt") as handle:
         objects = [json.loads(line) for line in handle if line.strip()]
@@ -77,7 +78,10 @@ def _rewrite_export(path, drop: tuple = (), **columns) -> None:
             for column in drop:
                 obj["row"].pop(column, None)
             for name, value in columns.items():
-                obj["row"][_EXPORT_ALIASES.get(name, name)] = value
+                if name == "line_origin":
+                    obj["origin"] = value
+                else:
+                    obj["row"][_EXPORT_ALIASES.get(name, name)] = value
     with gzip.open(path, "wt") as handle:
         for obj in objects:
             handle.write(json.dumps(obj) + "\n")
@@ -113,20 +117,29 @@ def _merge_altered(source: Path, label: str, **change) -> dict:
 
 
 def _leaks(path) -> list:
-    """The causes rows of a default export that carry real prose or a binding opening."""
-    from lib.telemetry import portability
+    """What a default export carries though a transfer that did not opt in to text withholds
+    it: read again over every line, every column and the payload of an event, as the
+    transfer's reader sees them (lib/telemetry/portability.py, _note_leaked). A causes row
+    names the leak: real prose in the place of its note, or the opening of a binding."""
+    from lib.telemetry import cause, portability, tables
 
     leaks = []
     lines = portability.read_export(path)
     next(lines)
+    history = tables.snapshot()
     for line in lines:
-        if line["table"] != "causes":
+        table, row = line["table"], line["row"]
+        if not portability._note_leaked(table, row, history):
             continue
-        row = line["row"]
-        if row.get("cause_note") not in (None, portability.OMITTED_NOTE):
+        prose = (table == "causes" and isinstance(row.get("cause_note"), str)
+                 and not cause.is_omitted(row["cause_note"]))
+        opening = table == "causes" and row.get("note_binding_salt") is not None
+        if prose:
             leaks.append(f"real prose {row.get('cause_note')!r}")
-        if row.get("note_binding_salt") is not None:
+        if opening:
             leaks.append("a binding opening")
+        if not prose and not opening:
+            leaks.append(f"a {table} row carries what a default export withholds")
     return leaks
 
 
@@ -317,13 +330,22 @@ def note_binding_positive(spec) -> dict:
     record, bound = _bound_record(root, "capture")
     _, other = _bound_record(root, "capture-other")
     salt, binding = bound.get("note_binding_salt"), bound.get("note_binding")
-    proof = cause.verify_note_binding(bound.get("cause_note"), salt, binding)
-    modes["capture"] = {"bound": bool(binding), "proof": proof,
+    origin, cause_id = bound.get("origin"), "fixture:cause-1"
+    proof = cause.verify_note_binding(bound.get("cause_note"), salt, binding, origin, cause_id)
+    # The opening proves the note for one field of one row under one origin alone: offered as
+    # the note of another row, or under another origin, it proves nothing.
+    elsewhere = {
+        label: cause.verify_note_binding(bound.get("cause_note"), salt, binding, *domain) is None
+        for label, domain in (("another_row", (origin, "fixture:cause-2")),
+                              ("another_origin", ("fixture:another-origin", cause_id)))}
+    modes["capture"] = {"bound": bool(binding), "proof": proof, "proves_elsewhere": elsewhere,
                         "opening_random": salt != other.get("note_binding_salt")}
     if not binding or not salt:
         violations.append("the captured cause row is not bound")
     elif proof is not None:
         violations.append(f"the stored binding does not prove its own note: {proof}")
+    elif any(elsewhere.values()):
+        violations.append(f"the opening of the captured note proves it for another row or origin: {elsewhere}")
     elif salt == other.get("note_binding_salt"):
         violations.append("two captures of one note share a salt")
 
@@ -392,7 +414,8 @@ def note_binding_positive(spec) -> dict:
             violations.append(f"{label}: a valid opening no longer fills the withheld note afterwards")
 
     # A record that holds nothing yet (a first delivery): text is stored only with an
-    # opening that proves its own binding.
+    # opening that proves its own binding for the field of that row under the origin the
+    # line names.
     # Each refusal names its own reason: an opening that is absent proves nothing, and an
     # opening that proves another value proves nothing for this text.
     refusals = {}
@@ -402,6 +425,11 @@ def note_binding_positive(spec) -> dict:
         ("first_delivery_with_text_without_opening", {"drop": ("note_binding_salt",)},
          f"{unproven}: the binding proof is missing"),
         ("first_delivery_with_text_under_another_opening", {"salt": "00" * 32},
+         f"{unproven}: the bound value differs"),
+        ("first_delivery_with_text_of_another_row", {"cause_id": "fixture:cause-2"},
+         f"{unproven}: the bound value differs"),
+        ("first_delivery_with_text_under_another_origin",
+         {"origin": "fixture:another-origin", "line_origin": "fixture:another-origin"},
          f"{unproven}: the bound value differs"),
     )
     for label, change, refusal in first:
@@ -426,6 +454,12 @@ def note_binding_positive(spec) -> dict:
         ("altered_opening", (), altered, "does not prove the stored binding"),
         ("replaced_binding", ("UPDATE causes SET note_binding = ?", ("ee" * 32,)), text,
          "does not prove the stored binding"),
+        # A stored omission filed under another origin than the one that bound its note: the
+        # opening made for the original origin proves nothing there, though the line names the
+        # origin the row now stands under.
+        ("relocated_row", ("UPDATE causes SET origin = ?", ("fixture:elsewhere",)),
+         _faulted_copy(text, "text-relocated.jsonl.gz", origin="fixture:elsewhere",
+                       line_origin="fixture:elsewhere"), "does not prove the stored binding"),
         ("other_origin", None, text, "stored under origin"),
         ("absent_note", ("UPDATE causes SET cause_note = NULL", ()), text, "absent optional note"),
         ("replaced_note", ("UPDATE causes SET cause_note = ?", ("receiver prose",)), text, "never replaced"),
@@ -484,13 +518,19 @@ def note_binding_positive(spec) -> dict:
     modes["migration"] = {"bound": bound_count,
                           "proof": cause.verify_note_binding(migrated.get("cause_note"),
                                                               migrated.get("note_binding_salt"),
-                                                              migrated.get("note_binding"))}
+                                                              migrated.get("note_binding"),
+                                                              migrated.get("origin"), "fixture:legacy"),
+                          "proves_under_another_origin": cause.verify_note_binding(
+                              migrated.get("cause_note"), migrated.get("note_binding_salt"),
+                              migrated.get("note_binding"), "fixture:another-origin", "fixture:legacy") is None}
     modes["migration_interrupt"] = {"raised": interrupted is None,
                                      "rolled_back": not rolled_back.get("note_binding")}
     if exported_binding is not None:
         violations.append("the read-only export generated a binding")
-    if bound_count != 1 or not migrated.get("note_binding") or modes["migration"]["proof"] is not None:
-        violations.append(f"the migration did not bind the unbound row: {modes['migration']}")
+    if (bound_count != 1 or not migrated.get("note_binding") or modes["migration"]["proof"] is not None
+            or modes["migration"]["proves_under_another_origin"]):
+        violations.append(f"the migration did not bind the unbound row to its own row and origin: "
+                          f"{modes['migration']}")
     if interrupted is not None or rolled_back.get("note_binding"):
         violations.append("the interrupted binding migration left a written row")
     return {"ok": not violations, "diagnostic": violations[0] if violations else None, **modes}
@@ -691,6 +731,10 @@ def _merged_state(conn, origin: str) -> dict:
         "versions": rows("SELECT core_head FROM standing_surface"),
         "causes": rows("SELECT cause_id, cause_note FROM causes"),
         "watermark": rows("SELECT origin, taken_at FROM merge_state"),
+        # A merge that ended holds nothing for undo and leaves no end mark.
+        "held_for_undo": rows("SELECT step, table_name, key, old_row FROM merge_undo "
+                              "ORDER BY step, table_name, key"),
+        "merge_mark": rows("SELECT id FROM merge_done"),
         "rows": store.table_counts(conn, [t for t in portability.MERGE_KEYS if t in store.table_names(conn)]),
     }
 

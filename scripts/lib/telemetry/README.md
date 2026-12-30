@@ -49,7 +49,7 @@ in parallel. The gate's measured queue wait stays separate from execution time.
 
 **Mechanism registry** (`tables/registry.toml`). One entry per mechanism that emits an event: every hook of
 `install-reminder-hooks.sh`, every engine gate, one `judge:<name>` per `judge_ledger.JUDGE_NAMES` (with
-`calling_modules`), every `agentctl` command, the spawner, the landing events, the pre-commit hook and the four
+`calling_modules`), every `agentctl` command, the spawner, the landing events, the pre-commit hook and the five
 telemetry parts. An entry has an `id` (the member name), a `kind` (`elementary` or `composite`), `part_of` (a list of
 composite ids, acyclic), a `place` from `places.toml` (the functional place the mechanism serves) and `since`; an
 elementary entry also lists its `source_keys` (the keys its events carry), so every emitted source key resolves to
@@ -170,20 +170,51 @@ hold; a long hold is the sync's own work and is a defect to bound.
 writes a gzip JSON-lines file, created 0600, from the record opened read-only: a header (origin,
 `taken_at`, every enumeration table's version, the fixture revision, per-table counts), then one
 line per row with the origin of the machine that recorded it (null when the record cannot resolve
-it). Text artifacts go out only with `--with-text`; a failed export leaves no file. `telemetry.py
+it). Text artifacts go out only with `--with-text`; so does the note of a cause: a default
+export carries in its place an omission marker and a binding of the withheld note, never the note
+nor the salt that opens the binding. The binding is an HMAC under a per-row random salt over the
+note, the field, the row and the origin (`cause.py`), made once at capture or by the controlled
+migration `store.migrate_note_bindings`; a merge fills a stored omission only where the offered
+salt proves the stored binding for that row and origin. Every other value a transfer carries is
+classified by name in the versioned allowlist (`allowlist.py`): the columns of the merged tables and
+the members of an event's payload. An identifier, a measure, a category or a link leaves the record;
+free prose does not, and an event field the allowlist classifies as text leaves it only by the
+opt-in, a default transfer carrying the omission marker in its place. An export checks each stored
+row against the allowlist before it projects anything and a merge checks each line; either refuses
+(exit 2, nothing written) a column, a kind of event or a member the allowlist does not name, a value
+its class does not admit and a payload version this Core does not hold. Nothing is dropped quietly:
+a transfer carries every member a kind classifies, or it is refused. A failed export leaves no file.
+`telemetry.py
 merge F` reads the export twice, one line at a time, so memory does not grow with its size: the
 first pass refuses (exit 2, nothing written) an unknown table, column or table version, a line
 without an origin or without its table's merge-key columns, another fixture revision, a malformed
 header, or line counts that differ from the header's (a truncated file); the second applies rows
 by each table's merge key (`MERGE_KEYS`), 50 000 rows per transaction so hook writers get the lock
-between chunks. A merge interrupted after validation leaves its earlier chunks committed; running
-it again completes it. An upsert-mode row replaces a stored row
+between chunks. Every write of a merge also stores in the record's `merge_undo` table what it
+changes (the row that was stored before it, or the key alone where none was). The boundary of a
+merge is one transaction, after its last row, that stores the watermark and marks its writes
+kept. A merge that fails before that boundary, an interrupt included, takes its writes back
+before the error is raised and stores nothing of the export; from that transaction on its rows
+stay whole, and a later failure only leaves rows for the next merge to drop, the error being
+raised all the same. A merge whose process died before the boundary cannot take its writes back
+itself: the next merge of the same record takes them back before it stores anything, and its
+output counts those rows as `undone`; one that died after the boundary keeps its rows, and the
+next merge only drops what it left. Until that next merge, a record whose merge died before the
+boundary holds part of an export among its rows: `telemetry.py export` of it is refused (exit 2,
+no file written), and the export only reads the record, so it does not take those rows back
+itself. A merge that died after the boundary left a whole delivery, which is exported as any
+other. One merge holds a record at a time (the lock file
+`RECORD.merge.lock` beside it, which stays there after the merge and the export that made it): a
+second merge of the same record while one runs is refused, exit 2. A live row that lands on a row of a failed or dead merge between its write and its
+taking back goes with it; the writer sends the row again at its next run. An upsert-mode row replaces a stored row
 only when both belong to the export's origin, that origin is not the receiver's, and the export is
 newer than that origin's last merged one; a row of unresolved origin is only inserted when absent.
 `telemetry.py check-roundtrip --workdir D` copies the record into D, exports the copy, merges it
-twice into a new record under D and exits 1 on a count mismatch, a row added by the second merge
-or a text row; it refuses when D's disk has less than three times the record's size free, and
-writes nothing outside D. On a multi-GB record it takes about as much disk and time as two merges.
+twice into a new record under D and exits 1 on a count mismatch, a row added by the second merge,
+a text row, a line of the export that carries text a default export withholds or a value the
+allowlist does not admit, or a line of another shape than the format declares; it refuses when D's
+disk has less than three times the record's size free, and writes nothing outside D. On a multi-GB
+record it takes about as much disk and time as two merges.
 
 **Explicit archive import.** When archive recording is enabled, commands append to their
 own spool and `SessionEnd` writes its marker. Run `python3 scripts/telemetry.py sync` to
@@ -220,10 +251,11 @@ in this order:
   count;
 - every other key fails.
 
-**Tests.** `scripts/tests/test_telemetry_{tables,store,hook_isolation,mutation_catalogue,importer,transition,registry,cause,tokens,portability}.py`
+**Tests.** `scripts/tests/test_telemetry_{tables,store,hook_isolation,mutation_catalogue,importer,transition,registry,cause,tokens,portability,allowlist}.py`
 (run with `--telemetry-no-skip` to fail on any skip) and the mutation control
 `scripts/tests/telemetry_mutation_control.py` (`--control`, `--mutant NAME`; mutants live in
-`scripts/tests/telemetry_mutants/`).
+`scripts/tests/telemetry_mutants/`). The acceptance adapter of the export line
+(`acceptance_portability.py`) has its tests in `scripts/tests/test_telemetry_acceptance_portability.py`.
 
 **Fault injection (tests only).** `AGENTCTL_TELEMETRY_FAULT` takes comma-separated tokens
 `emit_fail`, `enospc_spool`, `enospc_record`, `enospc_marker`, `enospc`.

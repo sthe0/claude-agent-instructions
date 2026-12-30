@@ -51,6 +51,13 @@ def _link_child(root, child: str, parent: str) -> None:
     FileStateStore(root).save(state)
 
 
+def _judge_event(session: str) -> "str | None":
+    """A judge event carrying the payload the judge ledger's writer gives it (lib/judge_ledger.py:
+    the judge's name and its measures). The export allowlist classifies that payload and no
+    other member of the kind, so a test's judge event is written as the product writes it."""
+    return live.emit_event(session, "judge", "judge:advisor", {"judge": "advisor"})
+
+
 def test_reset_under_synthetic_env_opens_synthetic_row(root, monkeypatch):
     start(root, "plain", "task-a")
     monkeypatch.setenv(live.SYNTHETIC_ENV, "1")
@@ -233,7 +240,7 @@ def test_root_and_every_contour_kind_attach_to_one_task_row(root, tmp_path, monk
     agentctl(root, "classify", "--session", "root-1", "--architectural", "--changed-lines", "900",
              "--wall-clock-min", "90")
     live.emit_event("root-1", "spawn", "spawn", {"role": "spawned-child", "child_session_id": "spawned-9"})
-    judge_id = live.emit_event("root-1", "judge", "judge:advisor", {"verdict": "pass"})
+    judge_id = _judge_event("root-1")
     _link_child(root, "linked-1", "root-1")
     reset(root, "linked-1", "child-slug", "--force")
     sync.run()
@@ -256,7 +263,7 @@ def test_root_and_every_contour_kind_attach_to_one_task_row(root, tmp_path, monk
 
 
 def test_unattachable_contour_is_stored_with_null_task_and_counted(root):
-    live.emit_event("orphan", "judge", "judge:advisor", {"verdict": "pass"})
+    _judge_event("orphan")
     live.emit_event("orphan", "spawn", "spawn", {"role": "spawned-child", "child_session_id": "kid"})
 
     outcome = sync.run()
@@ -273,7 +280,7 @@ def test_unattachable_contour_is_stored_with_null_task_and_counted(root):
 
 
 def test_sync_attaches_live_events_of_session_running_before_pr1_to_its_imported_task_row(root):
-    live.emit_event("old", "judge", "judge:advisor", {"verdict": "pass"})
+    _judge_event("old")
     live.emit_event("old", "spawn", "spawn", {"role": "spawned-child", "child_session_id": "kid"})
     first = sync.run()
     assert first["unattached"] == 3
@@ -284,7 +291,7 @@ def test_sync_attaches_live_events_of_session_running_before_pr1_to_its_imported
         "origin": origin, "task_id": "task-old", "epoch": epoch, "status": "open", "synthetic": 0,
         "opened_at": "2026-11-01T00:00:00+00:00"}])["inserted"] == 1
     assert store.transact(lambda conn: store.attach_session_task(conn, "old", (origin, "task-old", epoch)))["committed"] is True
-    live.emit_event("old", "judge", "judge:advisor", {"verdict": "pass", "again": True})
+    _judge_event("old")                        # a judge called again after the session was attached
     live.emit_event("kid", "note", "telemetry:test", {})
     second = sync.run()
 

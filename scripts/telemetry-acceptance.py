@@ -52,6 +52,7 @@ from lib.telemetry import acceptance  # noqa: E402
 from lib.telemetry import acceptance_automatic  # noqa: E402
 from lib.telemetry import acceptance_events  # noqa: E402
 from lib.telemetry import acceptance_modes  # noqa: E402
+from lib.telemetry import acceptance_portability  # noqa: E402
 from lib.telemetry import acceptance_report  # noqa: E402
 from lib.telemetry.acceptance_coverage import FAMILIES as COVERAGE_FAMILIES  # noqa: E402
 from lib.telemetry.acceptance_history import FAMILIES as HISTORY_FAMILIES  # noqa: E402
@@ -128,6 +129,7 @@ MODES = {
 ADAPTERS: dict = {"automatic": partial(acceptance_automatic.automatic, families=FAMILIES),
                   "budget": acceptance_modes.budget, "events": acceptance_events.events,
                   "history": acceptance_sources.history, "privacy": acceptance_modes.privacy,
+                  "portability": acceptance_portability.portability,
                   "report": partial(acceptance_report.report, families=FAMILIES),
                   "substrate": partial(acceptance_substrate.substrate, families=FAMILIES),
                   "tokens": acceptance_tokens.tokens}

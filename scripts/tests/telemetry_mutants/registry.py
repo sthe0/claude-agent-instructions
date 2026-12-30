@@ -49,7 +49,7 @@ MUTANTS = [
      "replacement": "    if False:",
      "tests": [_OTHER_NOTE]},
     {"name": "marker_accepted_as_a_note", "file": _CAUSE,
-     "anchor": "    if note == OMITTED_NOTE:",
+     "anchor": "    if note == OMITTED_NOTE or note.startswith(OMITTED_MARKER_PREFIX):",
      "replacement": "    if False:",
      "tests": [_MARKER_NOTE]},
     {"name": "unknown_on_live_critique", "file": _CAUSE,

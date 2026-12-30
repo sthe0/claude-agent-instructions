@@ -20,7 +20,9 @@ CATEGORIES_AT_R3 = {
     "parent_norm_defect", "dispatch_or_procedure_precondition", "other",
 }
 R5_COMPOSITES = {"order_phase", "plan_review_cycle", "effort_trigger", "landing_path", "telemetry"}
-TELEMETRY_PARTS = {"recorder", "importer", "sync", "report"}
+# The acceptance command is a telemetry part since registry version 10: it is one more reader
+# of the record that reports in its own name (scripts/lib/telemetry/acceptance_modes.py).
+TELEMETRY_PARTS = {"recorder", "importer", "sync", "report", "acceptance"}
 
 
 def _python_sources():

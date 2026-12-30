@@ -116,9 +116,12 @@ def test_truncate_wal_bounds_the_record_despite_an_open_reader(world, monkeypatc
     try:
         reader.execute("BEGIN")
         reader.execute("SELECT COUNT(*) FROM events").fetchone()
-        event = {"event_id": str(uuid.uuid4()), "session_id": "s-reader", "kind": "gate",
+        # A check event whose reason holds the same 4096 bytes: the text member is one the
+        # allowlist classifies, so the frame written to the WAL comes from an event a transfer
+        # may carry.
+        event = {"event_id": str(uuid.uuid4()), "session_id": "s-reader", "kind": "check",
                  "source_key": "diag", "provenance": "live",
-                 "time": "2026-12-19T00:00:00.000000+00:00", "fields": {"pad": "x" * 4096}}
+                 "time": "2026-12-19T00:00:00.000000+00:00", "fields": {"reason": "x" * 4096}}
         assert store.insert_rows("events", [event])["inserted"] == 1
         wal = Path(str(store.record_path()) + "-wal")
         assert os.path.getsize(wal) > 0
@@ -244,7 +247,7 @@ def test_transcript_with_oversized_first_line_gets_transcript_events(world):
 # --- identity of partially recorded and child sessions ------------------------------------------------
 
 def _root_with_live_event(world, session="S", opening=None) -> None:
-    world.state(session, [{"ts": at(0), "event": "start"}, {"ts": at(10), "event": "classify", "weight_class": "small"},
+    world.state(session, [{"ts": at(0), "event": "start"}, {"ts": at(10), "event": "classify", "weight_class": "small_change"},
                           {"ts": at(20), "event": "plan"}, {"ts": at(30), "event": "submit-plan"}], task="T")
     world.live_event(session, "command", opening or "cli:status", STATUS)
     world.replay(session)
@@ -264,7 +267,7 @@ def test_partially_recorded_session_whose_first_live_event_follows_its_opening_a
     world.run()
     row = query("SELECT task_id, task_epoch, role FROM sessions WHERE session_id = 'S'")[0]
     assert row["task_id"] == "T" and row["role"] == "root" and row["task_epoch"] == world.one("SELECT epoch FROM tasks")
-    assert world.one("SELECT weight_class FROM tasks") == "small"
+    assert world.one("SELECT weight_class FROM tasks") == "small_change"
     assert world.one("SELECT task_id FROM contours WHERE contour_id = 'S'") == "T"
 
 

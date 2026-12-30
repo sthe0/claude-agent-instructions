@@ -27,7 +27,7 @@ def _row(kind: str, session_id: str, when, fields: "dict | None" = None) -> dict
     stamp = when.isoformat(timespec="microseconds")
     return {"event_id": emit.uuid7(), "session_id": session_id, "kind": kind, "source_key": "test:prune-map",
             "provenance": "live", "time": stamp,
-            "fields": {"source_key": "test:prune-map", "time": stamp, **(fields or {})}}
+            "fields": {"source_key": "test:prune-map", **(fields or {})}}
 
 
 def _event(kind: str, days_old: float, session: str = "s", fields: "dict | None" = None) -> dict:
@@ -80,16 +80,17 @@ def test_second_prune_run_on_the_same_store_removes_nothing(world, monkeypatch, 
 
 def test_unmapped_kind_gets_the_default_and_is_surfaced_in_the_result(world, monkeypatch, tmp_path):
     set_config(monkeypatch, tmp_path, "gate=14, decision=14")
-    store.insert_rows("events", [_event("recorder", 80), _event("recorder", 50), _event("gate", 20)])
+    # `check` is a kind the product writes and the map above does not name.
+    store.insert_rows("events", [_event("check", 80), _event("check", 50), _event("gate", 20)])
     result = importer.prune(70, NOW)
-    assert "recorder" in result["unmapped_kinds"] and "gate" not in result["unmapped_kinds"]
-    assert result["removed_by_kind"]["recorder"] == 1
+    assert "check" in result["unmapped_kinds"] and "gate" not in result["unmapped_kinds"]
+    assert result["removed_by_kind"]["check"] == 1
     assert result["events_removed"] == 2
 
 
 def test_per_task_aggregate_tables_are_untouched(world, monkeypatch, tmp_path):
     set_config(monkeypatch, tmp_path, "gate=14")
-    world.state("R", [{"ts": at(0), "event": "start"}, {"ts": at(10), "event": "classify", "weight_class": "small"}],
+    world.state("R", [{"ts": at(0), "event": "start"}, {"ts": at(10), "event": "classify", "weight_class": "small_change"}],
                task="T")
     world.add(world.gate, world.gate_line("R"))
     world.run()

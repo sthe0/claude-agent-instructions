@@ -173,20 +173,20 @@ def test_act_key_normalization_is_one_function_used_by_recorder_importer_report(
     assert live.normalized_source_key("cli:record_result") == "cli:record-result"
     assert live.normalized_source_key("gate:effort_fire") == "gate:effort_fire"
     real = live.act_key
-    monkeypatch.setattr(live, "act_key", lambda verb: real(verb) + "#one-function")
+    monkeypatch.setattr(live, "act_key", lambda verb: real(verb) + ".one-function")
 
     start(world.tmp / "engine-root", "S1", "task-a")
     assert store.replay("S1")["drained"]
-    assert "cli:start#one-function" in {e["source_key"] for e in events("S1", "command")}, "recorder"
+    assert "cli:start.one-function" in {e["source_key"] for e in events("S1", "command")}, "recorder"
 
     world.state("H", [{"ts": at(1), "event": "start"}, {"ts": at(2), "event": "record_result"}])
     world.run()
-    assert {e["source_key"] for e in events("H", "command")} == {"cli:start#one-function",
-                                                                 "cli:record-result#one-function"}, "importer"
+    assert {e["source_key"] for e in events("H", "command")} == {"cli:start.one-function",
+                                                                 "cli:record-result.one-function"}, "importer"
 
-    assert "cli:record-result#one-function" in report.agentctl_command_keys(), "report"
-    acts = report._engine_acts(["H"], frozenset({"cli:record-result#one-function"}))
-    assert [a[1] for a in acts] == ["cli:record-result#one-function"], "report history"
+    assert "cli:record-result.one-function" in report.agentctl_command_keys(), "report"
+    acts = report._engine_acts(["H"], frozenset({"cli:record-result.one-function"}))
+    assert [a[1] for a in acts] == ["cli:record-result.one-function"], "report history"
 
 
 def acts_task(world, history, live_keys) -> None:

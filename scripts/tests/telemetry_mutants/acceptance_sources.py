@@ -25,7 +25,7 @@ _RAISED = _T + "test_history_names_whose_error_left_a_reading_unread["
 MUTANTS = [
     # What a reading found reaches the exit code.
     {"name": "history_findings_dropped", "file": _PATH,
-     "anchor": "        self.found += found\n", "replacement": "        pass\n",
+     "anchor": "    stand.found += found\n", "replacement": "    pass\n",
      "tests": [_T + "test_history_refuses_a_count_the_record_does_not_hold"]},
     # The landing record of the delivery the slice is counted since.
     {"name": "history_landing_record_not_read", "file": _PATH,
@@ -34,7 +34,7 @@ MUTANTS = [
      "tests": [_LANDING + "absent]", _LANDING + "not-an-object]"]},
     {"name": "history_landing_time_unread", "file": _PATH,
      "anchor": "    if landed is None:\n"
-               "        raise _Unreadable(f\"{record.name} names no time of landing the product reads\")\n",
+               "        raise Unreadable(f\"{record.name} names no time of landing the product reads\")\n",
      "replacement": "    pass\n",
      "tests": [_LANDING + "unreadable-time]"]},
     {"name": "history_slice_imported_without_a_proven_landing", "file": _PATH,
@@ -159,9 +159,9 @@ MUTANTS = [
      "replacement": "    return f\"the product raised {type(error).__name__}: {error}\"\n",
      "tests": [_RAISED + "stand]"]},
     {"name": "history_raised_reading_crashes", "file": _PATH,
-     "anchor": "            self.unreadable.append(f\"{name}: {_raised(error)}\")\n"
-               "            entry.update(status=\"unreadable\", why=_raised(error))\n"
-               "            return\n",
+     "anchor": "        stand.unreadable.append(f\"{name}: {_raised(error)}\")\n"
+               "        entry.update(status=\"unreadable\", why=_raised(error))\n"
+               "        return\n",
      "replacement": "            raise\n",
      "tests": [_RAISED + "stand]", _RAISED + "product]"]},
 ]

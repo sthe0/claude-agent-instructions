@@ -37,30 +37,54 @@ def at(seconds: float) -> str:
     return (BASE + timedelta(seconds=seconds)).isoformat(timespec="milliseconds").replace("+00:00", "Z")
 
 
+def _strict(run, on_deferred, on_failed):
+    try:
+        return run()
+    except store._Deferred:
+        return on_deferred()
+    except sqlite3.OperationalError as exc:
+        if store._is_busy(exc):
+            return on_deferred()
+        raise
+
+
+def _guarded_strictly(call, *args) -> dict:
+    """Call one fail-open store writer with the busy case kept fail-open (reported as deferred)
+    and every other error raised as itself. The swap of `store._guarded` is process-global, so
+    call this only from the test's own thread."""
+    real = store._guarded
+    store._guarded = _strict
+    try:
+        return call(*args)
+    finally:
+        store._guarded = real
+
+
 def put(table: str, *rows) -> None:
     """Insert fixture rows into the test's record, failing the test with the store's own error.
 
     `store.insert_rows` is fail-open: an error becomes a bare `failed` count with its cause lost,
-    so a fixture that could not be written fails far from the reason. Here only the busy case
-    keeps its fail-open meaning (reported as deferred); every other error raises as itself.
-    The swap of `store._guarded` is process-global, so call this only from the test's own thread."""
-    def strict(run, on_deferred, on_failed):
-        try:
-            return run()
-        except store._Deferred:
-            return on_deferred()
-        except sqlite3.OperationalError as exc:
-            if store._is_busy(exc):
-                return on_deferred()
-            raise
-
-    real = store._guarded
-    store._guarded = strict
-    try:
-        outcome = store.insert_rows(table, rows, deadline_s=60)
-    finally:
-        store._guarded = real
+    so a fixture that could not be written fails far from the reason."""
+    outcome = _guarded_strictly(store.insert_rows, table, rows, 60)
     assert outcome["failed"] == 0 and outcome["deferred"] == 0, outcome
+
+
+def put_as_recorded(*rows) -> None:
+    """Insert event rows the live record holds from a writer of an earlier Core version, as that
+    writer left them, with the test's own SQL.
+
+    The guard of scripts/tests/conftest.py refuses an event row whose payload the export
+    allowlist does not classify, whichever in-process writer carries it. A loss the report
+    pins to rows it reads from the record (lib/telemetry/report.py, `SCALE_MEASUREMENT_KEY`)
+    is such a row. This writes it in one transaction through the store's own row
+    preparation, so the fixture keeps its stored form and the guard keeps its reach."""
+    def write(conn):
+        columns = store._table_columns(conn, "events")
+        for row in rows:
+            store._insert_prepared(conn, "events", store._prepare_row("events", row, columns))
+
+    outcome = _guarded_strictly(store.transact, write)
+    assert outcome["committed"] is True, outcome
 
 
 def line(obj) -> bytes:

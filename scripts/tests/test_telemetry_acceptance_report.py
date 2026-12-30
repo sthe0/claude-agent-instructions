@@ -1025,10 +1025,11 @@ def test_report_refuses_each_way_the_pinned_rows_differ_from_what_the_runner_wro
     classifier then answered. Both edges of the window stay where they were. The classifier of the
     product, which excuses any rows of the key inside the window up to 333, still excuses the rows
     where one was lost, where one was replaced by another at the same count, where one carries a
-    layer or a writer marker, where one lies under another session or provenance or names no
-    ledger line, where the ledger holds another line where the row's lies, where the ledger ends
-    before a row's call lies in it and where the record moved one off its line; by itself it
-    refuses only the others."""
+    writer marker, where one is written a second time with a layer, where one lies under another
+    session or provenance or names no ledger line, where the ledger holds another line where the
+    row's lies, where the ledger ends before a row's call lies in it and where the record moved
+    one off its line; where one row carries a layer the classifier refuses the key as unresolved
+    rows, and by itself it refuses only the others."""
     _, (source, record, excused, ledger, refused, repeated), _ = REFUSED_ROWS[fault]
     with acceptance.OfflineGuard():
         verdict = pinned.negative(acceptance.Spec(report=True, root=tmp_path), fault)

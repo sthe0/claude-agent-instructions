@@ -17,7 +17,7 @@ import pytest
 from agentctl import cli, mandate, runtime_host
 from agentctl.state import Critique, Declaration, Difficulty, Investigation, Node, SessionState
 from lib import config_root
-from lib.telemetry import cause, live, portability, store, sync, tables
+from lib.telemetry import allowlist, cause, live, store, sync, tables
 from telemetry_live_support import query, spool_events
 from test_difficulty import _declare, _investigate, _to_failed_stage1
 from test_telemetry_tables import tables_root  # noqa: F401  (fixture)
@@ -308,7 +308,8 @@ def test_cause_note_of_a_live_critique_is_bound_at_capture(store, venued_fixture
     _noted_critique(store)
     sync.run(session="c1")
     (row,) = _causes()
-    assert cause.verify_note_binding(row["cause_note"], row["note_binding_salt"], row["note_binding"]) is None
+    assert cause.verify_note_binding(row["cause_note"], row["note_binding_salt"], row["note_binding"],
+                                     row["origin"], row["cause_id"]) is None
 
 
 def test_every_member_of_a_live_critique_event_is_one_a_transfer_classifies(store, venued_fixtures_dir):
@@ -317,7 +318,10 @@ def test_every_member_of_a_live_critique_event_is_one_a_transfer_classifies(stor
     _diagnosing(store, venued_fixtures_dir)
     _noted_critique(store)
     (event,) = _critique_events("c1")
-    assert sorted(set(event["fields"]) - portability.CRITIQUE_EVENT_MEMBERS) == []
+    # Every member of one allowlist (lib/telemetry/allowlist.py): a transfer reads a payload by
+    # kind and member, and refuses one nobody classified.
+    classified = allowlist.EVENT_MEMBERS["critique"].keys() | allowlist.ANY_MEMBERS.keys()
+    assert set(event["fields"]) <= classified
 
 
 def test_migration_004_creates_the_causes_table_keyed_by_cause_id():

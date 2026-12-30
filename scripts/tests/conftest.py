@@ -327,6 +327,111 @@ def _isolate_telemetry(_service_dir, monkeypatch):
     monkeypatch.delenv("AGENTCTL_TELEMETRY_FAULT", raising=False)
 
 
+def _declared(row: dict) -> bool:
+    """Whether a contract family declared this refused row for the block it runs in
+    (lib/telemetry/acceptance.py, `fed_events`): one of the declared kind which holds the
+    declared member explicitly, with exactly the declared value and of the same type, and
+    whose other members, once that member is taken out, the export allowlist classifies. The
+    payload is read whole, so a member the text names twice is no declaration. A second
+    member the allowlist does not classify in the same row is no part of the declaration."""
+    import json
+
+    from lib.telemetry import acceptance, allowlist, portability
+
+    shapes = acceptance.fed_event_shapes()
+    if not shapes:
+        return False
+    try:
+        fields = allowlist.json_value(row["fields"]) if isinstance(row.get("fields"), str) else row.get("fields")
+    except (ValueError, RecursionError):
+        return False
+    kind = row.get("kind")
+    for held, member, value in shapes:
+        if (kind != held or not isinstance(fields, dict) or member not in fields
+                or type(fields[member]) is not type(value) or fields[member] != value):
+            continue
+        rest = {name: kept for name, kept in fields.items() if name != member}
+        if portability._payload_reason({**row, "fields": json.dumps(rest)}, True) is None:
+            return True
+    return False
+
+
+@pytest.fixture(autouse=True)
+def _hold_event_writers_to_the_allowlist(request, monkeypatch):
+    """Every event a product writer stores in a test is one an export may carry (R9, R11): its
+    kind and every member of its payload are classified in lib/telemetry/allowlist.py. The five
+    in-process write paths of the `events` table are wrapped, so a writer that stores a kind or
+    a member nobody classified fails the test that exercised it, by name. A row is checked as
+    its writer comes to it, so a stream of rows stays a stream and the writer still reads it
+    in its own order within its own memory; a merge refused in a later chunk keeps the chunks
+    it committed before, in the test's own private record. A refusal inside the product's
+    replay is swallowed there as a failed write that names nothing, so the guard also fails
+    the test at its end with every event it refused. A subprocess a test spawns keeps the plain
+    writer. The one rows admitted are those a contract family of the product declares for the
+    block in which its own writer stores them (`acceptance.fed_events`, `_declared`); a test
+    that needs a deliberately unclassified row writes it with its own SQL."""
+    import json
+
+    from lib.telemetry import importer, portability, store
+
+    refused = []
+
+    def checked(row) -> None:
+        if not isinstance(row, dict):
+            return
+        if isinstance(row.get("fields"), dict):
+            row = {**row, "fields": json.dumps(row["fields"])}
+        reason = portability._payload_reason(row, True)
+        if reason is not None and not _declared(row):
+            named = f"event {row.get('event_id')!r} of kind {row.get('kind')!r} {reason}"
+            refused.append(named)
+            raise AssertionError(f"an event the export allowlist does not classify was stored: {named}")
+
+    def held(rows):
+        for row in rows:
+            checked(row)
+            yield row
+
+    def held_pairs(pairs):
+        for table, row in pairs:
+            if table == "events":
+                checked(row)
+            yield table, row
+
+    def insert_live(conn, event, spool_session, origin):
+        checked(event)
+        return write_live(conn, event, spool_session, origin)
+
+    def put_event(conn, event_id, session, kind, source_key, moment, fields, child=None):
+        checked({"event_id": event_id, "kind": kind, "fields": fields})
+        return write_put(conn, event_id, session, kind, source_key, moment, fields, child)
+
+    def merge_rows(conn, table, rows, key_columns, mode, owner=None, undo=None):
+        if table == "events":
+            rows = held(rows)
+        return write_rows(conn, table, rows, key_columns, mode, owner=owner, undo=undo)
+
+    def insert_rows(table, rows, deadline_s=None):
+        if table == "events":
+            rows = held(rows)
+        return write_direct(table, rows, deadline_s)
+
+    def insert_rows_with_offset(rows, offset, deadline_s=None, updates=()):
+        return write_offset(held_pairs(rows), offset, deadline_s, updates)
+
+    write_live, write_put = store._insert_live_event, importer._put_event
+    write_rows, write_direct, write_offset = store.merge_rows, store.insert_rows, store.insert_rows_with_offset
+    monkeypatch.setattr(store, "_insert_live_event", insert_live)
+    monkeypatch.setattr(importer, "_put_event", put_event)
+    monkeypatch.setattr(store, "merge_rows", merge_rows)
+    monkeypatch.setattr(store, "insert_rows", insert_rows)
+    monkeypatch.setattr(store, "insert_rows_with_offset", insert_rows_with_offset)
+    yield refused
+    if refused:
+        raise AssertionError(f"{len(refused)} event(s) the export allowlist does not classify were "
+                             f"written in this test: " + "; ".join(dict.fromkeys(refused)))
+
+
 @pytest.fixture(autouse=True)
 def _isolate_flaky_journal(_service_dir, monkeypatch):
     """A suite-gate run that sees an unconfirmed failure appends to the flaky journal; no test may

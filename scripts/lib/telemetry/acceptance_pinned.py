@@ -53,7 +53,6 @@ import contextlib
 import hashlib
 import json
 import os
-import sqlite3
 from datetime import datetime, timedelta
 from pathlib import Path
 from unittest import mock
@@ -74,6 +73,10 @@ SUBSTITUTED, ADDED, DOUBLED = "pinned-judge-substituted", "pinned-judge-added", 
 OTHER_JUDGE, OTHER_TOOL = "another-judge", "another-tool"
 REPEATED, OTHERWISE = "judge-row-written-twice", "judge-row-written-otherwise"
 ANOTHER_SESSION, ANOTHER_KEY = "another-session", "judge:another"
+# The row two controls lay on a judge row: the layer the product's judge rows never carry. It is
+# the one event of these worlds the export allowlist does not classify (a member no judge row
+# holds), and the family declares it to the suite's guard where its replay writes it.
+LAYERED_ROW = ("judge", "layer", "arc")
 # What the ledger's call line and the event's fields both hold of one call.
 CALLED = ("judge", "timed_out", "duration", "returncode", "prompt_chars")
 # What each control is refused for: every class of finding its one change can raise, the classes
@@ -537,7 +540,7 @@ class _World:
         from lib.telemetry import emit
 
         alter, fields = self.alter, row["fields"]
-        layered = {**row, "fields": {**fields, "layer": "arc"}}
+        layered = {**row, "fields": {**fields, LAYERED_ROW[1]: LAYERED_ROW[2]}}
         other_key = {**row, "fields": {**fields, "source_key": ANOTHER_KEY}}
         if alter == "judge-row-unlinked":
             return [_event(event_id, {**row, "backref": None})]
@@ -573,7 +576,8 @@ class _World:
             events.insert(1, _event(ADDED, {**row, "time": _after(row["time"], 0.5),
                                             "fields": {**row["fields"], "invocation_id": "invocation-added"}}))
         # Rows of other keys lie among the pinned rows, as they lie in the spool: another judge's
-        # row, of the same shape, and a tool's.
+        # row, of the same shape, and a shell command read from a transcript, in the shape the
+        # importer writes it.
         events[1:1] = [_event(OTHER_JUDGE, {"time": _after(self.pinned["pinned-judge-0"]["time"], 1.0),
                                            "kind": "judge", "session_id": SESSION, "provenance": "live",
                                            "backref": None,
@@ -581,9 +585,10 @@ class _World:
                                                       "timed_out": False, "duration": 1.5, "returncode": 0,
                                                       "prompt_chars": 120, "invocation_id": "invocation-another"}})]
         events.insert(102, _event(OTHER_TOOL, {"time": _after(self.pinned["pinned-judge-100"]["time"], 1.0),
-                                              "kind": "tool", "session_id": SESSION, "provenance": "live",
+                                              "kind": "bash", "session_id": SESSION, "provenance": "live",
                                               "backref": None,
-                                              "fields": {"source_key": "tool:other", "duration_s": 3.0}}))
+                                              "fields": {"source_key": "transcript:Bash", "program": "git",
+                                                         "verb": "status", "exit": 0}}))
         return events
 
     def write(self) -> None:
@@ -598,7 +603,12 @@ class _World:
             store.open_scratch(self.record).close()
             with open(emit.spool_path(SESSION), "wb") as handle:
                 handle.write(b"".join(_line(event) for event in events))
-            taken = store.replay(SESSION)
+            # Two controls lay a layer on a judge row, which a judge row of the product never
+            # carries: the export allowlist classifies no layer on a row of that kind, so the
+            # suite's guard is told of that one row here, for this replay alone.
+            layered = self.alter in ("judge-row-wrong-layer", OTHERWISE)
+            with acceptance.fed_events(LAYERED_ROW) if layered else contextlib.nullcontext():
+                taken = store.replay(SESSION)
             # A line written a second time is ignored by the replay and is no row of its own.
             rows = len({event["event_id"] for event in events})
             if taken["failed"] or taken["deferred"] or taken["torn"] or taken["inserted"] != rows:
@@ -609,8 +619,10 @@ class _World:
         """What a control changes in the record after the replay wrote it, as a record written by
         another path could hold it: a pinned row gone, its time moved off its line, its
         provenance turned to imported, or a second copy of it under another event id."""
+        from lib.telemetry import store
+
         changed = f"pinned-judge-{CHANGED}"
-        conn = sqlite3.connect(self.record)
+        conn = store.open_writable(self.record)
         try:
             with conn:
                 if self.alter == "judge-row-missing":

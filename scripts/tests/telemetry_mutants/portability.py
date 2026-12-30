@@ -12,20 +12,22 @@ _SYNC = "scripts/lib/telemetry/sync.py"
 _IMPORTER = "scripts/lib/telemetry/importer.py"
 _T = "scripts/tests/test_telemetry_portability.py::"
 
-_APPEND = '        batch.append(line["row"])\n'
+# The one line of the second pass at which a row is rewritten before it is stored.
+_APPLY_TASK = ('            if table == "tasks":\n'
+                '                line["row"], replace = _apply_task_row(conn, line["row"], replace, source, undo)\n')
 
 
 def _attach_by_rowid(table: str) -> str:
     """Code re-pointing `table`'s task key at the receiver's task in the exported task's position."""
     return (
-        f'        if table == "{table}":\n'
-        '            exported = [(l["row"]["origin"], l["row"]["task_id"], l["row"]["epoch"])\n'
-        '                        for l in read_export(path) if l.get("table") == "tasks"]\n'
-        '            local = conn.execute("SELECT origin, task_id, epoch FROM tasks ORDER BY rowid").fetchall()\n'
-        '            r = line["row"]\n'
-        '            k = (r.get("task_origin"), r.get("task_id"), r.get("task_epoch"))\n'
-        '            if k in exported:\n'
-        '                r["task_origin"], r["task_id"], r["task_epoch"] = local[exported.index(k)]\n') + _APPEND
+        f'            if table == "{table}":\n'
+        '                exported = [(l["row"]["origin"], l["row"]["task_id"], l["row"]["epoch"])\n'
+        '                            for l in read_export(path) if l.get("table") == "tasks"]\n'
+        '                local = conn.execute("SELECT origin, task_id, epoch FROM tasks ORDER BY rowid").fetchall()\n'
+        '                r = line["row"]\n'
+        '                k = (r.get("task_origin"), r.get("task_id"), r.get("task_epoch"))\n'
+        '                if k in exported:\n'
+        '                    r["task_origin"], r["task_id"], r["task_epoch"] = local[exported.index(k)]\n') + _APPLY_TASK
 
 
 _FAMILY = "scripts/tests/test_telemetry_acceptance.py::test_the_source_merge_family_reads_the_product_merge_and_its_three_refusals"
@@ -82,8 +84,8 @@ MUTANTS = [
             '    store.backup(store.open_for_merge(record), workdir / "copy.sqlite")',
             "test_check_roundtrip_opens_the_live_record_read_only"),
     _mutant("merge_keeps_backreferenced_imported_row",
-            "    superseded = store.delete_superseded_imported_events(conn)",
-            "    superseded = 0",
+            "            superseded = store.delete_superseded_imported_events(conn, undo)",
+            "            superseded = 0",
             "test_merge_drops_an_imported_row_a_live_row_back_references"),
     _mutant("merge_older_export_overwrites_losses",
             '        watermark is None or _instant(header["taken_at"]) > _instant(watermark))',
@@ -102,8 +104,8 @@ MUTANTS = [
             '    _set_busy(conn, int(DEADLINE_S * 1000))\n    conn.execute("BEGIN IMMEDIATE")',
             "test_merge_insert_runs_past_the_command_path_deadline", file=_STORE),
     _mutant("upsert_ignores_row_origin",
-            '        upsert = fresh and MERGE_MODE[table] == "upsert" and line["origin"] == source',
-            '        upsert = fresh and MERGE_MODE[table] == "upsert"',
+            '                   and line.get("origin") == source)\n        if held and (name != table or replace != mode):',
+            '                   and (line.get("origin") == source or True))\n        if held and (name != table or replace != mode):',
             "test_merge_three_origins_keeps_the_newest_copy_of_each_origins_rows",
             "test_unresolved_row_merges_insert_or_ignore_where_the_receiver_resolves_it"),
     _mutant("session_row_merged_insert_or_ignore",
@@ -123,12 +125,12 @@ MUTANTS = [
             "    if False:",
             "test_merge_refuses_an_export_with_another_fixture_revision"),
     _mutant("transfer_takes_any_cause_fields",
-            '        if table == "causes":\n            reason = _transferred_cause_reason(row)\n',
-            '        if table == "causes" and False:\n            reason = _transferred_cause_reason(row)\n',
+            '                if table == "causes":\n                    reason = _transferred_cause_reason(row, history)\n',
+            '                if table == "causes" and False:\n                    reason = _transferred_cause_reason(row, history)\n',
             "test_merge_refuses_a_cause_whose_structured_fields_break_a_rule"),
     _mutant("first_delivery_takes_text_without_a_proof",
-            '        if reason is not None:\n            raise Refused(f"{path}: the first delivery of cause',
-            '        if False:\n            raise Refused(f"{path}: the first delivery of cause',
+            '            if reason is not None:\n                raise Refused(f"{path}: the first delivery of cause',
+            '            if False:\n                raise Refused(f"{path}: the first delivery of cause',
             "test_first_delivery_refuses_text_that_no_opening_proves"),
     _mutant("transfer_grants_unknown_outside_the_fixture",
             '        if fixture is None:\n            return (f"mechanism: {cause.UNKNOWN_MECHANISM!r} belongs to the historical fixture alone; "',
@@ -143,12 +145,27 @@ MUTANTS = [
             "        if any(fields[name] != held[name] for name in cause.CAUSE_FIELDS):\n",
             "        if False:\n",
             "test_transfer_grants_the_fixture_privilege_to_a_fixture_row_and_to_no_claim"),
+    _mutant("the_labels_of_a_fixture_row_travel_on_an_ordinary_row",
+            '        if fixture is None:\n            return ("the row carries the labels of a row of the fixture and is no row of the "\n'
+            '                    "fixture this Core holds")\n',
+            "        pass\n",
+            "test_an_ordinary_row_that_carries_the_labels_of_a_fixture_row_is_refused_before_any_write"),
+    _mutant("a_row_of_the_fixture_is_one_by_its_labels_alone",
+            "            and row.get(\"fixture_row\") == stored.get(\"fixture_row\")\n"
+            "            and _fixture_row(row) is not None)\n",
+            "            and row.get(\"fixture_row\") == stored.get(\"fixture_row\"))\n",
+            "test_the_origin_of_a_stored_row_is_excused_for_a_row_of_the_fixture_alone"),
+    _mutant("a_row_of_the_fixture_receives_a_note",
+            '    if fixture is not None and row.get("cause_note") is not None:\n',
+            "    if False:\n",
+            "test_a_row_of_the_fixture_receives_no_note"),
     _mutant("transfer_ignores_a_missing_field_version",
-            "        if not tables.known_version(name, version):\n",
+            '        if not self.seen[(name, version)]:\n',
             "        if False:\n",
-            "test_transfer_reads_each_field_at_the_version_the_row_states"),
+            "test_transfer_reads_each_field_at_the_version_the_row_states",
+            "test_import_refuses_unknown_table_version"),
     _mutant("transfer_reads_members_at_the_current_version",
-            '    return isinstance(value, str) and value in history.get("members", ())',
+            '    return isinstance(value, str) and value in at.get("members", ())',
             "    return isinstance(value, str) and value in tables.load(name).members",
             "test_transfer_reads_each_field_at_the_version_the_row_states"),
     _mutant("transfer_mechanism_place_unchecked",
@@ -164,18 +181,18 @@ MUTANTS = [
             "    fresh = (",
             "test_merge_of_own_older_export_never_replaces_own_rows"),
     _mutant("merge_attaches_session_to_task_by_rowid",
-            _APPEND, _attach_by_rowid("sessions"),
+            _APPLY_TASK, _attach_by_rowid("sessions"),
             "test_merged_session_attaches_to_its_own_task_across_origins"),
     _mutant("merge_attaches_token_row_to_task_by_rowid",
-            _APPEND, _attach_by_rowid("token_usage"),
+            _APPLY_TASK, _attach_by_rowid("token_usage"),
             "test_merged_session_attaches_to_its_own_task_across_origins"),
     _mutant("merge_restores_row_its_own_replay_deleted",
             "\"event_id IN (SELECT backref_id FROM events WHERE provenance <> 'imported' AND backref_id IS NOT NULL)\"",
             "\"event_id IN (SELECT backref_id FROM events WHERE 0)\"",
             "test_merge_of_own_older_export_restores_no_row_its_replay_deleted", file=_STORE),
     _mutant("read_export_materializes_lines",
-            "            for line in handle:\n                if line.strip():\n                    yield json.loads(line)\n",
-            "            yield from [json.loads(line) for line in handle if line.strip()]\n",
+            '            for raw in handle:\n                if raw.strip():\n                    yield raw, allowlist.json_value(raw.decode("utf-8"))\n',
+            '            yield from [(raw, allowlist.json_value(raw.decode("utf-8"))) for raw in handle if raw.strip()]\n',
             "test_merge_memory_stays_bounded_as_the_export_grows"),
     _mutant("merge_rows_one_transaction",
             "        chunk = list(itertools.islice(rows, MERGE_CHUNK_ROWS))",
@@ -186,9 +203,10 @@ MUTANTS = [
             "    if False:",
             "test_merge_refuses_a_truncated_export"),
     _mutant("merge_checks_columns_only_while_writing",
-            "        if unknown:\n            raise Refused(",
-            "        if False:\n            raise Refused(",
-            "test_merge_refuses_an_unknown_column_before_writing"),
+            '                if unknown:\n                    raise Refused(f"{table} has no column(s) {sorted(unknown)} here")',
+            '                if False:\n                    raise Refused(f"{table} has no column(s) {sorted(unknown)} here")',
+            "test_merge_refuses_an_unknown_column_before_writing",
+            "test_merge_refuses_a_column_the_record_itself_cannot_store_before_writing"),
     _mutant("superseded_select_under_write_lock",
             "        ids = [row[0] for row in conn.execute(f\"{_SUPERSEDED_IMPORTED_EVENTS} LIMIT {MERGE_CHUNK_ROWS}\")]\n",
             "        ids = _merge_transaction(conn, lambda: [row[0] for row in conn.execute(\n"
@@ -234,6 +252,31 @@ MUTANTS = [
             "    if free < needed:",
             "    if False:",
             "test_check_roundtrip_refuses_without_free_disk"),
+    # The round-trip check's last reading counts every line that carries what a default transfer
+    # withholds; each kind of leak is counted by its own line.
+    _mutant("roundtrip_check_counts_no_withheld_content",
+            "                or _note_leaked(table, row, history)):\n",
+            "                or False):\n",
+            "test_check_roundtrip_counts_every_changed_line_and_nothing_else"),
+    _mutant("roundtrip_check_counts_no_line_of_another_shape",
+            '        if (set(line) != LINE_MEMBERS or (line["origin"] is not None and not allowlist.IDENT(line["origin"]))\n',
+            '        if (False or (line["origin"] is not None and not allowlist.IDENT(line["origin"]))\n',
+            "test_check_roundtrip_counts_every_changed_line_and_nothing_else"),
+    _mutant("roundtrip_check_counts_no_malformed_origin",
+            '(line["origin"] is not None and not allowlist.IDENT(line["origin"]))',
+            "False",
+            "test_check_roundtrip_counts_every_changed_line_and_nothing_else"),
+    _mutant("roundtrip_check_counts_no_note_under_a_foreign_origin",
+            '                or (table == "causes" and line["origin"] != row.get("origin"))\n',
+            "                or False\n",
+            # The line of a cause changed in its origin alone: changed in its note as well, it is
+            # still counted as a leak of the note, so this one case alone kills the mutant.
+            "test_check_roundtrip_counts_one_changed_line_of_a_default_export"
+            "[a note under another origin than its row's]"),
+    _mutant("roundtrip_check_counts_no_text_row",
+            "        if table in TEXT_TABLES:\n            text_rows += 1\n",
+            "        if table in TEXT_TABLES:\n            pass\n",
+            "test_check_roundtrip_counts_a_text_row_of_an_export_made_with_text"),
     _mutant("task_epoch_shared_with_the_record_accepted",
             "        if epoch in bindings and (origin, task_id) != bindings[epoch]:\n",
             "        if False:\n",
@@ -263,92 +306,39 @@ MUTANTS = [
             '    if row.get("status") in TERMINAL_TASK_STATUSES:\n',
             "test_merge_writes_no_ending_a_row_of_another_origin_carries"),
     # The cause a critique event carries inside its payload (R9, R11).
+    # The rules of an event's payload live in lib/telemetry/allowlist.py (its own catalogue).
     _mutant("export_carries_the_note_a_critique_event_holds",
-            '    if table == "events" and not with_text and row.get("kind") in EVENT_TEXT_KINDS:\n'
-            '        row = _projected_event(row)\n',
-            '    if False:\n        row = _projected_event(row)\n',
+            "        row = _carried_event(row, with_text)\n",
+            "        row = _carried_event(row, True)\n",
             "test_a_default_export_withholds_the_note_a_critique_event_carries"),
     _mutant("export_projects_a_critique_event_even_with_the_text_opted_in",
-            '    if table == "events" and not with_text and row.get("kind") in EVENT_TEXT_KINDS:\n'
-            '        row = _projected_event(row)\n',
-            '    if table == "events" and row.get("kind") in EVENT_TEXT_KINDS:\n'
-            '        row = _projected_event(row)\n',
+            "        row = _carried_event(row, with_text)\n",
+            "        row = _carried_event(row, False)\n",
             "test_an_opt_in_export_carries_the_note_in_both_of_its_places"),
-    _mutant("export_drops_a_classified_member_of_a_critique_event",
-            "    carried = {name: fields[name] for name in CRITIQUE_EVENT_MEMBERS if name in fields}\n",
-            "    carried = {name: fields[name] for name in CRITIQUE_EVENT_MEMBERS\n"
-            '              if name in fields and name != "difficulty_index"}\n',
-            "test_a_default_export_withholds_the_note_a_critique_event_carries"),
-    _mutant("export_drops_an_unclassified_member_without_counting_it",
-            "    if withheld:\n        carried[OMITTED_FIELDS] = withheld\n",
-            "    if False:\n        carried[OMITTED_FIELDS] = withheld\n",
-            "test_a_default_export_withholds_an_unclassified_member_and_counts_it",
-            "test_a_merged_critique_event_leaks_no_note_before_or_after_an_enriched_import"),
-    _mutant("export_marks_an_absent_note_of_a_critique_event_as_withheld",
-            "    if carried.get(cause.NOTE_FIELD) is not None:\n"
-            "        carried[cause.NOTE_FIELD] = OMITTED_NOTE\n",
-            "    if True:\n        carried[cause.NOTE_FIELD] = OMITTED_NOTE\n",
-            "test_a_default_export_keeps_the_absent_note_of_a_critique_event_absent"),
-    _mutant("export_carries_a_critique_payload_that_is_no_object",
-            "    if fields is None:\n"
-            "        raise Refused(f\"critique event {row.get('event_id')!r} carries fields that are no "
-            'JSON object")\n',
-            "    if fields is None:\n        fields = {}\n",
-            "test_export_refuses_a_critique_event_whose_payload_is_no_object"),
+    _mutant("a_payload_that_is_no_object_is_carried_and_merged",
+            '    if fields is None:\n        return "carries fields that are no JSON object"\n',
+            "    if fields is None:\n        return None\n",
+            "test_export_refuses_a_critique_event_whose_payload_is_no_object",
+            "test_merge_refuses_a_critique_event_whose_payload_is_no_json_object"),
     _mutant("merge_skips_every_critique_event_payload",
-            '        if table == "events" and row.get("kind") in EVENT_TEXT_KINDS:\n'
-            '            _validate_event_line(path, row, header.get("with_text") is True)\n',
-            "        if False:\n"
-            '            _validate_event_line(path, row, header.get("with_text") is True)\n',
-            "test_merge_refuses_a_critique_event_that_breaks_the_text_boundary"),
-    _mutant("merge_accepts_the_note_a_critique_event_carries_without_the_text_opt_in",
-            "        if fields.get(cause.NOTE_FIELD) not in (None, OMITTED_NOTE):\n"
-            "            raise Refused(f\"{where} carries its note's text in a transfer that did not opt in "
-            'to text")\n',
-            "        if False:\n"
-            "            raise Refused(f\"{where} carries its note's text in a transfer that did not opt in "
-            'to text")\n',
-            "test_merge_refuses_a_critique_event_that_breaks_the_text_boundary"),
-    _mutant("merge_accepts_a_member_a_critique_event_carries_unclassified",
-            "        if unclassified:\n"
-            '            raise Refused(f"{where} carries field(s) {unclassified!r} this record does not '
-            'classify")\n',
-            "        if False:\n"
-            '            raise Refused(f"{where} carries field(s) {unclassified!r} this record does not '
-            'classify")\n',
-            "test_merge_refuses_a_critique_event_that_breaks_the_text_boundary"),
-    _mutant("merge_accepts_any_count_of_withheld_members",
-            "        if counted is not None and (not isinstance(counted, int) or isinstance(counted, bool)\n"
-            "                                    or counted < 1):\n",
-            "        if False:\n",
+            '                if table == "events":\n                    reason = _payload_reason(row, with_text, history)\n',
+            "                if False:\n                    reason = _payload_reason(row, with_text, history)\n",
             "test_merge_refuses_a_critique_event_that_breaks_the_text_boundary"),
     _mutant("merge_skips_the_cause_a_critique_event_carries",
-            "    if all(fields.get(name) is not None for name in cause.CAUSE_FIELDS):\n"
-            "        reason = _transferred_cause_reason(fields)\n",
-            "    if False:\n        reason = _transferred_cause_reason(fields)\n",
+            '    if kind == "critique" and all(fields.get(name) is not None for name in cause.CAUSE_FIELDS):\n'
+            "        return _transferred_cause_reason(fields, history)\n",
+            "    if False:\n        return _transferred_cause_reason(fields, history)\n",
             "test_merge_reads_the_cause_a_critique_event_carries_as_a_cause_row"),
     _mutant("merge_reads_the_cause_a_critique_event_carries_only_without_text",
-            "    if all(fields.get(name) is not None for name in cause.CAUSE_FIELDS):\n"
-            "        reason = _transferred_cause_reason(fields)\n",
-            "    if not with_text and all(fields.get(name) is not None for name in cause.CAUSE_FIELDS):\n"
-            "        reason = _transferred_cause_reason(fields)\n",
+            '    if kind == "critique" and all(fields.get(name) is not None for name in cause.CAUSE_FIELDS):\n'
+            "        return _transferred_cause_reason(fields, history)\n",
+            '    if not with_text and kind == "critique" and all(fields.get(name) is not None '
+            "for name in cause.CAUSE_FIELDS):\n        return _transferred_cause_reason(fields, history)\n",
             "test_merge_reads_the_cause_a_critique_event_carries_as_a_cause_row"),
-    _mutant("merge_accepts_a_critique_payload_that_is_no_object",
-            "    if fields is None:\n"
-            '        raise Refused(f"{where} carries fields that are no JSON object")\n',
-            "    if False:\n"
-            '        raise Refused(f"{where} carries fields that are no JSON object")\n',
-            "test_merge_refuses_a_critique_event_whose_payload_is_no_json_object"),
     _mutant("roundtrip_ignores_a_note_inside_a_critique_event",
-            '            or (table == "events" and row.get("kind") in EVENT_TEXT_KINDS\n'
-            "                and _embedded_note(row) not in (None, OMITTED_NOTE)))\n",
-            "            )\n",
+            '    return table == "events" and _payload_reason(row, False, history) is not None\n',
+            "    return False\n",
             "test_a_note_inside_a_critique_event_counts_as_a_leak"),
-    _mutant("transfer_leaves_a_member_of_a_live_critique_unclassified",
-            '    + (cause.NOTE_FIELD, OMITTED_FIELDS, "difficulty_index", "difficulty_uid", "source_key",\n',
-            '    + (cause.NOTE_FIELD, OMITTED_FIELDS, "difficulty_index", "source_key",\n',
-            "scripts/tests/test_telemetry_cause.py::test_every_member_of_a_live_critique_event_is_one_a_"
-            "transfer_classifies"),
     _mutant("sync_writes_the_note_of_a_live_critique_unbound",
             "        row = store.captured_cause_row(conn, {\n",
             "        row = dict({\n",
