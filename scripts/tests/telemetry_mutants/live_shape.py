@@ -19,6 +19,7 @@ _TOKENS = "scripts/lib/telemetry/tokens.py"
 _LEDGER = "scripts/lib/judge_ledger.py"
 _CLI = "scripts/agentctl/cli.py"
 _RECONCILE = "scripts/lib/telemetry/reconcile.py"
+_LIVE = "scripts/lib/telemetry/live.py"
 _T = "scripts/tests/test_telemetry_live_shape.py::"
 _BOUND = _T + "test_check_reconcile_state_history_bound_is_last_complete_import_of_this_origin"
 _KNOWN_LOSS_INPUTS = _T + "test_known_loss_requires_cause_and_matching_history_act"
@@ -323,4 +324,8 @@ MUTANTS = [
      "anchor": "        except OSError:\n            unknown.append(path)\n            continue\n",
      "replacement": "        except OSError:\n            continue\n",
      "tests": [_T + "test_check_reconcile_names_a_source_gone_or_shorter_than_its_copy"]},
+    {"name": "stored_rows_of_the_other_spelling_unread", "file": _LIVE,
+     "anchor": "        return act_key(source_key[len(CLI_PREFIX):])\n",
+     "replacement": "        return source_key\n",
+     "tests": [_T + "test_stored_rows_of_either_spelling_read_without_rebuild"]},
 ]

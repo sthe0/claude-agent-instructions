@@ -71,7 +71,6 @@ def test_bench_judges_command_cpu_excess_not_wall_clock(monkeypatch):
     _fake(monkeypatch, hook=(1.0, 1.0), command_on=(110.0, 5000.0, 0), command_off=(100.0, 10.0, 0))
     result = bench.bench(1, 20, 20.0, 250.0)
     assert result["ok"]
-    classify = " ".join(bench.SEQUENCE[1])
     assert result["command_excess_p95_ms"] == dict.fromkeys(_names(), 10.0)
     assert result["command_excess_wall_p95_ms"] == dict.fromkeys(_names(), 4990.0)
     _fake(monkeypatch, hook=(1.0, 1.0), command_on=(400.0, 10.0, 0), command_off=(100.0, 10.0, 0))
@@ -204,8 +203,9 @@ def test_a_session_that_cannot_be_registered_refuses_the_run_before_any_pair(mon
     monkeypatch.setattr(bench, "command_run", lambda verb, env, root: (
         asked.append(verb) or (0.0, 0.0, 1 if verb == bench.REGISTER else 0)))
     assert bench.main(["--hook-runs", "1", "--pairs", "20"]) == 2
-    assert "the bench's session could not be registered in a private state root "
-    "(start --session telemetry-bench --task telemetry-bench exited 1)" in capsys.readouterr().err
+    assert (f"the bench's session could not be registered in a private state root "
+            f"({' '.join(bench.REGISTER)} exited 1 and left the session at None, not "
+            f"{bench.REGISTERED_NODE!r}): no command then has a target") in capsys.readouterr().err
     assert asked == [bench.REGISTER]
 
 

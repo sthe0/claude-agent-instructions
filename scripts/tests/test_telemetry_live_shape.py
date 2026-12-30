@@ -247,6 +247,9 @@ def test_check_events_fails_on_a_partial_start_whose_live_row_is_not_there(world
         conn.close()
     assert result["matched"] == 1 and [act["act"] for act in result["missing"]] == ["cli:record-result"]
     assert not result["ok"]
+
+
+def test_stored_rows_of_either_spelling_read_without_rebuild(world):
     acts_task(world, [{"event": "record_result", "ts": at(10)}, {"event": "record-result", "ts": at(20)}],
               [(10.5, "cli:record_result"), (20.5, "cli:record-result")])
     before = {r[0] for r in query("SELECT source_key FROM events WHERE kind = 'command'")}
