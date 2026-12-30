@@ -14,7 +14,12 @@ note's value binding, never the prose and never the opening (the binding salt), 
 fills a stored marker back only where an enriched export carries the text together with the
 opening of that same stored binding, never replacing a stored real note. Text of a note
 that is not yet stored is taken only together with the opening that proves it: text alone
-is not a delivery of a withheld note. A cause row is checked as a whole before any write,
+is not a delivery of a withheld note. A critique event carries the cause a second time inside
+its JSON fields, the note included: a default export projects that payload to the members
+this record classifies, with the omission marker in place of the note and the count of the
+members withheld (OMITTED_FIELDS), and a merge refuses a transfer that did not opt in to text
+and carries an unclassified member or the note's text there. A cause row, and the cause a
+critique event carries, are checked as a whole before any write,
 against the enumeration tables at the versions the row itself states: a value that is no
 member at its version, a field without its version, a mechanism that contradicts the
 `machinery_induced` flag, or the fixture's `unknown` mechanism on a row that is not a row of
@@ -44,7 +49,7 @@ import shutil
 from datetime import datetime, timezone
 from pathlib import Path
 
-from lib.telemetry import cause, store, tables
+from lib.telemetry import cause, emit, store, tables
 
 FORMAT = "telemetry-export/1"
 EXPORT_MODE = 0o600
@@ -90,6 +95,16 @@ TEXT_TABLES = frozenset({"artifacts"})
 TEXT_COLUMNS = {"causes": ("cause_note",)}
 OPENING_COLUMNS = {"causes": ("note_binding_salt",)}
 OMITTED_NOTE = cause.OMITTED_NOTE
+# A critique event carries the cause, the note included, a second time inside its JSON
+# fields. A default export carries of that payload the members this record classifies, the
+# omission marker in place of the note and the count of the members withheld (OMITTED_FIELDS,
+# itself a classified member); `with_text` carries the payload as stored.
+OMITTED_FIELDS = "omitted_fields"
+CRITIQUE_EVENT_MEMBERS = frozenset(
+    cause.CAUSE_FIELDS + tuple(column for _, column in cause.VERSION_FIELDS.values())
+    + (cause.NOTE_FIELD, OMITTED_FIELDS, "difficulty_index", "difficulty_uid", "source_key",
+       "task_epoch", emit.WRITER_MARKER))
+EVENT_TEXT_KINDS = frozenset({"critique"})
 LOCAL_ROWID_COLUMNS = {"artifacts": ("artifact_id",)}
 _TABLE_ORDER = {table: position for position, table in enumerate(MERGE_KEYS)}
 
@@ -160,6 +175,8 @@ def _redacted(table: str, row: dict, with_text: bool) -> dict:
     """The row as a default export carries it: free-text columns hold the omission marker and
     the opening (the binding salt) is withheld, the text carried only with `with_text`
     explicitly opted in."""
+    if table == "events" and not with_text and row.get("kind") in EVENT_TEXT_KINDS:
+        row = _projected_event(row)
     if with_text or table not in TEXT_COLUMNS:
         return row
     row = dict(row)
@@ -169,6 +186,45 @@ def _redacted(table: str, row: dict, with_text: bool) -> dict:
     for column in OPENING_COLUMNS.get(table, ()):
         row[column] = None
     return row
+
+
+def _event_fields(row: dict) -> "dict | None":
+    """The JSON object an event row's fields hold; None when they hold none."""
+    try:
+        fields = json.loads(row["fields"]) if row.get("fields") is not None else None
+    except (TypeError, ValueError):
+        fields = None
+    return fields if isinstance(fields, dict) else None
+
+
+def _embedded_note(row: dict):
+    """The note text a critique event row's payload carries: the text itself, the omission
+    marker, or None when the payload holds no note (or is no JSON object)."""
+    fields = _event_fields(row)
+    return None if fields is None else fields.get(cause.NOTE_FIELD)
+
+
+def _note_leaked(table: str, row: dict) -> bool:
+    """Whether a line of a default export carries a cause's note text: in the note column of a
+    text-bearing row or in the payload of a critique event."""
+    return ((table in TEXT_COLUMNS and row.get("cause_note") not in (None, OMITTED_NOTE))
+            or (table == "events" and row.get("kind") in EVENT_TEXT_KINDS
+                and _embedded_note(row) not in (None, OMITTED_NOTE)))
+
+
+def _projected_event(row: dict) -> dict:
+    """The critique event row as a default export carries it: the payload holds the classified
+    members, the omission marker in place of the note and the count of the members withheld."""
+    fields = _event_fields(row)
+    if fields is None:
+        raise Refused(f"critique event {row.get('event_id')!r} carries fields that are no JSON object")
+    carried = {name: fields[name] for name in CRITIQUE_EVENT_MEMBERS if name in fields}
+    if carried.get(cause.NOTE_FIELD) is not None:
+        carried[cause.NOTE_FIELD] = OMITTED_NOTE
+    withheld = len(fields) - len(carried)
+    if withheld:
+        carried[OMITTED_FIELDS] = withheld
+    return {**row, "fields": json.dumps(carried, sort_keys=True, separators=(",", ":"))}
 
 
 def export(record, out, with_text: bool = False, taken_at: "str | None" = None) -> dict:
@@ -459,6 +515,33 @@ def _apply_task_row(conn, row: dict, upsert: bool, source: str) -> tuple:
     return row, upsert
 
 
+def _validate_event_line(path: str, row: dict, with_text: bool) -> None:
+    """A critique event's payload, checked before any write. The structured cause the payload
+    carries is read at the versions it states and held to the rules of creation in every
+    transfer, as the causes row written from it is. A transfer that did not opt in to text also
+    carries classified members alone, the note absent or the omission marker, and a count of
+    the members withheld that is a count of one or more."""
+    where = f"{path}: critique event {row.get('event_id')!r}"
+    fields = _event_fields(row)
+    if fields is None:
+        raise Refused(f"{where} carries fields that are no JSON object")
+    if not with_text:
+        unclassified = sorted(set(fields) - CRITIQUE_EVENT_MEMBERS)
+        if unclassified:
+            raise Refused(f"{where} carries field(s) {unclassified!r} this record does not classify")
+        if fields.get(cause.NOTE_FIELD) not in (None, OMITTED_NOTE):
+            raise Refused(f"{where} carries its note's text in a transfer that did not opt in to text")
+        counted = fields.get(OMITTED_FIELDS)
+        if counted is not None and (not isinstance(counted, int) or isinstance(counted, bool)
+                                    or counted < 1):
+            raise Refused(f"{where} states {counted!r} withheld fields, which is no count of one "
+                          "or more")
+    if all(fields.get(name) is not None for name in cause.CAUSE_FIELDS):
+        reason = _transferred_cause_reason(fields)
+        if reason is not None:
+            raise Refused(f"{where}: {reason}")
+
+
 def _validate(conn, path) -> dict:
     """The first pass: every check a merge makes, over the whole export, before any write.
     Returns the header."""
@@ -499,6 +582,8 @@ def _validate(conn, path) -> dict:
         for column, name in VERSION_COLUMNS.items():
             if row.get(column) is not None:
                 versions.require(name, row[column])
+        if table == "events" and row.get("kind") in EVENT_TEXT_KINDS:
+            _validate_event_line(path, row, header.get("with_text") is True)
         if table == "causes":
             reason = _transferred_cause_reason(row)
             if reason is not None:
@@ -583,9 +668,10 @@ def _record_bytes(record: Path) -> int:
 def check_roundtrip(workdir, record) -> dict:
     """Copy the record (opened read-only) into `workdir` with the backup API, export the copy,
     merge the export twice into a new record under `workdir`, and compare the row counts per
-    table. ok is false on a count mismatch, a row the second merge added, or a text row in the
-    export. Refuses when `workdir`'s disk has less free space than ROUNDTRIP_DISK_FACTOR times
-    the record. Writes nothing outside `workdir`."""
+    table. ok is false on a count mismatch, a row the second merge added, a text row in the
+    export, or a cause's note text in a default export (the note column of a row or the
+    payload of a critique event). Refuses when `workdir`'s disk has less free space than
+    ROUNDTRIP_DISK_FACTOR times the record. Writes nothing outside `workdir`."""
     workdir = Path(workdir)
     workdir.mkdir(parents=True, exist_ok=True)
     record = Path(record)
@@ -607,9 +693,8 @@ def check_roundtrip(workdir, record) -> dict:
     lines = read_export(export_path)
     next(lines)
     text_rows = sum(1 for line in lines if line["table"] in TEXT_TABLES)
-    note_leaks = sum(1 for line in lines
-                     if line["table"] in TEXT_COLUMNS
-                     and line["row"].get("cause_note") not in (None, OMITTED_NOTE))
+    note_leaks = sum(
+        1 for line in lines if _note_leaked(line["table"], line["row"]))
     return {"ok": not mismatches and not again["added"] and not text_rows and not note_leaks,
             "mismatches": mismatches,
             "first_merge_added": first["added"], "second_merge_added": again["added"], "text_rows": text_rows,

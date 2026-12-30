@@ -567,6 +567,13 @@ def _bound_cause_row(row: dict, columns: "set[str]") -> dict:
     return {**row, "note_binding_salt": salt_hex, "note_binding": binding}
 
 
+def captured_cause_row(conn: sqlite3.Connection, row: dict) -> dict:
+    """The causes row a live critique's sync writes, bound at capture as a row the inserts
+    write is: a real note without a binding gets one here, so that its text stays provable
+    and deliverable to another record."""
+    return _bound_cause_row(row, table_columns(conn, "causes"))
+
+
 def _prepare_row(table: str, row: dict, columns: "set[str]") -> dict:
     unknown = set(row) - columns
     if unknown:

@@ -17,7 +17,7 @@ import pytest
 from agentctl import cli, mandate, runtime_host
 from agentctl.state import Critique, Declaration, Difficulty, Investigation, Node, SessionState
 from lib import config_root
-from lib.telemetry import cause, live, store, sync, tables
+from lib.telemetry import cause, live, portability, store, sync, tables
 from telemetry_live_support import query, spool_events
 from test_difficulty import _declare, _investigate, _to_failed_stage1
 from test_telemetry_tables import tables_root  # noqa: F401  (fixture)
@@ -294,6 +294,30 @@ def test_critique_waits_in_the_spool_while_the_record_is_unavailable(store, venu
     assert config_root.telemetry_db() == usable
     sync.run(session="c1")
     assert [r["cause_category"] for r in _causes()] == ["implementation_defect"]
+
+
+def _noted_critique(store) -> None:
+    assert _critique(store, cause_category="other", machinery_induced="false", mechanism="none",
+                     functional_place="none", cause_note="the trigger lay outside every category").ok
+
+
+def test_cause_note_of_a_live_critique_is_bound_at_capture(store, venued_fixtures_dir):
+    """The row the sync writes from a live critique carries the binding of its note from the
+    moment it is written: a transfer can prove the note and deliver it to another record."""
+    _diagnosing(store, venued_fixtures_dir)
+    _noted_critique(store)
+    sync.run(session="c1")
+    (row,) = _causes()
+    assert cause.verify_note_binding(row["cause_note"], row["note_binding_salt"], row["note_binding"]) is None
+
+
+def test_every_member_of_a_live_critique_event_is_one_a_transfer_classifies(store, venued_fixtures_dir):
+    """A default export carries of a critique event's payload the members of one list. A member
+    the live writer adds is classified there, or the export counts it withheld."""
+    _diagnosing(store, venued_fixtures_dir)
+    _noted_critique(store)
+    (event,) = _critique_events("c1")
+    assert sorted(set(event["fields"]) - portability.CRITIQUE_EVENT_MEMBERS) == []
 
 
 def test_migration_004_creates_the_causes_table_keyed_by_cause_id():

@@ -24,7 +24,7 @@ import pytest
 
 import telemetry
 from lib import config_root
-from lib.telemetry import cause, portability, store, tables
+from lib.telemetry import cause, emit, portability, store, sync, tables
 from telemetry_import_support import world  # noqa: F401  (fixture)
 
 T1, T2, T3 = "2026-03-01T10:00:00.000000+00:00", "2026-03-02T10:00:00.000000+00:00", "2026-03-03T10:00:00.000000+00:00"
@@ -875,6 +875,252 @@ def test_an_interrupted_binding_migration_writes_nothing(records, monkeypatch):
     salt, binding = a.rows("SELECT note_binding_salt, note_binding FROM causes WHERE cause_id = 'c'")[0]
     assert cause.verify_note_binding("the prose", salt, binding) is None
     assert a.rows("SELECT note_binding FROM causes WHERE cause_id = 'marker'") == [(None,)]
+
+
+# --- the cause a critique event carries (R9, R11) ----------------------------------
+
+NOTE_SENTINEL = "SENTINEL private prose of a critique's note 5d1e"
+FREE_SENTINEL = "SENTINEL private prose of an unclassified member 8c42"
+
+
+def live_cause_pair(rec: Rec, event_id="critique-1", note=NOTE_SENTINEL, **members) -> dict:
+    """A critique event and the causes row its sync writes from it, through the product's own
+    writers and shaped as the live critique writer shapes them (a bool machinery flag, the
+    source key, the writer marker); `members` are added to the event's payload. Returns the
+    payload."""
+    versions = [tables.load(table).version for table, _ in cause.VERSION_FIELDS.values()]
+    fields = {"difficulty_index": 0, "difficulty_uid": "d-1", "cause_category": "other",
+              "cause_category_table_version": versions[0], "machinery_induced": False,
+              "mechanism": cause.NO_MECHANISM, "mechanism_table_version": versions[1],
+              "functional_place": "none", "functional_place_table_version": versions[2],
+              "cause_note": note, "source_key": "cli:critique", emit.WRITER_MARKER: 1, **members}
+    store._insert_live_event(rec.conn, {"event_id": event_id, "session_id": "s", "kind": "critique",
+                                        "provenance": "live", "time": T1, "fields": fields}, "s", rec.origin)
+    sync._file_causes(rec.conn, rec.origin, "s", [(event_id, "critique", T1, fields)])
+    return fields
+
+
+def critique_payload(lines: list, event_id="critique-1") -> dict:
+    """The decoded payload of the critique event an export carries."""
+    return next(json.loads(line["row"]["fields"]) for line in lines
+                if line["table"] == "events" and line["row"]["kind"] == "critique"
+                and line["row"]["event_id"] == event_id)
+
+
+def every_text(path: Path) -> "list[str]":
+    """Every string of a decompressed export: the header's, each row's, and those of the JSON
+    value a row's `fields` column holds, its member names included."""
+    header, lines = export_lines(path)
+    found = []
+
+    def walk(value) -> None:
+        if isinstance(value, str):
+            found.append(value)
+        elif isinstance(value, dict):
+            for name, item in value.items():
+                walk(name)
+                walk(item)
+        elif isinstance(value, list):
+            for item in value:
+                walk(item)
+
+    walk(header)
+    for line in lines:
+        walk(line)
+        walk(json.loads(line["row"]["fields"]) if isinstance(line["row"].get("fields"), str) else None)
+    return found
+
+
+def _payload_changed(path: Path, out: Path, change) -> Path:
+    """A copy of the export whose critique event's payload `change` altered."""
+
+    def alter(line) -> None:
+        if line["table"] == "events" and line["row"]["kind"] == "critique":
+            fields = json.loads(line["row"]["fields"])
+            change(fields)
+            line["row"]["fields"] = json.dumps(fields, sort_keys=True, separators=(",", ":"))
+
+    rewrite_export(path, out=out, row_change=alter)
+    return out
+
+
+def _events_payload_set(path: Path, out: Path, text: str) -> Path:
+    """A copy of the export whose event rows carry `text` as the value of their `fields`
+    column."""
+
+    def alter(line) -> None:
+        if line["table"] == "events":
+            line["row"]["fields"] = text
+
+    rewrite_export(path, out=out, row_change=alter)
+    return out
+
+
+def _drop(fields: dict, name: str) -> None:
+    fields.pop(name, None)
+
+
+def test_the_sync_binds_the_note_of_a_live_critique_at_capture(records):
+    a = records("a")
+    live_cause_pair(a)
+    note, salt, binding = a.rows("SELECT cause_note, note_binding_salt, note_binding FROM causes")[0]
+    assert note == NOTE_SENTINEL and salt and binding
+    assert cause.verify_note_binding(NOTE_SENTINEL, salt, binding) is None
+
+
+def test_a_default_export_withholds_the_note_a_critique_event_carries(records):
+    a = records("a")
+    payload = live_cause_pair(a)
+    path = a.export("plain")
+    header, lines = export_lines(path)
+    assert NOTE_SENTINEL not in every_text(path)
+    carried = critique_payload(lines)
+    assert carried.pop("cause_note") == cause.OMITTED_NOTE
+    assert carried == {name: value for name, value in payload.items() if name != "cause_note"}
+    assert portability.OMITTED_FIELDS not in carried
+    cause_line = next(line for line in lines if line["table"] == "causes")
+    assert cause_line["row"]["cause_note"] == cause.OMITTED_NOTE
+    assert cause_line["row"]["note_binding_salt"] is None and cause_line["row"]["note_binding"]
+    assert {t: n for t, n in header["counts"].items() if n} == {t: n for t, n in a.counts().items() if n}
+
+
+def test_a_default_export_keeps_the_absent_note_of_a_critique_event_absent(records):
+    """A critique without a note carries no note after a default export: the marker stands
+    for a withheld text, never for an optional value that was never there."""
+    a = records("a")
+    live_cause_pair(a, note=None, cause_category="implementation_defect")
+    carried = critique_payload(export_lines(a.export("plain"))[1])
+    assert carried["cause_note"] is None and portability.OMITTED_FIELDS not in carried
+    assert a.rows("SELECT cause_note, note_binding FROM causes") == [(None, None)]
+
+
+def test_a_default_export_withholds_an_unclassified_member_and_counts_it(records):
+    a = records("a")
+    payload = live_cause_pair(a, free_form=FREE_SENTINEL)
+    path = a.export("plain")
+    assert NOTE_SENTINEL not in every_text(path) and FREE_SENTINEL not in every_text(path)
+    carried = critique_payload(export_lines(path)[1])
+    assert carried.pop("omitted_fields") == 1
+    assert carried.pop("cause_note") == cause.OMITTED_NOTE
+    assert carried == {name: value for name, value in payload.items()
+                       if name not in ("cause_note", "free_form")}
+    assert critique_payload(export_lines(a.export("text", with_text=True))[1]) == payload
+
+
+def test_an_opt_in_export_carries_the_note_in_both_of_its_places(records):
+    a = records("a")
+    live_cause_pair(a)
+    header, lines = export_lines(a.export("text", with_text=True))
+    assert header["with_text"] is True
+    assert critique_payload(lines)["cause_note"] == NOTE_SENTINEL
+    assert next(line for line in lines if line["table"] == "causes")["row"]["cause_note"] == NOTE_SENTINEL
+
+
+def test_a_merged_critique_event_leaks_no_note_before_or_after_an_enriched_import(records):
+    a, b = records("a"), records("b")
+    live_cause_pair(a, free_form=FREE_SENTINEL)
+    assert b.merge(a.export("plain"))["notes_filled"] == 0
+    relay = b.export("relay")
+    carried = critique_payload(export_lines(relay)[1])
+    assert carried.pop("cause_note") == cause.OMITTED_NOTE and carried.pop("omitted_fields") == 1
+    assert NOTE_SENTINEL not in every_text(relay) and FREE_SENTINEL not in every_text(relay)
+    assert b.merge(a.export("text", with_text=True))["notes_filled"] == 1
+    assert b.rows("SELECT cause_note FROM causes") == [(NOTE_SENTINEL,)]
+    after = every_text(b.export("after"))
+    assert NOTE_SENTINEL not in after and FREE_SENTINEL not in after
+    ((salt,),) = b.rows("SELECT note_binding_salt FROM causes")
+    assert salt and salt not in after
+    assert {t: n for t, n in b.counts().items() if n} == {"events": 1, "causes": 1}
+
+
+def test_merge_refuses_a_critique_event_that_breaks_the_text_boundary(records, tmp_path):
+    """A transfer that did not opt in to text carries the classified members of a critique
+    event's payload alone: the note's text, a member this record does not classify or a count
+    of withheld members that is no count refuses the whole export before any write."""
+    a, b = records("a"), records("b")
+    live_cause_pair(a)
+    base = a.export("base")
+    changes = (
+        (lambda f: f.update(cause_note=NOTE_SENTINEL),
+         "carries its note's text in a transfer that did not opt in to text"),
+        (lambda f: f.update(free_form="x"), "'free_form'.*this record does not classify"),
+        (lambda f: f.update(omitted_fields=0), "which is no count of one or more"),
+        (lambda f: f.update(omitted_fields="1"), "which is no count of one or more"),
+        (lambda f: f.update(omitted_fields=True), "which is no count of one or more"),
+    )
+    for number, (change, reason) in enumerate(changes):
+        changed = _payload_changed(base, tmp_path / f"boundary-{number}.jsonl.gz", change)
+        with pytest.raises(portability.Refused, match=reason):
+            b.merge(changed)
+        assert not any(b.counts().values())
+
+
+def test_merge_reads_the_cause_a_critique_event_carries_as_a_cause_row(records, tmp_path):
+    """The structured cause inside a critique event is held to the rules a causes row is held
+    to, in a transfer that opted in to text as much as in one that did not."""
+    a, b = records("a"), records("b")
+    mechanism = _newest_registry_entry()[0]
+    live_cause_pair(a)
+    changes = (
+        (lambda f: f.update(mechanism_table_version=999), "is no version of registry"),
+        (lambda f: _drop(f, "functional_place_table_version"), "is no version of places"),
+        (lambda f: f.update(cause_category="no_such_category"), "is not a member of categories"),
+        (lambda f: f.update(mechanism=mechanism), "mechanism: must be 'none' when machinery_induced is false"),
+        (lambda f: f.update(machinery_induced=True, mechanism=cause.UNKNOWN_MECHANISM),
+         "belongs to the historical fixture alone"),
+    )
+    for with_text in (False, True):
+        base = a.export(f"base-{with_text}", with_text=with_text)
+        for number, (change, reason) in enumerate(changes):
+            changed = _payload_changed(base, tmp_path / f"cause-{with_text}-{number}.jsonl.gz", change)
+            with pytest.raises(portability.Refused, match=reason):
+                b.merge(changed)
+            assert not any(b.counts().values())
+    assert b.merge(a.export("valid"))["added"] == {"events": 1, "causes": 1}
+
+
+def test_merge_refuses_a_critique_event_whose_payload_is_no_json_object(records, tmp_path):
+    a, b = records("a"), records("b")
+    live_cause_pair(a)
+    base = a.export("base")
+    for number, payload in enumerate(("[1, 2]", "null", "not json")):
+        changed = _events_payload_set(base, tmp_path / f"fields-{number}.jsonl.gz", payload)
+        with pytest.raises(portability.Refused, match="no JSON object"):
+            b.merge(changed)
+        assert not any(b.counts().values())
+
+
+def test_export_refuses_a_critique_event_whose_payload_is_no_object(records):
+    a = records("a")
+    live_cause_pair(a)
+    a.conn.execute("UPDATE events SET fields = ? WHERE kind = 'critique'", ("[1, 2]",))
+    with pytest.raises(portability.Refused, match="no JSON object"):
+        a.export("plain")
+    assert not (a.path.parent / "plain.jsonl.gz").exists()
+
+
+def test_a_note_inside_a_critique_event_counts_as_a_leak():
+    """A cause's note text leaks from the note column of a row or from the payload of a
+    critique event. A marker, an absent note, a payload that is no object and an event of
+    another kind leak nothing."""
+    critique = {"kind": "critique", "fields": json.dumps({"cause_note": "the prose"})}
+    for table, row in (("causes", {"cause_note": "the prose"}), ("events", critique)):
+        assert portability._note_leaked(table, row) is True
+    for table, row in (
+            ("causes", {"cause_note": cause.OMITTED_NOTE}), ("causes", {"cause_note": None}),
+            ("events", {"kind": "critique", "fields": json.dumps({"cause_note": cause.OMITTED_NOTE})}),
+            ("events", {"kind": "critique", "fields": json.dumps({"cause_note": None})}),
+            ("events", {"kind": "critique", "fields": "null"}),
+            ("events", {"kind": "gate", "fields": critique["fields"]})):
+        assert portability._note_leaked(table, row) is False, (table, row)
+
+
+def test_check_roundtrip_is_clean_for_a_live_critique_pair(live_record, tmp_path):
+    live_cause_pair(live_record)
+    live_record.conn.close()
+    result = portability.check_roundtrip(tmp_path / "D", config_root.telemetry_db())
+    assert result["ok"] and result["note_leaks"] == 0 and not result["mismatches"]
+    assert result["first_merge_added"] == {"events": 1, "causes": 1} and result["second_merge_added"] == {}
 
 
 # --- check-roundtrip ---------------------------------------------------------------

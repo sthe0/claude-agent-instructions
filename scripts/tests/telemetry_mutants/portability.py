@@ -8,6 +8,7 @@ from __future__ import annotations
 
 _PORTABILITY = "scripts/lib/telemetry/portability.py"
 _STORE = "scripts/lib/telemetry/store.py"
+_SYNC = "scripts/lib/telemetry/sync.py"
 _IMPORTER = "scripts/lib/telemetry/importer.py"
 _T = "scripts/tests/test_telemetry_portability.py::"
 
@@ -261,4 +262,97 @@ MUTANTS = [
             '    if row.get("status") in TERMINAL_TASK_STATUSES and row["origin"] == source:\n',
             '    if row.get("status") in TERMINAL_TASK_STATUSES:\n',
             "test_merge_writes_no_ending_a_row_of_another_origin_carries"),
+    # The cause a critique event carries inside its payload (R9, R11).
+    _mutant("export_carries_the_note_a_critique_event_holds",
+            '    if table == "events" and not with_text and row.get("kind") in EVENT_TEXT_KINDS:\n'
+            '        row = _projected_event(row)\n',
+            '    if False:\n        row = _projected_event(row)\n',
+            "test_a_default_export_withholds_the_note_a_critique_event_carries"),
+    _mutant("export_projects_a_critique_event_even_with_the_text_opted_in",
+            '    if table == "events" and not with_text and row.get("kind") in EVENT_TEXT_KINDS:\n'
+            '        row = _projected_event(row)\n',
+            '    if table == "events" and row.get("kind") in EVENT_TEXT_KINDS:\n'
+            '        row = _projected_event(row)\n',
+            "test_an_opt_in_export_carries_the_note_in_both_of_its_places"),
+    _mutant("export_drops_a_classified_member_of_a_critique_event",
+            "    carried = {name: fields[name] for name in CRITIQUE_EVENT_MEMBERS if name in fields}\n",
+            "    carried = {name: fields[name] for name in CRITIQUE_EVENT_MEMBERS\n"
+            '              if name in fields and name != "difficulty_index"}\n',
+            "test_a_default_export_withholds_the_note_a_critique_event_carries"),
+    _mutant("export_drops_an_unclassified_member_without_counting_it",
+            "    if withheld:\n        carried[OMITTED_FIELDS] = withheld\n",
+            "    if False:\n        carried[OMITTED_FIELDS] = withheld\n",
+            "test_a_default_export_withholds_an_unclassified_member_and_counts_it",
+            "test_a_merged_critique_event_leaks_no_note_before_or_after_an_enriched_import"),
+    _mutant("export_marks_an_absent_note_of_a_critique_event_as_withheld",
+            "    if carried.get(cause.NOTE_FIELD) is not None:\n"
+            "        carried[cause.NOTE_FIELD] = OMITTED_NOTE\n",
+            "    if True:\n        carried[cause.NOTE_FIELD] = OMITTED_NOTE\n",
+            "test_a_default_export_keeps_the_absent_note_of_a_critique_event_absent"),
+    _mutant("export_carries_a_critique_payload_that_is_no_object",
+            "    if fields is None:\n"
+            "        raise Refused(f\"critique event {row.get('event_id')!r} carries fields that are no "
+            'JSON object")\n',
+            "    if fields is None:\n        fields = {}\n",
+            "test_export_refuses_a_critique_event_whose_payload_is_no_object"),
+    _mutant("merge_skips_every_critique_event_payload",
+            '        if table == "events" and row.get("kind") in EVENT_TEXT_KINDS:\n'
+            '            _validate_event_line(path, row, header.get("with_text") is True)\n',
+            "        if False:\n"
+            '            _validate_event_line(path, row, header.get("with_text") is True)\n',
+            "test_merge_refuses_a_critique_event_that_breaks_the_text_boundary"),
+    _mutant("merge_accepts_the_note_a_critique_event_carries_without_the_text_opt_in",
+            "        if fields.get(cause.NOTE_FIELD) not in (None, OMITTED_NOTE):\n"
+            "            raise Refused(f\"{where} carries its note's text in a transfer that did not opt in "
+            'to text")\n',
+            "        if False:\n"
+            "            raise Refused(f\"{where} carries its note's text in a transfer that did not opt in "
+            'to text")\n',
+            "test_merge_refuses_a_critique_event_that_breaks_the_text_boundary"),
+    _mutant("merge_accepts_a_member_a_critique_event_carries_unclassified",
+            "        if unclassified:\n"
+            '            raise Refused(f"{where} carries field(s) {unclassified!r} this record does not '
+            'classify")\n',
+            "        if False:\n"
+            '            raise Refused(f"{where} carries field(s) {unclassified!r} this record does not '
+            'classify")\n',
+            "test_merge_refuses_a_critique_event_that_breaks_the_text_boundary"),
+    _mutant("merge_accepts_any_count_of_withheld_members",
+            "        if counted is not None and (not isinstance(counted, int) or isinstance(counted, bool)\n"
+            "                                    or counted < 1):\n",
+            "        if False:\n",
+            "test_merge_refuses_a_critique_event_that_breaks_the_text_boundary"),
+    _mutant("merge_skips_the_cause_a_critique_event_carries",
+            "    if all(fields.get(name) is not None for name in cause.CAUSE_FIELDS):\n"
+            "        reason = _transferred_cause_reason(fields)\n",
+            "    if False:\n        reason = _transferred_cause_reason(fields)\n",
+            "test_merge_reads_the_cause_a_critique_event_carries_as_a_cause_row"),
+    _mutant("merge_reads_the_cause_a_critique_event_carries_only_without_text",
+            "    if all(fields.get(name) is not None for name in cause.CAUSE_FIELDS):\n"
+            "        reason = _transferred_cause_reason(fields)\n",
+            "    if not with_text and all(fields.get(name) is not None for name in cause.CAUSE_FIELDS):\n"
+            "        reason = _transferred_cause_reason(fields)\n",
+            "test_merge_reads_the_cause_a_critique_event_carries_as_a_cause_row"),
+    _mutant("merge_accepts_a_critique_payload_that_is_no_object",
+            "    if fields is None:\n"
+            '        raise Refused(f"{where} carries fields that are no JSON object")\n',
+            "    if False:\n"
+            '        raise Refused(f"{where} carries fields that are no JSON object")\n',
+            "test_merge_refuses_a_critique_event_whose_payload_is_no_json_object"),
+    _mutant("roundtrip_ignores_a_note_inside_a_critique_event",
+            '            or (table == "events" and row.get("kind") in EVENT_TEXT_KINDS\n'
+            "                and _embedded_note(row) not in (None, OMITTED_NOTE)))\n",
+            "            )\n",
+            "test_a_note_inside_a_critique_event_counts_as_a_leak"),
+    _mutant("transfer_leaves_a_member_of_a_live_critique_unclassified",
+            '    + (cause.NOTE_FIELD, OMITTED_FIELDS, "difficulty_index", "difficulty_uid", "source_key",\n',
+            '    + (cause.NOTE_FIELD, OMITTED_FIELDS, "difficulty_index", "source_key",\n',
+            "scripts/tests/test_telemetry_cause.py::test_every_member_of_a_live_critique_event_is_one_a_"
+            "transfer_classifies"),
+    _mutant("sync_writes_the_note_of_a_live_critique_unbound",
+            "        row = store.captured_cause_row(conn, {\n",
+            "        row = dict({\n",
+            "test_the_sync_binds_the_note_of_a_live_critique_at_capture",
+            "scripts/tests/test_telemetry_cause.py::test_cause_note_of_a_live_critique_is_bound_at_capture",
+            file=_SYNC),
 ]
