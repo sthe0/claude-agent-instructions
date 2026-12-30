@@ -56,6 +56,7 @@ from lib.telemetry import acceptance_report  # noqa: E402
 from lib.telemetry.acceptance_coverage import FAMILIES as COVERAGE_FAMILIES  # noqa: E402
 from lib.telemetry.acceptance_history import FAMILIES as HISTORY_FAMILIES  # noqa: E402
 from lib.telemetry import acceptance_sources  # noqa: E402
+from lib.telemetry import acceptance_substrate  # noqa: E402
 from lib.telemetry.acceptance_safety import FAMILIES as SAFETY_FAMILIES  # noqa: E402
 from lib.telemetry import acceptance_tokens  # noqa: E402
 
@@ -128,6 +129,7 @@ ADAPTERS: dict = {"automatic": partial(acceptance_automatic.automatic, families=
                   "budget": acceptance_modes.budget, "events": acceptance_events.events,
                   "history": acceptance_sources.history, "privacy": acceptance_modes.privacy,
                   "report": partial(acceptance_report.report, families=FAMILIES),
+                  "substrate": partial(acceptance_substrate.substrate, families=FAMILIES),
                   "tokens": acceptance_tokens.tokens}
 
 
@@ -157,6 +159,7 @@ def owed() -> list:
               "obligation": obligation} for family in FAMILIES for obligation in family.live]
     rows += acceptance_automatic.owed(FAMILIES) + acceptance_report.owed(FAMILIES)
     rows += _live_rows("budget", acceptance_modes.LIVE) + _live_rows("tokens", acceptance_tokens.LIVE)
+    rows += acceptance_substrate.owed(FAMILIES)
     rows += _live_rows("history", acceptance_sources.LIVE) + _live_rows("events", acceptance_events.LIVE)
     return sorted(rows, key=lambda row: (row["mode"], row["kind"], row["source"], row["obligation"]))
 

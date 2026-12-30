@@ -44,6 +44,8 @@ def load_script(name: str):
         path = SCRIPTS / f"{name}.py"
         spec = importlib.util.spec_from_file_location(name.replace("-", "_"), path)
         module = importlib.util.module_from_spec(spec)
+        # Named before it runs: a class the file defines at import looks itself up here.
+        sys.modules[spec.name] = module
         spec.loader.exec_module(module)
         _SCRIPTS[name] = module
     return _SCRIPTS[name]
@@ -128,6 +130,10 @@ class Spec:
     verify_source_merge: bool = False
     verify_authorization_chain: bool = False
     verify_suite_accounting: bool = False
+    # The substrate mode's own reading, which no other mode raises.
+    substrate: bool = False
+    expect_threshold: "float | None" = None
+    min_calibration_findings: int = 3
     fault: "str | None" = None
     fault_matrix: bool = False
     root: "Path | None" = None  # the private fixture root, set by run_contracts

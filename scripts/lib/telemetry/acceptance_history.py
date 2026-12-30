@@ -1400,11 +1400,17 @@ def _by_category(causes: list) -> dict:
 
 
 def _content_id(rows: list) -> str:
-    """The content the row ids are derived from: row 0's id is a function of the fixture's
-    digest and its index, whichever origin filed it."""
-    return "pinned-by-content" if rows and all(
-        row["difficulty"] == str(uuid.uuid5(uuid.NAMESPACE_URL, f"{FIXTURE_SHA256}:{index}"))
-        for index, row in enumerate(rows)) else "not the fixture's own row ids"
+    """The content the row ids are derived from: each row's id is a function of the fixture's
+    digest and the row's index, whichever origin filed the row and whatever order the report
+    lists the rows in (a later filing adds its rows after the earlier ones). Every row held is
+    the fixture's own row, once, or the record is not read as the fixture's; how many rows the
+    record holds is read by the identity's `rows`, not here."""
+    names = [row["difficulty"] for row in rows]
+    own = {str(uuid.uuid5(uuid.NAMESPACE_URL, f"{FIXTURE_SHA256}:{index}"))
+           for index in range(IDENTITY["unaligned_rows"])}
+    if names and len(set(names)) == len(names) and set(names) <= own:
+        return "pinned-by-content"
+    return "not the fixture's own row ids"
 
 
 def _identity_rejections(observed: dict, expected: dict) -> list:
@@ -2452,3 +2458,18 @@ FAMILIES = (
            entries=("lib.suite_gate.run_suite", "lib.suite_gate.record_admits",
                     "telemetry-bench.pair_excess")),
 )
+
+
+# --- shared with the other mode adapters ------------------------------------------------------
+# The names the `substrate` mode reads this module's private record and fixture readers under:
+# the same writers, readers and validators the families above use, so a second mode judges by
+# the record's own rules and writes no copy of them. It stands after every name it binds.
+
+bind_session = _bind_session
+event_row = _event
+filed_fixture = _filed
+expected_identity = _expected_identity
+identity_rejections = _identity_rejections
+private_profile = _private_profile
+scope_moment = _scope_moment
+scope_read = _scope_read
