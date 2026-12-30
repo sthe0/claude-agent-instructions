@@ -236,8 +236,8 @@ def test_bench_refuses_an_environment_with_recording_off(monkeypatch, capsys):
     assert bench.bench(1, 20, 20.0, 250.0)["ok"]
     assert len(runs) == 1 + 1 + 2 * len(bench.SEQUENCE) * 20  # a hook run, the registration, the pairs
 
-def test_hook_snippet_reports_cpu_then_wall_and_whether_it_appended(monkeypatch):
-    """The child prints its CPU time, its elapsed time and whether the emitter appended a line."""
+def test_hook_snippet_reports_cpu_then_wall(monkeypatch):
+    """The child prints its CPU time first and its elapsed time second."""
     class Done:
         stdout = "noise\n12.5 40.0 True\n"
         returncode = 0
@@ -245,7 +245,12 @@ def test_hook_snippet_reports_cpu_then_wall_and_whether_it_appended(monkeypatch)
     assert bench.hook_run({}) == (12.5, 40.0)
     Done.stdout = ""
     assert bench.hook_run({}) == (float("inf"), float("inf"))
-    assert "process_time" in bench.EMIT_SNIPPET and "e is not None" in bench.EMIT_SNIPPET
+    assert "process_time" in bench.EMIT_SNIPPET
+
+
+def test_hook_snippet_says_whether_it_appended():
+    """The snippet the hook runs prints whether the emitter appended a line, after the two times."""
+    assert "e is not None" in bench.EMIT_SNIPPET
 
 
 def test_a_hook_child_whose_emitter_appended_nothing_is_not_timed(monkeypatch):

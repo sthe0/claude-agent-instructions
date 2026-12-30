@@ -616,13 +616,43 @@ def _covering_windows(conn, session: str, covering_keys: "frozenset | None" = No
     return windows
 
 
+# History records that are the only entry a command left. A command's own entry names its verb, but
+# a recording attempt a later gate blocks, a dispatch refused before its child ran and a run of the
+# final verification are logged under names of their own; by the verb alone no act is read for
+# them, though the command ran and its live row was written.
+_ALONE_RECORDS = {"record_result_attempt": "record-result", "dispatch_refused": "dispatch",
+                  "verify_final_run": "verify-final"}
+
+
+def _alone_record(event: str, entry: dict, history: list, index: int, command_keys: frozenset) -> "str | None":
+    """The act key of the history record at `index` when it is the only entry its command left, and
+    None when the command's own entry holds it or when it is no such record. A recording attempt
+    is held by the result that completes it, of the same stage and before the session's next
+    attempt; a refused dispatch by the dispatch that ran and was refused immediately before it,
+    both written by one invocation. A run of the final verification stands alone."""
+    verb = _ALONE_RECORDS.get(event)
+    if verb is None or live.act_key(verb) not in command_keys:
+        return None
+    if event == "record_result_attempt":
+        end = next((n for n in range(index + 1, len(history)) if history[n].get("event") == event), len(history))
+        held = any(later.get("event") == "record_result" and later.get("stage") == entry.get("stage")
+                   for later in history[index + 1:end])
+    else:
+        before = history[index - 1] if index else {}
+        held = (event == "dispatch_refused" and before.get("event") == "dispatch"
+                and before.get("stage") == entry.get("stage"))
+    return None if held else live.act_key(verb)
+
+
 def _engine_acts(task_sessions: list, command_keys: "frozenset | None" = None) -> list:
     """(session, act, ms) of every engine-history command and gate evaluation of the sessions. A
     history entry is a command act when its event names an agentctl verb; the entries a verb logs
-    about its own steps (an attempt, a verdict, a carried review) are not separate acts. Every
-    history command act is returned — an act another command's live row already performed (a step
-    a containing command absorbed) is told from a real missing act by check_events' covered
-    classification, not dropped here. The gate evaluations are always acts."""
+    about its own steps (an attempt, a verdict, a carried review) are not separate acts, but a record
+    that is the only entry its command left is one (_alone_record): a partial start or a refusal is
+    an act of the command that made it. Every history command act is returned — an act another
+    command's live row already performed (a step a containing command absorbed) is told from a real
+    missing act by check_events' covered classification, not dropped here. The gate evaluations are
+    always acts."""
     command_keys = agentctl_command_keys() if command_keys is None else command_keys
     acts = []
     for session in task_sessions:
@@ -631,9 +661,17 @@ def _engine_acts(task_sessions: list, command_keys: "frozenset | None" = None) -
         except (OSError, ValueError):
             data = {}
         history = data.get("history") if isinstance(data, dict) else None
-        for entry in history if isinstance(history, list) else ():
-            if isinstance(entry, dict) and entry.get("event") and live.act_key(entry["event"]) in command_keys:
-                acts.append((session, live.act_key(entry["event"]), phases._ms(entry.get("ts"))))
+        history = [entry for entry in history if isinstance(entry, dict)] if isinstance(history, list) else []
+        for index, entry in enumerate(history):
+            event = entry.get("event")
+            if not event:
+                continue
+            key = live.act_key(event)
+            if key not in command_keys:
+                key = _alone_record(event, entry, history, index, command_keys)
+                if key is None:
+                    continue
+            acts.append((session, key, phases._ms(entry.get("ts"))))
     from . import gate_index
     for row in gate_index.rows(config_root.agentctl_gate_log(), set(task_sessions)):
         if row.get("gate"):
@@ -680,6 +718,25 @@ def _known_loss_for(losses: list, session: str, source_key: str, ms) -> "dict | 
                  and ms is not None and abs(loss["time_ms"] - ms) <= slack), None)
 
 
+def _known_loss_of(acts: list, losses: list, slack: float) -> dict:
+    """{index in `acts`: the index in `losses` of the entry that excuses it}, among the acts no live
+    row, window or earlier class holds. An entry excuses the act nearest to its ts within the slack
+    when that entry is the nearest to the act: the slack stands for an entry's own imprecise ts and
+    does not let the entry name an act another entry is nearer to. An entry two acts are alike near
+    excuses neither, and stays for check_events to refuse."""
+    near = sorted((abs(loss["time_ms"] - act["time_ms"]), m, n)
+                  for m, act in enumerate(acts) if act["time_ms"] is not None
+                  for n, loss in enumerate(losses)
+                  if (loss["session"], loss["act"]) == (act["session"], act["act"])
+                  and abs(loss["time_ms"] - act["time_ms"]) <= slack)
+    first_of_act, first_of_entry = {}, {}
+    for distance, m, n in near:
+        first_of_act.setdefault(m, n)
+        if first_of_entry.setdefault(n, (distance, m))[0] == distance and first_of_entry[n][1] != m:
+            first_of_entry[n] = (distance, None)
+    return {m: n for m, n in first_of_act.items() if first_of_entry[n][1] == m}
+
+
 def check_events(conn, task_id: str, window: "dict | None" = None, command_keys: "frozenset | None" = None,
                  known_losses: "list | None" = None) -> dict:
     """Each engine act of the task's sessions matched to one live event row of the same source key
@@ -690,11 +747,15 @@ def check_events(conn, task_id: str, window: "dict | None" = None, command_keys:
     act before `window` of a session with no live event was made before any emitter existed, so
     it is a loss named under lost_before_emitter; an unmatched act that one entry of
     `known_losses` (read_known_losses) names by session, act key and a ts within the match slack is
-    the counted loss known_loss:<cause>, each entry excusing one act, and an entry naming no act of
-    the task is refused; an unmatched command act (never a gate act) whose ts falls inside the
-    window of a live command row of another verb (_covering_windows) is a step that containing
-    command already performed — reported under covered, consuming no row and failing nothing; any
-    other unmatched act fails, every later act of a session with no live event among them."""
+    the counted loss known_loss:<cause> — the entry nearest to the act when the act is nearest to
+    the entry (_known_loss_of), each entry excusing one act. An entry that excuses no act is
+    refused: one naming no act of the task, one naming an act a row or an earlier class already
+    holds, a second entry naming one act, or one two acts are equally near; an unmatched
+    command act (never a gate act) whose ts
+    falls inside the window of a live command row of another verb (_covering_windows) is a step
+    that containing command already performed — reported under covered, consuming no row and
+    failing nothing; any other unmatched act fails, every later act of a session with no live
+    event among them."""
     keys = [_task_key(r) for r in conn.execute("SELECT origin, task_id, epoch FROM tasks WHERE task_id = ?", (task_id,))]
     task_sessions = sorted({s for key in keys for s in task_session_ids(conn, key)})
     pool: dict = {}
@@ -712,7 +773,7 @@ def check_events(conn, task_id: str, window: "dict | None" = None, command_keys:
     slack = EVENT_MATCH_SLACK_S * 1000.0
     verb_keys = agentctl_command_keys() if command_keys is None else command_keys
     covering = {session: _covering_windows(conn, session) for session in task_sessions}
-    missing, excused, lost, before_emitter, known, covered, matched = [], [], [], [], [], [], 0
+    missing, excused, lost, before_emitter, known, covered, unmatched, matched = [], [], [], [], [], [], [], 0
     acts = [(session, live.normalized_source_key(source_key), ms) for session, source_key, ms
             in sorted(_engine_acts(task_sessions, command_keys), key=lambda a: a[2] or 0)]
     unused = list(known_losses or ())
@@ -735,15 +796,22 @@ def check_events(conn, task_id: str, window: "dict | None" = None, command_keys:
             excused.append(act)
         elif start is None and bounds and ms is not None and bounds[0] is not None and ms < bounds[0]:
             before_emitter.append(act)
-        elif (loss := _known_loss_for(unused, session, source_key, ms)) is not None:
-            unused.remove(loss)
-            known.append({**act, "loss": "known_loss:" + loss["cause"]})
-        elif ms is not None and source_key in verb_keys and any(
-                window_key != source_key and window_start <= ms <= window_end
-                for window_key, window_start, window_end in covering.get(session, ())):
+        else:
+            unmatched.append(act)
+    excused_by = _known_loss_of(unmatched, unused, slack)
+    for index, act in enumerate(unmatched):
+        if index in excused_by:
+            known.append({**act, "loss": "known_loss:" + unused[excused_by[index]]["cause"]})
+        elif act["time_ms"] is not None and act["act"] in verb_keys and any(
+                window_key != act["act"] and window_start <= act["time_ms"] <= window_end
+                for window_key, window_start, window_end in covering.get(act["session"], ())):
             covered.append(act)
         else:
             missing.append(act)
+    if len(excused_by) != len(unused):
+        raise KnownLossError(f"known loss excuses no act — a second entry naming one act, an entry two acts are "
+                             f"equally near, or an entry whose act a live row or an earlier class holds: "
+                             f"{[loss for n, loss in enumerate(unused) if n not in excused_by.values()]}")
     return {"ok": not missing and bool(keys), "task_id": task_id, "sessions": task_sessions, "matched": matched,
             "missing": missing, "covered": covered, "excused": excused, "lost_before_first_live": len(lost),
             "lost_before_emitter": before_emitter, "known_losses": known}

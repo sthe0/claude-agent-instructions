@@ -207,7 +207,46 @@ def test_check_events_matches_hyphen_and_underscore_act_keys(world):
     assert result["matched"] == 2 and result["missing"] == [] and result["ok"]
 
 
-def test_stored_rows_of_either_spelling_read_without_rebuild(world):
+_ALONE_KEYS = frozenset({"cli:record-result", "cli:dispatch", "cli:verify-final"})
+
+
+def test_check_events_reads_a_partial_start_a_refusal_and_a_run_as_acts_of_their_commands(world):
+    """A recording attempt no result completes, a dispatch refused before its child ran and a run
+    of the final verification are the only entry their command left: each is one act, and the entry
+    a completed or a run command wrote before it is not a second one."""
+    acts_task(world, [
+        {"event": "record_result_attempt", "stage": 3, "attempt": 1, "status": "passed", "ts": at(10)},
+        {"event": "record_result_attempt", "stage": 3, "attempt": 2, "status": "passed", "ts": at(20)},
+        {"event": "record_result", "stage": 3, "status": "passed", "ts": at(20)},
+        {"event": "dispatch", "stage": 4, "returncode": 3, "ts": at(30)},
+        {"event": "dispatch_refused", "stage": 4, "reason": "recursion-cap", "ts": at(30)},
+        {"event": "dispatch_refused", "stage": 5, "reason": "grant-widening", "ts": at(40)},
+        {"event": "verify_final_run", "outcome": "failed", "ts": at(50)}],
+        [(10.5, "cli:record-result"), (20.5, "cli:record-result"), (30.5, "cli:dispatch"), (40.5, "cli:dispatch"),
+         (50.5, "cli:verify-final")])
+    conn = open_test_record()
+    try:
+        result = report.check_events(conn, "t1", command_keys=_ALONE_KEYS)
+    finally:
+        conn.close()
+    assert result["matched"] == 5 and result["missing"] == [] and result["ok"]
+
+
+def test_check_events_fails_on_a_partial_start_whose_live_row_is_not_there(world):
+    """The first attempt of one stage was blocked and left no result: no later result of that stage
+    holds it, and with no live row of its own it is a loss the check names."""
+    acts_task(world, [
+        {"event": "record_result_attempt", "stage": 3, "attempt": 1, "status": "passed", "ts": at(10)},
+        {"event": "record_result_attempt", "stage": 3, "attempt": 2, "status": "passed", "ts": at(20)},
+        {"event": "record_result", "stage": 3, "status": "passed", "ts": at(20)}],
+        [(20.5, "cli:record-result")])
+    conn = open_test_record()
+    try:
+        result = report.check_events(conn, "t1", command_keys=_ALONE_KEYS)
+    finally:
+        conn.close()
+    assert result["matched"] == 1 and [act["act"] for act in result["missing"]] == ["cli:record-result"]
+    assert not result["ok"]
     acts_task(world, [{"event": "record_result", "ts": at(10)}, {"event": "record-result", "ts": at(20)}],
               [(10.5, "cli:record_result"), (20.5, "cli:record-result")])
     before = {r[0] for r in query("SELECT source_key FROM events WHERE kind = 'command'")}
@@ -1039,7 +1078,8 @@ def known_loss(seconds=LOST_AT, **override) -> dict:
 
 def check_with_known_losses(world, tmp_path, capsys, entries, *bound, extra_acts=()):
     """check-events over a task whose act at LOST_AT (and each of `extra_acts`) has no live row,
-    with `entries` as the known-loss file; returns the exit code and the printed result."""
+    with `entries` as the known-loss file; returns the exit code and the printed result, or the
+    text of the refusal when the command refuses."""
     import telemetry as telemetry_cli
     history = [{"event": "record_result", "ts": at(s)} for s in (10, LOST_AT, *extra_acts)]
     acts_task(world, history, [(10.5, "cli:record-result")])
@@ -1047,8 +1087,8 @@ def check_with_known_losses(world, tmp_path, capsys, entries, *bound, extra_acts
     path.write_text(json.dumps({"entries": entries}), encoding="utf-8")
     capsys.readouterr()
     rc = telemetry_cli.main(["check-events", "--task", "t1", "--known-losses", str(path), *bound])
-    out = capsys.readouterr().out
-    return rc, json.loads(out) if rc in (0, 1) else None
+    captured = capsys.readouterr()
+    return rc, json.loads(captured.out) if rc in (0, 1) else captured.err
 
 
 @pytest.mark.parametrize("bound_kind", ["until", "landing"])
@@ -1064,13 +1104,17 @@ def test_check_events_accepts_named_known_loss(world, tmp_path, capsys, bound_ki
         (importer.moment_ms(at(LOST_AT)), "known_loss:killed after the save")]
 
 
-@pytest.mark.parametrize("entry", [
-    {k: v for k, v in known_loss().items() if k != "cause"}, known_loss(cause=""), known_loss(cause="  "),
-    known_loss(session="s-other"), known_loss(act="cli:replan"), known_loss(LOST_AT + 5)],
+@pytest.mark.parametrize("entry, refused", [
+    ({k: v for k, v in known_loss().items() if k != "cause"}, "known loss without a cause"),
+    (known_loss(cause=""), "known loss without a cause"),
+    (known_loss(cause="  "), "known loss without a cause"),
+    (known_loss(session="s-other"), "known loss matches no history act of the task"),
+    (known_loss(act="cli:replan"), "known loss matches no history act of the task"),
+    (known_loss(LOST_AT + 5), "known loss matches no history act of the task")],
     ids=["no-cause", "empty-cause", "blank-cause", "other-session", "other-act", "ts-outside-slack"])
-def test_known_loss_requires_cause_and_matching_history_act(world, tmp_path, capsys, entry):
-    rc, _ = check_with_known_losses(world, tmp_path, capsys, [entry], "--known-losses-until", at(100))
-    assert rc == 2
+def test_known_loss_requires_cause_and_matching_history_act(world, tmp_path, capsys, entry, refused):
+    rc, text = check_with_known_losses(world, tmp_path, capsys, [entry], "--known-losses-until", at(100))
+    assert rc == 2 and refused in text
 
 
 @pytest.mark.parametrize("bound", [LOST_AT, LOST_AT - 10])
@@ -1084,6 +1128,76 @@ def test_known_loss_entry_excuses_one_act(world, tmp_path, capsys):
                                          extra_acts=(LOST_AT + 0.5,))
     assert rc == 1
     assert len(result["known_losses"]) == 1 and len(result["missing"]) == 1
+
+
+def test_known_loss_entry_left_unused_is_refused(world, tmp_path, capsys):
+    """A second entry naming one act and an entry naming an act whose live row is there excuse
+    nothing: an exception the record does not need fails the check instead of passing silently."""
+    rc, _ = check_with_known_losses(world, tmp_path, capsys, [known_loss(), known_loss()], "--known-losses-until", at(100))
+    assert rc == 2, "a second entry naming one act excuses no act"
+
+    # The task's act at 10 has its live row: an entry naming it excuses nothing.
+    entry = {"session": "s-t1", "act": "cli:record-result", "ts": at(10), "cause": "killed after the save"}
+    rc, _ = check_with_known_losses(world, tmp_path, capsys, [entry], "--known-losses-until", at(100))
+    assert rc == 2, "an entry naming an act a live row holds excuses nothing"
+
+
+def test_known_loss_excuses_the_act_nearest_to_its_ts(world, tmp_path, capsys):
+    """Two acts without rows half a second apart: an entry whose ts is the later act's is that
+    act's, and the earlier act stays a loss however near the entry's tolerance it lies."""
+    rc, result = check_with_known_losses(world, tmp_path, capsys, [known_loss(LOST_AT + 0.5)],
+                                         "--known-losses-until", at(100), extra_acts=(LOST_AT + 0.5,))
+    assert rc == 1
+    assert [(a["time_ms"], a["loss"]) for a in result["known_losses"]] == [
+        (importer.moment_ms(at(LOST_AT + 0.5)), "known_loss:killed after the save")], \
+        "the entry excuses the act at its own ts, not the act first in time"
+    assert [a["time_ms"] for a in result["missing"]] == [importer.moment_ms(at(LOST_AT))]
+
+
+def test_known_loss_two_acts_alike_near_one_entry_excuse_neither(world, tmp_path, capsys):
+    """Two acts without rows equally near one entry: the entry names neither, so no act takes it."""
+    rc, text = check_with_known_losses(world, tmp_path, capsys, [known_loss(LOST_AT + 0.5)], "--known-losses-until", at(100),
+                                       extra_acts=(LOST_AT + 1,))
+    assert rc == 2 and "equally near" in text
+
+
+def test_known_loss_excuses_the_act_nearest_to_it_alone(world, tmp_path, capsys):
+    """Two lost acts inside the window of one entry, at different distances: the nearer act takes
+    the entry and the other stays a missing act. One entry excuses one act."""
+    rc, result = check_with_known_losses(world, tmp_path, capsys, [known_loss(LOST_AT + 1.5)],
+                                         "--known-losses-until", at(100), extra_acts=(LOST_AT + 1,))
+    assert rc == 1
+    assert [(a["time_ms"], a["loss"]) for a in result["known_losses"]] == [
+        (importer.moment_ms(at(LOST_AT + 1)), "known_loss:killed after the save")]
+    assert [a["time_ms"] for a in result["missing"]] == [importer.moment_ms(at(LOST_AT))]
+
+
+@pytest.mark.parametrize("offset, excused", [(2.0, True), (2.001, False)])
+def test_known_loss_slack_ends_at_two_seconds(world, tmp_path, capsys, offset, excused):
+    rc, _ = check_with_known_losses(world, tmp_path, capsys, [known_loss(LOST_AT + offset)],
+                                    "--known-losses-until", at(100))
+    assert rc == (0 if excused else 2)
+
+
+def test_known_losses_two_acts_two_seconds_apart_take_the_entry_of_each(world, tmp_path, capsys):
+    """Two gate evaluations of one gate two seconds apart and no row for either, with their two
+    entries in the file in the order opposite to the acts': each entry excuses the act at its own ts."""
+    import telemetry as telemetry_cli
+    task("t1")
+    world.state("s-t1", [], task="t1")
+    for seconds in (10, 12):
+        world.add(world.gate, {"ts": at(seconds), "session": "s-t1", "gate": "plan_review", "passed": True})
+    entries = [{"session": "s-t1", "act": "gate:plan_review", "ts": at(seconds), "cause": f"gate at {seconds}"}
+               for seconds in (12, 10)]
+    path = tmp_path / "known-losses.json"
+    path.write_text(json.dumps({"entries": entries}), encoding="utf-8")
+    capsys.readouterr()
+    rc = telemetry_cli.main(["check-events", "--task", "t1", "--known-losses", str(path),
+                             "--known-losses-until", at(100)])
+    result = json.loads(capsys.readouterr().out)
+    assert rc == 0, result
+    assert sorted((a["time_ms"], a["loss"]) for a in result["known_losses"]) == [
+        (importer.moment_ms(at(10)), "known_loss:gate at 10"), (importer.moment_ms(at(12)), "known_loss:gate at 12")]
 
 
 @pytest.mark.parametrize("missing", ["known-losses", "landing"])

@@ -148,6 +148,8 @@ def _problems(root: Path, mutants: list) -> list:
             # is what the catalogue can look for; a parameter pytest does not collect gives no
             # verdict when the mutant is run.
             function = test.partition("[")[0]
+            if "[" in test and not test.endswith("]"):
+                problems.append(f"{mutant['name']}: test name {node} opens a parameter and closes none")
             if not source.is_file() or f"def {function}(" not in source.read_text(encoding="utf-8"):
                 problems.append(f"{mutant['name']}: no test {node}")
     return problems

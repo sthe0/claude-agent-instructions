@@ -16,6 +16,7 @@ _TOKENS = "scripts/lib/telemetry/tokens.py"
 _K = "scripts/tests/test_telemetry_tokens.py::"
 _I = "scripts/tests/test_telemetry_importer.py::"
 _R = "scripts/tests/test_core_version_report.py::"
+_SHAPE = "scripts/tests/test_telemetry_live_shape.py::"
 _COMPARE = "scripts/telemetry-compare.py"
 _DRIVER = "scripts/telemetry-synthetic-task.py"
 _BENCH = "scripts/telemetry-bench.py"
@@ -79,6 +80,31 @@ MUTANTS = [
     {"name": "unrecorded_window_ignored", "file": _REPORT,
      "anchor": "elif bounds and ms is not None and bounds[0] <= ms <= bounds[1]:", "replacement": "elif False:",
      "tests": [_R + "test_check_events_excuses_acts_in_the_declared_unrecorded_window"]},
+    {"name": "partial_start_is_no_act", "file": _REPORT,
+     "anchor": "return None if held else live.act_key(verb)",
+     "replacement": "return None",
+     "tests": [_SHAPE + "test_check_events_reads_a_partial_start_a_refusal_and_a_run_as_acts_of_their_commands"]},
+    {"name": "attempt_held_by_a_result_past_the_next_attempt", "file": _REPORT,
+     "anchor": "for later in history[index + 1:end])",
+     "replacement": "for later in history[index + 1:])",
+     "tests": [_SHAPE + "test_check_events_reads_a_partial_start_a_refusal_and_a_run_as_acts_of_their_commands"]},
+    {"name": "refused_run_of_a_dispatch_counted_twice", "file": _REPORT,
+     "anchor": "held = (event == \"dispatch_refused\" and before.get(\"event\") == \"dispatch\"",
+     "replacement": "held = (False and before.get(\"event\") == \"dispatch\"",
+     "tests": [_SHAPE + "test_check_events_reads_a_partial_start_a_refusal_and_a_run_as_acts_of_their_commands"]},
+    {"name": "known_loss_left_unused_unnoticed", "file": _REPORT,
+     "anchor": "if len(excused_by) != len(unused):",
+     "replacement": "if False:",
+     "tests": [_SHAPE + "test_known_loss_entry_left_unused_is_refused"]},
+    {"name": "known_loss_excuses_the_first_act_in_time", "file": _REPORT,
+     "anchor": "return {m: n for m, n in first_of_act.items() if first_of_entry[n][1] == m}",
+     "replacement": "return first_of_act",
+     "tests": [_SHAPE + "test_known_loss_excuses_the_act_nearest_to_its_ts",
+               _SHAPE + "test_known_losses_two_acts_two_seconds_apart_take_the_entry_of_each"]},
+    {"name": "known_loss_alike_near_excuses_one_act", "file": _REPORT,
+     "anchor": "first_of_entry[n] = (distance, None)",
+     "replacement": "first_of_entry[n] = (distance, m)",
+     "tests": [_SHAPE + "test_known_loss_two_acts_alike_near_one_entry_excuse_neither"]},
     # check-latency
     {"name": "latency_from_last_event", "file": _REPORT,
      "anchor": "else (commit - first).total_seconds()",
@@ -161,7 +187,7 @@ MUTANTS = [
      "replacement": "if False:",
      "tests": [_C + "test_historical_task_missing_from_the_snapshot_left_out_of_both_sides"]},
 
-    {"name": "too_few_tasks_pass", "file": _COMPARE,
+    {"name": "historical_passes_on_empty_join", "file": _COMPARE,
      "anchor": 'return EXIT_PREMISE, {**payload, "ok": False, "error": f"{count} {what}, fewer than {min_tasks}"}',
      "replacement": 'return EXIT_OK, {**payload, "ok": True, "error": f"{count} {what}, fewer than {min_tasks}"}',
      "tests": [_C + "test_historical_side_fails_when_no_task_joins_the_snapshot",
