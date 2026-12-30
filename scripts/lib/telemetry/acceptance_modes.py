@@ -568,9 +568,11 @@ class _LockHeld:
     The spool's replay lock is held by a second descriptor of this process: a lock of a file
     belongs to the descriptor, so the product's own descriptor cannot take it. The record's
     write lock is held by another process, as the import holds it. `let_go` may be called more
-    than once and from another thread. `let_go_at` is when the lock was let go at the latest,
-    read on the clock of elapsed time, which reads alike in every process of the machine: for
-    the record, as the other process read the moment after its transaction ended."""
+    than once and from another thread. Both pipes to the other process are closed once it has
+    ended, whether it held the lock and let it go or could not take it. `let_go_at` is when the
+    lock was let go at the latest, read on the clock of elapsed time, which reads alike in
+    every process of the machine: for the record, as the other process read the moment after
+    its transaction ended."""
 
     def __init__(self, session: str, spool: bool):
         from lib.telemetry import live
@@ -591,8 +593,15 @@ class _LockHeld:
         if self._holder.stdout.readline() != "held\n":
             self._holder.kill()
             self._holder.wait()
+            self._close_pipes()
             raise acceptance.ContractError("another holder could not take the write lock of the run's private "
                                            "record")
+
+    def _close_pipes(self) -> None:
+        """Close both pipes to the holder. Nothing reads or writes them once it has ended; left
+        open, they are closed when the holder is dropped, wherever that is."""
+        self._holder.stdin.close()
+        self._holder.stdout.close()
 
     def let_go(self) -> None:
         with self._mutex:
@@ -609,10 +618,15 @@ class _LockHeld:
                     self._holder.stdin.flush()
                 except OSError:
                     pass  # the holder has ended, and its lock with it
-                self._holder.wait(timeout=LOCK_SAFETY_S)
-                # None where the holder ended without saying when its transaction ended: the
-                # lock is let go, and when is not read.
-                self._let_go_at = _ended_at(self._holder)
+                try:
+                    self._holder.wait(timeout=LOCK_SAFETY_S)
+                    # None where the holder ended without saying when its transaction ended: the
+                    # lock is let go, and when is not read.
+                    self._let_go_at = _ended_at(self._holder)
+                finally:
+                    # Closed whether the holder ended or not: with its pipe closed it reads an
+                    # end and ends.
+                    self._close_pipes()
 
     @property
     def let_go_at(self) -> "float | None":

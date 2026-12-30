@@ -135,6 +135,8 @@ class Spec:
     isolate: bool = False
     require_singleton: bool = False
     preserve_meter: bool = False
+    # The report mode's own reading of both populations, which no other mode raises.
+    report: bool = False
 
     def enabled(self, family: Family) -> bool:
         return any(getattr(self, flag, False) for flag in family.flags)

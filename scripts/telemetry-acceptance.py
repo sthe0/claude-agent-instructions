@@ -52,6 +52,7 @@ from lib.telemetry import acceptance  # noqa: E402
 from lib.telemetry import acceptance_automatic  # noqa: E402
 from lib.telemetry import acceptance_events  # noqa: E402
 from lib.telemetry import acceptance_modes  # noqa: E402
+from lib.telemetry import acceptance_report  # noqa: E402
 from lib.telemetry.acceptance_coverage import FAMILIES as COVERAGE_FAMILIES  # noqa: E402
 from lib.telemetry.acceptance_history import FAMILIES as HISTORY_FAMILIES  # noqa: E402
 from lib.telemetry import acceptance_sources  # noqa: E402
@@ -121,10 +122,12 @@ MODES = {
 # The adapter of each mode this delivery runs: a function of the parsed arguments returning the
 # exit code and the report, behind the existing command that holds the check. A mode absent
 # here is not delivered in this version. The automatic mode runs the contract families beside
-# the owner's control, so it is given the families the command runs.
+# the owner's control and the report mode beside its comparison, so each is given the families
+# the command runs.
 ADAPTERS: dict = {"automatic": partial(acceptance_automatic.automatic, families=FAMILIES),
                   "budget": acceptance_modes.budget, "events": acceptance_events.events,
                   "history": acceptance_sources.history, "privacy": acceptance_modes.privacy,
+                  "report": partial(acceptance_report.report, families=FAMILIES),
                   "tokens": acceptance_tokens.tokens}
 
 
@@ -152,7 +155,7 @@ def owed() -> list:
              "obligation": "the mode is not delivered in this version"} for mode in undelivered()]
     rows += [{"mode": "contracts", "kind": "live evidence", "source": family.name,
               "obligation": obligation} for family in FAMILIES for obligation in family.live]
-    rows += acceptance_automatic.owed(FAMILIES)
+    rows += acceptance_automatic.owed(FAMILIES) + acceptance_report.owed(FAMILIES)
     rows += _live_rows("budget", acceptance_modes.LIVE) + _live_rows("tokens", acceptance_tokens.LIVE)
     rows += _live_rows("history", acceptance_sources.LIVE) + _live_rows("events", acceptance_events.LIVE)
     return sorted(rows, key=lambda row: (row["mode"], row["kind"], row["source"], row["obligation"]))
@@ -224,7 +227,7 @@ def build_parser() -> argparse.ArgumentParser:
     contracts.add_argument("--offline", action="store_true",
                            help="run with no external service; obligations that need live "
                                 "evidence are reported, not required")
-    for name, flag in FAMILY_FLAGS.items():
+    for flag in FAMILY_FLAGS.values():
         contracts.add_argument(flag, action="store_true")
     contracts.add_argument("--deadline-scope", default="",
                           help="the waiters the meter deadline covers; the family judges the value")

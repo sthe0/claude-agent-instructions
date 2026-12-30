@@ -1814,6 +1814,47 @@ def test_a_product_which_really_waits_longer_than_the_bound_is_refused_by_its_re
     assert report["refused"] == expected, report["refused"]
 
 
+def test_the_record_s_lock_holder_closes_its_pipes_once_it_has_ended(tmp_path, monkeypatch):
+    """The record's write lock is held by another process, which the mode talks to over two
+    pipes. Once that process has ended the mode closes both: a pipe left open is closed when
+    the holder is dropped, wherever in a run that is, and the warning of it fails whichever
+    test runs there. A holder which held the lock closes them as the lock is let go, after the
+    moment its transaction ended was read over them, and a holder which could not take the
+    lock, because another one held it, closes them as it refuses."""
+    import subprocess
+
+    from lib import config_root
+
+    _profile(tmp_path, monkeypatch)
+    assert config_root.telemetry_db() == tmp_path / "profile" / "telemetry" / "telemetry.sqlite"
+    made = []
+
+    class Held(subprocess.Popen):
+        def __init__(self, *arguments, **keywords):
+            super().__init__(*arguments, **keywords)
+            made.append(self)
+
+    monkeypatch.setattr(modes.subprocess, "Popen", Held)
+    holder = modes._LockHeld("telemetry:holder", spool=False)
+    assert (len(made), made[0].poll()) == (1, None), "the other process holds the lock"
+    assert [pipe.closed for pipe in (made[0].stdin, made[0].stdout)] == [False, False]
+    with pytest.raises(acceptance.ContractError, match="another holder could not take the write lock"):
+        modes._LockHeld("telemetry:holder", spool=False)
+    assert len(made) == 2 and made[1].poll() is not None, "the second holder has ended"
+    assert [pipe.closed for pipe in (made[1].stdin, made[1].stdout)] == [True, True], \
+        "the pipes of the holder which could not take the lock"
+    holder.let_go()
+    holder.let_go()
+    assert (made[0].returncode, type(holder.let_go_at)) == (0, float)
+    assert [pipe.closed for pipe in (made[0].stdin, made[0].stdout)] == [True, True], \
+        "the pipes of the holder which let the lock go"
+    # The lock is let go: another holder takes it at once and ends the same way.
+    later = modes._LockHeld("telemetry:holder", spool=False)
+    later.let_go()
+    assert (len(made), later.let_go_at is not None, made[2].returncode) == (3, True, 0)
+    assert [pipe.closed for pipe in (made[2].stdin, made[2].stdout)] == [True, True]
+
+
 @pytest.mark.parametrize("reading, gap", [
     ({"held": lambda held: {**held, "wait_ms": float("nan")}}, "a wait for the spool lock has no length"),
     ({"held": lambda held: {**held, "call_ms": None}},

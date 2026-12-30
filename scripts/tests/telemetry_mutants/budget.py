@@ -94,4 +94,18 @@ MUTANTS = [
      "replacement": "            return MISSING, {**report, \"ok\": False, \"diagnostic\": \"the lock waits could not "
                     "be measured\"}\n",
      "tests": [_A + "test_what_the_bench_measured_is_refused_though_the_lock_waits_could_not_be_measured"]},
+    {"name": "budget_holder_pipes_left_open_once_the_lock_is_let_go", "file": _MODES,
+     "anchor": "                finally:\n                    # Closed whether the holder ended or not: with its pipe closed it "
+               "reads an\n                    # end and ends.\n                    self._close_pipes()\n",
+     "replacement": "                finally:\n                    # Closed whether the holder ended or not: with its pipe closed it "
+                    "reads an\n                    # end and ends.\n                    pass\n",
+     "tests": [_A + "test_the_record_s_lock_holder_closes_its_pipes_once_it_has_ended"]},
+    {"name": "budget_holder_pipes_left_open_once_it_could_not_take_the_lock", "file": _MODES,
+     "anchor": "            self._holder.wait()\n            self._close_pipes()\n",
+     "replacement": "            self._holder.wait()\n            pass\n",
+     "tests": [_A + "test_the_record_s_lock_holder_closes_its_pipes_once_it_has_ended"]},
+    {"name": "budget_holder_pipes_never_closed", "file": _MODES,
+     "anchor": "        self._holder.stdin.close()\n        self._holder.stdout.close()\n",
+     "replacement": "        pass\n",
+     "tests": [_A + "test_the_record_s_lock_holder_closes_its_pipes_once_it_has_ended"]},
 ]

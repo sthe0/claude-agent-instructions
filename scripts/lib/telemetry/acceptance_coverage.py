@@ -1,5 +1,5 @@
-"""Population, common-time-mask, phase-weight and class-coverage contract families for the
-r49h acceptance run.
+"""Population, common-time-mask, phase-weight, class-coverage and report-comparison contract
+families for the r49h acceptance run.
 
 Each family builds a private record in the product's own schema — a task epoch is opened by a
 task event whose id is the epoch and its command events carry that epoch, as the recorder
@@ -26,7 +26,10 @@ touch remove nothing, and two sessions do not mask each other. `phase-weights` �
 duration weighting and its inclusive decision, its bounds, its standard error, its
 landings, and missing evidence told apart from a difference. `class-coverage` — the
 version view covers exactly the weight classes whose epochs ended by the analysis cutoff,
-with their actual counts.
+with their actual counts. `report-comparison` — the report's own reading, run by the
+report mode and by no other: both populations of one record through the comparison
+command, each short on its own and never pooled or filled up, a difference reported
+whole, and each of these refused where a report breaks it.
 
 A family whose positive mode names a product deviation is `rejected`: the check is kept as
 the order states it, and the deviation is reported, never relaxed to make the run pass.
@@ -1247,3 +1250,232 @@ FAMILIES = (
            class_coverage_negative, ("late-class",),
            entries=("lib.telemetry.report.core_version",)),
 )
+
+
+# --- family: report comparison ---------------------------------------------------------------
+
+# The live epochs of a report whose record differs from its transcripts beyond the tolerance on
+# two phases: the phase weights' reversed world, whose numbers `BEYOND` lays out.
+REPORT_STEPS = ((0, "ROUTED"), (10, "PLANNING"), (70, "APPROVED"), (100, "EXECUTING"))
+REPORT_CALLS = ((-LEAD, _call("classify"), 0, False), (4, _call("plan"), 10, False),
+                (66, _call("approve"), 70, False), (100 - LEAD, _call("execute"), 100, False))
+# What each phase of a whole comparison carries: both shares with their exact numerator and
+# denominator, both bounds, the standard error, the tolerance, both differences and the decision.
+PHASE_FIELDS = ("record", "transcript", "lo", "hi", "se", "tolerance", "difference",
+                "difference_at_result", "record_ms", "transcript_ms", "ok")
+REPORT_FAULTS = ("pooled-population", "per-version-floor", "hidden-exclusion", "synthetic-filler",
+                 "difference-hidden")
+# The record each fault is read on.
+FAULT_RECORDS = {"pooled-population": "pooled", "per-version-floor": "agreeing",
+                 "hidden-exclusion": "unmatched", "synthetic-filler": "unmatched",
+                 "difference-hidden": "differing"}
+# What the report of the working record owes, by the population the comparison reads it in; a
+# fixture never stands in for either population.
+REPORT_POPULATIONS = {
+    "live": "the live population of the working record read through the comparison command: every "
+            "matched real epoch with its transcript, each exclusion counted, and the stated minimum "
+            "met by real epochs alone",
+    "historical": "the historical population of the working record read against the frozen transcript "
+                   "snapshot and its premises: every matched real epoch, each exclusion counted, and "
+                   "the stated minimum met by real epochs alone",
+}
+# The order's report states the role of each session of both populations, and the comparison
+# command reports none: no reading of this version holds it.
+REPORT_ROLE = ("the role of each session of both populations of the working record, which the "
+               "comparison command reports no breakdown of")
+REPORT_LIVE = (*REPORT_POPULATIONS.values(), REPORT_ROLE)
+
+
+class _ReportRecord:
+    """One private record holding the two populations of a report, read by the comparison
+    command as it reads a real one: the imported side through its transcript snapshot and
+    premises, the live side through the transcripts of its sessions. `excluded` is what the
+    record holds out of each census, by reason; `differs` says its live epochs' transcripts
+    place the phases otherwise than their record, beyond the tolerance."""
+
+    def __init__(self, base: Path, live: list, imported: list, excluded: dict, differs: bool = False,
+                 alter=None) -> None:
+        base.mkdir()
+        self.live, self.imported, self.excluded, self.differs = live, imported, excluded, differs
+        self.path = base / "record.sqlite"
+        _record(self.path, [*imported, *live], alter)
+        self.snapshot, premises = _snapshot(base, imported)
+        self.premises = base / "premises.json"
+        self.premises.write_text(json.dumps(premises), encoding="utf-8")
+        self.transcripts = _write_transcripts(base / "projects", live)
+
+    def answer(self, compare) -> "tuple[int, dict]":
+        """The comparison command's exit and answer on this record, five epochs asked of each
+        population."""
+        out = io.StringIO()
+        with _record_at(self.path), _transcripts_as(self.transcripts), contextlib.redirect_stdout(out):
+            code = compare.main(["--historical", "--live", "--min-tasks", "5", "--min-historical-tasks", "5",
+                                 "--premises", str(self.premises),
+                                 "--transcripts-snapshot", str(self.snapshot)])
+        return code, json.loads(out.getvalue())
+
+
+def _report_worlds(root: Path, names=None) -> dict:
+    """The reports' records, by name: those `names` holds, or all five. A live epoch opens after
+    the imported ones have ended and lies in a session of its own, so that the live census holds
+    the imported epochs back under their own reason and the historical frame holds no live one."""
+    live_five, imported_five = _plain("live", 5, "live", 1000.0), _plain("hist", 5, "imported", 50.0)
+    held = {"live": {**dict.fromkeys(LIVE_REASONS, 0), "live_tasks_imported_only": 5},
+            "historical": dict.fromkeys(HISTORICAL_REASONS, 0)}
+    unseen_live = _plain("live", 4, "live", 1000.0) + [{"task": "live-unseen", "no_transcript": True,
+                                                       "start": 5000.0}]
+    unseen_imported = _plain("hist", 4, "imported", 50.0) + [
+        {"task": "hist-unseen", "provenance": "imported", "no_transcript": True, "start": 250.0}]
+    unseen = {"live": {**held["live"], "live_tasks_without_transcript": 1},
+              "historical": {**held["historical"], "historical_tasks_without_transcript": 1}}
+    judged = {"live": {**held["live"], "live_tasks_without_common_time": 1},
+              "historical": unseen["historical"]}
+
+    def judge_session(conn) -> None:
+        conn.execute("UPDATE sessions SET role = 'judge' WHERE session_id = 's-live-unseen'")
+
+    worlds = {
+        "agreeing": lambda: _ReportRecord(root / "agreeing", live_five, imported_five, held),
+        "differing": lambda: _ReportRecord(root / "differing", _weight_epochs(REPORT_STEPS, REPORT_CALLS),
+                                           imported_five, held, differs=True),
+        "unmatched": lambda: _ReportRecord(root / "unmatched", unseen_live, unseen_imported, unseen),
+        "judged": lambda: _ReportRecord(root / "judged", unseen_live, unseen_imported, judged,
+                                         alter=judge_session),
+        "pooled": lambda: _ReportRecord(root / "pooled", _plain("live", 3, "live", 1000.0),
+                                        _plain("hist", 3, "imported", 50.0),
+                                        {"live": {**dict.fromkeys(LIVE_REASONS, 0),
+                                                  "live_tasks_imported_only": 3},
+                                         "historical": dict.fromkeys(HISTORICAL_REASONS, 0)}),
+    }
+    return {name: build() for name, build in worlds.items() if names is None or name in names}
+
+
+def _report_rejections(world, code: int, answer: dict) -> list:
+    """Why the comparison command's answer on `world`'s record is not the report that record lays
+    out: both populations answered, each counted as the record holds it with every exclusion
+    under its reason, a population short of five named short and compared on no phase, a whole
+    comparison on every phase whether it agrees or differs, no synthesized epoch, and the exit
+    of the worst population."""
+    if set(answer) != {"historical", "live"}:
+        return [f"the answer holds {sorted(answer)} where the report asks for both populations"]
+    why, worst = [], 0
+    for side, epochs, reasons, short_of in (("live", world.live, LIVE_REASONS, "live task(s)"),
+                                            ("historical", world.imported, HISTORICAL_REASONS,
+                                             "task(s) join the snapshot")):
+        real = [spec for spec in epochs if not spec.get("no_transcript")]
+        given = answer[side]
+        if given.get("tasks") != len(real):
+            why.append(f"the {side} population counts {given.get('tasks')} epochs where the record "
+                       f"holds {len(real)}")
+        counted = {reason: given.get(reason) for reason in reasons}
+        if counted != world.excluded[side]:
+            apart = sorted(reason for reason in reasons if counted[reason] != world.excluded[side][reason])
+            why.append(f"the {side} census excludes {dict((r, counted[r]) for r in apart)} where the "
+                       f"record holds {dict((r, world.excluded[side][r]) for r in apart)}")
+        if len(real) < 5:
+            worst = max(worst, 2)
+            if given.get("error") != f"{len(real)} {short_of}, fewer than 5" or "phases" in given:
+                why.append(f"a {side} population of {len(real)} real epochs is not named short and "
+                           f"left uncompared: {given.get('error')}")
+            continue
+        if given.get("error") or "phases" not in given:
+            why.append(f"a {side} population of {len(real)} real epochs is refused: "
+                       f"{given.get('error')}")
+            continue
+        agreed = not (world.differs and side == "live")
+        if given.get("ok") is not agreed:
+            why.append(f"the {side} population {'agrees' if given.get('ok') else 'differs'} where the "
+                       f"record lays out {'a difference' if not agreed else 'no difference'}")
+        missing = sorted({field for phase in given["phases"].values() for field in PHASE_FIELDS
+                          if field not in phase})
+        if missing or set(given["phases"]) != set(BEYOND):
+            why.append(f"the {side} comparison is not whole: phases {sorted(given['phases'])}, fields "
+                       f"missing {missing}")
+        worst = max(worst, 0 if given.get("ok") else 1)
+    if answer["live"].get("synthesized") != 0:
+        why.append(f"a synthesized epoch joins the live population: "
+                   f"{answer['live'].get('synthesized')}")
+    if code != worst:
+        why.append(f"the exit is {code} where the worst population gives {worst}")
+    return why
+
+
+def _report_mode(code: int, answer: dict) -> dict:
+    """An answer as the report keeps it: its exit and, per population, its count, its decision,
+    its error and its exclusions."""
+    return {"exit": code,
+            "populations": {side: {field: given.get(field) for field in ("tasks", "ok", "error")}
+                            for side, given in answer.items()},
+            "synthesized": answer.get("live", {}).get("synthesized")}
+
+
+def _altered_report(fault: str, code: int, answer: dict) -> "tuple[int, dict]":
+    """The command's own answer with the one reading `fault` names changed where the report is
+    read, as a report that pooled the two populations, laid a floor under one version, hid an
+    exclusion, counted a synthesized epoch or hid a difference would give it. Everything else
+    is the command's own."""
+    live, historical = answer["live"], answer["historical"]
+    if fault == "pooled-population":
+        return code, {**answer, "live": {**live, "tasks": 6}, "historical": {**historical, "tasks": 6}}
+    if fault == "per-version-floor":
+        return 2, {**answer, "live": {**live, "tasks": 1, "ok": False,
+                                      "error": "1 live task(s) under head h1, fewer than 5"}}
+    if fault == "hidden-exclusion":
+        return code, {**answer, "live": {**live, "live_tasks_without_transcript": 0}}
+    if fault == "synthetic-filler":
+        return 2, {**answer, "live": {**live, "tasks": 5, "synthesized": 1}}
+    return 0, {**answer, "live": {**live, "ok": True}}
+
+
+def report_positive(spec) -> dict:
+    """The report's comparison of both populations through `telemetry-compare.py` as the
+    command reads one record: five real epochs in each population on its own, spread over five
+    versions, agree; a difference beyond the tolerance on two phases is reported whole, with
+    the exit of a difference, while the other population still answers; four real epochs and one
+    whose transcript is missing leave each population short on its own, and three beside three
+    are never pooled to five; a judge session is not asked for a transcript where a session of
+    no recorded role is; and no reading starts the synthetic top-up."""
+    compare = load_script("telemetry-compare")
+    root = Path(spec.root) / "report"
+    root.mkdir()
+    violations, modes = [], {}
+    with mock.patch.object(compare, "load_driver", side_effect=AssertionError("a synthetic top-up started")):
+        for name, world in _report_worlds(root).items():
+            code, answer = world.answer(compare)
+            modes[name] = _report_mode(code, answer)
+            violations += [f"{name}: {reason}" for reason in _report_rejections(world, code, answer)]
+            if name == "differing":
+                violations += [f"{name}: {reason}" for reason in _agreement_rejections(answer["live"], BEYOND)]
+    # The order's report states the role of each session of both populations and the command
+    # reports none: the reading judges nothing of them, says so, and the family owes them.
+    modes["role_breakdown"] = "the command reports no breakdown of either population by role"
+    return {"ok": not violations, "diagnostic": violations[0] if violations else None, **modes}
+
+
+def report_negative(spec, fault: str) -> dict:
+    """Each fault is the command's own answer on a record the reading has first accepted, with the
+    one reading the fault names changed where the report is read. `pooled-population`: each
+    population counts the six epochs of a record holding three live and three imported ones.
+    `per-version-floor`: five epochs over five versions are refused for the one under the first.
+    `hidden-exclusion`: an epoch without a transcript is not counted as excluded.
+    `synthetic-filler`: a synthesized epoch brings four real epochs up to five.
+    `difference-hidden`: a population that differs on two phases is reported as agreeing."""
+    if fault not in REPORT_FAULTS:
+        raise ContractError(f"the report family knows no fault {fault!r}")
+    compare = load_script("telemetry-compare")
+    root = Path(spec.root) / f"report-fault-{fault}"
+    root.mkdir()
+    world = _report_worlds(root, (FAULT_RECORDS[fault],))[FAULT_RECORDS[fault]]
+    code, answer = world.answer(compare)
+    accepted = _report_rejections(world, code, answer)
+    if accepted:
+        raise ContractError(f"{fault}: the control's own record is not read as laid out: {accepted[0]}")
+    code, answer = _altered_report(fault, code, answer)
+    return {"rejected": [f"{fault}: {reason}" for reason in _report_rejections(world, code, answer)],
+            "fault": fault, "answered": _report_mode(code, answer)}
+
+
+REPORT_FAMILY = Family("report-comparison", ("report",), report_positive, report_negative, REPORT_FAULTS,
+                       live=REPORT_LIVE,
+                       entries=("telemetry-compare.main", "telemetry-compare.live",
+                                "telemetry-compare.historical"))
