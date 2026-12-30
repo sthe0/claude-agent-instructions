@@ -53,6 +53,7 @@ from lib.telemetry import acceptance_automatic  # noqa: E402
 from lib.telemetry import acceptance_modes  # noqa: E402
 from lib.telemetry.acceptance_coverage import FAMILIES as COVERAGE_FAMILIES  # noqa: E402
 from lib.telemetry.acceptance_history import FAMILIES as HISTORY_FAMILIES  # noqa: E402
+from lib.telemetry import acceptance_sources  # noqa: E402
 from lib.telemetry.acceptance_safety import FAMILIES as SAFETY_FAMILIES  # noqa: E402
 from lib.telemetry import acceptance_tokens  # noqa: E402
 
@@ -121,8 +122,8 @@ MODES = {
 # here is not delivered in this version. The automatic mode runs the contract families beside
 # the owner's control, so it is given the families the command runs.
 ADAPTERS: dict = {"automatic": partial(acceptance_automatic.automatic, families=FAMILIES),
-                  "budget": acceptance_modes.budget, "privacy": acceptance_modes.privacy,
-                  "tokens": acceptance_tokens.tokens}
+                  "budget": acceptance_modes.budget, "history": acceptance_sources.history,
+                  "privacy": acceptance_modes.privacy, "tokens": acceptance_tokens.tokens}
 
 
 def undelivered() -> tuple:
@@ -151,6 +152,7 @@ def owed() -> list:
               "obligation": obligation} for family in FAMILIES for obligation in family.live]
     rows += acceptance_automatic.owed(FAMILIES)
     rows += _live_rows("budget", acceptance_modes.LIVE) + _live_rows("tokens", acceptance_tokens.LIVE)
+    rows += _live_rows("history", acceptance_sources.LIVE)
     return sorted(rows, key=lambda row: (row["mode"], row["kind"], row["source"], row["obligation"]))
 
 

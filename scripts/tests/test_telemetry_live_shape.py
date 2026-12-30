@@ -516,6 +516,39 @@ def test_snapshot_take_fails_on_oserror(world, monkeypatch, tmp_path):
     assert telemetry_cli.main(["snapshot-sources", "--out", str(tmp_path / "snap-b")]) == 1
 
 
+@pytest.mark.parametrize("which, where", [("gate", "at_a_line_end"), ("gate", "inside_a_line"),
+                                          ("state", "inside_a_line")])
+def test_snapshot_source_cut_between_measure_and_copy_is_skipped(world, monkeypatch, tmp_path, capsys, which,
+                                                                  where):
+    """A source cut between its measure and its copy ends the copy early — after a whole line or
+    inside one — and it then holds less than was measured, so it is no copy of the measured
+    source. It is skipped with the cause and never listed: the whole lines lost at a line end
+    import cleanly and would otherwise pass for every row of the source. An engine state file is
+    copied under the same rule as a ledger, although it is one line."""
+    import telemetry as telemetry_cli
+    made = sources(world)
+    source = world.gate if which == "gate" else made["state"]
+    whole = source.read_bytes()
+    lines = whole.splitlines(keepends=True)
+    cut = len(lines[0]) if where == "at_a_line_end" else (
+        len(whole) // 2 if len(lines) == 1 else len(lines[0]) + len(lines[1]) // 2)
+    real = snapshot.shutil.disk_usage
+
+    def measure_then_cut(path):
+        with open(source, "r+b") as handle:
+            handle.truncate(cut)
+        return real(path)
+    monkeypatch.setattr(snapshot.shutil, "disk_usage", measure_then_cut)
+    out = tmp_path / "snap"
+    assert telemetry_cli.main(["snapshot-sources", "--out", str(out)]) == 1
+    printed = json.loads(capsys.readouterr().out)
+    assert source.stat().st_size == cut
+    assert str(source) not in {f["live"] for f in manifest(out)}
+    assert [s["live"] for s in printed["skipped"]] == [str(source)]
+    assert f"short copy: {cut} of {len(whole)} bytes" in printed["skipped"][0]["error"]
+    assert all(path.read_bytes() != source.read_bytes() for path in (out / "files").iterdir())
+
+
 def landing_at(world, moment: datetime) -> Path:
     path = world.tmp / "landed.json"
     path.write_text(json.dumps({"landed_at": moment.isoformat()}), encoding="utf-8")
@@ -684,6 +717,71 @@ def test_check_reconcile_still_fails_missing_row_after_horizon(world, monkeypatc
     assert code == 1 and not result["reconciled"], result
     ledger = result["kinds"]["ledger"]
     assert ledger["missing"] == 1 and ledger["counted"].get("retention_pruned", 0) == 0
+
+
+def test_check_reconcile_judges_retention_at_the_snapshot_not_at_the_check(world, monkeypatch, tmp_path):
+    """The retention carve-out is judged when the sources were measured, not when the check runs.
+    The deleted gate row is 14 days and half an hour old: past its kind's 14-day window now, so a
+    check that judges by its own clock counts it retention_pruned and passes. The snapshot is timed
+    an hour back, when the row was still inside its window, so its absence is a loss. `taken_at`
+    serves a manifest written before `started_at` was recorded; a manifest with neither is refused."""
+    from lib.telemetry import reconcile
+    pin_prune_config(monkeypatch, tmp_path, "gate=14, decision=14")
+    sources(world)
+    written = datetime.now(timezone.utc) - timedelta(days=14, minutes=30)
+    world.add(world.gate, {"ts": int(written.timestamp() * 1000), "session": "R", "gate": "plan", "passed": True})
+    assert world.run(replay_all_spools=True)["rows_added"] > 0
+    out = take(world)
+    path = out / snapshot.MANIFEST
+    full = json.loads(path.read_text(encoding="utf-8"))
+    an_hour_back = (datetime.now(timezone.utc) - timedelta(hours=1)).isoformat(timespec="seconds")
+    scratch = scratch_import(world, monkeypatch, out)
+    assert mutate(config_root.telemetry_db(), "DELETE FROM events WHERE event_id = "
+                                                 "(SELECT event_id FROM events WHERE kind = 'gate' "
+                                                 "ORDER BY time DESC LIMIT 1)") == 1
+    for kept in (("started_at", "taken_at"), ("taken_at",)):
+        times = {key: an_hour_back for key in kept}
+        path.write_text(json.dumps({**{k: v for k, v in full.items() if k not in ("started_at", "taken_at")},
+                                    **times}), encoding="utf-8")
+        code, result = reconcile_run(scratch, out)
+        assert code == 1 and not result["reconciled"], (kept, result)
+        assert result["kinds"]["ledger"]["missing"] == 1
+        assert result["kinds"]["ledger"]["counted"].get("retention_pruned", 0) == 0
+        assert result["retention_now"] == an_hour_back
+    path.write_text(json.dumps({k: v for k, v in full.items() if k not in ("started_at", "taken_at")}),
+                    encoding="utf-8")
+    with pytest.raises(reconcile.ReconcileInputError, match="names no time the snapshot was taken"):
+        reconcile_run(scratch, out)
+
+
+def test_check_reconcile_reports_bytes_appended_after_the_snapshot(world, monkeypatch):
+    """Bytes a live source gained after its copy lie past the snapshot: summed as later_bytes and
+    read by no comparison of the check."""
+    _, out, scratch = imported_live(world, monkeypatch)
+    added = world.add(world.gate, world.gate_line("R", "late", seconds=9))
+    code, result = reconcile_run(scratch, out)
+    assert code == 0, result
+    assert result["later_bytes"] == len(added[0][2])
+    assert result["later_unknown"] == []
+
+
+@pytest.mark.parametrize("how", ["gone", "shorter"])
+def test_check_reconcile_names_a_source_gone_or_shorter_than_its_copy(world, monkeypatch, how):
+    """A live source that is gone, or now shorter than its copy, has a later size no reading can
+    take. It is named in later_unknown and summed as none: zero bytes later is a reading, and this
+    is not one."""
+    _, out, scratch = imported_live(world, monkeypatch)
+    live = world.gate
+    if how == "gone":
+        live.unlink()
+    else:
+        live.write_bytes(live.read_bytes()[:10])
+    code, result = reconcile_run(scratch, out)
+    assert code == 0, result
+    assert result["later_unknown"] == [str(live)], result
+    assert result["later_bytes"] == sum(
+        Path(path).stat().st_size - entry["size"]
+        for path, entry in snapshot.Snapshot(out).files.items() if path != str(live))
 
 
 def test_check_reconcile_never_prunes_an_empty_time_row(world, monkeypatch):

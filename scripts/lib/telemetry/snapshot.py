@@ -12,6 +12,13 @@ and back-reference by the live path, so a later live import of the same lines ad
 before any copy unless the free space also covers twice the live record; reconcile.py compares an
 import of such a slice with the live record.
 
+A copy that ends before the size it had when measured is no copy: the source was cut between
+its measure and the copy, and the lines it held when measured are lost, whole at a line end or
+in part inside a line. Such a copy is not listed in the manifest; its source is skipped with the
+cause and `snapshot-sources` exits 1. Nothing marks a copy as whole but its measured size, so
+the manifest also records when the measure began (`started_at`): reconcile.py judges retention
+there, on the frozen input, rather than when the check runs.
+
 Spools are not part of a snapshot: an import run on a scratch record points
 AGENTCTL_TELEMETRY_SPOOL at a scratch directory of its own.
 """
@@ -49,7 +56,9 @@ def _sources() -> "list[tuple[str, Path]]":
     return [found[key] for key in sorted(found)]
 
 
-def _copy_prefix(source: Path, target: Path, size: int) -> None:
+def _copy_prefix(source: Path, target: Path, size: int) -> int:
+    """Copy the first `size` bytes of `source` into `target`; how many were copied. Fewer means
+    the source ended before `size`: it was cut between its measure and this copy."""
     remaining = size
     with open(source, "rb") as src, open(target, "wb") as dst:
         while remaining > 0:
@@ -58,6 +67,15 @@ def _copy_prefix(source: Path, target: Path, size: int) -> None:
                 break
             dst.write(chunk)
             remaining -= len(chunk)
+    return size - remaining
+
+
+class ShortCopy(OSError):
+    def __init__(self, copied: int, size: int) -> None:
+        """`copied` of the `size` bytes measured reached the copy; a state file is read like a
+        ledger here, so its cut is refused the same way."""
+        super().__init__(f"short copy: {copied} of {size} bytes; the source was cut between its "
+                        "measure and its copy")
 
 
 class InsufficientSpace(SnapshotError):
@@ -72,11 +90,13 @@ def take(out_dir, since_s: "float | None" = None, check_space: bool = False) -> 
     `since_s`: only the sources last written at or after this epoch time, each still cut at the
     size it had when measured. `check_space`: refuse before any copy (InsufficientSpace) unless
     the free bytes cover the copies plus twice the live record, room for a scratch record an
-    import of the copies builds. Raises SnapshotError when the filesystem lacks room."""
+    import of the copies builds. Raises SnapshotError when the filesystem lacks room. A source
+    that ends before the size measured for it (ShortCopy) is skipped like an unreadable one."""
     from lib import config_root
     out = Path(out_dir)
     if out.exists():
         raise SnapshotError(f"{out} already exists")
+    started = datetime.now(timezone.utc)
     measured, skipped, vanished = [], [], []
     for kind, path in _sources():
         try:
@@ -106,11 +126,10 @@ def take(out_dir, since_s: "float | None" = None, check_space: bool = False) -> 
     for number, (kind, path, size) in enumerate(measured):
         copy = Path("files") / f"{number:06d}{path.suffix}"
         try:
-            if kind == STATE:
-                shutil.copyfile(path, out / copy)
-            else:
-                _copy_prefix(path, out / copy, size)
-            size = (out / copy).stat().st_size
+            copied = _copy_prefix(path, out / copy, size)
+            if copied < size:
+                (out / copy).unlink()
+                raise ShortCopy(copied, size)
         except FileNotFoundError as err:
             if path.exists():
                 skipped.append({"live": str(path), "error": repr(err)})
@@ -121,7 +140,8 @@ def take(out_dir, since_s: "float | None" = None, check_space: bool = False) -> 
             skipped.append({"live": str(path), "error": repr(err)})
             continue
         files.append({"kind": kind, "live": str(path), "copy": str(copy), "size": size})
-    manifest = {"taken_at": datetime.now(timezone.utc).isoformat(timespec="seconds"), "files": files,
+    manifest = {"started_at": started.isoformat(timespec="seconds"),
+                "taken_at": datetime.now(timezone.utc).isoformat(timespec="seconds"), "files": files,
                 "skipped": skipped, "vanished": vanished}
     (out / MANIFEST).write_text(json.dumps(manifest, indent=1, sort_keys=True), encoding="utf-8")
     return {"out": str(out), "files": len(files), "bytes": sum(f["size"] for f in files), "skipped": skipped,
@@ -133,6 +153,7 @@ class Snapshot:
         self.root = Path(root)
         manifest = json.loads((self.root / MANIFEST).read_text(encoding="utf-8"))
         self.files = {entry["live"]: entry for entry in manifest["files"]}
+        self.frozen_at = manifest.get("started_at") or manifest.get("taken_at")
 
     def copy_of(self, live_path) -> "Path | None":
         entry = self.files.get(str(live_path))
