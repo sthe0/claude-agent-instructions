@@ -177,6 +177,10 @@ def test_the_mode_names_the_live_evidence_it_does_not_take_and_answers_2(tmp_pat
     owed = report["missing_inputs"]
     assert [(row["source"], row["status"]) for row in owed] == [(source, "unavailable") for source in tokens.LIVE]
     assert [row["obligation"] for row in owed] == list(tokens.LIVE.values())
+    # what the run could not take is what the command's rows of owed evidence name
+    assert {("tokens", "live evidence", row["source"], row["obligation"]) for row in owed} == {
+        (row["mode"], row["kind"], row["source"], row["obligation"])
+        for row in command.owed() if row["mode"] == "tokens"}
     assert report["diagnostic"] == f"missing input: live evidence for tokens: {tokens.LIVE['record']}"
     absent = {source for source, state in report["sources"].items() if state == "absent"}
     assert {"record", "inventory of the judge's dispatch attempts", "landing record",

@@ -372,7 +372,8 @@ def test_the_fault_matrix_passes_only_when_every_fault_is_refused_alone():
     # flag the command line knows.
     caught = _family("caught", _prove, _refuse, ("first", "second"), flag="verify_projection")
     code, report = acceptance.run_fault_matrix(_spec([caught]), [caught])
-    assert code == PROVED and (report["ok"], report["escaped"], report["diagnostic"]) == (True, [], None)
+    assert code == PROVED
+    assert (report["ok"], report["escaped"], report["not_run"], report["diagnostic"]) == (True, [], [], None)
     assert sorted(report["faults"]) == ["first", "second"]
     assert {row["exit"] for row in report["faults"].values()} == {REJECTED}
 
@@ -380,6 +381,148 @@ def test_the_fault_matrix_passes_only_when_every_fault_is_refused_alone():
     code, report = acceptance.run_fault_matrix(_spec([caught, escaped]), [caught, escaped])
     assert code == REJECTED and report["escaped"] == ["third"]
     assert report["faults"]["third"]["exit"] == PROVED
+    assert (report["ok"], report["not_run"]) == (False, [])
+
+
+def test_a_fault_whose_run_gave_no_verdict_is_neither_refused_nor_admitted():
+    """A negative mode that cannot run gives no verdict. The matrix does not count that fault as
+    detected and does not read it as a fault the product admitted: the matrix is missing
+    evidence, naming the faults that gave no verdict beside those that ran."""
+    caught = _family("caught", _prove, _refuse, ("first",), flag="verify_projection")
+
+    def cannot_run(spec, fault):
+        raise acceptance.ContractError("the private fixture could not be made")
+
+    stalled = _family("stalled", _prove, cannot_run, ("second",), flag="verify_populations")
+    code, report = acceptance.run_fault_matrix(_spec([caught, stalled]), [caught, stalled])
+    assert (code, report["ok"], report["diagnostic"]) == (
+        MISSING, False, "faults that gave no verdict: ['second']")
+    assert (report["faults"]["first"]["exit"], report["faults"]["second"]["exit"]) == (REJECTED, MISSING)
+    # The row of a fault that could not run carries what its run read: no verdict and why.
+    assert report["faults"]["second"]["diagnostic"] == (
+        "missing evidence: stalled: fault:second: the private fixture could not be made")
+    assert (report["escaped"], report["not_run"], report["faultless_families"]) == ([], ["second"], [])
+
+    # A fault that was admitted is still reported beside one that gave no verdict.
+    escaped = _family("escaped", _prove, _escape, ("third",), flag="verify_common_mask")
+    code, report = acceptance.run_fault_matrix(_spec([caught, stalled, escaped]), [caught, stalled, escaped])
+    assert code == MISSING and (report["escaped"], report["not_run"]) == (["third"], ["second"])
+
+    # A family whose negative path is not delivered yet gives no verdict in the same way.
+    pending = _family("pending", _prove, None, ("fourth",), flag="verify_note_binding")
+    code, report = acceptance.run_fault_matrix(_spec([caught, pending]), [caught, pending])
+    assert (code, report["not_run"], report["diagnostic"]) == (
+        MISSING, ["fourth"], "faults that gave no verdict: ['fourth']")
+
+
+def _held_to(fault, families):
+    """A fault matrix, held to `fault`, run inside the offline guard. The spec is the one
+    `_spec` makes and is changed in place: a copy through the dataclass fields would drop the
+    flags of a stand-in family that are no field of the specification."""
+    spec = _spec(families)
+    spec.fault, spec.fault_matrix = fault, True
+    with acceptance.OfflineGuard():
+        return acceptance.run_guarded(spec, families)
+
+
+def test_a_matrix_held_to_one_fault_exits_with_that_fault_s_row():
+    """`--fault-matrix` with `--fault NAME` is one run: the negative control of a command line
+    the order gives with the matrix. The matrix runs whole and is reported whole. The named
+    fault decides the exit only on a completed stand, where every fault gave a verdict and no
+    other fault escaped: there the fault its own family refused as the sole cause exits 1 with
+    its named diagnostic. A fault no enabled family owns is unknown, as in a run of it alone."""
+    caught = _family("caught", _prove, _refuse, ("first", "second"), flag="verify_projection")
+    code, report = _held_to("second", [caught])
+    assert (code, report["ok"], report["held_to"]) == (REJECTED, False, "second")
+    assert report["diagnostic"] == report["faults"]["second"]["diagnostic"] == (
+        "second: refused as the order requires")
+    assert (report["escaped"], report["not_run"]) == ([], [])
+    assert {fault: row["exit"] for fault, row in report["faults"].items()} == {
+        "first": REJECTED, "second": REJECTED}
+    code, report = _held_to("no-such-fault", [caught])
+    assert (code, report["ok"], report["held_to"]) == (MISSING, False, "no-such-fault")
+    assert report["diagnostic"] == "unknown fault 'no-such-fault'; known: ['first', 'second']"
+    # Without a named fault the same matrix exits with the whole of it.
+    code, report = acceptance.run_fault_matrix(_spec([caught]), [caught])
+    assert (code, report["ok"]) == (PROVED, True)
+    assert "held_to" not in report
+
+
+def test_a_matrix_held_to_a_fault_decides_only_on_a_completed_stand():
+    """The order asks first for a completed harness and a valid control beside the named
+    fault. A fault that could not run, a family with no fault or no product path, another fault
+    that escaped or a positive mode of the owning family that did not prove leaves the run
+    with no answer about the named fault, even where its own row was refused: the run answers 2
+    and names what the stand lacks. The named fault's own escape is the one case that answers
+    0."""
+    caught = _family("caught", _prove, _refuse, ("first", "second"), flag="verify_projection")
+    escaped = _family("escaped", _prove, _escape, ("third",), flag="verify_populations")
+
+    def cannot_run(spec, fault):
+        raise acceptance.ContractError("the private fixture could not be made")
+
+    stalled = _family("stalled", _prove, cannot_run, ("fourth",), flag="verify_common_mask")
+    # A family whose own positive mode fails while its negative mode refuses its fault.
+    weak = _family("weak", _reject, _refuse, ("weak-fault",), flag="verify_note_binding")
+    faultless = _family("faultless", _prove)
+    no_verdict = "faults that gave no verdict: "
+
+    # Another fault escaped beside the named one: an unrelated failure.
+    code, report = _held_to("first", [caught, escaped])
+    assert (code, report["ok"], report["held_to"]) == (MISSING, False, "first")
+    assert report["diagnostic"] == "faults escaped detection beside the fault held to: ['third']"
+    # The named fault escaped and nothing else is wrong: that is the one answer of 0.
+    code, report = _held_to("third", [caught, escaped])
+    assert (code, report["ok"], report["held_to"]) == (PROVED, True, "third")
+    assert report["diagnostic"] == "fault 'third' escaped detection in escaped"
+
+    # A fault that could not start beside the refused named fault, and the named one itself.
+    for fault in ("first", "fourth"):
+        code, report = _held_to(fault, [caught, stalled])
+        assert (code, report["ok"], report["held_to"]) == (MISSING, False, fault)
+        assert report["diagnostic"] == no_verdict + "['fourth']"
+        # The named fault was refused in its own row, and that is still no control.
+        assert (report["faults"]["first"]["exit"], report["faults"]["fourth"]["exit"]) == (REJECTED, MISSING)
+
+    # The target family's positive mode fails in the row of each other fault: no control, though
+    # the target's own fault was refused.
+    code, report = _held_to("weak-fault", [caught, weak])
+    assert (code, report["ok"], report["held_to"]) == (MISSING, False, "weak-fault")
+    assert report["diagnostic"] == no_verdict + "['first', 'second']"
+    assert report["faults"]["weak-fault"]["exit"] == REJECTED
+    # The family that owns the named fault is the one family on the stand, and its positive mode
+    # fails while its negative mode refuses: the row of its own fault ran the negative mode
+    # alone, so that refusal is no control. A family that has a negative mode and no positive
+    # one yet is in the same case.
+    def stalled_positive(spec):
+        raise acceptance.ContractError("the private fixture could not be made")
+
+    for positive, why in ((_reject, "the product left the contract"),
+                          (stalled_positive, "positive: the private fixture could not be made"),
+                          (None, "family weak names no positive path")):
+        weak = _family("weak", positive, _refuse, ("weak-fault",), flag="verify_note_binding")
+        code, report = _held_to("weak-fault", [weak])
+        assert (code, report["ok"], report["held_to"]) == (MISSING, False, "weak-fault")
+        assert report["diagnostic"] == f"the positive control of weak did not prove: {why}"
+        assert report["faults"]["weak-fault"]["exit"] == REJECTED
+    # An enabled family with no fault to run leaves the matrix with a validation left out.
+    code, report = _held_to("first", [caught, faultless])
+    assert code == MISSING and report["held_to"] == "first"
+    assert report["diagnostic"] == ("enabled families that name no product entry point or no fault: "
+                                    "['faultless']")
+    # Two families name one fault. The family whose run decided the row is the one whose
+    # positive mode is the control: the earlier family's refusal is not the row's answer.
+    early = _family("early", _prove, _refuse, ("shared",), flag="verify_note_binding")
+    late = _family("late", _reject, _escape, ("shared",), flag="verify_source_merge")
+    code, report = _held_to("shared", [early, late])
+    assert (code, report["faults"]["shared"]["family"]) == (MISSING, "late")
+    assert report["diagnostic"] == "the positive control of late did not prove: the product left the contract"
+    late = _family("late", _prove, _escape, ("shared",), flag="verify_source_merge")
+    code, report = _held_to("shared", [early, late])
+    assert (code, report["diagnostic"]) == (PROVED, "fault 'shared' escaped detection in late")
+    # Nothing else on the stand and the positive mode in order: the refusal is the control.
+    code, report = _held_to("first", [caught])
+    assert (code, report["diagnostic"]) == (REJECTED, "first: refused as the order requires")
 
 
 def test_a_matrix_or_a_family_with_no_fault_to_run_proves_nothing():
@@ -529,9 +672,8 @@ def test_the_version_names_the_interface(capsys):
     assert capsys.readouterr().out.strip() == "telemetry-acceptance r49h"
 
 
-def test_an_unknown_option_or_two_fault_modes_are_refused():
-    for argv in (["contracts", "--no-such-option"], ["contracts", "--offline", "--fault", "a",
-                                                      "--fault-matrix"]):
+def test_an_unknown_option_is_refused():
+    for argv in (["contracts", "--no-such-option"], ["automatic", "--offline", "--no-such-option"]):
         with pytest.raises(SystemExit) as stopped:
             command.main(argv)
         assert stopped.value.code == MISSING
@@ -649,8 +791,7 @@ def test_the_modes_the_plan_invokes_and_their_options_are_the_command_s_interfac
 def test_a_mode_parses_the_options_of_its_row_and_no_other(mode):
     """The command line of a mode takes each option of its row with the kind of value the row
     names, and refuses an option of another mode and an abbreviation of its own."""
-    # the two fault modes of `contracts` are exclusive, so one of them is left out of its line
-    argv = _argv(mode, *(("--fault-matrix",) if mode == "contracts" else ()))
+    argv = _argv(mode)
     assert _parse(argv).command == mode
     with pytest.raises(SystemExit) as stopped:
         _parse([*argv, "--no-such-option"])
@@ -666,8 +807,9 @@ def test_a_mode_parses_the_options_of_its_row_and_no_other(mode):
 
 
 def test_the_options_a_mode_declares_are_those_of_its_row():
-    """The parsers are built from the table, `contracts` by hand: its parser takes what its row
-    names, an integer where the row marks one, and its two fault modes stay exclusive."""
+    """The parsers are built from the table, `contracts` by hand: each parser takes what its row
+    names and an integer where the row marks one. A row's fault and its fault matrix are both
+    options of its parser, and one command line takes both."""
     choices = command.build_parser()._subparsers._group_actions[0].choices
     for mode, sub in choices.items():
         assert set(sub._option_string_actions) == _options(mode) | {"-h", "--help"}
@@ -727,6 +869,10 @@ def test_each_live_obligation_is_a_missing_input_unless_the_run_is_offline(famil
     assert report["missing_inputs"] == [{"family": family.name, "obligation": obligation}
                                         for obligation in family.live]
     assert report["diagnostic"].startswith(f"missing input: live evidence for {family.name}: ")
+    # the same obligations are rows of what no run can take in this version
+    for obligation in family.live:
+        assert {"mode": "contracts", "kind": "live evidence", "source": family.name,
+                "obligation": obligation} in command.owed()
 
     code, report = command.run(_parse(["contracts", "--offline", *flag]))
     assert code != MISSING or "missing evidence" in report["diagnostic"]
@@ -737,6 +883,42 @@ def test_the_report_is_json_on_stdout(capsys):
     assert command.main(["contracts", "--offline", "--verify-projection", "--fault", "no-such-fault"]) == MISSING
     report = json.loads(capsys.readouterr().out)
     assert report["command"] == "contracts" and report["acceptance"] == "r49h"
+
+
+def test_what_no_run_can_take_is_printed_row_by_row(capsys):
+    """`--owed` prints one row per item no run can take in this version and exits. A mode
+    without an adapter is a row, and a run of that mode says the same; each row is one item,
+    and the rows come in one order."""
+    with pytest.raises(SystemExit) as stopped:
+        command.main(["--owed"])
+    assert stopped.value.code == 0
+    listed = json.loads(capsys.readouterr().out)
+    assert listed["acceptance"] == acceptance.ACCEPTANCE_VERSION
+    rows = listed["rows"]
+    assert rows and rows == sorted(rows, key=lambda row: (row["mode"], row["kind"], row["source"],
+                                                          row["obligation"]))
+    assert len({(row["mode"], row["kind"], row["source"], row["obligation"]) for row in rows}) == len(rows)
+    assert {row["kind"] for row in rows} == {"adapter", "live evidence", "product entry"}
+    assert {(row["mode"], row["obligation"]) for row in rows if row["kind"] == "adapter"} == {
+        (mode, "the mode is not delivered in this version") for mode in command.undelivered()}
+    for mode in command.undelivered():
+        assert command.run(_parse([mode]))[0] == MISSING
+
+
+def test_the_live_evidence_the_adapters_owe_is_read_from_their_own_lists():
+    """The live obligations of the adapters that have a list of them are rows under their
+    mode's name, each named by the source that would hold it where the adapter names one."""
+    from lib.telemetry import acceptance_automatic, acceptance_tokens
+
+    rows = {(row["mode"], row["kind"], row["source"], row["obligation"]) for row in command.owed()}
+    assert {("budget", "live evidence", "the working profile", obligation) for obligation in modes.LIVE} <= rows
+    assert {("tokens", "live evidence", source, obligation)
+            for source, obligation in acceptance_tokens.LIVE.items()} <= rows
+    assert {row[1] for row in rows if row[0] in ("budget", "tokens")} == {"live evidence"}
+    # the automatic mode's live rows are the obligations of the families its flags can enable
+    assert {row[2:] for row in rows if row[0] == "automatic" and row[1] == "live evidence"} == {
+        (family.name, obligation) for family in command.FAMILIES for obligation in family.live} | {
+        ("archive-owner", obligation) for obligation in acceptance_automatic.LIVE}
 
 
 # --- the run stays away from the working record and spool -----------------------------------
@@ -1478,6 +1660,9 @@ def test_a_number_below_the_order_s_or_not_given_and_a_run_that_is_not_offline_a
     assert (code, report["diagnostic"]) == (expected, diagnostic), report
     if diagnostic.startswith("missing input:"):
         assert report["missing_inputs"] == [{"obligation": modes.LIVE[0]}]
+        # what the run could not take is a row of what the command owes
+        assert ("budget", "live evidence", "the working profile", modes.LIVE[0]) in {
+            (row["mode"], row["kind"], row["source"], row["obligation"]) for row in command.owed()}
 
 
 FAILED = dict(HELD, failed=True)

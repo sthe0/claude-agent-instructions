@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Local acceptance for the telemetry record (interface r49h).
 
-  telemetry-acceptance.py contracts [--offline] [family flags] [--fault NAME | --fault-matrix]
+  telemetry-acceptance.py contracts [--offline] [family flags] [--fault NAME] [--fault-matrix]
 
 `contracts` runs the contract families its flags enable over private disposable fixtures. Every
 expected result is derived from the fixture, never read from the code under judgment. A family
@@ -21,23 +21,35 @@ Exit codes are part of the interface:
      does not provide.
 
 `--fault-matrix` runs every fault of the enabled families alone, each through the same command,
-and exits 0 only when each was rejected with exit 1.
+and exits 0 only when each was rejected with exit 1. A `--fault NAME` beside the matrix holds the
+run to that fault, which is how the order gives the negative control of a command line that runs
+the matrix: the matrix still runs whole and is reported whole. The named fault decides the exit
+only when every fault gave a verdict, no other fault escaped and the family that owns the fault
+has proved its own positive mode; there its refusal exits 1 with its named diagnostic and its
+escape 0. Anything else the stand lacks exits 2 and is named.
 
 The other modes the order names (`MODES` below) take the options of the approved plan's
 invocations. A mode runs through the adapter this delivery provides for it; a mode without one
 reports that it is not delivered in this version and exits 2, because a result it cannot reach
 is not a result. An option outside its mode's table is refused by the command line, and so is
 an abbreviation of one.
+
+`--owed` prints what no run of this command can take in this version, one row per item, and
+exits: a mode without an adapter, the live evidence a family or an adapter owes, and a product
+function a family names that the delivery does not hold. The rows are read from the same modes,
+families and adapters a run reports from.
 """
 from __future__ import annotations
 
 import argparse
 import json
 import sys
+from functools import partial
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 from lib.telemetry import acceptance  # noqa: E402
+from lib.telemetry import acceptance_automatic  # noqa: E402
 from lib.telemetry import acceptance_modes  # noqa: E402
 from lib.telemetry.acceptance_coverage import FAMILIES as COVERAGE_FAMILIES  # noqa: E402
 from lib.telemetry.acceptance_history import FAMILIES as HISTORY_FAMILIES  # noqa: E402
@@ -106,8 +118,10 @@ MODES = {
 
 # The adapter of each mode this delivery runs: a function of the parsed arguments returning the
 # exit code and the report, behind the existing command that holds the check. A mode absent
-# here is not delivered in this version.
-ADAPTERS: dict = {"budget": acceptance_modes.budget, "privacy": acceptance_modes.privacy,
+# here is not delivered in this version. The automatic mode runs the contract families beside
+# the owner's control, so it is given the families the command runs.
+ADAPTERS: dict = {"automatic": partial(acceptance_automatic.automatic, families=FAMILIES),
+                  "budget": acceptance_modes.budget, "privacy": acceptance_modes.privacy,
                   "tokens": acceptance_tokens.tokens}
 
 
@@ -117,13 +131,50 @@ def undelivered() -> tuple:
     return tuple(sorted(mode for mode in MODES if mode != "contracts" and mode not in ADAPTERS))
 
 
+def _live_rows(mode: str, live) -> list:
+    """The live obligations of an adapter as rows: an adapter names each obligation by the source
+    that would hold it, or holds them as one list when the working profile alone would."""
+    items = live.items() if isinstance(live, dict) else (("the working profile", item) for item in live)
+    return [{"mode": mode, "kind": "live evidence", "source": source, "obligation": obligation}
+            for source, obligation in items]
+
+
+def owed() -> list:
+    """What no run of this command can take in this version, one row per item, sorted: a mode
+    without an adapter, the live evidence a family or an adapter owes, and a product function
+    a family names that the delivery does not hold. The rows are read from the modes, the
+    families and the adapters, the sources a run reports from, so the list cannot be greener
+    than a run."""
+    rows = [{"mode": mode, "kind": "adapter", "source": mode,
+             "obligation": "the mode is not delivered in this version"} for mode in undelivered()]
+    rows += [{"mode": "contracts", "kind": "live evidence", "source": family.name,
+              "obligation": obligation} for family in FAMILIES for obligation in family.live]
+    rows += acceptance_automatic.owed(FAMILIES)
+    rows += _live_rows("budget", acceptance_modes.LIVE) + _live_rows("tokens", acceptance_tokens.LIVE)
+    return sorted(rows, key=lambda row: (row["mode"], row["kind"], row["source"], row["obligation"]))
+
+
+class _Owed(argparse.Action):
+    """`--owed`: print what no run can take in this version and exit."""
+
+    def __init__(self, option_strings, dest, **kwargs):
+        super().__init__(option_strings, dest, nargs=0, **kwargs)
+
+    def __call__(self, parser, namespace, values, option_string=None):
+        print(json.dumps({"acceptance": acceptance.ACCEPTANCE_VERSION, "rows": owed()},
+                         indent=2, sort_keys=True))
+        parser.exit()
+
+
 def _declare(commands, mode: str, options: str) -> None:
-    """The subparser of one mode declared by `MODES`."""
+    """The subparser of one mode declared by `MODES`, the parser of `contracts` aside: that one
+    is declared by hand below. A parser takes each option of its mode's row."""
     delivered = mode == "contracts" or mode in ADAPTERS
     sub = commands.add_parser(mode, allow_abbrev=False,
                               help="run the contract families" if mode == "contracts" else
                               None if delivered else "not delivered in this version")
-    for option in () if mode == "contracts" else options.split():
+    words = () if mode == "contracts" else options.split()
+    for option in words:
         name = option.rstrip("=#")
         kind = option[len(name):]
         if kind == "#":
@@ -159,6 +210,8 @@ def build_parser() -> argparse.ArgumentParser:
                                      formatter_class=argparse.RawDescriptionHelpFormatter, allow_abbrev=False)
     parser.add_argument("--version", action="version",
                         version=f"telemetry-acceptance {acceptance.ACCEPTANCE_VERSION}")
+    parser.add_argument("--owed", action=_Owed, help="print what no run can take in this version "
+                                                     "and exit")
     commands = parser.add_subparsers(dest="command", metavar="COMMAND", required=True)
     for mode, options in MODES.items():
         _declare(commands, mode, options)
@@ -174,11 +227,10 @@ def build_parser() -> argparse.ArgumentParser:
     contracts.add_argument("--meter-deadline-s", type=int, default=600,
                           help="the meter deadline in seconds (default 600)")
     faults = sorted({fault for family in FAMILIES for fault in family.faults})
-    choice = contracts.add_mutually_exclusive_group()
-    choice.add_argument("--fault", metavar="NAME",
-                        help="run one named fault alone; known faults: " + " ".join(faults))
-    choice.add_argument("--fault-matrix", action="store_true",
-                        help="run every fault of the enabled families alone")
+    contracts.add_argument("--fault", metavar="NAME",
+                           help="run one named fault alone; known faults: " + " ".join(faults))
+    contracts.add_argument("--fault-matrix", action="store_true",
+                          help="run every fault of the enabled families alone")
     return parser
 
 
@@ -215,14 +267,7 @@ def run(args: argparse.Namespace) -> "tuple[int, dict]":
                 **base, "ok": False, "missing_inputs": owed,
                 "diagnostic": f"missing input: live evidence for {owed[0]['family']}: "
                               f"{owed[0]['obligation']}"}
-    try:
-        with acceptance.OfflineGuard():
-            if spec.fault_matrix:
-                code, report = acceptance.run_fault_matrix(spec, FAMILIES)
-            else:
-                code, report = acceptance.run_contracts(spec, FAMILIES)
-    except acceptance.ContractError as error:
-        return acceptance.MISSING_EVIDENCE, {**base, "ok": False, "diagnostic": str(error)}
+    code, report = acceptance.run_guarded(spec, FAMILIES)
     return code, {**base, **report}
 
 

@@ -70,7 +70,9 @@ class Family:
     ``positive(spec) -> {ok, diagnostic?, ...evidence}`` runs the family's validators over
     its private fixture. ``negative(spec, fault)`` drives the *same* validators over the
     fixture altered for ``fault`` and must return ``{rejected: [...]}`` — the rejection is
-    the pass condition of a negative mode; an empty list is an escaped fault.
+    the pass condition of a negative mode; an empty list is an escaped fault. A mode the
+    family declares before its path exists is ``None``: the run then reports the family as
+    missing evidence, never as a proof.
 
     ``entries`` names the product's functions the verdict goes through (`module.function`, a
     command file of `scripts/` loaded as a family loads it). A verdict is the product's only
@@ -80,7 +82,7 @@ class Family:
 
     name: str
     flags: tuple
-    positive: object
+    positive: "object | None"
     negative: "object | None" = None
     faults: tuple = ()
     live: tuple = ()  # obligations that need live evidence this run cannot provide
@@ -129,6 +131,10 @@ class Spec:
     fault: "str | None" = None
     fault_matrix: bool = False
     root: "Path | None" = None  # the private fixture root, set by run_contracts
+    # The switches of the automatic owner's control, which `contracts` cannot raise.
+    isolate: bool = False
+    require_singleton: bool = False
+    preserve_meter: bool = False
 
     def enabled(self, family: Family) -> bool:
         return any(getattr(self, flag, False) for flag in family.flags)
@@ -276,18 +282,27 @@ class OfflineGuard:
             raise ContractError(f"production paths the run tried to write; each attempt was refused: {hits}")
 
 
+def unreached(entry: str) -> "str | None":
+    """Why an entry names no product path the run can reach, or None: the entry is neither
+    importable nor an attribute of its module."""
+    try:
+        module, attribute = resolve(entry)
+        if not hasattr(module, attribute):
+            return f"entry {entry!r} names no attribute of its module"
+    except Exception as err:  # an entry the run cannot import is evidence it cannot reach
+        return f"entry {entry!r} cannot be resolved: {err!r}"
+    return None
+
+
 def _unentered(family: Family) -> "str | None":
     """Why the family's verdict goes through no product path it can reach, or None: it names no
-    entry point, or one it names is neither importable nor an attribute of its module."""
+    entry point, or one it names cannot be reached."""
     if not family.entries:
         return NO_ENTRY
     for entry in family.entries:
-        try:
-            module, attribute = resolve(entry)
-            if not hasattr(module, attribute):
-                return f"entry {entry!r} names no attribute of its module"
-        except Exception as err:  # an entry the run cannot import is evidence it cannot reach
-            return f"entry {entry!r} cannot be resolved: {err!r}"
+        reason = unreached(entry)
+        if reason:
+            return reason
     return None
 
 
@@ -297,6 +312,14 @@ def _positive_verdict(family: Family, spec: Spec) -> Verdict:
         return Verdict(family.name, "rejected", verdict.modes.get("diagnostic", "the positive mode failed"),
                        verdict.modes)
     return verdict
+
+
+def _positive_or_pending(family: Family, spec: Spec) -> Verdict:
+    """The family's positive mode. A family declared before its path exists is pending, never
+    a proof."""
+    if family.positive is None:
+        return Verdict(family.name, "missing", f"family {family.name} names no positive path")
+    return _positive_verdict(family, spec)
 
 
 def _negative_verdict(family: Family, spec: Spec, fault: str) -> Verdict:
@@ -351,7 +374,8 @@ def run_contracts(spec: Spec, families: list) -> "tuple[int, dict]":
                 if spec.fault is not None and spec.fault in family.faults:
                     verdicts.append(_negative_verdict(family, spec, spec.fault))
                 else:
-                    verdicts.append(_positive_verdict(family, spec))
+                    # a family declared before its path exists is pending, never a proof
+                    verdicts.append(_positive_or_pending(family, spec))
                 if spec.fault is None and paired:
                     for fault in family.faults:
                         negative = _negative_verdict(family, spec, fault)
@@ -394,10 +418,12 @@ def run_contracts(spec: Spec, families: list) -> "tuple[int, dict]":
 
 def run_fault_matrix(spec: Spec, families: list) -> "tuple[int, dict]":
     """`--fault-matrix`: every registered fault must be detected (exit 1) when run alone.
-    The matrix exits 0 only when every fault was caught by its own family. A matrix with no
-    fault in it proves nothing: an enabled family that declares no fault is a harness defect,
-    and so is one whose verdict goes through no product entry point."""
-    rows, escaped, unarmed, unentered = {}, [], [], []
+    The matrix exits 0 only when every fault was caught by its own family. A fault whose run
+    gave no verdict, as one whose negative mode cannot run, was not detected and was not
+    admitted: it is missing evidence. A matrix with no fault in it proves nothing: an enabled
+    family that declares no fault is a harness defect, and so is one whose verdict goes through
+    no product entry point."""
+    rows, escaped, unarmed, unentered, not_run = {}, [], [], [], []
     for family in families:
         if not spec.enabled(family):
             continue
@@ -409,18 +435,73 @@ def run_fault_matrix(spec: Spec, families: list) -> "tuple[int, dict]":
             single = replace(spec, fault=fault, fault_matrix=False, root=None)
             code, report = run_contracts(single, families)
             rows[fault] = {"exit": code, "family": family.name, "diagnostic": report.get("diagnostic")}
-            if code != REJECTED:
+            if code == MISSING_EVIDENCE:
+                not_run.append(fault)
+            elif code != REJECTED:
                 escaped.append(fault)
+    report = {"acceptance": ACCEPTANCE_VERSION, "faults": rows, "faultless_families": unarmed,
+              "families_without_entry": unentered, "escaped": escaped, "not_run": not_run}
     if not rows or unarmed or unentered:
-        if not rows:
-            diagnostic = "the fault matrix ran no fault"
-        else:
-            silent = [name for name in unentered + unarmed]
-            diagnostic = f"enabled families that name no product entry point or no fault: {sorted(silent)}"
-        return EXIT_HARNESS_DEFECT, {"acceptance": ACCEPTANCE_VERSION, "ok": False, "faults": rows,
-                                     "faultless_families": unarmed, "families_without_entry": unentered,
-                                     "escaped": [], "diagnostic": diagnostic}
-    return (PROVED if not escaped else REJECTED), {"acceptance": ACCEPTANCE_VERSION, "ok": not escaped,
-                                                   "faults": rows, "escaped": escaped,
-                                                   "diagnostic": None if not escaped else
-                                                   f"faults escaped detection: {escaped}"}
+        diagnostic = ("the fault matrix ran no fault" if not rows else
+                      "enabled families that name no product entry point or no fault: "
+                      f"{sorted(unentered + unarmed)}")
+        return EXIT_HARNESS_DEFECT, {**report, "ok": False, "diagnostic": diagnostic}
+    if not_run:
+        return EXIT_HARNESS_DEFECT, {**report, "ok": False,
+                                      "diagnostic": f"faults that gave no verdict: {not_run}"}
+    return (PROVED if not escaped else REJECTED), {
+        **report, "ok": not escaped, "diagnostic": None if not escaped else
+        f"faults escaped detection: {escaped}"}
+
+
+def _held_to(spec: Spec, families: list, report: dict) -> "tuple[int, dict]":
+    """The exit of a fault matrix the command line holds to one fault (`--fault-matrix` with
+    `--fault NAME`), which is how a negative control asks for one fault of a command line that
+    runs the matrix. The matrix runs whole and is reported whole. The named fault decides the
+    exit only on a completed stand, where every fault gave a verdict, no other fault escaped
+    and the family that owns the fault has just proved its own positive mode: there its row
+    decides as its run alone would, 1 with its named diagnostic when its family refused it and 0
+    when it escaped. A fault that could not run, a faultless family or one without a product
+    path, another fault that escaped (an unrelated failure, as a family whose positive mode
+    fails in another row), a positive mode of the owning family that did not prove (the row of
+    its own fault runs that family's negative mode alone, so on a stand of that one family a
+    broken positive mode would otherwise read as a refusal) or a fault no enabled family owns
+    answers 2: that is no answer about the named fault."""
+    fault, rows = spec.fault, report["faults"]
+    if fault not in rows:
+        return EXIT_HARNESS_DEFECT, {**report, "ok": False, "held_to": fault, "diagnostic":
+                                     f"unknown fault {fault!r}; known: {sorted(rows)}"}
+    unfinished = (report["faultless_families"] or report["families_without_entry"]
+                  or report["not_run"])
+    others = [escaped for escaped in report["escaped"] if escaped != fault]
+    if unfinished or others:
+        why = (report["diagnostic"] if unfinished else
+               f"faults escaped detection beside the fault held to: {others}")
+        return EXIT_HARNESS_DEFECT, {**report, "ok": False, "held_to": fault, "diagnostic": why}
+    # The family whose negative mode decided the row is the one named in it; where two name one
+    # fault, the later run decides both alike.
+    owner = next(family for family in families if family.name == rows[fault]["family"])
+    with tempfile.TemporaryDirectory(prefix="telemetry-acceptance-") as root:
+        spec.root = Path(root)
+        control = _positive_or_pending(owner, spec)
+    if control.kind != "proved":
+        return EXIT_HARNESS_DEFECT, {**report, "ok": False, "held_to": fault, "diagnostic":
+                                     f"the positive control of {owner.name} did not prove: "
+                                     f"{control.diagnostic}"}
+    return (rows[fault]["exit"],
+            {**report, "ok": rows[fault]["exit"] == PROVED, "held_to": fault,
+             "diagnostic": rows[fault]["diagnostic"]})
+
+
+def run_guarded(spec: Spec, families: list) -> "tuple[int, dict]":
+    """One contract run, the fault matrix or a matrix held to one fault, each inside the offline
+    guard: the exit code and the report. An attempt on the working telemetry that the guard
+    refused is missing evidence whatever the families had proved by then."""
+    try:
+        with OfflineGuard():
+            if spec.fault_matrix:
+                code, report = run_fault_matrix(spec, families)
+                return (code, report) if spec.fault is None else _held_to(spec, families, report)
+            return run_contracts(spec, families)
+    except ContractError as err:
+        return EXIT_HARNESS_DEFECT, {"ok": False, "acceptance": ACCEPTANCE_VERSION, "diagnostic": str(err)}
