@@ -20,6 +20,7 @@ import os
 import signal
 import subprocess
 import sys
+import tempfile
 import threading
 import time
 from pathlib import Path
@@ -27,6 +28,7 @@ from pathlib import Path
 import pytest
 
 from test_telemetry_acceptance import _parse, _profile, command
+from lib import cap_own_tasks as cap
 from lib import test_slots
 from lib.telemetry import acceptance, acceptance_suite as suite
 
@@ -180,7 +182,7 @@ def _standing(monkeypatch, report: str, listed: "list | None" = None, inside=Non
         names = sorted({line["nodeid"] for line in map(json.loads, report.splitlines())} if listed is None
                        else listed)
         return {"exit": 0, "timed_out": False, "seconds": 0.1, "options": [], "timeout_s": 60,
-                "ids": names, "count": len(names), **run_only}
+                "ids": names, "count": len(names), "refused": None, **run_only}
 
     monkeypatch.setattr(suite, "run_suite", stand)
     monkeypatch.setattr(suite, "collect_only", stand)
@@ -247,6 +249,15 @@ def test_a_node_is_executed_only_by_one_passed_report_of_each_phase(seen, why):
                  "the run was killed and has no result of its own: by the limit of 60 seconds its command "
                  "was given or by the machine", id="killed"),
     pytest.param({"timed_out": False, "exit": 5, "timeout_s": 60}, None, id="ended-by-itself"),
+    pytest.param({"timed_out": False, "exit": None, "timeout_s": 60},
+                 "the run's exit is not known and it has no result of its own", id="no-exit"),
+    pytest.param({"timed_out": False, "exit": 193, "timeout_s": 60,
+                  "guard": "the tree used 9.1 processors on average over the last 5 seconds where it may use 8"},
+                 "the run was started and the supervisor of its command ended it: the tree used 9.1 "
+                 "processors on average over the last 5 seconds where it may use 8", id="ended-by-a-guard"),
+    pytest.param({"timed_out": True, "exit": None, "timeout_s": 60, "guard": "the supervisor failed: OSError(5)"},
+                 "the run was started and the supervisor of its command ended it: the supervisor failed: OSError(5)",
+                 id="ended-by-the-supervisor-before-its-limit"),
 ])
 def test_a_run_that_did_not_end_by_itself_has_no_result(run, why):
     assert suite._unfinished(run) == why
@@ -377,6 +388,10 @@ def test_the_collection_of_the_report_is_held_against_pytest_s_own_listing():
         "pytest's own listing of the collection did not end within 660 seconds"]
     assert suite.listing_defects({**listing, "exit": 3}) == [
         "pytest's own listing of the collection ended with exit 3"]
+    ended = {**listing, "exit": 193, "guard": "the tree wrote 33 GiB to the storage where it may write 32 GiB"}
+    assert suite.listing_defects(ended) == [  # started, and ended by no limit of its own
+        "pytest's own listing of the collection was started and the supervisor of its command ended it: "
+        "the tree wrote 33 GiB to the storage where it may write 32 GiB"]
     assert suite.listing_defects({**listing, "count": 8}) == [
         "pytest's own listing cannot be read as one list: it counts 8 and prints 7 node ids"]
 
@@ -412,13 +427,161 @@ def test_no_command_of_the_mode_is_given_addopts_a_session_or_the_report_of_anot
         assert not {name for name in env if name.startswith("PYTEST_")}
         assert "CORE_TEST_REPORT" not in env and "CLAUDE_CODE_SESSION_ID" not in env
     for argv in (run_argv, list_argv):
-        assert argv[:6] == [str(suite.CAP_RUN), "--own-tasks", "512", "--timeout", "5", "--"]
-        assert argv[6:9] == [sys.executable, "-m", "pytest"]
-    assert run_argv[9:] == [*suite.PYTEST_ARGS, "--run-slow", "--telemetry-no-skip", FILE]
-    assert list_argv[9:] == [*suite.PYTEST_ARGS, "--run-slow", "--collect-only", FILE]
+        cut = argv.index("--")
+        asked, tail = argv[:cut], argv[cut + 1:]
+        # The floors of the admission stay floors while the command runs; the bounds stand well above
+        # what a whole run was measured to take: 3.8 processors, 8 MiB read and 6.3 GiB written.
+        assert asked == [str(suite.CAP_RUN), "--own-tasks", "512", "--timeout", "5", "--min-free-memory-gb", "8.0",
+                         "--min-free-disk-gb", "10", "--guard-dir", tempfile.gettempdir(), "--cpu-cores", "8",
+                         "--max-read-gb", "8", "--max-written-gb", "32"]
+        assert tail[:3] == [sys.executable, "-m", "pytest"]
+    assert run_argv[-len(suite.PYTEST_ARGS) - 3:] == [*suite.PYTEST_ARGS, "--run-slow", "--telemetry-no-skip", FILE]
+    assert list_argv[-len(suite.PYTEST_ARGS) - 3:] == [*suite.PYTEST_ARGS, "--run-slow", "--collect-only", FILE]
     assert run_fds == () and test_slots.HELD_ENV not in run_env  # nothing is held here, so nothing is named
     taken = test_slots.Holder(2, test_slots.ACQUIRED, 0.0, 0.0)
     assert suite._env(None, taken)[test_slots.HELD_ENV] == "2"  # a pytest a test starts inherits the slot
+
+
+MEASURE = ("cap-run.sh: own-tasks: the tree used up to 3.8 processors on average and 1397.2 processor seconds; "
+           "its processes seen together had at most 8 MiB read from the storage and 6.3 GiB written to it; "
+           "0 reading(s) of what a process moved failed and 0 of the floors")
+NESTED_REFUSAL = "cap_own_tasks: a guard's size must be a number; nothing is started"
+
+
+@pytest.mark.parametrize("why", ["--own-tasks unsupported away from Linux", "--own-tasks needs python3",
+                                 "--own-tasks needs resource.prlimit"])
+def test_the_line_by_which_cap_run_itself_refuses_a_command_is_read_as_a_refusal(why):
+    """cap-run.sh refuses a command that asked for guards where the supervisor behind it cannot run,
+    in one line that ends by saying that nothing is started."""
+    said = f"cap-run.sh: {why}; the guards asked for need that supervisor, so nothing is started"
+    assert suite._refused_by_supervisor(2, [said]) == said
+
+
+@pytest.mark.parametrize("code, lines, refused", [
+    pytest.param(2, [NESTED_REFUSAL], NESTED_REFUSAL, id="the-supervisor-refused"),
+    pytest.param(2, ["cap_own_tasks: unexpected argument 'none'; nothing is started"],
+                 "cap_own_tasks: unexpected argument 'none'; nothing is started", id="an-argument-it-does-not-read"),
+    # A command that was started and ended with the code of a refusal: it is never one that was not started.
+    pytest.param(2, [MEASURE], None, id="a-tree-that-ended-in-silence"),
+    pytest.param(2, ["scripts/tests/test_x.py:4 KeyboardInterrupt", MEASURE], None, id="a-tree-with-its-own-line"),
+    pytest.param(2, [MEASURE, NESTED_REFUSAL], None, id="a-nested-launch-refused-after-the-measure"),
+    pytest.param(2, [NESTED_REFUSAL, MEASURE], None, id="a-nested-launch-refused-before-the-measure"),
+    pytest.param(2, [MEASURE, "a line of the run's own"], None, id="the-run-wrote-last"),
+    pytest.param(2, [], None, id="nothing-written"),
+    pytest.param(2, ["", "  "], None, id="blank-lines-alone"),
+    pytest.param(2, ["a line of the run's own, saying: nothing is started"], None,
+                 id="a-line-of-the-run-that-ends-as-a-refusal"),
+    pytest.param(0, [NESTED_REFUSAL], None, id="not-the-code-of-a-refusal"),
+    pytest.param(None, [NESTED_REFUSAL], None, id="no-exit"),
+])
+def test_only_a_log_that_is_one_line_saying_nothing_was_started_is_read_as_a_refusal(code, lines, refused):
+    """The line of what a tree took is written when a started tree ends, whatever its exit: it says
+    that the tree was started, and so does any line of the tree's own or of a launch nested in it."""
+    assert suite._refused_by_supervisor(code, lines) == refused
+
+
+def test_a_command_that_the_real_supervisor_refuses_before_its_start_is_a_run_that_was_not_started(
+        tmp_path, monkeypatch, capsys,
+):
+    """The real supervisor refuses a guard that is no size before it starts anything. The mode reads
+    the listing as a command that was not started, prints one report that says so, and runs nothing;
+    whoever runs the mode reads that report as a run to be made again."""
+    _profile(tmp_path, monkeypatch)
+    _tree(tmp_path, monkeypatch)
+    monkeypatch.setattr(suite, "RUN_CPU_CORES", "none")
+    listing = suite.collect_only([FILE], tmp_path / "collect", timeout_s=5)
+    said = "cap_own_tasks: a guard's size must be a number; nothing is started"
+    assert (listing["exit"], listing["guard"], listing["refused"]) == (2, None, said), listing
+    assert (tmp_path / "collect").read_text(encoding="utf-8").splitlines() == [said]  # the whole of the log
+    given = _standing(monkeypatch, _lines(*_passed(*_nodes())))
+    monkeypatch.setattr(suite, "collect_only", lambda *_, **__: listing)
+    code, report = command.run(_parse(EVERY))
+    assert (code, given) == (MISSING, []), report  # the run's command was given to no process
+    assert report["diagnostic"] == NOT_STARTED + said
+    assert command.main(EVERY) == MISSING
+    assert suite.not_started_reason(MISSING, capsys.readouterr().out) == said
+
+
+def test_a_command_that_cap_run_itself_refuses_before_its_start_is_a_run_that_was_not_started(
+        tmp_path, monkeypatch,
+):
+    """Where the supervisor behind cap-run.sh cannot run, cap-run.sh itself refuses a command that
+    asked for guards, before it starts it, in one line of its own. The listing the mode reads from
+    such a command is one that was not started."""
+    _profile(tmp_path, monkeypatch)
+    _tree(tmp_path, monkeypatch)
+    fake = tmp_path / "bin"
+    fake.mkdir()
+    (fake / "python3").write_text("#!/bin/sh\nexit 1\n", encoding="utf-8")
+    (fake / "python3").chmod(0o755)
+    monkeypatch.setenv("PATH", f"{fake}:{os.environ['PATH']}")
+    listing = suite.collect_only([FILE], tmp_path / "collect", timeout_s=5)
+    said = ("cap-run.sh: --own-tasks needs resource.prlimit; the guards asked for need that supervisor, "
+            "so nothing is started")
+    assert (listing["exit"], listing["refused"]) == (2, said), listing
+    assert (tmp_path / "collect").read_text(encoding="utf-8").splitlines() == [said]
+
+
+@pytest.mark.parametrize("listing, diagnostic", [
+    pytest.param({"exit": 2}, "pytest's own listing of the collection ended with exit 2", id="ended-in-silence"),
+    pytest.param({"exit": cap.GUARD_EXIT, "guard": "the tree wrote 33 GiB to the storage where it may write 32 GiB"},
+                 "pytest's own listing of the collection was started and the supervisor of its command "
+                 "ended it: the tree wrote 33 GiB to the storage where it may write 32 GiB",
+                 id="ended-by-a-guard"),
+])
+def test_a_listing_that_was_started_however_it_ended_is_no_run_that_was_not_started(tmp_path, monkeypatch,
+                                                                                    listing, diagnostic):
+    """The report of a listing that was started holds no mark of a run that was not started, whatever
+    its exit, so the mode is run no second time on its account; and no run is made after it."""
+    _profile(tmp_path, monkeypatch)
+    _tree(tmp_path, monkeypatch)
+    given = _standing(monkeypatch, "")
+    monkeypatch.setattr(suite, "collect_only",
+                        lambda *_, **__: {"timed_out": False, "timeout_s": 600, "ids": [], "count": 0, **listing})
+    code, report = command.run(_parse(EVERY))
+    assert (code, given) == (MISSING, []), report
+    assert report["diagnostic"] == diagnostic
+    assert "not_started" not in report
+
+
+def test_a_listing_that_the_real_supervisor_ends_for_a_guard_is_read_as_started_and_ended(tmp_path, monkeypatch):
+    """The real supervisor of a command ends a tree that stays short of the memory the run needs,
+    and says why. The listing it ended was started: it is not a fault of the collection and not a
+    command that was never started."""
+    _profile(tmp_path, monkeypatch)
+    root = _tree(tmp_path, monkeypatch)
+    (root / FILE).write_text("import time\n\ntime.sleep(12)\n\n\ndef test_waits_at_import():\n    pass\n",
+                             encoding="utf-8")
+    monkeypatch.setattr(suite, "MIN_FREE_MEMORY_GB", 10**5)
+    listing = suite.collect_only([FILE], tmp_path / "collect", timeout_s=60)
+    assert (listing["exit"], listing["timed_out"], listing["seconds"] < 10) == (cap.GUARD_EXIT, False, True), listing
+    assert listing["guard"].endswith("of memory is free where the run needs 100000 GiB"), listing
+    assert listing["refused"] is None  # the log holds the lines of a tree that was started
+    assert suite.listing_defects(listing) == [  # and no fault of the collection is read from it
+        "pytest's own listing of the collection was started and the supervisor of its command ended it: "
+        f"{listing['guard']}"]
+    assert cap.GUARD_PREFIX in (tmp_path / "collect").read_text(encoding="utf-8")
+
+
+@pytest.mark.parametrize("code, written, guard", [
+    pytest.param(cap.GUARD_EXIT, "cap-run.sh: guard: the tree wrote 33 GiB to the storage where it may write 32 GiB\n",
+                 "the tree wrote 33 GiB to the storage where it may write 32 GiB", id="said-by-the-supervisor"),
+    pytest.param(cap.GUARD_EXIT, "cap-run.sh: guard: the tree wrote 33 GiB to the storage where it may write 32 GiB\n"
+                                 "a line the run wrote after it\n",
+                 "the tree wrote 33 GiB to the storage where it may write 32 GiB", id="said-before-the-run-wrote-more"),
+    pytest.param(cap.GUARD_EXIT, "", "the supervisor ended the tree and said no more than its exit",
+                 id="said-by-no-line"),
+    pytest.param(1, "cap-run.sh: guard: a line of the run's own\n", None, id="a-line-of-the-run-with-another-exit"),
+])
+def test_why_a_guard_ended_a_command_is_read_from_its_own_line_with_its_own_exit(tmp_path, monkeypatch, code,
+                                                                                 written, guard):
+    def start(argv, env, log, timeout_s, fds=()):
+        Path(log).write_text(written, encoding="utf-8")
+        return code, False, 1.0
+
+    monkeypatch.setattr(suite, "_start", start)
+    run = suite.run_suite([FILE], tmp_path / "report.jsonl", tmp_path / "log", deny_skip=True, timeout_s=5)
+    assert (run["exit"], run["guard"]) == (code, guard)
 
 
 @pytest.mark.parametrize("started_under", [None, "3"], ids=["own-slot", "started-under-slots"])
@@ -598,9 +761,10 @@ def test_a_slot_directory_that_is_not_this_users_own_refuses_the_mode_before_any
         tmp_path, monkeypatch, refusal, inherited):
     """The heavy reservation is made in the directory of the shared test slots only where the slot
     library would take a slot in it: a directory that is a link, or another user's, is refused as
-    the library refuses it. A run started under slots it inherited comes to the same refusal, though
-    its acquisition takes none and so checks nothing. Nothing is made in the directory, no command
-    is started and no slot is held."""
+    the library refuses it, and before the mode reads it: the acquisition of the library reads a
+    directory before it refuses it. A run started under slots it inherited comes to the same
+    refusal, though its acquisition takes none and so checks nothing. Nothing is read or made in the
+    directory, no command is started and no slot is held."""
     _profile(tmp_path, monkeypatch)
     _tree(tmp_path, monkeypatch)
     where, owner = tmp_path / "slots", os.getuid()
@@ -615,14 +779,59 @@ def test_a_slot_directory_that_is_not_this_users_own_refuses_the_mode_before_any
     if inherited:
         monkeypatch.setenv(test_slots.HELD_ENV, "3")
     given = _standing(monkeypatch, _lines(*_passed(*_nodes())))
+    read = []
+    scandir = os.scandir
+
+    def counting(path=".", *args, **kwargs):
+        if isinstance(path, (str, os.PathLike)) and os.fspath(path) == str(where):
+            read.append(path)
+        return scandir(path, *args, **kwargs)
+
     with monkeypatch.context() as patched:
         if refusal == "another-user":
             patched.setattr(test_slots.os, "getuid", lambda: owner)  # the directory is another user's
+        patched.setattr(os, "scandir", counting)
         code, report = command.run(_parse(EVERY))
     assert (code, given) == (MISSING, []), report
     assert report["diagnostic"] == NOT_STARTED + f"slot directory {where} is not a directory owned by uid {owner}"
+    assert read == []  # not read before it was refused: the acquisition of the library looks in it for held slots
     assert test_slots.held(where) == []
     assert [path.name for path in where.iterdir()] == []  # nothing was made in the directory the mode refused
+
+
+@pytest.mark.parametrize("inherited", [False, True], ids=["own-slot", "inherited-slot"])
+def test_a_slot_directory_that_became_a_link_while_a_slot_was_taken_refuses_the_reservation(
+        tmp_path, monkeypatch, inherited):
+    """The directory of the slots is looked at again where the heavy reservation is made, after
+    the slot was taken or found to be inherited: one that was this user's own at the first look
+    and a link at the second is refused there too. The reservation is made neither in the link
+    nor in what it points to, no command is started, and a slot of the run's own is given back."""
+    _profile(tmp_path, monkeypatch)
+    _tree(tmp_path, monkeypatch)
+    if inherited:
+        monkeypatch.setenv(test_slots.HELD_ENV, "3")
+    slots, moved = tmp_path / "slots", tmp_path / "moved"
+    monkeypatch.setattr(test_slots, "configured", lambda *_, **__: test_slots.Limits(1, 1, slots))
+    real = tmp_path / "real"
+    real.mkdir(mode=0o700)
+    acquire, taken = test_slots.acquire, []
+
+    def taken_then_moved(*args, **kwargs):
+        held = acquire(*args, **kwargs)
+        taken.append(held.count)
+        slots.rename(moved)
+        slots.symlink_to(real)  # a link by the time the reservation is made in it
+        return held
+
+    monkeypatch.setattr(test_slots, "acquire", taken_then_moved)
+    given = _standing(monkeypatch, _lines(*_passed(*_nodes())))
+    code, report = command.run(_parse(EVERY))
+    assert taken == [3 if inherited else 1]
+    assert (code, given) == (MISSING, []), report
+    assert report["diagnostic"] == (
+        NOT_STARTED + f"slot directory {slots} is not a directory owned by uid {os.getuid()}")
+    assert list(real.iterdir()) == []  # the reservation is made in neither the link nor what it points to
+    assert test_slots.held(moved) == [] and test_slots.held(real) == []  # a slot of the run's own was given back
 
 
 def test_the_reservation_alone_is_not_made_in_a_slot_directory_that_is_a_link(tmp_path, monkeypatch):

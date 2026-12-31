@@ -338,9 +338,9 @@ MUTANTS = [
      "anchor": "                if busy:\n", "replacement": "                if False:\n",
      "tests": [_LACKS + "memory]", _LACKS + "disk]"]},
     {"name": "portability_run_the_machine_refused_read_as_ended_by_an_error", "file": _PATH,
-     "anchor": "        except acceptance_suite.UNAVAILABLE as error:\n"
-               "            return acceptance_suite.not_started(_untaken(report), error)",
-     "replacement": "        except acceptance_suite.UNAVAILABLE as error:\n            raise",
+     "anchor": "        except (*acceptance_suite.UNAVAILABLE, OSError) as error:\n"
+               "            return acceptance_suite.unfinished(_untaken(report) if not started else report, started, error)",
+     "replacement": "        except (*acceptance_suite.UNAVAILABLE, OSError) as error:\n            raise",
      "tests": [_REFUSED + "the-line-of-the-order]", _NO_SLOT]},
     {"name": "portability_readings_of_a_run_not_started_read_as_untouched", "file": _PATH,
      "anchor": "    readings = {name: {**entry, \"status\": \"not taken\"} if entry[\"asked\"] else entry\n"

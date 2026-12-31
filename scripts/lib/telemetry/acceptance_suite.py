@@ -49,6 +49,13 @@ free, the mode reports a run that was not started: that is no evidence and no re
 tree. Each command of the mode is given the slot and the reservation, so both outlive the mode
 where a command of it does.
 
+Each command also runs under the supervisor of cap-run.sh, guarded in what it takes of the
+machine while it goes on: the floors the mode was admitted under, the disk read where it writes,
+and bounds on the processors and on the storage, each standing well above what a whole run was
+measured to take. A command that a guard ended was started and has no result of its own. One that
+the supervisor refused to start ends with its own line saying so, and only such a line is read as
+a refusal: a command that was started, whatever its exit, is never read as one that was not.
+
 ``--deny-skip`` gives the run the tree's own option that makes a skipped test fail it; without it
 the reading of the report refuses the skipped node just the same. The mode does not run the
 mutation controls: that each mutant is killed is the control's own evidence, read in its own run.
@@ -115,6 +122,12 @@ HEAVY_LOCK = "heavy-operation"  # beside the shared slots: the one heavy operati
 # What a run of the whole set needs of the machine: the floors other tools of this tree keep.
 MIN_FREE_MEMORY_GB = 8.0  # scripts/claude-recover.py starts no session below it
 MIN_FREE_DISK_GB = 10  # below it a suite run reads failures that are no fault of the tree
+# What a run may take of the machine while it goes on. A whole run was measured once on one machine:
+# its highest average over five seconds was 3.8 processors, and it had 6.3 GiB written to the
+# storage and 8 MiB read from it. Each bound stands well above that measure.
+RUN_CPU_CORES = 8
+RUN_MAX_READ_GB = 8
+RUN_MAX_WRITTEN_GB = 32
 PYTEST_ARGS = ("-q", "-p", "no:cacheprovider", "-p", "no:xdist", "-W", "error", "--tb=short")
 RUN_SLOW = "--run-slow"
 NO_SKIP = "--telemetry-no-skip"
@@ -653,8 +666,10 @@ def heavy_operation():
     The heavy reservation is then taken without waiting: one that another operation holds gives
     the slot back at once and raises ``HeavyBusy``. A mode that was itself started under slots holds
     those and takes no second one. What was taken is given back whatever happens. A slot directory
-    that is a link or another user's is refused before any wait in it, as the slot library refuses
-    it, whether the slots are this run's own or ones it was started under. A failure of the
+    that is a link or another user's is refused before any read of it or any wait in it, as the slot
+    library refuses it, whether the slots are this run's own or ones it was started under: the
+    acquisition of the library reads the directory before it refuses it, and under slots it was
+    started under it takes none and checks nothing. A failure of the
     admission itself, a file of the slot directory that the machine could not make or write, ends
     the admission before any work starts: it is the admission's own and is raised as one of the
     ways the machine could not take the operation. What a work started under the admission raises
@@ -704,9 +719,58 @@ def _env(report: "Path | None", held=None) -> dict:
     return env
 
 
+def _guards() -> list:
+    """The guards a command of the mode runs under, read by the supervisor of the command while
+    it goes on: the floors the run was admitted under stay floors while it runs, the disk read
+    where the run writes, and what the run may take of the processors and of the storage bounded."""
+    return ["--min-free-memory-gb", str(MIN_FREE_MEMORY_GB), "--min-free-disk-gb", str(MIN_FREE_DISK_GB),
+            "--guard-dir", tempfile.gettempdir(), "--cpu-cores", str(RUN_CPU_CORES),
+            "--max-read-gb", str(RUN_MAX_READ_GB), "--max-written-gb", str(RUN_MAX_WRITTEN_GB)]
+
+
 def _argv(options: list, timeout_s: int, files: list) -> list:
-    return [str(CAP_RUN), "--own-tasks", str(OWN_TASKS), "--timeout", str(timeout_s), "--",
+    """The command of one pytest of the mode under the supervisor of cap-run.sh: bounded in its
+    tasks and in its time, and guarded in what it takes of the machine while it goes on."""
+    return [str(CAP_RUN), "--own-tasks", str(OWN_TASKS), "--timeout", str(timeout_s), *_guards(), "--",
             sys.executable, "-m", "pytest", *options, *files]
+
+
+def _of_supervisor(line: str) -> bool:
+    """Whether a line of a command's log is the supervisor's own, as cap-run.sh and the supervisor
+    behind its --own-tasks write them, and not the run's."""
+    return line.startswith(("cap-run.sh: ", "cap_own_tasks: "))
+
+
+def _refused_by_supervisor(code: "int | None", lines: list) -> "str | None":
+    """Why the supervisor of a command started nothing, or None. cap-run.sh and the supervisor
+    behind its --own-tasks refuse before they start anything, with the code of a refusal and one line
+    of their own, the whole of the log, that ends by saying that nothing is started. A log that holds
+    anything beside that one line is not the log of a refused command: the supervisor's line of what
+    a tree took says that the tree was started, whatever the exit beside it, and a line of a refusal
+    that a nested launch wrote late comes after it or beside lines of the tree's own. A command that
+    ended with the code of a refusal after it was started, silently or not, is so never read as one
+    that was not: none of them is run a second time."""
+    from lib import cap_own_tasks  # the supervisor's own words: read as it writes them, not as guessed
+
+    said = [line for line in lines if line.strip()]
+    if code == 2 and len(said) == 1 and _of_supervisor(said[0]) and said[0].endswith(cap_own_tasks.NOTHING_STARTED):
+        return said[0]
+    return None
+
+
+def _ended_by_guard(code: "int | None", log: Path) -> "str | None":
+    """Why a guard of the machine ended the command, or None. The supervisor of the command ends a
+    tree that passed a guard with one exit and says why in a line of its own, looked for here in
+    the whole log: it is written just before the tree is killed, and a process of the tree may
+    write after it. The same exit with no such line is reported as what it is, and a line of the
+    run's own stands for no guard whatever the exit."""
+    from lib import cap_own_tasks  # the supervisor's own words: read as it writes them, not as guessed
+
+    if code != cap_own_tasks.GUARD_EXIT:
+        return None
+    said = [line for line in _tail(log, lines=10**9) if line.startswith(cap_own_tasks.GUARD_PREFIX)]
+    return (said[-1][len(cap_own_tasks.GUARD_PREFIX):].strip() if said
+            else "the supervisor ended the tree and said no more than its exit")
 
 
 def _start(argv: list, env: dict, log: Path, timeout_s: int, fds=()) -> "tuple[int | None, bool, float]":
@@ -737,8 +801,8 @@ def run_suite(files: list, report: Path, log: Path, *, deny_skip: bool, timeout_
     options = [*PYTEST_ARGS, RUN_SLOW, *([NO_SKIP] if deny_skip else [])]
     kept = () if admitted is None else admitted.fds
     code, timed_out, seconds = _start(_argv(options, timeout_s, files), _env(report, admitted), log, timeout_s, kept)
-    return {"exit": code, "timed_out": timed_out, "seconds": seconds,
-            "options": options, "timeout_s": timeout_s}
+    return {"exit": code, "timed_out": timed_out, "seconds": seconds, "options": options,
+            "timeout_s": timeout_s, "guard": _ended_by_guard(code, log)}
 
 
 def collect_only(files: list, log: Path, timeout_s: int = COLLECT_TIMEOUT_S, admitted: "Admission | None" = None) -> dict:
@@ -756,13 +820,17 @@ def collect_only(files: list, log: Path, timeout_s: int = COLLECT_TIMEOUT_S, adm
     return {"exit": code, "timed_out": timed_out, "seconds": seconds, "timeout_s": timeout_s,
             "ids": [line.strip() for line in text.splitlines() if line.partition("::")[0] in files],
             "count": 0 if re.search(r"^no tests collected", text, re.MULTILINE) else
-            int(counted[1]) if counted else None}
+            int(counted[1]) if counted else None,
+            "guard": _ended_by_guard(code, log), "refused": _refused_by_supervisor(code, text.splitlines())}
 
 
 def listing_defects(listing: dict) -> list:
     """Why pytest's own listing of the collection cannot be read as one list, if it cannot."""
     if listing["timed_out"]:
         return [f"pytest's own listing of the collection did not end within {listing['timeout_s'] + 60} seconds"]
+    if listing.get("guard") is not None:
+        return [f"pytest's own listing of the collection was started and the supervisor of its command "
+                f"ended it: {listing['guard']}"]
     if listing["exit"] != 0:
         return [f"pytest's own listing of the collection ended with exit {listing['exit']}"]
     if len(set(listing["ids"])) != len(listing["ids"]) or listing["count"] != len(listing["ids"]):
@@ -785,9 +853,13 @@ def collection_gap(listing: dict, collected: list) -> list:
 
 def _unfinished(run: dict) -> "str | None":
     """Why the command cannot be read as a run that ended by itself, or None."""
+    if run.get("guard") is not None:
+        return f"the run was started and the supervisor of its command ended it: {run['guard']}"
     if run["timed_out"]:
         return f"the run did not end within {run['timeout_s'] + 60} seconds and was ended by the mode"
-    if run["exit"] is None or run["exit"] < 0:
+    if run["exit"] is None:
+        return "the run's exit is not known and it has no result of its own"
+    if run["exit"] < 0:
         return f"the run was ended by signal {-run['exit']} and has no result of its own"
     # 124 is what the supervisor of the command answers when its limit ended the command; 137 is
     # what it answers when the command had to be killed after, or what a run killed by the machine left.
@@ -895,6 +967,10 @@ def suite(args) -> "tuple[int, dict]":
                     report = {**report, "slots": slot_record(held)}
                     # The listing is read before the run: one that cannot be read is found without a wait.
                     listing = collect_only(files, path / "collect", admitted=held)
+                    # The supervisor of a command is asked the same for the listing and for the run: one
+                    # that refused to start the first would refuse the second, so the run was not started.
+                    if listing.get("refused") is not None:
+                        return not_started(report, listing["refused"])
                     unreadable = listing_defects(listing)
                     if unreadable:
                         return MISSING, {**report, "ok": False, "diagnostic": unreadable[0]}

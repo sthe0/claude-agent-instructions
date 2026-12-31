@@ -1,7 +1,8 @@
 """Mutants of the `suite` mode of the acceptance command (lib/telemetry/acceptance_suite.py):
 how a node is read as executed, how the report is read whole, what the tree and the audited
 baseline ask of a run, how the subjects of the order are met, what leaves a run without a
-verdict, and when a run is not started.
+verdict, when a run is not started, and how a command that the supervisor of the machine refused to
+start or ended is read.
 
 Each mutant is `{name, file, anchor, replacement, tests}`: `anchor` occurs exactly once in
 `file` (a path under the repo root), `replacement` keeps the module importable, `tests` are
@@ -27,6 +28,13 @@ _GIVEN = _T + "test_each_command_of_the_mode_is_given_the_slot_and_the_reservati
 _ANOTHER = _T + "test_another_heavy_operation_keeps_the_mode_out_though_a_slot_is_free"
 _REFUSED_DIR = _T + "test_a_slot_directory_that_is_not_this_users_own_refuses_the_mode_before_anything_is_taken["
 _ALONE = _T + "test_the_reservation_alone_is_not_made_in_a_slot_directory_that_is_a_link"
+_MOVED = _T + "test_a_slot_directory_that_became_a_link_while_a_slot_was_taken_refuses_the_reservation["
+_SUPERVISOR = "scripts/lib/cap_own_tasks.py"
+_GUARDED = _T + "test_why_a_guard_ended_a_command_is_read_from_its_own_line_with_its_own_exit["
+_LISTED = _T + "test_a_listing_that_the_real_supervisor_ends_for_a_guard_is_read_as_started_and_ended"
+_STARTED = _T + "test_a_listing_that_was_started_however_it_ended_is_no_run_that_was_not_started["
+_REFUSED_REAL = _T + "test_a_command_that_the_real_supervisor_refuses_before_its_start_is_a_run_that_was_not_started"
+_REFUSED = _T + "test_only_a_log_that_is_one_line_saying_nothing_was_started_is_read_as_a_refusal["
 
 MUTANTS = [
     # A node is executed only by one passed report of each of the three phases, after its collection.
@@ -120,7 +128,7 @@ MUTANTS = [
      "file": _SUITE, "anchor": '    if run["timed_out"]:', "replacement": "    if False:",
      "tests": [_UNFINISHED + "[ended-by-mode]"]},
     {"name": "suite_run_ended_by_a_signal_read_as_ended_by_itself",
-     "file": _SUITE, "anchor": '    if run["exit"] is None or run["exit"] < 0:', "replacement": "    if False:",
+     "file": _SUITE, "anchor": '    if run["exit"] < 0:', "replacement": "    if False:",
      "tests": [_UNFINISHED + "[terminated]"]},
     {"name": "suite_run_ended_by_the_limit_read_as_ended_by_itself",
      "file": _SUITE, "anchor": '    if run["exit"] == 124:', "replacement": "    if False:",
@@ -197,7 +205,58 @@ MUTANTS = [
      "file": _SUITE, "anchor": "        return test_slots._private_dir(test_slots.configured().directory)",
      "replacement": "        return test_slots.configured().directory", "tests": [_ALONE]},
     {"name": "suite_slot_directory_of_the_inherited_slots_read_as_checked_by_the_acquisition",
-     "file": _SUITE, "anchor": "    _slot_directory()\n    held = test_slots.acquire(1, limits=limits, on_wait=_waiting)",
-     "replacement": "    held = test_slots.acquire(1, limits=limits, on_wait=_waiting)",
+     "file": _SUITE, "anchor": "    _slot_directory()\n    try:\n"
+                              "        held = test_slots.acquire(1, limits=limits, on_wait=_waiting)",
+     "replacement": "    try:\n        held = test_slots.acquire(1, limits=limits, on_wait=_waiting)",
      "tests": [_REFUSED_DIR + "a-link-own-slot]", _REFUSED_DIR + "another-user-own-slot]"]},
+    {"name": "suite_reservation_made_in_a_slot_directory_that_became_a_link_after_the_slot_was_taken",
+     "file": _SUITE, "anchor": "    directory = _slot_directory()\n",
+     "replacement": "    directory = test_slots.configured().directory\n",
+     "tests": [_MOVED + "own-slot]", _MOVED + "inherited-slot]", _ALONE]},
+    # What a command of the mode takes of the machine while it goes on: bounded by the guards its
+    # command is given, with the floors of its admission.
+    {"name": "suite_commands_of_the_mode_run_without_the_guards_of_the_machine",
+     "file": _SUITE, "anchor": "*_guards(), \"--\",\n", "replacement": "\"--\",\n",
+     "tests": [_ARGV]},
+    {"name": "suite_commands_of_the_mode_run_without_the_floors_of_their_admission",
+     "file": _SUITE,
+     "anchor": "\"--min-free-memory-gb\", str(MIN_FREE_MEMORY_GB), "
+               "\"--min-free-disk-gb\", str(MIN_FREE_DISK_GB),\n",
+     "replacement": "",
+     "tests": [_ARGV]},
+    # How a command that was started and ended by the supervisor, or refused by it, is read.
+    {"name": "suite_run_ended_by_a_guard_read_as_one_that_ended_by_itself",
+     "file": _SUITE, "anchor": "\"timeout_s\": timeout_s, \"guard\": _ended_by_guard(code, log)}",
+     "replacement": "\"timeout_s\": timeout_s, \"guard\": None}", "tests": [_GUARDED + "said-by-the-supervisor]"]},
+    {"name": "suite_listing_ended_by_a_guard_read_as_one_that_ended_by_itself",
+     "file": _SUITE, "anchor": "\"guard\": _ended_by_guard(code, log), \"refused\"",
+     "replacement": "\"guard\": None, \"refused\"", "tests": [_LISTED]},
+    {"name": "suite_listing_ended_by_a_guard_read_as_a_fault_of_the_collection",
+     "file": _SUITE, "anchor": "    if listing.get(\"guard\") is not None:\n", "replacement": "    if False:\n",
+     "tests": [_LISTED, _STARTED + "ended-by-a-guard]"]},
+    {"name": "suite_refusal_of_the_listing_read_as_a_listing_that_was_made",
+     "file": _SUITE, "anchor": "if listing.get(\"refused\") is not None:", "replacement": "if False:",
+     "tests": [_REFUSED_REAL]},
+    {"name": "suite_refusal_read_from_the_last_line_of_a_log_that_holds_more",
+     "file": _SUITE,
+     "anchor": "    if code == 2 and len(said) == 1 and _of_supervisor(said[0]) "
+               "and said[0].endswith(cap_own_tasks.NOTHING_STARTED):\n"
+               "        return said[0]\n",
+     "replacement": "    if code == 2 and said and _of_supervisor(said[-1]) "
+                    "and said[-1].endswith(cap_own_tasks.NOTHING_STARTED):\n"
+                    "        return said[-1]\n",
+     "tests": [_REFUSED + "a-nested-launch-refused-after-the-measure]"]},
+    {"name": "suite_refusal_read_from_a_line_that_does_not_say_nothing_is_started",
+     "file": _SUITE, "anchor": " and said[0].endswith(cap_own_tasks.NOTHING_STARTED)", "replacement": "",
+     "tests": [_REFUSED + "a-tree-that-ended-in-silence]"]},
+    {"name": "suite_refusal_read_whatever_the_exit_beside_it",
+     "file": _SUITE, "anchor": "if code == 2 and len(said) == 1 and _of_supervisor(said[0])",
+     "replacement": "if len(said) == 1 and _of_supervisor(said[0])", "tests": [_REFUSED + "not-the-code-of-a-refusal]"]},
+    {"name": "suite_supervisor_refuses_without_saying_that_nothing_is_started",
+     "file": _SUPERVISOR, "anchor": "print(f\"cap_own_tasks: {why}; {NOTHING_STARTED}\", file=sys.stderr, flush=True)",
+     "replacement": "print(f\"cap_own_tasks: {why}\", file=sys.stderr, flush=True)", "tests": [_REFUSED_REAL]},
+    {"name": "suite_run_without_an_exit_read_as_one_ended_by_a_signal",
+     "file": _SUITE, "anchor": "    if run[\"exit\"] is None:\n"
+                                "        return \"the run's exit is not known and it has no result of its own\"\n",
+     "replacement": "", "tests": [_T + "test_a_run_that_did_not_end_by_itself_has_no_result[no-exit]"]},
 ]
