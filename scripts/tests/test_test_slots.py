@@ -1294,6 +1294,55 @@ def test_run_all_inside_a_tree_that_holds_slots_judges_who_holds_the_pool(
     assert why in err, err
 
 
+def _refuse_second_take(monkeypatch, started: list) -> None:
+    """Fail the test if the launcher takes a slot a second time, and count each command it starts."""
+
+    def take(*args, **kwargs):
+        raise AssertionError("a slot was taken a second time")
+
+    monkeypatch.setattr(test_slots, "_take", take)
+    monkeypatch.setattr(test_slots.subprocess, "Popen",
+                        lambda *args, **kwargs: started.append(1) or _Command(0))
+
+
+def test_run_all_inside_a_tree_whose_slots_are_held_by_two_processes_of_it_runs(
+    slot_dir, monkeypatch, capsys,
+):
+    """A reservation is announced, and every slot of the directory is held by one or another
+    process of the launcher's own tree and by none of any other process. The pool is the tree's
+    whole the same: the launcher takes none a second time and starts its command, which runs
+    alone."""
+    total = test_slots.configured().total
+    monkeypatch.setenv(test_slots.HELD_ENV, "1")
+    monkeypatch.setattr(test_slots, "_ancestors", lambda pid: {1111, 2222})
+    monkeypatch.setattr(test_slots, "_holder_pids", lambda directory, locks_path: {
+        f"slot-{i}": {1111 if i % 2 else 2222} for i in range(total)})
+    started = []
+    _refuse_second_take(monkeypatch, started)
+    assert _exclusive_run(slot_dir) == 0
+    assert started == [1]
+    assert capsys.readouterr() == ("", "")
+
+
+def test_run_all_inside_a_tree_whose_holders_cannot_be_read_is_not_started(slot_dir, monkeypatch, capsys):
+    """A reservation is announced, and the table of locks that names who holds a slot cannot be
+    read. Who holds what is then unknown, and the announcement is not taken for the pool: the
+    launcher takes nothing, starts no command and says that the tree holds none of the slots."""
+    total = test_slots.configured().total
+    real = test_slots._lock_table
+    monkeypatch.setenv(test_slots.HELD_ENV, "3")
+    monkeypatch.setattr(test_slots, "_lock_table",
+                        lambda path: real(str(slot_dir / "no-lock-table")))
+    started = []
+    _refuse_second_take(monkeypatch, started)
+    why = (f"the command cannot run alone: the launcher is started inside a process tree that "
+           f"holds 0 of the {total} test slots (it announced 3)")
+    assert _exclusive_run(slot_dir) == 2
+    out, err = capsys.readouterr()
+    assert (started, out) == ([], json.dumps({test_slots.NOT_STARTED: why}) + "\n"), out
+    assert why in err, err
+
+
 def test_run_all_inside_a_tree_whose_pool_is_shared_with_another_process_is_not_started(
     holders, slot_dir, tmp_path,
 ):
