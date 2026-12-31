@@ -759,17 +759,10 @@ def test_a_second_attempt_is_measured_from_the_end_of_the_first(store, monkeypat
     assert stage["duration_s"] == 5.0 and stage["timings"]["schedule_s"] + stage["duration_s"] == 15.0
 
 
-def test_heavy_checks_that_find_the_slots_taken_are_not_started_and_no_fault_of_the_tree(
-    store, tmp_path, monkeypatch,
-):
-    """Two checks that each pass through the admission of a heavy operation find the test slots
-    of the machine held by another process: each is not started, each is given one more attempt
-    once the others have ended, and what the machine lacked is reported as that. Once the
-    slots come free the same checks pass."""
-    _verifying(store, "slots-taken", [HEAVY, "make c"], [FinalCheck(command=HEAVY + " --again")])
-    slots = tmp_path / "slots"
-    monkeypatch.setattr(test_slots, "configured", lambda *_, **__: test_slots.Limits(1, 1, slots))
-    monkeypatch.setattr(suite, "SLOT_WAIT_S", 1)
+def _admitting(monkeypatch) -> None:
+    """Each heavy check of the run passes through the real admission of a heavy operation and
+    through nothing else: a pass where the machine takes it, and elsewhere the report of a run
+    that was not started."""
     real = cli_final._run_check
 
     def admitted(command, expected_exit, runner, cwd=None, *, pytest_stats=None, timings=None):
@@ -784,6 +777,29 @@ def test_heavy_checks_that_find_the_slots_taken_are_not_started_and_no_fault_of_
         return True, Namespace(returncode=0, stdout="{}", stderr="")
 
     monkeypatch.setattr(cli_final, "_run_check", admitted)
+
+
+def _one_private_slot(monkeypatch, slots) -> None:
+    """The directory of the shared test slots is the test's own, for this process and for each
+    process it starts, and holds one slot in all."""
+    monkeypatch.setenv(test_slots.DIR_ENV, str(slots))
+    monkeypatch.setattr(test_slots, "configured", lambda *_, **__: test_slots.Limits(1, 1, slots))
+    monkeypatch.setattr(suite, "SLOT_WAIT_S", 1)
+
+
+def test_heavy_checks_that_find_the_slots_taken_are_not_started_and_no_fault_of_the_tree(
+    store, tmp_path, monkeypatch,
+):
+    """Two checks that each pass through the admission of a heavy operation find the test slots
+    of the machine held by another process: each is not started, each is given one more attempt
+    once the others have ended, and what the machine lacked is reported as that. Once the
+    slots come free the same checks pass. The process of the test holds no slot it was started
+    under: such a slot is read before any lock of any directory and would hide the holder."""
+    _verifying(store, "slots-taken", [HEAVY, "make c"], [FinalCheck(command=HEAVY + " --again")])
+    slots = tmp_path / "slots"
+    _one_private_slot(monkeypatch, slots)
+    monkeypatch.delenv(test_slots.HELD_ENV, raising=False)
+    _admitting(monkeypatch)
     _real_runner(monkeypatch, _Runner(), parallel=2, budget=8)
     holder = _squatter(slots)
     try:
@@ -799,3 +815,40 @@ def test_heavy_checks_that_find_the_slots_taken_are_not_started_and_no_fault_of_
     assert _verify(store, "slots-taken", None).ok is True
     again = _events(store, "slots-taken", "verify_final_check")[-3:]
     assert (again[0]["timings"]["attempts"], again[-1]["timings"]["attempts"]) == (1, 1)
+
+
+def test_a_check_started_under_slots_waits_for_none_and_is_kept_out_by_the_reservation_alone(
+    store, tmp_path, monkeypatch,
+):
+    """The verification was started under test slots, as a worker of a parallel run is. A heavy
+    check then takes no slot and waits for none. The heavy reservation alone decides where it
+    runs: while another process holds it the check is not started, is given one more attempt and
+    is reported as what the machine lacked; once the reservation is free the check passes."""
+    _verifying(store, "slots-inherited", [HEAVY, "make c"], [FinalCheck(command=HEAVY + " --again")])
+    slots = tmp_path / "slots"
+    _one_private_slot(monkeypatch, slots)
+    monkeypatch.setenv(test_slots.HELD_ENV, "1")
+    _admitting(monkeypatch)
+    _real_runner(monkeypatch, _Runner(), parallel=2, budget=8)
+    sources = []
+    real = test_slots.acquire
+
+    def acquire(*args, **kwargs):
+        held = real(*args, **kwargs)
+        sources.append(held.source)
+        return held
+
+    monkeypatch.setattr(test_slots, "acquire", acquire)
+    holder = _squatter(slots, suite.HEAVY_LOCK)
+    try:
+        d = _verify(store, "slots-inherited", None)
+        refused = f"unavailable: another heavy operation is in course (held by pid {holder.pid})"
+        assert d.data["failures"] == [f"stage 1: {refused} ({HEAVY})",
+                                      f"final_check '{HEAVY} --again': {refused}"]
+        assert [c["timings"]["attempts"] for c in _events(store, "slots-inherited", "verify_final_check")] == [2, 1, 2]
+    finally:
+        holder.kill()
+        holder.wait(timeout=30)
+    _again(store, "slots-inherited")
+    assert _verify(store, "slots-inherited", None).ok is True
+    assert sources == [test_slots.INHERITED] * 6  # each attempt ran under the slots of its parent and took none
