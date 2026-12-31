@@ -9,6 +9,9 @@ from __future__ import annotations
 
 import argparse
 import hashlib
+import os
+import subprocess
+from pathlib import Path
 
 import pytest
 
@@ -569,3 +572,137 @@ def test_a_result_that_names_a_commit_outside_the_walk_is_refused_on_its_own(tmp
                          stranger: {"exit": 0}}
     assert deliveries.deliveries_reading(repo, records)["refusals"] == [
         f"record 2: 1 walked commit(s) have no recorded result: ['{side_commit[:12]}']", outside]
+
+
+# The seventeen recorded deliveries of the order in the order they were delivered: the fifteen
+# landing receipts of the task and, beside the repeated delivery of each of the two pull requests
+# that were delivered twice, the original one. The order records of them 131 distinct commits, 127
+# reached by first-parent walks and four more, each through a second parent of the fourteenth
+# delivery.
+RECORDED = (
+    ("pr 1 original", "2ac6694926aa1d52e6fba0781fef94e1905eb631", "743cc0e0ecb1d9792df362020d1ef05a1a361381"),
+    ("pr 2 original", "da27fe577c534e84f5cdaa308fbd920d2cff6e06", "66c546e41460db5fa484d1f7be16c0bfef269c46"),
+    ("pr 3 original", "66c546e41460db5fa484d1f7be16c0bfef269c46", "ae67c819cc0cc5c57bcc8aff5c7f3d3e70c6835c"),
+    ("pr 4 original", "bbaf91829f5bb50a97c3a5915b1726d29d7be89b", "542908948bab873305dcf5ca0190bf35870fc586"),
+    ("pr 5 original", "1f084bdfdc95e65ee327fb5ee94a6a541696986c", "208f377b904f5c224f9278d45f592229d35c4145"),
+    ("pr 6 original", "8303301f76b22132e2d59d03e56ed6fee73f6dd5", "b2bec58ea1737d102742dce3d933eb6b675eabac"),
+    ("pr 7 original", "5f7b5f92803b9dc3dcb7a28b79c8736b3974fc1a", "9d9940339e4bf41e18a44b641f34f7a812e58f15"),
+    ("pr 8 original", "aa08b2a80bb1877555c5577474c75753e89abd97", "c4bf8b7795442735e0f8496041d1001fa9cb5873"),
+    ("pr 9 original", "b7357f68e61989373de6e0b93db476e621cdc138", "09f937bfdfaed15d5d8daba72d1067a9c3d2163f"),
+    ("pr 10 original", "09f937bfdfaed15d5d8daba72d1067a9c3d2163f", "d39dae8c3f5940203aa80160c60acd4da68db0eb"),
+    ("pr 11 original", "7402f8b6ae6f616f48413d22abe522d4e59b771f", "4ff88e76dd36f67512b354d8a60aa3be603ecdba"),
+    ("pr 12 original", "58c7788778b5b2d151dd8bcf3496ed2033c55a82", "465b983cfe2dd0c4e825790d66ec7f7c86d5ee68"),
+    ("pr 13 original", "2da1b55f648969cd63d2c11cc9fa3a4f282ab987", "05cee9eea28af0532c061c5bee162ba9655f3cf1"),
+    ("pr 14 original", "55245b0301e2fb83667abce9153433e63e636463", "32ad9bd40b484600f9bfd1c6ced05ad66079ff4a"),
+    ("pr 15 original", "b1fdd9e8551ca5cfffcea879641921c6a5d3d1ca", "d6caaba934c922bc67d883eb743f5c50eb7efcc8"),
+    ("pr 9 correction", "9c2c7b6df1e756a954cc17009bd72e0536e9e7bf", "b1d0c8f005a026ff326ead640e0ed48ccacf3458"),
+    ("pr 11 correction", "74758b25eaec4747161ec5f79417733d7c9de689", "07b8ade729c03ed2d80145e8b3920700324af602"),
+)
+# The three merges the agreement admits and the records, numbered from 1, that hold them: one in
+# the repeated delivery of the eleventh pull request, two in the fourteenth record.
+THREE_MERGES = ("07b8ade729c03ed2d80145e8b3920700324af602", "4febe7ad20c4551bef2e12492c761a18f14e7454",
+                "b85a466511cc0459e07e894a695b4ab62fd5ae57")
+HELD_IN = {17: THREE_MERGES[:1], 14: THREE_MERGES[1:]}
+
+
+def _listed(repo: Path, *words, feed: "str | None" = None) -> list:
+    """What Git lists for `repo`, one word a line, read by the test itself and never through the
+    reader: in an environment no Git key of the run's directs, with no replacement ref and no
+    graft file standing in for a commit, as the reader reads. `feed` is the text Git reads."""
+    env = {name: value for name, value in os.environ.items() if not name.startswith("GIT_")}
+    env.update({"GIT_NO_REPLACE_OBJECTS": "1", "GIT_GRAFT_FILE": os.devnull,
+                "GIT_CONFIG_GLOBAL": os.devnull, "GIT_CONFIG_NOSYSTEM": "1"})
+    listed = subprocess.run(["git", "-C", str(repo), *words], capture_output=True, text=True, check=True, env=env,
+                             input=feed)
+    return listed.stdout.splitlines()
+
+
+def _unheld_history(repo: Path, pairs: tuple) -> "str | None":
+    """None when `repo` is itself a complete repository that holds every commit the pairs of
+    `pairs` name; else why it is not, each read by the test's own Git before the reader is
+    asked. A tree copied without its `.git` is a copy: the history of a repository around such
+    a tree is not the history of this tree and is not read in its place. A shallow
+    repository, a commit it does not hold and a command of Git that fails are each named as
+    that, never as a copy and never as a reading."""
+    if not (repo / ".git").exists():
+        return "the tree carries no .git: it is a copy without the history of the deliveries"
+    try:
+        if _listed(repo, "rev-parse", "--is-shallow-repository") != ["false"]:
+            return "the repository is shallow"
+        commits = sorted({commit for pair in pairs for commit in pair[1:]})
+        # A commit Git does not hold is named `missing` by Git itself and is no failed command.
+        named = _listed(repo, "cat-file", "--batch-check=%(objectname) %(objecttype)",
+                        feed="".join(f"{commit}^{{commit}}\n" for commit in commits))
+        for commit, found in zip(commits, named, strict=True):
+            if found != f"{commit} commit":
+                return f"the repository holds no commit named {commit}"
+    except subprocess.CalledProcessError as error:
+        return f"git {error.cmd[3]} failed: {error.stderr.strip()}"
+    return None
+
+
+def test_a_tree_without_the_history_is_named_by_git_and_never_read_as_a_copy(tmp_path):
+    """A tree without `.git` is a copy and is named as one. A repository that holds none of
+    the commits is named for the first commit it lacks, by Git's own answer and not through
+    the reader, which is asked nothing."""
+    copied, empty = tmp_path / "copy", tmp_path / "empty"
+    copied.mkdir()
+    empty.mkdir()
+    history.git_read(empty, "init", "-q")
+    held = sorted({commit for pair in RECORDED for commit in pair[1:]})[0]
+    assert (_unheld_history(copied, RECORDED), _unheld_history(empty, RECORDED)) == (
+        "the tree carries no .git: it is a copy without the history of the deliveries",
+        f"the repository holds no commit named {held}")
+
+
+def test_the_seventeen_recorded_deliveries_are_read_as_the_history_of_this_repository_holds_them():
+    """The history of this repository is the delivery tree the order's deliveries landed in. Each
+    recorded pair, read by the same reading the mode takes, gives the commits `git rev-list`
+    names and no other and the commits of its first-parent walk, both in Git's own order,
+    compared list for list with what Git lists here for itself: 131 distinct commits, 127 of
+    them reached by first-parent walks and four others, each held by the fourteenth delivery
+    alone. No result is recorded for any commit, so no delivery is admitted: each is refused
+    for the results its commits lack, and the three merges also for the Task trailer they lack
+    until the agreement names them. Whether this tree holds that history is read by the test's
+    own Git before the reader is asked, so the reader's answer never decides whether it was
+    read: on a tree that holds the history the reader must read it. A tree that does not hold
+    it, a copy without `.git`, a shallow repository or one that lacks a commit, is named and
+    the test is skipped with that reason, which a run that forbids skips refuses; the refusal
+    of a delivery the repository cannot read is the subject of the private repositories above."""
+    repo = Path(__file__).resolve().parents[2]
+    if unheld := _unheld_history(repo, RECORDED):
+        pytest.skip(f"this tree does not hold the history of the seventeen recorded deliveries: {unheld}")
+    records = [{"name": name, "base": base, "head": head} for name, base, head in RECORDED]
+    reading = deliveries.deliveries_reading(repo, records)
+    entries = reading["readings"]
+    ranges = [record["base"] + ".." + record["head"] for record in records]
+    listed = [_listed(repo, "rev-list", ranged) for ranged in ranges]
+    first = [_listed(repo, "rev-list", "--first-parent", ranged) for ranged in ranges]
+    assert [entry["walked"] for entry in entries] == listed
+    assert [entry["first_parents"] for entry in entries] == first
+    walked = [set(commits) for commits in listed]
+    reached = [set(commits) for commits in first]
+    every, parents = set().union(*walked), set().union(*reached)
+    assert (len(every), len(parents), len(every - parents)) == (131, 127, 4)
+    assert every - parents == walked[13] - reached[13]
+    assert (reading["commits"], reading["first_parents"]) == (131, 127)
+    # One merge closes the first-parent walk of its delivery; the other two are among the four
+    # commits that only a second parent reaches.
+    assert parents & set(THREE_MERGES) == set(THREE_MERGES[:1])
+    assert set(THREE_MERGES[1:]) <= every - parents
+
+    def owed_results(position: int) -> str:
+        made = walked[position - 1]
+        return (f"record {position}: {len(made)} walked commit(s) have no recorded result: "
+                f"{[commit[:12] for commit in sorted(made)]}")
+
+    # The seventeenth record holds one merge and the fourteenth the other two: each is refused
+    # for the Task trailer of its merge as well, until the agreement names the merge. With the
+    # agreement every record is refused for its results alone, one line for each, in order.
+    expected = [line for position in range(1, len(records) + 1)
+                for line in (owed_results(position),
+                             *(f"record {position}: {commit[:12]} carries no Task trailer"
+                               for commit in sorted(HELD_IN.get(position, ()))))]
+    assert reading["refusals"] == expected
+    assert deliveries.deliveries_reading(repo, records, THREE_MERGES)["refusals"] == [
+        owed_results(position) for position in range(1, len(records) + 1)]
