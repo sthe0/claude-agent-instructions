@@ -251,10 +251,13 @@ def _live_pids_with_open(key: tuple[int, int, int]) -> set[int]:
         try:
             if entry.stat().st_uid != uid:
                 continue
-            for fd in os.scandir(f"{entry.path}/fd"):
-                if _file_key(os.stat(fd.path)) == key:
-                    found.add(int(entry.name))
-                    break
+            # Closed at the match: a listing left open is warned of where it is dropped, and the
+            # telemetry tests run with a warning as an error.
+            with os.scandir(f"{entry.path}/fd") as opened:
+                for fd in opened:
+                    if _file_key(os.stat(fd.path)) == key:
+                        found.add(int(entry.name))
+                        break
         except OSError:
             continue
     return found

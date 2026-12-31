@@ -16,6 +16,7 @@ import textwrap
 import threading
 import time
 import types
+import warnings
 from pathlib import Path
 
 import pytest
@@ -93,6 +94,10 @@ class Holders:
             if proc.poll() is None:
                 proc.kill()
             proc.wait()
+            # The reader is closed at the end of the process, when its output is at its end
+            # and no reader of the test is left on it; one dropped open is reported
+            # where the test ends.
+            proc.stdout.close()
 
 
 @pytest.fixture
@@ -1031,6 +1036,8 @@ def test_run_all_waits_behind_a_squatter_and_runs_once_it_releases(holders, slot
         if run.poll() is None:
             run.kill()
             run.wait()
+        run.stdout.close()
+        run.stderr.close()
 
 
 def test_run_all_expiry_returns_two_names_the_holder_and_runs_nothing(holders, slot_dir, tmp_path):
@@ -1047,3 +1054,21 @@ def test_run_all_expiry_returns_two_names_the_holder_and_runs_nothing(holders, s
     assert proc.returncode == 2, proc.stdout + proc.stderr
     assert f"held by pid {squatter.pid}" in proc.stderr, proc.stderr
     assert not marker.exists(), "the child ran although the wait expired"
+
+
+def test_a_directory_read_to_its_first_open_descriptor_is_closed_at_the_match(tmp_path, monkeypatch):
+    """The scan of the descriptors a process has open ends with the first one it looks for, and the
+    listing it leaves is closed there: one dropped unread would be reported where it is destroyed,
+    which the telemetry tests take for an error."""
+    reported = []
+    monkeypatch.setattr(sys, "unraisablehook", reported.append)
+    target = tmp_path / "held"
+    descriptor = os.open(target, os.O_RDWR | os.O_CREAT, 0o600)
+    try:
+        with warnings.catch_warnings():
+            warnings.simplefilter("error", ResourceWarning)
+            found = test_slots._live_pids_with_open(test_slots._file_key(os.fstat(descriptor)))
+    finally:
+        os.close(descriptor)
+    assert found == {os.getpid()}
+    assert reported == []
