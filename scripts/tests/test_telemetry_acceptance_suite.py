@@ -20,6 +20,7 @@ import os
 import signal
 import subprocess
 import sys
+import threading
 import time
 from pathlib import Path
 
@@ -511,6 +512,84 @@ def test_a_second_competitor_whose_slot_is_taken_is_not_started_and_takes_nothin
     assert (code, len(given)) == (PROVED, 2), report  # the slot came free and was taken, then given back
     assert report["slots"] == {"source": test_slots.ACQUIRED, "count": 1, "wait_s": 0.0}
     assert test_slots.held(slots) == []
+
+
+def test_what_the_mode_prints_when_it_was_not_started_is_one_report_and_its_reader_reads_it(
+    tmp_path, monkeypatch, capsys,
+):
+    """A command that was not started is known to whoever runs it by its exit code and its whole
+    output. The reader of that reads what `main` prints for a run that was not started; a run
+    that was started, by whatever it ended, prints no such report and is never read as one that
+    was not."""
+    _profile(tmp_path, monkeypatch)
+    _tree(tmp_path, monkeypatch)
+    slots = tmp_path / "slots"
+    monkeypatch.setattr(test_slots, "configured", lambda *_, **__: test_slots.Limits(1, 1, slots))
+    monkeypatch.setattr(suite, "SLOT_WAIT_S", 1)
+    _standing(monkeypatch, "")
+    squatter = _squatter(slots)
+    try:
+        assert command.main(EVERY) == MISSING
+        assert suite.not_started_reason(MISSING, capsys.readouterr().out) == (
+            f"no test slots came free within 1 s (held by pid {squatter.pid})")
+    finally:
+        squatter.kill()
+        squatter.wait(timeout=30)
+    code = command.main(EVERY)  # started this time, and it proved nothing of the tree
+    out = capsys.readouterr().out
+    assert (code, "not_started" in json.loads(out)) == (MISSING, False)
+    assert suite.not_started_reason(code, out) is None
+
+
+REPORT = json.dumps({"ok": False, "not_started": "the test slots were taken"})
+
+
+@pytest.mark.parametrize("code, out, why", [
+    pytest.param(MISSING, REPORT, "the test slots were taken", id="the-report-of-the-run-itself"),
+    pytest.param(REJECTED, REPORT, None, id="a-failure-that-prints-the-mark"),
+    pytest.param(0, REPORT, None, id="a-pass-that-prints-the-mark"),
+    pytest.param(MISSING, "a line of the run\n" + REPORT, None, id="a-line-before-the-report"),
+    pytest.param(MISSING, REPORT + "\n" + REPORT, None, id="two-reports"),
+    pytest.param(MISSING, json.dumps({"ok": False, "results": [{"not_started": "a part says so"}]}),
+                 None, id="a-mark-inside-the-report"),
+    pytest.param(MISSING, json.dumps({"ok": False, "not_started": ""}), None, id="an-empty-mark"),
+    pytest.param(MISSING, json.dumps({"ok": False, "not_started": 5}), None, id="a-mark-that-is-no-text"),
+    pytest.param(MISSING, json.dumps(["not started"]), None, id="not-an-object"),
+    pytest.param(MISSING, "not a report", None, id="not-a-report"),
+])
+def test_a_run_is_read_as_not_started_only_from_its_own_whole_report(code, out, why):
+    assert suite.not_started_reason(code, out) == why
+
+
+def test_two_heavy_operations_admitted_at_once_enter_one_after_the_other(tmp_path, monkeypatch):
+    """Two operations that ask for admission while a second shared test slot is free: the
+    reservation alone keeps the second out while the first runs, and it is admitted once the
+    first has left."""
+    slots = tmp_path / "slots"
+    _two_free_slots(monkeypatch, slots)
+    events = []
+    lock = threading.Lock()
+    inside = threading.Event()
+
+    def attempt():
+        try:
+            with suite.heavy_operation():
+                with lock:
+                    events.append("entered")
+                inside.set()
+                time.sleep(0.2)
+        except suite.UNAVAILABLE as refused:
+            with lock:
+                events.append(type(refused).__name__)
+
+    first = threading.Thread(target=attempt)
+    first.start()
+    assert inside.wait(30)
+    attempt()
+    first.join(timeout=30)
+    assert events == ["entered", "HeavyBusy"]
+    attempt()
+    assert events[-1] == "entered" and test_slots.held(slots) == []
 
 
 @pytest.mark.parametrize("inherited", [False, True], ids=["own-slot", "inherited-slot"])

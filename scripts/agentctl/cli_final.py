@@ -351,6 +351,13 @@ class _FinalEntry:
     pytest_stats: dict = field(default_factory=dict)
     timings: dict = field(default_factory=dict)
     has_control: bool = False
+    # Why the machine could not take the check, when it could not: the check was not run,
+    # which is neither its passing nor a fault of the tree.
+    unavailable: str = ""
+    # What the attempt before the last one measured, kept on its own for the record, and
+    # when it ended.
+    last_attempt: dict = field(default_factory=dict)
+    last_attempt_end: float = 0.0
 
     def failure(self) -> str:
         if self.spec is None:
@@ -358,6 +365,8 @@ class _FinalEntry:
         tail = f" {self.fail_tail}" if self.fail_tail else ""
         if self.error:
             return f"{self.label}: raised {self.error}{tail}"
+        if self.unavailable:
+            return f"{self.label}: unavailable: {self.unavailable}{tail}"
         return f"{self.label}: exit {self.exit_code} != {self.spec.expected_exit}{tail}{self.log_note}"
 
 
@@ -366,6 +375,21 @@ def _write_fail_log(session_id: str, e: _FinalEntry, stdout: str, stderr: str) -
         session_id, "verify-final", e.check_id.replace(":", "-"),
         e.spec.command, e.venue, e.exit_code, stdout, stderr,
     )
+
+
+def _add_timings(total: dict, attempt: dict) -> None:
+    """Add what one attempt of a check measured to what the check took over all its attempts.
+    The moment of its decision is that of the last attempt alone."""
+    for key, value in attempt.items():
+        total[key] = value if key == "decision_s" else round(total.get(key, 0) + value, 6)
+
+
+def _not_started(result) -> str:
+    """Why the machine could not take the operation a command was to start, when the command
+    itself says so in the one way its producer writes it; "" for every other end of it."""
+    from lib.telemetry import acceptance_suite
+
+    return acceptance_suite.not_started_reason(result.returncode, result.stdout) or ""
 
 
 def _log_final_events(
@@ -565,7 +589,11 @@ def _evaluate_final_checks_in(
 
     def run_one(e: _FinalEntry):
         t0 = time.monotonic()
-        e.timings["schedule_s"] = round(t0 - submitted, 6)
+        e.timings["attempts"] = e.timings.get("attempts", 0) + 1
+        # Each attempt is measured on its own. What an earlier one waited stays with that
+        # attempt and is counted once, never as a wait of this one: the time in the queue
+        # before a second attempt is counted from the end of the first, not from the start.
+        attempt: dict = {"schedule_s": round(t0 - max(submitted, e.last_attempt_end), 6)}
         eligible = (e.spec.cacheable and e.spec.key is not None and not e.has_control
                     and not decided[e.spec.id].reason.startswith(check_cache.DATA_SHADOW))
         if runner is None and "pytest" in e.spec.command:
@@ -576,20 +604,30 @@ def _evaluate_final_checks_in(
                 )
             elif e.spec.expected_exit != 0:
                 e.pytest_stats["fallback"] = "nonzero_expected"
+        e.unavailable = ""
         try:
             ok, result = _run_check(e.spec.command, e.spec.expected_exit, runner, cwd=e.cwd,
-                                    pytest_stats=e.pytest_stats if eligible else None, timings=e.timings)
+                                    pytest_stats=e.pytest_stats if eligible else None, timings=attempt)
+            if check_cache.heavy_lane(e.spec.command):
+                e.unavailable = _not_started(result)
+                # A run that was not started reached no exit at all, the expected one included.
+                ok = ok and not e.unavailable
         finally:
             finished = time.monotonic()
-            e.duration_s = finished - t0
-            e.timings["decision_s"] = round(finished - started, 6)
-            if "shell_s" in e.timings:
+            attempt["decision_s"] = round(finished - started, 6)
+            if "shell_s" in attempt:
                 # Time in a shell without an observed slot wait. It can include
                 # other work performed concurrently with a nested controller.
-                active = max(0.0, e.timings["shell_s"] - e.timings.get("slot_wait_s", 0))
-                e.timings["execution_s"] = round(e.timings.get("execution_s", 0) + active, 6)
+                active = max(0.0, attempt["shell_s"] - attempt.get("slot_wait_s", 0))
+                attempt["execution_s"] = round(attempt.get("execution_s", 0) + active, 6)
             elif runner is not None:
-                e.timings["execution_s"] = round(e.duration_s, 6)
+                attempt["execution_s"] = round(finished - t0, 6)
+            e.duration_s += finished - t0
+            e.last_attempt_end = finished
+            if e.last_attempt:
+                e.timings.setdefault("first_attempt", e.last_attempt)
+            e.last_attempt = attempt
+            _add_timings(e.timings, attempt)
         return ok, result.returncode, "", result.stdout, result.stderr
 
     def raised(exc: Exception):
@@ -600,16 +638,30 @@ def _evaluate_final_checks_in(
         cap = check_cache.resolve_cap(Thresholds().verify_final_parallel_max())
         if cap > 1:
             cpus, budget, suite_workers = check_cache.scheduling_limits()
+    def job_of(e: _FinalEntry) -> check_cache.Job:
+        # A check that starts a heavy operation of the telemetry work runs in its own lane:
+        # two of them never run at once, whatever the cap allows.
+        return check_cache.Job(
+            check_cache.pytest_weight(e.spec.command, cpus, suite_workers=suite_workers),
+            (lambda: run_one(e)), lane=check_cache.heavy_lane(e.spec.command),
+        )
+
     submitted = time.monotonic()
     phases["plan_s"] = submitted - started
     results, peak = check_cache.run_bounded(
-        [check_cache.Job(check_cache.pytest_weight(e.spec.command, cpus, suite_workers=suite_workers),
-                         (lambda e=e: run_one(e))) for e in to_run],
-        cap=cap, budget=budget, on_error=raised,
-    )
+        [job_of(e) for e in to_run], cap=cap, budget=budget, on_error=raised)
+    ran = {e.check_id: r for e, r in zip(to_run, results)}
+    # One more attempt at each check the machine could not take, once the others have ended:
+    # the heavy operation that held the machine may have been one of them. The attempt is not
+    # repeated again: a second refusal is reported as what the machine lacked.
+    again = [e for e in to_run if e.unavailable]
+    if again:
+        results, retry_peak = check_cache.run_bounded(
+            [job_of(e) for e in again], cap=cap, budget=budget, on_error=raised)
+        peak = max(peak, retry_peak)
+        ran.update({e.check_id: r for e, r in zip(again, results)})
     recorded = time.monotonic()
     phases["run_s"] = recorded - submitted
-    ran = {e.check_id: r for e, r in zip(to_run, results)}
 
     by_id = {e.check_id: e for e in entries}
     now = time.time()
@@ -621,7 +673,9 @@ def _evaluate_final_checks_in(
         e.timings.setdefault("decision_s", decision_at)
         if d.decision == check_cache.MISS:
             e.ok, e.exit_code, e.error, stdout, stderr = ran[e.check_id]
-            if e.error and not e.reason.startswith(check_cache.DATA_SHADOW):
+            if e.unavailable:
+                e.reason = f"unavailable: {e.unavailable}"
+            elif e.error and not e.reason.startswith(check_cache.DATA_SHADOW):
                 e.reason = f"raised: {e.error}"
             elif not e.ok and (stdout or stderr):
                 e.log_note = _write_fail_log(state.session_id, e, stdout, stderr)
@@ -648,6 +702,7 @@ def _evaluate_final_checks_in(
             else:
                 e.ok, e.exit_code, e.error = earlier.ok, earlier.exit_code, earlier.error
             e.log_note = earlier.log_note
+            e.unavailable = earlier.unavailable
     failures = [e.failure() for e in entries if not e.ok]
     phases["record_s"] = time.monotonic() - recorded
     _log_final_events(

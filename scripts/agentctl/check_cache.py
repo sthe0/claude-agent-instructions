@@ -3,7 +3,8 @@
 `cmd_verify_final` gathers its checks (stage verify_commands, then final_checks)
 as `CheckSpec`s; `decide` says which are served from a cache, which repeat an
 earlier check of the same run, and which must run; `run_bounded` runs the latter
-under the concurrency cap and worker budget. Only green results are cached, and a
+under the concurrency cap and worker budget, and never two jobs of one lane at once.
+Only green results are cached, and a
 check whose venue tree cannot be identified is never cached or grouped.
 """
 from __future__ import annotations
@@ -21,7 +22,7 @@ from typing import Callable, Mapping
 
 from lib import test_slots
 
-from .plan import pytest_segments, runs_whole_suite
+from .plan import pytest_segments, runs_heavy_telemetry, runs_whole_suite
 
 PARALLEL_ENV = "AGENTCTL_VERIFY_FINAL_PARALLEL"
 CPU_BUDGET_ENV = "AGENTCTL_VERIFY_FINAL_CPU_BUDGET"
@@ -461,6 +462,17 @@ def scheduling_limits() -> tuple[int, int, int]:
 class Job:
     weight: int
     run: Callable[[], object]
+    # Two jobs of one lane never run at once, whatever the cap and the budget allow.
+    lane: str | None = None
+
+
+HEAVY_LANE = "heavy-operation"
+
+
+def heavy_lane(command: str) -> "str | None":
+    """The lane of a check that starts a program every heavy operation of the telemetry work
+    passes through; None for any other check."""
+    return HEAVY_LANE if runs_heavy_telemetry(command) else None
 
 
 def run_bounded(
@@ -469,6 +481,8 @@ def run_bounded(
 ) -> tuple[list[object], int]:
     """Run `jobs` in order of submission, at most `cap` at once and never more than
     `budget` weight at once — except that a job always starts when none is running.
+    While the first job of a busy lane waits, the first job of a free lane stands at the
+    head in its place, under the same rule of weight.
     A job that raises yields `on_error(exc)` as its result, or propagates without
     `on_error`. Returns (results in job order, peak number running at once)."""
     if not jobs:
@@ -491,13 +505,14 @@ def run_bounded(
     peak = 0
     with ThreadPoolExecutor(max_workers=cap) as pool:
         while pending or running:
-            while (
-                pending and len(running) < cap
-                and (not running or weight_running + jobs[pending[0]].weight <= budget)
-            ):
-                i = pending.popleft()
-                running[pool.submit(call, jobs[i])] = i
-                weight_running += jobs[i].weight
+            while len(running) < cap:
+                busy = {jobs[i].lane for i in running.values() if jobs[i].lane}
+                first = next((i for i in pending if jobs[i].lane not in busy), None)
+                if first is None or (running and weight_running + jobs[first].weight > budget):
+                    break
+                pending.remove(first)
+                running[pool.submit(call, jobs[first])] = first
+                weight_running += jobs[first].weight
                 peak = max(peak, len(running))
             done, _ = wait(running, return_when=FIRST_COMPLETED)
             for future in done:

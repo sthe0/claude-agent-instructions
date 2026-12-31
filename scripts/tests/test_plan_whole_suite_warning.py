@@ -133,3 +133,69 @@ def test_submit_plan_carries_the_warning_and_accepts_the_plan(tmp_path):
     assert directive.ok is True, directive.data.get("problems")
     assert directive.marker == "PLAN-READY"
     assert [a for a in directive.data.get("advisories", []) if MARK in a]
+
+
+# --- heavy telemetry operations under verify-final -------------------------------
+# One such operation at a time: the scheduler of the final checks asks here which commands
+# start one. The answer comes from the program each segment starts and from the files it is
+# given, so a command that only names a telemetry file or a launch in text is not taken for one.
+DIRECT_CAP_RUN = "scripts/cap-run.sh --timeout 600 -- python3 -m pytest -q -rs --telemetry-no-skip"
+
+
+@pytest.mark.parametrize("command", [
+    DIRECT_CAP_RUN + " scripts/tests/test_telemetry_events.py || exit 1; echo ok",
+    DIRECT_CAP_RUN + " scripts/tests/test_core_version_report.py",
+    "scripts/cap-run.sh --timeout 600 -- python3 -m pytest -q",
+    "bash scripts/cap-run.sh --timeout 600 -- python3 -m pytest -q -p no:xdist"
+    " scripts/tests/test_telemetry_store.py",
+    "python3 scripts/telemetry-acceptance.py contracts --offline --all-modes",
+    "env PYTHONDONTWRITEBYTECODE=1 python3 scripts/telemetry-acceptance.py suite --offline",
+    "python3 scripts/lib/test_slots.py run --all --max-wait 3600 -- bash -c 'pytest -q scripts/tests/test_slots.py'",
+    "H=scripts/tests/telemetry_mutation_control.py; for m in a b; do scripts/cap-run.sh --timeout 900 --"
+    " python3 $H --mutant \"$m\"; test $? -eq 3 || exit 1; done",
+    "echo start && scripts/cap-run.sh --timeout 60 -- python3"
+    " scripts/tests/telemetry_mutation_control.py --control && echo done",
+])
+def test_heavy_telemetry_launches_are_recognized(command):
+    assert plan_module.runs_heavy_telemetry(command) is True
+
+
+@pytest.mark.parametrize("command", [
+    "echo " + DIRECT_CAP_RUN + " scripts/tests/test_telemetry_events.py",
+    "grep -q mode scripts/telemetry-acceptance.py",
+    "python3 -c \"import pathlib; print(pathlib.Path('scripts/tests/test_telemetry_events.py').name)\"",
+    "python3 -m pytest -q --rootdir scripts/tests/test_telemetry_events.py scripts/tests/test_a.py",
+    "python3 -m pytest -q -k test_telemetry_events scripts/tests/test_a.py",
+    "python3 -m pytest -q scripts/tests/test_a.py scripts/tests/test_slots.py",
+    "python3 scripts/lib/test_slots.py run --slots 2 -- pytest -q scripts/tests/test_slots.py",
+    # The `--all` of the command it runs is not its own.
+    "python3 scripts/lib/test_slots.py run --slots 1 -- git branch --all",
+    "python3 scripts/lib/test_slots.py --help",
+    # A wrapper with no command after it.
+    "scripts/cap-run.sh --help",
+    "scripts/cap-run.sh --",
+    # A variable is read by what the command gave it before the call, never after.
+    "python3 $H --control; H=scripts/tests/telemetry_mutation_control.py",
+    "H=scripts/tests/test_a.py; python3 $H; H=scripts/tests/telemetry_mutation_control.py",
+    "H=scripts/tests/telemetry_mutation_control.py; echo $H",
+    "H=scripts/tests/telemetry_mutation_control.py; python3 -c \"print('$H')\"",
+    "H=scripts/tests/test_a.py; python3 $H",
+    # What a directory or the text of a `-c` command holds is not in the command.
+    "python3 -m pytest -q scripts/tests",
+    "python3 -c 'import subprocess; subprocess.run([\"pytest\", \"scripts/tests/test_telemetry_events.py\"])'",
+])
+def test_a_command_that_only_names_a_telemetry_launch_is_not_heavy(command):
+    assert plan_module.runs_heavy_telemetry(command) is False
+
+
+def test_a_direct_cap_run_is_opened_by_the_heavy_reader_alone():
+    # The other readers keep their own reading of a wrapper the command starts with.
+    assert plan_module.pytest_segments(DIRECT_CAP_RUN + " scripts/tests/test_telemetry_events.py") == []
+    assert plan_module.runs_whole_suite(DIRECT_CAP_RUN) is False
+    assert plan_module.runs_heavy_telemetry(DIRECT_CAP_RUN) is True
+
+
+def test_the_heavy_reader_names_the_telemetry_tests_as_the_telemetry_suite_does():
+    assert plan_module._is_telemetry_test("test_telemetry_events.py") is True
+    assert plan_module._is_telemetry_test("test_core_version_report.py") is True
+    assert plan_module._is_telemetry_test("test_a.py") is False

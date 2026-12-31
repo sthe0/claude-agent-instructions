@@ -152,6 +152,7 @@ from __future__ import annotations
 
 import dataclasses
 import datetime
+import fnmatch
 import hashlib
 import json
 import os
@@ -1204,16 +1205,23 @@ def _program_segments(cmd: str) -> list[list[str]]:
         return []
     found: list[list[str]] = []
     for seg in _bash_write_targets.split_segments(tokens):
-        seg = _widening_targets.strip_wrappers(seg)
-        if (len(seg) > 1 and _widening_targets.program_name(seg[0]) in ("bash", "sh")
-                and _widening_targets.program_name(seg[1]) == _CAP_RUN_WRAPPER):
-            rest = seg[2:]
-            if "--" not in rest:
-                continue
-            seg = _widening_targets.strip_wrappers(rest[rest.index("--") + 1:])
+        seg = _unwrapped_segment(seg)
         if seg:
             found.append(seg)
     return found
+
+
+def _unwrapped_segment(seg: list[str]) -> list[str]:
+    """One tokenized command segment with its launch wrappers (env, a `bash cap-run.sh` of the
+    command) stripped; [] when no command follows them."""
+    seg = _widening_targets.strip_wrappers(seg)
+    if (len(seg) > 1 and _widening_targets.program_name(seg[0]) in ("bash", "sh")
+            and _widening_targets.program_name(seg[1]) == _CAP_RUN_WRAPPER):
+        rest = seg[2:]
+        if "--" not in rest:
+            return []
+        seg = _widening_targets.strip_wrappers(rest[rest.index("--") + 1:])
+    return seg
 
 
 def pytest_segments(cmd: str) -> list[list[str]]:
@@ -1281,6 +1289,112 @@ def _segment_runs_whole_suite(seg: list[str]) -> bool:
 
 def runs_whole_suite(cmd: str) -> bool:
     return any(_segment_runs_whole_suite(seg) for seg in _program_segments(cmd))
+
+
+# --- heavy telemetry operations under verify-final -------------------------------
+# Difficulty removed: two final checks that each start the telemetry acceptance ran at once
+# under a parallel verify-final, though the machine may take one heavy operation of the
+# telemetry work at a time (its test run, export, import, tracing and benchmark).
+HEAVY_ENTRANCES = frozenset({"telemetry-acceptance.py", "telemetry_mutation_control.py"})
+_SLOT_RUNNER = "test_slots.py"
+
+
+def _is_telemetry_test(name: str) -> bool:
+    """Whether `name` is a file of the telemetry tests, by the definition the telemetry suite
+    itself runs under."""
+    from lib.telemetry import acceptance_suite
+
+    return fnmatch.fnmatchcase(name, acceptance_suite.PATTERN) or name in acceptance_suite.CROSS_CUTTING
+
+
+def _program_after_cap_run(seg: list[str]) -> list[str]:
+    """The command a segment starts when the segment starts `cap-run.sh` itself; the segment
+    itself when it does not; [] when no command follows the wrapper."""
+    if _widening_targets.program_name(seg[0]) != _CAP_RUN_WRAPPER:
+        return seg
+    rest = seg[1:]
+    return _widening_targets.strip_wrappers(rest[rest.index("--") + 1:]) if "--" in rest else []
+
+
+def _pytest_runs_telemetry_tests(seg: list[str]) -> bool:
+    """Whether a pytest segment runs the telemetry tests: a file of them, read where pytest
+    takes a file and never as the value of an option, or every test when it is given no file."""
+    start = 3 if seg[1:3] == ["-m", "pytest"] else 1
+    named = False
+    skip = False
+    for tok in seg[start:]:
+        if skip:
+            skip = False
+            continue
+        if tok in _PYTEST_VALUE_OPTIONS or tok in ("-k", "-m"):
+            skip = True
+            continue
+        if tok.startswith("-"):
+            continue
+        named = True
+        if _is_telemetry_test(_widening_targets.program_name(tok.split("::")[0])):
+            return True
+    return not named
+
+
+def _segment_starts_heavy_telemetry(seg: list[str]) -> bool:
+    prog = _widening_targets.program_name(seg[0]).casefold()
+    script = seg[1] if prog.startswith("python") and len(seg) > 1 else seg[0]
+    name = _widening_targets.program_name(script).casefold()
+    if name in HEAVY_ENTRANCES:
+        return True
+    if name == _SLOT_RUNNER:
+        own = seg[:seg.index("--")] if "--" in seg else seg
+        return "--all" in own
+    if prog in ("pytest", "py.test") or (prog.startswith("python") and seg[1:3] == ["-m", "pytest"]):
+        return _pytest_runs_telemetry_tests(seg)
+    return False
+
+
+_SHELL_LEAD_WORDS = frozenset({"do", "then", "else", "elif", "{", "(", "!", "time"})
+
+
+def _variable_name(token: str) -> "str | None":
+    """The name of the shell variable `token` expands; None when it expands none."""
+    if token[:1] == "$" and token[1:].isidentifier():
+        return token[1:]
+    return token[2:-1] if token[:2] == "${" and token[-1:] == "}" else None
+
+
+def _heavy_segments(cmd: str) -> list[list[str]]:
+    """The command segments of `cmd` with every launch wrapper off. Here, and only here,
+    `cap-run.sh` is taken off when it starts the command itself or follows a word a shell
+    command may start with (`do`, `{`), as the plan's test launches write it, and a variable
+    is expanded by the plain value an earlier segment of the same command gave it."""
+    try:
+        tokens = _shell_tokens.separator_exact_split(cmd)
+    except Exception:
+        return []
+    given: dict[str, str] = {}
+    found: list[list[str]] = []
+    for raw in _bash_write_targets.split_segments(tokens):
+        for tok in raw:
+            name, equal, value = tok.partition("=")
+            if not (equal and name.isidentifier() and value and "$" not in value):
+                break
+            given[name] = value
+        seg = _unwrapped_segment(raw)
+        while seg and _widening_targets.program_name(seg[0]) in _SHELL_LEAD_WORDS:
+            seg = seg[1:]
+        if seg:
+            seg = _program_after_cap_run(seg)
+        if seg:
+            found.append([given.get(_variable_name(tok), tok) for tok in seg])
+    return found
+
+
+def runs_heavy_telemetry(cmd: str) -> bool:
+    """Whether a segment of `cmd` starts a heavy operation of the telemetry work: its acceptance
+    or its mutation control, a run of its tests, or a launch that takes every test slot of the
+    machine. Decided as `runs_whole_suite` decides its question: from the program of each segment
+    and the files it is given, never from a word of the command. A directory given to pytest
+    is not opened, and neither is the text of a `-c` command: what they run is not in the command."""
+    return any(_segment_starts_heavy_telemetry(seg) for seg in _heavy_segments(cmd))
 
 
 def whole_suite_warnings(stages, final_check=None) -> list[str]:

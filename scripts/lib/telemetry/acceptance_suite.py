@@ -788,12 +788,35 @@ def _moved(before: dict, after: dict) -> "str | None":
     return None
 
 
+NOT_STARTED = "not_started"
+
+
 def not_started(report: dict, why) -> "tuple[int, dict]":
     """A heavy operation that was not started: no slot came free, another one is in course, the
     machine lacks what it needs, or the directory of the shared test slots is not this user's own.
     Whatever was taken is given back before this returns."""
     return MISSING, {**report, "ok": False, "not_started": str(why),
                       "diagnostic": f"the run was not started: {why}"}
+
+
+def not_started_reason(code: int, stdout: str) -> "str | None":
+    """Why the operation a command was to start was not started; None unless the command ended
+    with the code of a run that was not started and printed, as its whole output, the one report
+    whose own top level says so. The reader of what `not_started` writes: who runs the command
+    reads here that the machine could not take the work, and keeps that apart from a fault of
+    the tree that the work would have found. A report of a run that was started is never read
+    as one that was not, whatever a line of it or a part before the report says: a check that
+    failed is run no second time."""
+    if code != MISSING:
+        return None
+    try:
+        report = json.loads(stdout)
+    except ValueError:
+        return None
+    if not isinstance(report, dict):
+        return None
+    why = report.get(NOT_STARTED)
+    return why if isinstance(why, str) and why else None
 
 
 def slot_record(held: test_slots.Holder) -> dict:

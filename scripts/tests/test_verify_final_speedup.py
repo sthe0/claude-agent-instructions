@@ -7,10 +7,13 @@ R1  each distinct (venue tree identity, command, expected_exit) runs at most onc
 R5  re-runs go concurrently under verify-final-parallel-max and a pytest `-n` worker
     budget; a lone check always starts; an injected runner is always serial.
 R7  every admitted verify-final appends verify_final_check + verify_final_run events.
+A heavy operation of the telemetry work runs alone under a parallel verify-final, and a check
+    the machine could not start is told from one that failed, and is tried once more.
 """
 from __future__ import annotations
 
 import importlib
+import json
 import threading
 import time
 from argparse import Namespace
@@ -18,8 +21,13 @@ from argparse import Namespace
 import pytest
 
 from agentctl import cli
+from agentctl import cli_final
 from agentctl.dispatch import RunResult
 from conftest import patch_cli_name
+from lib import test_slots
+from lib.telemetry import acceptance_suite as suite
+from lib.telemetry.meter import activity
+from test_telemetry_acceptance_suite import _squatter
 from agentctl.plan import parse_plan
 from agentctl.state import (
     Actor,
@@ -56,15 +64,33 @@ def ns(**kw):
     return Namespace(**kw)
 
 
+class _Clock:
+    """The clock a test hands to the modules that read the time; the test moves it by hand."""
+
+    def __init__(self, now=100.0):
+        self.now = now
+
+    def monotonic(self) -> float:
+        return self.now
+
+    def time(self) -> float:
+        return 1_700_000_000.0 + self.now
+
+
 class _Runner:
     """Git identity probes plus bash checks. `exits` maps a command substring to its
-    exit code; `delay` makes every bash call take that long; concurrency is recorded."""
+    exit code; `delay` makes every bash call take that long; concurrency is recorded.
+    `script` answers each call of a command from its list in order, as
+    (seconds taken, exit code, stdout): the seconds are moved on `clock`, and `delay` is waited
+    for real by every call alike."""
 
-    def __init__(self, head=HEAD, exits=None, delay=0.0, identifiable=True):
+    def __init__(self, head=HEAD, exits=None, delay=0.0, identifiable=True, script=None, clock=None):
         self.head = head
         self.exits = exits or {}
         self.delay = delay
         self.identifiable = identifiable
+        self.clock = clock or _Clock()
+        self.script = {command: list(answers) for command, answers in (script or {}).items()}
         self.bash_calls: list[str] = []
         self.head_probes = 0
         self.running = 0
@@ -90,13 +116,23 @@ class _Runner:
                 self.running += 1
                 self.peak = max(self.peak, self.running)
             try:
-                time.sleep(self.delay)
+                code, out = self._answer(argv[2])
             finally:
                 with self._lock:
                     self.running -= 1
-            code = next((c for sub, c in self.exits.items() if sub in argv[2]), 0)
-            return RunResult(code, stdout="", stderr="")
+            return RunResult(code, stdout=out, stderr="")
         raise AssertionError(f"unexpected call: {argv}")
+
+    def _answer(self, command: str) -> tuple[int, str]:
+        """(exit code, stdout) of one call of `command`. A call with no scripted answer left
+        is an error of the test, never a quiet pass."""
+        time.sleep(self.delay)
+        answers = self.script.get(command)
+        if answers is None:
+            return next((c for sub, c in self.exits.items() if sub in command), 0), ""
+        seconds, code, out = answers.pop(0)
+        self.clock.now += seconds
+        return code, out
 
     def ran(self, command: str) -> int:
         return sum(1 for call in self.bash_calls if call.endswith(command))
@@ -574,3 +610,192 @@ def test_r7_gate_blocked_call_writes_no_verify_final_events(store):
     assert d.ok is False
     assert _events(store, "r7-gated", "verify_final_check") == []
     assert _events(store, "r7-gated", "verify_final_run") == []
+
+
+# --- one heavy operation at a time, and a run the machine did not start ---------------
+
+HEAVY = "python3 scripts/telemetry-acceptance.py contracts --offline"
+TAKEN = "no test slots came free within 1 s"
+
+
+def _refused(why=TAKEN) -> tuple[int, str]:
+    """(exit code, stdout) of the telemetry acceptance when the machine could not take its run,
+    written by the producer of that report itself."""
+    code, report = suite.not_started({"ok": True}, why)
+    return code, json.dumps(report)
+
+
+def _queue_waits(monkeypatch, *seconds: float) -> None:
+    """Make each check of the run wait as many seconds in the slot queue as `seconds` gives,
+    in the order the checks are started."""
+    real = cli_final._run_check
+    waits = list(seconds)
+
+    def run_check(command, expected_exit, runner, cwd=None, *, pytest_stats=None, timings=None):
+        ran = real(command, expected_exit, runner, cwd, pytest_stats=pytest_stats, timings=timings)
+        timings["slot_wait_s"] = waits.pop(0)
+        return ran
+
+    monkeypatch.setattr(cli_final, "_run_check", run_check)
+
+
+def test_r5_two_heavy_operations_never_run_together(store, monkeypatch):
+    _two_checks(store, "heavy-lane", HEAVY, HEAVY + " --again")
+    runner = _Runner(delay=0.1)
+    _real_runner(monkeypatch, runner, parallel=2, budget=8)
+    assert _verify(store, "heavy-lane", None).ok is True
+    assert runner.peak == 1 and len(runner.bash_calls) == 2
+
+
+def test_a_check_outside_the_lane_runs_beside_a_heavy_one(store, monkeypatch):
+    _two_checks(store, "heavy-and-other", HEAVY, "make b")
+    runner = _Runner(delay=0.1)
+    _real_runner(monkeypatch, runner, parallel=2, budget=8)
+    assert _verify(store, "heavy-and-other", None).ok is True
+    assert runner.peak == 2
+
+
+def test_a_mixed_batch_under_parallelism_two(store, monkeypatch):
+    """A heavy check that passes, one that fails by its own result, one that is not started
+    once and taken the second time, and a check outside the lane: each ends by what
+    happened to it, and only the failed one fails the run."""
+    _verifying(store, "mixed", [HEAVY + " pass", HEAVY + " fail", HEAVY + " once"],
+               [FinalCheck(command="make d")])
+    runner = _Runner(delay=0.2, script={HEAVY + " pass": [(0, 0, "")], HEAVY + " fail": [(0, 1, "")],
+                                         HEAVY + " once": [(0, *_refused()), (0, 0, "")], "make d": [(0, 0, "")]})
+    _real_runner(monkeypatch, runner, parallel=2, budget=8)
+    d = _verify(store, "mixed", None)
+    assert d.ok is False
+    assert d.data["failures"] == [f"stage 2: exit 1 != 0 ({HEAVY} fail)"]
+    checks = _events(store, "mixed", "verify_final_check")
+    assert [(c["decision"], c["exit"], c["timings"]["attempts"]) for c in checks] == [
+        ("miss", 0, 1), ("miss", 1, 1), ("miss", 0, 2), ("miss", 0, 1)]
+    assert runner.peak == 2 and runner.ran(HEAVY + " once") == 2
+
+
+def test_a_run_the_machine_did_not_start_twice_is_unavailable_and_no_green(store):
+    _two_checks(store, "not-started", "make a", HEAVY)
+    runner = _Runner(script={HEAVY: [(1, *_refused()), (1, *_refused())]})
+    d = _verify(store, "not-started", runner)
+    assert d.ok is False
+    assert d.data["failures"] == [f"final_check '{HEAVY}': unavailable: {TAKEN}"]
+    assert _events(store, "not-started", "verify_final_check")[-1]["timings"]["attempts"] == 2
+    assert runner.ran(HEAVY) == 2
+    _again(store, "not-started")
+    assert _verify(store, "not-started", _Runner(script={HEAVY: [(1, 0, "")]})).ok is True
+    last = _events(store, "not-started", "verify_final_check")[-1]
+    assert (last["decision"], last["timings"]["attempts"]) == ("miss", 1)  # no green was kept for it
+
+
+@pytest.mark.parametrize("code, out", [
+    pytest.param(2, json.dumps({"ok": False, "results": [{"not_started": TAKEN}]}), id="a-mark-inside"),
+    pytest.param(2, "a line of the run\n" + json.dumps({"ok": False, "not_started": TAKEN}),
+                 id="a-line-before"),
+    pytest.param(1, json.dumps({"ok": False, "not_started": TAKEN}), id="another-exit"),
+])
+def test_a_heavy_check_that_failed_is_not_read_as_not_started_and_runs_once(store, code, out):
+    _two_checks(store, "own-failure", "make a", HEAVY)
+    runner = _Runner(script={HEAVY: [(1, code, out)]})
+    d = _verify(store, "own-failure", runner)
+    assert d.ok is False
+    assert d.data["failures"][0].startswith(f"final_check '{HEAVY}': exit {code} != 0")
+    assert "unavailable" not in d.data["failures"][0]
+    assert _events(store, "own-failure", "verify_final_check")[-1]["timings"]["attempts"] == 1
+
+
+def test_a_check_outside_the_lane_is_never_asked_whether_it_was_started(store):
+    """The report of a run that was not started is read only for a heavy operation: the output of
+    any other command is its own result, and such a check is not tried a second time."""
+    _two_checks(store, "other-output", "make a", "python3 scripts/other.py")
+    out = _refused()[1]
+    d = _verify(store, "other-output", _Runner(script={"python3 scripts/other.py": [(0, 2, out)]}))
+    failure = d.data["failures"][0]
+    assert failure.startswith("final_check 'python3 scripts/other.py': exit 2 != 0")
+    assert "unavailable" not in failure and failure.rstrip().endswith(out[-12:])
+    assert len(_events(store, "other-output", "verify_final_check")) == 2
+
+
+def test_a_check_that_repeats_another_follows_its_runs_and_starts_none_of_its_own(store):
+    """The final check that repeats a stage's command is served by that stage's runs, whether
+    the run was refused twice or taken the second time."""
+    _verifying(store, "repeats", [HEAVY], [FinalCheck(command=HEAVY)])
+    refused = _Runner(script={HEAVY: [(1, *_refused()), (1, *_refused())]})
+    d = _verify(store, "repeats", refused)
+    assert d.data["failures"] == [f"stage 1: unavailable: {TAKEN} ({HEAVY})",
+                                  f"final_check '{HEAVY}': unavailable: {TAKEN}"]
+    assert [(c["decision"], c["timings"].get("attempts")) for c in _events(store, "repeats", "verify_final_check")] == [
+        ("miss", 2), ("dedup", None)]
+    assert refused.ran(HEAVY) == 2
+    _again(store, "repeats")
+    taken = _Runner(script={HEAVY: [(1, *_refused()), (1, 0, "")]})
+    assert _verify(store, "repeats", taken).ok is True
+    assert [(c["decision"], c["exit"]) for c in _events(store, "repeats", "verify_final_check")[-2:]] == [
+        ("miss", 0), ("dedup", 0)]
+    assert taken.ran(HEAVY) == 2
+
+
+def test_a_second_attempt_is_measured_from_the_end_of_the_first(store, monkeypatch):
+    """Two heavy checks, each refused once. The stage's check runs at 0–2 and again at 12–15.
+    The final check waits 2 s for its turn, is refused in 2–12 (8 s of that in the slot
+    queue), waits 3 s more and runs in 15–20: the 3 s are counted from the end of its own
+    first attempt, never 15 s from the start of the run, and the 8 s wait is counted once."""
+    _two_checks(store, "clock", HEAVY + " two", HEAVY + " one")
+    clock = _Clock()
+    runner = _Runner(script={HEAVY + " two": [(2, *_refused()), (3, 0, "")],
+                             HEAVY + " one": [(10, *_refused()), (5, 0, "")]}, clock=clock)
+    _real_runner(monkeypatch, runner, parallel=2, budget=8)
+    monkeypatch.setattr(cli_final, "time", clock)
+    monkeypatch.setattr(activity, "time", clock)
+    _queue_waits(monkeypatch, 1.0, 8.0, 0.0, 0.0)
+    assert _verify(store, "clock", None).ok is True
+    stage, final = _events(store, "clock", "verify_final_check")
+    assert final["timings"]["first_attempt"] == {
+        "schedule_s": 2.0, "shell_s": 10.0, "slot_wait_s": 8.0, "execution_s": 2.0, "decision_s": 12.0}
+    assert final["timings"] | {"first_attempt": None} == {
+        "first_attempt": None, "attempts": 2, "schedule_s": 5.0, "shell_s": 15.0, "slot_wait_s": 8.0,
+        "execution_s": 7.0, "decision_s": 20.0}
+    assert final["duration_s"] == 15.0 and final["timings"]["schedule_s"] + final["duration_s"] == 20.0
+    assert (stage["timings"]["attempts"], stage["timings"]["slot_wait_s"]) == (2, 1.0)
+    assert stage["duration_s"] == 5.0 and stage["timings"]["schedule_s"] + stage["duration_s"] == 15.0
+
+
+def test_heavy_checks_that_find_the_slots_taken_are_not_started_and_no_fault_of_the_tree(
+    store, tmp_path, monkeypatch,
+):
+    """Two checks that each pass through the admission of a heavy operation find the test slots
+    of the machine held by another process: each is not started, each is given one more attempt
+    once the others have ended, and what the machine lacked is reported as that. Once the
+    slots come free the same checks pass."""
+    _verifying(store, "slots-taken", [HEAVY, "make c"], [FinalCheck(command=HEAVY + " --again")])
+    slots = tmp_path / "slots"
+    monkeypatch.setattr(test_slots, "configured", lambda *_, **__: test_slots.Limits(1, 1, slots))
+    monkeypatch.setattr(suite, "SLOT_WAIT_S", 1)
+    real = cli_final._run_check
+
+    def admitted(command, expected_exit, runner, cwd=None, *, pytest_stats=None, timings=None):
+        if not check_cache.heavy_lane(command):
+            return real(command, expected_exit, runner, cwd, pytest_stats=pytest_stats, timings=timings)
+        try:
+            with suite.heavy_operation():
+                pass
+        except suite.UNAVAILABLE as why:
+            code, report = suite.not_started({"ok": True}, why)
+            return False, Namespace(returncode=code, stdout=json.dumps(report), stderr="")
+        return True, Namespace(returncode=0, stdout="{}", stderr="")
+
+    monkeypatch.setattr(cli_final, "_run_check", admitted)
+    _real_runner(monkeypatch, _Runner(), parallel=2, budget=8)
+    holder = _squatter(slots)
+    try:
+        d = _verify(store, "slots-taken", None)
+        refused = f"unavailable: no test slots came free within 1 s (held by pid {holder.pid})"
+        assert d.data["failures"] == [f"stage 1: {refused} ({HEAVY})",
+                                      f"final_check '{HEAVY} --again': {refused}"]
+        assert [c["timings"]["attempts"] for c in _events(store, "slots-taken", "verify_final_check")] == [2, 1, 2]
+    finally:
+        holder.kill()
+        holder.wait(timeout=30)
+    _again(store, "slots-taken")
+    assert _verify(store, "slots-taken", None).ok is True
+    again = _events(store, "slots-taken", "verify_final_check")[-3:]
+    assert (again[0]["timings"]["attempts"], again[-1]["timings"]["attempts"]) == (1, 1)
