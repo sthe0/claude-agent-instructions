@@ -14,6 +14,8 @@ from __future__ import annotations
 
 import importlib
 import json
+import shlex
+import subprocess
 import threading
 import time
 from argparse import Namespace
@@ -781,7 +783,9 @@ def _admitting(monkeypatch) -> None:
 
 def _one_private_slot(monkeypatch, slots) -> None:
     """The directory of the shared test slots is the test's own, for this process and for each
-    process it starts, and holds one slot in all."""
+    process it starts, and holds one slot in all. The process of the test holds no slot it was
+    started under: such a slot is read before any lock of any directory and would hide a holder."""
+    monkeypatch.delenv(test_slots.HELD_ENV, raising=False)
     monkeypatch.setenv(test_slots.DIR_ENV, str(slots))
     monkeypatch.setattr(test_slots, "configured", lambda *_, **__: test_slots.Limits(1, 1, slots))
     monkeypatch.setattr(suite, "SLOT_WAIT_S", 1)
@@ -793,12 +797,10 @@ def test_heavy_checks_that_find_the_slots_taken_are_not_started_and_no_fault_of_
     """Two checks that each pass through the admission of a heavy operation find the test slots
     of the machine held by another process: each is not started, each is given one more attempt
     once the others have ended, and what the machine lacked is reported as that. Once the
-    slots come free the same checks pass. The process of the test holds no slot it was started
-    under: such a slot is read before any lock of any directory and would hide the holder."""
+    slots come free the same checks pass."""
     _verifying(store, "slots-taken", [HEAVY, "make c"], [FinalCheck(command=HEAVY + " --again")])
     slots = tmp_path / "slots"
     _one_private_slot(monkeypatch, slots)
-    monkeypatch.delenv(test_slots.HELD_ENV, raising=False)
     _admitting(monkeypatch)
     _real_runner(monkeypatch, _Runner(), parallel=2, budget=8)
     holder = _squatter(slots)
@@ -852,3 +854,86 @@ def test_a_check_started_under_slots_waits_for_none_and_is_kept_out_by_the_reser
     _again(store, "slots-inherited")
     assert _verify(store, "slots-inherited", None).ok is True
     assert sources == [test_slots.INHERITED] * 6  # each attempt ran under the slots of its parent and took none
+
+
+LAUNCH = "python3 scripts/lib/test_slots.py run --all --max-wait 1 -- "
+
+
+class _Shell(_Runner):
+    """The runner of these tests, with each check started for real in the tree. The git probes
+    are answered as by `_Runner`."""
+
+    def __call__(self, argv, *, timeout=None, stdin="", env=None):
+        if argv[:2] != ["bash", "-c"]:
+            return _Runner.__call__(self, argv, timeout=timeout, stdin=stdin)
+        self.bash_calls.append(argv[2])
+        proc = subprocess.run(argv, capture_output=True, text=True, timeout=timeout, env=env,
+                              cwd=str(cli_final.REPO_ROOT))
+        return RunResult(proc.returncode, proc.stdout, proc.stderr)
+
+
+def _launch_of(tmp_path, name: str, code: int) -> str:
+    """A check whose command is started by the launcher that takes every test slot of the machine,
+    and writes a file of its own when it starts."""
+    return LAUNCH + f"bash -c 'echo started > {shlex.quote(str(tmp_path / name))}; exit {code}'"
+
+
+def test_a_launch_that_found_no_slot_is_not_started_and_is_tried_once_more(
+    store, tmp_path, monkeypatch,
+):
+    """Another process holds a slot, and the launcher that was to take every slot for a command
+    starts no command. The one report of a run that was not started is the launcher's own, and
+    that alone is what the final verification reads: each such check is neither passed nor a
+    fault of the tree, is tried once more after the others have ended and is reported as what
+    the machine lacked. No line of the error stream is read for it. Once the holder is gone
+    the command starts and the checks pass."""
+    stage, final = _launch_of(tmp_path, "stage", 0), _launch_of(tmp_path, "final", 0)
+    _verifying(store, "launch-blocked", [stage], [FinalCheck(command=final)])
+    _one_private_slot(monkeypatch, tmp_path / "slots")
+    holder = _squatter(tmp_path / "slots")
+    try:
+        refused = f"unavailable: no test slots came free within 1 s (held by pid {holder.pid})"
+        d = _verify(store, "launch-blocked", _Shell())
+        assert d.data["failures"] == [f"stage 1: {refused} ({stage})", f"final_check '{final}': {refused}"]
+        checks = _events(store, "launch-blocked", "verify_final_check")
+        assert [(c["exit"], c["timings"]["attempts"]) for c in checks] == [(2, 2), (2, 2)]
+    finally:
+        holder.kill()
+        holder.wait(timeout=30)
+    assert not (tmp_path / "stage").exists() and not (tmp_path / "final").exists()
+    _again(store, "launch-blocked")
+    assert _verify(store, "launch-blocked", _Shell()).ok is True
+    assert (tmp_path / "stage").exists() and (tmp_path / "final").exists()
+    assert [c["timings"]["attempts"] for c in _events(store, "launch-blocked", "verify_final_check")[-2:]] == [1, 1]
+
+
+def test_a_launch_that_started_its_command_and_failed_is_run_once(store, tmp_path, monkeypatch):
+    """The launcher took the slots and started the command, and the command failed with the code
+    of a run that was not started. The command's output is its own: the check failed, is tried
+    no second time and is reported by its code."""
+    command = _launch_of(tmp_path, "started", 2)
+    _verifying(store, "launch-failed", [command])
+    _one_private_slot(monkeypatch, tmp_path / "slots")
+    d = _verify(store, "launch-failed", _Shell())
+    assert d.data["failures"] == [f"stage 1: exit 2 != 0 ({command})"]
+    assert _events(store, "launch-failed", "verify_final_check")[-1]["timings"]["attempts"] == 1
+    assert (tmp_path / "started").exists()
+
+
+def test_a_launch_under_slots_takes_none_and_starts_at_once(store, tmp_path, monkeypatch):
+    """The verification was started under test slots, as a worker of a parallel run is. The
+    launcher of each command then inherits them, takes none of the directory's and waits for
+    none, whoever holds a slot of it: the command starts at once and the check passes."""
+    command = _launch_of(tmp_path, "started", 0)
+    _verifying(store, "launch-inherited", [command], [FinalCheck(command=command)])
+    _one_private_slot(monkeypatch, tmp_path / "slots")
+    monkeypatch.setenv(test_slots.HELD_ENV, "1")
+    holder = _squatter(tmp_path / "slots")
+    try:
+        assert _verify(store, "launch-inherited", _Shell()).ok is True
+    finally:
+        holder.kill()
+        holder.wait(timeout=30)
+    assert (tmp_path / "started").exists()
+    checks = _events(store, "launch-inherited", "verify_final_check")
+    assert [(c["decision"], c["timings"].get("attempts")) for c in checks] == [("miss", 1), ("dedup", None)]

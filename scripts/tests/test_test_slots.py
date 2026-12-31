@@ -1056,6 +1056,26 @@ def test_run_all_expiry_returns_two_names_the_holder_and_runs_nothing(holders, s
     assert not marker.exists(), "the child ran although the wait expired"
 
 
+@pytest.mark.parametrize("launch", [["--all"], ["--slots", "1"]], ids=["all", "one-slot"])
+def test_an_expired_wait_is_the_one_report_of_a_run_the_launcher_did_not_start(
+    holders, slot_dir, launch,
+):
+    """No command was started, so the output of the command is the launcher's own: the one report
+    of a run that was not started, and no other line. The error stream names the holders."""
+    env = {k: v for k, v in os.environ.items() if k != test_slots.HELD_ENV}
+    total = test_slots.configured(env=env).total
+    squatter = _start_squatter(holders, slot_dir, total)
+    assert _readline(squatter).strip() == f"acquired {total}"
+    proc = subprocess.run(
+        [sys.executable, str(SCRIPTS_DIR / "lib" / "test_slots.py"), "run", *launch,
+         "--dir", str(slot_dir), "--max-wait", "1", "--", "true"],
+        capture_output=True, text=True, env=env, timeout=60)
+    why = f"no test slots came free within 1 s (held by pid {squatter.pid})"
+    assert proc.returncode == 2, proc.stdout + proc.stderr
+    assert proc.stdout == json.dumps({test_slots.NOT_STARTED: why}) + "\n", proc.stdout
+    assert why in proc.stderr, proc.stderr
+
+
 def test_a_directory_read_to_its_first_open_descriptor_is_closed_at_the_match(tmp_path, monkeypatch):
     """The scan of the descriptors a process has open ends with the first one it looks for, and the
     listing it leaves is closed there: one dropped unread would be reported where it is destroyed,

@@ -20,7 +20,9 @@ its own process tree holds. The ancestor lookup is Linux-only (/proc/locks, /pro
 where /proc/locks is absent only the environment variable is consulted.
 
 A run waits at most ``test-slots-max-wait-s`` for its slots, then ``acquire`` raises
-``SlotWaitExpired`` naming the holders; while it waits it reports them every minute.
+``SlotWaitExpired`` naming the holders; while it waits it reports them every minute. A launcher
+that waited in vain started no command: it ends with the code of a run that was not started, 2,
+and prints the one report of such a run as its whole standard output.
 
   test_slots.py held [--dir DIR] [--json]
       Print who holds which slot (from /proc/locks). Read-only; exit 0.
@@ -902,6 +904,19 @@ def _cmd_held(args: argparse.Namespace) -> int:
     return 0
 
 
+NOT_STARTED = "not_started"
+
+
+def _not_started(expired: SlotWaitExpired) -> int:
+    """End of a launch that was not started: its command got no process. The launcher itself
+    writes the one report of a run that was not started where the command would have written
+    its output, so that who runs the launcher reads there that the machine could not take the
+    command and needs no line of the error stream for it."""
+    print(str(expired), file=sys.stderr)
+    print(json.dumps({NOT_STARTED: str(expired)}), flush=True)
+    return 2
+
+
 def _cmd_run(args: argparse.Namespace, limits: Limits) -> int:
     """Run the command holding every slot of the directory; other runs queue behind it."""
 
@@ -912,8 +927,7 @@ def _cmd_run(args: argparse.Namespace, limits: Limits) -> int:
     try:
         holder = acquire(limits.total, limits=limits, exclusive=True, on_wait=on_wait)
     except SlotWaitExpired as expired:
-        print(str(expired), file=sys.stderr)
-        return 2
+        return _not_started(expired)
     env = dict(os.environ)
     env[HELD_ENV] = str(holder.count)
     child = subprocess.Popen(args.argv, env=env, pass_fds=holder.fds)
@@ -975,8 +989,7 @@ def _launch(argv: list[str], requested: int | None, *, pytest: bool,
                 want, limits=limits, _short_lease=lease, adaptive=adaptive,
                 on_wait=lambda held: print(describe_wait(want, limits, held), file=sys.stderr, flush=True)))
         except SlotWaitExpired as expired:
-            print(str(expired), file=sys.stderr)
-            return 2
+            return _not_started(expired)
         n = min(holder.count, want)
         env = dict(os.environ, CORE_TEST_SLOTS_HELD=str(n), PYTEST_XDIST_AUTO_NUM_WORKERS=str(n))
         if pytest:

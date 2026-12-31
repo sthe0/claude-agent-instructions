@@ -788,7 +788,7 @@ def _moved(before: dict, after: dict) -> "str | None":
     return None
 
 
-NOT_STARTED = "not_started"
+NOT_STARTED = test_slots.NOT_STARTED
 
 
 def not_started(report: dict, why) -> "tuple[int, dict]":
