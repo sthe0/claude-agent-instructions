@@ -1665,13 +1665,14 @@ def task_trailer(message: str) -> "str | None":
     return values[0] if len(values) == 1 and values[0] else None
 
 
-def walked_trailers(repo: Path, base: str) -> "dict[str, str | None]":
-    """{full commit: the value of its Task trailer, or None} for every commit of `base..HEAD`,
+def walked_trailers(repo: Path, base: str, head: str = "HEAD") -> "dict[str, str | None]":
+    """{full commit: the value of its Task trailer, or None} for every commit of `base..head`,
     in a complete walk: every parent is traversed, with no replacement and no path filter, so
     a commit that only a merge's second parent reaches is listed beside the merge. This is
-    the read the acceptance CLI's deliveries check makes of a branch. A repository that is
-    shallow, a base it does not hold and a base that is no object name are defects of the
-    input: each is refused and none is read as a clean history."""
+    the read the acceptance CLI's deliveries check makes of a branch and of each recorded
+    delivery, whose head `head` names. A repository that is shallow, a base it does not
+    hold and a base that is no object name are defects of the input: each is refused and
+    none is read as a clean history."""
     if not re.fullmatch(r"[0-9a-f]{4,40}", base):
         raise ContractError(f"the base {base!r} is no object name")
     if _git(repo, "rev-parse", "--is-shallow-repository") != "false":
@@ -1681,7 +1682,7 @@ def walked_trailers(repo: Path, base: str) -> "dict[str, str | None]":
         raise ContractError(f"the repository does not hold the base {base}")
     walked = {}
     # Each record is the commit's full id, its message and a zero byte no message can hold.
-    for record in _git_bytes(repo, "log", "--format=%H%x01%B%x00", f"{base}..HEAD").split(b"\x00"):
+    for record in _git_bytes(repo, "log", "--format=%H%x01%B%x00", f"{base}..{head}").split(b"\x00"):
         record = record.lstrip(b"\n")
         if record:
             commit, message = record.split(b"\x01", 1)
@@ -1801,10 +1802,10 @@ def authorization_chain_negative(spec, fault: str) -> dict:
             case = root / ("edited" if edited else "automatic")
             model = _merge_model(case, hand_edited=edited)
             delivery = (model["base"], model["head"])
-            reading = merge_reading(case, model["head"], delivery)
-            pin = ("a private merge", model["head"], (model["trunk"], model["side"]), reading["tree"],
+            reading = merge_reading(case, model["merge"])
+            pin = ("a private merge", model["merge"], (model["first"], model["second"]), reading["tree"],
                    delivery, reading["receipt"])
-            readings.append(merge_refusals(reading, pin, (model["head"],)))
+            readings.append(merge_refusals(reading, pin, (model["merge"],)))
         if readings[0]:
             escaped = f"the control, the automatic merge, is refused: {readings[0][0]}"
         elif readings[1] == [wanted]:
@@ -1903,14 +1904,21 @@ PROOF_ORDER = ("pilot_approval", "load_check", "operation_authorization", "safet
 OPERATING_VERSION = "fixture:version-1"
 
 
-def _merge_model(root: Path, hand_edited: bool = False, mark: str = "") -> dict:
+def _merge_model(root: Path, joined: bool = False, hand_edited: bool = False, mark: str = "") -> dict:
     """A private repository shaped like one pinned merge, with the private files a reading of
-    it needs. BASE, a trunk delivery and a side delivery — each carrying its Task trailer —
-    and their merge, on a `core` branch that stands for the Core record. The merge is the
-    automatic merge of its parents unless `hand_edited`: then it also carries a change neither
-    parent holds. `mark` is written into BASE, so models built for different merges hold
-    different commits. The task receipt names the delivery's range and the hook's record names
-    the merge it checked. Returns the full ids and the receipt's SHA256."""
+    it needs. ROOT is the commit the trunk line and the delivery line part from. BASE, on the
+    trunk line, is the base of the delivery. FIRST on the delivery line, the merge and — when
+    `joined` — the side delivery SECOND and the later merge of the delivery line each carry
+    their Task trailer. As in none of the three pinned merges, the base of the delivery is no
+    ancestor of the merge's first parent. Without `joined` the merge takes the base in as its
+    own second parent, as the first two pinned merges do; with it the merge takes the side
+    delivery as its second parent and a later merge takes the base in above it, as the third
+    does. ALONE, on a
+    line nothing merges, lies outside the delivery. The merge is the automatic merge of its
+    parents unless `hand_edited`: then it also carries a change neither parent holds. `mark`
+    is written into BASE, so models built for different merges hold different commits. The task
+    receipt names the delivery's range and the hook's record names the merge it checked.
+    Returns the full ids and the receipt's SHA256."""
     root.mkdir(parents=True, exist_ok=True)
     repo = root / "repo"
     repo.mkdir()
@@ -1921,34 +1929,77 @@ def _merge_model(root: Path, hand_edited: bool = False, mark: str = "") -> dict:
         return _git(repo, "rev-parse", "HEAD")
 
     _git(repo, "init", "-q")
+    (repo / "root.txt").write_text("root\n")
+    root_commit = commit("ROOT", 1)
     (repo / "base.txt").write_text(f"base {mark}\n")
-    base = commit("BASE", 1)
-    (repo / "trunk.txt").write_text("trunk\n")
-    trunk = commit("Trunk\n\nTask: fixture\n", 2)
-    _git(repo, "checkout", "-q", "-b", "side", base)
-    (repo / "side.txt").write_text("side\n")
-    side = commit("Side\n\nTask: fixture\n", 3)
-    _git(repo, "checkout", "-q", trunk)
-    _git(repo, "merge", "-q", "--no-ff", "-m", "Merge\n\nTask: fixture\n", "side")
+    base = commit("BASE", 2)
+    _git(repo, "checkout", "-q", "-b", "delivery", root_commit)
+    (repo / "first.txt").write_text("first\n")
+    first = commit("First\n\nTask: fixture\n", 3)
+    second = base
+    if joined:
+        _git(repo, "checkout", "-q", "-b", "side", root_commit)
+        (repo / "second.txt").write_text("second\n")
+        second = commit("Second\n\nTask: fixture\n", 4)
+        _git(repo, "checkout", "-q", "delivery")
+    _git(repo, "merge", "-q", "--no-ff", "-m", "Merge\n\nTask: fixture\n", second)
     if hand_edited:
         (repo / "hand.txt").write_text("neither parent holds this line\n")
         _git(repo, "add", "-A")
-        _git(repo, "commit", "-q", "--amend", "--no-edit", dates=(CHAIN_DAY.format(4),) * 2)
-    head = _git(repo, "rev-parse", "HEAD")
+        _git(repo, "commit", "-q", "--amend", "--no-edit", dates=(CHAIN_DAY.format(5),) * 2)
+    merge = _git(repo, "rev-parse", "HEAD")
+    head = merge
+    if joined:
+        _git(repo, "merge", "-q", "--no-ff", "-m", "Join\n\nTask: fixture\n", base)
+        head = _git(repo, "rev-parse", "HEAD")
     _git(repo, "branch", "core")
+    _git(repo, "checkout", "-q", "-b", "alone", root_commit)
+    (repo / "alone.txt").write_text("alone\n")
+    alone = commit("Alone\n\nTask: fixture\n", 6)
     receipt = json.dumps({"base": base, "head": head, "landed_at": "2026-12-04T00:00:00Z"},
                         sort_keys=True)
     (root / "receipt.json").write_text(receipt)
-    (root / "hook-checks").write_text(f"{head}\n")
-    return {"base": base, "trunk": trunk, "side": side, "head": head,
-            "receipt": hashlib.sha256(receipt.encode()).hexdigest()}
+    (root / "hook-checks").write_text(f"{merge}\n")
+    return {"base": base, "root": root_commit, "first": first, "second": second, "merge": merge,
+            "head": head, "alone": alone, "receipt": hashlib.sha256(receipt.encode()).hexdigest()}
 
 
-def merge_reading(root: Path, commit: str, delivery: "tuple[str, str]") -> dict:
-    """What the private repository under `root` says of one merge `commit` in the delivery
-    `delivery` (its base and head): the full id, the parents in order, the tree and the tree
-    Git computes for the automatic merge of those parents, whether the commit lies in the
-    delivery and on the `core` branch, the SHA256 of the task receipt, and whether the hook's
+_HEX = re.compile(r"[0-9a-f]{40}")
+
+
+def _held_commit(repo: Path, value: str, objects: "Path | None") -> bool:
+    """Whether the repository holds `value` as a commit of its own: an annotated tag that
+    points at one is another object, as far as a full id names it."""
+    try:
+        return _git(repo, "cat-file", "-t", value, objects=objects) == "commit"
+    except ContractError:
+        return False
+
+
+def _receipt_delivery(root: Path) -> "tuple[str, str] | None":
+    """The base and the head of the delivery as the task receipt under `root` names them, or
+    None when it names no pair of full commit ids the repository holds."""
+    try:
+        receipt = json.loads((root / "receipt.json").read_text())
+        base, head = receipt["base"], receipt["head"]
+    except (OSError, ValueError, KeyError, TypeError):
+        return None
+    if not all(isinstance(value, str) and _HEX.fullmatch(value) for value in (base, head)):
+        return None
+    repo, objects = root / "repo", root / "objects"
+    held = all(_held_commit(repo, value, objects) for value in (base, head))
+    return (base, head) if held else None
+
+
+def merge_reading(root: Path, commit: str) -> dict:
+    """What the private repository under `root` says of one merge `commit`: the full id, the
+    parents in order, the tree and the tree Git computes for the automatic merge of those
+    parents; the base and the head of the delivery as the task receipt under `root` names
+    them (None when it names no pair of commits the repository holds), whether that pair is a
+    range at all and whether the commit lies in it, as `git rev-list BASE..HEAD` holds it:
+    reachable from the head and from the base not. Whether the base is an ancestor of the
+    commit is no part of it — a merge may take the base in as its own second parent. Whether
+    the commit lies on the `core` branch, the SHA256 of the task receipt and whether the hook's
     record names it. The tree Git computes is written apart from the repository's objects."""
     repo, objects = root / "repo", root / "objects"
     full = _git(repo, "rev-parse", "--verify", f"{commit}^{{commit}}", objects=objects)
@@ -1957,11 +2008,13 @@ def merge_reading(root: Path, commit: str, delivery: "tuple[str, str]") -> dict:
         raise ContractError(f"{full[:12]} is no merge: it has {len(parents)} parent(s)")
     tree = _git(repo, "show", "-s", "--format=%T", full, objects=objects)
     automatic = _git(repo, "merge-tree", "--write-tree", *parents, objects=objects).split("\n")[0]
-    base, head = delivery
-    inside = _ancestor(repo, base, full, objects) and _ancestor(repo, full, head, objects)
     receipt = root / "receipt.json"
+    delivery = _receipt_delivery(root)
+    is_range = delivery is not None and _ancestor(repo, delivery[0], delivery[1], objects)
+    in_range = (is_range and _ancestor(repo, full, delivery[1], objects)
+                and not _ancestor(repo, full, delivery[0], objects))
     return {"commit": full, "parents": parents, "tree": tree, "automatic": automatic,
-            "in_range": inside and not _ancestor(repo, full, base, objects),
+            "delivery": delivery, "is_range": is_range, "in_range": in_range,
             "in_core": _ancestor(repo, full, "core", objects),
             "receipt": hashlib.sha256(receipt.read_bytes()).hexdigest() if receipt.exists() else None,
             "hook_check": full in (root / "hook-checks").read_text().split()}
@@ -1970,9 +2023,10 @@ def merge_reading(root: Path, commit: str, delivery: "tuple[str, str]") -> dict:
 def merge_refusals(reading: dict, pin: tuple, agreed: tuple) -> list:
     """Why a merge read from a repository is not one of the deliveries the agreement admits.
     The reading must be the pinned merge in every part the order names — its identity, each
-    parent in order, its tree, which is the automatic merge of its parents, its delivery, its
-    task receipt, the Core record holding it and the hook's check of it — and the agreement
-    must name it by full id. A part that differs is refused for that part alone."""
+    parent in order, its tree, which is the automatic merge of its parents, the delivery of
+    its pin, which the task receipt read with it names, its task receipt, the Core record
+    holding it and the hook's check of it — and the agreement must name it by full id. A part
+    that differs is refused for that part alone."""
     name, commit, parents, tree, delivery, receipt = pin
     refusals = []
     if reading["commit"] != commit:
@@ -1985,8 +2039,21 @@ def merge_refusals(reading: dict, pin: tuple, agreed: tuple) -> list:
         refusals.append(f"{name}: its tree is {reading['tree'][:12]}, not the pinned {tree[:12]}")
     if reading["automatic"] != reading["tree"]:
         refusals.append(f"{name}: its tree is not the automatic merge of its parents")
-    if not reading["in_range"]:
-        refusals.append(f"{name}: the commit lies outside the delivery {delivery[0][:12]}..{delivery[1][:12]}")
+    if reading["delivery"] is None:
+        refusals.append(f"{name}: the task receipt names no delivery of two commits the repository holds")
+    elif reading["delivery"] != delivery:
+        named = reading["delivery"]
+        refusals.append(f"{name}: the task receipt names the delivery {named[0][:12]}..{named[1][:12]}, "
+                        f"not the pinned {delivery[0][:12]}..{delivery[1][:12]}")
+    # Whether the pair is a range and the commit lies in it is judged of the pair the receipt
+    # names, and the refusal names that pair; a receipt that names none is not judged.
+    named = reading["delivery"]
+    if named is not None:
+        if not reading["is_range"]:
+            refusals.append(f"{name}: the delivery {named[0][:12]}..{named[1][:12]} is no range: "
+                            "its base is no ancestor of its head")
+        elif not reading["in_range"]:
+            refusals.append(f"{name}: the commit lies outside the delivery {named[0][:12]}..{named[1][:12]}")
     if reading["receipt"] != receipt:
         refusals.append(f"{name}: the task receipt hashes to {reading['receipt']}, not the pinned {receipt}")
     if not reading["in_core"]:
@@ -2002,24 +2069,45 @@ def _merge_pins(root: Path) -> "list[tuple[Path, dict, dict, tuple]]":
     """(the model's root, its ids, what its merge reads as, the pin describing it exactly), one
     private model per pinned merge."""
     pins = []
-    for index in range(len(HISTORICAL_MERGES)):
-        case = root / f"merge-{index}"
-        model = _merge_model(case, mark=HISTORICAL_MERGES[index][0])
+    for name, _, pinned_parents, _, pinned_delivery, _ in HISTORICAL_MERGES:
+        # The model has the pinned merge's own shape: when the base of its delivery is one of
+        # its parents the merge took the base in itself, otherwise a later merge did.
+        joined = pinned_delivery[0] not in pinned_parents
+        case = root / f"merge-{len(pins)}"
+        model = _merge_model(case, joined=joined, mark=name)
         delivery = (model["base"], model["head"])
-        reading = merge_reading(case, model["head"], delivery)
-        pin = (HISTORICAL_MERGES[index][0], model["head"], (model["trunk"], model["side"]),
-               reading["tree"], delivery, reading["receipt"])
+        reading = merge_reading(case, model["merge"])
+        pin = (name, model["merge"], (model["first"], model["second"]), reading["tree"], delivery,
+               reading["receipt"])
         pins.append((case, model, reading, pin))
     return pins
 
 
+def _other_reading(case: Path, commit: str, base: str, head: str) -> dict:
+    """The merge `commit` of the model under `case`, read while its task receipt names the
+    delivery `base`..`head` instead of the one the model was built with. The built receipt is
+    back in its place when the reading is done."""
+    path = case / "receipt.json"
+    built = path.read_bytes()
+    path.write_text(json.dumps({"base": base, "head": head, "landed_at": "2026-12-04T00:00:00Z"},
+                               sort_keys=True))
+    try:
+        return merge_reading(case, commit)
+    finally:
+        path.write_bytes(built)
+
+
 def merge_pin_refusals(root: Path) -> list:
     """Why the reading of a pinned merge, or the agreement on it, would not be refused when it
-    differs in one part. Each model's merge is read exactly as its pin says and admitted;
-    then one part of the pin, of the reading or of the agreement is varied alone, and each
+    differs in one part. Each model's merge has the shape of its pinned merge — the base of
+    the delivery is the merge's second parent or joined above it — and is read exactly as its
+    pin says and admitted. Then one part of the pin, of the reading or of the agreement is
+    varied alone, and each
     variation must be refused for that part alone: a parent, the order of the parents, the
     pinned tree, the automatic tree, the delivery, the receipt, the commit's identity, the
-    consent and the hook's check. A merge edited by hand is refused though its pin names
+    consent and the hook's check. The receipt the merge was read with is replaced by one that
+    names a pair that is no range, one the head of which does not hold the merge and one the
+    base of which already holds it. A merge edited by hand is refused though its pin names
     its tree, and a fourth merge that no agreement names is refused for the agreement alone.
     The agreement before this one, which covered its first merge alone, admits that model
     and refuses the other two."""
@@ -2032,50 +2120,57 @@ def merge_pin_refusals(root: Path) -> list:
     _, model, reading, _ = pins[0]
 
     def varied(label: str, *, pin_change: dict = {}, reading_change: dict = {}, consent: tuple = agreed,
-               reading_value: "dict | None" = None) -> list:
+               reading_value: "dict | None" = None, saying: str = "") -> list:
         altered_pin = (name, pin_change.get("commit", commit), pin_change.get("parents", parents),
                        pin_change.get("tree", tree), pin_change.get("delivery", delivery),
                        pin_change.get("receipt", receipt))
         refusals = merge_refusals({**reading, **reading_change} if reading_value is None else reading_value,
                                   altered_pin, consent)
-        return ([] if len(refusals) == 1
+        return ([] if len(refusals) == 1 and saying in refusals[0]
                 else [f"{label}: {len(refusals)} refusal(s) where one is needed: {refusals}"])
 
-    # The delivery is not a field of the pin the reading is compared with: the merge is read
-    # again as the only commit of its delivery, which it cannot be.
-    # A pin naming another commit is consented to for this variation alone, so the identity is
-    # the only part that differs.
-    # Each pinned merge is varied alone. The delivery is not a field of the pin the reading is
-    # compared with: the merge is read again as the only commit of its delivery, which it
-    # cannot be. A pin naming another commit is consented to for that variation alone, so its
-    # identity is the only part that differs.
     for case, model, reading, pin in pins:
         name, commit, parents, tree, delivery, receipt = pin
         for label, arguments in (
-                ("the delivery", {"reading_value": merge_reading(case, commit, (commit, commit))}),
+                ("the delivery", {"pin_change": {"delivery": (model["first"], delivery[1])},
+                                  "saying": "the task receipt names the delivery"}),
                 ("the first parent", {"pin_change": {"parents": (delivery[0], parents[1])}}),
-                ("the second parent", {"pin_change": {"parents": (parents[0], delivery[0])}}),
+                ("the second parent", {"pin_change": {"parents": (parents[0], delivery[1])}}),
                 ("the order of the parents", {"pin_change": {"parents": parents[::-1]}}),
                 ("the pinned tree", {"pin_change": {"tree": "0" * 40}}),
                 ("the automatic tree", {"reading_change": {"automatic": "0" * 40}}),
                 ("the receipt", {"pin_change": {"receipt": "0" * 64}}),
-                ("the commit's identity", {"pin_change": {"commit": model["trunk"]},
-                                          "consent": agreed + (model["trunk"],)}),
+                ("the commit's identity", {"pin_change": {"commit": model["first"]},
+                                          "consent": agreed + (model["first"],)}),
                 ("the consent", {"consent": ()}),
                 ("the hook's check", {"reading_change": {"hook_check": False}})):
             admitted += varied(f"{name}: {label}", **arguments)
+        # A pin that names another pair of the repository which holds the merge as well
+        # differs from the receipt the merge was read with alone. A receipt that names another
+        # pair is read as it is, and the pin is made to agree with it, so the pair of the
+        # delivery is the only part that differs.
+        for label, said, base, head in (
+                ("a delivery that is no range", "is no range", model["alone"], model["head"]),
+                ("a delivery whose head does not hold the merge", "lies outside the delivery",
+                 model["root"], model["first"]),
+                ("a delivery whose base already holds the merge", "lies outside the delivery",
+                 model["merge"], model["head"])):
+            other = _other_reading(case, commit, base, head)
+            admitted += varied(f"{name}: {label}", reading_value=other,
+                               pin_change={"delivery": (base, head), "receipt": other["receipt"]},
+                               saying=said)
     for label, edited, mark in (("a merge edited by hand", True, "edited"), ("a fourth merge", False, "fourth")):
         case = root / ("merge-edited" if edited else "merge-fourth")
         extra = _merge_model(case, hand_edited=edited, mark=mark)
         extra_delivery = (extra["base"], extra["head"])
-        extra_reading = merge_reading(case, extra["head"], extra_delivery)
-        extra_pin = (name, extra["head"], (extra["trunk"], extra["side"]), extra_reading["tree"],
+        extra_reading = merge_reading(case, extra["merge"])
+        extra_pin = (name, extra["merge"], (extra["first"], extra["second"]), extra_reading["tree"],
                      extra_delivery, extra_reading["receipt"])
         wanted = ("its tree is not the automatic merge of its parents" if edited
                   else "the commit is outside the agreed exceptions")
         # The merge edited by hand is consented to, so its tree is the only part that differs;
         # the fourth merge is whole but was never agreed.
-        refusals = merge_refusals(extra_reading, extra_pin, agreed + (extra["head"],) if edited else agreed)
+        refusals = merge_refusals(extra_reading, extra_pin, agreed + (extra["merge"],) if edited else agreed)
         if refusals != [f"{name}: {wanted}"]:
             admitted.append(f"{label} gives {refusals}, not [{name}: {wanted}]")
     for index, (_, _, later, pin) in enumerate(pins[1:], start=1):
@@ -2625,3 +2720,8 @@ identity_rejections = _identity_rejections
 private_profile = _private_profile
 scope_moment = _scope_moment
 scope_read = _scope_read
+
+# The readers of Git the `deliveries` mode uses beside the walk and the trailer rule above:
+# one command in a private repository and the ancestry of two commits.
+git_read = _git
+is_ancestor = _ancestor

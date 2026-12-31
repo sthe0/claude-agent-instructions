@@ -155,6 +155,7 @@ class Spec:
     verify_source_merge: bool = False
     verify_authorization_chain: bool = False
     verify_suite_accounting: bool = False
+    require_agreed_k1: bool = False
     # The substrate mode's own reading, which no other mode raises.
     substrate: bool = False
     expect_threshold: "float | None" = None

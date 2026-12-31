@@ -60,6 +60,7 @@ from pathlib import Path
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 from lib.telemetry import acceptance  # noqa: E402
 from lib.telemetry import acceptance_automatic  # noqa: E402
+from lib.telemetry import acceptance_deliveries  # noqa: E402
 from lib.telemetry import acceptance_events  # noqa: E402
 from lib.telemetry import acceptance_modes  # noqa: E402
 from lib.telemetry import acceptance_portability  # noqa: E402
@@ -72,7 +73,7 @@ from lib.telemetry import acceptance_substrate  # noqa: E402
 from lib.telemetry.acceptance_safety import FAMILIES as SAFETY_FAMILIES  # noqa: E402
 from lib.telemetry import acceptance_tokens  # noqa: E402
 
-FAMILIES = (*SAFETY_FAMILIES, *COVERAGE_FAMILIES, *HISTORY_FAMILIES)
+FAMILIES = (*SAFETY_FAMILIES, *COVERAGE_FAMILIES, *HISTORY_FAMILIES, *acceptance_deliveries.FAMILIES)
 
 # The interface the order names: each mode and the options the approved plan's invocations carry.
 # A switch takes no value, an option ending in `=` takes a text and one ending in `#` an integer.
@@ -85,7 +86,8 @@ MODES = {
                  "--verify-fixture-identity --verify-phase-weights --verify-suite-accounting",
     "budget": "--command-cpu-ms# --hook-cpu-ms# --hook-runs# --lock-wait-ms# --offline --pairs#",
     "contracts": "--all-modes --conserve-versions --deadline-scope= --fault= --fault-matrix "
-                  "--meter-deadline-s# --offline --require-class-coverage --require-counter-deltas "
+                  "--meter-deadline-s# --offline --require-agreed-k1 --require-class-coverage "
+                  "--require-counter-deltas "
                   "--require-positive-and-negative --task-epoch --verify-authorization-chain "
                   "--verify-common-mask --verify-difficulty-scope --verify-fixture-identity "
                   "--verify-note-binding --verify-phase-weights --verify-populations --verify-projection "
@@ -138,8 +140,9 @@ MODES = {
 # the owner's control and the report mode beside its comparison, so each is given the families
 # the command runs.
 ADAPTERS: dict = {"automatic": partial(acceptance_automatic.automatic, families=FAMILIES),
-                  "budget": acceptance_modes.budget, "events": acceptance_events.events,
-                  "history": acceptance_sources.history, "privacy": acceptance_modes.privacy,
+                  "budget": acceptance_modes.budget, "deliveries": acceptance_deliveries.deliveries,
+                  "events": acceptance_events.events, "history": acceptance_sources.history,
+                  "privacy": acceptance_modes.privacy,
                   "portability": acceptance_portability.portability,
                   "report": partial(acceptance_report.report, families=FAMILIES),
                   "substrate": partial(acceptance_substrate.substrate, families=FAMILIES),
@@ -177,6 +180,7 @@ def owed() -> list:
     rows += [{"mode": "contracts", "kind": "live evidence", "source": family.name,
               "obligation": obligation} for family in FAMILIES for obligation in family.live]
     rows += acceptance_automatic.owed(FAMILIES) + acceptance_report.owed(FAMILIES)
+    rows += acceptance_deliveries.owed()
     rows += _live_rows("budget", acceptance_modes.LIVE) + _live_rows("tokens", acceptance_tokens.LIVE)
     rows += acceptance_substrate.owed(FAMILIES)
     rows += _live_rows("history", acceptance_sources.LIVE) + _live_rows("events", acceptance_events.LIVE)
@@ -231,6 +235,7 @@ FAMILY_FLAGS = {
     "verify_source_merge": "--verify-source-merge",
     "verify_authorization_chain": "--verify-authorization-chain",
     "verify_suite_accounting": "--verify-suite-accounting",
+    "require_agreed_k1": "--require-agreed-k1",
 }
 
 

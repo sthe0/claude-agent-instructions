@@ -656,3 +656,101 @@ def test_trailers_are_read_as_git_reads_them_by_default_whatever_the_repository_
     assert plain == ""
     assert history.parsed_trailers(message) == [("Task", "fixture")]
     assert history.parsed_trailers(message + "A paragraph follows.\n") == []
+
+
+def test_a_merge_whose_second_parent_is_the_base_is_read_inside_the_delivery(tmp_path):
+    """The shape of the first two pinned merges: the merge took the base of its delivery in as
+    its own second parent, so the base is no ancestor of the first parent. The reading holds
+    the merge inside the delivery, as `git rev-list BASE..HEAD` lists it, and the pin that
+    names the delivery of the receipt admits it. A pin that names another pair holding the
+    merge as well is refused for that pair alone."""
+    case = tmp_path / "model"
+    model = history._merge_model(case)
+    repo, merge = case / "repo", model["merge"]
+    assert history._git(repo, "show", "-s", "--format=%P", merge).split() == [model["first"], model["base"]]
+    assert not history._ancestor(repo, model["base"], model["first"])
+    listed = history._git(repo, "rev-list", f"{model['base']}..{model['head']}").split()
+    assert sorted(listed) == sorted([merge, model["first"]])
+    reading = history.merge_reading(case, merge)
+    assert (reading["delivery"], reading["is_range"], reading["in_range"]) == (
+        (model["base"], model["head"]), True, True)
+    pin = ("a private merge", merge, (model["first"], model["second"]), reading["tree"],
+           (model["base"], model["head"]), reading["receipt"])
+    assert history.merge_refusals(reading, pin, (merge,)) == []
+    another = (model["first"], model["head"])
+    assert history.merge_refusals(reading, (*pin[:4], another, pin[5]), (merge,)) == [
+        f"a private merge: the task receipt names the delivery {model['base'][:12]}..{model['head'][:12]}, "
+        f"not the pinned {model['first'][:12]}..{model['head'][:12]}"]
+
+
+def test_a_merge_that_took_no_base_in_is_read_inside_the_delivery_below_the_merge_that_did(tmp_path):
+    """The shape of the third pinned merge: the base of the delivery is no ancestor of the
+    merge; a later merge of the delivery line took it in. The reading holds the merge inside
+    the delivery all the same — a rule asking the base to be the merge's ancestor refuses
+    this pinned merge — and holds the later merge, whose second parent the base is, inside
+    it as well. The family's own proofs on the three pins, one shape for each merge as its
+    pin says, find nothing to admit."""
+    case = tmp_path / "model"
+    model = history._merge_model(case, joined=True)
+    repo, merge = case / "repo", model["merge"]
+    assert not history._ancestor(repo, model["base"], merge)
+    assert history._git(repo, "show", "-s", "--format=%P", model["head"]).split() == [merge, model["base"]]
+    listed = history._git(repo, "rev-list", f"{model['base']}..{model['head']}").split()
+    assert sorted(listed) == sorted([model["head"], merge, model["first"], model["second"]])
+    for commit in (merge, model["head"]):
+        assert history.merge_reading(case, commit)["in_range"]
+    assert history.merge_pin_refusals(tmp_path / "pins") == []
+
+
+@pytest.mark.parametrize("base_key, head_key", [
+    ("alone", "head"), ("root", "first"), ("merge", "head"), ("base", "tag")])
+def test_a_receipt_naming_another_pair_or_a_tag_is_refused_for_that_pair_alone(tmp_path, base_key, head_key):
+    """The receipt read with a merge names the delivery the merge must lie in. A pair that is
+    no range, one the head of which does not hold the merge, one the base of which already
+    holds it, and an annotated tag's own object in the place of a commit are each refused
+    for what that pair lacks, though the pin agrees with the receipt on the pair and on
+    its hash. The receipt the model was built with is back in its place afterwards."""
+    case = tmp_path / "model"
+    model = history._merge_model(case, joined=True)
+    history._git(case / "repo", "tag", "-a", "-m", "a tag", "pointed", model["merge"])
+    model["tag"] = history._git(case / "repo", "rev-parse", "pointed")
+    base, head = model[base_key], model[head_key]
+    built = (case / "receipt.json").read_bytes()
+    reading = history._other_reading(case, model["merge"], base, head)
+    assert (case / "receipt.json").read_bytes() == built
+    assert reading["in_range"] is False
+    refusals = history.merge_refusals(
+        reading, ("a private merge", model["merge"], (model["first"], model["second"]), reading["tree"],
+                  (base, head), reading["receipt"]), (model["merge"],))
+    named = f"{base[:12]}..{head[:12]}"
+    outside = f"a private merge: the commit lies outside the delivery {named}"
+    first = {"alone": f"a private merge: the delivery {named} is no range: its base is no ancestor of its head",
+             "root": outside, "merge": outside,
+             "base": "a private merge: the task receipt names no delivery of two commits the repository holds"}
+    assert refusals == [first[base_key]]
+
+
+def test_the_refusal_of_a_merge_outside_names_the_delivery_the_receipt_names(tmp_path):
+    """A receipt naming another pair than the pin is compared with the pin and judged on
+    its own pair: the first refusal names both pairs, the second names the pair that was
+    read. A receipt that names no pair of commits is refused for that alone: the pair of
+    the pin is not judged in its place."""
+    case = tmp_path / "model"
+    model = history._merge_model(case, joined=True)
+    merge = model["merge"]
+    read = (model["root"][:12], model["first"][:12])
+    pinned = (model["base"][:12], model["head"][:12])
+    reading = history._other_reading(case, merge, model["root"], model["first"])
+    assert history.merge_refusals(
+        reading, ("a private merge", merge, (model["first"], model["second"]), reading["tree"],
+                  (model["base"], model["head"]), reading["receipt"]), (merge,)) == [
+        f"a private merge: the task receipt names the delivery {read[0]}..{read[1]}, "
+        f"not the pinned {pinned[0]}..{pinned[1]}",
+        f"a private merge: the commit lies outside the delivery {read[0]}..{read[1]}"]
+    (case / "receipt.json").write_text(json.dumps({"base": "not a commit", "head": model["head"]}))
+    unread = history.merge_reading(case, merge)
+    assert unread["delivery"] is None
+    assert history.merge_refusals(
+        unread, ("a private merge", merge, (model["first"], model["second"]), unread["tree"],
+                 (model["base"], model["head"]), unread["receipt"]), (merge,)) == [
+        "a private merge: the task receipt names no delivery of two commits the repository holds"]

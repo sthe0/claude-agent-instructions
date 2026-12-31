@@ -285,6 +285,7 @@ REBUILT = (("fixture-identity", "--verify-fixture-identity"),
            ("suite-accounting", "--verify-suite-accounting"),
            ("difficulty-scope", "--verify-difficulty-scope"),
            ("authorization-chain", "--verify-authorization-chain"),
+           ("delivery-chain", "--require-agreed-k1"),
            ("metering", "--require-counter-deltas --deadline-scope sessions-and-explicit-tasks"))
 
 
@@ -953,8 +954,8 @@ def test_contracts_without_a_family_are_not_a_success():
 
 # The admission of a mode to the machine. The modes the command admits are named here and are not
 # read from the command, so that one the command stops admitting is found here.
-ADMITTED = ("automatic", "budget", "contracts", "events", "history", "privacy", "report", "substrate",
-            "tokens")
+ADMITTED = ("automatic", "budget", "contracts", "deliveries", "events", "history", "privacy", "report",
+            "substrate", "tokens")
 NOT_STARTED = "the run was not started: "
 
 
@@ -1215,13 +1216,24 @@ def _owing():
             for family in command.FAMILIES if family.live for name in family.flags]
 
 
+def _enabled_by(flag: list) -> list:
+    """The families that owe live evidence and that the line of `flag` enables, read as the
+    command's own run reads it: one switch can stand for two families."""
+    parsed = _parse(["contracts", *flag])
+    return [family for family in command.FAMILIES if family.live
+            and any(getattr(parsed, name, None) for name in family.flags)]
+
+
 @pytest.mark.parametrize("family,flag", _owing(), ids=lambda value: getattr(value, "name", value))
 def test_each_live_obligation_is_a_missing_input_unless_the_run_is_offline(family, flag):
+    owing = _enabled_by(flag)
+    assert family in owing
     code, report = command.run(_parse(["contracts", *flag]))
     assert code == MISSING and report["ok"] is False
-    assert report["missing_inputs"] == [{"family": family.name, "obligation": obligation}
-                                        for obligation in family.live]
-    assert report["diagnostic"].startswith(f"missing input: live evidence for {family.name}: ")
+    assert report["missing_inputs"] == [{"family": other.name, "obligation": obligation}
+                                        for other in owing for obligation in other.live]
+    assert report["diagnostic"].startswith(
+        f"missing input: live evidence for {owing[0].name}: {owing[0].live[0]}")
     # the same obligations are rows of what no run can take in this version
     for obligation in family.live:
         assert {"mode": "contracts", "kind": "live evidence", "source": family.name,
@@ -1229,7 +1241,7 @@ def test_each_live_obligation_is_a_missing_input_unless_the_run_is_offline(famil
 
     code, report = command.run(_parse(["contracts", "--offline", *flag]))
     assert code != MISSING or "missing evidence" in report["diagnostic"]
-    assert set(report["live_evidence"]) == set(family.live)
+    assert set(report["live_evidence"]) == {obligation for other in owing for obligation in other.live}
 
 
 def test_the_report_is_json_on_stdout(capsys):
