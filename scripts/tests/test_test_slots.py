@@ -6,6 +6,7 @@ test signals are the holders it started itself.
 from __future__ import annotations
 
 import collections
+import errno
 import json
 import os
 import queue
@@ -1074,6 +1075,329 @@ def test_an_expired_wait_is_the_one_report_of_a_run_the_launcher_did_not_start(
     assert proc.returncode == 2, proc.stdout + proc.stderr
     assert proc.stdout == json.dumps({test_slots.NOT_STARTED: why}) + "\n", proc.stdout
     assert why in proc.stderr, proc.stderr
+
+
+class _Command:
+    """What the launcher asks of the command it started; no process stands behind it."""
+
+    def __init__(self, code=0, error=None):
+        self.code, self.error, self.signals = code, error, []
+
+    def wait(self):
+        if self.error is not None:
+            raise self.error
+        return self.code
+
+    def send_signal(self, signum):
+        self.signals.append(signum)
+
+
+def _exclusive_run(slot_dir) -> int:
+    """`run --all` of this very process on the directory of the test, for a command that never runs."""
+    return test_slots.main(["run", "--all", "--dir", str(slot_dir), "--max-wait", "1", "--", "python3", "-c", "pass"])
+
+
+def _signal_handlers():
+    return [signal.getsignal(sig) for sig in (signal.SIGTERM, signal.SIGINT)]
+
+
+def _descriptors_on(directory) -> "list[int]":
+    """Descriptors this process has open on the files of ``directory``."""
+    found = []
+    for name in os.listdir("/proc/self/fd"):
+        try:
+            if os.readlink(f"/proc/self/fd/{name}").startswith(str(directory) + "/"):
+                found.append(int(name))
+        except OSError:
+            pass  # the descriptor closed between the listing and the look
+    return found
+
+
+@pytest.mark.parametrize("failure", ["no-space", "permission", "foreign"])
+def test_run_all_that_could_not_take_the_slots_is_a_run_that_was_not_started(
+    tmp_path, slot_dir, monkeypatch, capsys, failure,
+):
+    """The command gets no process when the machine cannot give the slots, and the run ends as
+    one that was not started: the code of such a run and its one report, on every way of failing.
+    Before, the error left the launcher with a traceback and the code of a rejection."""
+    reasons = {"no-space": "the slots could not be taken: [Errno 28] No space left on device",
+               "permission": "the slots could not be taken: [Errno 13] Permission denied",
+               "foreign": "the slots could not be taken: slot directory"}
+    if failure == "no-space":
+        # The machine has no room for the line that names the holder of a slot just granted.
+        real = os.write
+
+        def write(fd, data):
+            if os.fsencode(data).splitlines()[:1] == [str(os.getpid()).encode()]:
+                raise OSError(errno.ENOSPC, "No space left on device")
+            return real(fd, data)
+
+        monkeypatch.setattr(os, "write", write)
+    elif failure == "permission":
+        def refuse(path):
+            raise PermissionError(errno.EACCES, "Permission denied", str(path))
+
+        monkeypatch.setattr(test_slots, "_open_lock_file", refuse)
+    else:
+        (tmp_path / "elsewhere").mkdir()
+        slot_dir.symlink_to(tmp_path / "elsewhere", target_is_directory=True)
+    assert _exclusive_run(slot_dir) == 2
+    out, err = capsys.readouterr()
+    why = json.loads(out)[test_slots.NOT_STARTED]
+    assert out == json.dumps({test_slots.NOT_STARTED: why}) + "\n", out
+    assert why.startswith(reasons[failure]), why
+    assert why in err and err.strip() == why, err
+    assert test_slots.held(slot_dir) == []
+
+
+def test_run_all_whose_command_could_not_be_started_gives_the_slots_back_and_says_so(slot_dir, monkeypatch, capsys):
+    """The slots were taken and the command got no process. They are given back and the run is one
+    that was not started. Before, they stayed taken until the process ended."""
+    def refuse(*args, **kwargs):
+        raise OSError(errno.EAGAIN, "Resource temporarily unavailable")
+
+    monkeypatch.setattr(test_slots.subprocess, "Popen", refuse)
+    assert _exclusive_run(slot_dir) == 2
+    out, err = capsys.readouterr()
+    why = "the command could not be started: [Errno 11] Resource temporarily unavailable"
+    assert out == json.dumps({test_slots.NOT_STARTED: why}) + "\n", out
+    assert why in err, err
+    assert test_slots.held(slot_dir) == [] and _descriptors_on(slot_dir) == []
+
+
+@pytest.mark.parametrize("code", [0, 1])
+def test_run_all_returns_the_code_of_its_command_though_a_slot_stays_open(slot_dir, monkeypatch, capsys, code):
+    """A command that ran keeps its own exit code, the code of a rejection included, when one of
+    the slots it ran under cannot be given back: the other slots are given back, the one that
+    stayed is named on the error stream, and the run is not one that was not started."""
+    taken = {}
+
+    def start(argv, **kwargs):
+        taken["first"] = kwargs["pass_fds"][0]
+        return _Command(code)
+
+    real = os.close
+
+    def close(fd):
+        # Only the slot of the command is kept; the descriptors closed while the slots are
+        # taken, before any command exists, close as always.
+        if fd == taken.get("first"):
+            raise OSError(errno.EIO, "Input/output error")
+        real(fd)
+
+    monkeypatch.setattr(test_slots.subprocess, "Popen", start)
+    monkeypatch.setattr(os, "close", close)
+    handlers = _signal_handlers()
+    try:
+        assert _exclusive_run(slot_dir) == code
+    finally:
+        real(taken["first"])
+    out, err = capsys.readouterr()
+    assert out == "" and test_slots.NOT_STARTED not in err, out + err
+    assert "the slots could not be given back: [Errno 5] Input/output error" in err, err
+    assert _signal_handlers() == handlers
+    assert test_slots.held(slot_dir) == [] and _descriptors_on(slot_dir) == []
+
+
+def test_run_all_whose_command_ran_and_whose_end_was_not_read_is_no_run_that_was_not_started(
+    slot_dir, monkeypatch, capsys,
+):
+    """The command ran and its end could not be read: that is no verdict on it and no run that
+    was not started. The launcher ends with the code of a run that gave no verdict, prints no
+    report, and gives the slots back."""
+    monkeypatch.setattr(test_slots.subprocess, "Popen",
+                        lambda *args, **kwargs: _Command(error=OSError(errno.ECHILD, "No child processes")))
+    handlers = _signal_handlers()
+    assert _exclusive_run(slot_dir) == 2
+    out, err = capsys.readouterr()
+    assert out == "", out
+    assert "the command was started and its end could not be read: [Errno 10] No child processes" in err, err
+    assert _signal_handlers() == handlers
+    assert test_slots.held(slot_dir) == []
+
+
+def test_run_all_interrupted_while_its_command_runs_gives_the_slots_back(slot_dir, monkeypatch, capsys):
+    """An interruption that reaches the launcher while its command runs keeps its course: the
+    signal handlers are those of before, the slots are free, and the error of a slot that cannot
+    be given back does not take the place of the interruption."""
+    monkeypatch.setattr(test_slots.subprocess, "Popen",
+                        lambda *args, **kwargs: _Command(error=KeyboardInterrupt()))
+    release = test_slots.Holder.release
+
+    def give_back_then_fail(holder):
+        release(holder)
+        raise OSError(errno.EIO, "Input/output error")
+
+    monkeypatch.setattr(test_slots.Holder, "release", give_back_then_fail)
+    handlers = _signal_handlers()
+    with pytest.raises(KeyboardInterrupt):
+        _exclusive_run(slot_dir)
+    out, err = capsys.readouterr()
+    assert out == "" and "the slots could not be given back" in err, err
+    assert _signal_handlers() == handlers
+    assert test_slots.held(slot_dir) == []
+
+
+_SHAPES = {
+    # shape of a directory: the slots the process tree holds, then those another process holds
+    "whole": lambda total: (range(total), ()),
+    "none": lambda total: ((), range(total)),
+    "part": lambda total: (range(2), range(2, total)),
+    "shifted": lambda total: (range(1, total + 1), (0,)),
+    "larger": lambda total: (range(total + 1), ()),
+    "other-above": lambda total: (range(total), (total,)),
+    "empty": lambda total: ((), ()),
+}
+
+
+@pytest.mark.parametrize("announced", ["one", "whole"])
+@pytest.mark.parametrize("shape", sorted(_SHAPES))
+def test_run_all_inside_a_tree_that_holds_slots_judges_who_holds_the_pool(
+    slot_dir, monkeypatch, capsys, shape, announced,
+):
+    """``run --all`` is started inside a process tree that announced a reservation. It takes no slot
+    a second time, and its command is alone only when that tree holds as many slots as the pool has
+    and no other process holds one. A directory can serve two limits, so a slot above the limit of
+    this checkout is counted too. Else the command is not started and the reason names who holds
+    what; the announcement alone decides nothing."""
+    total = test_slots.configured().total
+    tree, others = _SHAPES[shape](total)
+    count = total if announced == "whole" else 1
+    monkeypatch.setenv(test_slots.HELD_ENV, str(count))
+    monkeypatch.setattr(test_slots, "_ancestors", lambda pid: {1111})
+    monkeypatch.setattr(test_slots, "_holder_pids", lambda directory, locks_path: {
+        f"slot-{i}": {1111 if i in tree else 2222} for i in (*tree, *others)})
+    taken, started = [], []
+
+    def take(*args, **kwargs):
+        taken.append(1)
+        raise AssertionError("a slot was taken a second time")
+
+    monkeypatch.setattr(test_slots, "_take", take)
+    monkeypatch.setattr(test_slots.subprocess, "Popen",
+                        lambda *args, **kwargs: started.append(1) or _Command(0))
+    alone = not others and len(tree) >= total
+    assert _exclusive_run(slot_dir) == (0 if alone else 2)
+    out, err = capsys.readouterr()
+    assert taken == []
+    if alone:
+        assert out == "" and err == "" and len(started) == 1
+        return
+    assert started == []
+    if others:
+        noun = "test slots" if len(others) != 1 else "test slot"
+        why = f"the command cannot run alone: another process holds {len(others)} {noun} of this directory"
+    else:
+        why = ("the command cannot run alone: the launcher is started inside a process tree that "
+               f"holds {len(tree)} of the {total} test slots (it announced {count})")
+    assert out == json.dumps({test_slots.NOT_STARTED: why}) + "\n", out
+    assert why in err, err
+
+
+def test_run_all_inside_a_tree_whose_pool_is_shared_with_another_process_is_not_started(
+    holders, slot_dir, tmp_path,
+):
+    """With real locks: another process holds one slot of the directory, and this process, which
+    starts the launcher, holds as many as the pool has. The launcher takes no slot a second time
+    and finds that its command would not be alone, so the command is not started. Once the other
+    process is gone the command runs, but not while this process holds a slot less than the pool
+    has: what it announced for its tree is then true and is too few."""
+    # The other process takes its slot before this process takes its own: a process started here
+    # while this one holds slots finds the slots of its ancestor and takes none.
+    env = {k: v for k, v in os.environ.items() if k != test_slots.HELD_ENV}
+    total = test_slots.configured(env=env).total
+    command = [sys.executable, "-c", f"open({str(tmp_path / 'ran')!r}, 'w').write('ran')"]
+    launcher = [sys.executable, str(SCRIPTS_DIR / "lib" / "test_slots.py"), "run", "--all",
+                "--dir", str(slot_dir), "--max-wait", "1", "--"]
+    other = subprocess.Popen(
+        [sys.executable, "-c", SQUATTER, str(SCRIPTS_DIR), str(slot_dir),
+         str(total + 1), str(total + 1), "1", "60"],
+        stdout=subprocess.PIPE, text=True, env=env)
+    holders.procs.append(other)
+    assert _readline(other).strip() == "acquired 1"
+    with test_slots.acquire(total, limits=test_slots.Limits(total + 1, total + 1, slot_dir),
+                            exclusive=True):
+        assert {pid for _, pid in test_slots.held(slot_dir)} == {os.getpid(), other.pid}
+        shared = subprocess.run([*launcher, *command], capture_output=True, text=True, env=env, timeout=60)
+        assert other.poll() is None, "the other process ended before the launcher read the pool"
+    why = "the command cannot run alone: another process holds 1 test slot of this directory"
+    assert shared.returncode == 2, shared.stdout + shared.stderr
+    assert shared.stdout == json.dumps({test_slots.NOT_STARTED: why}) + "\n", shared.stdout
+    assert not (tmp_path / "ran").exists(), "the command ran while another process held a slot"
+    other.kill()
+    other.wait()
+    with test_slots.acquire(total, limits=test_slots.Limits(total + 1, total + 1, slot_dir),
+                            exclusive=True):
+        alone = subprocess.run([*launcher, *command], capture_output=True, text=True, env=env, timeout=60)
+        assert alone.returncode == 0, alone.stdout + alone.stderr
+        assert (tmp_path / "ran").exists()
+        # The launcher took nothing and released nothing: the pool is as this process left it.
+        left = test_slots.held(slot_dir)
+        assert {pid for _, pid in left} == {os.getpid()}, left
+        assert len(left) == total, left
+    # This process then holds one slot less than the pool has and no other process holds one.
+    part = [sys.executable, "-c", f"open({str(tmp_path / 'ran-part')!r}, 'w').write('ran')"]
+    with test_slots.acquire(total - 1, limits=test_slots.Limits(total + 1, total + 1, slot_dir),
+                            exclusive=True):
+        short = subprocess.run([*launcher, *part], capture_output=True, text=True, env=env, timeout=60)
+    why = (f"the command cannot run alone: the launcher is started inside a process tree that "
+           f"holds {total - 1} of the {total} test slots (it announced {total - 1})")
+    assert short.returncode == 2, short.stdout + short.stderr
+    assert short.stdout == json.dumps({test_slots.NOT_STARTED: why}) + "\n", short.stdout
+    assert not (tmp_path / "ran-part").exists(), "the command ran while its tree held a slot too few"
+
+
+@pytest.mark.parametrize("stopped", ["queue", "clock", "holder"])
+def test_an_acquisition_that_fails_after_its_slots_were_granted_takes_no_slot_with_it(
+    slot_dir, monkeypatch, stopped,
+):
+    """The slots are granted before the acquisition can still fail: the descriptor of the queue
+    file does not close, the clock of the grant fails, or the line that names the holder cannot be
+    written. On each way out the slots and the queue file are closed, though the close of one slot
+    fails, and the error raised is the one that stopped the acquisition."""
+    whole = limits(slot_dir, total=8, per_run=4)
+    clocks = []
+
+    def clock():
+        clocks.append(1)
+        if stopped == "clock" and len(clocks) == 2:
+            raise OSError(errno.EIO, "Input/output error")
+        return 1.0
+
+    real_close, real_write = os.close, os.write
+    left = []
+
+    def close(fd):
+        try:
+            path = os.readlink(f"/proc/self/fd/{fd}")
+        except OSError:
+            path = ""
+        if (stopped == "queue" and path == str(slot_dir / test_slots.QUEUE_FILE)) or (
+                stopped == "holder" and path == str(slot_dir / "slot-2")):
+            left.append(fd)
+            raise OSError(errno.EIO, "Input/output error")
+        real_close(fd)
+
+    def write(fd, data):
+        if os.fsencode(data).splitlines()[:1] == [str(os.getpid()).encode()]:
+            raise OSError(errno.ENOSPC, "No space left on device")
+        real_write(fd, data)
+
+    monkeypatch.setattr(os, "close", close)
+    if stopped == "holder":
+        monkeypatch.setattr(os, "write", write)
+    try:
+        with pytest.raises(OSError) as raised:
+            test_slots.acquire(8, limits=whole, exclusive=True, clock=clock)
+        assert raised.value.errno == (errno.ENOSPC if stopped == "holder" else errno.EIO)
+        assert len(left) == (0 if stopped == "clock" else 1), left
+        if stopped == "holder":
+            notes = getattr(raised.value, "__notes__", [])
+            assert notes == ["a descriptor of the slots could not be closed: [Errno 5] Input/output error"], notes
+    finally:
+        for fd in left:
+            real_close(fd)
+    assert _descriptors_on(slot_dir) == []
 
 
 def test_a_directory_read_to_its_first_open_descriptor_is_closed_at_the_match(tmp_path, monkeypatch):

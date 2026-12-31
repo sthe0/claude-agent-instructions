@@ -22,13 +22,23 @@ where /proc/locks is absent only the environment variable is consulted.
 A run waits at most ``test-slots-max-wait-s`` for its slots, then ``acquire`` raises
 ``SlotWaitExpired`` naming the holders; while it waits it reports them every minute. A launcher
 that waited in vain started no command: it ends with the code of a run that was not started, 2,
-and prints the one report of such a run as its whole standard output.
+and prints the one report of such a run as its whole standard output. ``run --all`` ends the
+same way whenever its command got no process, and gives the slots back on every way out: the
+slots did not come free in time, could not be taken, or the command could not be started. A
+command that was started and whose end could not be read also ends the launcher with 2, but
+then the launcher prints no report: that run was started, and is started no second time.
+Started inside a process tree that already holds test slots, ``run --all`` takes none a second
+time: its command runs only when that tree holds as many slots as the pool has and no other
+process holds one, and is not started otherwise.
 
   test_slots.py held [--dir DIR] [--json]
       Print who holds which slot (from /proc/locks). Read-only; exit 0.
   test_slots.py run --all [--dir DIR] [--max-wait S] -- <cmd...>
       Run <cmd> holding every slot of the directory, so other runs queue behind it
-      instead of racing it. Exit 2 when the slots did not come free within S seconds.
+      instead of racing it. Exit 2 when its command was not started, with the reason, or
+      when the command ran and its end could not be read. Started inside a run that holds
+      slots already, it takes none again: the command runs only when that run holds the whole
+      pool and no other process holds a slot.
   test_slots.py pytest -- -n auto scripts/tests
       Use this checkout's slot budget for pytest in the current directory, including old trees.
   test_slots.py run --slots 2 -- python3 older-controller.py
@@ -345,6 +355,19 @@ def inherited(directory: str | Path, env: dict[str, str] | None = None, pid: int
     return count or None
 
 
+def _held_in_tree(directory: str | Path, locks_path: str = PROC_LOCKS) -> tuple[int, int]:
+    """Slots of ``directory`` held by this process's ancestors and by any other process, locks
+    above a smaller checkout's limit among them: a directory can serve two limits."""
+    ancestors = _ancestors(os.getpid())
+    mine = others = 0
+    for pids in _holder_pids(directory, locks_path).values():
+        if pids & ancestors:
+            mine += 1
+        else:
+            others += 1
+    return mine, others
+
+
 # ── acquisition ───────────────────────────────────────────────────────────
 
 def _private_dir(directory: Path) -> Path:
@@ -562,6 +585,18 @@ def _budget(limits: Limits, steal: float) -> tuple[int, int]:
     return total, min(share, total)
 
 
+def _close_all(fds) -> "OSError | None":
+    """Close each descriptor of ``fds``, whatever came of the one before it. The first that did
+    not close is returned; a descriptor that stays open holds its slot until the process ends."""
+    failed = None
+    for fd in fds:
+        try:
+            os.close(fd)
+        except OSError as error:
+            failed = failed or error
+    return failed
+
+
 @dataclass
 class Holder:
     """Slots held by this process until ``release`` (or the process's death)."""
@@ -591,9 +626,12 @@ class Holder:
         self.count = 1
 
     def release(self) -> None:
-        for fd in self._fds:
-            os.close(fd)
-        self._fds.clear()
+        """Close every slot. A descriptor that does not close is raised at the end, after the
+        others are closed: one left open is no reason to hold the rest."""
+        fds, self._fds = self._fds, []
+        failed = _close_all(fds)
+        if failed is not None:
+            raise failed
 
     def __enter__(self) -> "Holder":
         return self
@@ -726,8 +764,7 @@ def _take(directory: Path, total: int, count: int) -> list[tuple[str, int]]:
                 return result
         return []
     finally:
-        for _, fd in taken:
-            os.close(fd)
+        _close_all(fd for _, fd in taken)
 
 
 def _grant(ticket: _Request, limits: Limits, busy: int, loss: float, waited: float,
@@ -827,14 +864,21 @@ def acquire(want: int, *, limits: Limits | None = None, poll_s: float = POLL_S,
             for _, fd in taken:
                 os.ftruncate(fd, 0)
                 os.write(fd, f"{os.getpid()}\n{owner}\n".encode())
-    except BaseException:
-        for _, fd in taken:
-            os.close(fd)
+        holder = Holder(len(taken), ACQUIRED, queued_at, clock(),
+                        tuple(name for name, _ in taken), [fd for _, fd in taken])
+    except BaseException as error:
+        # Every descriptor is closed, whatever came of the one before it, and the error that
+        # stopped the acquisition is the one raised.
+        failed = _close_all([queue_fd, *(fd for _, fd in taken)])
+        if failed is not None:
+            error.add_note(f"a descriptor of the slots could not be closed: {failed}")
         raise
-    finally:
+    try:
         os.close(queue_fd)
-    holder = Holder(len(taken), ACQUIRED, queued_at, clock(),
-                    tuple(name for name, _ in taken), [fd for _, fd in taken])
+    except OSError:
+        # The descriptor of the queue file stays with this process to its end; the slots do not.
+        _close_all(holder.fds)
+        raise
     # Only a new reservation reports. A nested pytest may inherit the same
     # reservation from this module's run/pytest CLI or from an outer controller.
     report_slot_wait(holder.wait_s)
@@ -907,18 +951,33 @@ def _cmd_held(args: argparse.Namespace) -> int:
 NOT_STARTED = "not_started"
 
 
-def _not_started(expired: SlotWaitExpired) -> int:
-    """End of a launch that was not started: its command got no process. The launcher itself
-    writes the one report of a run that was not started where the command would have written
-    its output, so that who runs the launcher reads there that the machine could not take the
-    command and needs no line of the error stream for it."""
-    print(str(expired), file=sys.stderr)
-    print(json.dumps({NOT_STARTED: str(expired)}), flush=True)
+def _not_started(why) -> int:
+    """End of a launch that was not started: its command got no process, because no slot came
+    free in time, the slots could not be taken, or the command could not be started. The launcher
+    itself writes the one report of such a run where the command would have written its output,
+    so that who runs the launcher reads there that the machine could not take the command and
+    needs no line of the error stream for it."""
+    print(str(why), file=sys.stderr)
+    print(json.dumps({NOT_STARTED: str(why)}), flush=True)
     return 2
 
 
+def _give_back(holder: Holder) -> None:
+    """Release the slots of a run that is ending. A descriptor that stays open is named on the
+    error stream: the process lets it go as it ends, and the code of the run is not changed."""
+    try:
+        holder.release()
+    except OSError as error:
+        print(f"the slots could not be given back: {error}", file=sys.stderr)
+
+
 def _cmd_run(args: argparse.Namespace, limits: Limits) -> int:
-    """Run the command holding every slot of the directory; other runs queue behind it."""
+    """Run the command holding every slot of the directory; other runs queue behind it. A run
+    whose command got no process is one that was not started, and ends with the code and the one
+    report of such a run; the slots it had taken are given back. A command that ran keeps its
+    own exit code, whatever came of giving the slots back. Inside a tree that holds slots already
+    nothing is taken a second time: the command runs only when that tree holds the whole pool
+    and no other process holds a slot."""
 
     def on_wait(current):
         print(describe_wait(limits.total, limits, current, exclusive=True),
@@ -928,9 +987,27 @@ def _cmd_run(args: argparse.Namespace, limits: Limits) -> int:
         holder = acquire(limits.total, limits=limits, exclusive=True, on_wait=on_wait)
     except SlotWaitExpired as expired:
         return _not_started(expired)
+    except OSError as error:
+        return _not_started(f"the slots could not be taken: {error}")
+    if holder.source == INHERITED:
+        # No second acquisition is made inside a tree that already holds slots. The command is
+        # alone only when no other process holds a slot of the directory and that tree holds as
+        # many as the pool has, whatever count the tree announced; else it is not started.
+        mine, others = _held_in_tree(limits.directory)
+        if others:
+            return _not_started(f"the command cannot run alone: another process holds "
+                                f"{others} test slot{'s' if others != 1 else ''} of this directory")
+        if mine < limits.total:
+            return _not_started(f"the command cannot run alone: the launcher is started inside "
+                                f"a process tree that holds {mine} of the {limits.total} test slots "
+                                f"(it announced {holder.count})")
     env = dict(os.environ)
     env[HELD_ENV] = str(holder.count)
-    child = subprocess.Popen(args.argv, env=env, pass_fds=holder.fds)
+    try:
+        child = subprocess.Popen(args.argv, env=env, pass_fds=holder.fds)
+    except OSError as error:
+        _give_back(holder)
+        return _not_started(f"the command could not be started: {error}")
 
     def forward(signum, _frame):
         try:
@@ -941,10 +1018,15 @@ def _cmd_run(args: argparse.Namespace, limits: Limits) -> int:
     previous = {sig: signal.signal(sig, forward) for sig in (signal.SIGTERM, signal.SIGINT)}
     try:
         return child.wait()
+    except OSError as error:
+        # The command was started; whether it passed or failed could not be read. That is no
+        # verdict on it and no run that was not started, so nothing is printed as a report.
+        print(f"the command was started and its end could not be read: {error}", file=sys.stderr)
+        return 2
     finally:
         for sig, handler in previous.items():
             signal.signal(sig, handler)
-        holder.release()
+        _give_back(holder)
 
 
 def _run_dispatch(args: argparse.Namespace) -> int:

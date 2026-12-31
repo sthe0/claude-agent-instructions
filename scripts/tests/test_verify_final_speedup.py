@@ -14,6 +14,7 @@ from __future__ import annotations
 
 import importlib
 import json
+import os
 import shlex
 import subprocess
 import threading
@@ -947,20 +948,50 @@ def test_a_launch_that_started_its_command_and_failed_is_run_once(store, tmp_pat
     assert (tmp_path / "started").exists()
 
 
-def test_a_launch_under_slots_takes_none_and_starts_at_once(store, tmp_path, monkeypatch):
-    """The verification was started under test slots, as a worker of a parallel run is. The
-    launcher of each command then inherits them, takes none of the directory's and waits for
-    none, whoever holds a slot of it: the command starts at once and the check passes."""
+def test_a_launch_under_the_whole_pool_of_slots_takes_none_and_starts_at_once(store, tmp_path, monkeypatch):
+    """The verification was started under test slots, as a worker of a parallel run is, and the
+    tree that started it holds every slot of their directory; no other process holds one. The
+    launcher of each command then takes none and waits for none, and starts its command at once:
+    the check passes, and a second command like it is not run again."""
     command = _launch_of(tmp_path, "started", 0)
     _verifying(store, "launch-inherited", [command], [FinalCheck(command=command)])
+    slots = tmp_path / "slots"
+    # The launcher is another process and reads the size of the pool for itself, as the machine
+    # has it: the limit this process takes below is its own and does not reach that process. So
+    # this process holds as many slots of the private directory as that process counts.
+    total = test_slots.configured().total
+    _one_private_slot(monkeypatch, slots)
+    with test_slots.acquire(total, limits=test_slots.Limits(total, total, slots), exclusive=True):
+        monkeypatch.setenv(test_slots.HELD_ENV, str(total))
+        assert _verify(store, "launch-inherited", _Shell()).ok is True
+        # The launcher took no slot and so gave none back: the pool is as this process left it.
+        left = test_slots.held(slots)
+        assert len(left) == total and {pid for _, pid in left} == {os.getpid()}, left
+    assert (tmp_path / "started").exists()
+    checks = _events(store, "launch-inherited", "verify_final_check")
+    assert [(c["decision"], c["timings"].get("attempts")) for c in checks] == [("miss", 1), ("dedup", None)]
+
+
+def test_a_launch_under_slots_another_process_holds_is_not_started_and_is_tried_once_more(
+    store, tmp_path, monkeypatch,
+):
+    """The verification was started under test slots, as a worker of a parallel run is, and another
+    process holds a slot of their directory. Whatever the tree announced, a command of the launcher
+    would not be alone: the launcher takes none, waits for none and starts no command. The one
+    report of a run that was not started is what the final verification reads, so each such check
+    is tried once more after the others have ended and is reported as what the machine lacked."""
+    stage, final = _launch_of(tmp_path, "stage", 0), _launch_of(tmp_path, "final", 0)
+    _verifying(store, "launch-shared", [stage], [FinalCheck(command=final)])
     _one_private_slot(monkeypatch, tmp_path / "slots")
     monkeypatch.setenv(test_slots.HELD_ENV, "1")
     holder = _squatter(tmp_path / "slots")
     try:
-        assert _verify(store, "launch-inherited", _Shell()).ok is True
+        d = _verify(store, "launch-shared", _Shell())
+        refused = "unavailable: the command cannot run alone: another process holds 1 test slot of this directory"
+        assert d.data["failures"] == [f"stage 1: {refused} ({stage})", f"final_check '{final}': {refused}"]
+        checks = _events(store, "launch-shared", "verify_final_check")
+        assert [(c["exit"], c["timings"]["attempts"]) for c in checks] == [(2, 2), (2, 2)]
     finally:
         holder.kill()
         holder.wait(timeout=30)
-    assert (tmp_path / "started").exists()
-    checks = _events(store, "launch-inherited", "verify_final_check")
-    assert [(c["decision"], c["timings"].get("attempts")) for c in checks] == [("miss", 1), ("dedup", None)]
+    assert not (tmp_path / "stage").exists() and not (tmp_path / "final").exists()
