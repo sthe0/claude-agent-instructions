@@ -90,6 +90,8 @@ TASK = "core-telemetry-db"
 ROWS = {"gate": 2, "decision": 2, "judge": 1, "spawn": 1, "quality": 1, "history": 2, "transcripts": 0}
 # The sources written after the landing, by the names their files carry in the world.
 LATE_SOURCES = ("T.jsonl", "gate.jsonl")
+# Whole seconds by which the world stamps its late sources later than every other file it holds.
+LATER_S = 1
 # The cuts of the cut control: the source of the world each lands in, and where in its lines
 # (whole lines, with their ends). An engine state file is one line.
 CUTS = (("after_a_line", "gate", lambda lines: len(lines[0])),
@@ -187,13 +189,21 @@ class World:
         self.transcript.write_bytes(_line(self._usage("m1", 3300)) + _line(self._usage("m2", 3200)))
 
     def write_late(self, delivery: int) -> None:
-        """The sources written since the landing of `delivery`: one gate line and one message. The
-        landing record is dated at the earlier of the two writes, so a copy taken since it holds
-        exactly what was written after the other sources, whatever the clock of the filesystem."""
+        """The sources written since the landing of `delivery`: one gate line and one message. Both
+        files are stamped with one whole second later than the other sources and the landing record
+        is dated at the earlier of the two writes: a copy taken since it holds exactly what was
+        written after the other sources, whatever the clock of the filesystem, and a source written
+        at the very moment of the landing. The product reads the time of a record to whole
+        milliseconds. A time taken from the files as the filesystem stamped them ends within half a
+        microsecond of a write and can name the next millisecond, and the copy then holds nothing
+        written at the landing."""
         with open(self.ledgers["gate"], "ab") as handle:
             handle.write(_line({"ts": self._at(60), "session": "R", "gate": "late", "passed": True}))
         with open(self.transcript, "ab") as handle:
             handle.write(_line(self._usage("m3", 30)))
+        landed = int(time.time()) + LATER_S
+        for path in (self.ledgers["gate"], self.transcript):
+            os.utime(path, (landed, landed))
         written = min(path.stat().st_mtime for path in (self.ledgers["gate"], self.transcript))
         self.landing.write_text(json.dumps({"pr": delivery, "head": "1" * 40, "landed_at": datetime.fromtimestamp(
             written, timezone.utc).isoformat()}), encoding="utf-8")

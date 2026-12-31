@@ -18,6 +18,10 @@ from test_telemetry_acceptance import (
     _AN_ENTRY, _bytes, _escape, _parse, _profile, _prove, _refuse, _reject, command)
 from lib.telemetry import acceptance, acceptance_automatic as automatic
 
+# Every mode the command runs takes the machine's shared test slots and heavy reservation: each
+# test hands them a directory of its own.
+pytestmark = pytest.mark.usefixtures("private_slots")
+
 PROVED, REJECTED, MISSING = acceptance.PROVED, acceptance.REJECTED, acceptance.MISSING_EVIDENCE
 OWNED = ["--isolate", "--require-singleton", "--preserve-meter"]
 DEADLINE = ["--deadline-scope", "sessions-and-explicit-tasks", "--meter-deadline-s", "600"]

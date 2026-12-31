@@ -766,12 +766,14 @@ def portability(args) -> "tuple[int, dict]":
     cannot give exits 2. A run that asks for less than the order's line exits 2 naming the
     options it lacks, whatever its readings proved. The working profile is not read: the mode
     owes no live evidence. A run that was not admitted to the machine exits 2 naming what it
-    lacked, and none of its readings is taken."""
+    lacked, and none of its readings is taken. A work that started and then failed is its own
+    failure: it exits 2 naming the failure and is no run that was not started."""
     asked = {name: bool(getattr(args, name, False)) for name in OPTIONS}
     report = {"command": COMMAND, "acceptance": acceptance.ACCEPTANCE_VERSION, "asked": asked,
               "live_evidence": [], "readings": _asked(asked)}
     found, unreadable = [], []
     if any(asked.values()):
+        started = False
         try:
             # One entry for every reading, the contract families with the readings of the stand:
             # no export and no merge is made where the machine could not take the operation.
@@ -779,6 +781,7 @@ def portability(args) -> "tuple[int, dict]":
                 busy = acceptance_suite.resources_busy(Path(tempfile.gettempdir()), WORK)
                 if busy:
                     return acceptance_suite.not_started(_untaken(report), busy)
+                started = True
                 report = {**report, "slots": acceptance_suite.slot_record(admitted)}
                 for option, family in FAMILY_FLAGS.items():
                     if asked[option]:
@@ -794,8 +797,8 @@ def portability(args) -> "tuple[int, dict]":
                         stand.read()
                         found += stand.found
                         unreadable += stand.unreadable
-        except acceptance_suite.UNAVAILABLE as error:
-            return acceptance_suite.not_started(_untaken(report), error)
+        except (*acceptance_suite.UNAVAILABLE, OSError) as error:
+            return acceptance_suite.unfinished(_untaken(report) if not started else report, started, error)
     if found:
         return REJECTED, {**report, "ok": False, "refused": found, "unreadable": unreadable,
                           "diagnostic": found[0]}

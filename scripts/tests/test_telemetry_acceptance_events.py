@@ -19,6 +19,10 @@ from lib.telemetry import acceptance  # noqa: E402
 from lib.telemetry import acceptance_events as events  # noqa: E402
 from lib.telemetry import report  # noqa: E402
 
+# Every mode the command runs takes the machine's shared test slots and heavy reservation: each
+# test hands them a directory of its own.
+pytestmark = pytest.mark.usefixtures("private_slots")
+
 PROVED, REJECTED, MISSING = acceptance.PROVED, acceptance.REJECTED, acceptance.MISSING_EVIDENCE
 EVERY = ["events", "--task", "core-telemetry-db", "--sealed", "--require-loss-evidence",
          "--verify-stage-history"]

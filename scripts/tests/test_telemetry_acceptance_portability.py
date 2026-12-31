@@ -4,6 +4,10 @@ records the stand wrote by hand. A product at fault answers 1 naming what it dif
 the stand cannot give answers 2; a run asked for less than the order's line answers 2 naming the
 options it lacks; and the working profile is neither read nor changed.
 
+The mode is admitted to the machine as one heavy operation before it takes a reading. A run the
+machine could not admit answers 2, names what kept it out and takes no reading. A work that
+started and failed answers 2 as its own failure and is no run that was not started.
+
 Each reading is judged on both of its decisions. A product at fault — stood in by the product's
 own path, changed in one place — is refused by name where a product that agreed with itself would
 pass: an export is read against the record's own table and never against a second export, a note
@@ -16,6 +20,7 @@ from __future__ import annotations
 
 import contextlib
 import dataclasses
+import errno
 import gzip
 import json
 import os
@@ -26,7 +31,9 @@ from unittest import mock
 
 import pytest
 
-from test_telemetry_acceptance import _bytes, _parse, _profile, command  # noqa: E402
+from test_telemetry_acceptance import (  # noqa: E402
+    _admission_failing_at, _bytes, _no_space, _parse, _profile, command,
+)
 from test_telemetry_acceptance_suite import _squatter  # noqa: E402
 from lib import test_slots  # noqa: E402
 from lib.telemetry import acceptance  # noqa: E402
@@ -34,6 +41,10 @@ from lib.telemetry import acceptance_portability as mode  # noqa: E402
 from lib.telemetry import acceptance_suite as suite  # noqa: E402
 from lib.telemetry import store  # noqa: E402
 from lib.telemetry.acceptance_sources import Unreadable  # noqa: E402
+
+# Every mode the command runs takes the machine's shared test slots and heavy reservation: each
+# test hands them a directory of its own.
+pytestmark = pytest.mark.usefixtures("private_slots")
 
 PROVED, REJECTED, MISSING = acceptance.PROVED, acceptance.REJECTED, acceptance.MISSING_EVIDENCE
 # The line of final check 10 of the order, as its command reads.
@@ -658,6 +669,84 @@ def test_portability_under_another_heavy_operation_takes_no_reading(tmp_path, mo
     _, report = command.run(_parse(argv))
     assert report["readings"]["verify_projection"]["status"] == "proved", report
     assert test_slots.held(slots) == []
+
+
+@pytest.mark.parametrize("argv", [THE_LINE, ONE_FAMILY], ids=["the-line-of-the-order", "one-family-flag"])
+@pytest.mark.parametrize("place, number", [
+    pytest.param("acquire", errno.ENOSPC, id="slot-not-taken"),
+    pytest.param("write", errno.ENOSPC, id="reservation-not-marked"),
+])
+def test_portability_whose_admission_itself_failed_is_not_started_and_takes_no_reading(
+        tmp_path, monkeypatch, argv, place, number,
+):
+    """A machine that could not take the admission of the mode, because a file of the slot
+    directory could not be made or written, keeps the mode out as one that could not take the
+    operation: the run is not started, exits 2 and names the failure, and no reading is taken. The
+    failure left as it was raised would end the process with the code of a rejection, as though
+    the stand had found the tree at fault."""
+    working = _profile(tmp_path, monkeypatch)
+    slots = _private_slots(tmp_path, monkeypatch)
+    before = _bytes(working)
+    with monkeypatch.context() as patched:
+        taken = []
+        _readings_recorded(patched, taken)
+        _admission_failing_at(patched, place, number)
+        code, report = command.run(_parse(argv))
+    why = f"[Errno {number}] {os.strerror(number)}"
+    assert code == MISSING and report["not_started"] == why, report
+    assert report["diagnostic"] == NOT_STARTED + why
+    assert (taken, test_slots.held(slots), _bytes(working)) == ([], [], before), report
+    assert _statuses(report) == {name: "not taken" if report["asked"][name] else "not asked" for name in mode.LINE}
+    _, report = command.run(_parse(argv))
+    assert report["readings"]["verify_projection"]["status"] == "proved", report
+
+
+@pytest.mark.parametrize("argv", [THE_LINE, ONE_FAMILY], ids=["the-line-of-the-order", "one-family-flag"])
+@pytest.mark.parametrize("raised", [
+    pytest.param(OSError(errno.ENOSPC, os.strerror(errno.ENOSPC)), id="reading-failed"),
+    pytest.param(suite.HeavyBusy(7), id="unavailable-error-raised-by-a-reading"),
+])
+def test_portability_whose_work_started_and_failed_is_no_run_that_was_not_started(tmp_path, monkeypatch, argv, raised):
+    """A reading of the mode that began under the admission and then failed, and an error that
+    would say a run was not started raised by a reading itself, are the work's own failure: the
+    mode exits 2 naming it, and its report is no report of a run that was not started, so the
+    line is not run a second time. The slot taken for the work is given back."""
+    working = _profile(tmp_path, monkeypatch)
+    slots = _private_slots(tmp_path, monkeypatch)
+    before = _bytes(working)
+    with monkeypatch.context() as patched:
+        patched.setattr(mode, "read_family", _no_space(raised))
+        code, report = command.run(_parse(argv))
+    assert code == MISSING, report
+    assert report["ok"] is False and "not_started" not in report
+    assert report["diagnostic"] == f"the run was started and failed: {raised}"
+    assert suite.not_started_reason(MISSING, json.dumps(report)) is None
+    assert (test_slots.held(slots), _bytes(working)) == ([], before), report
+
+
+def test_portability_whose_slot_could_not_be_given_back_is_no_run_that_was_not_started(tmp_path, monkeypatch):
+    """The readings of the mode answer, and the shared test slot they ran under is given back with
+    an error. The run was started and did not end as it should: it exits 2 naming the error, and
+    its report is no report of a run that was not started. Left as it was raised, the error would
+    end the process with the code of a rejection and print no report."""
+    working = _profile(tmp_path, monkeypatch)
+    slots = _private_slots(tmp_path, monkeypatch)
+    before = _bytes(working)
+    error = OSError(errno.ENOSPC, os.strerror(errno.ENOSPC))
+    real = test_slots.Holder.release
+
+    def given_back_with_an_error(holder):
+        real(holder)
+        raise error
+
+    with monkeypatch.context() as patched:
+        patched.setattr(test_slots.Holder, "release", given_back_with_an_error)
+        code, report = command.run(_parse(THE_LINE))
+    assert code == MISSING and report["ok"] is False, report
+    assert report["diagnostic"] == f"the run was started and failed: {error}"
+    assert "not_started" not in report and "refused" not in report, report
+    assert _statuses(report) == {name: "proved" for name in mode.LINE}, report["readings"]
+    assert (test_slots.held(slots), _bytes(working)) == ([], before), report
 
 
 @pytest.mark.parametrize("inherited", [False, True], ids=["own-slot", "inherited-slot"])

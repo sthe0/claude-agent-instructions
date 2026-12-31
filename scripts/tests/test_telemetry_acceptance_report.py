@@ -24,6 +24,10 @@ from lib.telemetry import acceptance_pinned as pinned  # noqa: E402
 from lib.telemetry import acceptance_report as mode  # noqa: E402
 from lib.telemetry import report, store  # noqa: E402
 
+# Every mode the command runs takes the machine's shared test slots and heavy reservation: each
+# test hands them a directory of its own.
+pytestmark = pytest.mark.usefixtures("private_slots")
+
 PROVED, REJECTED, MISSING = acceptance.PROVED, acceptance.REJECTED, acceptance.MISSING_EVIDENCE
 # The two families the mode runs on a private record beside those its flags enable.
 OWN = {coverage.REPORT_FAMILY.name, pinned.PINNED_FAMILY.name}

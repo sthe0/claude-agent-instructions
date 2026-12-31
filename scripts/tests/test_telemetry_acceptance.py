@@ -1,10 +1,18 @@
 """The acceptance command's own contract: which status each outcome gets, that an unknown
 clause, a missing input or a default is never a success, and that a run leaves the working
-record and spool alone. What the contract families judge about the product is their report;
-here the families are small stand-ins with a known outcome, so the status is read from a
-cause the test controls."""
+record and spool alone. The command takes the machine's one heavy admission before it runs a
+mode: a run that could not be admitted is said to be a run that was not started, and a work
+that started and failed is the work's own failure. What the contract families judge about the
+product is their report; here the families are small stand-ins with a known outcome, so the
+status is read from a cause the test controls.
+
+The shared test slots and the heavy reservation that a mode takes are those of a directory of
+each test's own, so that nothing another run of the machine holds keeps the command out of a
+test and nothing a test takes is taken from a run outside the test."""
 from __future__ import annotations
 
+import errno
+import fcntl
 import importlib.util
 import json
 import os
@@ -26,7 +34,12 @@ def _load(name: str):
 command = _load("telemetry-acceptance")
 
 # The same module object the command uses: loading the command put `scripts` on the path.
+from lib import test_slots  # noqa: E402
 from lib.telemetry import acceptance, acceptance_modes as modes, emit, live  # noqa: E402
+
+# Every mode the command runs takes the machine's shared test slots and heavy reservation: each
+# test hands them a directory of its own.
+pytestmark = pytest.mark.usefixtures("private_slots")
 
 PROVED, REJECTED, MISSING = acceptance.PROVED, acceptance.REJECTED, acceptance.MISSING_EVIDENCE
 
@@ -936,6 +949,253 @@ def test_an_unknown_subcommand_is_refused_by_the_command_line():
 def test_contracts_without_a_family_are_not_a_success():
     code, report = command.run(_parse(["contracts", "--offline"]))
     assert code == MISSING and report["diagnostic"] == "no contract family is enabled"
+
+
+# The admission of a mode to the machine. The modes the command admits are named here and are not
+# read from the command, so that one the command stops admitting is found here.
+ADMITTED = ("automatic", "budget", "contracts", "events", "history", "privacy", "report", "substrate",
+            "tokens")
+NOT_STARTED = "the run was not started: "
+
+
+def _work_of_the_mode(monkeypatch, mode: str, work) -> None:
+    """Stand `work` in for what the mode runs: the adapter of every mode but `contracts`, whose
+    contract run is the command's own."""
+    if mode == "contracts":
+        monkeypatch.setattr(acceptance, "run_guarded", work)
+    else:
+        monkeypatch.setitem(command.ADAPTERS, mode, work)
+
+
+def _argv_of(mode: str) -> list:
+    """The line of the mode that reaches its work with nothing else refused: the contract run
+    offline, so that no live evidence is a missing input before the work."""
+    return [mode] if mode != "contracts" else [mode, "--offline"]
+
+
+def _reservation_taken(slots: Path) -> bool:
+    """Whether a heavy operation keeps the heavy reservation of the private slot directory `slots`
+    now. Asked for in the product's own way, by a lock of its own on the file: another holder
+    refuses it and nothing else does."""
+    fd = os.open(slots / command.acceptance_suite.HEAVY_LOCK, os.O_RDWR)
+    try:
+        try:
+            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            return True
+        fcntl.flock(fd, fcntl.LOCK_UN)
+        return False
+    finally:
+        os.close(fd)
+
+
+def _holder(slots: Path, name: str = "slot-0"):
+    """A process of the test that holds the one file `name` of the private slot directory `slots`
+    until the test ends it: a slot as the slots library holds one, the heavy reservation in the
+    product's own way. The holder the tests of the suite mode use; imported here inside the
+    function and not at the top, because that module imports this one."""
+    from test_telemetry_acceptance_suite import _squatter
+
+    return _squatter(slots, name)
+
+
+def _one_slot(monkeypatch, slots: Path) -> None:
+    """A private slot directory with one slot, so that one holder leaves no slot free."""
+    monkeypatch.setattr(test_slots, "configured", lambda *_, **__: test_slots.Limits(1, 1, slots))
+
+
+def _no_space(error) -> "callable":
+    """A stand-in that raises `error` whenever it is called."""
+
+    def refusing(*arguments, **keywords):
+        raise error
+
+    return refusing
+
+
+def _admission_failing_at(monkeypatch, place: str, number: int) -> None:
+    """Make the part `place` of the admission fail with the error `number` of a disk that is full,
+    over its quota or short of locks, in memory and for as long as the patch lasts: the machine
+    is out of nothing. `acquire` is the taking of the shared test slot; `open`, `flock` and
+    `write` the making, the locking and the marking of the heavy reservation, each left alone
+    for every other file and every other call."""
+    error = OSError(number, os.strerror(number))
+    if place == "acquire":
+        monkeypatch.setattr(test_slots, "acquire", _no_space(error))
+        return
+    marked = command.acceptance_suite.HEAVY_LOCK
+    marker = f"{os.getpid()}\n".encode("ascii")
+    if place == "flock":
+        real = fcntl.flock
+
+        def failing(descriptor, *arguments, **keywords):
+            if os.readlink(f"/proc/self/fd/{descriptor}").endswith(marked):
+                raise error
+            return real(descriptor, *arguments, **keywords)
+
+        monkeypatch.setattr(fcntl, "flock", failing)
+        return
+    real = getattr(os, place)
+
+    def failing(first, *arguments, **keywords):
+        if str(first).endswith(marked) or arguments and arguments[0] == marker:
+            raise error
+        return real(first, *arguments, **keywords)
+
+    monkeypatch.setattr(os, place, failing)
+
+
+def test_each_mode_the_command_admits_runs_its_work_under_the_heavy_reservation(private_slots, monkeypatch):
+    """Every mode the command admits starts its work only under the heavy reservation of the
+    machine, so two final checks that go side by side never run two heavy operations at once, and
+    the reservation is no longer held once the work has answered. The two modes that take the
+    admission inside themselves are admitted by it there and not a second time by the command:
+    run through a second admission, each would find its own reservation as another operation in
+    course. A mode this delivery does not provide is refused before any admission, so it takes
+    no slot of the machine."""
+    # `contracts` has no adapter: its contract run is the command's own.
+    assert set(command.ADAPTERS) - set(command.SELF_ADMITTED) == set(ADMITTED) - {"contracts"}
+    for mode in ADMITTED:
+        _work_of_the_mode(monkeypatch, mode,
+                          lambda *arguments: (PROVED, {"under the reservation": _reservation_taken(private_slots)}))
+        code, report = command.run(_parse(_argv_of(mode)))
+        assert (code, report["under the reservation"], _reservation_taken(private_slots)) == (PROVED, True, False), mode
+    with monkeypatch.context() as patched:
+        patched.setattr(command.acceptance_suite, "heavy_operation",
+                        _no_space(AssertionError("a second admission was asked for")))
+        for mode in command.SELF_ADMITTED:
+            patched.setitem(command.ADAPTERS, mode, lambda arguments: (PROVED, {"ok": True}))
+            assert command.run(_parse([mode])) == (PROVED, {"ok": True}), mode
+        for mode in command.undelivered():
+            assert command.run(_parse([mode]))[0] == MISSING, mode
+
+
+def test_a_run_that_finds_the_heavy_reservation_taken_is_not_started_and_reads_nothing(
+        private_slots, monkeypatch,
+):
+    """Another heavy operation in course keeps the command out, whatever the mode and however free
+    the machine is: the run is not started, its work reads nothing and the report names the
+    operation that kept it out. The same lines run once that operation has ended."""
+    asked = []
+    for mode in ADMITTED:
+        _work_of_the_mode(monkeypatch, mode, lambda *arguments: asked.append(arguments) or (PROVED, {}))
+    other = _holder(private_slots, command.acceptance_suite.HEAVY_LOCK)
+    try:
+        for mode in ADMITTED:
+            code, report = command.run(_parse(_argv_of(mode)))
+            assert code == MISSING and report["ok"] is False, (mode, report)
+            assert report["not_started"] == f"another heavy operation is in course (held by pid {other.pid})"
+        assert asked == []
+    finally:
+        other.kill()
+        other.wait(timeout=30)
+    assert [command.run(_parse(_argv_of(mode)))[0] for mode in ADMITTED] == [PROVED] * len(ADMITTED)
+    assert len(asked) == len(ADMITTED) and _reservation_taken(private_slots) is False
+
+
+def test_a_run_that_finds_no_shared_test_slot_free_is_not_started_and_prints_one_report(
+        private_slots, monkeypatch, capsys,
+):
+    """No shared test slot free keeps the command out for as long as the mode waits and no
+    longer: the run is not started, names who holds the slot, holds no slot of its own, and
+    prints the one report that whoever runs the command reads as a run not started."""
+    _one_slot(monkeypatch, private_slots)
+    monkeypatch.setattr(command.acceptance_suite, "SLOT_WAIT_S", 1)
+    _work_of_the_mode(monkeypatch, "budget", lambda arguments: (PROVED, {}))
+    holder = _holder(private_slots)
+    try:
+        assert command.main(["budget"]) == MISSING
+        why = f"no test slots came free within 1 s (held by pid {holder.pid})"
+        assert command.acceptance_suite.not_started_reason(MISSING, capsys.readouterr().out) == why
+        assert len(test_slots.held(private_slots)) == 1  # the holder's own: the run holds none
+    finally:
+        holder.kill()
+        holder.wait(timeout=30)
+    assert command.run(_parse(["budget"])) == (PROVED, {})
+    assert test_slots.held(private_slots) == []
+
+
+@pytest.mark.parametrize("place, number", [
+    pytest.param("acquire", errno.ENOSPC, id="slot-not-taken"),
+    pytest.param("open", errno.ENOSPC, id="reservation-not-opened"),
+    pytest.param("flock", errno.ENOLCK, id="reservation-not-locked"),
+    pytest.param("write", errno.ENOSPC, id="reservation-not-marked"),
+    pytest.param("write", errno.EDQUOT, id="reservation-over-quota"),
+])
+def test_a_failure_of_the_admission_itself_is_a_run_that_was_not_started(
+        private_slots, monkeypatch, capsys, place, number,
+):
+    """A machine that could not take the admission, because a file of the slot directory could
+    not be made, opened or written, keeps the command out as one that could not take the
+    operation: the run is not started, exits 2, prints one report that names the failure and
+    takes no work. Left as it was raised, the failure would end the process with the code of a
+    rejection and print no report, as though the tree had been judged. The slot taken before the
+    failure is given back with it."""
+    why = f"[Errno {number}] {os.strerror(number)}"
+    with monkeypatch.context() as patched:
+        _admission_failing_at(patched, place, number)
+        asked = []
+        for mode in ADMITTED[:3]:
+            _work_of_the_mode(patched, mode, lambda *arguments: asked.append(arguments) or (PROVED, {}))
+        for mode in ADMITTED[:3]:
+            assert command.main(_argv_of(mode)) == MISSING, mode
+            out = capsys.readouterr().out
+            assert json.loads(out) == {"acceptance": acceptance.ACCEPTANCE_VERSION, "command": mode, "ok": False,
+                                        "not_started": why, "diagnostic": NOT_STARTED + why}
+            assert command.acceptance_suite.not_started_reason(MISSING, out) == why
+        assert asked == []
+        assert test_slots.held(private_slots) == []
+    _work_of_the_mode(monkeypatch, "budget", lambda arguments: (PROVED, {"ok": True}))
+    assert command.run(_parse(["budget"])) == (PROVED, {"ok": True})
+    assert _reservation_taken(private_slots) is False
+
+
+@pytest.mark.parametrize("raised", [
+    pytest.param(OSError(errno.ENOSPC, os.strerror(errno.ENOSPC)), id="input-output-failed"),
+    pytest.param(command.acceptance_suite.HeavyBusy(7), id="unavailable-error-raised-by-the-work"),
+])
+def test_a_work_that_started_and_failed_is_the_failure_of_the_work_and_no_run_not_started(
+        private_slots, monkeypatch, capsys, raised,
+):
+    """A work that began under the admission and then failed is the work's own failure. It is
+    never read as a run that was not started: the command ends with the code of no rejection, its
+    report says that the run was started and whoever runs the command finds in it no run to be
+    repeated. An error that would say a run was not started, raised by the work itself, is the
+    work's failure as well. The reservation is given back whatever became of the work."""
+    _work_of_the_mode(monkeypatch, "budget", _no_space(raised))
+    assert command.main(["budget"]) == MISSING
+    report = json.loads(capsys.readouterr().out)
+    assert report == {"acceptance": acceptance.ACCEPTANCE_VERSION, "command": "budget", "ok": False,
+                      "diagnostic": f"the run was started and failed: {raised}"}
+    assert command.acceptance_suite.not_started_reason(MISSING, json.dumps(report)) is None
+    assert _reservation_taken(private_slots) is False
+    _work_of_the_mode(monkeypatch, "budget", lambda arguments: (PROVED, {"ok": True}))
+    assert command.run(_parse(["budget"])) == (PROVED, {"ok": True})
+
+
+def test_a_slot_that_could_not_be_given_back_ends_the_run_as_one_that_started_and_failed(
+        private_slots, monkeypatch, capsys,
+):
+    """The work of the mode answers, and the shared test slot it ran under cannot be given back.
+    The run was started and did not end as it should: it is the failure of a run that started and
+    no run that was not started. Left to itself the failure would end the process with the code
+    of a rejection and print no report."""
+    error = OSError(errno.ENOSPC, os.strerror(errno.ENOSPC))
+    real = test_slots.Holder.release
+
+    def given_back_with_an_error(holder):
+        real(holder)
+        raise error
+
+    _work_of_the_mode(monkeypatch, "budget", lambda arguments: (PROVED, {"ok": True}))
+    with monkeypatch.context() as patched:
+        patched.setattr(test_slots.Holder, "release", given_back_with_an_error)
+        assert command.main(["budget"]) == MISSING
+    report = json.loads(capsys.readouterr().out)
+    assert report == {"acceptance": acceptance.ACCEPTANCE_VERSION, "command": "budget", "ok": False,
+                      "diagnostic": f"the run was started and failed: {error}"}
+    assert command.acceptance_suite.not_started_reason(MISSING, json.dumps(report)) is None
+    assert command.run(_parse(["budget"])) == (PROVED, {"ok": True})
 
 
 def test_the_metering_family_without_its_scope_is_a_missing_input():

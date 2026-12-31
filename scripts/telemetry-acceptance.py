@@ -17,8 +17,9 @@ Exit codes are part of the interface:
   0  every enabled family proved its positive modes and its paired negative modes;
   1  one named substantive rejection (under `--fault`: the family owning the fault rejected the
      altered private input, and that fault is the sole cause);
-  2  missing evidence, a harness defect, an unknown clause, or a subcommand this delivery
-     does not provide.
+  2  missing evidence, a harness defect, an unknown clause, a subcommand this delivery
+     does not provide, or a run the machine did not start (the report says so under
+     `not_started`).
 
 `--fault-matrix` runs every fault of the enabled families alone, each through the same command,
 and exits 0 only when each was rejected with exit 1. A `--fault NAME` beside the matrix holds the
@@ -33,6 +34,15 @@ invocations. A mode runs through the adapter this delivery provides for it; a mo
 reports that it is not delivered in this version and exits 2, because a result it cannot reach
 is not a result. An option outside its mode's table is refused by the command line, and so is
 an abbreviation of one.
+
+Every mode but `portability` and `suite`, which take it inside themselves because they start
+their own commands under it, is admitted as the machine's one heavy operation before it reads
+anything: it waits in the common queue for a shared test slot for a bounded time and then takes
+the heavy reservation of the machine without waiting. A run that the machine did not start, because
+no slot came free, another heavy operation is in course, the directory of the slots is not this
+user's own or a file of it could not be made or written, exits 2 and says so under `not_started`.
+Such a report is no verdict on the tree: the run read nothing of the evidence. A work that started
+and then failed is reported as its own failure, never as a run that was not started.
 
 `--owed` prints what no run of this command can take in this version, one row per item, and
 exits: a mode without an adapter, the live evidence a family or an adapter owes, and a product
@@ -135,6 +145,11 @@ ADAPTERS: dict = {"automatic": partial(acceptance_automatic.automatic, families=
                   "substrate": partial(acceptance_substrate.substrate, families=FAMILIES),
                   "suite": acceptance_suite.suite,
                   "tokens": acceptance_tokens.tokens}
+
+# The modes that take the admission of a heavy operation inside themselves, because they start
+# their own commands under it: admitted a second time by `run`, they would find themselves as
+# another operation in course. Every other mode is admitted by `run` before it reads anything.
+SELF_ADMITTED = ("portability", "suite")
 
 
 def undelivered() -> tuple:
@@ -257,9 +272,27 @@ def _missing_live_inputs(spec: acceptance.Spec) -> list:
             for family in _enabled(spec) if family.live for obligation in family.live]
 
 
+def _admitted(base: dict, work) -> "tuple[int, dict]":
+    """The exit code and the report of `work`, which starts only when the machine has admitted the
+    command as its one heavy operation in course. The admission is taken before the first read, so
+    two final checks that go side by side never run as two such operations, and a run that the
+    machine could not take reads nothing of the evidence and says so. A work that started and
+    failed is the work's own failure: it is never read as a run that was not started, so it is run
+    no second time, and it ends with the code of no rejection."""
+    started = False
+    try:
+        with acceptance_suite.heavy_operation():
+            started = True
+            return work()
+    except (*acceptance_suite.UNAVAILABLE, OSError) as error:
+        return acceptance_suite.unfinished(base, started, error)
+
+
 def run(args: argparse.Namespace) -> "tuple[int, dict]":
     """The command's exit code and report. A subcommand this delivery does not provide is a
-    missing interface, never a success."""
+    missing interface, never a success. Each mode is admitted as the machine's one heavy operation
+    before it reads anything, by `run` or, for the two that start their own commands under the
+    admission, by itself (`SELF_ADMITTED`)."""
     base = {"acceptance": acceptance.ACCEPTANCE_VERSION, "command": args.command}
     if args.command != "contracts":
         adapter = ADAPTERS.get(args.command)
@@ -268,7 +301,9 @@ def run(args: argparse.Namespace) -> "tuple[int, dict]":
                 **base, "ok": False,
                 "diagnostic": f"the {args.command!r} subcommand is not delivered in this version"}
         try:
-            return adapter(args)
+            if args.command in SELF_ADMITTED:
+                return adapter(args)
+            return _admitted(base, lambda: adapter(args))
         except acceptance.ContractError as error:
             return acceptance.MISSING_EVIDENCE, {**base, "ok": False, "diagnostic": str(error)}
     fields = {name: getattr(args, name) for name in ("offline", "deadline_scope", "meter_deadline_s",
@@ -281,8 +316,11 @@ def run(args: argparse.Namespace) -> "tuple[int, dict]":
                 **base, "ok": False, "missing_inputs": owed,
                 "diagnostic": f"missing input: live evidence for {owed[0]['family']}: "
                               f"{owed[0]['obligation']}"}
-    code, report = acceptance.run_guarded(spec, FAMILIES)
-    return code, {**base, **report}
+    def contracts() -> "tuple[int, dict]":
+        code, report = acceptance.run_guarded(spec, FAMILIES)
+        return code, {**base, **report}
+
+    return _admitted(base, contracts)
 
 
 def main(argv=None) -> int:

@@ -51,7 +51,7 @@ _collection_costs = tempfile.TemporaryDirectory(prefix="core-tests-costs-")
 _cost.COST_LOG = Path(_collection_costs.name) / "costs.jsonl"
 
 from agentctl.store import FileStateStore  # noqa: E402
-from lib import host_llm, judge_ledger  # noqa: E402
+from lib import host_llm, judge_ledger, test_slots  # noqa: E402
 import _core_shuffle  # noqa: E402
 import _test_report  # noqa: E402
 import dep_tracer  # noqa: E402
@@ -1041,6 +1041,18 @@ def _hermetic_scratch_roots(tmp_path_factory, monkeypatch):
     scratch_roots' own default resolution deletes or sets the variable itself."""
     roots = ["/tmp", str(tmp_path_factory.getbasetemp())]
     monkeypatch.setenv("AGENTCTL_SCRATCH_ROOTS", os.pathsep.join(roots))
+
+
+@pytest.fixture
+def private_slots(tmp_path, monkeypatch) -> Path:
+    """The shared test slots of a directory of the test's own, for a test that runs the acceptance
+    command. Before a mode runs, the command takes a shared test slot and the heavy reservation of
+    the machine, so such a test hands it a private directory: nothing another run of the machine
+    holds keeps the command out, and nothing it takes is taken from a run outside the test."""
+    slots = tmp_path / "slots"
+    monkeypatch.setenv(test_slots.DIR_ENV, str(slots))
+    monkeypatch.delenv(test_slots.HELD_ENV, raising=False)
+    return slots
 
 
 @pytest.fixture

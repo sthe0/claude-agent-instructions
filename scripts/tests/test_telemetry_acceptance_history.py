@@ -22,6 +22,10 @@ from test_telemetry_acceptance import _parse, _profile, command
 from lib.telemetry import acceptance, reconcile, snapshot  # noqa: E402
 from lib.telemetry import acceptance_sources as sources  # noqa: E402
 
+# Every mode the command runs takes the machine's shared test slots and heavy reservation: each
+# test hands them a directory of its own.
+pytestmark = pytest.mark.usefixtures("private_slots")
+
 PROVED, REJECTED, MISSING = acceptance.PROVED, acceptance.REJECTED, acceptance.MISSING_EVIDENCE
 BOUNDED = ["--full-once", "--max-rss-mib", "256", "--timeout-s", "9000"]
 SLICE = ["--require-slice", "--slice-after-pr", "1"]
@@ -129,6 +133,25 @@ def test_history_reads_the_slice_since_the_first_delivery_on_the_line_of_final_c
     assert code == MISSING and "refused" not in report, report
     assert _statuses(report) == {name: "proved" for name in sources.READINGS}, report["readings"]
     assert [row["source"] for row in report["missing_inputs"]] == list(sources.LIVE)
+
+
+def test_the_worlds_late_sources_carry_the_whole_second_its_landing_record_names(tmp_path):
+    """The product reads the time of a landing to whole milliseconds and keeps a source written
+    at that time. The world stamps its two late sources with one whole second, later than its other
+    files, and its landing record names that second: the copy taken since the landing then holds
+    exactly them. A time taken from the files as the filesystem stamped them can name the
+    millisecond after the write, and the copy then holds none of them."""
+    from lib.telemetry import phases
+
+    world = sources.World(tmp_path / "world")
+    world.write()
+    older = [path.stat().st_mtime_ns for path in tmp_path.rglob("*") if path.is_file()]
+    world.write_late(1)
+    late = {path.stat().st_mtime_ns for path in (world.ledgers["gate"], world.transcript)}
+    landed = json.loads(world.landing.read_text(encoding="utf-8"))["landed_at"]
+    assert len(late) == 1 and min(late) % 10 ** 9 == 0 and min(late) > max(older)
+    assert landed == datetime.fromtimestamp(min(late) // 10 ** 9, timezone.utc).isoformat()
+    assert phases._ms(landed) * 10 ** 6 == min(late)
 
 
 @pytest.mark.parametrize("held, named", [

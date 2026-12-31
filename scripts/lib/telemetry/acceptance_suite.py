@@ -546,8 +546,14 @@ class SlotDirectoryRefused(Exception):
     a one, and the heavy reservation that is made beside the slots is not made in it."""
 
 
+class AdmissionFailed(Exception):
+    """A file of the slot directory could not be made, opened or written while the admission was
+    taken, so the machine could not take the operation and no work under the admission started.
+    What a work started under the admission raises is not this: that failure is the work's own."""
+
+
 # What the admission raises when the machine cannot take the operation: it is no fault of the tree.
-UNAVAILABLE = (test_slots.SlotWaitExpired, HeavyBusy, SlotDirectoryRefused)
+UNAVAILABLE = (test_slots.SlotWaitExpired, HeavyBusy, SlotDirectoryRefused, AdmissionFailed)
 
 
 def _heavy_holder(directory: Path) -> int:
@@ -582,7 +588,10 @@ def _alone():
     Yields the descriptor: it is the reservation, and a command of the operation that is given
     it keeps the reservation where this process ends before the command does."""
     directory = _slot_directory()
-    fd = os.open(directory / HEAVY_LOCK, os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW | os.O_CLOEXEC, 0o600)
+    try:
+        fd = os.open(directory / HEAVY_LOCK, os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW | os.O_CLOEXEC, 0o600)
+    except OSError as error:
+        raise AdmissionFailed(str(error)) from None
     with contextlib.ExitStack() as kept:
         kept.callback(os.close, fd)
         try:
@@ -592,8 +601,13 @@ def _alone():
             # the processes that have the file open would else name this one among them.
             kept.close()
             raise HeavyBusy(_heavy_holder(directory)) from None
-        os.ftruncate(fd, 0)
-        os.write(fd, f"{os.getpid()}\n".encode("ascii"))
+        except OSError as error:
+            raise AdmissionFailed(str(error)) from None
+        try:
+            os.ftruncate(fd, 0)
+            os.write(fd, f"{os.getpid()}\n".encode("ascii"))
+        except OSError as error:
+            raise AdmissionFailed(str(error)) from None
         yield fd
 
 
@@ -640,10 +654,17 @@ def heavy_operation():
     the slot back at once and raises ``HeavyBusy``. A mode that was itself started under slots holds
     those and takes no second one. What was taken is given back whatever happens. A slot directory
     that is a link or another user's is refused before any wait in it, as the slot library refuses
-    it, whether the slots are this run's own or ones it was started under."""
+    it, whether the slots are this run's own or ones it was started under. A failure of the
+    admission itself, a file of the slot directory that the machine could not make or write, ends
+    the admission before any work starts: it is the admission's own and is raised as one of the
+    ways the machine could not take the operation. What a work started under the admission raises
+    is the work's own and is never read as an admission that failed."""
     limits = dataclasses.replace(test_slots.configured(), max_wait_s=SLOT_WAIT_S)
     _slot_directory()
-    held = test_slots.acquire(1, limits=limits, on_wait=_waiting)
+    try:
+        held = test_slots.acquire(1, limits=limits, on_wait=_waiting)
+    except OSError as error:
+        raise AdmissionFailed(str(error)) from None
     try:
         with _alone() as lock:
             yield Admission(held, lock)
@@ -799,6 +820,16 @@ def not_started(report: dict, why) -> "tuple[int, dict]":
                       "diagnostic": f"the run was not started: {why}"}
 
 
+def unfinished(report: dict, started: bool, why) -> "tuple[int, dict]":
+    """How a run that raised ``why`` around its admission ends. A run whose work had not started
+    when the error came is one that was not started, and is reported as that. A work that started
+    and then failed is its own failure: it ends with the code of no rejection, and whoever reads
+    the report finds in it no run that was not started, so it is run no second time."""
+    if started:
+        return MISSING, {**report, "ok": False, "diagnostic": f"the run was started and failed: {why}"}
+    return not_started(report, why)
+
+
 def not_started_reason(code: int, stdout: str) -> "str | None":
     """Why the operation a command was to start was not started; None unless the command ended
     with the code of a run that was not started and printed, as its whole output, the one report
@@ -854,11 +885,13 @@ def suite(args) -> "tuple[int, dict]":
     try:
         with tempfile.TemporaryDirectory(prefix="telemetry-acceptance-suite-") as private, acceptance.OfflineGuard():
             path = Path(private)
+            started = False
             try:
                 with heavy_operation() as held:
                     busy = resources_busy(path)
                     if busy:
                         return not_started(report, busy)
+                    started = True
                     report = {**report, "slots": slot_record(held)}
                     # The listing is read before the run: one that cannot be read is found without a wait.
                     listing = collect_only(files, path / "collect", admitted=held)
@@ -873,7 +906,7 @@ def suite(args) -> "tuple[int, dict]":
                     except OSError as error:
                         read = ([], {}, [f"the report cannot be read: {error}"])
             except UNAVAILABLE as error:
-                return not_started(report, error)
+                return unfinished(report, started, error)
     except (acceptance.ContractError, OSError) as error:
         return MISSING, {**report, "ok": False, "diagnostic": str(error)}
     try:

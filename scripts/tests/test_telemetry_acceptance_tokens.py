@@ -13,6 +13,10 @@ import pytest
 from test_telemetry_acceptance import _parse, _profile, command
 from lib.telemetry import acceptance, acceptance_attempts as attempts, acceptance_tokens as tokens  # noqa: E402
 
+# Every mode the command runs takes the machine's shared test slots and heavy reservation: each
+# test hands them a directory of its own.
+pytestmark = pytest.mark.usefixtures("private_slots")
+
 PROVED, REJECTED, MISSING = acceptance.PROVED, acceptance.REJECTED, acceptance.MISSING_EVIDENCE
 TOKENS = ["tokens", "--task", "fixture-task", "--require-spawn", "--require-compaction", "--imported-coverage",
           "--bound-pr", "7", "--task-epoch-totals"]
