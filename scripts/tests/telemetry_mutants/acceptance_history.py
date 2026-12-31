@@ -13,6 +13,13 @@ _PATH = "scripts/lib/telemetry/acceptance_history.py"
 _T = "scripts/tests/test_telemetry_acceptance.py::"
 _ORDERS = _T + "test_the_epoch_family_reads_each_event_a_source_held_in_both_merge_orders"
 _CHANGED = _T + "test_the_epoch_family_names_a_changed_event_by_its_session_and_time_and_never_by_its_payload"
+_H = "scripts/tests/test_telemetry_acceptance_history.py::"
+_ENVIRONMENT = _H + "test_git_acts_on_the_private_repository_alone_and_no_command_is_waited_for_beyond_one_limit"
+_UNTOUCHED = _H + "test_a_repository_the_environment_names_is_left_as_it_was_while_a_private_chain_is_built_and_read"
+_REPLACEMENT = _H + "test_a_replacement_ref_of_the_private_repository_changes_nothing_the_walk_reads"
+_GRAFT = _H + "test_a_graft_file_of_the_private_repository_cuts_no_commit_out_of_the_walk"
+_LIMIT = _H + "test_a_command_of_git_that_cannot_be_run_or_does_not_end_in_time_is_no_reading"
+_TRAILERS = _H + "test_trailers_are_read_as_git_reads_them_by_default_whatever_the_repository_of_the_run_configures"
 
 MUTANTS = [
     # An event a source held that the merged record does not hold.
@@ -36,4 +43,25 @@ MUTANTS = [
      "anchor": "    return f\"event {event_id} of {event[0]} at {event[4]}\"\n",
      "replacement": "    return f\"event {event_id} of {event[0]} at {event[4]} {event[-1]}\"\n",
      "tests": [_CHANGED]},
+    # How the history reads git: in a private repository alone, as the objects hold it and within
+    # one limit of time.
+    {"name": "history_git_reads_the_environment_of_the_run", "file": _PATH,
+     "anchor": "           if not name.startswith(\"GIT_\") and name != \"SSH_AUTH_SOCK\"}",
+     "replacement": "           if name != \"SSH_AUTH_SOCK\"}",
+     "tests": [_ENVIRONMENT, _UNTOUCHED]},
+    # The pair is removed as a whole: this git takes the pair's presence alone as the switch and
+    # reads no value, so a control that changes the value proves nothing.
+    {"name": "history_replacement_refs_read", "file": _PATH,
+     "anchor": "\"GIT_NO_REPLACE_OBJECTS\": \"1\",\n", "replacement": "",
+     "tests": [_REPLACEMENT]},
+    {"name": "history_graft_file_read", "file": _PATH,
+     "anchor": "\"GIT_GRAFT_FILE\": os.devnull,\n", "replacement": "",
+     "tests": [_GRAFT]},
+    {"name": "history_git_waited_for_without_a_limit", "file": _PATH,
+     "anchor": "capture_output=True, env=env, timeout=GIT_LIMIT_S, text=text,",
+     "replacement": "capture_output=True, env=env, text=text,",
+     "tests": [_LIMIT]},
+    {"name": "history_trailer_parse_in_the_repository_of_the_run", "file": _PATH,
+     "anchor": "_git_env() | {\"GIT_DIR\": NO_REPOSITORY}", "replacement": "_git_env()",
+     "tests": [_TRAILERS]},
 ]

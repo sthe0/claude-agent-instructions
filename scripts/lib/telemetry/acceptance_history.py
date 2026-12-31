@@ -1569,15 +1569,25 @@ def fixture_identity_negative(spec, fault: str) -> dict:
 
 # --- family: authorization chain -------------------------------------------------------------
 
+# The longest a command of Git may take in the private repositories of the fixtures, in seconds.
+GIT_LIMIT_S = 60
+
+
 def _git_env(objects: "Path | None" = None) -> dict:
-    """Git's environment in a private repository: this user's configuration (hooks, signing,
-    templates, trailer rules) and keys stay out of it. With `objects`, a private object
-    directory, Git writes the objects it computes there and reads the repository's own through
-    an alternate: nothing is added to the repository under reading."""
-    env = {**os.environ, "GIT_CONFIG_GLOBAL": os.devnull, "GIT_CONFIG_NOSYSTEM": "1",
-           "GIT_AUTHOR_NAME": "fixture", "GIT_AUTHOR_EMAIL": "fixture@example.invalid",
-           "GIT_COMMITTER_NAME": "fixture", "GIT_COMMITTER_EMAIL": "fixture@example.invalid"}
-    env.pop("SSH_AUTH_SOCK", None)
+    """Git's environment in a private repository: nothing of the run's environment that Git reads
+    is kept, neither this user's configuration (hooks, signing, templates, trailer rules) and
+    keys, nor the repository, index, configuration, namespace and object directories a process
+    that started this one may name for its own: each command acts on the private repository
+    alone. No replacement ref stands in for a commit and no graft file is read, so the history
+    is read as it is. With `objects`, a private object directory, Git writes the objects it
+    computes there and reads the repository's own through an alternate: nothing is added to
+    the repository under reading."""
+    env = {name: value for name, value in os.environ.items()
+           if not name.startswith("GIT_") and name != "SSH_AUTH_SOCK"}
+    env.update({"GIT_CONFIG_GLOBAL": os.devnull, "GIT_CONFIG_NOSYSTEM": "1", "GIT_NO_REPLACE_OBJECTS": "1",
+                "GIT_GRAFT_FILE": os.devnull,
+                "GIT_AUTHOR_NAME": "fixture", "GIT_AUTHOR_EMAIL": "fixture@example.invalid",
+                "GIT_COMMITTER_NAME": "fixture", "GIT_COMMITTER_EMAIL": "fixture@example.invalid"})
     if objects is not None:
         objects.mkdir(parents=True, exist_ok=True)
         env["GIT_OBJECT_DIRECTORY"] = str(objects)
@@ -1585,14 +1595,26 @@ def _git_env(objects: "Path | None" = None) -> dict:
     return env
 
 
+def _run(words: list, env: dict, text: bool = False, input: "str | None" = None) -> subprocess.CompletedProcess:
+    """One command of Git run to its end under the environment `env`, reading `input` if there
+    is one: a command that cannot be run or does not end within `GIT_LIMIT_S` seconds is a defect
+    of the input, never waited for."""
+    try:
+        return subprocess.run(["git", *words], capture_output=True, env=env, timeout=GIT_LIMIT_S, text=text,
+                               input=input)
+    except (OSError, subprocess.TimeoutExpired) as error:
+        raise ContractError(f"git {' '.join(words)} could not finish: {type(error).__name__}") from error
+
+
 def _git(repo: Path, *args: str, dates: "tuple[str, str] | None" = None,
          objects: "Path | None" = None) -> str:
     """Git's output in a private repository, as text without its surrounding whitespace.
-    A command that fails is a defect of the input, and names Git's own reason."""
+    A command that fails, cannot be run or does not end in time is a defect of the input: the
+    first names Git's own reason."""
     env = _git_env(objects)
     if dates:
         env["GIT_AUTHOR_DATE"], env["GIT_COMMITTER_DATE"] = dates
-    done = subprocess.run(["git", "-C", str(repo), *args], capture_output=True, text=True, env=env)
+    done = _run(["-C", str(repo), *args], env, text=True)
     if done.returncode != 0:
         raise ContractError(f"git {' '.join(args)} failed: {done.stderr.strip()}")
     return done.stdout.strip()
@@ -1600,8 +1622,8 @@ def _git(repo: Path, *args: str, dates: "tuple[str, str] | None" = None,
 
 def _ancestor(repo: Path, earlier: str, later: str, objects: "Path | None" = None) -> bool:
     """Whether `earlier` is `later` or one of its ancestors, in a complete walk."""
-    done = subprocess.run(["git", "-C", str(repo), "merge-base", "--is-ancestor", earlier, later],
-                          capture_output=True, env=_git_env(objects))
+    words = ["merge-base", "--is-ancestor", earlier, later]
+    done = _run(["-C", str(repo), *words], _git_env(objects))
     if done.returncode not in (0, 1):
         raise ContractError(f"git merge-base --is-ancestor {earlier} {later} failed: "
                             f"{done.stderr.decode().strip()}")
@@ -1610,19 +1632,26 @@ def _ancestor(repo: Path, earlier: str, later: str, objects: "Path | None" = Non
 
 def _git_bytes(repo: Path, *args: str) -> bytes:
     """Git's output in a private repository, byte for byte (a walk of the messages)."""
-    done = subprocess.run(["git", "-C", str(repo), *args], capture_output=True, env=_git_env())
+    done = _run(["-C", str(repo), *args], _git_env())
     if done.returncode != 0:
         raise ContractError(f"git {' '.join(args)} failed: {done.stderr.decode().strip()}")
     return done.stdout
+
+
+# A path no repository can be at: under the null device. Named to Git as its repository, it
+# keeps a command that needs none from finding the repository of the directory the process
+# started in and reading its configuration.
+NO_REPOSITORY = os.path.join(os.devnull, "repository")
 
 
 def parsed_trailers(message: str) -> "list[tuple[str, str]]":
     """`[(key, value)]`: the trailers of one commit message as Git itself tells the trailer
     block from the rest of the message. A line that looks like a trailer but stands before a
     paragraph that follows is no trailer. The parse runs outside any repository and without
-    this user's Git configuration, which could add or rewrite keys."""
+    this user's Git configuration, which could add or rewrite keys: neither the repository of
+    the directory the process started in nor any other tells it what a trailer is."""
     command = ("interpret-trailers", "--parse")
-    done = subprocess.run(["git", *command], input=message, capture_output=True, text=True, env=_git_env())
+    done = _run(list(command), _git_env() | {"GIT_DIR": NO_REPOSITORY}, text=True, input=message)
     if done.returncode != 0:
         raise ContractError(f"git {' '.join(command)} failed: {done.stderr.strip()}")
     return [(key, value.strip()) for key, sep, value in (line.partition(": ") for line in done.stdout.splitlines())
@@ -1647,8 +1676,8 @@ def walked_trailers(repo: Path, base: str) -> "dict[str, str | None]":
         raise ContractError(f"the base {base!r} is no object name")
     if _git(repo, "rev-parse", "--is-shallow-repository") != "false":
         raise ContractError("the repository is shallow: the history between the commits is not complete")
-    if subprocess.run(["git", "-C", str(repo), "cat-file", "-e", f"{base}^{{commit}}"],
-                       capture_output=True, env=_git_env()).returncode != 0:
+    held = _run(["-C", str(repo), "cat-file", "-e", f"{base}^{{commit}}"], _git_env())
+    if held.returncode != 0:
         raise ContractError(f"the repository does not hold the base {base}")
     walked = {}
     # Each record is the commit's full id, its message and a zero byte no message can hold.

@@ -12,6 +12,7 @@ from __future__ import annotations
 import json
 import os
 import sqlite3
+import subprocess
 from datetime import datetime, timezone
 from pathlib import Path
 from unittest import mock
@@ -20,6 +21,7 @@ import pytest
 
 from test_telemetry_acceptance import _parse, _profile, command
 from lib.telemetry import acceptance, reconcile, snapshot  # noqa: E402
+from lib.telemetry import acceptance_history as history  # noqa: E402
 from lib.telemetry import acceptance_sources as sources  # noqa: E402
 
 # Every mode the command runs takes the machine's shared test slots and heavy reservation: each
@@ -490,3 +492,167 @@ def test_history_owes_its_live_evidence_to_the_command():
     assert [(row["kind"], row["source"], row["obligation"]) for row in rows] == [
         ("live evidence", source, obligation) for source, obligation in sorted(sources.LIVE.items())]
     assert all(row["status"] == "unavailable" for row in sources.owed_rows())
+
+
+# --- how the history reads git -----------------------------------------------------------------------------
+
+
+def _plain_git(root: Path, *words: str) -> str:
+    """What one command of git prints in a repository of the test's own, read as git reads it by
+    default, with the repository's replacement refs, grafts and local configuration and with no
+    configuration of this machine: the control that a stand the test built stands, which the
+    command's own reading must not follow."""
+    env = {name: value for name, value in os.environ.items() if not name.startswith("GIT_")}
+    env.update(GIT_CONFIG_GLOBAL=os.devnull, GIT_CONFIG_NOSYSTEM="1")
+    done = subprocess.run(["git", "-C", str(root), *words], capture_output=True, text=True, check=True,
+                          env=env, timeout=60)
+    return done.stdout
+
+
+def _files_of(root: Path) -> dict:
+    """{relative path: the bytes of the file} of every file under `root`."""
+    return {str(path.relative_to(root)): path.read_bytes() for path in sorted(root.rglob("*"))
+            if path.is_file()}
+
+
+def test_git_acts_on_the_private_repository_alone_and_no_command_is_waited_for_beyond_one_limit(
+        monkeypatch, tmp_path):
+    """Each command of git the history runs acts on the private repository alone: nothing the
+    environment of the run names for git reaches it, neither a repository, an index and a
+    configuration nor replacement refs, a namespace and a graft file. Each command has one limit
+    of time."""
+    elsewhere = str(tmp_path / "elsewhere")
+    named = {"GIT_DIR": f"{elsewhere}/.git", "GIT_WORK_TREE": elsewhere, "GIT_INDEX_FILE": f"{elsewhere}/index",
+             "GIT_CONFIG_COUNT": "1", "GIT_CONFIG_KEY_0": "trailer.separators", "GIT_CONFIG_VALUE_0": "%",
+             "GIT_REPLACE_REF_BASE": "refs/replace/", "GIT_NAMESPACE": "another", "GIT_NO_REPLACE_OBJECTS": "0",
+             "GIT_GRAFT_FILE": f"{elsewhere}/grafts"}
+    for name, value in named.items():
+        monkeypatch.setenv(name, value)
+    monkeypatch.setenv("SSH_AUTH_SOCK", f"{elsewhere}/agent")
+    real = history.subprocess.run
+    seen = []
+
+    def run(command, **options):
+        seen.append(options)
+        return real(command, **options)
+
+    monkeypatch.setattr(history.subprocess, "run", run)
+    repo, base, side = history._chain_fixture(tmp_path / "chain", "missing")
+    assert history.chain_refusals(history.walked_trailers(repo, base)) == [f"{side[:12]} carries no Task trailer"]
+    assert history.parsed_trailers("Side\n\nTask: fixture\n") == [("Task", "fixture")]
+    outside = {name for name in os.environ if not name.startswith("GIT_") and name != "SSH_AUTH_SOCK"}
+    own = {"GIT_CONFIG_GLOBAL": os.devnull, "GIT_CONFIG_NOSYSTEM": "1", "GIT_NO_REPLACE_OBJECTS": "1",
+           "GIT_GRAFT_FILE": os.devnull, "GIT_AUTHOR_NAME": "fixture", "GIT_AUTHOR_EMAIL": "fixture@example.invalid",
+           "GIT_COMMITTER_NAME": "fixture", "GIT_COMMITTER_EMAIL": "fixture@example.invalid"}
+    of_the_helper = {"GIT_DIR", "GIT_AUTHOR_DATE", "GIT_COMMITTER_DATE", "GIT_OBJECT_DIRECTORY",
+                     "GIT_ALTERNATE_OBJECT_DIRECTORIES"}
+    assert len(seen) > 10
+    for options in seen:
+        env = options["env"]
+        assert set(env) - outside <= set(own) | of_the_helper
+        assert all(env.get(name) == value for name, value in own.items())
+        assert "SSH_AUTH_SOCK" not in env
+        assert options["timeout"] == history.GIT_LIMIT_S
+    # The trailer parse needs no repository: named to git is one no repository can be at.
+    assert seen[-1]["env"]["GIT_DIR"] == history.NO_REPOSITORY
+
+
+def test_a_repository_the_environment_names_is_left_as_it_was_while_a_private_chain_is_built_and_read(
+        monkeypatch, tmp_path):
+    """A chain is built and read in a private repository while the environment of the run names
+    another repository's index and object store. Nothing of the chain lands there: the files of
+    that repository are the same before and after."""
+    other = tmp_path / "other"
+    other.mkdir()
+    _plain_git(other, "init", "-q")
+    (other / "file.txt").write_text("file\n")
+    _plain_git(other, "add", "file.txt")
+    _plain_git(other, "-c", "user.name=acceptance test", "-c", "user.email=acceptance@example.invalid",
+               "commit", "-q", "-m", "one file")
+    before = _files_of(other)
+    objects = str(other / ".git" / "objects")
+    for name, value in {"GIT_INDEX_FILE": str(other / ".git" / "index-of-the-run"),
+                        "GIT_OBJECT_DIRECTORY": objects, "GIT_ALTERNATE_OBJECT_DIRECTORIES": objects}.items():
+        monkeypatch.setenv(name, value)
+    repo, base, _ = history._chain_fixture(tmp_path / "chain")
+    assert len(history.walked_trailers(repo, base)) == 3
+    assert _files_of(other) == before
+
+
+def test_a_replacement_ref_of_the_private_repository_changes_nothing_the_walk_reads(tmp_path):
+    """A replacement ref can stand another commit with another tree and another message under a
+    commit's id. The history reads the commit the repository holds, not the replacement: the side
+    delivery without a Task trailer is listed without one and refused for it, and its tree is the
+    tree the repository holds for it."""
+    repo, base, side = history._chain_fixture(tmp_path / "chain", "missing")
+    side_tree = _plain_git(repo, "rev-parse", f"{side}^{{tree}}").strip()
+    base_tree = _plain_git(repo, "rev-parse", f"{base}^{{tree}}").strip()
+    assert side_tree != base_tree
+    trailed = _plain_git(repo, "-c", "user.name=acceptance test", "-c", "user.email=acceptance@example.invalid",
+                         "commit-tree", base_tree, "-p", base, "-m", "Side\n\nTask: fixture\n").strip()
+    _plain_git(repo, "replace", side, trailed)
+    # The control: read as git reads it by default, the commit carries the replacement's message
+    # and stands at the replacement's tree.
+    read = _plain_git(repo, "log", "--format=%H%x01%T%x01%B%x00", f"{base}..HEAD")
+    assert f"{side}\x01{base_tree}\x01Side\n\nTask: fixture\n\x00" in read
+    walked = history.walked_trailers(repo, base)
+    assert len(walked) == 3 and walked[side] is None
+    assert sum(1 for trailer in walked.values() if trailer) == 2
+    assert history.chain_refusals(walked) == [f"{side[:12]} carries no Task trailer"]
+    assert history._git(repo, "rev-parse", f"{side}^{{tree}}") == side_tree
+
+
+def test_a_graft_file_of_the_private_repository_cuts_no_commit_out_of_the_walk(tmp_path):
+    """A graft file can take a parent away from a merge, so that the commit only that parent
+    reaches is no longer listed. The walk reads the history the objects hold: the side delivery a
+    graft would cut out is listed, and its missing Task trailer is refused."""
+    repo, base, side = history._chain_fixture(tmp_path / "chain", "missing")
+    merge = history._git(repo, "rev-parse", "HEAD")
+    first = history._git(repo, "rev-parse", "HEAD^")
+    (repo / ".git" / "info").mkdir(exist_ok=True)
+    (repo / ".git" / "info" / "grafts").write_text(f"{merge} {first}\n")
+    # The control: read as git reads it by default, the merge has one parent and the side delivery
+    # is reached by none.
+    assert side not in _plain_git(repo, "rev-list", f"{base}..HEAD").split()
+    assert history.chain_refusals(history.walked_trailers(repo, base)) == [f"{side[:12]} carries no Task trailer"]
+
+
+@pytest.mark.parametrize("raised, named", [(subprocess.TimeoutExpired(["git"], 1), "TimeoutExpired"),
+                                           (OSError("no git"), "OSError")])
+def test_a_command_of_git_that_cannot_be_run_or_does_not_end_in_time_is_no_reading(monkeypatch, raised, named):
+    """A command of git that cannot be run or does not end within the limit ends the reading with
+    one defect of the input that names what happened. It is neither waited for nor read as an
+    answer."""
+    seen = []
+
+    def run(command, **options):
+        seen.append(options)
+        raise raised
+
+    monkeypatch.setattr(history.subprocess, "run", run)
+    with pytest.raises(acceptance.ContractError, match=f"could not finish: {named}"):
+        history.walked_trailers(Path("/nowhere"), "1" * 40)
+    assert seen[0]["timeout"] == history.GIT_LIMIT_S
+
+
+def test_trailers_are_read_as_git_reads_them_by_default_whatever_the_repository_of_the_run_configures(
+        tmp_path, monkeypatch):
+    """The trailer parse needs no repository and reads none: run from inside a repository whose
+    local configuration redefines what separates a trailer's key from its value, it still tells
+    the trailer block as git tells it by default. A line that stands before a paragraph is no
+    trailer."""
+    repo = tmp_path / "run"
+    repo.mkdir()
+    history._git(repo, "init", "-q")
+    history._git(repo, "config", "trailer.separators", "%")
+    message = "Side\n\nTask: fixture\n"
+    env = {name: value for name, value in os.environ.items() if not name.startswith("GIT_")}
+    env.update(GIT_CONFIG_GLOBAL=os.devnull, GIT_CONFIG_NOSYSTEM="1")
+    monkeypatch.chdir(repo)
+    # The control: in that repository the same message, read as git reads it by default, has no
+    # trailer.
+    plain = subprocess.run(["git", "interpret-trailers", "--parse"], input=message, capture_output=True,
+                           text=True, check=True, env=env, timeout=60).stdout
+    assert plain == ""
+    assert history.parsed_trailers(message) == [("Task", "fixture")]
+    assert history.parsed_trailers(message + "A paragraph follows.\n") == []

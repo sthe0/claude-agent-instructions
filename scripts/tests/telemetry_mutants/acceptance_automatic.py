@@ -86,13 +86,18 @@ MUTANTS = [
      "tests": [_T + "test_the_command_reads_its_own_tree_by_default"]},
     # How git is run.
     {"name": "automatic_repository_of_the_environment_kept", "file": _ADAPTER,
-     "anchor": "                                   if name not in GIT_PATHS} | GIT_OPTIONAL_LOCKS)",
-     "replacement": "                                   if True} | GIT_OPTIONAL_LOCKS)",
+     "anchor": "                                   if not name.startswith(GIT_INHERITED)} | GIT_OWN)",
+     "replacement": "                                   if True} | GIT_OWN)",
      "tests": [_T + "test_git_is_run_with_the_environment_of_the_run_minus_the_paths_it_names",
                _T + "test_a_repository_the_environment_names_is_not_read_in_place_of_the_tree"]},
     {"name": "automatic_optional_lock_left_to_the_environment", "file": _ADAPTER,
-     "anchor": 'GIT_OPTIONAL_LOCKS = {"GIT_OPTIONAL_LOCKS": "0"}', "replacement": "GIT_OPTIONAL_LOCKS = {}",
+     "anchor": 'GIT_OWN = {"GIT_OPTIONAL_LOCKS": "0", ', "replacement": "GIT_OWN = {",
      "tests": [_T + "test_git_is_run_with_the_environment_of_the_run_minus_the_paths_it_names"]},
+    # The pair is removed as a whole: this git takes the pair's presence alone as the switch and
+    # reads no value, so a control that changes the value proves nothing.
+    {"name": "automatic_replacement_refs_read", "file": _ADAPTER,
+     "anchor": '"GIT_NO_REPLACE_OBJECTS": "1", ', "replacement": "",
+     "tests": [_T + "test_a_replacement_ref_of_the_repository_is_no_part_of_the_candidate"]},
     {"name": "automatic_git_failure_raised", "file": _ADAPTER,
      "anchor": "                              check=False, timeout=GIT_TIMEOUT_S,",
      "replacement": "                              check=True, timeout=GIT_TIMEOUT_S,",

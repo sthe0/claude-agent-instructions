@@ -707,26 +707,45 @@ def test_a_repository_the_environment_names_is_not_read_in_place_of_the_tree(mon
 
 
 def test_git_is_run_with_the_environment_of_the_run_minus_the_paths_it_names(monkeypatch):
-    """What the environment of the run names besides a repository is git's to read; each path
-    that would point git at another tree is left out, and no optional lock is taken whatever
-    the environment asks."""
+    """Nothing of the environment of the run that git reads is git's to read, whatever its name:
+    no repository, index, configuration, history or namespace the run names. The read takes no
+    optional lock whatever the environment asks, and no replacement ref or graft file stands in
+    for a commit."""
     seen = {}
 
     def run(command, **options):
         seen.update(command=command, **options)
         return subprocess.CompletedProcess(command, 0, "", "")
 
-    monkeypatch.setenv("GIT_DIR", "/elsewhere/.git")
-    monkeypatch.setenv("GIT_COMMON_DIR", "/elsewhere")
-    monkeypatch.setenv("GIT_CONFIG_GLOBAL", os.devnull)
-    monkeypatch.setenv("GIT_OPTIONAL_LOCKS", "1")
+    for name, value in {"GIT_DIR": "/elsewhere/.git", "GIT_COMMON_DIR": "/elsewhere", "GIT_WORK_TREE": "/elsewhere",
+                        "GIT_CONFIG_GLOBAL": os.devnull, "GIT_CONFIG_COUNT": "1",
+                        "GIT_CONFIG_KEY_0": "core.hooksPath", "GIT_CONFIG_VALUE_0": "/elsewhere",
+                        "GIT_REPLACE_REF_BASE": "refs/replace/", "GIT_NAMESPACE": "another",
+                        "GIT_OPTIONAL_LOCKS": "1"}.items():
+        monkeypatch.setenv(name, value)
     monkeypatch.setattr(automatic.subprocess, "run", run)
     assert automatic._git(Path("/tree"), "log", "-1") == (0, "", "")
     assert seen["command"] == ["git", "-C", "/tree", "log", "-1"]
-    assert seen["env"] == ({name: value for name, value in os.environ.items()
-                            if name not in ("GIT_DIR", "GIT_COMMON_DIR", "GIT_OPTIONAL_LOCKS")}
-                           | {"GIT_OPTIONAL_LOCKS": "0"})
+    assert seen["env"] == ({name: value for name, value in os.environ.items() if not name.startswith("GIT_")}
+                           | automatic.GIT_OWN)
+    assert seen["env"]["GIT_OPTIONAL_LOCKS"] == "0"
+    assert automatic.GIT_OWN == {"GIT_OPTIONAL_LOCKS": "0", "GIT_NO_REPLACE_OBJECTS": "1",
+                                "GIT_GRAFT_FILE": os.devnull}
     assert seen["timeout"] == automatic.GIT_TIMEOUT_S and seen["check"] is False
+
+
+def test_a_replacement_ref_of_the_repository_is_no_part_of_the_candidate(tmp_path):
+    """A ref of the repository can stand another commit under the one the tree stands at, one
+    that holds another tree. The candidate is read from the commit itself: its tree is the tree
+    the repository holds for it and no path differs from it."""
+    root = _repo(tmp_path / "tree")
+    head, tree = _git(root, "log", "-1", "--format=%H %T").split()
+    # The empty tree: a tree git names without holding it.
+    bare = _git(root, "commit-tree", "-m", "another commit", "4b825dc642cb6eb9a060e54bf8d69288fbee4904")
+    _git(root, "replace", head, bare)
+    # The control: read as git reads it by default, the commit stands at the empty tree.
+    assert _git(root, "log", "-1", "--format=%T") != tree
+    assert automatic.candidate_tree(root) == {"head": head, "tree": tree, "identified": True, "changes": []}
 
 
 def test_the_command_reads_its_own_tree_by_default(monkeypatch):

@@ -41,8 +41,10 @@ from lib.telemetry import acceptance
 PROVED, REJECTED, MISSING = acceptance.PROVED, acceptance.REJECTED, acceptance.MISSING_EVIDENCE
 COMMAND = "automatic"
 GIT_TIMEOUT_S = 30
-# What a run of git in the delivery tree must not inherit: each would point it at another tree.
-GIT_PATHS = ("GIT_DIR", "GIT_WORK_TREE", "GIT_INDEX_FILE", "GIT_OBJECT_DIRECTORY", "GIT_COMMON_DIR")
+# What a run of git in the delivery tree must not inherit: anything Git reads of the run's
+# environment, which could point it at another tree, another index, another configuration or
+# another history.
+GIT_INHERITED = "GIT_"
 # The options of the mode's row that no contract family reads.
 OPTIONS = ("deadline_scope", "meter_deadline_s", "fault", "fault_matrix")
 # Each switch of the owner's control asks one thing of the product.
@@ -64,18 +66,21 @@ OWNER = acceptance.Family("archive-owner", tuple(OWNER_ASKS), None, None, tuple(
 # What `ls-files -v` prints before a tracked path it is told not to report changes of: a
 # lowercase tag is assume-unchanged whatever its letter, `S` is skip-worktree, and `s` is both.
 MARKED = "a tracked path is marked so git reports no change of it"
-# A read takes no optional lock of the repository: it writes nothing, not even a refreshed index.
-GIT_OPTIONAL_LOCKS = {"GIT_OPTIONAL_LOCKS": "0"}
+# What a read keeps from Git's own side: it takes no optional lock of the repository, so it writes
+# nothing, not even a refreshed index, and no replacement ref or graft file stands in for a commit.
+GIT_OWN = {"GIT_OPTIONAL_LOCKS": "0", "GIT_NO_REPLACE_OBJECTS": "1", "GIT_GRAFT_FILE": os.devnull}
 
 
 def _git(root: Path, *words: str) -> "tuple[int | None, str, str]":
     """(the exit code, what the command printed, what it could not do) of one read-only command
-    of git in `root`. A git that cannot be run or read in time answers no code."""
+    of git in `root`, run with nothing of the environment that Git reads: no repository, index,
+    configuration or history the run's environment names. A git that cannot be run or read in
+    time answers no code."""
     try:
         done = subprocess.run(["git", "-C", str(root), *words], capture_output=True, text=True,
                               check=False, timeout=GIT_TIMEOUT_S,
                               env={name: value for name, value in os.environ.items()
-                                   if name not in GIT_PATHS} | GIT_OPTIONAL_LOCKS)
+                                   if not name.startswith(GIT_INHERITED)} | GIT_OWN)
     except (OSError, subprocess.TimeoutExpired) as error:
         return None, "", type(error).__name__
     return done.returncode, done.stdout, done.stderr
