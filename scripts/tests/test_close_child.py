@@ -1487,6 +1487,22 @@ CLASSIFICATION = {
     "scripts/lib/host_stamp.py": ("neither", "reads a state file only for its task id"),
     "scripts/lib/scan_evidence.py": ("neither", "reads state files only for their history and concern ledger"),
     "scripts/lib/planner_plan_check.py": ("neither", WORDS_ONLY + ": a reply marker"),
+    "scripts/lib/telemetry/acceptance_coverage.py": (
+        "neither", WORDS_ONLY + ": the last node of a private record's built history stream"),
+    "scripts/lib/telemetry/acceptance_events.py": (
+        "neither", "points the product's own searches at the state directory of a private world and reads back "
+        "the history that world wrote"),
+    "scripts/lib/telemetry/acceptance_history.py": (
+        "neither", WORDS_ONLY + ": the node a command's history entry of a private record leaves a session in, "
+        "and the status a task of that record reads as"),
+    "scripts/lib/telemetry/acceptance_pinned.py": (
+        "neither", "points the product's searches at the state directory of a private world for the time of a check"),
+    "scripts/lib/telemetry/acceptance_portability.py": (
+        "neither", "hands the state directory of a private world to the product's temporary profile"),
+    "scripts/lib/telemetry/acceptance_sources.py": (
+        "neither", "points the product's searches at the state directory of a private world for the time of a check"),
+    "scripts/lib/telemetry/acceptance_suite.py": (
+        "neither", WORDS_ONLY + ": the id of a slow pytest test in the tree's registry"),
     "scripts/lib/telemetry/profile_check.py": ("neither", "compares telemetry aggregates; reads no state file"),
     "scripts/lib/telemetry/report.py": ("neither", "reads state files only for the timings of recorded commands"),
     "scripts/lib/telemetry/snapshot.py": ("neither", "copies state files byte-wise into a snapshot"),

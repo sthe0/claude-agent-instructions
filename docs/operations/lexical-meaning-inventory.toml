@@ -3907,3 +3907,73 @@ ground = "_MIGRATION_FILE.match picks migration files by their 'NNN_name.sql' na
 hits = 1
 hit_classes = ["structural"]
 reviewed_by = "developer"
+
+[sites."scripts/lib/cap_own_tasks.py::available_memory_gb::re.findall"]
+class = "structural"
+ground = "re.findall reads the 'name: number kB' rows of /proc/meminfo to take the memory still available; the kernel's fixed table syntax."
+hits = 1
+hit_classes = ["structural"]
+reviewed_by = "coordinator"
+
+[sites."scripts/lib/cap_own_tasks.py::_moved_bytes::re.findall"]
+class = "structural"
+ground = "re.findall reads the 'read_bytes number' and 'write_bytes number' rows of a process's /proc/<pid>/io; the kernel's fixed table syntax."
+hits = 1
+hit_classes = ["structural"]
+reviewed_by = "coordinator"
+
+[sites."scripts/lib/telemetry/acceptance_history.py::walked_trailers::re.fullmatch"]
+class = "structural"
+ground = "re.fullmatch checks that a base names a commit: 4 to 40 hexadecimal digits; fixed identifier syntax."
+hits = 1
+hit_classes = ["structural"]
+reviewed_by = "coordinator"
+
+[sites."scripts/lib/telemetry/acceptance_suite.py::<module>::re.compile"]
+class = "structural"
+ground = "Compiles _FILE_LINE, the fixed '# file <name> cases <n> sha256_sorted_ids <digest>' line of a file in the suite's baseline; a machine-written header line."
+hits = 1
+hit_classes = ["structural"]
+reviewed_by = "coordinator"
+
+[sites."scripts/lib/telemetry/acceptance_suite.py::load_baseline::pattern.fullmatch"]
+class = "structural"
+ground = "_FILE_LINE.fullmatch reads the file name, the count of cases and the digest of sorted ids out of a baseline header line; fixed header syntax."
+hits = 1
+hit_classes = ["structural"]
+reviewed_by = "coordinator"
+
+[sites."scripts/lib/telemetry/acceptance_suite.py::resources_busy::re.findall"]
+class = "structural"
+ground = "re.findall reads the 'name: number kB' rows of /proc/meminfo to tell a machine that is short of memory; the kernel's fixed table syntax."
+hits = 1
+hit_classes = ["structural"]
+reviewed_by = "coordinator"
+
+[sites."scripts/lib/telemetry/acceptance_suite.py::collect_only::re.search"]
+class = "structural"
+ground = "re.search reads pytest's own final lines that say how many tests it collected ('N tests collected', 'no tests collected'); pytest's fixed summary syntax."
+hits = 2
+hit_classes = ["structural", "structural"]
+reviewed_by = "coordinator"
+
+[sites."scripts/lib/telemetry/allowlist.py::<module>::re.compile"]
+class = "structural"
+ground = "Compiles _IDENT, the alphabet of an identifier the allowlist lets through, and _HEX, the digits of a hexadecimal value; fixed token syntax."
+hits = 2
+hit_classes = ["structural", "structural"]
+reviewed_by = "coordinator"
+
+[sites."scripts/lib/telemetry/allowlist.py::_ident::pattern.fullmatch"]
+class = "structural"
+ground = "_IDENT.fullmatch tells that a value is one identifier of the allowed alphabet; fixed token syntax."
+hits = 1
+hit_classes = ["structural"]
+reviewed_by = "coordinator"
+
+[sites."scripts/lib/telemetry/allowlist.py::_hex::pattern.fullmatch"]
+class = "structural"
+ground = "_HEX.fullmatch tells that a value is one hexadecimal string of an even length; fixed token syntax."
+hits = 1
+hit_classes = ["structural"]
+reviewed_by = "coordinator"

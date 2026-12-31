@@ -913,6 +913,15 @@ ALLOWED_SINGLE_STAGE_SITES: "dict[tuple[str, str], str]" = {
         "_replan_submission_gates): only a stage with a PASS to invalidate, so PASSED is the "
         "exact set"
     ),
+    ("lib/telemetry/acceptance_portability.py", "_all_tables"): (
+        "compares the text of one difference the reading names between a private record and its "
+        "copy, where the test itself set every stage status to 'passed': the expected text of a "
+        "message, read against no plan"
+    ),
+    ("lib/telemetry/acceptance_suite.py", "_state"): (
+        "reads the outcome of one pytest test in each phase from the run's own report; 'passed' "
+        "is the outcome of a test's phase, not the status of a plan's stage"
+    ),
 }
 
 

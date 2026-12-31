@@ -59,6 +59,7 @@ to be exactly that set.
 | `scripts/verify-agentctl.py`:`check_obligations` | index-only | Hashes the index bytes of a synthetic plan to attest a review in a self-check. |
 | `scripts/verify-agentctl.py`:`check_review_dispatch` | index-only | Same, for the review-dispatch self-check. |
 | `scripts/verify-ticket-plan-sync.py`:`plan_file_sha256` | index-only | Compares the sha256 of the index bytes with the digest posted to the ticket. |
+| `scripts/lib/telemetry/acceptance_history.py`:`_expected_identity` | not a plan | Reads the fixture of replan causes (its lines, the category defaults and the hand counts) against the category baselines; `replan` names that fixture alone and no plan file is opened. |
 
 ### Known indirect readers
 
@@ -198,6 +199,7 @@ enumerator finds and says why each one is routed or exempt. A test
 | `scripts/verify-ticket-plan-sync.py`:`check` | audit only | Compares the digest posted to the ticket with the file's; a report, never a gate. |
 | `scripts/verify-ticket-plan-sync.py`:`format_marker` | audit only | Writes the digest marker posted to the ticket. |
 | `scripts/verify-ticket-plan-sync.py`:`plan_file_sha256` | audit only | Hashes the plan file for the ticket marker. |
+| `scripts/lib/telemetry/acceptance_history.py`:`merge_reading` | not a binding | Hashes the task receipt (`receipt.json`) of a private test repository to tell one delivery's receipt from another's; the value it is held to is compared in `merge_refusals`. It hashes no plan. |
 
 ### What the enumerator misses
 
