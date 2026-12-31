@@ -41,10 +41,13 @@ commit when the run ends cannot be the tree the run read.
 
 Both commands run under one of the machine's shared test slots, which a serial run needs as one
 worker does: taken from the common queue for a bounded time, or held already by a mode that was
-itself started under slots, which takes no second one. Once the slot is had, the machine is asked
-in a moment whether it has the memory and the disk such a run needs. When it has not, or when no
-slot comes free, the slot is given back at once and the mode reports a run that was not started:
-that is no evidence and no rejection of the tree.
+itself started under slots, which takes no second one. The mode is then, with the portability
+stand, admitted as the one heavy operation of the machine: where another such operation is in
+course, the slot is given back at once. Once both are had, the machine is asked in a moment
+whether it has the memory and the disk such a run needs. When it has not, or when no slot comes
+free, the mode reports a run that was not started: that is no evidence and no rejection of the
+tree. Each command of the mode is given the slot and the reservation, so both outlive the mode
+where a command of it does.
 
 ``--deny-skip`` gives the run the tree's own option that makes a skipped test fail it; without it
 the reading of the report refuses the skipped node just the same. The mode does not run the
@@ -61,6 +64,7 @@ from __future__ import annotations
 import ast
 import contextlib
 import dataclasses
+import fcntl
 import hashlib
 import importlib.util
 import json
@@ -107,6 +111,7 @@ COLLECT_TIMEOUT_S = 600  # the collection alone of the files the run takes
 KILL_GRACE_S = 10
 OWN_TASKS = 512  # config.md: fanout-cap-extra-tasks
 SLOT_WAIT_S = 120  # the longest this mode waits for a shared test slot before it reports none came free
+HEAVY_LOCK = "heavy-operation"  # beside the shared slots: the one heavy operation of this machine in course
 # What a run of the whole set needs of the machine: the floors other tools of this tree keep.
 MIN_FREE_MEMORY_GB = 8.0  # scripts/claude-recover.py starts no session below it
 MIN_FREE_DISK_GB = 10  # below it a suite run reads failures that are no fault of the tree
@@ -527,22 +532,128 @@ def _end_group(child: subprocess.Popen) -> None:
         time.sleep(0.01)
 
 
-@contextlib.contextmanager
-def _held_slots():
-    """One of the machine's shared test slots, for both commands of this mode: a serial run is one
-    worker. It is waited for in the common queue for a bounded time and given back whatever
-    happens. A mode that was itself started under slots holds those and takes no second one."""
-    limits = dataclasses.replace(test_slots.configured(), max_wait_s=SLOT_WAIT_S)
-    holder = test_slots.acquire(1, limits=limits)
+class HeavyBusy(Exception):
+    """Another heavy operation of this machine is in course; ``pid`` is the live process that keeps
+    its reservation."""
+
+    def __init__(self, pid: int):
+        super().__init__(f"another heavy operation is in course (held by pid {pid})")
+        self.pid = pid
+
+
+class SlotDirectoryRefused(Exception):
+    """The directory of the shared test slots is a link or another user's: no slot is taken in such
+    a one, and the heavy reservation that is made beside the slots is not made in it."""
+
+
+# What the admission raises when the machine cannot take the operation: it is no fault of the tree.
+UNAVAILABLE = (test_slots.SlotWaitExpired, HeavyBusy, SlotDirectoryRefused)
+
+
+def _heavy_holder(directory: Path) -> int:
+    """The live process that keeps the heavy reservation of ``directory``: the one that took it or,
+    where that one has ended, one that holds its descriptor, as the holder of a slot is read. A
+    taker that ended and left none is named as it was; 0 names none."""
     try:
-        yield holder
+        named = int((directory / HEAVY_LOCK).read_text(encoding="ascii") or 0)
+        key = test_slots._file_key(os.lstat(directory / HEAVY_LOCK))
+    except (OSError, ValueError):
+        return 0
+    takers = {pid for pid, _ in test_slots._slot_locks({key: HEAVY_LOCK}, test_slots.PROC_LOCKS)} | {named}
+    live = {pid for pid in takers if pid and os.path.exists(f"/proc/{pid}")} or test_slots._live_pids_with_open(key)
+    return min(live or (takers - {0}) or {0})
+
+
+def _slot_directory() -> Path:
+    """The directory of the shared test slots, made and checked as the slot library checks it before
+    it takes a slot: refused when it is a link or another user's. A run started under slots it
+    inherited is checked here and not by its acquisition, which takes none."""
+    try:
+        return test_slots._private_dir(test_slots.configured().directory)
+    except OSError as error:
+        raise SlotDirectoryRefused(str(error)) from None
+
+
+@contextlib.contextmanager
+def _alone():
+    """The heavy reservation of this machine for as long as the block lasts. It is a lock on a
+    file beside the shared slots, so a slot directory a test makes its own keeps it the test's
+    own too; it is made in that directory only where the slot library would take a slot in it.
+    Yields the descriptor: it is the reservation, and a command of the operation that is given
+    it keeps the reservation where this process ends before the command does."""
+    directory = _slot_directory()
+    fd = os.open(directory / HEAVY_LOCK, os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW | os.O_CLOEXEC, 0o600)
+    with contextlib.ExitStack() as kept:
+        kept.callback(os.close, fd)
+        try:
+            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            # The descriptor of this attempt is closed before the holder is looked for: a scan of
+            # the processes that have the file open would else name this one among them.
+            kept.close()
+            raise HeavyBusy(_heavy_holder(directory)) from None
+        os.ftruncate(fd, 0)
+        os.write(fd, f"{os.getpid()}\n".encode("ascii"))
+        yield fd
+
+
+@dataclasses.dataclass(frozen=True)
+class Admission:
+    """A heavy operation admitted to the machine: ``held`` is the shared test slot it holds, as a
+    serial worker is one, and ``lock`` the descriptor of the heavy reservation. ``fds`` gives both to
+    each command the operation starts, so the slot and the reservation are the command's while it
+    lives: neither ends where this process does, and no other heavy operation enters between two
+    commands of this one."""
+    held: test_slots.Holder
+    lock: int
+
+    @property
+    def source(self) -> str:
+        return self.held.source
+
+    @property
+    def count(self) -> int:
+        return self.held.count
+
+    @property
+    def wait_s(self) -> float:
+        return self.held.wait_s
+
+    @property
+    def fds(self) -> "tuple[int, ...]":
+        return (*self.held.fds, self.lock)
+
+
+def _waiting(holders: "list[tuple[str, int]]") -> None:
+    """Said to stderr while the wait for a slot lasts, when it starts and a minute after: what is
+    waited for and who holds it, so that a shortage is seen as long as it lasts."""
+    print(test_slots.describe_wait(1, test_slots.configured(), holders), file=sys.stderr, flush=True)
+
+
+@contextlib.contextmanager
+def heavy_operation():
+    """Admission of one heavy operation of the acceptance command to the machine. The whole test
+    set and the portability stand are admitted by it, so that one of them runs at a time even where
+    two final checks go side by side. One of the machine's shared test slots comes first — a serial
+    worker is one — waited for in the common queue for a bounded time while nothing else is held.
+    The heavy reservation is then taken without waiting: one that another operation holds gives
+    the slot back at once and raises ``HeavyBusy``. A mode that was itself started under slots holds
+    those and takes no second one. What was taken is given back whatever happens. A slot directory
+    that is a link or another user's is refused before any wait in it, as the slot library refuses
+    it, whether the slots are this run's own or ones it was started under."""
+    limits = dataclasses.replace(test_slots.configured(), max_wait_s=SLOT_WAIT_S)
+    _slot_directory()
+    held = test_slots.acquire(1, limits=limits, on_wait=_waiting)
+    try:
+        with _alone() as lock:
+            yield Admission(held, lock)
     finally:
-        holder.release()
+        held.release()
 
 
-def resources_busy(where: Path) -> "str | None":
-    """What the machine lacks for a run of the whole set, read in a moment and written nowhere:
-    the memory available and the disk free at `where`. None when both are had."""
+def resources_busy(where: Path, work: str = "a run of the whole set") -> "str | None":
+    """What the machine lacks for `work`, read in a moment and written nowhere: the memory
+    available and the disk free at `where`. None when both are had."""
     try:
         fields = dict(re.findall(r"^(\w+):\s+(\d+) kB$", Path("/proc/meminfo").read_text(encoding="ascii"), re.M))
         stat = os.statvfs(where)
@@ -551,9 +662,9 @@ def resources_busy(where: Path) -> "str | None":
     except (OSError, ValueError, KeyError) as error:
         return f"the memory and the disk of the machine cannot be read: {error}"
     if memory < MIN_FREE_MEMORY_GB:
-        return f"{memory:.1f} GiB of memory is available where a run of the whole set needs {MIN_FREE_MEMORY_GB:g}"
+        return f"{memory:.1f} GiB of memory is available where {work} needs {MIN_FREE_MEMORY_GB:g}"
     if disk < MIN_FREE_DISK_GB:
-        return f"{disk:.1f} GiB of disk is free where a run of the whole set needs {MIN_FREE_DISK_GB}"
+        return f"{disk:.1f} GiB of disk is free where {work} needs {MIN_FREE_DISK_GB}"
     return None
 
 
@@ -580,8 +691,9 @@ def _argv(options: list, timeout_s: int, files: list) -> list:
 def _start(argv: list, env: dict, log: Path, timeout_s: int, fds=()) -> "tuple[int | None, bool, float]":
     """(the exit of the command, whether this mode ended it, the seconds it took). The process group
     is ended whatever the outcome: on its own exit, by the limit of the supervisor, by the limit of
-    this mode or on an interruption. The log is created for the owner alone. The slot descriptors
-    are the command's while it lives, so the slot outlives this mode and not the run."""
+    this mode or on an interruption. The log is created for the owner alone. The descriptors of the
+    slot and of the heavy reservation are the command's while it lives, so both outlive this mode
+    and not the run."""
     started = time.monotonic()
     log_fd = os.open(log, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
     with _stopped_on_sigterm(), os.fdopen(log_fd, "wb") as stream:
@@ -598,22 +710,23 @@ def _start(argv: list, env: dict, log: Path, timeout_s: int, fds=()) -> "tuple[i
 
 
 def run_suite(files: list, report: Path, log: Path, *, deny_skip: bool, timeout_s: int = RUN_TIMEOUT_S,
-              slots: "test_slots.Holder | None" = None) -> dict:
+              admitted: "Admission | None" = None) -> dict:
     """One fresh serial run of pytest in the tree under test, with its report and log in a private
-    directory. The slot this mode took is the run's own while it lives."""
+    directory. The slot this mode took and its heavy reservation are the run's own while it lives."""
     options = [*PYTEST_ARGS, RUN_SLOW, *([NO_SKIP] if deny_skip else [])]
-    kept = () if slots is None else slots.fds
-    code, timed_out, seconds = _start(_argv(options, timeout_s, files), _env(report, slots), log, timeout_s, kept)
+    kept = () if admitted is None else admitted.fds
+    code, timed_out, seconds = _start(_argv(options, timeout_s, files), _env(report, admitted), log, timeout_s, kept)
     return {"exit": code, "timed_out": timed_out, "seconds": seconds,
             "options": options, "timeout_s": timeout_s}
 
 
-def collect_only(files: list, log: Path, timeout_s: int = COLLECT_TIMEOUT_S, slots: "test_slots.Holder | None" = None) -> dict:
+def collect_only(files: list, log: Path, timeout_s: int = COLLECT_TIMEOUT_S, admitted: "Admission | None" = None) -> dict:
     """What pytest itself lists when it collects the same files with no filter, in the environment
-    of the run: an account of the collection that does not pass through the writer of the report."""
+    of the run: an account of the collection that does not pass through the writer of the report.
+    The slot and the heavy reservation are the listing's own while it lives."""
     options = [*PYTEST_ARGS, RUN_SLOW, "--collect-only"]
-    kept = () if slots is None else slots.fds
-    code, timed_out, seconds = _start(_argv(options, timeout_s, files), _env(None, slots), log, timeout_s, kept)
+    kept = () if admitted is None else admitted.fds
+    code, timed_out, seconds = _start(_argv(options, timeout_s, files), _env(None, admitted), log, timeout_s, kept)
     try:
         text = log.read_text(encoding="utf-8", errors="replace")
     except OSError:
@@ -675,11 +788,17 @@ def _moved(before: dict, after: dict) -> "str | None":
     return None
 
 
-def _not_started(report: dict, why) -> "tuple[int, dict]":
-    """A run that was not started: no slot came free, or the machine lacks what the run needs.
-    The slot is given back by the mode before this returns."""
+def not_started(report: dict, why) -> "tuple[int, dict]":
+    """A heavy operation that was not started: no slot came free, another one is in course, the
+    machine lacks what it needs, or the directory of the shared test slots is not this user's own.
+    Whatever was taken is given back before this returns."""
     return MISSING, {**report, "ok": False, "not_started": str(why),
                       "diagnostic": f"the run was not started: {why}"}
+
+
+def slot_record(held: test_slots.Holder) -> dict:
+    """How the operation came to hold the test slot it holds."""
+    return {"source": held.source, "count": held.count, "wait_s": round(held.wait_s, 1)}
 
 
 def suite(args) -> "tuple[int, dict]":
@@ -713,26 +832,25 @@ def suite(args) -> "tuple[int, dict]":
         with tempfile.TemporaryDirectory(prefix="telemetry-acceptance-suite-") as private, acceptance.OfflineGuard():
             path = Path(private)
             try:
-                with _held_slots() as held:
+                with heavy_operation() as held:
                     busy = resources_busy(path)
                     if busy:
-                        return _not_started(report, busy)
-                    report = {**report, "slots": {"source": held.source, "count": held.count,
-                                                  "wait_s": round(held.wait_s, 1)}}
+                        return not_started(report, busy)
+                    report = {**report, "slots": slot_record(held)}
                     # The listing is read before the run: one that cannot be read is found without a wait.
-                    listing = collect_only(files, path / "collect", slots=held)
+                    listing = collect_only(files, path / "collect", admitted=held)
                     unreadable = listing_defects(listing)
                     if unreadable:
                         return MISSING, {**report, "ok": False, "diagnostic": unreadable[0]}
                     run = run_suite(files, path / "report.jsonl", path / "log", deny_skip=args.deny_skip,
-                                    timeout_s=RUN_TIMEOUT_S, slots=held)
+                                    timeout_s=RUN_TIMEOUT_S, admitted=held)
                     tail = _tail(path / "log")
                     try:
                         read = read_report(path / "report.jsonl")
                     except OSError as error:
                         read = ([], {}, [f"the report cannot be read: {error}"])
-            except test_slots.SlotWaitExpired as error:
-                return _not_started(report, error)
+            except UNAVAILABLE as error:
+                return not_started(report, error)
     except (acceptance.ContractError, OSError) as error:
         return MISSING, {**report, "ok": False, "diagnostic": str(error)}
     try:

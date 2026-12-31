@@ -27,8 +27,11 @@ from unittest import mock
 import pytest
 
 from test_telemetry_acceptance import _bytes, _parse, _profile, command  # noqa: E402
+from test_telemetry_acceptance_suite import _squatter  # noqa: E402
+from lib import test_slots  # noqa: E402
 from lib.telemetry import acceptance  # noqa: E402
 from lib.telemetry import acceptance_portability as mode  # noqa: E402
+from lib.telemetry import acceptance_suite as suite  # noqa: E402
 from lib.telemetry import store  # noqa: E402
 from lib.telemetry.acceptance_sources import Unreadable  # noqa: E402
 
@@ -39,10 +42,24 @@ LINE = ["--all-tables", "--private", "--repeat", "--require-fallback", "--verify
 MARKER, NOTE = mode.transfer.OMITTED_NOTE, mode.NOTE
 
 
+def _private_slots(tmp_path, monkeypatch) -> Path:
+    """The shared test slots of a directory of the test's own, with no slot of an ancestor read as
+    the run's, and the machine asked for no memory and no disk: a test stands for the readings and
+    not for what the machine has."""
+    slots = tmp_path / "slots"
+    monkeypatch.setenv(test_slots.DIR_ENV, str(slots))
+    monkeypatch.delenv(test_slots.HELD_ENV, raising=False)
+    for floor in ("MIN_FREE_MEMORY_GB", "MIN_FREE_DISK_GB"):
+        monkeypatch.setattr(suite, floor, 0)
+    return slots
+
+
 def _run(tmp_path, monkeypatch, argv) -> "tuple[int, dict, dict, dict]":
     """One run of the mode on a profile of the test's own whose telemetry directory stands for the
-    working one: the exit code, the report, and that directory's files before and after."""
+    working one: the exit code, the report, and that directory's files before and after. The test
+    slot and the heavy reservation the run takes are those of a directory of the test's own."""
     working = _profile(tmp_path, monkeypatch)
+    _private_slots(tmp_path, monkeypatch)
     before = _bytes(working)
     code, report = command.run(_parse(argv))
     return code, report, before, _bytes(working)
@@ -590,6 +607,149 @@ def test_portability_answers_what_a_contract_family_finds(tmp_path, monkeypatch,
     answered, report, before, after = _run(tmp_path, monkeypatch, ["portability", "--verify-projection"])
     assert answered == code and report["ok"] is False and after == before, report
     assert report[key] == [*found, *unreadable], report
+
+
+# --- the machine the readings are asked of ---------------------------------------------------
+
+NOT_STARTED = "the run was not started: "
+THE_LINE, ONE_FAMILY = ["portability", *LINE], ["portability", "--verify-projection"]
+
+
+def _readings_recorded(patched, taken: list) -> None:
+    """In place of every reading of the mode: the name of each that the mode calls goes to `taken`,
+    and nothing is read."""
+    for name, call in (("read_family", lambda *args: "family"), ("_Stand", lambda *args: "stand"),
+                       ("_prepare", lambda *args: "world")):
+        patched.setattr(mode, name, lambda *args, call=call: taken.append(call(*args)))
+
+
+def test_portability_takes_one_shared_slot_and_the_reservation_and_gives_them_back(tmp_path, monkeypatch):
+    """The order's whole line is one heavy operation of the machine, as the run of the whole test
+    set is: it comes back holding nothing of what it took."""
+    code, report, before, after = _run(tmp_path, monkeypatch, THE_LINE)
+    assert code == PROVED and report["ok"] is True and after == before, report
+    assert report["slots"] == {"source": test_slots.ACQUIRED, "count": 1, "wait_s": 0.0}
+    assert test_slots.held(tmp_path / "slots") == []
+
+
+@pytest.mark.parametrize("argv", [THE_LINE, ONE_FAMILY], ids=["the-line-of-the-order", "one-family-flag"])
+def test_portability_under_another_heavy_operation_takes_no_reading(tmp_path, monkeypatch, argv):
+    """Another heavy operation in course keeps the mode out before any reading, though a test slot
+    is free: no contract family, no export and no merge is made. The slot is given back at once,
+    each reading asked for is one no reading took, and the same line is read once the other
+    operation has ended."""
+    working = _profile(tmp_path, monkeypatch)
+    slots = _private_slots(tmp_path, monkeypatch)
+    monkeypatch.setattr(test_slots, "configured", lambda *_, **__: test_slots.Limits(2, 2, slots))
+    before = _bytes(working)
+    other = _squatter(slots, suite.HEAVY_LOCK)
+    try:
+        with monkeypatch.context() as patched:
+            taken = []
+            _readings_recorded(patched, taken)
+            code, report = command.run(_parse(argv))
+    finally:
+        other.kill()
+        other.wait(timeout=30)
+    assert (code, taken) == (MISSING, []), report
+    assert report["diagnostic"] == NOT_STARTED + f"another heavy operation is in course (held by pid {other.pid})"
+    assert _statuses(report) == {name: "not taken" if report["asked"][name] else "not asked" for name in mode.LINE}
+    assert test_slots.held(slots) == [] and _bytes(working) == before, report
+    _, report = command.run(_parse(argv))
+    assert report["readings"]["verify_projection"]["status"] == "proved", report
+    assert test_slots.held(slots) == []
+
+
+@pytest.mark.parametrize("inherited", [False, True], ids=["own-slot", "inherited-slot"])
+def test_portability_on_a_slot_directory_that_is_a_link_is_not_started_and_takes_no_reading(tmp_path, monkeypatch, inherited):
+    """The heavy reservation is not made in a directory of the shared test slots that is a link:
+    the mode is not started, names the directory and takes no reading, on slots of its own as on
+    slots it was started under. Nothing is made in the directory and the working profile is not
+    changed."""
+    working = _profile(tmp_path, monkeypatch)
+    real = tmp_path / "real"
+    real.mkdir(mode=0o700)
+    link = tmp_path / "link"
+    link.symlink_to(real)
+    _private_slots(tmp_path, monkeypatch)
+    monkeypatch.setenv(test_slots.DIR_ENV, str(link))
+    if inherited:
+        monkeypatch.setenv(test_slots.HELD_ENV, "3")
+    before = _bytes(working)
+    with monkeypatch.context() as patched:
+        taken = []
+        _readings_recorded(patched, taken)
+        code, report = command.run(_parse(THE_LINE))
+    assert (code, taken) == (MISSING, []), report
+    assert report["diagnostic"] == NOT_STARTED + f"slot directory {link} is not a directory owned by uid {os.getuid()}"
+    assert _statuses(report) == {name: "not taken" for name in mode.LINE}
+    assert test_slots.held(link) == [] and list(real.iterdir()) == [] and _bytes(working) == before, report
+
+
+def test_portability_with_no_test_slot_free_is_not_started_and_takes_no_reading(tmp_path, monkeypatch):
+    """With no shared test slot free within the wait the mode owns, the mode answers that in the
+    time given and reads nothing: it is a run that was not started, and not a verdict."""
+    _profile(tmp_path, monkeypatch)
+    slots = _private_slots(tmp_path, monkeypatch)
+    monkeypatch.setattr(test_slots, "configured", lambda *_, **__: test_slots.Limits(1, 1, slots))
+    monkeypatch.setattr(suite, "SLOT_WAIT_S", 1)
+    squatter = _squatter(slots)
+    try:
+        with monkeypatch.context() as patched:
+            taken = []
+            _readings_recorded(patched, taken)
+            code, report = command.run(_parse(THE_LINE))
+            kept = test_slots.held(slots)  # read while the first competitor still holds its own slot
+    finally:
+        squatter.kill()
+        squatter.wait(timeout=30)
+    assert (code, taken) == (MISSING, []), report
+    assert report["diagnostic"] == NOT_STARTED + f"no test slots came free within 1 s (held by pid {squatter.pid})"
+    assert kept == [("slot-0", squatter.pid)]
+
+
+@pytest.mark.parametrize("floor, lacked", [
+    pytest.param("MIN_FREE_MEMORY_GB", "GiB of memory is available where a reading of the portability stand needs",
+                 id="memory"),
+    pytest.param("MIN_FREE_DISK_GB", "GiB of disk is free where a reading of the portability stand needs",
+                 id="disk"),
+])
+def test_portability_on_a_machine_that_lacks_what_the_readings_need_is_not_started(tmp_path, monkeypatch,
+                                                                                 floor, lacked):
+    """The memory and the disk the readings need are asked of the machine once the mode holds the
+    slot and the reservation, and before any reading: where either lacks, the slot is given back
+    at once and nothing is read."""
+    _profile(tmp_path, monkeypatch)
+    slots = _private_slots(tmp_path, monkeypatch)
+    monkeypatch.setattr(suite, floor, 10 ** 9)
+    taken = []
+    _readings_recorded(monkeypatch, taken)
+    code, report = command.run(_parse(THE_LINE))
+    assert (code, taken) == (MISSING, []), report
+    assert report["diagnostic"].startswith(NOT_STARTED) and lacked in report["diagnostic"], report
+    assert test_slots.held(slots) == []
+
+
+def test_portability_while_its_readings_run_keeps_the_slot_and_the_reservation(tmp_path, monkeypatch):
+    """The reservation is held for as long as the readings of one run go: a second heavy operation
+    is refused while a contract family is read, though a second test slot is free for it."""
+    _profile(tmp_path, monkeypatch)
+    slots = _private_slots(tmp_path, monkeypatch)
+    monkeypatch.setattr(test_slots, "configured", lambda *_, **__: test_slots.Limits(2, 2, slots))
+    real, refused = mode.read_family, []
+
+    def family(entry, families, option):
+        with pytest.raises(suite.HeavyBusy) as second:
+            with suite.heavy_operation():
+                pass
+        refused.append((second.value.pid, [pid for _, pid in test_slots.held(slots)]))
+        return real(entry, families, option)
+
+    monkeypatch.setattr(mode, "read_family", family)
+    _, report = command.run(_parse(ONE_FAMILY))
+    assert refused == [(os.getpid(), [os.getpid()])], report
+    assert report["readings"]["verify_projection"]["status"] == "proved", report
+    assert test_slots.held(slots) == []
 
 
 # --- a time profile at fault ----------------------------------------------------------------

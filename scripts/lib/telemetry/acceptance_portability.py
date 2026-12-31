@@ -29,6 +29,12 @@ through the product's own export, merge, round-trip check and time profile:
 A reading that finds the product at fault is a rejection (1) naming it. A reading whose input
 the stand cannot give is missing evidence (2), as is a run that asks for less of the order's
 line than the line carries. The working profile is not read: the mode owes no live evidence.
+
+The readings are one heavy operation of the machine, taken by the same admission as the run of
+the whole test set: a shared test slot, then a reservation that one heavy operation holds at a
+time. A run that was not started for want of a slot, of that reservation or of the memory and
+the disk the machine has is missing evidence (2) naming what it lacked, and no verdict on the
+tree.
 """
 from __future__ import annotations
 
@@ -45,13 +51,14 @@ from types import SimpleNamespace
 from unittest import mock
 
 from lib import time_profile
-from lib.telemetry import acceptance, locks, store, tables
+from lib.telemetry import acceptance, acceptance_suite, locks, store, tables
 from lib.telemetry import portability as transfer
 from lib.telemetry.acceptance_safety import FAMILIES as SAFETY_FAMILIES
 from lib.telemetry.acceptance_sources import Unreadable, World, read_family, read_one
 
 PROVED, REJECTED, MISSING = acceptance.PROVED, acceptance.REJECTED, acceptance.MISSING_EVIDENCE
 COMMAND = "portability"
+WORK = "a reading of the portability stand"  # the work the machine is asked to have the room for
 # Each family flag runs its contract family, as `contracts` runs it.
 FAMILY_FLAGS = {"verify_projection": "projection", "verify_note_binding": "note-binding",
                  "verify_source_merge": "source-merge"}
@@ -745,30 +752,50 @@ def _asked(asked: dict) -> dict:
     return {name: {"asked": bool(asked[name]), "status": "not asked", "found": []} for name in LINE}
 
 
+def _untaken(report: dict) -> dict:
+    """The report of a run that was not started: each reading its line asked for is one no reading
+    took, and not one that was not asked."""
+    readings = {name: {**entry, "status": "not taken"} if entry["asked"] else entry
+                for name, entry in report["readings"].items()}
+    return {**report, "readings": readings}
+
+
 def portability(args) -> "tuple[int, dict]":
     """The mode's exit code and report. Every asked reading runs through the product's own path on
     the private world: one that finds the product at fault exits 1 naming it, and one the stand
     cannot give exits 2. A run that asks for less than the order's line exits 2 naming the
     options it lacks, whatever its readings proved. The working profile is not read: the mode
-    owes no live evidence."""
+    owes no live evidence. A run that was not admitted to the machine exits 2 naming what it
+    lacked, and none of its readings is taken."""
     asked = {name: bool(getattr(args, name, False)) for name in OPTIONS}
     report = {"command": COMMAND, "acceptance": acceptance.ACCEPTANCE_VERSION, "asked": asked,
               "live_evidence": [], "readings": _asked(asked)}
     found, unreadable = [], []
-    for option, family in FAMILY_FLAGS.items():
-        if asked[option]:
-            found_one, unreadable_one = read_family(report["readings"][option], FAMILIES[family], option)
-            found += found_one
-            unreadable += unreadable_one
-    if any(asked[name] for name in READINGS):
-        with acceptance.OfflineGuard(), tempfile.TemporaryDirectory(prefix="telemetry-portability-") as base:
-            world = World(Path(base))
-            if asked["require_fallback"]:
-                _prepare(world)
-            stand = _Stand(world, report["readings"])
-            stand.read()
-            found += stand.found
-            unreadable += stand.unreadable
+    if any(asked.values()):
+        try:
+            # One entry for every reading, the contract families with the readings of the stand:
+            # no export and no merge is made where the machine could not take the operation.
+            with acceptance_suite.heavy_operation() as admitted:
+                busy = acceptance_suite.resources_busy(Path(tempfile.gettempdir()), WORK)
+                if busy:
+                    return acceptance_suite.not_started(_untaken(report), busy)
+                report = {**report, "slots": acceptance_suite.slot_record(admitted)}
+                for option, family in FAMILY_FLAGS.items():
+                    if asked[option]:
+                        found_one, unreadable_one = read_family(report["readings"][option], FAMILIES[family], option)
+                        found += found_one
+                        unreadable += unreadable_one
+                if any(asked[name] for name in READINGS):
+                    with acceptance.OfflineGuard(), tempfile.TemporaryDirectory(prefix="telemetry-portability-") as base:
+                        world = World(Path(base))
+                        if asked["require_fallback"]:
+                            _prepare(world)
+                        stand = _Stand(world, report["readings"])
+                        stand.read()
+                        found += stand.found
+                        unreadable += stand.unreadable
+        except acceptance_suite.UNAVAILABLE as error:
+            return acceptance_suite.not_started(_untaken(report), error)
     if found:
         return REJECTED, {**report, "ok": False, "refused": found, "unreadable": unreadable,
                           "diagnostic": found[0]}

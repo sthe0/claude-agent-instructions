@@ -154,16 +154,19 @@ def _tree(tmp_path: Path, monkeypatch, sample: str = SAMPLE) -> Path:
     monkeypatch.setenv(test_slots.DIR_ENV, str(tmp_path / "slots"))
     monkeypatch.delenv(test_slots.HELD_ENV, raising=False)
     monkeypatch.setenv("PYTHONPATH", str(TESTS))
+    for floor in ("MIN_FREE_MEMORY_GB", "MIN_FREE_DISK_GB"):
+        monkeypatch.setattr(suite, floor, 0)  # what the machine has is not what a test stands for
     monkeypatch.setattr(suite, "SCRIPTS", root / "scripts")
     monkeypatch.setattr(suite, "CONTROLS", PRIVATE)
     monkeypatch.setattr(suite, "PYTEST_ARGS", (*suite.PYTEST_ARGS, "--noconftest", "-p", "conftest"))
     return root
 
 
-def _standing(monkeypatch, report: str, listed: "list | None" = None, **run) -> list:
+def _standing(monkeypatch, report: str, listed: "list | None" = None, inside=None, **run) -> list:
     """In place of the two commands the mode starts: the report is the one given and the listing
     names every node of the report unless others are given. What `run` holds is given to the run
-    alone. Returns what the mode gave them."""
+    alone, and `inside` is called while the run's report is written. Returns what the mode gave
+    them."""
     given = []
 
     def stand(files, path, *_, **__):
@@ -171,6 +174,8 @@ def _standing(monkeypatch, report: str, listed: "list | None" = None, **run) -> 
         run_only = run if Path(path).name == "report.jsonl" else {}
         if Path(path).name == "report.jsonl":
             Path(path).write_text(report, encoding="utf-8")
+            if inside is not None:
+                inside()
         names = sorted({line["nodeid"] for line in map(json.loads, report.splitlines())} if listed is None
                        else listed)
         return {"exit": 0, "timed_out": False, "seconds": 0.1, "options": [], "timeout_s": 60,
@@ -181,14 +186,25 @@ def _standing(monkeypatch, report: str, listed: "list | None" = None, **run) -> 
     return given
 
 
-def _squatter(directory: Path) -> subprocess.Popen:
-    """A process of the test that holds the one slot of a private slot directory and nothing else."""
+def _squatter(directory: Path, name: str = "slot-0") -> subprocess.Popen:
+    """A process of the test that holds the one file `name` of a private slot directory and nothing
+    else. A slot it holds as the slots module holds one, by a lock of its own on the file; the heavy
+    reservation it holds in the product's own way, by the product's own."""
     directory.mkdir(mode=0o700)
-    holder = subprocess.Popen(
-        [sys.executable, "-c", "import fcntl, time\n"
-         f"fd = open({str(directory / 'slot-0')!r}, 'w')\n"
-         "fcntl.flock(fd, fcntl.LOCK_EX)\nprint('held', flush=True)\ntime.sleep(60)\n"],
-        stdout=subprocess.PIPE, text=True)
+    if name == suite.HEAVY_LOCK:
+        program = ("import time\n"
+                  "from lib.telemetry import acceptance_suite as suite\n"
+                  "with suite._alone():\n"
+                  "    print('held', flush=True)\n"
+                  "    time.sleep(60)\n")
+        where = {"cwd": str(TESTS.parent)}
+    else:
+        program = (f"import fcntl, time\n"
+                  f"fd = open({str(directory / name)!r}, 'w')\n"
+                  "fcntl.flock(fd, fcntl.LOCK_EX)\nprint('held', flush=True)\ntime.sleep(60)\n")
+        where = {}
+    holder = subprocess.Popen([sys.executable, "-c", program], stdout=subprocess.PIPE, text=True,
+                              env={**os.environ, "PYTHONDONTWRITEBYTECODE": "1"}, **where)
     assert holder.stdout.readline().strip() == "held"
     holder.stdout.close()  # nothing of the test stays open to be closed by a later test's garbage collector
     return holder
@@ -404,6 +420,35 @@ def test_no_command_of_the_mode_is_given_addopts_a_session_or_the_report_of_anot
     assert suite._env(None, taken)[test_slots.HELD_ENV] == "2"  # a pytest a test starts inherits the slot
 
 
+@pytest.mark.parametrize("started_under", [None, "3"], ids=["own-slot", "started-under-slots"])
+def test_each_command_of_the_mode_is_given_the_slot_and_the_reservation(tmp_path, monkeypatch, started_under):
+    """Both descriptors reach both commands of the mode, by what they are open on: with a slot the
+    mode took itself and with three it was started under, where it takes none and the reservation
+    alone is its own."""
+    slots = tmp_path / "slots"
+    monkeypatch.setenv(test_slots.DIR_ENV, str(slots))
+    monkeypatch.delenv(test_slots.HELD_ENV, raising=False)
+    if started_under:
+        monkeypatch.setenv(test_slots.HELD_ENV, started_under)
+    seen = []
+
+    def popen(argv, **kwargs):
+        held = kwargs["env"].get(test_slots.HELD_ENV)
+        opened = sorted(Path(os.readlink(f"/proc/self/fd/{fd}")).name for fd in kwargs["pass_fds"])
+        seen.append((held, opened))
+        raise OSError("no process is started by this test")
+
+    monkeypatch.setattr(suite.subprocess, "Popen", popen)
+    with pytest.raises(OSError), suite.heavy_operation() as admitted:
+        suite.run_suite([FILE], tmp_path / "report.jsonl", tmp_path / "log", deny_skip=True, timeout_s=5,
+                        admitted=admitted)
+    with pytest.raises(OSError), suite.heavy_operation() as admitted:
+        suite.collect_only([FILE], tmp_path / "collect", timeout_s=5, admitted=admitted)
+    opened = sorted([suite.HEAVY_LOCK] if started_under else ["slot-0", suite.HEAVY_LOCK])
+    assert seen == [("3" if started_under else "1", opened)] * 2
+    assert test_slots.held(slots) == []
+
+
 def test_the_report_of_another_run_reaches_no_command_of_the_mode(tmp_path, monkeypatch):
     _profile(tmp_path, monkeypatch)
     _tree(tmp_path, monkeypatch)
@@ -439,10 +484,11 @@ def test_a_mode_started_under_slots_holds_them_and_takes_no_second_one(tmp_path,
     code, report = command.run(_parse(EVERY))
     assert (code, len(given)) == (PROVED, 2), report
     assert report["slots"] == {"source": test_slots.INHERITED, "count": 3, "wait_s": 0.0}
-    assert not (tmp_path / "slots").exists()
+    assert test_slots.held(tmp_path / "slots") == []  # the three it was started under are its ancestor's
+    assert [path.name for path in (tmp_path / "slots").iterdir()] == [suite.HEAVY_LOCK]  # and no slot is its own
 
 
-def test_a_second_competitor_whose_slot_is_taken_is_not_started_and_takes_nothing(tmp_path, monkeypatch):
+def test_a_second_competitor_whose_slot_is_taken_is_not_started_and_takes_nothing(tmp_path, monkeypatch, capsys):
     _profile(tmp_path, monkeypatch)
     _tree(tmp_path, monkeypatch)
     slots = tmp_path / "slots"
@@ -455,6 +501,8 @@ def test_a_second_competitor_whose_slot_is_taken_is_not_started_and_takes_nothin
         assert (code, given) == (MISSING, []), report
         assert report["diagnostic"] == NOT_STARTED + f"no test slots came free within 1 s (held by pid {squatter.pid})"
         assert len(test_slots.held(slots)) == 1  # the first competitor keeps its own slot
+        assert capsys.readouterr().err.splitlines() == [
+            f"test slots: waiting for 1 of 1 in {slots} (1 held by pid {squatter.pid})"]  # said as the wait began
     finally:
         squatter.kill()
         squatter.wait(timeout=30)
@@ -463,6 +511,158 @@ def test_a_second_competitor_whose_slot_is_taken_is_not_started_and_takes_nothin
     assert (code, len(given)) == (PROVED, 2), report  # the slot came free and was taken, then given back
     assert report["slots"] == {"source": test_slots.ACQUIRED, "count": 1, "wait_s": 0.0}
     assert test_slots.held(slots) == []
+
+
+@pytest.mark.parametrize("inherited", [False, True], ids=["own-slot", "inherited-slot"])
+@pytest.mark.parametrize("refusal", ["a-link", "another-user"])
+def test_a_slot_directory_that_is_not_this_users_own_refuses_the_mode_before_anything_is_taken(
+        tmp_path, monkeypatch, refusal, inherited):
+    """The heavy reservation is made in the directory of the shared test slots only where the slot
+    library would take a slot in it: a directory that is a link, or another user's, is refused as
+    the library refuses it. A run started under slots it inherited comes to the same refusal, though
+    its acquisition takes none and so checks nothing. Nothing is made in the directory, no command
+    is started and no slot is held."""
+    _profile(tmp_path, monkeypatch)
+    _tree(tmp_path, monkeypatch)
+    where, owner = tmp_path / "slots", os.getuid()
+    if refusal == "a-link":
+        real = tmp_path / "real"
+        real.mkdir(mode=0o700)
+        where.symlink_to(real)
+    else:
+        where.mkdir(mode=0o700)
+        owner += 1
+    monkeypatch.setenv(test_slots.DIR_ENV, str(where))
+    if inherited:
+        monkeypatch.setenv(test_slots.HELD_ENV, "3")
+    given = _standing(monkeypatch, _lines(*_passed(*_nodes())))
+    with monkeypatch.context() as patched:
+        if refusal == "another-user":
+            patched.setattr(test_slots.os, "getuid", lambda: owner)  # the directory is another user's
+        code, report = command.run(_parse(EVERY))
+    assert (code, given) == (MISSING, []), report
+    assert report["diagnostic"] == NOT_STARTED + f"slot directory {where} is not a directory owned by uid {owner}"
+    assert test_slots.held(where) == []
+    assert [path.name for path in where.iterdir()] == []  # nothing was made in the directory the mode refused
+
+
+def test_the_reservation_alone_is_not_made_in_a_slot_directory_that_is_a_link(tmp_path, monkeypatch):
+    real = tmp_path / "real"
+    real.mkdir(mode=0o700)
+    monkeypatch.setenv(test_slots.DIR_ENV, str(tmp_path / "link"))
+    (tmp_path / "link").symlink_to(real)
+    with pytest.raises(suite.SlotDirectoryRefused, match="is not a directory owned by uid"):
+        with suite._alone():
+            pass
+    assert list(real.iterdir()) == []
+
+
+def _two_free_slots(monkeypatch, slots: Path) -> None:
+    """A private slot directory with two slots and no holder: a slot is free for a second heavy
+    operation, so it is the reservation alone that keeps it out."""
+    monkeypatch.setattr(test_slots, "configured", lambda *_, **__: test_slots.Limits(2, 2, slots))
+
+
+def test_another_heavy_operation_keeps_the_mode_out_though_a_slot_is_free(tmp_path, monkeypatch):
+    _profile(tmp_path, monkeypatch)
+    _tree(tmp_path, monkeypatch)
+    slots = tmp_path / "slots"
+    _two_free_slots(monkeypatch, slots)
+    given = _standing(monkeypatch, _lines(*_passed(*_nodes())))
+    other = _squatter(slots, suite.HEAVY_LOCK)
+    try:
+        code, report = command.run(_parse(EVERY))
+        assert (code, given) == (MISSING, []), report  # the mode waits for no reservation
+        assert report["diagnostic"] == NOT_STARTED + f"another heavy operation is in course (held by pid {other.pid})"
+        assert test_slots.held(slots) == []  # and holds no slot once it has answered
+    finally:
+        other.kill()
+        other.wait(timeout=30)
+    code, report = command.run(_parse(EVERY))
+    assert (code, len(given)) == (PROVED, 2), report  # the reservation came free and was taken, then given back
+    assert report["slots"] == {"source": test_slots.ACQUIRED, "count": 1, "wait_s": 0.0}
+    assert test_slots.held(slots) == []
+
+
+def test_while_its_commands_run_the_mode_keeps_the_slot_and_the_reservation(tmp_path, monkeypatch):
+    _profile(tmp_path, monkeypatch)
+    _tree(tmp_path, monkeypatch)
+    slots = tmp_path / "slots"
+    _two_free_slots(monkeypatch, slots)
+    refused = []
+
+    def second_operation():
+        with pytest.raises(suite.HeavyBusy) as second:
+            with suite.heavy_operation():  # another heavy operation: the second slot is free for it
+                pass
+        refused.append((second.value.pid, [pid for _, pid in test_slots.held(slots)]))
+
+    _standing(monkeypatch, _lines(*_passed(*_nodes())), inside=second_operation)
+    code, report = command.run(_parse(EVERY))
+    assert code == PROVED, report
+    assert refused == [(os.getpid(), [os.getpid()])]  # refused while the mode's own slot is kept, the other's given back
+    assert test_slots.held(slots) == []
+
+
+# What a command of the mode is: it prints that it runs, then waits for the file it is given to
+# appear, and ends by itself after a minute where nothing appears.
+WAITING = ("import os, sys, time\n"
+           "print('running', flush=True)\n"
+           "deadline = time.time() + 60\n"
+           "while not os.path.exists(sys.argv[1]) and time.time() < deadline:\n"
+           "    time.sleep(0.02)\n")
+# A process in the place of the mode: admitted to the machine, then it starts one command.
+ROLE = ("import sys\n"
+        "from lib.telemetry import acceptance_suite as suite\n"
+        "with suite.heavy_operation() as admitted:\n"
+        "    print('admitted', flush=True)\n"
+        "    suite._start([sys.executable, '-c', sys.argv[2], sys.argv[3]], suite._env(None, admitted),\n"
+        "                 sys.argv[1], 60, admitted.fds)\n")
+
+
+def _until(what, seconds: float = 30) -> None:
+    """Waits for the state `what` tells of; the test fails where a process of it never reaches it."""
+    deadline = time.monotonic() + seconds
+    while not what():
+        assert time.monotonic() < deadline, "a process of the test did not reach the state awaited"
+        time.sleep(0.02)
+
+
+def test_a_command_keeps_the_slot_and_the_reservation_where_the_mode_ends_before_it_does(tmp_path, monkeypatch):
+    """The descriptors are the command's while it lives. A mode ended by force while its command
+    still runs leaves both to it: a second operation is refused and names that command, and the
+    slot and the reservation are had again when the last copy of them is closed."""
+    slots = tmp_path / "slots"
+    slots.mkdir(mode=0o700)
+    log, release = tmp_path / "log", tmp_path / "release"
+    monkeypatch.setenv(test_slots.DIR_ENV, str(slots))
+    monkeypatch.delenv(test_slots.HELD_ENV, raising=False)
+    mode = subprocess.Popen([sys.executable, "-c", ROLE, str(log), WAITING, str(release)],
+                            cwd=str(TESTS.parent), env={**os.environ, "PYTHONDONTWRITEBYTECODE": "1"},
+                            stdout=subprocess.PIPE, text=True)
+    try:
+        assert mode.stdout.readline().strip() == "admitted"
+        mode.stdout.close()
+        _until(lambda: log.exists() and "running" in log.read_text(encoding="utf-8", errors="replace"))
+        mode.kill()  # the command, still running, is left to hold both
+        mode.wait(timeout=30)
+        [(slot, running)] = test_slots.held(slots)
+        assert running != mode.pid  # the slot is the command's now, and not the ended mode's
+        with pytest.raises(suite.HeavyBusy) as second:
+            with suite.heavy_operation():  # another heavy operation, with a slot free for it
+                pass
+        assert second.value.pid == running  # refused by the command that keeps the reservation
+        assert test_slots.held(slots) == [(slot, running)]  # and the second gave its own slot back
+        release.touch()  # the command comes to its end, where the last copy of both is closed
+        _until(lambda: test_slots.held(slots) == [])
+        with suite.heavy_operation():
+            pass
+    finally:
+        release.touch()  # the command ends, whatever came of the test
+        if mode.poll() is None:
+            mode.kill()
+        mode.wait(timeout=30)
+        mode.stdout.close()
 
 
 @pytest.mark.parametrize("floor, lacked", [

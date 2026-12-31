@@ -25,6 +25,9 @@ _INPUT = _T + "test_portability_asks_for_evidence_where_the_product_refused_an_i
 _NO_NEED = _T + "test_portability_asks_for_evidence_where_the_round_trip_names_no_need"
 _FAMILY = _T + "test_portability_answers_what_a_contract_family_finds["
 _OWN_RECORD = _T + "test_portability_asks_for_evidence_where_the_stand_s_record_is_not_what_it_wrote["
+_REFUSED = _T + "test_portability_under_another_heavy_operation_takes_no_reading["
+_NO_SLOT = _T + "test_portability_with_no_test_slot_free_is_not_started_and_takes_no_reading"
+_LACKS = _T + "test_portability_on_a_machine_that_lacks_what_the_readings_need_is_not_started["
 
 MUTANTS = [
     # --- an export read against the record's own table ------------------------------------
@@ -323,4 +326,25 @@ MUTANTS = [
      "anchor": "    if found:\n        return REJECTED,",
      "replacement": "    if False:\n        return REJECTED,",
      "tests": [_EXPORTED + "loses-a-row]"]},
+    # --- the machine the readings are asked of ----------------------------------------------
+    {"name": "portability_contract_families_read_before_the_machine_admits_the_run", "file": _PATH,
+     "anchor": "            with acceptance_suite.heavy_operation() as admitted:\n",
+     "replacement": "            for option, family in FAMILY_FLAGS.items():\n"
+                    "                if asked[option]:\n"
+                    "                    read_family(report[\"readings\"][option], FAMILIES[family], option)\n"
+                    "            with acceptance_suite.heavy_operation() as admitted:\n",
+     "tests": [_REFUSED + "the-line-of-the-order]", _REFUSED + "one-family-flag]"]},
+    {"name": "portability_started_on_a_machine_that_lacks_what_the_readings_need", "file": _PATH,
+     "anchor": "                if busy:\n", "replacement": "                if False:\n",
+     "tests": [_LACKS + "memory]", _LACKS + "disk]"]},
+    {"name": "portability_run_the_machine_refused_read_as_ended_by_an_error", "file": _PATH,
+     "anchor": "        except acceptance_suite.UNAVAILABLE as error:\n"
+               "            return acceptance_suite.not_started(_untaken(report), error)",
+     "replacement": "        except acceptance_suite.UNAVAILABLE as error:\n            raise",
+     "tests": [_REFUSED + "the-line-of-the-order]", _NO_SLOT]},
+    {"name": "portability_readings_of_a_run_not_started_read_as_untouched", "file": _PATH,
+     "anchor": "    readings = {name: {**entry, \"status\": \"not taken\"} if entry[\"asked\"] else entry\n"
+               "                for name, entry in report[\"readings\"].items()}",
+     "replacement": "    readings = report[\"readings\"]",
+     "tests": [_REFUSED + "the-line-of-the-order]", _REFUSED + "one-family-flag]"]},
 ]

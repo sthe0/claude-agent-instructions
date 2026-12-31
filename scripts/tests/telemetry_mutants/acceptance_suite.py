@@ -22,6 +22,11 @@ _NO_RUN = _T + "test_a_second_competitor_whose_slot_is_taken_is_not_started_and_
 _ARGV = _T + "test_no_command_of_the_mode_is_given_addopts_a_session_or_the_report_of_another_run"
 _OPTIONS = _T + "test_the_options_that_make_the_check_are_required_and_no_run_starts_without_them"
 _END = _T + "test_what_a_run_leaves_behind_it_is_ended_with_it"
+_KEPT = _T + "test_a_command_keeps_the_slot_and_the_reservation_where_the_mode_ends_before_it_does"
+_GIVEN = _T + "test_each_command_of_the_mode_is_given_the_slot_and_the_reservation["
+_ANOTHER = _T + "test_another_heavy_operation_keeps_the_mode_out_though_a_slot_is_free"
+_REFUSED_DIR = _T + "test_a_slot_directory_that_is_not_this_users_own_refuses_the_mode_before_anything_is_taken["
+_ALONE = _T + "test_the_reservation_alone_is_not_made_in_a_slot_directory_that_is_a_link"
 
 MUTANTS = [
     # A node is executed only by one passed report of each of the three phases, after its collection.
@@ -141,7 +146,7 @@ MUTANTS = [
      "tests": [_OPTIONS]},
     # When a run is not started, and what it is given from outside.
     {"name": "suite_slot_taken_and_never_given_back",
-     "file": _SUITE, "anchor": "    finally:\n        holder.release()", "replacement": "    finally:\n        pass",
+     "file": _SUITE, "anchor": "    finally:\n        held.release()", "replacement": "    finally:\n        pass",
      "tests": [_T + "test_the_mode_takes_one_shared_slot_and_gives_it_back"]},
     {"name": "suite_run_not_started_for_want_of_a_slot_read_as_a_rejection_of_the_tree",
      "file": _SUITE, "anchor": '    return MISSING, {**report, "ok": False, "not_started": str(why),',
@@ -154,8 +159,8 @@ MUTANTS = [
      "file": _SUITE, "anchor": "    if disk < MIN_FREE_DISK_GB:", "replacement": "    if False:",
      "tests": [_T + "test_when_the_machine_lacks_what_the_run_needs_the_slot_is_given_back_at_once[disk]"]},
     {"name": "suite_run_started_on_a_machine_that_lacks_what_it_needs",
-     "file": _SUITE, "anchor": "                    if busy:\n                        return _not_started(report, busy)",
-     "replacement": "                    if False:\n                        return _not_started(report, busy)",
+     "file": _SUITE, "anchor": "                    if busy:\n                        return not_started(report, busy)",
+     "replacement": "                    if False:\n                        return not_started(report, busy)",
      "tests": [_T + "test_when_the_machine_lacks_what_the_run_needs_the_slot_is_given_back_at_once[memory]"]},
     {"name": "suite_slot_this_mode_took_not_given_to_the_run",
      "file": _SUITE, "anchor": "    if held is not None and held.source == test_slots.ACQUIRED:",
@@ -173,4 +178,26 @@ MUTANTS = [
      "file": _SUITE, "anchor": "    try:\n        os.killpg(child.pid, signal.SIGKILL)",
      "replacement": "    try:\n        child.send_signal(signal.SIGKILL)",
      "tests": [_END + "[ignores-the-request]"]},
+    # What keeps one heavy operation at a time.
+    {"name": "suite_reservation_read_as_held_by_the_one_that_was_refused",
+     "file": _SUITE, "anchor": "            kept.close()\n            raise HeavyBusy",
+     "replacement": "            pass\n            raise HeavyBusy", "tests": [_KEPT]},
+    {"name": "suite_reservation_of_the_heavy_operation_never_taken",
+     "file": _SUITE, "anchor": "            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)",
+     "replacement": "            pass", "tests": [_ANOTHER]},
+    {"name": "suite_reservation_not_given_to_the_commands_of_the_mode",
+     "file": _SUITE, "anchor": "        return (*self.held.fds, self.lock)", "replacement": "        return (*self.held.fds,)",
+     "tests": [_GIVEN + "own-slot]", _GIVEN + "started-under-slots]", _KEPT]},
+    {"name": "suite_slot_not_given_to_the_commands_of_the_mode",
+     "file": _SUITE, "anchor": "        return (*self.held.fds, self.lock)", "replacement": "        return (self.lock,)",
+     "tests": [_GIVEN + "own-slot]", _KEPT]},
+    # Where the heavy reservation is made: in a directory of the shared test slots the slot library
+    # admits, as well on slots a run inherited as on its own.
+    {"name": "suite_reservation_made_in_a_slot_directory_the_slot_library_refuses",
+     "file": _SUITE, "anchor": "        return test_slots._private_dir(test_slots.configured().directory)",
+     "replacement": "        return test_slots.configured().directory", "tests": [_ALONE]},
+    {"name": "suite_slot_directory_of_the_inherited_slots_read_as_checked_by_the_acquisition",
+     "file": _SUITE, "anchor": "    _slot_directory()\n    held = test_slots.acquire(1, limits=limits, on_wait=_waiting)",
+     "replacement": "    held = test_slots.acquire(1, limits=limits, on_wait=_waiting)",
+     "tests": [_REFUSED_DIR + "a-link-own-slot]", _REFUSED_DIR + "another-user-own-slot]"]},
 ]
