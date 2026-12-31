@@ -12,7 +12,8 @@ import dataclasses
 
 import pytest
 
-from test_telemetry_acceptance import INVOCATIONS, _parse, command
+from test_telemetry_acceptance import INVOCATIONS, _holder, _parse, _work_of_the_mode, command
+from lib import test_slots  # noqa: E402
 from lib.telemetry import acceptance  # noqa: E402
 from lib.telemetry import acceptance_history as history  # noqa: E402
 from lib.telemetry import acceptance_substrate as mode  # noqa: E402
@@ -124,10 +125,46 @@ def _task_added(causes: dict, tasks: list, faulted: list, outside: list) -> tupl
     return causes, [*tasks, ("live", "one-more", 0, "resolved", "medium", 0)]
 
 
+def _apart(tmp_path_factory, *words: str) -> "tuple[int, dict]":
+    """One command line of the mode run apart from the machine's shared test slots and heavy
+    reservation: the line takes both from a directory of its own. A run at the scope of a module
+    comes before the slots a test's fixture hands it, so a line every test of the module reads is
+    run this way."""
+    with pytest.MonkeyPatch.context() as patch:
+        slots = tmp_path_factory.mktemp("substrate-slots")
+        patch.setenv(test_slots.DIR_ENV, str(slots))
+        patch.delenv(test_slots.HELD_ENV, raising=False)
+        return _run(*words)
+
+
 @pytest.fixture(scope="module")
-def plan_line() -> "tuple[int, dict]":
+def plan_line(tmp_path_factory) -> "tuple[int, dict]":
     """The order's line run once on private records: every reading of it shares the one run."""
-    return _run(*PLAN)
+    return _apart(tmp_path_factory, *PLAN)
+
+
+def test_substrate_line_shared_by_the_module_takes_slots_and_reservation_apart_from_the_machine(
+        tmp_path, monkeypatch, tmp_path_factory):
+    """A line every test of the module reads is taken while another operation keeps the heavy
+    reservation of the machine's directory of slots, as it is kept while the whole test set runs
+    with this module inside it. Run apart, the line takes a slot and the reservation of a
+    directory of its own and ends as its work ends. Run on the machine's directory, it is not
+    started, and its report has neither the families nor the missing inputs that the readings of
+    the module need."""
+    machine = tmp_path / "machine"
+    monkeypatch.setenv(test_slots.DIR_ENV, str(machine))
+    answered = (0, {"families": [], "missing_inputs": []})
+    _work_of_the_mode(monkeypatch, "substrate", lambda arguments: answered)
+    other = _holder(machine, command.acceptance_suite.HEAVY_LOCK)
+    try:
+        assert _apart(tmp_path_factory, *PLAN) == answered
+        code, report = _run(*PLAN)
+    finally:
+        other.kill()
+        other.wait(timeout=30)
+    assert code == MISSING
+    assert report["not_started"] == f"another heavy operation is in course (held by pid {other.pid})"
+    assert not {"families", "missing_inputs"} & set(report)
 
 
 def test_substrate_answers_2_naming_the_live_evidence_the_plan_s_line_owes(plan_line):

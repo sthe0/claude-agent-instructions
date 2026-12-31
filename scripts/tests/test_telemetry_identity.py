@@ -334,9 +334,19 @@ class _FakeProc:
         return json.dumps({"result": "COMPLETED: done", "cost_usd": 0.5}), ""
 
 
-def _run_spawn(monkeypatch, tmp_path, session: str, child: str, cost_log: "Path | None" = None) -> None:
+def _run_spawn(monkeypatch, tmp_path, session: str, child: str, cost_log: "Path | None" = None,
+               with_skill: bool = True) -> "tuple[int, int]":
+    """One fake launch by the spawner and what it came to: the spawner's exit code and how many
+    commands it launched. The launch runs in a home of the test's own, from a directory of the
+    test's own and with a skill file of its own. The spawner reads where the system's skills live
+    once, when it is loaded, from the configuration root of the environment it is loaded in; a
+    whole test set is run with a temporary profile for that root, which has no skill, and the
+    spawner then ends with exit 2 before it launches anything. `with_skill=False` gives the test's
+    home no skill file; the spawner would then take one from the directory it is started in,
+    which is why that directory is the test's own too."""
     mod = _load_spawner()
-    monkeypatch.setattr(mod.proc_tree, "launch_supervised", lambda cmd, **kw: _FakeProc())
+    launched = []
+    monkeypatch.setattr(mod.proc_tree, "launch_supervised", lambda cmd, **kw: launched.append(cmd) or _FakeProc())
     monkeypatch.setattr(mod.proc_tree, "install_teardown", lambda p: None)
     monkeypatch.setattr(mod.proc_tree, "kill_tree", lambda p: None)
     monkeypatch.setattr(mod, "_snapshot_transcripts", lambda *a, **k: set())
@@ -349,6 +359,16 @@ def _run_spawn(monkeypatch, tmp_path, session: str, child: str, cost_log: "Path 
     monkeypatch.setattr(mod, "deregister_child_scope", lambda *a, **k: None)
     monkeypatch.setattr(mod, "resolve_child_session_id", lambda *a, **k: child)
     monkeypatch.setattr(mod.shutil, "which", lambda name: "/usr/bin/claude")
+    home = tmp_path / "home"
+    skills = home / ".claude" / "skills"
+    skill = skills / "developer" / "SKILL.md"
+    if with_skill:
+        skill.parent.mkdir(parents=True)
+        skill.write_text("# developer\n", encoding="utf-8")
+    monkeypatch.setattr(mod, "SKILLS_DIR", skills)
+    monkeypatch.setenv("HOME", str(home))
+    monkeypatch.setenv("CLAUDE_CONFIG_DIR", str(home / ".claude"))
+    monkeypatch.delenv("CLAUDE_AGENT_HOME", raising=False)
     sysprompt = tmp_path / "sysprompt.md"
     sysprompt.write_text("system prompt", encoding="utf-8")
     monkeypatch.setattr(mod, "composed_system_prompt_file", lambda skill: sysprompt)
@@ -359,12 +379,13 @@ def _run_spawn(monkeypatch, tmp_path, session: str, child: str, cost_log: "Path 
         "spawn-specialist.py", "--kind", "developer", "--plan", str(plan), "--session", session,
         "--done-criterion", "done", "--criterion-type", "measurable", "--model", "haiku",
         "--effort", "medium"])
-    mod.main()
+    monkeypatch.chdir(tmp_path)
+    return mod.main(), len(launched)
 
 
 def test_spawn_event_carries_child_session_id(root, tmp_path, monkeypatch, capsys):
     start(root, "parent-1", "task-a")
-    _run_spawn(monkeypatch, tmp_path, "parent-1", "child-session-77")
+    assert _run_spawn(monkeypatch, tmp_path, "parent-1", "child-session-77") == (0, 1)
     capsys.readouterr()
     assert store.insert_rows("events", [{
         "event_id": store.imported_row_id("/ledger/spawn-costs.jsonl", 10, "aa" * 32, origin=store.origin_id()),
@@ -383,6 +404,20 @@ def test_spawn_event_carries_child_session_id(root, tmp_path, monkeypatch, capsy
     assert [r["kind"] for r in query("SELECT kind FROM events WHERE child_session_id = 'child-session-77'")] == ["spawn"]
     contour = query("SELECT parent_session, role FROM contours WHERE contour_id = ?", spawns[0]["event_id"])[0]
     assert tuple(contour) == ("parent-1", "spawned-child")
+
+
+def test_a_launch_the_spawner_ends_before_it_starts_leaves_no_spawn_event(root, tmp_path, monkeypatch, capsys):
+    """The same fake launch with the skill file taken away, as a whole test set run with a temporary
+    profile has none: the spawner says that it finds no skill, ends with exit 2 before it launches
+    anything and leaves no spawn event to be read as one. So the event the test above reads is one
+    of a launch that was made: that test requires the exit code 0 and one launched command, and a
+    launch ended before its start gives neither."""
+    start(root, "parent-1", "task-a")
+    capsys.readouterr()
+    assert _run_spawn(monkeypatch, tmp_path, "parent-1", "child-session-77", with_skill=False) == (2, 0)
+    assert "unknown specialization (no SKILL.md at" in capsys.readouterr().err
+    sync.run()
+    assert events("parent-1", kind="spawn") == []
 
 
 # --- a root's attachment to the task of an epoch another root opened -------------------------
