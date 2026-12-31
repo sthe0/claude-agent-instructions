@@ -11,6 +11,7 @@ from . import (
     enumerate_sidecar,
     gates,
     log_paths,
+    plan,
     plugins,
     solved_marker,
     task_accumulator,
@@ -608,7 +609,7 @@ def _evaluate_final_checks_in(
         try:
             ok, result = _run_check(e.spec.command, e.spec.expected_exit, runner, cwd=e.cwd,
                                     pytest_stats=e.pytest_stats if eligible else None, timings=attempt)
-            if check_cache.heavy_lane(e.spec.command):
+            if plan.reports_a_run_not_started(e.spec.command):
                 e.unavailable = _not_started(result)
                 # A run that was not started reached no exit at all, the expected one included.
                 ok = ok and not e.unavailable

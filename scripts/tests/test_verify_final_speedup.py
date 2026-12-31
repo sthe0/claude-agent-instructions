@@ -641,8 +641,14 @@ def _queue_waits(monkeypatch, *seconds: float) -> None:
     monkeypatch.setattr(cli_final, "_run_check", run_check)
 
 
-def test_r5_two_heavy_operations_never_run_together(store, monkeypatch):
-    _two_checks(store, "heavy-lane", HEAVY, HEAVY + " --again")
+ARCHIVE = "python3 -c 'import sys; sys.exit(0)' /work.inputs/state-snapshot.tar"
+
+
+@pytest.mark.parametrize("other", [HEAVY + " --again", ARCHIVE], ids=["heavy", "archive"])
+def test_r5_two_heavy_operations_never_run_together(store, monkeypatch, other):
+    """Two heavy operations of the telemetry work, or one of them beside a check that reads an
+    archive of the inputs, never run at once, though two checks of the run may."""
+    _two_checks(store, "heavy-lane", HEAVY, other)
     runner = _Runner(delay=0.1)
     _real_runner(monkeypatch, runner, parallel=2, budget=8)
     assert _verify(store, "heavy-lane", None).ok is True
@@ -706,8 +712,9 @@ def test_a_heavy_check_that_failed_is_not_read_as_not_started_and_runs_once(stor
 
 
 def test_a_check_outside_the_lane_is_never_asked_whether_it_was_started(store):
-    """The report of a run that was not started is read only for a heavy operation: the output of
-    any other command is its own result, and such a check is not tried a second time."""
+    """The report of a run that was not started is read only from a program of the telemetry work,
+    which writes it itself: the output of any other command is its own result, and such a check
+    is not tried a second time."""
     _two_checks(store, "other-output", "make a", "python3 scripts/other.py")
     out = _refused()[1]
     d = _verify(store, "other-output", _Runner(script={"python3 scripts/other.py": [(0, 2, out)]}))
@@ -715,6 +722,26 @@ def test_a_check_outside_the_lane_is_never_asked_whether_it_was_started(store):
     assert failure.startswith("final_check 'python3 scripts/other.py': exit 2 != 0")
     assert "unavailable" not in failure and failure.rstrip().endswith(out[-12:])
     assert len(_events(store, "other-output", "verify_final_check")) == 2
+
+
+def test_a_heavy_check_that_is_no_program_of_the_work_is_run_once(store):
+    """A check that reads an archive of the inputs ends with the code of a run that was not
+    started and prints what such a report looks like. It takes the lane of heavy operations, and
+    no more: it is no program of the telemetry work, which alone reports, itself, a run that was
+    not started, so its output is its own result. It ran, it failed, and it is tried no second
+    time."""
+    other = json.dumps({"command": "other", "ok": True, "not_started": "example"})
+    again = ARCHIVE + " --again"
+    _verifying(store, "archive-own-failure", [ARCHIVE], [FinalCheck(command=again)])
+    d = _verify(store, "archive-own-failure", _Runner(script={ARCHIVE: [(0, 2, other)], again: [(0, 2, other)]}))
+    assert d.ok is False
+    failures = d.data["failures"]
+    assert len(failures) == 2
+    # Each failure carries the check's own log, with the printed report, after its result.
+    assert failures[0].startswith(f"stage 1: exit 2 != 0 ({ARCHIVE}); log: ")
+    assert failures[1].startswith(f"final_check '{again}': exit 2 != 0")
+    assert all("unavailable" not in failure for failure in failures)
+    assert [c["timings"]["attempts"] for c in _events(store, "archive-own-failure", "verify_final_check")] == [1, 1]
 
 
 def test_a_check_that_repeats_another_follows_its_runs_and_starts_none_of_its_own(store):

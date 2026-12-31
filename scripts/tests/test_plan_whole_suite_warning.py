@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import pytest
 
+from agentctl import check_cache
 from agentctl import cli
 from agentctl import plan as plan_module
 from agentctl.plan import parse_plan
@@ -199,3 +200,73 @@ def test_the_heavy_reader_names_the_telemetry_tests_as_the_telemetry_suite_does(
     assert plan_module._is_telemetry_test("test_telemetry_events.py") is True
     assert plan_module._is_telemetry_test("test_core_version_report.py") is True
     assert plan_module._is_telemetry_test("test_a.py") is False
+
+
+# --- a Python program that is given an archive -----------------------------------
+# The check of the first stage reads two archives of the inputs, of gigabytes, whole, and so
+# does its negative control, seven times. Such a check takes the lane of heavy operations like a
+# program of the telemetry work does, though it starts no program of the work.
+ARCHIVE_PROGRAM = "python3 -c 'import tarfile; tarfile.open(x).getnames()' /work.inputs/state-snapshot.tar /work"
+
+
+@pytest.mark.parametrize("command", [
+    ARCHIVE_PROGRAM,
+    'test "$(git -C /work rev-parse --abbrev-ref HEAD)" = task && test -z "$(git -C /work status --porcelain)"'
+    " && " + ARCHIVE_PROGRAM,
+    "I=/work.inputs; python3 -c 'import sys; sys.exit(0)' $I/state-snapshot.tar /work",
+    "python3 scripts/telemetry.py check-profile-unchanged"
+    " --transcripts-snapshot /work.inputs/transcripts-snapshot.tar",
+    "python3 scripts/read.py /work/inputs.tgz",
+])
+def test_a_python_program_that_is_given_an_archive_is_heavy(command):
+    assert plan_module.runs_heavy_telemetry(command) is True
+    assert check_cache.heavy_lane(command) == check_cache.HEAVY_LANE
+
+
+@pytest.mark.parametrize("command", [
+    "echo report.tar",
+    "test -e output.tar",
+    'git ls-files -- "*.tar"',
+    # The text of a `-c` program names a file and gives none.
+    "python3 -c 'import tarfile; tarfile.open(\"state-snapshot.tar\").getnames()'",
+    "python3 scripts/read.py /work/inputs.jsonl",
+])
+def test_a_command_that_only_names_an_archive_is_not_heavy(command):
+    assert plan_module.runs_heavy_telemetry(command) is False
+    assert check_cache.heavy_lane(command) is None
+
+
+# --- the programs that report a run that was not started -------------------------
+# Only a program that reports, itself, that the machine took no run gives a check the right to be
+# tried once more. Being heavy gives no such right, and the right is no sign of heavy work: a
+# launch that takes one slot of the machine starts no heavy operation.
+@pytest.mark.parametrize("command", [
+    "python3 scripts/telemetry-acceptance.py contracts --offline",
+    "env PYTHONDONTWRITEBYTECODE=1 python3 scripts/tests/telemetry_mutation_control.py --control",
+    # The subcommand follows the script, whether an interpreter or the shell starts it.
+    "python3 scripts/lib/test_slots.py run --all --max-wait 3600 -- bash -c 'pytest -q'",
+    "scripts/lib/test_slots.py run --all -- bash -c 'pytest -q'",
+    "python3 scripts/lib/test_slots.py run --slots 1 -- git branch --all",
+    "scripts/lib/test_slots.py pytest -q scripts/tests/test_a.py",
+])
+def test_the_programs_that_report_a_run_not_started_are_named(command):
+    assert plan_module.reports_a_run_not_started(command) is True
+
+
+@pytest.mark.parametrize("command", [
+    "python3 -m pytest -q scripts/tests/test_telemetry_events.py",
+    ARCHIVE_PROGRAM,
+    "python3 scripts/lib/test_slots.py --help",
+    "python3 scripts/lib/test_slots.py",
+    "echo python3 scripts/telemetry-acceptance.py contracts",
+])
+def test_other_programs_report_no_run_not_started_however_heavy_or_alike(command):
+    assert plan_module.reports_a_run_not_started(command) is False
+
+
+def test_heavy_work_and_the_right_to_a_second_attempt_are_two_signs():
+    one_slot = "python3 scripts/lib/test_slots.py run --slots 1 -- git branch --all"
+    assert plan_module.runs_heavy_telemetry(one_slot) is False
+    assert plan_module.reports_a_run_not_started(one_slot) is True
+    assert plan_module.runs_heavy_telemetry(ARCHIVE_PROGRAM) is True
+    assert plan_module.reports_a_run_not_started(ARCHIVE_PROGRAM) is False

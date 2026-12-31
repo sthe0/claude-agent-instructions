@@ -1295,8 +1295,13 @@ def runs_whole_suite(cmd: str) -> bool:
 # Difficulty removed: two final checks that each start the telemetry acceptance ran at once
 # under a parallel verify-final, though the machine may take one heavy operation of the
 # telemetry work at a time (its test run, export, import, tracing and benchmark).
+# A Python program that is given an archive of the inputs is one of them, though it starts no
+# program of the work: the snapshots are archives of gigabytes, read whole. The sign of such
+# work gives no right to a second attempt: only a program that reports a run that was not
+# started itself has that, whatever a command that looks like it may write.
 HEAVY_ENTRANCES = frozenset({"telemetry-acceptance.py", "telemetry_mutation_control.py"})
 _SLOT_RUNNER = "test_slots.py"
+ARCHIVE_SUFFIXES = (".tar", ".tar.gz", ".tar.bz2", ".tar.xz", ".tar.zst", ".tgz")
 
 
 def _is_telemetry_test(name: str) -> bool:
@@ -1337,10 +1342,28 @@ def _pytest_runs_telemetry_tests(seg: list[str]) -> bool:
     return not named
 
 
-def _segment_starts_heavy_telemetry(seg: list[str]) -> bool:
+def _program_and_script(seg: list[str]) -> tuple[str, str]:
+    """The name of the program of `seg` and of the script it starts when that program is a Python
+    interpreter; the program's name twice when it starts none."""
     prog = _widening_targets.program_name(seg[0]).casefold()
     script = seg[1] if prog.startswith("python") and len(seg) > 1 else seg[0]
-    name = _widening_targets.program_name(script).casefold()
+    return prog, _widening_targets.program_name(script).casefold()
+
+
+def _reports_a_run_not_started(seg: list[str]) -> bool:
+    """Whether `seg` starts a program that reports, itself, a run that was not started: the
+    acceptance or the mutation control of the telemetry work, or the launcher of the test slots
+    asked to start a command, whether for every slot or for a share of them."""
+    prog, name = _program_and_script(seg)
+    if name != _SLOT_RUNNER:
+        return name in HEAVY_ENTRANCES
+    # The subcommand follows the script, whether an interpreter or the shell starts it.
+    sub = (seg[2:] if prog.startswith("python") else seg[1:])[:1]
+    return sub in (["run"], ["pytest"])
+
+
+def _segment_starts_heavy_telemetry(seg: list[str]) -> bool:
+    prog, name = _program_and_script(seg)
     if name in HEAVY_ENTRANCES:
         return True
     if name == _SLOT_RUNNER:
@@ -1348,7 +1371,19 @@ def _segment_starts_heavy_telemetry(seg: list[str]) -> bool:
         return "--all" in own
     if prog in ("pytest", "py.test") or (prog.startswith("python") and seg[1:3] == ["-m", "pytest"]):
         return _pytest_runs_telemetry_tests(seg)
-    return False
+    return _python_is_given_an_archive(seg)
+
+
+def _python_is_given_an_archive(seg: list[str]) -> bool:
+    """Whether a Python program, a script or an inline program, is given an archive: a word after
+    it ends with the extension of one. A command says which files a program is given, not which it
+    reads, so the program is taken to read what it is given. Other programs are not read that
+    way: a word of `echo` or of `test` names a file and reads none. The text of a `-c` program
+    is not a file given."""
+    if not _widening_targets.program_name(seg[0]).casefold().startswith("python"):
+        return False
+    given = seg[3:] if seg[1:2] == ["-c"] else seg[2:]
+    return any(tok.casefold().endswith(ARCHIVE_SUFFIXES) for tok in given)
 
 
 _SHELL_LEAD_WORDS = frozenset({"do", "then", "else", "elif", "{", "(", "!", "time"})
@@ -1390,11 +1425,21 @@ def _heavy_segments(cmd: str) -> list[list[str]]:
 
 def runs_heavy_telemetry(cmd: str) -> bool:
     """Whether a segment of `cmd` starts a heavy operation of the telemetry work: its acceptance
-    or its mutation control, a run of its tests, or a launch that takes every test slot of the
-    machine. Decided as `runs_whole_suite` decides its question: from the program of each segment
-    and the files it is given, never from a word of the command. A directory given to pytest
-    is not opened, and neither is the text of a `-c` command: what they run is not in the command."""
+    or its mutation control, a run of its tests, a launch that takes every test slot of the
+    machine, or a Python program that is given an archive of the inputs. Decided as
+    `runs_whole_suite` decides its question: from the program of each segment and the files it
+    is given, never from a word of the command. A directory given to pytest is not opened, and
+    neither is the text of a `-c` command: what they run is not in the command."""
     return any(_segment_starts_heavy_telemetry(seg) for seg in _heavy_segments(cmd))
+
+
+def reports_a_run_not_started(cmd: str) -> bool:
+    """Whether a segment of `cmd` is a program that reports, itself, a run that was not started.
+    A final check reads the end of such a command, and of no other, as a run the machine did
+    not take, and tries it once more after the other checks. Any other command that ends with the
+    code of such a run and writes what looks like its report ran and failed, and is run once,
+    however heavy its work is."""
+    return any(_reports_a_run_not_started(seg) for seg in _heavy_segments(cmd))
 
 
 def whole_suite_warnings(stages, final_check=None) -> list[str]:

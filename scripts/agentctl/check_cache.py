@@ -470,8 +470,9 @@ HEAVY_LANE = "heavy-operation"
 
 
 def heavy_lane(command: str) -> "str | None":
-    """The lane of a check that starts a program every heavy operation of the telemetry work
-    passes through; None for any other check."""
+    """The lane of a check that starts a heavy operation of the telemetry work: a program every
+    heavy operation of the work passes through, or a Python program that is given an archive of
+    the inputs. None for any other check."""
     return HEAVY_LANE if runs_heavy_telemetry(command) else None
 
 
