@@ -5,7 +5,11 @@ from __future__ import annotations
 
 import importlib.util
 import json
+import os
 import sys
+import time
+import uuid
+from datetime import datetime, timezone
 from pathlib import Path
 
 import pytest
@@ -14,9 +18,9 @@ from agentctl import runtime_host
 from agentctl.state import SessionState
 from agentctl.store import FileStateStore
 from lib import config_root, marker_extract
-from lib.telemetry import live, store, sync
+from lib.telemetry import live, report, store, sync
 from telemetry_live_support import (
-    agentctl, events, make_resolved, open_epoch, query, reset, spool_events, start, tasks)
+    agentctl, events, make_resolved, open_epoch, query, record_events_for_fixture, reset, spool_events, start, tasks)
 
 
 @pytest.fixture(autouse=True)
@@ -185,10 +189,14 @@ def test_events_of_a_two_row_session_attribute_to_their_own_epochs(root):
         every = {e["event_id"] for e in events("s1")}
         by_epoch = {e["event_id"]: e["fields"].get("task_epoch") for e in events("s1")}
         opening = {e["fields"]["task_id"]: e["event_id"] for e in _open_events("s1")}
+        unbound = sync.unbound_session_acts(conn, "s1")
     finally:
         conn.close()
     assert first_set and second_set and not (first_set & second_set)
-    assert first_set | second_set == every
+    # The session's own first record is written before its first opening and is the work of no
+    # task; the report counts it as unbound. Every other event takes the task of its row.
+    assert every - (first_set | second_set) == {events("s1", kind="session")[0]["event_id"]}
+    assert unbound == {events("s1", kind="session")[0]["event_id"]: sync.UNBOUND}
     assert {i for i, epoch in by_epoch.items() if epoch == first} <= first_set
     assert {i for i, epoch in by_epoch.items() if epoch == second} <= second_set
     assert opening["task-b"] in second_set and opening["task-a"] in first_set
@@ -375,3 +383,391 @@ def test_spawn_event_carries_child_session_id(root, tmp_path, monkeypatch, capsy
     assert [r["kind"] for r in query("SELECT kind FROM events WHERE child_session_id = 'child-session-77'")] == ["spawn"]
     contour = query("SELECT parent_session, role FROM contours WHERE contour_id = ?", spawns[0]["event_id"])[0]
     assert tuple(contour) == ("parent-1", "spawned-child")
+
+
+# --- a root's attachment to the task of an epoch another root opened -------------------------
+#
+# These cases place events in the record directly. Times are written as the record holds them,
+# with whatever offset the writer used.
+
+OPENED = "2026-12-20T22:44:40.000000+00:00"
+CONTINUED = "2026-12-20T22:44:41.000000+00:00"
+LATER = "2026-12-20T22:44:44.123456Z"
+# One second and a microsecond before LATER, written from a clock three hours ahead.
+EARLIER = "2026-12-21T01:44:43.123457+03:00"
+
+
+def _filed(session, kind, moment, fields, event_id=None, child=None) -> str:
+    """Write one event of a fixture to the record as the replay writes it and return its id. The
+    event is placed at the time the fixture gives, whatever offset it is written with."""
+    event_id = event_id or f"{kind}-{uuid.uuid4().hex}"
+    record_events_for_fixture([{
+        "event_id": event_id, "session_id": session, "kind": kind, "source_key": "test", "provenance": "live",
+        "time": moment, "child_session_id": child, "fields": json.dumps(fields)}])
+    return event_id
+
+
+def _open(task_id) -> dict:
+    return {"action": "open", "task_id": task_id, "synthetic": 0, "task_epoch": None}
+
+
+def _continued(epoch, task_id) -> dict:
+    return {"action": "continue", "task_id": task_id, "epoch": epoch}
+
+
+def _abandoned(epoch, task_id) -> dict:
+    return {"action": "abandon", "task_id": task_id, "epoch": epoch, "task_epoch": epoch}
+
+
+def _resolved(epoch) -> dict:
+    return {"command": "verify-final", "outcome": "ok", "node_after": "RESOLVED", "task_epoch": epoch}
+
+
+def _row(task_id, epoch) -> tuple:
+    """(status, ended_at) of the task row of `epoch`, read by its full key."""
+    return tuple(query("SELECT status, ended_at FROM tasks WHERE origin = ? AND task_id = ? AND epoch = ?",
+                       store.origin_id(), task_id, epoch)[0])
+
+
+def _work_of(task_id, epoch) -> set:
+    """The ids of the events the record attributes to the task row of `epoch`."""
+    conn = store.open_record()
+    try:
+        return set(sync.events_of_task(conn, store.origin_id(), task_id, epoch))
+    finally:
+        conn.close()
+
+
+def _contour_key(contour_id) -> tuple:
+    return tuple(query("SELECT task_id, task_epoch FROM contours WHERE contour_id = ?", contour_id)[0])
+
+
+def test_foreign_root_attaches_to_an_open_epoch_only_by_a_valid_continuation():
+    """A root attaches to an epoch another root opened by an explicit continuation recorded while
+    the epoch was open. One recorded before the opening attached nothing: until the root records a
+    valid continuation, its acts that name the epoch are no work of the task, a child it launches
+    then belongs to no task, and its abandonment of the epoch ends nothing. Its acts recorded from
+    the valid continuation on are the task's work, and its abandonment then ends the epoch. After
+    the end a later continuation attaches the root to nothing, while an act in flight at the end
+    keeps the task by the length the record holds for it."""
+    epoch = _filed("opener", "task", OPENED, _open("task-a"), event_id="epoch-shared-epoch")
+    early = _filed("guest", "task", "2026-12-20T22:44:39.000000+00:00", _continued(epoch, "task-a"),
+                   event_id="guest-early-continue")
+    abandonment = _filed("guest", "task", CONTINUED, _abandoned(epoch, "task-a"), event_id="guest-early-abandonment")
+    command = _filed("guest", "command", CONTINUED, {"command": "status", "outcome": "ok", "task_epoch": epoch},
+                     event_id="guest-early-command")
+    spawn = _filed("guest", "spawn", CONTINUED, {"task_epoch": epoch}, event_id="guest-early-spawn", child="early-child")
+    act = _filed("guest", "command", CONTINUED, {"command": "status", "outcome": "ok"}, event_id="guest-early-act")
+
+    assert sync.materialize(["opener", "guest"])["committed"] is True
+
+    assert _row("task-a", epoch) == ("open", None)
+    assert _contour_key(spawn) == (None, None)
+    conn = store.open_record()
+    try:
+        assert {abandonment, command, spawn}.isdisjoint(sync.events_of_task(conn, store.origin_id(), "task-a", epoch))
+        assert sync.unbound_acts(conn, epoch, None) == dict.fromkeys((abandonment, command, spawn), sync.UNBOUND)
+        assert sync.unbound_session_acts(conn, "guest") == {early: sync.UNBOUND, act: sync.UNBOUND}
+    finally:
+        conn.close()
+
+    continuation = _filed("guest", "task", LATER, _continued(epoch, "task-a"), event_id="guest-continuation")
+    late_command = _filed("guest", "command", LATER, {"command": "status", "outcome": "ok", "task_epoch": epoch},
+                          event_id="guest-late-command")
+    late_spawn = _filed("guest", "spawn", LATER, {"task_epoch": epoch}, event_id="guest-late-spawn", child="late-child")
+    assert sync.materialize(["guest"])["committed"] is True
+
+    assert _contour_key(late_spawn) == ("task-a", epoch)
+    conn = store.open_record()
+    try:
+        assert {continuation, late_command, late_spawn} <= set(sync.events_of_task(conn, store.origin_id(), "task-a", epoch))
+        assert sync.unbound_acts(conn, epoch, None) == dict.fromkeys((abandonment, command, spawn), sync.UNBOUND)
+        # The continuation recorded before the opening stays an act of no task.
+        assert sync.unbound_session_acts(conn, "guest") == {early: sync.UNBOUND, act: sync.UNBOUND}
+    finally:
+        conn.close()
+
+    _filed("guest", "task", "2026-12-20T22:44:46.000000+00:00", _abandoned(epoch, "task-a"),
+           event_id="guest-abandonment")
+    assert sync.materialize(["guest"])["committed"] is True
+    assert _row("task-a", epoch) == ("abandoned", "2026-12-20T22:44:46.000000+00:00")
+
+    # A continuation recorded after the end attaches the root to nothing again: it and the acts
+    # that follow are the work of no task. An act the record dates after the end keeps the task
+    # when the length the record holds for it began before the end, and loses it when that
+    # length began after the end.
+    recorded = "2026-12-20T22:44:47.500000+00:00"
+    revival = _filed("guest", "task", recorded, _continued(epoch, "task-a"), event_id="guest-revival")
+    in_flight = _filed("guest", "command", recorded, {"command": "status", "outcome": "ok", "task_epoch": epoch,
+                                                      "duration_s": 2.5}, event_id="guest-in-flight")
+    begun_after_end = _filed("guest", "command", recorded, {"command": "status", "outcome": "ok",
+                                                           "task_epoch": epoch, "duration_s": 0.5},
+                             event_id="guest-begun-after-end")
+    assert sync.materialize(["guest"])["committed"] is True
+
+    assert _row("task-a", epoch) == ("abandoned", "2026-12-20T22:44:46.000000+00:00")
+    work = _work_of("task-a", epoch)
+    assert in_flight in work and {revival, begun_after_end}.isdisjoint(work)
+    conn = store.open_record()
+    try:
+        assert sync.unbound_acts(conn, epoch, "2026-12-20T22:44:46.000000+00:00") == {
+            **dict.fromkeys((abandonment, command, spawn), sync.UNBOUND),
+            begun_after_end: sync.STALE_BINDING}
+        assert sync.unbound_session_acts(conn, "guest") == {
+            early: sync.UNBOUND, act: sync.UNBOUND, revival: sync.STALE_BINDING}
+    finally:
+        conn.close()
+
+    # A root whose only continuation of the epoch came after the end attached itself to nothing:
+    # it names no binding that ever held, so its acts are unbound, not lost to an expired one.
+    _filed("latecomer", "task", recorded, _continued(epoch, "task-a"), event_id="latecomer-continuation")
+    latecomer_command = _filed("latecomer", "command", recorded, {"command": "status", "outcome": "ok",
+                                                                 "task_epoch": epoch},
+                               event_id="latecomer-command")
+    assert sync.materialize(["latecomer"])["committed"] is True
+
+    assert latecomer_command not in _work_of("task-a", epoch)
+    conn = store.open_record()
+    try:
+        assert sync.unbound_acts(conn, epoch, "2026-12-20T22:44:46.000000+00:00")[latecomer_command] == sync.UNBOUND
+        assert sync.unbound_session_acts(conn, "latecomer") == {"latecomer-continuation": sync.UNBOUND}
+    finally:
+        conn.close()
+
+
+def test_epoch_ends_at_its_first_valid_terminal_act_whatever_the_reading_order():
+    """An epoch ends once, at its first valid terminal act by time, whichever root delivered the
+    act and in whichever order the sessions were read; a repeated sync moves nothing. An act
+    recorded at the instant of the end is still the task's work, and one recorded a microsecond
+    later is the work of no task. A resolution and an abandonment at one instant leave the outcome
+    unreadable. A terminal act by a root not attached to the epoch at the time, and one recorded
+    before the epoch opened, end nothing."""
+    for index, order in enumerate((("opener", "guest"), ("guest", "opener"))):
+        # The sessions are filed in the order of their ids: the prefix gives the reading order.
+        named = {name: f"{rank}-{name}-{index}" for rank, name in enumerate((*order, "stranger"))}
+        opener, guest, stranger = (named[name] for name in ("opener", "guest", "stranger"))
+        task_id, epoch = f"task-{index}", f"epoch-{index}"
+        _filed(opener, "task", OPENED, _open(task_id), event_id=epoch)
+        _filed(opener, "command", "2026-12-20T22:44:39.000000+00:00", _resolved(epoch),
+               event_id=f"{opener}-before-opening")
+        _filed(guest, "task", CONTINUED, _continued(epoch, task_id))
+        _filed(guest, "task", EARLIER, _abandoned(epoch, task_id), event_id=f"{guest}-abandonment")
+        _filed(opener, "command", LATER, _resolved(epoch), event_id=f"{opener}-resolution")
+        _filed(stranger, "task", CONTINUED, _abandoned(epoch, task_id), event_id=f"{stranger}-abandonment")
+        at_end = _filed(opener, "command", EARLIER, {"command": "status", "outcome": "ok", "task_epoch": epoch},
+                        event_id=f"{opener}-at-end")
+        after_end = _filed(opener, "command", "2026-12-21T01:44:43.123458+03:00",
+                           {"command": "status", "outcome": "ok", "task_epoch": epoch}, event_id=f"{opener}-after-end")
+
+        assert sync.materialize([opener, guest, stranger])["committed"] is True
+
+        assert _row(task_id, epoch) == ("abandoned", EARLIER)
+        work = _work_of(task_id, epoch)
+        assert at_end in work and after_end not in work
+        conn = store.open_record()
+        try:
+            assert sync.unbound_acts(conn, epoch, EARLIER) == {
+                f"{opener}-before-opening": sync.UNBOUND, f"{stranger}-abandonment": sync.UNBOUND,
+                f"{opener}-resolution": sync.STALE_BINDING, after_end: sync.STALE_BINDING}
+        finally:
+            conn.close()
+        assert sync.materialize([stranger, guest, opener])["committed"] is True
+        assert _row(task_id, epoch) == ("abandoned", EARLIER)
+
+    # What reached the record first does not decide the end. An abandonment that comes earlier in
+    # time ends the epoch as abandoned even when a later resolution was filed before it.
+    opener, guest, task_id, epoch = "late-0-opener", "late-0-guest", "task-late-0", "epoch-late-0"
+    _filed(opener, "task", OPENED, _open(task_id), event_id=epoch)
+    _filed(guest, "task", CONTINUED, _continued(epoch, task_id))
+    _filed(opener, "command", LATER, _resolved(epoch))
+    assert sync.materialize([opener, guest])["committed"] is True
+    assert _row(task_id, epoch) == ("resolved", LATER)
+    _filed(guest, "task", EARLIER, _abandoned(epoch, task_id))
+    assert sync.materialize([guest])["committed"] is True
+    assert _row(task_id, epoch) == ("abandoned", EARLIER)
+
+    # A resolution that reaches the record after an abandonment leaves the epoch abandoned.
+    opener, guest, task_id, epoch = "late-1-opener", "late-1-guest", "task-late-1", "epoch-late-1"
+    _filed(opener, "task", OPENED, _open(task_id), event_id=epoch)
+    _filed(guest, "task", CONTINUED, _continued(epoch, task_id))
+    _filed(guest, "task", EARLIER, _abandoned(epoch, task_id))
+    assert sync.materialize([opener, guest])["committed"] is True
+    _filed(opener, "command", LATER, _resolved(epoch))
+    assert sync.materialize([opener])["committed"] is True
+    assert _row(task_id, epoch) == ("abandoned", EARLIER)
+
+    # The record holds no order of a resolution and an abandonment at one and the same instant.
+    opener, guest, task_id, epoch = "tied-opener", "tied-guest", "task-tied", "epoch-tied"
+    _filed(opener, "task", OPENED, _open(task_id), event_id=epoch)
+    _filed(guest, "task", CONTINUED, _continued(epoch, task_id))
+    _filed(opener, "command", LATER, _resolved(epoch))
+    _filed(guest, "task", "2026-12-21T01:44:44.123456+03:00", _abandoned(epoch, task_id))
+    assert sync.materialize([opener, guest])["committed"] is True
+    status, ended_at = _row(task_id, epoch)
+    assert status == sync.AMBIGUOUS and sync.parse_time(ended_at) == sync.parse_time(LATER)
+
+    # A terminal act filed before the epoch's opening creates no task row and ends nothing.
+    opener, task_id, epoch = "unopened-opener", "task-unopened", "epoch-unopened"
+    _filed(opener, "task", OPENED, _open(task_id), event_id=epoch)
+    _filed(opener, "command", LATER, _resolved(epoch))
+    conn = store.open_record()
+    try:
+        before_opening = [event for event in sync._session_events(conn, opener) if event[0] != epoch]
+        assert len(before_opening) == 1
+        sync._file_task_rows(conn, store.origin_id(), opener, before_opening)
+        assert conn.execute("SELECT COUNT(*) FROM tasks WHERE epoch = ?", (epoch,)).fetchone() == (0,)
+        conn.rollback()
+    finally:
+        conn.close()
+
+
+def test_session_takes_as_its_first_task_the_earliest_epoch_it_attached_to():
+    """A session that continued another root's open epoch and later opened a task of its own took
+    the continued epoch as its first task: the acts between the two attachments are the work of
+    that epoch and those after its own opening the work of the epoch it opened. A continuation
+    recorded before the opening of its epoch attaches the session to nothing, so its first task is
+    the one it opened itself and the acts before that opening belong to no task."""
+    shared = _filed("opener", "task", OPENED, _open("task-a"), event_id="epoch-shared")
+    own = {}
+    for session, continued in (("mover", CONTINUED), ("late-mover", "2026-12-20T22:44:39.000000+00:00")):
+        _filed(session, "task", continued, _continued(shared, "task-a"), event_id=f"{session}-continuation")
+        _filed(session, "command", "2026-12-20T22:44:42.000000+00:00", {"command": "status", "outcome": "ok"},
+               event_id=f"{session}-between")
+        own[session] = _filed(session, "task", LATER, _open(f"task-{session}"), event_id=f"epoch-{session}")
+        _filed(session, "command", "2026-12-20T22:44:45.000000+00:00", {"command": "status", "outcome": "ok"},
+               event_id=f"{session}-after")
+
+    assert sync.materialize(["opener", "mover", "late-mover"])["committed"] is True
+
+    def session_key(session) -> tuple:
+        return tuple(query("SELECT task_id, task_epoch FROM sessions WHERE session_id = ?", session)[0])
+
+    assert session_key("mover") == ("task-a", shared)
+    assert session_key("late-mover") == ("task-late-mover", own["late-mover"])
+    shared_work = _work_of("task-a", shared)
+    assert {"mover-continuation", "mover-between"} <= shared_work
+    assert {"mover-after", "late-mover-continuation", "late-mover-between"}.isdisjoint(shared_work)
+    assert {"late-mover-after", own["late-mover"]} <= _work_of("task-late-mover", own["late-mover"])
+    conn = store.open_record()
+    try:
+        assert sync.unbound_session_acts(conn, "mover") == {}
+        assert sync.unbound_session_acts(conn, "late-mover") == {
+            "late-mover-continuation": sync.UNBOUND, "late-mover-between": sync.UNBOUND}
+    finally:
+        conn.close()
+
+
+def test_a_root_is_read_with_a_task_it_continued_after_its_own_first_task():
+    """A root opened a task of its own, resolved it and later continued an epoch another root
+    opened. Its session row keeps the first task it attached to, and the acts it recorded from its
+    continuation of the other epoch on are still read as the work of that epoch: the continuation
+    itself, the acts until the epoch's end, and an act in flight at the end. Every event of the
+    root falls into one of three parts that share no event: the work of the task it opened, the
+    work of the epoch it continued, and the acts of no task, each under the reason the record
+    holds for it. A repeated sync moves nothing."""
+    continued_epoch = _filed("other", "task", OPENED, _open("task-b"), event_id="epoch-continued")
+    own = _filed("mover", "task", "2026-12-20T22:44:41.000000+00:00", _open("task-a"), event_id="epoch-opened")
+    unstamped = {"command": "status", "outcome": "ok"}
+    before = _filed("mover", "command", "2026-12-20T22:44:39.000000+00:00", unstamped, event_id="mover-before")
+    in_own = _filed("mover", "command", "2026-12-20T22:44:42.000000+00:00", unstamped, event_id="mover-in-own")
+    _filed("mover", "command", "2026-12-20T22:44:43.000000+00:00", _resolved(own), event_id="mover-resolves-own")
+    _filed("mover", "command", "2026-12-20T22:44:44.000000+00:00", unstamped, event_id="mover-after-own")
+    continuation = _filed("mover", "task", "2026-12-20T22:44:45.000000+00:00", _continued(continued_epoch, "task-b"),
+                         event_id="mover-continuation")
+    in_continued = _filed("mover", "command", "2026-12-20T22:44:46.000000+00:00", unstamped,
+                          event_id="mover-in-continued")
+    spawn = _filed("mover", "spawn", "2026-12-20T22:44:46.500000+00:00", {"task_epoch": continued_epoch},
+                   event_id="mover-spawn", child="mover-child")
+    ended = "2026-12-20T22:44:47.000000+00:00"
+    _filed("other", "task", ended, _abandoned(continued_epoch, "task-b"), event_id="other-abandons")
+    recorded = "2026-12-20T22:44:48.000000+00:00"
+    after = _filed("mover", "command", recorded, unstamped, event_id="mover-after-continued")
+    _filed("mover", "command", recorded, {**unstamped, "task_epoch": continued_epoch},
+           event_id="mover-stamped-after-end")
+    in_flight = _filed("mover", "command", recorded, {**unstamped, "duration_s": 2.5}, event_id="mover-in-flight")
+
+    assert sync.materialize(["mover", "other"])["committed"] is True
+
+    assert _row("task-a", own) == ("resolved", "2026-12-20T22:44:43.000000+00:00")
+    assert _row("task-b", continued_epoch) == ("abandoned", ended)
+    assert tuple(query("SELECT task_id, task_epoch FROM sessions WHERE session_id = 'mover'")[0]) == ("task-a", own)
+    work_own = {own, in_own, "mover-resolves-own"}
+    work_continued = {continued_epoch, continuation, in_continued, spawn, in_flight, "other-abandons"}
+    work_of_continued = {continuation, in_continued, spawn, in_flight}
+    outside = {before: sync.UNBOUND, "mover-after-own": sync.STALE_BINDING, after: sync.STALE_BINDING}
+    assert _work_of("task-a", own) == work_own
+    assert _work_of("task-b", continued_epoch) == work_continued
+    assert _contour_key(spawn) == ("task-b", continued_epoch)
+    conn = store.open_record()
+    try:
+        assert sync.unbound_session_acts(conn, "mover") == outside
+        assert sync.unbound_acts(conn, continued_epoch, ended) == {"mover-stamped-after-end": sync.STALE_BINDING}
+        recorded_ids = {r[0] for r in conn.execute("SELECT event_id FROM events WHERE session_id = 'mover'")}
+        parts = (work_own, work_of_continued, set(outside), {"mover-stamped-after-end"})
+        assert recorded_ids == set().union(*parts)
+        assert sum(len(part) for part in parts) == len(recorded_ids)
+        assert sync.continued_by(conn) == {continued_epoch: {"mover"}}
+        assert sync.continued_by(conn, {own}) == {}
+        # The task's events read for the task alone and for every task of the record are the same.
+        key = (store.origin_id(), "task-b", continued_epoch)
+        assert {row[0] for row in report.task_event_rows(conn, key)} == work_continued
+        assert {task["task"]: {row[0] for row in rows} for task, rows in report.tasks_with_events(conn)} == {
+            (store.origin_id(), "task-a", own): work_own, key: work_continued}
+    finally:
+        conn.close()
+
+    assert sync.materialize(["mover", "other"])["committed"] is True
+    assert _work_of("task-a", own) == work_own
+    assert _work_of("task-b", continued_epoch) == work_continued
+
+
+def test_an_act_written_without_an_offset_binds_and_ends_nothing_in_every_time_zone(monkeypatch):
+    """A time the record holds without an offset names no proven moment: read by the clock of the
+    machine that runs, the same act lies before an epoch's opening in one time zone and after it in
+    another. The record places nothing by such a time, whichever time zone the machine runs in. A
+    continuation or a terminal act written without an offset attaches its root to no epoch and ends
+    none, and the opener's own resolution written without an offset ends its epoch no more than
+    the other root's acts do. The same instants written with an offset, in any of the ways the
+    record holds them, are read to one moment, and the acts that carry them bind and count as
+    they always did."""
+    saved, read_by_local_clock = os.environ.get("TZ"), set()
+    try:
+        for zone in ("UTC", "Europe/Moscow", "America/New_York"):
+            monkeypatch.setenv("TZ", zone)
+            time.tzset()
+            read_by_local_clock.add(datetime.fromisoformat("2026-12-20T22:44:41").astimezone(timezone.utc))
+            tag = zone.rsplit("/", 1)[-1]
+            opener, guest, later = f"opener-{tag}", f"guest-{tag}", f"later-{tag}"
+            epoch = _filed(opener, "task", OPENED, _open("task-naive"), event_id=f"epoch-{tag}")
+            continuation = _filed(guest, "task", "2026-12-20T22:44:41", _continued(epoch, "task-naive"),
+                                  event_id=f"{tag}-continuation")
+            abandonment = _filed(guest, "task", "2026-12-20T22:44:44", _abandoned(epoch, "task-naive"),
+                                event_id=f"{tag}-abandonment")
+            stamped = _filed(guest, "command", LATER, {"command": "status", "outcome": "ok", "task_epoch": epoch},
+                             event_id=f"{tag}-stamped")
+            plain = _filed(guest, "command", LATER, {"command": "status", "outcome": "ok"}, event_id=f"{tag}-plain")
+            resolution = _filed(opener, "command", "2026-12-20T22:44:46", _resolved(epoch),
+                                event_id=f"{tag}-unreadable-resolution")
+            bound = _filed(later, "task", "2026-12-21T01:44:44.000000+03:00", _continued(epoch, "task-naive"),
+                           event_id=f"{tag}-readable-continuation")
+            act = _filed(later, "command", "2026-12-20T22:44:44.123456Z", {"command": "status", "outcome": "ok"},
+                         event_id=f"{tag}-readable-act")
+
+            assert sync.materialize([opener, guest, later])["committed"] is True
+
+            assert _row("task-naive", epoch) == ("open", None)
+            assert _work_of("task-naive", epoch) == {epoch, resolution, bound, act}
+            conn = store.open_record()
+            try:
+                assert sync.unbound_acts(conn, epoch, None) == dict.fromkeys((abandonment, stamped), sync.UNBOUND)
+                assert sync.unbound_session_acts(conn, guest) == dict.fromkeys((continuation, plain), sync.UNBOUND)
+            finally:
+                conn.close()
+            assert sync.parse_time("2026-12-20T22:44:41") is None
+            assert sync.parse_time(LATER) == sync.parse_time("2026-12-21T01:44:44.123456+03:00") == sync.parse_time(
+                "2026-12-20T19:44:44.123456-03:00")
+    finally:
+        monkeypatch.setenv("TZ", saved) if saved is not None else monkeypatch.delenv("TZ", raising=False)
+        time.tzset()
+    # The premise: by the clock of the machine the same instant lands on three different moments.
+    assert len(read_by_local_clock) == 3

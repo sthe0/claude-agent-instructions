@@ -333,4 +333,12 @@ MUTANTS = [
      "anchor": "boot = store.open_record(deadline_s)",
      "replacement": "boot = store.open_record()",
      "tests": [_K + "test_collect_on_a_fresh_record_survives_a_bootstrap_past_the_command_path_deadline"]},
+    {"name": "root_acts_outside_their_bindings_not_counted", "file": _REPORT,
+     "anchor": "            for reason in sync.unbound_session_acts(conn, session).values():\n                acts[reason] += 1",
+     "replacement": "            for reason in sync.unbound_session_acts(conn, session).values():\n                pass",
+     "tests": [_R + "test_unattributed_acts_count_the_acts_a_root_recorded_outside_its_bindings"]},
+    {"name": "roots_without_a_task_left_out_of_the_unattributed_count", "file": _REPORT,
+     "anchor": "        if epochs is None or epoch is None or epoch in epochs:",
+     "replacement": "        if epochs is None or epoch in epochs:",
+     "tests": [_R + "test_acts_of_a_root_that_attached_to_no_task_are_counted_in_every_reading"]},
 ]

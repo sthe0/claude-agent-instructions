@@ -283,6 +283,15 @@ class _World:
                              encoding="utf-8")
         self._record()
 
+    def _moment(self, name: str) -> str:
+        """The moment the fixture gives an attempt's call, whatever time its ledger line carries: a
+        line written without an offset is damaged in the ledger and in the inventory alone, and its
+        event keeps the call's own moment."""
+        seconds = {call[0]: call[2] for call in CALLS}
+        seconds.update(dict(LOSSES))
+        second = self.added[name][1] if name in self.added else seconds[name]
+        return _at(second) if second is not None else _at(LANDING_S)
+
     def _names(self, key: str, default: tuple) -> tuple:
         """The attempts an alteration names: those it lists, or the ones it stands for where it is
         only switched on."""
@@ -357,8 +366,11 @@ class _World:
 
     def _judge_event(self, conn, name: str, moment: str, again: bool = False) -> None:
         """One judge event of the record: an id of its own, the invocation its attempt gives, the
-        ledger row of its line and, where a transcript reports the attempt, the child session."""
-        _put(conn, "events", {"event_id": f"judge:{name}" + (":again" if again else ""), "session_id": ROOT,
+        ledger row of its line and, where a transcript reports the attempt, the child session. The
+        session that records it is the one whose binding to the epoch it is stamped with held at
+        its time: the root session for the first epoch, the resumed session that opened the second."""
+        _put(conn, "events", {"event_id": f"judge:{name}" + (":again" if again else ""),
+                              "session_id": ROOT if moment < _at(400.0) else RESUMED,
                               "kind": "judge", "source_key": f"judge:{name}", "time": moment,
                               "provenance": "imported" if self.alter.get("derived") else "live",
                               "backref_id": self.ledger_rows[name],
@@ -383,16 +395,16 @@ class _World:
                 _put(conn, "events", {"event_id": f"spawn:{child}", "session_id": ROOT, "kind": "spawn",
                                       "source_key": "test:spawn", "provenance": "live", "time": _at(second),
                                       "child_session_id": child, "fields": json.dumps({"task_epoch": EPOCHS[0]})})
-            _put(conn, "events", {"event_id": "landing:seven", "session_id": ROOT, "kind": "landing",
+            _put(conn, "events", {"event_id": "landing:seven", "session_id": RESUMED, "kind": "landing",
                                   "source_key": "land:landed", "provenance": "live", "time": _at(LANDING_S),
                                   "fields": json.dumps({"tip": HEADS[1], "task_epoch": EPOCHS[1],
                                                         "branch": "fixture-branch"})})
             origin = conn.execute("SELECT value FROM meta WHERE key = 'origin'").fetchone()[0]
             self.ledger_rows = {}
-            for name, (offset, sha, second) in self.offsets.items():
+            for name, (offset, sha, _) in self.offsets.items():
                 if self.unlisted(name):
                     continue
-                moment = second or _at(LANDING_S)
+                moment = self._moment(name)
                 self.ledger_rows[name] = store.imported_row_id(str(self.ledger), offset, sha, origin)
                 self.events.append(name)
                 self._judge_event(conn, name, moment)
@@ -630,6 +642,7 @@ def _task_as_written(world, code, reading, stderr):
         _differs("the judge usage the two sources report differently", gaps.get("judge_usage_conflict"), []),
         _differs("the attempts one session names", gaps.get("judge_session_shared"), []),
         _differs("the messages with no open epoch", gaps["no_open_epoch"], []),
+        _differs("the messages whose binding had expired", gaps["stale_binding"], []),
         _differs("the messages owned by another task", gaps["owned_by_another_task"], []),
         _differs("the transcripts grown since a read", gaps["grown_since_read"], world.grown),
     ) + _epochs_reconciled(world, reading)
@@ -692,6 +705,7 @@ def _corpus(covered: int, uncovered=None, failures=()):
                     sorted(f"{name}: {reason}" for name, reason in uncovered or ())),
             _differs("the bytes appended since a read", reading["gaps"]["grown_since_read"], []),
             _differs("the rows with no open epoch", reading["gaps"]["no_open_epoch"], 0),
+            _differs("the rows whose binding had expired", reading["gaps"]["stale_binding"], 0),
             _differs("the vanished transcripts", reading["vanished"], []),
             _differs("the ledger's failures", sorted(failure["class"] for failure in reading.get("failures", [])),
                      sorted(failures)),

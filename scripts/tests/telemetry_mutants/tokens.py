@@ -27,6 +27,9 @@ _PENDING_WRITE = (
     '                run.counts["deferred"] += 1\n'
     "                return\n")
 
+_SECOND_ROOT = _K + "test_second_root_messages_follow_the_binding_that_held_at_their_time"
+_TOKEN_BOUNDARY = _K + "test_a_message_is_placed_against_the_very_microsecond_of_an_act"
+
 MUTANTS = [
     {"name": "double_count_message_id", "file": _TOKENS, "anchor": _TOKEN_ROW_ANCHOR,
      "replacement": '"message_id": f"{message_id}#{start}", "session_id": session, "role"',
@@ -192,4 +195,35 @@ MUTANTS = [
      "anchor": 'f"AND transcript IN ({source_marks})", (session, *epochs, *sources)):',
      "replacement": '"AND 1", (session, *epochs)):',
      "tests": [_K + "test_check_tokens_deleted_loss_stays_strict_for_a_present_sibling"]},
+    # the binding of a root's messages to the task of an epoch at their time
+    {"name": "continued_root_transcript_not_read_by_the_check", "file": _TOKENS,
+     "anchor": "    for continued in sync.continued_by(conn, epochs).values():\n        sessions |= continued",
+     "replacement": "    for continued in ():\n        sessions |= continued",
+     "tests": [_SECOND_ROOT]},
+    {"name": "opening_time_cut_to_the_millisecond", "file": _TOKENS,
+     "anchor": "            self._opens[session] = sorted((sync.micros(t), e) for t, e in sync._task_opens(self.conn, session)",
+     "replacement": "            self._opens[session] = sorted((sync.micros(t) // 1000 * 1000, e) "
+                    "for t, e in sync._task_opens(self.conn, session)",
+     "tests": [_TOKEN_BOUNDARY]},
+    {"name": "continuation_time_cut_to_the_millisecond", "file": _TOKENS,
+     "anchor": "                    points.append((sync.micros(at), epoch, (at, epoch) in valid))",
+     "replacement": "                    points.append((sync.micros(at) // 1000 * 1000, epoch, (at, epoch) in valid))",
+     "tests": [_TOKEN_BOUNDARY]},
+    {"name": "expired_binding_read_as_want_of_a_task", "file": _TOKENS,
+     "anchor": '            reason = "stale_binding" if who.stale(session, ts_ms) else "no_open_epoch"',
+     "replacement": '            reason = "no_open_epoch"',
+     "tests": [_SECOND_ROOT]},
+    {"name": "coverage_counts_no_expired_binding", "file": _TOKENS,
+     "anchor": "        stale_binding += sum(who.stale(row[0], row[1]) for row in conn.execute(",
+     "replacement": "        stale_binding += 0 * sum(who.stale(row[0], row[1]) for row in conn.execute(",
+     "tests": [_SECOND_ROOT]},
+    {"name": "message_keeps_the_task_after_its_binding_expired", "file": _TOKENS,
+     "anchor": "        if epoch is None or not valid or (ended is not None and ts_ms * 1000 > ended):",
+     "replacement": "        if epoch is None or not valid:",
+     "tests": [_SECOND_ROOT]},
+    {"name": "continuation_before_the_opening_binds_a_root", "file": _TOKENS,
+     "anchor": "            valid = set(sync._valid_continuations(self.conn, session))",
+     "replacement": "            valid = {(sync.parse_time(moment), epoch) for moment, epoch, _ "
+                    "in sync._continuations(self.conn, session)}",
+     "tests": [_SECOND_ROOT]},
 ]

@@ -683,8 +683,9 @@ def _transferred_cause_reason(row: dict, history: "dict | None" = None) -> "str 
 
 
 # The statuses in which an epoch has ended. The product ends an epoch only from `open`
-# (lib/telemetry/sync.py), so none of them is ever left again.
-TERMINAL_TASK_STATUSES = frozenset({"resolved", "abandoned"})
+# (lib/telemetry/sync.py), so none of them is ever left again. `ambiguous` is an end at one
+# time by a resolution and by an abandonment, whose kind the record cannot order.
+TERMINAL_TASK_STATUSES = frozenset({"resolved", "abandoned", "ambiguous"})
 
 
 def _validate_task_line(conn, path, row: dict, bindings: dict, keys: set) -> None:

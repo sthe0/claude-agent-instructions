@@ -14,6 +14,11 @@ _DUAL = "scripts/tests/test_telemetry_dual_write.py::"
 _COMMIT_WRITE = "return end is not None and end <= begun and commit is None and is_eligible(stem, begun)"
 _VISIT_RULE = "if stem == session or unreplayed_bytes(conn, stem) > 0:"
 _MARKS = "end = last[-1] + timedelta(seconds=LIVE_TTL_S)"
+_FOREIGN = _IDENTITY + "test_foreign_root_attaches_to_an_open_epoch_only_by_a_valid_continuation"
+_ENDS = _IDENTITY + "test_epoch_ends_at_its_first_valid_terminal_act_whatever_the_reading_order"
+_REPORT_ACTS = ("scripts/tests/test_core_version_report.py::"
+                "test_unattributed_acts_count_the_acts_a_root_recorded_outside_its_bindings")
+_EXPIRY_RULE = "    return STALE_BINDING if end is not None and _began_at(at, duration) > end else None"
 
 MUTANTS = [
     {"name": "skip_transition_event", "file": _RECORDER,
@@ -163,4 +168,44 @@ MUTANTS = [
      "anchor": '"WHERE session_id = ? AND core_head IS NULL"',
      "replacement": '"WHERE session_id = ?"',
      "tests": [_COST + "test_session_row_carries_core_head_dirty_flag_and_harness_version"]},
+    # the binding of a root to the task of an epoch: attachment by its own acts, its end and its expiry
+    {"name": "continuation_dated_before_the_opening_attaches", "file": _SYNC,
+     "anchor": "        if (opened is not None and at < opened) or not _began_before(at, parse_time(row[4])):",
+     "replacement": "        if not _began_before(at, parse_time(row[4])):",
+     "tests": [_FOREIGN, _ENDS]},
+    {"name": "continuation_dated_after_the_end_attaches", "file": _SYNC,
+     "anchor": "        if (opened is not None and at < opened) or not _began_before(at, parse_time(row[4])):",
+     "replacement": "        if opened is not None and at < opened:",
+     "tests": [_FOREIGN]},
+    {"name": "root_attached_by_no_act_of_its_own_ends_the_epoch", "file": _SYNC,
+     "anchor": "                memo[(session, epoch)] = row is not None and row[0] == epoch, None, True",
+     "replacement": "                memo[(session, epoch)] = True, opened, False",
+     "tests": [_ENDS, _FOREIGN]},
+    {"name": "terminal_act_first_read_ends_the_epoch", "file": _SYNC,
+     "anchor": "        if first is not None and at > first:",
+     "replacement": "        if first is not None:",
+     "tests": [_ENDS]},
+    {"name": "tied_terminal_acts_read_as_resolved", "file": _SYNC,
+     "anchor": "    return (stamp, kinds.pop() if len(kinds) == 1 else AMBIGUOUS)",
+     "replacement": '    return (stamp, "resolved" if "resolved" in kinds else "abandoned")',
+     "tests": [_ENDS]},
+    {"name": "binding_never_expires_at_the_end", "file": _SYNC,
+     "anchor": _EXPIRY_RULE, "replacement": "    return None",
+     "tests": [_ENDS, _FOREIGN, _REPORT_ACTS]},
+    {"name": "act_in_flight_at_the_end_loses_the_task", "file": _SYNC,
+     "anchor": _EXPIRY_RULE,
+     "replacement": "    return STALE_BINDING if end is not None and at > end else None",
+     "tests": [_FOREIGN]},
+    {"name": "act_before_the_attachment_keeps_the_task", "file": _SYNC,
+     "anchor": "    if not bound or (at is not None and since is not None and at < since):",
+     "replacement": "    if not bound:",
+     "tests": [_FOREIGN]},
+    {"name": "root_act_after_the_end_keeps_the_task_when_unstamped", "file": _SYNC,
+     "anchor": "    return (key, None) if reason is None or reason == UNTIMED else (None, reason)",
+     "replacement": "    return key, None",
+     "tests": [_FOREIGN]},
+    {"name": "continued_sessions_not_read_with_their_task", "file": _SYNC,
+     "anchor": "    for session in (continued if continued is not None else continued_by(conn, {epoch})).get(epoch, ()):",
+     "replacement": "    for session in ():",
+     "tests": [_IDENTITY + "test_a_root_is_read_with_a_task_it_continued_after_its_own_first_task"]},
 ]

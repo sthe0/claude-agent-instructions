@@ -5,6 +5,7 @@ from __future__ import annotations
 import json
 import sqlite3
 import uuid
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import ANY
@@ -46,7 +47,8 @@ def put(table, *rows):
 def event(session, kind, seconds, fields=None, **columns) -> str:
     event_id = str(uuid.uuid4())
     put("events", {"event_id": event_id, "session_id": session, "kind": kind, "source_key": columns.pop("source_key", kind),
-                   "provenance": "live", "time": at(seconds), "fields": json.dumps(fields or {}), **columns})
+                   "provenance": "live", "time": columns.pop("time", at(seconds)),
+                   "fields": json.dumps(fields or {}), **columns})
     return event_id
 
 
@@ -263,6 +265,85 @@ def test_winning_line_without_open_epoch_listed_as_gap(world, capsys):
     assert rc == 0
     assert [g["message_id"] for g in out["gaps"]["no_open_epoch"]] == ["m0"]
     assert out["actual"]["input_tokens"] == 3
+
+
+def test_second_root_messages_follow_the_binding_that_held_at_their_time(world, capsys):
+    """A second root attaches to an epoch another root opened by a continuation recorded while the
+    epoch was open, never by one recorded before its opening. Its message before its valid
+    continuation and its message after the epoch's end belong to no task under a binding that
+    held nothing at their time, listed apart from a message that never had an open epoch; its
+    message between the continuation and the end belongs to the epoch's task. A child it
+    launched before the end keeps the task for a message delivered after the end. The tokens of a
+    synthetic epoch stay apart from the task's sums."""
+    origin, task_id, epoch = open_task("opener", "task-second", 10)
+    continued = {"action": "continue", "task_id": task_id, "epoch": epoch}
+    event("guest", "task", 5, continued, source_key="cli:start")
+    event("guest", "task", 15, continued, source_key="cli:start")
+    write_record("UPDATE tasks SET status = 'resolved', ended_at = ? WHERE epoch = ?", at(30), epoch)
+    spawn("guest", "child", 20)
+    put("sessions", {"session_id": "child", "task_origin": origin, "task_id": task_id, "task_epoch": epoch})
+    made_up = event("synthetic", "task", 10, {"action": "open", "task_id": "task-made-up"}, source_key="cli:start")
+    put("tasks", {"origin": origin, "task_id": "task-made-up", "epoch": made_up, "opened_at": at(10), "synthetic": 1})
+    world.transcript("guest", [usage(7, "too-early", "guest", inp=1), usage(20, "bound", "guest", inp=2),
+                               usage(35, "expired", "guest", inp=4)])
+    world.transcript("child", [usage(36, "late", "child", inp=8)])
+    world.transcript("synthetic", [usage(12, "made-up", "synthetic", inp=16)])
+    tokens.collect()
+
+    assert dict(query("SELECT message_id, task_id FROM token_usage")) == {
+        "too-early": None, "bound": task_id, "expired": None, "late": task_id, "made-up": "task-made-up"}
+    rc, out = check(capsys, "--task", task_id)
+    assert rc == 0, out
+    assert [g["message_id"] for g in out["gaps"]["no_open_epoch"]] == []
+    assert sorted(g["message_id"] for g in out["gaps"]["stale_binding"]) == ["expired", "too-early"]
+    assert out["expected"]["input_tokens"] == out["actual"]["input_tokens"] == 10
+    rc, out = check(capsys, "--imported-coverage")
+    assert rc == 0, out
+    assert out["gaps"]["no_open_epoch"] == 2 and out["gaps"]["stale_binding"] == 2
+
+
+def test_a_message_is_placed_against_the_very_microsecond_of_an_act(world, capsys):
+    """A message is known to its millisecond and an act to its microsecond, and the act is read by
+    the microsecond. A message stamped with the millisecond an opening or a continuation fell one
+    microsecond inside came before that act and is no work of the task; the one a millisecond after
+    it is the task's work. A message stamped with the millisecond an epoch's end fell one
+    microsecond before came after the end and is no work of the task; the one a millisecond before
+    the end is its work."""
+    def moment(seconds, microseconds):
+        return (datetime(2026, 1, 1, tzinfo=timezone.utc)
+                + timedelta(seconds=seconds, microseconds=microseconds)).isoformat(timespec="microseconds").replace(
+                    "+00:00", "Z")
+
+    origin = store.origin_id()
+
+    def opened(session, task_id, when):
+        epoch = event(session, "task", 0, {"action": "open", "task_id": task_id}, source_key="cli:start", time=when)
+        put("tasks", {"origin": origin, "task_id": task_id, "epoch": epoch, "opened_at": when})
+        return epoch
+
+    opened("own", "task-own", moment(10, 1))
+    ended = opened("closed", "task-closed", at(0))
+    write_record("UPDATE tasks SET status = 'resolved', ended_at = ? WHERE epoch = ?", moment(19, 999999), ended)
+    held = opened("holder", "task-held", at(0))
+    event("guest", "task", 0, {"action": "continue", "task_id": "task-held", "epoch": held}, source_key="cli:start",
+          time=moment(30, 1))
+    world.transcript("own", [usage(10, "inside-opening", "own", inp=1), usage(10.001, "after-opening", "own", inp=2)])
+    world.transcript("closed", [usage(19.999, "inside-end", "closed", inp=4), usage(20, "after-end", "closed", inp=8)])
+    world.transcript("guest", [usage(30, "inside-continuation", "guest", inp=16),
+                               usage(30.001, "after-continuation", "guest", inp=32)])
+    tokens.collect()
+
+    assert dict(query("SELECT message_id, task_id FROM token_usage")) == {
+        "inside-opening": None, "after-opening": "task-own",
+        "inside-end": "task-closed", "after-end": None,
+        "inside-continuation": None, "after-continuation": "task-held"}
+    for task_id, reason, lost in (("task-own", "no_open_epoch", "inside-opening"),
+                                  ("task-closed", "stale_binding", "after-end"),
+                                  ("task-held", "no_open_epoch", "inside-continuation")):
+        rc, out = check(capsys, "--task", task_id)
+        assert rc == 0, out
+        assert [gap["message_id"] for gap in out["gaps"][reason]] == [lost]
+        assert sum(len(gaps) for gaps in out["gaps"].values() if isinstance(gaps, list)) == 1
 
 
 # --- judge usage ----------------------------------------------------------------------------

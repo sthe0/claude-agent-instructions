@@ -117,7 +117,7 @@ class _Attribution:
 
     def __init__(self, conn):
         self.conn = conn
-        self._opens, self._rows, self._points, self._child = {}, {}, {}, {}
+        self._opens, self._rows, self._points, self._child, self._binds = {}, {}, {}, {}, {}
 
     def _session_row(self, session: str):
         if session not in self._rows:
@@ -128,22 +128,66 @@ class _Attribution:
 
     def opens(self, session: str) -> list:
         if session not in self._opens:
-            self._opens[session] = sorted((int(t.timestamp() * 1000), e) for t, e in sync._task_opens(self.conn, session))
+            # An opening whose time the record does not hold places nothing.
+            self._opens[session] = sorted((sync.micros(t), e) for t, e in sync._task_opens(self.conn, session)
+                                          if t is not None)
         return self._opens[session]
 
+    def binds(self, session: str) -> list:
+        """[(microsecond, epoch, valid)] of the events by which `session` bound itself to a task, by
+        time: each task it opened, which is always valid, and each epoch it named as its explicit
+        continuation, valid by the rule the sync binds by (sync._valid_continuations): it names the
+        task of that epoch and came at or after the epoch's opening and before its end. A continuation
+        dated before the opening or after the end binds the session to that epoch at no moment. An act
+        whose time the record does not hold places nothing. The times are kept to the microsecond the
+        record holds for them (sync.micros): cut to whole milliseconds, an opening or an end a
+        microsecond inside a millisecond would take or give every message of that millisecond."""
+        if session not in self._binds:
+            points = [(moment, epoch, True) for moment, epoch in self.opens(session)]
+            valid = set(sync._valid_continuations(self.conn, session))
+            for moment, epoch, _ in sync._continuations(self.conn, session):
+                at, row = sync.parse_time(moment), self.conn.execute(
+                    "SELECT task_id FROM tasks WHERE epoch = ?", (epoch,)).fetchone()
+                if at is not None and row is not None:
+                    points.append((sync.micros(at), epoch, (at, epoch) in valid))
+            self._binds[session] = sorted(points)
+        return self._binds[session]
+
+    def _attached(self, session: str, ts_ms: "int | None"):
+        """(epoch, valid, end in microseconds or None) of the latest act by which `session` bound
+        itself to a task at or before `ts_ms`; (None, False, None) when it had bound itself to none by
+        then."""
+        before = [(us, epoch, valid) for us, epoch, valid in self.binds(session)
+                  if ts_ms is not None and us <= ts_ms * 1000]
+        if not before:
+            return None, False, None
+        epoch, valid = before[-1][1:]
+        row = self.conn.execute("SELECT ended_at FROM tasks WHERE epoch = ?", (epoch,)).fetchone()
+        ended = sync.parse_time(row[0]) if row else None
+        return epoch, valid and row is not None, sync.micros(ended)
+
     def epoch_at(self, session: str, ts_ms: "int | None"):
-        """(origin, task_id, epoch) open in `session` at `ts_ms`: the latest live opening at or
-        before it when the session has live openings (None before the first), else the session's
-        own task key (a child's contour task, an imported session's history task)."""
-        opens = self.opens(session)
-        if opens:
-            before = [epoch for moment, epoch in opens if ts_ms is not None and moment <= ts_ms]
-            if not before:
-                return None
-            row = self.conn.execute("SELECT origin, task_id, epoch FROM tasks WHERE epoch = ?", (before[-1],)).fetchone()
-            return tuple(row) if row else None
-        row = self._session_row(session)
-        return (row[2], row[3], row[4]) if row and row[3] is not None else None
+        """(origin, task_id, epoch) of the task `session` was bound to at `ts_ms`, else None. A session
+        that bound itself to a task by its own acts (lib/telemetry/sync.py) is bound to the task of
+        the latest of them at or before the moment while that binding held: the continuation of
+        another open epoch moves it there, and the end of the bound epoch ends it, so a message
+        after the end is no work of the task. A continuation that names another task binds the
+        session to nothing. A session that bound itself by no act of its own keeps its own task key
+        at every moment (a child's contour task, an imported session's history task)."""
+        if not self.binds(session):
+            row = self._session_row(session)
+            return (row[2], row[3], row[4]) if row and row[3] is not None else None
+        epoch, valid, ended = self._attached(session, ts_ms)
+        if epoch is None or not valid or (ended is not None and ts_ms * 1000 > ended):
+            return None
+        row = self.conn.execute("SELECT origin, task_id, epoch FROM tasks WHERE epoch = ?", (epoch,)).fetchone()
+        return tuple(row) if row else None
+
+    def stale(self, session: str, ts_ms: "int | None") -> bool:
+        """Whether `session` bound itself to a task whose binding no longer held at `ts_ms`: the epoch
+        had ended, or the continuation bound it to nothing."""
+        epoch, valid, ended = self._attached(session, ts_ms)
+        return epoch is not None and (not valid or (ended is not None and ts_ms * 1000 > ended))
 
     def is_child(self, session: str) -> bool:
         if session not in self._child:
@@ -464,9 +508,15 @@ def _last_line_end(path: Path, size: int) -> int:
 
 
 def _task_sessions(conn, epochs: set) -> set:
+    """The sessions whose acts may be the work of `epochs`: those whose row names one of them (the
+    key a launch or an import gave them), those that opened one of them, and those that attached
+    themselves to one of them by a valid explicit continuation (sync._valid_continuations). Which
+    act of such a session was the work of an epoch is judged per act by its time (_Attribution)."""
     marks = ",".join("?" for _ in epochs)
     sessions = {r[0] for r in conn.execute(f"SELECT session_id FROM sessions WHERE task_epoch IN ({marks})", list(epochs))}
     sessions |= {r[0] for r in conn.execute(f"SELECT session_id FROM events WHERE event_id IN ({marks})", list(epochs))}
+    for continued in sync.continued_by(conn, epochs).values():
+        sessions |= continued
     return sessions
 
 
@@ -514,8 +564,9 @@ def _deleted_source_losses(conn, epochs: set, sessions: set, vanished: list, bes
 
 def _judge_events(conn, keys: list) -> list:
     ids = set()
+    continued = sync.continued_by(conn, {key[2] for key in keys})
     for key in keys:
-        ids.update(sync.events_of_task(conn, *key))
+        ids.update(sync.events_of_task(conn, *key, continued))
     if not ids:
         return []
     marks = ",".join("?" for _ in ids)
@@ -545,8 +596,9 @@ def check_task(conn, task_id: str, require_spawn: bool = False, require_compacti
         return {"ok": False, "usage_error": f"no task {task_id!r} in the record"}
     epochs = {key[2] for key in keys}
     who = _Attribution(conn)
-    gaps = {"no_open_epoch": [], "owned_by_another_task": [], "grown_since_read": [], "missing_judge_call": [],
-            "unexpected_judge_rows": [], "judge_rows_without_usage": 0, "judge_usage_conflict": [],
+    gaps = {"no_open_epoch": [], "stale_binding": [], "owned_by_another_task": [], "grown_since_read": [],
+            "missing_judge_call": [], "unexpected_judge_rows": [], "judge_rows_without_usage": 0,
+            "judge_usage_conflict": [],
             "judge_session_shared": [], DELETED_SOURCE_LOSS: []}
     best, vanished = {}, []
     task_sessions = sorted(_task_sessions(conn, epochs))
@@ -576,7 +628,10 @@ def check_task(conn, task_id: str, require_spawn: bool = False, require_compacti
             continue
         key = who.epoch_at(session, ts_ms)
         if key is None:
-            gaps["no_open_epoch"].append({"message_id": message_id, "session_id": session})
+            # A message after the end of the epoch the session was bound to is lost to a stale
+            # binding, not to the want of a task.
+            reason = "stale_binding" if who.stale(session, ts_ms) else "no_open_epoch"
+            gaps[reason].append({"message_id": message_id, "session_id": session})
         elif key[2] in epochs:
             _add(expected, counts)
     deleted_sources = _deleted_source_losses(conn, epochs, set(task_sessions), vanished, best)
@@ -686,8 +741,13 @@ def check_imported_coverage(conn, bound=None, known=frozenset()) -> dict:
     """Every transcript with usage fields has token rows and a last collector read that committed
     up to the last complete line it attempted (an attempt left open within the committed range
     attempted nothing new); bytes appended since are listed, not counted. A transcript deleted
-    after it was listed is listed under `vanished`, neither covered nor uncovered."""
-    uncovered, grown, covered, no_open_epoch, vanished = [], [], 0, 0, []
+    after it was listed is listed under `vanished`, neither covered nor uncovered. A token row
+    that names no task counts under `no_open_epoch`; the rows among them whose session had bound
+    itself to a task whose binding no longer held at their time (sync._Attribution.stale) are
+    counted apart under `stale_binding`. A row whose time the record does not hold is counted
+    under `no_open_epoch` alone: nothing places it on either side of an end."""
+    uncovered, grown, covered, no_open_epoch, stale_binding, vanished = [], [], 0, 0, 0, []
+    who = _Attribution(conn)
     for path, session, _ in transcripts():
         try:
             verdict = _transcript_coverage(conn, path, session)
@@ -705,10 +765,14 @@ def check_imported_coverage(conn, bound=None, known=frozenset()) -> dict:
             grown.append({"transcript": str(path), "bytes": appended})
         no_open_epoch += conn.execute("SELECT COUNT(*) FROM token_usage WHERE transcript = ? AND task_id IS NULL",
                                       (str(path),)).fetchone()[0]
+        stale_binding += sum(who.stale(row[0], row[1]) for row in conn.execute(
+            "SELECT session_id, ts_ms FROM token_usage WHERE transcript = ? AND task_id IS NULL AND ts_ms < ?",
+            (str(path), UNKNOWN_RANK)).fetchall())
     judge = judge_ledger_coverage(conn, bound, known)
     return {"ok": not uncovered and not judge["failures"], "covered": covered, "uncovered": uncovered,
             "judge": judge, "failures": judge["failures"], "excused": judge["excused"],
-            "gaps": {"grown_since_read": grown, "no_open_epoch": no_open_epoch}, "vanished": vanished}
+            "gaps": {"grown_since_read": grown, "no_open_epoch": no_open_epoch, "stale_binding": stale_binding},
+            "vanished": vanished}
 
 
 def _judge_call_lines(path: Path, limit: int):

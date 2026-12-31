@@ -23,6 +23,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import math
 import os
 import subprocess
 import time
@@ -74,12 +75,26 @@ def _iso(moment: datetime) -> str:
 NO_TIME_ROWS = "no_time_rows"
 
 
+_EPOCH = datetime(1970, 1, 1, tzinfo=timezone.utc)
+
+
 def parse_time(text: "str | None") -> "datetime | None":
     """A stored event time as an aware UTC datetime; None for the empty time of an imported row
-    whose source line carried no time."""
+    whose source line carried no time, and for a time written without an offset. Such a time is
+    no proven moment: read by the clock of the machine that runs, the same act would fall before
+    an opening in one time zone and after it in another, so the record treats it as an act whose
+    time it does not hold and places nothing by it."""
     if not text:
         return None
-    return datetime.fromisoformat(text).astimezone(timezone.utc)
+    found = datetime.fromisoformat(text)
+    return found.astimezone(timezone.utc) if found.tzinfo is not None else None
+
+
+def micros(moment: "datetime | None") -> "int | None":
+    """A moment in whole microseconds since the epoch, None for no moment. Read by integer
+    arithmetic: the floating product of a timestamp and a thousand rounds to either side of a
+    millisecond, and a message is placed against the very microsecond of an act."""
+    return None if moment is None else (moment - _EPOCH) // timedelta(microseconds=1)
 
 
 _UNTIMED_ROW_IDS = "_untimed_row_ids"
@@ -278,21 +293,168 @@ def _task_opens(conn, session: str) -> "list[tuple[datetime, str]]":
 
 
 def _task_row(conn, epoch: str, task_keys=None):
-    """(origin, task_id, epoch, weight_class) of the task row opened by `epoch`, or None: from
-    `task_keys` (read before the write transaction, see _read_task_keys) when it holds the epoch,
-    else by an indexed lookup on `conn`, which catches a row filed after that read."""
+    """(origin, task_id, epoch, weight_class, ended_at, opened_at) of the task row opened by `epoch`,
+    or None: from `task_keys` (read before the write transaction, see _read_task_keys) when it holds the
+    epoch, else by an indexed lookup on `conn`, which catches a row filed after that read."""
     if task_keys and epoch in task_keys:
         return task_keys[epoch]
-    row = conn.execute("SELECT origin, task_id, epoch, weight_class FROM tasks WHERE epoch = ?", (epoch,)).fetchone()
+    row = conn.execute(
+        "SELECT origin, task_id, epoch, weight_class, ended_at, opened_at FROM tasks WHERE epoch = ?", (epoch,)).fetchone()
     return tuple(row) if row else None
 
 
-def _task_key_for(conn, session: str, moment: str, explicit_epoch: "str | None", opens=None, task_keys=None):
+def _began_before(act: "datetime | None", end: "datetime | None") -> bool:
+    """Whether a moment that is known (`act`) lies at or before an epoch's end `end`: False only
+    when both are known and the moment is later."""
+    return act is None or end is None or act <= end
+
+
+UNBOUND, UNTIMED, STALE_BINDING = "unbound", "untimed", "stale_binding"
+REASONS = (STALE_BINDING, UNBOUND, UNTIMED)
+
+
+def _continuations(conn, session: str) -> "list[tuple[str, str, str]]":
+    """(time, epoch, task it names) of the explicit continuations of an epoch that `session`
+    recorded, in the order the record holds them."""
+    return [(r[0], r[1], r[2]) for r in conn.execute(
+        "SELECT time, json_extract(fields, '$.epoch'), json_extract(fields, '$.task_id') FROM events "
+        "WHERE session_id = ? AND kind = 'task' AND json_extract(fields, '$.action') = 'continue'", (session,))]
+
+
+def _opening(conn, epoch: str):
+    """(the session that opened `epoch`, the time of its opening event), or None when the record
+    holds no event of that id."""
+    return conn.execute("SELECT session_id, time FROM events WHERE event_id = ?", (epoch,)).fetchone()
+
+
+def _binding(conn, session: str, epoch: str, task_id, memo=None, row=None, task_keys=None, continuations=None
+            ) -> "tuple[bool, datetime | None, bool]":
+    """(whether, from when, whether it outlasts the epoch's end) `session` is attached to the task
+    row that `epoch` opened (`row`, the task row from _task_row, holds the opening time when the
+    record has no opening event of the epoch). A caller inside a write transaction passes the task
+    rows it read before it (`task_keys`, from _read_task_keys) and the session's continuations
+    (`continuations`, from _continuations), so the rule is applied without a lookup. A root
+    attaches by an act of its own: its opening of the epoch, or its earliest valid explicit
+    continuation of the epoch, one dated at or after the epoch's opening and before its end that
+    names the epoch's task (_valid_continuations). A continuation dated before the opening, one
+    naming another task or one of an ended epoch attaches the root to nothing, though the recorder
+    stamps its later events with the epoch. A session that attached by neither act of its own holds
+    the task its `sessions` row names, the key a launch or an import gave it, and keeps it past the
+    epoch's end: a launched session keeps the task to the end of its work, late delivery included
+    (see _materialize_session). The time is None when the record holds no time of the act that
+    attached the session. `memo` spares a caller that places many acts of one session the repeat
+    lookups."""
+    memo = {} if memo is None else memo
+    if (session, epoch) not in memo:
+        opener = _opening(conn, epoch)
+        opened = parse_time(opener[1]) if opener else (parse_time(row[5]) if row else None)
+        if opener and opener[0] == session:
+            memo[(session, epoch)] = True, opened, False
+        else:
+            if ("continuations", session) not in memo:
+                memo[("continuations", session)] = _continuations(conn, session) if continuations is None else continuations
+            known = [at for at, continued in _valid_continuations(
+                conn, session, memo[("continuations", session)], task_keys) if continued == epoch]
+            if known:
+                memo[(session, epoch)] = True, min(known), False
+            else:
+                row = conn.execute("SELECT task_epoch FROM sessions WHERE session_id = ?", (session,)).fetchone()
+                memo[(session, epoch)] = row is not None and row[0] == epoch, None, True
+    return memo[(session, epoch)]
+
+
+def _began_at(at: "datetime | None", duration=None):
+    """When an act recorded at `at` began: `duration` seconds earlier when the record holds a
+    length of the act in seconds that it can hold, else at `at`. None when it holds no time of
+    the act."""
+    if at is None or not isinstance(duration, (int, float)) or isinstance(duration, bool) \
+            or not math.isfinite(duration) or duration < 0:
+        return at
+    return at - timedelta(seconds=duration)
+
+
+def _unbound_reason(binding, at: "datetime | None", end: "datetime | None", duration=None) -> "str | None":
+    """None when an act that a session recorded at `at` is the work of the epoch it was bound to
+    (see _binding) and that ended at `end`, None while it is open; else the recorded reason it is
+    not. A session attached to the epoch by neither an opening nor a valid continuation has no
+    task to give its acts, nor has a root given one before attaching or after the epoch ended:
+    the binding expired at the end. An act is placed by the time the record holds for it, never
+    by the time it began, which lies before the opening or the continuation its own command
+    wrote. An act of a root that began at or before the end was in flight at the end and keeps
+    the task. An act with no recorded time cannot be placed on either side of an end, and the
+    record discloses it (UNTIMED) rather than guess."""
+    bound, since, lasting = binding
+    if not bound or (at is not None and since is not None and at < since):
+        return UNBOUND
+    if lasting:
+        return None
+    if at is None:
+        return None if end is None else UNTIMED
+    return STALE_BINDING if end is not None and _began_at(at, duration) > end else None
+
+
+def _live_key(conn, session: str, key, moment: str, duration=None, task_keys=None, memo=None):
+    """`key` when the act of `session` at `moment` is the work of the epoch of that key, else None
+    (see _unbound_reason). An act that names no epoch and whose time the record does not hold keeps
+    the key: it names no binding to check, and a gap in the times takes no work from the task."""
+    if key is None or not key[2]:
+        return key
+    row = _task_row(conn, key[2], task_keys)
+    if row is None:
+        return key
+    reason = _unbound_reason(_binding(conn, session, row[2], row[1], memo, row, task_keys), parse_time(moment),
+                             parse_time(row[4]), duration)
+    return key if reason is None or reason == UNTIMED else None
+
+
+def unbound_acts(conn, epoch: str, ended_at: "str | None") -> "dict[str, str]":
+    """{event id: reason} of the events that name `epoch` in their fields and are no work of its
+    task. A stamp names the epoch of a binding, and it is evidence of the task only while that
+    binding held (see _unbound_reason)."""
+    row = _task_row(conn, epoch)
+    if row is None:
+        return {}
+    end, bindings, out = parse_time(ended_at), {}, {}
+    for event_id, session, moment, duration in conn.execute(
+            "SELECT event_id, session_id, time, json_extract(fields, '$.duration_s') FROM events "
+            "WHERE json_extract(fields, '$.task_epoch') = ?", (epoch,)):
+        reason = _unbound_reason(_binding(conn, session, epoch, row[1], bindings, row), parse_time(moment),
+                                 end, duration)
+        if reason:
+            out[event_id] = reason
+    return out
+
+
+def _valid_continuations(conn, session: str, continuations=None, task_keys=None) -> "list[tuple[datetime, str]]":
+    """(time, epoch) of the continuations by which `session` attached itself to task rows: those
+    naming the task of the epoch they continue, dated by the record at or after that epoch's
+    opening and before its end. A continuation dated before the opening named an epoch that was
+    not open yet and attaches nothing: the root attaches to the task by no act of its own until it
+    records a valid continuation, and its acts naming the epoch until then are no work of the
+    task. A continuation whose time the record does not hold places nothing."""
+    if continuations is None:
+        continuations = _continuations(conn, session)
+    out = []
+    for moment, epoch, named in continuations:
+        row, at = _task_row(conn, epoch, task_keys), parse_time(moment)
+        if not row or row[1] != named or at is None:
+            continue
+        opened = parse_time(row[5])
+        if (opened is not None and at < opened) or not _began_before(at, parse_time(row[4])):
+            continue
+        out.append((at, epoch))
+    return out
+
+
+def _task_key_for(conn, session: str, moment: str, explicit_epoch: "str | None", opens=None, task_keys=None,
+                  continuations=None):
     """(origin, task_id, epoch) the event of `session` at `moment` belongs to: the epoch it
-    names, else the session's task row whose opening event is the latest at or before the event,
-    else the session row's own task key, else None. A caller attributing many events of one
-    session passes `opens` (from _task_opens) read once, instead of a re-read per event, and
-    `task_keys` (from _read_task_keys) so the task rows need no lookup inside its transaction."""
+    names, else the task row of the session's latest act of attachment at or before the event, an
+    opening of its own or an explicit continuation of an epoch that names the epoch's task, else
+    the session row's own task key, else None. A caller attributing many events of one
+    session passes `opens` (from _task_opens) and `continuations` (from _continuations) read
+    once, instead of a re-read per event, and `task_keys` (from _read_task_keys) so the task
+    rows need no lookup inside its transaction."""
     if explicit_epoch:
         row = _task_row(conn, explicit_epoch, task_keys)
         if row:
@@ -300,7 +462,8 @@ def _task_key_for(conn, session: str, moment: str, explicit_epoch: "str | None",
     if opens is None:
         opens = _task_opens(conn, session)
     stamp = parse_time(moment)
-    before = [(t, i) for t, i in opens if t is not None and stamp is not None and t <= stamp]
+    acts = list(opens) + _valid_continuations(conn, session, continuations, task_keys)
+    before = [(t, i) for t, i in acts if t is not None and stamp is not None and t <= stamp]
     if before:
         row = _task_row(conn, max(before)[1], task_keys)
         if row:
@@ -311,24 +474,115 @@ def _task_key_for(conn, session: str, moment: str, explicit_epoch: "str | None",
     return None
 
 
-def events_of_task(conn, task_origin: str, task_id: str, epoch: str) -> "list[str]":
-    """The ids of the events attributed to one task row: those naming its epoch in their fields,
-    and those naming none, whose session's attribution rule lands on this row."""
+def _root_unstamped_key(conn, session: str, moment, duration, opens, continuations, task_keys=None, memo=None):
+    """(task key or None, the recorded reason it is None) of an event of a root `session` that
+    names no epoch in its fields and whose recorded length, when it holds one, is `duration`
+    seconds: the task row the rule of _task_key_for lands it on while the root's binding to that
+    row held, else none. An event whose time the record does not hold keeps the row when the end
+    of that row's epoch cannot place it (UNTIMED, counted by unbound_acts alone). `task_keys`
+    holds the task rows (see _read_task_keys) when the caller reads many events of the session."""
+    key = _task_key_for(conn, session, moment, None, opens, task_keys, continuations)
+    if key is None:
+        return None, UNBOUND
+    if not key[2]:
+        return key, None
+    row = _task_row(conn, key[2], task_keys)
+    if row is None:
+        return key, None
+    reason = _unbound_reason(_binding(conn, session, row[2], row[1], memo, row, task_keys, continuations),
+                             parse_time(moment), parse_time(row[4]), duration)
+    return (key, None) if reason is None or reason == UNTIMED else (None, reason)
+
+
+def continued_by(conn, epochs=None) -> "dict[str, set[str]]":
+    """{epoch: the sessions that attached themselves to it by a valid explicit continuation}
+    (see _valid_continuations), for the epochs named, for every epoch when none is. A session's
+    row keeps the first task it attached to, so the work a root did for a task it continued later
+    is found with that task through this map alone. The continuation events are read once per
+    chunk of epochs: a caller that reads many tasks reads them all once and hands the map to
+    events_of_task."""
+    epochs = None if epochs is None else set(epochs)
+    if epochs is not None and not epochs:
+        return {}
+    named_epochs = [] if epochs is None else sorted(epochs)
+    chunks = [None] if epochs is None else [
+        named_epochs[i:i + _TASK_KEYS_CHUNK] for i in range(0, len(named_epochs), _TASK_KEYS_CHUNK)]
+    candidates = set()
+    for chunk in chunks:
+        named = "" if chunk is None else f" AND json_extract(fields, '$.epoch') IN ({','.join('?' for _ in chunk)})"
+        candidates |= {r[0] for r in conn.execute(
+            "SELECT DISTINCT session_id FROM events WHERE kind = 'task' "
+            f"AND json_extract(fields, '$.action') = 'continue'{named}",
+            [] if chunk is None else chunk).fetchall()}
+    out = {}
+    for session in sorted(candidates):
+        for _, epoch in _valid_continuations(conn, session):
+            if epochs is None or epoch in epochs:
+                out.setdefault(epoch, set()).add(session)
+    return out
+
+
+def events_of_task(conn, task_origin: str, task_id: str, epoch: str, continued=None) -> "list[str]":
+    """The ids of the events attributed to one task row: those naming its epoch in their fields, and
+    those naming none, whose session's attribution rule lands on this row. A root's binding to the
+    epoch expired at the epoch's end, so its acts recorded after the end are in neither part. A
+    root that attached itself to the epoch by a valid continuation did its later work for it,
+    though its `sessions` row keeps the first task it attached to: those sessions are read from
+    `continued`, the map of continued_by, which a caller that reads one task leaves to be read
+    for its epoch alone. An act whose time the record does not hold keeps the epoch it names:
+    its stamp is the only evidence of it, and unbound_acts only counts it (UNTIMED)."""
     target = (task_origin, task_id, epoch)
+    row = _task_row(conn, epoch)
+    if row is None or row[:2] != target[:2]:
+        return []
     chosen = {r[0] for r in conn.execute(
         "SELECT event_id FROM events WHERE json_extract(fields, '$.task_epoch') = ?", (epoch,))}
-    sessions = {r[0] for r in conn.execute(
-        "SELECT session_id FROM sessions WHERE task_origin = ? AND task_id = ? AND task_epoch = ?", target)}
+    chosen -= {event_id for event_id, reason in unbound_acts(conn, epoch, row[4]).items() if reason != UNTIMED}
+    sessions = {r[0]: r[1] for r in conn.execute(
+        "SELECT session_id, parent_session FROM sessions WHERE task_origin = ? AND task_id = ? AND task_epoch = ?",
+        target)}
     opener = conn.execute("SELECT session_id FROM events WHERE event_id = ?", (epoch,)).fetchone()
     if opener:
-        sessions.add(opener[0])
-    for session in sessions:
+        sessions[opener[0]] = None
+    for session in (continued if continued is not None else continued_by(conn, {epoch})).get(epoch, ()):
+        if session not in sessions:
+            held = conn.execute("SELECT parent_session FROM sessions WHERE session_id = ?", (session,)).fetchone()
+            sessions[session] = held[0] if held else None
+    for session, parent in sessions.items():
         opens = _task_opens(conn, session)
+        continuations = _continuations(conn, session)
         for event_id, moment, raw in conn.execute(
                 "SELECT event_id, time, fields FROM events WHERE session_id = ?", (session,)).fetchall():
-            if _fields(raw).get("task_epoch") is None and _task_key_for(conn, session, moment, None, opens) == target:
+            fields = _fields(raw)
+            if fields.get("task_epoch") is not None:
+                continue
+            key = _task_key_for(conn, session, moment, None, opens, None, continuations)
+            if parent is None:
+                key = _root_unstamped_key(conn, session, moment, fields.get("duration_s"), opens, continuations)[0]
+            if key == target:
                 chosen.add(event_id)
     return sorted(chosen)
+
+
+def unbound_session_acts(conn, session: str) -> "dict[str, str]":
+    """{event id: reason} of the events of a root `session` that name no epoch in their fields
+    and are the work of no task row, each judged as events_of_task judges it (see
+    _root_unstamped_key): an act the recorder wrote before the session attached itself by an
+    opening or a valid continuation, and one the session recorded after the end of the epoch it
+    was bound to. Stamped events are counted by unbound_acts; the two count no event twice."""
+    opens, continuations, memo, out = _task_opens(conn, session), _continuations(conn, session), {}, {}
+    epochs = [i for _, i in opens] + [e for _, e, _ in continuations] + [_session_epoch(conn, session)]
+    task_keys = _read_task_keys(conn, epochs)
+    for event_id, moment, raw in conn.execute(
+            "SELECT event_id, time, fields FROM events WHERE session_id = ?", (session,)).fetchall():
+        fields = _fields(raw)
+        if fields.get("task_epoch") is not None:
+            continue
+        key, reason = _root_unstamped_key(conn, session, moment, fields.get("duration_s"), opens, continuations,
+                                          task_keys, memo)
+        if key is None:
+            out[event_id] = reason
+    return out
 
 
 def unattached_contour_count(conn) -> int:
@@ -477,35 +731,59 @@ def _session_events(conn, session: str) -> list:
         "SELECT event_id, kind, time, fields FROM events WHERE session_id = ? ORDER BY time, event_id", (session,))]
 
 
-def _first_open(conn, session: str):
-    row = conn.execute(
-        "SELECT t.origin, t.task_id, t.epoch FROM events e JOIN tasks t ON t.epoch = e.event_id "
-        "WHERE e.session_id = ? AND e.kind = 'task' ORDER BY e.time LIMIT 1", (session,)).fetchone()
-    return tuple(row) if row else None
+def _first_open(conn, session: str, continuations=None, task_keys=None):
+    """(origin, task_id, epoch) of the task row the session attached itself to first by an act of
+    its own: the earliest in time of the epochs it opened and of the epochs it named as valid
+    explicit continuations (see _valid_continuations), whichever act came first. Events are
+    ordered as moments, whatever the offset their times are written with; an opening whose time
+    the record cannot read is held to be first over a continuation, and over another opening only
+    when no other opening has a time. A continuation dated before the opening of its epoch, one
+    of an epoch that had already ended or one that names another task attaches to nothing."""
+    first = None
+    for event_id, moment, origin, named in conn.execute(
+            "SELECT e.event_id, e.time, t.origin, t.task_id FROM events e JOIN tasks t ON t.epoch = e.event_id "
+            "WHERE e.session_id = ? AND e.kind = 'task'", (session,)):
+        at = parse_time(moment)
+        if first is None or (at is not None and (first[1] is None or at < first[1])):
+            first = ((origin, named, event_id), at)
+    for at, epoch in _valid_continuations(conn, session, continuations, task_keys):
+        # A valid continuation earlier than the session's own opening attached it first.
+        if first is None or (first[1] is not None and at < first[1]):
+            first = (_task_row(conn, epoch)[:3], at)
+    return first[0] if first else None
 
 
 _TASK_KEYS_CHUNK = 500
 
 
 def _read_task_keys(conn, epochs) -> dict:
-    """{epoch: (origin, task_id, epoch, weight_class)} of the task rows opened by `epochs`, read in
-    chunks that stay under SQLite's bound-parameter limit."""
+    """{epoch: (origin, task_id, epoch, weight_class, ended_at, opened_at)} of the task rows opened by
+    `epochs`, the shape _task_row returns, read in chunks that stay under SQLite's bound-parameter
+    limit."""
     wanted = sorted({e for e in epochs if e})
     found = {}
     for start in range(0, len(wanted), _TASK_KEYS_CHUNK):
         chunk = wanted[start:start + _TASK_KEYS_CHUNK]
         marks = ", ".join("?" * len(chunk))
         for row in conn.execute(
-                f"SELECT origin, task_id, epoch, weight_class FROM tasks WHERE epoch IN ({marks})", chunk):
+                f"SELECT origin, task_id, epoch, weight_class, ended_at, opened_at FROM tasks WHERE epoch IN ({marks})", chunk):
             found[row[2]] = tuple(row)
     return found
 
 
 def _spawn_row(conn, session: str):
-    """(parent session, time, fields) of the earliest spawn event naming `session` as its child."""
-    return conn.execute(
-        "SELECT session_id, time, fields FROM events WHERE kind = 'spawn' AND child_session_id = ? "
-        "ORDER BY time LIMIT 1", (session,)).fetchone()
+    """(parent session, time, fields) of the earliest spawn event naming `session` as its child,
+    the earliest by its time read as a moment whatever the offset it is written with; one whose
+    time cannot be read is returned only when the record holds no other."""
+    rows = conn.execute(
+        "SELECT session_id, time, fields FROM events WHERE kind = 'spawn' AND child_session_id = ?",
+        (session,)).fetchall()
+    dated = []
+    for row in rows:
+        at = parse_time(row[1])
+        if at is not None:
+            dated.append((at, row))
+    return min(dated, key=lambda item: item[0])[1] if dated else (rows[0] if rows else None)
 
 
 def _session_event(events: list) -> "dict | None":
@@ -527,35 +805,44 @@ def _read_session(conn, session: str, outside: bool = False) -> dict:
 
     When read outside the write transaction (`outside`), the dict also holds `task_keys`: the task
     rows of every epoch the transaction may need. These are the epochs of the session's task opens
-    and first open, the ones its spawn and judge events name, and those its session row already
-    holds. A child session with no task open of its own takes its key from its parent, so for it
-    the map also holds the epoch the spawn names and the parent's opens and session-row epoch, and
-    the dict keeps the parent's opens (`parent`, `parent_opens`). The transaction then runs no
+    and first open, those of its explicit continuations, the ones its spawn and judge events name,
+    and those its session row already holds. A child session with no task open of its own takes its
+    key from its parent, so for it the map also holds the epoch the spawn names and the parent's
+    opens, continuations and session-row epoch, and the dict keeps the parent's (`parent`,
+    `parent_opens`, `parent_continuations`). The transaction then runs no
     tasks lookup unless an epoch it needs had no task row at the time of this read. Read inside the transaction, there is
     nothing to save by reading ahead, so the map is empty and each lookup runs where it is needed."""
     events = _session_events(conn, session)
     opens = _task_opens(conn, session)
-    first_open = _first_open(conn, session)
-    read = {"events": events, "opens": opens, "first_open": first_open, "task_keys": {}}
+    continuations = _continuations(conn, session)
+    read = {"events": events, "opens": opens, "continuations": continuations, "first_open": None,
+            "task_keys": {}}
     if not outside or not events:
+        read["first_open"] = _first_open(conn, session)
         return read
     epochs = [i for _, i in opens]
+    epochs += [e for _, e, _ in continuations]
     epochs += [f.get("task_epoch") for _, kind, _, f in events if kind in ("spawn", "judge")]
     epochs.append(_session_epoch(conn, session))
+    read["task_keys"] = _read_task_keys(conn, epochs)
+    first_open = read["first_open"] = _first_open(conn, session, continuations, read["task_keys"])
     if first_open:
         # Usually one of `opens`; kept for a row the importer filed under another task event.
-        epochs.append(first_open[2])
-    else:
-        spawn_row = _spawn_row(conn, session)
-        parent = _parent_of(_session_event(events), spawn_row)
-        if parent:
-            parent_opens = _task_opens(conn, parent)
-            epochs += [i for _, i in parent_opens]
-            epochs.append(_session_epoch(conn, parent))
-            if spawn_row:
-                epochs.append(_fields(spawn_row[2]).get("task_epoch"))
-            read.update(parent=parent, parent_opens=parent_opens)
-    read["task_keys"] = _read_task_keys(conn, epochs)
+        if first_open[2] not in read["task_keys"]:
+            read["task_keys"].update(_read_task_keys(conn, [first_open[2]]))
+        return read
+    spawn_row = _spawn_row(conn, session)
+    parent = _parent_of(_session_event(events), spawn_row)
+    if parent:
+        parent_opens = _task_opens(conn, parent)
+        parent_continuations = _continuations(conn, parent)
+        epochs += [i for _, i in parent_opens]
+        epochs += [e for _, e, _ in parent_continuations]
+        epochs.append(_session_epoch(conn, parent))
+        if spawn_row:
+            epochs.append(_fields(spawn_row[2]).get("task_epoch"))
+        read.update(parent=parent, parent_opens=parent_opens, parent_continuations=parent_continuations)
+        read["task_keys"].update(_read_task_keys(conn, epochs))
     return read
 
 
@@ -575,21 +862,74 @@ def _read_outside(task_rows: bool, session: str):
         conn.close()
 
 
+AMBIGUOUS = "ambiguous"
+
+
+def _first_end(conn, epoch: str):
+    """(time, status) of the first valid terminal act of `epoch` the record holds, or None while
+    it holds none. A terminal act is the epoch's abandonment or its resolution, by a root bound
+    to the epoch at the time it acted (see _binding) and after the epoch opened; both name the
+    epoch, and the one that came first in time ends it, whichever session or batch delivered the
+    acts. A resolution and an abandonment at one and the same time end the epoch with its kind
+    unreadable (AMBIGUOUS): the record holds no order of the two. The times are compared as
+    moments, so they need not share an offset."""
+    row = _task_row(conn, epoch)
+    if row is None:
+        return None
+    first, kinds, stamp, memo = None, set(), None, {}
+    opening = _opening(conn, epoch)
+    opened = parse_time(opening[1]) if opening else parse_time(row[5])
+    for session, moment, kind in conn.execute(
+            "SELECT session_id, time, kind FROM events WHERE json_extract(fields, '$.task_epoch') = ? AND ("
+            "(kind = 'task' AND json_extract(fields, '$.action') = 'abandon') OR "
+            "(kind = 'command' AND json_extract(fields, '$.node_after') = 'RESOLVED'))", (epoch,)):
+        at = parse_time(moment)
+        bound, since, lasting = _binding(conn, session, epoch, row[1], memo, row)
+        if (at is None or lasting or not bound or since is None or at < since
+                or (opened is not None and at < opened)):
+            continue
+        if first is not None and at > first:
+            continue
+        if first is None or at < first:
+            first, kinds, stamp = at, set(), moment
+        kinds.add("abandoned" if kind == "task" else "resolved")
+    if first is None:
+        return None
+    return (stamp, kinds.pop() if len(kinds) == 1 else AMBIGUOUS)
+
+
+def _end_task(conn, epoch: str, first) -> None:
+    """Give the task row of `epoch` the end that `first` names, a (time, status) pair, unless the
+    opening event has not been filed yet or the row holds that end or an earlier one."""
+    if first is None:
+        return
+    stored = conn.execute("SELECT status, ended_at FROM tasks WHERE epoch = ?", (epoch,)).fetchone()
+    if stored is not None and stored[0] != "open":
+        held, found = parse_time(stored[1]), parse_time(first[0])
+        if held is not None and (found is None or held < found or held == found and stored[0] == first[1]):
+            return
+    conn.execute("UPDATE tasks SET status = ?, ended_at = ? WHERE epoch = ?", (first[1], first[0], epoch))
+
+
 def _file_task_rows(conn, origin: str, session: str, events=None) -> None:
     """The task rows a session's events open, abandon, weigh and resolve. Run for every session of a
     sync before any session's contours, so a child filed in the same sync finds its parent's row.
+    An epoch ends once, at its first valid terminal act in time (see _first_end): the row takes that
+    end when its opening event is filed and whenever a terminal act of the session is filed, so the
+    end does not depend on the order in which the sessions and their batches were read.
     `events`: the session's events read before the transaction (read here when None)."""
     if events is None:
         events = _session_events(conn, session)
+    ended = set()
     for event_id, kind, moment, fields in events:
         if kind == "task" and fields.get("action") == "open" and fields.get("task_id"):
             conn.execute(
                 "INSERT OR IGNORE INTO tasks (origin, task_id, epoch, status, synthetic, opened_at) "
                 "VALUES (?, ?, ?, 'open', ?, ?)",
                 (origin, fields["task_id"], event_id, 1 if fields.get("synthetic") else 0, moment))
+            ended.add(event_id)
         elif kind == "task" and fields.get("action") == "abandon" and fields.get("epoch"):
-            conn.execute("UPDATE tasks SET status = 'abandoned', ended_at = ? WHERE epoch = ? AND status = 'open'",
-                         (moment, fields["epoch"]))
+            ended.add(fields["epoch"])
     for event_id, kind, moment, fields in events:
         epoch = fields.get("task_epoch")
         if kind != "command" or not epoch:
@@ -597,8 +937,9 @@ def _file_task_rows(conn, origin: str, session: str, events=None) -> None:
         if fields.get("weight_class"):
             conn.execute("UPDATE tasks SET weight_class = ? WHERE epoch = ?", (fields["weight_class"], epoch))
         if fields.get("node_after") == "RESOLVED":
-            conn.execute("UPDATE tasks SET status = 'resolved', ended_at = ? WHERE epoch = ? AND status = 'open'",
-                         (moment, epoch))
+            ended.add(epoch)
+    for epoch in sorted(ended):
+        _end_task(conn, epoch, _first_end(conn, epoch))
 
 
 def _materialize_session(conn, origin: str, session: str, subagents: "list[str]", artifacts,
@@ -621,11 +962,17 @@ def _materialize_session(conn, origin: str, session: str, subagents: "list[str]"
     conn.execute(SESSION_UPSERT, (session, origin, parent, role, tables.validate("roles", role), depth, events[0][2]))
 
     task_keys = read.get("task_keys") or {}
+    bindings = {}
     key = read["first_open"]
     if key is None and parent:
         stamp = spawn_row[1] if spawn_row else events[0][2]
         parent_opens = read.get("parent_opens") if read.get("parent") == parent else None
-        key = _task_key_for(conn, parent, stamp, (spawn or {}).get("task_epoch"), parent_opens, task_keys)
+        parent_continuations = read.get("parent_continuations") if read.get("parent") == parent else None
+        key = _task_key_for(conn, parent, stamp, (spawn or {}).get("task_epoch"), parent_opens, task_keys,
+                           parent_continuations)
+        # A root's binding may have expired by the time of the launch, stamped on the spawn
+        # event or read from the root's own acts: a child launched then belongs to no task.
+        key = _live_key(conn, parent, key, stamp, task_keys=task_keys, memo=bindings)
     if key is not None:
         conn.execute(
             "UPDATE sessions SET task_origin = ?, task_id = ?, task_epoch = ? WHERE session_id = ? AND task_id IS NULL",
@@ -638,11 +985,13 @@ def _materialize_session(conn, origin: str, session: str, subagents: "list[str]"
         put_contour(conn, session, None, "root", session_key, task_keys)
     elif spawn_row is None:
         put_contour(conn, session, parent, role, session_key, task_keys)
-    opens = read["opens"]
+    opens, continuations = read["opens"], read["continuations"]
     for event_id, kind, moment, fields in events:
         if kind not in ("spawn", "judge"):
             continue
-        key = _task_key_for(conn, session, moment, fields.get("task_epoch"), opens, task_keys)
+        key = _task_key_for(conn, session, moment, fields.get("task_epoch"), opens, task_keys, continuations)
+        if parent is None:
+            key = _live_key(conn, session, key, moment, task_keys=task_keys, memo=bindings)
         if kind == "spawn":
             child_role = fields.get("role") if fields.get("role") in ("linked-child", "spawned-child") else "spawned-child"
             put_contour(conn, event_id, session, child_role, key, task_keys)

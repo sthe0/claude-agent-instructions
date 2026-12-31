@@ -57,6 +57,7 @@ from lib.telemetry import acceptance_report  # noqa: E402
 from lib.telemetry.acceptance_coverage import FAMILIES as COVERAGE_FAMILIES  # noqa: E402
 from lib.telemetry.acceptance_history import FAMILIES as HISTORY_FAMILIES  # noqa: E402
 from lib.telemetry import acceptance_sources  # noqa: E402
+from lib.telemetry import acceptance_suite  # noqa: E402
 from lib.telemetry import acceptance_substrate  # noqa: E402
 from lib.telemetry.acceptance_safety import FAMILIES as SAFETY_FAMILIES  # noqa: E402
 from lib.telemetry import acceptance_tokens  # noqa: E402
@@ -132,6 +133,7 @@ ADAPTERS: dict = {"automatic": partial(acceptance_automatic.automatic, families=
                   "portability": acceptance_portability.portability,
                   "report": partial(acceptance_report.report, families=FAMILIES),
                   "substrate": partial(acceptance_substrate.substrate, families=FAMILIES),
+                  "suite": acceptance_suite.suite,
                   "tokens": acceptance_tokens.tokens}
 
 

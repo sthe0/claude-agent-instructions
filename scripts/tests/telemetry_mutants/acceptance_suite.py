@@ -1,0 +1,176 @@
+"""Mutants of the `suite` mode of the acceptance command (lib/telemetry/acceptance_suite.py):
+how a node is read as executed, how the report is read whole, what the tree and the audited
+baseline ask of a run, how the subjects of the order are met, what leaves a run without a
+verdict, and when a run is not started.
+
+Each mutant is `{name, file, anchor, replacement, tests}`: `anchor` occurs exactly once in
+`file` (a path under the repo root), `replacement` keeps the module importable, `tests` are
+the pytest node ids that must go red. The catalogue test checks the anchors and the ids.
+"""
+from __future__ import annotations
+
+_SUITE = "scripts/lib/telemetry/acceptance_suite.py"
+_T = "scripts/tests/test_telemetry_acceptance_suite.py::"
+
+_STATE = _T + "test_a_node_is_executed_only_by_one_passed_report_of_each_phase"
+_REPORT = _T + "test_a_report_that_cannot_be_read_whole_is_a_defect_and_no_result"
+_UNFINISHED = _T + "test_a_run_that_did_not_end_by_itself_has_no_result"
+_JUDGED = _T + "test_what_the_run_collected_is_judged_against_the_tree_and_the_baseline"
+_SUBJECT = _T + "test_a_subject_is_met_by_its_named_tests_and_refused_for_a_control_not_run_or_a_part_owed"
+_LISTING = _T + "test_the_collection_of_the_report_is_held_against_pytest_s_own_listing"
+_NO_RUN = _T + "test_a_second_competitor_whose_slot_is_taken_is_not_started_and_takes_nothing"
+_ARGV = _T + "test_no_command_of_the_mode_is_given_addopts_a_session_or_the_report_of_another_run"
+_OPTIONS = _T + "test_the_options_that_make_the_check_are_required_and_no_run_starts_without_them"
+_END = _T + "test_what_a_run_leaves_behind_it_is_ended_with_it"
+
+MUTANTS = [
+    # A node is executed only by one passed report of each of the three phases, after its collection.
+    {"name": "suite_node_read_as_executed_without_a_collection",
+     "file": _SUITE, "anchor": 'and set(seen) == {"collected", *PHASES}:', "replacement": "and True:",
+     "tests": [_STATE + "[never-collected]"]},
+    {"name": "suite_phase_that_failed_or_was_skipped_read_as_a_missing_report",
+     "file": _SUITE, "anchor": 'return f"{seen[phase]} in {phase}"', "replacement": 'return f"{seen[phase]} in call"',
+     "tests": [_STATE + "[failed-in-call]", _STATE + "[skipped-in-setup]"]},
+    # Nothing is concluded from a report that holds a defect.
+    {"name": "suite_a_defect_of_the_report_read_as_nothing",
+     "file": _SUITE, "anchor": "    if defects:\n        executed, failed = frozenset(), []",
+     "replacement": "    if False:\n        executed, failed = frozenset(), []",
+     "tests": [_REPORT + "[call-twice]", _REPORT + "[setup-after-teardown]"]},
+    {"name": "suite_json_key_given_twice_read_as_its_last_value",
+     "file": _SUITE, "anchor": "line = json.loads(raw, object_pairs_hook=_object)", "replacement": "line = json.loads(raw)",
+     "tests": [_REPORT + "[key-given-twice]"]},
+    {"name": "suite_line_that_is_no_object_read_as_one",
+     "file": _SUITE, "anchor": '                defects.append(f"line {number}: not an object")',
+     "replacement": "                pass",
+     "tests": [_REPORT + "[not-an-object]"]},
+    {"name": "suite_line_that_is_neither_a_collection_nor_a_report_read_as_one",
+     "file": _SUITE,
+     "anchor": '                defects.append(f"line {number}: neither a collection nor a report of one node")',
+     "replacement": "                pass", "tests": [_REPORT + "[neither]"]},
+    {"name": "suite_node_collected_twice_read_as_once",
+     "file": _SUITE, "anchor": '                    defects.append(f"{node}: collected twice")',
+     "replacement": "                    pass",
+     "tests": [_REPORT + "[collected-twice]"]},
+    {"name": "suite_phase_or_outcome_the_reader_does_not_know_read_as_known",
+     "file": _SUITE, "anchor": "            if when not in PHASES or outcome not in OUTCOMES:",
+     "replacement": "            if False:",
+     "tests": [_REPORT + "[unknown-phase]", _REPORT + "[unknown-outcome]"]},
+    {"name": "suite_report_for_a_node_never_collected_read_as_a_report",
+     "file": _SUITE,
+     "anchor": '                defects.append(f"{node}: reported for a node the run never collected")',
+     "replacement": "                pass", "tests": [_REPORT + "[never-collected]"]},
+    {"name": "suite_phase_reported_twice_read_as_once",
+     "file": _SUITE, "anchor": '                defects.append(f"{node}: {when} reported twice")',
+     "replacement": "                pass",
+     "tests": [_REPORT + "[call-twice]"]},
+    {"name": "suite_phase_reported_out_of_its_order_read_as_in_order",
+     "file": _SUITE, "anchor": '                defects.append(f"{node}: {when} reported after {PHASES[last[node]]}")',
+     "replacement": "                pass", "tests": [_REPORT + "[setup-after-teardown]"]},
+    # What the tree defines and the baseline audited is asked of the run, never read from its report.
+    {"name": "suite_test_the_tree_defines_and_the_run_did_not_collect_read_as_executed",
+     "file": _SUITE,
+     "anchor": '    rejected += [f"{name} is defined by the tree and was not collected" '
+               'for name in sorted(set(expected) - stems)]',
+     "replacement": "    rejected += []", "tests": [_JUDGED]},
+    {"name": "suite_audited_node_the_run_did_not_execute_read_as_executed",
+     "file": _SUITE, "anchor": '        rejected += [f"an audited node was not executed: {node}" for node in absent[:5]]',
+     "replacement": "        rejected += []", "tests": [_JUDGED]},
+    {"name": "suite_audited_file_gone_from_the_tree_read_as_present",
+     "file": _SUITE, "anchor": '        rejected += [f"the audited file {file} is gone from the tree" for file in lost]',
+     "replacement": "        rejected += []", "tests": [_JUDGED]},
+    # How the collection of the report is held against pytest's own listing.
+    {"name": "suite_listing_that_ended_badly_read_as_whole",
+     "file": _SUITE, "anchor": '    if listing["exit"] != 0:', "replacement": "    if False:", "tests": [_LISTING]},
+    {"name": "suite_listing_that_did_not_end_read_as_whole",
+     "file": _SUITE, "anchor": '    if listing["timed_out"]:', "replacement": "    if False:", "tests": [_LISTING]},
+    {"name": "suite_collection_of_the_report_not_held_against_pytest_s_listing",
+     "file": _SUITE, "anchor": "    if listed != held:", "replacement": "    if False:", "tests": [_LISTING]},
+    # How a subject is met: by its named tests, each executed, and never while a part is owed.
+    {"name": "suite_control_named_with_a_parameter_read_as_undefined_by_the_tree",
+     "file": _SUITE, "anchor": "    in_the_tree = [name for name, _ in full if _stem(name) in defined]",
+     "replacement": "    in_the_tree = [name for name, _ in full if name in defined]", "tests": [_SUBJECT]},
+    {"name": "suite_control_defined_and_not_executed_read_as_executed",
+     "file": _SUITE, "anchor": "                for name in in_the_tree if name not in met]",
+     "replacement": "                for name in ()]",
+     "tests": [_SUBJECT]},
+    {"name": "suite_control_executed_only_by_a_variant_read_as_not_executed",
+     "file": _SUITE, "anchor": "    met = [name for name, _ in full if name in executed or name in stems]",
+     "replacement": "    met = [name for name, _ in full if name in executed]", "tests": [_SUBJECT]},
+    {"name": "suite_part_owed_by_a_subject_read_as_proved",
+     "file": _SUITE, "anchor": '    refused += [f"the subject {subject[0]} is owed: {part}" for part in owed]',
+     "replacement": "    refused += []",
+     "tests": [_SUBJECT, _T + "test_a_part_of_a_subject_that_no_test_proves_refuses_the_run_whatever_else_passed"]},
+    {"name": "suite_parametrized_name_executed_by_another_variant",
+     "file": _SUITE, "anchor": 'if name not in executed and ("[" in name or _stem(name) not in stems)})',
+     "replacement": 'if name not in executed and ("[" not in name and _stem(name) not in stems)})',
+     "tests": [_T + "test_a_name_with_a_parameter_is_executed_only_by_that_node_and_a_bare_name_by_its_function"]},
+    {"name": "suite_controls_of_the_shared_roots_not_read_when_asked_for",
+     "file": _SUITE,
+     "anchor": "    subjects = CONTROLS[:ALWAYS_SUBJECTS if not args.require_shared_root_controls "
+               "else len(CONTROLS)]",
+     "replacement": "    subjects = CONTROLS[:ALWAYS_SUBJECTS]",
+     "tests": [_T + "test_a_debt_of_the_last_four_subjects_is_read_only_when_their_controls_are_asked_for"]},
+    # What leaves a run without a verdict of its own.
+    {"name": "suite_run_ended_by_the_mode_read_as_ended_by_itself",
+     "file": _SUITE, "anchor": '    if run["timed_out"]:', "replacement": "    if False:",
+     "tests": [_UNFINISHED + "[ended-by-mode]"]},
+    {"name": "suite_run_ended_by_a_signal_read_as_ended_by_itself",
+     "file": _SUITE, "anchor": '    if run["exit"] is None or run["exit"] < 0:', "replacement": "    if False:",
+     "tests": [_UNFINISHED + "[terminated]"]},
+    {"name": "suite_run_ended_by_the_limit_read_as_ended_by_itself",
+     "file": _SUITE, "anchor": '    if run["exit"] == 124:', "replacement": "    if False:",
+     "tests": [_UNFINISHED + "[ended-by-limit]"]},
+    {"name": "suite_run_killed_read_as_ended_by_itself",
+     "file": _SUITE, "anchor": '    if run["exit"] == 137:', "replacement": "    if False:",
+     "tests": [_UNFINISHED + "[killed]"]},
+    {"name": "suite_exit_of_the_run_its_report_does_not_explain_read_as_a_result",
+     "file": _SUITE, "anchor": '    if run["exit"] != 0 and not verdict.failed:', "replacement": "    if False:",
+     "tests": [_T + "test_an_exit_of_the_run_that_its_report_does_not_explain_is_no_verdict"]},
+    {"name": "suite_tree_at_another_commit_after_the_run_read_as_the_same_tree",
+     "file": _SUITE, "anchor": '    if after["head"] != before["head"] or after["tree"] != before["tree"]:',
+     "replacement": "    if False:", "tests": [_T + "test_a_tree_that_moved_while_the_run_went_is_named"]},
+    {"name": "suite_tree_no_longer_identified_after_the_run_read_as_identified",
+     "file": _SUITE, "anchor": '    if not after["identified"]:', "replacement": "    if False:",
+     "tests": [_T + "test_a_tree_that_moved_while_the_run_read_it_leaves_no_verdict",
+              _T + "test_a_tree_that_moved_while_the_run_went_is_named"]},
+    {"name": "suite_tree_not_identified_by_its_commit_certified",
+     "file": _SUITE, "anchor": '    if not candidate["identified"]:', "replacement": "    if False:",
+     "tests": [_T + "test_a_tree_that_is_not_identified_by_its_commit_is_not_certified_and_no_run_starts"]},
+    {"name": "suite_run_made_without_the_options_the_order_requires",
+     "file": _SUITE, "anchor": "        if not getattr(args, option):", "replacement": "        if False:",
+     "tests": [_OPTIONS]},
+    # When a run is not started, and what it is given from outside.
+    {"name": "suite_slot_taken_and_never_given_back",
+     "file": _SUITE, "anchor": "    finally:\n        holder.release()", "replacement": "    finally:\n        pass",
+     "tests": [_T + "test_the_mode_takes_one_shared_slot_and_gives_it_back"]},
+    {"name": "suite_run_not_started_for_want_of_a_slot_read_as_a_rejection_of_the_tree",
+     "file": _SUITE, "anchor": '    return MISSING, {**report, "ok": False, "not_started": str(why),',
+     "replacement": '    return REJECTED, {**report, "ok": False, "not_started": str(why),',
+     "tests": [_NO_RUN]},
+    {"name": "suite_machine_without_the_memory_a_run_needs_read_as_ready",
+     "file": _SUITE, "anchor": "    if memory < MIN_FREE_MEMORY_GB:", "replacement": "    if False:",
+     "tests": [_T + "test_when_the_machine_lacks_what_the_run_needs_the_slot_is_given_back_at_once[memory]"]},
+    {"name": "suite_machine_without_the_disk_a_run_needs_read_as_ready",
+     "file": _SUITE, "anchor": "    if disk < MIN_FREE_DISK_GB:", "replacement": "    if False:",
+     "tests": [_T + "test_when_the_machine_lacks_what_the_run_needs_the_slot_is_given_back_at_once[disk]"]},
+    {"name": "suite_run_started_on_a_machine_that_lacks_what_it_needs",
+     "file": _SUITE, "anchor": "                    if busy:\n                        return _not_started(report, busy)",
+     "replacement": "                    if False:\n                        return _not_started(report, busy)",
+     "tests": [_T + "test_when_the_machine_lacks_what_the_run_needs_the_slot_is_given_back_at_once[memory]"]},
+    {"name": "suite_slot_this_mode_took_not_given_to_the_run",
+     "file": _SUITE, "anchor": "    if held is not None and held.source == test_slots.ACQUIRED:",
+     "replacement": "    if False:",
+     "tests": [_ARGV]},
+    {"name": "suite_report_of_another_run_given_to_the_commands_of_the_mode",
+     "file": _SUITE, "anchor": 'DROP_ENV = ("CORE_TEST_REPORT", "CLAUDE_CODE_SESSION_ID")',
+     "replacement": 'DROP_ENV = ("CLAUDE_CODE_SESSION_ID",)',
+     "tests": [_T + "test_the_report_of_another_run_reaches_no_command_of_the_mode"]},
+    # What a run leaves behind it is ended with it.
+    {"name": "suite_group_a_run_left_behind_read_as_ended",
+     "file": _SUITE, "anchor": "    if not left():\n        return", "replacement": "    if True:\n        return",
+     "tests": [_END + "[ends-on-request]", _END + "[ignores-the-request]"]},
+    {"name": "suite_group_a_run_left_behind_ended_by_its_leader_alone",
+     "file": _SUITE, "anchor": "    try:\n        os.killpg(child.pid, signal.SIGKILL)",
+     "replacement": "    try:\n        child.send_signal(signal.SIGKILL)",
+     "tests": [_END + "[ignores-the-request]"]},
+]

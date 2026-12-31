@@ -44,6 +44,7 @@ statement, where SQLite runs it, so still none asserts a wall-clock duration.
 from __future__ import annotations
 
 import fcntl
+import json
 import math
 import os
 import re
@@ -706,7 +707,14 @@ def test_file_task_rows_updates_use_the_epoch_index(record):
     events = [("rows-open", "task", _at(0), {"action": "open", "task_id": "task-rows"}),
               ("rows-w", "command", _at(1), {"task_epoch": "rows-open", "weight_class": "SUBSTANTIVE"}),
               ("rows-r", "command", _at(2), {"task_epoch": "rows-open", "node_after": "RESOLVED"}),
-              ("rows-a", "task", _at(3), {"action": "abandon", "epoch": "big-open"})]
+              ("rows-c", "task", _at(2), {"action": "continue", "task_id": "task-big", "epoch": "big-open"}),
+              ("rows-a", "task", _at(3), {"action": "abandon", "task_id": "task-big", "epoch": "big-open",
+                                        "task_epoch": "big-open"})]
+    # A filing transaction reads the record after the replay wrote the session's events to it,
+    # so the first terminal act is read from the table: the same rows are in the record here.
+    assert store.insert_rows("events", [
+        {**_event(event_id, session, kind, 0, ""), "time": moment, "fields": json.dumps(fields)}
+        for event_id, kind, moment, fields in events])["inserted"] == len(events)
     statements = []
     conn = store.open_record()
     try:
@@ -740,7 +748,8 @@ def test_file_session_falls_back_inside_transaction_on_outside_miss(record, monk
     late = "late-session"
     assert store.insert_rows("events", [
         _event("late-open", late, "task", 0, '{"action":"open","task_id":"task-late"}'),
-        _event("late-spawn", late, "spawn", 1, '{"task_epoch":"late-later"}', child="late-kid")])["inserted"] == 2
+        _event("late-cont", late, "task", 1, '{"action":"continue","task_id":"task-later","epoch":"late-later"}'),
+        _event("late-spawn", late, "spawn", 1, '{"task_epoch":"late-later"}', child="late-kid")])["inserted"] == 3
     assert store.insert_rows("tasks", [{"origin": store.origin_id(), "task_id": "task-late", "epoch": "late-open",
                                         "status": "open", "synthetic": 0, "opened_at": _at(0)}])["inserted"] == 1
     real_read = sync._read_outside
@@ -771,9 +780,10 @@ def test_child_session_and_subagents_filed_without_tasks_query_inside_write_tran
     assert store.insert_rows("events", [
         _event("kin-open", parent, "task", 0, '{"action":"open","task_id":"task-kin"}'),
         _event("kin-weigh", parent, "command", 1, '{"task_epoch":"kin-open","weight_class":"SUBSTANTIVE"}'),
+        _event("kin-cont", parent, "task", 2, '{"action":"continue","task_id":"task-spawned","epoch":"kin-spawned"}'),
         _event("kin-spawn", parent, "spawn", 2, '{"task_epoch":"kin-spawned"}', child=child),
         _event("kin-child-s", child, "session", 3, '{"parent_session":"%s","depth":1}' % parent),
-        _event("kin-child-cmd", child, "command", 4, "{}")])["inserted"] == 5
+        _event("kin-child-cmd", child, "command", 4, "{}")])["inserted"] == 6
     filed = _file_with_subagents(monkeypatch, child)
 
     assert filed.tasks_statements_in_file_session() == []
@@ -853,14 +863,40 @@ def test_file_session_at_scale_runs_no_tasks_query_inside_write_transaction(monk
     """At production scale (the live record held 21k tasks rows and sessions with 1100-1300 spawn
     and judge events), the transaction that files the session's contours touches no tasks row."""
     origin = store.origin_id()
-    tasks = [{"origin": origin, "task_id": f"task-{n:05d}", "epoch": f"epoch-{n:05d}", "status": "resolved",
+    tasks = [{"origin": origin, "task_id": f"task-{n:05d}", "epoch": f"epoch-{n:05d}",
+              # The epochs the root continues by turns are open until its binding moves.
+              "status": "open" if n % (SCALE_TASKS // SCALE_EPOCHS) == 0 else "resolved",
               "synthetic": 0, "weight_class": "SUBSTANTIVE" if n % 2 else "SMALL", "opened_at": _at(n)}
              for n in range(SCALE_TASKS)]
     assert store.insert_rows("tasks", tasks)["inserted"] == SCALE_TASKS
     named = [f"epoch-{n * (SCALE_TASKS // SCALE_EPOCHS):05d}" for n in range(SCALE_EPOCHS)]
+    step = SCALE_TASKS // SCALE_EPOCHS
+    group = SCALE_SPAWNS // SCALE_EPOCHS
+    assert step * SCALE_EPOCHS == SCALE_TASKS and group * SCALE_EPOCHS == SCALE_SPAWNS
+
+    def continued(g: int) -> str:
+        return '{"action":"continue","task_id":"task-%05d","epoch":"%s"}' % (step * g, named[g])
+
+    # Each named epoch opens at `step * g`; the root attaches itself to it by an explicit
+    # continuation after that opening and before the group of spawns that name it. A stamp
+    # alone is no evidence of a binding.
     events = [_event("scale-s", SCALE, "session", 0, '{"depth":0}')]
-    events += [_event(f"scale-{n:05d}", SCALE, "spawn", 1 + n, '{"task_epoch":"%s"}' % named[n % SCALE_EPOCHS],
-                      child=f"scale-kid-{n}") for n in range(SCALE_SPAWNS)]
+    for g, epoch in enumerate(named):
+        events.append(_event(f"scale-cont-{g:02d}", SCALE, "task", step * g + 0.5, continued(g)))
+        events += [_event(f"scale-{g * group + j:05d}", SCALE, "spawn", step * g + 1 + j,
+                         '{"task_epoch":"%s"}' % epoch, child=f"scale-kid-{g * group + j}") for j in range(group)]
+    moved = step * 6
+    events += [
+        # A continuation recorded before its epoch opened attaches the root to nothing until a
+        # valid continuation: a launch stamped with the epoch before it is the work of no task.
+        _event("scale-early-cont", SCALE, "task", step * 5 - 10, continued(5)),
+        _event("scale-early-spawn", SCALE, "spawn", step * 5 - 5, '{"task_epoch":"%s"}' % named[5],
+               child="scale-early-kid"),
+        # a launch after the root abandoned the epoch is the work of no task
+        _event("scale-late-abandon", SCALE, "task", moved + 100,
+               '{"action":"abandon","task_id":"task-%05d","epoch":"%s","task_epoch":"%s"}' % (moved, named[6], named[6])),
+        _event("scale-late-spawn", SCALE, "spawn", moved + 101, '{"task_epoch":"%s"}' % named[6],
+               child="scale-late-kid")]
     assert store.insert_rows("events", events)["inserted"] == len(events)
     filed = FiledStatements(monkeypatch)
 
@@ -868,9 +904,21 @@ def test_file_session_at_scale_runs_no_tasks_query_inside_write_transaction(monk
 
     assert filed.tasks_statements_in_file_session() == []
     keys = _contour_keys(SCALE)
-    assert len(keys) == SCALE_SPAWNS
-    expected = {named[n % SCALE_EPOCHS] for n in range(SCALE_SPAWNS)}
-    assert {k[2] for k in keys} == expected and all(k[1] is not None and k[3] is not None for k in keys)
+    assert len(keys) == SCALE_SPAWNS + 2
+    assert {k[0]: k[1:] for k in keys if k[1] is None} == {
+        "scale-early-spawn": (None, None, None), "scale-late-spawn": (None, None, None)}
+    keyed = [k for k in keys if k[1] is not None]
+    assert len(keyed) == SCALE_SPAWNS
+    assert {k[2] for k in keyed} == set(named) and all(k[3] is not None for k in keyed)
+    conn = store.open_record()
+    try:
+        # The abandon the root recorded when its binding moved ended that epoch alone, at its time.
+        assert conn.execute(
+            "SELECT status, ended_at FROM tasks WHERE origin = ? AND task_id = ? AND epoch = ?",
+            (origin, "task-%05d" % moved, named[6])).fetchone() == ("abandoned", _at(moved + 100))
+        assert conn.execute("SELECT COUNT(*) FROM tasks WHERE status = 'open'").fetchone()[0] == SCALE_EPOCHS - 1
+    finally:
+        conn.close()
 
 
 # --- PR 12: the checkpoint pass out of the transaction, the runner bounding the WAL -----------

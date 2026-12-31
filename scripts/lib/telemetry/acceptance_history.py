@@ -782,7 +782,7 @@ CLOCK_STREAM = (
     ("root", "task", {"action": "open", "task_id": "one"}, 10),
     ("root", "command", {"command": "next-stage", "task_epoch": "@"}, 20),
     ("side", "task", {"action": "open", "task_id": "two"}, 15),
-    ("side", "task", {"action": "abandon", "epoch": "@"}, 50),
+    ("side", "task", {"action": "abandon", "task_id": "two", "epoch": "@", "task_epoch": "@"}, 50),
     ("root", "command", {"command": "resolve", "task_epoch": "@", "node_after": "RESOLVED"}, 60),
     ("root", "command", {"command": "status", "node_after": "EXECUTING"}, 200))
 CLOCK_END = ("trigger.start", {"kind": "session_end", "session": "root"}, 400.0)
@@ -833,6 +833,29 @@ def _clock_record(path: Path, acts: list, rows: list = (), filed: tuple = ()) ->
         conn.close()
 
 
+def _end_acts(conn, origin, task_id, epoch, status: str, ended_at: str) -> set:
+    """The sessions of the acts that give the task (origin, task_id, epoch) the end that `status`
+    names at `ended_at`: of the outcome the status states, by a root bound to the epoch when it
+    acted. An act of another outcome, of another task or by a session not bound to the epoch then
+    proves no filed end, nor does one outcome of two the record holds at one time."""
+    from lib.telemetry import sync
+
+    kind, field, outcome = (("command", "node_after", "RESOLVED") if status == "resolved"
+                            else ("task", "action", "abandon"))
+    first, row = sync._first_end(conn, epoch), sync._task_row(conn, epoch)
+    if ((row or (None, None))[:2] != (origin, task_id) or first is None
+            or first[1] != status or sync.parse_time(first[0]) != sync.parse_time(ended_at)):
+        return set()
+    holders, memo = set(), {}
+    for (session,) in conn.execute(
+            f"SELECT session_id FROM events WHERE time = ? AND kind = ? AND json_extract(fields, '$.{field}') = ? "
+            "AND json_extract(fields, '$.task_epoch') = ?", (ended_at, kind, outcome, epoch)):
+        bound, since, lasting = sync._binding(conn, session, epoch, task_id, memo, row)
+        if bound and not lasting and since is not None and since <= sync.parse_time(ended_at):
+            holders.add(session)
+    return holders
+
+
 def clock_refusals(conn, now: datetime, deadline_s: float, known: tuple = ()) -> dict:
     """The order's two clocks over a record read at `now`, the marks of each session taken by the
     product's own reader. A session's ending is shown by the first commit of its spool at or
@@ -841,9 +864,12 @@ def clock_refusals(conn, now: datetime, deadline_s: float, known: tuple = ()) ->
     abandonment and never an inactivity, is shown by the commits that make it and every event of
     the task's sessions through that boundary visible, and its clock runs from the act, whatever
     its session does afterwards. `known` are terminations (the task's id, the act's time) that
-    the stream holds; one the record does not file by its deadline is late. Returns the refusals,
-    the terminations filed with no act to judge them by, the number of session endings, which no
-    task ending raises, and the number of recorded terminations."""
+    the stream holds; one the record does not file by its deadline is late. A termination is filed
+    only by a row of the task's full key whose stated outcome the record holds an act of. An end
+    at one time by a resolution and by an abandonment proves no outcome: it is counted as no
+    termination, files no known termination, and is only counted, as `undetermined`. Returns the
+    refusals, the terminations filed with no act to judge them by, the number of session endings,
+    which no task ending raises, and the number of recorded terminations."""
     from lib.telemetry import sync
 
     def shown(session: str, since: str):
@@ -869,17 +895,13 @@ def clock_refusals(conn, now: datetime, deadline_s: float, known: tuple = ()) ->
                          "WHERE ended_at IS NOT NULL AND status IN ('resolved', 'abandoned')").fetchall()
     for origin, task_id, epoch, status, ended_at in filed:
         act_at = sync.parse_time(ended_at)
-        act = conn.execute(
-            "SELECT session_id FROM events WHERE time = ? AND ((kind = 'task' AND json_extract(fields, '$.action') "
-            "= 'abandon' AND json_extract(fields, '$.epoch') = ?) OR (kind = 'command' AND "
-            "json_extract(fields, '$.node_after') = 'RESOLVED' AND json_extract(fields, '$.task_epoch') = ?)) "
-            "LIMIT 1", (ended_at, epoch, epoch)).fetchone()
-        if act is None:
+        acts = _end_acts(conn, origin, task_id, epoch, status, ended_at)
+        if act_at is None or not acts:
             owed.append(f"the {status} task {task_id} is filed as ended at {ended_at} with no act in the record")
             continue
-        holders = {act[0], *(row[0] for row in conn.execute(
+        holders = acts | {row[0] for row in conn.execute(
             "SELECT session_id FROM sessions WHERE task_origin = ? AND task_id = ? AND task_epoch = ?",
-            (origin, task_id, epoch)))}
+            (origin, task_id, epoch))}
         for holder in sorted(holders):
             last = conn.execute("SELECT MAX(time) FROM events WHERE session_id = ? AND time <= ?",
                                 (holder, ended_at)).fetchone()[0]
@@ -892,14 +914,19 @@ def clock_refusals(conn, now: datetime, deadline_s: float, known: tuple = ()) ->
                 refusals.append(f"the work of task {task_id} in session {holder} through its {CLOCK_ACTS[status]} at "
                                 f"{ended_at} is in no commit {(now - act_at).total_seconds()} s after the act where "
                                 f"the limit is {deadline_s} s")
+    undetermined = sorted(conn.execute("SELECT task_id, epoch, ended_at FROM tasks "
+                                       "WHERE ended_at IS NOT NULL AND status = 'ambiguous'").fetchall())
     for task_id, ended_at in known:
-        filed_row = conn.execute("SELECT 1 FROM tasks WHERE task_id = ? AND ended_at = ? AND status IN "
-                                 "('resolved', 'abandoned')", (task_id, ended_at)).fetchone()
         act_at = sync.parse_time(ended_at)
-        if filed_row is None and (now - act_at).total_seconds() > deadline_s:
+        rows = conn.execute("SELECT origin, epoch, status FROM tasks WHERE task_id = ? AND ended_at = ? "
+                            "AND status IN ('resolved', 'abandoned')", (task_id, ended_at)).fetchall()
+        filed_act = any(_end_acts(conn, origin, task_id, epoch, status, ended_at)
+                        for origin, epoch, status in rows)
+        if not filed_act and (now - act_at).total_seconds() > deadline_s:
             refusals.append(f"the termination of task {task_id} at {ended_at} that the stream holds is in no row "
                             f"{(now - act_at).total_seconds()} s after the act where the limit is {deadline_s} s")
-    return {"refusals": refusals, "owed": owed, "floor": len(ended), "terminations": len(filed)}
+    return {"refusals": refusals, "owed": owed, "floor": len(ended), "terminations": len(filed),
+            "undetermined": len(undetermined)}
 
 
 def _clock_reading(root: Path, name: str, acts: list, rows: list = (), filed: tuple = (), now: float = 1000.0,
@@ -925,15 +952,17 @@ def _clock_cases(root: Path, deadline: int) -> "tuple[list, list]":
 
     def case(name: str, owed: int, acts=CLOCK_STREAM, rows=(CLOCK_END,), filed=(), now=1000.0, known=(),
              needle: str = "", floor: "int | None" = None, terminations: "int | None" = None,
-             unproved: int = 0) -> dict:
+             unproved: int = 0, undetermined: int = 0) -> dict:
         """Build and read one case; it is refused exactly `owed` times (once by a line holding
-        `needle`), with `unproved` terminations filed with no act, unless the reading says else."""
+        `needle`), with `unproved` terminations filed with no act and `undetermined` ends of no
+        outcome, unless the reading says else."""
         reading, _ = _clock_reading(root, name, list(acts), list(rows), filed, now, known, deadline)
         readings.append({"case": name, **reading})
         if (len(reading["refusals"]) != owed or bool(needle) and not any(needle in line for line in reading["refusals"])
                 or len(reading["owed"]) != unproved
                 or floor is not None and reading["floor"] != floor
-                or terminations is not None and reading["terminations"] != terminations):
+                or terminations is not None and reading["terminations"] != terminations
+                or reading["undetermined"] != undetermined):
             violations.append(f"{name} is read as {reading}")
         return reading
 
@@ -970,6 +999,15 @@ def _clock_cases(root: Path, deadline: int) -> "tuple[list, list]":
     # A termination filed with no act in the record is evidence the validator cannot judge.
     case("a filed termination with no act", 0, acts=unfiled, rows=commits, filed=(("root", "resolved", 60.0),),
          unproved=1, terminations=2)
+    # An end at one time by a resolution and by an abandonment: no outcome, so no termination, and
+    # no proof of the outcome a row or the stream states.
+    disputed = CLOCK_STREAM + (("root", "task", {"action": "abandon", "task_id": "one", "epoch": "@", "task_epoch": "@"}, 60),)
+    shown_in_time = commits + [CLOCK_END, ("sync.commit", {"session": "root"}, 420.0)]
+    case("a disputed end is no termination", 0, acts=disputed, rows=shown_in_time, terminations=1, undetermined=1)
+    case("a disputed end filed as resolved", 0, acts=disputed, rows=shown_in_time,
+         filed=(("root", "resolved", 60.0),), unproved=1, terminations=2)
+    case("a known termination the record disputes", 1, acts=disputed, rows=shown_in_time,
+         known=(("one", _clock_moment(60.0)),), needle="is in no row", terminations=1, undetermined=1)
     return violations, readings
 
 

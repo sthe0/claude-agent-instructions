@@ -66,7 +66,7 @@ RECORDED = ("imported", "transcript", "live")
 TRANSCRIPT_DERIVED = ("imported", "transcript")
 LIVE_EXEMPT_KINDS = ("spawn_cost", "judge")
 PARTIAL_LOSS = "partial_session_before_first_live_event"
-ENDED = ("resolved", "abandoned")
+ENDED = ("resolved", "abandoned", "ambiguous")
 DRIVER = Path(__file__).resolve().parent / "telemetry-synthetic-task.py"
 LIVE_KEYS = ("live_tasks_synthetic", "live_tasks_imported_only", "live_tasks_mixed_provenance",
              "live_tasks_without_transcript", "live_tasks_transcript_corrupt",

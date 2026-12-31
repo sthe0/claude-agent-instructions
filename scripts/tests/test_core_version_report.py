@@ -177,6 +177,55 @@ def test_losses_and_unattributed_count_beside_shares():
     assert payload["heads"][0]["rows"]["small"]["tasks"] == 1
 
 
+def test_unattributed_acts_count_the_acts_a_root_recorded_outside_its_bindings():
+    """A root's act written before the root attached itself by an opening is counted as unbound,
+    and one written after the end of the epoch it was bound to as a stale binding, whether the
+    event names the epoch or names none; an act written while the binding held is the task's own
+    and is counted nowhere. The count follows the epochs the view holds: a synthetic task's acts
+    appear only with --include-synthetic, and a cutoff leaves out the epochs that had not ended
+    by it while keeping every recorded act of the epochs it holds."""
+    ended_early = task("t1", seconds=10)
+    event("s-t1", "session", 5, {"depth": 0})
+    event("s-t1", "command", 15, {"command": "status", "outcome": "ok"})
+    event("s-t1", "command", 30, {"command": "status", "outcome": "ok"})
+    command(ended_early, 30, "status")
+    task("t2", synthetic=1, seconds=10)
+    event("s-t2", "session", 5, {"depth": 0})
+    ended_late = task("t3", seconds=10)
+    event("s-t3", "session", 5, {"depth": 0})
+    event("s-t3", "command", 45, {"command": "status", "outcome": "ok"})
+    conn = store.open_record()
+    try:
+        conn.execute("UPDATE tasks SET ended_at = CASE epoch WHEN ? THEN ? ELSE ? END WHERE epoch IN (?, ?)",
+                     (ended_early[2], at(20), at(40), ended_early[2], ended_late[2]))
+        conn.commit()
+        assert report.unattributed_acts(conn) == {"stale_binding": 3, "unbound": 3, "untimed": 0}
+    finally:
+        conn.close()
+    assert view()[1]["unattributed_acts"] == {"stale_binding": 3, "unbound": 2, "untimed": 0}
+    assert view("--include-synthetic")[1]["unattributed_acts"] == {"stale_binding": 3, "unbound": 3, "untimed": 0}
+    assert view("--cutoff", at(25))[1]["unattributed_acts"] == {"stale_binding": 2, "unbound": 1, "untimed": 0}
+
+
+def test_acts_of_a_root_that_attached_to_no_task_are_counted_in_every_reading():
+    """A root that opened no task and continued no epoch records every act of its own without a task
+    binding. Its acts that name no epoch are counted as unbound in every reading: no epoch of a
+    view holds them, so neither a cutoff nor the epochs a view leaves out can drop them."""
+    task("t1")
+    put("sessions", {"session_id": "s-loose", "core_head": "h1", "started_at": at(1)})
+    event("s-loose", "session", 5, {"depth": 0})
+    event("s-loose", "command", 15, {"command": "status", "outcome": "ok"})
+    counted = {"stale_binding": 0, "unbound": 2, "untimed": 0}
+    conn = store.open_record()
+    try:
+        assert report.unattributed_acts(conn) == counted
+        assert report.unattributed_acts(conn, {"epoch-of-no-row"}) == counted
+    finally:
+        conn.close()
+    assert view()[1]["unattributed_acts"] == counted
+    assert view("--cutoff", at(25))[1]["unattributed_acts"] == counted
+
+
 def test_synthetic_tasks_excluded_by_default():
     task("real")
     task("fake", synthetic=1)

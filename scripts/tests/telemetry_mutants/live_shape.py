@@ -21,6 +21,7 @@ _CLI = "scripts/agentctl/cli.py"
 _RECONCILE = "scripts/lib/telemetry/reconcile.py"
 _LIVE = "scripts/lib/telemetry/live.py"
 _T = "scripts/tests/test_telemetry_live_shape.py::"
+_IDENTITY_TEST = "scripts/tests/test_telemetry_identity.py::"
 _BOUND = _T + "test_check_reconcile_state_history_bound_is_last_complete_import_of_this_origin"
 _KNOWN_LOSS_INPUTS = _T + "test_known_loss_requires_cause_and_matching_history_act"
 _ONE_FUNCTION = _T + "test_act_key_normalization_is_one_function_used_by_recorder_importer_report"
@@ -33,9 +34,13 @@ MUTANTS = [
      "anchor": "        store.fill_empty_time(conn, event_id, moment)\n", "replacement": "        pass\n",
      "tests": [_T + "test_import_fills_empty_time_of_stored_row_once_ts_is_readable"]},
     {"name": "parse_time_raises_on_empty", "file": _SYNC,
-     "anchor": "    if not text:\n        return None\n    return datetime.fromisoformat(text)",
-     "replacement": "    return datetime.fromisoformat(text)",
+     "anchor": "    if not text:\n        return None\n    found = datetime.fromisoformat(text)",
+     "replacement": "    found = datetime.fromisoformat(text)",
      "tests": [_T + "test_sync_run_tolerates_imported_rows_with_empty_time"]},
+    {"name": "time_without_offset_read_by_the_clock_of_the_machine", "file": _SYNC,
+     "anchor": "    return found.astimezone(timezone.utc) if found.tzinfo is not None else None",
+     "replacement": "    return found.astimezone(timezone.utc)",
+     "tests": [_IDENTITY_TEST + "test_an_act_written_without_an_offset_binds_and_ends_nothing_in_every_time_zone"]},
     {"name": "latency_marks_reads_empty_time", "file": _SYNC,
      "anchor": "    return known_times(moment for _, moment in rows)",
      "replacement": "    return sorted(parse_time(moment or '2100-01-01T00:00:00+00:00') for _, moment in rows)",

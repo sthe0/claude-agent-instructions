@@ -1,0 +1,652 @@
+"""The `suite` mode of the acceptance command: the telemetry tests of a tree, run fresh and judged by
+the nodes the run executed.
+
+A node is executed only by one passed report of each phase, and a report that cannot be read whole
+is a defect of it and no result. A test the tree defines and the run did not collect, an audited node
+that was not executed, a control the order names that was not executed and a part of a subject that
+no test of the tree proves are each refused by name. A run that did not end by itself, a run on a
+tree that moved while it went and a collection that differs from pytest's own listing leave missing
+evidence, as does a run that was not started because no shared test slot came free or the machine
+lacked what the run needs. A tree that is not identified by its commit is not certified.
+
+The pytest runs here are real runs of a private tree under the delivery's own conftest, and they
+take the shared test slots of a private directory, so that nothing here queues in the machine's own.
+"""
+from __future__ import annotations
+
+import contextlib
+import json
+import os
+import signal
+import subprocess
+import sys
+import time
+from pathlib import Path
+
+import pytest
+
+from test_telemetry_acceptance import _parse, _profile, command
+from lib import test_slots
+from lib.telemetry import acceptance, acceptance_suite as suite
+
+PROVED, REJECTED, MISSING = acceptance.PROVED, acceptance.REJECTED, acceptance.MISSING_EVIDENCE
+EVERY = ["suite", "--all-telemetry", "--deny-skip", "--offline", "--require-baseline",
+         "--require-shared-root-controls", "--verify-executed-nodes"]
+TESTS = Path(__file__).resolve().parent  # the delivery's tests: their conftest is the plugin of a private run
+FILE = "scripts/tests/test_telemetry_sample.py"
+CORE = "scripts/tests/test_core_version_report.py"
+GAP = "scripts/tests/test_substrate_adequacy.py"
+KEPT = FILE + "::test_privacy_of_a_profile_is_kept"
+ISOLATED = FILE + "::test_one_isolated_child_writes_nothing_live"
+WORKS = FILE + "::test_automatic_work_reads_the_current_evidence"
+TWICE = FILE + "::test_automatic_delivery_runs_twice"
+VERSION = CORE + "::test_a_version_is_reported"
+INTERVAL = GAP + "::test_an_open_interval_is_unknown"
+# The subjects of the private tree, in the form the delivery's table has: a control is named
+# by its file's name and its test. None is owed.
+PRIVATE = (
+    ("permission", "asked", ((Path(KEPT).name, "a private profile"),), ()),
+    ("isolation", "asked", ((Path(ISOLATED).name, "an isolated child"),), ()),
+    ("automatic work", "asked", ((Path(WORKS).name, "reads the current evidence"),), ()),
+    ("independent oracle", "asked", ((Path(TWICE).name, "a parametrized test run for each value"),), ()),
+    ("shared roots", "asked", ((Path(VERSION).name, "one root"),), ()),
+    ("binding expiry", "asked", ((Path(INTERVAL).name, "an open interval"),), ()),
+    ("unknown live intervals", "asked", ((Path(KEPT).name, "named by a second subject"),), ()),
+    ("observed meter progress", "asked", ((Path(TWICE).name + "[2]", "one variant by its name"),), ()),
+)
+SAMPLE = """\
+import pytest
+
+
+def test_privacy_of_a_profile_is_kept():
+    pass
+
+
+def test_one_isolated_child_writes_nothing_live():
+    pass
+
+
+def test_automatic_work_reads_the_current_evidence():
+    pass
+
+
+@pytest.mark.parametrize("value", [1, 2])
+def test_automatic_delivery_runs_twice(value):
+    assert value in (1, 2)
+"""
+PER_FILE = {
+    FILE: ["test_privacy_of_a_profile_is_kept", "test_one_isolated_child_writes_nothing_live",
+           "test_automatic_work_reads_the_current_evidence",
+           "test_automatic_delivery_runs_twice[1]", "test_automatic_delivery_runs_twice[2]"],
+    CORE: ["test_a_version_is_reported"],
+    GAP: ["test_an_open_interval_is_unknown"],
+}
+MUTANTS = (
+    'MUTANTS = [{"name": "one", "file": "scripts/sample.py", "anchor": "VALUE = 1", '
+    '"replacement": "VALUE = 2",\n'
+    '           "tests": ["' + KEPT + '", "' + TWICE + '"]}]\n')
+SLOW = '[[slow]]\nnodes = ["' + TWICE + '[1]"]\nguards = []\ncatalogue_targets = []\n'
+NOT_STARTED = "the run was not started: "
+
+
+def _nodes() -> list:
+    return [f"{file}::{name}" for file, names in PER_FILE.items() for name in names]
+
+
+def _lines(*entries: dict) -> str:
+    return "".join(json.dumps(entry) + "\n" for entry in entries)
+
+
+def _passed(*nodes: str) -> list:
+    return ([{"kind": "collected", "nodeid": node} for node in nodes]
+            + [{"kind": "report", "nodeid": node, "when": phase, "outcome": "passed"}
+               for node in nodes for phase in suite.PHASES])
+
+
+def _read(entries: list) -> tuple:
+    """What the mode's reader makes of a report built here, with every node collected and passed."""
+    collected = [entry["nodeid"] for entry in entries if entry["kind"] == "collected"]
+    return collected, {node: {"collected": True, **dict.fromkeys(suite.PHASES, "passed")} for node in collected}, []
+
+
+def _baseline() -> str:
+    """A baseline of the nodes of the private tree, in the form of the audited one and hashed as it was."""
+    every = [f"{file}::{name}" for file, names in PER_FILE.items() for name in names]
+    head = ["# suite-baseline/v1", f"# revision {'0' * 40}", "# run_at_utc 2026-01-01T00:00:00Z",
+            "# source a-private-record", f"# source_sha256 {'0' * 64}", f"# ids_sha256 {suite.ids_sha256(every)}",
+            f"# files {len(PER_FILE)}", f"# functions {len({suite._stem(node) for node in every})}",
+            f"# cases {len(every)}"]
+    body = [line for file, names in PER_FILE.items()
+            for line in (f"# file {file} cases {len(names)} sha256_sorted_ids "
+                         f"{suite.ids_sha256(file + '::' + name for name in names)}", *names)]
+    return "\n".join(head + body) + "\n"
+
+
+def _git(root: Path, *words: str) -> str:
+    """One command of git in a repository of the test's own, read with no configuration of this
+    machine and no repository named by the environment."""
+    env = {name: value for name, value in os.environ.items() if not name.startswith("GIT_")}
+    env.update(GIT_CONFIG_GLOBAL="/dev/null", GIT_CONFIG_NOSYSTEM="1")
+    done = subprocess.run(["git", "-C", str(root), "-c", "user.name=acceptance test", "-c",
+                           "user.email=acceptance@example.invalid", *words],
+                          capture_output=True, text=True, check=True, env=env, timeout=60)
+    return done.stdout
+
+
+def _tree(tmp_path: Path, monkeypatch, sample: str = SAMPLE) -> Path:
+    """A private tree that holds everything the mode reads: its tests, the two cross-cutting files,
+    a slow registry, a mutation control, a baseline of its own and one commit. Its pytest runs
+    under the delivery's own conftest, loaded as the plugin it is."""
+    root = tmp_path / "tree"
+    tests = root / "scripts" / "tests"
+    (tests / "telemetry_mutants").mkdir(parents=True)
+    (root / "scripts" / suite.BASELINE).parent.mkdir(parents=True)
+    (tests / "test_telemetry_sample.py").write_text(sample, encoding="utf-8")
+    (tests / Path(CORE).name).write_text("def test_a_version_is_reported():\n    pass\n", encoding="utf-8")
+    (tests / Path(GAP).name).write_text("def test_an_open_interval_is_unknown():\n    pass\n", encoding="utf-8")
+    (tests / "slow_tests.toml").write_text(SLOW, encoding="utf-8")
+    (tests / "telemetry_mutants" / "sample.py").write_text(MUTANTS, encoding="utf-8")
+    (root / "scripts" / "sample.py").write_text("VALUE = 1\n", encoding="utf-8")
+    (root / "scripts" / suite.BASELINE).write_text(_baseline(), encoding="utf-8")
+    _git(root, "init", "-q")
+    _git(root, "add", "scripts")
+    _git(root, "commit", "-q", "-m", "the private tree")
+    monkeypatch.setenv(test_slots.DIR_ENV, str(tmp_path / "slots"))
+    monkeypatch.delenv(test_slots.HELD_ENV, raising=False)
+    monkeypatch.setenv("PYTHONPATH", str(TESTS))
+    monkeypatch.setattr(suite, "SCRIPTS", root / "scripts")
+    monkeypatch.setattr(suite, "CONTROLS", PRIVATE)
+    monkeypatch.setattr(suite, "PYTEST_ARGS", (*suite.PYTEST_ARGS, "--noconftest", "-p", "conftest"))
+    return root
+
+
+def _standing(monkeypatch, report: str, listed: "list | None" = None, **run) -> list:
+    """In place of the two commands the mode starts: the report is the one given and the listing
+    names every node of the report unless others are given. What `run` holds is given to the run
+    alone. Returns what the mode gave them."""
+    given = []
+
+    def stand(files, path, *_, **__):
+        given.append((files, Path(path).name))
+        run_only = run if Path(path).name == "report.jsonl" else {}
+        if Path(path).name == "report.jsonl":
+            Path(path).write_text(report, encoding="utf-8")
+        names = sorted({line["nodeid"] for line in map(json.loads, report.splitlines())} if listed is None
+                       else listed)
+        return {"exit": 0, "timed_out": False, "seconds": 0.1, "options": [], "timeout_s": 60,
+                "ids": names, "count": len(names), **run_only}
+
+    monkeypatch.setattr(suite, "run_suite", stand)
+    monkeypatch.setattr(suite, "collect_only", stand)
+    return given
+
+
+def _squatter(directory: Path) -> subprocess.Popen:
+    """A process of the test that holds the one slot of a private slot directory and nothing else."""
+    directory.mkdir(mode=0o700)
+    holder = subprocess.Popen(
+        [sys.executable, "-c", "import fcntl, time\n"
+         f"fd = open({str(directory / 'slot-0')!r}, 'w')\n"
+         "fcntl.flock(fd, fcntl.LOCK_EX)\nprint('held', flush=True)\ntime.sleep(60)\n"],
+        stdout=subprocess.PIPE, text=True)
+    assert holder.stdout.readline().strip() == "held"
+    holder.stdout.close()  # nothing of the test stays open to be closed by a later test's garbage collector
+    return holder
+
+
+def test_the_audited_baseline_holds_what_its_header_says():
+    path = suite.SCRIPTS / suite.BASELINE
+    baseline = suite.load_baseline(path)
+    header = dict(line[2:].split(" ", 1) for line in path.read_text(encoding="utf-8").splitlines()
+                  if line.startswith("# ") and " " in line[2:])
+    assert (len(baseline.by_file), len(baseline.ids)) == (int(header["files"]), int(header["cases"])) == (33, 798)
+    assert suite.ids_sha256(baseline.ids) == header["ids_sha256"]
+
+
+@pytest.mark.parametrize("seen, why", [
+    pytest.param({"collected": True, "setup": "passed", "call": "passed", "teardown": "passed"}, None,
+                 id="each-phase-passed"),
+    pytest.param({"collected": True, "setup": "passed", "call": "passed"}, "no teardown report", id="no-teardown"),
+    pytest.param({"collected": True, "setup": "passed"}, "no call report and no teardown report", id="call-only"),
+    pytest.param({"collected": True, "setup": "passed", "call": "failed", "teardown": "passed"}, "failed in call",
+                 id="failed-in-call"),
+    pytest.param({"collected": True, "setup": "skipped"}, "skipped in setup", id="skipped-in-setup"),
+    pytest.param({"collected": True, "setup": "passed", "call": "passed", "teardown": "failed"},
+                 "failed in teardown", id="failed-in-teardown"),
+    pytest.param({"setup": "passed", "call": "passed", "teardown": "passed"}, "never collected", id="never-collected"),
+])
+def test_a_node_is_executed_only_by_one_passed_report_of_each_phase(seen, why):
+    assert suite._state(seen) == why
+
+
+@pytest.mark.parametrize("run, why", [
+    pytest.param({"timed_out": True, "exit": None, "timeout_s": 60},
+                 "the run did not end within 120 seconds and was ended by the mode", id="ended-by-mode"),
+    pytest.param({"timed_out": False, "exit": -15, "timeout_s": 60},
+                 "the run was ended by signal 15 and has no result of its own", id="terminated"),
+    pytest.param({"timed_out": False, "exit": 124, "timeout_s": 60},
+                 "the run was ended by the limit of 60 seconds its command was given", id="ended-by-limit"),
+    pytest.param({"timed_out": False, "exit": 137, "timeout_s": 60},
+                 "the run was killed and has no result of its own: by the limit of 60 seconds its command "
+                 "was given or by the machine", id="killed"),
+    pytest.param({"timed_out": False, "exit": 5, "timeout_s": 60}, None, id="ended-by-itself"),
+])
+def test_a_run_that_did_not_end_by_itself_has_no_result(run, why):
+    assert suite._unfinished(run) == why
+
+
+@pytest.mark.parametrize("change, where", [
+    (lambda text: text.replace("test_one_isolated_child_writes_nothing_live\n", "", 1), "the ids of"),
+    (lambda text: text.replace("test_one_isolated_child_writes_nothing_live\n", "test_renamed\n", 1),
+     "the ids of"),
+    (lambda text: text.replace("# cases 7", "# cases 6", 1), "its file or case count"),
+    (lambda text: text.replace("# functions 6", "# functions 5", 1), "its function count"),
+])
+def test_a_baseline_that_differs_from_its_own_record_is_refused_at_the_place(tmp_path, change, where):
+    path = tmp_path / "baseline.txt"
+    path.write_text(change(_baseline()), encoding="utf-8")
+    with pytest.raises(acceptance.ContractError, match=where):
+        suite.load_baseline(path)
+
+
+@pytest.mark.parametrize("text, defect", [
+    pytest.param("{torn\n", "not one JSON object", id="torn"),
+    pytest.param("[1, 2]\n", "not an object", id="not-an-object"),
+    pytest.param('{"kind": "collected", "nodeid": "%s", "nodeid": "%s"}\n' % (KEPT, KEPT), "given twice",
+                 id="key-given-twice"),
+    pytest.param(lambda: _lines({"kind": "collected", "nodeid": KEPT}, {"kind": "collected", "nodeid": KEPT}),
+                 "collected twice", id="collected-twice"),
+    pytest.param(lambda: _lines({"kind": "collect", "nodeid": KEPT}), "neither a collection nor a report of one node",
+                 id="neither"),
+    pytest.param(lambda: _lines(*_passed(KEPT), {"kind": "report", "nodeid": KEPT, "when": "collect",
+                                                 "outcome": "passed"}),
+                 "a phase or an outcome the reader does not know", id="unknown-phase"),
+    pytest.param(lambda: _lines(*_passed(KEPT), {"kind": "report", "nodeid": KEPT, "when": "call", "outcome": "done"}),
+                 "a phase or an outcome the reader does not know", id="unknown-outcome"),
+    pytest.param(lambda: _lines(*_passed(KEPT), {"kind": "report", "nodeid": KEPT, "when": "call", "outcome": "passed"}),
+                 "call reported twice", id="call-twice"),
+    pytest.param(lambda: _lines({"kind": "report", "nodeid": KEPT, "when": "call", "outcome": "passed"}, *_passed(KEPT)),
+                 "reported for a node the run never collected", id="never-collected"),
+    (lambda: _lines({"kind": "report", "nodeid": KEPT, "when": "call", "outcome": "passed"}, *_passed(KEPT)),
+     "reported for a node the run never collected"),
+    pytest.param(lambda: _lines(*_passed(KEPT), {"kind": "report", "nodeid": KEPT, "when": "setup",
+                                                "outcome": "passed"}),
+                 "setup reported twice", id="setup-twice"),
+    pytest.param(lambda: _lines(*_passed(KEPT)[:1], {"kind": "report", "nodeid": KEPT, "when": "teardown",
+                                                    "outcome": "passed"},
+                               {"kind": "report", "nodeid": KEPT, "when": "setup", "outcome": "passed"}),
+                 "setup reported after teardown", id="setup-after-teardown"),
+    pytest.param(lambda: _lines({"kind": "collected", "nodeid": KEPT, "outcome": "passed"}), "the keys", id="keys"),
+])
+def test_a_report_that_cannot_be_read_whole_is_a_defect_and_no_result(tmp_path, text, defect):
+    path = tmp_path / "report.jsonl"
+    path.write_text(text() if callable(text) else text, encoding="utf-8")
+    collected, phases, defects = suite.read_report(path)
+    assert any(defect in found for found in defects), defects
+    # The judge keeps every defect of the reader and adds its own behind them: nothing of a report
+    # that holds one is read as an executed node.
+    judged = suite.judge((collected, phases, defects), {KEPT: FILE}, None)
+    assert judged.defects[:len(defects)] == defects and judged.executed == frozenset()
+
+
+def test_what_the_run_collected_is_judged_against_the_tree_and_the_baseline(tmp_path, monkeypatch):
+    root = _tree(tmp_path, monkeypatch)
+    nodes = _nodes()
+    expected = {suite._stem(node): FILE for node in nodes}
+    assert suite.judge(_read(_passed(*nodes)), expected, None).rejected == []
+    short = _read(_passed(*nodes[1:]))
+    assert suite.judge(short, expected, None).rejected == [
+        f"{suite._stem(nodes[0])} is defined by the tree and was not collected"]
+    foreign = _read((*_passed(*nodes), {"kind": "collected", "nodeid": FILE + "::test_not_defined"}))
+    assert suite.judge(foreign, expected, None).rejected == [
+        f"the run collected {FILE}::test_not_defined, which the files do not define"]
+    baseline = suite.load_baseline(root / "scripts" / suite.BASELINE)
+    assert suite.judge(short, expected, baseline).rejected == [
+        f"{suite._stem(nodes[0])} is defined by the tree and was not collected",
+        f"an audited node was not executed: {nodes[0]}"]
+    (root / CORE).unlink()
+    assert suite.judge(_read(_passed(*nodes)), expected, baseline).rejected == [
+        f"the audited file {CORE} is gone from the tree"]
+    assert suite.judge(_read([]), expected, None).defects == ["the report holds no collected node"]
+
+
+def test_a_subject_is_met_by_its_named_tests_and_refused_for_a_control_not_run_or_a_part_owed():
+    executed = frozenset(_nodes())
+    defined = {suite._stem(node) for node in _nodes()}
+    for subject in PRIVATE:
+        assert suite.subject_findings(subject, executed, defined) == (
+            [], [f"scripts/tests/{name}" for name, _ in subject[2]], [])
+    assert suite.subject_findings(PRIVATE[0], frozenset(), defined) == (
+        [f"the control {KEPT} of the subject permission was not executed"], [], [])
+    variant = ("permission", "asked", ((Path(KEPT).name, "kept"), (Path(TWICE).name + "[9]", "a variant the "
+                                                                   "tree does not hold")), ())
+    assert suite.subject_findings(variant, executed, defined)[:2] == (
+        [f"the control {TWICE}[9] of the subject permission was not executed"], [KEPT])
+    renamed = ("permission", "asked", ((Path(KEPT).name.replace("is_kept", "is_lost"), "kept"),), ())
+    assert suite.subject_findings(renamed, executed, defined)[:2] == (
+        ["the control " + KEPT.replace("is_kept", "is_lost") + " of the subject permission is not defined by the tree"],
+        [])
+    owed = ("permission", "asked", (), ("two bound roots on one epoch",))
+    assert suite.subject_findings(owed, executed, defined) == (
+        ["the subject permission is owed: two bound roots on one epoch"], [],
+        ["two bound roots on one epoch"])
+
+
+def test_a_name_with_a_parameter_is_executed_only_by_that_node_and_a_bare_name_by_its_function(
+        tmp_path, monkeypatch):
+    root = _tree(tmp_path, monkeypatch)
+    executed = frozenset(_nodes())
+    assert suite._uncovered([KEPT, TWICE, TWICE + "[2]"], executed) == []
+    assert suite._uncovered([TWICE + "[3]"], executed) == [TWICE + "[3]"]
+    mutant = {"name": "one", "file": "scripts/sample.py", "anchor": "VALUE = 1", "tests": [KEPT, TWICE]}
+    assert suite.mutation_findings([mutant], executed, root) == ([], 1)
+    assert suite.mutation_findings([{**mutant, "tests": [TWICE + "[3]"]}], executed, root) == (
+        [f"the mutation control one names {TWICE}[3], which the run did not execute"], 0)
+    twice = suite.mutation_findings([{**mutant, "file": FILE, "anchor": "test_"}], executed, root)[0]
+    assert twice == [f"the mutation control one has an anchor that occurs {SAMPLE.count('test_')} times in {FILE}"]
+
+
+def test_the_collection_of_the_report_is_held_against_pytest_s_own_listing():
+    nodes = _nodes()
+    listing = {"exit": 0, "timed_out": False, "timeout_s": 600, "ids": nodes, "count": len(nodes)}
+    assert suite.collection_gap(listing, nodes) == []
+    assert suite.collection_gap(listing, nodes[1:]) == [
+        "the collection of the report differs from pytest's own listing of the same files: "
+        f"1 listed and not in the report ({nodes[0]}) and 0 in the report and not listed ()"]
+    extra = suite.collection_gap(listing, [*nodes, KEPT + "_false"])[0]
+    assert "0 listed and not in the report () and 1 in the report and not listed (" + KEPT + "_false)" in extra
+    assert suite.listing_defects(listing) == []
+    assert suite.listing_defects({**listing, "timed_out": True}) == [
+        "pytest's own listing of the collection did not end within 660 seconds"]
+    assert suite.listing_defects({**listing, "exit": 3}) == [
+        "pytest's own listing of the collection ended with exit 3"]
+    assert suite.listing_defects({**listing, "count": 8}) == [
+        "pytest's own listing cannot be read as one list: it counts 8 and prints 7 node ids"]
+
+
+def test_a_tree_that_moved_while_the_run_went_is_named():
+    same = {"head": "a", "tree": "b", "identified": True, "changes": []}
+    assert suite._moved(same, dict(same)) is None
+    assert suite._moved(same, {**same, "head": "c"}) == "the tree stands at another commit than when the run started"
+    after = {**same, "identified": False, "changes": ["an untracked path under scripts/: scripts/later.py"]}
+    assert suite._moved(same, after) == (
+        "the tree is no longer identified by its commit: ['an untracked path under scripts/: scripts/later.py']")
+
+
+def test_no_command_of_the_mode_is_given_addopts_a_session_or_the_report_of_another_run(tmp_path, monkeypatch):
+    monkeypatch.setenv("PYTEST_ADDOPTS", "-k nothing")
+    monkeypatch.setenv("CLAUDE_CODE_SESSION_ID", "the-coordinator")
+    monkeypatch.setenv("CORE_TEST_REPORT", str(tmp_path / "report of another run.jsonl"))
+    monkeypatch.delenv(test_slots.HELD_ENV, raising=False)
+    seen = []
+
+    def popen(argv, **kwargs):
+        seen.append((argv, kwargs["env"], kwargs["pass_fds"]))
+        raise OSError("no process is started by this test")
+
+    monkeypatch.setattr(suite.subprocess, "Popen", popen)
+    with pytest.raises(OSError):
+        suite.run_suite([FILE], tmp_path / "report.jsonl", tmp_path / "log", deny_skip=True, timeout_s=5)
+    with pytest.raises(OSError):
+        suite.collect_only([FILE], tmp_path / "collect", timeout_s=5)
+    (run_argv, run_env, run_fds), (list_argv, list_env, _) = seen
+    assert run_env.pop("CORE_TEST_REPORT") == str(tmp_path / "report.jsonl")
+    for env in (run_env, list_env):
+        assert not {name for name in env if name.startswith("PYTEST_")}
+        assert "CORE_TEST_REPORT" not in env and "CLAUDE_CODE_SESSION_ID" not in env
+    for argv in (run_argv, list_argv):
+        assert argv[:6] == [str(suite.CAP_RUN), "--own-tasks", "512", "--timeout", "5", "--"]
+        assert argv[6:9] == [sys.executable, "-m", "pytest"]
+    assert run_argv[9:] == [*suite.PYTEST_ARGS, "--run-slow", "--telemetry-no-skip", FILE]
+    assert list_argv[9:] == [*suite.PYTEST_ARGS, "--run-slow", "--collect-only", FILE]
+    assert run_fds == () and test_slots.HELD_ENV not in run_env  # nothing is held here, so nothing is named
+    taken = test_slots.Holder(2, test_slots.ACQUIRED, 0.0, 0.0)
+    assert suite._env(None, taken)[test_slots.HELD_ENV] == "2"  # a pytest a test starts inherits the slot
+
+
+def test_the_report_of_another_run_reaches_no_command_of_the_mode(tmp_path, monkeypatch):
+    _profile(tmp_path, monkeypatch)
+    _tree(tmp_path, monkeypatch)
+    sentinel = tmp_path / "report of another run.jsonl"
+    sentinel.write_text('{"kind": "collected", "nodeid": "a node of another run"}\n', encoding="utf-8")
+    monkeypatch.setenv("CORE_TEST_REPORT", str(sentinel))
+    code, report = command.run(_parse(EVERY))
+    assert (code, report["diagnostic"]) == (PROVED, None), report
+    assert sentinel.read_text(encoding="utf-8") == '{"kind": "collected", "nodeid": "a node of another run"}\n'
+
+
+def test_without_all_telemetry_the_run_takes_the_audited_files_alone(tmp_path, monkeypatch):
+    root = _tree(tmp_path, monkeypatch)
+    (root / "scripts" / "tests" / "test_telemetry_later.py").write_text("def test_later():\n    pass\n", encoding="utf-8")
+    baseline = suite.load_baseline(root / "scripts" / suite.BASELINE)
+    assert suite.suite_files(baseline, False) == [FILE, CORE, GAP]
+    assert "scripts/tests/test_telemetry_later.py" in suite.suite_files(baseline, True)
+
+
+def test_the_mode_takes_one_shared_slot_and_gives_it_back(tmp_path, monkeypatch):
+    _profile(tmp_path, monkeypatch)
+    _tree(tmp_path, monkeypatch)
+    code, report = command.run(_parse(EVERY))
+    assert code == PROVED and report["diagnostic"] is None, report
+    assert report["slots"] == {"source": test_slots.ACQUIRED, "count": 1, "wait_s": 0.0}
+    assert test_slots.held(tmp_path / "slots") == []
+
+
+def test_a_mode_started_under_slots_holds_them_and_takes_no_second_one(tmp_path, monkeypatch):
+    _tree(tmp_path, monkeypatch)
+    monkeypatch.setenv(test_slots.HELD_ENV, "3")
+    given = _standing(monkeypatch, _lines(*_passed(*_nodes())))
+    code, report = command.run(_parse(EVERY))
+    assert (code, len(given)) == (PROVED, 2), report
+    assert report["slots"] == {"source": test_slots.INHERITED, "count": 3, "wait_s": 0.0}
+    assert not (tmp_path / "slots").exists()
+
+
+def test_a_second_competitor_whose_slot_is_taken_is_not_started_and_takes_nothing(tmp_path, monkeypatch):
+    _profile(tmp_path, monkeypatch)
+    _tree(tmp_path, monkeypatch)
+    slots = tmp_path / "slots"
+    monkeypatch.setattr(test_slots, "configured", lambda *_, **__: test_slots.Limits(1, 1, slots))
+    monkeypatch.setattr(suite, "SLOT_WAIT_S", 1)
+    given = _standing(monkeypatch, "")
+    squatter = _squatter(slots)
+    try:
+        code, report = command.run(_parse(EVERY))
+        assert (code, given) == (MISSING, []), report
+        assert report["diagnostic"] == NOT_STARTED + f"no test slots came free within 1 s (held by pid {squatter.pid})"
+        assert len(test_slots.held(slots)) == 1  # the first competitor keeps its own slot
+    finally:
+        squatter.kill()
+        squatter.wait(timeout=30)
+    given = _standing(monkeypatch, _lines(*_passed(*_nodes())))
+    code, report = command.run(_parse(EVERY))
+    assert (code, len(given)) == (PROVED, 2), report  # the slot came free and was taken, then given back
+    assert report["slots"] == {"source": test_slots.ACQUIRED, "count": 1, "wait_s": 0.0}
+    assert test_slots.held(slots) == []
+
+
+@pytest.mark.parametrize("floor, lacked", [
+    pytest.param("MIN_FREE_MEMORY_GB", "GiB of memory is available where a run of the whole set needs", id="memory"),
+    pytest.param("MIN_FREE_DISK_GB", "GiB of disk is free where a run of the whole set needs", id="disk"),
+])
+def test_when_the_machine_lacks_what_the_run_needs_the_slot_is_given_back_at_once(
+        tmp_path, monkeypatch, floor, lacked):
+    _profile(tmp_path, monkeypatch)
+    _tree(tmp_path, monkeypatch)
+    monkeypatch.setattr(suite, floor, 10 ** 9)
+    given = _standing(monkeypatch, "")
+    code, report = command.run(_parse(EVERY))
+    assert (code, given) == (MISSING, []), report
+    assert report["diagnostic"].startswith(NOT_STARTED) and lacked in report["diagnostic"]
+    assert test_slots.held(tmp_path / "slots") == []
+    assert suite.resources_busy(tmp_path / "nowhere").startswith("the memory and the disk of the machine cannot be read")
+
+
+def test_the_mode_runs_the_tree_and_proves_by_the_nodes_it_executed(tmp_path, monkeypatch):
+    root = _tree(tmp_path, monkeypatch)
+    _profile(tmp_path, monkeypatch)
+    code, report = command.run(_parse(EVERY))
+    assert code == PROVED, report
+    assert report["diagnostic"] is None and report["reused"] == []
+    assert report["nodes"]["collected"] == report["nodes"]["executed"] == len(_nodes())
+    assert report["nodes"]["by_file"] == {CORE: 1, FILE: 5, GAP: 1}
+    assert [(row["subject"], row["owed"]) for row in report["subjects"]] == [(s[0], []) for s in PRIVATE]
+    assert all(row["proved"] for row in report["subjects"])
+    assert report["listing"]["count"] == len(_nodes())
+    assert report["mutation_controls"] == {"in_the_files_of_the_run": 1, "tests_met_by_their_function": 1}
+    assert report["slow_tests_in_the_files"] == 1
+    assert report["run"]["options"][-2:] == ["--run-slow", "--telemetry-no-skip"]
+    assert _git(root, "status", "--porcelain") == ""
+
+
+@pytest.mark.parametrize("body", [pytest.param("    pytest.skip('not today')\n", id="skipped"),
+                                 pytest.param("    assert False\n", id="failed")])
+def test_a_test_that_skips_or_fails_in_a_real_run_is_refused_by_its_node(tmp_path, monkeypatch, body):
+    kept = "def test_privacy_of_a_profile_is_kept():\n    pass\n"
+    _profile(tmp_path, monkeypatch)
+    _tree(tmp_path, monkeypatch, sample=SAMPLE.replace(kept, kept.replace("    pass", body), 1))
+    code, report = command.run(_parse(EVERY))
+    assert (code, report["diagnostic"].startswith(KEPT)) == (REJECTED, True), report
+
+
+def test_a_run_cut_short_by_its_limit_is_missing_evidence_and_leaves_no_process(tmp_path, monkeypatch):
+    _profile(tmp_path, monkeypatch)
+    _tree(tmp_path, monkeypatch, sample=SAMPLE + "\n\ndef test_hangs():\n    import time\n    time.sleep(120)\n")
+    monkeypatch.setattr(suite, "RUN_TIMEOUT_S", 2)
+    code, report = command.run(_parse(EVERY))
+    assert code == MISSING, report
+    assert report["diagnostic"] == "the run was ended by the limit of 2 seconds its command was given"
+    left = subprocess.run(["pgrep", "-f", "test_telemetry_sample.py"], capture_output=True, text=True, timeout=30)
+    assert left.stdout.strip() == ""
+    assert test_slots.held(tmp_path / "slots") == []
+
+
+def test_the_options_that_make_the_check_are_required_and_no_run_starts_without_them(tmp_path, monkeypatch):
+    _tree(tmp_path, monkeypatch)
+    for option in ("--all-telemetry", "--require-baseline", "--verify-executed-nodes"):
+        given = _standing(monkeypatch, "")
+        code, report = command.run(_parse([word for word in EVERY if word != option]))
+        assert (code, given) == (MISSING, []), option
+        assert report["diagnostic"].startswith(f"{option} is not given")
+
+
+def test_a_tree_that_is_not_identified_by_its_commit_is_not_certified_and_no_run_starts(tmp_path, monkeypatch):
+    root = _tree(tmp_path, monkeypatch)
+    (root / "scripts" / "later.py").write_text("LATER = 1\n", encoding="utf-8")
+    given = _standing(monkeypatch, "")
+    code, report = command.run(_parse(EVERY))
+    assert (code, given) == (MISSING, [])
+    assert report["diagnostic"] == (
+        "the tree is not identified by its commit: ['an untracked path under scripts/: scripts/later.py']")
+
+
+def test_a_tree_that_moved_while_the_run_read_it_leaves_no_verdict(tmp_path, monkeypatch):
+    root = _tree(tmp_path, monkeypatch)
+    _profile(tmp_path, monkeypatch)
+    _standing(monkeypatch, _lines(*_passed(*_nodes())))
+    stand = suite.run_suite
+
+    def moving(*args, **kwargs):
+        (root / "scripts" / "later.py").write_text("LATER = 1\n", encoding="utf-8")
+        return stand(*args, **kwargs)
+
+    monkeypatch.setattr(suite, "run_suite", moving)
+    code, report = command.run(_parse(EVERY))
+    assert code == MISSING, report
+    assert report["diagnostic"] == (
+        "the tree is no longer identified by its commit: ['an untracked path under scripts/: scripts/later.py']")
+
+
+def test_a_part_of_a_subject_that_no_test_proves_refuses_the_run_whatever_else_passed(tmp_path, monkeypatch):
+    _tree(tmp_path, monkeypatch)
+    _standing(monkeypatch, _lines(*_passed(*_nodes())))
+    owed = (*PRIVATE[0][:3], ("a part no test proves",))
+    monkeypatch.setattr(suite, "CONTROLS", (owed, *PRIVATE[1:]))
+    code, report = command.run(_parse(EVERY))
+    assert (code, report["refused"]) == (REJECTED, ["the subject permission is owed: a part no test proves"]), report
+    assert [(row["subject"], row["owed"]) for row in report["subjects"][:2]] == [
+        ("permission", ["a part no test proves"]), ("isolation", [])]
+
+
+def test_a_debt_of_the_last_four_subjects_is_read_only_when_their_controls_are_asked_for(tmp_path, monkeypatch):
+    """The first four subjects are read by every run and the four after them only by a run that
+    asks for the controls of the shared roots; for both kinds the rule is one: an owed part
+    refuses the run."""
+    _tree(tmp_path, monkeypatch)
+    _standing(monkeypatch, _lines(*_passed(*_nodes())))
+    owed = (*PRIVATE[4][:3], ("two bound roots on one epoch",))
+    monkeypatch.setattr(suite, "CONTROLS", (*PRIVATE[:4], owed, *PRIVATE[5:]))
+    code, report = command.run(_parse([word for word in EVERY if word != "--require-shared-root-controls"]))
+    assert (code, [row["subject"] for row in report["subjects"]]) == (
+        PROVED, ["permission", "isolation", "automatic work", "independent oracle"]), report
+    code, report = command.run(_parse(EVERY))
+    assert (code, report["refused"]) == (REJECTED, ["the subject shared roots is owed: two bound roots on one epoch"]), (
+        report)
+
+
+def test_an_exit_of_the_run_that_its_report_does_not_explain_is_no_verdict(tmp_path, monkeypatch):
+    _tree(tmp_path, monkeypatch)
+    _standing(monkeypatch, _lines(*_passed(*_nodes())), exit=5)
+    code, report = command.run(_parse(EVERY))
+    assert (code, report["diagnostic"]) == (
+        MISSING, "the run ended with exit 5 and its report names no failed or skipped test"), report
+
+
+def test_every_control_the_table_names_is_defined_by_the_tree_and_every_debt_is_named():
+    """The table of the delivery, against the tree of the delivery: a control that names a test the
+    tree does not hold would refuse every run, and a subject left without a named test and without
+    an owed part would be read as proved by nothing."""
+    defined = set(suite.expected_functions(suite.suite_files(suite.load_baseline(suite.SCRIPTS / suite.BASELINE), True)))
+    for subject, asked, controls, owed in suite.CONTROLS:
+        missing = {f"scripts/tests/{name}" for name, _ in controls} - defined
+        assert not missing, (subject, sorted(missing))
+        assert controls or owed, subject
+        assert len({name for name, _ in controls}) == len(controls), subject
+    assert [(subject, len(owed)) for subject, _, _, owed in suite.CONTROLS if owed] == [
+        ("automatic work", 1), ("shared roots", 2), ("binding expiry", 2), ("unknown live intervals", 2),
+        ("observed meter progress", 1)]
+    assert [suite.CONTROLS[i][0] for i in range(suite.ALWAYS_SUBJECTS)] == [
+        "permission", "isolation", "automatic work", "independent oracle"]
+
+
+def test_suite_is_delivered():
+    assert "suite" not in command.undelivered()
+
+
+def _state(pid: int) -> "str | None":
+    """The state letter of the process in /proc, or None when there is none. One that ended and
+    was not yet waited for by its parent reads as Z and holds nothing of a run."""
+    try:
+        text = Path(f"/proc/{pid}/stat").read_text(encoding="ascii")
+    except OSError:
+        return None
+    return text[text.rindex(")") + 2:].split(" ", 1)[0]
+
+
+@pytest.mark.parametrize("reply, soon", [
+    pytest.param("pass", True, id="ends-on-request"),
+    pytest.param("import signal\nsignal.signal(signal.SIGTERM, signal.SIG_IGN)", False, id="ignores-the-request"),
+])
+def test_what_a_run_leaves_behind_it_is_ended_with_it(monkeypatch, reply, soon):
+    """A run may leave a process of its own behind its command: the whole group of it is ended
+    together, at once when it listens to the request to end and by force after the grace
+    when it does not. What the parent ignores, its child ignores with it."""
+    monkeypatch.setattr(suite, "KILL_GRACE_S", 1)
+    child = subprocess.Popen(
+        [sys.executable, "-c", reply + "\nimport subprocess, sys, time\n"
+         "g = subprocess.Popen([sys.executable, '-c', 'import time; time.sleep(120)']).pid\n"
+         "print(g, flush=True)\ntime.sleep(120)"],
+        start_new_session=True, stdout=subprocess.PIPE, text=True)
+    try:
+        grandchild = int(child.stdout.readline())
+        child.stdout.close()
+        time.sleep(1.5)
+        assert (_state(child.pid), _state(grandchild)) == ("S", "S")
+        started = time.monotonic()
+        suite._end_group(child)
+        ended_soon = time.monotonic() - started < 1.0
+        assert (_state(child.pid), _state(grandchild) in (None, "Z"), ended_soon) == (None, True, soon)
+    finally:
+        with contextlib.suppress(ProcessLookupError):
+            os.killpg(child.pid, signal.SIGKILL)
+        child.wait(timeout=30)

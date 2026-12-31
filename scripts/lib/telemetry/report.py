@@ -51,9 +51,11 @@ def _is_red(fields: dict) -> bool:
 
 # --- readers ----------------------------------------------------------------------------
 
-def task_event_rows(conn, key: tuple) -> list:
-    """(event_id, session_id, kind, source_key, provenance, time, fields) of the task's events."""
-    ids = sync.events_of_task(conn, *key)
+def task_event_rows(conn, key: tuple, continued=None) -> list:
+    """(event_id, session_id, kind, source_key, provenance, time, fields) of the task's events.
+    `continued` is the map of sync.continued_by; a caller that leaves it out pays one read of the
+    continuation events for this task alone."""
+    ids = sync.events_of_task(conn, *key, continued)
     rows = []
     for start in range(0, len(ids), 500):
         chunk = ids[start:start + 500]
@@ -81,15 +83,16 @@ def tasks_with_events(conn, include_synthetic: bool = False) -> "list[tuple[dict
     """(tasks() row, its task_event_rows) per task: one pass over the record that a caller
     needing both tasks() and difficulties() hands to difficulties(task_events=...)."""
     out = []
+    continued = sync.continued_by(conn)
     for row in conn.execute("SELECT origin, task_id, epoch, status, weight_class, synthetic FROM tasks "
                             "ORDER BY opened_at, task_id").fetchall():
         if row[5] and not include_synthetic:
             continue
         key = _task_key(row)
-        events = task_event_rows(conn, key)
+        events = task_event_rows(conn, key, continued)
         out.append(({
             "task": key, "weight_class": row[4],
-            "status": "RESOLVED" if row[3] == "resolved" else "open",
+            "status": "RESOLVED" if row[3] == "resolved" else "AMBIGUOUS" if row[3] == sync.AMBIGUOUS else "open",
             "last_event_at": events[-1][5] if events else None,
             "minutes": _minutes(events),
             "spend_usd": _spend(conn, key),
@@ -499,6 +502,30 @@ def losses(conn) -> dict:
     return {"counted": counted, "uncounted_modes": sorted(importer._uncounted_modes())}
 
 
+def unattributed_acts(conn, epochs=None) -> dict:
+    """The events that are the work of no task row, by the reason the record holds. An event that
+    names the epoch of a task row in its fields and is not its work (sync.unbound_acts) is an act
+    of a root recorded after the epoch's end, an act of a session that never validly attached to
+    the epoch, or one the record cannot place on either side of an end for want of its time; the
+    last keeps the epoch it names and is only counted. An event of a root that names no epoch and
+    that the root's own acts of attachment place on no row (sync.unbound_session_acts), such as
+    the record of the session itself written before its first opening, is counted under the epoch
+    its session row names, and in every reading when the session row names none: no epoch holds
+    the acts of a root that attached itself to no task. Over the epochs of `epochs` when given,
+    else over every task row of the record."""
+    acts = dict.fromkeys(sync.REASONS, 0)
+    for epoch, ended_at in conn.execute("SELECT epoch, ended_at FROM tasks"):
+        if epochs is None or epoch in epochs:
+            for reason in sync.unbound_acts(conn, epoch, ended_at).values():
+                acts[reason] += 1
+    for session, epoch in conn.execute(
+            "SELECT session_id, task_epoch FROM sessions WHERE parent_session IS NULL"):
+        if epochs is None or epoch is None or epoch in epochs:
+            for reason in sync.unbound_session_acts(conn, session).values():
+                acts[reason] += 1
+    return acts
+
+
 def core_version(conn, include_synthetic: bool = False, cutoff_ms: "int | None" = None) -> dict:
     """The view over every task of the record or, with `cutoff_ms`, over the epochs that ended
     by it alone (see epochs_ended_by); the measures of a counted epoch keep all its recorded
@@ -506,15 +533,16 @@ def core_version(conn, include_synthetic: bool = False, cutoff_ms: "int | None" 
     registry = _registry()
     heads: dict = {}
     synthetic = 0
+    viewed = set()
     apart = None
-    for task in tasks(conn, include_synthetic):
+    for task, task_events in tasks_with_events(conn, include_synthetic):
         if cutoff_ms is not None:
             if apart is None:
                 ended, apart = epochs_ended_by(conn, cutoff_ms)
             if task["task"] not in ended:
                 continue
         synthetic += task["synthetic"]
-        task_events = task_event_rows(conn, task["task"])
+        viewed.add(task["task"][2])
         head = heads.setdefault(_head(conn, task["task"]), {"tasks": [], "events": [], "sessions": set()})
         head["tasks"].append({**_task_measures(conn, task, task_events), "weight_class": task["weight_class"]})
         head["events"] += task_events
@@ -534,6 +562,7 @@ def core_version(conn, include_synthetic: bool = False, cutoff_ms: "int | None" 
     unresolved, imported_unresolved = unresolved_source_keys(conn, registry)
     return {"heads": out_heads, "losses": losses(conn),
             "unattributed_contours": sync.unattached_contour_count(conn),
+            "unattributed_acts": unattributed_acts(conn, viewed),
             "unresolved_source_keys": unresolved, "imported_unresolved_source_keys": imported_unresolved,
             "synthetic_tasks_counted": synthetic,
             **({"cutoff": {"analysis_cutoff_ms": cutoff_ms, **apart}} if cutoff_ms is not None else {})}
@@ -1147,7 +1176,7 @@ def _print(payload: dict, fmt: str) -> None:
             print(f"  {wc:<14} tasks={row['tasks']} replans/task={row['per_task']['replans']:.2f} "
                   f"red_rate={row['verify_red_rate']} flakes={row['flakes']} minutes={row['minutes']:.1f} "
                   f"spend=${row['spend_usd']:.2f}")
-    for name in ("losses", "unattributed_contours", "unresolved_source_keys",
+    for name in ("losses", "unattributed_contours", "unattributed_acts", "unresolved_source_keys",
                  "imported_unresolved_source_keys", "synthetic_tasks_counted", "cutoff", sync.NO_TIME_ROWS,
                  "self_cost", "failures", "excused", FOREIGN_HOOK, "self_cost_failures"):
         if name in payload:

@@ -333,7 +333,7 @@ def _band(minutes: float) -> int:
 def _ended(world: World, task: str, last: float, cutoff: float) -> bool:
     """Whether a task has ended by the cutoff: as the record holds it ended, by resolution or
     explicit abandonment, or by silence strictly over seven days since its last event."""
-    return world.status(task) in ("resolved", "abandoned") or cutoff - last > WEEK
+    return world.status(task) in ("resolved", "abandoned", "ambiguous") or cutoff - last > WEEK
 
 
 def _spans(world: World) -> list:
